@@ -1,0 +1,115 @@
+use super::*;
+
+#[test]
+fn test_cidr_set_coalescing_and_boundaries() {
+    let empty: IpCidrSet = IpCidrSet::new();
+    assert!(empty.is_empty());
+    assert!(!empty.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert!(!empty.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    let set: IpCidrSet = IpCidrSet::parse_list([
+        "10.0.0.0/9",
+        "10.128.0.0/9",
+        "10.1.2.0/24",
+        "10.255.255.0/24",
+        "11.0.0.0/24",
+        "255.255.255.255/32",
+        "2001:db8::/33",
+        "2001:db8:8000::/33",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+    ])
+    .unwrap();
+    assert_eq!(set.v4_range_count(), 2);
+    assert_eq!(set.v6_range_count(), 2);
+    assert_eq!(set.len(), 4);
+    assert!(set.contains_v4_cidr(Ipv4Cidr::parse("10.0.0.0/8").unwrap()));
+    assert!(!set.contains_v4_cidr(Ipv4Cidr::parse("10.0.0.0/7").unwrap()));
+    assert!(set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8::/32").unwrap()));
+    assert!(!set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8::/31").unwrap()));
+    assert!(set.contains_cidr(IpCidr::parse("10.128.0.0/16").unwrap()));
+    assert!(!empty.contains_cidr(IpCidr::parse("10.0.0.0/8").unwrap()));
+    assert!(set.contains_v4(Ipv4Addr::new(10, 0, 0, 0)));
+    assert!(set.contains_v4(Ipv4Addr::new(10, 255, 255, 255)));
+    assert!(set.contains_v4(Ipv4Addr::new(11, 0, 0, 255)));
+    assert!(!set.contains_v4(Ipv4Addr::new(11, 0, 1, 0)));
+    assert!(set.contains_v4(Ipv4Addr::new(255, 255, 255, 255)));
+    assert!(!set.contains_v4(Ipv4Addr::new(255, 255, 255, 254)));
+    assert!(set.contains_v6(Ipv6Addr::from_str("2001:db8::1").unwrap()));
+    assert!(set.contains_v6(Ipv6Addr::from_str("2001:db8:ffff::1").unwrap()));
+    assert!(!set.contains_v6(Ipv6Addr::from_str("2001:db9::").unwrap()));
+    assert!(set.contains_v6(Ipv6Addr::from(u128::MAX)));
+    assert!(!set.contains_v6(Ipv6Addr::from(u128::MAX - 1)));
+    assert!(set.contains_mapped(IpAddr::V6(Ipv6Addr::from_str("::ffff:10.5.6.7").unwrap())));
+}
+
+#[test]
+fn test_cidr_set_wildcard_and_large_oracle() {
+    let any_set: IpCidrSet = IpCidrSet::parse_list(["0.0.0.0/0", "::/0"]).unwrap();
+    assert!(any_set.contains_v4(Ipv4Addr::new(1, 2, 3, 4)));
+    assert!(any_set.contains_v6(Ipv6Addr::from_str("fe80::1").unwrap()));
+    let mut v4_cidrs: Vec<Ipv4Cidr> = Vec::with_capacity(2048);
+    let mut builder: IpCidrSetBuilder = IpCidrSet::builder();
+    let mut i: u32 = 0;
+    while i < 2048 {
+        let octet1: u8 = ((i * 7 + 3) % 250) as u8;
+        let octet2: u8 = ((i * 13) % 256) as u8;
+        let octet3: u8 = ((i * 29) % 256) as u8;
+        let prefix: u8 = match i % 4 {
+            0 => 24,
+            1 => 20,
+            2 => 28,
+            _ => 32,
+        };
+        let cidr: Ipv4Cidr =
+            Ipv4Cidr::new(Ipv4Addr::new(octet1, octet2, octet3, 0), prefix).unwrap();
+        v4_cidrs.push(cidr);
+        builder.insert_v4(cidr);
+        i += 1;
+    }
+    let set: IpCidrSet = builder.build();
+    let mut probe: u32 = 0;
+    while probe < 2048 {
+        let target: Ipv4Addr = Ipv4Addr::new(
+            ((probe * 7 + 3) % 255) as u8,
+            ((probe * 13 + 1) % 256) as u8,
+            ((probe * 29 + 5) % 256) as u8,
+            (probe % 256) as u8,
+        );
+        let expected: bool = v4_cidrs.iter().any(|c: &Ipv4Cidr| c.contains(target));
+        assert_eq!(set.contains_v4(target), expected);
+        probe += 1;
+    }
+}
+
+#[test]
+fn test_cidr_set_ipv6_large_oracle_and_from_iter() {
+    let mut v6_cidrs: Vec<Ipv6Cidr> = Vec::with_capacity(512);
+    let mut i: u16 = 0;
+    while i < 512 {
+        let seg0: u16 = 0x2000 | (i % 16);
+        let seg1: u16 = i.wrapping_mul(17);
+        let seg2: u16 = i.wrapping_mul(31);
+        let prefix: u8 = if i.is_multiple_of(2) { 48 } else { 64 };
+        let addr: Ipv6Addr = Ipv6Addr::new(seg0, seg1, seg2, 0, 0, 0, 0, 0);
+        let cidr: Ipv6Cidr = Ipv6Cidr::new(addr, prefix).unwrap();
+        v6_cidrs.push(cidr);
+        i += 1;
+    }
+    let set: IpCidrSet = v6_cidrs.iter().map(|c: &Ipv6Cidr| IpCidr::V6(*c)).collect();
+    let mut p: u16 = 0;
+    while p < 512 {
+        let seg0: u16 = 0x2000 | (p % 18);
+        let seg1: u16 = p.wrapping_mul(17);
+        let seg2: u16 = p.wrapping_mul(31).wrapping_add(p % 3);
+        let target: Ipv6Addr = Ipv6Addr::new(seg0, seg1, seg2, 1, 2, 3, 4, 5);
+        let expected: bool = v6_cidrs.iter().any(|c: &Ipv6Cidr| c.contains(target));
+        assert_eq!(set.contains_v6(target), expected);
+        p += 1;
+    }
+    let from_slice: IpCidrSet = IpCidrSet::from_cidrs(&[
+        IpCidr::parse("192.168.0.0/24").unwrap(),
+        IpCidr::parse("192.168.1.0/24").unwrap(),
+    ]);
+    assert_eq!(from_slice.v4_range_count(), 1);
+    assert!(from_slice.contains_v4_cidr(Ipv4Cidr::parse("192.168.0.0/23").unwrap()));
+    assert!(!from_slice.contains_v4_cidr(Ipv4Cidr::parse("192.168.0.0/22").unwrap()));
+}

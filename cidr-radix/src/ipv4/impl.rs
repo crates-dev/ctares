@@ -1,0 +1,508 @@
+use super::*;
+
+/// Core operations for `Ipv4Cidr`.
+impl Ipv4Cidr {
+    /// Constructs a canonical `Ipv4Cidr` by masking host bits according to `prefix_len`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Ipv4Addr` - The IPv4 address.
+    /// - `u8` - The CIDR prefix length (`0..=32`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpCidrError>` - The canonical CIDR block or an error if `prefix_len > 32`.
+    #[inline(always)]
+    pub fn new(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, IpCidrError> {
+        if prefix_len > IPV4_MAX_PREFIX_LEN {
+            return Err(IpCidrError::InvalidPrefixLength);
+        }
+        let mask: u32 = Self::prefix_to_mask(prefix_len);
+        let network: u32 = u32::from(addr) & mask;
+        Ok(Self {
+            network,
+            mask,
+            prefix_len,
+        })
+    }
+
+    /// Constructs an `Ipv4Cidr`, rejecting addresses with non-zero host bits.
+    ///
+    /// # Arguments
+    ///
+    /// - `Ipv4Addr` - The IPv4 network address.
+    /// - `u8` - The CIDR prefix length (`0..=32`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpCidrError>` - The CIDR block or an error on invalid prefix or host bits.
+    #[inline(always)]
+    pub fn new_strict(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, IpCidrError> {
+        if prefix_len > IPV4_MAX_PREFIX_LEN {
+            return Err(IpCidrError::InvalidPrefixLength);
+        }
+        let mask: u32 = Self::prefix_to_mask(prefix_len);
+        let raw: u32 = u32::from(addr);
+        let network: u32 = raw & mask;
+        if raw != network {
+            return Err(IpCidrError::NonCanonicalNetwork);
+        }
+        Ok(Self {
+            network,
+            mask,
+            prefix_len,
+        })
+    }
+
+    /// Creates a `/32` host CIDR block for the given IPv4 address.
+    ///
+    /// # Arguments
+    ///
+    /// - `Ipv4Addr` - The single host IPv4 address.
+    #[inline(always)]
+    pub fn from_host(addr: Ipv4Addr) -> Self {
+        Self {
+            network: u32::from(addr),
+            mask: u32::MAX,
+            prefix_len: IPV4_MAX_PREFIX_LEN,
+        }
+    }
+
+    /// Creates the `0.0.0.0/0` wildcard IPv4 CIDR block matching all IPv4 addresses.
+    #[inline(always)]
+    pub fn any() -> Self {
+        Self {
+            network: 0,
+            mask: 0,
+            prefix_len: 0,
+        }
+    }
+
+    /// Parses an IPv4 CIDR string (`a.b.c.d/p`) with zero heap allocations and canonicalizes host bits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The IPv4 CIDR string to parse.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpCidrError>` - The parsed canonical `Ipv4Cidr` or a parse error.
+    #[inline(always)]
+    pub fn parse(input: &str) -> Result<Self, IpCidrError> {
+        Self::parse_bytes(input.as_bytes(), true, false)
+    }
+
+    /// Parses an IPv4 CIDR string (`a.b.c.d/p`), rejecting any non-zero host bits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The IPv4 CIDR string to parse strictly.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpCidrError>` - The parsed canonical `Ipv4Cidr` or an error.
+    #[inline(always)]
+    pub fn parse_strict(input: &str) -> Result<Self, IpCidrError> {
+        Self::parse_bytes(input.as_bytes(), true, true)
+    }
+
+    /// Parses either an IPv4 CIDR (`a.b.c.d/p`) or a bare IPv4 host address (`a.b.c.d` as `/32`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The IPv4 CIDR or bare IPv4 address string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpCidrError>` - The parsed canonical `Ipv4Cidr` or an error.
+    #[inline(always)]
+    pub fn parse_or_host(input: &str) -> Result<Self, IpCidrError> {
+        Self::parse_bytes(input.as_bytes(), false, false)
+    }
+
+    /// Returns the raw host-order `u32` network address.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - The canonical masked network address as `u32`.
+    #[inline(always)]
+    pub fn get_network_u32(&self) -> u32 {
+        self.network
+    }
+
+    /// Returns the precomputed host-order `u32` bitmask.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - The network bitmask as `u32`.
+    #[inline(always)]
+    pub fn get_mask_u32(&self) -> u32 {
+        self.mask
+    }
+
+    /// Returns the CIDR prefix length (`0..=32`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `u8` - The prefix length in bits.
+    #[inline(always)]
+    pub fn get_prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Returns the canonical network IPv4 address.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `Ipv4Addr` - The network address.
+    #[inline(always)]
+    pub fn network(&self) -> Ipv4Addr {
+        Ipv4Addr::from(self.get_network_u32())
+    }
+
+    /// Returns the broadcast (last) IPv4 address in this CIDR block.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `Ipv4Addr` - The broadcast address.
+    #[inline(always)]
+    pub fn broadcast(&self) -> Ipv4Addr {
+        Ipv4Addr::from(self.get_last_u32())
+    }
+
+    /// Returns the last host-order `u32` address covered by this CIDR block.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - The inclusive upper bound address as `u32`.
+    #[inline(always)]
+    pub fn get_last_u32(&self) -> u32 {
+        self.get_network_u32() | !self.get_mask_u32()
+    }
+
+    /// Returns the subnet mask as an `Ipv4Addr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `Ipv4Addr` - The subnet mask address.
+    #[inline(always)]
+    pub fn netmask(&self) -> Ipv4Addr {
+        Ipv4Addr::from(self.get_mask_u32())
+    }
+
+    /// Returns the first IPv4 address in this CIDR block.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `Ipv4Addr` - The first address (equal to `network()`).
+    #[inline(always)]
+    pub fn first_address(&self) -> Ipv4Addr {
+        self.network()
+    }
+
+    /// Returns the last IPv4 address in this CIDR block.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `Ipv4Addr` - The last address (equal to `broadcast()`).
+    #[inline(always)]
+    pub fn last_address(&self) -> Ipv4Addr {
+        self.broadcast()
+    }
+
+    /// Returns whether this block represents a single `/32` host.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `prefix_len == 32`.
+    #[inline(always)]
+    pub fn is_host(&self) -> bool {
+        self.get_prefix_len() == IPV4_MAX_PREFIX_LEN
+    }
+
+    /// Returns whether this block is the `/0` wildcard matching all IPv4 addresses.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `prefix_len == 0`.
+    #[inline(always)]
+    pub fn is_any(&self) -> bool {
+        self.get_prefix_len() == 0
+    }
+
+    /// Checks whether the given IPv4 address is contained in this CIDR block in constant time.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    /// - `Ipv4Addr` - The address to test.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if `addr` belongs to this CIDR block.
+    #[inline(always)]
+    pub fn contains(&self, addr: Ipv4Addr) -> bool {
+        self.contains_u32(u32::from(addr))
+    }
+
+    /// Checks whether a host-order `u32` IPv4 address is contained in this CIDR block.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block.
+    /// - `u32` - The host-order IPv4 address to test.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if `addr` belongs to this CIDR block.
+    #[inline(always)]
+    pub fn contains_u32(&self, addr: u32) -> bool {
+        (addr & self.get_mask_u32()) == self.get_network_u32()
+    }
+
+    /// Checks whether this CIDR block completely contains another IPv4 CIDR block.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The outer CIDR block.
+    /// - `Self` - The candidate subnet block.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if every address in `other` is in `self`.
+    #[inline(always)]
+    pub fn contains_cidr(&self, other: Self) -> bool {
+        self.get_prefix_len() <= other.get_prefix_len()
+            && self.contains_u32(other.get_network_u32())
+    }
+
+    /// Checks whether this CIDR block shares at least one address with another IPv4 CIDR block.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The first CIDR block.
+    /// - `Self` - The second CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if the two CIDR blocks overlap.
+    #[inline(always)]
+    pub fn overlaps(&self, other: Self) -> bool {
+        self.contains_u32(other.get_network_u32()) || other.contains_u32(self.get_network_u32())
+    }
+
+    /// Computes the host-order bitmask for a validated IPv4 prefix length.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - The prefix length (`0..=32`).
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - The corresponding bitmask.
+    #[inline(always)]
+    pub(crate) fn prefix_to_mask(prefix_len: u8) -> u32 {
+        ((u32::MAX as u64) << (IPV4_MAX_PREFIX_LEN - prefix_len)) as u32
+    }
+
+    /// Single-pass zero-allocation byte parser for IPv4 CIDR strings.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input ASCII bytes.
+    /// - `bool` - Whether a `/prefix` suffix is required.
+    /// - `bool` - Whether non-zero host bits should be rejected.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpCidrError>` - The parsed `Ipv4Cidr` or a parse error.
+    pub(crate) fn parse_bytes(
+        bytes: &[u8],
+        require_slash: bool,
+        strict_canonical: bool,
+    ) -> Result<Self, IpCidrError> {
+        if bytes.is_empty() {
+            return Err(IpCidrError::EmptyInput);
+        }
+        let len: usize = bytes.len();
+        let mut idx: usize = 0;
+        let mut ip: u32 = 0;
+        let mut octet_idx: usize = 0;
+        while octet_idx < IPV4_OCTET_COUNT {
+            if idx >= len {
+                return Err(IpCidrError::InvalidIpAddress);
+            }
+            let first: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
+            if first > MAX_DECIMAL_DIGIT {
+                return Err(IpCidrError::InvalidIpAddress);
+            }
+            let mut val: u32 = first as u32;
+            idx += 1;
+            let mut digits: usize = 1;
+            while idx < len {
+                let d: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
+                if d > MAX_DECIMAL_DIGIT {
+                    break;
+                }
+                if first == 0 {
+                    return Err(IpCidrError::InvalidIpAddress);
+                }
+                digits += 1;
+                if digits > 3 {
+                    return Err(IpCidrError::InvalidIpAddress);
+                }
+                val = val * DECIMAL_BASE + (d as u32);
+                idx += 1;
+            }
+            if val > IPV4_MAX_OCTET {
+                return Err(IpCidrError::InvalidIpAddress);
+            }
+            ip = (ip << 8) | val;
+            octet_idx += 1;
+            if octet_idx < IPV4_OCTET_COUNT {
+                if idx >= len || bytes[idx] != ASCII_DOT {
+                    return Err(IpCidrError::InvalidIpAddress);
+                }
+                idx += 1;
+            }
+        }
+        let prefix_len: u8 = if idx == len {
+            if require_slash {
+                return Err(IpCidrError::InvalidSyntax);
+            }
+            IPV4_MAX_PREFIX_LEN
+        } else if bytes[idx] == ASCII_SLASH {
+            idx += 1;
+            Self::parse_prefix_bytes(&bytes[idx..])?
+        } else {
+            return Err(IpCidrError::InvalidIpAddress);
+        };
+        let mask: u32 = Self::prefix_to_mask(prefix_len);
+        let network: u32 = ip & mask;
+        if strict_canonical && ip != network {
+            return Err(IpCidrError::NonCanonicalNetwork);
+        }
+        Ok(Self {
+            network,
+            mask,
+            prefix_len,
+        })
+    }
+
+    /// Parses an IPv4 prefix length (`0..=32`) from ASCII bytes without leading zeros.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - ASCII prefix bytes following `/`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<u8, IpCidrError>` - The validated prefix length or `InvalidPrefixLength`.
+    #[inline(always)]
+    pub(crate) fn parse_prefix_bytes(bytes: &[u8]) -> Result<u8, IpCidrError> {
+        let len: usize = bytes.len();
+        if len == 0 || len > 2 {
+            return Err(IpCidrError::InvalidPrefixLength);
+        }
+        let first: u8 = bytes[0].wrapping_sub(ASCII_ZERO);
+        if first > MAX_DECIMAL_DIGIT {
+            return Err(IpCidrError::InvalidPrefixLength);
+        }
+        if len == 1 {
+            return Ok(first);
+        }
+        if first == 0 {
+            return Err(IpCidrError::InvalidPrefixLength);
+        }
+        let second: u8 = bytes[1].wrapping_sub(ASCII_ZERO);
+        if second > MAX_DECIMAL_DIGIT {
+            return Err(IpCidrError::InvalidPrefixLength);
+        }
+        let prefix: u8 = first * 10 + second;
+        if prefix > IPV4_MAX_PREFIX_LEN {
+            return Err(IpCidrError::InvalidPrefixLength);
+        }
+        Ok(prefix)
+    }
+}
+
+/// Parses an `Ipv4Cidr` from its standard string representation (`a.b.c.d/p`).
+impl FromStr for Ipv4Cidr {
+    type Err = IpCidrError;
+
+    /// Parses a canonical `Ipv4Cidr` from `s`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Input CIDR string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, Self::Err>` - Parsed `Ipv4Cidr` or parse error.
+    #[inline(always)]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Formats an `Ipv4Cidr` in canonical `a.b.c.d/p` notation.
+impl fmt::Display for Ipv4Cidr {
+    /// Writes the canonical IPv4 CIDR notation to the formatter.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The CIDR block to format.
+    /// - `&mut fmt::Formatter<'_>` - The target formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Result of the formatting operation.
+    #[inline(always)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", Ipv4Addr::from(self.network), self.prefix_len)
+    }
+}

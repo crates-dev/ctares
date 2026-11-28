@@ -1,0 +1,844 @@
+use super::*;
+
+/// Configuration constructors and accessors for `TokenBucketConfig`.
+impl TokenBucketConfig {
+    /// Builds a `TokenBucketConfig` refilling `refill_tokens` every `refill_period_ns` nanoseconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Maximum bucket capacity (`1..=u32::MAX`).
+    /// - `u64` - Tokens added per refill period (`>= 1`).
+    /// - `u64` - Refill period duration in nanoseconds (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RateLimitError>` - Validated configuration or an error.
+    #[inline(always)]
+    pub fn from_nanos(
+        capacity: u64,
+        refill_tokens: u64,
+        refill_period_ns: u64,
+    ) -> Result<Self, RateLimitError> {
+        if capacity == 0 || capacity > MAX_TOKEN_BUCKET_CAPACITY {
+            return Err(RateLimitError::InvalidCapacity);
+        }
+        if refill_tokens == 0 {
+            return Err(RateLimitError::ZeroRate);
+        }
+        if refill_period_ns == 0 {
+            return Err(RateLimitError::ZeroPeriod);
+        }
+        let divisor: u64 = Self::gcd_u64(refill_tokens, refill_period_ns);
+        let step_tokens: u64 = refill_tokens / divisor;
+        let step_ns: u64 = refill_period_ns / divisor;
+        let token_bits: u32 = (TOKEN_STATE_BITS - capacity.leading_zeros()).max(1);
+        let token_mask: u64 = (1u64 << token_bits) - 1;
+        let step_bits: u32 = TOKEN_STATE_BITS - token_bits;
+        let step_mask: u64 = (1u64 << step_bits) - 1;
+        let step_half: u64 = 1u64 << (step_bits - 1);
+        Ok(Self {
+            capacity,
+            step_tokens,
+            step_ns,
+            token_bits,
+            token_mask,
+            step_mask,
+            step_half,
+        })
+    }
+
+    /// Builds a `TokenBucketConfig` refilling `refill_tokens` every `refill_period`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Maximum bucket capacity (`1..=u32::MAX`).
+    /// - `u64` - Tokens added per refill period (`>= 1`).
+    /// - `Duration` - Refill period duration (`>= 1ns`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RateLimitError>` - Validated configuration or an error.
+    #[inline(always)]
+    pub fn new(
+        capacity: u64,
+        refill_tokens: u64,
+        refill_period: Duration,
+    ) -> Result<Self, RateLimitError> {
+        let nanos: u128 = refill_period.as_nanos();
+        if nanos == 0 {
+            return Err(RateLimitError::ZeroPeriod);
+        }
+        if nanos > u64::MAX as u128 {
+            return Err(RateLimitError::Overflow);
+        }
+        Self::from_nanos(capacity, refill_tokens, nanos as u64)
+    }
+
+    /// Builds a `TokenBucketConfig` refilling `tokens_per_sec` tokens every second.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Maximum bucket capacity (`1..=u32::MAX`).
+    /// - `u64` - Sustained tokens added per second (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RateLimitError>` - Validated configuration or an error.
+    #[inline(always)]
+    pub fn per_second(capacity: u64, tokens_per_sec: u64) -> Result<Self, RateLimitError> {
+        Self::from_nanos(capacity, tokens_per_sec, TOKEN_NANOS_PER_SEC)
+    }
+
+    /// Returns the maximum token capacity of the bucket.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Maximum token capacity.
+    #[inline(always)]
+    pub fn get_capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Returns the reduced token increment per refill step.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Tokens replenished per step.
+    #[inline(always)]
+    pub fn get_step_tokens(&self) -> u64 {
+        self.step_tokens
+    }
+
+    /// Returns the reduced refill step interval in nanoseconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Step duration in nanoseconds.
+    #[inline(always)]
+    pub fn get_step_ns(&self) -> u64 {
+        self.step_ns
+    }
+
+    /// Returns the bit width reserved for the packed token count.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Token counter bit width.
+    #[inline(always)]
+    pub(crate) fn get_token_bits(&self) -> u32 {
+        self.token_bits
+    }
+
+    /// Returns the bitmask extracting the packed token count.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Token counter bitmask.
+    #[inline(always)]
+    pub(crate) fn get_token_mask(&self) -> u64 {
+        self.token_mask
+    }
+
+    /// Returns the bitmask wrapping the refill step index.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Step index bitmask.
+    #[inline(always)]
+    pub(crate) fn get_step_mask(&self) -> u64 {
+        self.step_mask
+    }
+
+    /// Returns the half-ring threshold for modular step ordering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Half-ring step threshold.
+    #[inline(always)]
+    pub(crate) fn get_step_half(&self) -> u64 {
+        self.step_half
+    }
+
+    /// Computes the greatest common divisor of two non-zero `u64` values via Euclid's algorithm.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - First positive integer.
+    /// - `u64` - Second positive integer.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Greatest common divisor.
+    #[inline(always)]
+    pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            let rem: u64 = a % b;
+            a = b;
+            b = rem;
+        }
+        a
+    }
+}
+
+/// Lock-free atomic token-bucket operations on `TokenBucketCell`.
+impl TokenBucketCell {
+    /// Creates a `TokenBucketCell` starting full according to `config`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    #[inline(always)]
+    pub fn full(config: &TokenBucketConfig) -> Self {
+        Self {
+            packed: AtomicU64::new(config.get_capacity()),
+        }
+    }
+
+    /// Creates a `TokenBucketCell` starting with `initial_tokens` clamped to `config.get_capacity()`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Starting number of available tokens.
+    #[inline(always)]
+    pub fn with_initial_tokens(config: &TokenBucketConfig, initial_tokens: u64) -> Self {
+        let clamped: u64 = initial_tokens.min(config.get_capacity());
+        Self {
+            packed: AtomicU64::new(clamped),
+        }
+    }
+
+    /// Returns a reference to the packed atomic word.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket cell.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicU64` - Reference to the packed state word.
+    #[inline(always)]
+    pub(crate) fn get_packed(&self) -> &AtomicU64 {
+        &self.packed
+    }
+
+    /// Resets the bucket to full capacity anchored at `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket cell.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    #[inline(always)]
+    pub fn reset_at_ns(&self, config: &TokenBucketConfig, now_ns: u64) {
+        let step_low: u64 = (now_ns / config.get_step_ns()) & config.get_step_mask();
+        let next: u64 = (step_low << config.get_token_bits()) | config.get_capacity();
+        self.get_packed().store(next, Ordering::Release);
+    }
+
+    /// Returns whether the bucket is completely full at `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket cell.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when available tokens equal configured capacity.
+    #[inline(always)]
+    pub fn is_idle_at_ns(&self, config: &TokenBucketConfig, now_ns: u64) -> bool {
+        Self::is_idle_atomic(self.get_packed(), config, now_ns)
+    }
+
+    /// Inspects current token availability at `now_ns` without consuming tokens.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket cell.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Non-mutating availability snapshot.
+    #[inline(always)]
+    pub fn peek_at_ns(&self, config: &TokenBucketConfig, now_ns: u64) -> RateLimitDecision {
+        Self::peek_atomic(self.get_packed(), config, now_ns)
+    }
+
+    /// Atomically checks and consumes `cost` tokens at monotonic timestamp `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket cell.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of tokens to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n_at_ns(
+        &self,
+        config: &TokenBucketConfig,
+        now_ns: u64,
+        cost: u64,
+    ) -> RateLimitDecision {
+        Self::check_n_atomic(self.get_packed(), config, now_ns, cost)
+    }
+
+    /// Atomically adds up to `tokens` back into the bucket, saturating at capacity.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The token-bucket cell.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of tokens to refund.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Available token count after refunding.
+    #[inline(always)]
+    pub fn refund_at_ns(&self, config: &TokenBucketConfig, now_ns: u64, tokens: u64) -> u64 {
+        let capacity: u64 = config.get_capacity();
+        let token_bits: u32 = config.get_token_bits();
+        let step_mask: u64 = config.get_step_mask();
+        let atomic: &AtomicU64 = self.get_packed();
+        let mut current: u64 = atomic.load(Ordering::Acquire);
+        loop {
+            let (effective_step_full, available): (u64, u64) =
+                Self::resolve_tokens(config, current, now_ns);
+            let next_tokens: u64 = available.saturating_add(tokens).min(capacity);
+            let next_step_low: u64 = effective_step_full & step_mask;
+            let next_packed: u64 = (next_step_low << token_bits) | next_tokens;
+            match atomic.compare_exchange_weak(
+                current,
+                next_packed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next_tokens,
+                Err(observed) => {
+                    current = observed;
+                }
+            }
+        }
+    }
+
+    /// Checks whether a raw packed atomic token-bucket word is full at `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when available tokens equal capacity.
+    #[inline(always)]
+    pub(crate) fn is_idle_atomic(
+        atomic: &AtomicU64,
+        config: &TokenBucketConfig,
+        now_ns: u64,
+    ) -> bool {
+        let state: u64 = atomic.load(Ordering::Relaxed);
+        let (_, available): (u64, u64) = Self::resolve_tokens(config, state, now_ns);
+        available >= config.get_capacity()
+    }
+
+    /// Non-mutating token-bucket availability check against a raw atomic word.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Availability snapshot.
+    #[inline(always)]
+    pub(crate) fn peek_atomic(
+        atomic: &AtomicU64,
+        config: &TokenBucketConfig,
+        now_ns: u64,
+    ) -> RateLimitDecision {
+        let state: u64 = atomic.load(Ordering::Acquire);
+        let (effective_step_full, available): (u64, u64) =
+            Self::resolve_tokens(config, state, now_ns);
+        let capacity: u64 = config.get_capacity();
+        let reset_after_ns: u64 =
+            Self::time_until_tokens_ns(config, effective_step_full, available, capacity, now_ns);
+        let allowed: bool = available >= 1;
+        let retry_after_ns: u64 = if allowed {
+            0
+        } else {
+            Self::time_until_tokens_ns(config, effective_step_full, available, 1, now_ns)
+        };
+        RateLimitDecision::new(allowed, available, reset_after_ns, retry_after_ns, capacity)
+    }
+
+    /// Lock-free token-bucket check and consumption against a raw atomic word.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of tokens to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub(crate) fn check_n_atomic(
+        atomic: &AtomicU64,
+        config: &TokenBucketConfig,
+        now_ns: u64,
+        cost: u64,
+    ) -> RateLimitDecision {
+        let capacity: u64 = config.get_capacity();
+        let token_bits: u32 = config.get_token_bits();
+        let step_mask: u64 = config.get_step_mask();
+        if cost == 0 {
+            let state: u64 = atomic.load(Ordering::Acquire);
+            let (effective_step_full, available): (u64, u64) =
+                Self::resolve_tokens(config, state, now_ns);
+            let reset_after_ns: u64 = Self::time_until_tokens_ns(
+                config,
+                effective_step_full,
+                available,
+                capacity,
+                now_ns,
+            );
+            return RateLimitDecision::new(true, available, reset_after_ns, 0, capacity);
+        }
+        if cost > capacity {
+            let state: u64 = atomic.load(Ordering::Acquire);
+            let (effective_step_full, available): (u64, u64) =
+                Self::resolve_tokens(config, state, now_ns);
+            let reset_after_ns: u64 = Self::time_until_tokens_ns(
+                config,
+                effective_step_full,
+                available,
+                capacity,
+                now_ns,
+            );
+            return RateLimitDecision::new(false, available, reset_after_ns, u64::MAX, capacity);
+        }
+        let mut current: u64 = atomic.load(Ordering::Acquire);
+        loop {
+            let (effective_step_full, available): (u64, u64) =
+                Self::resolve_tokens(config, current, now_ns);
+            if available < cost {
+                let reset_after_ns: u64 = Self::time_until_tokens_ns(
+                    config,
+                    effective_step_full,
+                    available,
+                    capacity,
+                    now_ns,
+                );
+                let retry_after_ns: u64 = Self::time_until_tokens_ns(
+                    config,
+                    effective_step_full,
+                    available,
+                    cost,
+                    now_ns,
+                );
+                return RateLimitDecision::new(
+                    false,
+                    available,
+                    reset_after_ns,
+                    retry_after_ns,
+                    capacity,
+                );
+            }
+            let remaining: u64 = available - cost;
+            let next_step_low: u64 = effective_step_full & step_mask;
+            let next_packed: u64 = (next_step_low << token_bits) | remaining;
+            match atomic.compare_exchange_weak(
+                current,
+                next_packed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let reset_after_ns: u64 = Self::time_until_tokens_ns(
+                        config,
+                        effective_step_full,
+                        remaining,
+                        capacity,
+                        now_ns,
+                    );
+                    return RateLimitDecision::new(true, remaining, reset_after_ns, 0, capacity);
+                }
+                Err(observed) => {
+                    current = observed;
+                }
+            }
+        }
+    }
+
+    /// Resolves the monotonic effective step index and refilled token count from packed state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Loaded packed state word.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Tuple of `(effective_full_step_index, available_tokens)`.
+    #[inline(always)]
+    pub(crate) fn resolve_tokens(
+        config: &TokenBucketConfig,
+        packed: u64,
+        now_ns: u64,
+    ) -> (u64, u64) {
+        let cur_step_full: u64 = now_ns / config.get_step_ns();
+        let cur_step_low: u64 = cur_step_full & config.get_step_mask();
+        let stored_step_low: u64 = packed >> config.get_token_bits();
+        let stored_tokens: u64 = packed & config.get_token_mask();
+        if stored_step_low == cur_step_low {
+            return (cur_step_full, stored_tokens);
+        }
+        let forward_diff: u64 = cur_step_low.wrapping_sub(stored_step_low) & config.get_step_mask();
+        if forward_diff < config.get_step_half() {
+            let added: u128 =
+                (forward_diff as u128).saturating_mul(config.get_step_tokens() as u128);
+            let total: u128 = (stored_tokens as u128).saturating_add(added);
+            let capacity: u64 = config.get_capacity();
+            let available: u64 = if total >= capacity as u128 {
+                capacity
+            } else {
+                total as u64
+            };
+            (cur_step_full, available)
+        } else {
+            let ahead_diff: u64 =
+                stored_step_low.wrapping_sub(cur_step_low) & config.get_step_mask();
+            (cur_step_full.saturating_add(ahead_diff), stored_tokens)
+        }
+    }
+
+    /// Computes nanoseconds until the bucket reaches at least `target_tokens`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Effective full refill step index.
+    /// - `u64` - Currently available tokens.
+    /// - `u64` - Desired token level.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Nanoseconds until `target_tokens` will be available.
+    #[inline(always)]
+    pub(crate) fn time_until_tokens_ns(
+        config: &TokenBucketConfig,
+        effective_step_full: u64,
+        available: u64,
+        target_tokens: u64,
+        now_ns: u64,
+    ) -> u64 {
+        if available >= target_tokens {
+            return 0;
+        }
+        let needed: u64 = target_tokens - available;
+        let steps_needed: u64 = needed.div_ceil(config.get_step_tokens());
+        let target_step: u128 = (effective_step_full as u128).saturating_add(steps_needed as u128);
+        let target_ns: u128 = target_step.saturating_mul(config.get_step_ns() as u128);
+        let rem: u128 = target_ns.saturating_sub(now_ns as u128);
+        if rem > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            rem as u64
+        }
+    }
+}
+
+/// Core lock-free operations for `TokenBucketLimiter`.
+impl TokenBucketLimiter {
+    /// Creates a new full `TokenBucketLimiter` from a validated `TokenBucketConfig`.
+    ///
+    /// # Arguments
+    ///
+    /// - `TokenBucketConfig` - Validated token-bucket configuration.
+    #[inline(always)]
+    pub fn new(config: TokenBucketConfig) -> Self {
+        let cell: TokenBucketCell = TokenBucketCell::full(&config);
+        Self {
+            config,
+            clock: MonotonicClock::new(),
+            cell,
+        }
+    }
+
+    /// Creates a `TokenBucketLimiter` starting with `initial_tokens` clamped to capacity.
+    ///
+    /// # Arguments
+    ///
+    /// - `TokenBucketConfig` - Validated token-bucket configuration.
+    /// - `u64` - Initial token count.
+    #[inline(always)]
+    pub fn with_initial_tokens(config: TokenBucketConfig, initial_tokens: u64) -> Self {
+        let cell: TokenBucketCell = TokenBucketCell::with_initial_tokens(&config, initial_tokens);
+        Self {
+            config,
+            clock: MonotonicClock::new(),
+            cell,
+        }
+    }
+
+    /// Creates a `TokenBucketLimiter` anchored at a caller-supplied `MonotonicClock`.
+    ///
+    /// # Arguments
+    ///
+    /// - `TokenBucketConfig` - Validated token-bucket configuration.
+    /// - `MonotonicClock` - Monotonic clock origin.
+    #[inline(always)]
+    pub fn with_clock(config: TokenBucketConfig, clock: MonotonicClock) -> Self {
+        let cell: TokenBucketCell = TokenBucketCell::full(&config);
+        Self {
+            config,
+            clock,
+            cell,
+        }
+    }
+
+    /// Creates a full `TokenBucketLimiter` refilling `tokens_per_sec` tokens every second.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Maximum bucket capacity (`1..=u32::MAX`).
+    /// - `u64` - Tokens added per second (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RateLimitError>` - Constructed limiter or configuration error.
+    #[inline(always)]
+    pub fn per_second(capacity: u64, tokens_per_sec: u64) -> Result<Self, RateLimitError> {
+        let config: TokenBucketConfig = TokenBucketConfig::per_second(capacity, tokens_per_sec)?;
+        Ok(Self::new(config))
+    }
+
+    /// Returns the token-bucket configuration.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `&TokenBucketConfig` - Reference to the configuration.
+    #[inline(always)]
+    pub fn get_config(&self) -> &TokenBucketConfig {
+        &self.config
+    }
+
+    /// Returns the embedded monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `&MonotonicClock` - Reference to the clock.
+    #[inline(always)]
+    pub fn get_clock(&self) -> &MonotonicClock {
+        &self.clock
+    }
+
+    /// Returns a reference to the underlying atomic token-bucket cell.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `&TokenBucketCell` - Reference to the atomic cell.
+    #[inline(always)]
+    pub(crate) fn get_cell(&self) -> &TokenBucketCell {
+        &self.cell
+    }
+
+    /// Checks and consumes 1 token using the embedded monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check(&self) -> RateLimitDecision {
+        self.check_n_at_ns(self.get_clock().now_ns(), 1)
+    }
+
+    /// Checks and consumes `cost` tokens using the embedded monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Number of tokens to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n(&self, cost: u64) -> RateLimitDecision {
+        self.check_n_at_ns(self.get_clock().now_ns(), cost)
+    }
+
+    /// Checks and consumes 1 token at an explicit monotonic timestamp in nanoseconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_at_ns(&self, now_ns: u64) -> RateLimitDecision {
+        self.get_cell().check_n_at_ns(self.get_config(), now_ns, 1)
+    }
+
+    /// Checks and consumes `cost` tokens at an explicit monotonic timestamp in nanoseconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of tokens to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n_at_ns(&self, now_ns: u64, cost: u64) -> RateLimitDecision {
+        self.get_cell()
+            .check_n_at_ns(self.get_config(), now_ns, cost)
+    }
+
+    /// Inspects current availability without consuming tokens.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Non-mutating availability snapshot.
+    #[inline(always)]
+    pub fn peek(&self) -> RateLimitDecision {
+        self.peek_at_ns(self.get_clock().now_ns())
+    }
+
+    /// Inspects availability at an explicit monotonic timestamp without consuming tokens.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Non-mutating availability snapshot.
+    #[inline(always)]
+    pub fn peek_at_ns(&self, now_ns: u64) -> RateLimitDecision {
+        self.get_cell().peek_at_ns(self.get_config(), now_ns)
+    }
+
+    /// Refunds `tokens` back into the bucket using the embedded monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Number of tokens to add back.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Available token count after refunding.
+    #[inline(always)]
+    pub fn refund(&self, tokens: u64) -> u64 {
+        self.refund_at_ns(self.get_clock().now_ns(), tokens)
+    }
+
+    /// Refunds `tokens` back into the bucket at an explicit monotonic timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of tokens to add back.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Available token count after refunding.
+    #[inline(always)]
+    pub fn refund_at_ns(&self, now_ns: u64, tokens: u64) -> u64 {
+        self.get_cell()
+            .refund_at_ns(self.get_config(), now_ns, tokens)
+    }
+
+    /// Resets the bucket back to full capacity at the current monotonic time.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    #[inline(always)]
+    pub fn reset(&self) {
+        self.reset_at_ns(self.get_clock().now_ns());
+    }
+
+    /// Resets the bucket back to full capacity at an explicit monotonic timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    #[inline(always)]
+    pub fn reset_at_ns(&self, now_ns: u64) {
+        self.get_cell().reset_at_ns(self.get_config(), now_ns);
+    }
+}
