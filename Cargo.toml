@@ -46,6 +46,9 @@ members = [
     "stripe-pay-core",
     "stripe-pay-server",
     "stripe-pay-client",
+    "atomic-circuit-breaker",
+    "cidr-radix",
+    "token-bucket",
 ]
 
 [workspace.dependencies]

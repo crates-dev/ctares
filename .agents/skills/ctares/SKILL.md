@@ -1,6 +1,6 @@
 ---
 name: ctares
-description: 'Use when maintaining the ctares 24-crate Rust workspace, crate-cli unified formatter, lombok-macros, or coordinating Tier 1 dependency-ordered releases.'
+description: 'Use when maintaining the ctares 27-crate Rust workspace, crate-cli unified formatter, lombok-macros, or coordinating Tier 1 dependency-ordered releases.'
 license: MIT
 metadata:
   hermes:
@@ -12,7 +12,7 @@ metadata:
 ## Mandatory Standards
 
 1. Load `rust-standards` before editing any `.rs` or `Cargo.toml` file in `ctares`.
-2. Respect the 24-crate dependency order declared in root `Cargo.toml` (`[workspace] members`). Never introduce cyclic workspace dependencies.
+2. Respect the 27-crate dependency order declared in root `Cargo.toml` (`[workspace] members`). Never introduce cyclic workspace dependencies.
 3. Keep all unified multi-format formatting logic (Markdown, YAML, JSON/JSON-Stringify/JSONC, TOML, JS/TS/TSX, CSS/SCSS/Less, HTML, Vue, VS Code no-op preservation, `.prettierignore`, `#[derive(...)]` sorting, and `cargo fmt`) inside `crate-cli/src/fmt/`.
 4. Preserve exact VS Code formatting parity in `crate-cli`: Prettier 3.7.4 (`tabWidth: 2`, `singleQuote: true`, `semi: true`, `endOfLine: "lf"`, `printWidth: 80`, `proseWrap: "preserve"`, `bracketSpacing: true`, `trailingComma: "all"`, `arrowParens: "always"`, `jsxSingleQuote: false`, `objectWrap: "preserve"`, `vueIndentScriptAndStyle: false`, `embeddedLanguageFormatting: "auto"`) for Markdown/YAML/JSON/JSONC/JS/TS/TSX/CSS/SCSS/Less/HTML/Vue; Taplo 0.7.0 (`tabSize: 4`, `column_width: 80`, `allowed_blank_lines: 2`, `align_comments: true`) for TOML; byte-for-byte no-op preservation for VS Code unformatted files (`LICENSE`, `.gitattributes`, `.gitignore`, `pre-commit`, `.sh`, `.bash`, `Makefile`, `Dockerfile`, `.env`, etc.); and workspace-root `.prettierignore` honoring.
 5. Keep all public APIs backward-compatible within the same major version; export library entry points (`execute_unified_fmt`, `format_workspace_text_files`, `format_text_by_path`) cleanly for downstream CLIs (`euv-cli`, `hyperlane-cli`).

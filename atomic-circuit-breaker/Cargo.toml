@@ -1,0 +1,18 @@
+[package]
+name = "atomic-circuit-breaker"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency, lock-free atomic sliding-window circuit breaker with CAS probe gating, monotonic clock support, and RAII guards."
+keywords = [
+    "circuit-breaker",
+    "resilience",
+    "atomic",
+    "lock-free",
+    "fault-tolerance",
+]
+repository.workspace = true
+categories = ["algorithms", "concurrency", "network-programming"]
+exclude.workspace = true

@@ -1,0 +1,602 @@
+use super::*;
+
+/// Configuration constructors and accessors for `GcraConfig`.
+impl GcraConfig {
+    /// Builds a `GcraConfig` from an exact emission interval in nanoseconds and burst size.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Emission interval `T` in nanoseconds (`>= 1`).
+    /// - `u64` - Maximum burst capacity `B` (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RateLimitError>` - Validated configuration or an error.
+    #[inline(always)]
+    pub fn from_emission_interval_ns(
+        emission_interval_ns: u64,
+        burst: u64,
+    ) -> Result<Self, RateLimitError> {
+        if emission_interval_ns == 0 {
+            return Err(RateLimitError::ZeroPeriod);
+        }
+        if burst == 0 {
+            return Err(RateLimitError::ZeroBurst);
+        }
+        let burst_offset_ns: u128 = (emission_interval_ns as u128)
+            .checked_mul(burst as u128)
+            .ok_or(RateLimitError::Overflow)?;
+        Ok(Self {
+            emission_interval_ns,
+            burst,
+            burst_offset_ns,
+        })
+    }
+
+    /// Builds a `GcraConfig` from a `Duration` emission interval and burst size.
+    ///
+    /// # Arguments
+    ///
+    /// - `Duration` - Emission interval between tokens (`>= 1ns`).
+    /// - `u64` - Maximum burst capacity (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RateLimitError>` - Validated configuration or an error.
+    #[inline(always)]
+    pub fn from_interval(emission_interval: Duration, burst: u64) -> Result<Self, RateLimitError> {
+        let nanos: u128 = emission_interval.as_nanos();
+        if nanos == 0 {
+            return Err(RateLimitError::ZeroPeriod);
+        }
+        if nanos > u64::MAX as u128 {
+            return Err(RateLimitError::Overflow);
+        }
+        Self::from_emission_interval_ns(nanos as u64, burst)
+    }
+
+    /// Builds a `GcraConfig` from a sustained per-second rate and burst capacity.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Sustained requests per second (`>= 1`, up to `1_000_000_000`).
+    /// - `u64` - Maximum burst capacity (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RateLimitError>` - Validated configuration or an error.
+    #[inline(always)]
+    pub fn per_second(rate_per_sec: u64, burst: u64) -> Result<Self, RateLimitError> {
+        if rate_per_sec == 0 {
+            return Err(RateLimitError::ZeroRate);
+        }
+        let interval_ns: u128 = NANOS_PER_SEC / (rate_per_sec as u128);
+        if interval_ns == 0 {
+            return Err(RateLimitError::Overflow);
+        }
+        Self::from_emission_interval_ns(interval_ns as u64, burst)
+    }
+
+    /// Builds a `GcraConfig` allowing `limit` units per `period` with the given `burst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Quota units replenished over `period` (`>= 1`).
+    /// - `Duration` - Replenishment period (`>= 1ns`).
+    /// - `u64` - Maximum burst capacity (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RateLimitError>` - Validated configuration or an error.
+    #[inline(always)]
+    pub fn per_period(limit: u64, period: Duration, burst: u64) -> Result<Self, RateLimitError> {
+        if limit == 0 {
+            return Err(RateLimitError::ZeroRate);
+        }
+        let period_ns: u128 = period.as_nanos();
+        if period_ns == 0 {
+            return Err(RateLimitError::ZeroPeriod);
+        }
+        let interval_ns: u128 = period_ns / (limit as u128);
+        if interval_ns == 0 || interval_ns > u64::MAX as u128 {
+            return Err(RateLimitError::Overflow);
+        }
+        Self::from_emission_interval_ns(interval_ns as u64, burst)
+    }
+
+    /// Returns the emission interval in nanoseconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The GCRA configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Emission interval `T` in nanoseconds.
+    #[inline(always)]
+    pub fn get_emission_interval_ns(&self) -> u64 {
+        self.emission_interval_ns
+    }
+
+    /// Returns the configured burst capacity.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The GCRA configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Burst capacity `B`.
+    #[inline(always)]
+    pub fn get_burst(&self) -> u64 {
+        self.burst
+    }
+
+    /// Returns the precomputed burst offset `B * T` in nanoseconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The GCRA configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - Burst offset in nanoseconds.
+    #[inline(always)]
+    pub(crate) fn get_burst_offset_ns(&self) -> u128 {
+        self.burst_offset_ns
+    }
+}
+
+/// Default empty `GcraCell` initialized at timestamp `0`.
+impl Default for GcraCell {
+    /// Creates an idle `GcraCell` with TAT equal to `0`.
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Lock-free atomic GCRA operations on `GcraCell`.
+impl GcraCell {
+    /// Creates an idle `GcraCell` with zero accumulated arrival debt.
+    #[inline(always)]
+    pub fn new() -> Self {
+        Self {
+            tat_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns a reference to the underlying atomic TAT storage.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The GCRA cell.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicU64` - Reference to the atomic TAT value.
+    #[inline(always)]
+    pub(crate) fn get_tat_ns(&self) -> &AtomicU64 {
+        &self.tat_ns
+    }
+
+    /// Resets the cell back to the idle state (`TAT = 0`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The GCRA cell.
+    #[inline(always)]
+    pub fn reset(&self) {
+        self.get_tat_ns().store(0, Ordering::Release);
+    }
+
+    /// Returns whether the cell currently has zero accumulated debt at `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The GCRA cell.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `TAT <= now_ns`.
+    #[inline(always)]
+    pub fn is_idle_at_ns(&self, now_ns: u64) -> bool {
+        Self::is_idle_atomic(self.get_tat_ns(), now_ns)
+    }
+
+    /// Evaluates current quota availability at `now_ns` without mutating state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The GCRA cell.
+    /// - `&GcraConfig` - GCRA configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Snapshot decision for a single-unit probe.
+    #[inline(always)]
+    pub fn peek_at_ns(&self, config: &GcraConfig, now_ns: u64) -> RateLimitDecision {
+        Self::peek_atomic(self.get_tat_ns(), config, now_ns)
+    }
+
+    /// Atomically checks and consumes `cost` units at monotonic timestamp `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The GCRA cell.
+    /// - `&GcraConfig` - GCRA configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Request cost in quota units.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n_at_ns(&self, config: &GcraConfig, now_ns: u64, cost: u64) -> RateLimitDecision {
+        Self::check_n_atomic(self.get_tat_ns(), config, now_ns, cost)
+    }
+
+    /// Checks whether a raw atomic GCRA TAT value is idle at `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic TAT storage.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `TAT <= now_ns`.
+    #[inline(always)]
+    pub(crate) fn is_idle_atomic(tat_atomic: &AtomicU64, now_ns: u64) -> bool {
+        tat_atomic.load(Ordering::Relaxed) <= now_ns
+    }
+
+    /// Non-mutating GCRA availability check against a raw atomic TAT storage.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic TAT storage.
+    /// - `&GcraConfig` - GCRA configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Availability snapshot.
+    #[inline(always)]
+    pub(crate) fn peek_atomic(
+        tat_atomic: &AtomicU64,
+        config: &GcraConfig,
+        now_ns: u64,
+    ) -> RateLimitDecision {
+        let tat: u128 = tat_atomic.load(Ordering::Acquire) as u128;
+        let now: u128 = now_ns as u128;
+        let effective_tat: u128 = if tat > now { tat } else { now };
+        let used_ns: u128 = effective_tat - now;
+        let burst_offset: u128 = config.get_burst_offset_ns();
+        let interval: u128 = config.get_emission_interval_ns() as u128;
+        let remaining: u64 = (burst_offset.saturating_sub(used_ns) / interval) as u64;
+        let allowed: bool = remaining >= 1;
+        let reset_after_ns: u64 = Self::clamp_u128_to_u64(used_ns);
+        let retry_after_ns: u64 = if allowed {
+            0
+        } else {
+            let need_tat: u128 = effective_tat.saturating_add(interval);
+            let horizon: u128 = now.saturating_add(burst_offset);
+            Self::clamp_u128_to_u64(need_tat.saturating_sub(horizon))
+        };
+        RateLimitDecision::new(
+            allowed,
+            remaining,
+            reset_after_ns,
+            retry_after_ns,
+            config.get_burst(),
+        )
+    }
+
+    /// Lock-free GCRA check and consumption against a raw atomic TAT storage.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic TAT storage.
+    /// - `&GcraConfig` - GCRA configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Request cost in quota units.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub(crate) fn check_n_atomic(
+        tat_atomic: &AtomicU64,
+        config: &GcraConfig,
+        now_ns: u64,
+        cost: u64,
+    ) -> RateLimitDecision {
+        let burst: u64 = config.get_burst();
+        let interval: u128 = config.get_emission_interval_ns() as u128;
+        let burst_offset: u128 = config.get_burst_offset_ns();
+        let now: u128 = now_ns as u128;
+        if cost == 0 {
+            let tat: u128 = tat_atomic.load(Ordering::Acquire) as u128;
+            let effective_tat: u128 = if tat > now { tat } else { now };
+            let used_ns: u128 = effective_tat - now;
+            let remaining: u64 = (burst_offset.saturating_sub(used_ns) / interval) as u64;
+            return RateLimitDecision::new(
+                true,
+                remaining,
+                Self::clamp_u128_to_u64(used_ns),
+                0,
+                burst,
+            );
+        }
+        if cost > burst {
+            let tat: u128 = tat_atomic.load(Ordering::Acquire) as u128;
+            let effective_tat: u128 = if tat > now { tat } else { now };
+            let used_ns: u128 = effective_tat - now;
+            let remaining: u64 = (burst_offset.saturating_sub(used_ns) / interval) as u64;
+            return RateLimitDecision::new(
+                false,
+                remaining,
+                Self::clamp_u128_to_u64(used_ns),
+                u64::MAX,
+                burst,
+            );
+        }
+        let increment: u128 = (cost as u128).saturating_mul(interval);
+        let horizon: u128 = now.saturating_add(burst_offset);
+        let mut current: u64 = tat_atomic.load(Ordering::Acquire);
+        loop {
+            let current_u128: u128 = current as u128;
+            let effective_tat: u128 = if current_u128 > now {
+                current_u128
+            } else {
+                now
+            };
+            let new_tat: u128 = effective_tat.saturating_add(increment);
+            if new_tat > horizon {
+                let used_ns: u128 = effective_tat - now;
+                let remaining: u64 = (burst_offset.saturating_sub(used_ns) / interval) as u64;
+                let retry_ns: u128 = new_tat - horizon;
+                return RateLimitDecision::new(
+                    false,
+                    remaining,
+                    Self::clamp_u128_to_u64(used_ns),
+                    Self::clamp_u128_to_u64(retry_ns),
+                    burst,
+                );
+            }
+            let stored_tat: u64 = Self::clamp_u128_to_u64(new_tat);
+            match tat_atomic.compare_exchange_weak(
+                current,
+                stored_tat,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let used_ns: u128 = new_tat - now;
+                    let remaining: u64 = (burst_offset.saturating_sub(used_ns) / interval) as u64;
+                    return RateLimitDecision::new(
+                        true,
+                        remaining,
+                        Self::clamp_u128_to_u64(used_ns),
+                        0,
+                        burst,
+                    );
+                }
+                Err(observed) => {
+                    current = observed;
+                }
+            }
+        }
+    }
+
+    /// Clamps a `u128` nanosecond duration into `u64` without panicking.
+    ///
+    /// # Arguments
+    ///
+    /// - `u128` - Value to clamp.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Saturated value in `0..=u64::MAX`.
+    #[inline(always)]
+    pub(crate) fn clamp_u128_to_u64(value: u128) -> u64 {
+        if value > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            value as u64
+        }
+    }
+}
+
+/// Core lock-free operations for `GcraLimiter`.
+impl GcraLimiter {
+    /// Creates a new `GcraLimiter` from a validated `GcraConfig`.
+    ///
+    /// # Arguments
+    ///
+    /// - `GcraConfig` - Validated GCRA configuration.
+    #[inline(always)]
+    pub fn new(config: GcraConfig) -> Self {
+        Self {
+            config,
+            clock: MonotonicClock::new(),
+            cell: GcraCell::new(),
+        }
+    }
+
+    /// Creates a new `GcraLimiter` anchored at a caller-supplied `MonotonicClock`.
+    ///
+    /// # Arguments
+    ///
+    /// - `GcraConfig` - Validated GCRA configuration.
+    /// - `MonotonicClock` - Monotonic clock origin.
+    #[inline(always)]
+    pub fn with_clock(config: GcraConfig, clock: MonotonicClock) -> Self {
+        Self {
+            config,
+            clock,
+            cell: GcraCell::new(),
+        }
+    }
+
+    /// Creates a `GcraLimiter` directly from sustained requests per second and burst capacity.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Sustained requests per second (`>= 1`).
+    /// - `u64` - Maximum burst capacity (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RateLimitError>` - Constructed limiter or configuration error.
+    #[inline(always)]
+    pub fn per_second(rate_per_sec: u64, burst: u64) -> Result<Self, RateLimitError> {
+        let config: GcraConfig = GcraConfig::per_second(rate_per_sec, burst)?;
+        Ok(Self::new(config))
+    }
+
+    /// Returns the GCRA configuration of this limiter.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `&GcraConfig` - Reference to the configuration.
+    #[inline(always)]
+    pub fn get_config(&self) -> &GcraConfig {
+        &self.config
+    }
+
+    /// Returns the embedded monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `&MonotonicClock` - Reference to the clock.
+    #[inline(always)]
+    pub fn get_clock(&self) -> &MonotonicClock {
+        &self.clock
+    }
+
+    /// Returns a reference to the underlying atomic GCRA cell.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `&GcraCell` - Reference to the atomic state cell.
+    #[inline(always)]
+    pub(crate) fn get_cell(&self) -> &GcraCell {
+        &self.cell
+    }
+
+    /// Checks and consumes 1 unit using the embedded monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check(&self) -> RateLimitDecision {
+        self.check_n_at_ns(self.get_clock().now_ns(), 1)
+    }
+
+    /// Checks and consumes `cost` units using the embedded monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Number of quota units to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n(&self, cost: u64) -> RateLimitDecision {
+        self.check_n_at_ns(self.get_clock().now_ns(), cost)
+    }
+
+    /// Checks and consumes 1 unit at an explicit monotonic timestamp in nanoseconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_at_ns(&self, now_ns: u64) -> RateLimitDecision {
+        self.get_cell().check_n_at_ns(self.get_config(), now_ns, 1)
+    }
+
+    /// Checks and consumes `cost` units at an explicit monotonic timestamp in nanoseconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of quota units to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n_at_ns(&self, now_ns: u64, cost: u64) -> RateLimitDecision {
+        self.get_cell()
+            .check_n_at_ns(self.get_config(), now_ns, cost)
+    }
+
+    /// Inspects current availability without consuming quota.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Non-mutating availability snapshot.
+    #[inline(always)]
+    pub fn peek(&self) -> RateLimitDecision {
+        self.peek_at_ns(self.get_clock().now_ns())
+    }
+
+    /// Inspects availability at an explicit monotonic timestamp without consuming quota.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Non-mutating availability snapshot.
+    #[inline(always)]
+    pub fn peek_at_ns(&self, now_ns: u64) -> RateLimitDecision {
+        self.get_cell().peek_at_ns(self.get_config(), now_ns)
+    }
+
+    /// Resets the limiter state back to full burst availability.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    #[inline(always)]
+    pub fn reset(&self) {
+        self.get_cell().reset();
+    }
+}

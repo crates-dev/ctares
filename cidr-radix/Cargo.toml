@@ -1,0 +1,12 @@
+[package]
+name = "cidr-radix"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency, zero-allocation IPv4/IPv6 CIDR parsing, bitmask matching, canonicalization, and radix-indexed IpCidrSet lookup."
+keywords = ["ip", "cidr", "ipv4", "ipv6", "radix"]
+repository.workspace = true
+categories = ["network-programming", "algorithms", "parsing"]
+exclude.workspace = true

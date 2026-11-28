@@ -1,0 +1,12 @@
+[package]
+name = "token-bucket"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency, lock-free atomic GCRA, Fixed-Window, Token-Bucket, and 64-way sharded bounded keyed rate-limiting engine."
+keywords = ["rate-limit", "token-bucket", "gcra", "fixed-window", "atomic"]
+repository.workspace = true
+categories = ["algorithms", "concurrency", "network-programming"]
+exclude.workspace = true
