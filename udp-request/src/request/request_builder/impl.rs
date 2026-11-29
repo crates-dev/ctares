@@ -11,7 +11,6 @@ impl Default for RequestBuilder {
     fn default() -> Self {
         Self {
             udp_request: UdpRequest::default(),
-            builder: UdpRequest::default(),
         }
     }
 }
@@ -37,16 +36,12 @@ impl RequestBuilder {
     /// # Returns
     ///
     /// - `&mut Self` - A mutable reference to the `RequestBuilder` for method chaining.
+    #[inline(always)]
     pub fn host<T>(&mut self, host: T) -> &mut Self
     where
         T: Into<String>,
     {
-        let _: Result<(), PoisonError<RwLockWriteGuard<'_, Config>>> =
-            self.get_udp_request().get_config().write().map(
-                |mut data: RwLockWriteGuard<'_, Config>| {
-                    data.host = host.into();
-                },
-            );
+        self.get_mut_udp_request().get_mut_config().host = host.into();
         self
     }
 
@@ -59,13 +54,9 @@ impl RequestBuilder {
     /// # Returns
     ///
     /// - `&mut Self` - A mutable reference to the `RequestBuilder` for method chaining.
+    #[inline(always)]
     pub fn port(&mut self, port: usize) -> &mut Self {
-        let _: Result<(), PoisonError<RwLockWriteGuard<'_, Config>>> =
-            self.get_udp_request().get_config().write().map(
-                |mut data: RwLockWriteGuard<'_, Config>| {
-                    data.port = port;
-                },
-            );
+        self.get_mut_udp_request().get_mut_config().port = port;
         self
     }
 
@@ -78,13 +69,9 @@ impl RequestBuilder {
     /// # Returns
     ///
     /// - `&mut Self` - A mutable reference to the `RequestBuilder` for method chaining.
+    #[inline(always)]
     pub fn buffer(&mut self, buffer_size: usize) -> &mut Self {
-        let _: Result<(), PoisonError<RwLockWriteGuard<'_, Config>>> =
-            self.get_udp_request().get_config().write().map(
-                |mut data: RwLockWriteGuard<'_, Config>| {
-                    data.buffer_size = buffer_size;
-                },
-            );
+        self.get_mut_udp_request().get_mut_config().buffer_size = buffer_size;
         self
     }
 
@@ -97,13 +84,9 @@ impl RequestBuilder {
     /// # Returns
     ///
     /// - `&mut Self` - A mutable reference to the `RequestBuilder` for method chaining.
+    #[inline(always)]
     pub fn timeout(&mut self, timeout: u64) -> &mut Self {
-        let _: Result<(), PoisonError<RwLockWriteGuard<'_, Config>>> =
-            self.get_udp_request().get_config().write().map(
-                |mut data: RwLockWriteGuard<'_, Config>| {
-                    data.timeout = timeout;
-                },
-            );
+        self.get_mut_udp_request().get_mut_config().timeout = timeout;
         self
     }
 
@@ -112,10 +95,9 @@ impl RequestBuilder {
     /// # Returns
     ///
     /// - `BoxRequestTrait` - A boxed `RequestTrait` object that can be used to send the request.
+    #[inline(always)]
     pub fn build(&mut self) -> BoxRequestTrait {
-        let udp_request: UdpRequest = self.get_udp_request().clone();
-        self.set_builder(udp_request);
-        self.set_udp_request(UdpRequest::default());
-        Box::new(self.get_builder().clone())
+        let udp_request: UdpRequest = take(self.get_mut_udp_request());
+        Box::new(udp_request)
     }
 }

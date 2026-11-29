@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`ChargeStatus`].
 impl ChargeStatus {
     /// Return the wire string Stripe uses for this status.
     ///
@@ -28,6 +29,7 @@ impl ChargeStatus {
     }
 }
 
+/// Formatting / debug-printing for [`ChargeStatus`].
 impl Display for ChargeStatus {
     /// Render the wire string.
     ///
@@ -38,11 +40,13 @@ impl Display for ChargeStatus {
     /// # Returns
     ///
     /// A `Formatter` writing the status as Stripe spells it.
+    #[inline(always)]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.as_str())
+        formatter.write_str(self.as_str())
     }
 }
 
+/// Inherent implementation of [`PaymentMethodKind`].
 impl PaymentMethodKind {
     /// Return the wire string Stripe uses for this method kind.
     ///
@@ -59,6 +63,7 @@ impl PaymentMethodKind {
     }
 }
 
+/// Inherent implementation of [`Charge`].
 impl Charge {
     /// Build a Charge from its wire fields.
     ///

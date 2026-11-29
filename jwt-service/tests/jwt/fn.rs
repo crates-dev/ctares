@@ -73,4 +73,145 @@ fn test_get_from_token() {
         jwt_service.get_from_token(token.get_token(), "non_existent");
     assert!(non_existent_result.is_ok());
     assert_eq!(non_existent_result.unwrap(), None);
+    let reserved_result: Result<Option<Value>, JwtValidationError> =
+        jwt_service.get_from_token(token.get_token(), "sub");
+    assert_eq!(reserved_result, Ok(None));
+}
+
+#[test]
+fn test_standard_token_roundtrip_and_security_rejections() {
+    let jwt_service: JwtService = create_test_jwt_service();
+    let token: JwtToken = jwt_service.generate_token("user_\"escaped\"\\1").unwrap();
+    assert_eq!(token.get_token_type(), "Bearer");
+    assert_eq!(token.get_expires_in(), 3600);
+    let claims: JwtExtraJwtClaims = jwt_service.validate_token(token.get_token()).unwrap();
+    assert_eq!(claims.get_sub(), "user_\"escaped\"\\1");
+    assert_eq!(claims.get_iss(), "test_issuer");
+    assert_eq!(
+        jwt_service
+            .get_subject_from_token(token.get_token())
+            .unwrap(),
+        "user_\"escaped\"\\1"
+    );
+    assert!(!jwt_service.is_token_expired(token.get_token()).unwrap());
+    let wrong_secret_service: JwtService = JwtService::from(JwtConfig::new(
+        "wrong_secret_key".to_string(),
+        3600,
+        "test_issuer".to_string(),
+    ));
+    assert_eq!(
+        wrong_secret_service
+            .validate_token(token.get_token())
+            .unwrap_err(),
+        JwtValidationError::InvalidSignature
+    );
+    let wrong_issuer_service: JwtService = JwtService::from(JwtConfig::new(
+        "test_secret_key".to_string(),
+        3600,
+        "other_issuer".to_string(),
+    ));
+    assert_eq!(
+        wrong_issuer_service
+            .validate_token(token.get_token())
+            .unwrap_err(),
+        JwtValidationError::InvalidIssuer
+    );
+    let tampered: String = format!("{}x", token.get_token());
+    assert!(jwt_service.validate_token(&tampered).is_err());
+}
+
+fn encode_test_b64url(input: &[u8]) -> String {
+    let table: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out: Vec<u8> = Vec::with_capacity((input.len() * 4).div_ceil(3));
+    let mut idx: usize = 0;
+    while idx + 3 <= input.len() {
+        let hi: u32 = ((input[idx] as u32) << 16) | ((input[idx + 1] as u32) << 8);
+        let chunk: u32 = hi | (input[idx + 2] as u32);
+        out.push(table[((chunk >> 18) & 0x3F) as usize]);
+        out.push(table[((chunk >> 12) & 0x3F) as usize]);
+        out.push(table[((chunk >> 6) & 0x3F) as usize]);
+        out.push(table[(chunk & 0x3F) as usize]);
+        idx += 3;
+    }
+    let rem: usize = input.len() - idx;
+    if rem == 1 {
+        let chunk: u32 = (input[idx] as u32) << 16;
+        out.push(table[((chunk >> 18) & 0x3F) as usize]);
+        out.push(table[((chunk >> 12) & 0x3F) as usize]);
+    } else if rem == 2 {
+        let chunk: u32 = ((input[idx] as u32) << 16) | ((input[idx + 1] as u32) << 8);
+        out.push(table[((chunk >> 18) & 0x3F) as usize]);
+        out.push(table[((chunk >> 12) & 0x3F) as usize]);
+        out.push(table[((chunk >> 6) & 0x3F) as usize]);
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn sign_raw_hs256_payload(payload_json: &str, secret: &[u8]) -> String {
+    let header_b64: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9";
+    let payload_b64: String = encode_test_b64url(payload_json.as_bytes());
+    let signing_input: String = format!("{header_b64}.{payload_b64}");
+    let sig_b64: String = sign(
+        signing_input.as_bytes(),
+        &EncodingKey::from_secret(secret),
+        Algorithm::HS256,
+    )
+    .unwrap();
+    format!("{signing_input}.{sig_b64}")
+}
+
+#[test]
+fn test_unicode_escaped_aud_is_rejected_when_validate_aud_enabled() {
+    let jwt_service: JwtService = create_test_jwt_service();
+    let payload: &str = r#"{"sub":"u1","iss":"test_issuer","exp":4102444800,"iat":1700000000,"nbf":1700000000,"\u0061ud":"other","role":"admin"}"#;
+    let token: String = sign_raw_hs256_payload(payload, b"test_secret_key");
+    let expected: JwtValidationError = JwtValidationError::Other("InvalidAudience".to_string());
+    assert_eq!(jwt_service.validate_token(&token).unwrap_err(), expected);
+    assert_eq!(
+        jwt_service
+            .validate_token_with_claims::<HashMap<String, Value>, _>(&token)
+            .unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        jwt_service
+            .validate_token_with_extra_claims(&token)
+            .unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        jwt_service.get_from_token(&token, "role").unwrap_err(),
+        expected
+    );
+    assert!(jwt_service.get_subject_from_token(&token).is_err());
+    assert!(jwt_service.is_token_expired(&token).is_err());
+}
+
+#[test]
+fn test_get_from_token_aud_when_validate_aud_disabled_and_duplicate_keys() {
+    let mut jwt_service: JwtService = create_test_jwt_service();
+    let mut validation: Validation = Validation::new(Algorithm::HS256);
+    validation.validate_aud = false;
+    validation.set_issuer(&["test_issuer"]);
+    jwt_service.set_validation(validation);
+    let mut extra: HashMap<String, Value> = HashMap::new();
+    extra.insert("aud".to_string(), json!("my-service"));
+    extra.insert("role".to_string(), json!("admin"));
+    let token: JwtToken = jwt_service
+        .generate_token_with_extra_claims("employee_123", extra)
+        .unwrap();
+    assert_eq!(
+        jwt_service
+            .get_from_token(token.get_token(), "aud")
+            .unwrap(),
+        Some(json!("my-service"))
+    );
+    let dup_payload: &str = r#"{"sub":"u1","sub":"u2","iss":"test_issuer","exp":4102444800,"iat":1700000000,"role":"admin"}"#;
+    let dup_token: String = sign_raw_hs256_payload(dup_payload, b"test_secret_key");
+    assert!(
+        jwt_service
+            .validate_token_with_extra_claims(&dup_token)
+            .is_err()
+    );
+    assert!(jwt_service.get_from_token(&dup_token, "role").is_err());
 }

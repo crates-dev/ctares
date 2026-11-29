@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`StripeIdKind`].
 impl StripeIdKind {
     /// Return the wire prefix Stripe uses for this resource family.
     ///
@@ -51,14 +52,17 @@ impl StripeIdKind {
     ///
     /// - `bool` - `true` when the value starts with this family's
     ///   prefix followed by an underscore.
+    #[inline(always)]
     pub fn matches_prefix(&self, value: &str) -> bool {
-        let prefix: &str = self.prefix();
-        value
-            .strip_prefix(prefix)
-            .is_some_and(|rest: &str| rest.starts_with('_'))
+        let prefix: &[u8] = self.prefix().as_bytes();
+        let bytes: &[u8] = value.as_bytes();
+        bytes.len() > prefix.len()
+            && bytes[prefix.len()] == UNDERSCORE_BYTE
+            && &bytes[..prefix.len()] == prefix
     }
 }
 
+/// Inherent implementation of [`StripeId`].
 impl StripeId {
     /// Build an identifier from its resource family and wire value.
     ///
@@ -75,6 +79,7 @@ impl StripeId {
     /// # Returns
     ///
     /// - `Self` - the typed identifier.
+    #[inline(always)]
     pub const fn new(kind: StripeIdKind, raw: String) -> Self {
         Self { kind, raw }
     }
@@ -95,25 +100,32 @@ impl StripeId {
     ///
     /// - `Result<Self, StripeParseError>` - the typed identifier, or an
     ///   error when the value carries no known family prefix.
+    #[inline(always)]
     pub fn parse(raw: &str) -> Result<Self, StripeParseError> {
-        let families: [StripeIdKind; 7] = [
-            StripeIdKind::CheckoutSession,
-            StripeIdKind::Charge,
-            StripeIdKind::Customer,
-            StripeIdKind::PaymentIntent,
-            StripeIdKind::PaymentMethod,
-            StripeIdKind::Refund,
-            StripeIdKind::Event,
-        ];
-        for family in families {
-            if family.matches_prefix(raw) {
-                return Ok(Self {
-                    kind: family,
-                    raw: String::from(raw),
-                });
+        let bytes: &[u8] = raw.as_bytes();
+        let kind: StripeIdKind = if bytes.len() >= 3 {
+            let prefix3: u32 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+            match prefix3 {
+                PREFIX3_PAYMENT_INTENT => StripeIdKind::PaymentIntent,
+                PREFIX3_PAYMENT_METHOD => StripeIdKind::PaymentMethod,
+                PREFIX3_CHARGE => StripeIdKind::Charge,
+                PREFIX3_CHECKOUT_SESSION => StripeIdKind::CheckoutSession,
+                PREFIX3_REFUND => StripeIdKind::Refund,
+                PREFIX3_CUSTOMER if bytes.len() >= 4 && bytes[3] == UNDERSCORE_BYTE => {
+                    StripeIdKind::Customer
+                }
+                PREFIX3_EVENT if bytes.len() >= 4 && bytes[3] == UNDERSCORE_BYTE => {
+                    StripeIdKind::Event
+                }
+                _ => return Err(StripeParseError::UnrecognisedId(String::from(raw))),
             }
-        }
-        Err(StripeParseError::UnrecognisedId(String::from(raw)))
+        } else {
+            return Err(StripeParseError::UnrecognisedId(String::from(raw)));
+        };
+        Ok(Self {
+            kind,
+            raw: String::from(raw),
+        })
     }
 
     /// Return whether the wire value carries this identifier's prefix.
@@ -121,11 +133,13 @@ impl StripeId {
     /// # Returns
     ///
     /// - `bool` - `true` when the stored value still matches its family.
+    #[inline(always)]
     pub fn has_valid_prefix(&self) -> bool {
         self.get_kind().matches_prefix(self.get_raw())
     }
 }
 
+/// Formatting / debug-printing for [`StripeId`].
 impl Display for StripeId {
     /// Render the full wire value.
     ///
@@ -136,7 +150,8 @@ impl Display for StripeId {
     /// # Returns
     ///
     /// A `Formatter` writing the identifier's raw wire value.
+    #[inline(always)]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.get_raw())
+        formatter.write_str(self.get_raw())
     }
 }

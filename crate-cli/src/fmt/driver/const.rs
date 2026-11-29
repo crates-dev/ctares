@@ -122,3 +122,75 @@ pub(crate) const FMT_PREFIX_DOTENV: &str = ".env.";
 
 /// Error message emitted when `--check` detects unformatted text files.
 pub(crate) const ERROR_TEXT_FMT_CHECK_FAILED: &str = "unformatted text files detected";
+
+/// Maximum byte length of a file extension supported by `detect_format_kind`.
+pub(crate) const FMT_EXT_MAX_LEN: usize = 16;
+
+/// Stack buffer capacity used by `glob_match_path` before falling back to heap vectors.
+pub(crate) const FMT_GLOB_STACK_CAP: usize = 256;
+
+/// Minimum file count before `format_workspace_text_files` fans work across worker threads.
+pub(crate) const FMT_PARALLEL_THRESHOLD: usize = 4;
+
+/// Target files per worker thread to balance thread spawn overhead against multi-core throughput.
+pub(crate) const FMT_FILES_PER_WORKER: usize = 10;
+
+/// Leading dot byte for dotfile filename dispatch.
+pub(crate) const FMT_BYTE_DOT: u8 = b'.';
+
+/// Leading uppercase `D` byte for `Dockerfile*` filename dispatch.
+pub(crate) const FMT_BYTE_UPPER_D: u8 = b'D';
+
+/// Leading uppercase `L` byte for `LICENSE` filename dispatch.
+pub(crate) const FMT_BYTE_UPPER_L: u8 = b'L';
+
+/// Leading uppercase `M` byte for `Makefile` filename dispatch.
+pub(crate) const FMT_BYTE_UPPER_M: u8 = b'M';
+
+/// Lowercase ASCII `c` byte for filename and extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_C: u8 = b'c';
+
+/// Lowercase ASCII `h` byte for extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_H: u8 = b'h';
+
+/// Lowercase ASCII `j` byte for extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_J: u8 = b'j';
+
+/// Lowercase ASCII `l` byte for extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_L: u8 = b'l';
+
+/// Lowercase ASCII `m` byte for filename and extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_M: u8 = b'm';
+
+/// Lowercase ASCII `p` byte for filename and extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_P: u8 = b'p';
+
+/// Lowercase ASCII `r` byte for extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_R: u8 = b'r';
+
+/// Lowercase ASCII `s` byte for extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_S: u8 = b's';
+
+/// Lowercase ASCII `t` byte for extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_T: u8 = b't';
+
+/// Lowercase ASCII `v` byte for extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_V: u8 = b'v';
+
+/// Lowercase ASCII `w` byte for extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_W: u8 = b'w';
+
+/// Lowercase ASCII `y` byte for extension dispatch.
+pub(crate) const FMT_BYTE_LOWER_Y: u8 = b'y';
+
+/// First bytes of extensions that can only map to `FileFormatKind::PlainText`.
+pub(crate) const FMT_PLAIN_TEXT_ONLY_FIRST_BYTES: &[u8] = b"bdegipxz";
+
+/// Path separator byte used in glob matching.
+pub(crate) const FMT_GLOB_SLASH: u8 = b'/';
+
+/// Wildcard star byte used in glob matching.
+pub(crate) const FMT_GLOB_STAR: u8 = b'*';
+
+/// Single-character wildcard question byte used in glob matching.
+pub(crate) const FMT_GLOB_QUESTION: u8 = b'?';

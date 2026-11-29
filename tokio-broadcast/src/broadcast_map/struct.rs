@@ -7,6 +7,6 @@ use super::*;
 #[derive(Clone, Debug)]
 pub struct BroadcastMap<T: BroadcastTrait>(pub(super) BroadcastMapStorage<T>);
 
-/// Streams XXH3 input using the dependency's immutable default secret.
+/// Compact 64-bit folded-multiply hasher avoiding streaming buffer initialization on every lookup.
 #[derive(Clone)]
-pub(super) struct BroadcastMapHasher(pub(super) RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>);
+pub(super) struct BroadcastMapHasher(pub(super) u64);

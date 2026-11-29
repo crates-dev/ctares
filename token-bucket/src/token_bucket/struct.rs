@@ -9,6 +9,10 @@ pub struct TokenBucketConfig {
     pub(crate) step_tokens: u64,
     /// Duration of one reduced refill step in nanoseconds (`>= 1`).
     pub(crate) step_ns: u64,
+    /// Precomputed reciprocal divider for `step_ns`.
+    pub(crate) step_ns_div: FastDivU64,
+    /// Precomputed reciprocal divider for `step_tokens`.
+    pub(crate) step_tokens_div: FastDivU64,
     /// Bit width reserved for the available token counter (`1..=32`).
     pub(crate) token_bits: u32,
     /// Bitmask extracting the token counter from the packed state word.

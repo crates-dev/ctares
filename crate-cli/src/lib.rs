@@ -26,17 +26,24 @@ pub use {
 pub(crate) use {cli::*, message::*, tool::*};
 
 pub(crate) use std::{
+    borrow::Cow,
+    cmp,
     collections::HashMap,
     env::args,
     error::Error,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt::Arguments,
     fs::{self, DirEntry, FileType},
     io::{self, ErrorKind},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{ExitStatus, Output, Stdio},
-    str::{Lines, Split, SplitWhitespace},
-    sync::{Arc, LazyLock},
+    str::{Split, SplitWhitespace, from_utf8},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread::{Scope, ScopedJoinHandle, available_parallelism, scope},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -44,7 +51,7 @@ pub(crate) use {
     color_output::*,
     log::{self, SetLoggerError},
     lombok_macros::*,
-    regex::{Captures, Regex},
+    regex::{Captures, Match, Regex},
     tidy::{
         self, Eol, Language, Options, Shared, Whitespace, Wrap,
         css::Dialect,
@@ -56,7 +63,6 @@ pub(crate) use {
         fs::{ReadDir, read_dir, read_to_string, write},
         process::Command,
         spawn,
-        sync::{Mutex, MutexGuard},
         task::JoinHandle,
         time::{Duration, sleep},
     },

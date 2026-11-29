@@ -81,3 +81,57 @@ pub(crate) const MD_HINT_TS: &str = "code.ts";
 
 /// Synthetic path hint for embedded Vue fenced code blocks.
 pub(crate) const MD_HINT_VUE: &str = "code.vue";
+
+/// ASCII asterisk byte used for Markdown emphasis, list markers, and thematic breaks.
+pub(crate) const MD_BYTE_STAR: u8 = b'*';
+
+/// ASCII underscore byte used for Markdown emphasis and thematic breaks.
+pub(crate) const MD_BYTE_UNDER: u8 = b'_';
+
+/// ASCII backtick byte used for inline code spans and fenced code blocks.
+pub(crate) const MD_BYTE_BACKTICK: u8 = b'`';
+
+/// ASCII tilde byte used for fenced code blocks.
+pub(crate) const MD_BYTE_TILDE: u8 = b'~';
+
+/// ASCII closing bracket byte used in Markdown links and reference definitions.
+pub(crate) const MD_BYTE_RBRACKET: u8 = b']';
+
+/// ASCII opening parenthesis byte used in Markdown link tails and titles.
+pub(crate) const MD_BYTE_LPAREN: u8 = b'(';
+
+/// ASCII closing parenthesis byte used in Markdown link tails, titles, and ordered lists.
+pub(crate) const MD_BYTE_RPAREN: u8 = b')';
+
+/// ASCII less-than byte used in Markdown autolinks, tags, and angle-bracket destinations.
+pub(crate) const MD_BYTE_LT: u8 = b'<';
+
+/// ASCII greater-than byte used in Markdown blockquotes, autolinks, and tags.
+pub(crate) const MD_BYTE_GT: u8 = b'>';
+
+/// ASCII double-quote byte used in Markdown link titles.
+pub(crate) const MD_BYTE_DQUOTE: u8 = b'"';
+
+/// ASCII single-quote byte used in Markdown link titles.
+pub(crate) const MD_BYTE_SQUOTE: u8 = b'\'';
+
+/// ASCII forward-slash byte used in closing HTML tags.
+pub(crate) const MD_BYTE_SLASH: u8 = b'/';
+
+/// ASCII exclamation byte used in HTML declarations and comments.
+pub(crate) const MD_BYTE_BANG: u8 = b'!';
+
+/// ASCII dot byte used in ordered list markers.
+pub(crate) const MD_BYTE_DOT: u8 = b'.';
+
+/// ASCII hash byte used in ATX headings.
+pub(crate) const MD_BYTE_HASH: u8 = b'#';
+
+/// ASCII hyphen byte used in unordered list markers and dash thematic breaks.
+pub(crate) const MD_BYTE_DASH: u8 = b'-';
+
+/// ASCII plus byte used in unordered list markers.
+pub(crate) const MD_BYTE_PLUS: u8 = b'+';
+
+/// ASCII colon byte used in link reference definitions.
+pub(crate) const MD_BYTE_COLON: u8 = b':';

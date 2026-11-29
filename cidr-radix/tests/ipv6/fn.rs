@@ -60,3 +60,58 @@ fn test_ipv6_strict_and_invalid_inputs() {
         Ipv6Addr::from_str("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff").unwrap()
     );
 }
+
+#[test]
+fn test_ipv6_parser_oracle_against_std() {
+    let valid_addrs: [&str; 16] = [
+        "::",
+        "::1",
+        "fe80::",
+        "2001:db8::1",
+        "2001:0DB8:0000:0000:abcd:EF01:2345:6789",
+        "1:2:3:4:5:6:7:8",
+        "1:2:3:4:5:6::8",
+        "::2:3:4:5:6:7:8",
+        "1:2:3:4:5:6:7::",
+        "::ffff:192.0.2.128",
+        "::192.0.2.1",
+        "64:ff9b::192.0.2.33",
+        "1:2:3:4:5:6:192.0.2.1",
+        "0:0:0:0:0:ffff:255.255.255.255",
+        "2a00:1450:4001:827::200e",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    ];
+    for addr_str in valid_addrs {
+        let expected: Ipv6Addr = Ipv6Addr::from_str(addr_str).unwrap();
+        let parsed: Ipv6Cidr = Ipv6Cidr::parse_or_host(addr_str).unwrap();
+        assert_eq!(parsed.network(), expected);
+        assert_eq!(parsed.get_prefix_len(), 128);
+    }
+    let invalid_addrs: [&str; 18] = [
+        ":",
+        ":::",
+        ":::1",
+        "1:::",
+        ":1::",
+        "1::2:",
+        "1:2:3:4:5:6:7::8",
+        "1:2:3:4:5:6:7:8::",
+        "::1:2:3:4:5:6:7:8",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4:5:6:7",
+        "12345::1",
+        "2001::db8::1",
+        "1:2:3:4:5:6::192.0.2.1",
+        "1:2:3:4:5:6:7:192.0.2.1",
+        "::ffff:01.0.2.1",
+        "2001:db8:abcd.1.2.3",
+        "192.0.2.1",
+    ];
+    for bad in invalid_addrs {
+        assert!(Ipv6Addr::from_str(bad).is_err());
+        assert_eq!(
+            Ipv6Cidr::parse_or_host(bad),
+            Err(IpCidrError::InvalidIpAddress)
+        );
+    }
+}

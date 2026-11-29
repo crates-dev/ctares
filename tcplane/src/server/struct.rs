@@ -28,13 +28,36 @@ pub struct ServerData {
     pub(crate) read_error: ServerHookList,
 }
 
+/// Immutable per-epoch runtime snapshot shared across accepted connections via `Arc`.
+pub(super) struct ServerRuntimeSnapshot(
+    /// Request hook pipeline snapshot.
+    pub(super) ServerHookList,
+    /// Task panic hook pipeline snapshot.
+    pub(super) ServerHookList,
+    /// Configured read buffer limit in bytes.
+    pub(super) usize,
+);
+
+/// Inline panic-catching future wrapper avoiding per-hook `tokio::spawn` overhead.
+pub(super) struct CatchUnwindFuture<F>(
+    /// Inner future dropped in place inside a panic boundary.
+    pub(super) ManuallyDrop<F>,
+    /// Tracks whether the inner future has already been dropped.
+    pub(super) bool,
+);
+
 /// The primary server structure that provides a thread-safe interface to the server's state.
 ///
 /// This struct acts as a public-facing wrapper around an `Arc<RwLock<ServerData>>`.
 /// It allows multiple parts of the application to safely share and modify the server's
 /// configuration and state across different threads and asynchronous tasks.
 #[derive(Clone)]
-pub struct Server(pub(super) ArcRwLock<ServerData>);
+pub struct Server(
+    /// Shared server configuration and hook storage.
+    pub(super) ArcRwLock<ServerData>,
+    /// Monotonic version counter bumped on configuration or hook updates.
+    pub(super) Arc<AtomicU64>,
+);
 
 /// Represents the hooks for managing the server's lifecycle, specifically for waiting and shutting down.
 ///

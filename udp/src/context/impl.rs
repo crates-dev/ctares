@@ -71,12 +71,33 @@ impl Context {
     /// # Returns
     ///
     /// - `Self` - A new Context instance.
+    #[inline(always)]
     pub fn new(socket: &ArcRwLockUdpSocket, request: &Request, client_addr: SocketAddr) -> Self {
         Self(arc_rwlock(ContextData::new(
             socket.clone(),
             request.clone(),
             client_addr,
         )))
+    }
+
+    /// Creates a new Context taking ownership of `socket` and `request` without cloning the packet.
+    ///
+    /// # Arguments
+    ///
+    /// - `ArcRwLockUdpSocket` - The network socket.
+    /// - `Request` - Owned request data.
+    /// - `SocketAddr` - The client's socket address.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - A new Context instance.
+    #[inline(always)]
+    pub(crate) fn from_owned(
+        socket: ArcRwLockUdpSocket,
+        request: Request,
+        client_addr: SocketAddr,
+    ) -> Self {
+        Self(arc_rwlock(ContextData::new(socket, request, client_addr)))
     }
 
     /// Acquires a read lock on the inner context data.
@@ -325,9 +346,22 @@ impl Context {
     where
         T: Into<ResponseData>,
     {
-        let socket_opt: Option<ArcRwLockUdpSocket> = self.try_get_socket().await;
-        let addr_opt: Option<SocketAddr> = self.try_get_client_addr().await;
-        let response: Response = Response::from(data);
-        response.send(&socket_opt, &addr_opt).await
+        let (socket_opt, addr_opt): (Option<ArcRwLockUdpSocket>, Option<SocketAddr>) = {
+            let ctx: RwLockReadGuard<'_, ContextData> = self.read().await;
+            (ctx.get_socket(), ctx.get_client_addr())
+        };
+        let Some(socket_lock) = socket_opt else {
+            return Err(ResponseError::SocketNotAvailable);
+        };
+        let Some(addr) = addr_opt else {
+            return Err(ResponseError::AddressNotAvailable);
+        };
+        let payload: ResponseData = data.into();
+        let socket: RwLockReadGuard<'_, UdpSocket> = socket_lock.get_read_lock().await;
+        socket
+            .send_to(&payload, addr)
+            .await
+            .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;
+        Ok(())
     }
 }

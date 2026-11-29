@@ -22,7 +22,7 @@ impl ResponseTrait for UdpResponseText {
     where
         Self: Sized,
     {
-        <UdpResponseBinary as ResponseTrait>::from(response).text()
+        String::from_utf8_lossy(response).into_owned()
     }
 
     /// Returns the text representation of the response.

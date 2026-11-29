@@ -20,6 +20,7 @@ impl Default for ContextData {
     }
 }
 
+/// Inherent implementation of [`ContextData`].
 impl ContextData {
     /// Creates a new ContextData instance with default values.
     ///
@@ -201,7 +202,8 @@ impl Context {
     ///
     /// - `bool` - True if the connection is either aborted or closed, otherwise false.
     pub async fn is_terminated(&self) -> bool {
-        self.is_aborted().await || self.is_closed().await
+        let data: ArcRwLockReadGuard<'_, ContextData> = self.read().await;
+        data.aborted || data.closed
     }
 
     /// Gets the stream from the context.
@@ -488,13 +490,17 @@ impl Context {
     where
         D: AsRef<[u8]>,
     {
-        if self.is_terminated().await {
-            return Err(ResponseError::Terminated);
-        }
-        if let Some(stream) = self.try_get_stream().await {
-            return stream.try_send(data).await;
-        }
-        Err(ResponseError::NotFoundStream)
+        let stream: ArcRwLockStream = {
+            let ctx: ArcRwLockReadGuard<'_, ContextData> = self.read().await;
+            if ctx.aborted || ctx.closed {
+                return Err(ResponseError::Terminated);
+            }
+            match ctx.stream.as_ref() {
+                Some(s) => s.clone(),
+                None => return Err(ResponseError::NotFoundStream),
+            }
+        };
+        stream.try_send(data).await
     }
 
     /// Sends data through the stream.
@@ -519,13 +525,17 @@ impl Context {
     ///
     /// - `ResponseResult` - Ok(()) on success, or an error on failure.
     pub async fn try_flush(&self) -> ResponseResult {
-        if self.is_terminated().await {
-            return Err(ResponseError::Terminated);
-        }
-        if let Some(stream) = self.try_get_stream().await {
-            return stream.try_flush().await;
-        }
-        Err(ResponseError::NotFoundStream)
+        let stream: ArcRwLockStream = {
+            let ctx: ArcRwLockReadGuard<'_, ContextData> = self.read().await;
+            if ctx.aborted || ctx.closed {
+                return Err(ResponseError::Terminated);
+            }
+            match ctx.stream.as_ref() {
+                Some(s) => s.clone(),
+                None => return Err(ResponseError::NotFoundStream),
+            }
+        };
+        stream.try_flush().await
     }
 
     /// Flushes the stream.

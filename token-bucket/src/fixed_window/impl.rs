@@ -20,6 +20,7 @@ impl FixedWindowConfig {
         if window_ns == 0 {
             return Err(RateLimitError::ZeroPeriod);
         }
+        let window_div: FastDivU64 = FastDivU64::new(window_ns);
         let count_bits: u32 = (PACKED_STATE_BITS - limit.leading_zeros()).max(1);
         let count_mask: u64 = (1u64 << count_bits) - 1;
         let window_bits: u32 = PACKED_STATE_BITS - count_bits;
@@ -28,6 +29,7 @@ impl FixedWindowConfig {
         Ok(Self {
             limit,
             window_ns,
+            window_div,
             count_bits,
             count_mask,
             window_mask,
@@ -83,6 +85,30 @@ impl FixedWindowConfig {
     #[inline(always)]
     pub fn get_window_ns(&self) -> u64 {
         self.window_ns
+    }
+
+    /// Returns the precomputed reciprocal divider for `window_ns`.
+    ///
+    /// # Returns
+    ///
+    /// - `&FastDivU64` - Reciprocal divider reference.
+    #[inline(always)]
+    pub(crate) fn get_window_div(&self) -> &FastDivU64 {
+        &self.window_div
+    }
+
+    /// Computes exact `now_ns / window_ns` without hardware division.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Window index.
+    #[inline(always)]
+    pub(crate) fn div_window(&self, now_ns: u64) -> u64 {
+        self.get_window_div().div(now_ns)
     }
 
     /// Returns the bit width reserved for the packed counter.
@@ -262,7 +288,7 @@ impl FixedWindowCell {
             return true;
         }
         let stored_win: u64 = state >> config.get_count_bits();
-        let cur_win: u64 = (now_ns / config.get_window_ns()) & config.get_window_mask();
+        let cur_win: u64 = config.div_window(now_ns) & config.get_window_mask();
         let forward_diff: u64 = cur_win.wrapping_sub(stored_win) & config.get_window_mask();
         forward_diff > 0 && forward_diff < config.get_window_half()
     }
@@ -284,11 +310,19 @@ impl FixedWindowCell {
         config: &FixedWindowConfig,
         now_ns: u64,
     ) -> RateLimitDecision {
-        let state: u64 = atomic.load(Ordering::Acquire);
-        let (effective_win_full, used): (u64, u64) = Self::resolve_window(config, state, now_ns);
+        let state: u64 = atomic.load(Ordering::Relaxed);
+        let cur_win_full: u64 = config.div_window(now_ns);
+        let base_rem_ns: u64 =
+            config.get_window_ns() - (now_ns - cur_win_full.wrapping_mul(config.get_window_ns()));
+        let (ahead_diff, used): (u64, u64) =
+            Self::resolve_window_at(config, state, cur_win_full & config.get_window_mask());
+        let reset_after_ns: u64 = if ahead_diff == 0 {
+            base_rem_ns
+        } else {
+            base_rem_ns.saturating_add(ahead_diff.saturating_mul(config.get_window_ns()))
+        };
         let limit: u64 = config.get_limit();
         let remaining: u64 = limit.saturating_sub(used);
-        let reset_after_ns: u64 = Self::window_remaining_ns(config, effective_win_full, now_ns);
         let allowed: bool = remaining >= 1;
         let retry_after_ns: u64 = if allowed { 0 } else { reset_after_ns };
         RateLimitDecision::new(allowed, remaining, reset_after_ns, retry_after_ns, limit)
@@ -316,29 +350,89 @@ impl FixedWindowCell {
         let limit: u64 = config.get_limit();
         let count_bits: u32 = config.get_count_bits();
         let window_mask: u64 = config.get_window_mask();
+        let window_ns: u64 = config.get_window_ns();
+        let cur_win_full: u64 = config.div_window(now_ns);
+        let cur_win_low: u64 = cur_win_full & window_mask;
+        let base_rem_ns: u64 = window_ns - (now_ns - cur_win_full.wrapping_mul(window_ns));
         if cost == 0 {
-            let state: u64 = atomic.load(Ordering::Acquire);
-            let (effective_win_full, used): (u64, u64) =
-                Self::resolve_window(config, state, now_ns);
-            let remaining: u64 = limit.saturating_sub(used);
-            let reset_after_ns: u64 = Self::window_remaining_ns(config, effective_win_full, now_ns);
-            return RateLimitDecision::new(true, remaining, reset_after_ns, 0, limit);
+            let state: u64 = atomic.load(Ordering::Relaxed);
+            let (ahead_diff, used): (u64, u64) =
+                Self::resolve_window_at(config, state, cur_win_low);
+            let reset_after_ns: u64 = if ahead_diff == 0 {
+                base_rem_ns
+            } else {
+                base_rem_ns.saturating_add(ahead_diff.saturating_mul(window_ns))
+            };
+            return RateLimitDecision::new(
+                true,
+                limit.saturating_sub(used),
+                reset_after_ns,
+                0,
+                limit,
+            );
         }
         if cost > limit {
-            let state: u64 = atomic.load(Ordering::Acquire);
-            let (effective_win_full, used): (u64, u64) =
-                Self::resolve_window(config, state, now_ns);
-            let remaining: u64 = limit.saturating_sub(used);
-            let reset_after_ns: u64 = Self::window_remaining_ns(config, effective_win_full, now_ns);
-            return RateLimitDecision::new(false, remaining, reset_after_ns, u64::MAX, limit);
+            let state: u64 = atomic.load(Ordering::Relaxed);
+            let (ahead_diff, used): (u64, u64) =
+                Self::resolve_window_at(config, state, cur_win_low);
+            let reset_after_ns: u64 = if ahead_diff == 0 {
+                base_rem_ns
+            } else {
+                base_rem_ns.saturating_add(ahead_diff.saturating_mul(window_ns))
+            };
+            return RateLimitDecision::new(
+                false,
+                limit.saturating_sub(used),
+                reset_after_ns,
+                u64::MAX,
+                limit,
+            );
         }
-        let mut current: u64 = atomic.load(Ordering::Acquire);
+        let count_mask: u64 = config.get_count_mask();
+        let mut current: u64 = atomic.load(Ordering::Relaxed);
         loop {
-            let (effective_win_full, used): (u64, u64) =
-                Self::resolve_window(config, current, now_ns);
-            let reset_after_ns: u64 = Self::window_remaining_ns(config, effective_win_full, now_ns);
+            if (current >> count_bits) == cur_win_low {
+                let used: u64 = current & count_mask;
+                let next_used: u64 = used + cost;
+                if next_used > limit {
+                    return RateLimitDecision::new(
+                        false,
+                        limit.saturating_sub(used),
+                        base_rem_ns,
+                        base_rem_ns,
+                        limit,
+                    );
+                }
+                match atomic.compare_exchange_weak(
+                    current,
+                    current + cost,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        return RateLimitDecision::new(
+                            true,
+                            limit - next_used,
+                            base_rem_ns,
+                            0,
+                            limit,
+                        );
+                    }
+                    Err(observed) => {
+                        current = observed;
+                        continue;
+                    }
+                }
+            }
+            let (ahead_diff, used): (u64, u64) =
+                Self::resolve_window_at(config, current, cur_win_low);
             let next_used: u64 = used.saturating_add(cost);
             if next_used > limit {
+                let reset_after_ns: u64 = if ahead_diff == 0 {
+                    base_rem_ns
+                } else {
+                    base_rem_ns.saturating_add(ahead_diff.saturating_mul(window_ns))
+                };
                 let remaining: u64 = limit.saturating_sub(used);
                 return RateLimitDecision::new(
                     false,
@@ -348,15 +442,20 @@ impl FixedWindowCell {
                     limit,
                 );
             }
-            let next_win_low: u64 = effective_win_full & window_mask;
+            let next_win_low: u64 = cur_win_low.wrapping_add(ahead_diff) & window_mask;
             let next_packed: u64 = (next_win_low << count_bits) | next_used;
             match atomic.compare_exchange_weak(
                 current,
                 next_packed,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => {
+                    let reset_after_ns: u64 = if ahead_diff == 0 {
+                        base_rem_ns
+                    } else {
+                        base_rem_ns.saturating_add(ahead_diff.saturating_mul(window_ns))
+                    };
                     let remaining: u64 = limit - next_used;
                     return RateLimitDecision::new(true, remaining, reset_after_ns, 0, limit);
                 }
@@ -367,65 +466,53 @@ impl FixedWindowCell {
         }
     }
 
-    /// Resolves the monotonic effective window index and active usage count from packed state.
+    /// Resolves `(ahead_diff, effective_used)` against precomputed `cur_win_low`.
     ///
     /// # Arguments
     ///
     /// - `&FixedWindowConfig` - Fixed-window configuration.
     /// - `u64` - Loaded packed state word.
-    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Masked current window index (`cur_win_full & window_mask`).
     ///
     /// # Returns
     ///
-    /// - `(u64, u64)` - Tuple of `(effective_full_window_index, effective_used_count)`.
+    /// - `(u64, u64)` - Tuple of `(ahead_windows, effective_used_count)`.
     #[inline(always)]
-    pub(crate) fn resolve_window(
+    pub(crate) fn resolve_window_at(
         config: &FixedWindowConfig,
         packed: u64,
-        now_ns: u64,
+        cur_win_low: u64,
     ) -> (u64, u64) {
-        let cur_win_full: u64 = now_ns / config.get_window_ns();
-        let cur_win_low: u64 = cur_win_full & config.get_window_mask();
         let stored_win_low: u64 = packed >> config.get_count_bits();
         let stored_count: u64 = packed & config.get_count_mask();
         if stored_win_low == cur_win_low {
-            return (cur_win_full, stored_count);
+            return (0, stored_count);
         }
         let forward_diff: u64 = cur_win_low.wrapping_sub(stored_win_low) & config.get_window_mask();
         if forward_diff < config.get_window_half() {
-            (cur_win_full, 0)
+            (0, 0)
         } else {
             let ahead_diff: u64 =
                 stored_win_low.wrapping_sub(cur_win_low) & config.get_window_mask();
-            (cur_win_full.saturating_add(ahead_diff), stored_count)
+            (ahead_diff, stored_count)
         }
     }
 
-    /// Computes remaining nanoseconds until the end of `window_index`.
+    /// Computes remaining nanoseconds until the end of the window containing `now_ns`.
     ///
     /// # Arguments
     ///
     /// - `&FixedWindowConfig` - Fixed-window configuration.
-    /// - `u64` - Full monotonic window index.
-    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
     ///
     /// # Returns
     ///
     /// - `u64` - Nanoseconds until the next fixed window starts.
     #[inline(always)]
-    pub(crate) fn window_remaining_ns(
-        config: &FixedWindowConfig,
-        window_index: u64,
-        now_ns: u64,
-    ) -> u64 {
-        let end_ns: u128 =
-            (window_index as u128 + 1).saturating_mul(config.get_window_ns() as u128);
-        let rem: u128 = end_ns.saturating_sub(now_ns as u128);
-        if rem > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            rem as u64
-        }
+    pub(crate) fn current_window_remaining_ns(config: &FixedWindowConfig, now_ns: u64) -> u64 {
+        let window_ns: u64 = config.get_window_ns();
+        let cur_win: u64 = config.div_window(now_ns);
+        window_ns - (now_ns - cur_win.wrapping_mul(window_ns))
     }
 }
 

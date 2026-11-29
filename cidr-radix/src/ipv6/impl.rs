@@ -339,7 +339,7 @@ impl Ipv6Cidr {
         }
     }
 
-    /// Internal zero-allocation IPv6 CIDR parser.
+    /// Internal single-pass zero-allocation IPv6 CIDR parser.
     ///
     /// # Arguments
     ///
@@ -350,36 +350,148 @@ impl Ipv6Cidr {
     /// # Returns
     ///
     /// - `Result<Self, IpCidrError>` - The parsed `Ipv6Cidr` or an error.
+    #[inline(always)]
     pub(crate) fn parse_inner(
         input: &str,
         require_slash: bool,
         strict_canonical: bool,
     ) -> Result<Self, IpCidrError> {
-        if input.is_empty() {
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 {
             return Err(IpCidrError::EmptyInput);
         }
-        let bytes: &[u8] = input.as_bytes();
-        let slash_pos: Option<usize> = bytes.iter().position(|b: &u8| *b == IPV6_ASCII_SLASH);
-        let (addr_str, prefix_len): (&str, u8) = match slash_pos {
-            Some(pos) => {
-                let prefix_bytes: &[u8] = &bytes[pos + 1..];
-                let parsed_prefix: u8 = Self::parse_prefix_bytes(prefix_bytes)?;
-                (&input[..pos], parsed_prefix)
+        let mut groups: [u16; IPV6_GROUP_COUNT] = [0u16; IPV6_GROUP_COUNT];
+        let mut count: usize = 0;
+        let mut compress_pos: usize = IPV6_NO_COMPRESS;
+        let mut idx: usize = 0;
+        if bytes[0] == IPV6_ASCII_COLON {
+            if len < 2 || bytes[1] != IPV6_ASCII_COLON {
+                return Err(IpCidrError::InvalidIpAddress);
             }
-            None => {
-                if require_slash {
-                    return Err(IpCidrError::InvalidSyntax);
-                }
-                (input, IPV6_MAX_PREFIX_LEN)
+            compress_pos = 0;
+            idx = 2;
+            if idx < len && bytes[idx] == IPV6_ASCII_COLON {
+                return Err(IpCidrError::InvalidIpAddress);
             }
-        };
-        let addr: Ipv6Addr = Ipv6Addr::from_str(addr_str)
-            .map_err(|_: AddrParseError| IpCidrError::InvalidIpAddress)?;
-        if strict_canonical {
-            Self::new_strict(addr, prefix_len)
-        } else {
-            Self::new(addr, prefix_len)
         }
+        while idx < len && bytes[idx] != IPV6_ASCII_SLASH {
+            if count >= IPV6_GROUP_COUNT {
+                return Err(IpCidrError::InvalidIpAddress);
+            }
+            let group_start: usize = idx;
+            let first_nib: u8 = IPV6_HEX_LUT[bytes[idx] as usize];
+            if first_nib > IPV6_MAX_HEX_VALUE {
+                return Err(IpCidrError::InvalidIpAddress);
+            }
+            let mut val: u16 = first_nib as u16;
+            idx += 1;
+            let mut digits: usize = 1;
+            while idx < len {
+                let nib: u8 = IPV6_HEX_LUT[bytes[idx] as usize];
+                if nib > IPV6_MAX_HEX_VALUE {
+                    break;
+                }
+                digits += 1;
+                if digits > IPV6_MAX_GROUP_DIGITS {
+                    return Err(IpCidrError::InvalidIpAddress);
+                }
+                val = (val << 4) | (nib as u16);
+                idx += 1;
+            }
+            if idx == len || bytes[idx] == IPV6_ASCII_SLASH {
+                groups[count] = val;
+                count += 1;
+                break;
+            }
+            let delim: u8 = bytes[idx];
+            if delim == IPV6_ASCII_COLON {
+                groups[count] = val;
+                count += 1;
+                idx += 1;
+                if idx == len || bytes[idx] == IPV6_ASCII_SLASH {
+                    return Err(IpCidrError::InvalidIpAddress);
+                }
+                if bytes[idx] == IPV6_ASCII_COLON {
+                    if compress_pos <= IPV6_GROUP_COUNT {
+                        return Err(IpCidrError::InvalidIpAddress);
+                    }
+                    compress_pos = count;
+                    idx += 1;
+                    if idx == len || bytes[idx] == IPV6_ASCII_SLASH {
+                        break;
+                    }
+                    if bytes[idx] == IPV6_ASCII_COLON {
+                        return Err(IpCidrError::InvalidIpAddress);
+                    }
+                }
+            } else if delim == IPV6_ASCII_DOT {
+                if count > IPV6_MAX_EMBEDDED_V4_GROUPS {
+                    return Err(IpCidrError::InvalidIpAddress);
+                }
+                let mut v4_idx: usize = group_start;
+                let v4: u32 = Ipv4Cidr::parse_addr_u32(bytes, &mut v4_idx)?;
+                idx = v4_idx;
+                if idx < len && bytes[idx] != IPV6_ASCII_SLASH {
+                    return Err(IpCidrError::InvalidIpAddress);
+                }
+                groups[count] = (v4 >> 16) as u16;
+                groups[count + 1] = (v4 & 0xFFFF) as u16;
+                count += 2;
+                break;
+            } else {
+                return Err(IpCidrError::InvalidIpAddress);
+            }
+        }
+        let raw: u128 = if compress_pos <= IPV6_GROUP_COUNT {
+            if count >= IPV6_GROUP_COUNT {
+                return Err(IpCidrError::InvalidIpAddress);
+            }
+            let mut acc: u128 = 0;
+            let mut i: usize = 0;
+            while i < compress_pos {
+                acc = (acc << 16) | (groups[i] as u128);
+                i += 1;
+            }
+            if compress_pos > 0 {
+                acc <<= (IPV6_GROUP_COUNT - count) * 16;
+            }
+            while i < count {
+                acc = (acc << 16) | (groups[i] as u128);
+                i += 1;
+            }
+            acc
+        } else {
+            if count != IPV6_GROUP_COUNT {
+                return Err(IpCidrError::InvalidIpAddress);
+            }
+            ((groups[0] as u128) << 112)
+                | ((groups[1] as u128) << 96)
+                | ((groups[2] as u128) << 80)
+                | ((groups[3] as u128) << 64)
+                | ((groups[4] as u128) << 48)
+                | ((groups[5] as u128) << 32)
+                | ((groups[6] as u128) << 16)
+                | (groups[7] as u128)
+        };
+        let prefix_len: u8 = if idx == len {
+            if require_slash {
+                return Err(IpCidrError::InvalidSyntax);
+            }
+            IPV6_MAX_PREFIX_LEN
+        } else {
+            Self::parse_prefix_bytes(&bytes[idx + 1..])?
+        };
+        let mask: u128 = Self::prefix_to_mask(prefix_len);
+        let network: u128 = raw & mask;
+        if strict_canonical && raw != network {
+            return Err(IpCidrError::NonCanonicalNetwork);
+        }
+        Ok(Self {
+            network,
+            mask,
+            prefix_len,
+        })
     }
 
     /// Parses an IPv6 prefix length (`0..=128`) from ASCII bytes without leading zeros.

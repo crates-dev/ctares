@@ -47,18 +47,17 @@ impl Response {
         socket_opt: &Option<ArcRwLockUdpSocket>,
         addr_opt: &Option<SocketAddr>,
     ) -> ResponseResult {
-        if let Some(socket_lock) = socket_opt {
-            let socket: tokio::sync::RwLockReadGuard<'_, UdpSocket> =
-                socket_lock.get_read_lock().await;
-            if let Some(addr) = addr_opt {
-                socket
-                    .send_to(self.get_data(), addr)
-                    .await
-                    .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;
-                return Ok(());
-            }
+        let Some(socket_lock) = socket_opt else {
+            return Err(ResponseError::SocketNotAvailable);
+        };
+        let Some(addr) = addr_opt else {
             return Err(ResponseError::AddressNotAvailable);
-        }
-        Err(ResponseError::SocketNotAvailable)
+        };
+        let socket: RwLockReadGuard<'_, UdpSocket> = socket_lock.get_read_lock().await;
+        socket
+            .send_to(self.get_data(), addr)
+            .await
+            .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;
+        Ok(())
     }
 }

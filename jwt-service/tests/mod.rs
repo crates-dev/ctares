@@ -4,4 +4,7 @@ use jwt_service::*;
 
 use std::collections::HashMap;
 
-use serde_json::{Value, json};
+use {
+    jsonwebtoken::{Algorithm, EncodingKey, Validation, crypto::sign},
+    serde_json::{Value, json},
+};

@@ -20,9 +20,8 @@ impl ThreadPool {
             if id >= size {
                 break;
             }
-            let worker: Option<Worker> = Worker::new(id, Arc::clone(&receiver));
-            if worker.is_some() {
-                workers.push(worker.unwrap_or_default());
+            if let Some(worker) = Worker::new(id, Arc::clone(&receiver)) {
+                workers.push(worker);
                 id += 1;
             }
         }
@@ -38,14 +37,12 @@ impl ThreadPool {
     /// # Returns
     ///
     /// - `SendResult` - Result of the job submission.
+    #[inline(always)]
     pub fn execute<F>(&self, job: F) -> SendResult
     where
         F: RecoverableFunction,
     {
-        let job_with_handler: ThreadPoolJob = Box::new(move || {
-            let _: thread::Result<()> = run_function(job);
-        });
-        self.get_sender().send(job_with_handler)
+        self.get_sender().send(Box::new(job))
     }
 
     /// Executes a synchronous job with error handling in the thread pool.
@@ -58,16 +55,14 @@ impl ThreadPool {
     /// # Returns
     ///
     /// - `SendResult` - Result of the job submission.
+    #[inline(always)]
     pub fn execute_with_catch<F, E>(&self, job: F, handle_error: E) -> SendResult
     where
         F: RecoverableFunction,
         E: ErrorHandlerFunction,
     {
         let job_with_handler: ThreadPoolJob = Box::new(move || {
-            if let Err(err) = run_function(job) {
-                let err_string: String = spawn_error_to_string(&err);
-                let _: thread::Result<()> = run_error_handle_function(handle_error, &err_string);
-            }
+            let _: SyncSpawnResult = recoverable_spawn_catch(job, handle_error);
         });
         self.get_sender().send(job_with_handler)
     }
@@ -83,6 +78,7 @@ impl ThreadPool {
     /// # Returns
     ///
     /// - `SendResult` - Result of the job submission.
+    #[inline(always)]
     pub fn execute_with_catch_finally<F, E, L>(
         &self,
         job: F,
@@ -95,11 +91,7 @@ impl ThreadPool {
         L: RecoverableFunction,
     {
         let job_with_handler: ThreadPoolJob = Box::new(move || {
-            if let Err(err) = run_function(job) {
-                let err_string: String = spawn_error_to_string(&err);
-                let _: thread::Result<()> = run_error_handle_function(handle_error, &err_string);
-            }
-            let _: thread::Result<()> = run_function(finally);
+            let _: SyncSpawnResult = recoverable_spawn_catch_finally(job, handle_error, finally);
         });
         self.get_sender().send(job_with_handler)
     }
@@ -113,21 +105,15 @@ impl ThreadPool {
     /// # Returns
     ///
     /// - `SendResult` - Result of the job submission.
+    #[inline(always)]
     pub fn async_execute<F>(&self, job: F) -> SendResult
     where
         F: AsyncRecoverableFunction,
     {
         let job_with_handler: ThreadPoolJob = Box::new(move || {
-            Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    let _: AsyncSpawnResult = async_run_function(move || async {
-                        job.call().await;
-                    })
-                    .await;
-                });
+            block_on_worker_runtime(async move {
+                let _: AsyncSpawnResult = async_run_function(job).await;
+            });
         });
         self.get_sender().send(job_with_handler)
     }
@@ -142,32 +128,16 @@ impl ThreadPool {
     /// # Returns
     ///
     /// - `SendResult` - Result of the job submission.
+    #[inline(always)]
     pub fn async_execute_with_catch<F, E>(&self, job: F, handle_error: E) -> SendResult
     where
         F: AsyncRecoverableFunction,
         E: AsyncErrorHandlerFunction,
     {
         let job_with_handler: ThreadPoolJob = Box::new(move || {
-            Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    let run_result: AsyncSpawnResult = async_run_function(move || async {
-                        job.call().await;
-                    })
-                    .await;
-                    if let Err(err) = run_result {
-                        let err_string: String = tokio_error_to_string(&err);
-                        let _: AsyncSpawnResult = async_run_error_handle_function(
-                            move |err_str: Arc<String>| async move {
-                                handle_error.call(err_str).await;
-                            },
-                            Arc::new(err_string),
-                        )
-                        .await;
-                    }
-                });
+            block_on_worker_runtime(async move {
+                let _: AsyncSpawnResult = async_recoverable_spawn_catch(job, handle_error).await;
+            });
         });
         self.get_sender().send(job_with_handler)
     }
@@ -183,6 +153,7 @@ impl ThreadPool {
     /// # Returns
     ///
     /// - `SendResult` - Result of the job submission.
+    #[inline(always)]
     pub fn async_execute_with_catch_finally<F, E, L>(
         &self,
         job: F,
@@ -195,30 +166,10 @@ impl ThreadPool {
         L: AsyncRecoverableFunction,
     {
         let job_with_handler: ThreadPoolJob = Box::new(move || {
-            Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    let run_result: AsyncSpawnResult = async_run_function(move || async {
-                        job.call().await;
-                    })
-                    .await;
-                    if let Err(err) = run_result {
-                        let err_string: String = tokio_error_to_string(&err);
-                        let _: AsyncSpawnResult = async_run_error_handle_function(
-                            move |err_str: Arc<String>| async move {
-                                handle_error.call(err_str).await;
-                            },
-                            Arc::new(err_string),
-                        )
-                        .await;
-                    }
-                    let _: AsyncSpawnResult = async_run_function(move || async {
-                        finally.call().await;
-                    })
-                    .await;
-                });
+            block_on_worker_runtime(async move {
+                let _: AsyncSpawnResult =
+                    async_recoverable_spawn_catch_finally(job, handle_error, finally).await;
+            });
         });
         self.get_sender().send(job_with_handler)
     }

@@ -9,7 +9,8 @@ use super::*;
 /// # Returns
 ///
 /// - `String` - Formatted TOML text, or unchanged input if syntax errors occur.
+#[inline]
 pub fn format_toml(input: &str) -> String {
-    let opts: Options = vscode_tidy_options();
+    let opts: &'static Options = vscode_tidy_options_ref();
     tidy::toml::format(input, &opts.toml).unwrap_or_else(|_: tidy::Error| input.to_string())
 }

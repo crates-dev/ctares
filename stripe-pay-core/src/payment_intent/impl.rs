@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`PaymentIntentStatus`].
 impl PaymentIntentStatus {
     /// Return the wire string Stripe uses for this state.
     ///
@@ -46,50 +47,13 @@ impl PaymentIntentStatus {
     /// # Returns
     ///
     /// - `bool` - `true` when the transition is reachable.
+    #[inline(always)]
     pub const fn can_transition_to(&self, next: &PaymentIntentStatus) -> bool {
-        match self {
-            PaymentIntentStatus::RequiresPaymentMethod => matches!(
-                next,
-                PaymentIntentStatus::RequiresConfirmation
-                    | PaymentIntentStatus::RequiresAction
-                    | PaymentIntentStatus::Processing
-                    | PaymentIntentStatus::RequiresCapture
-                    | PaymentIntentStatus::Succeeded
-                    | PaymentIntentStatus::Canceled
-            ),
-            PaymentIntentStatus::RequiresConfirmation => matches!(
-                next,
-                PaymentIntentStatus::RequiresAction
-                    | PaymentIntentStatus::Processing
-                    | PaymentIntentStatus::RequiresCapture
-                    | PaymentIntentStatus::RequiresPaymentMethod
-                    | PaymentIntentStatus::Succeeded
-                    | PaymentIntentStatus::Canceled
-            ),
-            PaymentIntentStatus::RequiresAction => matches!(
-                next,
-                PaymentIntentStatus::Processing
-                    | PaymentIntentStatus::RequiresCapture
-                    | PaymentIntentStatus::Succeeded
-                    | PaymentIntentStatus::Canceled
-            ),
-            PaymentIntentStatus::Processing => matches!(
-                next,
-                PaymentIntentStatus::Succeeded
-                    | PaymentIntentStatus::RequiresCapture
-                    | PaymentIntentStatus::RequiresPaymentMethod
-                    | PaymentIntentStatus::Canceled
-            ),
-            PaymentIntentStatus::RequiresCapture => matches!(
-                next,
-                PaymentIntentStatus::Succeeded | PaymentIntentStatus::Canceled
-            ),
-            PaymentIntentStatus::Succeeded => false,
-            PaymentIntentStatus::Canceled => false,
-        }
+        (PAYMENT_INTENT_TRANSITION_MASKS[*self as usize] & (1u8 << (*next as u8))) != 0
     }
 }
 
+/// Formatting / debug-printing for [`PaymentIntentStatus`].
 impl Display for PaymentIntentStatus {
     /// Render the wire string.
     ///
@@ -100,11 +64,13 @@ impl Display for PaymentIntentStatus {
     /// # Returns
     ///
     /// A `Formatter` writing the status as Stripe spells it.
+    #[inline(always)]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.as_str())
+        formatter.write_str(self.as_str())
     }
 }
 
+/// Inherent implementation of [`PaymentIntentNextAction`].
 impl PaymentIntentNextAction {
     /// Return whether the browser must handle a challenge.
     ///
@@ -117,6 +83,7 @@ impl PaymentIntentNextAction {
     }
 }
 
+/// Inherent implementation of [`PaymentIntent`].
 impl PaymentIntent {
     /// Build a PaymentIntent from its wire fields.
     ///

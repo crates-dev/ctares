@@ -18,3 +18,14 @@ pub(crate) const STATUS_SUCCEEDED: &str = "succeeded";
 
 /// Wire string for `PaymentIntentStatus::Canceled`.
 pub(crate) const STATUS_CANCELED: &str = "canceled";
+
+/// Bitmask transition table indexed by `PaymentIntentStatus` discriminant.
+pub(crate) const PAYMENT_INTENT_TRANSITION_MASKS: [u8; 7] = [
+    (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6),
+    (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6),
+    (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6),
+    (1 << 0) | (1 << 4) | (1 << 5) | (1 << 6),
+    (1 << 5) | (1 << 6),
+    0,
+    0,
+];

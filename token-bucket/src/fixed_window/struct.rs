@@ -7,6 +7,8 @@ pub struct FixedWindowConfig {
     pub(crate) limit: u64,
     /// Fixed window duration in nanoseconds (`>= 1`).
     pub(crate) window_ns: u64,
+    /// Precomputed reciprocal divider for `window_ns`.
+    pub(crate) window_div: FastDivU64,
     /// Bit width reserved for the request counter (`1..=32`).
     pub(crate) count_bits: u32,
     /// Bitmask extracting the request counter from the packed state word.

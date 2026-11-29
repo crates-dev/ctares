@@ -39,7 +39,6 @@ impl ResponseTrait for TcpResponseBinary {
     /// - `TcpResponseText` - The text representation of the response.
     #[inline(always)]
     fn text(&self) -> TcpResponseText {
-        let data: String = String::from_utf8_lossy(self).to_string();
-        data
+        String::from_utf8_lossy(self).into_owned()
     }
 }

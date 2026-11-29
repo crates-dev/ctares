@@ -21,3 +21,24 @@ pub(crate) const CLIENT_SECRET_FIELD: &str = "clientSecret";
 
 /// Locale the element renders its labels in.
 pub(crate) const LOCALE_FIELD: &str = "locale";
+
+/// Opening brace for the Stripe.js element options object.
+pub(crate) const OPTIONS_OPEN_BRACE: char = '{';
+
+/// Colon and opening quote following the client secret key.
+pub(crate) const OPTIONS_COLON_QUOTE: &str = ":\"";
+
+/// Closing quote and comma separating element options fields.
+pub(crate) const OPTIONS_QUOTE_COMMA: &str = "\",";
+
+/// Colon and double-quote prefix preceding the locale value.
+pub(crate) const OPTIONS_COLON_DOUBLE_QUOTE: &str = ":\"\"";
+
+/// Double-quote suffix and closing brace terminating element options.
+pub(crate) const OPTIONS_DOUBLE_QUOTE_CLOSE: &str = "\"\"}";
+
+/// ASCII printable non-whitespace lower bound for fast mountability checks.
+pub(crate) const ASCII_PRINTABLE_MIN: u8 = b' ';
+
+/// ASCII upper bound below non-ASCII UTF-8 bytes.
+pub(crate) const ASCII_MAX_BYTE: u8 = 0x80;

@@ -14,6 +14,6 @@ pub use {cidr::*, error::*, ipv4::*, ipv6::*, set::*};
 use std::{
     error::Error,
     fmt, mem,
-    net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str::FromStr,
 };
