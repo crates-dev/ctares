@@ -8,5 +8,5 @@ pub type ChunkStrategyResult = Result<(), ChunkStrategyError>;
 
 /// Type alias for chunk status tracking map.
 ///
-/// Combines DashMap with RwLock for concurrent chunk status tracking.
-pub(crate) type ChunkStatusMap = DashMap<String, RwLock<Vec<bool>>, BuildHasherDefault<XxHash3_64>>;
+/// Uses DashMap with XxHash3_64 for concurrent chunk status tracking.
+pub(crate) type ChunkStatusMap = DashMap<String, ChunkUploadState, BuildHasherDefault<XxHash3_64>>;

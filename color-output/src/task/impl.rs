@@ -30,29 +30,21 @@ impl<'a> Task<'a> {
         self
     }
 
-    /// Clears all text configurations from the task list.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Self` - The cleared task for method chaining
-    #[inline(always)]
-    pub(crate) fn clear(&mut self) -> &mut Self {
-        self.get_mut_text_list().clear();
-        self
-    }
-
     /// Runs all tasks in the list.
     ///
     /// # Returns
     ///
     /// - `&mut Self` - The task instance after execution.
     pub fn run_all(&mut self) -> &mut Self {
-        let text_list: Vec<Text<'_>> = self.get_text_list().clone();
-        self.clear();
-        let mut output_str: String = String::with_capacity(text_list.len());
-        for text in text_list.iter() {
-            output_str.push_str(&Text::new_from(text).get_display_str_cow());
+        let mut capacity: usize = 0;
+        for text in self.get_text_list().iter() {
+            capacity += text.get_text().len() + 48;
         }
+        let mut output_str: String = String::with_capacity(capacity);
+        for text in self.get_text_list().iter() {
+            text.write_display_str(&mut output_str);
+        }
+        self.get_mut_text_list().clear();
         print!("{output_str}");
         stdout().flush().unwrap();
         self

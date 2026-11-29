@@ -10,7 +10,7 @@ impl<'a> Default for Text<'a> {
     #[inline(always)]
     fn default() -> Self {
         Text {
-            text: "",
+            text: DEFAULT,
             color: ColorType::default(),
             bg_color: ColorType::default(),
             bold: false,
@@ -20,18 +20,21 @@ impl<'a> Default for Text<'a> {
 }
 
 impl<'a> Text<'a> {
-    /// Creates a new Text instance from existing configuration.
+    /// Appends the formatted ANSI display string directly into `buf`.
     ///
     /// # Arguments
     ///
-    /// - `&Text<'a>` - Source text configuration to clone
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - New instance with cloned configuration
+    /// - `&mut String` - Destination string buffer.
     #[inline(always)]
-    pub(crate) fn new_from(text: &Text<'a>) -> Self {
-        Self { ..*text }
+    pub(crate) fn write_display_str(&self, buf: &mut String) {
+        write_styled_segment(
+            buf,
+            self.get_text(),
+            self.get_color(),
+            self.get_bg_color(),
+            self.get_bold(),
+            self.get_endl(),
+        );
     }
 
     /// Gets the display string as a `Cow` (clone on write).
@@ -42,25 +45,10 @@ impl<'a> Text<'a> {
     ///
     /// # Returns
     /// - `Cow<'a, str>` - An owned copy of the formatted string.
+    #[inline(always)]
     pub fn get_display_str_cow(&self) -> Cow<'a, str> {
-        let text: &str = self.get_text();
-        let bold: bool = self.get_bold();
-        let adjusted_color: ColorType =
-            if matches!(*self.get_color(), ColorType::Use(Color::Default)) {
-                ColorContrast::ensure_sufficient_contrast(self.get_color(), self.get_bg_color())
-            } else {
-                *self.get_color()
-            };
-        let color: String = adjusted_color.to_string();
-        let bg_color: String = self.get_bg_color().get_str(DisplayType::Background);
-        let mut colored_text: String = if bold {
-            format!("{CSI}{SGR_BOLD}{SEMICOLON}{bg_color}{SEMICOLON}{color}{SGR}{text}{SGR_RESET}")
-        } else {
-            format!("{CSI}{bg_color}{SEMICOLON}{color}{SGR}{text}{SGR_RESET}")
-        };
-        if self.get_endl() {
-            colored_text.push(LINE_FEED);
-        }
+        let mut colored_text: String = String::with_capacity(self.get_text().len() + 48);
+        self.write_display_str(&mut colored_text);
         Cow::Owned(colored_text)
     }
 }

@@ -10,6 +10,12 @@ pub const CHUNKIFY_TOTAL_CHUNKS_HEADER: &str = "x-total-chunks";
 /// HTTP header name for original file name in chunking operations.
 pub const CHUNKIFY_FILE_NAME_HEADER: &str = "x-file-name";
 
+/// Buffer size in bytes used by the output `BufWriter` during chunk merges.
+pub(crate) const MERGE_WRITER_CAPACITY: usize = 64 * 1024;
+
+/// Stack copy buffer size in bytes used while streaming each chunk file.
+pub(crate) const MERGE_COPY_BUF_SIZE: usize = 32 * 1024;
+
 /// Error message for a missing `X-File-Id` header.
 pub(crate) const MSG_MISSING_FILE_ID_HEADER: &str = "Missing X-File-Id header";
 

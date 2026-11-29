@@ -46,23 +46,26 @@ pub(crate) const DEREF: &str = "deref";
 /// Constant for type specification.
 pub(crate) const CUSTOM_TYPE: &str = "type";
 
-/// Constant for AsRef trait bound prefix.
-pub(crate) const AS_REF_PREFIX: &str = "AsRef<";
+/// Identifier name for `AsRef` trait bounds.
+pub(crate) const AS_REF_IDENT: &str = "AsRef";
 
-/// Constant for Into trait bound prefix.
-pub(crate) const INTO_PREFIX: &str = "Into<";
+/// Identifier name for `Into` trait bounds.
+pub(crate) const INTO_IDENT: &str = "Into";
 
-/// Constant for AsMut trait bound prefix.
-pub(crate) const AS_MUT_PREFIX: &str = "AsMut<";
+/// Identifier name for `AsMut` trait bounds.
+pub(crate) const AS_MUT_IDENT: &str = "AsMut";
 
-/// Constant for Deref trait bound prefix.
-pub(crate) const DEREF_PREFIX: &str = "Deref<";
+/// Identifier name for `Deref` trait bounds.
+pub(crate) const DEREF_IDENT: &str = "Deref";
 
-/// Constant for impl keyword prefix.
-pub(crate) const IMPL_PREFIX: &str = "impl ";
+/// Identifier name for the `impl` keyword.
+pub(crate) const IMPL_IDENT: &str = "impl";
 
 /// Constant for opening angle bracket character.
 pub(crate) const OPEN_BRACKET: char = '<';
 
 /// Constant for closing angle bracket character.
 pub(crate) const CLOSE_BRACKET: char = '>';
+
+/// Parse error message emitted when a derive target is not a struct, enum, or union.
+pub(crate) const EXPECTED_ITEM_KIND: &str = "expected `struct`, `enum`, or `union`";

@@ -13,6 +13,15 @@ pub(crate) const OPTION_TYPE: &str = "Option";
 /// The Result type identifier.
 pub(crate) const RESULT_TYPE: &str = "Result";
 
+/// The Box type identifier.
+pub(crate) const BOX_TYPE: &str = "Box";
+
+/// The Rc type identifier.
+pub(crate) const RC_TYPE: &str = "Rc";
+
+/// The Arc type identifier.
+pub(crate) const ARC_TYPE: &str = "Arc";
+
 /// Prefix for getter methods.
 pub(crate) const GET_METHOD_PREFIX: &str = "get_";
 
@@ -30,3 +39,6 @@ pub(crate) const TRY_GET_METHOD_PREFIX: &str = "try_";
 
 /// The prefix used to name an anonymous tuple-struct field in generated bindings.
 pub(crate) const FIELD_NAME_PREFIX: &str = "field_";
+
+/// ASCII digit zero byte used for stack integer formatting.
+pub(crate) const ASCII_ZERO: u8 = b'0';

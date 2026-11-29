@@ -18,9 +18,8 @@ use lombok_macros::*;
 use std::{
     borrow::Cow,
     fmt::{self, Display},
-    io::Write,
-    io::stdout,
+    io::{self, Write, stdout},
     ops::Deref,
     slice::Iter,
-    str::Lines,
+    str::{Lines, from_utf8_unchecked},
 };

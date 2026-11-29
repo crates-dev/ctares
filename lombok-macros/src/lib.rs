@@ -15,21 +15,24 @@ use {config::*, func::*, generate::*, parse::*, visibility::*};
 
 use {
     proc_macro::TokenStream,
-    proc_macro2::{Delimiter, LexError, Span, TokenTree, token_stream::IntoIter},
-    quote::{ToTokens, quote},
+    proc_macro2::{Delimiter, Group, Span, TokenTree, token_stream::IntoIter},
+    quote::{ToTokens, TokenStreamExt, quote},
     syn::{
-        AngleBracketedGenericArguments, Data, DeriveInput, Field, Fields, GenericArgument,
-        GenericParam, Generics, Ident, Index, Lifetime, PathArguments, Type, TypeArray, TypeGroup,
-        TypeParam, TypeParamBound, TypeParen, TypePath, TypePtr, TypeReference, TypeSlice,
-        TypeTraitObject, TypeTuple, Variant, WhereClause, parse_macro_input, parse_quote, parse2,
+        AngleBracketedGenericArguments, Attribute, Data, DeriveInput, Error, Field, Fields,
+        GenericArgument, Generics, Ident, ImplGenerics, Index, Meta, PathArguments, PathSegment,
+        Token, Type, TypeArray, TypeGenerics, TypeGroup, TypeParamBound, TypeParen, TypePath,
+        TypePtr, TypeReference, TypeSlice, TypeTraitObject, TypeTuple, WhereClause,
+        parse::{Parse, ParseStream},
+        parse_macro_input, parse_quote,
+        token::Paren,
     },
 };
 
 use std::{
-    collections::{HashMap, HashSet},
-    fmt::{Display, Formatter},
+    borrow::Cow,
+    fmt::{self, Display, Formatter},
     iter::Peekable,
-    str::FromStr,
+    str::{FromStr, from_utf8_unchecked},
 };
 
 /// A procedural macro that automatically generates getter methods for struct and enum fields.
@@ -529,15 +532,7 @@ pub fn setter(input: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded `impl` block containing the generated accessors.
 #[proc_macro_derive(Data, attributes(get, get_mut, set))]
 pub fn data(input: TokenStream) -> TokenStream {
-    let mut result: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
-    let lombok_data: TokenStream = inner_lombok_data(input.clone(), true, true, true);
-    result.extend(
-        lombok_data
-            .to_string()
-            .parse::<proc_macro2::TokenStream>()
-            .unwrap_or_default(),
-    );
-    result.into()
+    inner_lombok_data(input, true, true, true)
 }
 
 /// A procedural macro that implements the `std::fmt::Display` trait for a type,

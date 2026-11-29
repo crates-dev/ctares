@@ -77,3 +77,55 @@ fn test_matches_version_range() {
     let result: bool = CompareVersion::matches_version_range(version, range2).unwrap_or_default();
     assert!(!result);
 }
+
+#[test]
+fn test_version_edge_cases_and_errors() {
+    assert_eq!(
+        CompareVersion::compare_version("1.2", "1.0.2").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("5", "0.0.5").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.3.4", "1.2.4").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.3-alpha.1", "1.2.1").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("+1.2.3", "1.2.3").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("4294967295.0.0", "4294967294.9.9").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::compare_version("4294967296.0.0", "1.0.0").unwrap_err(),
+        VersionError::MajorVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.bad.0", "1.0.0").unwrap_err(),
+        VersionError::MinorVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.bad", "1.0.0").unwrap_err(),
+        VersionError::PatchVersionError
+    );
+    assert_eq!(
+        CompareVersion::matches_version_range("1.2.3", "=1.2.3").unwrap_err(),
+        VersionError::InvalidRangeFormat
+    );
+    assert_eq!(
+        format!("{}", VersionError::InvalidRangeFormat),
+        "Unsupported range format, only '^' or '~' are supported"
+    );
+    assert_eq!(
+        format!("{}", VersionError::ParseError(String::from("oops"))),
+        "Parse error: oops"
+    );
+}

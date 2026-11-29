@@ -9,4 +9,4 @@ mod encode;
 
 pub use {common::*, decode::*, encode::*};
 
-use std::{collections::HashSet, fmt};
+use std::{fmt, ptr::copy_nonoverlapping};

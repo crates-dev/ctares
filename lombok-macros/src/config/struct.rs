@@ -1,18 +1,17 @@
 use super::*;
 
+/// Compact bitmask set of [`FuncType`] flags stored without heap allocation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FuncTypeFlags(
+    /// Underlying bitmask storing one bit per [`FuncType`] variant.
+    pub(crate) u8,
+);
+
 /// Represents the configuration for function types, visibility, return type, and skipping behavior.
 ///
 /// This struct holds the configuration for function types (`FuncType`),
-/// sets of flags for functions to skip or that have been added, the visibility of the function (`Visibility`),
+/// a bitmask of skipped function types, the visibility of the function (`Visibility`),
 /// the return type behavior (`ReturnType`), and optional custom parameter type specification.
-///
-/// # Fields
-/// - `func_type` - A `FuncType` that specifies the function type.
-/// - `visibility` - A `Visibility` that defines the visibility of the function.
-/// - `return_type` - A `ReturnType` that specifies the return type behavior for getters.
-/// - `param_type_override` - Optional custom parameter type to use instead of deriving from field type.
-/// - `skip_flags` - A set of `SkipFlag` indicating which function types should be skipped.
-/// - `added_flags` - A set of `AddedFlag` indicating which function types have been added.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Config {
     /// A `FuncType` that specifies the function type.
@@ -23,8 +22,19 @@ pub(crate) struct Config {
     pub(crate) return_type: ReturnType,
     /// Optional custom parameter type to use instead of deriving from field type.
     pub(crate) param_type_override: Option<proc_macro2::TokenStream>,
-    /// A set of `FuncType` indicating which function types should be skipped.
-    pub(crate) skip_flags: HashSet<FuncType>,
-    /// A set of `FuncType` indicating which function types have been added.
-    pub(crate) added_flags: HashSet<FuncType>,
+    /// Bitmask of `FuncType` variants that should be skipped.
+    pub(crate) skip_flags: FuncTypeFlags,
+}
+
+/// Aggregated per-field accessor configurations parsed from field attributes.
+#[derive(Default)]
+pub(crate) struct FieldAccessorConfigs {
+    /// Bitmask of skipped accessor function types.
+    pub(crate) skip_flags: FuncTypeFlags,
+    /// First non-skipped getter configuration, if explicitly specified.
+    pub(crate) get_cfg: Option<(Visibility, ReturnType)>,
+    /// First non-skipped mutable getter visibility, if explicitly specified.
+    pub(crate) get_mut_cfg: Option<Visibility>,
+    /// First non-skipped setter configuration, if explicitly specified.
+    pub(crate) set_cfg: Option<(Visibility, Option<proc_macro2::TokenStream>)>,
 }

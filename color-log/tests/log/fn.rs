@@ -233,3 +233,30 @@ async fn test_log_level_dirs_edge_cases() {
     log.set_trace_dir(&long_dir_name);
     assert_eq!(log.get_trace_dir().as_str(), long_dir_name.as_str());
 }
+
+#[test]
+fn test_common_log_formatting_and_rotation() {
+    assert_eq!(common_log(""), "");
+    let one_line: String = common_log("single");
+    assert_eq!(one_line.len(), 27);
+    assert!(one_line.ends_with(" single\n"));
+    let multi: String = common_log("first\nsecond\nthird");
+    let lines: Vec<&str> = multi.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].ends_with(" first"));
+    assert!(lines[1].ends_with(" second"));
+    assert!(lines[2].ends_with(" third"));
+    assert_eq!(&lines[0][..19], &lines[1][..19]);
+    assert_eq!(&lines[1][..19], &lines[2][..19]);
+    let base_dir: PathBuf = temp_dir().join(format!("color_log_rot_test_{}", process::id()));
+    let _: io::Result<()> = remove_dir_all(&base_dir);
+    let base_str: String = base_dir.to_string_lossy().into_owned();
+    let logger: FileLogger = FileLogger::new(&base_str, 16);
+    logger.info("first payload exceeding sixteen bytes", common_log);
+    logger.info("second payload triggers rotation", common_log);
+    let info_dir: PathBuf = base_dir.join(INFO_DIR);
+    let date_dir: PathBuf = read_dir(&info_dir).unwrap().next().unwrap().unwrap().path();
+    let file_count: usize = read_dir(&date_dir).unwrap().count();
+    assert_eq!(file_count, 2);
+    let _: io::Result<()> = remove_dir_all(&base_dir);
+}

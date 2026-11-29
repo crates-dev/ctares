@@ -36,8 +36,8 @@ macro_rules! endl {
 /// - Nothing. This macro prints to standard output and flushes the buffer.
 #[macro_export]
 macro_rules! cout_endl {
-    ($($args:tt)*) => {
-        $crate::cout!($($args)*);
-        $crate::endl!();
-    };
+    ($($args:tt)*) => {{
+        ::std::println!($($args)*);
+        let _: ::std::io::Result<()> = ::std::io::Write::flush(&mut ::std::io::stdout());
+    }};
 }

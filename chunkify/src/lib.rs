@@ -18,19 +18,13 @@ use std::{
     error, fmt,
     fs::{File, OpenOptions, create_dir_all, remove_file},
     hash::BuildHasherDefault,
-    io::{BufWriter, Error, Write},
-    path::Path,
-    sync::Arc,
+    io::{BufWriter, Error, ErrorKind, Read, Write},
+    path::{Path, PathBuf},
 };
 
 use {
     dashmap::{DashMap, mapref::one::RefMut},
     lombok_macros::*,
     once_cell::sync::Lazy,
-    tokio::{
-        fs,
-        io::{AsyncReadExt, AsyncWriteExt},
-        sync::{RwLock, RwLockWriteGuard},
-    },
     twox_hash::XxHash3_64,
 };
