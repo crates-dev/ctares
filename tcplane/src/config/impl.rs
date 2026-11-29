@@ -45,8 +45,8 @@ impl ServerConfig {
     ///
     /// # Returns
     ///
-    /// - `ArcRwLockReadGuard<'_, ServerConfigData>` - The read guard.
-    pub(crate) async fn read(&self) -> ArcRwLockReadGuard<'_, ServerConfigData> {
+    /// - `RwLockReadGuard<'_, ServerConfigData>` - The read guard.
+    pub(crate) async fn read(&self) -> RwLockReadGuard<'_, ServerConfigData> {
         self.0.read().await
     }
 
@@ -54,8 +54,8 @@ impl ServerConfig {
     ///
     /// # Returns
     ///
-    /// - `ArcRwLockWriteGuard<'_, ServerConfigData>` - The write guard.
-    pub(crate) async fn write(&self) -> ArcRwLockWriteGuard<'_, ServerConfigData> {
+    /// - `RwLockWriteGuard<'_, ServerConfigData>` - The write guard.
+    pub(crate) async fn write(&self) -> RwLockWriteGuard<'_, ServerConfigData> {
         self.0.write().await
     }
 

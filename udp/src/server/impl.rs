@@ -180,10 +180,10 @@ impl Server {
     ///
     /// # Returns
     ///
-    /// - `(u64, Arc<ServerHookList>)` - Epoch version and shared hook list snapshot.
-    async fn capture_hook_snapshot(&self) -> (u64, Arc<ServerHookList>) {
+    /// - `(u64, Arc<Vec<ServerHookHandler>>)` - Epoch version and shared hook list snapshot.
+    async fn capture_hook_snapshot(&self) -> (u64, Arc<Vec<ServerHookHandler>>) {
         let version: u64 = self.1.load(Ordering::Acquire);
-        let hooks: ServerHookList = self.read().await.get_hook().clone();
+        let hooks: Vec<ServerHookHandler> = self.read().await.get_hook().clone();
         (version, Arc::new(hooks))
     }
 
@@ -213,14 +213,14 @@ impl Server {
     /// # Arguments
     ///
     /// - `ArcRwLockUdpSocket` - The server UDP socket wrapper.
-    /// - `Request` - Owned incoming packet bytes.
+    /// - `Vec<u8>` - Owned incoming packet bytes.
     /// - `SocketAddr` - The client's socket address.
-    /// - `Arc<ServerHookList>` - Shared snapshot of request hooks.
+    /// - `Arc<Vec<ServerHookHandler>>` - Shared snapshot of request hooks.
     async fn handle_request_with_hooks(
         socket: ArcRwLockUdpSocket,
-        data: Request,
+        data: Vec<u8>,
         client_addr: SocketAddr,
-        hooks: Arc<ServerHookList>,
+        hooks: Arc<Vec<ServerHookHandler>>,
     ) {
         let ctx: Context = Context::from_owned(socket, data, client_addr);
         let hook_count: usize = hooks.len();
@@ -248,7 +248,7 @@ impl Server {
         let (wait_sender, wait_receiver) = channel(());
         let (shutdown_sender, mut shutdown_receiver) = channel(());
         let buffer_size: usize = self.read().await.get_server_config().get_buffer_size();
-        let (mut cached_version, mut hooks): (u64, Arc<ServerHookList>) =
+        let (mut cached_version, mut hooks): (u64, Arc<Vec<ServerHookHandler>>) =
             self.capture_hook_snapshot().await;
         let _: JoinHandle<()> = spawn(async move {
             let mut buf: Vec<u8> = vec![0u8; buffer_size];
@@ -262,7 +262,7 @@ impl Server {
                             Ok((data_len, client_addr)) => {
                                 let current_version: u64 = server.1.load(Ordering::Acquire);
                                 if current_version != cached_version {
-                                    let refreshed: (u64, Arc<ServerHookList>) =
+                                    let refreshed: (u64, Arc<Vec<ServerHookHandler>>) =
                                         server.capture_hook_snapshot().await;
                                     cached_version = refreshed.0;
                                     hooks = refreshed.1;
@@ -270,9 +270,9 @@ impl Server {
                                 if hooks.is_empty() {
                                     continue;
                                 }
-                                let data: Request = buf[..data_len].to_vec();
+                                let data: Vec<u8> = buf[..data_len].to_vec();
                                 let task_socket: ArcRwLockUdpSocket = socket.clone();
-                                let task_hooks: Arc<ServerHookList> = Arc::clone(&hooks);
+                                let task_hooks: Arc<Vec<ServerHookHandler>> = Arc::clone(&hooks);
                                 spawn(async move {
                                     Self::handle_request_with_hooks(
                                         task_socket,

@@ -93,16 +93,16 @@ impl TcpRequest {
     fn read_response(&mut self, stream: &mut TcpStream) -> Result<BoxResponseTrait, RequestError> {
         let cfg_buffer_size: usize = self.get_config().buffer_size;
         if cfg_buffer_size == 0 {
-            return Ok(Box::new(TcpResponseBinary::new()));
+            return Ok(Box::new(Vec::<u8>::new()));
         }
         let chunk_size: usize = cfg_buffer_size.min(TCP_READ_CHUNK_CAP);
-        let response_bytes: TcpResponseBinary = TCP_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+        let response_bytes: Vec<u8> = TCP_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
             let mut scratch: RefMut<'_, Vec<u8>> = cell.borrow_mut();
             if scratch.len() < chunk_size {
                 scratch.resize(chunk_size, 0u8);
             }
             let buf: &mut [u8] = &mut scratch[..chunk_size];
-            let mut out: TcpResponseBinary = Vec::new();
+            let mut out: Vec<u8> = Vec::new();
             while let Ok(n) = stream.read(buf) {
                 if n == 0 {
                     break;
@@ -143,7 +143,7 @@ impl TcpRequest {
 
 /// RequestTrait implementation for TcpRequest.
 impl RequestTrait for TcpRequest {
-    type RequestResult = RequestResult;
+    type RequestResult = Result<BoxResponseTrait, RequestError>;
 
     /// Sends data through the TCP request.
     ///

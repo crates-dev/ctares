@@ -98,9 +98,13 @@ impl ChunkUploadState {
     ///
     /// # Returns
     ///
-    /// - `ChunkStrategyResult` - `Ok(())` on success, or `IndexOutOfBounds` if out of range.
+    /// - `Result<(), ChunkStrategyError>` - `Ok(())` on success, or `IndexOutOfBounds` if out of range.
     #[inline(always)]
-    fn mark_uploaded(&mut self, chunk_index: usize, total_chunks: usize) -> ChunkStrategyResult {
+    fn mark_uploaded(
+        &mut self,
+        chunk_index: usize,
+        total_chunks: usize,
+    ) -> Result<(), ChunkStrategyError> {
         if self.get_uploaded().len() != total_chunks {
             self.set_uploaded(vec![false; total_chunks]);
             self.set_uploaded_count(0);
@@ -135,7 +139,7 @@ impl<'a> ChunkStrategy<'a> {
     ///
     /// # Returns
     ///
-    /// - `NewChunkStrategyResult<'a>` - Result containing strategy or error
+    /// - `Result<ChunkStrategy<'a>, ChunkStrategyError>` - Result containing strategy or error
     pub fn new<F>(
         start_chunk_index: usize,
         upload_dir: &'a str,
@@ -143,7 +147,7 @@ impl<'a> ChunkStrategy<'a> {
         file_name: &'a str,
         total_chunks: usize,
         file_name_func: F,
-    ) -> NewChunkStrategyResult<'a>
+    ) -> Result<ChunkStrategy<'a>, ChunkStrategyError>
     where
         F: ChunkNaming<'a> + 'static,
     {
@@ -202,8 +206,12 @@ impl<'a> ChunkStrategy<'a> {
     ///
     /// # Returns
     ///
-    /// - `ChunkStrategyResult` - Result of the write operation.
-    fn write_chunk_file(&self, chunk_path: &Path, chunk_data: &[u8]) -> ChunkStrategyResult {
+    /// - `Result<(), ChunkStrategyError>` - Result of the write operation.
+    fn write_chunk_file(
+        &self,
+        chunk_path: &Path,
+        chunk_data: &[u8],
+    ) -> Result<(), ChunkStrategyError> {
         let open_res: Result<File, Error> = OpenOptions::new()
             .write(true)
             .create(true)
@@ -257,8 +265,8 @@ impl<'a> ChunkStrategy<'a> {
     ///
     /// # Returns
     ///
-    /// - `ChunkStrategyResult` - Result of the merge I/O operation.
-    fn merge_chunks_sync(&self) -> ChunkStrategyResult {
+    /// - `Result<(), ChunkStrategyError>` - Result of the merge I/O operation.
+    fn merge_chunks_sync(&self) -> Result<(), ChunkStrategyError> {
         let final_path: PathBuf = Path::new(self.get_upload_dir()).join(self.get_file_name());
         let output_file: File = OpenOptions::new()
             .create(true)
@@ -316,8 +324,12 @@ impl<'a> HandleStrategy<'a> for ChunkStrategy<'a> {
     ///
     /// # Returns
     ///
-    /// - `ChunkStrategyResult` - Result of save operation.
-    async fn save_chunk(&self, chunk_data: &'a [u8], chunk_index: usize) -> ChunkStrategyResult {
+    /// - `Result<(), ChunkStrategyError>` - Result of save operation.
+    async fn save_chunk(
+        &self,
+        chunk_data: &'a [u8],
+        chunk_index: usize,
+    ) -> Result<(), ChunkStrategyError> {
         let file_id: &'a str = self.get_file_id();
         let total_chunks: usize = self.get_total_chunks();
         let chunk_path: PathBuf = self.get_chunk_path_buf(file_id, chunk_index);
@@ -335,8 +347,8 @@ impl<'a> HandleStrategy<'a> for ChunkStrategy<'a> {
     ///
     /// # Returns
     ///
-    /// - `ChunkStrategyResult` - Result of merge operation.
-    async fn merge_chunks(&self) -> ChunkStrategyResult {
+    /// - `Result<(), ChunkStrategyError>` - Result of merge operation.
+    async fn merge_chunks(&self) -> Result<(), ChunkStrategyError> {
         let file_id: &'a str = self.get_file_id();
         let total_chunks: usize = self.get_total_chunks();
         let removed: Option<(String, ChunkUploadState)> =

@@ -20,9 +20,9 @@ pub struct ThreadPool {
     ///
     /// # Returns
     ///
-    /// - `Sender<ThreadPoolJob>` - The sender channel for submitting jobs to workers.
+    /// - `Sender<Box<dyn RecoverableFunction>>` - The sender channel for submitting jobs to workers.
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(crate) sender: Sender<ThreadPoolJob>,
+    pub(crate) sender: Sender<Box<dyn RecoverableFunction>>,
 }

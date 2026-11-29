@@ -140,9 +140,9 @@ impl Server {
     ///
     /// # Returns
     ///
-    /// - `ArcRwLockReadGuard<'_, ServerData>` - The read guard.
+    /// - `RwLockReadGuard<'_, ServerData>` - The read guard.
     #[inline(always)]
-    pub async fn read(&self) -> ArcRwLockReadGuard<'_, ServerData> {
+    pub async fn read(&self) -> RwLockReadGuard<'_, ServerData> {
         self.0.read().await
     }
 
@@ -150,9 +150,9 @@ impl Server {
     ///
     /// # Returns
     ///
-    /// - `ArcRwLockWriteGuard<'_, ServerData>` - The write guard.
+    /// - `RwLockWriteGuard<'_, ServerData>` - The write guard.
     #[inline(always)]
-    pub(crate) async fn write(&self) -> ArcRwLockWriteGuard<'_, ServerData> {
+    pub(crate) async fn write(&self) -> RwLockWriteGuard<'_, ServerData> {
         self.0.write().await
     }
 
@@ -247,7 +247,7 @@ impl Server {
     /// - `(u64, Arc<ServerRuntimeSnapshot>)` - Snapshot epoch version and shared runtime state.
     async fn capture_runtime_snapshot(&self) -> (u64, Arc<ServerRuntimeSnapshot>) {
         let version: u64 = self.1.load(Ordering::Acquire);
-        let guard: ArcRwLockReadGuard<'_, ServerData> = self.read().await;
+        let guard: RwLockReadGuard<'_, ServerData> = self.read().await;
         let snapshot: ServerRuntimeSnapshot = ServerRuntimeSnapshot(
             guard.get_hook().clone(),
             guard.get_task_panic().clone(),
@@ -287,7 +287,7 @@ impl Server {
         stream: ArcRwLockStream,
         snapshot: Arc<ServerRuntimeSnapshot>,
     ) {
-        let request: Request = match self.read_stream(&stream, snapshot.2).await {
+        let request: Vec<u8> = match self.read_stream(&stream, snapshot.2).await {
             Ok(data) => data,
             Err(e) => {
                 self.read_error_handle(e.to_string()).await;
@@ -320,9 +320,9 @@ impl Server {
     ///
     /// # Returns
     ///
-    /// - `io::Result<(Request, bool)>` - Initial bytes and whether the request is complete (`true`) or needs further reads (`false`).
+    /// - `io::Result<(Vec<u8>, bool)>` - Initial bytes and whether the request is complete (`true`) or needs further reads (`false`).
     #[inline]
-    fn try_read_initial_chunk(stream: &TcpStream, first_cap: usize) -> io::Result<(Request, bool)> {
+    fn try_read_initial_chunk(stream: &TcpStream, first_cap: usize) -> io::Result<(Vec<u8>, bool)> {
         TCP_INITIAL_READ_BUF.with(|cell: &RefCell<[u8; DEFAULT_BUFFER_SIZE]>| {
             let mut scratch: RefMut<'_, [u8; DEFAULT_BUFFER_SIZE]> = cell.borrow_mut();
             let n: usize = stream.try_read(&mut scratch[..first_cap])?;
@@ -350,17 +350,17 @@ impl Server {
     ///
     /// # Returns
     ///
-    /// - `Result<Request, ServerError>` - The request data on success, or an error on failure.
+    /// - `Result<Vec<u8>, ServerError>` - The request data on success, or an error on failure.
     async fn read_stream(
         &self,
         stream: &ArcRwLockStream,
         buffer_size: usize,
-    ) -> Result<Request, ServerError> {
+    ) -> Result<Vec<u8>, ServerError> {
         if buffer_size == 0 {
             return Ok(Vec::new());
         }
         let first_cap: usize = buffer_size.min(DEFAULT_BUFFER_SIZE);
-        let mut stream_guard: ArcRwLockWriteGuard<'_, TcpStream> = stream.write().await;
+        let mut stream_guard: RwLockWriteGuard<'_, TcpStream> = stream.write().await;
         let mut buffer: Vec<u8> = loop {
             stream_guard
                 .readable()
@@ -405,13 +405,13 @@ impl Server {
     /// # Arguments
     ///
     /// - `ArcRwLockStream` - The stream for the connection.
-    /// - `Request` - The request data.
+    /// - `Vec<u8>` - The request data.
     ///
     /// # Returns
     ///
     /// - `Context` - The created context.
     #[inline(always)]
-    fn create_context(stream: ArcRwLockStream, request: Request) -> Context {
+    fn create_context(stream: ArcRwLockStream, request: Vec<u8>) -> Context {
         let mut data: ContextData = ContextData::new();
         data.stream = Some(stream);
         data.request = request;
@@ -424,7 +424,7 @@ impl Server {
     ///
     /// - `String` - The error message.
     async fn read_error_handle(&self, error: String) {
-        let error_handlers: ServerHookList = self.read().await.get_read_error().clone();
+        let error_handlers: Vec<ServerHookHandler> = self.read().await.get_read_error().clone();
         if error_handlers.is_empty() {
             return;
         }

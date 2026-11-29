@@ -19,4 +19,4 @@ pub struct ServerConfigData {
 /// This structure wraps `ServerConfigData` in an `Arc<RwLock<ServerConfigData>>`
 /// to allow for safe concurrent access and modification of the server settings.
 #[derive(Clone)]
-pub struct ServerConfig(pub(super) ArcRwLock<ServerConfigData>);
+pub struct ServerConfig(pub(super) Arc<RwLock<ServerConfigData>>);

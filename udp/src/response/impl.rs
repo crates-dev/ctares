@@ -19,7 +19,7 @@ impl Response {
     ///
     /// # Arguments
     ///
-    /// - `T` - Data convertible to ResponseData.
+    /// - `T` - Data convertible to `Vec<u8>`.
     ///
     /// # Returns
     ///
@@ -27,7 +27,7 @@ impl Response {
     #[inline(always)]
     pub fn from<T>(data: T) -> Self
     where
-        T: Into<ResponseData>,
+        T: Into<Vec<u8>>,
     {
         Self { data: data.into() }
     }
@@ -41,12 +41,12 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Result of the send operation.
+    /// - `Result<(), ResponseError>` - Result of the send operation.
     pub async fn send(
         &self,
         socket_opt: &Option<ArcRwLockUdpSocket>,
         addr_opt: &Option<SocketAddr>,
-    ) -> ResponseResult {
+    ) -> Result<(), ResponseError> {
         let Some(socket_lock) = socket_opt else {
             return Err(ResponseError::SocketNotAvailable);
         };

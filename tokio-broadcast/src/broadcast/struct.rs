@@ -6,4 +6,4 @@ use super::*;
 /// including the capacity of the broadcast channel and the sender responsible
 /// for dispatching messages.
 #[derive(Clone, Debug)]
-pub struct Broadcast<T: BroadcastTrait>(pub(super) BroadcastSender<T>);
+pub struct Broadcast<T: BroadcastTrait>(pub(super) Sender<T>);

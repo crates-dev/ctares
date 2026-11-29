@@ -12,15 +12,14 @@ mod config;
 mod context;
 mod error;
 mod handler;
-mod request;
 mod response;
 mod server;
 mod stream;
 mod utils;
 
 pub use {
-    common::*, config::*, context::*, error::*, handler::*, request::*, response::*, server::*,
-    stream::*, utils::*,
+    common::*, config::*, context::*, error::*, handler::*, response::*, server::*, stream::*,
+    utils::*,
 };
 
 pub use tokio;

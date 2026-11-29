@@ -13,7 +13,7 @@ impl Default for ContextData {
             aborted: false,
             closed: false,
             stream: None,
-            request: Request::new(),
+            request: Vec::new(),
             response: Response::default(),
             attributes: HashMap::new(),
         }
@@ -100,8 +100,8 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `ArcRwLockReadGuard<'_, ContextData>` - The read guard.
-    pub(crate) async fn read(&self) -> ArcRwLockReadGuard<'_, ContextData> {
+    /// - `RwLockReadGuard<'_, ContextData>` - The read guard.
+    pub(crate) async fn read(&self) -> RwLockReadGuard<'_, ContextData> {
         self.0.read().await
     }
 
@@ -109,8 +109,8 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `ArcRwLockWriteGuard<'_, ContextData>` - The write guard.
-    pub(crate) async fn write(&self) -> ArcRwLockWriteGuard<'_, ContextData> {
+    /// - `RwLockWriteGuard<'_, ContextData>` - The write guard.
+    pub(crate) async fn write(&self) -> RwLockWriteGuard<'_, ContextData> {
         self.0.write().await
     }
 
@@ -202,7 +202,7 @@ impl Context {
     ///
     /// - `bool` - True if the connection is either aborted or closed, otherwise false.
     pub async fn is_terminated(&self) -> bool {
-        let data: ArcRwLockReadGuard<'_, ContextData> = self.read().await;
+        let data: RwLockReadGuard<'_, ContextData> = self.read().await;
         data.aborted || data.closed
     }
 
@@ -246,8 +246,8 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `Request` - A clone of the request.
-    pub async fn get_request(&self) -> Request {
+    /// - `Vec<u8>` - A clone of the request.
+    pub async fn get_request(&self) -> Vec<u8> {
         self.read().await.request.clone()
     }
 
@@ -255,12 +255,12 @@ impl Context {
     ///
     /// # Arguments
     ///
-    /// - `Request` - The request to set.
+    /// - `Vec<u8>` - The request to set.
     ///
     /// # Returns
     ///
     /// - `&Self` - Reference to self for method chaining.
-    pub async fn set_request(&self, request: Request) -> &Self {
+    pub async fn set_request(&self, request: Vec<u8>) -> &Self {
         self.write().await.request = request;
         self
     }
@@ -292,8 +292,8 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `OptionSocketAddr` - The socket address if available.
-    pub async fn try_get_socket_addr(&self) -> OptionSocketAddr {
+    /// - `Option<SocketAddr>` - The socket address if available.
+    pub async fn try_get_socket_addr(&self) -> Option<SocketAddr> {
         if let Some(stream) = self.try_get_stream().await {
             return stream.try_get_peer_addr().await;
         }
@@ -341,8 +341,8 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `OptionSocketHost` - The socket host if available.
-    pub async fn try_get_socket_host(&self) -> OptionSocketHost {
+    /// - `Option<IpAddr>` - The socket host if available.
+    pub async fn try_get_socket_host(&self) -> Option<IpAddr> {
         self.try_get_socket_addr()
             .await
             .map(|addr: SocketAddr| addr.ip())
@@ -365,8 +365,8 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `OptionSocketPort` - The socket port if available.
-    pub async fn try_get_socket_port(&self) -> OptionSocketPort {
+    /// - `Option<u16>` - The socket port if available.
+    pub async fn try_get_socket_port(&self) -> Option<u16> {
         self.try_get_socket_addr()
             .await
             .map(|addr: SocketAddr| addr.port())
@@ -485,13 +485,13 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Ok(()) on success, or an error on failure.
-    pub async fn try_send<D>(&self, data: D) -> ResponseResult
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    pub async fn try_send<D>(&self, data: D) -> Result<(), ResponseError>
     where
         D: AsRef<[u8]>,
     {
         let stream: ArcRwLockStream = {
-            let ctx: ArcRwLockReadGuard<'_, ContextData> = self.read().await;
+            let ctx: RwLockReadGuard<'_, ContextData> = self.read().await;
             if ctx.aborted || ctx.closed {
                 return Err(ResponseError::Terminated);
             }
@@ -523,10 +523,10 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Ok(()) on success, or an error on failure.
-    pub async fn try_flush(&self) -> ResponseResult {
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    pub async fn try_flush(&self) -> Result<(), ResponseError> {
         let stream: ArcRwLockStream = {
-            let ctx: ArcRwLockReadGuard<'_, ContextData> = self.read().await;
+            let ctx: RwLockReadGuard<'_, ContextData> = self.read().await;
             if ctx.aborted || ctx.closed {
                 return Err(ResponseError::Terminated);
             }
@@ -551,10 +551,10 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Ok(()) on success, or an error on failure.
-    pub async fn try_shutdown(&self) -> ResponseResult {
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    pub async fn try_shutdown(&self) -> Result<(), ResponseError> {
         if let Some(stream) = self.try_get_stream().await {
-            let result: ResponseResult = stream.try_shutdown().await;
+            let result: Result<(), ResponseError> = stream.try_shutdown().await;
             self.close().await;
             return result;
         }

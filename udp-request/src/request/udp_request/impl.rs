@@ -43,12 +43,9 @@ impl UdpRequest {
     ///
     /// # Returns
     ///
-    /// - `(UdpResponseBinary, bool)` - Response bytes and whether `recv` succeeded cleanly.
+    /// - `(Vec<u8>, bool)` - Response bytes and whether `recv` succeeded cleanly.
     #[inline]
-    fn read_response_bytes(
-        socket: &UdpSocket,
-        cfg_buffer_size: usize,
-    ) -> (UdpResponseBinary, bool) {
+    fn read_response_bytes(socket: &UdpSocket, cfg_buffer_size: usize) -> (Vec<u8>, bool) {
         if cfg_buffer_size == 0 {
             return (Vec::new(), true);
         }
@@ -98,7 +95,7 @@ impl UdpRequest {
 
 /// Implements the `RequestTrait` for `UdpRequest`.
 impl RequestTrait for UdpRequest {
-    type RequestResult = RequestResult;
+    type RequestResult = Result<BoxResponseTrait, RequestError>;
 
     /// Sends a UDP request with the given data.
     ///
@@ -124,11 +121,10 @@ impl RequestTrait for UdpRequest {
             let _: &mut Self = self.set_socket(None);
             return Err(RequestError::SendResponseError(err.to_string()));
         }
-        let (response_bytes, recv_ok): (UdpResponseBinary, bool) =
-            match self.get_mut_socket().as_ref() {
-                Some(socket) => Self::read_response_bytes(socket, cfg_buffer_size),
-                None => (Vec::new(), false),
-            };
+        let (response_bytes, recv_ok): (Vec<u8>, bool) = match self.get_mut_socket().as_ref() {
+            Some(socket) => Self::read_response_bytes(socket, cfg_buffer_size),
+            None => (Vec::new(), false),
+        };
         if !recv_ok {
             let _: &mut Self = self.set_socket(None);
         }

@@ -2,18 +2,18 @@ use super::*;
 
 /// Implementation of methods for the Response structure.
 impl Response {
-    /// Creates a new Response from data that can be converted into ResponseData.
+    /// Creates a new Response from data that can be converted into `Vec<u8>`.
     ///
     /// # Arguments
     ///
-    /// - `T` - Data that can be converted into ResponseData.
+    /// - `T` - Data that can be converted into `Vec<u8>`.
     ///
     /// # Returns
     ///
     /// - `Self` - A new Response instance.
     pub fn from<T>(data: T) -> Self
     where
-        T: Into<ResponseData>,
+        T: Into<Vec<u8>>,
     {
         Self(data.into())
     }
@@ -22,8 +22,8 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `&ResponseData` - Reference to the response data.
-    pub fn get_data(&self) -> &ResponseData {
+    /// - `&Vec<u8>` - Reference to the response data.
+    pub fn get_data(&self) -> &Vec<u8> {
         &self.0
     }
 
@@ -31,8 +31,8 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `&mut ResponseData` - Mutable reference to the response data.
-    pub fn get_mut_data(&mut self) -> &mut ResponseData {
+    /// - `&mut Vec<u8>` - Mutable reference to the response data.
+    pub fn get_mut_data(&mut self) -> &mut Vec<u8> {
         &mut self.0
     }
 
@@ -40,14 +40,14 @@ impl Response {
     ///
     /// # Arguments
     ///
-    /// - `T` - Data that can be converted into ResponseData.
+    /// - `T` - Data that can be converted into `Vec<u8>`.
     ///
     /// # Returns
     ///
     /// - `&mut Self` - Mutable reference to self for method chaining.
     pub fn set_data<T>(&mut self, data: T) -> &mut Self
     where
-        T: Into<ResponseData>,
+        T: Into<Vec<u8>>,
     {
         self.0 = data.into();
         self
@@ -89,8 +89,8 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Ok(()) on success, or an error on failure.
-    pub async fn try_send(&self, stream: &ArcRwLockStream) -> ResponseResult {
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    pub async fn try_send(&self, stream: &ArcRwLockStream) -> Result<(), ResponseError> {
         stream.try_send(&self.0).await
     }
 
@@ -115,8 +115,8 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Ok(()) on success, or an error on failure.
-    pub async fn try_flush(&self, stream: &ArcRwLockStream) -> ResponseResult {
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    pub async fn try_flush(&self, stream: &ArcRwLockStream) -> Result<(), ResponseError> {
         stream.try_flush().await
     }
 
@@ -141,8 +141,8 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Ok(()) on success, or an error on failure.
-    pub async fn try_close(&self, stream: &ArcRwLockStream) -> ResponseResult {
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    pub async fn try_close(&self, stream: &ArcRwLockStream) -> Result<(), ResponseError> {
         stream.try_shutdown().await
     }
 
@@ -160,18 +160,18 @@ impl Response {
     }
 }
 
-/// Implementation of `From<ResponseData>` for `Response`.
-impl From<ResponseData> for Response {
-    /// Converts ResponseData into a Response.
+/// Implementation of `From<Vec<u8>>` for `Response`.
+impl From<Vec<u8>> for Response {
+    /// Converts `Vec<u8>` into a Response.
     ///
     /// # Arguments
     ///
-    /// - `ResponseData` - The response data to convert.
+    /// - `Vec<u8>` - The response data to convert.
     ///
     /// # Returns
     ///
     /// - `Self` - A new Response instance.
-    fn from(data: ResponseData) -> Self {
+    fn from(data: Vec<u8>) -> Self {
         Self(data)
     }
 }

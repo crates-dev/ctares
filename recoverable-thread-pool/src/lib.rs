@@ -10,6 +10,7 @@ mod worker;
 pub use {thread_pool::*, worker::*};
 
 use std::{
+    any::Any,
     cell::OnceCell,
     future::Future,
     sync::{
@@ -22,5 +23,8 @@ use std::{
 use {
     lombok_macros::*,
     recoverable_spawn::*,
-    tokio::runtime::{Builder, Runtime},
+    tokio::{
+        runtime::{Builder, Runtime},
+        task::JoinError,
+    },
 };

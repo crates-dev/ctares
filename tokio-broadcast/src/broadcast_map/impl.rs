@@ -98,13 +98,13 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     /// # Arguments
     ///
     /// - `K` - Key convertible to `str`.
-    /// - `Capacity` - Maximum number of buffered messages.
+    /// - `usize` - Maximum number of buffered messages.
     ///
     /// # Returns
     ///
     /// - `Option<Broadcast<T>>` - Previous broadcast channel if replaced.
     #[inline(always)]
-    pub fn insert<K>(&self, key: K, capacity: Capacity) -> Option<Broadcast<T>>
+    pub fn insert<K>(&self, key: K, capacity: usize) -> Option<Broadcast<T>>
     where
         K: AsRef<str>,
     {
@@ -120,9 +120,9 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     ///
     /// # Returns
     ///
-    /// - `Option<ReceiverCount>` - Number of receivers if channel exists.
+    /// - `Option<usize>` - Number of receivers if channel exists.
     #[inline(always)]
-    pub fn receiver_count<K>(&self, key: K) -> Option<ReceiverCount>
+    pub fn receiver_count<K>(&self, key: K) -> Option<usize>
     where
         K: AsRef<str>,
     {
@@ -139,9 +139,9 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     ///
     /// # Returns
     ///
-    /// - `Option<BroadcastMapReceiver<T>>` - New receiver if channel exists.
+    /// - `Option<Receiver<T>>` - New receiver if channel exists.
     #[inline(always)]
-    pub fn subscribe<K>(&self, key: K) -> Option<BroadcastMapReceiver<T>>
+    pub fn subscribe<K>(&self, key: K) -> Option<Receiver<T>>
     where
         K: AsRef<str>,
     {
@@ -156,13 +156,13 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     /// # Arguments
     ///
     /// - `K` - Key convertible to `str`.
-    /// - `Capacity` - Capacity for new channel if needed.
+    /// - `usize` - Capacity for new channel if needed.
     ///
     /// # Returns
     ///
-    /// - `BroadcastMapReceiver<T>` - New receiver for the channel.
+    /// - `Receiver<T>` - New receiver for the channel.
     #[inline(always)]
-    pub fn subscribe_or_insert<K>(&self, key: K, capacity: Capacity) -> BroadcastMapReceiver<T>
+    pub fn subscribe_or_insert<K>(&self, key: K, capacity: usize) -> Receiver<T>
     where
         K: AsRef<str>,
     {
@@ -185,9 +185,9 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     ///
     /// # Returns
     ///
-    /// - `Result<Option<ReceiverCount>, SendError<T>>` - Send result with receiver count or error.
+    /// - `Result<Option<usize>, SendError<T>>` - Send result with receiver count or error.
     #[inline(always)]
-    pub fn try_send<K>(&self, key: K, data: T) -> Result<Option<ReceiverCount>, SendError<T>>
+    pub fn try_send<K>(&self, key: K, data: T) -> Result<Option<usize>, SendError<T>>
     where
         K: AsRef<str>,
     {
@@ -206,13 +206,13 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     ///
     /// # Returns
     ///
-    /// - `Option<ReceiverCount>` - The receiver count if the channel exists.
+    /// - `Option<usize>` - The receiver count if the channel exists.
     ///
     /// # Panics
     ///
     /// Panics if the send operation fails (e.g., if the channel is closed).
     #[inline(always)]
-    pub fn send<K>(&self, key: K, data: T) -> Option<ReceiverCount>
+    pub fn send<K>(&self, key: K, data: T) -> Option<usize>
     where
         K: AsRef<str>,
     {

@@ -10,9 +10,9 @@ mod r#struct;
 mod r#trait;
 mod r#type;
 
-pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
+pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
 
-use r#static::*;
+use {r#static::*, r#type::*};
 
 use std::{
     error, fmt,

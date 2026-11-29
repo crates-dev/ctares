@@ -10,15 +10,14 @@ mod context;
 mod error;
 mod hook;
 mod panic;
-mod request;
 mod response;
 mod server;
 mod socket;
 mod utils;
 
 pub use {
-    attribute::*, common::*, config::*, context::*, error::*, hook::*, panic::*, request::*,
-    response::*, server::*, socket::*, utils::*,
+    attribute::*, common::*, config::*, context::*, error::*, hook::*, panic::*, response::*,
+    server::*, socket::*, utils::*,
 };
 
 pub use tokio;

@@ -12,7 +12,7 @@ impl Default for ContextData {
         Self {
             aborted: false,
             socket: None,
-            request: Request::new(),
+            request: Vec::new(),
             response: Response::default(),
             client_addr: None,
             attributes: HashMap::new(),
@@ -40,13 +40,13 @@ impl ContextData {
     /// # Arguments
     ///
     /// - `ArcRwLockUdpSocket` - The network socket.
-    /// - `Request` - The request data.
+    /// - `Vec<u8>` - The request data.
     /// - `SocketAddr` - The client's socket address.
     ///
     /// # Returns
     ///
     /// - `Self` - A new ContextData instance.
-    pub fn new(socket: ArcRwLockUdpSocket, request: Request, client_addr: SocketAddr) -> Self {
+    pub fn new(socket: ArcRwLockUdpSocket, request: Vec<u8>, client_addr: SocketAddr) -> Self {
         Self {
             aborted: false,
             socket: Some(socket),
@@ -65,17 +65,17 @@ impl Context {
     /// # Arguments
     ///
     /// - `&ArcRwLockUdpSocket` - The network socket.
-    /// - `&Request` - The request data.
+    /// - `&[u8]` - The request data.
     /// - `SocketAddr` - The client's socket address.
     ///
     /// # Returns
     ///
     /// - `Self` - A new Context instance.
     #[inline(always)]
-    pub fn new(socket: &ArcRwLockUdpSocket, request: &Request, client_addr: SocketAddr) -> Self {
+    pub fn new(socket: &ArcRwLockUdpSocket, request: &[u8], client_addr: SocketAddr) -> Self {
         Self(arc_rwlock(ContextData::new(
             socket.clone(),
-            request.clone(),
+            request.to_vec(),
             client_addr,
         )))
     }
@@ -85,7 +85,7 @@ impl Context {
     /// # Arguments
     ///
     /// - `ArcRwLockUdpSocket` - The network socket.
-    /// - `Request` - Owned request data.
+    /// - `Vec<u8>` - Owned request data.
     /// - `SocketAddr` - The client's socket address.
     ///
     /// # Returns
@@ -94,7 +94,7 @@ impl Context {
     #[inline(always)]
     pub(crate) fn from_owned(
         socket: ArcRwLockUdpSocket,
-        request: Request,
+        request: Vec<u8>,
         client_addr: SocketAddr,
     ) -> Self {
         Self(arc_rwlock(ContextData::new(socket, request, client_addr)))
@@ -172,8 +172,8 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `Request` - A clone of the current request.
-    pub async fn get_request(&self) -> Request {
+    /// - `Vec<u8>` - A clone of the current request.
+    pub async fn get_request(&self) -> Vec<u8> {
         self.read().await.get_request().clone()
     }
 
@@ -341,10 +341,10 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Result of the send operation.
-    pub async fn send<T>(&self, data: T) -> ResponseResult
+    /// - `Result<(), ResponseError>` - Result of the send operation.
+    pub async fn send<T>(&self, data: T) -> Result<(), ResponseError>
     where
-        T: Into<ResponseData>,
+        T: Into<Vec<u8>>,
     {
         let (socket_opt, addr_opt): (Option<ArcRwLockUdpSocket>, Option<SocketAddr>) = {
             let ctx: RwLockReadGuard<'_, ContextData> = self.read().await;
@@ -356,7 +356,7 @@ impl Context {
         let Some(addr) = addr_opt else {
             return Err(ResponseError::AddressNotAvailable);
         };
-        let payload: ResponseData = data.into();
+        let payload: Vec<u8> = data.into();
         let socket: RwLockReadGuard<'_, UdpSocket> = socket_lock.get_read_lock().await;
         socket
             .send_to(&payload, addr)

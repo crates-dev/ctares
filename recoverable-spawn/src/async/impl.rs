@@ -22,7 +22,7 @@ impl<F> Future for CatchUnwindFuture<F>
 where
     F: Future,
 {
-    type Output = Result<F::Output, SpawnError>;
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
 
     /// Polls the inner future while catching any unwinding panic.
     ///
@@ -51,9 +51,10 @@ where
             }
             Err(payload) => {
                 this.1 = true;
-                let _: Result<(), SpawnError> = catch_unwind(AssertUnwindSafe(|| unsafe {
-                    ManuallyDrop::drop(&mut this.0);
-                }));
+                let _: Result<(), Box<dyn Any + Send>> =
+                    catch_unwind(AssertUnwindSafe(|| unsafe {
+                        ManuallyDrop::drop(&mut this.0);
+                    }));
                 Poll::Ready(Err(payload))
             }
         }
@@ -66,7 +67,7 @@ impl<F> Drop for CatchUnwindFuture<F> {
     fn drop(&mut self) {
         if !self.1 {
             self.1 = true;
-            let _: Result<(), SpawnError> = catch_unwind(AssertUnwindSafe(|| unsafe {
+            let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| unsafe {
                 ManuallyDrop::drop(&mut self.0);
             }));
         }

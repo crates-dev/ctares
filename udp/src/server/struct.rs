@@ -22,20 +22,20 @@ pub(crate) struct ServerData {
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(super) hook: ServerHookList,
+    pub(super) hook: Vec<ServerHookHandler>,
     /// A collection of task panic hooks that are invoked when a panic occurs during request processing.
     #[set(skip)]
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(super) task_panic: ServerHookList,
+    pub(super) task_panic: Vec<ServerHookHandler>,
     /// The read error hooks for server operations.
     #[get_mut(skip)]
     #[set(skip)]
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(super) read_error: ServerHookList,
+    pub(super) read_error: Vec<ServerHookHandler>,
 }
 
 /// The primary server structure that provides a thread-safe interface to the server's state.
@@ -46,7 +46,7 @@ pub(crate) struct ServerData {
 #[derive(Clone)]
 pub struct Server(
     /// Shared server configuration and hook storage.
-    pub(super) ArcRwLock<ServerData>,
+    pub(super) Arc<RwLock<ServerData>>,
     /// Monotonic version counter bumped on configuration or hook updates.
     pub(super) Arc<AtomicU64>,
 );

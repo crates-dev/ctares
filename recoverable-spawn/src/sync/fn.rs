@@ -8,9 +8,9 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `SyncSpawnResult` - The spawn operation result.
+/// - `Result<(), Box<dyn Any + Send>>` - The spawn operation result.
 #[inline(always)]
-pub fn run_function<F>(func: F) -> SyncSpawnResult
+pub fn run_function<F>(func: F) -> Result<(), Box<dyn Any + Send>>
 where
     F: RecoverableFunction,
 {
@@ -27,9 +27,9 @@ where
 ///
 /// # Returns
 ///
-/// - `SyncSpawnResult` - The spawn operation result.
+/// - `Result<(), Box<dyn Any + Send>>` - The spawn operation result.
 #[inline(always)]
-pub fn run_error_handle_function<E>(func: E, error: &str) -> SyncSpawnResult
+pub fn run_error_handle_function<E>(func: E, error: &str) -> Result<(), Box<dyn Any + Send>>
 where
     E: ErrorHandlerFunction,
 {
@@ -43,13 +43,13 @@ where
 ///
 /// # Arguments
 ///
-/// - `&SpawnError` - The captured error value.
+/// - `&(dyn Any + Send)` - The captured error value.
 ///
 /// # Returns
 ///
 /// - `String` - The error string representation.
 #[inline(always)]
-pub fn spawn_error_to_string(err: &SpawnError) -> String {
+pub fn spawn_error_to_string(err: &(dyn Any + Send)) -> String {
     spawn_error_as_str(err).into_owned()
 }
 
@@ -61,9 +61,9 @@ pub fn spawn_error_to_string(err: &SpawnError) -> String {
 ///
 /// # Returns
 ///
-/// - `SyncSpawnResult` - The spawn operation result.
+/// - `Result<(), Box<dyn Any + Send>>` - The spawn operation result.
 #[inline(always)]
-pub fn recoverable_spawn<F>(function: F) -> SyncSpawnResult
+pub fn recoverable_spawn<F>(function: F) -> Result<(), Box<dyn Any + Send>>
 where
     F: RecoverableFunction,
 {
@@ -79,17 +79,21 @@ where
 ///
 /// # Returns
 ///
-/// - `SyncSpawnResult` - The spawn operation result.
+/// - `Result<(), Box<dyn Any + Send>>` - The spawn operation result.
 #[inline(always)]
-pub fn recoverable_spawn_catch<F, E>(function: F, error_handle_function: E) -> SyncSpawnResult
+pub fn recoverable_spawn_catch<F, E>(
+    function: F,
+    error_handle_function: E,
+) -> Result<(), Box<dyn Any + Send>>
 where
     F: RecoverableFunction,
     E: ErrorHandlerFunction,
 {
-    let run_result: SyncSpawnResult = run_function(function);
+    let run_result: Result<(), Box<dyn Any + Send>> = run_function(function);
     if let Err(err) = run_result.as_ref() {
-        let err_msg: Cow<'_, str> = spawn_error_as_str(err);
-        let _: SyncSpawnResult = run_error_handle_function(error_handle_function, &err_msg);
+        let err_msg: Cow<'_, str> = spawn_error_as_str(err.as_ref());
+        let _: Result<(), Box<dyn Any + Send>> =
+            run_error_handle_function(error_handle_function, &err_msg);
     }
     run_result
 }
@@ -104,23 +108,24 @@ where
 ///
 /// # Returns
 ///
-/// - `SyncSpawnResult` - The spawn operation result.
+/// - `Result<(), Box<dyn Any + Send>>` - The spawn operation result.
 #[inline(always)]
 pub fn recoverable_spawn_catch_finally<F, E, L>(
     function: F,
     error_handle_function: E,
     finally: L,
-) -> SyncSpawnResult
+) -> Result<(), Box<dyn Any + Send>>
 where
     F: RecoverableFunction,
     E: ErrorHandlerFunction,
     L: RecoverableFunction,
 {
-    let run_result: SyncSpawnResult = run_function(function);
+    let run_result: Result<(), Box<dyn Any + Send>> = run_function(function);
     if let Err(err) = run_result.as_ref() {
-        let err_msg: Cow<'_, str> = spawn_error_as_str(err);
-        let _: SyncSpawnResult = run_error_handle_function(error_handle_function, &err_msg);
+        let err_msg: Cow<'_, str> = spawn_error_as_str(err.as_ref());
+        let _: Result<(), Box<dyn Any + Send>> =
+            run_error_handle_function(error_handle_function, &err_msg);
     }
-    let _: SyncSpawnResult = run_function(finally);
+    let _: Result<(), Box<dyn Any + Send>> = run_function(finally);
     run_result
 }

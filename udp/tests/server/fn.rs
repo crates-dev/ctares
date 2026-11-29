@@ -28,7 +28,7 @@ async fn test_server_config() {
 async fn test_context_creation() {
     let socket: UdpSocket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let socket: ArcRwLockUdpSocket = ArcRwLockUdpSocket::from_socket(socket);
-    let request: Request = vec![1, 2, 3, 4];
+    let request: Vec<u8> = vec![1, 2, 3, 4];
     let client_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 12345));
     let ctx: Context = Context::new(&socket, &request, client_addr);
     assert_eq!(ctx.get_request().await, request);

@@ -1,9 +1,9 @@
 use super::*;
 
 /// ResponseTrait implementation for text TCP responses.
-impl ResponseTrait for TcpResponseText {
-    type OutputText = TcpResponseText;
-    type OutputBinary = TcpResponseBinary;
+impl ResponseTrait for String {
+    type OutputText = String;
+    type OutputBinary = Vec<u8>;
 
     /// Creates a text response from raw bytes.
     ///
@@ -36,9 +36,9 @@ impl ResponseTrait for TcpResponseText {
     ///
     /// # Returns
     ///
-    /// - `TcpResponseBinary` - The binary representation of the response.
+    /// - `Vec<u8>` - The binary representation of the response.
     #[inline(always)]
-    fn binary(&self) -> TcpResponseBinary {
+    fn binary(&self) -> Vec<u8> {
         self.clone().into_bytes()
     }
 }

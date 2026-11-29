@@ -1,6 +1,6 @@
 mod r#async;
 mod sync;
 
-use recoverable_spawn::*;
+use {recoverable_spawn::*, tokio::task::JoinError};
 
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};

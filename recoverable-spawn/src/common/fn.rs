@@ -12,13 +12,13 @@ pub(crate) fn ensure_silent_panic_hook() {
 ///
 /// # Arguments
 ///
-/// - `&SpawnError` - The captured panic payload.
+/// - `&(dyn Any + Send)` - The captured panic payload.
 ///
 /// # Returns
 ///
 /// - `Cow<'_, str>` - Borrowed message for string payloads or formatted debug output otherwise.
 #[inline(always)]
-pub(crate) fn spawn_error_as_str(err: &SpawnError) -> Cow<'_, str> {
+pub(crate) fn spawn_error_as_str(err: &(dyn Any + Send)) -> Cow<'_, str> {
     if let Some(str_slice) = err.downcast_ref::<&str>() {
         return Cow::Borrowed(str_slice);
     }

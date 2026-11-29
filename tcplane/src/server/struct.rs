@@ -17,23 +17,23 @@ pub struct ServerData {
     /// A collection of request hooks that are invoked for each incoming connection.
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(crate) hook: ServerHookList,
+    pub(crate) hook: Vec<ServerHookHandler>,
     /// A collection of task panic handlers that are invoked when a panic occurs during connection processing.
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(crate) task_panic: ServerHookList,
+    pub(crate) task_panic: Vec<ServerHookHandler>,
     /// The error handlers for server operations.
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(crate) read_error: ServerHookList,
+    pub(crate) read_error: Vec<ServerHookHandler>,
 }
 
 /// Immutable per-epoch runtime snapshot shared across accepted connections via `Arc`.
 pub(super) struct ServerRuntimeSnapshot(
     /// Request hook pipeline snapshot.
-    pub(super) ServerHookList,
+    pub(super) Vec<ServerHookHandler>,
     /// Task panic hook pipeline snapshot.
-    pub(super) ServerHookList,
+    pub(super) Vec<ServerHookHandler>,
     /// Configured read buffer limit in bytes.
     pub(super) usize,
 );
@@ -54,7 +54,7 @@ pub(super) struct CatchUnwindFuture<F>(
 #[derive(Clone)]
 pub struct Server(
     /// Shared server configuration and hook storage.
-    pub(super) ArcRwLock<ServerData>,
+    pub(super) Arc<RwLock<ServerData>>,
     /// Monotonic version counter bumped on configuration or hook updates.
     pub(super) Arc<AtomicU64>,
 );

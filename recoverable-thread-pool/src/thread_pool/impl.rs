@@ -13,7 +13,8 @@ impl ThreadPool {
     /// - `ThreadPool` - The new thread pool instance.
     pub fn new(size: usize) -> ThreadPool {
         let (sender, receiver) = mpsc::channel();
-        let receiver: Arc<Mutex<Receiver<ThreadPoolJob>>> = Arc::new(Mutex::new(receiver));
+        let receiver: Arc<Mutex<Receiver<Box<dyn RecoverableFunction>>>> =
+            Arc::new(Mutex::new(receiver));
         let mut workers: Vec<Worker> = Vec::with_capacity(size);
         let mut id: usize = 0;
         loop {
@@ -36,9 +37,9 @@ impl ThreadPool {
     ///
     /// # Returns
     ///
-    /// - `SendResult` - Result of the job submission.
+    /// - `Result<(), SendError<Box<dyn RecoverableFunction>>>` - Result of the job submission.
     #[inline(always)]
-    pub fn execute<F>(&self, job: F) -> SendResult
+    pub fn execute<F>(&self, job: F) -> Result<(), SendError<Box<dyn RecoverableFunction>>>
     where
         F: RecoverableFunction,
     {
@@ -54,15 +55,19 @@ impl ThreadPool {
     ///
     /// # Returns
     ///
-    /// - `SendResult` - Result of the job submission.
+    /// - `Result<(), SendError<Box<dyn RecoverableFunction>>>` - Result of the job submission.
     #[inline(always)]
-    pub fn execute_with_catch<F, E>(&self, job: F, handle_error: E) -> SendResult
+    pub fn execute_with_catch<F, E>(
+        &self,
+        job: F,
+        handle_error: E,
+    ) -> Result<(), SendError<Box<dyn RecoverableFunction>>>
     where
         F: RecoverableFunction,
         E: ErrorHandlerFunction,
     {
-        let job_with_handler: ThreadPoolJob = Box::new(move || {
-            let _: SyncSpawnResult = recoverable_spawn_catch(job, handle_error);
+        let job_with_handler: Box<dyn RecoverableFunction> = Box::new(move || {
+            let _: Result<(), Box<dyn Any + Send>> = recoverable_spawn_catch(job, handle_error);
         });
         self.get_sender().send(job_with_handler)
     }
@@ -77,21 +82,22 @@ impl ThreadPool {
     ///
     /// # Returns
     ///
-    /// - `SendResult` - Result of the job submission.
+    /// - `Result<(), SendError<Box<dyn RecoverableFunction>>>` - Result of the job submission.
     #[inline(always)]
     pub fn execute_with_catch_finally<F, E, L>(
         &self,
         job: F,
         handle_error: E,
         finally: L,
-    ) -> SendResult
+    ) -> Result<(), SendError<Box<dyn RecoverableFunction>>>
     where
         F: RecoverableFunction,
         E: ErrorHandlerFunction,
         L: RecoverableFunction,
     {
-        let job_with_handler: ThreadPoolJob = Box::new(move || {
-            let _: SyncSpawnResult = recoverable_spawn_catch_finally(job, handle_error, finally);
+        let job_with_handler: Box<dyn RecoverableFunction> = Box::new(move || {
+            let _: Result<(), Box<dyn Any + Send>> =
+                recoverable_spawn_catch_finally(job, handle_error, finally);
         });
         self.get_sender().send(job_with_handler)
     }
@@ -104,15 +110,15 @@ impl ThreadPool {
     ///
     /// # Returns
     ///
-    /// - `SendResult` - Result of the job submission.
+    /// - `Result<(), SendError<Box<dyn RecoverableFunction>>>` - Result of the job submission.
     #[inline(always)]
-    pub fn async_execute<F>(&self, job: F) -> SendResult
+    pub fn async_execute<F>(&self, job: F) -> Result<(), SendError<Box<dyn RecoverableFunction>>>
     where
         F: AsyncRecoverableFunction,
     {
-        let job_with_handler: ThreadPoolJob = Box::new(move || {
+        let job_with_handler: Box<dyn RecoverableFunction> = Box::new(move || {
             block_on_worker_runtime(async move {
-                let _: AsyncSpawnResult = async_run_function(job).await;
+                let _: Result<(), JoinError> = async_run_function(job).await;
             });
         });
         self.get_sender().send(job_with_handler)
@@ -127,16 +133,21 @@ impl ThreadPool {
     ///
     /// # Returns
     ///
-    /// - `SendResult` - Result of the job submission.
+    /// - `Result<(), SendError<Box<dyn RecoverableFunction>>>` - Result of the job submission.
     #[inline(always)]
-    pub fn async_execute_with_catch<F, E>(&self, job: F, handle_error: E) -> SendResult
+    pub fn async_execute_with_catch<F, E>(
+        &self,
+        job: F,
+        handle_error: E,
+    ) -> Result<(), SendError<Box<dyn RecoverableFunction>>>
     where
         F: AsyncRecoverableFunction,
         E: AsyncErrorHandlerFunction,
     {
-        let job_with_handler: ThreadPoolJob = Box::new(move || {
+        let job_with_handler: Box<dyn RecoverableFunction> = Box::new(move || {
             block_on_worker_runtime(async move {
-                let _: AsyncSpawnResult = async_recoverable_spawn_catch(job, handle_error).await;
+                let _: Result<(), JoinError> =
+                    async_recoverable_spawn_catch(job, handle_error).await;
             });
         });
         self.get_sender().send(job_with_handler)
@@ -152,22 +163,22 @@ impl ThreadPool {
     ///
     /// # Returns
     ///
-    /// - `SendResult` - Result of the job submission.
+    /// - `Result<(), SendError<Box<dyn RecoverableFunction>>>` - Result of the job submission.
     #[inline(always)]
     pub fn async_execute_with_catch_finally<F, E, L>(
         &self,
         job: F,
         handle_error: E,
         finally: L,
-    ) -> SendResult
+    ) -> Result<(), SendError<Box<dyn RecoverableFunction>>>
     where
         F: AsyncRecoverableFunction,
         E: AsyncErrorHandlerFunction,
         L: AsyncRecoverableFunction,
     {
-        let job_with_handler: ThreadPoolJob = Box::new(move || {
+        let job_with_handler: Box<dyn RecoverableFunction> = Box::new(move || {
             block_on_worker_runtime(async move {
-                let _: AsyncSpawnResult =
+                let _: Result<(), JoinError> =
                     async_recoverable_spawn_catch_finally(job, handle_error, finally).await;
             });
         });
