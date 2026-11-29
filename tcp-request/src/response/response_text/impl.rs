@@ -19,7 +19,7 @@ impl ResponseTrait for TcpResponseText {
     where
         Self: Sized,
     {
-        <TcpResponseBinary as ResponseTrait>::from(response).text()
+        String::from_utf8_lossy(response).into_owned()
     }
 
     /// Gets the text representation of the response.

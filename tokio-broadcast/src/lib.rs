@@ -21,8 +21,5 @@ use {
         error::SendError,
         {Receiver, Sender},
     },
-    twox_hash::{
-        XxHash3_64,
-        xxhash3_64::{DEFAULT_SECRET_LENGTH, RawHasher, SecretBuffer},
-    },
+    twox_hash::XxHash3_64,
 };

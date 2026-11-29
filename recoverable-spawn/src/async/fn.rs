@@ -1,5 +1,22 @@
 use super::*;
 
+/// Re-throws a captured panic payload on a spawned Tokio task to produce an authentic `JoinError`.
+///
+/// # Arguments
+///
+/// - `SpawnError` - Captured panic payload.
+///
+/// # Returns
+///
+/// - `AsyncSpawnResult` - `Err(JoinError)` wrapping the original panic payload.
+#[cold]
+async fn spawn_panic_join_error(payload: SpawnError) -> AsyncSpawnResult {
+    spawn(async move {
+        resume_unwind(payload);
+    })
+    .await
+}
+
 /// Executes a recoverable function within a panic-safe context.
 ///
 /// # Arguments
@@ -9,12 +26,20 @@ use super::*;
 /// # Returns
 ///
 /// - `AsyncSpawnResult` - The spawn operation result.
-pub async fn async_run_function<F: AsyncRecoverableFunction>(func: F) -> AsyncSpawnResult {
-    set_hook(Box::new(move |_: &PanicHookInfo<'_>| {}));
-    tokio::spawn(async move {
-        func.call().await;
-    })
-    .await
+#[inline]
+pub async fn async_run_function<F>(func: F) -> AsyncSpawnResult
+where
+    F: AsyncRecoverableFunction,
+{
+    ensure_silent_panic_hook();
+    let future: F::Future = match catch_unwind(AssertUnwindSafe(|| func.call())) {
+        Ok(fut) => fut,
+        Err(payload) => return spawn_panic_join_error(payload).await,
+    };
+    match CatchUnwindFuture::new(future).await {
+        Ok(_) => Ok(()),
+        Err(payload) => spawn_panic_join_error(payload).await,
+    }
 }
 
 /// Executes an error-handling function within a panic-safe context.
@@ -27,15 +52,20 @@ pub async fn async_run_function<F: AsyncRecoverableFunction>(func: F) -> AsyncSp
 /// # Returns
 ///
 /// - `AsyncSpawnResult` - The spawn operation result.
-pub async fn async_run_error_handle_function<E: AsyncErrorHandlerFunction>(
-    func: E,
-    error: Arc<String>,
-) -> AsyncSpawnResult {
-    set_hook(Box::new(move |_: &PanicHookInfo<'_>| {}));
-    tokio::spawn(async move {
-        func.call(error.clone()).await;
-    })
-    .await
+#[inline]
+pub async fn async_run_error_handle_function<E>(func: E, error: Arc<String>) -> AsyncSpawnResult
+where
+    E: AsyncErrorHandlerFunction,
+{
+    ensure_silent_panic_hook();
+    let future: E::Future = match catch_unwind(AssertUnwindSafe(|| func.call(error))) {
+        Ok(fut) => fut,
+        Err(payload) => return spawn_panic_join_error(payload).await,
+    };
+    match CatchUnwindFuture::new(future).await {
+        Ok(()) => Ok(()),
+        Err(payload) => spawn_panic_join_error(payload).await,
+    }
 }
 
 /// Converts a panic-captured error value into a string.
@@ -47,6 +77,7 @@ pub async fn async_run_error_handle_function<E: AsyncErrorHandlerFunction>(
 /// # Returns
 ///
 /// - `String` - The error string representation.
+#[inline(always)]
 pub fn tokio_error_to_string(err: &JoinError) -> String {
     err.to_string()
 }
@@ -60,6 +91,7 @@ pub fn tokio_error_to_string(err: &JoinError) -> String {
 /// # Returns
 ///
 /// - `AsyncSpawnResult` - The spawn operation result.
+#[inline]
 pub async fn async_recoverable_spawn<F>(function: F) -> AsyncSpawnResult
 where
     F: AsyncRecoverableFunction,
@@ -77,6 +109,7 @@ where
 /// # Returns
 ///
 /// - `AsyncSpawnResult` - The spawn operation result.
+#[inline]
 pub async fn async_recoverable_spawn_catch<F, E>(
     function: F,
     error_handle_function: E,
@@ -105,6 +138,7 @@ where
 /// # Returns
 ///
 /// - `AsyncSpawnResult` - The spawn operation result.
+#[inline]
 pub async fn async_recoverable_spawn_catch_finally<F, E, L>(
     function: F,
     error_handle_function: E,

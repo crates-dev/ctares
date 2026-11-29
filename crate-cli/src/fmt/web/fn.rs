@@ -115,14 +115,14 @@ pub fn format_vue(input: &str) -> String {
 ///
 /// - `String` - Formatted JavaScript text, or unchanged input on syntax error.
 pub(crate) fn format_javascript_with_path(input: &str, path: &Path) -> String {
-    let opts: Options = vscode_tidy_options();
-    let path_str: String = path.to_string_lossy().into_owned();
+    let opts: &'static Options = vscode_tidy_options_ref();
+    let path_str: Cow<'_, str> = path.to_string_lossy();
     let mut embed: Verbatim = Verbatim;
     tidy::format(
         input,
         Language::Js(tidy::js::Dialect::Js),
-        &opts,
-        Some(path_str.as_str()),
+        opts,
+        Some(path_str.as_ref()),
         &mut embed,
     )
     .unwrap_or_else(|_: tidy::Error| input.to_string())
@@ -139,14 +139,14 @@ pub(crate) fn format_javascript_with_path(input: &str, path: &Path) -> String {
 ///
 /// - `String` - Formatted TypeScript text, or unchanged input on syntax error.
 pub(crate) fn format_typescript_with_path(input: &str, path: &Path) -> String {
-    let opts: Options = vscode_tidy_options();
-    let path_str: String = path.to_string_lossy().into_owned();
+    let opts: &'static Options = vscode_tidy_options_ref();
+    let path_str: Cow<'_, str> = path.to_string_lossy();
     let mut embed: Verbatim = Verbatim;
     tidy::format(
         input,
         Language::Js(tidy::js::Dialect::Ts),
-        &opts,
-        Some(path_str.as_str()),
+        opts,
+        Some(path_str.as_ref()),
         &mut embed,
     )
     .unwrap_or_else(|_: tidy::Error| input.to_string())
@@ -163,14 +163,14 @@ pub(crate) fn format_typescript_with_path(input: &str, path: &Path) -> String {
 ///
 /// - `String` - Formatted TSX text, or unchanged input on syntax error.
 pub(crate) fn format_tsx_with_path(input: &str, path: &Path) -> String {
-    let opts: Options = vscode_tidy_options();
-    let path_str: String = path.to_string_lossy().into_owned();
+    let opts: &'static Options = vscode_tidy_options_ref();
+    let path_str: Cow<'_, str> = path.to_string_lossy();
     let mut embed: Verbatim = Verbatim;
     tidy::format(
         input,
         Language::Js(tidy::js::Dialect::Ts),
-        &opts,
-        Some(path_str.as_str()),
+        opts,
+        Some(path_str.as_ref()),
         &mut embed,
     )
     .unwrap_or_else(|_: tidy::Error| input.to_string())
@@ -187,14 +187,14 @@ pub(crate) fn format_tsx_with_path(input: &str, path: &Path) -> String {
 ///
 /// - `String` - Formatted HTML text, or unchanged input on syntax error.
 pub(crate) fn format_html_with_path(input: &str, path: &Path) -> String {
-    let opts: Options = vscode_tidy_options();
-    let path_str: String = path.to_string_lossy().into_owned();
+    let opts: &'static Options = vscode_tidy_options_ref();
+    let path_str: Cow<'_, str> = path.to_string_lossy();
     tidy::format(
         input,
         Language::Html,
-        &opts,
-        Some(path_str.as_str()),
-        &mut |req: Request<'_>| format_markup_embedded(req, &opts),
+        opts,
+        Some(path_str.as_ref()),
+        &mut |req: Request<'_>| format_markup_embedded(req, opts),
     )
     .unwrap_or_else(|_: tidy::Error| input.to_string())
 }
@@ -210,14 +210,14 @@ pub(crate) fn format_html_with_path(input: &str, path: &Path) -> String {
 ///
 /// - `String` - Formatted Vue SFC text, or unchanged input on syntax error.
 pub(crate) fn format_vue_with_path(input: &str, path: &Path) -> String {
-    let opts: Options = vscode_tidy_options();
-    let path_str: String = path.to_string_lossy().into_owned();
+    let opts: &'static Options = vscode_tidy_options_ref();
+    let path_str: Cow<'_, str> = path.to_string_lossy();
     tidy::format(
         input,
         Language::Vue,
-        &opts,
-        Some(path_str.as_str()),
-        &mut |req: Request<'_>| format_markup_embedded(req, &opts),
+        opts,
+        Some(path_str.as_ref()),
+        &mut |req: Request<'_>| format_markup_embedded(req, opts),
     )
     .unwrap_or_else(|_: tidy::Error| input.to_string())
 }
@@ -233,13 +233,13 @@ pub(crate) fn format_vue_with_path(input: &str, path: &Path) -> String {
 ///
 /// - `String` - Formatted stylesheet text, or unchanged input on syntax error.
 fn format_stylesheet(input: &str, dialect: Dialect) -> String {
-    let opts: Options = vscode_tidy_options();
+    let opts: &'static Options = vscode_tidy_options_ref();
     tidy::format(
         input,
         Language::Css(dialect),
-        &opts,
+        opts,
         None,
-        &mut |req: Request<'_>| format_markup_embedded(req, &opts),
+        &mut |req: Request<'_>| format_markup_embedded(req, opts),
     )
     .unwrap_or_else(|_: tidy::Error| input.to_string())
 }

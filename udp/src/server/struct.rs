@@ -44,4 +44,9 @@ pub(crate) struct ServerData {
 /// It allows multiple parts of the application to safely share and modify the server's
 /// configuration and state across different threads and asynchronous tasks.
 #[derive(Clone)]
-pub struct Server(pub(super) ArcRwLock<ServerData>);
+pub struct Server(
+    /// Shared server configuration and hook storage.
+    pub(super) ArcRwLock<ServerData>,
+    /// Monotonic version counter bumped on configuration or hook updates.
+    pub(super) Arc<AtomicU64>,
+);

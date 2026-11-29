@@ -12,10 +12,13 @@ pub use {r#async::*, common::*, sync::*};
 
 use std::{
     any::Any,
-    panic::AssertUnwindSafe,
-    panic::catch_unwind,
-    panic::{PanicHookInfo, set_hook},
-    sync::Arc,
+    borrow::Cow,
+    future::Future,
+    mem::ManuallyDrop,
+    panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind, resume_unwind, set_hook},
+    pin::Pin,
+    sync::{Arc, Once},
+    task::{Context, Poll},
 };
 
-use tokio::task::JoinError;
+use tokio::{spawn, task::JoinError};

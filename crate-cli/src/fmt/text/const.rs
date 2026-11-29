@@ -15,3 +15,6 @@ pub(crate) const PRETTIER_TAB_WIDTH: usize = 2;
 
 /// Standard Prettier print width default (`80` columns).
 pub(crate) const PRETTIER_PRINT_WIDTH: usize = 80;
+
+/// Pre-built 32-space block used to append space runs in bulk.
+pub(crate) const TEXT_SPACES_CHUNK: &str = "                                ";

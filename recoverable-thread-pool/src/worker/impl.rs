@@ -13,13 +13,18 @@ impl Worker {
     ///
     /// - `Option<Worker>` - The new worker instance.
     pub fn new(id: usize, receiver: Arc<Mutex<Receiver<ThreadPoolJob>>>) -> Option<Worker> {
-        spawn(|| {
-            let _: thread::Result<()> = recoverable_spawn(move || {
+        spawn(move || {
+            let _: SyncSpawnResult = recoverable_spawn(move || {
                 loop {
-                    if let Ok(receiver_lock) = receiver.lock()
-                        && let Ok(job) = receiver_lock.recv()
-                    {
-                        let _: thread::Result<()> = recoverable_spawn(job);
+                    let job_res: Result<ThreadPoolJob, RecvError> = match receiver.lock() {
+                        Ok(receiver_lock) => receiver_lock.recv(),
+                        Err(poisoned) => poisoned.into_inner().recv(),
+                    };
+                    match job_res {
+                        Ok(job) => {
+                            let _: SyncSpawnResult = run_function(job);
+                        }
+                        Err(_) => break,
                     }
                 }
             });

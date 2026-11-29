@@ -1,3 +1,5 @@
+use super::*;
+
 /// An empty string slice.
 ///
 /// Used as a default value for various string fields.
@@ -19,4 +21,8 @@ pub const DEFAULT_BUFFER_SIZE: usize = 512_000;
 pub const DEFAULT_TIMEOUT: u64 = u64::MAX;
 
 /// The wildcard address every UDP socket binds to before connecting.
-pub(crate) const UDP_BIND_ADDR: &str = "0.0.0.0:0";
+pub(crate) const UDP_BIND_ADDR: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+
+/// Upper bound matching the maximum possible IPv4/IPv6 standard UDP datagram payload size.
+pub(crate) const UDP_MAX_DATAGRAM_SIZE: usize = 65_536;

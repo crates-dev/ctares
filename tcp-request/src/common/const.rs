@@ -15,3 +15,9 @@ pub const DEFAULT_BUFFER_SIZE: usize = 512_000;
 
 /// Default timeout value (maximum possible u64 value).
 pub const DEFAULT_TIMEOUT: u64 = u64::MAX;
+
+/// Maximum stack buffer size used to coalesce small TCP writes into one syscall.
+pub(crate) const TCP_WRITE_STACK_BUF_SIZE: usize = 4096;
+
+/// Upper bound on the thread-local TCP read scratch buffer size per `read()` call.
+pub(crate) const TCP_READ_CHUNK_CAP: usize = 65_536;

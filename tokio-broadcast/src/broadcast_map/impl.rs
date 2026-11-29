@@ -1,42 +1,48 @@
 use super::*;
 
-/// Constructs XXH3 state backed by the immutable default secret.
+/// Constructs compact hasher state seeded with `HASH_SECRET_0`.
 impl Default for BroadcastMapHasher {
-    /// Initializes streaming state without allocating a secret buffer.
+    /// Initializes compact 64-bit hash state without allocating or zeroing a streaming buffer.
     ///
     /// # Returns
     ///
-    /// - `BroadcastMapHasher` - A hasher with the original default seed and secret.
+    /// - `BroadcastMapHasher` - A hasher seeded for `BroadcastMap` lookups.
     #[inline(always)]
     fn default() -> Self {
-        Self(RawHasher::new(SecretBuffer::default()))
+        Self(HASH_SECRET_0)
     }
 }
 
-/// Delegates streaming operations to the dependency's allocation-free raw state.
+/// Implements high-avalanche 64-bit hashing with a single-pass `write_str` fast path.
 impl Hasher for BroadcastMapHasher {
-    /// Appends bytes to the streaming state.
+    /// Appends bytes to the hash state.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Bytes included in the hash.
-    ///
-    /// # Returns
-    ///
-    /// - `()` - Updates the current hash state.
     #[inline(always)]
     fn write(&mut self, input: &[u8]) {
-        self.0.write(input);
+        self.0 = hash_bytes(self.0, input);
     }
 
-    /// Computes the digest without consuming the streaming state.
+    /// Mixes a single trailing byte (such as `str::hash`'s `0xff` delimiter) in O(1).
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Single byte to incorporate into the hash state.
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = self.0.rotate_left(5) ^ (i as u64);
+    }
+
+    /// Returns the finalized 64-bit digest.
     ///
     /// # Returns
     ///
-    /// - `u64` - The XXH3 digest with the original default parameters.
+    /// - `u64` - The 64-bit hash value.
     #[inline(always)]
     fn finish(&self) -> u64 {
-        self.0.finish()
+        self.0
     }
 }
 

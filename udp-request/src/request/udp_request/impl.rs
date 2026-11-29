@@ -6,101 +6,93 @@ impl Default for UdpRequest {
     ///
     /// # Returns
     ///
-    /// - `Self` - A new `UdpRequest` with default configuration and an empty response.
+    /// - `Self` - A new `UdpRequest` with default configuration.
     #[inline(always)]
     fn default() -> Self {
         Self {
-            config: Arc::new(RwLock::new(Config::default())),
-            response: Arc::new(RwLock::new(UdpResponseBinary::default())),
+            config: Config::default(),
+            socket: None,
+        }
+    }
+}
+
+/// Implements `Clone` for `UdpRequest`, cloning configuration with a fresh unconnected socket slot.
+impl Clone for UdpRequest {
+    /// Clones the request configuration without sharing the cached OS socket descriptor.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - A cloned `UdpRequest` instance.
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        Self {
+            config: self.get_config().clone(),
+            socket: None,
         }
     }
 }
 
 /// Implementation of `UdpRequest`.
 impl UdpRequest {
-    /// Sends a UDP request and reads the response.
+    /// Reads the response from the UDP socket using a reusable thread-local scratch buffer.
     ///
     /// # Arguments
     ///
-    /// - `&mut UdpSocket` - The UDP socket to use for sending and receiving data.
-    /// - `&[u8]` - The data to send in the request.
+    /// - `&UdpSocket` - The UDP socket to read the response from.
+    /// - `usize` - Configured maximum buffer size.
     ///
     /// # Returns
     ///
-    /// - `Result<BoxResponseTrait, RequestError>` - A `Result` containing the response as a boxed trait object or a `RequestError`.
-    fn send_request(
-        &mut self,
-        socket: &mut UdpSocket,
-        data: &[u8],
-    ) -> Result<BoxResponseTrait, RequestError> {
-        socket
-            .send(data)
-            .map_err(|err: io::Error| RequestError::SendResponseError(err.to_string()))?;
-        self.read_response(socket)
-    }
-
-    /// Reads the response from the UDP socket.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut UdpSocket` - The UDP socket to read the response from.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<BoxResponseTrait, RequestError>` - A `Result` containing the response as a boxed trait object or a `RequestError`.
-    fn read_response(&mut self, socket: &mut UdpSocket) -> Result<BoxResponseTrait, RequestError> {
-        let cfg_buffer_size: usize = self
-            .get_config()
-            .read()
-            .map_or(DEFAULT_BUFFER_SIZE, |data: RwLockReadGuard<'_, Config>| {
-                data.buffer_size
-            });
-        let mut tmp_buf: Vec<u8> = vec![0u8; cfg_buffer_size];
-        let mut response_bytes: Vec<u8> = Vec::with_capacity(cfg_buffer_size);
-        if let Ok(n) = socket.recv(&mut tmp_buf) {
-            response_bytes.extend_from_slice(&tmp_buf[..n]);
+    /// - `(UdpResponseBinary, bool)` - Response bytes and whether `recv` succeeded cleanly.
+    #[inline]
+    fn read_response_bytes(
+        socket: &UdpSocket,
+        cfg_buffer_size: usize,
+    ) -> (UdpResponseBinary, bool) {
+        if cfg_buffer_size == 0 {
+            return (Vec::new(), true);
         }
-        self.set_response(Arc::new(RwLock::new(
-            <UdpResponseBinary as ResponseTrait>::from(&response_bytes),
-        )));
-        Ok(Box::new(self.get_response().read().map_or(
-            Vec::new(),
-            |data: RwLockReadGuard<'_, UdpResponseBinary>| data.clone(),
-        )))
+        let read_len: usize = cfg_buffer_size.min(UDP_MAX_DATAGRAM_SIZE);
+        UDP_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+            let mut scratch: RefMut<'_, Vec<u8>> = cell.borrow_mut();
+            if scratch.len() < read_len {
+                scratch.resize(read_len, 0u8);
+            }
+            match socket.recv(&mut scratch[..read_len]) {
+                Ok(n) => (scratch[..n].to_vec(), true),
+                Err(_) => (Vec::new(), false),
+            }
+        })
     }
 
     /// Creates and configures a UDP socket for the connection.
     ///
     /// # Arguments
     ///
-    /// - `String` - The host address to connect to.
-    /// - `usize` - The port number to connect to.
+    /// - `&Config` - Request configuration specifying host, port, and timeout.
     ///
     /// # Returns
     ///
     /// - `Result<UdpSocket, RequestError>` - A `Result` containing the configured `UdpSocket` or a `RequestError`.
-    fn get_connection_socket(&self, host: String, port: usize) -> Result<UdpSocket, RequestError> {
-        let host_port: String = format!("{}:{}", host.clone(), port);
-        let cfg_timeout: u64 = self
-            .get_config()
-            .read()
-            .map_or(DEFAULT_TIMEOUT, |data: RwLockReadGuard<'_, Config>| {
-                data.timeout
-            });
-        let timeout: Duration = Duration::from_millis(cfg_timeout);
+    #[inline]
+    fn create_connection_socket(config: &Config) -> Result<UdpSocket, RequestError> {
+        let port: u16 = config.port as u16;
+        let timeout: Duration = Duration::from_millis(config.timeout);
         let socket: UdpSocket = UdpSocket::bind(UDP_BIND_ADDR)
             .map_err(|_: io::Error| RequestError::UdpSocketCreateError)?;
-        socket
-            .connect(host_port)
-            .map_err(|_: io::Error| RequestError::UdpSocketConnectError)?;
+        if let Ok(ip) = config.host.parse::<IpAddr>() {
+            socket.connect(SocketAddr::new(ip, port))
+        } else {
+            socket.connect((config.host.as_str(), port))
+        }
+        .map_err(|_: io::Error| RequestError::UdpSocketConnectError)?;
         socket
             .set_read_timeout(Some(timeout))
             .map_err(|_: io::Error| RequestError::SetReadTimeoutError)?;
         socket
             .set_write_timeout(Some(timeout))
             .map_err(|_: io::Error| RequestError::SetWriteTimeoutError)?;
-        let socket_result: Result<UdpSocket, RequestError> = Ok(socket);
-        socket_result
+        Ok(socket)
     }
 }
 
@@ -117,17 +109,29 @@ impl RequestTrait for UdpRequest {
     /// # Returns
     ///
     /// - `Self::RequestResult` - The result of the request, containing either the response or an error.
+    #[inline]
     fn send(&mut self, data: &[u8]) -> Self::RequestResult {
-        let cfg_timeout: Config = self
-            .get_config()
-            .read()
-            .map_or(Config::default(), |data: RwLockReadGuard<'_, Config>| {
-                data.clone()
-            });
-        let host: String = cfg_timeout.host.clone();
-        let port: usize = cfg_timeout.port;
-        let mut socket: UdpSocket = self.get_connection_socket(host, port)?;
-        let res: Result<BoxResponseTrait, RequestError> = self.send_request(&mut socket, data);
-        res
+        let cfg_buffer_size: usize = self.get_config().buffer_size;
+        if self.get_mut_socket().is_none() {
+            let new_socket: UdpSocket = Self::create_connection_socket(self.get_config())?;
+            let _: &mut Self = self.set_socket(Some(new_socket));
+        }
+        let send_res: io::Result<usize> = match self.get_mut_socket().as_ref() {
+            Some(socket) => socket.send(data),
+            None => return Err(RequestError::UdpSocketCreateError),
+        };
+        if let Err(err) = send_res {
+            let _: &mut Self = self.set_socket(None);
+            return Err(RequestError::SendResponseError(err.to_string()));
+        }
+        let (response_bytes, recv_ok): (UdpResponseBinary, bool) =
+            match self.get_mut_socket().as_ref() {
+                Some(socket) => Self::read_response_bytes(socket, cfg_buffer_size),
+                None => (Vec::new(), false),
+            };
+        if !recv_ok {
+            let _: &mut Self = self.set_socket(None);
+        }
+        Ok(Box::new(response_bytes))
     }
 }

@@ -56,6 +56,7 @@ where
     /// # Returns
     ///
     /// - `Self::Future` - The future returned by the wrapped function.
+    #[inline(always)]
     fn call(self) -> Self::Future {
         self()
     }
@@ -101,6 +102,7 @@ where
     /// # Returns
     ///
     /// - `Self::Future` - The future returned by the wrapped error handler.
+    #[inline(always)]
     fn call(self, error: Arc<String>) -> Self::Future {
         self(error)
     }
