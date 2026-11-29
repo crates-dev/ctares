@@ -8,9 +8,12 @@ impl IpCidrSet {
         Self {
             v4_ranges: Vec::new(),
             v4_buckets: None,
+            v4_sub_buckets: Vec::new(),
             v4_any: false,
             v6_ranges: Vec::new(),
             v6_buckets: None,
+            v6_sub_meta: Vec::new(),
+            v6_sub_buckets: Vec::new(),
             v6_any: false,
         }
     }
@@ -32,7 +35,12 @@ impl IpCidrSet {
     /// - `&[IpCidr]` - CIDR blocks to include in the set.
     #[inline(always)]
     pub fn from_cidrs(cidrs: &[IpCidr]) -> Self {
-        let mut builder: IpCidrSetBuilder = IpCidrSetBuilder::new();
+        let (v4_cap, v6_cap): (usize, usize) = match cidrs.first() {
+            Some(IpCidr::V4(_)) => (cidrs.len(), 0),
+            Some(IpCidr::V6(_)) => (0, cidrs.len()),
+            None => (0, 0),
+        };
+        let mut builder: IpCidrSetBuilder = IpCidrSetBuilder::with_capacities(v4_cap, v6_cap);
         for cidr in cidrs {
             builder.insert(*cidr);
         }
@@ -85,10 +93,6 @@ impl IpCidrSet {
 
     /// Returns the coalesced IPv4 interval slice.
     ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
-    ///
     /// # Returns
     ///
     /// - `&[(u32, u32)]` - Sorted, disjoint IPv4 intervals.
@@ -99,10 +103,6 @@ impl IpCidrSet {
 
     /// Returns the optional IPv4 `/8` radix bucket directory.
     ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
-    ///
     /// # Returns
     ///
     /// - `Option<&[u64; RADIX_BUCKET_COUNT]>` - Optional fixed 256-entry bucket array.
@@ -111,11 +111,17 @@ impl IpCidrSet {
         self.v4_buckets.as_deref()
     }
 
+    /// Returns the adaptive IPv4 L2 sub-bucket storage slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u64]` - Packed L2 IPv4 sub-table entries.
+    #[inline(always)]
+    pub(crate) fn get_v4_sub_buckets(&self) -> &[u64] {
+        &self.v4_sub_buckets
+    }
+
     /// Returns whether all IPv4 addresses are covered.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
     ///
     /// # Returns
     ///
@@ -127,10 +133,6 @@ impl IpCidrSet {
 
     /// Returns the coalesced IPv6 interval slice.
     ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
-    ///
     /// # Returns
     ///
     /// - `&[(u128, u128)]` - Sorted, disjoint IPv6 intervals.
@@ -141,10 +143,6 @@ impl IpCidrSet {
 
     /// Returns the optional IPv6 `/8` radix bucket directory.
     ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
-    ///
     /// # Returns
     ///
     /// - `Option<&[u64; RADIX_BUCKET_COUNT]>` - Optional fixed 256-entry bucket array.
@@ -153,11 +151,27 @@ impl IpCidrSet {
         self.v6_buckets.as_deref()
     }
 
+    /// Returns the common-prefix IPv6 sub-table descriptor slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&[V6SubTableMeta]` - Descriptor tuples for promoted IPv6 `/8` buckets.
+    #[inline(always)]
+    pub(crate) fn get_v6_sub_meta(&self) -> &[V6SubTableMeta] {
+        &self.v6_sub_meta
+    }
+
+    /// Returns the adaptive IPv6 L2 sub-bucket storage slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u64]` - Packed L2 IPv6 sub-table entries.
+    #[inline(always)]
+    pub(crate) fn get_v6_sub_buckets(&self) -> &[u64] {
+        &self.v6_sub_buckets
+    }
+
     /// Returns whether all IPv6 addresses are covered.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
     ///
     /// # Returns
     ///
@@ -169,10 +183,6 @@ impl IpCidrSet {
 
     /// Returns `true` if this set contains neither IPv4 nor IPv6 ranges.
     ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
-    ///
     /// # Returns
     ///
     /// - `bool` - `true` when the set is empty.
@@ -182,10 +192,6 @@ impl IpCidrSet {
     }
 
     /// Returns the total number of coalesced IPv4 and IPv6 ranges in the set.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
     ///
     /// # Returns
     ///
@@ -197,10 +203,6 @@ impl IpCidrSet {
 
     /// Returns the number of coalesced disjoint IPv4 ranges in the set.
     ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
-    ///
     /// # Returns
     ///
     /// - `usize` - Count of coalesced IPv4 ranges.
@@ -210,10 +212,6 @@ impl IpCidrSet {
     }
 
     /// Returns the number of coalesced disjoint IPv6 ranges in the set.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The CIDR set.
     ///
     /// # Returns
     ///
@@ -227,7 +225,6 @@ impl IpCidrSet {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The CIDR set.
     /// - `IpAddr` - The IP address to test.
     ///
     /// # Returns
@@ -245,7 +242,6 @@ impl IpCidrSet {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The CIDR set.
     /// - `IpAddr` - The IP address to test.
     ///
     /// # Returns
@@ -271,7 +267,6 @@ impl IpCidrSet {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The CIDR set.
     /// - `Ipv4Addr` - The IPv4 address to test.
     ///
     /// # Returns
@@ -286,7 +281,6 @@ impl IpCidrSet {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The CIDR set.
     /// - `u32` - The host-order IPv4 address.
     ///
     /// # Returns
@@ -301,23 +295,42 @@ impl IpCidrSet {
             return false;
         };
         let bucket_idx: usize = (ip >> IPV4_FIRST_OCTET_SHIFT) as usize;
-        let entry: u64 = buckets[bucket_idx];
+        let mut entry: u64 = buckets[bucket_idx];
+        if (entry & BUCKET_SUBTABLE_FLAG) != 0 {
+            if entry == BUCKET_FULL {
+                return true;
+            }
+            let sub_shift: u32 = ((entry >> SUBTABLE_SHIFT_POS) & SUBTABLE_SHIFT_MASK) as u32;
+            let sub_mask: usize = ((entry >> SUBTABLE_MASK_POS) & SUBTABLE_MASK_BITS) as usize;
+            let table_offset: usize = (entry & BUCKET_LO_MASK) as usize;
+            let sub_idx: usize = ((ip >> sub_shift) as usize) & sub_mask;
+            entry = unsafe {
+                *self
+                    .get_v4_sub_buckets()
+                    .get_unchecked(table_offset + sub_idx)
+            };
+        }
         if entry == BUCKET_EMPTY {
             return false;
         }
         if entry == BUCKET_FULL {
             return true;
         }
+        if (entry & BUCKET_INLINE_FLAG) != 0 {
+            let host: u32 = ip & IPV4_BUCKET_HOST_MASK;
+            let lo_24: u32 = (entry as u32) & IPV4_BUCKET_HOST_MASK;
+            let hi_24: u32 = ((entry >> IPV4_INLINE_HI_SHIFT) as u32) & IPV4_BUCKET_HOST_MASK;
+            return host >= lo_24 && host <= hi_24;
+        }
         let lo: usize = (entry & BUCKET_LO_MASK) as usize;
         let hi: usize = (entry >> BUCKET_HI_SHIFT) as usize;
-        Self::search_v4_slice(&self.get_v4_ranges()[lo..hi], ip)
+        Self::search_v4_slice(unsafe { self.get_v4_ranges().get_unchecked(lo..hi) }, ip)
     }
 
     /// Checks whether an entire `Ipv4Cidr` block is completely covered by this set.
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The CIDR set.
     /// - `Ipv4Cidr` - The candidate IPv4 CIDR block.
     ///
     /// # Returns
@@ -328,22 +341,63 @@ impl IpCidrSet {
         if self.get_v4_any() {
             return true;
         }
-        let ranges: &[(u32, u32)] = self.get_v4_ranges();
-        if ranges.is_empty() {
+        let Some(buckets) = self.get_v4_buckets() else {
             return false;
-        }
+        };
         let start: u32 = cidr.get_network_u32();
         let end: u32 = cidr.get_last_u32();
-        let idx: usize = Self::lower_bound_v4(ranges, start);
-        let (r_start, r_end): (u32, u32) = ranges[idx];
-        start >= r_start && end <= r_end
+        let bucket_idx: usize = (start >> IPV4_FIRST_OCTET_SHIFT) as usize;
+        let mut entry: u64 = buckets[bucket_idx];
+        let mut active_shift: u32 = IPV4_FIRST_OCTET_SHIFT;
+        if (entry & BUCKET_SUBTABLE_FLAG) != 0 {
+            if entry == BUCKET_FULL {
+                if (start >> IPV4_FIRST_OCTET_SHIFT) == (end >> IPV4_FIRST_OCTET_SHIFT) {
+                    return true;
+                }
+                return Self::contains_v4_range_in_slice(self.get_v4_ranges(), start, end);
+            }
+            let sub_shift: u32 = ((entry >> SUBTABLE_SHIFT_POS) & SUBTABLE_SHIFT_MASK) as u32;
+            let sub_mask: usize = ((entry >> SUBTABLE_MASK_POS) & SUBTABLE_MASK_BITS) as usize;
+            let table_offset: usize = (entry & BUCKET_LO_MASK) as usize;
+            let sub_idx: usize = ((start >> sub_shift) as usize) & sub_mask;
+            entry = unsafe {
+                *self
+                    .get_v4_sub_buckets()
+                    .get_unchecked(table_offset + sub_idx)
+            };
+            active_shift = sub_shift;
+        }
+        if entry == BUCKET_EMPTY {
+            return false;
+        }
+        if entry == BUCKET_FULL {
+            if (start >> active_shift) == (end >> active_shift) {
+                return true;
+            }
+            return Self::contains_v4_range_in_slice(self.get_v4_ranges(), start, end);
+        }
+        if (entry & BUCKET_INLINE_FLAG) != 0 {
+            if (start >> active_shift) == (end >> active_shift) {
+                let lo_24: u32 = (entry as u32) & IPV4_BUCKET_HOST_MASK;
+                let hi_24: u32 = ((entry >> IPV4_INLINE_HI_SHIFT) as u32) & IPV4_BUCKET_HOST_MASK;
+                return (start & IPV4_BUCKET_HOST_MASK) >= lo_24
+                    && (end & IPV4_BUCKET_HOST_MASK) <= hi_24;
+            }
+            return Self::contains_v4_range_in_slice(self.get_v4_ranges(), start, end);
+        }
+        let lo: usize = (entry & BUCKET_LO_MASK) as usize;
+        let hi: usize = (entry >> BUCKET_HI_SHIFT) as usize;
+        Self::contains_v4_range_in_slice(
+            unsafe { self.get_v4_ranges().get_unchecked(lo..hi) },
+            start,
+            end,
+        )
     }
 
     /// Checks whether an `Ipv6Addr` matches any IPv6 CIDR block in the set.
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The CIDR set.
     /// - `Ipv6Addr` - The IPv6 address to test.
     ///
     /// # Returns
@@ -358,7 +412,6 @@ impl IpCidrSet {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The CIDR set.
     /// - `u128` - The host-order IPv6 address.
     ///
     /// # Returns
@@ -373,7 +426,26 @@ impl IpCidrSet {
             return false;
         };
         let bucket_idx: usize = (ip >> IPV6_FIRST_BYTE_SHIFT) as usize;
-        let entry: u64 = buckets[bucket_idx];
+        let mut entry: u64 = buckets[bucket_idx];
+        if (entry & BUCKET_SUBTABLE_FLAG) != 0 {
+            if entry == BUCKET_FULL {
+                return true;
+            }
+            let meta_idx: usize = (entry & BUCKET_LO_MASK) as usize;
+            let (prefix_val, prefix_mask, shift_and_mask, table_offset): (u128, u128, u32, u32) =
+                unsafe { *self.get_v6_sub_meta().get_unchecked(meta_idx) };
+            if (ip & prefix_mask) != prefix_val {
+                return false;
+            }
+            let sub_shift: u32 = shift_and_mask & IPV6_META_SHIFT_MASK;
+            let sub_mask: usize = (shift_and_mask >> IPV6_META_MASK_POS) as usize;
+            let sub_idx: usize = ((ip >> sub_shift) as usize) & sub_mask;
+            entry = unsafe {
+                *self
+                    .get_v6_sub_buckets()
+                    .get_unchecked((table_offset as usize) + sub_idx)
+            };
+        }
         if entry == BUCKET_EMPTY {
             return false;
         }
@@ -382,14 +454,13 @@ impl IpCidrSet {
         }
         let lo: usize = (entry & BUCKET_LO_MASK) as usize;
         let hi: usize = (entry >> BUCKET_HI_SHIFT) as usize;
-        Self::search_v6_slice(&self.get_v6_ranges()[lo..hi], ip)
+        Self::search_v6_slice(unsafe { self.get_v6_ranges().get_unchecked(lo..hi) }, ip)
     }
 
     /// Checks whether an entire `Ipv6Cidr` block is completely covered by this set.
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The CIDR set.
     /// - `Ipv6Cidr` - The candidate IPv6 CIDR block.
     ///
     /// # Returns
@@ -400,22 +471,59 @@ impl IpCidrSet {
         if self.get_v6_any() {
             return true;
         }
-        let ranges: &[(u128, u128)] = self.get_v6_ranges();
-        if ranges.is_empty() {
+        let Some(buckets) = self.get_v6_buckets() else {
             return false;
-        }
+        };
         let start: u128 = cidr.get_network_u128();
         let end: u128 = cidr.get_last_u128();
-        let idx: usize = Self::lower_bound_v6(ranges, start);
-        let (r_start, r_end): (u128, u128) = ranges[idx];
-        start >= r_start && end <= r_end
+        let bucket_idx: usize = (start >> IPV6_FIRST_BYTE_SHIFT) as usize;
+        let mut entry: u64 = buckets[bucket_idx];
+        let mut active_shift: u32 = IPV6_FIRST_BYTE_SHIFT;
+        if (entry & BUCKET_SUBTABLE_FLAG) != 0 {
+            if entry == BUCKET_FULL {
+                if (start >> IPV6_FIRST_BYTE_SHIFT) == (end >> IPV6_FIRST_BYTE_SHIFT) {
+                    return true;
+                }
+                return Self::contains_v6_range_in_slice(self.get_v6_ranges(), start, end);
+            }
+            let meta_idx: usize = (entry & BUCKET_LO_MASK) as usize;
+            let (prefix_val, prefix_mask, shift_and_mask, table_offset): (u128, u128, u32, u32) =
+                unsafe { *self.get_v6_sub_meta().get_unchecked(meta_idx) };
+            if (start & prefix_mask) != prefix_val {
+                return false;
+            }
+            let sub_shift: u32 = shift_and_mask & IPV6_META_SHIFT_MASK;
+            let sub_mask: usize = (shift_and_mask >> IPV6_META_MASK_POS) as usize;
+            let sub_idx: usize = ((start >> sub_shift) as usize) & sub_mask;
+            entry = unsafe {
+                *self
+                    .get_v6_sub_buckets()
+                    .get_unchecked((table_offset as usize) + sub_idx)
+            };
+            active_shift = sub_shift;
+        }
+        if entry == BUCKET_EMPTY {
+            return false;
+        }
+        if entry == BUCKET_FULL {
+            if (start >> active_shift) == (end >> active_shift) {
+                return true;
+            }
+            return Self::contains_v6_range_in_slice(self.get_v6_ranges(), start, end);
+        }
+        let lo: usize = (entry & BUCKET_LO_MASK) as usize;
+        let hi: usize = (entry >> BUCKET_HI_SHIFT) as usize;
+        Self::contains_v6_range_in_slice(
+            unsafe { self.get_v6_ranges().get_unchecked(lo..hi) },
+            start,
+            end,
+        )
     }
 
     /// Checks whether an entire `IpCidr` block is completely covered by this set.
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The CIDR set.
     /// - `IpCidr` - The candidate IPv4 or IPv6 CIDR block.
     ///
     /// # Returns
@@ -427,6 +535,66 @@ impl IpCidrSet {
             IpCidr::V4(v4) => self.contains_v4_cidr(v4),
             IpCidr::V6(v6) => self.contains_v6_cidr(v6),
         }
+    }
+
+    /// Verifies whether a sorted disjoint IPv4 slice contains an interval covering `[start, end]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(u32, u32)]` - Non-empty sorted disjoint IPv4 intervals.
+    /// - `u32` - Query range start.
+    /// - `u32` - Query range inclusive end.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if one interval covers `[start, end]`.
+    #[inline(always)]
+    fn contains_v4_range_in_slice(slice: &[(u32, u32)], start: u32, end: u32) -> bool {
+        let len: usize = slice.len();
+        if len <= LINEAR_SCAN_THRESHOLD {
+            for &(r_start, r_end) in slice {
+                if start < r_start {
+                    return false;
+                }
+                if start <= r_end {
+                    return end <= r_end;
+                }
+            }
+            return false;
+        }
+        let idx: usize = Self::lower_bound_v4(slice, start);
+        let (r_start, r_end): (u32, u32) = unsafe { *slice.get_unchecked(idx) };
+        start >= r_start && end <= r_end
+    }
+
+    /// Verifies whether a sorted disjoint IPv6 slice contains an interval covering `[start, end]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(u128, u128)]` - Non-empty sorted disjoint IPv6 intervals.
+    /// - `u128` - Query range start.
+    /// - `u128` - Query range inclusive end.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if one interval covers `[start, end]`.
+    #[inline(always)]
+    fn contains_v6_range_in_slice(slice: &[(u128, u128)], start: u128, end: u128) -> bool {
+        let len: usize = slice.len();
+        if len <= LINEAR_SCAN_THRESHOLD {
+            for &(r_start, r_end) in slice {
+                if start < r_start {
+                    return false;
+                }
+                if start <= r_end {
+                    return end <= r_end;
+                }
+            }
+            return false;
+        }
+        let idx: usize = Self::lower_bound_v6(slice, start);
+        let (r_start, r_end): (u128, u128) = unsafe { *slice.get_unchecked(idx) };
+        start >= r_start && end <= r_end
     }
 
     /// Performs branchless binary search locating the greatest index with `slice[idx].0 <= ip`.
@@ -446,9 +614,8 @@ impl IpCidrSet {
         while size > 1 {
             let half: usize = size >> 1;
             let mid: usize = base + half;
-            if slice[mid].0 <= ip {
-                base = mid;
-            }
+            let mid_start: u32 = unsafe { slice.get_unchecked(mid).0 };
+            base = if mid_start <= ip { mid } else { base };
             size -= half;
         }
         base
@@ -471,9 +638,8 @@ impl IpCidrSet {
         while size > 1 {
             let half: usize = size >> 1;
             let mid: usize = base + half;
-            if slice[mid].0 <= ip {
-                base = mid;
-            }
+            let mid_start: u128 = unsafe { slice.get_unchecked(mid).0 };
+            base = if mid_start <= ip { mid } else { base };
             size -= half;
         }
         base
@@ -483,7 +649,7 @@ impl IpCidrSet {
     ///
     /// # Arguments
     ///
-    /// - `&[(u32, u32)]` - Disjoint sorted `[start, end]` intervals.
+    /// - `&[(u32, u32)]` - Non-empty disjoint sorted `[start, end]` intervals.
     /// - `u32` - Host-order IPv4 address to find.
     ///
     /// # Returns
@@ -492,9 +658,6 @@ impl IpCidrSet {
     #[inline(always)]
     pub(crate) fn search_v4_slice(slice: &[(u32, u32)], ip: u32) -> bool {
         let len: usize = slice.len();
-        if len == 0 {
-            return false;
-        }
         if len <= LINEAR_SCAN_THRESHOLD {
             for &(start, end) in slice {
                 if ip < start {
@@ -507,7 +670,7 @@ impl IpCidrSet {
             return false;
         }
         let base: usize = Self::lower_bound_v4(slice, ip);
-        let (start, end): (u32, u32) = slice[base];
+        let (start, end): (u32, u32) = unsafe { *slice.get_unchecked(base) };
         ip >= start && ip <= end
     }
 
@@ -515,7 +678,7 @@ impl IpCidrSet {
     ///
     /// # Arguments
     ///
-    /// - `&[(u128, u128)]` - Disjoint sorted `[start, end]` intervals.
+    /// - `&[(u128, u128)]` - Non-empty disjoint sorted `[start, end]` intervals.
     /// - `u128` - Host-order IPv6 address to find.
     ///
     /// # Returns
@@ -524,8 +687,9 @@ impl IpCidrSet {
     #[inline(always)]
     pub(crate) fn search_v6_slice(slice: &[(u128, u128)], ip: u128) -> bool {
         let len: usize = slice.len();
-        if len == 0 {
-            return false;
+        if len == 1 {
+            let (start, end): (u128, u128) = unsafe { *slice.get_unchecked(0) };
+            return ip >= start && ip <= end;
         }
         if len <= LINEAR_SCAN_THRESHOLD {
             for &(start, end) in slice {
@@ -539,11 +703,11 @@ impl IpCidrSet {
             return false;
         }
         let base: usize = Self::lower_bound_v6(slice, ip);
-        let (start, end): (u128, u128) = slice[base];
+        let (start, end): (u128, u128) = unsafe { *slice.get_unchecked(base) };
         ip >= start && ip <= end
     }
 
-    /// Sorts and coalesces overlapping or adjacent IPv4 intervals.
+    /// Sorts and coalesces overlapping or adjacent IPv4 intervals in place.
     ///
     /// # Arguments
     ///
@@ -553,29 +717,35 @@ impl IpCidrSet {
     ///
     /// - `Vec<(u32, u32)>` - Strictly disjoint sorted intervals.
     pub(crate) fn coalesce_v4(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-        if raw.is_empty() {
+        let len: usize = raw.len();
+        if len <= 1 {
             return raw;
         }
-        raw.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
+        raw.sort_unstable_by_key(|range: &(u32, u32)| range.0);
+        let mut write: usize = 0;
         let mut cur_start: u32 = raw[0].0;
         let mut cur_end: u32 = raw[0].1;
-        for &(start, end) in &raw[1..] {
+        let mut read: usize = 1;
+        while read < len {
+            let (start, end): (u32, u32) = raw[read];
             if start <= cur_end.saturating_add(1) {
                 if end > cur_end {
                     cur_end = end;
                 }
             } else {
-                merged.push((cur_start, cur_end));
+                raw[write] = (cur_start, cur_end);
+                write += 1;
                 cur_start = start;
                 cur_end = end;
             }
+            read += 1;
         }
-        merged.push((cur_start, cur_end));
-        merged
+        raw[write] = (cur_start, cur_end);
+        raw.truncate(write + 1);
+        raw
     }
 
-    /// Sorts and coalesces overlapping or adjacent IPv6 intervals.
+    /// Sorts and coalesces overlapping or adjacent IPv6 intervals in place.
     ///
     /// # Arguments
     ///
@@ -585,29 +755,57 @@ impl IpCidrSet {
     ///
     /// - `Vec<(u128, u128)>` - Strictly disjoint sorted intervals.
     pub(crate) fn coalesce_v6(mut raw: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
-        if raw.is_empty() {
+        let len: usize = raw.len();
+        if len <= 1 {
             return raw;
         }
-        raw.sort_unstable();
-        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(raw.len());
+        raw.sort_unstable_by_key(|range: &(u128, u128)| range.0);
+        let mut write: usize = 0;
         let mut cur_start: u128 = raw[0].0;
         let mut cur_end: u128 = raw[0].1;
-        for &(start, end) in &raw[1..] {
+        let mut read: usize = 1;
+        while read < len {
+            let (start, end): (u128, u128) = raw[read];
             if start <= cur_end.saturating_add(1) {
                 if end > cur_end {
                     cur_end = end;
                 }
             } else {
-                merged.push((cur_start, cur_end));
+                raw[write] = (cur_start, cur_end);
+                write += 1;
                 cur_start = start;
                 cur_end = end;
             }
+            read += 1;
         }
-        merged.push((cur_start, cur_end));
-        merged
+        raw[write] = (cur_start, cur_end);
+        raw.truncate(write + 1);
+        raw
     }
 
-    /// Builds the 256-entry `/8` radix bucket directory for coalesced IPv4 ranges in O(N + 256).
+    /// Selects the adaptive L2 sub-table stride bit width for an IPv4 `/8` bucket.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of disjoint intervals intersecting the `/8` bucket.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Stride width (`0` when no sub-table is needed).
+    #[inline(always)]
+    fn v4_subtable_bits(count: usize) -> u32 {
+        if count <= SUBTABLE_MIN_RANGES {
+            0
+        } else if count >= SUBTABLE_LARGE_RANGES {
+            SUBTABLE_LARGE_BITS_V4
+        } else if count >= SUBTABLE_MEDIUM_RANGES {
+            SUBTABLE_MEDIUM_BITS
+        } else {
+            SUBTABLE_SMALL_BITS
+        }
+    }
+
+    /// Builds the 256-entry `/8` directory and adaptive L2 sub-tables for coalesced IPv4 ranges.
     ///
     /// # Arguments
     ///
@@ -615,17 +813,16 @@ impl IpCidrSet {
     ///
     /// # Returns
     ///
-    /// - `Option<Box<[u64; RADIX_BUCKET_COUNT]>>` - 256-entry bucket array (`None` if empty).
-    pub(crate) fn build_v4_buckets(
-        ranges: &[(u32, u32)],
-    ) -> Option<Box<[u64; RADIX_BUCKET_COUNT]>> {
+    /// - `V4RadixIndex` - L1 directory and L2 sub-tables.
+    pub(crate) fn build_v4_index(ranges: &[(u32, u32)]) -> V4RadixIndex {
         let len: usize = ranges.len();
         if len == 0 {
-            return None;
+            return (None, Vec::new());
         }
-        let mut buckets: Box<[u64; RADIX_BUCKET_COUNT]> =
-            Box::new([BUCKET_EMPTY; RADIX_BUCKET_COUNT]);
+        let mut spans: [(usize, usize); RADIX_BUCKET_COUNT] = [(0, 0); RADIX_BUCKET_COUNT];
+        let mut total_sub_slots: usize = 0;
         let mut lo: usize = 0;
+        let mut hi: usize = 0;
         let mut b: usize = 0;
         while b < RADIX_BUCKET_COUNT {
             let b_start: u32 = (b as u32) << IPV4_FIRST_OCTET_SHIFT;
@@ -633,23 +830,128 @@ impl IpCidrSet {
             while lo < len && ranges[lo].1 < b_start {
                 lo += 1;
             }
-            let mut hi: usize = lo;
+            if hi < lo {
+                hi = lo;
+            }
             while hi < len && ranges[hi].0 <= b_end {
                 hi += 1;
             }
-            if lo < hi {
-                if hi == lo + 1 && ranges[lo].0 <= b_start && ranges[lo].1 >= b_end {
-                    buckets[b] = BUCKET_FULL;
-                } else {
-                    buckets[b] = ((hi as u64) << BUCKET_HI_SHIFT) | (lo as u64);
-                }
+            spans[b] = (lo, hi);
+            let k: u32 = Self::v4_subtable_bits(hi - lo);
+            if k > 0 {
+                total_sub_slots += 1usize << k;
             }
             b += 1;
         }
-        Some(buckets)
+        let mut buckets: Box<[u64; RADIX_BUCKET_COUNT]> =
+            Box::new([BUCKET_EMPTY; RADIX_BUCKET_COUNT]);
+        let mut sub_buckets: Vec<u64> = vec![BUCKET_EMPTY; total_sub_slots];
+        let mut write_offset: usize = 0;
+        let mut idx: usize = 0;
+        while idx < RADIX_BUCKET_COUNT {
+            let (b_lo, b_hi): (usize, usize) = spans[idx];
+            if b_lo < b_hi {
+                let b_start: u32 = (idx as u32) << IPV4_FIRST_OCTET_SHIFT;
+                let b_end: u32 = b_start | IPV4_BUCKET_HOST_MASK;
+                let count: usize = b_hi - b_lo;
+                if count == 1 {
+                    let (r_start, r_end): (u32, u32) = ranges[b_lo];
+                    if r_start <= b_start && r_end >= b_end {
+                        buckets[idx] = BUCKET_FULL;
+                    } else {
+                        let c_lo: u64 = (r_start.max(b_start) & IPV4_BUCKET_HOST_MASK) as u64;
+                        let c_hi: u64 = (r_end.min(b_end) & IPV4_BUCKET_HOST_MASK) as u64;
+                        buckets[idx] = BUCKET_INLINE_FLAG | (c_hi << IPV4_INLINE_HI_SHIFT) | c_lo;
+                    }
+                } else {
+                    let k: u32 = Self::v4_subtable_bits(count);
+                    if k == 0 {
+                        buckets[idx] = ((b_hi as u64) << BUCKET_HI_SHIFT) | (b_lo as u64);
+                    } else {
+                        let table_len: usize = 1usize << k;
+                        let sub_shift: u32 = IPV4_FIRST_OCTET_SHIFT - k;
+                        let sub_host_mask: u32 = (1u32 << sub_shift) - 1;
+                        let table_offset: usize = write_offset;
+                        write_offset += table_len;
+                        let sub_slice: &mut [u64] =
+                            &mut sub_buckets[table_offset..table_offset + table_len];
+                        let mut sub_lo: usize = b_lo;
+                        let mut sub_hi: usize = b_lo;
+                        let mut s: usize = 0;
+                        while s < table_len {
+                            let s_start: u32 = b_start | ((s as u32) << sub_shift);
+                            let s_end: u32 = s_start | sub_host_mask;
+                            while sub_lo < b_hi
+                                && unsafe { ranges.get_unchecked(sub_lo).1 } < s_start
+                            {
+                                sub_lo += 1;
+                            }
+                            if sub_hi < sub_lo {
+                                sub_hi = sub_lo;
+                            }
+                            while sub_hi < b_hi
+                                && unsafe { ranges.get_unchecked(sub_hi).0 } <= s_end
+                            {
+                                sub_hi += 1;
+                            }
+                            if sub_lo < sub_hi {
+                                let sub_entry: u64 = if sub_hi == sub_lo + 1 {
+                                    let (r_start, r_end): (u32, u32) =
+                                        unsafe { *ranges.get_unchecked(sub_lo) };
+                                    if r_start <= s_start && r_end >= s_end {
+                                        BUCKET_FULL
+                                    } else {
+                                        let c_lo: u64 =
+                                            (r_start.max(s_start) & IPV4_BUCKET_HOST_MASK) as u64;
+                                        let c_hi: u64 =
+                                            (r_end.min(s_end) & IPV4_BUCKET_HOST_MASK) as u64;
+                                        BUCKET_INLINE_FLAG | (c_hi << IPV4_INLINE_HI_SHIFT) | c_lo
+                                    }
+                                } else {
+                                    ((sub_hi as u64) << BUCKET_HI_SHIFT) | (sub_lo as u64)
+                                };
+                                unsafe {
+                                    *sub_slice.get_unchecked_mut(s) = sub_entry;
+                                }
+                            }
+                            s += 1;
+                        }
+                        let sub_mask: u64 = (table_len - 1) as u64;
+                        buckets[idx] = BUCKET_SUBTABLE_FLAG
+                            | ((sub_shift as u64) << SUBTABLE_SHIFT_POS)
+                            | (sub_mask << SUBTABLE_MASK_POS)
+                            | (table_offset as u64);
+                    }
+                }
+            }
+            idx += 1;
+        }
+        (Some(buckets), sub_buckets)
     }
 
-    /// Builds the 256-entry `/8` radix bucket directory for coalesced IPv6 ranges in O(N + 256).
+    /// Selects the adaptive L2 sub-table stride bit width for an IPv6 `/8` bucket.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of disjoint intervals intersecting the `/8` bucket.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Stride width (`0` when no sub-table is needed).
+    #[inline(always)]
+    fn v6_subtable_bits(count: usize) -> u32 {
+        if count <= SUBTABLE_MIN_RANGES {
+            0
+        } else if count >= SUBTABLE_LARGE_RANGES {
+            SUBTABLE_LARGE_BITS_V6
+        } else if count >= SUBTABLE_MEDIUM_RANGES {
+            SUBTABLE_MEDIUM_BITS
+        } else {
+            SUBTABLE_SMALL_BITS
+        }
+    }
+
+    /// Builds the 256-entry `/8` directory and common-prefix L2 sub-tables for coalesced IPv6 ranges.
     ///
     /// # Arguments
     ///
@@ -657,17 +959,18 @@ impl IpCidrSet {
     ///
     /// # Returns
     ///
-    /// - `Option<Box<[u64; RADIX_BUCKET_COUNT]>>` - 256-entry bucket array (`None` if empty).
-    pub(crate) fn build_v6_buckets(
-        ranges: &[(u128, u128)],
-    ) -> Option<Box<[u64; RADIX_BUCKET_COUNT]>> {
+    /// - `V6RadixIndex` - L1 directory, L2 metadata, and L2 tables.
+    pub(crate) fn build_v6_index(ranges: &[(u128, u128)]) -> V6RadixIndex {
         let len: usize = ranges.len();
         if len == 0 {
-            return None;
+            return (None, Vec::new(), Vec::new());
         }
         let mut buckets: Box<[u64; RADIX_BUCKET_COUNT]> =
             Box::new([BUCKET_EMPTY; RADIX_BUCKET_COUNT]);
+        let mut sub_meta: Vec<V6SubTableMeta> = Vec::new();
+        let mut sub_buckets: Vec<u64> = Vec::new();
         let mut lo: usize = 0;
+        let mut hi: usize = 0;
         let mut b: usize = 0;
         while b < RADIX_BUCKET_COUNT {
             let b_start: u128 = (b as u128) << IPV6_FIRST_BYTE_SHIFT;
@@ -675,20 +978,85 @@ impl IpCidrSet {
             while lo < len && ranges[lo].1 < b_start {
                 lo += 1;
             }
-            let mut hi: usize = lo;
+            if hi < lo {
+                hi = lo;
+            }
             while hi < len && ranges[hi].0 <= b_end {
                 hi += 1;
             }
             if lo < hi {
-                if hi == lo + 1 && ranges[lo].0 <= b_start && ranges[lo].1 >= b_end {
+                let count: usize = hi - lo;
+                if count == 1 && ranges[lo].0 <= b_start && ranges[lo].1 >= b_end {
                     buckets[b] = BUCKET_FULL;
                 } else {
-                    buckets[b] = ((hi as u64) << BUCKET_HI_SHIFT) | (lo as u64);
+                    let desired_k: u32 = Self::v6_subtable_bits(count);
+                    if desired_k == 0 {
+                        buckets[b] = ((hi as u64) << BUCKET_HI_SHIFT) | (lo as u64);
+                    } else {
+                        let clamped_lo: u128 = ranges[lo].0.max(b_start);
+                        let clamped_hi: u128 = ranges[hi - 1].1.min(b_end);
+                        let common_bits: u32 = (clamped_lo ^ clamped_hi).leading_zeros();
+                        let remaining_bits: u32 = 128 - common_bits;
+                        let k: u32 = desired_k.min(remaining_bits);
+                        if k == 0 {
+                            buckets[b] = ((hi as u64) << BUCKET_HI_SHIFT) | (lo as u64);
+                        } else {
+                            let prefix_mask: u128 = u128::MAX << remaining_bits;
+                            let prefix_val: u128 = clamped_lo & prefix_mask;
+                            let sub_shift: u32 = remaining_bits - k;
+                            let table_len: usize = 1usize << k;
+                            let sub_host_mask: u128 = if sub_shift == 0 {
+                                0
+                            } else {
+                                (1u128 << sub_shift) - 1
+                            };
+                            let table_offset: usize = sub_buckets.len();
+                            sub_buckets.reserve(table_len);
+                            let mut sub_lo: usize = lo;
+                            let mut sub_hi: usize = lo;
+                            let mut s: usize = 0;
+                            while s < table_len {
+                                let s_start: u128 = prefix_val | ((s as u128) << sub_shift);
+                                let s_end: u128 = s_start | sub_host_mask;
+                                while sub_lo < hi && ranges[sub_lo].1 < s_start {
+                                    sub_lo += 1;
+                                }
+                                if sub_hi < sub_lo {
+                                    sub_hi = sub_lo;
+                                }
+                                while sub_hi < hi && ranges[sub_hi].0 <= s_end {
+                                    sub_hi += 1;
+                                }
+                                let sub_entry: u64 = if sub_lo == sub_hi {
+                                    BUCKET_EMPTY
+                                } else if sub_hi == sub_lo + 1
+                                    && ranges[sub_lo].0 <= s_start
+                                    && ranges[sub_lo].1 >= s_end
+                                {
+                                    BUCKET_FULL
+                                } else {
+                                    ((sub_hi as u64) << BUCKET_HI_SHIFT) | (sub_lo as u64)
+                                };
+                                sub_buckets.push(sub_entry);
+                                s += 1;
+                            }
+                            let meta_idx: usize = sub_meta.len();
+                            let sub_mask: u32 = (table_len - 1) as u32;
+                            let shift_and_mask: u32 = sub_shift | (sub_mask << IPV6_META_MASK_POS);
+                            sub_meta.push((
+                                prefix_val,
+                                prefix_mask,
+                                shift_and_mask,
+                                table_offset as u32,
+                            ));
+                            buckets[b] = BUCKET_SUBTABLE_FLAG | (meta_idx as u64);
+                        }
+                    }
                 }
             }
             b += 1;
         }
-        Some(buckets)
+        (Some(buckets), sub_meta, sub_buckets)
     }
 }
 
@@ -722,11 +1090,25 @@ impl IpCidrSetBuilder {
         }
     }
 
-    /// Returns mutable access to the collected raw IPv4 ranges.
+    /// Creates an `IpCidrSetBuilder` with preallocated raw interval buffers.
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The builder instance.
+    /// - `usize` - Initial IPv4 interval capacity.
+    /// - `usize` - Initial IPv6 interval capacity.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Preallocated builder instance.
+    #[inline(always)]
+    pub(crate) fn with_capacities(v4_cap: usize, v6_cap: usize) -> Self {
+        Self {
+            v4_raw: Vec::with_capacity(v4_cap),
+            v6_raw: Vec::with_capacity(v6_cap),
+        }
+    }
+
+    /// Returns mutable access to the collected raw IPv4 ranges.
     ///
     /// # Returns
     ///
@@ -737,10 +1119,6 @@ impl IpCidrSetBuilder {
     }
 
     /// Returns mutable access to the collected raw IPv6 ranges.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The builder instance.
     ///
     /// # Returns
     ///
@@ -754,7 +1132,6 @@ impl IpCidrSetBuilder {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The builder instance.
     /// - `IpCidr` - The CIDR block to add.
     ///
     /// # Returns
@@ -772,7 +1149,6 @@ impl IpCidrSetBuilder {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The builder instance.
     /// - `Ipv4Cidr` - The IPv4 CIDR block to add.
     ///
     /// # Returns
@@ -790,7 +1166,6 @@ impl IpCidrSetBuilder {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The builder instance.
     /// - `Ipv6Cidr` - The IPv6 CIDR block to add.
     ///
     /// # Returns
@@ -808,7 +1183,6 @@ impl IpCidrSetBuilder {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The builder instance.
     /// - `&str` - The CIDR string to parse and add.
     ///
     /// # Returns
@@ -824,7 +1198,6 @@ impl IpCidrSetBuilder {
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The builder instance.
     /// - `&str` - The CIDR or bare IP string to parse and add.
     ///
     /// # Returns
@@ -838,10 +1211,6 @@ impl IpCidrSetBuilder {
 
     /// Compiles all inserted ranges into a coalesced, radix-indexed `IpCidrSet`.
     ///
-    /// # Arguments
-    ///
-    /// - `Self` - The builder to consume.
-    ///
     /// # Returns
     ///
     /// - `IpCidrSet` - The compiled lookup set.
@@ -850,24 +1219,27 @@ impl IpCidrSetBuilder {
         let raw_v6: Vec<(u128, u128)> = mem::take(self.get_v6_raw_mut());
         let v4_ranges: Vec<(u32, u32)> = IpCidrSet::coalesce_v4(raw_v4);
         let v4_any: bool = v4_ranges.len() == 1 && v4_ranges[0] == (0, u32::MAX);
-        let v4_buckets: Option<Box<[u64; RADIX_BUCKET_COUNT]>> = if v4_any {
-            None
+        let (v4_buckets, v4_sub_buckets): V4RadixIndex = if v4_any {
+            (None, Vec::new())
         } else {
-            IpCidrSet::build_v4_buckets(&v4_ranges)
+            IpCidrSet::build_v4_index(&v4_ranges)
         };
         let v6_ranges: Vec<(u128, u128)> = IpCidrSet::coalesce_v6(raw_v6);
         let v6_any: bool = v6_ranges.len() == 1 && v6_ranges[0] == (0, u128::MAX);
-        let v6_buckets: Option<Box<[u64; RADIX_BUCKET_COUNT]>> = if v6_any {
-            None
+        let (v6_buckets, v6_sub_meta, v6_sub_buckets): V6RadixIndex = if v6_any {
+            (None, Vec::new(), Vec::new())
         } else {
-            IpCidrSet::build_v6_buckets(&v6_ranges)
+            IpCidrSet::build_v6_index(&v6_ranges)
         };
         IpCidrSet {
             v4_ranges,
             v4_buckets,
+            v4_sub_buckets,
             v4_any,
             v6_ranges,
             v6_buckets,
+            v6_sub_meta,
+            v6_sub_buckets,
             v6_any,
         }
     }

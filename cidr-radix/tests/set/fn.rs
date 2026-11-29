@@ -113,3 +113,67 @@ fn test_cidr_set_ipv6_large_oracle_and_from_iter() {
     assert!(from_slice.contains_v4_cidr(Ipv4Cidr::parse("192.168.0.0/23").unwrap()));
     assert!(!from_slice.contains_v4_cidr(Ipv4Cidr::parse("192.168.0.0/22").unwrap()));
 }
+
+#[test]
+fn test_cidr_set_dense_subtables_and_equality() {
+    let mut dense_cidrs: Vec<Ipv4Cidr> = Vec::with_capacity(1024);
+    let mut b_forward: IpCidrSetBuilder = IpCidrSet::builder();
+    let mut i: u32 = 0;
+    while i < 1024 {
+        let o2: u8 = ((i * 17) % 256) as u8;
+        let o3: u8 = ((i * 31) % 256) as u8;
+        let cidr: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(10, o2, o3, 0), 24).unwrap();
+        dense_cidrs.push(cidr);
+        b_forward.insert_v4(cidr);
+        i += 1;
+    }
+    let mut b_reverse: IpCidrSetBuilder = IpCidrSet::builder();
+    for cidr in dense_cidrs.iter().rev() {
+        b_reverse.insert_v4(*cidr);
+    }
+    let set_fwd: IpCidrSet = b_forward.build();
+    let set_rev: IpCidrSet = b_reverse.build();
+    assert_eq!(set_fwd, set_rev);
+    let mut p: u32 = 0;
+    while p < 1024 {
+        let target: Ipv4Addr = Ipv4Addr::new(10, (p % 256) as u8, ((p * 7) % 256) as u8, 42);
+        let expected: bool = dense_cidrs.iter().any(|c: &Ipv4Cidr| c.contains(target));
+        assert_eq!(set_fwd.contains_v4(target), expected);
+        let probe_cidr: Ipv4Cidr = Ipv4Cidr::new(target, 24).unwrap();
+        assert_eq!(set_fwd.contains_v4_cidr(probe_cidr), expected);
+        p += 1;
+    }
+    assert!(!set_fwd.contains_v4_cidr(Ipv4Cidr::parse("10.0.0.0/8").unwrap()));
+    let mut v6_cidrs: Vec<Ipv6Cidr> = Vec::with_capacity(1024);
+    let mut b6: IpCidrSetBuilder = IpCidrSet::builder();
+    let mut k: u32 = 0;
+    while k < 1024 {
+        let hi: u128 = if k.is_multiple_of(2) {
+            0x2001_0000_0000_0000_0000_0000_0000_0000u128
+        } else {
+            0x2a00_0000_0000_0000_0000_0000_0000_0000u128
+        };
+        let mid: u128 = ((k as u128) * 97) & 0xFFFF_FFFF;
+        let cidr: Ipv6Cidr = Ipv6Cidr::new(Ipv6Addr::from(hi | (mid << 80)), 48).unwrap();
+        v6_cidrs.push(cidr);
+        b6.insert_v6(cidr);
+        k += 1;
+    }
+    let set_v6: IpCidrSet = b6.build();
+    let mut q: u32 = 0;
+    while q < 512 {
+        let hi: u128 = if q.is_multiple_of(2) {
+            0x2001_0000_0000_0000_0000_0000_0000_0000u128
+        } else {
+            0x2a00_0000_0000_0000_0000_0000_0000_0000u128
+        };
+        let mid: u128 = ((q as u128) * 97 + (q as u128 % 3)) & 0xFFFF_FFFF;
+        let addr: Ipv6Addr = Ipv6Addr::from(hi | (mid << 80) | 1);
+        let expected: bool = v6_cidrs.iter().any(|c: &Ipv6Cidr| c.contains(addr));
+        assert_eq!(set_v6.contains_v6(addr), expected);
+        let sub_cidr: Ipv6Cidr = Ipv6Cidr::new(addr, 48).unwrap();
+        assert_eq!(set_v6.contains_v6_cidr(sub_cidr), expected);
+        q += 1;
+    }
+    assert!(!set_v6.contains_v6_cidr(Ipv6Cidr::parse("2001::/16").unwrap()));
+}

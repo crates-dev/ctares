@@ -20,3 +20,11 @@ pub struct WebhookEvent {
     /// The hex digest Stripe sent, without the `v1=` prefix.
     pub(crate) signature: String,
 }
+
+/// Thread-local cache holding the precomputed `Hmac<Sha256>` key schedule for the active secret.
+pub(crate) struct WebhookHmacCache {
+    /// Cached webhook signing secret bytes.
+    pub(crate) secret: Vec<u8>,
+    /// Precomputed `Hmac<Sha256>` state ready to clone and stream messages.
+    pub(crate) mac: Option<Hmac<Sha256>>,
+}

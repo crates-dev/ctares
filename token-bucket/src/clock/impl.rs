@@ -54,14 +54,11 @@ impl MonotonicClock {
     /// - `u64` - Elapsed monotonic nanoseconds.
     #[inline(always)]
     pub fn now_ns(&self) -> u64 {
-        let nanos: u128 = Instant::now()
-            .saturating_duration_since(self.get_origin())
-            .as_nanos();
-        if nanos > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            nanos as u64
-        }
+        let elapsed: Duration = Instant::now().saturating_duration_since(self.get_origin());
+        elapsed
+            .as_secs()
+            .saturating_mul(CLOCK_NANOS_PER_SEC)
+            .saturating_add(u64::from(elapsed.subsec_nanos()))
     }
 
     /// Converts an explicit `Instant` into elapsed nanoseconds since this clock's origin.
@@ -76,13 +73,10 @@ impl MonotonicClock {
     /// - `u64` - Elapsed monotonic nanoseconds, saturating at `0` and `u64::MAX`.
     #[inline(always)]
     pub fn elapsed_ns_at(&self, instant: Instant) -> u64 {
-        let nanos: u128 = instant
-            .saturating_duration_since(self.get_origin())
-            .as_nanos();
-        if nanos > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            nanos as u64
-        }
+        let elapsed: Duration = instant.saturating_duration_since(self.get_origin());
+        elapsed
+            .as_secs()
+            .saturating_mul(CLOCK_NANOS_PER_SEC)
+            .saturating_add(u64::from(elapsed.subsec_nanos()))
     }
 }

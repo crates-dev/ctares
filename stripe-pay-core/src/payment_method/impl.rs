@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`CardBrand`].
 impl CardBrand {
     /// Return the wire string Stripe uses for this brand.
     ///
@@ -20,6 +21,7 @@ impl CardBrand {
     }
 }
 
+/// Formatting / debug-printing for [`CardBrand`].
 impl Display for CardBrand {
     /// Render the wire string.
     ///
@@ -30,11 +32,13 @@ impl Display for CardBrand {
     /// # Returns
     ///
     /// A `Formatter` writing the brand as Stripe spells it.
+    #[inline(always)]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.as_str())
+        formatter.write_str(self.as_str())
     }
 }
 
+/// Implements [`FromStr`] for [`CardBrand`].
 impl FromStr for CardBrand {
     /// The type returned when a brand cannot be parsed.
     type Err = StripeParseError;
@@ -63,6 +67,7 @@ impl FromStr for CardBrand {
     }
 }
 
+/// Inherent implementation of [`CardDetails`].
 impl CardDetails {
     /// Build card details from their displayable fields.
     ///
@@ -90,7 +95,17 @@ impl CardDetails {
     /// # Returns
     ///
     /// - `bool` - `true` when the value is four characters long.
+    #[inline(always)]
     pub fn has_four_digit_tail(&self) -> bool {
-        self.get_last4().chars().count() == CARD_LAST4_CHARS
+        let tail: &str = self.get_last4();
+        let bytes: &[u8] = tail.as_bytes();
+        if bytes.len() == CARD_LAST4_CHARS {
+            let pair_a: u8 = bytes[0] | bytes[1];
+            let pair_b: u8 = bytes[2] | bytes[3];
+            if (pair_a | pair_b) < ASCII_HIGH_BIT {
+                return true;
+            }
+        }
+        tail.chars().count() == CARD_LAST4_CHARS
     }
 }

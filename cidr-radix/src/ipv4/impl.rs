@@ -349,6 +349,85 @@ impl Ipv4Cidr {
         ((u32::MAX as u64) << (IPV4_MAX_PREFIX_LEN - prefix_len)) as u32
     }
 
+    /// Parses one decimal IPv4 octet (`0..=255`) without leading zeros starting at `*idx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input ASCII bytes.
+    /// - `&mut usize` - Cursor advanced past the parsed octet.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<u32, IpCidrError>` - Parsed octet value in `0..=255`.
+    #[inline(always)]
+    fn parse_octet(bytes: &[u8], idx: &mut usize) -> Result<u32, IpCidrError> {
+        let len: usize = bytes.len();
+        let mut i: usize = *idx;
+        if i >= len {
+            return Err(IpCidrError::InvalidIpAddress);
+        }
+        let d0: u8 = bytes[i].wrapping_sub(ASCII_ZERO);
+        if d0 > MAX_DECIMAL_DIGIT {
+            return Err(IpCidrError::InvalidIpAddress);
+        }
+        i += 1;
+        let mut val: u32 = d0 as u32;
+        if i < len {
+            let d1: u8 = bytes[i].wrapping_sub(ASCII_ZERO);
+            if d1 <= MAX_DECIMAL_DIGIT {
+                if d0 == 0 {
+                    return Err(IpCidrError::InvalidIpAddress);
+                }
+                val = val * DECIMAL_BASE + (d1 as u32);
+                i += 1;
+                if i < len {
+                    let d2: u8 = bytes[i].wrapping_sub(ASCII_ZERO);
+                    if d2 <= MAX_DECIMAL_DIGIT {
+                        val = val * DECIMAL_BASE + (d2 as u32);
+                        if val > IPV4_MAX_OCTET {
+                            return Err(IpCidrError::InvalidIpAddress);
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+        *idx = i;
+        Ok(val)
+    }
+
+    /// Parses four dotted-decimal IPv4 octets starting at `*idx`, returning host-order `u32`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input ASCII bytes.
+    /// - `&mut usize` - Cursor advanced past the fourth octet.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<u32, IpCidrError>` - Parsed host-order IPv4 address.
+    #[inline(always)]
+    pub(crate) fn parse_addr_u32(bytes: &[u8], idx: &mut usize) -> Result<u32, IpCidrError> {
+        let len: usize = bytes.len();
+        let o0: u32 = Self::parse_octet(bytes, idx)?;
+        if *idx >= len || bytes[*idx] != ASCII_DOT {
+            return Err(IpCidrError::InvalidIpAddress);
+        }
+        *idx += 1;
+        let o1: u32 = Self::parse_octet(bytes, idx)?;
+        if *idx >= len || bytes[*idx] != ASCII_DOT {
+            return Err(IpCidrError::InvalidIpAddress);
+        }
+        *idx += 1;
+        let o2: u32 = Self::parse_octet(bytes, idx)?;
+        if *idx >= len || bytes[*idx] != ASCII_DOT {
+            return Err(IpCidrError::InvalidIpAddress);
+        }
+        *idx += 1;
+        let o3: u32 = Self::parse_octet(bytes, idx)?;
+        Ok((o0 << 24) | (o1 << 16) | (o2 << 8) | o3)
+    }
+
     /// Single-pass zero-allocation byte parser for IPv4 CIDR strings.
     ///
     /// # Arguments
@@ -360,6 +439,7 @@ impl Ipv4Cidr {
     /// # Returns
     ///
     /// - `Result<Self, IpCidrError>` - The parsed `Ipv4Cidr` or a parse error.
+    #[inline(always)]
     pub(crate) fn parse_bytes(
         bytes: &[u8],
         require_slash: bool,
@@ -370,46 +450,7 @@ impl Ipv4Cidr {
         }
         let len: usize = bytes.len();
         let mut idx: usize = 0;
-        let mut ip: u32 = 0;
-        let mut octet_idx: usize = 0;
-        while octet_idx < IPV4_OCTET_COUNT {
-            if idx >= len {
-                return Err(IpCidrError::InvalidIpAddress);
-            }
-            let first: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
-            if first > MAX_DECIMAL_DIGIT {
-                return Err(IpCidrError::InvalidIpAddress);
-            }
-            let mut val: u32 = first as u32;
-            idx += 1;
-            let mut digits: usize = 1;
-            while idx < len {
-                let d: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
-                if d > MAX_DECIMAL_DIGIT {
-                    break;
-                }
-                if first == 0 {
-                    return Err(IpCidrError::InvalidIpAddress);
-                }
-                digits += 1;
-                if digits > 3 {
-                    return Err(IpCidrError::InvalidIpAddress);
-                }
-                val = val * DECIMAL_BASE + (d as u32);
-                idx += 1;
-            }
-            if val > IPV4_MAX_OCTET {
-                return Err(IpCidrError::InvalidIpAddress);
-            }
-            ip = (ip << 8) | val;
-            octet_idx += 1;
-            if octet_idx < IPV4_OCTET_COUNT {
-                if idx >= len || bytes[idx] != ASCII_DOT {
-                    return Err(IpCidrError::InvalidIpAddress);
-                }
-                idx += 1;
-            }
-        }
+        let ip: u32 = Self::parse_addr_u32(bytes, &mut idx)?;
         let prefix_len: u8 = if idx == len {
             if require_slash {
                 return Err(IpCidrError::InvalidSyntax);

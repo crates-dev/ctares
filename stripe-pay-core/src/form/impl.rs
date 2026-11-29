@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`FormField`].
 impl FormField {
     /// Build one bracketed parameter.
     ///
@@ -11,6 +12,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `Self` - the field.
+    #[inline(always)]
     pub const fn new(key: String, value: String) -> Self {
         Self { key, value }
     }
@@ -29,23 +31,131 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - the percent-encoded text.
+    #[inline]
     pub fn percent_encode(raw: &str) -> String {
-        let mut encoded: String = String::with_capacity(raw.len());
-        for byte in raw.as_bytes() {
-            let byte: u8 = *byte;
-            if Self::is_unreserved(byte) {
-                encoded.push(char::from(byte));
+        let bytes: &[u8] = raw.as_bytes();
+        let extra: usize = Self::encoded_extra_len(bytes);
+        if extra == 0 && !bytes.contains(&SPACE) {
+            return String::from(raw);
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + extra);
+        Self::percent_encode_into(bytes, &mut out);
+        unsafe { String::from_utf8_unchecked(out) }
+    }
+
+    /// Computes additional bytes beyond `bytes.len()` required by `%XX` escapes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw input bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Extra bytes needed (`2` per percent-escaped byte).
+    #[inline(always)]
+    pub(crate) fn encoded_extra_len(bytes: &[u8]) -> usize {
+        let mut extra: usize = 0;
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        while idx < len {
+            let byte: u8 = bytes[idx];
+            if !UNRESERVED_LUT[byte as usize] && byte != SPACE {
+                extra += 2;
+            }
+            idx += 1;
+        }
+        extra
+    }
+
+    /// Appends the percent-encoded representation of `bytes` directly into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw bytes to encode.
+    /// - `&mut Vec<u8>` - Destination ASCII byte buffer.
+    #[inline(always)]
+    pub(crate) fn percent_encode_into(bytes: &[u8], out: &mut Vec<u8>) {
+        let len: usize = bytes.len();
+        let mut run_start: usize = 0;
+        let mut idx: usize = 0;
+        while idx < len {
+            let byte: u8 = bytes[idx];
+            if UNRESERVED_LUT[byte as usize] {
+                idx += 1;
                 continue;
+            }
+            if run_start < idx {
+                out.extend_from_slice(&bytes[run_start..idx]);
             }
             if byte == SPACE {
-                encoded.push(PLUS_SIGN);
-                continue;
+                out.push(PLUS_BYTE);
+            } else {
+                out.extend_from_slice(&[
+                    PERCENT_BYTE,
+                    HEX_UPPER[(byte >> 4) as usize],
+                    HEX_UPPER[(byte & 0x0F) as usize],
+                ]);
             }
-            let hex: String = format!("{:02X}", byte);
-            encoded.push('%');
-            encoded.push_str(hex.as_str());
+            idx += 1;
+            run_start = idx;
         }
-        encoded
+        if run_start < len {
+            out.extend_from_slice(&bytes[run_start..len]);
+        }
+    }
+
+    /// Formats an `i64` in ASCII decimal into a caller-provided stack buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Signed integer to format.
+    /// - `&mut [u8; 20]` - Stack scratch buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Formatted ASCII slice inside `buf`.
+    #[inline(always)]
+    pub(crate) fn format_i64_stack(value: i64, buf: &mut [u8; 20]) -> &[u8] {
+        let negative: bool = value < 0;
+        let mut abs: u64 = value.unsigned_abs();
+        let mut pos: usize = 20;
+        loop {
+            pos -= 1;
+            buf[pos] = ASCII_ZERO_BYTE + (abs % 10) as u8;
+            abs /= 10;
+            if abs == 0 {
+                break;
+            }
+        }
+        if negative {
+            pos -= 1;
+            buf[pos] = ASCII_MINUS_BYTE;
+        }
+        &buf[pos..]
+    }
+
+    /// Formats a `usize` in ASCII decimal into a caller-provided stack buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Unsigned integer to format.
+    /// - `&mut [u8; 20]` - Stack scratch buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Formatted ASCII slice inside `buf`.
+    #[inline(always)]
+    pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
+        let mut pos: usize = 20;
+        loop {
+            pos -= 1;
+            buf[pos] = ASCII_ZERO_BYTE + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        &buf[pos..]
     }
 
     /// Return whether a byte may appear in a form body unescaped.
@@ -63,12 +173,9 @@ impl FormField {
     /// # Returns
     ///
     /// - `bool` - `true` when the byte needs no percent-escaping.
+    #[inline(always)]
     pub fn is_unreserved(byte: u8) -> bool {
-        byte.is_ascii_alphanumeric()
-            || byte == UNRESERVED_DASH
-            || byte == UNRESERVED_UNDERSCORE
-            || byte == UNRESERVED_DOT
-            || byte == UNRESERVED_TILDE
+        UNRESERVED_LUT[byte as usize]
     }
 
     /// Build the bracketed key Stripe uses for one metadata entry.
@@ -80,6 +187,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - the full parameter name `metadata[order_id]`.
+    #[inline(always)]
     pub fn metadata_key(key: &str) -> String {
         let mut full: String = String::with_capacity(METADATA_PREFIX.len() + key.len() + 2);
         full.push_str(METADATA_PREFIX);
@@ -101,22 +209,27 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - the full parameter name `expand[0]`.
+    #[inline(always)]
     pub fn expand_key(index: usize) -> String {
-        let mut full: String = String::with_capacity(EXPAND_PREFIX.len() + 8);
-        full.push_str(EXPAND_PREFIX);
-        full.push(FORM_OPEN_BRACKET);
-        full.push_str(index.to_string().as_str());
-        full.push(FORM_CLOSE_BRACKET);
-        full
+        let mut digit_buf: [u8; 20] = [0u8; 20];
+        let digits: &[u8] = Self::format_usize_stack(index, &mut digit_buf);
+        let mut out: Vec<u8> = Vec::with_capacity(EXPAND_PREFIX.len() + digits.len() + 2);
+        out.extend_from_slice(EXPAND_PREFIX.as_bytes());
+        out.push(FORM_OPEN_BRACKET as u8);
+        out.extend_from_slice(digits);
+        out.push(FORM_CLOSE_BRACKET as u8);
+        unsafe { String::from_utf8_unchecked(out) }
     }
 }
 
+/// Inherent implementation of [`FormParams`].
 impl FormParams {
     /// Build an empty parameter set.
     ///
     /// # Returns
     ///
     /// - `Self` - a builder with no fields.
+    #[inline(always)]
     pub const fn new() -> Self {
         Self { fields: Vec::new() }
     }
@@ -132,6 +245,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `&[FormField]` - the fields, in insertion order.
+    #[inline(always)]
     pub fn get_fields(&self) -> &[FormField] {
         &self.fields
     }
@@ -145,6 +259,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `&mut Vec<FormField>` - the fields, for in-place maintenance.
+    #[inline(always)]
     fn get_mut_fields(&mut self) -> &mut Vec<FormField> {
         &mut self.fields
     }
@@ -154,6 +269,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `usize` - the field count.
+    #[inline(always)]
     pub fn len(&self) -> usize {
         self.get_fields().len()
     }
@@ -163,6 +279,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `bool` - `true` when there is nothing to encode.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.get_fields().is_empty()
     }
@@ -177,6 +294,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `&mut Self` - the builder with the field added or replaced.
+    #[inline]
     pub fn set(&mut self, key: String, value: String) -> &mut Self {
         let fields: &mut Vec<FormField> = self.get_mut_fields();
         let existing: Option<usize> = fields
@@ -203,6 +321,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `Self` - the builder with the field added or replaced.
+    #[inline(always)]
     pub fn with(mut self, key: String, value: String) -> Self {
         self.set(key, value);
         self
@@ -223,13 +342,18 @@ impl FormParams {
     ///
     /// - `Result<Self, StripeError>` - the builder, or the reason the
     ///   key or value exceeded Stripe's documented limits.
+    #[inline]
     pub fn with_metadata(mut self, key: String, value: String) -> Result<Self, StripeError> {
-        if key.is_empty() || key.chars().count() > METADATA_KEY_MAX_CHARS {
+        if key.is_empty()
+            || (key.len() > METADATA_KEY_MAX_CHARS && key.chars().count() > METADATA_KEY_MAX_CHARS)
+        {
             return Err(StripeError::Malformed(String::from(
                 METADATA_KEY_LIMIT_MESSAGE,
             )));
         }
-        if value.chars().count() > METADATA_VALUE_MAX_CHARS {
+        if value.len() > METADATA_VALUE_MAX_CHARS
+            && value.chars().count() > METADATA_VALUE_MAX_CHARS
+        {
             return Err(StripeError::Malformed(String::from(
                 METADATA_VALUE_LIMIT_MESSAGE,
             )));
@@ -248,18 +372,82 @@ impl FormParams {
     ///
     /// - `String` - the encoded body.
     pub fn encode(&self) -> String {
-        let mut sorted: Vec<&FormField> = self.get_fields().iter().collect();
-        sorted.sort_by(|left: &&FormField, right: &&FormField| left.get_key().cmp(right.get_key()));
-        let mut body: String = String::new();
-        for field in sorted {
-            if !body.is_empty() {
-                body.push(FORM_PAIR_SEPARATOR);
-            }
-            body.push_str(FormField::percent_encode(field.get_key()).as_str());
-            body.push(FORM_KEY_VALUE_SEPARATOR);
-            body.push_str(FormField::percent_encode(field.get_value()).as_str());
+        let fields: &[FormField] = self.get_fields();
+        let count: usize = fields.len();
+        if count == 0 {
+            return String::new();
         }
-        body
+        let mut total_len: usize = count.saturating_sub(1);
+        for field in fields {
+            let key_bytes: &[u8] = field.get_key().as_bytes();
+            let val_bytes: &[u8] = field.get_value().as_bytes();
+            total_len += key_bytes.len()
+                + FormField::encoded_extra_len(key_bytes)
+                + 1
+                + val_bytes.len()
+                + FormField::encoded_extra_len(val_bytes);
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        if count == 1 {
+            Self::write_encoded_field(&fields[0], &mut out);
+            return unsafe { String::from_utf8_unchecked(out) };
+        }
+        if count <= STACK_SORT_LIMIT {
+            let mut order: [usize; STACK_SORT_LIMIT] = [0usize; STACK_SORT_LIMIT];
+            let mut idx: usize = 0;
+            while idx < count {
+                order[idx] = idx;
+                idx += 1;
+            }
+            let active: &mut [usize] = &mut order[..count];
+            let mut i: usize = 1;
+            while i < count {
+                let current: usize = active[i];
+                let current_key: &str = fields[current].get_key().as_str();
+                let mut j: usize = i;
+                while j > 0 && fields[active[j - 1]].get_key().as_str() > current_key {
+                    active[j] = active[j - 1];
+                    j -= 1;
+                }
+                active[j] = current;
+                i += 1;
+            }
+            let mut out_idx: usize = 0;
+            while out_idx < count {
+                if out_idx > 0 {
+                    out.push(FORM_PAIR_BYTE);
+                }
+                Self::write_encoded_field(&fields[active[out_idx]], &mut out);
+                out_idx += 1;
+            }
+            return unsafe { String::from_utf8_unchecked(out) };
+        }
+        let mut sorted: Vec<&FormField> = fields.iter().collect();
+        sorted.sort_unstable_by(|left: &&FormField, right: &&FormField| {
+            left.get_key().cmp(right.get_key())
+        });
+        let mut first: bool = true;
+        for field in sorted {
+            if !first {
+                out.push(FORM_PAIR_BYTE);
+            }
+            first = false;
+            Self::write_encoded_field(field, &mut out);
+        }
+        unsafe { String::from_utf8_unchecked(out) }
+    }
+
+    /// Appends one percent-encoded `key=value` pair into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&FormField` - Field to encode.
+    /// - `&mut Vec<u8>` - Destination ASCII buffer.
+    #[inline(always)]
+    fn write_encoded_field(field: &FormField, out: &mut Vec<u8>) {
+        FormField::percent_encode_into(field.get_key().as_bytes(), out);
+        out.push(FORM_KEY_VALUE_BYTE);
+        FormField::percent_encode_into(field.get_value().as_bytes(), out);
     }
 
     /// Build the request body for creating a PaymentIntent.
@@ -278,16 +466,41 @@ impl FormParams {
     ///
     /// - `String` - the encoded request body.
     pub fn encode_create_payment_intent(amount: Money, customer: Option<String>) -> String {
-        let mut params: Self = Self::new();
-        params.set(String::from(FORM_AMOUNT), amount.get_amount().to_string());
-        params.set(
-            String::from(FORM_CURRENCY),
-            String::from(amount.currency_code()),
-        );
+        let mut amt_buf: [u8; 20] = [0u8; 20];
+        let amt_bytes: &[u8] = FormField::format_i64_stack(amount.get_amount(), &mut amt_buf);
+        let cur_bytes: &[u8] = amount.currency_code().as_bytes();
+        let cust_extra: usize = match customer.as_deref() {
+            Some(cust) => {
+                1 + FORM_CUSTOMER.len()
+                    + 1
+                    + cust.len()
+                    + FormField::encoded_extra_len(cust.as_bytes())
+            }
+            None => 0,
+        };
+        let total_len: usize = FORM_AMOUNT.len()
+            + 1
+            + amt_bytes.len()
+            + 1
+            + FORM_CURRENCY.len()
+            + 1
+            + cur_bytes.len()
+            + cust_extra;
+        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        out.extend_from_slice(FORM_AMOUNT.as_bytes());
+        out.push(FORM_KEY_VALUE_BYTE);
+        out.extend_from_slice(amt_bytes);
+        out.push(FORM_PAIR_BYTE);
+        out.extend_from_slice(FORM_CURRENCY.as_bytes());
+        out.push(FORM_KEY_VALUE_BYTE);
+        out.extend_from_slice(cur_bytes);
         if let Some(customer_id) = customer {
-            params.set(String::from(FORM_CUSTOMER), customer_id);
+            out.push(FORM_PAIR_BYTE);
+            out.extend_from_slice(FORM_CUSTOMER.as_bytes());
+            out.push(FORM_KEY_VALUE_BYTE);
+            FormField::percent_encode_into(customer_id.as_bytes(), &mut out);
         }
-        params.encode()
+        unsafe { String::from_utf8_unchecked(out) }
     }
 
     /// Build the request body for refunding part or all of a charge.
@@ -307,16 +520,40 @@ impl FormParams {
         amount: Option<Money>,
         reason: RefundReason,
     ) -> String {
-        let mut params: Self = Self::new();
-        params.set(String::from(FORM_CHARGE), String::from(charge));
-        if let Some(refund_amount) = amount {
-            params.set(
-                String::from(FORM_AMOUNT),
-                refund_amount.get_amount().to_string(),
-            );
+        let mut amt_buf: [u8; 20] = [0u8; 20];
+        let amt_slice: Option<&[u8]> = amount.map(|refund_amount: Money| {
+            FormField::format_i64_stack(refund_amount.get_amount(), &mut amt_buf)
+        });
+        let charge_bytes: &[u8] = charge.as_bytes();
+        let reason_bytes: &[u8] = reason.as_str().as_bytes();
+        let amt_len: usize = match amt_slice {
+            Some(bytes) => FORM_AMOUNT.len() + 1 + bytes.len() + 1,
+            None => 0,
+        };
+        let total_len: usize = amt_len
+            + FORM_CHARGE.len()
+            + 1
+            + charge_bytes.len()
+            + FormField::encoded_extra_len(charge_bytes)
+            + 1
+            + FORM_REASON.len()
+            + 1
+            + reason_bytes.len();
+        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        if let Some(bytes) = amt_slice {
+            out.extend_from_slice(FORM_AMOUNT.as_bytes());
+            out.push(FORM_KEY_VALUE_BYTE);
+            out.extend_from_slice(bytes);
+            out.push(FORM_PAIR_BYTE);
         }
-        params.set(String::from(FORM_REASON), String::from(reason.as_str()));
-        params.encode()
+        out.extend_from_slice(FORM_CHARGE.as_bytes());
+        out.push(FORM_KEY_VALUE_BYTE);
+        FormField::percent_encode_into(charge_bytes, &mut out);
+        out.push(FORM_PAIR_BYTE);
+        out.extend_from_slice(FORM_REASON.as_bytes());
+        out.push(FORM_KEY_VALUE_BYTE);
+        out.extend_from_slice(reason_bytes);
+        unsafe { String::from_utf8_unchecked(out) }
     }
 
     /// Build the request body for confirming a PaymentIntent.
@@ -339,20 +576,50 @@ impl FormParams {
         payment_method: &str,
         return_url: Option<&str>,
     ) -> String {
-        let mut params: Self = Self::new();
-        params.set(
-            String::from(FORM_PAYMENT_INTENT),
-            String::from(payment_intent),
-        );
-        params.set(
-            String::from(FORM_PAYMENT_METHOD),
-            String::from(payment_method),
-        );
-        params.set(String::from(FORM_CONFIRM), String::from(TRUE_LITERAL));
+        let pi_bytes: &[u8] = payment_intent.as_bytes();
+        let pm_bytes: &[u8] = payment_method.as_bytes();
+        let url_len: usize = match return_url {
+            Some(url) => {
+                1 + FORM_RETURN_URL.len()
+                    + 1
+                    + url.len()
+                    + FormField::encoded_extra_len(url.as_bytes())
+            }
+            None => 0,
+        };
+        let total_len: usize = FORM_CONFIRM.len()
+            + 1
+            + TRUE_LITERAL.len()
+            + 1
+            + FORM_PAYMENT_INTENT.len()
+            + 1
+            + pi_bytes.len()
+            + FormField::encoded_extra_len(pi_bytes)
+            + 1
+            + FORM_PAYMENT_METHOD.len()
+            + 1
+            + pm_bytes.len()
+            + FormField::encoded_extra_len(pm_bytes)
+            + url_len;
+        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        out.extend_from_slice(FORM_CONFIRM.as_bytes());
+        out.push(FORM_KEY_VALUE_BYTE);
+        out.extend_from_slice(TRUE_LITERAL.as_bytes());
+        out.push(FORM_PAIR_BYTE);
+        out.extend_from_slice(FORM_PAYMENT_INTENT.as_bytes());
+        out.push(FORM_KEY_VALUE_BYTE);
+        FormField::percent_encode_into(pi_bytes, &mut out);
+        out.push(FORM_PAIR_BYTE);
+        out.extend_from_slice(FORM_PAYMENT_METHOD.as_bytes());
+        out.push(FORM_KEY_VALUE_BYTE);
+        FormField::percent_encode_into(pm_bytes, &mut out);
         if let Some(url) = return_url {
-            params.set(String::from(FORM_RETURN_URL), String::from(url));
+            out.push(FORM_PAIR_BYTE);
+            out.extend_from_slice(FORM_RETURN_URL.as_bytes());
+            out.push(FORM_KEY_VALUE_BYTE);
+            FormField::percent_encode_into(url.as_bytes(), &mut out);
         }
-        params.encode()
+        unsafe { String::from_utf8_unchecked(out) }
     }
 
     /// Build the request body for creating a Customer.
@@ -369,13 +636,43 @@ impl FormParams {
     ///
     /// - `String` - the encoded request body.
     pub fn encode_create_customer(email: Option<&str>, description: Option<&str>) -> String {
-        let mut params: Self = Self::new();
-        if let Some(address) = email {
-            params.set(String::from(FORM_EMAIL), String::from(address));
+        if email.is_none() && description.is_none() {
+            return String::new();
         }
+        let desc_len: usize = match description {
+            Some(text) => {
+                FORM_DESCRIPTION.len()
+                    + 1
+                    + text.len()
+                    + FormField::encoded_extra_len(text.as_bytes())
+            }
+            None => 0,
+        };
+        let email_len: usize = match email {
+            Some(addr) => {
+                FORM_EMAIL.len() + 1 + addr.len() + FormField::encoded_extra_len(addr.as_bytes())
+            }
+            None => 0,
+        };
+        let sep_len: usize = if email.is_some() && description.is_some() {
+            1
+        } else {
+            0
+        };
+        let mut out: Vec<u8> = Vec::with_capacity(desc_len + sep_len + email_len);
         if let Some(text) = description {
-            params.set(String::from(FORM_DESCRIPTION), String::from(text));
+            out.extend_from_slice(FORM_DESCRIPTION.as_bytes());
+            out.push(FORM_KEY_VALUE_BYTE);
+            FormField::percent_encode_into(text.as_bytes(), &mut out);
         }
-        params.encode()
+        if let Some(address) = email {
+            if !out.is_empty() {
+                out.push(FORM_PAIR_BYTE);
+            }
+            out.extend_from_slice(FORM_EMAIL.as_bytes());
+            out.push(FORM_KEY_VALUE_BYTE);
+            FormField::percent_encode_into(address.as_bytes(), &mut out);
+        }
+        unsafe { String::from_utf8_unchecked(out) }
     }
 }

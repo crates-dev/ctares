@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`Currency`].
 impl Currency {
     /// Return the ISO 4217 alphabetic code Stripe expects.
     ///
@@ -47,6 +48,7 @@ impl Currency {
     }
 }
 
+/// Formatting / debug-printing for [`Currency`].
 impl Display for Currency {
     /// Render the ISO 4217 code.
     ///
@@ -57,11 +59,13 @@ impl Display for Currency {
     /// # Returns
     ///
     /// A `Formatter` writing the uppercase currency code.
+    #[inline(always)]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.code())
+        formatter.write_str(self.code())
     }
 }
 
+/// Implements [`FromStr`] for [`Currency`].
 impl FromStr for Currency {
     type Err = StripeParseError;
 
@@ -75,18 +79,36 @@ impl FromStr for Currency {
     ///
     /// - `Result<Self, Self::Err>` - the parsed currency, or the
     ///   reason the code was not recognised.
+    #[inline(always)]
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text.to_ascii_uppercase().as_str() {
-            "USD" => Ok(Currency::Usd),
-            "EUR" => Ok(Currency::Eur),
-            "GBP" => Ok(Currency::Gbp),
-            "JPY" => Ok(Currency::Jpy),
-            "CHF" => Ok(Currency::Chf),
-            other => Err(StripeParseError::UnknownCurrency(String::from(other))),
+        let bytes: &[u8] = text.as_bytes();
+        if bytes.len() == 3 {
+            let upper: [u8; 3] = [
+                bytes[0].to_ascii_uppercase(),
+                bytes[1].to_ascii_uppercase(),
+                bytes[2].to_ascii_uppercase(),
+            ];
+            if upper == CURRENCY_USD_BYTES {
+                return Ok(Currency::Usd);
+            }
+            if upper == CURRENCY_EUR_BYTES {
+                return Ok(Currency::Eur);
+            }
+            if upper == CURRENCY_GBP_BYTES {
+                return Ok(Currency::Gbp);
+            }
+            if upper == CURRENCY_JPY_BYTES {
+                return Ok(Currency::Jpy);
+            }
+            if upper == CURRENCY_CHF_BYTES {
+                return Ok(Currency::Chf);
+            }
         }
+        Err(StripeParseError::UnknownCurrency(text.to_ascii_uppercase()))
     }
 }
 
+/// Inherent implementation of [`Money`].
 impl Money {
     /// Build a zero amount in the given currency.
     ///
@@ -229,6 +251,7 @@ impl Money {
     }
 }
 
+/// Formatting / debug-printing for [`Money`].
 impl Display for Money {
     /// Render the amount as a decimal in major units.
     ///

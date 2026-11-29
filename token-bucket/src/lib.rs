@@ -18,13 +18,14 @@ pub(crate) use hasher::*;
 
 use std::{
     borrow::Borrow,
-    collections::HashMap,
+    cell::{Cell, UnsafeCell},
     error::Error,
     fmt,
     hash::{BuildHasher, Hash, Hasher},
-    sync::{
-        RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicU64, Ordering},
-    },
+    hint::spin_loop,
+    mem,
+    ops::{Deref, DerefMut},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    thread::yield_now,
     time::{Duration, Instant},
 };

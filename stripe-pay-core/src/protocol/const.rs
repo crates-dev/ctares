@@ -52,11 +52,11 @@ pub(crate) const STRIPE_ERROR_API_CONNECTION: &str = "api_connection_error";
 /// Stripe error code for a lock the account is still holding.
 pub(crate) const STRIPE_ERROR_LOCK_TIMEOUT: &str = "lock_timeout";
 
-/// Separator between two `key=value` pairs in an encoded form body.
-pub(crate) const FORM_PAIR_SEPARATOR: char = '&';
+/// Byte separating two `key=value` pairs in an encoded form body.
+pub(crate) const FORM_PAIR_BYTE: u8 = b'&';
 
-/// Separator between a form key and its value.
-pub(crate) const FORM_KEY_VALUE_SEPARATOR: char = '=';
+/// Byte separating a form key and its value.
+pub(crate) const FORM_KEY_VALUE_BYTE: u8 = b'=';
 
 /// Prefix of the bracketed key carrying Stripe metadata entries.
 pub(crate) const METADATA_PREFIX: &str = "metadata";
@@ -134,5 +134,57 @@ pub(crate) const UNRESERVED_TILDE: u8 = b'~';
 /// The byte a space encodes to in a form body.
 pub(crate) const SPACE: u8 = b' ';
 
-/// The character a space becomes in a form body.
-pub(crate) const PLUS_SIGN: char = '+';
+/// Byte of the plus sign a space becomes in a form body.
+pub(crate) const PLUS_BYTE: u8 = b'+';
+
+/// ASCII byte introducing a percent-encoded hex escape.
+pub(crate) const PERCENT_BYTE: u8 = b'%';
+
+/// ASCII minus sign byte for negative integer formatting.
+pub(crate) const ASCII_MINUS_BYTE: u8 = b'-';
+
+/// ASCII zero digit byte for integer formatting.
+pub(crate) const ASCII_ZERO_BYTE: u8 = b'0';
+
+/// Uppercase hexadecimal alphabet for RFC 3986 percent-encoding.
+pub(crate) const HEX_UPPER: [u8; 16] = *b"0123456789ABCDEF";
+
+/// Maximum field count sorted on the stack inside `FormParams::encode`.
+pub(crate) const STACK_SORT_LIMIT: usize = 16;
+
+/// Fast 256-entry lookup table marking RFC 3986 unreserved bytes.
+pub(crate) const UNRESERVED_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        let byte: u8 = b as u8;
+        table[b] = byte.is_ascii_alphanumeric()
+            || byte == UNRESERVED_DASH
+            || byte == UNRESERVED_UNDERSCORE
+            || byte == UNRESERVED_DOT
+            || byte == UNRESERVED_TILDE;
+        b += 1;
+    }
+    table
+};
+
+/// Uppercase ISO 4217 code bytes for USD.
+pub(crate) const CURRENCY_USD_BYTES: [u8; 3] = *b"USD";
+
+/// Uppercase ISO 4217 code bytes for EUR.
+pub(crate) const CURRENCY_EUR_BYTES: [u8; 3] = *b"EUR";
+
+/// Uppercase ISO 4217 code bytes for GBP.
+pub(crate) const CURRENCY_GBP_BYTES: [u8; 3] = *b"GBP";
+
+/// Uppercase ISO 4217 code bytes for JPY.
+pub(crate) const CURRENCY_JPY_BYTES: [u8; 3] = *b"JPY";
+
+/// Uppercase ISO 4217 code bytes for CHF.
+pub(crate) const CURRENCY_CHF_BYTES: [u8; 3] = *b"CHF";
+
+/// High-bit mask used to detect non-ASCII UTF-8 bytes.
+pub(crate) const ASCII_HIGH_BIT: u8 = 0x80;
+
+/// Underscore byte separating Stripe ID prefixes from bodies.
+pub(crate) const UNDERSCORE_BYTE: u8 = b'_';

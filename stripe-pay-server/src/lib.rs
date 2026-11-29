@@ -14,4 +14,9 @@ pub use sha2::{Digest, Sha256};
 pub use std::fmt::{self, Display, Formatter};
 pub use stripe_pay_core::*;
 
-use std::env::var;
+use hex::{FromHexError, encode_to_slice};
+use std::{
+    cell::{RefCell, RefMut},
+    env::var,
+    hint::black_box,
+};

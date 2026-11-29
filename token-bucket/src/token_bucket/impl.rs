@@ -31,6 +31,8 @@ impl TokenBucketConfig {
         let divisor: u64 = Self::gcd_u64(refill_tokens, refill_period_ns);
         let step_tokens: u64 = refill_tokens / divisor;
         let step_ns: u64 = refill_period_ns / divisor;
+        let step_ns_div: FastDivU64 = FastDivU64::new(step_ns);
+        let step_tokens_div: FastDivU64 = FastDivU64::new(step_tokens);
         let token_bits: u32 = (TOKEN_STATE_BITS - capacity.leading_zeros()).max(1);
         let token_mask: u64 = (1u64 << token_bits) - 1;
         let step_bits: u32 = TOKEN_STATE_BITS - token_bits;
@@ -40,6 +42,8 @@ impl TokenBucketConfig {
             capacity,
             step_tokens,
             step_ns,
+            step_ns_div,
+            step_tokens_div,
             token_bits,
             token_mask,
             step_mask,
@@ -129,6 +133,54 @@ impl TokenBucketConfig {
     #[inline(always)]
     pub fn get_step_ns(&self) -> u64 {
         self.step_ns
+    }
+
+    /// Returns the precomputed reciprocal divider for `step_ns`.
+    ///
+    /// # Returns
+    ///
+    /// - `&FastDivU64` - Reciprocal divider reference.
+    #[inline(always)]
+    pub(crate) fn get_step_ns_div(&self) -> &FastDivU64 {
+        &self.step_ns_div
+    }
+
+    /// Returns the precomputed reciprocal divider for `step_tokens`.
+    ///
+    /// # Returns
+    ///
+    /// - `&FastDivU64` - Reciprocal divider reference.
+    #[inline(always)]
+    pub(crate) fn get_step_tokens_div(&self) -> &FastDivU64 {
+        &self.step_tokens_div
+    }
+
+    /// Computes exact `now_ns / step_ns` without hardware division.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Refill step index.
+    #[inline(always)]
+    pub(crate) fn div_step_ns(&self, now_ns: u64) -> u64 {
+        self.get_step_ns_div().div(now_ns)
+    }
+
+    /// Computes exact `tokens / step_tokens` without hardware division.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Token numerator.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Exact quotient.
+    #[inline(always)]
+    pub(crate) fn div_step_tokens(&self, tokens: u64) -> u64 {
+        self.get_step_tokens_div().div(tokens)
     }
 
     /// Returns the bit width reserved for the packed token count.
@@ -259,7 +311,7 @@ impl TokenBucketCell {
     /// - `u64` - Current monotonic timestamp in nanoseconds.
     #[inline(always)]
     pub fn reset_at_ns(&self, config: &TokenBucketConfig, now_ns: u64) {
-        let step_low: u64 = (now_ns / config.get_step_ns()) & config.get_step_mask();
+        let step_low: u64 = config.div_step_ns(now_ns) & config.get_step_mask();
         let next: u64 = (step_low << config.get_token_bits()) | config.get_capacity();
         self.get_packed().store(next, Ordering::Release);
     }
@@ -335,19 +387,20 @@ impl TokenBucketCell {
         let capacity: u64 = config.get_capacity();
         let token_bits: u32 = config.get_token_bits();
         let step_mask: u64 = config.get_step_mask();
+        let cur_step_low: u64 = config.div_step_ns(now_ns) & step_mask;
         let atomic: &AtomicU64 = self.get_packed();
-        let mut current: u64 = atomic.load(Ordering::Acquire);
+        let mut current: u64 = atomic.load(Ordering::Relaxed);
         loop {
-            let (effective_step_full, available): (u64, u64) =
-                Self::resolve_tokens(config, current, now_ns);
+            let (ahead_steps, available): (u64, u64) =
+                Self::resolve_tokens_at(config, current, cur_step_low);
             let next_tokens: u64 = available.saturating_add(tokens).min(capacity);
-            let next_step_low: u64 = effective_step_full & step_mask;
+            let next_step_low: u64 = cur_step_low.wrapping_add(ahead_steps) & step_mask;
             let next_packed: u64 = (next_step_low << token_bits) | next_tokens;
             match atomic.compare_exchange_weak(
                 current,
                 next_packed,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => return next_tokens,
                 Err(observed) => {
@@ -375,7 +428,8 @@ impl TokenBucketCell {
         now_ns: u64,
     ) -> bool {
         let state: u64 = atomic.load(Ordering::Relaxed);
-        let (_, available): (u64, u64) = Self::resolve_tokens(config, state, now_ns);
+        let cur_step_low: u64 = config.div_step_ns(now_ns) & config.get_step_mask();
+        let (_, available): (u64, u64) = Self::resolve_tokens_at(config, state, cur_step_low);
         available >= config.get_capacity()
     }
 
@@ -396,17 +450,20 @@ impl TokenBucketCell {
         config: &TokenBucketConfig,
         now_ns: u64,
     ) -> RateLimitDecision {
-        let state: u64 = atomic.load(Ordering::Acquire);
-        let (effective_step_full, available): (u64, u64) =
-            Self::resolve_tokens(config, state, now_ns);
+        let state: u64 = atomic.load(Ordering::Relaxed);
+        let step_ns: u64 = config.get_step_ns();
+        let cur_step_full: u64 = config.div_step_ns(now_ns);
+        let base_rem_ns: u64 = step_ns - (now_ns - cur_step_full.wrapping_mul(step_ns));
+        let (ahead_steps, available): (u64, u64) =
+            Self::resolve_tokens_at(config, state, cur_step_full & config.get_step_mask());
         let capacity: u64 = config.get_capacity();
         let reset_after_ns: u64 =
-            Self::time_until_tokens_ns(config, effective_step_full, available, capacity, now_ns);
+            Self::time_until_tokens_at(config, ahead_steps, base_rem_ns, available, capacity);
         let allowed: bool = available >= 1;
         let retry_after_ns: u64 = if allowed {
             0
         } else {
-            Self::time_until_tokens_ns(config, effective_step_full, available, 1, now_ns)
+            Self::time_until_tokens_at(config, ahead_steps, base_rem_ns, available, 1)
         };
         RateLimitDecision::new(allowed, available, reset_after_ns, retry_after_ns, capacity)
     }
@@ -433,51 +490,40 @@ impl TokenBucketCell {
         let capacity: u64 = config.get_capacity();
         let token_bits: u32 = config.get_token_bits();
         let step_mask: u64 = config.get_step_mask();
+        let step_ns: u64 = config.get_step_ns();
+        let cur_step_full: u64 = config.div_step_ns(now_ns);
+        let cur_step_low: u64 = cur_step_full & step_mask;
+        let base_rem_ns: u64 = step_ns - (now_ns - cur_step_full.wrapping_mul(step_ns));
         if cost == 0 {
-            let state: u64 = atomic.load(Ordering::Acquire);
-            let (effective_step_full, available): (u64, u64) =
-                Self::resolve_tokens(config, state, now_ns);
-            let reset_after_ns: u64 = Self::time_until_tokens_ns(
-                config,
-                effective_step_full,
-                available,
-                capacity,
-                now_ns,
-            );
+            let state: u64 = atomic.load(Ordering::Relaxed);
+            let (ahead_steps, available): (u64, u64) =
+                Self::resolve_tokens_at(config, state, cur_step_low);
+            let reset_after_ns: u64 =
+                Self::time_until_tokens_at(config, ahead_steps, base_rem_ns, available, capacity);
             return RateLimitDecision::new(true, available, reset_after_ns, 0, capacity);
         }
         if cost > capacity {
-            let state: u64 = atomic.load(Ordering::Acquire);
-            let (effective_step_full, available): (u64, u64) =
-                Self::resolve_tokens(config, state, now_ns);
-            let reset_after_ns: u64 = Self::time_until_tokens_ns(
-                config,
-                effective_step_full,
-                available,
-                capacity,
-                now_ns,
-            );
+            let state: u64 = atomic.load(Ordering::Relaxed);
+            let (ahead_steps, available): (u64, u64) =
+                Self::resolve_tokens_at(config, state, cur_step_low);
+            let reset_after_ns: u64 =
+                Self::time_until_tokens_at(config, ahead_steps, base_rem_ns, available, capacity);
             return RateLimitDecision::new(false, available, reset_after_ns, u64::MAX, capacity);
         }
-        let mut current: u64 = atomic.load(Ordering::Acquire);
+        let mut current: u64 = atomic.load(Ordering::Relaxed);
         loop {
-            let (effective_step_full, available): (u64, u64) =
-                Self::resolve_tokens(config, current, now_ns);
+            let (ahead_steps, available): (u64, u64) =
+                Self::resolve_tokens_at(config, current, cur_step_low);
             if available < cost {
-                let reset_after_ns: u64 = Self::time_until_tokens_ns(
+                let reset_after_ns: u64 = Self::time_until_tokens_at(
                     config,
-                    effective_step_full,
+                    ahead_steps,
+                    base_rem_ns,
                     available,
                     capacity,
-                    now_ns,
                 );
-                let retry_after_ns: u64 = Self::time_until_tokens_ns(
-                    config,
-                    effective_step_full,
-                    available,
-                    cost,
-                    now_ns,
-                );
+                let retry_after_ns: u64 =
+                    Self::time_until_tokens_at(config, ahead_steps, base_rem_ns, available, cost);
                 return RateLimitDecision::new(
                     false,
                     available,
@@ -487,21 +533,21 @@ impl TokenBucketCell {
                 );
             }
             let remaining: u64 = available - cost;
-            let next_step_low: u64 = effective_step_full & step_mask;
+            let next_step_low: u64 = cur_step_low.wrapping_add(ahead_steps) & step_mask;
             let next_packed: u64 = (next_step_low << token_bits) | remaining;
             match atomic.compare_exchange_weak(
                 current,
                 next_packed,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    let reset_after_ns: u64 = Self::time_until_tokens_ns(
+                    let reset_after_ns: u64 = Self::time_until_tokens_at(
                         config,
-                        effective_step_full,
+                        ahead_steps,
+                        base_rem_ns,
                         remaining,
                         capacity,
-                        now_ns,
                     );
                     return RateLimitDecision::new(true, remaining, reset_after_ns, 0, capacity);
                 }
@@ -512,83 +558,70 @@ impl TokenBucketCell {
         }
     }
 
-    /// Resolves the monotonic effective step index and refilled token count from packed state.
+    /// Resolves `(ahead_steps, available_tokens)` against precomputed `cur_step_low`.
     ///
     /// # Arguments
     ///
     /// - `&TokenBucketConfig` - Token-bucket configuration.
     /// - `u64` - Loaded packed state word.
-    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Masked current step index (`cur_step_full & step_mask`).
     ///
     /// # Returns
     ///
-    /// - `(u64, u64)` - Tuple of `(effective_full_step_index, available_tokens)`.
+    /// - `(u64, u64)` - Tuple of `(ahead_steps, available_tokens)`.
     #[inline(always)]
-    pub(crate) fn resolve_tokens(
+    pub(crate) fn resolve_tokens_at(
         config: &TokenBucketConfig,
         packed: u64,
-        now_ns: u64,
+        cur_step_low: u64,
     ) -> (u64, u64) {
-        let cur_step_full: u64 = now_ns / config.get_step_ns();
-        let cur_step_low: u64 = cur_step_full & config.get_step_mask();
         let stored_step_low: u64 = packed >> config.get_token_bits();
         let stored_tokens: u64 = packed & config.get_token_mask();
         if stored_step_low == cur_step_low {
-            return (cur_step_full, stored_tokens);
+            return (0, stored_tokens);
         }
         let forward_diff: u64 = cur_step_low.wrapping_sub(stored_step_low) & config.get_step_mask();
         if forward_diff < config.get_step_half() {
-            let added: u128 =
-                (forward_diff as u128).saturating_mul(config.get_step_tokens() as u128);
-            let total: u128 = (stored_tokens as u128).saturating_add(added);
-            let capacity: u64 = config.get_capacity();
-            let available: u64 = if total >= capacity as u128 {
-                capacity
-            } else {
-                total as u64
-            };
-            (cur_step_full, available)
+            let added: u64 = forward_diff.saturating_mul(config.get_step_tokens());
+            let available: u64 = stored_tokens
+                .saturating_add(added)
+                .min(config.get_capacity());
+            (0, available)
         } else {
             let ahead_diff: u64 =
                 stored_step_low.wrapping_sub(cur_step_low) & config.get_step_mask();
-            (cur_step_full.saturating_add(ahead_diff), stored_tokens)
+            (ahead_diff, stored_tokens)
         }
     }
 
-    /// Computes nanoseconds until the bucket reaches at least `target_tokens`.
+    /// Computes nanoseconds until the bucket reaches at least `target_tokens` in pure 64-bit math.
     ///
     /// # Arguments
     ///
     /// - `&TokenBucketConfig` - Token-bucket configuration.
-    /// - `u64` - Effective full refill step index.
+    /// - `u64` - Steps ahead of `cur_step_full` (`0` in monotonic forward flow).
+    /// - `u64` - Nanoseconds remaining in the current step (`1..=step_ns`).
     /// - `u64` - Currently available tokens.
     /// - `u64` - Desired token level.
-    /// - `u64` - Current monotonic timestamp in nanoseconds.
     ///
     /// # Returns
     ///
     /// - `u64` - Nanoseconds until `target_tokens` will be available.
     #[inline(always)]
-    pub(crate) fn time_until_tokens_ns(
+    pub(crate) fn time_until_tokens_at(
         config: &TokenBucketConfig,
-        effective_step_full: u64,
+        ahead_steps: u64,
+        base_rem_ns: u64,
         available: u64,
         target_tokens: u64,
-        now_ns: u64,
     ) -> u64 {
         if available >= target_tokens {
             return 0;
         }
         let needed: u64 = target_tokens - available;
-        let steps_needed: u64 = needed.div_ceil(config.get_step_tokens());
-        let target_step: u128 = (effective_step_full as u128).saturating_add(steps_needed as u128);
-        let target_ns: u128 = target_step.saturating_mul(config.get_step_ns() as u128);
-        let rem: u128 = target_ns.saturating_sub(now_ns as u128);
-        if rem > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            rem as u64
-        }
+        let steps_needed: u64 = 1 + config.div_step_tokens(needed - 1);
+        let total_steps: u64 = ahead_steps.saturating_add(steps_needed);
+        base_rem_ns.saturating_add((total_steps - 1).saturating_mul(config.get_step_ns()))
     }
 }
 
