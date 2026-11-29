@@ -12,4 +12,4 @@ pub use {r#enum::*, r#struct::*};
 
 use r#const::*;
 
-use std::{cmp::Ordering, fmt, num::ParseIntError, str::SplitN};
+use std::{cmp::Ordering, fmt};

@@ -54,13 +54,10 @@ impl CircuitClock {
     /// - `u64` - Elapsed monotonic nanoseconds.
     #[inline(always)]
     pub fn now_ns(&self) -> u64 {
-        let nanos: u128 = Instant::now()
-            .saturating_duration_since(self.get_origin())
-            .as_nanos();
-        if nanos > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            nanos as u64
-        }
+        let elapsed: Duration = Instant::now().saturating_duration_since(self.get_origin());
+        elapsed
+            .as_secs()
+            .saturating_mul(NANOS_PER_SEC)
+            .saturating_add(u64::from(elapsed.subsec_nanos()))
     }
 }

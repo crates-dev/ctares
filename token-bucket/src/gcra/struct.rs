@@ -9,6 +9,8 @@ pub struct GcraConfig {
     pub(crate) burst: u64,
     /// Precomputed burst window `B * T` in nanoseconds.
     pub(crate) burst_offset_ns: u128,
+    /// Precomputed reciprocal divider for `emission_interval_ns`.
+    pub(crate) interval_div: FastDivU64,
 }
 
 /// Lock-free single-`AtomicU64` GCRA state cell usable standalone or inside sharded maps.

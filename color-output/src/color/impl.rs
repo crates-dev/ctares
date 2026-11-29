@@ -1,7 +1,7 @@
 use super::*;
 
-impl ColorDisplay for Color {
-    /// Gets the ANSI escape sequence of this color for the requested display kind.
+impl Color {
+    /// Returns the static ANSI SGR parameter slice for this color without allocation.
     ///
     /// # Arguments
     ///
@@ -9,9 +9,10 @@ impl ColorDisplay for Color {
     ///
     /// # Returns
     ///
-    /// - `String` - The ANSI escape sequence string.
-    fn get_str(&self, display_type: DisplayType) -> String {
-        let str: &str = match display_type {
+    /// - `&'static str` - The static ANSI escape parameter slice.
+    #[inline(always)]
+    pub(crate) fn as_str(&self, display_type: DisplayType) -> &'static str {
+        match display_type {
             DisplayType::Text => match self {
                 Color::Red => RED,
                 Color::Green => GREEN,
@@ -34,8 +35,23 @@ impl ColorDisplay for Color {
                 Color::Magenta => BG_MAGENTA,
                 Color::Cyan => BG_CYAN,
             },
-        };
-        str.to_string()
+        }
+    }
+}
+
+impl ColorDisplay for Color {
+    /// Gets the ANSI escape sequence of this color for the requested display kind.
+    ///
+    /// # Arguments
+    ///
+    /// - `DisplayType` - Whether to resolve the text color or the background color.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - The ANSI escape sequence string.
+    #[inline(always)]
+    fn get_str(&self, display_type: DisplayType) -> String {
+        self.as_str(display_type).to_owned()
     }
 }
 
@@ -49,8 +65,9 @@ impl Display for Color {
     /// # Returns
     ///
     /// - `fmt::Result` - The result of the formatting operation.
+    #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.get_str(DisplayType::Text))
+        f.write_str(self.as_str(DisplayType::Text))
     }
 }
 
@@ -64,8 +81,42 @@ impl Display for ColorType {
     /// # Returns
     ///
     /// - `fmt::Result` - The result of the formatting operation.
+    #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.get_str(DisplayType::Text))
+        match self {
+            ColorType::Use(color) => f.write_str(color.as_str(DisplayType::Text)),
+            ColorType::Rgb(r, g, b) => {
+                let mut buf: [u8; 16] = [0u8; 16];
+                let prefix_bytes: &[u8] = RGB_FG_PREFIX.as_bytes();
+                let mut pos: usize = prefix_bytes.len();
+                buf[..pos].copy_from_slice(prefix_bytes);
+                pos += write_u8_to_bytes(&mut buf, pos, *r);
+                buf[pos] = SEMICOLON_BYTE;
+                pos += 1;
+                pos += write_u8_to_bytes(&mut buf, pos, *g);
+                buf[pos] = SEMICOLON_BYTE;
+                pos += 1;
+                pos += write_u8_to_bytes(&mut buf, pos, *b);
+                let formatted: &str = unsafe { from_utf8_unchecked(&buf[..pos]) };
+                f.write_str(formatted)
+            }
+            ColorType::Color256(code) => {
+                if *code > MAX_HEX_COLOR {
+                    return Ok(());
+                }
+                let red: u8 = ((code >> 16) & 0xFF) as u8;
+                let green: u8 = ((code >> 8) & 0xFF) as u8;
+                let blue: u8 = (code & 0xFF) as u8;
+                let color_index: u8 = rgb_to_256_color_index(red, green, blue) as u8;
+                let mut buf: [u8; 8] = [0u8; 8];
+                let prefix_bytes: &[u8] = COLOR256_FG_PREFIX.as_bytes();
+                let mut pos: usize = prefix_bytes.len();
+                buf[..pos].copy_from_slice(prefix_bytes);
+                pos += write_u8_to_bytes(&mut buf, pos, color_index);
+                let formatted: &str = unsafe { from_utf8_unchecked(&buf[..pos]) };
+                f.write_str(formatted)
+            }
+        }
     }
 }
 
@@ -79,6 +130,7 @@ impl ColorDisplay for ColorType {
     /// # Returns
     ///
     /// - `String` - The ANSI escape sequence string.
+    #[inline(always)]
     fn get_str(&self, display_type: DisplayType) -> String {
         match self {
             ColorType::Color256(fg) => match display_type {
@@ -100,12 +152,83 @@ impl Default for ColorType {
     /// # Returns
     ///
     /// - `Self` - The default color type.
+    #[inline(always)]
     fn default() -> Self {
         ColorType::Use(Color::Default)
     }
 }
 
 impl ColorContrast {
+    /// Computes contrast ratio directly from two pre-calculated luminance values.
+    ///
+    /// # Arguments
+    ///
+    /// - `f64` - Relative luminance of the first color.
+    /// - `f64` - Relative luminance of the second color.
+    ///
+    /// # Returns
+    ///
+    /// - `f64` - Contrast ratio (1.0-21.0).
+    #[inline(always)]
+    fn contrast_ratio_from_luminance(lum1: f64, lum2: f64) -> f64 {
+        let lighter: f64 = lum1.max(lum2);
+        let darker: f64 = lum1.min(lum2);
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /// Darkens an RGB color against a background with pre-computed luminance.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u8, u8, u8)` - Original text color RGB.
+    /// - `f64` - Pre-computed relative luminance of the background.
+    ///
+    /// # Returns
+    ///
+    /// - `ColorType` - Darkened color with sufficient contrast.
+    #[inline(always)]
+    fn darken_with_bg_lum(text_rgb: (u8, u8, u8), bg_lum: f64) -> ColorType {
+        let (r, g, b): (u8, u8, u8) = text_rgb;
+        if r.max(g).max(b) == 0 {
+            return ColorType::Rgb(0, 0, 0);
+        }
+        let scale_factor: f64 = 0.3;
+        let new_r: u8 = ((r as f64 * scale_factor) as u8).min(80);
+        let new_g: u8 = ((g as f64 * scale_factor) as u8).min(80);
+        let new_b: u8 = ((b as f64 * scale_factor) as u8).min(80);
+        let new_lum: f64 = Self::calculate_luminance(new_r, new_g, new_b);
+        if Self::contrast_ratio_from_luminance(new_lum, bg_lum) >= 4.5 {
+            ColorType::Rgb(new_r, new_g, new_b)
+        } else {
+            ColorType::Rgb(0, 0, 0)
+        }
+    }
+
+    /// Lightens an RGB color against a background with pre-computed luminance.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u8, u8, u8)` - Original text color RGB.
+    /// - `f64` - Pre-computed relative luminance of the background.
+    ///
+    /// # Returns
+    ///
+    /// - `ColorType` - Lightened color with sufficient contrast.
+    #[inline(always)]
+    fn lighten_with_bg_lum(text_rgb: (u8, u8, u8), bg_lum: f64) -> ColorType {
+        let (r, g, b): (u8, u8, u8) = text_rgb;
+        let scale_factor: f64 = 2.5;
+        let new_r: u8 = ((r as f64 * scale_factor) as u8).max(200);
+        let new_g: u8 = ((g as f64 * scale_factor) as u8).max(200);
+        let new_b: u8 = ((b as f64 * scale_factor) as u8).max(200);
+        let new_lum: f64 = Self::calculate_luminance(new_r, new_g, new_b);
+        if Self::contrast_ratio_from_luminance(new_lum, bg_lum) >= 4.5 {
+            ColorType::Rgb(new_r, new_g, new_b)
+        } else {
+            ColorType::Rgb(255, 255, 255)
+        }
+    }
+
     /// Calculates the relative luminance of a color.
     ///
     /// # Arguments
@@ -117,26 +240,11 @@ impl ColorContrast {
     /// # Returns
     ///
     /// - `f64` - Relative luminance value (0.0-1.0)
+    #[inline(always)]
     pub fn calculate_luminance(r: u8, g: u8, b: u8) -> f64 {
-        let r_norm: f64 = r as f64 / 255.0;
-        let g_norm: f64 = g as f64 / 255.0;
-        let b_norm: f64 = b as f64 / 255.0;
-        let r_linear: f64 = if r_norm <= 0.03928 {
-            r_norm / 12.92
-        } else {
-            ((r_norm + 0.055) / 1.055).powf(2.4)
-        };
-        let g_linear: f64 = if g_norm <= 0.03928 {
-            g_norm / 12.92
-        } else {
-            ((g_norm + 0.055) / 1.055).powf(2.4)
-        };
-        let b_linear: f64 = if b_norm <= 0.03928 {
-            b_norm / 12.92
-        } else {
-            ((b_norm + 0.055) / 1.055).powf(2.4)
-        };
-        0.2126 * r_linear + 0.7152 * g_linear + 0.0722 * b_linear
+        0.2126 * SRGB_TO_LINEAR[r as usize]
+            + 0.7152 * SRGB_TO_LINEAR[g as usize]
+            + 0.0722 * SRGB_TO_LINEAR[b as usize]
     }
 
     /// Calculates the contrast ratio between two colors.
@@ -149,12 +257,11 @@ impl ColorContrast {
     /// # Returns
     ///
     /// - `f64` - Contrast ratio (1.0-21.0)
+    #[inline(always)]
     pub fn calculate_contrast_ratio(color1: (u8, u8, u8), color2: (u8, u8, u8)) -> f64 {
         let lum1: f64 = Self::calculate_luminance(color1.0, color1.1, color1.2);
         let lum2: f64 = Self::calculate_luminance(color2.0, color2.1, color2.2);
-        let lighter: f64 = lum1.max(lum2);
-        let darker: f64 = lum1.min(lum2);
-        (lighter + 0.05) / (darker + 0.05)
+        Self::contrast_ratio_from_luminance(lum1, lum2)
     }
 
     /// Extracts RGB values from ColorType.
@@ -166,6 +273,7 @@ impl ColorContrast {
     /// # Returns
     ///
     /// - `(u8, u8, u8)` - RGB values
+    #[inline(always)]
     pub fn extract_rgb_from_color_type(color: &ColorType) -> (u8, u8, u8) {
         match color {
             ColorType::Rgb(red, green, blue) => (*red, *green, *blue),
@@ -199,11 +307,11 @@ impl ColorContrast {
     /// # Returns
     ///
     /// - `bool` - Whether contrast is sufficient (ratio >= 4.5)
+    #[inline(always)]
     pub fn has_sufficient_contrast(text_color: &ColorType, bg_color: &ColorType) -> bool {
         let text_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(text_color);
         let bg_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(bg_color);
-        let ratio: f64 = Self::calculate_contrast_ratio(text_rgb, bg_rgb);
-        ratio >= 4.5
+        Self::calculate_contrast_ratio(text_rgb, bg_rgb) >= 4.5
     }
 
     /// Automatically adjusts text color to ensure sufficient contrast with background.
@@ -216,17 +324,24 @@ impl ColorContrast {
     /// # Returns
     ///
     /// - `ColorType` - Adjusted text color with sufficient contrast
+    #[inline(always)]
     pub fn ensure_sufficient_contrast(text_color: &ColorType, bg_color: &ColorType) -> ColorType {
-        if Self::has_sufficient_contrast(text_color, bg_color) {
-            return *text_color;
+        if matches!(*text_color, ColorType::Use(Color::Default))
+            && matches!(*bg_color, ColorType::Use(Color::Default))
+        {
+            return ColorType::Rgb(255, 255, 255);
         }
         let text_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(text_color);
         let bg_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(bg_color);
-        let bg_luminance: f64 = Self::calculate_luminance(bg_rgb.0, bg_rgb.1, bg_rgb.2);
-        if bg_luminance > 0.5 {
-            Self::darken_color_for_contrast(text_rgb, bg_rgb)
+        let text_lum: f64 = Self::calculate_luminance(text_rgb.0, text_rgb.1, text_rgb.2);
+        let bg_lum: f64 = Self::calculate_luminance(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+        if Self::contrast_ratio_from_luminance(text_lum, bg_lum) >= 4.5 {
+            return *text_color;
+        }
+        if bg_lum > 0.5 {
+            Self::darken_with_bg_lum(text_rgb, bg_lum)
         } else {
-            Self::lighten_color_for_contrast(text_rgb, bg_rgb)
+            Self::lighten_with_bg_lum(text_rgb, bg_lum)
         }
     }
 
@@ -240,22 +355,10 @@ impl ColorContrast {
     /// # Returns
     ///
     /// - `ColorType` - Darkened color with sufficient contrast
+    #[inline(always)]
     pub fn darken_color_for_contrast(text_rgb: (u8, u8, u8), bg_rgb: (u8, u8, u8)) -> ColorType {
-        let (r, g, b): (u8, u8, u8) = text_rgb;
-        let max_component: u8 = r.max(g).max(b);
-        if max_component == 0 {
-            return ColorType::Rgb(0, 0, 0);
-        }
-        let scale_factor: f64 = 0.3;
-        let new_r: u8 = ((r as f64 * scale_factor) as u8).min(80);
-        let new_g: u8 = ((g as f64 * scale_factor) as u8).min(80);
-        let new_b: u8 = ((b as f64 * scale_factor) as u8).min(80);
-        let result_color: ColorType = ColorType::Rgb(new_r, new_g, new_b);
-        if Self::calculate_contrast_ratio((new_r, new_g, new_b), bg_rgb) >= 4.5 {
-            result_color
-        } else {
-            ColorType::Rgb(0, 0, 0)
-        }
+        let bg_lum: f64 = Self::calculate_luminance(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+        Self::darken_with_bg_lum(text_rgb, bg_lum)
     }
 
     /// Lightens a color while preserving its hue for better contrast against dark backgrounds.
@@ -268,18 +371,10 @@ impl ColorContrast {
     /// # Returns
     ///
     /// - `ColorType` - Lightened color with sufficient contrast
+    #[inline(always)]
     pub fn lighten_color_for_contrast(text_rgb: (u8, u8, u8), bg_rgb: (u8, u8, u8)) -> ColorType {
-        let (r, g, b): (u8, u8, u8) = text_rgb;
-        let scale_factor: f64 = 2.5;
-        let new_r: u8 = ((r as f64 * scale_factor) as u8).max(200);
-        let new_g: u8 = ((g as f64 * scale_factor) as u8).max(200);
-        let new_b: u8 = ((b as f64 * scale_factor) as u8).max(200);
-        let result_color: ColorType = ColorType::Rgb(new_r, new_g, new_b);
-        if Self::calculate_contrast_ratio((new_r, new_g, new_b), bg_rgb) >= 4.5 {
-            result_color
-        } else {
-            ColorType::Rgb(255, 255, 255)
-        }
+        let bg_lum: f64 = Self::calculate_luminance(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+        Self::lighten_with_bg_lum(text_rgb, bg_lum)
     }
 }
 
@@ -293,7 +388,7 @@ impl<'a> Default for ColorOutput<'a> {
     #[inline(always)]
     fn default() -> Self {
         ColorOutput {
-            text: "",
+            text: DEFAULT,
             color: ColorType::default(),
             bg_color: ColorType::default(),
             bold: false,
@@ -507,12 +602,13 @@ impl<'a> ColorOutputList<'a> {
 
     /// ColorOutputs the content of each `ColorOutput` in the list.
     ///
-    /// This method clones the `ColorOutputList` and iterates through its elements, calling the `output` method on each cloned `ColorOutput`.
+    /// This method iterates through its elements and outputs every `ColorOutput`.
     ///
     /// # Returns
     /// - `()` : Nothing is returned.
+    #[inline(always)]
     pub fn output(self) {
-        output_list(&self.to_vec());
+        output_list(&self.0);
     }
 }
 
@@ -600,9 +696,8 @@ impl<'a> ColorOutputListBuilder<'a> {
     ///
     /// - `&mut Self` - A mutable reference to the current instance, allowing for method chaining.
     pub fn run(&mut self) -> &mut Self {
-        let outputs: Vec<ColorOutput<'_>> = self.get_output_list().to_vec();
+        output_list(self.get_output_list());
         self.clear();
-        output_list(&outputs);
         self
     }
 

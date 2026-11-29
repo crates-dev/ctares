@@ -1,16 +1,32 @@
 use super::*;
 
-impl Visibility {
-    /// Converts the `Visibility` enum variant into a token stream representation.
+impl ToTokens for Visibility {
+    /// Appends visibility modifier tokens directly into `tokens` without temporary allocations.
     ///
-    /// # Returns
-    /// - `proc_macro2::TokenStream` - representing the corresponding visibility modifier in Rust syntax.
-    pub(crate) fn to_token_stream(self) -> proc_macro2::TokenStream {
+    /// # Arguments
+    ///
+    /// - `&mut proc_macro2::TokenStream` - Destination token stream.
+    #[inline(always)]
+    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
         match self {
-            Visibility::Public => quote! { pub },
-            Visibility::PublicCrate => quote! { pub(crate) },
-            Visibility::PublicSuper => quote! { pub(super) },
-            Visibility::Private => quote! {},
+            Visibility::Public => {
+                tokens.append(Ident::new(PUB, Span::call_site()));
+            }
+            Visibility::PublicCrate => {
+                let span: Span = Span::call_site();
+                tokens.append(Ident::new(PUB, span));
+                let mut inner: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
+                inner.append(Ident::new(CRATE, span));
+                tokens.append(Group::new(Delimiter::Parenthesis, inner));
+            }
+            Visibility::PublicSuper => {
+                let span: Span = Span::call_site();
+                tokens.append(Ident::new(PUB, span));
+                let mut inner: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
+                inner.append(Ident::new(SUPER, span));
+                tokens.append(Group::new(Delimiter::Parenthesis, inner));
+            }
+            Visibility::Private => {}
         }
     }
 }
@@ -24,9 +40,9 @@ impl Display for Visibility {
     /// - `&mut Formatter<'_>` - The formatter to write the string representation to.
     ///
     /// # Returns
-    /// - `std::fmt::Result` - indicating success or failure of the formatting operation.
+    /// - `fmt::Result` - indicating success or failure of the formatting operation.
     #[inline(always)]
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let text: &str = match self {
             Visibility::Public => PUB,
             Visibility::PublicCrate => PUB_CRATE,

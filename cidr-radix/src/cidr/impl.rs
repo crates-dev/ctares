@@ -51,6 +51,35 @@ impl IpCidr {
         }
     }
 
+    /// Classifies whether a non-empty CIDR input targets IPv6 by inspecting at most the first 5 bytes.
+    ///
+    /// Every valid IPv6 literal contains `:` within its first 5 bytes (`xxxx:` or `::`), whereas
+    /// every valid IPv4 literal contains `.` within its first 4 bytes and never `:`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Non-empty ASCII input bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the input should be parsed as IPv6.
+    #[inline(always)]
+    fn is_ipv6_input(bytes: &[u8]) -> bool {
+        let probe_len: usize = bytes.len().min(FAMILY_PROBE_BYTES);
+        let mut idx: usize = 0;
+        while idx < probe_len {
+            let b: u8 = bytes[idx];
+            if b == ASCII_COLON {
+                return true;
+            }
+            if b == CIDR_ASCII_DOT {
+                return false;
+            }
+            idx += 1;
+        }
+        bytes[probe_len..].contains(&ASCII_COLON)
+    }
+
     /// Parses an IPv4 or IPv6 CIDR string (`addr/prefix`) with zero heap allocations.
     ///
     /// # Arguments
@@ -65,7 +94,7 @@ impl IpCidr {
         if input.is_empty() {
             return Err(IpCidrError::EmptyInput);
         }
-        if input.as_bytes().contains(&ASCII_COLON) {
+        if Self::is_ipv6_input(input.as_bytes()) {
             Ok(Self::V6(Ipv6Cidr::parse(input)?))
         } else {
             Ok(Self::V4(Ipv4Cidr::parse(input)?))
@@ -86,7 +115,7 @@ impl IpCidr {
         if input.is_empty() {
             return Err(IpCidrError::EmptyInput);
         }
-        if input.as_bytes().contains(&ASCII_COLON) {
+        if Self::is_ipv6_input(input.as_bytes()) {
             Ok(Self::V6(Ipv6Cidr::parse_strict(input)?))
         } else {
             Ok(Self::V4(Ipv4Cidr::parse_strict(input)?))
@@ -107,7 +136,7 @@ impl IpCidr {
         if input.is_empty() {
             return Err(IpCidrError::EmptyInput);
         }
-        if input.as_bytes().contains(&ASCII_COLON) {
+        if Self::is_ipv6_input(input.as_bytes()) {
             Ok(Self::V6(Ipv6Cidr::parse_or_host(input)?))
         } else {
             Ok(Self::V4(Ipv4Cidr::parse_or_host(input)?))

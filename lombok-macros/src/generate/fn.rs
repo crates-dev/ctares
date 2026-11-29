@@ -1,7 +1,8 @@
 use super::*;
 
 /// Builds an identifier by concatenating a constant prefix with an existing
-/// identifier, reusing the span of that identifier so hygiene is preserved.
+/// identifier using a stack buffer for common identifier lengths, reusing the
+/// span of that identifier so hygiene is preserved.
 ///
 /// # Arguments
 ///
@@ -11,13 +12,27 @@ use super::*;
 /// # Returns
 ///
 /// - `Ident` - The prefixed identifier.
+#[inline(always)]
 fn prefixed_ident_from(prefix: &str, suffix: &Ident) -> Ident {
-    let mut name: String = String::from(prefix);
-    name.push_str(&suffix.to_string());
+    let suffix_str: String = suffix.to_string();
+    let prefix_bytes: &[u8] = prefix.as_bytes();
+    let suffix_bytes: &[u8] = suffix_str.as_bytes();
+    let total_len: usize = prefix_bytes.len() + suffix_bytes.len();
+    if total_len <= 128 {
+        let mut buf: [u8; 128] = [0u8; 128];
+        buf[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+        buf[prefix_bytes.len()..total_len].copy_from_slice(suffix_bytes);
+        let name: &str = unsafe { from_utf8_unchecked(&buf[..total_len]) };
+        return Ident::new(name, suffix.span());
+    }
+    let mut name: String = String::with_capacity(total_len);
+    name.push_str(prefix);
+    name.push_str(&suffix_str);
     Ident::new(&name, suffix.span())
 }
 
-/// Builds an identifier by concatenating a constant prefix with a plain string.
+/// Builds an identifier by concatenating a constant prefix with a plain string
+/// using a stack buffer to avoid heap allocation for typical field names.
 ///
 /// # Arguments
 ///
@@ -27,16 +42,26 @@ fn prefixed_ident_from(prefix: &str, suffix: &Ident) -> Ident {
 /// # Returns
 ///
 /// - `Ident` - The prefixed identifier, with a call-site span.
+#[inline(always)]
 fn prefixed_ident_from_str(prefix: &str, suffix: &str) -> Ident {
-    let mut name: String = String::from(prefix);
+    let prefix_bytes: &[u8] = prefix.as_bytes();
+    let suffix_bytes: &[u8] = suffix.as_bytes();
+    let total_len: usize = prefix_bytes.len() + suffix_bytes.len();
+    if total_len <= 128 {
+        let mut buf: [u8; 128] = [0u8; 128];
+        buf[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+        buf[prefix_bytes.len()..total_len].copy_from_slice(suffix_bytes);
+        let name: &str = unsafe { from_utf8_unchecked(&buf[..total_len]) };
+        return Ident::new(name, Span::call_site());
+    }
+    let mut name: String = String::with_capacity(total_len);
+    name.push_str(prefix);
     name.push_str(suffix);
     Ident::new(&name, Span::call_site())
 }
 
-/// Builds an identifier by concatenating a constant prefix with a tuple index.
-///
-/// `format_ident!` requires a literal format string, so the index is rendered
-/// separately and the two halves are joined here instead.
+/// Builds an identifier by concatenating a constant prefix with a tuple index
+/// using a stack buffer to avoid intermediate `String` allocations.
 ///
 /// # Arguments
 ///
@@ -46,28 +71,66 @@ fn prefixed_ident_from_str(prefix: &str, suffix: &str) -> Ident {
 /// # Returns
 ///
 /// - `Ident` - The prefixed identifier, with a call-site span.
-fn prefixed_ident_from_index(prefix: &str, index: usize) -> Ident {
-    let mut name: String = String::from(prefix);
-    name.push_str(&index.to_string());
-    Ident::new(&name, Span::call_site())
+#[inline(always)]
+fn prefixed_ident_from_index(prefix: &str, mut index: usize) -> Ident {
+    let mut digits: [u8; 20] = [0u8; 20];
+    let mut pos: usize = 20;
+    loop {
+        pos -= 1;
+        digits[pos] = ASCII_ZERO + (index % 10) as u8;
+        index /= 10;
+        if index == 0 {
+            break;
+        }
+    }
+    let digit_slice: &[u8] = &digits[pos..];
+    let prefix_bytes: &[u8] = prefix.as_bytes();
+    let total_len: usize = prefix_bytes.len() + digit_slice.len();
+    if total_len <= 32 {
+        let mut buf: [u8; 32] = [0u8; 32];
+        buf[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+        buf[prefix_bytes.len()..total_len].copy_from_slice(digit_slice);
+        let name: &str = unsafe { from_utf8_unchecked(&buf[..total_len]) };
+        return Ident::new(name, Span::call_site());
+    }
+    let digit_str: &str = unsafe { from_utf8_unchecked(digit_slice) };
+    prefixed_ident_from_str(prefix, digit_str)
 }
 
-/// Cleans an attribute string by removing the "r#" prefix if present.
+/// Strips the `"r#"` prefix from a raw identifier name slice without allocating.
 ///
 /// # Arguments
 ///
-/// - `&str` - The attribute string to clean.
+/// - `&str` - The raw or plain identifier string.
 ///
 /// # Returns
 ///
-/// - `String` - The cleaned attribute name.
-fn get_clean_attr_name(attr_str: &str) -> String {
-    let clean_attr: String = if let Some(stripped) = attr_str.strip_prefix(RAW_IDENT_PREFIX) {
-        stripped.to_owned()
+/// - `&str` - The cleaned identifier name slice.
+#[inline(always)]
+fn clean_attr_name(attr_str: &str) -> &str {
+    attr_str.strip_prefix(RAW_IDENT_PREFIX).unwrap_or(attr_str)
+}
+
+/// Returns the final path segment identifier of a `Type::Path`, if any.
+///
+/// # Arguments
+///
+/// - `&Type` - The type to inspect.
+///
+/// # Returns
+///
+/// - `Option<&Ident>` - The last path segment identifier if `ty` is a `Type::Path`.
+#[inline(always)]
+fn last_type_ident(ty: &Type) -> Option<&Ident> {
+    if let Type::Path(type_path) = ty {
+        type_path
+            .path
+            .segments
+            .last()
+            .map(|seg: &PathSegment| &seg.ident)
     } else {
-        attr_str.to_owned()
-    };
-    clean_attr
+        None
+    }
 }
 
 /// Checks if a type is an Option<T> type.
@@ -79,17 +142,9 @@ fn get_clean_attr_name(attr_str: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - true if the type is Option<T>, false otherwise.
+#[inline(always)]
 fn is_option_type(ty: &Type) -> bool {
-    match ty {
-        Type::Path(type_path) => {
-            if let Some(segment) = type_path.path.segments.last() {
-                segment.ident == OPTION_TYPE
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
+    last_type_ident(ty).is_some_and(|ident: &Ident| ident == OPTION_TYPE)
 }
 
 /// Checks if a type is a Result<T, E> type.
@@ -101,20 +156,33 @@ fn is_option_type(ty: &Type) -> bool {
 /// # Returns
 ///
 /// - `bool` - true if the type is Result<T, E>, false otherwise.
+#[inline(always)]
 fn is_result_type(ty: &Type) -> bool {
-    match ty {
-        Type::Path(type_path) => {
-            if let Some(segment) = type_path.path.segments.last() {
-                segment.ident == RESULT_TYPE
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
+    last_type_ident(ty).is_some_and(|ident: &Ident| ident == RESULT_TYPE)
 }
 
-/// Extracts the inner type from an Option<T> type.
+/// Extracts the first generic type argument from a `Type::Path` (e.g. `Option<T>`, `Box<T>`).
+///
+/// # Arguments
+///
+/// - `&Type` - The parameterized type to inspect.
+///
+/// # Returns
+///
+/// - `Option<&Type>` - Borrowed reference to the first type argument, if present.
+#[inline(always)]
+fn first_angle_type_arg(ty: &Type) -> Option<&Type> {
+    if let Type::Path(type_path) = ty
+        && let Some(segment) = type_path.path.segments.last()
+        && let PathArguments::AngleBracketed(args) = &segment.arguments
+        && let Some(GenericArgument::Type(inner_ty)) = args.args.first()
+    {
+        return Some(inner_ty);
+    }
+    None
+}
+
+/// Extracts the inner type from an Option<T> type without cloning.
 ///
 /// # Arguments
 ///
@@ -122,24 +190,17 @@ fn is_result_type(ty: &Type) -> bool {
 ///
 /// # Returns
 ///
-/// - `Option<Type>` - Some containing the inner type T, or None if extraction fails.
-fn extract_option_inner_type(ty: &Type) -> Option<Type> {
-    match ty {
-        Type::Path(type_path) => {
-            if let Some(segment) = type_path.path.segments.last()
-                && segment.ident == OPTION_TYPE
-                && let PathArguments::AngleBracketed(args) = &segment.arguments
-                && let Some(GenericArgument::Type(inner_ty)) = args.args.first()
-            {
-                return Some(inner_ty.clone());
-            }
-            None
-        }
-        _ => None,
+/// - `Option<&Type>` - Some containing the borrowed inner type T, or None if extraction fails.
+#[inline(always)]
+fn extract_option_inner_type(ty: &Type) -> Option<&Type> {
+    if is_option_type(ty) {
+        first_angle_type_arg(ty)
+    } else {
+        None
     }
 }
 
-/// Extracts the success and error types from a Result<T, E> type.
+/// Extracts the success and error types from a Result<T, E> type without cloning or Vec allocation.
 ///
 /// # Arguments
 ///
@@ -147,33 +208,25 @@ fn extract_option_inner_type(ty: &Type) -> Option<Type> {
 ///
 /// # Returns
 ///
-/// - `Option<(Type, Type)>` - Some containing (T, E), or None if extraction fails.
-fn extract_result_types(ty: &Type) -> Option<(Type, Type)> {
-    match ty {
-        Type::Path(type_path) => {
-            if let Some(segment) = type_path.path.segments.last()
-                && segment.ident == RESULT_TYPE
-                && let PathArguments::AngleBracketed(args) = &segment.arguments
-            {
-                let types: Vec<Type> = args
-                    .args
-                    .iter()
-                    .filter_map(|arg: &GenericArgument| {
-                        if let GenericArgument::Type(inner_ty) = arg {
-                            Some(inner_ty.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if let (Some(ok_ty), Some(err_ty)) = (types.first(), types.get(1)) {
-                    return Some((ok_ty.clone(), err_ty.clone()));
+/// - `Option<(&Type, &Type)>` - Some containing `(T, E)`, or None if extraction fails.
+#[inline(always)]
+fn extract_result_types(ty: &Type) -> Option<(&Type, &Type)> {
+    if let Type::Path(type_path) = ty
+        && let Some(segment) = type_path.path.segments.last()
+        && segment.ident == RESULT_TYPE
+        && let PathArguments::AngleBracketed(args) = &segment.arguments
+    {
+        let mut ok_ty: Option<&Type> = None;
+        for arg in &args.args {
+            if let GenericArgument::Type(inner_ty) = arg {
+                if let Some(first_ty) = ok_ty {
+                    return Some((first_ty, inner_ty));
                 }
+                ok_ty = Some(inner_ty);
             }
-            None
         }
-        _ => None,
     }
+    None
 }
 
 /// Checks if a type is a Box<T> type.
@@ -185,17 +238,9 @@ fn extract_result_types(ty: &Type) -> Option<(Type, Type)> {
 /// # Returns
 ///
 /// - `bool` - true if the type is Box<T>, false otherwise.
+#[inline(always)]
 fn is_box_type(ty: &Type) -> bool {
-    match ty {
-        Type::Path(type_path) => {
-            if let Some(segment) = type_path.path.segments.last() {
-                segment.ident == "Box"
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
+    last_type_ident(ty).is_some_and(|ident: &Ident| ident == BOX_TYPE)
 }
 
 /// Checks if a type is an Rc<T> type.
@@ -207,17 +252,9 @@ fn is_box_type(ty: &Type) -> bool {
 /// # Returns
 ///
 /// - `bool` - true if the type is Rc<T>, false otherwise.
+#[inline(always)]
 fn is_rc_type(ty: &Type) -> bool {
-    match ty {
-        Type::Path(type_path) => {
-            if let Some(segment) = type_path.path.segments.last() {
-                segment.ident == "Rc"
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
+    last_type_ident(ty).is_some_and(|ident: &Ident| ident == RC_TYPE)
 }
 
 /// Checks if a type is an Arc<T> type.
@@ -229,158 +266,157 @@ fn is_rc_type(ty: &Type) -> bool {
 /// # Returns
 ///
 /// - `bool` - true if the type is Arc<T>, false otherwise.
+#[inline(always)]
 fn is_arc_type(ty: &Type) -> bool {
-    match ty {
-        Type::Path(type_path) => {
-            if let Some(segment) = type_path.path.segments.last() {
-                segment.ident == "Arc"
-            } else {
-                false
+    last_type_ident(ty).is_some_and(|ident: &Ident| ident == ARC_TYPE)
+}
+
+/// Emits a setter method directly into `out` in a single `quote!` expansion without
+/// building intermediate parameter or assignment token streams.
+///
+/// # Arguments
+///
+/// - `&mut proc_macro2::TokenStream` - Destination method token stream.
+/// - `Visibility` - Visibility modifier for the generated setter.
+/// - `&Ident` - Generated setter method name.
+/// - `&Type` - Pre-normalized field type.
+/// - `Option<&proc_macro2::TokenStream>` - Optional custom parameter type override.
+/// - `&A` - Field access token (`Ident` or tuple `Index`).
+#[inline(always)]
+fn emit_setter_method<A>(
+    out: &mut proc_macro2::TokenStream,
+    vis: Visibility,
+    set_name: &Ident,
+    normalized_ty: &Type,
+    param_type_override: Option<&proc_macro2::TokenStream>,
+    field_access: &A,
+) where
+    A: ToTokens,
+{
+    let method: proc_macro2::TokenStream = if let Some(override_type) = param_type_override {
+        match ParameterType::from_token_stream(override_type) {
+            ParameterType::AsRef => quote! {
+                #[inline(always)]
+                #vis fn #set_name(&mut self, val: impl #override_type) -> &mut Self {
+                    self.#field_access = val.as_ref().to_owned();
+                    self
+                }
+            },
+            ParameterType::Into
+            | ParameterType::AsMut
+            | ParameterType::Deref
+            | ParameterType::Custom => quote! {
+                #[inline(always)]
+                #vis fn #set_name(&mut self, val: impl #override_type) -> &mut Self {
+                    self.#field_access = val.into();
+                    self
+                }
+            },
+            ParameterType::Direct => quote! {
+                #[inline(always)]
+                #vis fn #set_name(&mut self, val: #override_type) -> &mut Self {
+                    self.#field_access = val;
+                    self
+                }
+            },
+        }
+    } else {
+        quote! {
+            #[inline(always)]
+            #vis fn #set_name(&mut self, val: #normalized_ty) -> &mut Self {
+                self.#field_access = val;
+                self
             }
         }
+    };
+    out.extend(method);
+}
+
+/// Checks without allocation whether `ty` contains any bare trait object requiring `+ 'static` pinning.
+///
+/// # Arguments
+///
+/// - `&Type` - The type AST node to scan.
+/// - `bool` - Whether the current position is inside a reference.
+///
+/// # Returns
+///
+/// - `bool` - `true` if `normalize_type_inner` would modify `ty`.
+fn needs_type_normalization(ty: &Type, behind_reference: bool) -> bool {
+    match ty {
+        Type::TraitObject(trait_object) => {
+            let has_lifetime: bool = trait_object
+                .bounds
+                .iter()
+                .any(|bound: &TypeParamBound| matches!(bound, TypeParamBound::Lifetime(_)));
+            if !behind_reference && !has_lifetime {
+                return true;
+            }
+            for bound in &trait_object.bounds {
+                if let TypeParamBound::Trait(trait_bound) = bound {
+                    for segment in &trait_bound.path.segments {
+                        if let PathArguments::AngleBracketed(args) = &segment.arguments
+                            && angle_args_need_normalization(args)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        Type::Reference(reference) => needs_type_normalization(&reference.elem, true),
+        Type::Ptr(ptr) => needs_type_normalization(&ptr.elem, behind_reference),
+        Type::Path(type_path) => {
+            for segment in &type_path.path.segments {
+                if let PathArguments::AngleBracketed(args) = &segment.arguments
+                    && angle_args_need_normalization(args)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Type::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .any(|elem: &Type| needs_type_normalization(elem, behind_reference)),
+        Type::Paren(paren) => needs_type_normalization(&paren.elem, behind_reference),
+        Type::Group(group) => needs_type_normalization(&group.elem, behind_reference),
+        Type::Array(array) => needs_type_normalization(&array.elem, behind_reference),
+        Type::Slice(slice) => needs_type_normalization(&slice.elem, behind_reference),
         _ => false,
     }
 }
 
-/// Generates the appropriate parameter type based on the field type.
+/// Checks whether any generic argument inside angle brackets requires normalization.
 ///
 /// # Arguments
 ///
-/// - `&Type` - The original field type.
-/// - `Option<&proc_macro2::TokenStream>` - Optional custom parameter type from attribute specification.
+/// - `&AngleBracketedGenericArguments` - Angle-bracketed generic arguments to scan.
 ///
 /// # Returns
 ///
-/// - `proc_macro2::TokenStream` - The generated parameter type as tokens.
-fn generate_param_type(
-    field_type: &Type,
-    param_type_override: Option<&proc_macro2::TokenStream>,
-) -> proc_macro2::TokenStream {
-    if let Some(override_type) = param_type_override {
-        let type_str: String = override_type.to_string();
-        let type_str_normalized: String = type_str.replace(' ', "");
-        let param_type: ParameterType = ParameterType::from(type_str_normalized.as_str());
-        match param_type {
-            ParameterType::AsRef
-            | ParameterType::Into
-            | ParameterType::AsMut
-            | ParameterType::Deref => {
-                if let Ok(parsed_type) = parse2::<Type>(override_type.clone()) {
-                    quote! { impl #parsed_type }
-                } else {
-                    let type_tokens: proc_macro2::TokenStream = override_type.clone();
-                    quote! { impl #type_tokens }
-                }
+/// - `bool` - `true` if any nested type needs normalization.
+fn angle_args_need_normalization(args: &AngleBracketedGenericArguments) -> bool {
+    for arg in &args.args {
+        match arg {
+            GenericArgument::Type(inner_ty) if needs_type_normalization(inner_ty, false) => {
+                return true;
             }
-            ParameterType::Direct => override_type.clone(),
-            ParameterType::Custom(custom_tokens) => {
-                let custom_tokens_stream: proc_macro2::TokenStream = custom_tokens
-                    .parse()
-                    .unwrap_or_else(|_: LexError| override_type.clone());
-                if let Ok(parsed_type) = parse2::<Type>(custom_tokens_stream.clone()) {
-                    quote! { impl #parsed_type }
-                } else {
-                    quote! { impl #custom_tokens_stream }
-                }
+            GenericArgument::AssocType(assoc_type)
+                if needs_type_normalization(&assoc_type.ty, false) =>
+            {
+                return true;
             }
+            _ => {}
         }
-    } else {
-        let normalized_field_type: Type = normalize_signature_type(field_type);
-        quote! { #normalized_field_type }
     }
+    false
 }
 
-/// Generates the appropriate assignment expression based on the parameter type.
-///
-/// # Arguments
-///
-/// - `&proc_macro2::Ident` - The field identifier to assign to.
-/// - `Option<&proc_macro2::TokenStream>` - Optional custom parameter type from attribute specification.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated assignment expression.
-fn generate_assignment(
-    field_ident: &proc_macro2::Ident,
-    param_type_override: Option<&proc_macro2::TokenStream>,
-) -> proc_macro2::TokenStream {
-    if let Some(override_type) = param_type_override {
-        let type_str: String = override_type.to_string();
-        let type_str_normalized: String = type_str.replace(' ', "");
-        let param_type: ParameterType = ParameterType::from(type_str_normalized.as_str());
-        match param_type {
-            ParameterType::AsRef => {
-                quote! { self.#field_ident = val.as_ref().to_owned(); }
-            }
-            ParameterType::Into
-            | ParameterType::AsMut
-            | ParameterType::Deref
-            | ParameterType::Custom(_) => {
-                quote! { self.#field_ident = val.into(); }
-            }
-            ParameterType::Direct => {
-                quote! { self.#field_ident = val; }
-            }
-        }
-    } else {
-        quote! { self.#field_ident = val; }
-    }
-}
-
-/// Generates the appropriate assignment expression for tuple structs.
-///
-/// # Arguments
-///
-/// - `&Index` - The tuple field index to assign to.
-/// - `Option<&proc_macro2::TokenStream>` - Optional custom parameter type from attribute specification.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated assignment expression.
-fn generate_assignment_tuple(
-    field_index: &Index,
-    param_type_override: Option<&proc_macro2::TokenStream>,
-) -> proc_macro2::TokenStream {
-    if let Some(override_type) = param_type_override {
-        let type_str: String = override_type.to_string();
-        let type_str_normalized: String = type_str.replace(' ', "");
-        let param_type: ParameterType = ParameterType::from(type_str_normalized.as_str());
-        match param_type {
-            ParameterType::AsRef => {
-                quote! { self.#field_index = val.as_ref().to_owned(); }
-            }
-            ParameterType::Into
-            | ParameterType::AsMut
-            | ParameterType::Deref
-            | ParameterType::Custom(_) => {
-                quote! { self.#field_index = val.into(); }
-            }
-            ParameterType::Direct => {
-                quote! { self.#field_index = val; }
-            }
-        }
-    } else {
-        quote! { self.#field_index = val; }
-    }
-}
-
-/// Adds an explicit `+ 'static` bound to bare trait objects inside a field
-/// type so the type means the same thing in a generated method signature as
-/// it does in the struct field declaration.
-///
-/// In a struct field, `*mut dyn Trait` (no enclosing reference) defaults
-/// the trait object lifetime to `'static`. When the derive re-emits that
-/// type in a method return position (`-> &*mut dyn Trait`), Rust's elision
-/// rules instead bind the trait object to the enclosing `&self` lifetime,
-/// and the invariance of `*mut` turns that mismatch into a compile error
-/// about the borrow not living long enough. Pinning bare trait objects to
-/// `+ 'static` — the same default the field declaration applied — makes
-/// the generated signatures type-check, which is what enables getter and
-/// setter generation for raw pointer fields such as `*mut dyn FnMut()`.
-///
-/// A trait object that already sits behind a reference (`&'a dyn Trait`)
-/// is left untouched: its object lifetime already resolves to the
-/// reference's lifetime in both positions.
+/// Returns a borrowed reference to `ty` when no bare trait objects need pinning,
+/// or an owned normalized copy when `+ 'static` pinning is required.
 ///
 /// # Arguments
 ///
@@ -388,19 +424,17 @@ fn generate_assignment_tuple(
 ///
 /// # Returns
 ///
-/// - `Type` - The normalized type.
-fn normalize_signature_type(ty: &Type) -> Type {
-    normalize_type_inner(ty, false)
+/// - `Cow<'_, Type>` - Borrowed original type on the fast path, or owned normalized type.
+#[inline(always)]
+fn normalize_signature_type_cow(ty: &Type) -> Cow<'_, Type> {
+    if !needs_type_normalization(ty, false) {
+        Cow::Borrowed(ty)
+    } else {
+        Cow::Owned(normalize_type_inner(ty, false))
+    }
 }
 
-/// Recursive worker for [`normalize_signature_type`].
-///
-/// `behind_reference` tracks whether the current position is transitively
-/// inside a `&`/`&mut` elem: bare trait objects there inherit the
-/// reference's lifetime and must not be pinned. Descending into generic
-/// path arguments resets the flag, because trait objects in type-argument
-/// position default to `'static` in both the field declaration and the
-/// generated signature.
+/// Recursive worker for [`normalize_signature_type_cow`].
 ///
 /// # Arguments
 ///
@@ -432,10 +466,6 @@ fn normalize_type_inner(ty: &Type, behind_reference: bool) -> Type {
                 }
             }
             if pin_static {
-                // A multi-bound trait object (`dyn FnMut() + 'static`) is
-                // ambiguous without parentheses in pointer / tuple / return
-                // positions, so the normalized form is parenthesized —
-                // always legal and semantics-preserving.
                 Type::Paren(TypeParen {
                     attrs: Vec::new(),
                     paren_token: Default::default(),
@@ -515,106 +545,56 @@ fn normalize_angle_bracketed_args(args: &mut AngleBracketedGenericArguments) {
     }
 }
 
-/// Generates the appropriate return type based on the field type and return type strategy.
+/// Resolves the inner target type for a dereferenced getter without allocating a `TokenStream`.
 ///
 /// # Arguments
 ///
-/// - `&Type` - The original field type.
-/// - `ReturnType` - The return type strategy to apply.
+/// - `&Type` - Pre-normalized field type.
+/// - `bool` - Whether `normalized_ty` is `Option<T>`.
+/// - `bool` - Whether `normalized_ty` is `Result<T, E>`.
 ///
 /// # Returns
 ///
-/// - `proc_macro2::TokenStream` - The generated return type as tokens.
-fn generate_return_type(field_type: &Type, return_type: ReturnType) -> proc_macro2::TokenStream {
-    let normalized_field_type: Type = normalize_signature_type(field_type);
-    let field_type: &Type = &normalized_field_type;
-    match return_type {
-        ReturnType::Reference => {
-            if is_option_type(field_type) || is_result_type(field_type) {
-                if let Type::Path(type_path) = field_type {
-                    if let Some(segment) = type_path.path.segments.last() {
-                        if let PathArguments::AngleBracketed(args) = &segment.arguments {
-                            if let Some(GenericArgument::Type(ty)) = args.args.first() {
-                                quote! { #ty }
-                            } else {
-                                quote! { #field_type }
-                            }
-                        } else {
-                            quote! { #field_type }
-                        }
-                    } else {
-                        quote! { #field_type }
-                    }
-                } else {
-                    quote! { #field_type }
-                }
-            } else {
-                quote! { &#field_type }
-            }
-        }
-        ReturnType::Clone | ReturnType::Copy => {
-            quote! { #field_type }
-        }
-        ReturnType::Deref => {
-            if is_option_type(field_type)
-                || is_result_type(field_type)
-                || is_arc_type(field_type)
-                || is_rc_type(field_type)
-                || is_box_type(field_type)
-            {
-                if let Type::Path(type_path) = field_type {
-                    if let Some(segment) = type_path.path.segments.last() {
-                        if let PathArguments::AngleBracketed(args) = &segment.arguments {
-                            if let Some(GenericArgument::Type(ty)) = args.args.first() {
-                                quote! { #ty }
-                            } else {
-                                quote! { #field_type }
-                            }
-                        } else {
-                            quote! { #field_type }
-                        }
-                    } else {
-                        quote! { #field_type }
-                    }
-                } else {
-                    quote! { #field_type }
-                }
-            } else {
-                quote! { #field_type }
-            }
-        }
+/// - `&Type` - Inner unwrapped type if applicable, otherwise `normalized_ty`.
+#[inline(always)]
+fn deref_return_type(normalized_ty: &Type, is_opt: bool, is_res: bool) -> &Type {
+    if (is_opt
+        || is_res
+        || is_arc_type(normalized_ty)
+        || is_rc_type(normalized_ty)
+        || is_box_type(normalized_ty))
+        && let Some(ty) = first_angle_type_arg(normalized_ty)
+    {
+        return ty;
     }
+    normalized_ty
 }
 
-/// Generates a getter function for named struct fields.
+/// Emits getter and optional try-getter methods for a named struct field.
 ///
 /// # Arguments
 ///
-/// - `bool` - Whether to generate a getter function.
-/// - `proc_macro2::TokenStream` - The visibility of the function.
-/// - `&Ident` - The name of the getter function.
-/// - `&Ident` - The name of the field.
-/// - `&Type` - The type of the field.
-/// - `ReturnType` - The return type of the getter function.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated getter function.
-fn build_named_get_quote(
-    need_getter: bool,
-    vis: proc_macro2::TokenStream,
+/// - `&mut proc_macro2::TokenStream` - Destination method token stream.
+/// - `Visibility` - Visibility modifier for the generated methods.
+/// - `&Ident` - Generated getter method name.
+/// - `&Ident` - Field identifier.
+/// - `&Type` - Pre-normalized field type.
+/// - `ReturnType` - Return strategy for the getter.
+#[inline(always)]
+fn emit_named_get_methods(
+    out: &mut proc_macro2::TokenStream,
+    vis: Visibility,
     get_name: &Ident,
     attr_name_ident: &Ident,
-    attr_ty: &Type,
+    normalized_ty: &Type,
     return_type: ReturnType,
-) -> proc_macro2::TokenStream {
-    if !need_getter {
-        return quote! {};
-    }
-    let return_ty: proc_macro2::TokenStream = generate_return_type(attr_ty, return_type);
-    match return_type {
+) {
+    let is_opt: bool = is_option_type(normalized_ty);
+    let is_res: bool = !is_opt && is_result_type(normalized_ty);
+    let getter_tokens: proc_macro2::TokenStream = match return_type {
         ReturnType::Reference => {
-            if is_option_type(attr_ty) || is_result_type(attr_ty) {
+            if is_opt || is_res {
+                let return_ty: &Type = first_angle_type_arg(normalized_ty).unwrap_or(normalized_ty);
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -624,7 +604,7 @@ fn build_named_get_quote(
             } else {
                 quote! {
                     #[inline(always)]
-                    #vis fn #get_name(&self) -> #return_ty {
+                    #vis fn #get_name(&self) -> &#normalized_ty {
                         &self.#attr_name_ident
                     }
                 }
@@ -632,18 +612,19 @@ fn build_named_get_quote(
         }
         ReturnType::Clone => quote! {
             #[inline(always)]
-            #vis fn #get_name(&self) -> #return_ty {
+            #vis fn #get_name(&self) -> #normalized_ty {
                 self.#attr_name_ident.clone()
             }
         },
         ReturnType::Copy => quote! {
             #[inline(always)]
-            #vis fn #get_name(&self) -> #return_ty {
+            #vis fn #get_name(&self) -> #normalized_ty {
                 self.#attr_name_ident
             }
         },
         ReturnType::Deref => {
-            if is_option_type(attr_ty) {
+            let return_ty: &Type = deref_return_type(normalized_ty, is_opt, is_res);
+            if is_opt {
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -653,7 +634,7 @@ fn build_named_get_quote(
                         }
                     }
                 }
-            } else if is_result_type(attr_ty) {
+            } else if is_res {
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -663,14 +644,14 @@ fn build_named_get_quote(
                         }
                     }
                 }
-            } else if is_box_type(attr_ty) {
+            } else if is_box_type(normalized_ty) {
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
                         *self.#attr_name_ident
                     }
                 }
-            } else if is_rc_type(attr_ty) || is_arc_type(attr_ty) {
+            } else if is_rc_type(normalized_ty) || is_arc_type(normalized_ty) {
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -686,58 +667,33 @@ fn build_named_get_quote(
                 }
             }
         }
+    };
+    out.extend(getter_tokens);
+    if !is_opt && !is_res {
+        return;
     }
-}
-
-/// Generates a try getter function for named struct fields.
-///
-/// # Arguments
-///
-/// - `bool` - Whether to generate a try getter function.
-/// - `proc_macro2::TokenStream` - The visibility of the function.
-/// - `&Ident` - The name of the try getter function.
-/// - `&Ident` - The name of the field.
-/// - `&Type` - The type of the field.
-/// - `ReturnType` - The return type strategy to apply.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated try getter function.
-fn build_named_try_get_quote(
-    need_getter: bool,
-    vis: proc_macro2::TokenStream,
-    get_name: &Ident,
-    attr_name_ident: &Ident,
-    attr_ty: &Type,
-    return_type: ReturnType,
-) -> proc_macro2::TokenStream {
-    if !need_getter || !is_option_type(attr_ty) && !is_result_type(attr_ty) {
-        return quote! {};
-    }
-    let normalized_attr_ty: Type = normalize_signature_type(attr_ty);
-    let attr_ty: &Type = &normalized_attr_ty;
     let try_get_name: Ident = prefixed_ident_from(TRY_GET_METHOD_PREFIX, get_name);
-    match return_type {
+    let try_tokens: proc_macro2::TokenStream = match return_type {
         ReturnType::Reference => quote! {
             #[inline(always)]
-            #vis fn #try_get_name(&self) -> &#attr_ty {
+            #vis fn #try_get_name(&self) -> &#normalized_ty {
                 &self.#attr_name_ident
             }
         },
         ReturnType::Clone => quote! {
             #[inline(always)]
-            #vis fn #try_get_name(&self) -> #attr_ty {
+            #vis fn #try_get_name(&self) -> #normalized_ty {
                 self.#attr_name_ident.clone()
             }
         },
         ReturnType::Copy => quote! {
             #[inline(always)]
-            #vis fn #try_get_name(&self) -> #attr_ty {
+            #vis fn #try_get_name(&self) -> #normalized_ty {
                 self.#attr_name_ident
             }
         },
         ReturnType::Deref => {
-            if let Some(inner_ty) = extract_option_inner_type(attr_ty) {
+            if let Some(inner_ty) = extract_option_inner_type(normalized_ty) {
                 quote! {
                     #[inline(always)]
                     #vis fn #try_get_name(&self) -> Option<&(#inner_ty)> {
@@ -747,7 +703,7 @@ fn build_named_try_get_quote(
                         }
                     }
                 }
-            } else if let Some((ok_ty, err_ty)) = extract_result_types(attr_ty) {
+            } else if let Some((ok_ty, err_ty)) = extract_result_types(normalized_ty) {
                 quote! {
                     #[inline(always)]
                     #vis fn #try_get_name(&self) -> Result<&(#ok_ty), &#err_ty> {
@@ -758,262 +714,38 @@ fn build_named_try_get_quote(
                     }
                 }
             } else {
-                quote! {}
+                proc_macro2::TokenStream::new()
             }
         }
-    }
+    };
+    out.extend(try_tokens);
 }
 
-/// Generates a mutable getter function for named struct fields.
+/// Emits getter and optional try-getter methods for a tuple struct field.
 ///
 /// # Arguments
 ///
-/// - `bool` - Whether to generate a mutable getter function.
-/// - `proc_macro2::TokenStream` - The visibility of the function.
-/// - `&Ident` - The name of the mutable getter function.
-/// - `&Ident` - The name of the field.
-/// - `&Type` - The type of the field.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated mutable getter function.
-fn build_named_get_mut_quote(
-    need_getter_mut: bool,
-    vis: proc_macro2::TokenStream,
-    get_mut_name: &Ident,
-    attr_name_ident: &Ident,
-    attr_ty: &Type,
-) -> proc_macro2::TokenStream {
-    if need_getter_mut {
-        let attr_ty: Type = normalize_signature_type(attr_ty);
-        quote! {
-            #[inline(always)]
-            #vis fn #get_mut_name(&mut self) -> &mut #attr_ty {
-                &mut self.#attr_name_ident
-            }
-        }
-    } else {
-        quote! {}
-    }
-}
-
-/// Generates getter and setter functions for named struct fields.
-///
-/// # Arguments
-///
-/// - `bool` - Whether to generate a setter function.
-/// - `proc_macro2::TokenStream` - The visibility of the function.
-/// - `&Ident` - The name of the setter function.
-/// - `&Ident` - The name of the field.
-/// - `&Type` - The type of the field.
-/// - `Option<&proc_macro2::TokenStream>` - Optional custom parameter type from attribute specification.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated getter and setter functions.
-fn build_named_set_quote(
-    need_setter: bool,
-    vis: proc_macro2::TokenStream,
-    set_name: &Ident,
-    attr_name_ident: &Ident,
-    attr_ty: &Type,
-    param_type_override: Option<&proc_macro2::TokenStream>,
-) -> proc_macro2::TokenStream {
-    if need_setter {
-        let param_type: proc_macro2::TokenStream =
-            generate_param_type(attr_ty, param_type_override);
-        let assignment: proc_macro2::TokenStream =
-            generate_assignment(attr_name_ident, param_type_override);
-        quote! {
-            #[inline(always)]
-            #vis fn #set_name(&mut self, val: #param_type) -> &mut Self {
-                #assignment
-                self
-            }
-        }
-    } else {
-        quote! {}
-    }
-}
-
-/// Generates getter and setter functions for named struct fields.
-///
-/// # Arguments
-///
-/// - `&Field` - The field structure to generate for.
-/// - `bool` - Whether to generate a getter function.
-/// - `bool` - Whether to generate a mutable getter function.
-/// - `bool` - Whether to generate a setter function.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated getter and setter functions.
-fn generate_named_getter_setter(
-    field: &Field,
-    need_getter: bool,
-    need_getter_mut: bool,
-    need_setter: bool,
-) -> proc_macro2::TokenStream {
-    let attr_name_ident: &Ident = field.ident.as_ref().expect(FIELD_SHOULD_HAVE_A_NAME);
-    let attr_ty: &Type = &field.ty;
-    let clean_attr_name: String = get_clean_attr_name(&attr_name_ident.to_string());
-    let get_name: Ident = prefixed_ident_from_str(GET_METHOD_PREFIX, &clean_attr_name);
-    let get_mut_name: Ident = prefixed_ident_from_str(GET_MUT_METHOD_PREFIX, &clean_attr_name);
-    let set_name: Ident = prefixed_ident_from_str(SET_METHOD_PREFIX, &clean_attr_name);
-    let mut generated: proc_macro2::TokenStream = quote! {};
-    let mut config_map: HashMap<String, Vec<Config>> = HashMap::new();
-    let mut shared_config: Config = Config::default();
-    for attr in &field.attrs {
-        let config: Config = analyze_attributes(attr.to_token_stream());
-        let name: String = attr_name_ident.to_string();
-        config_map.entry(name).or_default().push(config.clone());
-        for skip_flag in &config.skip_flags {
-            shared_config.skip_flags.insert(*skip_flag);
-            shared_config.added_flags.insert(*skip_flag);
-        }
-    }
-    for config_list in config_map.values() {
-        for config in config_list {
-            if shared_config.added_flags.contains(&FuncType::Get)
-                && shared_config.added_flags.contains(&FuncType::GetMut)
-                && shared_config.added_flags.contains(&FuncType::Set)
-            {
-                break;
-            }
-            if (config.skip_flags.contains(&FuncType::Get)
-                || config.skip_flags.contains(&FuncType::GetMut)
-                || config.skip_flags.contains(&FuncType::Set))
-                && config.func_type.is_unknown()
-            {
-                continue;
-            }
-            let vis: proc_macro2::TokenStream = config.visibility.to_token_stream();
-            if config.func_type.is_get()
-                && !config.skip_flags.contains(&FuncType::Get)
-                && !shared_config.added_flags.contains(&FuncType::Get)
-            {
-                generated.extend(build_named_get_quote(
-                    need_getter,
-                    vis.clone(),
-                    &get_name,
-                    attr_name_ident,
-                    attr_ty,
-                    config.return_type,
-                ));
-                generated.extend(build_named_try_get_quote(
-                    need_getter,
-                    vis.clone(),
-                    &get_name,
-                    attr_name_ident,
-                    attr_ty,
-                    config.return_type,
-                ));
-                shared_config.added_flags.insert(FuncType::Get);
-            }
-            if config.func_type.is_get_mut()
-                && !config.skip_flags.contains(&FuncType::GetMut)
-                && !shared_config.added_flags.contains(&FuncType::GetMut)
-            {
-                generated.extend(build_named_get_mut_quote(
-                    need_getter_mut,
-                    vis.clone(),
-                    &get_mut_name,
-                    attr_name_ident,
-                    attr_ty,
-                ));
-                shared_config.added_flags.insert(FuncType::GetMut);
-            }
-            if config.func_type.is_set()
-                && !config.skip_flags.contains(&FuncType::Set)
-                && !shared_config.added_flags.contains(&FuncType::Set)
-            {
-                generated.extend(build_named_set_quote(
-                    need_setter,
-                    vis.clone(),
-                    &set_name,
-                    attr_name_ident,
-                    attr_ty,
-                    config.param_type_override.as_ref(),
-                ));
-                shared_config.added_flags.insert(FuncType::Set);
-            }
-        }
-    }
-    if !shared_config.added_flags.contains(&FuncType::Get)
-        || !shared_config.added_flags.contains(&FuncType::GetMut)
-        || !shared_config.added_flags.contains(&FuncType::Set)
-    {
-        let vis: proc_macro2::TokenStream = shared_config.visibility.to_token_stream();
-        if !shared_config.added_flags.contains(&FuncType::Get) {
-            generated.extend(build_named_get_quote(
-                need_getter,
-                vis.clone(),
-                &get_name,
-                attr_name_ident,
-                attr_ty,
-                shared_config.return_type,
-            ));
-            generated.extend(build_named_try_get_quote(
-                need_getter,
-                vis.clone(),
-                &get_name,
-                attr_name_ident,
-                attr_ty,
-                shared_config.return_type,
-            ));
-        }
-        if !shared_config.added_flags.contains(&FuncType::GetMut) {
-            generated.extend(build_named_get_mut_quote(
-                need_getter_mut,
-                vis.clone(),
-                &get_mut_name,
-                attr_name_ident,
-                attr_ty,
-            ));
-        }
-        if !shared_config.added_flags.contains(&FuncType::Set) {
-            generated.extend(build_named_set_quote(
-                need_setter,
-                vis.clone(),
-                &set_name,
-                attr_name_ident,
-                attr_ty,
-                None,
-            ));
-        }
-    }
-    generated
-}
-
-/// Generates a getter function for tuple struct fields.
-///
-/// # Arguments
-///
-/// - `bool` - Whether to generate a getter function.
-/// - `proc_macro2::TokenStream` - The visibility of the function.
-/// - `&Ident` - The name of the getter function.
-/// - `&Index` - The index of the field in the tuple struct.
-/// - `&Type` - The type of the field.
-/// - `ReturnType` - The return type of the getter function.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated getter function.
-fn build_tuple_get_quote(
-    need_getter: bool,
-    vis: proc_macro2::TokenStream,
+/// - `&mut proc_macro2::TokenStream` - Destination method token stream.
+/// - `Visibility` - Visibility modifier for the generated methods.
+/// - `&Ident` - Generated getter method name.
+/// - `&Index` - Tuple field index.
+/// - `&Type` - Pre-normalized field type.
+/// - `ReturnType` - Return strategy for the getter.
+#[inline(always)]
+fn emit_tuple_get_methods(
+    out: &mut proc_macro2::TokenStream,
+    vis: Visibility,
     get_name: &Ident,
     field_index: &Index,
-    attr_ty: &Type,
+    normalized_ty: &Type,
     return_type: ReturnType,
-) -> proc_macro2::TokenStream {
-    if !need_getter {
-        return quote! {};
-    }
-    let return_ty: proc_macro2::TokenStream = generate_return_type(attr_ty, return_type);
-    match return_type {
+) {
+    let is_opt: bool = is_option_type(normalized_ty);
+    let is_res: bool = !is_opt && is_result_type(normalized_ty);
+    let getter_tokens: proc_macro2::TokenStream = match return_type {
         ReturnType::Reference => {
-            if is_option_type(attr_ty) || is_result_type(attr_ty) {
+            if is_opt || is_res {
+                let return_ty: &Type = first_angle_type_arg(normalized_ty).unwrap_or(normalized_ty);
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -1023,7 +755,7 @@ fn build_tuple_get_quote(
             } else {
                 quote! {
                     #[inline(always)]
-                    #vis fn #get_name(&self) -> #return_ty {
+                    #vis fn #get_name(&self) -> &#normalized_ty {
                         &self.#field_index
                     }
                 }
@@ -1031,18 +763,19 @@ fn build_tuple_get_quote(
         }
         ReturnType::Clone => quote! {
             #[inline(always)]
-            #vis fn #get_name(&self) -> #return_ty {
+            #vis fn #get_name(&self) -> #normalized_ty {
                 self.#field_index.clone()
             }
         },
         ReturnType::Copy => quote! {
             #[inline(always)]
-            #vis fn #get_name(&self) -> #return_ty {
+            #vis fn #get_name(&self) -> #normalized_ty {
                 self.#field_index
             }
         },
         ReturnType::Deref => {
-            if is_option_type(attr_ty) {
+            let return_ty: &Type = deref_return_type(normalized_ty, is_opt, is_res);
+            if is_opt {
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -1052,7 +785,7 @@ fn build_tuple_get_quote(
                         }
                     }
                 }
-            } else if is_result_type(attr_ty) {
+            } else if is_res {
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -1071,58 +804,33 @@ fn build_tuple_get_quote(
                 }
             }
         }
+    };
+    out.extend(getter_tokens);
+    if !is_opt && !is_res {
+        return;
     }
-}
-
-/// Generates a try getter function for tuple struct fields.
-///
-/// # Arguments
-///
-/// - `bool` - Whether to generate a try getter function.
-/// - `proc_macro2::TokenStream` - The visibility of the function.
-/// - `&Ident` - The name of the try getter function.
-/// - `&Index` - The index of the field in the tuple struct.
-/// - `&Type` - The type of the field.
-/// - `ReturnType` - The return type strategy to apply.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated try getter function.
-fn build_tuple_try_get_quote(
-    need_getter: bool,
-    vis: proc_macro2::TokenStream,
-    get_name: &Ident,
-    field_index: &Index,
-    attr_ty: &Type,
-    return_type: ReturnType,
-) -> proc_macro2::TokenStream {
-    if !need_getter || !is_option_type(attr_ty) && !is_result_type(attr_ty) {
-        return quote! {};
-    }
-    let normalized_attr_ty: Type = normalize_signature_type(attr_ty);
-    let attr_ty: &Type = &normalized_attr_ty;
     let try_get_name: Ident = prefixed_ident_from(TRY_GET_METHOD_PREFIX, get_name);
-    match return_type {
+    let try_tokens: proc_macro2::TokenStream = match return_type {
         ReturnType::Reference => quote! {
             #[inline(always)]
-            #vis fn #try_get_name(&self) -> &#attr_ty {
+            #vis fn #try_get_name(&self) -> &#normalized_ty {
                 &self.#field_index
             }
         },
         ReturnType::Clone => quote! {
             #[inline(always)]
-            #vis fn #try_get_name(&self) -> #attr_ty {
+            #vis fn #try_get_name(&self) -> #normalized_ty {
                 self.#field_index.clone()
             }
         },
         ReturnType::Copy => quote! {
             #[inline(always)]
-            #vis fn #try_get_name(&self) -> #attr_ty {
+            #vis fn #try_get_name(&self) -> #normalized_ty {
                 self.#field_index
             }
         },
         ReturnType::Deref => {
-            if let Some(inner_ty) = extract_option_inner_type(attr_ty) {
+            if let Some(inner_ty) = extract_option_inner_type(normalized_ty) {
                 quote! {
                     #[inline(always)]
                     #vis fn #try_get_name(&self) -> Option<&(#inner_ty)> {
@@ -1132,7 +840,7 @@ fn build_tuple_try_get_quote(
                         }
                     }
                 }
-            } else if let Some((ok_ty, err_ty)) = extract_result_types(attr_ty) {
+            } else if let Some((ok_ty, err_ty)) = extract_result_types(normalized_ty) {
                 quote! {
                     #[inline(always)]
                     #vis fn #try_get_name(&self) -> Result<&(#ok_ty), &#err_ty> {
@@ -1143,258 +851,212 @@ fn build_tuple_try_get_quote(
                     }
                 }
             } else {
-                quote! {}
+                proc_macro2::TokenStream::new()
             }
         }
-    }
+    };
+    out.extend(try_tokens);
 }
 
-/// Generates a mutable getter function for tuple struct fields.
+/// Scans field attributes once into stack slots without `HashMap`, `Vec`, or `HashSet` allocations.
 ///
 /// # Arguments
 ///
-/// - `bool` - Whether to generate a mutable getter function.
-/// - `proc_macro2::TokenStream` - The visibility of the function.
-/// - `&Ident` - The name of the mutable getter function.
-/// - `&Index` - The index of the field in the tuple struct.
-/// - `&Type` - The type of the field.
+/// - `&[Attribute]` - Attributes attached to a struct field.
+/// - `bool` - Whether getter generation is enabled.
+/// - `bool` - Whether mutable getter generation is enabled.
+/// - `bool` - Whether setter generation is enabled.
 ///
 /// # Returns
 ///
-/// - `proc_macro2::TokenStream` - The generated mutable getter function.
-fn build_tuple_get_mut_quote(
+/// - `FieldAccessorConfigs` - Skip bitmask plus the first non-skipped `get`, `get_mut`, and `set` configs.
+#[inline(always)]
+fn collect_field_accessor_configs(
+    attrs: &[Attribute],
+    need_getter: bool,
     need_getter_mut: bool,
-    vis: proc_macro2::TokenStream,
-    get_mut_name: &Ident,
-    field_index: &Index,
-    attr_ty: &Type,
-) -> proc_macro2::TokenStream {
-    if need_getter_mut {
-        let attr_ty: Type = normalize_signature_type(attr_ty);
-        quote! {
-            #[inline(always)]
-            #vis fn #get_mut_name(&mut self) -> &mut #attr_ty {
-                &mut self.#field_index
-            }
-        }
-    } else {
-        quote! {}
-    }
-}
-
-/// Generates getter and setter functions for tuple struct fields.
-///
-/// # Arguments
-///
-/// - `bool` - Whether to generate a setter function.
-/// - `proc_macro2::TokenStream` - The visibility of the function.
-/// - `&Ident` - The name of the setter function.
-/// - `&Index` - The index of the field in the tuple struct.
-/// - `&Type` - The type of the field.
-/// - `Option<&proc_macro2::TokenStream>` - Optional custom parameter type from attribute specification.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated getter and setter functions.
-fn build_tuple_set_quote(
     need_setter: bool,
-    vis: proc_macro2::TokenStream,
-    set_name: &Ident,
-    field_index: &Index,
-    attr_ty: &Type,
-    param_type_override: Option<&proc_macro2::TokenStream>,
-) -> proc_macro2::TokenStream {
-    if need_setter {
-        let param_type: proc_macro2::TokenStream =
-            generate_param_type(attr_ty, param_type_override);
-        let assignment: proc_macro2::TokenStream =
-            generate_assignment_tuple(field_index, param_type_override);
-        quote! {
-            #[inline(always)]
-            #vis fn #set_name(&mut self, val: #param_type) -> &mut Self {
-                #assignment
-                self
+) -> FieldAccessorConfigs {
+    let mut configs: FieldAccessorConfigs = FieldAccessorConfigs::default();
+    for attr in attrs {
+        match &attr.meta {
+            Meta::List(meta_list) => {
+                let Some(attr_ident) = meta_list.path.get_ident() else {
+                    continue;
+                };
+                let func_type: FuncType = FuncType::from_ident(attr_ident);
+                match func_type {
+                    FuncType::Get if need_getter => {
+                        let config: Config =
+                            analyze_known_attr(FuncType::Get, meta_list.tokens.clone());
+                        configs.skip_flags.union_with(config.skip_flags);
+                        if !config.skip_flags.contains(FuncType::Get) && configs.get_cfg.is_none() {
+                            configs.get_cfg = Some((config.visibility, config.return_type));
+                        }
+                    }
+                    FuncType::GetMut if need_getter_mut => {
+                        let config: Config =
+                            analyze_known_attr(FuncType::GetMut, meta_list.tokens.clone());
+                        configs.skip_flags.union_with(config.skip_flags);
+                        if !config.skip_flags.contains(FuncType::GetMut)
+                            && configs.get_mut_cfg.is_none()
+                        {
+                            configs.get_mut_cfg = Some(config.visibility);
+                        }
+                    }
+                    FuncType::Set if need_setter => {
+                        let config: Config =
+                            analyze_known_attr(FuncType::Set, meta_list.tokens.clone());
+                        configs.skip_flags.union_with(config.skip_flags);
+                        if !config.skip_flags.contains(FuncType::Set) && configs.set_cfg.is_none() {
+                            configs.set_cfg = Some((config.visibility, config.param_type_override));
+                        }
+                    }
+                    _ => {}
+                }
             }
+            Meta::Path(path) => {
+                let Some(attr_ident) = path.get_ident() else {
+                    continue;
+                };
+                match FuncType::from_ident(attr_ident) {
+                    FuncType::Get if need_getter && configs.get_cfg.is_none() => {
+                        configs.get_cfg = Some((Visibility::Public, ReturnType::Reference));
+                    }
+                    FuncType::GetMut if need_getter_mut && configs.get_mut_cfg.is_none() => {
+                        configs.get_mut_cfg = Some(Visibility::Public);
+                    }
+                    FuncType::Set if need_setter && configs.set_cfg.is_none() => {
+                        configs.set_cfg = Some((Visibility::Public, None));
+                    }
+                    _ => {}
+                }
+            }
+            Meta::NameValue(_) => {}
         }
-    } else {
-        quote! {}
     }
+    configs
 }
 
-/// Generates getter and setter functions for tuple struct fields.
+/// Generates getter and setter functions for a named struct field directly into `out`.
 ///
 /// # Arguments
 ///
+/// - `&mut proc_macro2::TokenStream` - Destination method token stream.
+/// - `&Field` - The field structure to generate for.
+/// - `bool` - Whether to generate a getter function.
+/// - `bool` - Whether to generate a mutable getter function.
+/// - `bool` - Whether to generate a setter function.
+fn emit_named_getter_setter(
+    out: &mut proc_macro2::TokenStream,
+    field: &Field,
+    need_getter: bool,
+    need_getter_mut: bool,
+    need_setter: bool,
+) {
+    let configs: FieldAccessorConfigs =
+        collect_field_accessor_configs(&field.attrs, need_getter, need_getter_mut, need_setter);
+    let do_get: bool = need_getter && !configs.skip_flags.contains(FuncType::Get);
+    let do_get_mut: bool = need_getter_mut && !configs.skip_flags.contains(FuncType::GetMut);
+    let do_set: bool = need_setter && !configs.skip_flags.contains(FuncType::Set);
+    if !do_get && !do_get_mut && !do_set {
+        return;
+    }
+    let attr_name_ident: &Ident = field.ident.as_ref().expect(FIELD_SHOULD_HAVE_A_NAME);
+    let attr_name_str: String = attr_name_ident.to_string();
+    let clean_name: &str = clean_attr_name(&attr_name_str);
+    let normalized_ty: Cow<'_, Type> = normalize_signature_type_cow(&field.ty);
+    if do_get {
+        let (vis, ret_ty): (Visibility, ReturnType) = configs
+            .get_cfg
+            .unwrap_or((Visibility::Public, ReturnType::Reference));
+        let get_name: Ident = prefixed_ident_from_str(GET_METHOD_PREFIX, clean_name);
+        emit_named_get_methods(out, vis, &get_name, attr_name_ident, &normalized_ty, ret_ty);
+    }
+    if do_get_mut {
+        let vis: Visibility = configs.get_mut_cfg.unwrap_or(Visibility::Public);
+        let get_mut_name: Ident = prefixed_ident_from_str(GET_MUT_METHOD_PREFIX, clean_name);
+        let ty_ref: &Type = normalized_ty.as_ref();
+        out.extend(quote! {
+            #[inline(always)]
+            #vis fn #get_mut_name(&mut self) -> &mut #ty_ref {
+                &mut self.#attr_name_ident
+            }
+        });
+    }
+    if do_set {
+        let (vis, override_opt): (Visibility, Option<proc_macro2::TokenStream>) =
+            configs.set_cfg.unwrap_or((Visibility::Public, None));
+        let set_name: Ident = prefixed_ident_from_str(SET_METHOD_PREFIX, clean_name);
+        emit_setter_method(
+            out,
+            vis,
+            &set_name,
+            &normalized_ty,
+            override_opt.as_ref(),
+            attr_name_ident,
+        );
+    }
+}
+
+/// Generates getter and setter functions for a tuple struct field directly into `out`.
+///
+/// # Arguments
+///
+/// - `&mut proc_macro2::TokenStream` - Destination method token stream.
 /// - `&Field` - The field structure to generate for.
 /// - `usize` - The index of the field in the tuple struct.
 /// - `bool` - Whether to generate a getter function.
 /// - `bool` - Whether to generate a mutable getter function.
 /// - `bool` - Whether to generate a setter function.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated getter and setter functions.
-fn generate_tuple_getter_setter(
+fn emit_tuple_getter_setter(
+    out: &mut proc_macro2::TokenStream,
     field: &Field,
     index: usize,
     need_getter: bool,
     need_getter_mut: bool,
     need_setter: bool,
-) -> proc_macro2::TokenStream {
-    let attr_ty: &Type = &field.ty;
-    let get_name: Ident = prefixed_ident_from_index(GET_METHOD_PREFIX, index);
-    let get_mut_name: Ident = prefixed_ident_from_index(GET_MUT_METHOD_PREFIX, index);
-    let set_name: Ident = prefixed_ident_from_index(SET_METHOD_PREFIX, index);
+) {
+    let configs: FieldAccessorConfigs =
+        collect_field_accessor_configs(&field.attrs, need_getter, need_getter_mut, need_setter);
+    let do_get: bool = need_getter && !configs.skip_flags.contains(FuncType::Get);
+    let do_get_mut: bool = need_getter_mut && !configs.skip_flags.contains(FuncType::GetMut);
+    let do_set: bool = need_setter && !configs.skip_flags.contains(FuncType::Set);
+    if !do_get && !do_get_mut && !do_set {
+        return;
+    }
     let field_index: Index = Index::from(index);
-    let mut generated: proc_macro2::TokenStream = quote! {};
-    let mut config_map: HashMap<String, Vec<Config>> = HashMap::new();
-    let mut shared_config: Config = Config::default();
-    for attr in &field.attrs {
-        let config: Config = analyze_attributes(attr.to_token_stream());
-        let name: String = index.to_string();
-        config_map.entry(name).or_default().push(config.clone());
-        for skip_flag in &config.skip_flags {
-            shared_config.skip_flags.insert(*skip_flag);
-            shared_config.added_flags.insert(*skip_flag);
-        }
+    let normalized_ty: Cow<'_, Type> = normalize_signature_type_cow(&field.ty);
+    if do_get {
+        let (vis, ret_ty): (Visibility, ReturnType) = configs
+            .get_cfg
+            .unwrap_or((Visibility::Public, ReturnType::Reference));
+        let get_name: Ident = prefixed_ident_from_index(GET_METHOD_PREFIX, index);
+        emit_tuple_get_methods(out, vis, &get_name, &field_index, &normalized_ty, ret_ty);
     }
-    for config_list in config_map.values() {
-        for config in config_list {
-            if shared_config.added_flags.contains(&FuncType::Get)
-                && shared_config.added_flags.contains(&FuncType::GetMut)
-                && shared_config.added_flags.contains(&FuncType::Set)
-            {
-                break;
+    if do_get_mut {
+        let vis: Visibility = configs.get_mut_cfg.unwrap_or(Visibility::Public);
+        let get_mut_name: Ident = prefixed_ident_from_index(GET_MUT_METHOD_PREFIX, index);
+        let ty_ref: &Type = normalized_ty.as_ref();
+        out.extend(quote! {
+            #[inline(always)]
+            #vis fn #get_mut_name(&mut self) -> &mut #ty_ref {
+                &mut self.#field_index
             }
-            if (config.skip_flags.contains(&FuncType::Get)
-                || config.skip_flags.contains(&FuncType::GetMut)
-                || config.skip_flags.contains(&FuncType::Set))
-                && config.func_type.is_unknown()
-            {
-                continue;
-            }
-            let vis: proc_macro2::TokenStream = config.visibility.to_token_stream();
-            if config.func_type.is_get()
-                && !config.skip_flags.contains(&FuncType::Get)
-                && !shared_config.added_flags.contains(&FuncType::Get)
-            {
-                generated.extend(build_tuple_get_quote(
-                    need_getter,
-                    vis.clone(),
-                    &get_name,
-                    &field_index,
-                    attr_ty,
-                    config.return_type,
-                ));
-                generated.extend(build_tuple_try_get_quote(
-                    need_getter,
-                    vis.clone(),
-                    &get_name,
-                    &field_index,
-                    attr_ty,
-                    config.return_type,
-                ));
-                shared_config.added_flags.insert(FuncType::Get);
-            }
-            if config.func_type.is_get_mut()
-                && !config.skip_flags.contains(&FuncType::GetMut)
-                && !shared_config.added_flags.contains(&FuncType::GetMut)
-            {
-                generated.extend(build_tuple_get_mut_quote(
-                    need_getter_mut,
-                    vis.clone(),
-                    &get_mut_name,
-                    &field_index,
-                    attr_ty,
-                ));
-                shared_config.added_flags.insert(FuncType::GetMut);
-            }
-            if config.func_type.is_set()
-                && !config.skip_flags.contains(&FuncType::Set)
-                && !shared_config.added_flags.contains(&FuncType::Set)
-            {
-                generated.extend(build_tuple_set_quote(
-                    need_setter,
-                    vis.clone(),
-                    &set_name,
-                    &field_index,
-                    attr_ty,
-                    config.param_type_override.as_ref(),
-                ));
-                shared_config.added_flags.insert(FuncType::Set);
-            }
-        }
+        });
     }
-    if !shared_config.added_flags.contains(&FuncType::Get)
-        || !shared_config.added_flags.contains(&FuncType::GetMut)
-        || !shared_config.added_flags.contains(&FuncType::Set)
-    {
-        let vis: proc_macro2::TokenStream = shared_config.visibility.to_token_stream();
-        if !shared_config.added_flags.contains(&FuncType::Get) {
-            generated.extend(build_tuple_get_quote(
-                need_getter,
-                vis.clone(),
-                &get_name,
-                &field_index,
-                attr_ty,
-                shared_config.return_type,
-            ));
-            generated.extend(build_tuple_try_get_quote(
-                need_getter,
-                vis.clone(),
-                &get_name,
-                &field_index,
-                attr_ty,
-                shared_config.return_type,
-            ));
-        }
-        if !shared_config.added_flags.contains(&FuncType::GetMut) {
-            generated.extend(build_tuple_get_mut_quote(
-                need_getter_mut,
-                vis.clone(),
-                &get_mut_name,
-                &field_index,
-                attr_ty,
-            ));
-        }
-        if !shared_config.added_flags.contains(&FuncType::Set) {
-            generated.extend(build_tuple_set_quote(
-                need_setter,
-                vis.clone(),
-                &set_name,
-                &field_index,
-                attr_ty,
-                None,
-            ));
-        }
-    }
-    generated
-}
-
-/// Generates getter and setter functions for a given struct field.
-///
-/// # Arguments
-///
-/// - `&Field` - The field structure for which to generate getter/setter.
-/// - `Option<usize>` - Optional index for tuple struct fields.
-/// - `bool` - Whether to generate a getter function.
-/// - `bool` - Whether to generate a mutable getter function.
-/// - `bool` - Whether to generate a setter function.
-///
-/// # Returns
-///
-/// - `proc_macro2::TokenStream` - The generated getter and setter functions.
-pub(crate) fn generate_getter_setter(
-    field: &Field,
-    field_index: Option<usize>,
-    need_getter: bool,
-    need_getter_mut: bool,
-    need_setter: bool,
-) -> proc_macro2::TokenStream {
-    if let Some(index) = field_index {
-        generate_tuple_getter_setter(field, index, need_getter, need_getter_mut, need_setter)
-    } else {
-        generate_named_getter_setter(field, need_getter, need_getter_mut, need_setter)
+    if do_set {
+        let (vis, override_opt): (Visibility, Option<proc_macro2::TokenStream>) =
+            configs.set_cfg.unwrap_or((Visibility::Public, None));
+        let set_name: Ident = prefixed_ident_from_index(SET_METHOD_PREFIX, index);
+        emit_setter_method(
+            out,
+            vis,
+            &set_name,
+            &normalized_ty,
+            override_opt.as_ref(),
+            &field_index,
+        );
     }
 }
 
@@ -1418,102 +1080,44 @@ pub(crate) fn inner_lombok_data(
 ) -> TokenStream {
     let input: DeriveInput = parse_macro_input!(input as DeriveInput);
     let name: &Ident = &input.ident;
-    let type_bounds: Vec<TypeParam> = input
-        .generics
-        .params
-        .iter()
-        .filter_map(|param: &GenericParam| {
-            if let GenericParam::Type(type_param) = param {
-                Some(type_param.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-    let types: Vec<Ident> = input
-        .generics
-        .params
-        .iter()
-        .filter_map(|param: &GenericParam| {
-            if let GenericParam::Type(type_param) = param {
-                Some(type_param.ident.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-    let lifetimes: Vec<Lifetime> = input
-        .generics
-        .params
-        .iter()
-        .filter_map(|param: &GenericParam| {
-            if let GenericParam::Lifetime(lifetime_param) = param {
-                Some(lifetime_param.lifetime.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-    let where_clause: &Option<WhereClause> = &input.generics.where_clause;
-    let methods: Vec<proc_macro2::TokenStream> = match input.data {
-        Data::Struct(ref s) => match &s.fields {
-            Fields::Named(_) => s
-                .fields
-                .iter()
-                .map(|field: &Field| {
-                    generate_getter_setter(field, None, need_getter, need_getter_mut, need_setter)
-                })
-                .collect::<Vec<_>>(),
-            Fields::Unnamed(_) => s
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(index, field): (usize, &Field)| {
-                    generate_getter_setter(
+    let (impl_generics, ty_generics, where_clause): (
+        ImplGenerics<'_>,
+        TypeGenerics<'_>,
+        Option<&WhereClause>,
+    ) = input.generics.split_for_impl();
+    let mut methods: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
+    match &input.data {
+        Data::Struct(s) => match &s.fields {
+            Fields::Named(named) => {
+                for field in &named.named {
+                    emit_named_getter_setter(
+                        &mut methods,
                         field,
-                        Some(index),
                         need_getter,
                         need_getter_mut,
                         need_setter,
-                    )
-                })
-                .collect::<Vec<_>>(),
-            Fields::Unit => Vec::new(),
+                    );
+                }
+            }
+            Fields::Unnamed(unnamed) => {
+                for (index, field) in unnamed.unnamed.iter().enumerate() {
+                    emit_tuple_getter_setter(
+                        &mut methods,
+                        field,
+                        index,
+                        need_getter,
+                        need_getter_mut,
+                        need_setter,
+                    );
+                }
+            }
+            Fields::Unit => {}
         },
         _ => panic!("{}", UNSUPPORTED_DATA_DERIVE),
-    };
-    let expanded: proc_macro2::TokenStream = if lifetimes.is_empty() {
-        if type_bounds.is_empty() {
-            quote! {
-                impl #name #where_clause {
-                    #(#methods)*
-                }
-            }
-        } else {
-            let type_bounds_generics: proc_macro2::TokenStream = quote! { #(#type_bounds),* };
-            let type_generics: proc_macro2::TokenStream = quote! { #(#types),* };
-            quote! {
-                impl<#type_bounds_generics> #name<#type_generics> #where_clause {
-                    #(#methods)*
-                }
-            }
-        }
-    } else {
-        let lifetimes_generics: proc_macro2::TokenStream = quote! { #(#lifetimes),* };
-        if type_bounds.is_empty() {
-            quote! {
-                impl<#lifetimes_generics> #name<#lifetimes_generics> #where_clause {
-                    #(#methods)*
-                }
-            }
-        } else {
-            let type_bounds_generics: proc_macro2::TokenStream = quote! { #(#type_bounds),* };
-            let type_generics: proc_macro2::TokenStream = quote! { #(#types),* };
-            quote! {
-                impl<#lifetimes_generics, #type_bounds_generics> #name<#lifetimes_generics, #type_generics> #where_clause {
-                    #(#methods)*
-                }
-            }
+    }
+    let expanded: proc_macro2::TokenStream = quote! {
+        impl #impl_generics #name #ty_generics #where_clause {
+            #methods
         }
     };
     expanded.into()
@@ -1530,18 +1134,22 @@ pub(crate) fn inner_lombok_data(
 ///
 /// - `TokenStream` - The generated `Display` implementation.
 pub(super) fn inner_display(input: TokenStream, is_format: bool) -> TokenStream {
-    let input: DeriveInput = parse_macro_input!(input as DeriveInput);
-    let name: &Ident = &input.ident;
-    let generics: &Generics = &input.generics;
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let header: ItemHeader = parse_macro_input!(input as ItemHeader);
+    let name: &Ident = &header.ident;
+    let generics: &Generics = &header.generics;
+    let (impl_generics, ty_generics, where_clause): (
+        ImplGenerics<'_>,
+        TypeGenerics<'_>,
+        Option<&WhereClause>,
+    ) = generics.split_for_impl();
     let expanded: proc_macro2::TokenStream = if is_format {
         quote! {
             impl #impl_generics ::std::fmt::Display for #name #ty_generics #where_clause {
-                /// Formats the value using the detailed debug format.
+                /// Formats the value using the detailed debug formatter (`{:#?}`).
                 ///
                 /// # Arguments
                 ///
-                /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write the representation into.
+                /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
                 ///
                 /// # Returns
                 ///
@@ -1554,11 +1162,11 @@ pub(super) fn inner_display(input: TokenStream, is_format: bool) -> TokenStream 
     } else {
         quote! {
             impl #impl_generics ::std::fmt::Display for #name #ty_generics #where_clause {
-                /// Formats the value using the standard debug format.
+                /// Formats the value using the compact debug formatter (`{:?}`).
                 ///
                 /// # Arguments
                 ///
-                /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write the representation into.
+                /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
                 ///
                 /// # Returns
                 ///
@@ -1581,6 +1189,7 @@ pub(super) fn inner_display(input: TokenStream, is_format: bool) -> TokenStream 
 /// # Returns
 ///
 /// - `TokenStream` - The generated `Display` implementation.
+#[inline(always)]
 pub(crate) fn inner_display_debug(input: TokenStream) -> TokenStream {
     inner_display(input, false)
 }
@@ -1594,8 +1203,31 @@ pub(crate) fn inner_display_debug(input: TokenStream) -> TokenStream {
 /// # Returns
 ///
 /// - `TokenStream` - The generated `Display` implementation.
+#[inline(always)]
 pub(crate) fn inner_display_debug_format(input: TokenStream) -> TokenStream {
     inner_display(input, true)
+}
+
+/// Checks whether a field carries `#[debug(skip)]` without heap allocation.
+///
+/// # Arguments
+///
+/// - `&Field` - The field whose attributes are checked.
+///
+/// # Returns
+///
+/// - `bool` - `true` if `#[debug(skip)]` is present.
+#[inline(always)]
+fn should_skip_field_for_debug(field: &Field) -> bool {
+    for attr in &field.attrs {
+        if let Meta::List(meta_list) = &attr.meta
+            && meta_list.path.is_ident(DEBUG)
+            && tokens_contain_skip(&meta_list.tokens)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Generates a custom Debug implementation respecting `#[debug(skip)]`.
@@ -1611,112 +1243,86 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
     let input: DeriveInput = parse_macro_input!(input as DeriveInput);
     let name: &Ident = &input.ident;
     let generics: &Generics = &input.generics;
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let (impl_generics, ty_generics, where_clause): (
+        ImplGenerics<'_>,
+        TypeGenerics<'_>,
+        Option<&WhereClause>,
+    ) = generics.split_for_impl();
     match &input.data {
         Data::Struct(data_struct) => {
-            let fields: &Fields = &data_struct.fields;
-            match fields {
-                Fields::Named(_) => {
-                    let debug_fields: Vec<proc_macro2::TokenStream> = fields
-                        .iter()
-                        .filter_map(|field: &Field| {
-                            let field_name: &Ident = field.ident.as_ref()?;
-                            let mut should_skip: bool = false;
-                            for attr in &field.attrs {
-                                let config: Config = analyze_attributes(attr.to_token_stream());
-                                if config.func_type.is_debug()
-                                    && config.skip_flags.contains(&FuncType::Debug)
-                                {
-                                    should_skip = true;
-                                    break;
-                                }
-                            }
-                            if should_skip {
-                                None
-                            } else {
-                                let field_name_str: String = field_name.to_string();
-                                Some(quote! {
-                                    .field(#field_name_str, &self.#field_name)
-                                })
-                            }
-                        })
-                        .collect();
-                    let struct_name_str: String = name.to_string();
-                    let expanded: proc_macro2::TokenStream = quote! {
+            let struct_name_str: String = name.to_string();
+            let expanded: proc_macro2::TokenStream = match &data_struct.fields {
+                Fields::Named(named) => {
+                    let mut debug_fields: proc_macro2::TokenStream =
+                        proc_macro2::TokenStream::new();
+                    for field in &named.named {
+                        let Some(field_name) = field.ident.as_ref() else {
+                            continue;
+                        };
+                        if !should_skip_field_for_debug(field) {
+                            let field_name_str: String = field_name.to_string();
+                            debug_fields.extend(quote! {
+                                .field(#field_name_str, &self.#field_name)
+                            });
+                        }
+                    }
+                    quote! {
                         impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
-                            /// Formats the struct fields as a debug struct, skipping excluded fields.
+                            /// Formats the struct with non-skipped fields.
                             ///
                             /// # Arguments
                             ///
-                            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write the representation into.
+                            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
                             ///
                             /// # Returns
                             ///
                             /// - `::std::fmt::Result` - Success or failure of the formatting operation.
                             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                                 f.debug_struct(#struct_name_str)
-                                    #(#debug_fields)*
+                                    #debug_fields
                                     .finish()
                             }
                         }
-                    };
-                    TokenStream::from(expanded)
+                    }
                 }
-                Fields::Unnamed(_) => {
-                    let debug_fields: Vec<proc_macro2::TokenStream> = fields
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, field): (usize, &Field)| {
-                            let mut should_skip: bool = false;
-                            for attr in &field.attrs {
-                                let config: Config = analyze_attributes(attr.to_token_stream());
-                                if config.func_type.is_debug()
-                                    && config.skip_flags.contains(&FuncType::Debug)
-                                {
-                                    should_skip = true;
-                                    break;
-                                }
-                            }
-                            if should_skip {
-                                None
-                            } else {
-                                let field_index: Index = Index::from(i);
-                                Some(quote! {
-                                    .field(&self.#field_index)
-                                })
-                            }
-                        })
-                        .collect();
-                    let struct_name_str: String = name.to_string();
-                    let expanded: proc_macro2::TokenStream = quote! {
+                Fields::Unnamed(unnamed) => {
+                    let mut debug_fields: proc_macro2::TokenStream =
+                        proc_macro2::TokenStream::new();
+                    for (i, field) in unnamed.unnamed.iter().enumerate() {
+                        if !should_skip_field_for_debug(field) {
+                            let field_index: Index = Index::from(i);
+                            debug_fields.extend(quote! {
+                                .field(&self.#field_index)
+                            });
+                        }
+                    }
+                    quote! {
                         impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
-                            /// Formats the tuple fields as a debug tuple, skipping excluded fields.
+                            /// Formats the tuple struct with non-skipped fields.
                             ///
                             /// # Arguments
                             ///
-                            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write the representation into.
+                            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
                             ///
                             /// # Returns
                             ///
                             /// - `::std::fmt::Result` - Success or failure of the formatting operation.
                             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                                 f.debug_tuple(#struct_name_str)
-                                    #(#debug_fields)*
+                                    #debug_fields
                                     .finish()
                             }
                         }
-                    };
-                    TokenStream::from(expanded)
+                    }
                 }
                 Fields::Unit => {
-                    let struct_name_str: String = name.to_string();
-                    let expanded: proc_macro2::TokenStream = quote! {
+                    quote! {
                         impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
-                            /// Formats the unit struct as a debug struct with no fields.
+                            /// Formats the unit struct.
                             ///
                             /// # Arguments
                             ///
-                            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write the representation into.
+                            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
                             ///
                             /// # Returns
                             ///
@@ -1725,132 +1331,86 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                                 f.debug_struct(#struct_name_str).finish()
                             }
                         }
-                    };
-                    TokenStream::from(expanded)
+                    }
                 }
-            }
+            };
+            TokenStream::from(expanded)
         }
         Data::Enum(data_enum) => {
-            let variants: Vec<proc_macro2::TokenStream> = data_enum
-                .variants
-                .iter()
-                .map(|variant: &Variant| {
-                    let variant_name: &Ident = &variant.ident;
-                    let variant_name_str: String = variant_name.to_string();
-                    match &variant.fields {
-                        Fields::Named(fields_named) => {
-                            let field_patterns: Vec<proc_macro2::TokenStream> = fields_named
-                                .named
-                                .iter()
-                                .map(|field: &Field| {
-                                    let field_name: &Ident = field.ident.as_ref().unwrap();
-                                    quote! { #field_name }
-                                })
-                                .collect();
-                            let debug_fields: Vec<proc_macro2::TokenStream> = fields_named
-                                .named
-                                .iter()
-                                .filter_map(|field: &Field| {
-                                    let field_name: &Ident = field.ident.as_ref()?;
-                                    let mut should_skip: bool = false;
-                                    for attr in &field.attrs {
-                                        let config: Config =
-                                            analyze_attributes(attr.to_token_stream());
-                                        if config.func_type.is_debug()
-                                            && config.skip_flags.contains(&FuncType::Debug)
-                                        {
-                                            should_skip = true;
-                                            break;
-                                        }
-                                    }
-                                    if should_skip {
-                                        None
-                                    } else {
-                                        let field_name_str: String = field_name.to_string();
-                                        Some(quote! {
-                                            .field(#field_name_str, #field_name)
-                                        })
-                                    }
-                                })
-                                .collect();
-                            quote! {
-                                #name::#variant_name { #(#field_patterns),* } => {
-                                    f.debug_struct(#variant_name_str)
-                                        #(#debug_fields)*
-                                        .finish()
-                                }
+            let mut variants: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
+            for variant in &data_enum.variants {
+                let variant_name: &Ident = &variant.ident;
+                let variant_name_str: String = variant_name.to_string();
+                let arm: proc_macro2::TokenStream = match &variant.fields {
+                    Fields::Named(fields_named) => {
+                        let mut field_patterns: Vec<&Ident> =
+                            Vec::with_capacity(fields_named.named.len());
+                        let mut debug_fields: proc_macro2::TokenStream =
+                            proc_macro2::TokenStream::new();
+                        for field in &fields_named.named {
+                            let field_name: &Ident = field.ident.as_ref().unwrap();
+                            field_patterns.push(field_name);
+                            if !should_skip_field_for_debug(field) {
+                                let field_name_str: String = field_name.to_string();
+                                debug_fields.extend(quote! {
+                                    .field(#field_name_str, #field_name)
+                                });
                             }
                         }
-                        Fields::Unnamed(fields_unnamed) => {
-                            let field_patterns: Vec<proc_macro2::TokenStream> = fields_unnamed
-                                .unnamed
-                                .iter()
-                                .enumerate()
-                                .map(|(i, _): (usize, &Field)| {
-                                    let field_name: Ident =
-                                        prefixed_ident_from_index(FIELD_NAME_PREFIX, i);
-                                    quote! { #field_name }
-                                })
-                                .collect();
-                            let debug_fields: Vec<proc_macro2::TokenStream> = fields_unnamed
-                                .unnamed
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(i, field): (usize, &Field)| {
-                                    let mut should_skip: bool = false;
-                                    for attr in &field.attrs {
-                                        let config: Config =
-                                            analyze_attributes(attr.to_token_stream());
-                                        if config.func_type.is_debug()
-                                            && config.skip_flags.contains(&FuncType::Debug)
-                                        {
-                                            should_skip = true;
-                                            break;
-                                        }
-                                    }
-                                    if should_skip {
-                                        None
-                                    } else {
-                                        let field_name: Ident =
-                                            prefixed_ident_from_index(FIELD_NAME_PREFIX, i);
-                                        Some(quote! {
-                                            .field(#field_name)
-                                        })
-                                    }
-                                })
-                                .collect();
-                            quote! {
-                                #name::#variant_name(#(#field_patterns),*) => {
-                                    f.debug_tuple(#variant_name_str)
-                                        #(#debug_fields)*
-                                        .finish()
-                                }
-                            }
-                        }
-                        Fields::Unit => {
-                            quote! {
-                                #name::#variant_name => {
-                                    f.debug_struct(#variant_name_str).finish()
-                                }
+                        quote! {
+                            #name::#variant_name { #(#field_patterns),* } => {
+                                f.debug_struct(#variant_name_str)
+                                    #debug_fields
+                                    .finish()
                             }
                         }
                     }
-                })
-                .collect();
+                    Fields::Unnamed(fields_unnamed) => {
+                        let mut field_patterns: Vec<Ident> =
+                            Vec::with_capacity(fields_unnamed.unnamed.len());
+                        let mut debug_fields: proc_macro2::TokenStream =
+                            proc_macro2::TokenStream::new();
+                        for (i, field) in fields_unnamed.unnamed.iter().enumerate() {
+                            let field_name: Ident = prefixed_ident_from_index(FIELD_NAME_PREFIX, i);
+                            if !should_skip_field_for_debug(field) {
+                                debug_fields.extend(quote! {
+                                    .field(#field_name)
+                                });
+                            }
+                            field_patterns.push(field_name);
+                        }
+                        quote! {
+                            #name::#variant_name(#(#field_patterns),*) => {
+                                f.debug_tuple(#variant_name_str)
+                                    #debug_fields
+                                    .finish()
+                            }
+                        }
+                    }
+                    Fields::Unit => {
+                        quote! {
+                            #name::#variant_name => {
+                                f.debug_struct(#variant_name_str).finish()
+                            }
+                        }
+                    }
+                };
+                variants.extend(arm);
+            }
             let expanded: proc_macro2::TokenStream = quote! {
                 impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
-                    /// Formats each enum variant as a debug struct or tuple, skipping excluded fields.
+                    /// Formats the enum variant with non-skipped fields.
                     ///
                     /// # Arguments
                     ///
-                    /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write the representation into.
+                    /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
                     ///
                     /// # Returns
                     ///
                     /// - `::std::fmt::Result` - Success or failure of the formatting operation.
                     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                         match self {
-                            #(#variants)*
+                            #variants
                         }
                     }
                 }
@@ -1863,7 +1423,7 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
     }
 }
 
-/// Checks if a field should be skipped for New constructor generation.
+/// Checks if a field should be skipped for New constructor generation without heap allocation.
 ///
 /// # Arguments
 ///
@@ -1872,53 +1432,17 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
 /// # Returns
 ///
 /// - `bool` - True if the field should be skipped, false otherwise.
+#[inline(always)]
 fn should_skip_field_for_new(field: &Field) -> bool {
-    let mut should_skip: bool = false;
     for attr in &field.attrs {
-        let config: Config = analyze_attributes(attr.to_token_stream());
-        if config.func_type.is_new() && config.skip_flags.contains(&FuncType::New) {
-            should_skip = true;
-            break;
+        if let Meta::List(meta_list) = &attr.meta
+            && meta_list.path.is_ident(NEW)
+            && tokens_contain_skip(&meta_list.tokens)
+        {
+            return true;
         }
     }
-    should_skip
-}
-
-/// Generates a constructor function for named struct fields, excluding skipped fields.
-///
-/// # Arguments
-///
-/// - `&Field` - The field structure to analyze for constructor generation.
-///
-/// # Returns
-///
-/// - `Option<(Ident, Type)>` - The field name and type if not skipped, None if skipped.
-fn analyze_named_field_for_new(field: &Field) -> Option<(Ident, Type)> {
-    if should_skip_field_for_new(field) {
-        return None;
-    }
-    let field_name: &Ident = field.ident.as_ref()?;
-    let field_type: &Type = &field.ty;
-    Some((field_name.clone(), field_type.clone()))
-}
-
-/// Generates a constructor function for tuple struct fields, excluding skipped fields.
-///
-/// # Arguments
-///
-/// - `&Field` - The field structure to analyze for constructor generation.
-/// - `usize` - The index of the field in the tuple.
-///
-/// # Returns
-///
-/// - `Option<(Ident, Type)>` - The generated parameter name and field type if not skipped, None if skipped.
-fn analyze_tuple_field_for_new(field: &Field, index: usize) -> Option<(Ident, Type)> {
-    if should_skip_field_for_new(field) {
-        return None;
-    }
-    let field_type: &Type = &field.ty;
-    let param_name: Ident = prefixed_ident_from_index(FIELD_NAME_PREFIX, index);
-    Some((param_name, field_type.clone()))
+    false
 }
 
 /// Generates a constructor function for a struct with the specified visibility.
@@ -1934,100 +1458,59 @@ fn analyze_tuple_field_for_new(field: &Field, index: usize) -> Option<(Ident, Ty
 pub(crate) fn inner_new_constructor(input: &DeriveInput, visibility: Visibility) -> TokenStream {
     let name: &Ident = &input.ident;
     let generics: &Generics = &input.generics;
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    let fields_info: Vec<(Ident, Type)> = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(named_fields) => named_fields
-                .named
-                .iter()
-                .filter_map(analyze_named_field_for_new)
-                .collect(),
-            Fields::Unnamed(unnamed_fields) => unnamed_fields
-                .unnamed
-                .iter()
-                .enumerate()
-                .filter_map(|(index, field): (usize, &Field)| {
-                    analyze_tuple_field_for_new(field, index)
-                })
-                .collect(),
-            Fields::Unit => Vec::new(),
-        },
-        _ => panic!("{}", UNSUPPORTED_NEW_DERIVE),
-    };
-    let tuple_field_mapping: Vec<(Index, Ident)> = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Unnamed(unnamed_fields) => unnamed_fields
-                .unnamed
-                .iter()
-                .enumerate()
-                .filter_map(|(index, field): (usize, &Field)| {
-                    if !should_skip_field_for_new(field) {
-                        let param_name: Ident = prefixed_ident_from_index(FIELD_NAME_PREFIX, index);
-                        Some((Index::from(index), param_name))
-                    } else {
-                        None
+    let (impl_generics, ty_generics, where_clause): (
+        ImplGenerics<'_>,
+        TypeGenerics<'_>,
+        Option<&WhereClause>,
+    ) = generics.split_for_impl();
+    let (params, constructor_fields): (Vec<proc_macro2::TokenStream>, proc_macro2::TokenStream) =
+        match &input.data {
+            Data::Struct(data_struct) => match &data_struct.fields {
+                Fields::Named(named_fields) => {
+                    let mut params: Vec<proc_macro2::TokenStream> =
+                        Vec::with_capacity(named_fields.named.len());
+                    let mut field_initializers: Vec<proc_macro2::TokenStream> =
+                        Vec::with_capacity(named_fields.named.len());
+                    for field in &named_fields.named {
+                        let Some(original_name) = field.ident.as_ref() else {
+                            continue;
+                        };
+                        if !should_skip_field_for_new(field) {
+                            let field_type: &Type = &field.ty;
+                            params.push(quote! { #original_name: #field_type });
+                            field_initializers.push(quote! { #original_name });
+                        } else {
+                            field_initializers.push(quote! { #original_name: Default::default() });
+                        }
                     }
-                })
-                .collect(),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-    let params: Vec<proc_macro2::TokenStream> = fields_info
-        .iter()
-        .map(|(field_name, field_type): &(Ident, Type)| {
-            quote! { #field_name: #field_type }
-        })
-        .collect();
-    let constructor_fields: proc_macro2::TokenStream = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(_) => {
-                let field_initializers: Vec<proc_macro2::TokenStream> = data_struct
-                    .fields
-                    .iter()
-                    .filter_map(|field: &Field| {
-                        let original_name: &Ident = field.ident.as_ref()?;
+                    (params, quote! { { #(#field_initializers),* } })
+                }
+                Fields::Unnamed(unnamed_fields) => {
+                    let mut params: Vec<proc_macro2::TokenStream> =
+                        Vec::with_capacity(unnamed_fields.unnamed.len());
+                    let mut field_initializers: Vec<proc_macro2::TokenStream> =
+                        Vec::with_capacity(unnamed_fields.unnamed.len());
+                    for (index, field) in unnamed_fields.unnamed.iter().enumerate() {
                         if !should_skip_field_for_new(field) {
-                            Some(quote! { #original_name })
+                            let param_name: Ident =
+                                prefixed_ident_from_index(FIELD_NAME_PREFIX, index);
+                            let field_type: &Type = &field.ty;
+                            params.push(quote! { #param_name: #field_type });
+                            field_initializers.push(quote! { #param_name });
                         } else {
-                            Some(quote! { #original_name: Default::default() })
+                            field_initializers.push(quote! { Default::default() });
                         }
-                    })
-                    .collect();
-                quote! { { #(#field_initializers),* } }
-            }
-            Fields::Unnamed(_) => {
-                let field_initializers: Vec<proc_macro2::TokenStream> = data_struct
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .map(|(index, field): (usize, &Field)| {
-                        let field_index: Index = Index::from(index);
-                        if !should_skip_field_for_new(field) {
-                            if let Some((_, param_name)) = tuple_field_mapping
-                                .iter()
-                                .find(|entry: &&(Index, Ident)| entry.0 == field_index)
-                            {
-                                quote! { #param_name }
-                            } else {
-                                quote! { Default::default() }
-                            }
-                        } else {
-                            quote! { Default::default() }
-                        }
-                    })
-                    .collect();
-                quote! { ( #(#field_initializers),* ) }
-            }
-            Fields::Unit => quote! { {} },
-        },
-        _ => panic!("{}", UNSUPPORTED_NEW_DERIVE),
-    };
-    let vis_tokens: proc_macro2::TokenStream = visibility.to_token_stream();
+                    }
+                    (params, quote! { ( #(#field_initializers),* ) })
+                }
+                Fields::Unit => (Vec::new(), quote! { {} }),
+            },
+            _ => panic!("{}", UNSUPPORTED_NEW_DERIVE),
+        };
     let expanded: proc_macro2::TokenStream = quote! {
         impl #impl_generics #name #ty_generics #where_clause {
             #[inline(always)]
-            #vis_tokens fn new(#(#params),*) -> Self {
+            #visibility fn new(#(#params),*) -> Self {
                 Self #constructor_fields
             }
         }

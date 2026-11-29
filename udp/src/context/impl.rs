@@ -12,7 +12,7 @@ impl Default for ContextData {
         Self {
             aborted: false,
             socket: None,
-            request: Request::new(),
+            request: Vec::new(),
             response: Response::default(),
             client_addr: None,
             attributes: HashMap::new(),
@@ -40,13 +40,13 @@ impl ContextData {
     /// # Arguments
     ///
     /// - `ArcRwLockUdpSocket` - The network socket.
-    /// - `Request` - The request data.
+    /// - `Vec<u8>` - The request data.
     /// - `SocketAddr` - The client's socket address.
     ///
     /// # Returns
     ///
     /// - `Self` - A new ContextData instance.
-    pub fn new(socket: ArcRwLockUdpSocket, request: Request, client_addr: SocketAddr) -> Self {
+    pub fn new(socket: ArcRwLockUdpSocket, request: Vec<u8>, client_addr: SocketAddr) -> Self {
         Self {
             aborted: false,
             socket: Some(socket),
@@ -65,18 +65,39 @@ impl Context {
     /// # Arguments
     ///
     /// - `&ArcRwLockUdpSocket` - The network socket.
-    /// - `&Request` - The request data.
+    /// - `&[u8]` - The request data.
     /// - `SocketAddr` - The client's socket address.
     ///
     /// # Returns
     ///
     /// - `Self` - A new Context instance.
-    pub fn new(socket: &ArcRwLockUdpSocket, request: &Request, client_addr: SocketAddr) -> Self {
+    #[inline(always)]
+    pub fn new(socket: &ArcRwLockUdpSocket, request: &[u8], client_addr: SocketAddr) -> Self {
         Self(arc_rwlock(ContextData::new(
             socket.clone(),
-            request.clone(),
+            request.to_vec(),
             client_addr,
         )))
+    }
+
+    /// Creates a new Context taking ownership of `socket` and `request` without cloning the packet.
+    ///
+    /// # Arguments
+    ///
+    /// - `ArcRwLockUdpSocket` - The network socket.
+    /// - `Vec<u8>` - Owned request data.
+    /// - `SocketAddr` - The client's socket address.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - A new Context instance.
+    #[inline(always)]
+    pub(crate) fn from_owned(
+        socket: ArcRwLockUdpSocket,
+        request: Vec<u8>,
+        client_addr: SocketAddr,
+    ) -> Self {
+        Self(arc_rwlock(ContextData::new(socket, request, client_addr)))
     }
 
     /// Acquires a read lock on the inner context data.
@@ -151,8 +172,8 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `Request` - A clone of the current request.
-    pub async fn get_request(&self) -> Request {
+    /// - `Vec<u8>` - A clone of the current request.
+    pub async fn get_request(&self) -> Vec<u8> {
         self.read().await.get_request().clone()
     }
 
@@ -320,14 +341,27 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Result of the send operation.
-    pub async fn send<T>(&self, data: T) -> ResponseResult
+    /// - `Result<(), ResponseError>` - Result of the send operation.
+    pub async fn send<T>(&self, data: T) -> Result<(), ResponseError>
     where
-        T: Into<ResponseData>,
+        T: Into<Vec<u8>>,
     {
-        let socket_opt: Option<ArcRwLockUdpSocket> = self.try_get_socket().await;
-        let addr_opt: Option<SocketAddr> = self.try_get_client_addr().await;
-        let response: Response = Response::from(data);
-        response.send(&socket_opt, &addr_opt).await
+        let (socket_opt, addr_opt): (Option<ArcRwLockUdpSocket>, Option<SocketAddr>) = {
+            let ctx: RwLockReadGuard<'_, ContextData> = self.read().await;
+            (ctx.get_socket(), ctx.get_client_addr())
+        };
+        let Some(socket_lock) = socket_opt else {
+            return Err(ResponseError::SocketNotAvailable);
+        };
+        let Some(addr) = addr_opt else {
+            return Err(ResponseError::AddressNotAvailable);
+        };
+        let payload: Vec<u8> = data.into();
+        let socket: RwLockReadGuard<'_, UdpSocket> = socket_lock.get_read_lock().await;
+        socket
+            .send_to(&payload, addr)
+            .await
+            .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;
+        Ok(())
     }
 }

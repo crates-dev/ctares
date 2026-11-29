@@ -11,53 +11,91 @@ impl fmt::Display for VersionError {
     /// # Returns
     ///
     /// - `fmt::Result` - Result of the formatting operation.
+    #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             VersionError::ParseError(msg) => write!(f, "Parse error: {msg}"),
-            VersionError::InvalidRangeFormat => {
-                write!(f, "Unsupported range format, only '^' or '~' are supported")
-            }
-            VersionError::MajorVersionError => write!(f, "Major version parsing error"),
-            VersionError::MinorVersionError => write!(f, "Minor version parsing error"),
-            VersionError::PatchVersionError => write!(f, "Patch version parsing error"),
+            VersionError::InvalidRangeFormat => f.write_str(INVALID_RANGE_MSG),
+            VersionError::MajorVersionError => f.write_str(MAJOR_VERSION_ERR_MSG),
+            VersionError::MinorVersionError => f.write_str(MINOR_VERSION_ERR_MSG),
+            VersionError::PatchVersionError => f.write_str(PATCH_VERSION_ERR_MSG),
         }
     }
 }
 
-impl Version {
-    /// Parses a version from a string.
+impl<'a> Version<'a> {
+    /// Parses a non-negative base-10 `u32` from a string slice using an overflow-free fast path.
     ///
     /// # Arguments
     ///
-    /// - `&str` - A string slice that holds the version in the format 'x.y.z'.
+    /// - `&str` - The numeric component slice to parse.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u32>` - Parsed integer on success, or `None` on invalid input.
+    #[inline(always)]
+    fn parse_u32_fast(s: &str) -> Option<u32> {
+        let bytes: &[u8] = s.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 {
+            return None;
+        }
+        if len <= MAX_FAST_U32_DIGITS {
+            let mut value: u32 = 0;
+            for &byte in bytes {
+                let digit: u8 = byte.wrapping_sub(ASCII_ZERO);
+                if digit > 9 {
+                    return s.parse::<u32>().ok();
+                }
+                value = value * 10 + digit as u32;
+            }
+            return Some(value);
+        }
+        s.parse::<u32>().ok()
+    }
+
+    /// Parses a version from a string without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - A string slice that holds the version in the format 'x.y.z'.
     ///
     /// # Returns
     ///
     /// - `Result<Self, VersionError>` - A `Result` indicating the parsed `Version` struct on success, or a `VersionError` on failure.
-    pub(crate) fn parse(version: &str) -> Result<Self, VersionError> {
-        let mut parts: Vec<&str> = version.split('.').collect();
-        let (patch_part, pre_release) = if let Some(patch_with_prerelease) = parts.pop() {
-            let mut patch_parts: SplitN<'_, char> = patch_with_prerelease.splitn(2, '-');
-            (
-                patch_parts.next().unwrap_or(""),
-                patch_parts.next().map(|part: &str| part.to_string()),
-            )
-        } else {
-            return Err(VersionError::ParseError(PARSE_ERROR_MSG.to_string()));
-        };
-        let major: u32 = parts
-            .first()
-            .unwrap_or(&"0")
-            .parse::<u32>()
-            .map_err(|_: ParseIntError| VersionError::MajorVersionError)?;
-        let minor: u32 = parts
-            .get(1)
-            .unwrap_or(&"0")
-            .parse::<u32>()
-            .map_err(|_: ParseIntError| VersionError::MinorVersionError)?;
-        let patch: u32 = patch_part
-            .parse::<u32>()
-            .map_err(|_: ParseIntError| VersionError::PatchVersionError)?;
+    #[inline(always)]
+    pub(crate) fn parse(version: &'a str) -> Result<Self, VersionError> {
+        let (major, minor, patch_with_prerelease): (u32, u32, &'a str) =
+            if let Some((prefix, last)) = version.rsplit_once(DOT_SEP) {
+                let (major_str, minor_str): (&'a str, Option<&'a str>) =
+                    match prefix.split_once(DOT_SEP) {
+                        Some((first, rest)) => {
+                            let second: &'a str = match rest.split_once(DOT_SEP) {
+                                Some((sec, _)) => sec,
+                                None => rest,
+                            };
+                            (first, Some(second))
+                        }
+                        None => (prefix, None),
+                    };
+                let major: u32 =
+                    Self::parse_u32_fast(major_str).ok_or(VersionError::MajorVersionError)?;
+                let minor: u32 = match minor_str {
+                    Some(minor_part) => {
+                        Self::parse_u32_fast(minor_part).ok_or(VersionError::MinorVersionError)?
+                    }
+                    None => 0,
+                };
+                (major, minor, last)
+            } else {
+                (0, 0, version)
+            };
+        let (patch_part, pre_release): (&'a str, Option<&'a str>) =
+            match patch_with_prerelease.split_once(DASH_SEP) {
+                Some((patch_str, pre_str)) => (patch_str, Some(pre_str)),
+                None => (patch_with_prerelease, None),
+            };
+        let patch: u32 = Self::parse_u32_fast(patch_part).ok_or(VersionError::PatchVersionError)?;
         Ok(Self {
             major,
             minor,
@@ -78,9 +116,10 @@ impl CompareVersion {
     /// # Returns
     ///
     /// - `Result<VersionLevel, VersionError>` - A `Result` indicating the comparison result on success, or a `VersionError` on failure.
+    #[inline(always)]
     pub fn compare_version(version1: &str, version2: &str) -> Result<VersionLevel, VersionError> {
-        let v1: Version = Version::parse(version1)?;
-        let v2: Version = Version::parse(version2)?;
+        let v1: Version<'_> = Version::parse(version1)?;
+        let v2: Version<'_> = Version::parse(version2)?;
         match v1.cmp(&v2) {
             Ordering::Greater => Ok(VersionLevel::Greater),
             Ordering::Less => Ok(VersionLevel::Less),
@@ -98,18 +137,17 @@ impl CompareVersion {
     /// # Returns
     ///
     /// - `Result<bool, VersionError>` - A `Result` indicating whether the version matches the range on success, or a `VersionError` on failure.
+    #[inline(always)]
     pub fn matches_version_range(version: &str, range: &str) -> Result<bool, VersionError> {
-        let target_version: Version = Version::parse(version)?;
-        if let Some(stripped_range) = range.strip_prefix('^') {
-            let base_version: Version = Version::parse(stripped_range)?;
-            // `^` indicates major version compatibility
+        let target_version: Version<'_> = Version::parse(version)?;
+        if let Some(stripped_range) = range.strip_prefix(CARET_PREFIX) {
+            let base_version: Version<'_> = Version::parse(stripped_range)?;
             Ok(target_version.major == base_version.major
                 && (target_version.minor > base_version.minor
                     || (target_version.minor == base_version.minor
                         && target_version >= base_version)))
-        } else if let Some(stripped_range) = range.strip_prefix('~') {
-            let base_version: Version = Version::parse(stripped_range)?;
-            // `~` indicates minor version compatibility
+        } else if let Some(stripped_range) = range.strip_prefix(TILDE_PREFIX) {
+            let base_version: Version<'_> = Version::parse(stripped_range)?;
             Ok(target_version.major == base_version.major
                 && target_version.minor == base_version.minor
                 && target_version >= base_version)

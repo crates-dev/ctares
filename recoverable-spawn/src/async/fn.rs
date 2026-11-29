@@ -1,5 +1,22 @@
 use super::*;
 
+/// Re-throws a captured panic payload on a spawned Tokio task to produce an authentic `JoinError`.
+///
+/// # Arguments
+///
+/// - `Box<dyn Any + Send>` - Captured panic payload.
+///
+/// # Returns
+///
+/// - `Result<(), JoinError>` - `Err(JoinError)` wrapping the original panic payload.
+#[cold]
+async fn spawn_panic_join_error(payload: Box<dyn Any + Send>) -> Result<(), JoinError> {
+    spawn(async move {
+        resume_unwind(payload);
+    })
+    .await
+}
+
 /// Executes a recoverable function within a panic-safe context.
 ///
 /// # Arguments
@@ -8,13 +25,21 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `AsyncSpawnResult` - The spawn operation result.
-pub async fn async_run_function<F: AsyncRecoverableFunction>(func: F) -> AsyncSpawnResult {
-    set_hook(Box::new(move |_: &PanicHookInfo<'_>| {}));
-    tokio::spawn(async move {
-        func.call().await;
-    })
-    .await
+/// - `Result<(), JoinError>` - The spawn operation result.
+#[inline]
+pub async fn async_run_function<F>(func: F) -> Result<(), JoinError>
+where
+    F: AsyncRecoverableFunction,
+{
+    ensure_silent_panic_hook();
+    let future: F::Future = match catch_unwind(AssertUnwindSafe(|| func.call())) {
+        Ok(fut) => fut,
+        Err(payload) => return spawn_panic_join_error(payload).await,
+    };
+    match CatchUnwindFuture::new(future).await {
+        Ok(_) => Ok(()),
+        Err(payload) => spawn_panic_join_error(payload).await,
+    }
 }
 
 /// Executes an error-handling function within a panic-safe context.
@@ -26,16 +51,24 @@ pub async fn async_run_function<F: AsyncRecoverableFunction>(func: F) -> AsyncSp
 ///
 /// # Returns
 ///
-/// - `AsyncSpawnResult` - The spawn operation result.
-pub async fn async_run_error_handle_function<E: AsyncErrorHandlerFunction>(
+/// - `Result<(), JoinError>` - The spawn operation result.
+#[inline]
+pub async fn async_run_error_handle_function<E>(
     func: E,
     error: Arc<String>,
-) -> AsyncSpawnResult {
-    set_hook(Box::new(move |_: &PanicHookInfo<'_>| {}));
-    tokio::spawn(async move {
-        func.call(error.clone()).await;
-    })
-    .await
+) -> Result<(), JoinError>
+where
+    E: AsyncErrorHandlerFunction,
+{
+    ensure_silent_panic_hook();
+    let future: E::Future = match catch_unwind(AssertUnwindSafe(|| func.call(error))) {
+        Ok(fut) => fut,
+        Err(payload) => return spawn_panic_join_error(payload).await,
+    };
+    match CatchUnwindFuture::new(future).await {
+        Ok(()) => Ok(()),
+        Err(payload) => spawn_panic_join_error(payload).await,
+    }
 }
 
 /// Converts a panic-captured error value into a string.
@@ -47,6 +80,7 @@ pub async fn async_run_error_handle_function<E: AsyncErrorHandlerFunction>(
 /// # Returns
 ///
 /// - `String` - The error string representation.
+#[inline(always)]
 pub fn tokio_error_to_string(err: &JoinError) -> String {
     err.to_string()
 }
@@ -59,8 +93,9 @@ pub fn tokio_error_to_string(err: &JoinError) -> String {
 ///
 /// # Returns
 ///
-/// - `AsyncSpawnResult` - The spawn operation result.
-pub async fn async_recoverable_spawn<F>(function: F) -> AsyncSpawnResult
+/// - `Result<(), JoinError>` - The spawn operation result.
+#[inline]
+pub async fn async_recoverable_spawn<F>(function: F) -> Result<(), JoinError>
 where
     F: AsyncRecoverableFunction,
 {
@@ -76,19 +111,20 @@ where
 ///
 /// # Returns
 ///
-/// - `AsyncSpawnResult` - The spawn operation result.
+/// - `Result<(), JoinError>` - The spawn operation result.
+#[inline]
 pub async fn async_recoverable_spawn_catch<F, E>(
     function: F,
     error_handle_function: E,
-) -> AsyncSpawnResult
+) -> Result<(), JoinError>
 where
     F: AsyncRecoverableFunction,
     E: AsyncErrorHandlerFunction,
 {
-    let run_result: AsyncSpawnResult = async_run_function(function).await;
+    let run_result: Result<(), JoinError> = async_run_function(function).await;
     if let Err(err) = run_result.as_ref() {
         let err_string: String = tokio_error_to_string(err);
-        let _: AsyncSpawnResult =
+        let _: Result<(), JoinError> =
             async_run_error_handle_function(error_handle_function, Arc::new(err_string)).await;
     }
     run_result
@@ -104,23 +140,24 @@ where
 ///
 /// # Returns
 ///
-/// - `AsyncSpawnResult` - The spawn operation result.
+/// - `Result<(), JoinError>` - The spawn operation result.
+#[inline]
 pub async fn async_recoverable_spawn_catch_finally<F, E, L>(
     function: F,
     error_handle_function: E,
     finally: L,
-) -> AsyncSpawnResult
+) -> Result<(), JoinError>
 where
     F: AsyncRecoverableFunction,
     E: AsyncErrorHandlerFunction,
     L: AsyncRecoverableFunction,
 {
-    let run_result: AsyncSpawnResult = async_run_function(function).await;
+    let run_result: Result<(), JoinError> = async_run_function(function).await;
     if let Err(err) = run_result.as_ref() {
         let err_string: String = tokio_error_to_string(err);
-        let _: AsyncSpawnResult =
+        let _: Result<(), JoinError> =
             async_run_error_handle_function(error_handle_function, Arc::new(err_string)).await;
     }
-    let _: AsyncSpawnResult = async_run_function(finally).await;
+    let _: Result<(), JoinError> = async_run_function(finally).await;
     run_result
 }

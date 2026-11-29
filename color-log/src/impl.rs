@@ -96,15 +96,12 @@ impl FileLogger {
             return self;
         }
         let out: String = func(data);
-        let path: String = get_log_path(dir, self.get_path(), &self.get_limit_file_size());
-        if let Some(parent_dir) = Path::new(&path).parent() {
-            let _: Result<(), Error> = create_dir_all(parent_dir);
-        }
-        let _: Result<(), Error> = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut file: File| Write::write_all(&mut file, out.as_bytes()));
+        write_log_bytes(
+            dir,
+            self.get_path(),
+            self.get_limit_file_size(),
+            out.as_bytes(),
+        );
         self
     }
 
@@ -128,19 +125,13 @@ impl FileLogger {
             return self;
         }
         let out: String = func(data);
-        let path: String = get_log_path(dir, self.get_path(), &self.get_limit_file_size());
-        if let Some(parent_dir) = Path::new(&path).parent() {
-            let _: Result<(), Error> = fs::create_dir_all(parent_dir).await;
-        }
-        if let Ok(mut file) = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await
-        {
-            let _: Result<(), Error> = AsyncWriteExt::write_all(&mut file, out.as_bytes()).await;
-        }
+        let dir_owned: String = dir.to_owned();
+        let base_owned: String = self.get_path().clone();
+        let limit_file_size: usize = self.get_limit_file_size();
+        let _: Result<(), JoinError> = spawn_blocking(move || {
+            write_log_bytes(&dir_owned, &base_owned, limit_file_size, out.as_bytes());
+        })
+        .await;
         self
     }
 

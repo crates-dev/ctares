@@ -5,12 +5,12 @@ impl ArcRwLockStream {
     ///
     /// # Arguments
     ///
-    /// - `ArcRwLock<TcpStream>` - The Arc-wrapped RwLock containing the TCP stream.
+    /// - `Arc<RwLock<TcpStream>>` - The Arc-wrapped RwLock containing the TCP stream.
     ///
     /// # Returns
     ///
     /// - `Self` - A new ArcRwLockStream instance.
-    pub fn from(arc_rw_lock_stream: ArcRwLock<TcpStream>) -> Self {
+    pub fn from(arc_rw_lock_stream: Arc<RwLock<TcpStream>>) -> Self {
         Self(arc_rw_lock_stream)
     }
 
@@ -31,8 +31,8 @@ impl ArcRwLockStream {
     ///
     /// # Returns
     ///
-    /// - `ArcRwLockReadGuard<'_, TcpStream>` - A read guard for the TCP stream.
-    pub async fn read(&self) -> ArcRwLockReadGuard<'_, TcpStream> {
+    /// - `RwLockReadGuard<'_, TcpStream>` - A read guard for the TCP stream.
+    pub async fn read(&self) -> RwLockReadGuard<'_, TcpStream> {
         self.0.read().await
     }
 
@@ -40,8 +40,8 @@ impl ArcRwLockStream {
     ///
     /// # Returns
     ///
-    /// - `ArcRwLockWriteGuard<'_, TcpStream>` - A write guard for the TCP stream.
-    pub async fn write(&self) -> ArcRwLockWriteGuard<'_, TcpStream> {
+    /// - `RwLockWriteGuard<'_, TcpStream>` - A write guard for the TCP stream.
+    pub async fn write(&self) -> RwLockWriteGuard<'_, TcpStream> {
         self.0.write().await
     }
 
@@ -53,12 +53,12 @@ impl ArcRwLockStream {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Ok(()) on success, or an error on failure.
-    pub async fn try_send<D>(&self, data: D) -> ResponseResult
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    pub async fn try_send<D>(&self, data: D) -> Result<(), ResponseError>
     where
         D: AsRef<[u8]>,
     {
-        let mut stream: ArcRwLockWriteGuard<'_, TcpStream> = self.write().await;
+        let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
         stream
             .write_all(data.as_ref())
             .await
@@ -86,9 +86,9 @@ impl ArcRwLockStream {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Ok(()) on success, or an error on failure.
-    pub async fn try_flush(&self) -> ResponseResult {
-        let mut stream: ArcRwLockWriteGuard<'_, TcpStream> = self.write().await;
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    pub async fn try_flush(&self) -> Result<(), ResponseError> {
+        let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
         stream
             .flush()
             .await
@@ -109,9 +109,9 @@ impl ArcRwLockStream {
     ///
     /// # Returns
     ///
-    /// - `OptionSocketAddr` - The peer address if available.
-    pub async fn try_get_peer_addr(&self) -> OptionSocketAddr {
-        let stream: ArcRwLockReadGuard<'_, TcpStream> = self.read().await;
+    /// - `Option<SocketAddr>` - The peer address if available.
+    pub async fn try_get_peer_addr(&self) -> Option<SocketAddr> {
+        let stream: RwLockReadGuard<'_, TcpStream> = self.read().await;
         stream.peer_addr().ok()
     }
 
@@ -132,9 +132,9 @@ impl ArcRwLockStream {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Ok(()) on success, or an error on failure.
-    pub async fn try_shutdown(&self) -> ResponseResult {
-        let mut stream: ArcRwLockWriteGuard<'_, TcpStream> = self.write().await;
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    pub async fn try_shutdown(&self) -> Result<(), ResponseError> {
+        let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
         stream
             .shutdown()
             .await

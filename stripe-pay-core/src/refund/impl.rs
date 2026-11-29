@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`RefundReason`].
 impl RefundReason {
     /// Return the wire string Stripe uses for this reason.
     ///
@@ -25,6 +26,7 @@ impl RefundReason {
     }
 }
 
+/// Formatting / debug-printing for [`RefundReason`].
 impl Display for RefundReason {
     /// Render the wire string.
     ///
@@ -35,11 +37,13 @@ impl Display for RefundReason {
     /// # Returns
     ///
     /// A `Formatter` writing the reason as Stripe spells it.
+    #[inline(always)]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.as_str())
+        formatter.write_str(self.as_str())
     }
 }
 
+/// Inherent implementation of [`Refund`].
 impl Refund {
     /// Build a Refund from its wire fields.
     ///

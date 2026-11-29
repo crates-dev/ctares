@@ -1,5 +1,20 @@
 use super::*;
 
+/// Tracks per-file chunk upload completion with O(1) completion checks.
+#[derive(Data)]
+pub(crate) struct ChunkUploadState {
+    /// Per-chunk uploaded flags indexed by chunk number.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) uploaded: Vec<bool>,
+    /// Number of distinct chunks uploaded so far.
+    #[get(pub(crate), type(copy))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) uploaded_count: usize,
+}
+
 /// Configuration for chunking operations.
 ///
 /// Contains all necessary parameters for performing chunked file operations.

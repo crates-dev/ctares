@@ -1,8 +1,8 @@
 /// Represents a semantic version with major, minor, patch, and pre-release components.
 ///
 /// Follows semantic versioning specification (SemVer).
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct Version {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Version<'a> {
     /// Major version number.
     pub(crate) major: u32,
     /// Minor version number.
@@ -10,7 +10,7 @@ pub(crate) struct Version {
     /// Patch version number.
     pub(crate) patch: u32,
     /// Optional pre-release identifier.
-    pub(crate) pre_release: Option<String>,
+    pub(crate) pre_release: Option<&'a str>,
 }
 
 /// Utility for comparing version strings.

@@ -1,100 +1,119 @@
 use super::*;
 
-/// Parses the provided token stream and modifies the given configuration.
+/// Extracts a single identifier from a parenthesized token stream without allocating strings.
 ///
 /// # Arguments
-/// - `proc_macro2::TokenStream` - A `TokenStream2` containing the tokens to be parsed.
-/// - `&mut Config` - A mutable reference to the `Config` structure that will be modified based on the parsed tokens.
+///
+/// - `&proc_macro2::TokenStream` - Group inner token stream.
 ///
 /// # Returns
 ///
-/// The function returns nothing; it modifies the provided `config` in place.
-pub(crate) fn parse_tokens(tokens: proc_macro2::TokenStream, config: &mut Config) {
+/// - `Option<Ident>` - The sole identifier if the group contains exactly one identifier.
+#[inline(always)]
+fn single_group_ident(tokens: &proc_macro2::TokenStream) -> Option<Ident> {
+    let mut iter: IntoIter = tokens.clone().into_iter();
+    if let Some(TokenTree::Ident(ident)) = iter.next()
+        && iter.next().is_none()
+    {
+        return Some(ident);
+    }
+    None
+}
+
+/// Checks whether a token stream contains a `skip` identifier without allocating strings.
+///
+/// # Arguments
+///
+/// - `&proc_macro2::TokenStream` - Token stream inside `#[debug(...)]` or `#[new(...)]`.
+///
+/// # Returns
+///
+/// - `bool` - `true` if a `skip` token is present.
+#[inline(always)]
+pub(crate) fn tokens_contain_skip(tokens: &proc_macro2::TokenStream) -> bool {
+    for token in tokens.clone().into_iter() {
+        match token {
+            TokenTree::Ident(ident) if ident == SKIP => return true,
+            TokenTree::Group(group) if tokens_contain_skip(&group.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Parses attribute argument tokens into `config` given an already-matched `FuncType`.
+///
+/// # Arguments
+///
+/// - `proc_macro2::TokenStream` - Inner tokens of `#[get(...)]`, `#[get_mut(...)]`, or `#[set(...)]`.
+/// - `&mut Config` - Configuration struct populated in place.
+pub(crate) fn parse_attr_args(tokens: proc_macro2::TokenStream, config: &mut Config) {
     let mut tokens_iter: Peekable<IntoIter> = tokens.into_iter().peekable();
     while let Some(token) = tokens_iter.next() {
         match token {
-            proc_macro2::TokenTree::Ident(ident) => {
-                let ident_str: String = ident.to_string();
-                if FuncType::is_known(&ident_str) {
-                    if config.func_type.is_unknown() {
-                        config.func_type = ident_str.parse::<FuncType>().unwrap_or_default();
-                    }
-                } else if ident_str == SKIP {
+            TokenTree::Ident(ident) => {
+                if ident == SKIP {
                     match config.func_type {
-                        FuncType::Get => {
-                            config.skip_flags.insert(FuncType::Get);
-                        }
-                        FuncType::GetMut => {
-                            config.skip_flags.insert(FuncType::GetMut);
-                        }
-                        FuncType::Set => {
-                            config.skip_flags.insert(FuncType::Set);
-                        }
-                        FuncType::Debug => {
-                            config.skip_flags.insert(FuncType::Debug);
-                        }
-                        FuncType::New => {
-                            config.skip_flags.insert(FuncType::New);
-                        }
-                        FuncType::Unknown => {
-                            config.skip_flags.insert(FuncType::Get);
-                            config.skip_flags.insert(FuncType::GetMut);
-                            config.skip_flags.insert(FuncType::Set);
-                            config.skip_flags.insert(FuncType::Debug);
-                            config.skip_flags.insert(FuncType::New);
-                        }
+                        FuncType::Unknown => config.skip_flags.insert_all(),
+                        other => config.skip_flags.insert(other),
                     }
-                } else if ident_str == PUB {
-                    let mut lookahead: Peekable<IntoIter> = tokens_iter.clone();
-                    if let Some(proc_macro2::TokenTree::Group(group)) = lookahead.next() {
-                        if group.delimiter() == Delimiter::Parenthesis {
-                            let group_content: String = group.stream().to_string();
-                            if group_content == CRATE {
+                } else if ident == PUB {
+                    let next_is_vis_group: bool = matches!(
+                        tokens_iter.peek(),
+                        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis
+                    );
+                    if next_is_vis_group {
+                        if let Some(TokenTree::Group(group)) = tokens_iter.next()
+                            && let Some(inner_ident) = single_group_ident(&group.stream())
+                        {
+                            if inner_ident == CRATE {
                                 config.visibility = Visibility::PublicCrate;
-                                tokens_iter.next();
-                            } else if group_content == SUPER {
+                            } else if inner_ident == SUPER {
                                 config.visibility = Visibility::PublicSuper;
-                                tokens_iter.next();
                             }
                         }
                     } else {
                         config.visibility = Visibility::Public;
                     }
-                } else if ident_str == PRIVATE {
+                } else if ident == PRIVATE {
                     config.visibility = Visibility::Private;
-                } else if ident_str == CUSTOM_TYPE
+                } else if ident == CUSTOM_TYPE
                     && let Some(TokenTree::Group(group)) = tokens_iter.peek()
                     && group.delimiter() == Delimiter::Parenthesis
+                    && let Some(TokenTree::Group(group)) = tokens_iter.next()
                 {
-                    let type_group: TokenTree = tokens_iter.next().unwrap();
-                    if let TokenTree::Group(group) = type_group {
-                        config.return_type = group
-                            .stream()
-                            .to_string()
-                            .parse::<ReturnType>()
-                            .unwrap_or_default();
-                        config.param_type_override = Some(group.stream());
+                    let inner: proc_macro2::TokenStream = group.stream();
+                    if config.func_type.is_get() {
+                        config.return_type = ReturnType::from_token_stream(&inner);
+                    } else if config.func_type.is_set() {
+                        config.param_type_override = Some(inner);
                     }
                 }
             }
             TokenTree::Group(group) => {
-                parse_tokens(group.stream(), config);
+                parse_attr_args(group.stream(), config);
             }
             _ => {}
         }
     }
 }
 
-/// Analyzes the given token stream and returns a configuration based on the attributes found.
+/// Analyzes the inner token stream of a known attribute and returns its parsed configuration.
 ///
 /// # Arguments
-/// - `proc_macro2::TokenStream` - A `TokenStream2` containing the tokens representing the attributes to be analyzed.
+///
+/// - `FuncType` - The matched attribute kind (`Get`, `GetMut`, or `Set`).
+/// - `proc_macro2::TokenStream` - Inner tokens of the attribute list.
 ///
 /// # Returns
 ///
-/// - `Config` - A structure representing the parsed configuration based on the attributes in the token stream.
-pub(crate) fn analyze_attributes(tokens: proc_macro2::TokenStream) -> Config {
-    let mut config: Config = Config::default();
-    parse_tokens(tokens, &mut config);
+/// - `Config` - Parsed configuration for this attribute.
+#[inline(always)]
+pub(crate) fn analyze_known_attr(func_type: FuncType, tokens: proc_macro2::TokenStream) -> Config {
+    let mut config: Config = Config {
+        func_type,
+        ..Config::default()
+    };
+    parse_attr_args(tokens, &mut config);
     config
 }

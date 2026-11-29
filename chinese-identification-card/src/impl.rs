@@ -2,6 +2,32 @@ use super::*;
 
 /// Provides validation methods for Chinese ID card numbers.
 impl ChineseIdCard {
+    /// Validates a Chinese ID card number directly from its raw ASCII bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate ID card number bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Validation result.
+    #[inline(always)]
+    fn is_valid_id_bytes(bytes: &[u8]) -> bool {
+        if bytes.len() != ID_CARD_LEN {
+            return false;
+        }
+        let mut sum: u32 = 0;
+        let mut invalid: u8 = 0;
+        let mut idx: usize = 0;
+        while idx < ID_BODY_LEN {
+            let digit: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
+            invalid |= u8::from(digit > 9);
+            sum += (digit as u32) * WEIGHTS[idx];
+            idx += 1;
+        }
+        invalid == 0 && CHECK_CODES[(sum % 11) as usize] == bytes[ID_BODY_LEN]
+    }
+
     /// Validates whether a given string represents a valid Chinese ID card number.
     ///
     /// # Arguments
@@ -11,26 +37,13 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `bool` - Validation result.
-    pub fn is_valid_id_number<T: ToString>(id_number: T) -> bool {
+    #[inline(always)]
+    pub fn is_valid_id_number<T>(id_number: T) -> bool
+    where
+        T: ToString,
+    {
         let id_number_string: String = id_number.to_string();
-        if id_number_string.len() != 18
-            || !id_number_string[..17]
-                .chars()
-                .all(|character: char| character.is_ascii_digit())
-        {
-            return false;
-        }
-        let last_char: char = id_number_string.chars().last().unwrap();
-        if !(last_char.is_ascii_digit() || last_char == 'X') {
-            return false;
-        }
-        let sum: i32 = id_number_string[..17]
-            .chars()
-            .zip(WEIGHTS.iter())
-            .map(|(c, &w): (char, &i32)| c.to_digit(10).unwrap() as i32 * w)
-            .sum();
-        let check_code: char = CHECK_CODES[(sum % 11) as usize];
-        check_code == last_char
+        Self::is_valid_id_bytes(id_number_string.as_bytes())
     }
 
     /// Checks whether a given string represents an invalid Chinese ID card number.
@@ -42,7 +55,11 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `bool` - Validation result.
-    pub fn is_invalid_id_number<T: ToString>(id_number: T) -> bool {
+    #[inline(always)]
+    pub fn is_invalid_id_number<T>(id_number: T) -> bool
+    where
+        T: ToString,
+    {
         !Self::is_valid_id_number(id_number)
     }
 }

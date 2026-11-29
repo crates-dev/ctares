@@ -32,3 +32,26 @@ fn new_constructor_is_usable() {
     assert_eq!(skipped.name, "world");
     assert_eq!(skipped.schema, 0);
 }
+
+#[test]
+fn data_custom_debug_and_display_header_parsing() {
+    let mut item: FullDerived<i32> = FullDerived::new(7, "init".to_string());
+    assert_eq!(item.get_id(), 7);
+    assert_eq!(item.get_label().as_str(), "init");
+    assert_eq!(item.get_value(), 0);
+    assert!(item.secret.is_empty());
+    item.set_id(9u16).set_label("updated");
+    assert_eq!(item.get_id(), 9);
+    assert_eq!(item.get_label().as_str(), "updated");
+    let rendered: String = format!("{item}");
+    assert!(!rendered.contains("secret"));
+    assert!(rendered.contains("updated"));
+    let mut tup: TupleDerived<i32> = TupleDerived::new(42, "a".to_string());
+    assert_eq!(tup.get_0(), 42);
+    assert!(tup.2.is_none());
+    tup.set_1("b");
+    assert_eq!(tup.get_1().as_str(), "b");
+    let pretty: String = format!("{tup}");
+    assert!(pretty.contains("TupleDerived"));
+    assert!(pretty.contains("\"b\""));
+}

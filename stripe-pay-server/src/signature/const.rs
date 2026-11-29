@@ -34,3 +34,21 @@ pub(crate) const KEY_VALUE_SEPARATOR: char = '=';
 /// Diagnostic when the signed timestamp falls outside the tolerance.
 pub(crate) const MESSAGE_TIMESTAMP_OUT_OF_TOLERANCE: &str =
     "webhook timestamp is outside the accepted tolerance";
+
+/// Separator byte between timestamp and payload in Stripe's signed message.
+pub(crate) const SIGNED_PAYLOAD_DOT: u8 = b'.';
+
+/// ASCII minus sign byte for negative timestamp formatting.
+pub(crate) const ASCII_MINUS: u8 = b'-';
+
+/// ASCII zero digit byte for decimal timestamp formatting.
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// Stack buffer capacity for formatted `"{timestamp}."` prefixes.
+pub(crate) const TIMESTAMP_PREFIX_BUF_LEN: usize = 24;
+
+/// Number of raw bytes in one SHA-256 digest.
+pub(crate) const DIGEST_RAW_BYTES: usize = 32;
+
+/// Number of 64-bit chunks in a 64-byte hex-encoded SHA-256 digest.
+pub(crate) const DIGEST_HEX_WORDS: usize = 8;

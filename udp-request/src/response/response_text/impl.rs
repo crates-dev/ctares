@@ -1,14 +1,11 @@
 use super::*;
 
-/// Implements the `ResponseTrait` for `UdpResponseText`.
-impl ResponseTrait for UdpResponseText {
-    type OutputText = UdpResponseText;
-    type OutputBinary = UdpResponseBinary;
+/// Implements the `ResponseTrait` for text UDP responses.
+impl ResponseTrait for String {
+    type OutputText = String;
+    type OutputBinary = Vec<u8>;
 
-    /// Creates a `UdpResponseText` from a byte slice.
-    ///
-    /// This method first converts the byte slice to `UdpResponseBinary`
-    /// and then to `UdpResponseText`.
+    /// Creates a text response from a byte slice.
     ///
     /// # Arguments
     ///
@@ -22,7 +19,7 @@ impl ResponseTrait for UdpResponseText {
     where
         Self: Sized,
     {
-        <UdpResponseBinary as ResponseTrait>::from(response).text()
+        String::from_utf8_lossy(response).into_owned()
     }
 
     /// Returns the text representation of the response.
@@ -39,9 +36,9 @@ impl ResponseTrait for UdpResponseText {
     ///
     /// # Returns
     ///
-    /// - `UdpResponseBinary` - The binary representation of the response.
+    /// - `Vec<u8>` - The binary representation of the response.
     #[inline(always)]
-    fn binary(&self) -> UdpResponseBinary {
+    fn binary(&self) -> Vec<u8> {
         self.clone().into_bytes()
     }
 }

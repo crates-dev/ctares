@@ -1,42 +1,48 @@
 use super::*;
 
-/// Constructs XXH3 state backed by the immutable default secret.
+/// Constructs compact hasher state seeded with `HASH_SECRET_0`.
 impl Default for BroadcastMapHasher {
-    /// Initializes streaming state without allocating a secret buffer.
+    /// Initializes compact 64-bit hash state without allocating or zeroing a streaming buffer.
     ///
     /// # Returns
     ///
-    /// - `BroadcastMapHasher` - A hasher with the original default seed and secret.
+    /// - `BroadcastMapHasher` - A hasher seeded for `BroadcastMap` lookups.
     #[inline(always)]
     fn default() -> Self {
-        Self(RawHasher::new(SecretBuffer::default()))
+        Self(HASH_SECRET_0)
     }
 }
 
-/// Delegates streaming operations to the dependency's allocation-free raw state.
+/// Implements high-avalanche 64-bit hashing with a single-pass `write_str` fast path.
 impl Hasher for BroadcastMapHasher {
-    /// Appends bytes to the streaming state.
+    /// Appends bytes to the hash state.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Bytes included in the hash.
-    ///
-    /// # Returns
-    ///
-    /// - `()` - Updates the current hash state.
     #[inline(always)]
     fn write(&mut self, input: &[u8]) {
-        self.0.write(input);
+        self.0 = hash_bytes(self.0, input);
     }
 
-    /// Computes the digest without consuming the streaming state.
+    /// Mixes a single trailing byte (such as `str::hash`'s `0xff` delimiter) in O(1).
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Single byte to incorporate into the hash state.
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = self.0.rotate_left(5) ^ (i as u64);
+    }
+
+    /// Returns the finalized 64-bit digest.
     ///
     /// # Returns
     ///
-    /// - `u64` - The XXH3 digest with the original default parameters.
+    /// - `u64` - The 64-bit hash value.
     #[inline(always)]
     fn finish(&self) -> u64 {
-        self.0.finish()
+        self.0
     }
 }
 
@@ -92,13 +98,13 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     /// # Arguments
     ///
     /// - `K` - Key convertible to `str`.
-    /// - `Capacity` - Maximum number of buffered messages.
+    /// - `usize` - Maximum number of buffered messages.
     ///
     /// # Returns
     ///
     /// - `Option<Broadcast<T>>` - Previous broadcast channel if replaced.
     #[inline(always)]
-    pub fn insert<K>(&self, key: K, capacity: Capacity) -> Option<Broadcast<T>>
+    pub fn insert<K>(&self, key: K, capacity: usize) -> Option<Broadcast<T>>
     where
         K: AsRef<str>,
     {
@@ -114,9 +120,9 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     ///
     /// # Returns
     ///
-    /// - `Option<ReceiverCount>` - Number of receivers if channel exists.
+    /// - `Option<usize>` - Number of receivers if channel exists.
     #[inline(always)]
-    pub fn receiver_count<K>(&self, key: K) -> Option<ReceiverCount>
+    pub fn receiver_count<K>(&self, key: K) -> Option<usize>
     where
         K: AsRef<str>,
     {
@@ -133,9 +139,9 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     ///
     /// # Returns
     ///
-    /// - `Option<BroadcastMapReceiver<T>>` - New receiver if channel exists.
+    /// - `Option<Receiver<T>>` - New receiver if channel exists.
     #[inline(always)]
-    pub fn subscribe<K>(&self, key: K) -> Option<BroadcastMapReceiver<T>>
+    pub fn subscribe<K>(&self, key: K) -> Option<Receiver<T>>
     where
         K: AsRef<str>,
     {
@@ -150,13 +156,13 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     /// # Arguments
     ///
     /// - `K` - Key convertible to `str`.
-    /// - `Capacity` - Capacity for new channel if needed.
+    /// - `usize` - Capacity for new channel if needed.
     ///
     /// # Returns
     ///
-    /// - `BroadcastMapReceiver<T>` - New receiver for the channel.
+    /// - `Receiver<T>` - New receiver for the channel.
     #[inline(always)]
-    pub fn subscribe_or_insert<K>(&self, key: K, capacity: Capacity) -> BroadcastMapReceiver<T>
+    pub fn subscribe_or_insert<K>(&self, key: K, capacity: usize) -> Receiver<T>
     where
         K: AsRef<str>,
     {
@@ -179,9 +185,9 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     ///
     /// # Returns
     ///
-    /// - `Result<Option<ReceiverCount>, SendError<T>>` - Send result with receiver count or error.
+    /// - `Result<Option<usize>, SendError<T>>` - Send result with receiver count or error.
     #[inline(always)]
-    pub fn try_send<K>(&self, key: K, data: T) -> Result<Option<ReceiverCount>, SendError<T>>
+    pub fn try_send<K>(&self, key: K, data: T) -> Result<Option<usize>, SendError<T>>
     where
         K: AsRef<str>,
     {
@@ -200,13 +206,13 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     ///
     /// # Returns
     ///
-    /// - `Option<ReceiverCount>` - The receiver count if the channel exists.
+    /// - `Option<usize>` - The receiver count if the channel exists.
     ///
     /// # Panics
     ///
     /// Panics if the send operation fails (e.g., if the channel is closed).
     #[inline(always)]
-    pub fn send<K>(&self, key: K, data: T) -> Option<ReceiverCount>
+    pub fn send<K>(&self, key: K, data: T) -> Option<usize>
     where
         K: AsRef<str>,
     {

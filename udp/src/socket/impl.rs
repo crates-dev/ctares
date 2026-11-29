@@ -2,16 +2,16 @@ use super::*;
 
 /// Implementation of ArcRwLockUdpSocket methods.
 impl ArcRwLockUdpSocket {
-    /// Creates a new instance from existing `ArcRwLock<UdpSocket>`.
+    /// Creates a new instance from existing `Arc<RwLock<UdpSocket>>`.
     ///
     /// # Arguments
     ///
-    /// - `ArcRwLock<UdpSocket>` - Existing socket with read-write lock.
+    /// - `Arc<RwLock<UdpSocket>>` - Existing socket with read-write lock.
     ///
     /// # Returns
     ///
     /// - `ArcRwLockUdpSocket` - New wrapper instance.
-    pub fn from(socket: ArcRwLock<UdpSocket>) -> Self {
+    pub fn from(socket: Arc<RwLock<UdpSocket>>) -> Self {
         Self { socket }
     }
 

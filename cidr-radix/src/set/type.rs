@@ -1,0 +1,13 @@
+use super::*;
+
+/// Optional 256-entry `/8` radix bucket directory.
+pub(crate) type RadixBuckets = Option<Box<[u64; RADIX_BUCKET_COUNT]>>;
+
+/// Common-prefix L2 sub-table descriptor `(prefix_val, prefix_mask, shift_and_mask, offset)`.
+pub(crate) type V6SubTableMeta = (u128, u128, u32, u32);
+
+/// Compiled IPv4 radix index pair `(l1_buckets, l2_sub_buckets)`.
+pub(crate) type V4RadixIndex = (RadixBuckets, Vec<u64>);
+
+/// Compiled IPv6 radix index triple `(l1_buckets, l2_sub_meta, l2_sub_buckets)`.
+pub(crate) type V6RadixIndex = (RadixBuckets, Vec<V6SubTableMeta>, Vec<u64>);

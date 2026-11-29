@@ -1,9 +1,6 @@
 /// Maximum prefix length for an IPv4 CIDR block.
 pub const IPV4_MAX_PREFIX_LEN: u8 = 32;
 
-/// Number of dotted-decimal octets in an IPv4 address.
-pub(crate) const IPV4_OCTET_COUNT: usize = 4;
-
 /// Maximum value of a single IPv4 octet.
 pub(crate) const IPV4_MAX_OCTET: u32 = 255;
 

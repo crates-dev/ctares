@@ -9,5 +9,5 @@ pub struct ArcRwLockUdpSocket {
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(super) socket: ArcRwLock<UdpSocket>,
+    pub(super) socket: Arc<RwLock<UdpSocket>>,
 }

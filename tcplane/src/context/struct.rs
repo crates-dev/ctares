@@ -13,7 +13,7 @@ pub(crate) struct ContextData {
     /// The underlying network stream for the connection.
     pub(crate) stream: Option<ArcRwLockStream>,
     /// The incoming request data.
-    pub(crate) request: Request,
+    pub(crate) request: Vec<u8>,
     /// The outgoing response.
     pub(crate) response: Response,
     /// Attributes storage for holding arbitrary type data during connection processing.
@@ -25,4 +25,4 @@ pub(crate) struct ContextData {
 /// This is a wrapper around `ContextData` that uses an `Arc<RwLock<ContextData>>` to allow
 /// for shared, mutable access across asynchronous tasks.
 #[derive(Clone)]
-pub struct Context(pub(super) ArcRwLock<ContextData>);
+pub struct Context(pub(super) Arc<RwLock<ContextData>>);

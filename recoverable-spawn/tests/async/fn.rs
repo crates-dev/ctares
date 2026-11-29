@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn test_async_recoverable_spawn() {
     let msg: &str = "test";
-    let res: AsyncSpawnResult = async_recoverable_spawn(move || async move {
+    let res: Result<(), JoinError> = async_recoverable_spawn(move || async move {
         panic!("{}", msg);
     })
     .await;
@@ -13,7 +13,7 @@ async fn test_async_recoverable_spawn() {
 #[tokio::test]
 async fn test_async_recoverable_spawn_catch() {
     let msg: &str = "test";
-    let res: AsyncSpawnResult = async_recoverable_spawn_catch(
+    let res: Result<(), JoinError> = async_recoverable_spawn_catch(
         move || async move {
             panic!("{}", msg);
         },
@@ -28,7 +28,7 @@ async fn test_async_recoverable_spawn_catch() {
 #[tokio::test]
 async fn test_async_recoverable_spawn_catch_finally() {
     let msg: &str = "test";
-    let res: AsyncSpawnResult = async_recoverable_spawn_catch_finally(
+    let res: Result<(), JoinError> = async_recoverable_spawn_catch_finally(
         move || async move {
             panic!("{}", msg);
         },

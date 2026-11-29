@@ -8,8 +8,8 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `ArcRwLock<T>` - The wrapped data.
+/// - `Arc<RwLock<T>>` - The wrapped data.
 #[inline(always)]
-pub fn arc_rwlock<T>(data: T) -> ArcRwLock<T> {
+pub fn arc_rwlock<T>(data: T) -> Arc<RwLock<T>> {
     Arc::new(RwLock::new(data))
 }

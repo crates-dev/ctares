@@ -15,7 +15,7 @@ impl<T: BroadcastTrait> Default for Broadcast<T> {
     /// - `Broadcast<T>` - A broadcast instance with default sender capacity.
     #[inline(always)]
     fn default() -> Self {
-        let sender: BroadcastSender<T> = BroadcastSender::new(DEFAULT_BROADCAST_SENDER_CAPACITY);
+        let sender: Sender<T> = Sender::new(DEFAULT_BROADCAST_SENDER_CAPACITY);
         Self(sender)
     }
 }
@@ -26,14 +26,14 @@ impl<T: BroadcastTrait> Broadcast<T> {
     ///
     /// # Arguments
     ///
-    /// - `Capacity` - The maximum number of messages that can be buffered.
+    /// - `usize` - The maximum number of messages that can be buffered.
     ///
     /// # Returns
     ///
     /// - `Broadcast<T>` - A new broadcast instance.
     #[inline(always)]
-    pub fn new(capacity: Capacity) -> Self {
-        let sender: BroadcastSender<T> = BroadcastSender::new(capacity);
+    pub fn new(capacity: usize) -> Self {
+        let sender: Sender<T> = Sender::new(capacity);
         Self(sender)
     }
 
@@ -41,9 +41,9 @@ impl<T: BroadcastTrait> Broadcast<T> {
     ///
     /// # Returns
     ///
-    /// - `ReceiverCount` - The total count of active receivers.
+    /// - `usize` - The total count of active receivers.
     #[inline(always)]
-    pub fn receiver_count(&self) -> ReceiverCount {
+    pub fn receiver_count(&self) -> usize {
         self.0.receiver_count()
     }
 
@@ -51,9 +51,9 @@ impl<T: BroadcastTrait> Broadcast<T> {
     ///
     /// # Returns
     ///
-    /// - `BroadcastReceiver<T>` - A new receiver instance.
+    /// - `Receiver<T>` - A new receiver instance.
     #[inline(always)]
-    pub fn subscribe(&self) -> BroadcastReceiver<T> {
+    pub fn subscribe(&self) -> Receiver<T> {
         self.0.subscribe()
     }
 
@@ -65,9 +65,9 @@ impl<T: BroadcastTrait> Broadcast<T> {
     ///
     /// # Returns
     ///
-    /// - `BroadcastSendResult<T>` - Result indicating send status.
+    /// - `Result<usize, SendError<T>>` - Result indicating send status.
     #[inline(always)]
-    pub fn send(&self, data: T) -> BroadcastSendResult<T> {
+    pub fn send(&self, data: T) -> Result<usize, SendError<T>> {
         self.0.send(data)
     }
 }

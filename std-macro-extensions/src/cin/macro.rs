@@ -23,19 +23,23 @@ macro_rules! cin {
 #[macro_export]
 macro_rules! cin_parse {
     ($input: expr, Vec<$type: ty>) => {{
-        let mut res: Vec<$type> = Vec::<$type>::new();
-        for token in $input.split_whitespace() {
-            if let Ok(num) = token.parse::<$type>() {
-                res.push(num);
+        let input_str: &str = &($input);
+        let mut res: ::std::vec::Vec<$type> =
+            ::std::vec::Vec::<$type>::with_capacity(input_str.len().div_ceil(2).min(256));
+        if input_str.is_ascii() {
+            for token in input_str.split_ascii_whitespace() {
+                if let ::std::result::Result::Ok(num) = token.parse::<$type>() {
+                    res.push(num);
+                }
+            }
+        } else {
+            for token in input_str.split_whitespace() {
+                if let ::std::result::Result::Ok(num) = token.parse::<$type>() {
+                    res.push(num);
+                }
             }
         }
         res
     }};
-    ($input: expr, $type: ty) => {{
-        let mut res: $type = Default::default();
-        if let Ok(parse_res) = $input.parse::<$type>() {
-            res = parse_res;
-        }
-        res
-    }};
+    ($input: expr, $type: ty) => {{ ($input).parse::<$type>().unwrap_or_default() }};
 }

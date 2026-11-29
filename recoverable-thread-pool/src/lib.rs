@@ -10,11 +10,21 @@ mod worker;
 pub use {thread_pool::*, worker::*};
 
 use std::{
+    any::Any,
+    cell::OnceCell,
+    future::Future,
     sync::{
         Arc, Mutex,
-        mpsc::{self, Receiver, SendError, Sender},
+        mpsc::{self, Receiver, RecvError, SendError, Sender},
     },
-    thread::{self, spawn},
+    thread::spawn,
 };
 
-use {lombok_macros::*, recoverable_spawn::*, tokio::runtime::Builder};
+use {
+    lombok_macros::*,
+    recoverable_spawn::*,
+    tokio::{
+        runtime::{Builder, Runtime},
+        task::JoinError,
+    },
+};

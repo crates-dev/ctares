@@ -1,11 +1,11 @@
 use super::*;
 
-/// Builds the canonical `tidy::Options` matching VS Code `esbenp.prettier-vscode` (Prettier 3.7.4) and `tamasfe.even-better-toml` (Taplo 0.7.0) settings.
+/// Constructs the canonical `tidy::Options` once for `VSCODE_TIDY_OPTIONS`.
 ///
 /// # Returns
 ///
 /// - `Options` - Fully configured multi-language formatter options.
-pub(crate) fn vscode_tidy_options() -> Options {
+pub(crate) fn build_vscode_tidy_options() -> Options {
     let mut opts: Options = Options::default();
     let shared: Shared = Shared {
         width: Some(PRETTIER_PRINT_WIDTH),
@@ -56,6 +56,16 @@ pub(crate) fn vscode_tidy_options() -> Options {
     opts.toml.reorder_inline_tables = false;
     opts.toml.allowed_blank_lines = VSCODE_TOML_ALLOWED_BLANK_LINES;
     opts
+}
+
+/// Returns a reference to the cached canonical `tidy::Options` matching VS Code Prettier 3.7.4 and Taplo 0.7.0 settings.
+///
+/// # Returns
+///
+/// - `&'static Options` - Shared immutable multi-language formatter options.
+#[inline(always)]
+pub(crate) fn vscode_tidy_options_ref() -> &'static Options {
+    &VSCODE_TIDY_OPTIONS
 }
 
 /// Formats embedded `<style>` and frontmatter requests inside HTML/Vue/CSS with VS Code `singleQuote: true` parity.
@@ -109,7 +119,6 @@ fn indent_embedded_lines(formatted: &str, indent_width: usize) -> String {
     if indent_width == 0 || !formatted.contains(TEXT_LF) {
         return formatted.to_string();
     }
-    let pad: String = " ".repeat(indent_width);
     let mut out: String = String::with_capacity(formatted.len() + indent_width * 4);
     let mut lines: Split<'_, char> = formatted.split(TEXT_LF);
     if let Some(first) = lines.next() {
@@ -118,7 +127,7 @@ fn indent_embedded_lines(formatted: &str, indent_width: usize) -> String {
     for line in lines {
         out.push(TEXT_LF);
         if !line.is_empty() {
-            out.push_str(&pad);
+            push_spaces(&mut out, indent_width);
             out.push_str(line);
         }
     }

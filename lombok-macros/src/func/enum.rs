@@ -36,7 +36,7 @@ pub(crate) enum FuncType {
 /// - `AsMut` - Uses `impl AsMut<T>` trait bound for parameter conversion.
 /// - `Deref` - Uses `impl Deref<T>` trait bound for parameter conversion.
 /// - `Custom` - Uses a custom trait bound specified by the user.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ParameterType {
     /// Uses the field type directly.
     Direct,
@@ -49,7 +49,7 @@ pub(crate) enum ParameterType {
     /// Uses `impl Deref<T>` trait bound for parameter conversion.
     Deref,
     /// Uses a custom trait bound specified by the user.
-    Custom(String),
+    Custom,
 }
 
 /// Represents the return type behavior for getter methods.

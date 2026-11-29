@@ -27,7 +27,10 @@ impl Default for Server {
     /// - `Self` - A new Server instance.
     #[inline(always)]
     fn default() -> Self {
-        Self(arc_rwlock(ServerData::default()))
+        Self(
+            arc_rwlock(ServerData::default()),
+            Arc::new(AtomicU64::new(0)),
+        )
     }
 }
 
@@ -44,6 +47,7 @@ impl PartialEq for ServerData {
     /// # Returns
     ///
     /// - `bool` - `true` if the instances are equal, `false` otherwise.
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         self.get_server_config() == other.get_server_config()
             && self.get_hook().len() == other.get_hook().len()
@@ -98,6 +102,7 @@ impl Server {
     /// # Returns
     ///
     /// - `Self` - A new Server instance.
+    #[inline(always)]
     pub async fn new() -> Self {
         Self::default()
     }
@@ -107,6 +112,7 @@ impl Server {
     /// # Returns
     ///
     /// - `RwLockReadGuard<'_, ServerData>` - The read guard for ServerData.
+    #[inline(always)]
     async fn read(&self) -> RwLockReadGuard<'_, ServerData> {
         self.0.read().await
     }
@@ -116,6 +122,7 @@ impl Server {
     /// # Returns
     ///
     /// - `RwLockWriteGuard<'_, ServerData>` - The write guard for ServerData.
+    #[inline(always)]
     async fn write(&self) -> RwLockWriteGuard<'_, ServerData> {
         self.0.write().await
     }
@@ -131,6 +138,7 @@ impl Server {
     /// - `&Self` - Reference to self for method chaining.
     pub async fn server_config(&self, config: ServerConfig) -> &Self {
         *self.write().await.get_mut_server_config() = config.get_data().await;
+        self.1.fetch_add(1, Ordering::Release);
         self
     }
 
@@ -147,6 +155,7 @@ impl Server {
             .await
             .get_mut_hook()
             .push(server_hook_factory::<H>());
+        self.1.fetch_add(1, Ordering::Release);
         self
     }
 
@@ -163,7 +172,19 @@ impl Server {
             .await
             .get_mut_task_panic()
             .push(server_hook_factory::<H>());
+        self.1.fetch_add(1, Ordering::Release);
         self
+    }
+
+    /// Captures the current request hook list into an immutable `Arc` snapshot.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, Arc<Vec<ServerHookHandler>>)` - Epoch version and shared hook list snapshot.
+    async fn capture_hook_snapshot(&self) -> (u64, Arc<Vec<ServerHookHandler>>) {
+        let version: u64 = self.1.load(Ordering::Acquire);
+        let hooks: Vec<ServerHookHandler> = self.read().await.get_hook().clone();
+        (version, Arc::new(hooks))
     }
 
     /// Creates and binds a UDP socket based on the server's configuration.
@@ -176,45 +197,36 @@ impl Server {
         let config: ServerConfigData = self.read().await.get_server_config().clone();
         let host: &String = config.get_host();
         let port: u16 = config.get_port();
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return UdpSocket::bind(SocketAddr::new(ip, port))
+                .await
+                .map_err(|error: io::Error| ServerError::UdpBind(error.to_string()));
+        }
         let addr: String = format!("{host}:{port}");
         UdpSocket::bind(&addr)
             .await
             .map_err(|error: io::Error| ServerError::UdpBind(error.to_string()))
     }
 
-    /// Spawns a new asynchronous task to handle a single client request.
+    /// Executes the request hook pipeline using owned packet data and a lock-free hook snapshot.
     ///
     /// # Arguments
     ///
-    /// - `HandlerState` - The handler state containing the socket and config.
-    /// - `Request` - The received request data.
+    /// - `ArcRwLockUdpSocket` - The server UDP socket wrapper.
+    /// - `Vec<u8>` - Owned incoming packet bytes.
     /// - `SocketAddr` - The client's socket address.
-    async fn spawn_request_handler(
-        &self,
-        state: HandlerState,
-        data: Request,
+    /// - `Arc<Vec<ServerHookHandler>>` - Shared snapshot of request hooks.
+    async fn handle_request_with_hooks(
+        socket: ArcRwLockUdpSocket,
+        data: Vec<u8>,
         client_addr: SocketAddr,
+        hooks: Arc<Vec<ServerHookHandler>>,
     ) {
-        let server: Server = self.clone();
-        tokio::spawn(async move {
-            server.handle_request(state, data, client_addr).await;
-        });
-    }
-
-    /// The core request handling pipeline.
-    ///
-    /// This function orchestrates the execution of handlers.
-    ///
-    /// # Arguments
-    ///
-    /// - `HandlerState` - The handler state.
-    /// - `Request` - The request data.
-    /// - `SocketAddr` - The client's socket address.
-    async fn handle_request(&self, state: HandlerState, data: Request, client_addr: SocketAddr) {
-        let ctx: Context = Context::new(&state.get_socket(), &data, client_addr);
-        for hook in self.read().await.get_hook().iter() {
+        let ctx: Context = Context::from_owned(socket, data, client_addr);
+        let hook_count: usize = hooks.len();
+        for (idx, hook) in hooks.iter().enumerate() {
             hook(&ctx).await;
-            if ctx.get_aborted().await {
+            if idx + 1 < hook_count && ctx.get_aborted().await {
                 return;
             }
         }
@@ -235,43 +247,65 @@ impl Server {
         let server: Server = self.clone();
         let (wait_sender, wait_receiver) = channel(());
         let (shutdown_sender, mut shutdown_receiver) = channel(());
-        let server_config: ServerConfigData = self.read().await.get_server_config().clone();
-        let buffer_size: usize = server_config.get_buffer_size();
-        let accept_requests: JoinHandle<()> = tokio::spawn(async move {
+        let buffer_size: usize = self.read().await.get_server_config().get_buffer_size();
+        let (mut cached_version, mut hooks): (u64, Arc<Vec<ServerHookHandler>>) =
+            self.capture_hook_snapshot().await;
+        let _: JoinHandle<()> = spawn(async move {
             let mut buf: Vec<u8> = vec![0u8; buffer_size];
             loop {
-                match socket.get_read_lock().await.recv_from(&mut buf).await {
-                    Ok((data_len, client_addr)) => {
-                        let data: Request = buf[..data_len].to_vec();
-                        let state: HandlerState = HandlerState::new(socket.clone());
-                        server.spawn_request_handler(state, data, client_addr).await;
+                tokio::select! {
+                    recv_res = async {
+                        let guard: RwLockReadGuard<'_, UdpSocket> = socket.get_read_lock().await;
+                        guard.recv_from(&mut buf).await
+                    } => {
+                        match recv_res {
+                            Ok((data_len, client_addr)) => {
+                                let current_version: u64 = server.1.load(Ordering::Acquire);
+                                if current_version != cached_version {
+                                    let refreshed: (u64, Arc<Vec<ServerHookHandler>>) =
+                                        server.capture_hook_snapshot().await;
+                                    cached_version = refreshed.0;
+                                    hooks = refreshed.1;
+                                }
+                                if hooks.is_empty() {
+                                    continue;
+                                }
+                                let data: Vec<u8> = buf[..data_len].to_vec();
+                                let task_socket: ArcRwLockUdpSocket = socket.clone();
+                                let task_hooks: Arc<Vec<ServerHookHandler>> = Arc::clone(&hooks);
+                                spawn(async move {
+                                    Self::handle_request_with_hooks(
+                                        task_socket,
+                                        data,
+                                        client_addr,
+                                        task_hooks,
+                                    )
+                                    .await;
+                                });
+                            }
+                            Err(e) => {
+                                eprintln!("UDP receive error: {e}");
+                            }
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("UDP receive error: {e}");
+                    _ = shutdown_receiver.changed() => {
+                        break;
                     }
                 }
             }
+            let _: Result<(), SendError<()>> = wait_sender.send(());
         });
         let wait_hook: SharedAsyncTaskFactory<()> = Arc::new(move || {
             let mut wait_receiver_clone: Receiver<()> = wait_receiver.clone();
             Box::pin(async move {
-                let _: Result<(), tokio::sync::watch::error::RecvError> =
-                    wait_receiver_clone.changed().await;
+                let _: Result<(), RecvError> = wait_receiver_clone.changed().await;
             })
         });
-        let shutdown_sender_arc: Arc<Sender<()>> = Arc::new(shutdown_sender);
         let shutdown_hook: SharedAsyncTaskFactory<()> = Arc::new(move || {
-            let shutdown_sender_clone: Arc<Sender<()>> = shutdown_sender_arc.clone();
+            let shutdown_sender_clone: Sender<()> = shutdown_sender.clone();
             Box::pin(async move {
-                let _: Result<(), tokio::sync::watch::error::SendError<()>> =
-                    shutdown_sender_clone.send(());
+                let _: Result<(), SendError<()>> = shutdown_sender_clone.send(());
             })
-        });
-        tokio::spawn(async move {
-            let _: Result<(), tokio::sync::watch::error::RecvError> =
-                shutdown_receiver.changed().await;
-            accept_requests.abort();
-            let _: Result<(), tokio::sync::watch::error::SendError<()>> = wait_sender.send(());
         });
         let mut server_control_hook: ServerControlHook = ServerControlHook::default();
         server_control_hook.set_shutdown_hook(shutdown_hook);

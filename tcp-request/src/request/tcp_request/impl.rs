@@ -10,14 +10,56 @@ impl Default for TcpRequest {
     #[inline(always)]
     fn default() -> Self {
         Self {
-            config: Arc::new(RwLock::new(Config::default())),
-            response: Arc::new(RwLock::new(TcpResponseBinary::default())),
+            config: Config::default(),
         }
     }
 }
 
 /// Implementation of TCP request operations.
 impl TcpRequest {
+    /// Writes `data` followed by `SPLIT_REQUEST_BYTES` without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut TcpStream` - The TCP stream to write to.
+    /// - `&[u8]` - The payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), RequestError>` - Ok on full write or `RequestError::RequestError`.
+    #[inline]
+    fn write_payload(stream: &mut TcpStream, data: &[u8]) -> Result<(), RequestError> {
+        let total_len: usize = data.len() + SPLIT_REQUEST_BYTES.len();
+        if total_len <= TCP_WRITE_STACK_BUF_SIZE {
+            let mut stack_buf: [u8; TCP_WRITE_STACK_BUF_SIZE] = [0u8; TCP_WRITE_STACK_BUF_SIZE];
+            stack_buf[..data.len()].copy_from_slice(data);
+            stack_buf[data.len()..total_len].copy_from_slice(SPLIT_REQUEST_BYTES);
+            return stream
+                .write_all(&stack_buf[..total_len])
+                .map_err(|_: io::Error| RequestError::RequestError);
+        }
+        let mut written: usize = 0;
+        while written < total_len {
+            let write_res: io::Result<usize> = if written < data.len() {
+                let slices: [IoSlice<'_>; 2] = [
+                    IoSlice::new(&data[written..]),
+                    IoSlice::new(SPLIT_REQUEST_BYTES),
+                ];
+                stream.write_vectored(&slices)
+            } else {
+                let tail_off: usize = written - data.len();
+                stream.write(&SPLIT_REQUEST_BYTES[tail_off..])
+            };
+            match write_res {
+                Ok(0) => return Err(RequestError::RequestError),
+                Ok(n) => written += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(RequestError::RequestError),
+            }
+        }
+        Ok(())
+    }
+
     /// Sends data through the TCP connection.
     ///
     /// # Arguments
@@ -28,21 +70,17 @@ impl TcpRequest {
     /// # Returns
     ///
     /// - `Result<BoxResponseTrait, RequestError>` - The response or error.
+    #[inline]
     fn send_request(
         &mut self,
         stream: &mut TcpStream,
         data: &[u8],
     ) -> Result<BoxResponseTrait, RequestError> {
-        let mut data_vec: Vec<u8> = data.into();
-        data_vec.extend_from_slice(SPLIT_REQUEST_BYTES);
-        stream
-            .write_all(&data_vec)
-            .and_then(|_: ()| stream.flush())
-            .unwrap();
+        Self::write_payload(stream, data)?;
         self.read_response(stream)
     }
 
-    /// Reads response from the TCP connection.
+    /// Reads response from the TCP connection using a reusable thread-local scratch buffer.
     ///
     /// # Arguments
     ///
@@ -51,65 +89,61 @@ impl TcpRequest {
     /// # Returns
     ///
     /// - `Result<BoxResponseTrait, RequestError>` - The response or error.
+    #[inline]
     fn read_response(&mut self, stream: &mut TcpStream) -> Result<BoxResponseTrait, RequestError> {
-        let cfg_buffer_size: usize = self
-            .get_config()
-            .read()
-            .map_or(DEFAULT_BUFFER_SIZE, |data: RwLockReadGuard<'_, Config>| {
-                data.buffer_size
-            });
-        let mut tmp_buf: Vec<u8> = vec![0u8; cfg_buffer_size];
-        let mut response_bytes: Vec<u8> = Vec::with_capacity(cfg_buffer_size);
-        while let Ok(n) = stream.read(&mut tmp_buf) {
-            if n == 0 {
-                break;
-            }
-            response_bytes.extend_from_slice(&tmp_buf[..n]);
+        let cfg_buffer_size: usize = self.get_config().buffer_size;
+        if cfg_buffer_size == 0 {
+            return Ok(Box::new(Vec::<u8>::new()));
         }
-        self.set_response(Arc::new(RwLock::new(
-            <TcpResponseBinary as ResponseTrait>::from(&response_bytes),
-        )));
-        Ok(Box::new(self.get_response().read().map_or(
-            Vec::new(),
-            |data: RwLockReadGuard<'_, TcpResponseBinary>| data.clone(),
-        )))
+        let chunk_size: usize = cfg_buffer_size.min(TCP_READ_CHUNK_CAP);
+        let response_bytes: Vec<u8> = TCP_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+            let mut scratch: RefMut<'_, Vec<u8>> = cell.borrow_mut();
+            if scratch.len() < chunk_size {
+                scratch.resize(chunk_size, 0u8);
+            }
+            let buf: &mut [u8] = &mut scratch[..chunk_size];
+            let mut out: Vec<u8> = Vec::new();
+            while let Ok(n) = stream.read(buf) {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        });
+        Ok(Box::new(response_bytes))
     }
 
-    /// Establishes a TCP connection to the specified host and port.
-    ///
-    /// # Arguments
-    ///
-    /// - `String` - The host address to connect to.
-    /// - `usize` - The port number to connect to.
+    /// Establishes a TCP connection to the configured host and port.
     ///
     /// # Returns
     ///
     /// - `Result<TcpStream, RequestError>` - The TCP stream or error.
-    fn get_connection_stream(&self, host: String, port: usize) -> Result<TcpStream, RequestError> {
-        let host_port: (String, u16) = (host.clone(), port as u16);
-        let cfg_timeout: u64 = self
-            .get_config()
-            .read()
-            .map_or(DEFAULT_TIMEOUT, |data: RwLockReadGuard<'_, Config>| {
-                data.timeout
-            });
-        let timeout: Duration = Duration::from_millis(cfg_timeout);
-        let tcp_stream: TcpStream = TcpStream::connect(host_port.clone())
-            .map_err(|_: io::Error| RequestError::TcpStreamConnectError)?;
+    #[inline]
+    fn get_connection_stream(&self) -> Result<TcpStream, RequestError> {
+        let config: &Config = self.get_config();
+        let port: u16 = config.port as u16;
+        let timeout: Duration = Duration::from_millis(config.timeout);
+        let tcp_stream: TcpStream = if let Ok(ip) = config.host.parse::<IpAddr>() {
+            TcpStream::connect(SocketAddr::new(ip, port))
+        } else {
+            TcpStream::connect((config.host.as_str(), port))
+        }
+        .map_err(|_: io::Error| RequestError::TcpStreamConnectError)?;
+        let _: io::Result<()> = tcp_stream.set_nodelay(true);
         tcp_stream
             .set_read_timeout(Some(timeout))
             .map_err(|_: io::Error| RequestError::SetReadTimeoutError)?;
         tcp_stream
             .set_write_timeout(Some(timeout))
             .map_err(|_: io::Error| RequestError::SetWriteTimeoutError)?;
-        let stream: Result<TcpStream, RequestError> = Ok(tcp_stream);
-        stream
+        Ok(tcp_stream)
     }
 }
 
 /// RequestTrait implementation for TcpRequest.
 impl RequestTrait for TcpRequest {
-    type RequestResult = RequestResult;
+    type RequestResult = Result<BoxResponseTrait, RequestError>;
 
     /// Sends data through the TCP request.
     ///
@@ -120,19 +154,11 @@ impl RequestTrait for TcpRequest {
     /// # Returns
     ///
     /// - `Self::RequestResult` - The result of the send operation.
+    #[inline]
     fn send(&mut self, data: &[u8]) -> Self::RequestResult {
-        let cfg_timeout: Config = self
-            .get_config()
-            .read()
-            .map_or(Config::default(), |data: RwLockReadGuard<'_, Config>| {
-                data.clone()
-            });
-        let host: String = cfg_timeout.host.clone();
-        let port: usize = cfg_timeout.port;
         let mut stream: TcpStream = self
-            .get_connection_stream(host, port)
+            .get_connection_stream()
             .map_err(|_: RequestError| RequestError::TcpStreamConnectError)?;
-        let res: Result<BoxResponseTrait, RequestError> = self.send_request(&mut stream, data);
-        res
+        self.send_request(&mut stream, data)
     }
 }

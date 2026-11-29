@@ -5,11 +5,12 @@
 //! warn, error). This crate simplifies the process of adding tracing spans
 //! to functions with pre-configured log levels.
 
+mod r#const;
 mod r#fn;
 
-use r#fn::*;
+use {r#const::*, r#fn::*};
 
-use {proc_macro::TokenStream, quote::quote, syn::*};
+use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 
 /// Enables trace-level instrumentation for the decorated function.
 ///

@@ -28,5 +28,8 @@ pub(crate) const BUCKET_GEN_BITS: u32 = 10;
 /// Bitmask extracting the 10-bit generation tag.
 pub(crate) const BUCKET_GEN_MASK: u64 = (1u64 << BUCKET_GEN_BITS) - 1;
 
+/// Highest ring-bucket index (`15`) used to detect full-window saturation.
+pub(crate) const SLIDING_WINDOW_LAST_SLOT: u64 = (SLIDING_WINDOW_BUCKETS - 1) as u64;
+
 /// Half-ring threshold for monotonic modular generation comparison.
 pub(crate) const BUCKET_GEN_HALF: u64 = 1u64 << (BUCKET_GEN_BITS - 1);

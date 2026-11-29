@@ -1,5 +1,80 @@
 use super::*;
 
+/// Construction and branchless quotient evaluation for `FastDivU64`.
+impl FastDivU64 {
+    /// Precomputes Granlund-Montgomery reciprocal parameters for any positive divisor.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Positive divisor (`0` is clamped to `1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Precomputed exact divider.
+    #[inline(always)]
+    pub(crate) const fn new(divisor: u64) -> Self {
+        let d: u64 = if divisor == 0 { 1 } else { divisor };
+        if d == 1 {
+            return Self {
+                mul: 0,
+                sh1: 0,
+                sh2: 0,
+            };
+        }
+        let l: u32 = 64 - (d - 1).leading_zeros();
+        let sh1: u32 = 1;
+        let sh2: u32 = l - 1;
+        let num: u128 = (1u128 << 64) * ((1u128 << l) - (d as u128));
+        let mul: u64 = ((num / (d as u128)) as u64) + 1;
+        Self { mul, sh1, sh2 }
+    }
+
+    /// Returns the reciprocal multiplier.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Magic multiplier.
+    #[inline(always)]
+    pub(crate) fn get_mul(&self) -> u64 {
+        self.mul
+    }
+
+    /// Returns the first right shift count.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - First shift count.
+    #[inline(always)]
+    pub(crate) fn get_sh1(&self) -> u32 {
+        self.sh1
+    }
+
+    /// Returns the final right shift count.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Final shift count.
+    #[inline(always)]
+    pub(crate) fn get_sh2(&self) -> u32 {
+        self.sh2
+    }
+
+    /// Computes exact `n / divisor` without hardware integer division.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Unsigned dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Exact unsigned quotient.
+    #[inline(always)]
+    pub(crate) fn div(&self, n: u64) -> u64 {
+        let t1: u64 = (((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64;
+        (((n.wrapping_sub(t1)) >> self.get_sh1()).wrapping_add(t1)) >> self.get_sh2()
+    }
+}
+
 /// Core hashing primitives for `FastHasher`.
 impl FastHasher {
     /// Creates a new `FastHasher` initialized with `seed`.
@@ -147,39 +222,54 @@ impl Hasher for FastHasher {
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         let len: usize = bytes.len();
-        let mut idx: usize = 0;
-        while idx + WORD_BYTES <= len {
-            let chunk: [u8; WORD_BYTES] = [
-                bytes[idx],
-                bytes[idx + 1],
-                bytes[idx + 2],
-                bytes[idx + 3],
-                bytes[idx + 4],
-                bytes[idx + 5],
-                bytes[idx + 6],
-                bytes[idx + 7],
-            ];
-            let word: u64 = u64::from_le_bytes(chunk);
-            let mixed: u64 =
-                (self.get_state().rotate_left(MIX_ROTATE_BITS) ^ word).wrapping_mul(MIX_PRIME_A);
-            self.set_state(mixed);
-            idx += WORD_BYTES;
-        }
-        let rem: usize = len - idx;
-        if rem > 0 {
-            let mut tail: u64 = 0;
-            let mut shift: u32 = 0;
-            while idx < len {
-                tail |= (bytes[idx] as u64) << shift;
-                shift += 8;
-                idx += 1;
+        let mut state: u64 = self.get_state();
+        if len >= WORD_BYTES {
+            let mut idx: usize = 0;
+            while idx + WORD_BYTES <= len {
+                let word: u64 = u64::from_le_bytes([
+                    bytes[idx],
+                    bytes[idx + 1],
+                    bytes[idx + 2],
+                    bytes[idx + 3],
+                    bytes[idx + 4],
+                    bytes[idx + 5],
+                    bytes[idx + 6],
+                    bytes[idx + 7],
+                ]);
+                state = (state.rotate_left(MIX_ROTATE_BITS) ^ word).wrapping_mul(MIX_PRIME_A);
+                idx += WORD_BYTES;
             }
-            let mixed: u64 =
-                (self.get_state().rotate_left(MIX_ROTATE_BITS) ^ tail).wrapping_mul(MIX_PRIME_A);
-            self.set_state(mixed);
+            if idx < len {
+                let tail_start: usize = len - WORD_BYTES;
+                let tail_word: u64 = u64::from_le_bytes([
+                    bytes[tail_start],
+                    bytes[tail_start + 1],
+                    bytes[tail_start + 2],
+                    bytes[tail_start + 3],
+                    bytes[tail_start + 4],
+                    bytes[tail_start + 5],
+                    bytes[tail_start + 6],
+                    bytes[tail_start + 7],
+                ]);
+                state = (state.rotate_left(MIX_ROTATE_BITS) ^ tail_word).wrapping_mul(MIX_PRIME_A);
+            }
+        } else if len >= 4 {
+            let lo: u64 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+            let hi: u64 = u32::from_le_bytes([
+                bytes[len - 4],
+                bytes[len - 3],
+                bytes[len - 2],
+                bytes[len - 1],
+            ]) as u64;
+            let word: u64 = lo | (hi << 32);
+            state = (state.rotate_left(MIX_ROTATE_BITS) ^ word).wrapping_mul(MIX_PRIME_A);
+        } else if len > 0 {
+            let word: u64 = (bytes[0] as u64)
+                | ((bytes[len >> 1] as u64) << 8)
+                | ((bytes[len - 1] as u64) << 16);
+            state = (state.rotate_left(MIX_ROTATE_BITS) ^ word).wrapping_mul(MIX_PRIME_A);
         }
-        let len_mixed: u64 = (self.get_state() ^ (len as u64)).wrapping_mul(MIX_PRIME_B);
-        self.set_state(len_mixed);
+        self.set_state((state ^ (len as u64)).wrapping_mul(MIX_PRIME_B));
     }
 
     /// Mixes a `u8` directly into the hash state.

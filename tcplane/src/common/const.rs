@@ -24,3 +24,6 @@ pub(crate) const COLON_SPACE: &str = ": ";
 
 /// Context attribute key holding the error message passed to read-error handlers.
 pub(crate) const CONTEXT_ERROR_KEY: &str = "error";
+
+/// Maximum growth step when progressively reading a TCP request buffer.
+pub(crate) const TCP_MAX_READ_CHUNK: usize = 65_536;

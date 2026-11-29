@@ -29,23 +29,6 @@ impl ServerControlHook {
     }
 }
 
-/// Implementation of methods for `HandlerState`.
-impl HandlerState {
-    /// Creates a new HandlerState instance.
-    ///
-    /// # Arguments
-    ///
-    /// - `ArcRwLockUdpSocket` - The network socket.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - The newly created handler state.
-    #[inline(always)]
-    pub(crate) fn new(socket: ArcRwLockUdpSocket) -> Self {
-        Self { socket }
-    }
-}
-
 /// Implementation of `ServerHook` for `DefaultServerHook`.
 impl ServerHook for DefaultServerHook {
     /// Creates a new instance of `DefaultServerHook`.

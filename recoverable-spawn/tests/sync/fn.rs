@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn test_recoverable_spawn() {
     let msg: &str = "test";
-    let res: SyncSpawnResult = recoverable_spawn(move || {
+    let res: Result<(), Box<dyn Any + Send>> = recoverable_spawn(move || {
         panic!("{}", msg);
     });
     println!("test_recoverable_spawn handle res {res:?}");
@@ -12,7 +12,7 @@ fn test_recoverable_spawn() {
 #[test]
 fn test_recoverable_spawn_catch() {
     let msg: &str = "test";
-    let res: SyncSpawnResult = recoverable_spawn_catch(
+    let res: Result<(), Box<dyn Any + Send>> = recoverable_spawn_catch(
         move || {
             panic!("{}", msg);
         },
@@ -26,7 +26,7 @@ fn test_recoverable_spawn_catch() {
 #[test]
 fn test_recoverable_spawn_catch_finally() {
     let msg: &str = "test";
-    let res: SyncSpawnResult = recoverable_spawn_catch_finally(
+    let res: Result<(), Box<dyn Any + Send>> = recoverable_spawn_catch_finally(
         move || {
             panic!("{}", msg);
         },

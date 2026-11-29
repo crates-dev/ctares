@@ -12,8 +12,9 @@ pub use r#fn::*;
 use {r#const::*, r#enum::*};
 
 use std::{
-    env, fmt,
-    fmt::Write,
-    str::FromStr,
+    env,
+    ffi::OsString,
+    fmt::{self, Write},
+    str::{FromStr, from_utf8_unchecked},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };

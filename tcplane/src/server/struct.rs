@@ -17,16 +17,34 @@ pub struct ServerData {
     /// A collection of request hooks that are invoked for each incoming connection.
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(crate) hook: ServerHookList,
+    pub(crate) hook: Vec<ServerHookHandler>,
     /// A collection of task panic handlers that are invoked when a panic occurs during connection processing.
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(crate) task_panic: ServerHookList,
+    pub(crate) task_panic: Vec<ServerHookHandler>,
     /// The error handlers for server operations.
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
-    pub(crate) read_error: ServerHookList,
+    pub(crate) read_error: Vec<ServerHookHandler>,
 }
+
+/// Immutable per-epoch runtime snapshot shared across accepted connections via `Arc`.
+pub(super) struct ServerRuntimeSnapshot(
+    /// Request hook pipeline snapshot.
+    pub(super) Vec<ServerHookHandler>,
+    /// Task panic hook pipeline snapshot.
+    pub(super) Vec<ServerHookHandler>,
+    /// Configured read buffer limit in bytes.
+    pub(super) usize,
+);
+
+/// Inline panic-catching future wrapper avoiding per-hook `tokio::spawn` overhead.
+pub(super) struct CatchUnwindFuture<F>(
+    /// Inner future dropped in place inside a panic boundary.
+    pub(super) ManuallyDrop<F>,
+    /// Tracks whether the inner future has already been dropped.
+    pub(super) bool,
+);
 
 /// The primary server structure that provides a thread-safe interface to the server's state.
 ///
@@ -34,7 +52,12 @@ pub struct ServerData {
 /// It allows multiple parts of the application to safely share and modify the server's
 /// configuration and state across different threads and asynchronous tasks.
 #[derive(Clone)]
-pub struct Server(pub(super) ArcRwLock<ServerData>);
+pub struct Server(
+    /// Shared server configuration and hook storage.
+    pub(super) Arc<RwLock<ServerData>>,
+    /// Monotonic version counter bumped on configuration or hook updates.
+    pub(super) Arc<AtomicU64>,
+);
 
 /// Represents the hooks for managing the server's lifecycle, specifically for waiting and shutting down.
 ///

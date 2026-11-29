@@ -16,7 +16,7 @@ pub struct ContextData {
     #[get(type(clone))]
     pub(crate) socket: Option<ArcRwLockUdpSocket>,
     /// The incoming UDP request data.
-    pub(crate) request: Request,
+    pub(crate) request: Vec<u8>,
     /// The outgoing UDP response data.
     pub(crate) response: Response,
     /// The client's socket address.
@@ -31,4 +31,4 @@ pub struct ContextData {
 /// This is a wrapper around `ContextData` that uses an `Arc<RwLock<>>` to allow
 /// for shared, mutable access across asynchronous tasks.
 #[derive(Clone)]
-pub struct Context(pub(super) ArcRwLock<ContextData>);
+pub struct Context(pub(super) Arc<RwLock<ContextData>>);

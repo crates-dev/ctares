@@ -6,7 +6,7 @@ impl ServerHook for EchoHandler {
     }
 
     async fn handle(self, ctx: &Context) {
-        let request: Request = ctx.get_request().await;
+        let request: Vec<u8> = ctx.get_request().await;
         let response: String = format!("Echo: {request:?}");
         let _: Result<(), ResponseError> = ctx.send(response).await;
     }

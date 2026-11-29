@@ -34,5 +34,41 @@ pub(crate) const ROOT_PATH: &str = "/";
 /// Dot symbol.
 pub(crate) const POINT: &str = ".";
 
-/// Line break symbol.
-pub(crate) const BR: &str = "\n";
+/// Line break character.
+pub(crate) const BR_CHAR: char = '\n';
+
+/// Line break byte.
+pub(crate) const BR_BYTE: u8 = b'\n';
+
+/// Space separator character between timestamp and log line.
+pub(crate) const SPACE_CHAR: char = ' ';
+
+/// ASCII digit zero byte.
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// ASCII dash separator used in formatted dates.
+pub(crate) const DATE_DASH: u8 = b'-';
+
+/// ASCII space separator used between formatted date and time.
+pub(crate) const SPACE_BYTE: u8 = b' ';
+
+/// ASCII colon separator used in formatted times.
+pub(crate) const TIME_COLON: u8 = b':';
+
+/// Number of seconds in one calendar day.
+pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Maximum year formatted in the fixed 4-digit stack buffer path.
+pub(crate) const MAX_FOUR_DIGIT_YEAR: u64 = 9999;
+
+/// Precomputed two-digit ASCII decimal pairs from `00` to `99`.
+pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";

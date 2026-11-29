@@ -9,75 +9,153 @@ use super::*;
 /// # Returns
 ///
 /// - `FileFormatKind` - Matched formatting strategy or `FileFormatKind::Unsupported`.
+#[inline]
 pub fn detect_format_kind(path: &Path) -> FileFormatKind {
-    if let Some(name) = path.file_name().and_then(OsStr::to_str) {
-        if FMT_NAME_JSON_STRINGIFY.contains(&name) {
-            return FileFormatKind::JsonStringify;
-        }
-        if FMT_NAME_YAML.contains(&name) {
-            return FileFormatKind::Yaml;
-        }
-        if FMT_NAME_PRESERVE_TABS.contains(&name) {
-            return FileFormatKind::PlainTextPreserveTabs;
-        }
-        if FMT_NAME_PLAIN_TEXT.contains(&name)
-            || name.starts_with(FMT_PREFIX_DOCKERFILE)
-            || name.starts_with(FMT_PREFIX_DOTENV)
-        {
-            return FileFormatKind::PlainText;
-        }
-    }
-    let ext_lower: String = match path.extension().and_then(OsStr::to_str) {
-        Some(ext) => ext.to_ascii_lowercase(),
-        None => return FileFormatKind::Unsupported,
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return FileFormatKind::Unsupported;
     };
-    let ext: &str = ext_lower.as_str();
-    if ext == FMT_EXT_RUST {
-        return FileFormatKind::Rust;
+    if let Some(&first_byte) = name.as_bytes().first() {
+        match first_byte {
+            FMT_BYTE_DOT => {
+                if FMT_NAME_YAML.contains(&name) {
+                    return FileFormatKind::Yaml;
+                }
+                if FMT_NAME_PRESERVE_TABS.contains(&name) {
+                    return FileFormatKind::PlainTextPreserveTabs;
+                }
+                if FMT_NAME_PLAIN_TEXT.contains(&name) || name.starts_with(FMT_PREFIX_DOTENV) {
+                    return FileFormatKind::PlainText;
+                }
+            }
+            FMT_BYTE_UPPER_D => {
+                if FMT_NAME_PLAIN_TEXT.contains(&name) || name.starts_with(FMT_PREFIX_DOCKERFILE) {
+                    return FileFormatKind::PlainText;
+                }
+            }
+            FMT_BYTE_UPPER_L => {
+                if FMT_NAME_PLAIN_TEXT.contains(&name) {
+                    return FileFormatKind::PlainText;
+                }
+            }
+            FMT_BYTE_UPPER_M | FMT_BYTE_LOWER_M => {
+                if FMT_NAME_PRESERVE_TABS.contains(&name) {
+                    return FileFormatKind::PlainTextPreserveTabs;
+                }
+            }
+            FMT_BYTE_LOWER_C | FMT_BYTE_LOWER_P => {
+                if FMT_NAME_JSON_STRINGIFY.contains(&name) {
+                    return FileFormatKind::JsonStringify;
+                }
+                if FMT_NAME_PLAIN_TEXT.contains(&name) {
+                    return FileFormatKind::PlainText;
+                }
+            }
+            _ => {}
+        }
     }
-    if FMT_EXT_MARKDOWN.contains(&ext) {
-        return FileFormatKind::Markdown;
+    let raw_ext: &str = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext,
+        _ => return FileFormatKind::Unsupported,
+    };
+    let ext_bytes: &[u8] = raw_ext.as_bytes();
+    if ext_bytes.is_empty() || ext_bytes.len() > FMT_EXT_MAX_LEN {
+        return FileFormatKind::Unsupported;
     }
-    if FMT_EXT_YAML.contains(&ext) {
-        return FileFormatKind::Yaml;
+    let mut stack_buf: [u8; FMT_EXT_MAX_LEN] = [0u8; FMT_EXT_MAX_LEN];
+    let ext_len: usize = ext_bytes.len();
+    for (dst, &src) in stack_buf[..ext_len].iter_mut().zip(ext_bytes.iter()) {
+        *dst = src.to_ascii_lowercase();
     }
-    if FMT_EXT_JSONC.contains(&ext) {
-        return FileFormatKind::Jsonc;
+    let ext: &str = match from_utf8(&stack_buf[..ext_len]) {
+        Ok(s) => s,
+        Err(_) => return FileFormatKind::Unsupported,
+    };
+    match stack_buf[0] {
+        FMT_BYTE_LOWER_R if ext == FMT_EXT_RUST => FileFormatKind::Rust,
+        FMT_BYTE_LOWER_M => {
+            if FMT_EXT_MARKDOWN.contains(&ext) {
+                FileFormatKind::Markdown
+            } else if FMT_EXT_JAVASCRIPT.contains(&ext) {
+                FileFormatKind::JavaScript
+            } else if FMT_EXT_TYPESCRIPT.contains(&ext) {
+                FileFormatKind::TypeScript
+            } else if FMT_EXT_PLAIN_TEXT.contains(&ext) {
+                FileFormatKind::PlainText
+            } else {
+                FileFormatKind::Unsupported
+            }
+        }
+        FMT_BYTE_LOWER_T => {
+            if FMT_EXT_TOML.contains(&ext) {
+                FileFormatKind::Toml
+            } else if FMT_EXT_TYPESCRIPT.contains(&ext) {
+                FileFormatKind::TypeScript
+            } else if FMT_EXT_TSX.contains(&ext) {
+                FileFormatKind::TypeScriptReact
+            } else if FMT_EXT_PLAIN_TEXT.contains(&ext) {
+                FileFormatKind::PlainText
+            } else {
+                FileFormatKind::Unsupported
+            }
+        }
+        FMT_BYTE_LOWER_Y if FMT_EXT_YAML.contains(&ext) => FileFormatKind::Yaml,
+        FMT_BYTE_LOWER_J => {
+            if FMT_EXT_JSON.contains(&ext) {
+                FileFormatKind::Json
+            } else if FMT_EXT_JSONC.contains(&ext) {
+                FileFormatKind::Jsonc
+            } else if FMT_EXT_JAVASCRIPT.contains(&ext) {
+                FileFormatKind::JavaScript
+            } else {
+                FileFormatKind::Unsupported
+            }
+        }
+        FMT_BYTE_LOWER_C => {
+            if FMT_EXT_CSS.contains(&ext) {
+                FileFormatKind::Css
+            } else if FMT_EXT_JAVASCRIPT.contains(&ext) {
+                FileFormatKind::JavaScript
+            } else if FMT_EXT_TYPESCRIPT.contains(&ext) {
+                FileFormatKind::TypeScript
+            } else if FMT_EXT_JSONC.contains(&ext) {
+                FileFormatKind::Jsonc
+            } else if FMT_EXT_PLAIN_TEXT.contains(&ext) {
+                FileFormatKind::PlainText
+            } else {
+                FileFormatKind::Unsupported
+            }
+        }
+        FMT_BYTE_LOWER_S => {
+            if FMT_EXT_SCSS.contains(&ext) {
+                FileFormatKind::Scss
+            } else if FMT_EXT_PLAIN_TEXT.contains(&ext) {
+                FileFormatKind::PlainText
+            } else {
+                FileFormatKind::Unsupported
+            }
+        }
+        FMT_BYTE_LOWER_L if FMT_EXT_LESS.contains(&ext) => FileFormatKind::Less,
+        FMT_BYTE_LOWER_H if FMT_EXT_HTML.contains(&ext) => FileFormatKind::Html,
+        FMT_BYTE_LOWER_V if FMT_EXT_VUE.contains(&ext) => FileFormatKind::Vue,
+        FMT_BYTE_LOWER_W => {
+            if FMT_EXT_JAVASCRIPT.contains(&ext) {
+                FileFormatKind::JavaScript
+            } else if FMT_EXT_CSS.contains(&ext) {
+                FileFormatKind::Css
+            } else {
+                FileFormatKind::Unsupported
+            }
+        }
+        _ => {
+            if FMT_PLAIN_TEXT_ONLY_FIRST_BYTES.contains(&stack_buf[0])
+                && FMT_EXT_PLAIN_TEXT.contains(&ext)
+            {
+                FileFormatKind::PlainText
+            } else {
+                FileFormatKind::Unsupported
+            }
+        }
     }
-    if FMT_EXT_JSON.contains(&ext) {
-        return FileFormatKind::Json;
-    }
-    if FMT_EXT_TOML.contains(&ext) {
-        return FileFormatKind::Toml;
-    }
-    if FMT_EXT_JAVASCRIPT.contains(&ext) {
-        return FileFormatKind::JavaScript;
-    }
-    if FMT_EXT_TYPESCRIPT.contains(&ext) {
-        return FileFormatKind::TypeScript;
-    }
-    if FMT_EXT_TSX.contains(&ext) {
-        return FileFormatKind::TypeScriptReact;
-    }
-    if FMT_EXT_CSS.contains(&ext) {
-        return FileFormatKind::Css;
-    }
-    if FMT_EXT_SCSS.contains(&ext) {
-        return FileFormatKind::Scss;
-    }
-    if FMT_EXT_LESS.contains(&ext) {
-        return FileFormatKind::Less;
-    }
-    if FMT_EXT_HTML.contains(&ext) {
-        return FileFormatKind::Html;
-    }
-    if FMT_EXT_VUE.contains(&ext) {
-        return FileFormatKind::Vue;
-    }
-    if FMT_EXT_PLAIN_TEXT.contains(&ext) {
-        return FileFormatKind::PlainText;
-    }
-    FileFormatKind::Unsupported
 }
 
 /// Formats text content in memory according to the file type inferred from `path` matching VS Code save behavior.
@@ -115,7 +193,34 @@ pub fn format_text_by_path(path: &Path, input: &str) -> String {
     }
 }
 
+/// Formats a single file on disk (or checks it in `--check` mode) and returns its display path if changed.
+///
+/// # Arguments
+///
+/// - `&Path` - Target file path.
+/// - `bool` - When `true`, skips writing changes to disk.
+///
+/// # Returns
+///
+/// - `Result<Option<String>, io::Error>` - Changed display path if formatting differed, `None` if unchanged or unreadable as UTF-8, or write error.
+fn format_single_text_file(file_path: &Path, check: bool) -> Result<Option<String>, io::Error> {
+    let original: String = match fs::read_to_string(file_path) {
+        Ok(text) => text,
+        Err(_) => return Ok(None),
+    };
+    let formatted: String = format_text_by_path(file_path, &original);
+    if formatted != original {
+        if !check {
+            fs::write(file_path, formatted)?;
+        }
+        return Ok(Some(file_path.display().to_string()));
+    }
+    Ok(None)
+}
+
 /// Recursively discovers and formats all supported non-Rust text files under `root` (or a single file).
+///
+/// Uses a work-stealing thread pool when scanning multiple files while preserving deterministic sorted output order.
 ///
 /// # Arguments
 ///
@@ -135,26 +240,72 @@ pub fn format_workspace_text_files(
         Vec::new()
     };
     let mut files: Vec<PathBuf> = Vec::new();
-    collect_text_files(root, root, true, &ignore_rules, &mut files)?;
+    collect_text_files(root, root, &ignore_rules, &mut files)?;
     files.sort();
-    let mut report: UnifiedFmtReport = UnifiedFmtReport::new(files.len(), 0, check, Vec::new());
-    for file_path in files {
-        let original: String = match fs::read_to_string(&file_path) {
-            Ok(text) => text,
-            Err(_) => continue,
-        };
-        let formatted: String = format_text_by_path(&file_path, &original);
-        if formatted != original {
-            let next_count: usize = report.get_files_formatted() + 1;
-            let _: &mut UnifiedFmtReport = report.set_files_formatted(next_count);
-            report
-                .get_mut_changed_files()
-                .push(file_path.display().to_string());
-            if !check {
-                fs::write(&file_path, formatted)?;
+    let total_files: usize = files.len();
+    let worker_count: usize = if total_files < FMT_PARALLEL_THRESHOLD {
+        1
+    } else {
+        let scaled: usize = (total_files / FMT_FILES_PER_WORKER).max(1);
+        available_parallelism()
+            .map(|n: NonZeroUsize| n.get())
+            .unwrap_or(1)
+            .min(scaled)
+            .min(total_files)
+    };
+    let mut changed_files: Vec<String> = Vec::new();
+    if worker_count <= 1 {
+        for file_path in &files {
+            if let Some(changed) = format_single_text_file(file_path, check)? {
+                changed_files.push(changed);
+            }
+        }
+    } else {
+        let next_idx: AtomicUsize = AtomicUsize::new(0);
+        let worker_results: Vec<Vec<IndexedFmtOutcome>> = scope(|s: &Scope<'_, '_>| {
+            let mut handles: Vec<ScopedJoinHandle<'_, Vec<IndexedFmtOutcome>>> =
+                Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let files_ref: &[PathBuf] = &files;
+                let next_ref: &AtomicUsize = &next_idx;
+                handles.push(s.spawn(move || {
+                    let mut local: Vec<IndexedFmtOutcome> = Vec::new();
+                    loop {
+                        let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= files_ref.len() {
+                            break;
+                        }
+                        let res: Result<Option<String>, io::Error> =
+                            format_single_text_file(&files_ref[idx], check);
+                        if !matches!(res, Ok(None)) {
+                            local.push((idx, res));
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut collected: Vec<Vec<IndexedFmtOutcome>> = Vec::with_capacity(worker_count);
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    collected.push(part);
+                }
+            }
+            collected
+        });
+        let mut merged: Vec<IndexedFmtOutcome> = Vec::new();
+        for part in worker_results {
+            merged.extend(part);
+        }
+        merged.sort_by_key(|(idx, _): &IndexedFmtOutcome| *idx);
+        for (_, res) in merged {
+            if let Some(changed) = res? {
+                changed_files.push(changed);
             }
         }
     }
+    let formatted_count: usize = changed_files.len();
+    let report: UnifiedFmtReport =
+        UnifiedFmtReport::new(total_files, formatted_count, check, changed_files);
     if check && report.get_files_formatted() > 0 {
         return Err(io::Error::other(format!(
             "{ERROR_TEXT_FMT_CHECK_FAILED}: {}",
@@ -207,6 +358,7 @@ pub async fn execute_unified_fmt(root: &Path, check: bool) -> Result<UnifiedFmtR
 /// # Returns
 ///
 /// - `bool` - Whether the file is actively formatted by `format_workspace_text_files`.
+#[inline(always)]
 fn is_active_text_format(kind: FileFormatKind) -> bool {
     !matches!(
         kind,
@@ -217,13 +369,12 @@ fn is_active_text_format(kind: FileFormatKind) -> bool {
     )
 }
 
-/// Recursively collects all actively formatted non-Rust text files beneath `path` without following symlinks.
+/// Entry point collecting actively formatted non-Rust text files beneath `path` (file or directory).
 ///
 /// # Arguments
 ///
 /// - `&Path` - Workspace root used to compute relative paths for `.prettierignore`.
-/// - `&Path` - Current directory or single file path.
-/// - `bool` - Whether `path` is the top-level target (never skipped by directory name filters).
+/// - `&Path` - Target file or root directory.
 /// - `&[PrettierIgnoreRule]` - Parsed `.prettierignore` rules from the workspace root.
 /// - `&mut Vec<PathBuf>` - Output accumulator.
 ///
@@ -233,7 +384,6 @@ fn is_active_text_format(kind: FileFormatKind) -> bool {
 fn collect_text_files(
     root: &Path,
     path: &Path,
-    is_root: bool,
     ignore_rules: &[PrettierIgnoreRule],
     out: &mut Vec<PathBuf>,
 ) -> Result<(), io::Error> {
@@ -247,33 +397,62 @@ fn collect_text_files(
     if !path.is_dir() {
         return Ok(());
     }
-    if !is_root
-        && let Some(name) = path.file_name().and_then(OsStr::to_str)
-        && FMT_SKIP_DIRS.contains(&name)
-    {
-        return Ok(());
-    }
-    for entry_res in fs::read_dir(path)? {
+    collect_text_files_in_dir(root, path, ignore_rules, out)
+}
+
+/// Recursively walks a known directory without redundant `stat` syscalls or unnecessary path string allocations.
+///
+/// # Arguments
+///
+/// - `&Path` - Workspace root used to compute relative paths for `.prettierignore`.
+/// - `&Path` - Current directory to scan.
+/// - `&[PrettierIgnoreRule]` - Parsed `.prettierignore` rules from the workspace root.
+/// - `&mut Vec<PathBuf>` - Output accumulator.
+///
+/// # Returns
+///
+/// - `Result<(), io::Error>` - Traversal status.
+fn collect_text_files_in_dir(
+    root: &Path,
+    dir: &Path,
+    ignore_rules: &[PrettierIgnoreRule],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), io::Error> {
+    let has_ignore: bool = !ignore_rules.is_empty();
+    for entry_res in fs::read_dir(dir)? {
         let entry: DirEntry = entry_res?;
         let file_type: FileType = entry.file_type()?;
         if file_type.is_symlink() {
             continue;
         }
-        let child: PathBuf = entry.path();
-        let rel_posix: String = to_relative_posix(root, &child);
         if file_type.is_dir() {
-            if is_prettier_ignored(&rel_posix, true, ignore_rules) {
+            let name_os: OsString = entry.file_name();
+            if let Some(name) = name_os.to_str()
+                && FMT_SKIP_DIRS.contains(&name)
+            {
                 continue;
             }
-            collect_text_files(root, &child, false, ignore_rules, out)?;
+            let child: PathBuf = entry.path();
+            if has_ignore {
+                let rel_posix: Cow<'_, str> = to_relative_posix(root, &child);
+                if is_prettier_ignored(&rel_posix, true, ignore_rules) {
+                    continue;
+                }
+            }
+            collect_text_files_in_dir(root, &child, ignore_rules, out)?;
         } else if file_type.is_file() {
-            if is_prettier_ignored(&rel_posix, false, ignore_rules) {
+            let child: PathBuf = entry.path();
+            let kind: FileFormatKind = detect_format_kind(&child);
+            if !is_active_text_format(kind) {
                 continue;
             }
-            let kind: FileFormatKind = detect_format_kind(&child);
-            if is_active_text_format(kind) {
-                out.push(child);
+            if has_ignore {
+                let rel_posix: Cow<'_, str> = to_relative_posix(root, &child);
+                if is_prettier_ignored(&rel_posix, false, ignore_rules) {
+                    continue;
+                }
             }
+            out.push(child);
         }
     }
     Ok(())
@@ -326,19 +505,25 @@ fn load_prettier_ignore(root: &Path) -> Vec<PrettierIgnoreRule> {
     rules
 }
 
-/// Converts `child` into a forward-slash relative path string rooted at `root`.
+/// Converts `child` into a forward-slash relative path string rooted at `root` without allocating on Unix UTF-8 paths.
 ///
 /// # Arguments
 ///
 /// - `&Path` - Base directory path.
-/// - `&Path` - Descendant path.
+/// - `&'a Path` - Descendant path.
 ///
 /// # Returns
 ///
-/// - `String` - Forward-slash relative path.
-fn to_relative_posix(root: &Path, child: &Path) -> String {
-    let rel: &Path = child.strip_prefix(root).unwrap_or(child);
-    rel.to_string_lossy().replace('\\', "/")
+/// - `Cow<'a, str>` - Forward-slash relative path.
+#[inline(always)]
+fn to_relative_posix<'a>(root: &Path, child: &'a Path) -> Cow<'a, str> {
+    let rel: &'a Path = child.strip_prefix(root).unwrap_or(child);
+    let lossy: Cow<'a, str> = rel.to_string_lossy();
+    if lossy.contains('\\') {
+        Cow::Owned(lossy.replace('\\', "/"))
+    } else {
+        lossy
+    }
 }
 
 /// Evaluates `.prettierignore` rules in order for a relative POSIX path.
@@ -410,12 +595,92 @@ fn rule_matches_path(rule: &PrettierIgnoreRule, rel_path: &str, is_dir: bool) ->
 /// # Returns
 ///
 /// - `bool` - Whether the glob matches.
+#[inline(always)]
 fn match_pattern_against(pattern: &str, anchored: bool, rel_path: &str) -> bool {
     if anchored {
         return glob_match_path(pattern.as_bytes(), rel_path.as_bytes());
     }
     let base: &str = rel_path.rsplit('/').next().unwrap_or(rel_path);
     glob_match_path(pattern.as_bytes(), base.as_bytes())
+}
+
+/// Runs one DP step of iterative glob matching over mutable `prev` and `curr` slices.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Pattern bytes.
+/// - `&[u8]` - Candidate text bytes.
+/// - `&mut [bool]` - DP previous state row of length `text.len() + 1`.
+/// - `&mut [bool]` - DP current state row of length `text.len() + 1`.
+///
+/// # Returns
+///
+/// - `bool` - Whether `pat` matches `text`.
+fn glob_match_dp(pat: &[u8], text: &[u8], prev: &mut [bool], curr: &mut [bool]) -> bool {
+    let plen: usize = pat.len();
+    let tlen: usize = text.len();
+    prev[0] = true;
+    let mut pi: usize = 0;
+    let mut use_prev: bool = true;
+    while pi < plen {
+        let (src, dst): (&[bool], &mut [bool]) = if use_prev {
+            (&prev[..=tlen], &mut curr[..=tlen])
+        } else {
+            (&curr[..=tlen], &mut prev[..=tlen])
+        };
+        dst.fill(false);
+        if (pi == 0 || pat[pi - 1] == FMT_GLOB_SLASH)
+            && pi + 2 < plen
+            && pat[pi] == FMT_GLOB_STAR
+            && pat[pi + 1] == FMT_GLOB_STAR
+            && pat[pi + 2] == FMT_GLOB_SLASH
+        {
+            let mut seen: bool = false;
+            for ti in 0..=tlen {
+                if src[ti] {
+                    dst[ti] = true;
+                    seen = true;
+                }
+                if seen && ti < tlen && text[ti] == FMT_GLOB_SLASH {
+                    dst[ti + 1] = true;
+                }
+            }
+            pi += 3;
+        } else if pat[pi] == FMT_GLOB_STAR && pi + 1 < plen && pat[pi + 1] == FMT_GLOB_STAR {
+            let mut seen: bool = false;
+            for ti in 0..=tlen {
+                if src[ti] {
+                    seen = true;
+                }
+                dst[ti] = seen;
+            }
+            pi += 2;
+        } else if pat[pi] == FMT_GLOB_STAR {
+            for ti in 0..=tlen {
+                if src[ti] || (ti > 0 && dst[ti - 1] && text[ti - 1] != FMT_GLOB_SLASH) {
+                    dst[ti] = true;
+                }
+            }
+            pi += 1;
+        } else if pat[pi] == FMT_GLOB_QUESTION {
+            for ti in 1..=tlen {
+                if src[ti - 1] && text[ti - 1] != FMT_GLOB_SLASH {
+                    dst[ti] = true;
+                }
+            }
+            pi += 1;
+        } else {
+            let expected: u8 = pat[pi];
+            for ti in 1..=tlen {
+                if src[ti - 1] && text[ti - 1] == expected {
+                    dst[ti] = true;
+                }
+            }
+            pi += 1;
+        }
+        use_prev = !use_prev;
+    }
+    if use_prev { prev[tlen] } else { curr[tlen] }
 }
 
 /// Iterative glob matcher supporting `*` (non-slash), segment-bounded `**/`, `**` (cross-slash), and `?` (single non-slash char).
@@ -429,69 +694,50 @@ fn match_pattern_against(pattern: &str, anchored: bool, rel_path: &str) -> bool 
 ///
 /// - `bool` - `true` when the entire candidate matches the pattern.
 fn glob_match_path(pat: &[u8], text: &[u8]) -> bool {
-    let plen: usize = pat.len();
+    if !pat.contains(&FMT_GLOB_STAR) && !pat.contains(&FMT_GLOB_QUESTION) {
+        return pat == text;
+    }
     let tlen: usize = text.len();
+    if tlen < FMT_GLOB_STACK_CAP {
+        let mut prev: [bool; FMT_GLOB_STACK_CAP] = [false; FMT_GLOB_STACK_CAP];
+        let mut curr: [bool; FMT_GLOB_STACK_CAP] = [false; FMT_GLOB_STACK_CAP];
+        return glob_match_dp(pat, text, &mut prev[..=tlen], &mut curr[..=tlen]);
+    }
     let mut prev: Vec<bool> = vec![false; tlen + 1];
     let mut curr: Vec<bool> = vec![false; tlen + 1];
-    prev[0] = true;
-    let mut pi: usize = 0;
-    while pi < plen {
-        curr.fill(false);
-        if (pi == 0 || pat[pi - 1] == b'/')
-            && pi + 2 < plen
-            && pat[pi] == b'*'
-            && pat[pi + 1] == b'*'
-            && pat[pi + 2] == b'/'
-        {
-            let mut seen: bool = false;
-            for ti in 0..=tlen {
-                if prev[ti] {
-                    curr[ti] = true;
-                    seen = true;
-                }
-                if seen && ti < tlen && text[ti] == b'/' {
-                    curr[ti + 1] = true;
-                }
-            }
-            pi += 3;
-        } else if pat[pi] == b'*' && pi + 1 < plen && pat[pi + 1] == b'*' {
-            let mut seen: bool = false;
-            for ti in 0..=tlen {
-                if prev[ti] {
-                    seen = true;
-                }
-                curr[ti] = seen;
-            }
-            pi += 2;
-        } else if pat[pi] == b'*' {
-            for ti in 0..=tlen {
-                if prev[ti] || (ti > 0 && curr[ti - 1] && text[ti - 1] != b'/') {
-                    curr[ti] = true;
-                }
-            }
-            pi += 1;
-        } else if pat[pi] == b'?' {
-            for ti in 1..=tlen {
-                if prev[ti - 1] && text[ti - 1] != b'/' {
-                    curr[ti] = true;
-                }
-            }
-            pi += 1;
-        } else {
-            let expected: u8 = pat[pi];
-            for ti in 1..=tlen {
-                if prev[ti - 1] && text[ti - 1] == expected {
-                    curr[ti] = true;
-                }
-            }
-            pi += 1;
-        }
-        prev.clone_from(&curr);
-    }
-    prev[tlen]
+    glob_match_dp(pat, text, &mut prev, &mut curr)
 }
 
-/// Sort derive traits in a single line
+/// Compares two trait names by lowercase Unicode ordering without heap allocation.
+///
+/// # Arguments
+///
+/// - `&str` - First trait name.
+/// - `&str` - Second trait name.
+///
+/// # Returns
+///
+/// - `cmp::Ordering` - Lexicographical ordering of their lowercased forms.
+#[inline(always)]
+fn cmp_trait_lowercase(a: &str, b: &str) -> cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let ab: &[u8] = a.as_bytes();
+        let bb: &[u8] = b.as_bytes();
+        let min_len: usize = ab.len().min(bb.len());
+        for i in 0..min_len {
+            let ord: cmp::Ordering = ab[i].to_ascii_lowercase().cmp(&bb[i].to_ascii_lowercase());
+            if ord != cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return ab.len().cmp(&bb.len());
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Sort derive traits in a single line without redundant allocations when already sorted.
 ///
 /// # Arguments
 ///
@@ -499,22 +745,35 @@ fn glob_match_path(pat: &[u8], text: &[u8]) -> bool {
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Sorted line if derive found, None otherwise
+/// - `Option<String>` - Sorted line if derive found and changed, None otherwise
 fn sort_derive_in_line(line: &str) -> Option<String> {
     let captures: Captures<'_> = DERIVE_REGEX.captures(line)?;
-    let derive_content: &str = captures.get(1)?.as_str();
-    let mut traits: Vec<String> = derive_content
+    let content_match: Match<'_> = captures.get(1)?;
+    let derive_content: &str = content_match.as_str();
+    let mut traits: Vec<&str> = derive_content
         .split(',')
-        .map(|s: &str| s.trim().to_string())
-        .filter(|s: &String| !s.is_empty())
+        .map(str::trim)
+        .filter(|s: &&str| !s.is_empty())
         .collect();
-    traits.sort_by_key(|a: &String| a.to_lowercase());
-    let sorted_traits: String = traits.join(", ");
-    let result: String = line.replace(derive_content, &sorted_traits);
+    traits.sort_by(|a: &&str, b: &&str| cmp_trait_lowercase(a, b));
+    let mut sorted_traits: String = String::with_capacity(derive_content.len());
+    for (idx, tr) in traits.iter().enumerate() {
+        if idx > 0 {
+            sorted_traits.push_str(", ");
+        }
+        sorted_traits.push_str(tr);
+    }
+    if sorted_traits == derive_content {
+        return None;
+    }
+    let mut result: String = String::with_capacity(line.len() + sorted_traits.len());
+    result.push_str(&line[..content_match.start()]);
+    result.push_str(&sorted_traits);
+    result.push_str(&line[content_match.end()..]);
     Some(result)
 }
 
-/// Format derive attributes in a file
+/// Format derive attributes in a file with zero line allocations when no derive line changes.
 ///
 /// # Arguments
 ///
@@ -525,28 +784,39 @@ fn sort_derive_in_line(line: &str) -> Option<String> {
 /// - `Result<bool, io::Error>` - True if file was modified, false otherwise
 async fn format_derive_in_file(file_path: &Path) -> Result<bool, io::Error> {
     let content: String = read_to_string(file_path).await?;
-    let lines: Lines<'_> = content.lines();
-    let mut modified: bool = false;
-    let mut new_content: String = String::new();
-    for line in lines {
-        let trimmed: &str = line.trim();
-        let new_line: String = if trimmed.starts_with(DERIVE_PREFIX) {
-            if let Some(sorted) = sort_derive_in_line(line) {
-                if sorted != line {
-                    modified = true;
-                }
-                sorted
-            } else {
-                line.to_string()
-            }
-        } else {
-            line.to_string()
-        };
-        new_content.push_str(&new_line);
-        new_content.push('\n');
+    if !content.contains(DERIVE_PREFIX) {
+        return Ok(false);
     }
-    if modified {
-        write(file_path, new_content).await?;
+    let mut modified: bool = false;
+    let mut new_content: Option<String> = None;
+    let mut seen_lines: Vec<&str> = Vec::new();
+    for line in content.lines() {
+        let trimmed: &str = line.trim();
+        if trimmed.starts_with(DERIVE_PREFIX)
+            && let Some(sorted) = sort_derive_in_line(line)
+        {
+            modified = true;
+            let buf: &mut String = new_content.get_or_insert_with(|| {
+                let mut s: String = String::with_capacity(content.len() + 16);
+                for prev in &seen_lines {
+                    s.push_str(prev);
+                    s.push(TEXT_LF);
+                }
+                s
+            });
+            buf.push_str(&sorted);
+            buf.push(TEXT_LF);
+            continue;
+        }
+        if let Some(ref mut buf) = new_content {
+            buf.push_str(line);
+            buf.push(TEXT_LF);
+        } else {
+            seen_lines.push(line);
+        }
+    }
+    if modified && let Some(updated) = new_content {
+        write(file_path, updated).await?;
     }
     Ok(modified)
 }
@@ -586,7 +856,7 @@ async fn find_rust_files(manifest_path: &Path) -> Result<Vec<PathBuf>, io::Error
     Ok(files)
 }
 
-/// Recursively find Rust files in directory
+/// Recursively find Rust files in directory using `entry.file_type()` to avoid redundant `stat` syscalls.
 ///
 /// # Arguments
 ///
@@ -599,14 +869,15 @@ async fn find_rust_files(manifest_path: &Path) -> Result<Vec<PathBuf>, io::Error
 async fn find_rust_files_in_dir(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), io::Error> {
     let mut entries: ReadDir = read_dir(dir).await?;
     while let Some(entry) = entries.next_entry().await? {
+        let file_type: FileType = entry.file_type().await?;
         let path: PathBuf = entry.path();
-        if path.is_file()
+        if file_type.is_file()
             && path
                 .extension()
                 .is_some_and(|ext: &OsStr| ext == FMT_EXT_RUST)
         {
             files.push(path);
-        } else if path.is_dir() {
+        } else if file_type.is_dir() {
             Box::pin(find_rust_files_in_dir(&path, files)).await?;
         }
     }
@@ -625,14 +896,13 @@ async fn find_rust_files_in_dir(dir: &Path, files: &mut Vec<PathBuf>) -> Result<
 async fn format_derive_attributes(manifest_path: &str) -> Result<(), io::Error> {
     let path: &Path = Path::new(manifest_path);
     let files: Vec<PathBuf> = find_rust_files(path).await?;
-    let modified_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-    let mut handles: Vec<JoinHandle<Result<(), io::Error>>> = Vec::new();
+    let modified_count: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut handles: Vec<JoinHandle<Result<(), io::Error>>> = Vec::with_capacity(files.len());
     for file in files {
-        let counter: Arc<Mutex<usize>> = Arc::clone(&modified_count);
+        let counter: Arc<AtomicUsize> = Arc::clone(&modified_count);
         let handle: JoinHandle<Result<(), io::Error>> = spawn(async move {
             if format_derive_in_file(&file).await? {
-                let mut count: MutexGuard<'_, usize> = counter.lock().await;
-                *count += 1;
+                counter.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
         });
@@ -641,7 +911,7 @@ async fn format_derive_attributes(manifest_path: &str) -> Result<(), io::Error> 
     for handle in handles {
         handle.await??;
     }
-    let count: usize = *modified_count.lock().await;
+    let count: usize = modified_count.load(Ordering::Relaxed);
     if count > 0 {
         log::info!("Sorted derive attributes in {count} files");
     }

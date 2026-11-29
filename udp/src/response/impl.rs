@@ -19,7 +19,7 @@ impl Response {
     ///
     /// # Arguments
     ///
-    /// - `T` - Data convertible to ResponseData.
+    /// - `T` - Data convertible to `Vec<u8>`.
     ///
     /// # Returns
     ///
@@ -27,7 +27,7 @@ impl Response {
     #[inline(always)]
     pub fn from<T>(data: T) -> Self
     where
-        T: Into<ResponseData>,
+        T: Into<Vec<u8>>,
     {
         Self { data: data.into() }
     }
@@ -41,24 +41,23 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseResult` - Result of the send operation.
+    /// - `Result<(), ResponseError>` - Result of the send operation.
     pub async fn send(
         &self,
         socket_opt: &Option<ArcRwLockUdpSocket>,
         addr_opt: &Option<SocketAddr>,
-    ) -> ResponseResult {
-        if let Some(socket_lock) = socket_opt {
-            let socket: tokio::sync::RwLockReadGuard<'_, UdpSocket> =
-                socket_lock.get_read_lock().await;
-            if let Some(addr) = addr_opt {
-                socket
-                    .send_to(self.get_data(), addr)
-                    .await
-                    .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;
-                return Ok(());
-            }
+    ) -> Result<(), ResponseError> {
+        let Some(socket_lock) = socket_opt else {
+            return Err(ResponseError::SocketNotAvailable);
+        };
+        let Some(addr) = addr_opt else {
             return Err(ResponseError::AddressNotAvailable);
-        }
-        Err(ResponseError::SocketNotAvailable)
+        };
+        let socket: RwLockReadGuard<'_, UdpSocket> = socket_lock.get_read_lock().await;
+        socket
+            .send_to(self.get_data(), addr)
+            .await
+            .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;
+        Ok(())
     }
 }

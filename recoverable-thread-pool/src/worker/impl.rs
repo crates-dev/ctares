@@ -7,19 +7,28 @@ impl Worker {
     /// # Arguments
     ///
     /// - `usize` - The worker identifier.
-    /// - `Arc<Mutex<Receiver<ThreadPoolJob>>>` - The shared job receiver.
+    /// - `Arc<Mutex<Receiver<Box<dyn RecoverableFunction>>>>` - The shared job receiver.
     ///
     /// # Returns
     ///
     /// - `Option<Worker>` - The new worker instance.
-    pub fn new(id: usize, receiver: Arc<Mutex<Receiver<ThreadPoolJob>>>) -> Option<Worker> {
-        spawn(|| {
-            let _: thread::Result<()> = recoverable_spawn(move || {
+    pub fn new(
+        id: usize,
+        receiver: Arc<Mutex<Receiver<Box<dyn RecoverableFunction>>>>,
+    ) -> Option<Worker> {
+        spawn(move || {
+            let _: Result<(), Box<dyn Any + Send>> = recoverable_spawn(move || {
                 loop {
-                    if let Ok(receiver_lock) = receiver.lock()
-                        && let Ok(job) = receiver_lock.recv()
-                    {
-                        let _: thread::Result<()> = recoverable_spawn(job);
+                    let job_res: Result<Box<dyn RecoverableFunction>, RecvError> =
+                        match receiver.lock() {
+                            Ok(receiver_lock) => receiver_lock.recv(),
+                            Err(poisoned) => poisoned.into_inner().recv(),
+                        };
+                    match job_res {
+                        Ok(job) => {
+                            let _: Result<(), Box<dyn Any + Send>> = run_function(job);
+                        }
+                        Err(_) => break,
                     }
                 }
             });

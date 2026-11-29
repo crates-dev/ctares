@@ -6,5 +6,5 @@ use super::*;
 #[derive(Clone, Data, Debug)]
 pub struct Response {
     /// The underlying response data.
-    pub(crate) data: ResponseData,
+    pub(crate) data: Vec<u8>,
 }

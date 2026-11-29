@@ -16,7 +16,7 @@ async fn long_and_unicode_keys_remain_isolated_across_clones() {
         "y".repeat(4096),
         "topic/连接".repeat(64),
     ];
-    let mut receivers: Vec<BroadcastMapReceiver<Vec<u8>>> = keys
+    let mut receivers: Vec<Receiver<Vec<u8>>> = keys
         .iter()
         .map(|key: &String| map.subscribe_or_insert(key, 64))
         .collect();
@@ -36,9 +36,9 @@ async fn long_and_unicode_keys_remain_isolated_across_clones() {
 async fn test_broadcast_map() {
     let broadcast_map: BroadcastMap<u128> = BroadcastMap::new();
     broadcast_map.insert("test_key", 10);
-    let mut rec1: BroadcastMapReceiver<u128> = broadcast_map.subscribe("test_key").unwrap();
-    let mut rec2: BroadcastMapReceiver<u128> = broadcast_map.subscribe("test_key").unwrap();
-    let mut rec3: BroadcastMapReceiver<u128> =
+    let mut rec1: Receiver<u128> = broadcast_map.subscribe("test_key").unwrap();
+    let mut rec2: Receiver<u128> = broadcast_map.subscribe("test_key").unwrap();
+    let mut rec3: Receiver<u128> =
         broadcast_map.subscribe_or_insert("another_key", DEFAULT_BROADCAST_SENDER_CAPACITY);
     broadcast_map.send("test_key", 20).unwrap();
     broadcast_map.send("another_key", 10).unwrap();
@@ -51,14 +51,14 @@ async fn test_broadcast_map() {
 async fn test_broadcast_map_unsubscribe() {
     let broadcast_map: BroadcastMap<u128> = BroadcastMap::new();
     broadcast_map.insert("test_key", 10);
-    let mut rec1: BroadcastMapReceiver<u128> = broadcast_map.subscribe("test_key").unwrap();
+    let mut rec1: Receiver<u128> = broadcast_map.subscribe("test_key").unwrap();
     let removed: Option<Broadcast<u128>> = broadcast_map.unsubscribe("test_key");
     assert!(removed.is_some());
     drop(removed);
     let not_exist: Option<Broadcast<u128>> = broadcast_map.unsubscribe("nonexistent_key");
     assert!(not_exist.is_none());
     assert!(broadcast_map.subscribe("test_key").is_none());
-    let send_result: Result<Option<ReceiverCount>, SendError<u128>> =
+    let send_result: Result<Option<usize>, SendError<u128>> =
         broadcast_map.try_send("test_key", 30);
     assert!(send_result.unwrap().is_none());
     let result: Result<Result<u128, RecvError>, Elapsed> =
@@ -75,7 +75,7 @@ async fn test_broadcast_map_unsubscribe_and_reinsert() {
     let removed: Option<Broadcast<u128>> = broadcast_map.unsubscribe("test_key");
     assert!(removed.is_some());
     broadcast_map.insert("test_key", 10);
-    let mut rec2: BroadcastMapReceiver<u128> = broadcast_map.subscribe("test_key").unwrap();
+    let mut rec2: Receiver<u128> = broadcast_map.subscribe("test_key").unwrap();
     broadcast_map.send("test_key", 100).unwrap();
     assert_eq!(rec2.recv().await, Ok(100));
 }
@@ -84,8 +84,8 @@ async fn test_broadcast_map_unsubscribe_and_reinsert() {
 async fn test_broadcast_map_unsubscribe_receiver_count() {
     let broadcast_map: BroadcastMap<String> = BroadcastMap::new();
     broadcast_map.insert("test_key", 10);
-    let _rec1: BroadcastMapReceiver<String> = broadcast_map.subscribe("test_key").unwrap();
-    let _rec2: BroadcastMapReceiver<String> = broadcast_map.subscribe("test_key").unwrap();
+    let _rec1: Receiver<String> = broadcast_map.subscribe("test_key").unwrap();
+    let _rec2: Receiver<String> = broadcast_map.subscribe("test_key").unwrap();
     assert_eq!(broadcast_map.receiver_count("test_key"), Some(2));
     let removed: Option<Broadcast<String>> = broadcast_map.unsubscribe("test_key");
     assert!(removed.is_some());
@@ -96,13 +96,13 @@ async fn test_broadcast_map_unsubscribe_receiver_count() {
 async fn test_broadcast_map_send() {
     let broadcast_map: BroadcastMap<u128> = BroadcastMap::new();
     broadcast_map.insert("test_key", 10);
-    let mut rec1: BroadcastMapReceiver<u128> = broadcast_map.subscribe("test_key").unwrap();
-    let mut rec2: BroadcastMapReceiver<u128> = broadcast_map.subscribe("test_key").unwrap();
-    let count: Option<ReceiverCount> = broadcast_map.send("test_key", 42);
+    let mut rec1: Receiver<u128> = broadcast_map.subscribe("test_key").unwrap();
+    let mut rec2: Receiver<u128> = broadcast_map.subscribe("test_key").unwrap();
+    let count: Option<usize> = broadcast_map.send("test_key", 42);
     assert_eq!(count, Some(2));
     assert_eq!(rec1.recv().await, Ok(42));
     assert_eq!(rec2.recv().await, Ok(42));
-    let non_existent: Option<ReceiverCount> = broadcast_map.send("non_existent_key", 100);
+    let non_existent: Option<usize> = broadcast_map.send("non_existent_key", 100);
     assert_eq!(non_existent, None);
 }
 
@@ -112,27 +112,22 @@ fn test_subscribe_or_insert_is_atomic_for_concurrent_first_subscribers() {
     for round in 0..64 {
         let barrier: Arc<Barrier> = Arc::new(Barrier::new(16));
         let key: String = format!("race-{round}");
-        let mut receivers: Vec<BroadcastMapReceiver<u64>> =
-            thread::scope(|scope: &thread::Scope<'_, '_>| {
-                let jobs: Vec<thread::ScopedJoinHandle<'_, BroadcastMapReceiver<u64>>> = (0..16)
-                    .map(|_| {
-                        let map: Arc<BroadcastMap<u64>> = map.clone();
-                        let barrier: Arc<Barrier> = barrier.clone();
-                        let key: &str = &key;
-                        scope.spawn(move || {
-                            barrier.wait();
-                            map.subscribe_or_insert(key, 64)
-                        })
+        let mut receivers: Vec<Receiver<u64>> = thread::scope(|scope: &thread::Scope<'_, '_>| {
+            let jobs: Vec<thread::ScopedJoinHandle<'_, Receiver<u64>>> = (0..16)
+                .map(|_: usize| {
+                    let map: Arc<BroadcastMap<u64>> = map.clone();
+                    let barrier: Arc<Barrier> = barrier.clone();
+                    let key: &str = &key;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        map.subscribe_or_insert(key, 64)
                     })
-                    .collect();
-                jobs.into_iter()
-                    .map(
-                        |job: thread::ScopedJoinHandle<'_, BroadcastMapReceiver<u64>>| {
-                            job.join().unwrap()
-                        },
-                    )
-                    .collect()
-            });
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job: thread::ScopedJoinHandle<'_, Receiver<u64>>| job.join().unwrap())
+                .collect()
+        });
         assert_eq!(map.receiver_count(&key), Some(16));
         assert_eq!(map.try_send(&key, round).unwrap(), Some(16));
         for receiver in &mut receivers {
@@ -145,8 +140,8 @@ fn test_subscribe_or_insert_is_atomic_for_concurrent_first_subscribers() {
 #[tokio::test]
 async fn test_existing_channel_keeps_capacity_and_pending_receivers() {
     let map: BroadcastMap<u64> = BroadcastMap::new();
-    let mut first: BroadcastMapReceiver<u64> = map.subscribe_or_insert("existing", 1);
-    let mut second: BroadcastMapReceiver<u64> = map.subscribe_or_insert("existing", 1024);
+    let mut first: Receiver<u64> = map.subscribe_or_insert("existing", 1);
+    let mut second: Receiver<u64> = map.subscribe_or_insert("existing", 1024);
     assert_eq!(map.try_send("existing", 1).unwrap(), Some(2));
     assert_eq!(map.try_send("existing", 2).unwrap(), Some(2));
     assert_eq!(first.recv().await, Err(RecvError::Lagged(1)));
