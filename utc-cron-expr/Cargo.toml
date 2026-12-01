@@ -1,0 +1,12 @@
+[package]
+name = "utc-cron-expr"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency 5-field and 6-field POSIX/Quartz cron expression parser, O(1) bitmask matcher, and fast civil-calendar next-occurrence calculator."
+keywords = ["cron", "schedule", "calendar", "parser", "bitmask"]
+repository.workspace = true
+categories = ["algorithms", "date-and-time", "parsing"]
+exclude.workspace = true

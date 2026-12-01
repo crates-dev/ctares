@@ -1,0 +1,12 @@
+[package]
+name = "hmac-sha256-sign"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency pure-Rust SHA-256, precomputed-midstate HMAC-SHA256, HKDF-SHA256 (RFC 5869), constant-time comparison, Base64URL, signed tokens, and RFC 6238 TOTP."
+keywords = ["hmac", "sha256", "hkdf", "totp", "crypto"]
+repository.workspace = true
+categories = ["cryptography", "authentication", "encoding"]
+exclude.workspace = true

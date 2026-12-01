@@ -1,0 +1,12 @@
+[package]
+name = "ketama-hash-ring"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency consistent hashing suite implementing Jump Consistent Hash, weighted Ketama virtual-node rings, and Google Maglev O(1) lookup tables."
+keywords = ["ketama-hash-ring", "jump-hash", "maglev", "ketama", "sharding"]
+repository.workspace = true
+categories = ["algorithms", "data-structures", "network-programming"]
+exclude.workspace = true

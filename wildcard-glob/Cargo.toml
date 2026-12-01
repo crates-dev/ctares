@@ -1,0 +1,12 @@
+[package]
+name = "wildcard-glob"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency, zero-allocation compiled wildcard and path glob pattern matcher supporting *, **, ?, character classes, brace alternation, and multi-pattern GlobSet."
+keywords = ["glob", "wildcard", "pattern", "matcher", "path"]
+repository.workspace = true
+categories = ["algorithms", "parsing", "text-processing"]
+exclude.workspace = true

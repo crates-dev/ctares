@@ -1,0 +1,18 @@
+[package]
+name = "bloom-bitset"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency probabilistic data structures: 512-bit cache-line-blocked Bloom filter, 4-bit saturating Counting Bloom filter, and HyperLogLog cardinality estimator."
+keywords = [
+    "bloom-bitset",
+    "hyperloglog",
+    "probabilistic",
+    "cardinality",
+    "cache-line",
+]
+repository.workspace = true
+categories = ["algorithms", "data-structures"]
+exclude.workspace = true
