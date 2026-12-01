@@ -1,0 +1,12 @@
+[package]
+name = "jitter-backoff"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency exponential backoff, full/equal/decorrelated jitter, deadline retry budgets, Retry-After header parsing, and synchronous retry execution."
+keywords = ["retry", "backoff", "jitter", "resilience", "retry-after"]
+repository.workspace = true
+categories = ["algorithms", "concurrency", "network-programming"]
+exclude.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "dotenv-typed"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency .env file parser, variable interpolation engine, typed environment configuration loader, and secret-redacting Debug wrapper."
+keywords = ["env", "dotenv", "config", "secret", "parser"]
+repository.workspace = true
+categories = ["config", "parsing"]
+exclude.workspace = true

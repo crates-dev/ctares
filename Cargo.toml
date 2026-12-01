@@ -1,5 +1,5 @@
 [workspace.package]
-version = "11.0.0"
+version = "11.1.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
@@ -49,14 +49,22 @@ members = [
     "atomic-circuit-breaker",
     "cidr-radix",
     "token-bucket",
+    "atomic-snowflake",
+    "wildcard-glob",
+    "ketama-hash-ring",
+    "bloom-bitset",
+    "jitter-backoff",
+    "utc-cron-expr",
+    "dotenv-typed",
+    "hmac-sha256-sign",
 ]
 
 [workspace.dependencies]
-system-time = { path = "system-time", version = "11.0.0" }
-color-output = { path = "color-output", version = "11.0.0" }
-lombok-macros = { path = "lombok-macros", version = "11.0.0" }
-stripe-pay-core = { path = "stripe-pay-core", version = "11.0.0" }
-recoverable-spawn = { path = "recoverable-spawn", version = "11.0.0" }
+system-time = { path = "system-time", version = "11.1.0" }
+color-output = { path = "color-output", version = "11.1.0" }
+lombok-macros = { path = "lombok-macros", version = "11.1.0" }
+stripe-pay-core = { path = "stripe-pay-core", version = "11.1.0" }
+recoverable-spawn = { path = "recoverable-spawn", version = "11.1.0" }
 
 hex = "0.4.3"
 syn = "3.0.9"

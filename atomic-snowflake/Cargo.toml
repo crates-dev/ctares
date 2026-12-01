@@ -1,0 +1,12 @@
+[package]
+name = "atomic-snowflake"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency lock-free monotonic 64-bit Snowflake ID, 128-bit ULID, and RFC 9562 UUIDv7 generators with stack-buffered Crockford Base32 and hyphenated hex codecs."
+keywords = ["snowflake", "ulid", "uuidv7", "id", "lock-free"]
+repository.workspace = true
+categories = ["algorithms", "concurrency", "encoding"]
+exclude.workspace = true

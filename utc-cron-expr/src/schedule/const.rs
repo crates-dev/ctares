@@ -1,0 +1,13 @@
+pub(crate) const ALIAS_YEARLY: &str = "@yearly";
+pub(crate) const ALIAS_ANNUALLY: &str = "@annually";
+pub(crate) const ALIAS_MONTHLY: &str = "@monthly";
+pub(crate) const ALIAS_WEEKLY: &str = "@weekly";
+pub(crate) const ALIAS_DAILY: &str = "@daily";
+pub(crate) const ALIAS_MIDNIGHT: &str = "@midnight";
+pub(crate) const ALIAS_HOURLY: &str = "@hourly";
+pub(crate) const EXPR_YEARLY: &str = "0 0 0 1 1 *";
+pub(crate) const EXPR_MONTHLY: &str = "0 0 0 1 * *";
+pub(crate) const EXPR_WEEKLY: &str = "0 0 0 * * 0";
+pub(crate) const EXPR_DAILY: &str = "0 0 0 * * *";
+pub(crate) const EXPR_HOURLY: &str = "0 0 * * * *";
+pub(crate) const MAX_SEARCH_YEARS: i32 = 100;
