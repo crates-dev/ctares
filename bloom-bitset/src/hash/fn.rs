@@ -17,7 +17,36 @@ pub(crate) fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Computes two independent 64-bit hashes `(h1, h2)` of `bytes` in a single pass.
+/// Computes one fast word-wide 64-bit hash of `bytes` for HyperLogLog insertion.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+///
+/// # Returns
+///
+/// - `u64` - Well-mixed 64-bit digest.
+#[inline(always)]
+pub(crate) fn hash_one(bytes: &[u8]) -> u64 {
+    let mut h1: u64 = FNV_OFFSET ^ (bytes.len() as u64);
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w: u64 = u64::from_le_bytes(*chunk);
+        h1 = (h1.rotate_left(19) ^ w).wrapping_mul(MIX_M1);
+    }
+    if !rem.is_empty() {
+        let mut tail: u64 = 0;
+        let mut shift: u32 = 0;
+        for &b in rem {
+            tail |= u64::from(b) << shift;
+            shift += 8;
+        }
+        h1 = (h1.rotate_left(19) ^ tail).wrapping_mul(MIX_M1);
+    }
+    mix64(h1)
+}
+
+/// Computes two independent 64-bit hashes `(h1, h2)` of `bytes` using word-wide mixing.
 ///
 /// # Arguments
 ///
@@ -30,11 +59,21 @@ pub(crate) fn mix64(mut x: u64) -> u64 {
 pub(crate) fn hash_pair(bytes: &[u8]) -> (u64, u64) {
     let mut h1: u64 = FNV_OFFSET ^ (bytes.len() as u64);
     let mut h2: u64 = FNV_OFFSET ^ SECOND_SEED;
-    for &b in bytes {
-        let v: u64 = u64::from(b);
-        h1 ^= v;
-        h1 = h1.wrapping_mul(FNV_PRIME);
-        h2 = h2.wrapping_mul(FNV_PRIME) ^ v.rotate_left(13);
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w: u64 = u64::from_le_bytes(*chunk);
+        h1 = (h1.rotate_left(19) ^ w).wrapping_mul(MIX_M1);
+        h2 = (h2.rotate_left(23) ^ w.wrapping_mul(MIX_M2)).wrapping_mul(FNV_PRIME);
+    }
+    if !rem.is_empty() {
+        let mut tail: u64 = 0;
+        let mut shift: u32 = 0;
+        for &b in rem {
+            tail |= u64::from(b) << shift;
+            shift += 8;
+        }
+        h1 = (h1.rotate_left(19) ^ tail).wrapping_mul(MIX_M1);
+        h2 = (h2.rotate_left(23) ^ tail.wrapping_mul(MIX_M2)).wrapping_mul(FNV_PRIME);
     }
     (mix64(h1), mix64(h2))
 }

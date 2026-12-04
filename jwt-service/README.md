@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="jwt-service logo" height="120">
+
 # jwt-service
 
-**Async JWT Signing & Claims Verification**
+**High-Throughput JWT Generation, Validation & Typed Custom Claims Service**
 
-[![crates.io](https://flat.badgen.net/crates/v/jwt-service)](https://crates.io/crates/jwt-service)
-[![docs.rs](https://img.shields.io/docsrs/jwt-service?style=flat-square)](https://docs.rs/jwt-service)
+[![Crates.io Version](https://flat.badgen.net/crates/v/jwt-service)](https://crates.io/crates/jwt-service)
+[![Docs.rs](https://img.shields.io/docsrs/jwt-service?style=flat-square)](https://docs.rs/jwt-service)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/jwt-service/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/jwt-service/latest/)
 
 </div>
 
@@ -17,42 +20,33 @@
 
 ## Overview
 
-High-performance JWT authentication and authorization library built atop `jsonwebtoken` and `serde_json` for signing, validating, and inspecting typed claims.
+`jwt-service` provides ergonomic HS256 JWT token generation, signature and expiration validation, and typed custom claims serialization for Rust backend services.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `struct` / `enum` — Token payload containers, algorithm selectors, and typed errors
-- `impl` — Token generation, signature validation, and expiration checks
-- `const` — Claim keys and validation defaults
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add jwt-service
 ```
 
-```rust
-use jwt_service::*;
+## Usage
 
-// Construct a JWT service, sign claims, and verify bearer tokens asynchronously.
+```rust
+use jwt_service::{JwtConfig, JwtService};
+
+let config = JwtConfig::new("super-secret-key".to_string(), 3600, "ctares".to_string());
+let service = JwtService::from(config);
+let token = service.generate_token("user-42").unwrap();
+let claims = service.validate_token(token.get_token()).unwrap();
+assert_eq!(claims.get_sub(), "user-42");
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p jwt-service --all-features --all-targets -- -D warnings
 cargo test -p jwt-service --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

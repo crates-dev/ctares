@@ -16,26 +16,14 @@ pub const MESSAGE_MISSING_MOUNT_TARGET: &str = "payment element has no mount tar
 /// Locale the element uses when the host page does not pick one.
 pub const DEFAULT_LOCALE: &str = "en";
 
-/// Client secret key the element needs to render.
-pub(crate) const CLIENT_SECRET_FIELD: &str = "clientSecret";
+/// Static prefix before `clientSecret` value in Stripe.js options JSON.
+pub(crate) const OPTIONS_PREFIX: &[u8] = b"{clientSecret:\"";
 
-/// Locale the element renders its labels in.
-pub(crate) const LOCALE_FIELD: &str = "locale";
+/// Static separator between `clientSecret` and `locale` values in Stripe.js options JSON.
+pub(crate) const OPTIONS_MID: &[u8] = b"\",locale:\"\"";
 
-/// Opening brace for the Stripe.js element options object.
-pub(crate) const OPTIONS_OPEN_BRACE: char = '{';
-
-/// Colon and opening quote following the client secret key.
-pub(crate) const OPTIONS_COLON_QUOTE: &str = ":\"";
-
-/// Closing quote and comma separating element options fields.
-pub(crate) const OPTIONS_QUOTE_COMMA: &str = "\",";
-
-/// Colon and double-quote prefix preceding the locale value.
-pub(crate) const OPTIONS_COLON_DOUBLE_QUOTE: &str = ":\"\"";
-
-/// Double-quote suffix and closing brace terminating element options.
-pub(crate) const OPTIONS_DOUBLE_QUOTE_CLOSE: &str = "\"\"}";
+/// Static suffix closing Stripe.js options JSON.
+pub(crate) const OPTIONS_SUFFIX: &[u8] = b"\"\"}";
 
 /// ASCII printable non-whitespace lower bound for fast mountability checks.
 pub(crate) const ASCII_PRINTABLE_MIN: u8 = b' ';

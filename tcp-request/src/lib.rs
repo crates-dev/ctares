@@ -19,7 +19,8 @@ use std::{
     error::Error,
     fmt::{self, Debug, Display},
     io::{self, ErrorKind, IoSlice, Read, Write},
-    mem::take,
+    mem::{MaybeUninit, take},
     net::{IpAddr, SocketAddr, TcpStream},
+    ptr, slice,
     time::Duration,
 };

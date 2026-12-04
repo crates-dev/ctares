@@ -14,6 +14,7 @@ pub use {broadcast::*, broadcast_map::*};
 use std::{
     fmt::Debug,
     hash::{BuildHasherDefault, Hasher},
+    mem,
 };
 use {
     dashmap::{mapref::one::Ref, *},

@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="chinese-identification-card logo" height="120">
+
 # chinese-identification-card
 
-**GB 11643 Chinese Resident ID Validator**
+**GB 11643 Chinese Resident Identity Card Validation and Checksum Verification**
 
-[![crates.io](https://flat.badgen.net/crates/v/chinese-identification-card)](https://crates.io/crates/chinese-identification-card)
-[![docs.rs](https://img.shields.io/docsrs/chinese-identification-card?style=flat-square)](https://docs.rs/chinese-identification-card)
+[![Crates.io Version](https://flat.badgen.net/crates/v/chinese-identification-card)](https://crates.io/crates/chinese-identification-card)
+[![Docs.rs](https://img.shields.io/docsrs/chinese-identification-card?style=flat-square)](https://docs.rs/chinese-identification-card)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/chinese-identification-card/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/chinese-identification-card/latest/)
 
 </div>
 
@@ -17,43 +20,30 @@
 
 ## Overview
 
-Validates 18-digit Chinese resident identification card numbers using official administrative region rules, birth date checks, and ISO 7064 MOD 11-2 checksums.
+`chinese-identification-card` validates 18-digit GB 11643 Chinese resident identity card numbers using official ISO 7064 MOD 11-2 weighted checksums with zero external dependencies.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `const` — Official weight factors, check digits, and length boundaries
-- `struct` — Typed ID card descriptor encapsulating parsed metadata
-- `impl` — Validation, birth date verification, and checksum computation
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add chinese-identification-card
 ```
 
-```rust
-use chinese_identification_card::*;
+## Usage
 
-let valid: bool = ChineseIdCard::is_valid("11010519491231002X");
-assert!(valid);
+```rust
+use chinese_identification_card::ChineseIdCard;
+
+assert!(ChineseIdCard::is_valid_id_number("11010519491231002X"));
+assert!(!ChineseIdCard::is_valid_id_number("110105194912310020"));
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p chinese-identification-card --all-features --all-targets -- -D warnings
 cargo test -p chinese-identification-card --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

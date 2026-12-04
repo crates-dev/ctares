@@ -36,6 +36,8 @@ pub(super) struct ServerRuntimeSnapshot(
     pub(super) Vec<ServerHookHandler>,
     /// Configured read buffer limit in bytes.
     pub(super) usize,
+    /// Read error hook pipeline snapshot.
+    pub(super) Vec<ServerHookHandler>,
 );
 
 /// Inline panic-catching future wrapper avoiding per-hook `tokio::spawn` overhead.

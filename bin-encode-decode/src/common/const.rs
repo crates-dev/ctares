@@ -7,7 +7,7 @@ pub(crate) const CHARSET_LEN: usize = 64;
 pub(crate) const DECODE_LUT_LEN: usize = 256;
 
 /// Sentinel value marking empty slots in the Unicode decode hash table.
-pub(crate) const UNICODE_EMPTY_SLOT: usize = usize::MAX;
+pub(crate) const UNICODE_EMPTY_SLOT: u32 = u32::MAX;
 
 /// Sentinel value marking bytes absent from the active exact-length ASCII decoding charset.
 pub(crate) const INVALID_DECODE_VAL: u8 = 0xFF;

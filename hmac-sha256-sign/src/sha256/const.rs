@@ -79,4 +79,52 @@ pub(crate) const SHA256_K: [u32; 64] = [
     0xbef9_a3f7,
     0xc671_78f2,
 ];
-pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+/// Lowercase hexadecimal ASCII character pairs indexed by byte value (`0x00..=0xff`).
+pub(crate) const HEX_LOWER_PAIRS: [[u8; 2]; 256] = {
+    let hex: &[u8; 16] = b"0123456789abcdef";
+    let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = [hex[i >> 4], hex[i & 0x0f]];
+        i += 1;
+    }
+    table
+};
+
+/// Hexadecimal ASCII nibble decoding table (`0xff` marks invalid bytes).
+pub(crate) const HEX_DECODE: [u8; 256] = {
+    let mut table: [u8; 256] = [0xff; 256];
+    let mut i: u8 = 0;
+    while i < 10 {
+        table[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut j: u8 = 0;
+    while j < 6 {
+        table[(b'a' + j) as usize] = 10 + j;
+        table[(b'A' + j) as usize] = 10 + j;
+        j += 1;
+    }
+    table
+};
+
+/// Pre-padded trailing 32 bytes for the single-block outer HMAC-SHA256 compression (96 bytes = 768 bits).
+pub(crate) const SHA256_OUTER_PAD_TAIL: [u8; 32] = [
+    0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x03, 0x00,
+];
+
+/// Precomputed decimal moduli for 6- to 9-digit HOTP/TOTP truncation.
+pub(crate) const TOTP_MODULOS: [u32; 4] = [1_000_000, 10_000_000, 100_000_000, 1_000_000_000];
+
+/// Precomputed two-digit ASCII decimal pairs from `00` to `99`.
+pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";

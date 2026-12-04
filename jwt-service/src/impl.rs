@@ -462,94 +462,13 @@ impl JwtTlsScratch {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
-            signer_key: Vec::new(),
-            signer: None,
-            verifier_key: Vec::new(),
-            verifier: None,
+            hmac_key: Vec::new(),
+            hmac_ready: false,
+            inner_state: [0u32; 8],
+            outer_state: [0u32; 8],
             json_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
             payload_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
-            sig_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
         }
-    }
-
-    /// Returns a reference to the cached signer key bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `&Vec<u8>` - Cached signer key bytes.
-    #[inline(always)]
-    fn get_signer_key(&self) -> &Vec<u8> {
-        &self.signer_key
-    }
-
-    /// Returns a mutable reference to the cached signer key bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Vec<u8>` - Mutable signer key bytes.
-    #[inline(always)]
-    fn get_mut_signer_key(&mut self) -> &mut Vec<u8> {
-        &mut self.signer_key
-    }
-
-    /// Returns a reference to the cached signer provider.
-    ///
-    /// # Returns
-    ///
-    /// - `&Option<Box<dyn JwtSigner>>` - Cached signer.
-    #[inline(always)]
-    fn get_signer(&self) -> &Option<Box<dyn JwtSigner>> {
-        &self.signer
-    }
-
-    /// Replaces the cached signer provider.
-    ///
-    /// # Arguments
-    ///
-    /// - `Option<Box<dyn JwtSigner>>` - New signer provider.
-    #[inline(always)]
-    fn set_signer(&mut self, signer: Option<Box<dyn JwtSigner>>) {
-        self.signer = signer;
-    }
-
-    /// Returns a reference to the cached verifier key bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `&Vec<u8>` - Cached verifier key bytes.
-    #[inline(always)]
-    fn get_verifier_key(&self) -> &Vec<u8> {
-        &self.verifier_key
-    }
-
-    /// Returns a mutable reference to the cached verifier key bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Vec<u8>` - Mutable verifier key bytes.
-    #[inline(always)]
-    fn get_mut_verifier_key(&mut self) -> &mut Vec<u8> {
-        &mut self.verifier_key
-    }
-
-    /// Returns a reference to the cached verifier provider.
-    ///
-    /// # Returns
-    ///
-    /// - `&Option<Box<dyn JwtVerifier>>` - Cached verifier.
-    #[inline(always)]
-    fn get_verifier(&self) -> &Option<Box<dyn JwtVerifier>> {
-        &self.verifier
-    }
-
-    /// Replaces the cached verifier provider.
-    ///
-    /// # Arguments
-    ///
-    /// - `Option<Box<dyn JwtVerifier>>` - New verifier provider.
-    #[inline(always)]
-    fn set_verifier(&mut self, verifier: Option<Box<dyn JwtVerifier>>) {
-        self.verifier = verifier;
     }
 
     /// Returns a mutable reference to the reusable JSON buffer.
@@ -592,94 +511,60 @@ impl JwtTlsScratch {
         &self.payload_buf
     }
 
-    /// Returns a mutable reference to the reusable signature decode buffer.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Vec<u8>` - Mutable signature buffer.
-    #[inline(always)]
-    fn get_mut_sig_buf(&mut self) -> &mut Vec<u8> {
-        &mut self.sig_buf
-    }
-
-    /// Returns a reference to the reusable signature decode buffer.
-    ///
-    /// # Returns
-    ///
-    /// - `&Vec<u8>` - Signature buffer reference.
-    #[inline(always)]
-    fn get_sig_buf(&self) -> &Vec<u8> {
-        &self.sig_buf
-    }
-
-    /// Ensures the cached HS256 signer matches `key` and signs `message`.
+    /// Ensures the cached HS256 midstates match `key_bytes` and computes the 32-byte tag.
     ///
     /// # Arguments
     ///
-    /// - `&EncodingKey` - HMAC encoding key.
+    /// - `&[u8]` - Secret key bytes.
     /// - `&[u8]` - Signing input (`header_b64.payload_b64`).
     ///
     /// # Returns
     ///
-    /// - `Result<Vec<u8>, String>` - Raw HMAC-SHA256 digest bytes or error string.
-    fn sign_hs256(&mut self, key: &EncodingKey, message: &[u8]) -> Result<Vec<u8>, String> {
-        let key_bytes: &[u8] = key.as_bytes();
-        let cache_hit: bool =
-            self.get_signer().is_some() && self.get_signer_key().as_slice() == key_bytes;
-        if !cache_hit {
-            let created: Box<dyn JwtSigner> =
-                (DEFAULT_PROVIDER.signer_factory)(&Algorithm::HS256, key)
-                    .map_err(|error: errors::Error| error.to_string())?;
-            let key_slot: &mut Vec<u8> = self.get_mut_signer_key();
-            key_slot.clear();
-            key_slot.extend_from_slice(key_bytes);
-            self.set_signer(Some(created));
+    /// - `[u8; SHA256_DIGEST_LEN]` - Computed 32-byte HMAC-SHA256 digest.
+    #[inline(always)]
+    fn sign_hs256_bytes(&mut self, key_bytes: &[u8], message: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
+        let Self {
+            hmac_key,
+            hmac_ready,
+            inner_state,
+            outer_state,
+            ..
+        } = self;
+        if !*hmac_ready || hmac_key.as_slice() != key_bytes {
+            let (inner, outer): ([u32; 8], [u32; 8]) = hmac_sha256_midstate(key_bytes);
+            hmac_key.clear();
+            hmac_key.extend_from_slice(key_bytes);
+            *inner_state = inner;
+            *outer_state = outer;
+            *hmac_ready = true;
         }
-        let signer: &dyn JwtSigner = match self.get_signer() {
-            Some(boxed) => boxed.as_ref(),
-            None => return Err(String::from(ERR_MISSING_SIGNER)),
-        };
-        signer
-            .try_sign(message)
-            .map_err(|error: signature::Error| error.to_string())
+        hmac_sha256_from_midstate(inner_state, outer_state, message)
     }
 
-    /// Ensures the cached HS256 verifier matches `key` and verifies `message` against `sig_buf`.
+    /// Verifies `message` against a stack-decoded 32-byte `expected_sig` using cached HS256 midstates.
     ///
     /// # Arguments
     ///
-    /// - `&DecodingKey` - HMAC decoding key.
-    /// - `&[u8]` - Key bytes extracted from `DecodingKey`.
+    /// - `&[u8]` - Secret key bytes.
     /// - `&[u8]` - Signed input (`header_b64.payload_b64`).
+    /// - `&[u8; SHA256_DIGEST_LEN]` - Decoded candidate signature bytes.
     ///
     /// # Returns
     ///
-    /// - `Result<(), JwtValidationError>` - Ok on valid signature or validation error.
+    /// - `Result<(), JwtValidationError>` - Ok on matching signature or `InvalidSignature`.
+    #[inline(always)]
     fn verify_hs256(
         &mut self,
-        key: &DecodingKey,
         key_bytes: &[u8],
         message: &[u8],
+        expected_sig: &[u8; SHA256_DIGEST_LEN],
     ) -> Result<(), JwtValidationError> {
-        let cache_hit: bool =
-            self.get_verifier().is_some() && self.get_verifier_key().as_slice() == key_bytes;
-        if !cache_hit {
-            let created: Box<dyn JwtVerifier> =
-                (DEFAULT_PROVIDER.verifier_factory)(&Algorithm::HS256, key)
-                    .map_err(JwtValidationError::from)?;
-            let key_slot: &mut Vec<u8> = self.get_mut_verifier_key();
-            key_slot.clear();
-            key_slot.extend_from_slice(key_bytes);
-            self.set_verifier(Some(created));
+        let computed: [u8; SHA256_DIGEST_LEN] = self.sign_hs256_bytes(key_bytes, message);
+        if constant_time_eq_32(&computed, expected_sig) {
+            Ok(())
+        } else {
+            Err(JwtValidationError::InvalidSignature)
         }
-        let sig_ref: &Vec<u8> = self.get_sig_buf();
-        let verifier: &dyn JwtVerifier = match self.get_verifier() {
-            Some(boxed) => boxed.as_ref(),
-            None => return Err(JwtValidationError::InvalidSignature),
-        };
-        verifier
-            .verify(message, sig_ref)
-            .map_err(|_| JwtValidationError::InvalidSignature)
     }
 
     /// Encodes the serialized JSON currently in `json_buf` into a signed HS256 JWT string.
@@ -699,7 +584,7 @@ impl JwtTlsScratch {
         let mut out: Vec<u8> = Vec::with_capacity(total_len);
         out.extend_from_slice(HS256_HEADER_PREFIX.as_bytes());
         Self::b64url_encode_into(self.get_json_buf(), &mut out);
-        let sig_bytes: Vec<u8> = self.sign_hs256(key, &out)?;
+        let sig_bytes: [u8; SHA256_DIGEST_LEN] = self.sign_hs256_bytes(key.as_bytes(), &out);
         out.push(JWT_DOT_BYTE);
         Self::b64url_encode_into(&sig_bytes, &mut out);
         if self.get_json_buf().capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
@@ -707,7 +592,7 @@ impl JwtTlsScratch {
             buf.clear();
             buf.shrink_to(INITIAL_SCRATCH_CAPACITY);
         }
-        String::from_utf8(out).map_err(|error: FromUtf8Error| error.to_string())
+        Ok(unsafe { String::from_utf8_unchecked(out) })
     }
 
     /// Encodes standard claims into `json_buf` without intermediate String allocations and signs.
@@ -736,6 +621,7 @@ impl JwtTlsScratch {
         let buf: &mut Vec<u8> = self.get_mut_json_buf();
         buf.clear();
         if !Self::needs_json_escape(sub.as_bytes()) && !Self::needs_json_escape(iss.as_bytes()) {
+            buf.reserve(sub.len() + iss.len() + 96);
             buf.extend_from_slice(JSON_SUB_PREFIX);
             buf.extend_from_slice(sub.as_bytes());
             buf.extend_from_slice(JSON_ISS_PREFIX);
@@ -815,19 +701,14 @@ impl JwtTlsScratch {
         if !Self::validation_supports_hs256_fast(validation) {
             return Ok(false);
         }
-        let Some((dot1, dot2)) = Self::split_three_parts(token) else {
+        let Some((dot1, dot2)) = Self::split_hs256_parts(token) else {
             return Ok(false);
         };
-        if &token[..dot1] != HS256_HEADER_B64.as_bytes() {
-            return Ok(false);
-        }
         let sig_b64: &[u8] = &token[dot2 + 1..];
-        let sig_buf: &mut Vec<u8> = self.get_mut_sig_buf();
-        sig_buf.clear();
-        if !Self::b64url_decode_into(sig_b64, sig_buf) {
+        let Some(sig_bytes) = b64url_decode_sig_32(sig_b64) else {
             return Ok(false);
-        }
-        self.verify_hs256(key, key_bytes, &token[..dot2])?;
+        };
+        self.verify_hs256(key_bytes, &token[..dot2], &sig_bytes)?;
         let payload_b64: &[u8] = &token[dot1 + 1..dot2];
         let payload_buf: &mut Vec<u8> = self.get_mut_payload_buf();
         payload_buf.clear();
@@ -898,10 +779,12 @@ impl JwtTlsScratch {
     /// - `bool` - `true` if `nbf` must be inspected.
     #[inline(always)]
     pub(crate) fn validation_needs_nbf(validation: &Validation) -> bool {
-        validation.validate_nbf || validation.required_spec_claims.contains(CLAIM_NBF)
+        validation.validate_nbf
+            || (!validation.required_spec_claims.is_empty()
+                && validation.required_spec_claims.contains(CLAIM_NBF))
     }
 
-    /// Finds the two `.` delimiters of a 3-segment JWT, returning `None` if count != 2.
+    /// Validates the canonical HS256 header prefix and locates the two `.` delimiters.
     ///
     /// # Arguments
     ///
@@ -909,26 +792,20 @@ impl JwtTlsScratch {
     ///
     /// # Returns
     ///
-    /// - `Option<(usize, usize)>` - Indices of the first and second `.` bytes.
+    /// - `Option<(usize, usize)>` - Indices of the first and second `.` bytes for HS256 tokens.
     #[inline(always)]
-    pub(crate) fn split_three_parts(bytes: &[u8]) -> Option<(usize, usize)> {
-        let len: usize = bytes.len();
-        let mut idx: usize = 0;
-        let mut dot1: usize = usize::MAX;
-        let mut dot2: usize = usize::MAX;
-        while idx < len {
-            if bytes[idx] == JWT_DOT_BYTE {
-                if dot1 == usize::MAX {
-                    dot1 = idx;
-                } else if dot2 == usize::MAX {
-                    dot2 = idx;
-                } else {
-                    return None;
-                }
-            }
-            idx += 1;
+    pub(crate) fn split_hs256_parts(bytes: &[u8]) -> Option<(usize, usize)> {
+        let prefix: &[u8] = HS256_HEADER_PREFIX.as_bytes();
+        let dot1: usize = HS256_HEADER_B64.len();
+        let min_len: usize = prefix.len() + 1 + HS256_SIGNATURE_B64_LEN;
+        if bytes.len() < min_len || !bytes.starts_with(prefix) {
+            return None;
         }
-        if dot2 == usize::MAX {
+        let dot2: usize = bytes.len() - HS256_SIGNATURE_B64_LEN - 1;
+        if bytes[dot2] != JWT_DOT_BYTE {
+            return None;
+        }
+        if bytes[dot1 + 1..dot2].contains(&JWT_DOT_BYTE) {
             return None;
         }
         Some((dot1, dot2))
@@ -1056,13 +933,21 @@ impl JwtTlsScratch {
     pub(crate) fn push_usize_ascii(out: &mut Vec<u8>, mut value: usize) {
         let mut digits: [u8; 20] = [0u8; 20];
         let mut pos: usize = 20;
-        loop {
+        while value >= 100 {
+            let pair_idx: usize = (value % 100) * 2;
+            value /= 100;
+            pos -= 2;
+            digits[pos] = DIGIT_PAIRS[pair_idx];
+            digits[pos + 1] = DIGIT_PAIRS[pair_idx + 1];
+        }
+        if value >= 10 {
+            let pair_idx: usize = value * 2;
+            pos -= 2;
+            digits[pos] = DIGIT_PAIRS[pair_idx];
+            digits[pos + 1] = DIGIT_PAIRS[pair_idx + 1];
+        } else {
             pos -= 1;
-            digits[pos] = ASCII_DIGIT_ZERO + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
+            digits[pos] = ASCII_DIGIT_ZERO + (value as u8);
         }
         out.extend_from_slice(&digits[pos..]);
     }
@@ -1091,31 +976,39 @@ impl JwtTlsScratch {
     /// - `&mut Vec<u8>` - Destination buffer with sufficient capacity.
     #[inline(always)]
     pub(crate) fn b64url_encode_into(input: &[u8], out: &mut Vec<u8>) {
-        let len: usize = input.len();
-        let mut idx: usize = 0;
-        let chunks_end: usize = len - (len % 3);
-        while idx < chunks_end {
-            let b0: usize = input[idx] as usize;
-            let b1: usize = input[idx + 1] as usize;
-            let b2: usize = input[idx + 2] as usize;
-            let n: usize = (b0 << 16) | (b1 << 8) | b2;
-            out.push(B64URL_ENCODE_TABLE[(n >> 18) & 0x3F]);
-            out.push(B64URL_ENCODE_TABLE[(n >> 12) & 0x3F]);
-            out.push(B64URL_ENCODE_TABLE[(n >> 6) & 0x3F]);
-            out.push(B64URL_ENCODE_TABLE[n & 0x3F]);
-            idx += 3;
+        let add_len: usize = Self::b64url_encoded_len(input.len());
+        out.reserve(add_len);
+        let base: usize = out.len();
+        let mut dst: *mut u8 = unsafe { out.as_mut_ptr().add(base) };
+        let (chunks, rem): (&[[u8; 3]], &[u8]) = input.as_chunks::<3>();
+        for chunk in chunks {
+            let n: usize =
+                ((chunk[0] as usize) << 16) | ((chunk[1] as usize) << 8) | (chunk[2] as usize);
+            unsafe {
+                *dst = B64URL_ENCODE_TABLE[(n >> 18) & 0x3F];
+                *dst.add(1) = B64URL_ENCODE_TABLE[(n >> 12) & 0x3F];
+                *dst.add(2) = B64URL_ENCODE_TABLE[(n >> 6) & 0x3F];
+                *dst.add(3) = B64URL_ENCODE_TABLE[n & 0x3F];
+                dst = dst.add(4);
+            }
         }
-        let rem: usize = len - chunks_end;
-        if rem == 1 {
-            let b0: usize = input[chunks_end] as usize;
-            out.push(B64URL_ENCODE_TABLE[b0 >> 2]);
-            out.push(B64URL_ENCODE_TABLE[(b0 & 0x03) << 4]);
-        } else if rem == 2 {
-            let b0: usize = input[chunks_end] as usize;
-            let b1: usize = input[chunks_end + 1] as usize;
-            out.push(B64URL_ENCODE_TABLE[b0 >> 2]);
-            out.push(B64URL_ENCODE_TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]);
-            out.push(B64URL_ENCODE_TABLE[(b1 & 0x0F) << 2]);
+        if rem.len() == 1 {
+            let b0: usize = rem[0] as usize;
+            unsafe {
+                *dst = B64URL_ENCODE_TABLE[b0 >> 2];
+                *dst.add(1) = B64URL_ENCODE_TABLE[(b0 & 0x03) << 4];
+            }
+        } else if rem.len() == 2 {
+            let b0: usize = rem[0] as usize;
+            let b1: usize = rem[1] as usize;
+            unsafe {
+                *dst = B64URL_ENCODE_TABLE[b0 >> 2];
+                *dst.add(1) = B64URL_ENCODE_TABLE[((b0 & 0x03) << 4) | (b1 >> 4)];
+                *dst.add(2) = B64URL_ENCODE_TABLE[(b1 & 0x0F) << 2];
+            }
+        }
+        unsafe {
+            out.set_len(base + add_len);
         }
     }
 
@@ -1136,42 +1029,56 @@ impl JwtTlsScratch {
         if rem == 1 {
             return false;
         }
-        let full_end: usize = len - rem;
-        let decoded_len: usize = (full_end >> 2) * 3 + if rem == 0 { 0 } else { rem - 1 };
+        let full_groups: usize = len >> 2;
+        let decoded_len: usize = full_groups * 3 + if rem == 0 { 0 } else { rem - 1 };
         out.reserve(decoded_len);
-        let mut idx: usize = 0;
-        while idx < full_end {
-            let c0: u8 = B64URL_DECODE_TABLE[input[idx] as usize];
-            let c1: u8 = B64URL_DECODE_TABLE[input[idx + 1] as usize];
-            let c2: u8 = B64URL_DECODE_TABLE[input[idx + 2] as usize];
-            let c3: u8 = B64URL_DECODE_TABLE[input[idx + 3] as usize];
-            let bad_lo: u8 = c0 | c1;
-            let bad_hi: u8 = c2 | c3;
-            if (bad_lo | bad_hi) & 0x80 != 0 {
-                return false;
+        let base: usize = out.len();
+        let mut dst: *mut u8 = unsafe { out.as_mut_ptr().add(base) };
+        let mut bad: u8 = 0;
+        let (chunks, tail): (&[[u8; 4]], &[u8]) = input.as_chunks::<4>();
+        for chunk in chunks {
+            let c0: u8 = B64URL_DECODE_TABLE[chunk[0] as usize];
+            let c1: u8 = B64URL_DECODE_TABLE[chunk[1] as usize];
+            let c2: u8 = B64URL_DECODE_TABLE[chunk[2] as usize];
+            let c3: u8 = B64URL_DECODE_TABLE[chunk[3] as usize];
+            bad |= c0 | c1;
+            bad |= c2 | c3;
+            unsafe {
+                *dst = (c0 << 2) | (c1 >> 4);
+                *dst.add(1) = (c1 << 4) | (c2 >> 2);
+                *dst.add(2) = (c2 << 6) | c3;
+                dst = dst.add(3);
             }
-            out.push((c0 << 2) | (c1 >> 4));
-            out.push((c1 << 4) | (c2 >> 2));
-            out.push((c2 << 6) | c3);
-            idx += 4;
         }
         if rem == 2 {
-            let c0: u8 = B64URL_DECODE_TABLE[input[full_end] as usize];
-            let c1: u8 = B64URL_DECODE_TABLE[input[full_end + 1] as usize];
-            if (c0 | c1) & 0x80 != 0 || (c1 & 0x0F) != 0 {
+            let c0: u8 = B64URL_DECODE_TABLE[tail[0] as usize];
+            let c1: u8 = B64URL_DECODE_TABLE[tail[1] as usize];
+            bad |= c0 | c1;
+            if (c1 & 0x0F) != 0 {
                 return false;
             }
-            out.push((c0 << 2) | (c1 >> 4));
+            unsafe {
+                *dst = (c0 << 2) | (c1 >> 4);
+            }
         } else if rem == 3 {
-            let c0: u8 = B64URL_DECODE_TABLE[input[full_end] as usize];
-            let c1: u8 = B64URL_DECODE_TABLE[input[full_end + 1] as usize];
-            let c2: u8 = B64URL_DECODE_TABLE[input[full_end + 2] as usize];
-            let bad_pair: u8 = c0 | c1;
-            if (bad_pair | c2) & 0x80 != 0 || (c2 & 0x03) != 0 {
+            let c0: u8 = B64URL_DECODE_TABLE[tail[0] as usize];
+            let c1: u8 = B64URL_DECODE_TABLE[tail[1] as usize];
+            let c2: u8 = B64URL_DECODE_TABLE[tail[2] as usize];
+            bad |= c0 | c1;
+            bad |= c2;
+            if (c2 & 0x03) != 0 {
                 return false;
             }
-            out.push((c0 << 2) | (c1 >> 4));
-            out.push((c1 << 4) | (c2 >> 2));
+            unsafe {
+                *dst = (c0 << 2) | (c1 >> 4);
+                *dst.add(1) = (c1 << 4) | (c2 >> 2);
+            }
+        }
+        if (bad & 0x80) != 0 {
+            return false;
+        }
+        unsafe {
+            out.set_len(base + decoded_len);
         }
         true
     }
@@ -1255,6 +1162,30 @@ impl JwtService {
                     return None;
                 }
                 let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
+                if let Some((sub, iss, exp, iat, nbf)) = parse_standard_claims_fast(payload_slice) {
+                    let check_res: Result<(), JwtValidationError> =
+                        JwtTlsScratch::validate_standard_claims(
+                            validation,
+                            exp,
+                            Some(nbf),
+                            sub,
+                            iss,
+                        );
+                    let outcome: Option<Result<JwtExtraJwtClaims, JwtValidationError>> =
+                        match check_res {
+                            Ok(()) => Some(Ok(JwtExtraJwtClaims {
+                                sub: sub.to_owned(),
+                                iss: iss.to_owned(),
+                                exp,
+                                iat,
+                                nbf,
+                            })),
+                            Err(JwtValidationError::Other(_)) => None,
+                            Err(err) => Some(Err(err)),
+                        };
+                    scratch.trim_payload_buf();
+                    return outcome;
+                }
                 if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
                     return None;
                 }
@@ -1314,6 +1245,23 @@ impl JwtService {
                     return None;
                 }
                 let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
+                if let Some((sub, iss, exp, _, nbf)) = parse_standard_claims_fast(payload_slice) {
+                    let check_res: Result<(), JwtValidationError> =
+                        JwtTlsScratch::validate_standard_claims(
+                            validation,
+                            exp,
+                            Some(nbf),
+                            sub,
+                            iss,
+                        );
+                    let result: Option<Result<String, JwtValidationError>> = match check_res {
+                        Ok(()) => Some(Ok(sub.to_owned())),
+                        Err(JwtValidationError::Other(_)) => None,
+                        Err(err) => Some(Err(err)),
+                    };
+                    scratch.trim_payload_buf();
+                    return result;
+                }
                 if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
                     return None;
                 }
@@ -1380,29 +1328,41 @@ impl JwtService {
                     return None;
                 }
                 let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
-                if JwtTlsScratch::payload_may_have_aud(payload_slice) {
-                    return None;
-                }
-                let parsed: BorrowedStandardValidate<'_> =
-                    match serde_json::from_slice(payload_slice) {
-                        Ok(claims) => claims,
-                        Err(_) => return None,
+                let exp_u64: u64 =
+                    if let Some((_, _, exp, _, _)) = parse_standard_claims_fast(payload_slice) {
+                        exp as u64
+                    } else {
+                        if JwtTlsScratch::payload_may_have_aud(payload_slice) {
+                            return None;
+                        }
+                        let parsed: BorrowedStandardValidate<'_> =
+                            match serde_json::from_slice(payload_slice) {
+                                Ok(claims) => claims,
+                                Err(_) => return None,
+                            };
+                        parsed.exp as u64
                     };
                 let now: u64 = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let exp_u64: u64 = parsed.exp as u64;
                 let expired_beyond_leeway: bool =
                     exp_u64 < now.saturating_sub(default_validation.leeway);
                 scratch.trim_payload_buf();
                 if expired_beyond_leeway {
-                    return None;
+                    return Some(Err(JwtValidationError::Expired));
                 }
                 Some(Ok(exp_u64 < now))
             });
-        if let Some(Ok(expired)) = fast_result {
-            return Ok(expired);
+        match fast_result {
+            Some(Ok(expired)) => return Ok(expired),
+            Some(Err(JwtValidationError::Expired)) => {
+                return Err(errors::Error::from(errors::ErrorKind::ExpiredSignature).to_string());
+            }
+            Some(Err(JwtValidationError::InvalidSignature)) => {
+                return Err(errors::Error::from(errors::ErrorKind::InvalidSignature).to_string());
+            }
+            _ => {}
         }
         match decode::<JwtExtraJwtClaims>(token_str, key, default_validation) {
             Ok(token_data) => {

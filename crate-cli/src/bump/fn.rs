@@ -10,16 +10,20 @@ use super::*;
 ///
 /// - `Option<Version>` - Parsed version if successful, None otherwise
 fn parse_version(version_str: &str) -> Option<Version> {
-    let parts: Vec<&str> = version_str.split('-').collect();
-    let version_part: &str = parts.first()?;
-    let prerelease: Option<String> = parts.get(1).map(|s: &&str| s.to_string());
-    let nums: Vec<&str> = version_part.split('.').collect();
-    if nums.len() != 3 {
+    let (version_part, prerelease): (&str, Option<String>) = match version_str.split_once('-') {
+        Some((base, pre)) => {
+            let first_pre: &str = pre.split('-').next().unwrap_or(pre);
+            (base, Some(first_pre.to_string()))
+        }
+        None => (version_str, None),
+    };
+    let mut nums: Split<'_, char> = version_part.split('.');
+    let major: u64 = nums.next()?.parse().ok()?;
+    let minor: u64 = nums.next()?.parse().ok()?;
+    let patch: u64 = nums.next()?.parse().ok()?;
+    if nums.next().is_some() {
         return None;
     }
-    let major: u64 = nums.first()?.parse().ok()?;
-    let minor: u64 = nums.get(1)?.parse().ok()?;
-    let patch: u64 = nums.get(2)?.parse().ok()?;
     Some(Version {
         major,
         minor,
@@ -38,12 +42,9 @@ fn parse_version(version_str: &str) -> Option<Version> {
 ///
 /// - `Option<(&str, u64)>` - Tuple of (pre_release_type, number) if parsed successfully
 fn parse_prerelease(prerelease: &str) -> Option<(&str, u64)> {
-    let parts: Vec<&str> = prerelease.split('.').collect();
-    let pre_type: &str = parts.first()?;
-    let number: u64 = parts
-        .get(1)
-        .and_then(|s: &&str| s.parse().ok())
-        .unwrap_or(0);
+    let mut parts: Split<'_, char> = prerelease.split('.');
+    let pre_type: &str = parts.next()?;
+    let number: u64 = parts.next().and_then(|s: &str| s.parse().ok()).unwrap_or(0);
     Some((pre_type, number))
 }
 
@@ -216,7 +217,7 @@ fn expand_member_entry(root_dir: &Path, entry: &str) -> Vec<PathBuf> {
 ///
 /// - `&mut dyn TableLike` - Dependency table to scan
 /// - `&Path` - Base directory that relative `path` values resolve against
-/// - `&[(PathBuf, String)]` - Bumped members as (canonical dir, new version)
+/// - `&HashMap<PathBuf, String>` - Map of bumped member canonical directories to new versions
 ///
 /// # Returns
 ///
@@ -224,7 +225,7 @@ fn expand_member_entry(root_dir: &Path, entry: &str) -> Vec<PathBuf> {
 fn realign_dep_versions(
     deps: &mut dyn TableLike,
     base_dir: &Path,
-    bumped: &[(PathBuf, String)],
+    bumped: &HashMap<PathBuf, String>,
 ) -> bool {
     let mut changed: bool = false;
     for (_alias, entry) in deps.iter_mut() {
@@ -237,10 +238,7 @@ fn realign_dep_versions(
         let Ok(canonical) = base_dir.join(dep_path).canonicalize() else {
             continue;
         };
-        let Some((_, new_version)) = bumped
-            .iter()
-            .find(|(dir, _bumped_version): &&(PathBuf, String)| *dir == canonical)
-        else {
+        let Some(new_version) = bumped.get(&canonical) else {
             continue;
         };
         if entry.get(TOML_VERSION).is_none() {
@@ -266,7 +264,7 @@ fn realign_dep_versions(
 ///
 /// - `&Path` - Member directory that relative dep paths resolve against
 /// - `&Path` - Member Cargo.toml path
-/// - `&[(PathBuf, String)]` - Bumped members as (canonical dir, new version)
+/// - `&HashMap<PathBuf, String>` - Map of bumped member canonical directories to new versions
 ///
 /// # Returns
 ///
@@ -274,7 +272,7 @@ fn realign_dep_versions(
 async fn realign_member_manifest(
     member_dir: &Path,
     member_manifest_path: &Path,
-    bumped: &[(PathBuf, String)],
+    bumped: &HashMap<PathBuf, String>,
 ) -> Result<(), Box<dyn Error>> {
     let member_content: String = read_to_string(member_manifest_path).await?;
     let mut member_doc: DocumentMut = member_content.parse().map_err(|e: TomlError| {
@@ -370,7 +368,7 @@ async fn bump_workspace_members(
     }
     member_dirs.sort();
     member_dirs.dedup();
-    let mut bumped: Vec<(PathBuf, String)> = Vec::new();
+    let mut bumped: HashMap<PathBuf, String> = HashMap::with_capacity(member_dirs.len());
     for dir in &member_dirs {
         let member_manifest_path: PathBuf = dir.join(CARGO_TOML);
         if !member_manifest_path.exists() {
@@ -408,7 +406,7 @@ async fn bump_workspace_members(
             member_manifest_path.display(),
             new_version
         );
-        bumped.push((dir.canonicalize()?, new_version));
+        bumped.insert(dir.canonicalize()?, new_version);
     }
     if bumped.is_empty() {
         return Ok(REPORT_ZERO_WORKSPACE_MEMBERS.to_string());

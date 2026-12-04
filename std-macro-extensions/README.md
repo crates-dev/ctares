@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="std-macro-extensions logo" height="120">
+
 # std-macro-extensions
 
-**Standard Library Collection & Sync Helper Macros**
+**Zero-Dependency Standard Library Collection, Smart Pointer, Path & I/O Macros**
 
-[![crates.io](https://flat.badgen.net/crates/v/std-macro-extensions)](https://crates.io/crates/std-macro-extensions)
-[![docs.rs](https://img.shields.io/docsrs/std-macro-extensions?style=flat-square)](https://docs.rs/std-macro-extensions)
+[![Crates.io Version](https://flat.badgen.net/crates/v/std-macro-extensions)](https://crates.io/crates/std-macro-extensions)
+[![Docs.rs](https://img.shields.io/docsrs/std-macro-extensions?style=flat-square)](https://docs.rs/std-macro-extensions)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/std-macro-extensions/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/std-macro-extensions/latest/)
 
 </div>
 
@@ -17,43 +20,32 @@
 
 ## Overview
 
-Declarative macros streamlining creation and manipulation of `std` collections (`HashMap`, `BTreeMap`, `HashSet`, `VecDeque`, `BinaryHeap`, `LinkedList`), smart pointers (`Arc`, `Rc`, `Box`), locks (`Mutex`, `RwLock`, `RefCell`), and console I/O.
+`std-macro-extensions` offers zero-dependency declarative macros for constructing standard library collections (`hash_map!`, `b_tree_map!`, `hash_set!`), synchronization wrappers (`arc!`, `mutex!`, `rw_lock!`), normalized path joining (`join_paths!`), and flushed console output (`cout!`, `cout_endl!`).
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `hash_map` / `b_tree_map` / `hash_set` / `b_tree_set` / `vector` / `vector_deque` / `binary_heap` / `linked_list` — Collection literal macros
-- `arc` / `rc` / `boxed` / `cell` / `ref_cell` / `mutex` / `rw_lock` — Smart pointer and synchronization wrappers
-- `cin` / `cout` / `path` / `string` / `execute` — Ergonomic I/O and formatting macros
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add std-macro-extensions
 ```
 
-```rust
-use std_macro_extensions::*;
+## Usage
 
-let map = hash_map! { "env" => "prod", "region" => "us" };
+```rust
+use std_macro_extensions::{hash_map, join_paths};
+
+let map = hash_map!("env" => "prod", "region" => "us-east");
+let path = join_paths!("/var/www/app/", "\\static\\css", "main.css");
 assert_eq!(map.get("env"), Some(&"prod"));
+assert_eq!(path, "/var/www/app/static/css/main.css");
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p std-macro-extensions --all-features --all-targets -- -D warnings
 cargo test -p std-macro-extensions --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

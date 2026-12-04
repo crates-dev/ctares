@@ -223,51 +223,42 @@ impl Hasher for FastHasher {
     fn write(&mut self, bytes: &[u8]) {
         let len: usize = bytes.len();
         let mut state: u64 = self.get_state();
-        if len >= WORD_BYTES {
-            let mut idx: usize = 0;
-            while idx + WORD_BYTES <= len {
-                let word: u64 = u64::from_le_bytes([
-                    bytes[idx],
-                    bytes[idx + 1],
-                    bytes[idx + 2],
-                    bytes[idx + 3],
-                    bytes[idx + 4],
-                    bytes[idx + 5],
-                    bytes[idx + 6],
-                    bytes[idx + 7],
-                ]);
+        let ptr: *const u8 = bytes.as_ptr();
+        if len <= 16 {
+            if len >= WORD_BYTES {
+                let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+                state = (state.rotate_left(MIX_ROTATE_BITS) ^ w0).wrapping_mul(MIX_PRIME_A);
+                if len > WORD_BYTES {
+                    let w1: u64 = u64::from_le(unsafe {
+                        ptr.add(len - WORD_BYTES).cast::<u64>().read_unaligned()
+                    });
+                    state = (state.rotate_left(MIX_ROTATE_BITS) ^ w1).wrapping_mul(MIX_PRIME_A);
+                }
+            } else if len >= 4 {
+                let lo: u64 = u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() }) as u64;
+                let hi: u64 =
+                    u32::from_le(unsafe { ptr.add(len - 4).cast::<u32>().read_unaligned() }) as u64;
+                let word: u64 = lo | (hi << 32);
                 state = (state.rotate_left(MIX_ROTATE_BITS) ^ word).wrapping_mul(MIX_PRIME_A);
-                idx += WORD_BYTES;
+            } else if len > 0 {
+                let word: u64 = (bytes[0] as u64)
+                    | ((bytes[len >> 1] as u64) << 8)
+                    | ((bytes[len - 1] as u64) << 16);
+                state = (state.rotate_left(MIX_ROTATE_BITS) ^ word).wrapping_mul(MIX_PRIME_A);
             }
-            if idx < len {
-                let tail_start: usize = len - WORD_BYTES;
-                let tail_word: u64 = u64::from_le_bytes([
-                    bytes[tail_start],
-                    bytes[tail_start + 1],
-                    bytes[tail_start + 2],
-                    bytes[tail_start + 3],
-                    bytes[tail_start + 4],
-                    bytes[tail_start + 5],
-                    bytes[tail_start + 6],
-                    bytes[tail_start + 7],
-                ]);
-                state = (state.rotate_left(MIX_ROTATE_BITS) ^ tail_word).wrapping_mul(MIX_PRIME_A);
-            }
-        } else if len >= 4 {
-            let lo: u64 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
-            let hi: u64 = u32::from_le_bytes([
-                bytes[len - 4],
-                bytes[len - 3],
-                bytes[len - 2],
-                bytes[len - 1],
-            ]) as u64;
-            let word: u64 = lo | (hi << 32);
+            self.set_state((state ^ (len as u64)).wrapping_mul(MIX_PRIME_B));
+            return;
+        }
+        let mut idx: usize = 0;
+        while idx + WORD_BYTES <= len {
+            let word: u64 = u64::from_le(unsafe { ptr.add(idx).cast::<u64>().read_unaligned() });
             state = (state.rotate_left(MIX_ROTATE_BITS) ^ word).wrapping_mul(MIX_PRIME_A);
-        } else if len > 0 {
-            let word: u64 = (bytes[0] as u64)
-                | ((bytes[len >> 1] as u64) << 8)
-                | ((bytes[len - 1] as u64) << 16);
-            state = (state.rotate_left(MIX_ROTATE_BITS) ^ word).wrapping_mul(MIX_PRIME_A);
+            idx += WORD_BYTES;
+        }
+        if idx < len {
+            let tail_word: u64 =
+                u64::from_le(unsafe { ptr.add(len - WORD_BYTES).cast::<u64>().read_unaligned() });
+            state = (state.rotate_left(MIX_ROTATE_BITS) ^ tail_word).wrapping_mul(MIX_PRIME_A);
         }
         self.set_state((state ^ (len as u64)).wrapping_mul(MIX_PRIME_B));
     }

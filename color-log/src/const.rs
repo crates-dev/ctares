@@ -34,6 +34,12 @@ pub(crate) const ROOT_PATH: &str = "/";
 /// Dot symbol.
 pub(crate) const POINT: &str = ".";
 
+/// Dot ASCII byte used when scanning log filenames.
+pub(crate) const POINT_BYTE: u8 = b'.';
+
+/// Maximum number of cached open append log file handles kept process-wide.
+pub(crate) const MAX_CACHED_LOG_FILES: usize = 64;
+
 /// Line break character.
 pub(crate) const BR_CHAR: char = '\n';
 

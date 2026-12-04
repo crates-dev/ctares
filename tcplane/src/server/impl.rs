@@ -42,19 +42,25 @@ where
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(output)) => {
                 this.1 = true;
-                match catch_unwind(AssertUnwindSafe(|| unsafe {
-                    ManuallyDrop::drop(&mut this.0);
-                })) {
-                    Ok(()) => Poll::Ready(Ok(output)),
-                    Err(payload) => Poll::Ready(Err(payload)),
+                if mem::needs_drop::<F>() {
+                    match catch_unwind(AssertUnwindSafe(|| unsafe {
+                        ManuallyDrop::drop(&mut this.0);
+                    })) {
+                        Ok(()) => Poll::Ready(Ok(output)),
+                        Err(payload) => Poll::Ready(Err(payload)),
+                    }
+                } else {
+                    Poll::Ready(Ok(output))
                 }
             }
             Err(payload) => {
                 this.1 = true;
-                let _: Result<(), Box<dyn Any + Send>> =
-                    catch_unwind(AssertUnwindSafe(|| unsafe {
-                        ManuallyDrop::drop(&mut this.0);
-                    }));
+                if mem::needs_drop::<F>() {
+                    let _: Result<(), Box<dyn Any + Send>> =
+                        catch_unwind(AssertUnwindSafe(|| unsafe {
+                            ManuallyDrop::drop(&mut this.0);
+                        }));
+                }
                 Poll::Ready(Err(payload))
             }
         }
@@ -67,9 +73,12 @@ impl<F> Drop for CatchUnwindFuture<F> {
     fn drop(&mut self) {
         if !self.1 {
             self.1 = true;
-            let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| unsafe {
-                ManuallyDrop::drop(&mut self.0);
-            }));
+            if mem::needs_drop::<F>() {
+                let _: Result<(), Box<dyn Any + Send>> =
+                    catch_unwind(AssertUnwindSafe(|| unsafe {
+                        ManuallyDrop::drop(&mut self.0);
+                    }));
+            }
         }
     }
 }
@@ -166,7 +175,7 @@ impl Server {
     ///
     /// - `&Self` - Reference to self for method chaining.
     pub async fn server_config(&self, config: ServerConfig) -> &Self {
-        *self.write().await.get_mut_server_config() = config.get_data().await;
+        *self.write().await.get_mut_server_config() = config.get_data_sync();
         self.1.fetch_add(1, Ordering::Release);
         self
     }
@@ -252,6 +261,7 @@ impl Server {
             guard.get_hook().clone(),
             guard.get_task_panic().clone(),
             guard.get_server_config().buffer_size,
+            guard.get_read_error().clone(),
         );
         (version, Arc::new(snapshot))
     }
@@ -280,22 +290,35 @@ impl Server {
     ///
     /// # Arguments
     ///
-    /// - `ArcRwLockStream` - The stream for the connection.
+    /// - `TcpStream` - The accepted TCP stream.
+    /// - `SocketAddr` - The accepted peer socket address.
     /// - `Arc<ServerRuntimeSnapshot>` - Shared snapshot of hooks, panic handlers, and buffer limit.
     async fn handle_connection(
-        &self,
-        stream: ArcRwLockStream,
+        mut stream: TcpStream,
+        peer_addr: SocketAddr,
         snapshot: Arc<ServerRuntimeSnapshot>,
     ) {
-        let request: Vec<u8> = match self.read_stream(&stream, snapshot.2).await {
+        let request: Vec<u8> = match Self::read_raw_stream(&mut stream, snapshot.2).await {
             Ok(data) => data,
             Err(e) => {
-                self.read_error_handle(e.to_string()).await;
+                Self::run_read_error_handlers(&snapshot.3, e.to_string()).await;
                 return;
             }
         };
-        let ctx: Context = Self::create_context(stream, request);
-        for h in snapshot.0.iter() {
+        let conn_stream: ArcRwLockStream =
+            ArcRwLockStream::from_stream_with_addr(stream, peer_addr);
+        let ctx: Context = Self::create_context(conn_stream, request);
+        let hooks: &[ServerHookHandler] = &snapshot.0;
+        let panic_handlers: &[ServerHookHandler] = &snapshot.1;
+        if hooks.len() == 1 && panic_handlers.is_empty() {
+            let fut_res: Result<ServerControlFuture, Box<dyn Any + Send>> =
+                catch_unwind(AssertUnwindSafe(|| hooks[0](ctx)));
+            if let Ok(fut) = fut_res {
+                let _: Result<(), Box<dyn Any + Send>> = CatchUnwindFuture::new(fut).await;
+            }
+            return;
+        }
+        for h in hooks.iter() {
             let fut_res: Result<ServerControlFuture, Box<dyn Any + Send>> =
                 catch_unwind(AssertUnwindSafe(|| h(ctx.clone())));
             let panicked: bool = match fut_res {
@@ -303,7 +326,7 @@ impl Server {
                 Err(_) => true,
             };
             if panicked {
-                for panic_handler in snapshot.1.iter() {
+                for panic_handler in panic_handlers.iter() {
                     panic_handler(ctx.clone()).await;
                 }
                 break;
@@ -341,37 +364,40 @@ impl Server {
         })
     }
 
-    /// Reads data from the stream using a non-awaiting stack buffer on the first read to keep the task state small.
+    /// Reads data directly from an owned `TcpStream`, attempting an immediate non-blocking read before awaiting readiness.
     ///
     /// # Arguments
     ///
-    /// - `&ArcRwLockStream` - The stream to read from.
+    /// - `&mut TcpStream` - The raw TCP stream to read from.
     /// - `usize` - The buffer size for reading.
     ///
     /// # Returns
     ///
     /// - `Result<Vec<u8>, ServerError>` - The request data on success, or an error on failure.
-    async fn read_stream(
-        &self,
-        stream: &ArcRwLockStream,
+    async fn read_raw_stream(
+        stream: &mut TcpStream,
         buffer_size: usize,
     ) -> Result<Vec<u8>, ServerError> {
         if buffer_size == 0 {
             return Ok(Vec::new());
         }
         let first_cap: usize = buffer_size.min(DEFAULT_BUFFER_SIZE);
-        let mut stream_guard: RwLockWriteGuard<'_, TcpStream> = stream.write().await;
-        let mut buffer: Vec<u8> = loop {
-            stream_guard
-                .readable()
-                .await
-                .map_err(|err: io::Error| ServerError::TcpRead(err.to_string()))?;
-            match Self::try_read_initial_chunk(&stream_guard, first_cap) {
-                Ok((data, true)) => return Ok(data),
-                Ok((data, false)) => break data,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => return Err(ServerError::TcpRead(e.to_string())),
-            }
+        let mut buffer: Vec<u8> = match Self::try_read_initial_chunk(stream, first_cap) {
+            Ok((data, true)) => return Ok(data),
+            Ok((data, false)) => data,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => loop {
+                stream
+                    .readable()
+                    .await
+                    .map_err(|err: io::Error| ServerError::TcpRead(err.to_string()))?;
+                match Self::try_read_initial_chunk(stream, first_cap) {
+                    Ok((data, true)) => return Ok(data),
+                    Ok((data, false)) => break data,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                    Err(err) => return Err(ServerError::TcpRead(err.to_string())),
+                }
+            },
+            Err(e) => return Err(ServerError::TcpRead(e.to_string())),
         };
         let growth_step: usize = buffer_size.min(TCP_MAX_READ_CHUNK);
         buffer.reserve(growth_step);
@@ -380,7 +406,7 @@ impl Server {
                 buffer.reserve(growth_step);
             }
             let spare: usize = buffer.capacity() - buffer.len();
-            match stream_guard.read_buf(&mut buffer).await {
+            match stream.read_buf(&mut buffer).await {
                 Ok(0) => break,
                 Ok(n) => {
                     if buffer.ends_with(SPLIT_REQUEST_BYTES) {
@@ -418,13 +444,14 @@ impl Server {
         Context::from(data)
     }
 
-    /// Handles a read error by invoking the configured error handlers.
+    /// Handles a read error by invoking the snapshotted error handlers without locking the server.
     ///
     /// # Arguments
     ///
+    /// - `&[ServerHookHandler]` - Read error handlers captured in the runtime snapshot.
     /// - `String` - The error message.
-    async fn read_error_handle(&self, error: String) {
-        let error_handlers: Vec<ServerHookHandler> = self.read().await.get_read_error().clone();
+    #[cold]
+    async fn run_read_error_handlers(error_handlers: &[ServerHookHandler], error: String) {
         if error_handlers.is_empty() {
             return;
         }
@@ -450,9 +477,10 @@ impl Server {
         let _: JoinHandle<()> = spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
                     result = tcp_listener.accept() => {
                         match result {
-                            Ok((stream, _)) => {
+                            Ok((stream, peer_addr)) => {
                                 let _: io::Result<()> = stream.set_nodelay(true);
                                 let current_version: u64 = server.1.load(Ordering::Acquire);
                                 if current_version != cached_version {
@@ -461,14 +489,10 @@ impl Server {
                                     cached_version = refreshed.0;
                                     snapshot = refreshed.1;
                                 }
-                                let conn_stream: ArcRwLockStream =
-                                    ArcRwLockStream::from_stream(stream);
-                                let conn_server: Server = server.clone();
                                 let conn_snapshot: Arc<ServerRuntimeSnapshot> =
                                     Arc::clone(&snapshot);
                                 spawn(async move {
-                                    conn_server
-                                        .handle_connection(conn_stream, conn_snapshot)
+                                    Self::handle_connection(stream, peer_addr, conn_snapshot)
                                         .await;
                                 });
                             }

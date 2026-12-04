@@ -64,30 +64,28 @@ fn lowercase_embed_lang<'a>(lang: &str, buf: &'a mut [u8; 16]) -> Option<&'a str
     from_utf8(&buf[..len]).ok()
 }
 
-/// Returns `true` when `lang` is handled by Prettier's embedded Markdown fence formatter.
+/// Builds a width-adjusted `Options` copy only when an embedded block requires a non-default line width.
 ///
 /// # Arguments
 ///
-/// - `&str` - Lowercased fence language tag.
-/// - `usize` - Current nested Markdown recursion depth.
+/// - `&Options` - Base VS Code formatter options.
+/// - `usize` - Target maximum column width for the embedded block.
 ///
 /// # Returns
 ///
-/// - `bool` - Whether `format_markdown_embedded` should format this fenced block.
-#[inline(always)]
-fn is_supported_embed_lang(lang: &str, depth: usize) -> bool {
-    MD_EMBED_YAML.contains(&lang)
-        || lang == MD_EMBED_JSON
-        || lang == MD_EMBED_JSONC
-        || lang == MD_EMBED_JSON5
-        || MD_EMBED_JS.contains(&lang)
-        || MD_EMBED_TS.contains(&lang)
-        || lang == MD_EMBED_CSS
-        || lang == MD_EMBED_SCSS
-        || lang == MD_EMBED_LESS
-        || lang == MD_EMBED_HTML
-        || lang == MD_EMBED_VUE
-        || (MD_EMBED_MARKDOWN.contains(&lang) && depth < MD_MAX_EMBED_DEPTH)
+/// - `Options` - Width-adjusted multi-language options preserving VS Code Prettier parity.
+#[cold]
+fn build_embedded_sub_options(base_opts: &Options, width: usize) -> Options {
+    let mut sub_opts: Options = base_opts.clone();
+    sub_opts.share(&Shared {
+        width: Some(width),
+        ..Shared::default()
+    });
+    sub_opts.js.semi = true;
+    sub_opts.js.single_quote = true;
+    sub_opts.js.jsdoc = false;
+    sub_opts.yaml.single_quote = true;
+    sub_opts
 }
 
 /// Formats Prettier-supported YAML frontmatter and embedded fenced code blocks inside Markdown, leaving non-Prettier languages verbatim.
@@ -104,123 +102,180 @@ fn is_supported_embed_lang(lang: &str, depth: usize) -> bool {
 fn format_markdown_embedded(code: Code<'_>, base_opts: &Options, depth: usize) -> Option<String> {
     let mut lang_buf: [u8; 16] = [0u8; 16];
     let lang: &str = lowercase_embed_lang(code.lang, &mut lang_buf)?;
-    if !is_supported_embed_lang(lang, depth) {
-        return None;
+    let default_width: bool = code.width == PRETTIER_PRINT_WIDTH;
+    match lang {
+        MD_EMBED_YAML_FULL | "yml" => {
+            if default_width {
+                tidy::yaml::format(code.text, &base_opts.yaml).ok()
+            } else {
+                let mut yaml_opts: tidy::yaml::Options = base_opts.yaml.clone();
+                yaml_opts.width = code.width;
+                tidy::yaml::format(code.text, &yaml_opts).ok()
+            }
+        }
+        MD_EMBED_JSON => {
+            if default_width {
+                tidy::json::format(code.text, &VSCODE_JSON_OPTIONS).ok()
+            } else {
+                let mut json_opts: tidy::json::Options = VSCODE_JSON_OPTIONS.clone();
+                json_opts.width = code.width;
+                tidy::json::format(code.text, &json_opts).ok()
+            }
+        }
+        MD_EMBED_JSONC => {
+            if default_width {
+                tidy::json::format(code.text, &VSCODE_JSONC_OPTIONS).ok()
+            } else {
+                let mut json_opts: tidy::json::Options = VSCODE_JSONC_OPTIONS.clone();
+                json_opts.width = code.width;
+                tidy::json::format(code.text, &json_opts).ok()
+            }
+        }
+        MD_EMBED_JSON5 => {
+            if default_width {
+                tidy::json::format(code.text, &VSCODE_JSON5_OPTIONS).ok()
+            } else {
+                let mut json_opts: tidy::json::Options = VSCODE_JSON5_OPTIONS.clone();
+                json_opts.width = code.width;
+                tidy::json::format(code.text, &json_opts).ok()
+            }
+        }
+        MD_EMBED_MARKDOWN_FULL | "md" => {
+            if depth < MD_MAX_EMBED_DEPTH {
+                Some(format_markdown_inner(code.text, code.width, depth + 1))
+            } else {
+                None
+            }
+        }
+        MD_EMBED_JAVASCRIPT | "js" | "mjs" | "cjs" | "jsx" => {
+            let hint: &str = match lang {
+                "cjs" => MD_HINT_CJS,
+                "jsx" => MD_HINT_JSX,
+                _ => MD_HINT_JS,
+            };
+            let mut embed: Verbatim = Verbatim;
+            if default_width {
+                tidy::format(
+                    code.text,
+                    Language::Js(tidy::js::Dialect::Js),
+                    base_opts,
+                    Some(hint),
+                    &mut embed,
+                )
+                .ok()
+            } else {
+                let sub_opts: Options = build_embedded_sub_options(base_opts, code.width);
+                tidy::format(
+                    code.text,
+                    Language::Js(tidy::js::Dialect::Js),
+                    &sub_opts,
+                    Some(hint),
+                    &mut embed,
+                )
+                .ok()
+            }
+        }
+        MD_EMBED_TYPESCRIPT | "ts" | "mts" | "cts" | "tsx" => {
+            let hint: &str = match lang {
+                "cts" => MD_HINT_CTS,
+                "tsx" => MD_HINT_TSX,
+                _ => MD_HINT_TS,
+            };
+            let mut embed: Verbatim = Verbatim;
+            if default_width {
+                tidy::format(
+                    code.text,
+                    Language::Js(tidy::js::Dialect::Ts),
+                    base_opts,
+                    Some(hint),
+                    &mut embed,
+                )
+                .ok()
+            } else {
+                let sub_opts: Options = build_embedded_sub_options(base_opts, code.width);
+                tidy::format(
+                    code.text,
+                    Language::Js(tidy::js::Dialect::Ts),
+                    &sub_opts,
+                    Some(hint),
+                    &mut embed,
+                )
+                .ok()
+            }
+        }
+        MD_EMBED_CSS | MD_EMBED_SCSS | MD_EMBED_LESS => {
+            let dialect: Dialect = match lang {
+                MD_EMBED_CSS => Dialect::Css,
+                MD_EMBED_SCSS => Dialect::Scss,
+                _ => Dialect::Less,
+            };
+            if default_width {
+                tidy::format(
+                    code.text,
+                    Language::Css(dialect),
+                    base_opts,
+                    None,
+                    &mut |req: Request<'_>| format_markup_embedded(req, base_opts),
+                )
+                .ok()
+            } else {
+                let sub_opts: Options = build_embedded_sub_options(base_opts, code.width);
+                tidy::format(
+                    code.text,
+                    Language::Css(dialect),
+                    &sub_opts,
+                    None,
+                    &mut |req: Request<'_>| format_markup_embedded(req, &sub_opts),
+                )
+                .ok()
+            }
+        }
+        MD_EMBED_HTML => {
+            if default_width {
+                tidy::format(
+                    code.text,
+                    Language::Html,
+                    base_opts,
+                    None,
+                    &mut |req: Request<'_>| format_markup_embedded(req, base_opts),
+                )
+                .ok()
+            } else {
+                let sub_opts: Options = build_embedded_sub_options(base_opts, code.width);
+                tidy::format(
+                    code.text,
+                    Language::Html,
+                    &sub_opts,
+                    None,
+                    &mut |req: Request<'_>| format_markup_embedded(req, &sub_opts),
+                )
+                .ok()
+            }
+        }
+        MD_EMBED_VUE => {
+            if default_width {
+                tidy::format(
+                    code.text,
+                    Language::Vue,
+                    base_opts,
+                    Some(MD_HINT_VUE),
+                    &mut |req: Request<'_>| format_markup_embedded(req, base_opts),
+                )
+                .ok()
+            } else {
+                let sub_opts: Options = build_embedded_sub_options(base_opts, code.width);
+                tidy::format(
+                    code.text,
+                    Language::Vue,
+                    &sub_opts,
+                    Some(MD_HINT_VUE),
+                    &mut |req: Request<'_>| format_markup_embedded(req, &sub_opts),
+                )
+                .ok()
+            }
+        }
+        _ => None,
     }
-    if MD_EMBED_MARKDOWN.contains(&lang) {
-        return Some(format_markdown_inner(code.text, code.width, depth + 1));
-    }
-    let mut sub_opts: Options = base_opts.clone();
-    sub_opts.share(&Shared {
-        width: Some(code.width),
-        ..Shared::default()
-    });
-    sub_opts.js.semi = true;
-    sub_opts.js.single_quote = true;
-    sub_opts.js.jsdoc = false;
-    sub_opts.yaml.single_quote = true;
-    if MD_EMBED_YAML.contains(&lang) {
-        return tidy::yaml::format(code.text, &sub_opts.yaml).ok();
-    }
-    if lang == MD_EMBED_JSON {
-        sub_opts.json.dialect = tidy::json::Dialect::Json;
-        return tidy::json::format(code.text, &sub_opts.json).ok();
-    }
-    if lang == MD_EMBED_JSONC {
-        sub_opts.json.dialect = tidy::json::Dialect::Jsonc;
-        return tidy::json::format(code.text, &sub_opts.json).ok();
-    }
-    if lang == MD_EMBED_JSON5 {
-        sub_opts.json.dialect = tidy::json::Dialect::Json5;
-        return tidy::json::format(code.text, &sub_opts.json).ok();
-    }
-    if MD_EMBED_JS.contains(&lang) {
-        let hint: &str = if lang == "cjs" {
-            MD_HINT_CJS
-        } else if lang == "jsx" {
-            MD_HINT_JSX
-        } else {
-            MD_HINT_JS
-        };
-        let mut embed: Verbatim = Verbatim;
-        return tidy::format(
-            code.text,
-            Language::Js(tidy::js::Dialect::Js),
-            &sub_opts,
-            Some(hint),
-            &mut embed,
-        )
-        .ok();
-    }
-    if MD_EMBED_TS.contains(&lang) {
-        let hint: &str = if lang == "cts" {
-            MD_HINT_CTS
-        } else if lang == "tsx" {
-            MD_HINT_TSX
-        } else {
-            MD_HINT_TS
-        };
-        let mut embed: Verbatim = Verbatim;
-        return tidy::format(
-            code.text,
-            Language::Js(tidy::js::Dialect::Ts),
-            &sub_opts,
-            Some(hint),
-            &mut embed,
-        )
-        .ok();
-    }
-    if lang == MD_EMBED_CSS {
-        return tidy::format(
-            code.text,
-            Language::Css(Dialect::Css),
-            &sub_opts,
-            None,
-            &mut |req: Request<'_>| format_markup_embedded(req, &sub_opts),
-        )
-        .ok();
-    }
-    if lang == MD_EMBED_SCSS {
-        return tidy::format(
-            code.text,
-            Language::Css(Dialect::Scss),
-            &sub_opts,
-            None,
-            &mut |req: Request<'_>| format_markup_embedded(req, &sub_opts),
-        )
-        .ok();
-    }
-    if lang == MD_EMBED_LESS {
-        return tidy::format(
-            code.text,
-            Language::Css(Dialect::Less),
-            &sub_opts,
-            None,
-            &mut |req: Request<'_>| format_markup_embedded(req, &sub_opts),
-        )
-        .ok();
-    }
-    if lang == MD_EMBED_HTML {
-        return tidy::format(
-            code.text,
-            Language::Html,
-            &sub_opts,
-            None,
-            &mut |req: Request<'_>| format_markup_embedded(req, &sub_opts),
-        )
-        .ok();
-    }
-    if lang == MD_EMBED_VUE {
-        return tidy::format(
-            code.text,
-            Language::Vue,
-            &sub_opts,
-            Some(MD_HINT_VUE),
-            &mut |req: Request<'_>| format_markup_embedded(req, &sub_opts),
-        )
-        .ok();
-    }
-    None
 }
 
 /// Pre-pass rewriting triple emphasis (`***...***` and `___...___`) to `**_..._**` outside frontmatter, code blocks, thematic breaks, and inline code spans.
@@ -636,6 +691,41 @@ fn find_closing_triple_emphasis(line: &str, start: usize, delim: u8) -> Option<u
     None
 }
 
+/// Checks whether any two consecutive lines both contain `marker` (necessary condition for an empty fenced code block).
+///
+/// # Arguments
+///
+/// - `&str` - Formatted Markdown text.
+/// - `&str` - Fence delimiter token (`MD_FENCE_BACKTICK` or `MD_FENCE_TILDE`).
+///
+/// # Returns
+///
+/// - `bool` - `true` if two adjacent lines both contain `marker`.
+#[inline]
+fn has_adjacent_marker_lines(input: &str, marker: &str) -> bool {
+    let mut pos: usize = 0;
+    while let Some(rel) = input[pos..].find(marker) {
+        let after_marker: usize = pos + rel + marker.len();
+        let Some(nl_rel) = input[after_marker..].find(TEXT_LF) else {
+            return false;
+        };
+        let next_start: usize = after_marker + nl_rel + 1;
+        let next_end: usize = match input[next_start..].find(TEXT_LF) {
+            Some(next_nl) => next_start + next_nl,
+            None => input.len(),
+        };
+        if input[next_start..next_end].contains(marker) {
+            return true;
+        }
+        pos = if next_end < input.len() {
+            next_end + 1
+        } else {
+            return false;
+        };
+    }
+    false
+}
+
 /// Applies minimal fence-safe and inline-code-safe Prettier 3.7.4 Markdown parity normalizations on top of `tidy::markdown`.
 ///
 /// Returns the owned `input` buffer untouched with zero allocation whenever no line needs modification.
@@ -648,8 +738,11 @@ fn find_closing_triple_emphasis(line: &str, start: usize, delim: u8) -> Option<u
 ///
 /// - `String` - Prettier 3.7.4 aligned Markdown output.
 fn normalize_markdown_prettier_quirks(input: String) -> String {
-    if !input.contains('"') && !input.contains(MD_FENCE_BACKTICK) && !input.contains(MD_FENCE_TILDE)
-    {
+    let may_have_link_title: bool =
+        input.contains('"') && (input.contains("](") || input.contains("]:"));
+    let may_have_empty_fence: bool = has_adjacent_marker_lines(&input, MD_FENCE_BACKTICK)
+        || has_adjacent_marker_lines(&input, MD_FENCE_TILDE);
+    if !may_have_link_title && !may_have_empty_fence {
         return input;
     }
     let has_trailing_lf: bool = input.ends_with(TEXT_LF);

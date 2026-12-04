@@ -28,7 +28,7 @@ impl Default for Server {
     #[inline(always)]
     fn default() -> Self {
         Self(
-            arc_rwlock(ServerData::default()),
+            Arc::new(sync::RwLock::new(ServerData::default())),
             Arc::new(AtomicU64::new(0)),
         )
     }
@@ -111,20 +111,28 @@ impl Server {
     ///
     /// # Returns
     ///
-    /// - `RwLockReadGuard<'_, ServerData>` - The read guard for ServerData.
+    /// - `sync::RwLockReadGuard<'_, ServerData>` - The read guard for ServerData.
     #[inline(always)]
-    async fn read(&self) -> RwLockReadGuard<'_, ServerData> {
-        self.0.read().await
+    fn read_sync(&self) -> sync::RwLockReadGuard<'_, ServerData> {
+        self.0
+            .read()
+            .unwrap_or_else(|err: PoisonError<sync::RwLockReadGuard<'_, ServerData>>| {
+                err.into_inner()
+            })
     }
 
     /// Acquires a write lock on the inner server data.
     ///
     /// # Returns
     ///
-    /// - `RwLockWriteGuard<'_, ServerData>` - The write guard for ServerData.
+    /// - `sync::RwLockWriteGuard<'_, ServerData>` - The write guard for ServerData.
     #[inline(always)]
-    async fn write(&self) -> RwLockWriteGuard<'_, ServerData> {
-        self.0.write().await
+    fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ServerData> {
+        self.0
+            .write()
+            .unwrap_or_else(|err: PoisonError<sync::RwLockWriteGuard<'_, ServerData>>| {
+                err.into_inner()
+            })
     }
 
     /// Sets the server configuration.
@@ -137,7 +145,7 @@ impl Server {
     ///
     /// - `&Self` - Reference to self for method chaining.
     pub async fn server_config(&self, config: ServerConfig) -> &Self {
-        *self.write().await.get_mut_server_config() = config.get_data().await;
+        *self.write_sync().get_mut_server_config() = config.get_data().await;
         self.1.fetch_add(1, Ordering::Release);
         self
     }
@@ -151,8 +159,7 @@ impl Server {
     where
         H: ServerHook,
     {
-        self.write()
-            .await
+        self.write_sync()
             .get_mut_hook()
             .push(server_hook_factory::<H>());
         self.1.fetch_add(1, Ordering::Release);
@@ -168,8 +175,7 @@ impl Server {
     where
         H: ServerHook,
     {
-        self.write()
-            .await
+        self.write_sync()
             .get_mut_task_panic()
             .push(server_hook_factory::<H>());
         self.1.fetch_add(1, Ordering::Release);
@@ -181,9 +187,10 @@ impl Server {
     /// # Returns
     ///
     /// - `(u64, Arc<Vec<ServerHookHandler>>)` - Epoch version and shared hook list snapshot.
-    async fn capture_hook_snapshot(&self) -> (u64, Arc<Vec<ServerHookHandler>>) {
+    #[inline(always)]
+    fn capture_hook_snapshot(&self) -> (u64, Arc<Vec<ServerHookHandler>>) {
         let version: u64 = self.1.load(Ordering::Acquire);
-        let hooks: Vec<ServerHookHandler> = self.read().await.get_hook().clone();
+        let hooks: Vec<ServerHookHandler> = self.read_sync().get_hook().clone();
         (version, Arc::new(hooks))
     }
 
@@ -194,7 +201,7 @@ impl Server {
     /// - `Result<UdpSocket, ServerError>` - A `Result` containing the bound `UdpSocket` on success,
     ///   or a `ServerError` on failure.
     async fn create_udp_socket(&self) -> Result<UdpSocket, ServerError> {
-        let config: ServerConfigData = self.read().await.get_server_config().clone();
+        let config: ServerConfigData = self.read_sync().get_server_config().clone();
         let host: &String = config.get_host();
         let port: u16 = config.get_port();
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -247,13 +254,18 @@ impl Server {
         let server: Server = self.clone();
         let (wait_sender, wait_receiver) = channel(());
         let (shutdown_sender, mut shutdown_receiver) = channel(());
-        let buffer_size: usize = self.read().await.get_server_config().get_buffer_size();
+        let buffer_size: usize = self
+            .read_sync()
+            .get_server_config()
+            .get_buffer_size()
+            .min(UDP_MAX_DATAGRAM_BYTES);
         let (mut cached_version, mut hooks): (u64, Arc<Vec<ServerHookHandler>>) =
-            self.capture_hook_snapshot().await;
+            self.capture_hook_snapshot();
         let _: JoinHandle<()> = spawn(async move {
             let mut buf: Vec<u8> = vec![0u8; buffer_size];
             loop {
                 tokio::select! {
+                    biased;
                     recv_res = async {
                         let guard: RwLockReadGuard<'_, UdpSocket> = socket.get_read_lock().await;
                         guard.recv_from(&mut buf).await
@@ -263,7 +275,7 @@ impl Server {
                                 let current_version: u64 = server.1.load(Ordering::Acquire);
                                 if current_version != cached_version {
                                     let refreshed: (u64, Arc<Vec<ServerHookHandler>>) =
-                                        server.capture_hook_snapshot().await;
+                                        server.capture_hook_snapshot();
                                     cached_version = refreshed.0;
                                     hooks = refreshed.1;
                                 }
@@ -307,9 +319,9 @@ impl Server {
                 let _: Result<(), SendError<()>> = shutdown_sender_clone.send(());
             })
         });
-        let mut server_control_hook: ServerControlHook = ServerControlHook::default();
-        server_control_hook.set_shutdown_hook(shutdown_hook);
-        server_control_hook.set_wait_hook(wait_hook);
-        Ok(server_control_hook)
+        Ok(ServerControlHook {
+            wait_hook,
+            shutdown_hook,
+        })
     }
 }

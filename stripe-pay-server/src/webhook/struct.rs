@@ -21,10 +21,22 @@ pub struct WebhookEvent {
     pub(crate) signature: String,
 }
 
-/// Thread-local cache holding the precomputed `Hmac<Sha256>` key schedule for the active secret.
+/// Thread-local cache holding precomputed HMAC-SHA256 midstates and formatted timestamp prefix.
 pub(crate) struct WebhookHmacCache {
     /// Cached webhook signing secret bytes.
     pub(crate) secret: Vec<u8>,
-    /// Precomputed `Hmac<Sha256>` state ready to clone and stream messages.
-    pub(crate) mac: Option<Hmac<Sha256>>,
+    /// Precomputed SHA-256 state after compressing `key ^ 0x36`.
+    pub(crate) inner_state: [u32; 8],
+    /// Precomputed SHA-256 state after compressing `key ^ 0x5c`.
+    pub(crate) outer_state: [u32; 8],
+    /// Whether `inner_state` / `outer_state` are initialized for `secret`.
+    pub(crate) has_key: bool,
+    /// Last formatted Unix timestamp in seconds.
+    pub(crate) last_ts: i64,
+    /// Whether `ts_buf[ts_start..]` holds a valid formatted `"{last_ts}."` prefix.
+    pub(crate) has_ts: bool,
+    /// Cached formatted `"{last_ts}."` ASCII bytes.
+    pub(crate) ts_buf: [u8; TIMESTAMP_PREFIX_BUF_LEN],
+    /// Starting offset of the formatted prefix inside `ts_buf`.
+    pub(crate) ts_start: usize,
 }

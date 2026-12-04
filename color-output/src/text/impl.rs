@@ -47,8 +47,12 @@ impl<'a> Text<'a> {
     /// - `Cow<'a, str>` - An owned copy of the formatted string.
     #[inline(always)]
     pub fn get_display_str_cow(&self) -> Cow<'a, str> {
-        let mut colored_text: String = String::with_capacity(self.get_text().len() + 48);
-        self.write_display_str(&mut colored_text);
-        Cow::Owned(colored_text)
+        Cow::Owned(write_styled_segment_owned(
+            self.get_text(),
+            self.get_color(),
+            self.get_bg_color(),
+            self.get_bold(),
+            self.get_endl(),
+        ))
     }
 }

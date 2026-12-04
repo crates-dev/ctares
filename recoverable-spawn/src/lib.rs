@@ -14,10 +14,13 @@ use std::{
     any::Any,
     borrow::Cow,
     future::Future,
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind, resume_unwind, set_hook},
     pin::Pin,
-    sync::{Arc, Once},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 

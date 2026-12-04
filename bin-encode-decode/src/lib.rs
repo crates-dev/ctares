@@ -9,4 +9,8 @@ mod encode;
 
 pub use {common::*, decode::*, encode::*};
 
-use std::{fmt, ptr::copy_nonoverlapping};
+use std::{
+    cell::{RefCell, RefMut},
+    fmt,
+    ptr::copy_nonoverlapping,
+};

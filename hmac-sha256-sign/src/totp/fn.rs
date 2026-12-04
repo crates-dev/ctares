@@ -1,5 +1,27 @@
 use super::*;
 
+/// Computes an RFC 4226 HOTP-SHA256 code using a precomputed [`HmacSha256Key`].
+///
+/// # Arguments
+///
+/// - `&HmacSha256Key` - Precomputed HMAC-SHA256 key.
+/// - `u64` - 64-bit moving counter value.
+/// - `u32` - Modulo divisor (`10^digits`).
+///
+/// # Returns
+///
+/// - `u32` - Truncated one-time numeric passcode.
+#[inline(always)]
+fn hotp_sha256_with_key(key: &HmacSha256Key, counter: u64, modulo: u32) -> u32 {
+    let mac: [u8; SHA256_DIGEST_LEN] = key.sign(&counter.to_be_bytes());
+    let offset: usize = (mac[SHA256_DIGEST_LEN - 1] & 0x0f) as usize;
+    let bin_code: u32 = (u32::from(mac[offset] & 0x7f) << 24)
+        | (u32::from(mac[offset + 1]) << 16)
+        | (u32::from(mac[offset + 2]) << 8)
+        | u32::from(mac[offset + 3]);
+    bin_code % modulo
+}
+
 /// Computes an RFC 4226 HOTP-SHA256 one-time code for `counter` with `digits` (`6..=9`).
 ///
 /// # Arguments
@@ -13,14 +35,9 @@ use super::*;
 /// - `u32` - Truncated one-time numeric passcode.
 pub fn hotp_sha256(secret: &[u8], counter: u64, digits: u32) -> u32 {
     let clamped_digits: u32 = digits.clamp(6, 9);
-    let mac: [u8; SHA256_DIGEST_LEN] = hmac_sha256(secret, &counter.to_be_bytes());
-    let offset: usize = (mac[SHA256_DIGEST_LEN - 1] & 0x0f) as usize;
-    let bin_code: u32 = (u32::from(mac[offset] & 0x7f) << 24)
-        | (u32::from(mac[offset + 1]) << 16)
-        | (u32::from(mac[offset + 2]) << 8)
-        | u32::from(mac[offset + 3]);
-    let modulo: u32 = 10u32.pow(clamped_digits);
-    bin_code % modulo
+    let modulo: u32 = TOTP_MODULOS[(clamped_digits - 6) as usize];
+    let key: HmacSha256Key = HmacSha256Key::new(secret);
+    hotp_sha256_with_key(&key, counter, modulo)
 }
 
 /// Computes an RFC 6238 TOTP-SHA256 one-time code at `unix_secs` with `period_secs` and `digits`.
@@ -62,12 +79,15 @@ pub fn verify_totp_sha256(
     digits: u32,
     skew_steps: u64,
 ) -> bool {
+    let clamped_digits: u32 = digits.clamp(6, 9);
+    let modulo: u32 = TOTP_MODULOS[(clamped_digits - 6) as usize];
+    let key: HmacSha256Key = HmacSha256Key::new(secret);
     let center: u64 = unix_secs / period_secs.max(1);
     let start: u64 = center.saturating_sub(skew_steps);
     let end: u64 = center.saturating_add(skew_steps);
     let mut matched: u32 = 0;
     for step in start..=end {
-        let expected: u32 = hotp_sha256(secret, step, digits);
+        let expected: u32 = hotp_sha256_with_key(&key, step, modulo);
         if expected == code {
             matched |= 1;
         }

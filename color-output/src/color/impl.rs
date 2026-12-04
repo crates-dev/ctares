@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`Color`].
 impl Color {
     /// Returns the static ANSI SGR parameter slice for this color without allocation.
     ///
@@ -39,6 +40,7 @@ impl Color {
     }
 }
 
+/// Implements [`ColorDisplay`] for [`Color`].
 impl ColorDisplay for Color {
     /// Gets the ANSI escape sequence of this color for the requested display kind.
     ///
@@ -55,6 +57,7 @@ impl ColorDisplay for Color {
     }
 }
 
+/// Formatting / debug-printing for [`Color`].
 impl Display for Color {
     /// Formats this color as its foreground ANSI escape sequence.
     ///
@@ -71,6 +74,7 @@ impl Display for Color {
     }
 }
 
+/// Formatting / debug-printing for [`ColorType`].
 impl Display for ColorType {
     /// Formats this color type as its foreground ANSI escape sequence.
     ///
@@ -120,6 +124,7 @@ impl Display for ColorType {
     }
 }
 
+/// Implements [`ColorDisplay`] for [`ColorType`].
 impl ColorDisplay for ColorType {
     /// Gets the ANSI escape sequence of this color type for the requested display kind.
     ///
@@ -146,6 +151,7 @@ impl ColorDisplay for ColorType {
     }
 }
 
+/// Default construction for [`ColorType`].
 impl Default for ColorType {
     /// Creates the default color type, which renders no escape sequence.
     ///
@@ -158,7 +164,25 @@ impl Default for ColorType {
     }
 }
 
+/// Inherent implementation of [`ColorContrast`].
 impl ColorContrast {
+    /// Checks whether two relative luminance values meet the 4.5:1 WCAG contrast threshold.
+    ///
+    /// # Arguments
+    ///
+    /// - `f64` - Relative luminance of the first color.
+    /// - `f64` - Relative luminance of the second color.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when contrast ratio is at least `4.5`.
+    #[inline(always)]
+    fn has_min_contrast_luminance(lum1: f64, lum2: f64) -> bool {
+        let lighter: f64 = lum1.max(lum2);
+        let darker: f64 = lum1.min(lum2);
+        (lighter + 0.05) >= 4.5 * (darker + 0.05)
+    }
+
     /// Computes contrast ratio directly from two pre-calculated luminance values.
     ///
     /// # Arguments
@@ -197,7 +221,7 @@ impl ColorContrast {
         let new_g: u8 = ((g as f64 * scale_factor) as u8).min(80);
         let new_b: u8 = ((b as f64 * scale_factor) as u8).min(80);
         let new_lum: f64 = Self::calculate_luminance(new_r, new_g, new_b);
-        if Self::contrast_ratio_from_luminance(new_lum, bg_lum) >= 4.5 {
+        if Self::has_min_contrast_luminance(new_lum, bg_lum) {
             ColorType::Rgb(new_r, new_g, new_b)
         } else {
             ColorType::Rgb(0, 0, 0)
@@ -222,7 +246,7 @@ impl ColorContrast {
         let new_g: u8 = ((g as f64 * scale_factor) as u8).max(200);
         let new_b: u8 = ((b as f64 * scale_factor) as u8).max(200);
         let new_lum: f64 = Self::calculate_luminance(new_r, new_g, new_b);
-        if Self::contrast_ratio_from_luminance(new_lum, bg_lum) >= 4.5 {
+        if Self::has_min_contrast_luminance(new_lum, bg_lum) {
             ColorType::Rgb(new_r, new_g, new_b)
         } else {
             ColorType::Rgb(255, 255, 255)
@@ -335,7 +359,7 @@ impl ColorContrast {
         let bg_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(bg_color);
         let text_lum: f64 = Self::calculate_luminance(text_rgb.0, text_rgb.1, text_rgb.2);
         let bg_lum: f64 = Self::calculate_luminance(bg_rgb.0, bg_rgb.1, bg_rgb.2);
-        if Self::contrast_ratio_from_luminance(text_lum, bg_lum) >= 4.5 {
+        if Self::has_min_contrast_luminance(text_lum, bg_lum) {
             return *text_color;
         }
         if bg_lum > 0.5 {

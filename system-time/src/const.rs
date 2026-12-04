@@ -64,16 +64,16 @@ pub(crate) const HINNANT_EPOCH_OFFSET: u64 = 719_468;
 pub(crate) const DAYS_PER_ERA: u64 = 146_097;
 
 /// Days in a 400-year Gregorian calendar era minus one.
-pub(crate) const DAYS_PER_ERA_MINUS_1: u64 = 146_096;
+pub(crate) const DAYS_PER_ERA_MINUS_1: u32 = 146_096;
 
 /// Days in a 4-year cycle including one leap day.
-pub(crate) const DAYS_PER_4_YEARS: u64 = 1_460;
+pub(crate) const DAYS_PER_4_YEARS: u32 = 1_460;
 
 /// Days in a 100-year cycle excluding the century leap day.
-pub(crate) const DAYS_PER_100_YEARS: u64 = 36_524;
+pub(crate) const DAYS_PER_100_YEARS: u32 = 36_524;
 
 /// Days in a standard non-leap year.
-pub(crate) const DAYS_PER_YEAR: u64 = 365;
+pub(crate) const DAYS_PER_YEAR: u32 = 365;
 
 /// Years in one Gregorian calendar era.
 pub(crate) const YEARS_PER_ERA: u64 = 400;
@@ -188,3 +188,9 @@ pub(crate) const LANG_VI_VN_PREFIX: &[u8; 5] = b"vi_VN";
 
 /// POSIX locale prefix of the Chinese (China) locale.
 pub(crate) const LANG_ZH_CN_PREFIX: &[u8; 5] = b"zh_CN";
+
+/// Precomputed UTC offsets in seconds indexed by `Lang` discriminant.
+pub(crate) const LANG_OFFSETS: [u64; 17] = [
+    0, 28_800, 3_600, 3_600, 3_600, 3_600, 32_400, 32_400, 3_600, 10_800, 10_800, 19_800, 25_200,
+    25_200, 3_600, 3_600, 3_600,
+];

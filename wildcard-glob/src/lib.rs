@@ -9,4 +9,10 @@ mod set;
 
 pub use {error::*, pattern::*, set::*};
 
-use std::{collections::HashSet, error::Error, fmt, str::FromStr};
+use std::{
+    collections::HashSet,
+    error::Error,
+    fmt,
+    hash::{BuildHasher, Hasher},
+    str::FromStr,
+};

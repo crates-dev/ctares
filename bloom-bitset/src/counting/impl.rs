@@ -53,12 +53,9 @@ impl CountingBloomFilter {
     #[inline(always)]
     fn get_counter(&self, slot: usize) -> u8 {
         let Self { nibbles, .. } = self;
-        let byte: u8 = nibbles[slot >> 1];
-        if (slot & 1) == 0 {
-            byte & MAX_NIBBLE
-        } else {
-            byte >> 4
-        }
+        let byte: u8 = unsafe { *nibbles.get_unchecked(slot >> 1) };
+        let shift: u32 = ((slot & 1) as u32) << 2;
+        (byte >> shift) & MAX_NIBBLE
     }
 
     /// Writes a 4-bit counter `val` (`0..=15`) into `slot`.
@@ -70,13 +67,9 @@ impl CountingBloomFilter {
     #[inline(always)]
     fn set_counter(&mut self, slot: usize, val: u8) {
         let Self { nibbles, .. } = self;
-        let clamped: u8 = val & MAX_NIBBLE;
-        let byte: &mut u8 = &mut nibbles[slot >> 1];
-        if (slot & 1) == 0 {
-            *byte = (*byte & 0xf0) | clamped;
-        } else {
-            *byte = (*byte & MAX_NIBBLE) | (clamped << 4);
-        }
+        let shift: u32 = ((slot & 1) as u32) << 2;
+        let byte: &mut u8 = unsafe { nibbles.get_unchecked_mut(slot >> 1) };
+        *byte = (*byte & !(MAX_NIBBLE << shift)) | ((val & MAX_NIBBLE) << shift);
     }
 
     /// Inserts `item`, saturating any counter that reaches `15` to prevent overflow wrap.
@@ -84,16 +77,19 @@ impl CountingBloomFilter {
     /// # Arguments
     ///
     /// - `&[u8]` - Element bytes to insert.
+    #[inline]
     pub fn insert(&mut self, item: &[u8]) {
         let (h1, h2): (u64, u64) = hash_pair(item);
-        let slots: usize = self.slot_len();
+        let slots: u128 = self.slot_len() as u128;
         let k: u32 = self.hash_count();
-        for i in 0..k {
-            let idx: usize = (h1.wrapping_add(u64::from(i).wrapping_mul(h2)) as usize) % slots;
+        let mut probe: u64 = h1;
+        for _ in 0..k {
+            let idx: usize = (((probe as u128).wrapping_mul(slots)) >> 64) as usize;
             let cur: u8 = self.get_counter(idx);
             if cur < MAX_NIBBLE {
                 self.set_counter(idx, cur + 1);
             }
+            probe = probe.wrapping_add(h2);
         }
     }
 
@@ -108,19 +104,31 @@ impl CountingBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `true` if the item appeared present and counters were decremented.
+    #[inline]
     pub fn remove(&mut self, item: &[u8]) -> bool {
-        if !self.contains(item) {
-            return false;
-        }
         let (h1, h2): (u64, u64) = hash_pair(item);
-        let slots: usize = self.slot_len();
-        let k: u32 = self.hash_count();
-        for i in 0..k {
-            let idx: usize = (h1.wrapping_add(u64::from(i).wrapping_mul(h2)) as usize) % slots;
+        let slots: u128 = self.slot_len() as u128;
+        let k: usize = self.hash_count() as usize;
+        let mut cached_slots: [usize; 16] = [0usize; 16];
+        let mut probe: u64 = h1;
+        let mut i: usize = 0;
+        while i < k {
+            let idx: usize = (((probe as u128).wrapping_mul(slots)) >> 64) as usize;
+            if self.get_counter(idx) == 0 {
+                return false;
+            }
+            cached_slots[i] = idx;
+            probe = probe.wrapping_add(h2);
+            i += 1;
+        }
+        let mut j: usize = 0;
+        while j < k {
+            let idx: usize = cached_slots[j];
             let cur: u8 = self.get_counter(idx);
             if cur > 0 && cur < MAX_NIBBLE {
                 self.set_counter(idx, cur - 1);
             }
+            j += 1;
         }
         true
     }
@@ -134,15 +142,18 @@ impl CountingBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `false` if definitely absent, `true` if probably present.
+    #[inline]
     pub fn contains(&self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
-        let slots: usize = self.slot_len();
+        let slots: u128 = self.slot_len() as u128;
         let k: u32 = self.hash_count();
-        for i in 0..k {
-            let idx: usize = (h1.wrapping_add(u64::from(i).wrapping_mul(h2)) as usize) % slots;
+        let mut probe: u64 = h1;
+        for _ in 0..k {
+            let idx: usize = (((probe as u128).wrapping_mul(slots)) >> 64) as usize;
             if self.get_counter(idx) == 0 {
                 return false;
             }
+            probe = probe.wrapping_add(h2);
         }
         true
     }

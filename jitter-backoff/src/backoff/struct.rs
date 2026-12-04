@@ -28,6 +28,6 @@ pub struct RetrySchedule {
     pub(crate) prev_delay_ms: u64,
     /// Local PRNG state for jitter sampling.
     pub(crate) rng_state: u64,
-    /// Operation start instant for total timeout enforcement.
-    pub(crate) started_at: Instant,
+    /// Operation start instant for total timeout enforcement (only captured when bounded).
+    pub(crate) started_at: Option<Instant>,
 }

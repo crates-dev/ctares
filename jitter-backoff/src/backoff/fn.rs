@@ -35,5 +35,5 @@ pub(crate) fn rand_inclusive(entropy: u64, max_inclusive: u64) -> u64 {
     if max_inclusive == u64::MAX {
         return entropy;
     }
-    entropy % (max_inclusive + 1)
+    ((u128::from(entropy) * u128::from(max_inclusive + 1)) >> 64) as u64
 }

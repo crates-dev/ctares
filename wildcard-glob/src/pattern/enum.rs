@@ -1,5 +1,7 @@
-/// One compiled token inside a single brace-expanded glob branch.
-#[derive(Clone, Debug, Eq, PartialEq)]
+use super::*;
+
+/// Compact 8-byte compiled token inside a single brace-expanded glob branch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GlobToken {
     /// Exact literal character.
     Literal(char),
@@ -9,13 +11,8 @@ pub(crate) enum GlobToken {
     Star,
     /// Matches zero or more characters including path separators (`**`).
     DoubleStar,
-    /// Matches one character against a negated or positive range/literal set.
-    Class {
-        /// Whether the match result is inverted (`[!...]`).
-        negated: bool,
-        /// Inclusive character ranges `(start, end)`.
-        ranges: Vec<(char, char)>,
-    },
+    /// Index into the branch's side [`CharClass`] table.
+    Class(u16),
 }
 
 /// Fast-path classification for a single compiled glob branch.
@@ -27,6 +24,33 @@ pub(crate) enum CompiledBranch {
     Prefix(String),
     /// `**` (or `*` in non-path mode) followed by literal suffix.
     Suffix(String),
+    /// Literal prefix followed by single-segment `*` (no `/` in remaining tail).
+    StarPrefix(String),
+    /// Single-segment `*` followed by literal suffix (no `/` in leading head).
+    StarSuffix(String),
+    /// Literal prefix + single-segment `*` + literal suffix (no `/` in middle).
+    PrefixStarSuffix {
+        /// Leading literal prefix.
+        prefix: String,
+        /// Trailing literal suffix.
+        suffix: String,
+    },
+    /// Literal prefix + `**` + literal suffix.
+    PrefixDoubleStarSuffix {
+        /// Leading literal prefix.
+        prefix: String,
+        /// Trailing literal suffix.
+        suffix: String,
+    },
+    /// `**` + literal + `**` substring search.
+    Contains(String),
+    /// `**/*<suffix>` where `<suffix>` contains no `/` (must end with suffix and have `/` before it).
+    DoubleStarSlashStarSuffix(String),
     /// General token sequence evaluated in linear/iterative time.
-    Tokens(Vec<GlobToken>),
+    Tokens {
+        /// Compact token array.
+        tokens: Vec<GlobToken>,
+        /// Side table of compiled character classes referenced by `GlobToken::Class`.
+        classes: Vec<CharClass>,
+    },
 }

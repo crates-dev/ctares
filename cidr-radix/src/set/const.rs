@@ -5,7 +5,7 @@ pub(crate) const RADIX_BUCKET_COUNT: usize = 256;
 pub(crate) const BUCKET_EMPTY: u64 = 0;
 
 /// Packed bucket sentinel indicating the entire bucket is covered.
-pub(crate) const BUCKET_FULL: u64 = u64::MAX;
+pub(crate) const BUCKET_FULL: u64 = 1u64 << 61;
 
 /// Tag bit indicating an inline single IPv4 range packed directly in the bucket word.
 pub(crate) const BUCKET_INLINE_FLAG: u64 = 1u64 << 63;

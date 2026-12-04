@@ -28,7 +28,7 @@ impl Default for ServerConfig {
     /// - `Self` - A new instance wrapping default ServerConfigData.
     #[inline(always)]
     fn default() -> Self {
-        Self(arc_rwlock(ServerConfigData::default()))
+        Self(Arc::new(sync::RwLock::new(ServerConfigData::default())))
     }
 }
 
@@ -79,7 +79,7 @@ impl From<ServerConfigData> for ServerConfig {
     /// - `ServerConfig` - A `ServerConfig` instance.
     #[inline(always)]
     fn from(data: ServerConfigData) -> Self {
-        Self(arc_rwlock(data))
+        Self(Arc::new(sync::RwLock::new(data)))
     }
 }
 
@@ -98,18 +98,24 @@ impl ServerConfig {
     ///
     /// # Returns
     ///
-    /// - `RwLockReadGuard<'_, ServerConfigData>` - A read guard for the inner configuration.
-    async fn read(&self) -> RwLockReadGuard<'_, ServerConfigData> {
-        self.0.read().await
+    /// - `sync::RwLockReadGuard<'_, ServerConfigData>` - A read guard for the inner configuration.
+    #[inline(always)]
+    fn read_sync(&self) -> sync::RwLockReadGuard<'_, ServerConfigData> {
+        self.0.read().unwrap_or_else(
+            |err: PoisonError<sync::RwLockReadGuard<'_, ServerConfigData>>| err.into_inner(),
+        )
     }
 
     /// Acquires a write lock on the server configuration.
     ///
     /// # Returns
     ///
-    /// - `RwLockWriteGuard<'_, ServerConfigData>` - A write guard for the inner configuration.
-    async fn write(&self) -> RwLockWriteGuard<'_, ServerConfigData> {
-        self.0.write().await
+    /// - `sync::RwLockWriteGuard<'_, ServerConfigData>` - A write guard for the inner configuration.
+    #[inline(always)]
+    fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ServerConfigData> {
+        self.0.write().unwrap_or_else(
+            |err: PoisonError<sync::RwLockWriteGuard<'_, ServerConfigData>>| err.into_inner(),
+        )
     }
 
     /// Retrieves a clone of the inner server configuration.
@@ -121,7 +127,7 @@ impl ServerConfig {
     ///
     /// - `ServerConfigData` - A `ServerConfigData` instance containing the current server configuration.
     pub async fn get_data(&self) -> ServerConfigData {
-        self.read().await.clone()
+        self.read_sync().clone()
     }
 
     /// Sets the host address for the server.
@@ -137,7 +143,7 @@ impl ServerConfig {
     where
         H: AsRef<str>,
     {
-        self.write().await.host = host.as_ref().to_owned();
+        self.write_sync().host = host.as_ref().to_owned();
         self
     }
 
@@ -151,7 +157,7 @@ impl ServerConfig {
     ///
     /// - `&Self` - A reference to `Self` for method chaining.
     pub async fn port(&self, port: u16) -> &Self {
-        self.write().await.port = port;
+        self.write_sync().port = port;
         self
     }
 
@@ -165,7 +171,7 @@ impl ServerConfig {
     ///
     /// - `&Self` - A reference to `Self` for method chaining.
     pub async fn buffer_size(&self, size: usize) -> &Self {
-        self.write().await.buffer_size = size;
+        self.write_sync().buffer_size = size;
         self
     }
 
@@ -179,7 +185,7 @@ impl ServerConfig {
     ///
     /// - `&Self` - A reference to `Self` for method chaining.
     pub async fn nodelay(&self, nodelay: bool) -> &Self {
-        self.write().await.nodelay = Some(nodelay);
+        self.write_sync().nodelay = Some(nodelay);
         self
     }
 
@@ -189,7 +195,8 @@ impl ServerConfig {
     ///
     /// - `&Self` - A reference to `Self` for method chaining.
     pub async fn enable_nodelay(&self) -> &Self {
-        self.nodelay(true).await
+        self.write_sync().nodelay = Some(true);
+        self
     }
 
     /// Disables the `TCP_NODELAY` option.
@@ -198,7 +205,8 @@ impl ServerConfig {
     ///
     /// - `&Self` - A reference to `Self` for method chaining.
     pub async fn disable_nodelay(&self) -> &Self {
-        self.nodelay(false).await
+        self.write_sync().nodelay = Some(false);
+        self
     }
 
     /// Sets the `IP_TTL` option.
@@ -211,7 +219,7 @@ impl ServerConfig {
     ///
     /// - `&Self` - A reference to `Self` for method chaining.
     pub async fn ttl(&self, ttl: u32) -> &Self {
-        self.write().await.ttl = Some(ttl);
+        self.write_sync().ttl = Some(ttl);
         self
     }
 }

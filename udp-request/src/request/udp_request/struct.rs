@@ -17,4 +17,9 @@ pub struct UdpRequest {
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
     pub(crate) socket: Option<UdpSocket>,
+    /// Pre-parsed literal socket address cached at build time to avoid per-connect IP parsing.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) resolved_addr: Option<SocketAddr>,
 }

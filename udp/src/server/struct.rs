@@ -46,7 +46,7 @@ pub(crate) struct ServerData {
 #[derive(Clone)]
 pub struct Server(
     /// Shared server configuration and hook storage.
-    pub(super) Arc<RwLock<ServerData>>,
+    pub(super) Arc<sync::RwLock<ServerData>>,
     /// Monotonic version counter bumped on configuration or hook updates.
     pub(super) Arc<AtomicU64>,
 );

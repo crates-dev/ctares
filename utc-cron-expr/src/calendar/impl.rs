@@ -18,8 +18,9 @@ impl UtcDateTime {
         let (year, month, day): (i32, u8, u8) = civil_from_days(days);
         let weekday: u8 = weekday_from_days(days);
         let hour: u8 = (sod / 3600) as u8;
-        let minute: u8 = ((sod % 3600) / 60) as u8;
-        let second: u8 = (sod % 60) as u8;
+        let rem: u32 = sod - (hour as u32) * 3600;
+        let minute: u8 = (rem / 60) as u8;
+        let second: u8 = (rem - (minute as u32) * 60) as u8;
         Self {
             year,
             month,
@@ -141,15 +142,55 @@ impl fmt::Display for UtcDateTime {
     ///
     /// - `fmt::Result` - Formatting result.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let year: i32 = self.get_year();
+        let month: u8 = self.get_month();
+        let day: u8 = self.get_day();
+        let hour: u8 = self.get_hour();
+        let minute: u8 = self.get_minute();
+        let second: u8 = self.get_second();
+        if (0..=9999).contains(&year)
+            && month <= 99
+            && day <= 99
+            && hour <= 99
+            && minute <= 99
+            && second <= 99
+        {
+            let y: usize = year as usize;
+            let yh: usize = (y / 100) * 2;
+            let yl: usize = (y % 100) * 2;
+            let mo: usize = (month as usize) * 2;
+            let da: usize = (day as usize) * 2;
+            let hr: usize = (hour as usize) * 2;
+            let mi: usize = (minute as usize) * 2;
+            let se: usize = (second as usize) * 2;
+            let buf: [u8; 20] = [
+                DIGIT_PAIRS[yh],
+                DIGIT_PAIRS[yh + 1],
+                DIGIT_PAIRS[yl],
+                DIGIT_PAIRS[yl + 1],
+                b'-',
+                DIGIT_PAIRS[mo],
+                DIGIT_PAIRS[mo + 1],
+                b'-',
+                DIGIT_PAIRS[da],
+                DIGIT_PAIRS[da + 1],
+                b'T',
+                DIGIT_PAIRS[hr],
+                DIGIT_PAIRS[hr + 1],
+                b':',
+                DIGIT_PAIRS[mi],
+                DIGIT_PAIRS[mi + 1],
+                b':',
+                DIGIT_PAIRS[se],
+                DIGIT_PAIRS[se + 1],
+                b'Z',
+            ];
+            let text: &str = unsafe { str::from_utf8_unchecked(&buf) };
+            return f.write_str(text);
+        }
         write!(
             f,
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            self.get_year(),
-            self.get_month(),
-            self.get_day(),
-            self.get_hour(),
-            self.get_minute(),
-            self.get_second(),
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z",
         )
     }
 }

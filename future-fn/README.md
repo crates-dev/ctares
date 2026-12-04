@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="future-fn logo" height="120">
+
 # future-fn
 
-**Move-Capturing Async Closure Macros**
+**Declarative `future_fn!` Macro for Owned-Capture Async Closures**
 
-[![crates.io](https://flat.badgen.net/crates/v/future-fn)](https://crates.io/crates/future-fn)
-[![docs.rs](https://img.shields.io/docsrs/future-fn?style=flat-square)](https://docs.rs/future-fn)
+[![Crates.io Version](https://flat.badgen.net/crates/v/future-fn)](https://crates.io/crates/future-fn)
+[![Docs.rs](https://img.shields.io/docsrs/future-fn?style=flat-square)](https://docs.rs/future-fn)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/future-fn/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/future-fn/latest/)
 
 </div>
 
@@ -17,40 +20,36 @@
 
 ## Overview
 
-Declarative macro collection simplifying async closure construction with owned state moved cleanly into generated futures.
+`future-fn` supplies the zero-dependency `future_fn!` macro for creating reusable closures that clone captured handles and return owned `async move` futures on each invocation.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `macro` — Async closure capture helpers eliminating manual `Arc::clone` and `Box::pin` boilerplate
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add future-fn
 ```
 
-```rust
-use future_fn::*;
+## Usage
 
-// Wrap owned state into reusable async closures without manual move scaffolding.
+```rust
+use std::sync::Arc;
+use future_fn::future_fn;
+
+async fn demo() {
+    let prefix = Arc::new(String::from("hello"));
+    let greet = future_fn!(prefix, |name: &str| {
+        format!("{prefix}, {name}")
+    });
+    assert_eq!(greet("ctares").await, "hello, ctares");
+}
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p future-fn --all-features --all-targets -- -D warnings
 cargo test -p future-fn --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

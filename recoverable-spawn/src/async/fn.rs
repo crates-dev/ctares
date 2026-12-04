@@ -26,7 +26,7 @@ async fn spawn_panic_join_error(payload: Box<dyn Any + Send>) -> Result<(), Join
 /// # Returns
 ///
 /// - `Result<(), JoinError>` - The spawn operation result.
-#[inline]
+#[inline(always)]
 pub async fn async_run_function<F>(func: F) -> Result<(), JoinError>
 where
     F: AsyncRecoverableFunction,

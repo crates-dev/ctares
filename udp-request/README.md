@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="udp-request logo" height="120">
+
 # udp-request
 
-**Raw Synchronous UDP Datagram Client**
+**Lightweight Synchronous Raw UDP Datagram Request Client**
 
-[![crates.io](https://flat.badgen.net/crates/v/udp-request)](https://crates.io/crates/udp-request)
-[![docs.rs](https://img.shields.io/docsrs/udp-request?style=flat-square)](https://docs.rs/udp-request)
+[![Crates.io Version](https://flat.badgen.net/crates/v/udp-request)](https://crates.io/crates/udp-request)
+[![Docs.rs](https://img.shields.io/docsrs/udp-request?style=flat-square)](https://docs.rs/udp-request)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/udp-request/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/udp-request/latest/)
 
 </div>
 
@@ -17,42 +20,35 @@
 
 ## Overview
 
-Simple, predictable UDP client over `std::net::UdpSocket` for sending datagrams and awaiting bounded responses.
+`udp-request` provides a synchronous connected-socket UDP client builder supporting reusable socket descriptors, configurable datagram buffers, and timeout controls.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `request` — UDP target addressing, timeout, and datagram payload builder
-- `response` — Received datagram buffer and peer address inspection
-- `common` — Shared socket configuration helpers
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add udp-request
 ```
 
-```rust
-use udp_request::*;
+## Usage
 
-// Send a raw UDP datagram with explicit read/write timeouts and inspect the reply.
+```rust
+use udp_request::RequestBuilder;
+
+let mut client = RequestBuilder::new()
+    .host("127.0.0.1")
+    .port(60000)
+    .buffer(4096)
+    .timeout(5000)
+    .build();
+let _result = client.send(b"hello udp");
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p udp-request --all-features --all-targets -- -D warnings
 cargo test -p udp-request --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

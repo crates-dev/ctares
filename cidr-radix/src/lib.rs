@@ -15,5 +15,5 @@ use std::{
     error::Error,
     fmt, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    str::FromStr,
+    str::{self, FromStr},
 };

@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="chunkify logo" height="120">
+
 # chunkify
 
-**Deterministic Byte & File Chunking**
+**Deterministic File Chunk Storage and Resumable Asynchronous Reassembly**
 
-[![crates.io](https://flat.badgen.net/crates/v/chunkify)](https://crates.io/crates/chunkify)
-[![docs.rs](https://img.shields.io/docsrs/chunkify?style=flat-square)](https://docs.rs/chunkify)
+[![Crates.io Version](https://flat.badgen.net/crates/v/chunkify)](https://crates.io/crates/chunkify)
+[![Docs.rs](https://img.shields.io/docsrs/chunkify?style=flat-square)](https://docs.rs/chunkify)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/chunkify/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/chunkify/latest/)
 
 </div>
 
@@ -17,42 +20,42 @@
 
 ## Overview
 
-High-throughput synchronous and Tokio-async chunking and resumable reassembly primitives backed by `DashMap` and `XxHash3_64`.
+`chunkify` implements resumable chunked upload tracking, per-chunk disk persistence, and buffered file reassembly for large binary transfers in Tokio services.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `struct` / `enum` / `trait` — Chunk descriptors, storage abstractions, and error enums
-- `impl` — Streaming split, integrity-hashed chunk storage, and ordered merge
-- `static` — Shared lock-free chunk registry helpers
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add chunkify
 ```
 
-```rust
-use chunkify::*;
+## Usage
 
-// Configure chunk size and split/reassemble payloads deterministically.
+```rust
+use chunkify::{ChunkStrategy, HandleStrategy};
+
+async fn upload_and_merge(dir: &str) {
+    let strategy = ChunkStrategy::new(
+        0,
+        dir,
+        "upload-1",
+        "artifact.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    strategy.save_chunk(b"part-0", 0).await.unwrap();
+    strategy.save_chunk(b"part-1", 1).await.unwrap();
+    strategy.merge_chunks().await.unwrap();
+}
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p chunkify --all-features --all-targets -- -D warnings
 cargo test -p chunkify --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

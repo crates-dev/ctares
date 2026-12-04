@@ -31,5 +31,5 @@ pub use lombok_macros::*;
 
 use std::{
     fmt::{self, Display, Formatter},
-    str::FromStr,
+    str::{self, FromStr},
 };

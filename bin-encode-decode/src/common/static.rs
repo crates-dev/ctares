@@ -1,0 +1,25 @@
+use super::*;
+
+thread_local! {
+    /// Thread-local 1-entry cache for 64-byte ASCII charset validation and decode LUT.
+    pub(crate) static ASCII_CHARSET_CACHE: RefCell<AsciiCharsetCache> = const {
+        RefCell::new(AsciiCharsetCache {
+            valid: false,
+            charset: [0u8; CHARSET_LEN],
+            decode_lut: [INVALID_DECODE_VAL; DECODE_LUT_LEN],
+        })
+    };
+
+    /// Thread-local 1-entry cache for Unicode charset encode/decode tables.
+    pub(crate) static UNICODE_CHARSET_CACHE: RefCell<UnicodeCharsetCache> = const {
+        RefCell::new(UnicodeCharsetCache {
+            raw: Vec::new(),
+            prefixes: [[0u8; 16]; 4],
+            prefix_lens: [0usize; 4],
+            utf8_bufs: [[0u8; 4]; CHARSET_LEN],
+            utf8_lens: [0u8; CHARSET_LEN],
+            max_bytes_per_in: 0,
+            decode_table: [(0u32, UNICODE_EMPTY_SLOT); UNICODE_HASH_SLOTS],
+        })
+    };
+}

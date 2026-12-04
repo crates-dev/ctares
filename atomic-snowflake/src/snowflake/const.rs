@@ -14,3 +14,14 @@ pub(crate) const TIMESTAMP_MASK: u64 = (1u64 << 41) - 1;
 pub(crate) const BASE62_ALPHABET: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 pub(crate) const BASE62_STACK_CAP: usize = 11;
+
+/// Base62 ASCII decoding table (`0xff` marks invalid bytes).
+pub(crate) const BASE62_DECODE: [u8; 256] = {
+    let mut table: [u8; 256] = [0xff; 256];
+    let mut i: usize = 0;
+    while i < 62 {
+        table[BASE62_ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};

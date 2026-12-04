@@ -16,6 +16,6 @@ use std::{
     error::Error,
     fmt, fs, io,
     path::Path,
-    str::{Chars, FromStr},
+    str::{self, FromStr},
     time::Duration,
 };

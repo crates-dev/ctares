@@ -55,37 +55,28 @@ pub fn __println_text(color: ColorType, bg_color: ColorType, text: &str) {
         fallback_tag = s;
         &fallback_tag
     };
-    let line_count: usize = text
-        .as_bytes()
-        .iter()
-        .filter(|&&byte: &&u8| byte == LINE_FEED_BYTE)
-        .count()
-        + 1;
-    let default_color: ColorType = ColorType::default();
-    let mut output_buf: String = String::with_capacity(text.len() + line_count * 96);
-    write_styled_segment(&mut output_buf, time_tag, &color, &bg_color, true, false);
-    let time_seg_len: usize = output_buf.len();
-    write_styled_segment(
-        &mut output_buf,
-        first_line,
-        &default_color,
-        &default_color,
-        true,
-        true,
-    );
-    for line in lines {
-        unsafe {
-            output_buf.as_mut_vec().extend_from_within(0..time_seg_len);
+    OUTPUT_SCRATCH.with(|cell: &RefCell<String>| {
+        let mut output_buf: RefMut<'_, String> = cell.borrow_mut();
+        output_buf.clear();
+        write_styled_segment(&mut output_buf, time_tag, &color, &bg_color, true, false);
+        let time_seg_len: usize = output_buf.len();
+        output_buf.push_str(DEFAULT_BOLD_PREFIX);
+        output_buf.push_str(first_line);
+        output_buf.push_str(SGR_RESET);
+        output_buf.push(LINE_FEED);
+        for line in lines {
+            unsafe {
+                output_buf.as_mut_vec().extend_from_within(0..time_seg_len);
+            }
+            output_buf.push_str(DEFAULT_BOLD_PREFIX);
+            output_buf.push_str(line);
+            output_buf.push_str(SGR_RESET);
+            output_buf.push(LINE_FEED);
         }
-        write_styled_segment(
-            &mut output_buf,
-            line,
-            &default_color,
-            &default_color,
-            true,
-            true,
-        );
-    }
-    print!("{output_buf}");
-    let _: io::Result<()> = stdout().flush();
+        write_stdout_bytes(output_buf.as_bytes());
+        if output_buf.capacity() > MAX_SCRATCH_CAPACITY {
+            output_buf.clear();
+            output_buf.shrink_to(256);
+        }
+    });
 }

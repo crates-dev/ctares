@@ -509,6 +509,30 @@ impl Ipv4Cidr {
         }
         Ok(prefix)
     }
+    /// Appends a decimal `u8` (`0..=255`) into `buf` at `*pos`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8; 18]` - Stack output buffer.
+    /// - `&mut usize` - Current write cursor.
+    /// - `u8` - Value to format.
+    #[inline(always)]
+    fn write_u8_dec(buf: &mut [u8; 18], pos: &mut usize, val: u8) {
+        if val >= 100 {
+            buf[*pos] = ASCII_ZERO + (val / 100);
+            let rem: u8 = val % 100;
+            buf[*pos + 1] = ASCII_ZERO + (rem / 10);
+            buf[*pos + 2] = ASCII_ZERO + (rem % 10);
+            *pos += 3;
+        } else if val >= 10 {
+            buf[*pos] = ASCII_ZERO + (val / 10);
+            buf[*pos + 1] = ASCII_ZERO + (val % 10);
+            *pos += 2;
+        } else {
+            buf[*pos] = ASCII_ZERO + val;
+            *pos += 1;
+        }
+    }
 }
 
 /// Parses an `Ipv4Cidr` from its standard string representation (`a.b.c.d/p`).
@@ -544,6 +568,23 @@ impl fmt::Display for Ipv4Cidr {
     /// - `fmt::Result` - Result of the formatting operation.
     #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", Ipv4Addr::from(self.network), self.prefix_len)
+        let mut buf: [u8; 18] = [0u8; 18];
+        let mut pos: usize = 0;
+        let octets: [u8; 4] = self.network.to_be_bytes();
+        Self::write_u8_dec(&mut buf, &mut pos, octets[0]);
+        buf[pos] = ASCII_DOT;
+        pos += 1;
+        Self::write_u8_dec(&mut buf, &mut pos, octets[1]);
+        buf[pos] = ASCII_DOT;
+        pos += 1;
+        Self::write_u8_dec(&mut buf, &mut pos, octets[2]);
+        buf[pos] = ASCII_DOT;
+        pos += 1;
+        Self::write_u8_dec(&mut buf, &mut pos, octets[3]);
+        buf[pos] = ASCII_SLASH;
+        pos += 1;
+        Self::write_u8_dec(&mut buf, &mut pos, self.prefix_len);
+        let text: &str = unsafe { str::from_utf8_unchecked(&buf[..pos]) };
+        f.write_str(text)
     }
 }

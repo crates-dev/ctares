@@ -38,6 +38,7 @@ impl fmt::Display for Lang {
     }
 }
 
+/// Inherent implementation of [`Lang`].
 impl Lang {
     /// Returns the UTC offset in seconds for the corresponding language.
     ///
@@ -49,25 +50,7 @@ impl Lang {
     /// - `u64` - The UTC offset in seconds.
     #[inline(always)]
     pub fn value(&self) -> u64 {
-        match self {
-            Lang::EnUsUtf8 => 0,
-            Lang::ZhCnUtf8 => 28800,
-            Lang::FrFrUtf8 => 3600,
-            Lang::DeDeUtf8 => 3600,
-            Lang::EsEsUtf8 => 3600,
-            Lang::ItItUtf8 => 3600,
-            Lang::JaJpUtf8 => 32400,
-            Lang::KoKrUtf8 => 32400,
-            Lang::PtPtUtf8 => 3600,
-            Lang::RuRuUtf8 => 10800,
-            Lang::ArSaUtf8 => 10800,
-            Lang::HiInUtf8 => 19800,
-            Lang::ThThUtf8 => 25200,
-            Lang::ViVnUtf8 => 25200,
-            Lang::NlNlUtf8 => 3600,
-            Lang::SvSeUtf8 => 3600,
-            Lang::FiFiUtf8 => 3600,
-        }
+        LANG_OFFSETS[*self as usize]
     }
 
     /// Parses a POSIX UTF-8 locale byte slice into a `Lang` variant without allocation.
@@ -104,6 +87,28 @@ impl Lang {
             LANG_SV_SE_PREFIX => Some(Lang::SvSeUtf8),
             LANG_FI_FI_PREFIX => Some(Lang::FiFiUtf8),
             _ => None,
+        }
+    }
+}
+
+/// Inherent implementation of [`TimeFormatCache`].
+impl TimeFormatCache {
+    /// Creates an unpopulated per-thread timestamp cache sentinel.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty timestamp format cache.
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            ymd_day: u64::MAX,
+            ymd: (0, 0, 0),
+            date_day: u64::MAX,
+            date_buf: [0u8; 10],
+            datetime_sec: u64::MAX,
+            datetime_buf: [0u8; 19],
+            gmt_sec: u64::MAX,
+            gmt_buf: [0u8; 29],
         }
     }
 }

@@ -119,13 +119,21 @@ impl FormField {
         let negative: bool = value < 0;
         let mut abs: u64 = value.unsigned_abs();
         let mut pos: usize = 20;
-        loop {
+        while abs >= 100 {
+            let rem: usize = (abs % 100) as usize * 2;
+            abs /= 100;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[rem];
+            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        }
+        if abs >= 10 {
+            let rem: usize = (abs as usize) * 2;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[rem];
+            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        } else {
             pos -= 1;
-            buf[pos] = ASCII_ZERO_BYTE + (abs % 10) as u8;
-            abs /= 10;
-            if abs == 0 {
-                break;
-            }
+            buf[pos] = ASCII_ZERO_BYTE + abs as u8;
         }
         if negative {
             pos -= 1;
@@ -147,13 +155,21 @@ impl FormField {
     #[inline(always)]
     pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
         let mut pos: usize = 20;
-        loop {
+        while value >= 100 {
+            let rem: usize = (value % 100) * 2;
+            value /= 100;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[rem];
+            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        }
+        if value >= 10 {
+            let rem: usize = value * 2;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[rem];
+            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        } else {
             pos -= 1;
-            buf[pos] = ASCII_ZERO_BYTE + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
+            buf[pos] = ASCII_ZERO_BYTE + value as u8;
         }
         &buf[pos..]
     }
@@ -297,17 +313,13 @@ impl FormParams {
     #[inline]
     pub fn set(&mut self, key: String, value: String) -> &mut Self {
         let fields: &mut Vec<FormField> = self.get_mut_fields();
-        let existing: Option<usize> = fields
-            .iter()
-            .position(|field: &FormField| *field.get_key() == key);
-        match existing {
-            Some(index) => {
-                fields[index] = FormField::new(key, value);
-            }
-            None => {
-                fields.push(FormField::new(key, value));
+        for field in fields.iter_mut() {
+            if *field.get_key() == key {
+                field.value = value;
+                return self;
             }
         }
+        fields.push(FormField::new(key, value));
         self
     }
 
@@ -377,22 +389,36 @@ impl FormParams {
         if count == 0 {
             return String::new();
         }
-        let mut total_len: usize = count.saturating_sub(1);
+        let mut raw_len: usize = count.saturating_sub(1);
         for field in fields {
-            let key_bytes: &[u8] = field.get_key().as_bytes();
-            let val_bytes: &[u8] = field.get_value().as_bytes();
-            total_len += key_bytes.len()
-                + FormField::encoded_extra_len(key_bytes)
-                + 1
-                + val_bytes.len()
-                + FormField::encoded_extra_len(val_bytes);
+            raw_len += field.get_key().len() + 1 + field.get_value().len();
         }
-        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        let mut out: Vec<u8> = Vec::with_capacity(raw_len + 24);
         if count == 1 {
             Self::write_encoded_field(&fields[0], &mut out);
             return unsafe { String::from_utf8_unchecked(out) };
         }
         if count <= STACK_SORT_LIMIT {
+            let mut already_sorted: bool = true;
+            let mut k: usize = 1;
+            while k < count {
+                if fields[k - 1].get_key().as_str() > fields[k].get_key().as_str() {
+                    already_sorted = false;
+                    break;
+                }
+                k += 1;
+            }
+            if already_sorted {
+                let mut out_idx: usize = 0;
+                while out_idx < count {
+                    if out_idx > 0 {
+                        out.push(FORM_PAIR_BYTE);
+                    }
+                    Self::write_encoded_field(&fields[out_idx], &mut out);
+                    out_idx += 1;
+                }
+                return unsafe { String::from_utf8_unchecked(out) };
+            }
             let mut order: [usize; STACK_SORT_LIMIT] = [0usize; STACK_SORT_LIMIT];
             let mut idx: usize = 0;
             while idx < count {

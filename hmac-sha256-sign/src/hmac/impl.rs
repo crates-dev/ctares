@@ -21,18 +21,43 @@ impl HmacSha256Key {
         }
         let mut ipad: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
         let mut opad: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
-        for i in 0..SHA256_BLOCK_LEN {
+        let mut i: usize = 0;
+        while i < SHA256_BLOCK_LEN {
             ipad[i] = block[i] ^ HMAC_IPAD_BYTE;
             opad[i] = block[i] ^ HMAC_OPAD_BYTE;
+            i += 1;
         }
-        let mut inner_midstate: Sha256 = Sha256::new();
-        inner_midstate.update(&ipad);
-        let mut outer_midstate: Sha256 = Sha256::new();
-        outer_midstate.update(&opad);
+        let mut inner_state: [u32; 8] = SHA256_INIT_STATE;
+        sha256_compress(&mut inner_state, &ipad);
+        let mut outer_state: [u32; 8] = SHA256_INIT_STATE;
+        sha256_compress(&mut outer_state, &opad);
         Self {
-            inner_midstate,
-            outer_midstate,
+            inner_state,
+            outer_state,
         }
+    }
+
+    /// Completes the outer HMAC-SHA256 block compression in a single 64-byte block.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32; 8]` - Precomputed outer midstate vector.
+    /// - `&[u8; SHA256_DIGEST_LEN]` - Inner 32-byte SHA-256 digest.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; SHA256_DIGEST_LEN]` - Final 32-byte HMAC-SHA256 authentication tag.
+    #[inline(always)]
+    fn finish_outer(
+        outer_state: &[u32; 8],
+        inner_digest: &[u8; SHA256_DIGEST_LEN],
+    ) -> [u8; SHA256_DIGEST_LEN] {
+        let mut outer_block: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+        outer_block[..SHA256_DIGEST_LEN].copy_from_slice(inner_digest);
+        outer_block[SHA256_DIGEST_LEN..SHA256_BLOCK_LEN].copy_from_slice(&SHA256_OUTER_PAD_TAIL);
+        let mut state: [u32; 8] = *outer_state;
+        sha256_compress(&mut state, &outer_block);
+        sha256_state_to_bytes(&state)
     }
 
     /// Computes the 32-byte HMAC-SHA256 authentication tag of `message`.
@@ -46,7 +71,13 @@ impl HmacSha256Key {
     /// - `[u8; SHA256_DIGEST_LEN]` - 32-byte authentication tag.
     #[inline]
     pub fn sign(&self, message: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
-        self.sign_parts(&[message])
+        let Self {
+            inner_state,
+            outer_state,
+        } = self;
+        let inner_digest: [u8; SHA256_DIGEST_LEN] =
+            sha256_oneshot_from_state(*inner_state, SHA256_BLOCK_LEN as u64, message);
+        Self::finish_outer(outer_state, &inner_digest)
     }
 
     /// Computes the 32-byte HMAC-SHA256 tag over multiple disjoint byte slices without concatenating.
@@ -61,17 +92,15 @@ impl HmacSha256Key {
     #[inline]
     pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; SHA256_DIGEST_LEN] {
         let Self {
-            inner_midstate,
-            outer_midstate,
+            inner_state,
+            outer_state,
         } = self;
-        let mut inner: Sha256 = inner_midstate.clone();
+        let mut inner: Sha256 = Sha256::from_midstate(*inner_state, SHA256_BLOCK_LEN as u64);
         for part in parts {
             inner.update(part);
         }
         let inner_digest: [u8; SHA256_DIGEST_LEN] = inner.finalize();
-        let mut outer: Sha256 = outer_midstate.clone();
-        outer.update(&inner_digest);
-        outer.finalize()
+        Self::finish_outer(outer_state, &inner_digest)
     }
 
     /// Verifies `expected_tag` against `message` in constant time.

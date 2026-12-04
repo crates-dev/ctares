@@ -12,6 +12,7 @@ impl Default for UdpRequest {
         Self {
             config: Config::default(),
             socket: None,
+            resolved_addr: None,
         }
     }
 }
@@ -25,9 +26,15 @@ impl Clone for UdpRequest {
     /// - `Self` - A cloned `UdpRequest` instance.
     #[inline(always)]
     fn clone(&self) -> Self {
+        let Self {
+            config,
+            resolved_addr,
+            ..
+        } = self;
         Self {
-            config: self.get_config().clone(),
+            config: config.clone(),
             socket: None,
+            resolved_addr: *resolved_addr,
         }
     }
 }
@@ -67,28 +74,38 @@ impl UdpRequest {
     /// # Arguments
     ///
     /// - `&Config` - Request configuration specifying host, port, and timeout.
+    /// - `Option<SocketAddr>` - Optional pre-parsed target socket address.
     ///
     /// # Returns
     ///
     /// - `Result<UdpSocket, RequestError>` - A `Result` containing the configured `UdpSocket` or a `RequestError`.
     #[inline]
-    fn create_connection_socket(config: &Config) -> Result<UdpSocket, RequestError> {
-        let port: u16 = config.port as u16;
-        let timeout: Duration = Duration::from_millis(config.timeout);
+    fn create_connection_socket(
+        config: &Config,
+        resolved_addr: Option<SocketAddr>,
+    ) -> Result<UdpSocket, RequestError> {
         let socket: UdpSocket = UdpSocket::bind(UDP_BIND_ADDR)
             .map_err(|_: io::Error| RequestError::UdpSocketCreateError)?;
-        if let Ok(ip) = config.host.parse::<IpAddr>() {
-            socket.connect(SocketAddr::new(ip, port))
+        if let Some(addr) = resolved_addr {
+            socket.connect(addr)
         } else {
-            socket.connect((config.host.as_str(), port))
+            let port: u16 = config.port as u16;
+            if let Ok(ip) = config.host.parse::<IpAddr>() {
+                socket.connect(SocketAddr::new(ip, port))
+            } else {
+                socket.connect((config.host.as_str(), port))
+            }
         }
         .map_err(|_: io::Error| RequestError::UdpSocketConnectError)?;
-        socket
-            .set_read_timeout(Some(timeout))
-            .map_err(|_: io::Error| RequestError::SetReadTimeoutError)?;
-        socket
-            .set_write_timeout(Some(timeout))
-            .map_err(|_: io::Error| RequestError::SetWriteTimeoutError)?;
+        if config.timeout != DEFAULT_TIMEOUT {
+            let timeout: Duration = Duration::from_millis(config.timeout);
+            socket
+                .set_read_timeout(Some(timeout))
+                .map_err(|_: io::Error| RequestError::SetReadTimeoutError)?;
+            socket
+                .set_write_timeout(Some(timeout))
+                .map_err(|_: io::Error| RequestError::SetWriteTimeoutError)?;
+        }
         Ok(socket)
     }
 }
@@ -108,25 +125,27 @@ impl RequestTrait for UdpRequest {
     /// - `Self::RequestResult` - The result of the request, containing either the response or an error.
     #[inline]
     fn send(&mut self, data: &[u8]) -> Self::RequestResult {
-        let cfg_buffer_size: usize = self.get_config().buffer_size;
-        if self.get_mut_socket().is_none() {
-            let new_socket: UdpSocket = Self::create_connection_socket(self.get_config())?;
-            let _: &mut Self = self.set_socket(Some(new_socket));
-        }
-        let send_res: io::Result<usize> = match self.get_mut_socket().as_ref() {
-            Some(socket) => socket.send(data),
-            None => return Err(RequestError::UdpSocketCreateError),
+        let Self {
+            config,
+            socket: socket_slot,
+            resolved_addr,
+        } = self;
+        let cfg_buffer_size: usize = config.buffer_size;
+        let socket: &UdpSocket = match socket_slot.as_ref() {
+            Some(existing) => existing,
+            None => {
+                let new_socket: UdpSocket = Self::create_connection_socket(config, *resolved_addr)?;
+                socket_slot.insert(new_socket)
+            }
         };
-        if let Err(err) = send_res {
-            let _: &mut Self = self.set_socket(None);
+        if let Err(err) = socket.send(data) {
+            *socket_slot = None;
             return Err(RequestError::SendResponseError(err.to_string()));
         }
-        let (response_bytes, recv_ok): (Vec<u8>, bool) = match self.get_mut_socket().as_ref() {
-            Some(socket) => Self::read_response_bytes(socket, cfg_buffer_size),
-            None => (Vec::new(), false),
-        };
+        let (response_bytes, recv_ok): (Vec<u8>, bool) =
+            Self::read_response_bytes(socket, cfg_buffer_size);
         if !recv_ok {
-            let _: &mut Self = self.set_socket(None);
+            *socket_slot = None;
         }
         Ok(Box::new(response_bytes))
     }

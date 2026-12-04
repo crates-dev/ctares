@@ -14,7 +14,8 @@ pub use sha2::{Digest, Sha256};
 pub use std::fmt::{self, Display, Formatter};
 pub use stripe_pay_core::*;
 
-use hex::{FromHexError, encode_to_slice};
+#[cfg(target_arch = "aarch64")]
+use std::arch::{aarch64::*, is_aarch64_feature_detected};
 use std::{
     cell::{RefCell, RefMut},
     env::var,

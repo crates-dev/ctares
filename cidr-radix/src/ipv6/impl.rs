@@ -443,37 +443,29 @@ impl Ipv6Cidr {
                 return Err(IpCidrError::InvalidIpAddress);
             }
         }
-        let raw: u128 = if compress_pos <= IPV6_GROUP_COUNT {
+        if compress_pos <= IPV6_GROUP_COUNT {
             if count >= IPV6_GROUP_COUNT {
                 return Err(IpCidrError::InvalidIpAddress);
             }
-            let mut acc: u128 = 0;
-            let mut i: usize = 0;
-            while i < compress_pos {
-                acc = (acc << 16) | (groups[i] as u128);
-                i += 1;
+            let zero_groups: usize = IPV6_GROUP_COUNT - count;
+            let mut i: usize = count;
+            while i > compress_pos {
+                i -= 1;
+                groups[i + zero_groups] = groups[i];
+                groups[i] = 0;
             }
-            if compress_pos > 0 {
-                acc <<= (IPV6_GROUP_COUNT - count) * 16;
-            }
-            while i < count {
-                acc = (acc << 16) | (groups[i] as u128);
-                i += 1;
-            }
-            acc
-        } else {
-            if count != IPV6_GROUP_COUNT {
-                return Err(IpCidrError::InvalidIpAddress);
-            }
-            ((groups[0] as u128) << 112)
-                | ((groups[1] as u128) << 96)
-                | ((groups[2] as u128) << 80)
-                | ((groups[3] as u128) << 64)
-                | ((groups[4] as u128) << 48)
-                | ((groups[5] as u128) << 32)
-                | ((groups[6] as u128) << 16)
-                | (groups[7] as u128)
-        };
+        } else if count != IPV6_GROUP_COUNT {
+            return Err(IpCidrError::InvalidIpAddress);
+        }
+        let hi: u64 = ((groups[0] as u64) << 48)
+            | ((groups[1] as u64) << 32)
+            | ((groups[2] as u64) << 16)
+            | (groups[3] as u64);
+        let lo: u64 = ((groups[4] as u64) << 48)
+            | ((groups[5] as u64) << 32)
+            | ((groups[6] as u64) << 16)
+            | (groups[7] as u64);
+        let raw: u128 = ((hi as u128) << 64) | (lo as u128);
         let prefix_len: u8 = if idx == len {
             if require_slash {
                 return Err(IpCidrError::InvalidSyntax);

@@ -3,8 +3,19 @@ use super::*;
 /// Installs the silent panic hook once per process to avoid repeated global lock contention.
 #[inline(always)]
 pub(crate) fn ensure_silent_panic_hook() {
+    if SILENT_PANIC_HOOK_READY.load(Ordering::Relaxed) {
+        return;
+    }
+    install_silent_panic_hook_slow();
+}
+
+/// Cold slow path performing one-time silent panic hook registration.
+#[cold]
+#[inline(never)]
+fn install_silent_panic_hook_slow() {
     SILENT_PANIC_HOOK.call_once(|| {
         set_hook(Box::new(|_: &PanicHookInfo<'_>| {}));
+        SILENT_PANIC_HOOK_READY.store(true, Ordering::Release);
     });
 }
 

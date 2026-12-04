@@ -97,7 +97,14 @@ impl RequestBuilder {
     /// - `BoxRequestTrait` - A boxed `RequestTrait` object that can be used to send the request.
     #[inline(always)]
     pub fn build(&mut self) -> BoxRequestTrait {
-        let udp_request: UdpRequest = take(self.get_mut_udp_request());
+        let mut udp_request: UdpRequest = take(self.get_mut_udp_request());
+        let port: u16 = udp_request.config.port as u16;
+        udp_request.resolved_addr = udp_request
+            .config
+            .host
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip: IpAddr| SocketAddr::new(ip, port));
         Box::new(udp_request)
     }
 }

@@ -34,7 +34,7 @@ fn build_instrument_attr(
     }
     if !attr.is_empty() {
         args.extend([TokenTree::Punct(Punct::new(COMMA_CHAR, Spacing::Alone))]);
-        args.extend(attr);
+        args.extend([attr]);
     }
     let attr_inner: TokenStream = TokenStream::from_iter([
         TokenTree::Punct(Punct::new(COLON_CHAR, Spacing::Joint)),
@@ -49,7 +49,7 @@ fn build_instrument_attr(
         TokenTree::Punct(Punct::new(HASH_CHAR, Spacing::Alone)),
         TokenTree::Group(Group::new(Delimiter::Bracket, attr_inner)),
     ]);
-    output.extend(item);
+    output.extend([item]);
     output
 }
 

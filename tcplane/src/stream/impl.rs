@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`ArcRwLockStream`].
 impl ArcRwLockStream {
     /// Creates a new `ArcRwLockStream` from an existing `Arc<RwLock<TcpStream>>`.
     ///
@@ -10,8 +11,9 @@ impl ArcRwLockStream {
     /// # Returns
     ///
     /// - `Self` - A new ArcRwLockStream instance.
+    #[inline(always)]
     pub fn from(arc_rw_lock_stream: Arc<RwLock<TcpStream>>) -> Self {
-        Self(arc_rw_lock_stream)
+        Self(arc_rw_lock_stream, None)
     }
 
     /// Creates a new `ArcRwLockStream` from a raw `TcpStream`.
@@ -23,8 +25,35 @@ impl ArcRwLockStream {
     /// # Returns
     ///
     /// - `Self` - A new ArcRwLockStream instance.
+    #[inline(always)]
     pub fn from_stream(stream: TcpStream) -> Self {
-        Self(Arc::new(RwLock::new(stream)))
+        let peer_addr: Option<SocketAddr> = stream.peer_addr().ok();
+        Self(Arc::new(RwLock::new(stream)), peer_addr)
+    }
+
+    /// Creates a new `ArcRwLockStream` with a pre-captured accept peer address.
+    ///
+    /// # Arguments
+    ///
+    /// - `TcpStream` - The TCP stream to wrap.
+    /// - `SocketAddr` - Peer socket address returned by `TcpListener::accept`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - A new ArcRwLockStream instance with cached peer address.
+    #[inline(always)]
+    pub(crate) fn from_stream_with_addr(stream: TcpStream, peer_addr: SocketAddr) -> Self {
+        Self(Arc::new(RwLock::new(stream)), Some(peer_addr))
+    }
+
+    /// Returns the cached peer address if already captured.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<SocketAddr>` - Cached peer address if available.
+    #[inline(always)]
+    pub(crate) fn cached_peer_addr(&self) -> Option<SocketAddr> {
+        self.1
     }
 
     /// Acquires a read lock on the inner TCP stream.
@@ -110,7 +139,11 @@ impl ArcRwLockStream {
     /// # Returns
     ///
     /// - `Option<SocketAddr>` - The peer address if available.
+    #[inline(always)]
     pub async fn try_get_peer_addr(&self) -> Option<SocketAddr> {
+        if let Some(addr) = self.1 {
+            return Some(addr);
+        }
         let stream: RwLockReadGuard<'_, TcpStream> = self.read().await;
         stream.peer_addr().ok()
     }

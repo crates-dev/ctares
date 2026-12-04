@@ -9,13 +9,15 @@ pub(crate) struct RingNode<N> {
     pub(crate) value: N,
 }
 
-/// Weighted Ketama virtual-node consistent hash ring with O(log V) binary search.
+/// Weighted Ketama virtual-node consistent hash ring with SoA cache-friendly binary search.
 #[derive(Clone, Debug)]
 pub struct ConsistentHashRing<N> {
     /// Virtual nodes per unit of weight.
     pub(crate) virtual_nodes: usize,
-    /// Physical nodes indexed by compact `usize`.
+    /// Physical nodes indexed by compact `u32`.
     pub(crate) nodes: Vec<RingNode<N>>,
-    /// Sorted `(point_hash, node_index)` ring entries.
-    pub(crate) ring: Vec<(u64, usize)>,
+    /// Sorted contiguous virtual-node hash points for L1-dense binary search.
+    pub(crate) ring_hashes: Vec<u64>,
+    /// Parallel compact `u32` physical node index for each virtual point.
+    pub(crate) ring_nodes: Vec<u32>,
 }

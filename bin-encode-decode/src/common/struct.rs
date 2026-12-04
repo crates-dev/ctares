@@ -1,3 +1,5 @@
+use super::*;
+
 /// Handles string encoding and decoding operations.
 ///
 /// Uses a custom character set for the encoding/decoding process.
@@ -9,3 +11,31 @@ pub struct Charset<'a>(
     /// Reference to the character set used for encoding/decoding.
     pub &'a str,
 );
+
+/// Cached exact-length 64-byte ASCII charset validation and decode lookup table.
+pub(crate) struct AsciiCharsetCache {
+    /// Whether `charset` and `decode_lut` hold a valid cached entry.
+    pub(crate) valid: bool,
+    /// Last validated 64-byte ASCII charset.
+    pub(crate) charset: [u8; CHARSET_LEN],
+    /// Precomputed 256-byte ASCII decode lookup table for `charset`.
+    pub(crate) decode_lut: [u8; DECODE_LUT_LEN],
+}
+
+/// Cached Unicode charset encode prefixes and open-addressed decode table.
+pub(crate) struct UnicodeCharsetCache {
+    /// Cached raw UTF-8 charset bytes for fast slice equality check.
+    pub(crate) raw: Vec<u8>,
+    /// Precomputed 4 prefixes (`c0 + c0 + table[0..4]`) for 2-copy encoding.
+    pub(crate) prefixes: [[u8; 16]; 4],
+    /// Byte lengths of the 4 precomputed prefixes.
+    pub(crate) prefix_lens: [usize; 4],
+    /// UTF-8 byte representations of all 64 charset symbols.
+    pub(crate) utf8_bufs: [[u8; 4]; CHARSET_LEN],
+    /// UTF-8 byte lengths of all 64 charset symbols.
+    pub(crate) utf8_lens: [u8; CHARSET_LEN],
+    /// Maximum encoded byte length per input byte (`c0_pair_len + 8`).
+    pub(crate) max_bytes_per_in: usize,
+    /// Open-addressed Unicode scalar-to-position decode table.
+    pub(crate) decode_table: [(u32, u32); UNICODE_HASH_SLOTS],
+}

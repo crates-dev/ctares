@@ -31,4 +31,4 @@ pub struct ContextData {
 /// This is a wrapper around `ContextData` that uses an `Arc<RwLock<>>` to allow
 /// for shared, mutable access across asynchronous tasks.
 #[derive(Clone)]
-pub struct Context(pub(super) Arc<RwLock<ContextData>>);
+pub struct Context(pub(super) Arc<sync::RwLock<ContextData>>);

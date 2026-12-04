@@ -103,28 +103,33 @@ impl ElementConfig {
         if !self.is_mountable() {
             return Err(ElementError::MissingClientSecret);
         }
-        let secret: &str = self.get_client_secret();
-        let locale: &str = self.effective_locale();
-        let capacity: usize = 1
-            + CLIENT_SECRET_FIELD.len()
-            + OPTIONS_COLON_QUOTE.len()
+        let secret: &[u8] = self.get_client_secret().as_bytes();
+        let locale: &[u8] = self.effective_locale().as_bytes();
+        let total: usize = OPTIONS_PREFIX.len()
             + secret.len()
-            + OPTIONS_QUOTE_COMMA.len()
-            + LOCALE_FIELD.len()
-            + OPTIONS_COLON_DOUBLE_QUOTE.len()
+            + OPTIONS_MID.len()
             + locale.len()
-            + OPTIONS_DOUBLE_QUOTE_CLOSE.len();
-        let mut out: String = String::with_capacity(capacity);
-        out.push(OPTIONS_OPEN_BRACE);
-        out.push_str(CLIENT_SECRET_FIELD);
-        out.push_str(OPTIONS_COLON_QUOTE);
-        out.push_str(secret);
-        out.push_str(OPTIONS_QUOTE_COMMA);
-        out.push_str(LOCALE_FIELD);
-        out.push_str(OPTIONS_COLON_DOUBLE_QUOTE);
-        out.push_str(locale);
-        out.push_str(OPTIONS_DOUBLE_QUOTE_CLOSE);
-        Ok(out)
+            + OPTIONS_SUFFIX.len();
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        let dst: *mut u8 = out.as_mut_ptr();
+        let mut offset: usize = 0;
+        unsafe {
+            copy_nonoverlapping(OPTIONS_PREFIX.as_ptr(), dst, OPTIONS_PREFIX.len());
+            offset += OPTIONS_PREFIX.len();
+            copy_nonoverlapping(secret.as_ptr(), dst.add(offset), secret.len());
+            offset += secret.len();
+            copy_nonoverlapping(OPTIONS_MID.as_ptr(), dst.add(offset), OPTIONS_MID.len());
+            offset += OPTIONS_MID.len();
+            copy_nonoverlapping(locale.as_ptr(), dst.add(offset), locale.len());
+            offset += locale.len();
+            copy_nonoverlapping(
+                OPTIONS_SUFFIX.as_ptr(),
+                dst.add(offset),
+                OPTIONS_SUFFIX.len(),
+            );
+            out.set_len(total);
+            Ok(String::from_utf8_unchecked(out))
+        }
     }
 
     /// Return whether the page has loaded the Stripe.js global.

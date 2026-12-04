@@ -2,7 +2,7 @@ use super::*;
 
 /// Inherent implementation of [`WebhookHmacCache`].
 impl WebhookHmacCache {
-    /// Creates an empty thread-local HMAC cache.
+    /// Creates an empty thread-local HMAC and timestamp cache.
     ///
     /// # Returns
     ///
@@ -11,51 +11,17 @@ impl WebhookHmacCache {
     pub(crate) fn new() -> Self {
         Self {
             secret: Vec::new(),
-            mac: None,
+            inner_state: SHA256_IV,
+            outer_state: SHA256_IV,
+            has_key: false,
+            last_ts: 0,
+            has_ts: false,
+            ts_buf: [0u8; TIMESTAMP_PREFIX_BUF_LEN],
+            ts_start: TIMESTAMP_PREFIX_BUF_LEN,
         }
     }
 
-    /// Returns a reference to the cached secret bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `&Vec<u8>` - Cached secret bytes.
-    #[inline(always)]
-    fn get_secret(&self) -> &Vec<u8> {
-        &self.secret
-    }
-
-    /// Returns a mutable reference to the cached secret bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Vec<u8>` - Mutable secret bytes.
-    #[inline(always)]
-    fn get_mut_secret(&mut self) -> &mut Vec<u8> {
-        &mut self.secret
-    }
-
-    /// Returns a reference to the cached HMAC state.
-    ///
-    /// # Returns
-    ///
-    /// - `&Option<Hmac<Sha256>>` - Cached HMAC state.
-    #[inline(always)]
-    fn get_mac(&self) -> &Option<Hmac<Sha256>> {
-        &self.mac
-    }
-
-    /// Replaces the cached HMAC state.
-    ///
-    /// # Arguments
-    ///
-    /// - `Option<Hmac<Sha256>>` - Precomputed HMAC state.
-    #[inline(always)]
-    fn set_mac(&mut self, mac: Option<Hmac<Sha256>>) {
-        self.mac = mac;
-    }
-
-    /// Returns a cloned precomputed `Hmac<Sha256>` initialized for `secret_bytes`.
+    /// Returns precomputed `(inner_state, outer_state)` for `secret_bytes`, caching across calls.
     ///
     /// # Arguments
     ///
@@ -63,22 +29,39 @@ impl WebhookHmacCache {
     ///
     /// # Returns
     ///
-    /// - `Result<Hmac<Sha256>, WebhookError>` - Initialized HMAC state or `EmptySecret`.
+    /// - `([u32; 8], [u32; 8])` - Cached HMAC-SHA256 midstates.
     #[inline(always)]
-    pub(crate) fn clone_mac(&mut self, secret_bytes: &[u8]) -> Result<Hmac<Sha256>, WebhookError> {
-        if let (Some(mac), true) = (self.get_mac(), self.get_secret().as_slice() == secret_bytes) {
-            return Ok(mac.clone());
+    pub(crate) fn get_or_init_states(&mut self, secret_bytes: &[u8]) -> ([u32; 8], [u32; 8]) {
+        if self.has_key && self.secret.as_slice() == secret_bytes {
+            return (self.inner_state, self.outer_state);
         }
-        let created: Hmac<Sha256> = match Hmac::<Sha256>::new_from_slice(secret_bytes) {
-            Ok(mac) => mac,
-            Err(_invalid_length) => return Err(WebhookError::EmptySecret),
-        };
-        let slot: &mut Vec<u8> = self.get_mut_secret();
-        slot.clear();
-        slot.extend_from_slice(secret_bytes);
-        let cloned: Hmac<Sha256> = created.clone();
-        self.set_mac(Some(created));
-        Ok(cloned)
+        let (inner, outer): ([u32; 8], [u32; 8]) = hmac_sha256_key_states(secret_bytes);
+        self.secret.clear();
+        self.secret.extend_from_slice(secret_bytes);
+        self.inner_state = inner;
+        self.outer_state = outer;
+        self.has_key = true;
+        (inner, outer)
+    }
+
+    /// Returns the cached `"{timestamp}."` ASCII prefix, reformatting only when `timestamp` changes.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Signed Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Formatted `"{timestamp}."` ASCII bytes.
+    #[inline(always)]
+    pub(crate) fn get_or_format_timestamp_prefix(&mut self, timestamp: i64) -> &[u8] {
+        if !self.has_ts || self.last_ts != timestamp {
+            let start: usize = WebhookEvent::format_timestamp_prefix(timestamp, &mut self.ts_buf);
+            self.last_ts = timestamp;
+            self.ts_start = start;
+            self.has_ts = true;
+        }
+        &self.ts_buf[self.ts_start..]
     }
 }
 
@@ -142,7 +125,7 @@ impl WebhookEvent {
         }
     }
 
-    /// Formats `"{timestamp}."` into a stack buffer without heap allocation.
+    /// Formats `"{timestamp}."` into a stack buffer without heap allocation and returns start index.
     ///
     /// # Arguments
     ///
@@ -151,29 +134,37 @@ impl WebhookEvent {
     ///
     /// # Returns
     ///
-    /// - `&[u8]` - Formatted ASCII slice ending with `.`.
+    /// - `usize` - Starting index of the formatted slice inside `buf`.
     #[inline(always)]
-    fn format_timestamp_prefix(timestamp: i64, buf: &mut [u8; TIMESTAMP_PREFIX_BUF_LEN]) -> &[u8] {
+    fn format_timestamp_prefix(timestamp: i64, buf: &mut [u8; TIMESTAMP_PREFIX_BUF_LEN]) -> usize {
         let mut pos: usize = TIMESTAMP_PREFIX_BUF_LEN - 1;
         buf[pos] = SIGNED_PAYLOAD_DOT;
         let negative: bool = timestamp < 0;
         let mut abs: u64 = timestamp.unsigned_abs();
-        loop {
+        while abs >= 100 {
+            let rem: usize = (abs % 100) as usize * 2;
+            abs /= 100;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[rem];
+            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        }
+        if abs >= 10 {
+            let rem: usize = (abs as usize) * 2;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[rem];
+            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        } else {
             pos -= 1;
-            buf[pos] = ASCII_ZERO + (abs % 10) as u8;
-            abs /= 10;
-            if abs == 0 {
-                break;
-            }
+            buf[pos] = ASCII_ZERO + abs as u8;
         }
         if negative {
             pos -= 1;
             buf[pos] = ASCII_MINUS;
         }
-        &buf[pos..]
+        pos
     }
 
-    /// Streams `"{timestamp}.{payload}"` through cached `Hmac<Sha256>` into a stack hex buffer.
+    /// Computes the 64-byte lowercase hex HMAC-SHA256 digest of `"{timestamp}.{payload}"`.
     ///
     /// # Arguments
     ///
@@ -193,19 +184,15 @@ impl WebhookEvent {
         if secret.is_empty() {
             return Err(WebhookError::EmptySecret);
         }
-        let mut mac: Hmac<Sha256> =
+        let digest: [u8; DIGEST_RAW_BYTES] =
             WEBHOOK_HMAC_CACHE.with(|cell: &RefCell<WebhookHmacCache>| {
                 let mut cache: RefMut<'_, WebhookHmacCache> = cell.borrow_mut();
-                cache.clone_mac(secret.as_bytes())
-            })?;
-        let mut ts_buf: [u8; TIMESTAMP_PREFIX_BUF_LEN] = [0u8; TIMESTAMP_PREFIX_BUF_LEN];
-        let ts_prefix: &[u8] = Self::format_timestamp_prefix(timestamp, &mut ts_buf);
-        mac.update(ts_prefix);
-        mac.update(payload.as_bytes());
-        let raw_digest: [u8; DIGEST_RAW_BYTES] = mac.finalize().into_bytes().into();
-        let mut hex_buf: [u8; DIGEST_HEX_CHARS] = [0u8; DIGEST_HEX_CHARS];
-        let _: Result<(), FromHexError> = encode_to_slice(raw_digest, &mut hex_buf);
-        Ok(hex_buf)
+                let (inner, outer): ([u32; 8], [u32; 8]) =
+                    cache.get_or_init_states(secret.as_bytes());
+                let ts_prefix: &[u8] = cache.get_or_format_timestamp_prefix(timestamp);
+                hmac_sha256_two_parts(inner, outer, ts_prefix, payload.as_bytes())
+            });
+        Ok(encode_hex_32(&digest))
     }
 
     /// Sign the payload the way Stripe does.
@@ -284,9 +271,16 @@ impl WebhookEvent {
         signature: &str,
         secret: &str,
     ) -> Result<(), WebhookError> {
+        if secret.is_empty() {
+            return Err(WebhookError::EmptySecret);
+        }
+        let sig_bytes: &[u8] = signature.as_bytes();
+        if sig_bytes.len() != DIGEST_HEX_CHARS {
+            return Err(WebhookError::SignatureMismatch);
+        }
         let expected: [u8; DIGEST_HEX_CHARS] =
             Self::compute_signature_hex_buf(timestamp, payload, secret)?;
-        if Self::constant_time_eq(&expected, signature.as_bytes()) {
+        if Self::constant_time_eq(&expected, sig_bytes) {
             return Ok(());
         }
         Err(WebhookError::SignatureMismatch)
@@ -348,7 +342,7 @@ impl WebhookEvent {
                 continue;
             };
             if key == TIMESTAMP_FIELD {
-                timestamp = value.parse::<i64>().ok();
+                timestamp = parse_i64_ascii(value.as_bytes());
             } else if key == SIGNATURE_SCHEME {
                 signature = Some(value);
             }
@@ -464,42 +458,20 @@ impl WebhookEvent {
         if left.len() != right.len() {
             return false;
         }
-        if left.len() == DIGEST_HEX_CHARS {
-            let mut diff_word: u64 = 0;
-            let mut word_idx: usize = 0;
-            while word_idx < DIGEST_HEX_WORDS {
-                let offset: usize = word_idx << 3;
-                let a: u64 = u64::from_ne_bytes([
-                    left[offset],
-                    left[offset + 1],
-                    left[offset + 2],
-                    left[offset + 3],
-                    left[offset + 4],
-                    left[offset + 5],
-                    left[offset + 6],
-                    left[offset + 7],
-                ]);
-                let b: u64 = u64::from_ne_bytes([
-                    right[offset],
-                    right[offset + 1],
-                    right[offset + 2],
-                    right[offset + 3],
-                    right[offset + 4],
-                    right[offset + 5],
-                    right[offset + 6],
-                    right[offset + 7],
-                ]);
-                diff_word |= a ^ b;
-                word_idx += 1;
-            }
-            return black_box(diff_word) == 0;
+        let (l_chunks, l_rem): (&[[u8; 8]], &[u8]) = left.as_chunks::<8>();
+        let (r_chunks, r_rem): (&[[u8; 8]], &[u8]) = right.as_chunks::<8>();
+        let mut diff_word: u64 = 0;
+        let mut idx: usize = 0;
+        while idx < l_chunks.len() {
+            diff_word |= u64::from_ne_bytes(l_chunks[idx]) ^ u64::from_ne_bytes(r_chunks[idx]);
+            idx += 1;
         }
-        let mut difference: u8 = 0;
-        let mut index: usize = 0;
-        while index < left.len() {
-            difference |= left[index] ^ right[index];
-            index += 1;
+        let mut rem_diff: u8 = 0;
+        let mut r_idx: usize = 0;
+        while r_idx < l_rem.len() {
+            rem_diff |= l_rem[r_idx] ^ r_rem[r_idx];
+            r_idx += 1;
         }
-        black_box(difference) == 0
+        black_box(diff_word | u64::from(rem_diff)) == 0
     }
 }
