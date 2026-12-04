@@ -118,14 +118,25 @@ impl EnvConfig {
     /// # Returns
     ///
     /// - `Option<&str>` - Borrowed value if present.
+    #[inline]
     pub fn get(&self, key: &str) -> Option<&str> {
         let Self { values, prefix } = self;
         if prefix.is_empty() {
-            values.get(key).map(String::as_str)
-        } else {
-            let full: String = format!("{prefix}{key}");
-            values.get(&full).map(String::as_str)
+            return values.get(key).map(String::as_str);
         }
+        let prefix_len: usize = prefix.len();
+        let total: usize = prefix_len + key.len();
+        if total <= 128 {
+            let mut stack_buf: [u8; 128] = [0u8; 128];
+            stack_buf[..prefix_len].copy_from_slice(prefix.as_bytes());
+            stack_buf[prefix_len..total].copy_from_slice(key.as_bytes());
+            let full: &str = unsafe { str::from_utf8_unchecked(&stack_buf[..total]) };
+            return values.get(full).map(String::as_str);
+        }
+        let mut full: String = String::with_capacity(total);
+        full.push_str(prefix);
+        full.push_str(key);
+        values.get(&full).map(String::as_str)
     }
 
     /// Returns a required non-empty string value or [`EnvError::MissingKey`].
@@ -184,6 +195,7 @@ impl EnvConfig {
     /// # Returns
     ///
     /// - `Result<T, EnvError>` - Parsed value, fallback, or parse error.
+    #[inline]
     pub fn parse_or<T>(&self, key: &str, default: T) -> Result<T, EnvError>
     where
         T: FromStr,
@@ -211,20 +223,33 @@ impl EnvConfig {
     /// # Returns
     ///
     /// - `Result<bool, EnvError>` - Parsed boolean or parse error.
+    #[inline]
     pub fn get_bool_or(&self, key: &str, default: bool) -> Result<bool, EnvError> {
         let Some(raw) = self.get(key) else {
             return Ok(default);
         };
-        let lower: String = raw.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "" => Ok(default),
-            TRUE_STR | "1" | "yes" | "on" => Ok(true),
-            FALSE_STR | "0" | "no" | "off" => Ok(false),
-            _ => Err(EnvError::ParseError {
-                key: key.to_owned(),
-                detail: ERR_INVALID_BOOL.to_owned(),
-            }),
+        let trimmed: &str = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(default);
         }
+        if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case(TRUE_STR)
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed.eq_ignore_ascii_case("on")
+        {
+            return Ok(true);
+        }
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case(FALSE_STR)
+            || trimmed.eq_ignore_ascii_case("no")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return Ok(false);
+        }
+        Err(EnvError::ParseError {
+            key: key.to_owned(),
+            detail: ERR_INVALID_BOOL.to_owned(),
+        })
     }
 
     /// Parses a human duration (`250ms`, `5s`, `2m`, `1h`, or bare milliseconds integer).
@@ -237,6 +262,7 @@ impl EnvConfig {
     /// # Returns
     ///
     /// - `Result<Duration, EnvError>` - Parsed duration or parse error.
+    #[inline]
     pub fn get_duration_or(&self, key: &str, default: Duration) -> Result<Duration, EnvError> {
         let Some(raw) = self.get(key) else {
             return Ok(default);

@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="compare_version logo" height="120">
+
 # compare_version
 
-**Semantic Version Comparison & Compatibility**
+**Zero-Dependency Semantic Version Parsing, Ordering & Range Matching**
 
-[![crates.io](https://flat.badgen.net/crates/v/compare_version)](https://crates.io/crates/compare_version)
-[![docs.rs](https://img.shields.io/docsrs/compare_version?style=flat-square)](https://docs.rs/compare_version)
+[![Crates.io Version](https://flat.badgen.net/crates/v/compare_version)](https://crates.io/crates/compare_version)
+[![Docs.rs](https://img.shields.io/docsrs/compare_version?style=flat-square)](https://docs.rs/compare_version)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/compare_version/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/compare_version/latest/)
 
 </div>
 
@@ -17,42 +20,33 @@
 
 ## Overview
 
-Parses, orders, and evaluates semantic versioning strings (`major.minor.patch`) for version compatibility checks across tooling and services.
+`compare_version` provides lightweight semantic version parsing, precedence ordering, and caret/tilde/comparator range evaluation with zero external runtime dependencies.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `struct` / `enum` — Parsed version segments and comparison result enums
-- `impl` — Ordering, parsing, and compatibility predicates
-- `const` — Separator and boundary constants
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add compare_version
 ```
 
-```rust
-use compare_version::*;
+## Usage
 
-// Parse and compare SemVer strings deterministically.
+```rust
+use std::cmp::Ordering;
+use compare_version::CompareVersion;
+
+let ord = CompareVersion::compare_version("1.2.3-alpha.1", "1.2.3-beta.2").unwrap();
+let ok = CompareVersion::matches_version_range("1.4.0", "^1.2.0").unwrap();
+assert_eq!(ord, Ordering::Less);
+assert!(ok);
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p compare_version --all-features --all-targets -- -D warnings
 cargo test -p compare_version --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

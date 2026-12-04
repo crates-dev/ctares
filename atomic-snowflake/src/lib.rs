@@ -15,7 +15,7 @@ pub(crate) use snowflake::{current_unix_ms, splitmix64};
 use std::{
     error::Error,
     fmt,
-    str::{FromStr, from_utf8},
+    str::{FromStr, from_utf8_unchecked},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };

@@ -69,6 +69,8 @@ pub(crate) struct ShardWriteGuard<'a, T> {
 pub(crate) struct KeyedShard<K> {
     /// Read-mostly partition map protected by asymmetric `ShardRwLock`.
     pub(crate) map: ShardRwLock<ShardMap<K>>,
+    /// Atomic live key count mirrored for O(1) empty-shard skipping during eviction and clear.
+    pub(crate) count: AtomicUsize,
 }
 
 /// 64-way cache-line-aligned sharded, bounded, lock-free-CAS keyed rate limiter.
@@ -84,6 +86,8 @@ pub struct KeyedRateLimiter<K> {
     pub(crate) max_entries: usize,
     /// Hard upper bound enforced per individual shard.
     pub(crate) per_shard_capacity: usize,
+    /// Atomic total live entry counter across all shards for O(1) `len` / `is_empty`.
+    pub(crate) total_len: AtomicUsize,
     /// Fixed array of 32 cache-line-isolated per-thread reader counters.
     pub(crate) reader_slots: Box<[ReaderSlot]>,
     /// Fixed array of 64 cache-line-aligned shards.

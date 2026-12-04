@@ -1,5 +1,18 @@
 use super::*;
 
+/// Compiled character class with O(1) 128-bit ASCII bitset and fallback non-ASCII ranges.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CharClass {
+    /// Pre-negated bitset for ASCII codes `0..=63`.
+    pub(crate) ascii_lo: u64,
+    /// Pre-negated bitset for ASCII codes `64..=127`.
+    pub(crate) ascii_hi: u64,
+    /// Whether non-ASCII match results are inverted (`[!...]`).
+    pub(crate) negated: bool,
+    /// Inclusive non-ASCII character ranges `(start, end)`.
+    pub(crate) non_ascii: Vec<(char, char)>,
+}
+
 /// A compiled wildcard/path glob matcher supporting `*`, `**`, `?`, `[...]`, and `{a,b}`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GlobPattern {

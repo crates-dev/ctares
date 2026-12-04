@@ -17,7 +17,24 @@ impl Encode {
     pub fn execute(charset: &str, encode_str: &str) -> Result<String, EncodeError> {
         if charset.is_ascii() {
             let table: &[u8] = charset.as_bytes();
-            if !Charset::validate_ascii_charset(table) {
+            let valid: bool = if table.len() == CHARSET_LEN {
+                ASCII_CHARSET_CACHE.with(|cell: &RefCell<AsciiCharsetCache>| {
+                    let mut cache: RefMut<'_, AsciiCharsetCache> = cell.borrow_mut();
+                    if cache.valid && cache.charset.as_slice() == table {
+                        return true;
+                    }
+                    let Some(lut) = Charset::build_ascii_decode_lut_exact(table) else {
+                        return false;
+                    };
+                    cache.charset.copy_from_slice(table);
+                    cache.decode_lut = lut;
+                    cache.valid = true;
+                    true
+                })
+            } else {
+                Charset::validate_ascii_charset(table)
+            };
+            if !valid {
                 return Err(EncodeError::CharsetError);
             }
             let input: &[u8] = encode_str.as_bytes();
@@ -25,58 +42,73 @@ impl Encode {
             let mut out: Vec<u8> = Vec::with_capacity(out_len);
             let table_ptr: *const u8 = table.as_ptr();
             let c0: u8 = unsafe { *table_ptr };
-            let ptr: *mut u8 = out.as_mut_ptr();
-            let mut offset: usize = 0;
-            for &byte in input {
+            let out_chunks: *mut [u8; 4] = out.as_mut_ptr().cast::<[u8; 4]>();
+            for (idx, &byte) in input.iter().enumerate() {
+                let b2: u8 = unsafe { *table_ptr.add((byte >> 6) as usize) };
+                let b3: u8 = unsafe { *table_ptr.add((byte & SIX_BIT_MASK) as usize) };
                 unsafe {
-                    *ptr.add(offset) = c0;
-                    *ptr.add(offset + 1) = c0;
-                    *ptr.add(offset + 2) = *table_ptr.add((byte >> 6) as usize);
-                    *ptr.add(offset + 3) = *table_ptr.add((byte & SIX_BIT_MASK) as usize);
+                    *out_chunks.add(idx) = [c0, c0, b2, b3];
                 }
-                offset += 4;
             }
             unsafe {
                 out.set_len(out_len);
                 return Ok(String::from_utf8_unchecked(out));
             }
         }
-        let table: [char; CHARSET_LEN] =
-            Charset::build_unicode_encode_table(charset).ok_or(EncodeError::CharsetError)?;
-        let mut utf8_bufs: [[u8; 4]; CHARSET_LEN] = [[0u8; 4]; CHARSET_LEN];
-        let mut utf8_lens: [u8; CHARSET_LEN] = [0u8; CHARSET_LEN];
-        let mut idx: usize = 0;
-        while idx < CHARSET_LEN {
-            let encoded: &str = table[idx].encode_utf8(&mut utf8_bufs[idx]);
-            utf8_lens[idx] = encoded.len() as u8;
-            idx += 1;
-        }
-        let c0_len: usize = utf8_lens[0] as usize;
-        let c0_pair_len: usize = c0_len * 2;
-        let mut c0_pair: [u8; 8] = [0u8; 8];
-        c0_pair[..c0_len].copy_from_slice(&utf8_bufs[0][..c0_len]);
-        c0_pair[c0_len..c0_pair_len].copy_from_slice(&utf8_bufs[0][..c0_len]);
+        let charset_bytes: &[u8] = charset.as_bytes();
         let input: &[u8] = encode_str.as_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(input.len() * (c0_pair_len + 8));
-        let dst: *mut u8 = out.as_mut_ptr();
-        let mut out_len: usize = 0;
-        for &byte in input {
-            let i2: usize = (byte >> 6) as usize;
-            let i3: usize = (byte & SIX_BIT_MASK) as usize;
-            let l2: usize = utf8_lens[i2] as usize;
-            let l3: usize = utf8_lens[i3] as usize;
-            unsafe {
-                copy_nonoverlapping(c0_pair.as_ptr(), dst.add(out_len), c0_pair_len);
-                out_len += c0_pair_len;
-                copy_nonoverlapping(utf8_bufs[i2].as_ptr(), dst.add(out_len), l2);
-                out_len += l2;
-                copy_nonoverlapping(utf8_bufs[i3].as_ptr(), dst.add(out_len), l3);
-                out_len += l3;
+        UNICODE_CHARSET_CACHE.with(|cell: &RefCell<UnicodeCharsetCache>| {
+            let mut cache: RefMut<'_, UnicodeCharsetCache> = cell.borrow_mut();
+            if cache.raw.as_slice() != charset_bytes {
+                let table: [char; CHARSET_LEN] = Charset::build_unicode_encode_table(charset)
+                    .ok_or(EncodeError::CharsetError)?;
+                let decode_table: [(u32, u32); UNICODE_HASH_SLOTS] =
+                    Charset::build_unicode_decode_table(charset)
+                        .ok_or(EncodeError::CharsetError)?;
+                let mut idx: usize = 0;
+                while idx < CHARSET_LEN {
+                    let encoded: &str = table[idx].encode_utf8(&mut cache.utf8_bufs[idx]);
+                    cache.utf8_lens[idx] = encoded.len() as u8;
+                    idx += 1;
+                }
+                let c0_len: usize = cache.utf8_lens[0] as usize;
+                let c0_pair_len: usize = c0_len * 2;
+                let mut p: usize = 0;
+                while p < 4 {
+                    let l2: usize = cache.utf8_lens[p] as usize;
+                    let c0_bytes: [u8; 4] = cache.utf8_bufs[0];
+                    let p_bytes: [u8; 4] = cache.utf8_bufs[p];
+                    cache.prefixes[p][..c0_len].copy_from_slice(&c0_bytes[..c0_len]);
+                    cache.prefixes[p][c0_len..c0_pair_len].copy_from_slice(&c0_bytes[..c0_len]);
+                    cache.prefixes[p][c0_pair_len..c0_pair_len + l2]
+                        .copy_from_slice(&p_bytes[..l2]);
+                    cache.prefix_lens[p] = c0_pair_len + l2;
+                    p += 1;
+                }
+                cache.max_bytes_per_in = c0_pair_len + 8;
+                cache.decode_table = decode_table;
+                cache.raw.clear();
+                cache.raw.extend_from_slice(charset_bytes);
             }
-        }
-        unsafe {
-            out.set_len(out_len);
-            Ok(String::from_utf8_unchecked(out))
-        }
+            let mut out: Vec<u8> = Vec::with_capacity(input.len() * cache.max_bytes_per_in + 16);
+            let dst: *mut u8 = out.as_mut_ptr();
+            let mut out_len: usize = 0;
+            for &byte in input {
+                let i2: usize = (byte >> 6) as usize;
+                let i3: usize = (byte & SIX_BIT_MASK) as usize;
+                let pl: usize = cache.prefix_lens[i2];
+                let l3: usize = cache.utf8_lens[i3] as usize;
+                unsafe {
+                    copy_nonoverlapping(cache.prefixes[i2].as_ptr(), dst.add(out_len), 16);
+                    out_len += pl;
+                    copy_nonoverlapping(cache.utf8_bufs[i3].as_ptr(), dst.add(out_len), 4);
+                    out_len += l3;
+                }
+            }
+            unsafe {
+                out.set_len(out_len);
+                Ok(String::from_utf8_unchecked(out))
+            }
+        })
     }
 }

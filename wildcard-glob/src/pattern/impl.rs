@@ -90,17 +90,26 @@ impl GlobPattern {
             ..
         } = self;
         for branch in branches {
-            let matched: bool = match branch {
-                CompiledBranch::Exact(lit) => candidate == lit.as_str(),
-                CompiledBranch::Prefix(pre) => candidate.starts_with(pre.as_str()),
-                CompiledBranch::Suffix(suf) => candidate.ends_with(suf.as_str()),
-                CompiledBranch::Tokens(toks) => match_tokens(toks, candidate, *path_aware),
-            };
-            if matched {
+            if match_branch(branch, candidate, *path_aware) {
                 return true;
             }
         }
         false
+    }
+
+    /// Consumes this pattern and returns its compiled branches and path-awareness flag.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<CompiledBranch>, bool)` - `(branches, path_aware)`.
+    #[inline(always)]
+    pub(crate) fn into_compiled_parts(self) -> (Vec<CompiledBranch>, bool) {
+        let Self {
+            branches,
+            path_aware,
+            ..
+        } = self;
+        (branches, path_aware)
     }
 
     /// Returns `Some(&str)` if this pattern consists of a single pure literal branch.

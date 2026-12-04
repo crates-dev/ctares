@@ -68,6 +68,23 @@ pub(crate) fn vscode_tidy_options_ref() -> &'static Options {
     &VSCODE_TIDY_OPTIONS
 }
 
+/// Trims trailing LF bytes in place without allocating a new `String`.
+///
+/// # Arguments
+///
+/// - `String` - Formatted text buffer.
+///
+/// # Returns
+///
+/// - `String` - Same allocation truncated before trailing `\n` characters.
+#[inline(always)]
+fn trim_trailing_lf_in_place(mut text: String) -> String {
+    while text.ends_with(TEXT_LF) {
+        let _: Option<char> = text.pop();
+    }
+    text
+}
+
 /// Formats embedded `<style>` and frontmatter requests inside HTML/Vue/CSS with VS Code `singleQuote: true` parity.
 ///
 /// # Arguments
@@ -80,11 +97,14 @@ pub(crate) fn vscode_tidy_options_ref() -> &'static Options {
 /// - `Option<String>` - Formatted embedded text or `None` to defer to `tidy` built-in handling.
 pub(crate) fn format_markup_embedded(request: Request<'_>, opts: &Options) -> Option<String> {
     if request.kind == Kind::FrontMatter && request.lang == EMBED_LANG_YAML {
-        let mut yaml_opts: tidy::yaml::Options = opts.yaml.clone();
-        yaml_opts.width = request.width;
-        return tidy::yaml::format(request.code, &yaml_opts)
-            .ok()
-            .map(|s: String| s.trim_end_matches(TEXT_LF).to_string());
+        let formatted: String = if request.width == opts.yaml.width {
+            tidy::yaml::format(request.code, &opts.yaml).ok()?
+        } else {
+            let mut yaml_opts: tidy::yaml::Options = opts.yaml.clone();
+            yaml_opts.width = request.width;
+            tidy::yaml::format(request.code, &yaml_opts).ok()?
+        };
+        return Some(trim_trailing_lf_in_place(formatted));
     }
     if request.kind != Kind::Block || request.attribute {
         return None;
@@ -96,31 +116,36 @@ pub(crate) fn format_markup_embedded(request: Request<'_>, opts: &Options) -> Op
         _ => return None,
     };
     let indent_width: usize = request.indent.saturating_mul(opts.css.tab_width);
-    let mut css_opts: tidy::css::Options = opts.css.clone();
-    css_opts.dialect = dialect;
-    css_opts.width = request.width.saturating_sub(indent_width);
+    let target_width: usize = request.width.saturating_sub(indent_width);
     let mut embed: Verbatim = Verbatim;
-    tidy::css::format(request.code, &css_opts, &mut embed)
-        .ok()
-        .map(|s: String| indent_embedded_lines(s.trim_end_matches(TEXT_LF), indent_width))
+    let formatted: String = if dialect == opts.css.dialect && target_width == opts.css.width {
+        tidy::css::format(request.code, &opts.css, &mut embed).ok()?
+    } else {
+        let mut css_opts: tidy::css::Options = opts.css.clone();
+        css_opts.dialect = dialect;
+        css_opts.width = target_width;
+        tidy::css::format(request.code, &css_opts, &mut embed).ok()?
+    };
+    Some(indent_embedded_lines(formatted, indent_width))
 }
 
 /// Indents lines after the first line of an embedded block by `indent_width` spaces, leaving empty lines unindented.
 ///
 /// # Arguments
 ///
-/// - `&str` - Formatted embedded snippet without trailing newline.
+/// - `String` - Owned formatted embedded snippet.
 /// - `usize` - Number of leading spaces matching the host element's content column.
 ///
 /// # Returns
 ///
 /// - `String` - Snippet whose lines after the first align with `tidy::html`'s literal-line printer.
-fn indent_embedded_lines(formatted: &str, indent_width: usize) -> String {
-    if indent_width == 0 || !formatted.contains(TEXT_LF) {
-        return formatted.to_string();
+fn indent_embedded_lines(formatted: String, indent_width: usize) -> String {
+    let trimmed: String = trim_trailing_lf_in_place(formatted);
+    if indent_width == 0 || !trimmed.contains(TEXT_LF) {
+        return trimmed;
     }
-    let mut out: String = String::with_capacity(formatted.len() + indent_width * 4);
-    let mut lines: Split<'_, char> = formatted.split(TEXT_LF);
+    let mut out: String = String::with_capacity(trimmed.len() + indent_width * 4);
+    let mut lines: Split<'_, char> = trimmed.split(TEXT_LF);
     if let Some(first) = lines.next() {
         out.push_str(first);
     }

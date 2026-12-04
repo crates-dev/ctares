@@ -117,54 +117,39 @@ fn read_member_crate_name(doc: &DocumentMut) -> Result<String, SyncError> {
     Ok(name)
 }
 
-/// Find the dep LHS name whose entry points at `member_path`.
-///
-/// # Arguments
-///
-/// - `&dyn TableLike` - Parsed `[workspace.dependencies]` table.
-/// - `&str` - Member path to look up (e.g. `\"type\"`).
-///
-/// # Returns
-///
-/// - `Option<String>` - The current dep LHS, if any entry references
-///   `path = \"member_path\"`.
-fn find_dep_alias_for_member_path(deps: &dyn TableLike, member_path: &str) -> Option<String> {
-    for (alias, entry) in deps.iter() {
-        if let Some(path) = entry
-            .get(TOML_PATH)
-            .and_then(|path_item: &Item| path_item.as_str())
-            && path == member_path
-        {
-            return Some(alias.to_string());
-        }
-    }
-    None
-}
-
-/// Read the current dep alias and version literal for `member_path` from
-/// the workspace manifest, without mutating anything.
+/// Indexes `[workspace.dependencies]` path entries once by relative `path` for O(1) lookup.
 ///
 /// # Arguments
 ///
 /// - `&DocumentMut` - Parsed workspace manifest.
-/// - `&str` - Member path.
 ///
 /// # Returns
 ///
-/// - `Option<(String, Option<String>)>` - `(current_alias,
-///   existing_version)` if an entry references `path = \"member_path\"`.
-fn scan_dep_entry(doc: &DocumentMut, member_path: &str) -> Option<(String, Option<String>)> {
-    let deps: &dyn TableLike = doc
+/// - `HashMap<String, (String, Option<String>)>` - Map from `path` to `(alias, existing_version)`.
+fn index_workspace_dep_entries(doc: &DocumentMut) -> HashMap<String, (String, Option<String>)> {
+    let mut index: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let Some(deps) = doc
         .get(TOML_WORKSPACE)
         .and_then(|workspace: &Item| workspace.get(TOML_DEPENDENCIES))
-        .and_then(|deps_item: &Item| deps_item.as_table_like())?;
-    let current_alias: String = find_dep_alias_for_member_path(deps, member_path)?;
-    let existing_version: Option<String> = deps
-        .get(&current_alias)
-        .and_then(|entry: &Item| entry.get(TOML_VERSION))
-        .and_then(|version_item: &Item| version_item.as_str())
-        .map(|version: &str| version.to_string());
-    Some((current_alias, existing_version))
+        .and_then(|deps_item: &Item| deps_item.as_table_like())
+    else {
+        return index;
+    };
+    for (alias, entry) in deps.iter() {
+        if let Some(path) = entry
+            .get(TOML_PATH)
+            .and_then(|path_item: &Item| path_item.as_str())
+        {
+            let existing_version: Option<String> = entry
+                .get(TOML_VERSION)
+                .and_then(|version_item: &Item| version_item.as_str())
+                .map(|version: &str| version.to_string());
+            index
+                .entry(path.to_string())
+                .or_insert_with(|| (alias.to_string(), existing_version));
+        }
+    }
+    index
 }
 
 /// Set the entry's `version` field to `workspace_version`, in-place and
@@ -249,17 +234,15 @@ pub async fn execute_sync(manifest_path: &str) -> Result<SyncReport, SyncError> 
     // A root package (monorepo with `[package]` at the workspace root) can
     // itself be referenced as `path = "."` in `[workspace.dependencies]`;
     // include it so its entry stays aligned with the workspace version.
-    let mut member_paths: Vec<String> = Vec::new();
+    let dep_index: HashMap<String, (String, Option<String>)> = index_workspace_dep_entries(&doc);
+    let mut member_paths: Vec<String> = Vec::with_capacity(members.len() + 1);
     if doc.get(TOML_PACKAGE).is_some() {
         member_paths.push(".".to_string());
     }
     member_paths.extend(members.iter().cloned());
+    let base_dir: &Path = path.parent().unwrap_or_else(|| Path::new("."));
     for member_path in &member_paths {
-        let member_manifest_path: PathBuf = path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(member_path)
-            .join(CARGO_TOML);
+        let member_manifest_path: PathBuf = base_dir.join(member_path).join(CARGO_TOML);
         if !member_manifest_path.exists() {
             return Err(SyncError::MemberManifestMissing(
                 member_manifest_path.display().to_string(),
@@ -278,8 +261,8 @@ pub async fn execute_sync(manifest_path: &str) -> Result<SyncReport, SyncError> 
             None => read_member_version(&member_doc, None)?,
         };
         let (current_alias, existing_version): (String, Option<String>) =
-            match scan_dep_entry(&doc, member_path) {
-                Some(scanned) => scanned,
+            match dep_index.get(member_path.as_str()) {
+                Some((alias, ver)) => (alias.clone(), ver.clone()),
                 None => {
                     log::info!(
                         "sync: {} -> no [workspace.dependencies] entry, skipping",

@@ -209,27 +209,28 @@ impl<'a> Charset<'a> {
     ///
     /// # Returns
     ///
-    /// - `Option<[(char, usize); UNICODE_HASH_SLOTS]>` - Hash table mapping unique chars to first positions.
+    /// - `Option<[(u32, u32); UNICODE_HASH_SLOTS]>` - Compact hash table mapping Unicode scalars to first positions.
     pub(crate) fn build_unicode_decode_table(
         charset: &str,
-    ) -> Option<[(char, usize); UNICODE_HASH_SLOTS]> {
-        let mut table: [(char, usize); UNICODE_HASH_SLOTS] =
-            [(NULL_CHAR, UNICODE_EMPTY_SLOT); UNICODE_HASH_SLOTS];
+    ) -> Option<[(u32, u32); UNICODE_HASH_SLOTS]> {
+        let mut table: [(u32, u32); UNICODE_HASH_SLOTS] =
+            [(0u32, UNICODE_EMPTY_SLOT); UNICODE_HASH_SLOTS];
         let mut unique_count: usize = 0;
         for (pos, ch) in charset.chars().enumerate() {
+            let key: u32 = ch as u32;
             let mut slot: usize =
-                (((ch as u32).wrapping_mul(UNICODE_HASH_MULT)) >> 25) as usize & UNICODE_HASH_MASK;
+                (key.wrapping_mul(UNICODE_HASH_MULT) >> 25) as usize & UNICODE_HASH_MASK;
             loop {
-                let entry: &mut (char, usize) = &mut table[slot];
+                let entry: &mut (u32, u32) = &mut table[slot];
                 if entry.1 == UNICODE_EMPTY_SLOT {
                     if unique_count == CHARSET_LEN {
                         return None;
                     }
-                    *entry = (ch, pos);
+                    *entry = (key, pos as u32);
                     unique_count += 1;
                     break;
                 }
-                if entry.0 == ch {
+                if entry.0 == key {
                     break;
                 }
                 slot = (slot + 1) & UNICODE_HASH_MASK;

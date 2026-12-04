@@ -5,4 +5,9 @@ use super::*;
 /// This structure provides safe concurrent access to a TCP stream,
 /// allowing multiple tasks to read from and write to the stream.
 #[derive(Clone, Debug)]
-pub struct ArcRwLockStream(pub(super) Arc<RwLock<TcpStream>>);
+pub struct ArcRwLockStream(
+    /// Shared asynchronous TCP stream protected by `RwLock`.
+    pub(super) Arc<RwLock<TcpStream>>,
+    /// Cached peer address captured at accept time to avoid `getpeername` syscalls.
+    pub(super) Option<SocketAddr>,
+);

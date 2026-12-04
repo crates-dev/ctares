@@ -203,6 +203,27 @@ impl CircuitBreaker {
     /// - `CircuitDecision` - Admission decision and metadata.
     #[inline(always)]
     pub fn try_acquire_at_ns(&self, now_ns: u64) -> CircuitDecision {
+        let initial: u64 = self.get_state_word().load(Ordering::Relaxed);
+        if (initial >> STATE_SHIFT) == STATE_CLOSED {
+            let generation: u32 = ((initial >> GEN_SHIFT) & GEN_MASK) as u32;
+            return CircuitDecision::new(true, CircuitState::Closed, generation, 0, false);
+        }
+        self.try_acquire_slow_at_ns(now_ns)
+    }
+
+    /// Cold admission path handling `Open` cooldown expiry and `HalfOpen` probe gating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `CircuitDecision` - Admission decision and metadata.
+    #[cold]
+    #[inline(never)]
+    fn try_acquire_slow_at_ns(&self, now_ns: u64) -> CircuitDecision {
         let state_atomic: &AtomicU64 = self.get_state_word();
         let mut current: u64 = state_atomic.load(Ordering::Acquire);
         let cooldown_ns: u64 = self.get_config().get_cooldown_ns();
@@ -300,6 +321,7 @@ impl CircuitBreaker {
     /// # Returns
     ///
     /// - `Result<T, CallError<E>>` - Operation result or `CallError::Rejected` / `CallError::Inner`.
+    #[inline(always)]
     pub fn call<T, E, F>(&self, operation: F) -> Result<T, CallError<E>>
     where
         F: FnOnce() -> Result<T, E>,
@@ -611,32 +633,45 @@ impl CircuitBreaker {
     /// - `u64` - Monotonic timestamp in nanoseconds.
     #[inline(always)]
     pub(crate) fn record_success_internal(&self, expected_gen: Option<u32>, now_ns: u64) {
-        let state_atomic: &AtomicU64 = self.get_state_word();
-        let current: u64 = state_atomic.load(Ordering::Relaxed);
-        let tag: u64 = current >> STATE_SHIFT;
+        let current: u64 = self.get_state_word().load(Ordering::Relaxed);
         let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
         if let Some(req_gen) = expected_gen
             && req_gen != generation
         {
             return;
         }
+        if (current & !(GEN_MASK << GEN_SHIFT)) == 0 {
+            self.get_window().record_success(generation, now_ns);
+            return;
+        }
+        let tag: u64 = current >> STATE_SHIFT;
         if tag == STATE_CLOSED {
             self.get_window().record_success(generation, now_ns);
-            let consec: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
-            if consec != 0 {
-                let cleared: u64 = Self::pack_state(STATE_CLOSED, generation, 0, 0);
-                let _: Result<u64, u64> = state_atomic.compare_exchange(
-                    current,
-                    cleared,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-            }
+            self.clear_closed_consecutive_slow(current, generation);
             return;
         }
         if tag == STATE_HALF_OPEN {
             self.record_success_half_open(expected_gen);
         }
+    }
+
+    /// Cold path clearing a non-zero consecutive failure streak after a closed success.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `u64` - Observed packed state word with non-zero streak.
+    /// - `u32` - Active closed generation.
+    #[cold]
+    #[inline(never)]
+    fn clear_closed_consecutive_slow(&self, current: u64, generation: u32) {
+        let cleared: u64 = Self::pack_state(STATE_CLOSED, generation, 0, 0);
+        let _: Result<u64, u64> = self.get_state_word().compare_exchange(
+            current,
+            cleared,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 
     /// Cold path advancing `HalfOpen` probe successes toward `Closed`.
@@ -799,7 +834,9 @@ impl CircuitBreaker {
             if failures >= min_calls {
                 return true;
             }
-            let (successes, _): (u64, u64) = self.get_window().sum_at_epoch(generation, cur_epoch);
+            let successes: u64 = self
+                .get_window()
+                .sum_successes_at_epoch(generation, cur_epoch);
             return successes.saturating_add(failures) >= min_calls;
         }
         let (successes, failures): (u64, u64) =

@@ -1116,10 +1116,11 @@ pub(crate) fn inner_lombok_data(
         _ => panic!("{}", UNSUPPORTED_DATA_DERIVE),
     }
     let expanded: proc_macro2::TokenStream = quote! {
-        impl #impl_generics #name #ty_generics #where_clause {
-            #methods
-        }
-    };
+    /// Implements `impl #impl_generics #name #ty_generics #where_clause`.
+            impl #impl_generics #name #ty_generics #where_clause {
+                #methods
+            }
+        };
     expanded.into()
 }
 
@@ -1144,38 +1145,45 @@ pub(super) fn inner_display(input: TokenStream, is_format: bool) -> TokenStream 
     ) = generics.split_for_impl();
     let expanded: proc_macro2::TokenStream = if is_format {
         quote! {
-            impl #impl_generics ::std::fmt::Display for #name #ty_generics #where_clause {
-                /// Formats the value using the detailed debug formatter (`{:#?}`).
-                ///
-                /// # Arguments
-                ///
-                /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
-                ///
-                /// # Returns
-                ///
-                /// - `::std::fmt::Result` - Success or failure of the formatting operation.
-                fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                    write!(f, "{0:#?}", self)
+        /// Implements `impl #impl_generics ::std::fmt::Display for #name #ty_generics #where_clause`.
+                    impl #impl_generics ::std::fmt::Display for #name #ty_generics #where_clause {
+        /// Formats the [`Self`] via the supplied formatter.
+        ///
+        /// # Arguments
+        ///
+        /// - `&mut ::std::fmt::Formatter<'_>` - The formatter receiving the formatted output.
+        ///
+        /// # Returns
+        ///
+        /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
+                        #[inline]
+                        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                            write!(f, "{0:#?}", self)
+                        }
+                    }
                 }
-            }
-        }
     } else {
         quote! {
-            impl #impl_generics ::std::fmt::Display for #name #ty_generics #where_clause {
-                /// Formats the value using the compact debug formatter (`{:?}`).
-                ///
-                /// # Arguments
-                ///
-                /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
-                ///
-                /// # Returns
-                ///
-                /// - `::std::fmt::Result` - Success or failure of the formatting operation.
-                fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                    write!(f, "{:?}", self)
+        /// Implements `impl #impl_generics ::std::fmt::Display for #name #ty_generics #where_clause`.
+                    impl #impl_generics ::std::fmt::Display for #name #ty_generics #where_clause {
+        /// Formats the [`Self`] via the supplied formatter.
+        ///
+        /// # Arguments
+        ///
+        /// - `&mut ::std::fmt::Formatter<'_>` - The formatter receiving the formatted output.
+        ///
+        /// # Returns
+        ///
+        /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
+                        #[inline]
+                        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                            if !f.alternate() && f.width().is_none() && f.precision().is_none() {
+                                return ::std::fmt::Debug::fmt(self, f);
+                            }
+                            write!(f, "{:?}", self)
+                        }
+                    }
                 }
-            }
-        }
     };
     TokenStream::from(expanded)
 }
@@ -1255,6 +1263,8 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                 Fields::Named(named) => {
                     let mut debug_fields: proc_macro2::TokenStream =
                         proc_macro2::TokenStream::new();
+                    let mut fast_writes: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
+                    let mut kept_count: usize = 0;
                     for field in &named.named {
                         let Some(field_name) = field.ident.as_ref() else {
                             continue;
@@ -1264,74 +1274,155 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                             debug_fields.extend(quote! {
                                 .field(#field_name_str, &self.#field_name)
                             });
+                            let prefix: String = if kept_count == 0 {
+                                format!("{struct_name_str} {{ {field_name_str}: ")
+                            } else {
+                                format!(", {field_name_str}: ")
+                            };
+                            fast_writes.extend(quote! {
+                                f.write_str(#prefix)?;
+                                ::std::fmt::Debug::fmt(&self.#field_name, f)?;
+                            });
+                            kept_count += 1;
                         }
                     }
-                    quote! {
-                        impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
-                            /// Formats the struct with non-skipped fields.
-                            ///
-                            /// # Arguments
-                            ///
-                            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
-                            ///
-                            /// # Returns
-                            ///
-                            /// - `::std::fmt::Result` - Success or failure of the formatting operation.
-                            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                                f.debug_struct(#struct_name_str)
-                                    #debug_fields
-                                    .finish()
-                            }
-                        }
+                    if kept_count == 0 {
+                        quote! {
+                        /// Implements `impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause`.
+                                                    impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
+                        /// Formats the [`Self`] via the supplied formatter.
+                        ///
+                        /// # Arguments
+                        ///
+                        /// - `&mut ::std::fmt::Formatter<'_>` - The formatter receiving the formatted output.
+                        ///
+                        /// # Returns
+                        ///
+                        /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
+                                                        #[inline]
+                                                        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                                                            f.write_str(#struct_name_str)
+                                                        }
+                                                    }
+                                                }
+                    } else {
+                        quote! {
+                        /// Implements `impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause`.
+                                                    impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
+                        /// Formats the [`Self`] via the supplied formatter.
+                        ///
+                        /// # Arguments
+                        ///
+                        /// - `&mut ::std::fmt::Formatter<'_>` - The formatter receiving the formatted output.
+                        ///
+                        /// # Returns
+                        ///
+                        /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
+                                                        #[inline]
+                                                        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                                                            if !f.alternate() {
+                                                                #fast_writes
+                                                                return f.write_str(" }");
+                                                            }
+                                                            f.debug_struct(#struct_name_str)
+                                                                #debug_fields
+                                                                .finish()
+                                                        }
+                                                    }
+                                                }
                     }
                 }
                 Fields::Unnamed(unnamed) => {
                     let mut debug_fields: proc_macro2::TokenStream =
                         proc_macro2::TokenStream::new();
+                    let mut fast_writes: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
+                    let mut kept_count: usize = 0;
                     for (i, field) in unnamed.unnamed.iter().enumerate() {
                         if !should_skip_field_for_debug(field) {
                             let field_index: Index = Index::from(i);
                             debug_fields.extend(quote! {
                                 .field(&self.#field_index)
                             });
+                            if kept_count == 0 {
+                                let open: String = format!("{struct_name_str}(");
+                                fast_writes.extend(quote! {
+                                    f.write_str(#open)?;
+                                    ::std::fmt::Debug::fmt(&self.#field_index, f)?;
+                                });
+                            } else {
+                                fast_writes.extend(quote! {
+                                    f.write_str(", ")?;
+                                    ::std::fmt::Debug::fmt(&self.#field_index, f)?;
+                                });
+                            }
+                            kept_count += 1;
                         }
                     }
-                    quote! {
-                        impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
-                            /// Formats the tuple struct with non-skipped fields.
-                            ///
-                            /// # Arguments
-                            ///
-                            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
-                            ///
-                            /// # Returns
-                            ///
-                            /// - `::std::fmt::Result` - Success or failure of the formatting operation.
-                            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                                f.debug_tuple(#struct_name_str)
-                                    #debug_fields
-                                    .finish()
-                            }
-                        }
+                    if kept_count == 0 {
+                        quote! {
+                        /// Implements `impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause`.
+                                                    impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
+                        /// Formats the [`Self`] via the supplied formatter.
+                        ///
+                        /// # Arguments
+                        ///
+                        /// - `&mut ::std::fmt::Formatter<'_>` - The formatter receiving the formatted output.
+                        ///
+                        /// # Returns
+                        ///
+                        /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
+                                                        #[inline]
+                                                        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                                                            f.write_str(#struct_name_str)
+                                                        }
+                                                    }
+                                                }
+                    } else {
+                        quote! {
+                        /// Implements `impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause`.
+                                                    impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
+                        /// Formats the [`Self`] via the supplied formatter.
+                        ///
+                        /// # Arguments
+                        ///
+                        /// - `&mut ::std::fmt::Formatter<'_>` - The formatter receiving the formatted output.
+                        ///
+                        /// # Returns
+                        ///
+                        /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
+                                                        #[inline]
+                                                        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                                                            if !f.alternate() {
+                                                                #fast_writes
+                                                                return f.write_str(")");
+                                                            }
+                                                            f.debug_tuple(#struct_name_str)
+                                                                #debug_fields
+                                                                .finish()
+                                                        }
+                                                    }
+                                                }
                     }
                 }
                 Fields::Unit => {
                     quote! {
-                        impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
-                            /// Formats the unit struct.
-                            ///
-                            /// # Arguments
-                            ///
-                            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
-                            ///
-                            /// # Returns
-                            ///
-                            /// - `::std::fmt::Result` - Success or failure of the formatting operation.
-                            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                                f.debug_struct(#struct_name_str).finish()
-                            }
-                        }
-                    }
+                    /// Implements `impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause`.
+                                            impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
+                    /// Formats the [`Self`] via the supplied formatter.
+                    ///
+                    /// # Arguments
+                    ///
+                    /// - `&mut ::std::fmt::Formatter<'_>` - The formatter receiving the formatted output.
+                    ///
+                    /// # Returns
+                    ///
+                    /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
+                                                #[inline]
+                                                fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                                                    f.write_str(#struct_name_str)
+                                                }
+                                            }
+                                        }
                 }
             };
             TokenStream::from(expanded)
@@ -1347,6 +1438,9 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                             Vec::with_capacity(fields_named.named.len());
                         let mut debug_fields: proc_macro2::TokenStream =
                             proc_macro2::TokenStream::new();
+                        let mut fast_writes: proc_macro2::TokenStream =
+                            proc_macro2::TokenStream::new();
+                        let mut kept_count: usize = 0;
                         for field in &fields_named.named {
                             let field_name: &Ident = field.ident.as_ref().unwrap();
                             field_patterns.push(field_name);
@@ -1355,13 +1449,35 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                                 debug_fields.extend(quote! {
                                     .field(#field_name_str, #field_name)
                                 });
+                                let prefix: String = if kept_count == 0 {
+                                    format!("{variant_name_str} {{ {field_name_str}: ")
+                                } else {
+                                    format!(", {field_name_str}: ")
+                                };
+                                fast_writes.extend(quote! {
+                                    f.write_str(#prefix)?;
+                                    ::std::fmt::Debug::fmt(#field_name, f)?;
+                                });
+                                kept_count += 1;
                             }
                         }
-                        quote! {
-                            #name::#variant_name { #(#field_patterns),* } => {
-                                f.debug_struct(#variant_name_str)
-                                    #debug_fields
-                                    .finish()
+                        if kept_count == 0 {
+                            quote! {
+                                #name::#variant_name { #(#field_patterns),* } => {
+                                    f.write_str(#variant_name_str)
+                                }
+                            }
+                        } else {
+                            quote! {
+                                #name::#variant_name { #(#field_patterns),* } => {
+                                    if !f.alternate() {
+                                        #fast_writes
+                                        return f.write_str(" }");
+                                    }
+                                    f.debug_struct(#variant_name_str)
+                                        #debug_fields
+                                        .finish()
+                                }
                             }
                         }
                     }
@@ -1370,27 +1486,55 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                             Vec::with_capacity(fields_unnamed.unnamed.len());
                         let mut debug_fields: proc_macro2::TokenStream =
                             proc_macro2::TokenStream::new();
+                        let mut fast_writes: proc_macro2::TokenStream =
+                            proc_macro2::TokenStream::new();
+                        let mut kept_count: usize = 0;
                         for (i, field) in fields_unnamed.unnamed.iter().enumerate() {
                             let field_name: Ident = prefixed_ident_from_index(FIELD_NAME_PREFIX, i);
                             if !should_skip_field_for_debug(field) {
                                 debug_fields.extend(quote! {
                                     .field(#field_name)
                                 });
+                                if kept_count == 0 {
+                                    let open: String = format!("{variant_name_str}(");
+                                    fast_writes.extend(quote! {
+                                        f.write_str(#open)?;
+                                        ::std::fmt::Debug::fmt(#field_name, f)?;
+                                    });
+                                } else {
+                                    fast_writes.extend(quote! {
+                                        f.write_str(", ")?;
+                                        ::std::fmt::Debug::fmt(#field_name, f)?;
+                                    });
+                                }
+                                kept_count += 1;
                             }
                             field_patterns.push(field_name);
                         }
-                        quote! {
-                            #name::#variant_name(#(#field_patterns),*) => {
-                                f.debug_tuple(#variant_name_str)
-                                    #debug_fields
-                                    .finish()
+                        if kept_count == 0 {
+                            quote! {
+                                #name::#variant_name(#(#field_patterns),*) => {
+                                    f.write_str(#variant_name_str)
+                                }
+                            }
+                        } else {
+                            quote! {
+                                #name::#variant_name(#(#field_patterns),*) => {
+                                    if !f.alternate() {
+                                        #fast_writes
+                                        return f.write_str(")");
+                                    }
+                                    f.debug_tuple(#variant_name_str)
+                                        #debug_fields
+                                        .finish()
+                                }
                             }
                         }
                     }
                     Fields::Unit => {
                         quote! {
                             #name::#variant_name => {
-                                f.debug_struct(#variant_name_str).finish()
+                                f.write_str(#variant_name_str)
                             }
                         }
                     }
@@ -1398,23 +1542,25 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                 variants.extend(arm);
             }
             let expanded: proc_macro2::TokenStream = quote! {
-                impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
-                    /// Formats the enum variant with non-skipped fields.
-                    ///
-                    /// # Arguments
-                    ///
-                    /// - `&mut ::std::fmt::Formatter<'_>` - The formatter to write to.
-                    ///
-                    /// # Returns
-                    ///
-                    /// - `::std::fmt::Result` - Success or failure of the formatting operation.
-                    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                        match self {
-                            #variants
-                        }
-                    }
-                }
-            };
+            /// Implements `impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause`.
+                            impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
+            /// Formats the [`Self`] via the supplied formatter.
+            ///
+            /// # Arguments
+            ///
+            /// - `&mut ::std::fmt::Formatter<'_>` - The formatter receiving the formatted output.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
+                                #[inline]
+                                fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                                    match self {
+                                        #variants
+                                    }
+                                }
+                            }
+                        };
             TokenStream::from(expanded)
         }
         Data::Union(_) => {
@@ -1463,57 +1609,60 @@ pub(crate) fn inner_new_constructor(input: &DeriveInput, visibility: Visibility)
         TypeGenerics<'_>,
         Option<&WhereClause>,
     ) = generics.split_for_impl();
-    let (params, constructor_fields): (Vec<proc_macro2::TokenStream>, proc_macro2::TokenStream) =
+    let (params, constructor_fields): (proc_macro2::TokenStream, proc_macro2::TokenStream) =
         match &input.data {
             Data::Struct(data_struct) => match &data_struct.fields {
                 Fields::Named(named_fields) => {
-                    let mut params: Vec<proc_macro2::TokenStream> =
-                        Vec::with_capacity(named_fields.named.len());
-                    let mut field_initializers: Vec<proc_macro2::TokenStream> =
-                        Vec::with_capacity(named_fields.named.len());
+                    let mut params: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
+                    let mut field_initializers: proc_macro2::TokenStream =
+                        proc_macro2::TokenStream::new();
                     for field in &named_fields.named {
                         let Some(original_name) = field.ident.as_ref() else {
                             continue;
                         };
                         if !should_skip_field_for_new(field) {
                             let field_type: &Type = &field.ty;
-                            params.push(quote! { #original_name: #field_type });
-                            field_initializers.push(quote! { #original_name });
+                            params.extend(quote! { #original_name: #field_type, });
+                            field_initializers.extend(quote! { #original_name, });
                         } else {
-                            field_initializers.push(quote! { #original_name: Default::default() });
+                            let default_init: proc_macro2::TokenStream =
+                                quote! { #original_name: Default::default() };
+                            field_initializers.extend(default_init);
+                            field_initializers.extend(quote! { , });
                         }
                     }
-                    (params, quote! { { #(#field_initializers),* } })
+                    (params, quote! { { #field_initializers } })
                 }
                 Fields::Unnamed(unnamed_fields) => {
-                    let mut params: Vec<proc_macro2::TokenStream> =
-                        Vec::with_capacity(unnamed_fields.unnamed.len());
-                    let mut field_initializers: Vec<proc_macro2::TokenStream> =
-                        Vec::with_capacity(unnamed_fields.unnamed.len());
+                    let mut params: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
+                    let mut field_initializers: proc_macro2::TokenStream =
+                        proc_macro2::TokenStream::new();
                     for (index, field) in unnamed_fields.unnamed.iter().enumerate() {
                         if !should_skip_field_for_new(field) {
                             let param_name: Ident =
                                 prefixed_ident_from_index(FIELD_NAME_PREFIX, index);
                             let field_type: &Type = &field.ty;
-                            params.push(quote! { #param_name: #field_type });
-                            field_initializers.push(quote! { #param_name });
+                            params.extend(quote! { #param_name: #field_type, });
+                            field_initializers.extend(quote! { #param_name, });
                         } else {
-                            field_initializers.push(quote! { Default::default() });
+                            field_initializers
+                                .extend(quote! { ::std::default::Default::default(), });
                         }
                     }
-                    (params, quote! { ( #(#field_initializers),* ) })
+                    (params, quote! { ( #field_initializers ) })
                 }
-                Fields::Unit => (Vec::new(), quote! { {} }),
+                Fields::Unit => (proc_macro2::TokenStream::new(), quote! { {} }),
             },
             _ => panic!("{}", UNSUPPORTED_NEW_DERIVE),
         };
     let expanded: proc_macro2::TokenStream = quote! {
-        impl #impl_generics #name #ty_generics #where_clause {
-            #[inline(always)]
-            #visibility fn new(#(#params),*) -> Self {
-                Self #constructor_fields
+    /// Implements `impl #impl_generics #name #ty_generics #where_clause`.
+            impl #impl_generics #name #ty_generics #where_clause {
+                #[inline(always)]
+                #visibility fn new(#params) -> Self {
+                    Self #constructor_fields
+                }
             }
-        }
-    };
+        };
     expanded.into()
 }

@@ -10,6 +10,24 @@ where
 {
 }
 
+/// Inherent implementation of [`LogTimeCache`].
+impl LogTimeCache {
+    /// Creates an empty timestamp and date cache sentinel.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Unpopulated cache sentinel.
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            sec: u64::MAX,
+            ts_buf: [0u8; 20],
+            day: u64::MAX,
+            date_buf: [0u8; 10],
+        }
+    }
+}
+
 /// Default implementation for FileLogger configuration.
 impl Default for FileLogger {
     /// Creates default FileLogger configuration.

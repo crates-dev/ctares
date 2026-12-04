@@ -26,10 +26,11 @@ impl Default for ServerConfig {
     /// - `Self` - A new instance wrapping default ServerConfigData.
     #[inline(always)]
     fn default() -> Self {
-        Self(Arc::new(RwLock::new(ServerConfigData::default())))
+        Self(Arc::new(sync::RwLock::new(ServerConfigData::default())))
     }
 }
 
+/// Inherent implementation of [`ServerConfig`].
 impl ServerConfig {
     /// Creates a new ServerConfig instance with default settings.
     ///
@@ -45,18 +46,24 @@ impl ServerConfig {
     ///
     /// # Returns
     ///
-    /// - `RwLockReadGuard<'_, ServerConfigData>` - The read guard.
-    pub(crate) async fn read(&self) -> RwLockReadGuard<'_, ServerConfigData> {
-        self.0.read().await
+    /// - `sync::RwLockReadGuard<'_, ServerConfigData>` - The read guard.
+    #[inline(always)]
+    pub(crate) fn read_sync(&self) -> sync::RwLockReadGuard<'_, ServerConfigData> {
+        self.0.read().unwrap_or_else(
+            |err: PoisonError<sync::RwLockReadGuard<'_, ServerConfigData>>| err.into_inner(),
+        )
     }
 
     /// Acquires a write lock on the inner configuration data.
     ///
     /// # Returns
     ///
-    /// - `RwLockWriteGuard<'_, ServerConfigData>` - The write guard.
-    pub(crate) async fn write(&self) -> RwLockWriteGuard<'_, ServerConfigData> {
-        self.0.write().await
+    /// - `sync::RwLockWriteGuard<'_, ServerConfigData>` - The write guard.
+    #[inline(always)]
+    pub(crate) fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ServerConfigData> {
+        self.0.write().unwrap_or_else(
+            |err: PoisonError<sync::RwLockWriteGuard<'_, ServerConfigData>>| err.into_inner(),
+        )
     }
 
     /// Gets a clone of the inner configuration data.
@@ -64,8 +71,9 @@ impl ServerConfig {
     /// # Returns
     ///
     /// - `ServerConfigData` - A clone of the configuration data.
-    pub(crate) async fn get_data(&self) -> ServerConfigData {
-        self.read().await.clone()
+    #[inline(always)]
+    pub(crate) fn get_data_sync(&self) -> ServerConfigData {
+        self.read_sync().clone()
     }
 
     /// Gets the host address.
@@ -74,7 +82,7 @@ impl ServerConfig {
     ///
     /// - `String` - The host address.
     pub async fn get_host(&self) -> String {
-        self.read().await.host.clone()
+        self.read_sync().host.clone()
     }
 
     /// Gets the port number.
@@ -83,7 +91,7 @@ impl ServerConfig {
     ///
     /// - `u16` - The port number.
     pub async fn get_port(&self) -> u16 {
-        self.read().await.port
+        self.read_sync().port
     }
 
     /// Gets the buffer size.
@@ -92,7 +100,7 @@ impl ServerConfig {
     ///
     /// - `usize` - The buffer size in bytes.
     pub async fn get_buffer_size(&self) -> usize {
-        self.read().await.buffer_size
+        self.read_sync().buffer_size
     }
 
     /// Sets the host address.
@@ -108,7 +116,7 @@ impl ServerConfig {
     where
         H: Into<String>,
     {
-        self.write().await.host = host.into();
+        self.write_sync().host = host.into();
         self
     }
 
@@ -122,7 +130,7 @@ impl ServerConfig {
     ///
     /// - `&Self` - Reference to self for method chaining.
     pub async fn port(&self, port: u16) -> &Self {
-        self.write().await.port = port;
+        self.write_sync().port = port;
         self
     }
 
@@ -136,7 +144,7 @@ impl ServerConfig {
     ///
     /// - `&Self` - Reference to self for method chaining.
     pub async fn buffer_size(&self, buffer_size: usize) -> &Self {
-        self.write().await.buffer_size = buffer_size;
+        self.write_sync().buffer_size = buffer_size;
         self
     }
 }

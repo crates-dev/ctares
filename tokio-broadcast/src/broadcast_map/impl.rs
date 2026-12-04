@@ -108,8 +108,12 @@ impl<T: BroadcastMapTrait> BroadcastMap<T> {
     where
         K: AsRef<str>,
     {
+        let key_ref: &str = key.as_ref();
         let broadcast: Broadcast<T> = Broadcast::new(capacity);
-        self.get().insert(key.as_ref().to_owned(), broadcast)
+        if let Some(mut existing) = self.get().get_mut(key_ref) {
+            return Some(mem::replace(existing.value_mut(), broadcast));
+        }
+        self.get().insert(key_ref.to_owned(), broadcast)
     }
 
     /// Retrieves the number of active receivers for the broadcast channel associated with the given key.

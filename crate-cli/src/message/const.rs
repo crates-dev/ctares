@@ -7,11 +7,8 @@ pub(crate) const PRERELEASE_BETA: &str = "beta";
 /// Literal prefix of a Rust `#[derive(...)]` attribute.
 pub(crate) const DERIVE_PREFIX: &str = "#[derive(";
 
-/// Regular expression capturing the trait list of a `#[derive(...)]` attribute.
-pub(crate) const DERIVE_PATTERN: &str = r"#\[derive\s*\(([^)]+)\)\]";
-
-/// Panic message when the derive-pattern regular expression fails to compile.
-pub(crate) const ERROR_DERIVE_PATTERN_INVALID: &str = "Invalid regex pattern";
+/// Attribute head token matched by the derive-sorting parser (`#[derive`).
+pub(crate) const DERIVE_HEAD: &str = "#[derive";
 
 /// Error message when installing the clippy component fails.
 pub(crate) const ERROR_CLIPPY_INSTALL_FAILED: &str = "failed to install cargo-clippy";

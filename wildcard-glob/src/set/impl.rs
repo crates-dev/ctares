@@ -1,5 +1,65 @@
 use super::*;
 
+/// FNV-1a byte hashing implementation for [`FastHasher`].
+impl Hasher for FastHasher {
+    /// Returns the accumulated 64-bit hash digest.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Finalized hash value.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = self;
+        *state
+    }
+
+    /// Mixes a byte slice into the FNV-1a state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input bytes to hash.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        let mut h: u64 = *state;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        *state = h;
+    }
+}
+
+/// Constructs [`FastHasher`] instances for [`HashSet`] exact-literal lookups.
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    /// Returns a fresh [`FastHasher`] initialized to the FNV-1a offset basis.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::Hasher` - Initialized hasher.
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher {
+            state: FNV_OFFSET_BASIS,
+        }
+    }
+}
+
+/// Default empty construction for [`GlobSet`].
+impl Default for GlobSet {
+    /// Creates an empty [`GlobSet`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty glob set.
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Construction and lookup operations for [`GlobSet`].
 impl GlobSet {
     /// Creates an empty [`GlobSet`].
@@ -9,10 +69,11 @@ impl GlobSet {
     /// - `Self` - Empty glob set.
     pub fn new() -> Self {
         Self {
-            exact: HashSet::new(),
+            exact: HashSet::with_hasher(FastBuildHasher),
             min_exact_len: usize::MAX,
             max_exact_len: 0,
-            patterns: Vec::new(),
+            wildcard_count: 0,
+            branches: Vec::new(),
         }
     }
 
@@ -47,7 +108,8 @@ impl GlobSet {
             exact,
             min_exact_len,
             max_exact_len,
-            patterns,
+            wildcard_count,
+            branches,
         } = self;
         if let Some(lit) = pattern.exact_literal() {
             let len: usize = lit.len();
@@ -59,7 +121,13 @@ impl GlobSet {
             }
             exact.insert(lit.to_owned());
         } else {
-            patterns.push(pattern);
+            *wildcard_count += 1;
+            let (pat_branches, path_aware): (Vec<CompiledBranch>, bool) =
+                pattern.into_compiled_parts();
+            branches.reserve(pat_branches.len());
+            for branch in pat_branches {
+                branches.push((branch, path_aware));
+            }
         }
     }
 
@@ -71,9 +139,11 @@ impl GlobSet {
     #[inline(always)]
     pub fn len(&self) -> usize {
         let Self {
-            exact, patterns, ..
+            exact,
+            wildcard_count,
+            ..
         } = self;
-        exact.len() + patterns.len()
+        exact.len() + *wildcard_count
     }
 
     /// Returns whether the set contains zero patterns.
@@ -101,14 +171,15 @@ impl GlobSet {
             exact,
             min_exact_len,
             max_exact_len,
-            patterns,
+            branches,
+            ..
         } = self;
         let len: usize = candidate.len();
         if len >= *min_exact_len && len <= *max_exact_len && exact.contains(candidate) {
             return true;
         }
-        for pattern in patterns {
-            if pattern.is_match(candidate) {
+        for (branch, path_aware) in branches {
+            if match_branch(branch, candidate, *path_aware) {
                 return true;
             }
         }

@@ -35,4 +35,35 @@ impl Worker {
         });
         Some(Worker { id })
     }
+
+    /// Spawns a worker backed by the internal contiguous ring-buffer queue.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - The worker identifier.
+    /// - `Arc<SharedQueue>` - Shared pool task queue.
+    ///
+    /// # Returns
+    ///
+    /// - `Worker` - The spawned worker handle.
+    pub(crate) fn spawn_pooled(id: usize, queue: Arc<SharedQueue>) -> Worker {
+        spawn(move || {
+            let _: Result<(), Box<dyn Any + Send>> = recoverable_spawn(|| {});
+            let mut local_batch: VecDeque<PoolTask> = VecDeque::with_capacity(128);
+            while queue.drain_batch(id, &mut local_batch) {
+                while let Some(task) = local_batch.pop_front() {
+                    match task {
+                        PoolTask::Raw(job) => {
+                            let _: Result<(), Box<dyn Any + Send>> =
+                                catch_unwind(AssertUnwindSafe(job));
+                        }
+                        PoolTask::Guarded(job) => {
+                            job();
+                        }
+                    }
+                }
+            }
+        });
+        Worker { id }
+    }
 }

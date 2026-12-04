@@ -12,3 +12,6 @@ pub(crate) const DEFAULT_NODELAY: Option<bool> = None;
 
 /// Default `IP_TTL` setting.
 pub(crate) const DEFAULT_TTL: Option<u32> = None;
+
+/// Maximum IPv4/IPv6 UDP datagram payload size in bytes.
+pub(crate) const UDP_MAX_DATAGRAM_BYTES: usize = 65_535;

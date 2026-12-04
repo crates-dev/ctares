@@ -34,31 +34,32 @@ fn is_valid_env_key(key: &str) -> bool {
 ///
 /// - `String` - Interpolated string.
 fn interpolate_vars(raw: &str, known: &BTreeMap<String, String>) -> String {
-    if !raw.contains('$') {
-        return raw.to_owned();
-    }
     let bytes: &[u8] = raw.as_bytes();
-    let mut out: String = String::with_capacity(raw.len());
-    let mut i: usize = 0;
-    while i < bytes.len() {
+    let Some(first_dollar) = bytes.iter().position(|b: &u8| *b == b'$') else {
+        return raw.to_owned();
+    };
+    let len: usize = bytes.len();
+    let mut out: String = String::with_capacity(len);
+    let mut lit_start: usize = 0;
+    let mut i: usize = first_dollar;
+    while i < len {
         if bytes[i] == b'$' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                if let Some(rel_end) = raw[i + 2..].find('}') {
+            if i + 1 < len && bytes[i + 1] == b'{' {
+                if let Some(rel_end) = bytes[i + 2..].iter().position(|b: &u8| *b == b'}') {
+                    out.push_str(&raw[lit_start..i]);
                     let var_name: &str = &raw[i + 2..i + 2 + rel_end];
                     if let Some(val) = known.get(var_name) {
                         out.push_str(val);
                     }
                     i = i + 2 + rel_end + 1;
+                    lit_start = i;
                     continue;
                 }
-            } else if i + 1 < bytes.len()
-                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
-            {
+            } else if i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                out.push_str(&raw[lit_start..i]);
                 let start: usize = i + 1;
-                let mut end: usize = start;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
+                let mut end: usize = start + 1;
+                while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
                     end += 1;
                 }
                 let var_name: &str = &raw[start..end];
@@ -66,12 +67,14 @@ fn interpolate_vars(raw: &str, known: &BTreeMap<String, String>) -> String {
                     out.push_str(val);
                 }
                 i = end;
+                lit_start = i;
                 continue;
             }
         }
-        let ch: char = raw[i..].chars().next().unwrap_or_default();
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
+    }
+    if lit_start < len {
+        out.push_str(&raw[lit_start..]);
     }
     out
 }
@@ -92,44 +95,89 @@ fn parse_double_quoted(
     line_no: usize,
     known: &BTreeMap<String, String>,
 ) -> Result<String, EnvError> {
-    let mut unescaped: String = String::with_capacity(rest.len());
-    let mut chars: Chars<'_> = rest.chars();
-    let mut closed: bool = false;
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            closed = true;
+    let bytes: &[u8] = rest.as_bytes();
+    let len: usize = bytes.len();
+    let mut scan: usize = 0;
+    let mut has_escape: bool = false;
+    let mut has_dollar: bool = false;
+    let mut close_idx: Option<usize> = None;
+    while scan < len {
+        let b: u8 = bytes[scan];
+        if b == b'"' {
+            close_idx = Some(scan);
             break;
         }
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => unescaped.push('\n'),
-                Some('r') => unescaped.push('\r'),
-                Some('t') => unescaped.push('\t'),
-                Some('"') => unescaped.push('"'),
-                Some('\\') => unescaped.push('\\'),
-                Some('$') => {
-                    unescaped.push('\\');
-                    unescaped.push('$');
-                }
-                Some(other) => unescaped.push(other),
-                None => {
-                    return Err(EnvError::InvalidSyntax {
-                        line: line_no,
-                        detail: ERR_UNCLOSED_QUOTE.to_owned(),
-                    });
-                }
+        if b == b'\\' {
+            has_escape = true;
+            scan += 1;
+            if scan >= len {
+                return Err(EnvError::InvalidSyntax {
+                    line: line_no,
+                    detail: ERR_UNCLOSED_QUOTE.to_owned(),
+                });
             }
-        } else {
-            unescaped.push(ch);
+            let next_ch: char = rest[scan..].chars().next().unwrap_or_default();
+            if next_ch == '$' {
+                has_dollar = true;
+            }
+            scan += next_ch.len_utf8();
+            continue;
         }
+        if b == b'$' {
+            has_dollar = true;
+        }
+        scan += 1;
     }
-    if !closed {
+    let Some(end) = close_idx else {
         return Err(EnvError::InvalidSyntax {
             line: line_no,
             detail: ERR_UNCLOSED_QUOTE.to_owned(),
         });
+    };
+    let inner: &str = &rest[..end];
+    if !has_escape {
+        return Ok(if has_dollar {
+            interpolate_vars(inner, known)
+        } else {
+            inner.to_owned()
+        });
     }
-    Ok(interpolate_vars(&unescaped, known))
+    let mut unescaped: String = String::with_capacity(end);
+    let inner_bytes: &[u8] = inner.as_bytes();
+    let mut lit_start: usize = 0;
+    let mut i: usize = 0;
+    while i < end {
+        if inner_bytes[i] == b'\\' {
+            if lit_start < i {
+                unescaped.push_str(&inner[lit_start..i]);
+            }
+            let esc_ch: char = inner[i + 1..].chars().next().unwrap_or_default();
+            match esc_ch {
+                'n' => unescaped.push('\n'),
+                'r' => unescaped.push('\r'),
+                't' => unescaped.push('\t'),
+                '"' => unescaped.push('"'),
+                '\\' => unescaped.push('\\'),
+                '$' => {
+                    unescaped.push('\\');
+                    unescaped.push('$');
+                }
+                other => unescaped.push(other),
+            }
+            i += 1 + esc_ch.len_utf8();
+            lit_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if lit_start < end {
+        unescaped.push_str(&inner[lit_start..end]);
+    }
+    if has_dollar {
+        Ok(interpolate_vars(&unescaped, known))
+    } else {
+        Ok(unescaped)
+    }
 }
 
 /// Parses a `.env` document into an ordered map of key-value pairs.

@@ -17,6 +17,63 @@ impl SignedTokenCodec {
         }
     }
 
+    /// Formats a `u64` into an ASCII decimal slice inside `buf` without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Unsigned integer to format.
+    /// - `&mut [u8; 20]` - Scratch buffer receiving right-aligned decimal digits.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Slice of `buf` containing the formatted ASCII decimal digits.
+    #[inline(always)]
+    fn format_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
+        let mut pos: usize = 20;
+        while value >= 100 {
+            let pair_idx: usize = ((value % 100) as usize) * 2;
+            value /= 100;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[pair_idx];
+            buf[pos + 1] = DIGIT_PAIRS[pair_idx + 1];
+        }
+        if value >= 10 {
+            let pair_idx: usize = (value as usize) * 2;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[pair_idx];
+            buf[pos + 1] = DIGIT_PAIRS[pair_idx + 1];
+        } else {
+            pos -= 1;
+            buf[pos] = b'0' + (value as u8);
+        }
+        &buf[pos..]
+    }
+
+    /// Parses an ASCII decimal `u64` directly from raw bytes without generic parser overhead.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate ASCII digit slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Parsed value or `None` on empty, non-digit, or overflowing input.
+    #[inline(always)]
+    fn parse_u64_bytes(bytes: &[u8]) -> Option<u64> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut val: u64 = 0;
+        for &b in bytes {
+            let d: u8 = b.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            val = val.checked_mul(10)?.checked_add(u64::from(d))?;
+        }
+        Some(val)
+    }
+
     /// Signs `payload` with an expiration Unix timestamp in seconds (`expires_at_secs`).
     ///
     /// # Arguments
@@ -29,12 +86,18 @@ impl SignedTokenCodec {
     /// - `String` - URL-safe compact signed token string.
     pub fn sign(&self, payload: &[u8], expires_at_secs: u64) -> String {
         let Self { key } = self;
-        let payload_b64: String = base64url_encode(payload);
-        let exp_str: String = expires_at_secs.to_string();
-        let tag: [u8; SHA256_DIGEST_LEN] =
-            key.sign_parts(&[payload_b64.as_bytes(), b".", exp_str.as_bytes()]);
-        let sig_b64: String = base64url_encode(&tag);
-        format!("{payload_b64}.{exp_str}.{sig_b64}")
+        let mut exp_buf: [u8; 20] = [0u8; 20];
+        let exp_bytes: &[u8] = Self::format_u64_stack(expires_at_secs, &mut exp_buf);
+        let payload_b64_len: usize = base64url_encoded_len(payload.len());
+        let total_len: usize = payload_b64_len + 1 + exp_bytes.len() + 1 + 43;
+        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        base64url_encode_into(payload, &mut out);
+        out.push(b'.');
+        out.extend_from_slice(exp_bytes);
+        let tag: [u8; SHA256_DIGEST_LEN] = key.sign(&out);
+        out.push(b'.');
+        base64url_encode_into(&tag, &mut out);
+        unsafe { String::from_utf8_unchecked(out) }
     }
 
     /// Verifies signature and expiration at `now_unix_secs`, returning the decoded payload bytes.
@@ -51,14 +114,14 @@ impl SignedTokenCodec {
         let Self { key } = self;
         let (signed_part, sig_b64): (&str, &str) = token.rsplit_once('.')?;
         let (payload_b64, exp_str): (&str, &str) = signed_part.split_once('.')?;
-        if exp_str.contains('.') {
+        if exp_str.as_bytes().contains(&b'.') {
             return None;
         }
-        let sig_bytes: Vec<u8> = base64url_decode(sig_b64)?;
+        let sig_bytes: [u8; SHA256_DIGEST_LEN] = base64url_decode_32(sig_b64.as_bytes())?;
         if !key.verify(signed_part.as_bytes(), &sig_bytes) {
             return None;
         }
-        let exp_secs: u64 = exp_str.parse::<u64>().ok()?;
+        let exp_secs: u64 = Self::parse_u64_bytes(exp_str.as_bytes())?;
         if now_unix_secs > exp_secs {
             return None;
         }
@@ -77,6 +140,6 @@ impl SignedTokenCodec {
     /// - `Option<String>` - Verified UTF-8 string or `None`.
     pub fn verify_utf8(&self, token: &str, now_unix_secs: u64) -> Option<String> {
         let bytes: Vec<u8> = self.verify(token, now_unix_secs)?;
-        from_utf8(&bytes).ok().map(str::to_owned)
+        String::from_utf8(bytes).ok()
     }
 }

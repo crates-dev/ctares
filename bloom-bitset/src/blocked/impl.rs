@@ -56,19 +56,19 @@ impl BlockedBloomFilter {
     pub fn insert(&mut self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
         let Self { blocks, hash_count } = self;
-        let block_idx: usize = (h1 as usize) % blocks.len();
-        let block: &mut BloomBlock = &mut blocks[block_idx];
+        let block_idx: usize = (((h1 as u128).wrapping_mul(blocks.len() as u128)) >> 64) as usize;
+        let block: &mut BloomBlock = unsafe { blocks.get_unchecked_mut(block_idx) };
+        let step: u64 = h1.rotate_left(17) | 1;
         let mut changed: bool = false;
         let mut probe: u64 = h2;
         for _ in 0..*hash_count {
             let bit: usize = (probe as usize) & (BLOCK_BITS - 1);
-            let word_idx: usize = bit >> 6;
+            let word: &mut u64 = unsafe { block.words.get_unchecked_mut(bit >> 6) };
             let mask: u64 = 1u64 << (bit & 63);
-            if (block.words[word_idx] & mask) == 0 {
-                block.words[word_idx] |= mask;
-                changed = true;
-            }
-            probe = probe.wrapping_add(h1.rotate_left(17) | 1);
+            let prev: u64 = *word;
+            *word = prev | mask;
+            changed |= (prev & mask) == 0;
+            probe = probe.wrapping_add(step);
         }
         changed
     }
@@ -86,17 +86,18 @@ impl BlockedBloomFilter {
     pub fn contains(&self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
         let Self { blocks, hash_count } = self;
-        let block_idx: usize = (h1 as usize) % blocks.len();
-        let block: &BloomBlock = &blocks[block_idx];
+        let block_idx: usize = (((h1 as u128).wrapping_mul(blocks.len() as u128)) >> 64) as usize;
+        let block: &BloomBlock = unsafe { blocks.get_unchecked(block_idx) };
+        let step: u64 = h1.rotate_left(17) | 1;
         let mut probe: u64 = h2;
         for _ in 0..*hash_count {
             let bit: usize = (probe as usize) & (BLOCK_BITS - 1);
-            let word_idx: usize = bit >> 6;
+            let word: u64 = unsafe { *block.words.get_unchecked(bit >> 6) };
             let mask: u64 = 1u64 << (bit & 63);
-            if (block.words[word_idx] & mask) == 0 {
+            if (word & mask) == 0 {
                 return false;
             }
-            probe = probe.wrapping_add(h1.rotate_left(17) | 1);
+            probe = probe.wrapping_add(step);
         }
         true
     }

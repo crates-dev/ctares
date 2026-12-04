@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="recoverable-thread-pool logo" height="120">
+
 # recoverable-thread-pool
 
-**Self-Healing Worker Thread Pool**
+**Self-Healing Sharded Worker Thread Pool Built on `recoverable-spawn`**
 
-[![crates.io](https://flat.badgen.net/crates/v/recoverable-thread-pool)](https://crates.io/crates/recoverable-thread-pool)
-[![docs.rs](https://img.shields.io/docsrs/recoverable-thread-pool?style=flat-square)](https://docs.rs/recoverable-thread-pool)
+[![Crates.io Version](https://flat.badgen.net/crates/v/recoverable-thread-pool)](https://crates.io/crates/recoverable-thread-pool)
+[![Docs.rs](https://img.shields.io/docsrs/recoverable-thread-pool?style=flat-square)](https://docs.rs/recoverable-thread-pool)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/recoverable-thread-pool/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/recoverable-thread-pool/latest/)
 
 </div>
 
@@ -17,41 +20,39 @@
 
 ## Overview
 
-Fixed-capacity worker pool layered over `recoverable-spawn` that automatically detects worker panics and respawns healthy workers.
+`recoverable-thread-pool` provides a fixed-size, cache-line-sharded worker pool with work-stealing dispatch that automatically recovers from panicking sync and async jobs without losing worker capacity.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `thread_pool` — Job channel scheduling, pool lifecycle, and graceful shutdown
-- `worker` — Panic-recovering worker loop powered by `recoverable-spawn`
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add recoverable-thread-pool
 ```
 
-```rust
-use recoverable_thread_pool::*;
+## Usage
 
-// Create a fixed-size self-healing thread pool and submit closures safely.
+```rust
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use recoverable_thread_pool::ThreadPool;
+
+let pool = ThreadPool::new(4);
+let counter = Arc::new(AtomicUsize::new(0));
+let c = Arc::clone(&counter);
+pool.execute(move || {
+    c.fetch_add(1, Ordering::Relaxed);
+})
+.unwrap();
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p recoverable-thread-pool --all-features --all-targets -- -D warnings
 cargo test -p recoverable-thread-pool --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

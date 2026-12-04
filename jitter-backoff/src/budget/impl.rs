@@ -37,7 +37,7 @@ impl RetryBudget {
                 return;
             }
             let next: u64 = cur.saturating_add(*deposit_permille).min(*max_tokens);
-            match tokens.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            match tokens.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return,
                 Err(actual) => cur = actual,
             }
@@ -58,7 +58,7 @@ impl RetryBudget {
                 return false;
             }
             let next: u64 = cur - 1000;
-            match tokens.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            match tokens.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return true,
                 Err(actual) => cur = actual,
             }

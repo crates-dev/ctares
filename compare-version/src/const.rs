@@ -1,11 +1,11 @@
 /// ASCII digit zero byte.
 pub(crate) const ASCII_ZERO: u8 = b'0';
 
-/// Dot separator between version components.
-pub(crate) const DOT_SEP: char = '.';
+/// Dot separator byte between version components.
+pub(crate) const DOT_SEP: u8 = b'.';
 
-/// Dash separator before a pre-release suffix.
-pub(crate) const DASH_SEP: char = '-';
+/// Dash separator byte before a pre-release suffix.
+pub(crate) const DASH_SEP: u8 = b'-';
 
 /// Caret prefix for major-compatible version ranges.
 pub(crate) const CARET_PREFIX: char = '^';

@@ -191,20 +191,18 @@ pub(crate) struct BorrowedStr<'a>(pub(crate) Cow<'a, str>);
 /// Visitor for zero-copy deserialization of `BorrowedStr`.
 pub(crate) struct BorrowedStrVisitor;
 
-/// Thread-local reusable HMAC signer/verifier cache and encoding/decoding buffers.
+/// Thread-local reusable HMAC-SHA256 midstate cache and encoding/decoding buffers.
 pub(crate) struct JwtTlsScratch {
-    /// Secret bytes associated with the cached HS256 signer.
-    pub(crate) signer_key: Vec<u8>,
-    /// Cached HS256 signing provider from the active `CryptoProvider`.
-    pub(crate) signer: Option<Box<dyn JwtSigner>>,
-    /// Secret bytes associated with the cached HS256 verifier.
-    pub(crate) verifier_key: Vec<u8>,
-    /// Cached HS256 verifying provider from the active `CryptoProvider`.
-    pub(crate) verifier: Option<Box<dyn JwtVerifier>>,
+    /// Secret bytes associated with the cached HS256 midstates.
+    pub(crate) hmac_key: Vec<u8>,
+    /// Whether `inner_state` and `outer_state` hold valid midstates for `hmac_key`.
+    pub(crate) hmac_ready: bool,
+    /// Precomputed inner `SHA256(key ^ ipad)` 8-word midstate.
+    pub(crate) inner_state: [u32; 8],
+    /// Precomputed outer `SHA256(key ^ opad)` 8-word midstate.
+    pub(crate) outer_state: [u32; 8],
     /// Reusable JSON serialization scratch buffer.
     pub(crate) json_buf: Vec<u8>,
     /// Reusable base64url-decoded payload scratch buffer.
     pub(crate) payload_buf: Vec<u8>,
-    /// Reusable base64url-decoded signature scratch buffer.
-    pub(crate) sig_buf: Vec<u8>,
 }

@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="udp logo" height="120">
+
 # udp
 
-**Lightweight Tokio Async UDP Server**
+**Lightweight Tokio Asynchronous UDP Server with Datagram Hooks**
 
-[![crates.io](https://flat.badgen.net/crates/v/udp)](https://crates.io/crates/udp)
-[![docs.rs](https://img.shields.io/docsrs/udp?style=flat-square)](https://docs.rs/udp)
+[![Crates.io Version](https://flat.badgen.net/crates/v/udp)](https://crates.io/crates/udp)
+[![Docs.rs](https://img.shields.io/docsrs/udp?style=flat-square)](https://docs.rs/udp)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/udp/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/udp/latest/)
 
 </div>
 
@@ -17,42 +20,52 @@
 
 ## Overview
 
-Async UDP datagram server built on Tokio with hook-driven request/response dispatch, panic handling, and per-datagram context attributes.
+`udp` is a lightweight Tokio-based asynchronous UDP server offering hook-based datagram request-response handling, context attributes, and graceful shutdown control.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `server` / `socket` / `config` — Async UDP socket binding and datagram loop
-- `context` / `attribute` / `request` / `response` — Datagram metadata and reply builders
-- `hook` / `panic` / `error` — Pluggable async hooks and panic isolation
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add udp
 ```
 
-```rust
-use udp::*;
+## Usage
 
-// Bind an async Tokio UDP server and register datagram hooks.
+```rust
+use udp::{Context, Server, ServerConfig, ServerHook};
+
+#[derive(Clone, Copy)]
+struct EchoUdp;
+
+impl ServerHook for EchoUdp {
+    async fn new(_: &Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, ctx: &Context) {
+        let req = ctx.get_request().await;
+        let _ = ctx.send(req).await;
+    }
+}
+
+async fn start() {
+    let config = ServerConfig::new().await;
+    config.host("127.0.0.1").await;
+    config.port(60000).await;
+    let server = Server::new().await;
+    server.server_config(config).await;
+    server.hook::<EchoUdp>().await;
+    let control = server.run().await.unwrap();
+    control.shutdown().await;
+}
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p udp --all-features --all-targets -- -D warnings
 cargo test -p udp --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

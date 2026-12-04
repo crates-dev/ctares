@@ -13,19 +13,22 @@ impl ChineseIdCard {
     /// - `bool` - Validation result.
     #[inline(always)]
     fn is_valid_id_bytes(bytes: &[u8]) -> bool {
-        if bytes.len() != ID_CARD_LEN {
+        let Ok(arr): Result<&[u8; ID_CARD_LEN], _> = bytes.try_into() else {
             return false;
-        }
-        let mut sum: u32 = 0;
+        };
+        let mut sum: u16 = 0;
         let mut invalid: u8 = 0;
         let mut idx: usize = 0;
         while idx < ID_BODY_LEN {
-            let digit: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
+            let digit: u8 = arr[idx].wrapping_sub(ASCII_ZERO);
             invalid |= u8::from(digit > 9);
-            sum += (digit as u32) * WEIGHTS[idx];
+            sum += u16::from(digit) * u16::from(WEIGHTS[idx]);
             idx += 1;
         }
-        invalid == 0 && CHECK_CODES[(sum % 11) as usize] == bytes[ID_BODY_LEN]
+        if invalid != 0 {
+            return false;
+        }
+        CHECK_CODES[(sum % 11) as usize] == arr[ID_BODY_LEN]
     }
 
     /// Validates whether a given string represents a valid Chinese ID card number.

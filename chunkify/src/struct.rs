@@ -1,17 +1,14 @@
 use super::*;
 
-/// Tracks per-file chunk upload completion with O(1) completion checks.
-#[derive(Data)]
+/// Tracks per-file chunk upload completion with zero-allocation inline bitset for `<= 64` chunks.
 pub(crate) struct ChunkUploadState {
-    /// Per-chunk uploaded flags indexed by chunk number.
-    #[get(pub(crate))]
-    #[get_mut(pub(crate))]
-    #[set(pub(crate))]
-    pub(crate) uploaded: Vec<bool>,
+    /// Expected total chunk count for this file.
+    pub(crate) total_chunks: usize,
+    /// Inline bitset tracking uploaded flags for chunks `0..64`.
+    pub(crate) inline_mask: u64,
+    /// Overflow bitset words for uploads exceeding 64 chunks.
+    pub(crate) overflow: Vec<u64>,
     /// Number of distinct chunks uploaded so far.
-    #[get(pub(crate), type(copy))]
-    #[get_mut(pub(crate))]
-    #[set(pub(crate))]
     pub(crate) uploaded_count: usize,
 }
 

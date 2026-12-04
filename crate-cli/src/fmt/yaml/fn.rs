@@ -27,7 +27,16 @@ pub fn format_yaml(input: &str) -> String {
 /// - `String` - Formatted YAML or JSON text, or unchanged input if syntax errors occur.
 #[inline]
 pub(crate) fn format_yaml_with_path(input: &str, path: &Path) -> String {
-    let mut yaml_opts: tidy::yaml::Options = vscode_tidy_options_ref().yaml.clone();
+    let opts: &'static Options = vscode_tidy_options_ref();
+    let needs_rc_path: bool = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name: &str| FMT_NAME_YAML.contains(&name));
+    if !needs_rc_path {
+        return tidy::yaml::format(input, &opts.yaml)
+            .unwrap_or_else(|_: tidy::Error| input.to_string());
+    }
+    let mut yaml_opts: tidy::yaml::Options = opts.yaml.clone();
     yaml_opts.filepath = Some(path.to_string_lossy().into_owned());
     tidy::yaml::format(input, &yaml_opts).unwrap_or_else(|_: tidy::Error| input.to_string())
 }

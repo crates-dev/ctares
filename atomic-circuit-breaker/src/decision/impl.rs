@@ -366,9 +366,11 @@ impl<'a> CircuitGuard<'a> {
     ///
     /// - `Self` - The active guard.
     #[inline(always)]
-    pub fn mark_success(mut self) {
-        self.set_completed(true);
-        self.get_breaker().record_success_for(self.get_decision());
+    pub fn mark_success(self) {
+        let breaker: &'a CircuitBreaker = self.get_breaker();
+        let decision: CircuitDecision = self.get_decision();
+        mem::forget(self);
+        breaker.record_success_for(decision);
     }
 
     /// Marks the guarded call as failed and consumes the guard.
@@ -377,9 +379,11 @@ impl<'a> CircuitGuard<'a> {
     ///
     /// - `Self` - The active guard.
     #[inline(always)]
-    pub fn mark_failure(mut self) {
-        self.set_completed(true);
-        self.get_breaker().record_failure_for(self.get_decision());
+    pub fn mark_failure(self) {
+        let breaker: &'a CircuitBreaker = self.get_breaker();
+        let decision: CircuitDecision = self.get_decision();
+        mem::forget(self);
+        breaker.record_failure_for(decision);
     }
 
     /// Cancels the permit without recording a success or failure, releasing any half-open probe slot.
@@ -388,9 +392,11 @@ impl<'a> CircuitGuard<'a> {
     ///
     /// - `Self` - The active guard.
     #[inline(always)]
-    pub fn cancel(mut self) {
-        self.set_completed(true);
-        self.get_breaker().release_probe_for(self.get_decision());
+    pub fn cancel(self) {
+        let breaker: &'a CircuitBreaker = self.get_breaker();
+        let decision: CircuitDecision = self.get_decision();
+        mem::forget(self);
+        breaker.release_probe_for(decision);
     }
 }
 

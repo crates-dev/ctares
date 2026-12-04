@@ -32,7 +32,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc,
+        self, Arc, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };

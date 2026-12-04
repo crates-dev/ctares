@@ -9,4 +9,8 @@ mod schedule;
 
 pub use {calendar::*, error::*, schedule::*};
 
-use std::{error::Error, fmt, str::FromStr};
+use std::{
+    error::Error,
+    fmt,
+    str::{self, FromStr, SplitAsciiWhitespace},
+};

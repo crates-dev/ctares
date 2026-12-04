@@ -99,15 +99,37 @@ impl Ulid {
     /// - `[u8; ULID_STR_LEN]` - Canonical uppercase 26-byte Crockford Base32 array.
     #[inline(always)]
     pub const fn encode_stack(self) -> [u8; ULID_STR_LEN] {
-        let mut out: [u8; ULID_STR_LEN] = [b'0'; ULID_STR_LEN];
-        let mut val: u128 = self.as_u128();
-        let mut idx: usize = ULID_STR_LEN;
-        while idx > 0 {
-            idx -= 1;
-            out[idx] = CROCKFORD_ENCODE[(val & 0x1f) as usize];
-            val >>= 5;
-        }
-        out
+        let raw: u128 = self.as_u128();
+        let hi: u64 = (raw >> 64) as u64;
+        let lo: u64 = raw as u64;
+        [
+            CROCKFORD_ENCODE[((hi >> 61) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 56) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 51) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 46) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 41) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 36) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 31) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 26) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 21) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 16) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 11) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 6) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((hi >> 1) & 0x1f) as usize],
+            CROCKFORD_ENCODE[(((hi & 1) << 4) | (lo >> 60)) as usize],
+            CROCKFORD_ENCODE[((lo >> 55) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 50) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 45) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 40) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 35) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 30) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 25) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 20) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 15) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 10) & 0x1f) as usize],
+            CROCKFORD_ENCODE[((lo >> 5) & 0x1f) as usize],
+            CROCKFORD_ENCODE[(lo & 0x1f) as usize],
+        ]
     }
 
     /// Parses a 26-character Crockford Base32 ULID string (case-insensitive, `I`/`L`/`O` tolerant).
@@ -124,24 +146,39 @@ impl Ulid {
         if bytes.len() != ULID_STR_LEN {
             return Err(IdError::InvalidUlidLength);
         }
-        let first: u8 = CROCKFORD_DECODE[bytes[0] as usize];
-        if first == 0xff {
+        let d0: u8 = CROCKFORD_DECODE[bytes[0] as usize];
+        if d0 == 0xff {
             return Err(IdError::InvalidUlidCharacter);
         }
-        if first > 7 {
+        if d0 > 7 {
             return Err(IdError::UlidOverflow);
         }
-        let mut acc: u128 = u128::from(first);
+        let mut bad: u8 = 0;
+        let mut hi: u64 = u64::from(d0);
         let mut idx: usize = 1;
-        while idx < ULID_STR_LEN {
-            let digit: u8 = CROCKFORD_DECODE[bytes[idx] as usize];
-            if digit == 0xff {
-                return Err(IdError::InvalidUlidCharacter);
-            }
-            acc = (acc << 5) | u128::from(digit);
+        while idx < 13 {
+            let d: u8 = CROCKFORD_DECODE[bytes[idx] as usize];
+            bad |= d;
+            hi = (hi << 5) | u64::from(d);
             idx += 1;
         }
-        Ok(Self { raw: acc })
+        let d13: u8 = CROCKFORD_DECODE[bytes[13] as usize];
+        bad |= d13;
+        hi = (hi << 1) | u64::from(d13 >> 4);
+        let mut lo: u64 = u64::from(d13 & 0x0f);
+        idx = 14;
+        while idx < ULID_STR_LEN {
+            let d: u8 = CROCKFORD_DECODE[bytes[idx] as usize];
+            bad |= d;
+            lo = (lo << 5) | u64::from(d);
+            idx += 1;
+        }
+        if (bad & 0x80) != 0 {
+            return Err(IdError::InvalidUlidCharacter);
+        }
+        Ok(Self {
+            raw: (u128::from(hi) << 64) | u128::from(lo),
+        })
     }
 }
 
@@ -158,7 +195,7 @@ impl fmt::Display for Ulid {
     /// - `fmt::Result` - Formatting outcome.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let buf: [u8; ULID_STR_LEN] = self.encode_stack();
-        let text: &str = from_utf8(&buf).unwrap_or_default();
+        let text: &str = unsafe { from_utf8_unchecked(&buf) };
         f.write_str(text)
     }
 }
@@ -220,8 +257,12 @@ impl UlidGenerator {
     /// - `Self` - Ready ULID generator.
     pub fn with_seed(seed: u64) -> Self {
         Self {
-            hi_state: AtomicU64::new(0),
-            lo_state: AtomicU64::new(0),
+            hi_state: PaddedAtomicU64 {
+                inner: AtomicU64::new(0),
+            },
+            lo_state: PaddedAtomicU64 {
+                inner: AtomicU64::new(0),
+            },
             seed: AtomicU64::new(seed),
         }
     }
@@ -252,8 +293,10 @@ impl UlidGenerator {
             lo_state,
             seed,
         } = self;
+        let hi_atomic: &AtomicU64 = &hi_state.inner;
+        let lo_atomic: &AtomicU64 = &lo_state.inner;
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
-        let mut observed_hi: u64 = hi_state.load(Ordering::Relaxed);
+        let mut observed_hi: u64 = hi_atomic.load(Ordering::Relaxed);
         loop {
             let last_ts: u64 = observed_hi >> 16;
             if ts_48 > last_ts {
@@ -261,24 +304,24 @@ impl UlidGenerator {
                 let r_lo: u64 = splitmix64(s1 ^ ts_48);
                 let r_hi: u64 = splitmix64(r_lo) & 0x7fff;
                 let new_hi: u64 = (ts_48 << 16) | r_hi;
-                match hi_state.compare_exchange_weak(
+                match hi_atomic.compare_exchange_weak(
                     observed_hi,
                     new_hi,
                     Ordering::AcqRel,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        lo_state.store(r_lo, Ordering::Release);
+                        lo_atomic.store(r_lo, Ordering::Release);
                         let raw: u128 = (u128::from(new_hi) << 64) | u128::from(r_lo);
                         return Ulid::from_u128(raw);
                     }
                     Err(actual) => observed_hi = actual,
                 }
             } else {
-                let prev_lo: u64 = lo_state.fetch_add(1, Ordering::AcqRel);
+                let prev_lo: u64 = lo_atomic.fetch_add(1, Ordering::Relaxed);
                 let next_lo: u64 = prev_lo.wrapping_add(1);
                 if next_lo != 0 {
-                    let current_hi: u64 = hi_state.load(Ordering::Acquire);
+                    let current_hi: u64 = hi_atomic.load(Ordering::Relaxed);
                     let raw: u128 = (u128::from(current_hi) << 64) | u128::from(next_lo);
                     return Ulid::from_u128(raw);
                 }
@@ -286,7 +329,7 @@ impl UlidGenerator {
                 let next_ts: u64 = (next_hi_val >> 16) & ULID_TS_MASK_48;
                 let next_r_hi: u64 = next_hi_val & ULID_RAND_HI_MASK_16;
                 let packed: u64 = (next_ts << 16) | next_r_hi;
-                match hi_state.compare_exchange_weak(
+                match hi_atomic.compare_exchange_weak(
                     observed_hi,
                     packed,
                     Ordering::AcqRel,

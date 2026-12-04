@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="atomic-snowflake logo" height="120">
+
 # atomic-snowflake
 
-**Zero-Dependency Lock-Free Snowflake ID, ULID & RFC 9562 UUIDv7 Generators**
+**Zero-Dependency Lock-Free Monotonic Snowflake ID, ULID & RFC 9562 UUIDv7 Generators**
 
-[![crates.io](https://flat.badgen.net/crates/v/atomic-snowflake)](https://crates.io/crates/atomic-snowflake)
-[![docs.rs](https://img.shields.io/docsrs/atomic-snowflake?style=flat-square)](https://docs.rs/atomic-snowflake)
+[![Crates.io Version](https://flat.badgen.net/crates/v/atomic-snowflake)](https://crates.io/crates/atomic-snowflake)
+[![Docs.rs](https://img.shields.io/docsrs/atomic-snowflake?style=flat-square)](https://docs.rs/atomic-snowflake)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/atomic-snowflake/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/atomic-snowflake/latest/)
 
 </div>
 
@@ -17,32 +20,42 @@
 
 ## Overview
 
-Provides zero-dependency, lock-free monotonic 64-bit Snowflake ID (`SnowflakeGenerator` / `SnowflakeId`), 128-bit Crockford Base32 ULID (`UlidGenerator` / `Ulid`), and RFC 9562 UUIDv7 (`UuidV7Generator` / `UuidV7`) generators with clock-rollback protection and zero-allocation stack codecs.
+`atomic-snowflake` provides wait-free/lock-free monotonic 64-bit Snowflake ID, 128-bit Crockford Base32 ULID, and RFC 9562 UUIDv7 generators with zero-allocation stack codecs and Base62 serialization.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add atomic-snowflake
 ```
 
+## Usage
+
 ```rust
-use atomic_snowflake::*;
+use atomic_snowflake::{SnowflakeGenerator, SnowflakeId, Ulid, UlidGenerator, UuidV7Generator};
 
-let sf: SnowflakeGenerator = SnowflakeGenerator::new(1).expect("valid node id");
-let id: SnowflakeId = sf.next_id();
-assert_eq!(id.node_id(), 1);
+let sf = SnowflakeGenerator::new(7).unwrap();
+let id = sf.next_id();
+assert_eq!(SnowflakeId::from_base62(&id.to_base62()).unwrap(), id);
 
-let ulid_gen: UlidGenerator = UlidGenerator::new();
-let ulid: Ulid = ulid_gen.next_ulid();
-assert_eq!(Ulid::parse(&ulid.to_string()).expect("valid ulid"), ulid);
+let ulid = UlidGenerator::with_seed(42).next_ulid();
+let encoded = ulid.encode_stack();
+assert_eq!(Ulid::parse(std::str::from_utf8(&encoded).unwrap()).unwrap(), ulid);
 
-let uuid_gen: UuidV7Generator = UuidV7Generator::new();
-let uuid: UuidV7 = uuid_gen.next_uuid();
-assert_eq!(uuid.version(), 7);
+let _uuid = UuidV7Generator::with_seed(42).next_uuid();
+```
+
+## Verification
+
+```sh
+cargo run -p crate-cli -- fmt --check
+cargo clippy -p atomic-snowflake --all-features --all-targets -- -D warnings
+cargo test -p atomic-snowflake --all-features
 ```
 
 ## License
 
 This project is licensed under the MIT License. See the [LICENSE](../LICENSE) file for details.
+
+## Contact
+
+For inquiries, please contact the author at [root@devhub.vip](mailto:root@devhub.vip).

@@ -14,18 +14,22 @@
 mod r#const;
 mod r#fn;
 mod r#impl;
+mod r#static;
 mod r#struct;
 mod r#trait;
 
 pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*};
 
+use r#static::*;
+
 use std::{
-    borrow::Cow,
+    cell::{RefCell, RefMut},
     ffi::OsString,
     fs::{File, Metadata, OpenOptions, create_dir_all, metadata, read_dir},
     io::{Error, ErrorKind, Write},
     path::Path,
-    str::{Lines, Split, from_utf8_unchecked},
+    str::{Lines, from_utf8_unchecked},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 

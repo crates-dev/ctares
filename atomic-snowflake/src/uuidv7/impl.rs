@@ -90,21 +90,29 @@ impl UuidV7 {
     /// - `[u8; UUID_STR_LEN]` - Canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` bytes.
     #[inline(always)]
     pub const fn encode_stack(self) -> [u8; UUID_STR_LEN] {
-        let bytes: [u8; 16] = self.to_bytes();
-        let mut out: [u8; UUID_STR_LEN] = [b'-'; UUID_STR_LEN];
-        let mut src: usize = 0;
-        let mut dst: usize = 0;
-        while src < 16 {
-            if src == 4 || src == 6 || src == 8 || src == 10 {
-                dst += 1;
-            }
-            let b: u8 = bytes[src];
-            out[dst] = HEX_LOWER[(b >> 4) as usize];
-            out[dst + 1] = HEX_LOWER[(b & 0x0f) as usize];
-            dst += 2;
-            src += 1;
-        }
-        out
+        let b: [u8; 16] = self.to_bytes();
+        let p0: [u8; 2] = HEX_LOWER_PAIRS[b[0] as usize];
+        let p1: [u8; 2] = HEX_LOWER_PAIRS[b[1] as usize];
+        let p2: [u8; 2] = HEX_LOWER_PAIRS[b[2] as usize];
+        let p3: [u8; 2] = HEX_LOWER_PAIRS[b[3] as usize];
+        let p4: [u8; 2] = HEX_LOWER_PAIRS[b[4] as usize];
+        let p5: [u8; 2] = HEX_LOWER_PAIRS[b[5] as usize];
+        let p6: [u8; 2] = HEX_LOWER_PAIRS[b[6] as usize];
+        let p7: [u8; 2] = HEX_LOWER_PAIRS[b[7] as usize];
+        let p8: [u8; 2] = HEX_LOWER_PAIRS[b[8] as usize];
+        let p9: [u8; 2] = HEX_LOWER_PAIRS[b[9] as usize];
+        let p10: [u8; 2] = HEX_LOWER_PAIRS[b[10] as usize];
+        let p11: [u8; 2] = HEX_LOWER_PAIRS[b[11] as usize];
+        let p12: [u8; 2] = HEX_LOWER_PAIRS[b[12] as usize];
+        let p13: [u8; 2] = HEX_LOWER_PAIRS[b[13] as usize];
+        let p14: [u8; 2] = HEX_LOWER_PAIRS[b[14] as usize];
+        let p15: [u8; 2] = HEX_LOWER_PAIRS[b[15] as usize];
+        [
+            p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], b'-', p4[0], p4[1], p5[0],
+            p5[1], b'-', p6[0], p6[1], p7[0], p7[1], b'-', p8[0], p8[1], p9[0], p9[1], b'-',
+            p10[0], p10[1], p11[0], p11[1], p12[0], p12[1], p13[0], p13[1], p14[0], p14[1], p15[0],
+            p15[1],
+        ]
     }
 
     /// Parses either a 36-character hyphenated UUID or a 32-character compact hex UUID.
@@ -118,30 +126,45 @@ impl UuidV7 {
     /// - `Result<Self, IdError>` - Parsed UUIDv7 or format error.
     pub fn parse(input: &str) -> Result<Self, IdError> {
         let bytes: &[u8] = input.as_bytes();
-        let hyphenated: bool = match bytes.len() {
-            36 => true,
-            32 => false,
-            _ => return Err(IdError::InvalidUuidFormat),
-        };
-        if hyphenated
-            && (bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-')
-        {
+        let mut hi: u64 = 0;
+        let mut lo: u64 = 0;
+        let mut bad: u8 = 0;
+        if bytes.len() == 36 {
+            if bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-' {
+                return Err(IdError::InvalidUuidFormat);
+            }
+            let hi_pos: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17];
+            let lo_pos: [usize; 16] = [
+                19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+            ];
+            let mut i: usize = 0;
+            while i < 16 {
+                let nh: u8 = HEX_DECODE[bytes[hi_pos[i]] as usize];
+                let nl: u8 = HEX_DECODE[bytes[lo_pos[i]] as usize];
+                bad |= nh | nl;
+                hi = (hi << 4) | u64::from(nh);
+                lo = (lo << 4) | u64::from(nl);
+                i += 1;
+            }
+        } else if bytes.len() == 32 {
+            let mut i: usize = 0;
+            while i < 16 {
+                let nh: u8 = HEX_DECODE[bytes[i] as usize];
+                let nl: u8 = HEX_DECODE[bytes[i + 16] as usize];
+                bad |= nh | nl;
+                hi = (hi << 4) | u64::from(nh);
+                lo = (lo << 4) | u64::from(nl);
+                i += 1;
+            }
+        } else {
             return Err(IdError::InvalidUuidFormat);
         }
-        let mut acc: u128 = 0;
-        for (idx, &ch) in bytes.iter().enumerate() {
-            if hyphenated && (idx == 8 || idx == 13 || idx == 18 || idx == 23) {
-                continue;
-            }
-            let nibble: u8 = match ch {
-                b'0'..=b'9' => ch - b'0',
-                b'a'..=b'f' => ch - b'a' + 10,
-                b'A'..=b'F' => ch - b'A' + 10,
-                _ => return Err(IdError::InvalidUuidFormat),
-            };
-            acc = (acc << 4) | u128::from(nibble);
+        if (bad & 0x80) != 0 {
+            return Err(IdError::InvalidUuidFormat);
         }
-        Ok(Self { raw: acc })
+        Ok(Self {
+            raw: (u128::from(hi) << 64) | u128::from(lo),
+        })
     }
 }
 
@@ -158,7 +181,7 @@ impl fmt::Display for UuidV7 {
     /// - `fmt::Result` - Formatting outcome.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let buf: [u8; UUID_STR_LEN] = self.encode_stack();
-        let text: &str = from_utf8(&buf).unwrap_or_default();
+        let text: &str = unsafe { from_utf8_unchecked(&buf) };
         f.write_str(text)
     }
 }
@@ -221,7 +244,7 @@ impl UuidV7Generator {
     pub fn with_seed(seed: u64) -> Self {
         Self {
             state: AtomicU64::new(0),
-            seed: AtomicU64::new(seed),
+            seed,
         }
     }
 
@@ -249,26 +272,35 @@ impl UuidV7Generator {
         let Self { state, seed } = self;
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let mut observed: u64 = state.load(Ordering::Relaxed);
-        let (final_ts, seq): (u64, u64) = loop {
-            let last_ts: u64 = observed >> 12;
-            let last_seq: u64 = observed & UUID_V7_SEQ_MASK;
-            let (next_ts, next_seq): (u64, u64) = if ts_48 > last_ts {
-                (ts_48, 0)
-            } else if last_seq < UUID_V7_SEQ_MASK {
-                (last_ts, last_seq + 1)
-            } else {
-                ((last_ts + 1) & ULID_TS_MASK_48, 0)
-            };
-            let packed: u64 = (next_ts << 12) | next_seq;
-            match state.compare_exchange_weak(observed, packed, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => break (next_ts, next_seq),
-                Err(actual) => observed = actual,
+        let init_ts: u64 = observed >> 12;
+        let (final_ts, seq): (u64, u64) = if ts_48 <= init_ts && init_ts < ULID_TS_MASK_48 {
+            let next: u64 = state.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            ((next >> 12) & ULID_TS_MASK_48, next & UUID_V7_SEQ_MASK)
+        } else {
+            loop {
+                let last_ts: u64 = observed >> 12;
+                let last_seq: u64 = observed & UUID_V7_SEQ_MASK;
+                let (next_ts, next_seq): (u64, u64) = if ts_48 > last_ts {
+                    (ts_48, 0)
+                } else if last_seq < UUID_V7_SEQ_MASK {
+                    (last_ts, last_seq + 1)
+                } else {
+                    ((last_ts + 1) & ULID_TS_MASK_48, 0)
+                };
+                let packed: u64 = (next_ts << 12) | next_seq;
+                match state.compare_exchange_weak(
+                    observed,
+                    packed,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break (next_ts, next_seq),
+                    Err(actual) => observed = actual,
+                }
             }
         };
         let hi: u64 = ((final_ts << 16) | UUID_V7_VERSION_NIBBLE) | seq;
-        let entropy: u64 =
-            splitmix64(seed.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed) ^ hi);
+        let entropy: u64 = splitmix64(*seed ^ hi);
         let lo: u64 = UUID_VARIANT_RFC4122_HI | (entropy & UUID_RAND_B_MASK);
         UuidV7::from_u128((u128::from(hi) << 64) | u128::from(lo))
     }

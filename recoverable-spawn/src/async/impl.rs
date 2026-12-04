@@ -42,19 +42,25 @@ where
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(output)) => {
                 this.1 = true;
-                match catch_unwind(AssertUnwindSafe(|| unsafe {
-                    ManuallyDrop::drop(&mut this.0);
-                })) {
-                    Ok(()) => Poll::Ready(Ok(output)),
-                    Err(payload) => Poll::Ready(Err(payload)),
+                if mem::needs_drop::<F>() {
+                    match catch_unwind(AssertUnwindSafe(|| unsafe {
+                        ManuallyDrop::drop(&mut this.0);
+                    })) {
+                        Ok(()) => Poll::Ready(Ok(output)),
+                        Err(payload) => Poll::Ready(Err(payload)),
+                    }
+                } else {
+                    Poll::Ready(Ok(output))
                 }
             }
             Err(payload) => {
                 this.1 = true;
-                let _: Result<(), Box<dyn Any + Send>> =
-                    catch_unwind(AssertUnwindSafe(|| unsafe {
-                        ManuallyDrop::drop(&mut this.0);
-                    }));
+                if mem::needs_drop::<F>() {
+                    let _: Result<(), Box<dyn Any + Send>> =
+                        catch_unwind(AssertUnwindSafe(|| unsafe {
+                            ManuallyDrop::drop(&mut this.0);
+                        }));
+                }
                 Poll::Ready(Err(payload))
             }
         }
@@ -64,12 +70,16 @@ where
 /// Ensures cancelled futures are dropped in place without propagating drop panics.
 impl<F> Drop for CatchUnwindFuture<F> {
     /// Drops the inner future if it was not already dropped upon completion.
+    #[inline(always)]
     fn drop(&mut self) {
         if !self.1 {
             self.1 = true;
-            let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| unsafe {
-                ManuallyDrop::drop(&mut self.0);
-            }));
+            if mem::needs_drop::<F>() {
+                let _: Result<(), Box<dyn Any + Send>> =
+                    catch_unwind(AssertUnwindSafe(|| unsafe {
+                        ManuallyDrop::drop(&mut self.0);
+                    }));
+            }
         }
     }
 }

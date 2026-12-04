@@ -4,4 +4,4 @@
 //! asynchronous closures with external state captured by move.
 //! Useful for structuring asynchronous code with ease and clarity.
 
-mod r#macro;
+mod r#fn;

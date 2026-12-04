@@ -1,3 +1,5 @@
+use super::*;
+
 /// Reports whether Gregorian `year` is a leap year.
 ///
 /// # Arguments
@@ -9,7 +11,7 @@
 /// - `bool` - `true` for leap years.
 #[inline(always)]
 pub const fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 /// Returns the number of days in Gregorian `(year, month)`.
@@ -24,17 +26,13 @@ pub const fn is_leap_year(year: i32) -> bool {
 /// - `u8` - Number of days (`28`, `29`, `30`, or `31`).
 #[inline(always)]
 pub const fn days_in_month(year: i32, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 30,
+    if month == 2 {
+        return 28 + is_leap_year(year) as u8;
+    }
+    if month >= 1 && month <= 12 {
+        DAYS_IN_MONTH_COMMON[month as usize]
+    } else {
+        30
     }
 }
 
@@ -53,14 +51,14 @@ pub const fn days_in_month(year: i32, month: u8) -> u8 {
 pub const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     let y: i64 = (year as i64) - if month <= 2 { 1 } else { 0 };
     let era: i64 = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe: u64 = (y - era * 400) as u64;
-    let m: u64 = if month > 2 {
-        (month - 3) as u64
+    let yoe: u32 = (y - era * 400) as u32;
+    let m: u32 = if month > 2 {
+        (month - 3) as u32
     } else {
-        (month + 9) as u64
+        (month + 9) as u32
     };
-    let doy: u64 = (153 * m + 2) / 5 + (day as u64) - 1;
-    let doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let doy: u32 = (153 * m + 2) / 5 + (day as u32) - 1;
+    let doe: u32 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
 }
 
@@ -77,11 +75,11 @@ pub const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
 pub const fn civil_from_days(days: i64) -> (i32, u8, u8) {
     let z: i64 = days + 719_468;
     let era: i64 = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe: u64 = (z - era * 146_097) as u64;
-    let yoe: u64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doe: u32 = (z - era * 146_097) as u32;
+    let yoe: u32 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y: i64 = (yoe as i64) + era * 400;
-    let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp: u64 = (5 * doy + 2) / 153;
+    let doy: u32 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: u32 = (5 * doy + 2) / 153;
     let d: u8 = (doy - (153 * mp + 2) / 5 + 1) as u8;
     let m: u8 = if mp < 10 {
         (mp + 3) as u8

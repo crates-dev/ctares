@@ -8,7 +8,10 @@ use super::*;
 #[inline(always)]
 pub(crate) fn current_unix_ms() -> u64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        Ok(duration) => duration
+            .as_secs()
+            .saturating_mul(1_000)
+            .saturating_add(u64::from(duration.subsec_millis())),
         Err(_) => 0,
     }
 }

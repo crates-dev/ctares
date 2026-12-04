@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="tcplane logo" height="120">
+
 # tcplane
 
-**Lightweight Tokio Async TCP Server**
+**Lightweight Tokio Asynchronous TCP Server with Lifecycle Hooks**
 
-[![crates.io](https://flat.badgen.net/crates/v/tcplane)](https://crates.io/crates/tcplane)
-[![docs.rs](https://img.shields.io/docsrs/tcplane?style=flat-square)](https://docs.rs/tcplane)
+[![Crates.io Version](https://flat.badgen.net/crates/v/tcplane)](https://crates.io/crates/tcplane)
+[![Docs.rs](https://img.shields.io/docsrs/tcplane?style=flat-square)](https://docs.rs/tcplane)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/tcplane/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/tcplane/latest/)
 
 </div>
 
@@ -17,42 +20,52 @@
 
 ## Overview
 
-High-performance Tokio-based TCP server providing structured configuration, connection context, lifecycle hooks, and async stream handling.
+`tcplane` is a lightweight Tokio-based asynchronous TCP server supporting typed request hooks, panic and read-error hooks, cached peer metadata, and graceful shutdown handles.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `server` / `config` — Listener binding, concurrency, and socket tuning
-- `context` / `stream` / `request` / `response` — Per-connection state and wire framing
-- `handler` / `error` — Async handler traits and typed server errors
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add tcplane
 ```
 
-```rust
-use tcplane::*;
+## Usage
 
-// Configure and start an async Tokio TCP server with custom connection handlers.
+```rust
+use tcplane::{Context, Server, ServerConfig, ServerHook};
+
+#[derive(Clone, Copy)]
+struct EchoHook;
+
+impl ServerHook for EchoHook {
+    async fn new(_: &Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, ctx: &Context) {
+        let req = ctx.get_request().await;
+        ctx.send(req).await;
+    }
+}
+
+async fn start() {
+    let config = ServerConfig::new();
+    config.host("127.0.0.1").await;
+    config.port(8080).await;
+    let server = Server::new();
+    server.server_config(config).await;
+    server.hook::<EchoHook>().await;
+    let control = server.run().await.unwrap();
+    control.shutdown().await;
+}
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p tcplane --all-features --all-targets -- -D warnings
 cargo test -p tcplane --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

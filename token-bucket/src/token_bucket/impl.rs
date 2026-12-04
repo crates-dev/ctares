@@ -619,7 +619,11 @@ impl TokenBucketCell {
             return 0;
         }
         let needed: u64 = target_tokens - available;
-        let steps_needed: u64 = 1 + config.div_step_tokens(needed - 1);
+        let steps_needed: u64 = if config.get_step_tokens() == 1 {
+            needed
+        } else {
+            1 + config.div_step_tokens(needed - 1)
+        };
         let total_steps: u64 = ahead_steps.saturating_add(steps_needed);
         base_rem_ns.saturating_add((total_steps - 1).saturating_mul(config.get_step_ns()))
     }

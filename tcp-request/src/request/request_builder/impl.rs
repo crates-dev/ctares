@@ -97,7 +97,14 @@ impl RequestBuilder {
     /// - `BoxRequestTrait` - A boxed request trait object ready for use.
     #[inline(always)]
     pub fn build(&mut self) -> BoxRequestTrait {
-        let tcp_request: TcpRequest = take(self.get_mut_tcp_request());
+        let mut tcp_request: TcpRequest = take(self.get_mut_tcp_request());
+        let port: u16 = tcp_request.config.port as u16;
+        tcp_request.resolved_addr = tcp_request
+            .config
+            .host
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip: IpAddr| SocketAddr::new(ip, port));
         Box::new(tcp_request)
     }
 }

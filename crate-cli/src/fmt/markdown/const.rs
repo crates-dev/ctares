@@ -25,8 +25,8 @@ pub(crate) const MD_PRETTIER_BOLD_ITALIC_CLOSE: &str = "_**";
 /// Maximum recursion depth for embedded `markdown` / `md` fenced code blocks.
 pub(crate) const MD_MAX_EMBED_DEPTH: usize = 4;
 
-/// Embedded YAML fence info languages formatted by Prettier 3.7.4.
-pub(crate) const MD_EMBED_YAML: &[&str] = &["yaml", "yml"];
+/// Embedded YAML fence info language (`yaml`).
+pub(crate) const MD_EMBED_YAML_FULL: &str = "yaml";
 
 /// Embedded JSON fence info language formatted by Prettier 3.7.4.
 pub(crate) const MD_EMBED_JSON: &str = "json";
@@ -36,12 +36,6 @@ pub(crate) const MD_EMBED_JSONC: &str = "jsonc";
 
 /// Embedded JSON5 fence info language formatted by Prettier 3.7.4.
 pub(crate) const MD_EMBED_JSON5: &str = "json5";
-
-/// Embedded JavaScript fence info languages formatted by Prettier 3.7.4.
-pub(crate) const MD_EMBED_JS: &[&str] = &["js", "javascript", "mjs", "cjs", "jsx"];
-
-/// Embedded TypeScript fence info languages formatted by Prettier 3.7.4.
-pub(crate) const MD_EMBED_TS: &[&str] = &["ts", "typescript", "mts", "cts", "tsx"];
 
 /// Embedded CSS fence info language formatted by Prettier 3.7.4.
 pub(crate) const MD_EMBED_CSS: &str = "css";
@@ -58,8 +52,14 @@ pub(crate) const MD_EMBED_HTML: &str = "html";
 /// Embedded Vue fence info language formatted by Prettier 3.7.4.
 pub(crate) const MD_EMBED_VUE: &str = "vue";
 
-/// Embedded Markdown fence info languages formatted by Prettier 3.7.4.
-pub(crate) const MD_EMBED_MARKDOWN: &[&str] = &["markdown", "md"];
+/// Embedded JavaScript fence info language (`javascript`).
+pub(crate) const MD_EMBED_JAVASCRIPT: &str = "javascript";
+
+/// Embedded TypeScript fence info language (`typescript`).
+pub(crate) const MD_EMBED_TYPESCRIPT: &str = "typescript";
+
+/// Embedded Markdown fence info language (`markdown`).
+pub(crate) const MD_EMBED_MARKDOWN_FULL: &str = "markdown";
 
 /// Synthetic path hint for embedded CommonJS fenced code blocks.
 pub(crate) const MD_HINT_CJS: &str = "code.cjs";

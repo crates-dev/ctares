@@ -10,4 +10,9 @@ pub struct TcpRequest {
     #[get_mut(pub(crate))]
     #[set(skip)]
     pub(crate) config: Config,
+    /// Pre-parsed literal socket address cached at build time to avoid per-send IP parsing.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) resolved_addr: Option<SocketAddr>,
 }

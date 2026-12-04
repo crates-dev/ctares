@@ -42,7 +42,7 @@ impl Default for Context {
     /// - `Self` - A new Context wrapping default ContextData.
     #[inline(always)]
     fn default() -> Self {
-        Self(Arc::new(RwLock::new(ContextData::default())))
+        Self(Arc::new(sync::RwLock::new(ContextData::default())))
     }
 }
 
@@ -59,7 +59,7 @@ impl From<ContextData> for Context {
     /// - `Context` - A new Context instance.
     #[inline(always)]
     fn from(data: ContextData) -> Self {
-        Self(Arc::new(RwLock::new(data)))
+        Self(Arc::new(sync::RwLock::new(data)))
     }
 }
 
@@ -100,18 +100,26 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `RwLockReadGuard<'_, ContextData>` - The read guard.
-    pub(crate) async fn read(&self) -> RwLockReadGuard<'_, ContextData> {
-        self.0.read().await
+    /// - `sync::RwLockReadGuard<'_, ContextData>` - The read guard.
+    #[inline(always)]
+    pub(crate) fn read_sync(&self) -> sync::RwLockReadGuard<'_, ContextData> {
+        self.0
+            .read()
+            .unwrap_or_else(|err: PoisonError<sync::RwLockReadGuard<'_, ContextData>>| {
+                err.into_inner()
+            })
     }
 
     /// Acquires a write lock on the inner context data.
     ///
     /// # Returns
     ///
-    /// - `RwLockWriteGuard<'_, ContextData>` - The write guard.
-    pub(crate) async fn write(&self) -> RwLockWriteGuard<'_, ContextData> {
-        self.0.write().await
+    /// - `sync::RwLockWriteGuard<'_, ContextData>` - The write guard.
+    #[inline(always)]
+    pub(crate) fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ContextData> {
+        self.0.write().unwrap_or_else(
+            |err: PoisonError<sync::RwLockWriteGuard<'_, ContextData>>| err.into_inner(),
+        )
     }
 
     /// Checks if the context has been marked as aborted.
@@ -119,8 +127,9 @@ impl Context {
     /// # Returns
     ///
     /// - `bool` - True if the context is aborted, otherwise false.
+    #[inline(always)]
     pub async fn is_aborted(&self) -> bool {
-        self.read().await.aborted
+        self.read_sync().aborted
     }
 
     /// Sets the aborted flag for the context.
@@ -132,8 +141,9 @@ impl Context {
     /// # Returns
     ///
     /// - `&Self` - Reference to self for method chaining.
+    #[inline(always)]
     pub async fn set_aborted(&self, aborted: bool) -> &Self {
-        self.write().await.aborted = aborted;
+        self.write_sync().aborted = aborted;
         self
     }
 
@@ -142,8 +152,10 @@ impl Context {
     /// # Returns
     ///
     /// - `&Self` - Reference to the modified context.
+    #[inline(always)]
     pub async fn abort(&self) -> &Self {
-        self.set_aborted(true).await
+        self.write_sync().aborted = true;
+        self
     }
 
     /// Cancels the aborted state of the context.
@@ -151,8 +163,10 @@ impl Context {
     /// # Returns
     ///
     /// - `&Self` - Reference to the modified context.
+    #[inline(always)]
     pub async fn cancel_abort(&self) -> &Self {
-        self.set_aborted(false).await
+        self.write_sync().aborted = false;
+        self
     }
 
     /// Checks if the connection has been closed.
@@ -160,8 +174,9 @@ impl Context {
     /// # Returns
     ///
     /// - `bool` - True if the connection is closed, otherwise false.
+    #[inline(always)]
     pub async fn is_closed(&self) -> bool {
-        self.read().await.closed
+        self.read_sync().closed
     }
 
     /// Sets the closed flag for the connection.
@@ -173,8 +188,9 @@ impl Context {
     /// # Returns
     ///
     /// - `&Self` - Reference to self for method chaining.
+    #[inline(always)]
     pub async fn set_closed(&self, closed: bool) -> &Self {
-        self.write().await.closed = closed;
+        self.write_sync().closed = closed;
         self
     }
 
@@ -183,8 +199,10 @@ impl Context {
     /// # Returns
     ///
     /// - `&Self` - Reference to the modified context.
+    #[inline(always)]
     pub async fn close(&self) -> &Self {
-        self.set_closed(true).await
+        self.write_sync().closed = true;
+        self
     }
 
     /// Opens the connection (clears the closed flag).
@@ -192,8 +210,10 @@ impl Context {
     /// # Returns
     ///
     /// - `&Self` - Reference to the modified context.
+    #[inline(always)]
     pub async fn open(&self) -> &Self {
-        self.set_closed(false).await
+        self.write_sync().closed = false;
+        self
     }
 
     /// Checks if the connection has been terminated (aborted or closed).
@@ -201,8 +221,9 @@ impl Context {
     /// # Returns
     ///
     /// - `bool` - True if the connection is either aborted or closed, otherwise false.
+    #[inline(always)]
     pub async fn is_terminated(&self) -> bool {
-        let data: RwLockReadGuard<'_, ContextData> = self.read().await;
+        let data: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
         data.aborted || data.closed
     }
 
@@ -211,8 +232,9 @@ impl Context {
     /// # Returns
     ///
     /// - `Option<ArcRwLockStream>` - The stream if available.
+    #[inline(always)]
     pub async fn try_get_stream(&self) -> Option<ArcRwLockStream> {
-        self.read().await.stream.clone()
+        self.read_sync().stream.clone()
     }
 
     /// Gets the stream from the context.
@@ -224,6 +246,7 @@ impl Context {
     /// # Panics
     ///
     /// Panics if the stream is not set.
+    #[inline(always)]
     pub async fn get_stream(&self) -> ArcRwLockStream {
         self.try_get_stream().await.unwrap()
     }
@@ -237,8 +260,9 @@ impl Context {
     /// # Returns
     ///
     /// - `&Self` - Reference to self for method chaining.
+    #[inline(always)]
     pub async fn set_stream(&self, stream: ArcRwLockStream) -> &Self {
-        self.write().await.stream = Some(stream);
+        self.write_sync().stream = Some(stream);
         self
     }
 
@@ -247,8 +271,9 @@ impl Context {
     /// # Returns
     ///
     /// - `Vec<u8>` - A clone of the request.
+    #[inline(always)]
     pub async fn get_request(&self) -> Vec<u8> {
-        self.read().await.request.clone()
+        self.read_sync().request.clone()
     }
 
     /// Sets the request in the context.
@@ -260,8 +285,9 @@ impl Context {
     /// # Returns
     ///
     /// - `&Self` - Reference to self for method chaining.
+    #[inline(always)]
     pub async fn set_request(&self, request: Vec<u8>) -> &Self {
-        self.write().await.request = request;
+        self.write_sync().request = request;
         self
     }
 
@@ -270,8 +296,9 @@ impl Context {
     /// # Returns
     ///
     /// - `Response` - A clone of the response.
+    #[inline(always)]
     pub async fn get_response(&self) -> Response {
-        self.read().await.response.clone()
+        self.read_sync().response.clone()
     }
 
     /// Sets the response in the context.
@@ -283,8 +310,9 @@ impl Context {
     /// # Returns
     ///
     /// - `&Self` - Reference to self for method chaining.
+    #[inline(always)]
     pub async fn set_response(&self, response: Response) -> &Self {
-        self.write().await.response = response;
+        self.write_sync().response = response;
         self
     }
 
@@ -293,8 +321,21 @@ impl Context {
     /// # Returns
     ///
     /// - `Option<SocketAddr>` - The socket address if available.
+    #[inline(always)]
     pub async fn try_get_socket_addr(&self) -> Option<SocketAddr> {
-        if let Some(stream) = self.try_get_stream().await {
+        let fallback_stream: Option<ArcRwLockStream> = {
+            let guard: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
+            match guard.stream.as_ref() {
+                Some(stream) => {
+                    if let Some(cached) = stream.cached_peer_addr() {
+                        return Some(cached);
+                    }
+                    Some(stream.clone())
+                }
+                None => return None,
+            }
+        };
+        if let Some(stream) = fallback_stream {
             return stream.try_get_peer_addr().await;
         }
         None
@@ -400,8 +441,7 @@ impl Context {
         K: Into<String>,
         V: Any + Send + Sync + Clone,
     {
-        self.write()
-            .await
+        self.write_sync()
             .attributes
             .insert(key.into(), Arc::new(value));
         self
@@ -421,8 +461,7 @@ impl Context {
         V: Any + Send + Sync + Clone,
         K: AsRef<str>,
     {
-        self.read()
-            .await
+        self.read_sync()
             .attributes
             .get(key.as_ref())
             .and_then(|arc: &Arc<dyn Any + Send + Sync>| arc.downcast_ref::<V>())
@@ -463,7 +502,7 @@ impl Context {
     where
         K: AsRef<str>,
     {
-        self.write().await.attributes.remove(key.as_ref());
+        self.write_sync().attributes.remove(key.as_ref());
         self
     }
 
@@ -473,7 +512,7 @@ impl Context {
     ///
     /// - `&Self` - Reference to self for method chaining.
     pub async fn clear_data(&self) -> &Self {
-        self.write().await.attributes.clear();
+        self.write_sync().attributes.clear();
         self
     }
 
@@ -491,7 +530,7 @@ impl Context {
         D: AsRef<[u8]>,
     {
         let stream: ArcRwLockStream = {
-            let ctx: RwLockReadGuard<'_, ContextData> = self.read().await;
+            let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             if ctx.aborted || ctx.closed {
                 return Err(ResponseError::Terminated);
             }
@@ -526,7 +565,7 @@ impl Context {
     /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
     pub async fn try_flush(&self) -> Result<(), ResponseError> {
         let stream: ArcRwLockStream = {
-            let ctx: RwLockReadGuard<'_, ContextData> = self.read().await;
+            let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             if ctx.aborted || ctx.closed {
                 return Err(ResponseError::Terminated);
             }

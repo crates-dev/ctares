@@ -32,3 +32,31 @@ pub struct FileLogger {
     #[set(type(AsRef<str>))]
     pub(crate) error_dir: String,
 }
+
+/// Per-thread formatted timestamp and date prefix cache for log lines and file paths.
+pub(crate) struct LogTimeCache {
+    /// Cached UTC Unix second for `ts_buf`.
+    pub(crate) sec: u64,
+    /// Cached `"YYYY-MM-DD HH:MM:SS "` ASCII prefix.
+    pub(crate) ts_buf: [u8; 20],
+    /// Cached UTC day index for `date_buf`.
+    pub(crate) day: u64,
+    /// Cached `"YYYY-MM-DD"` ASCII date string.
+    pub(crate) date_buf: [u8; 10],
+}
+
+/// Cached open append file handle and rotation tracking state for a `(base_path, dir)` log target.
+pub(crate) struct CachedLogFile {
+    /// Base log directory path.
+    pub(crate) base_path: String,
+    /// Level subdirectory name.
+    pub(crate) dir: String,
+    /// UTC day index corresponding to the open file.
+    pub(crate) day: u64,
+    /// Current rotation index of the open file.
+    pub(crate) idx: usize,
+    /// Tracked byte length of the open file for rotation checks.
+    pub(crate) file_size: usize,
+    /// Cached append-mode file descriptor.
+    pub(crate) file: File,
+}

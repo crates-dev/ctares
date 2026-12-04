@@ -1,23 +1,26 @@
 /// Default color (no formatting).
 pub(crate) const DEFAULT: &str = "";
 
-/// Semicolon separator used in CSI parameter lists.
-pub(crate) const SEMICOLON: char = ';';
-
 /// Semicolon byte separator used in stack ANSI buffers.
 pub(crate) const SEMICOLON_BYTE: u8 = b';';
 
 /// Control Sequence Introducer (CSI), starts an ANSI escape sequence.
 pub(crate) const CSI: &str = "\x1b[";
 
-/// Select Graphic Rendition (SGR) final byte.
-pub(crate) const SGR: char = 'm';
+/// Select Graphic Rendition (SGR) final ASCII byte.
+pub(crate) const SGR_BYTE: u8 = b'm';
 
 /// Reset all graphic rendition attributes.
 pub(crate) const SGR_RESET: &str = "\x1b[0m";
 
 /// SGR parameter: bold or increased intensity.
 pub(crate) const SGR_BOLD: &str = "1";
+
+/// Precomputed bold default-color SGR prefix used by timestamped log macros.
+pub(crate) const DEFAULT_BOLD_PREFIX: &str = "\x1b[1;;38;2;255;255;255m";
+
+/// Maximum retained capacity of the thread-local output scratch buffer.
+pub(crate) const MAX_SCRATCH_CAPACITY: usize = 8192;
 
 /// Line feed character.
 pub(crate) const LINE_FEED: char = '\n';

@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="recoverable-spawn logo" height="120">
+
 # recoverable-spawn
 
-**Panic-Recovering Sync & Async Task Spawner**
+**Panic-Catching Synchronous and Asynchronous Task Runners with Recovery Hooks**
 
-[![crates.io](https://flat.badgen.net/crates/v/recoverable-spawn)](https://crates.io/crates/recoverable-spawn)
-[![docs.rs](https://img.shields.io/docsrs/recoverable-spawn?style=flat-square)](https://docs.rs/recoverable-spawn)
+[![Crates.io Version](https://flat.badgen.net/crates/v/recoverable-spawn)](https://crates.io/crates/recoverable-spawn)
+[![Docs.rs](https://img.shields.io/docsrs/recoverable-spawn?style=flat-square)](https://docs.rs/recoverable-spawn)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/recoverable-spawn/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/recoverable-spawn/latest/)
 
 </div>
 
@@ -17,42 +20,45 @@
 
 ## Overview
 
-Spawns synchronous threads and Tokio async tasks wrapped in panic guards so failed tasks invoke recovery hooks or restart without crashing the host process.
+`recoverable-spawn` executes synchronous closures and Tokio asynchronous futures inside panic boundaries with optional error handlers and finalizers, forming the recovery foundation for `recoverable-thread-pool`.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `sync` — `catch_unwind`-guarded thread spawning with restart policies
-- `async` — Tokio task wrappers inspecting `JoinError` panics
-- `common` — Shared panic payload formatting and hook utilities
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add recoverable-spawn
 ```
 
-```rust
-use recoverable_spawn::*;
+## Usage
 
-// Launch a panic-isolated sync thread or async task with automatic recovery handling.
+```rust
+use recoverable_spawn::{async_run_function, recoverable_spawn_catch, run_function};
+
+let _ = run_function(|| {
+    let _ = 1 + 1;
+});
+
+let _ = recoverable_spawn_catch(
+    || panic!("boom"),
+    |err: &str| {
+        assert!(err.contains("boom"));
+    },
+);
+
+async fn run_async() {
+    let _ = async_run_function(|| async {
+        let _ = 2 + 2;
+    })
+    .await;
+}
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p recoverable-spawn --all-features --all-targets -- -D warnings
 cargo test -p recoverable-spawn --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

@@ -41,19 +41,39 @@ impl FastDivU64 {
     #[inline(always)]
     pub(crate) const fn new(divisor: u64) -> Self {
         let d: u64 = if divisor == 0 { 1 } else { divisor };
-        if d == 1 {
+        if d.is_power_of_two() {
             return Self {
                 mul: 0,
                 sh1: 0,
-                sh2: 0,
+                sh2: d.trailing_zeros(),
+                mode: 0,
+            };
+        }
+        let sh: u32 = 63 - d.leading_zeros();
+        let p: u128 = 1u128 << (64 + sh);
+        let d_u128: u128 = d as u128;
+        let rem: u128 = p % d_u128;
+        let r: u128 = d_u128 - rem;
+        if (u64::MAX as u128) * r < p {
+            let simple_mul: u64 = ((p / d_u128) as u64) + 1;
+            return Self {
+                mul: simple_mul,
+                sh1: 0,
+                sh2: sh,
+                mode: 1,
             };
         }
         let l: u32 = 64 - (d - 1).leading_zeros();
         let sh1: u32 = 1;
         let sh2: u32 = l - 1;
-        let num: u128 = (1u128 << 64) * ((1u128 << l) - (d as u128));
-        let mul: u64 = ((num / (d as u128)) as u64) + 1;
-        Self { mul, sh1, sh2 }
+        let num: u128 = (1u128 << 64) * ((1u128 << l) - d_u128);
+        let mul: u64 = ((num / d_u128) as u64) + 1;
+        Self {
+            mul,
+            sh1,
+            sh2,
+            mode: 2,
+        }
     }
 
     /// Returns the reciprocal multiplier.
@@ -86,6 +106,16 @@ impl FastDivU64 {
         self.sh2
     }
 
+    /// Returns the division dispatch mode.
+    ///
+    /// # Returns
+    ///
+    /// - `u8` - Mode (`0` pow2, `1` simple `umulh`, `2` general 65-bit).
+    #[inline(always)]
+    pub(crate) fn get_mode(&self) -> u8 {
+        self.mode
+    }
+
     /// Computes exact `n / divisor` without hardware integer division.
     ///
     /// # Arguments
@@ -97,56 +127,48 @@ impl FastDivU64 {
     /// - `u64` - Exact unsigned quotient.
     #[inline(always)]
     pub(crate) fn div(&self, n: u64) -> u64 {
+        let mode: u8 = self.get_mode();
+        if mode == 1 {
+            return ((((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64)
+                >> self.get_sh2();
+        }
+        if mode == 0 {
+            return n >> self.get_sh2();
+        }
         let t1: u64 = (((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64;
         (((n.wrapping_sub(t1)) >> self.get_sh1()).wrapping_add(t1)) >> self.get_sh2()
     }
 }
 
-/// Accessors for `WindowBucket`.
-impl WindowBucket {
-    /// Creates an empty `WindowBucket` with zeroed atomic counters.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Zeroed bucket instance.
-    #[inline(always)]
-    pub(crate) fn new() -> Self {
-        Self {
-            successes: AtomicU64::new(0),
-            failures: AtomicU64::new(0),
-        }
-    }
-
-    /// Returns a reference to the packed atomic success counter.
-    ///
-    /// # Returns
-    ///
-    /// - `&AtomicU64` - Reference to packed success counter.
-    #[inline(always)]
-    pub(crate) fn get_successes(&self) -> &AtomicU64 {
-        &self.successes
-    }
-
-    /// Returns a reference to the packed atomic failure counter.
-    ///
-    /// # Returns
-    ///
-    /// - `&AtomicU64` - Reference to packed failure counter.
-    #[inline(always)]
-    pub(crate) fn get_failures(&self) -> &AtomicU64 {
-        &self.failures
-    }
-
-    /// Clears both atomic words to zero.
-    #[inline(always)]
-    pub(crate) fn clear(&self) {
-        self.get_successes().store(0, Ordering::Release);
-        self.get_failures().store(0, Ordering::Release);
-    }
-}
-
 /// Lock-free recording, aggregation, and clearing operations for `SlidingWindow`.
 impl SlidingWindow {
+    /// Creates a zeroed 16-slot atomic counter array.
+    ///
+    /// # Returns
+    ///
+    /// - `[AtomicU64; SLIDING_WINDOW_BUCKETS]` - Array of 16 zeroed atomic counters.
+    #[inline(always)]
+    fn new_counter_array() -> [AtomicU64; SLIDING_WINDOW_BUCKETS] {
+        [
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ]
+    }
+
     /// Creates a new `SlidingWindow` covering at least `window_ns` across 16 ring buckets.
     ///
     /// # Arguments
@@ -160,28 +182,16 @@ impl SlidingWindow {
     pub(crate) fn new(window_ns: u64) -> Self {
         let bucket_ns: u64 = window_ns.div_ceil(SLIDING_WINDOW_BUCKETS as u64).max(1);
         let fast_div: FastDivU64 = FastDivU64::new(bucket_ns);
-        let buckets: [WindowBucket; SLIDING_WINDOW_BUCKETS] = [
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-            WindowBucket::new(),
-        ];
         Self {
             fast_div,
             bucket_ns,
-            buckets,
+            successes: [
+                CachePadded::new(Self::new_counter_array()),
+                CachePadded::new(Self::new_counter_array()),
+                CachePadded::new(Self::new_counter_array()),
+                CachePadded::new(Self::new_counter_array()),
+            ],
+            failures: CachePadded::new(Self::new_counter_array()),
         }
     }
 
@@ -205,14 +215,26 @@ impl SlidingWindow {
         self.bucket_ns
     }
 
-    /// Returns the 16-slot array of ring buckets.
+    /// Returns the striped 16-slot atomic success counter arrays.
     ///
     /// # Returns
     ///
-    /// - `&[WindowBucket; SLIDING_WINDOW_BUCKETS]` - Reference to all 16 buckets.
+    /// - `&[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_STRIPE_COUNT]` - Reference to all success stripes.
     #[inline(always)]
-    pub(crate) fn get_buckets(&self) -> &[WindowBucket; SLIDING_WINDOW_BUCKETS] {
-        &self.buckets
+    pub(crate) fn get_successes(
+        &self,
+    ) -> &[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_STRIPE_COUNT] {
+        &self.successes
+    }
+
+    /// Returns the 16-slot atomic failure counter array.
+    ///
+    /// # Returns
+    ///
+    /// - `&[AtomicU64; SLIDING_WINDOW_BUCKETS]` - Reference to all 16 failure counters.
+    #[inline(always)]
+    pub(crate) fn get_failures(&self) -> &[AtomicU64; SLIDING_WINDOW_BUCKETS] {
+        self.failures.get_value()
     }
 
     /// Converts a nanosecond timestamp into its ring-bucket epoch.
@@ -233,12 +255,17 @@ impl SlidingWindow {
     /// Explicitly clears all 16 ring buckets for both successes and failures.
     #[inline(always)]
     pub(crate) fn clear(&self) {
-        for bucket in self.get_buckets() {
-            bucket.clear();
+        for stripe in self.get_successes() {
+            for counter in stripe.get_value() {
+                counter.store(0, Ordering::Release);
+            }
+        }
+        for counter in self.get_failures() {
+            counter.store(0, Ordering::Release);
         }
     }
 
-    /// Records a single success for `(generation, now_ns)` using one lock-free CAS.
+    /// Records a single success for `(generation, now_ns)` on a wait-free striped bucket counter.
     ///
     /// # Arguments
     ///
@@ -247,20 +274,14 @@ impl SlidingWindow {
     #[inline(always)]
     pub(crate) fn record_success(&self, generation: u32, now_ns: u64) {
         let epoch: u64 = self.epoch_of(now_ns);
-        self.record_success_at_epoch(generation, epoch);
-    }
-
-    /// Records a single success for `(generation, epoch)` using one lock-free CAS.
-    ///
-    /// # Arguments
-    ///
-    /// - `u32` - Current circuit breaker generation.
-    /// - `u64` - Precomputed bucket epoch.
-    #[inline(always)]
-    pub(crate) fn record_success_at_epoch(&self, generation: u32, epoch: u64) {
+        let lane: usize = ((now_ns >> 2) as usize) & SUCCESS_STRIPE_MASK;
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
-        Self::increment_counter(self.get_buckets()[slot].get_successes(), generation, cycle);
+        Self::increment_counter(
+            &self.get_successes()[lane].get_value()[slot],
+            generation,
+            cycle,
+        );
     }
 
     /// Records a single failure for `(generation, epoch)` using one lock-free CAS.
@@ -273,7 +294,72 @@ impl SlidingWindow {
     pub(crate) fn record_failure_at_epoch(&self, generation: u32, epoch: u64) {
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
-        Self::increment_counter(self.get_buckets()[slot].get_failures(), generation, cycle);
+        Self::increment_counter(&self.get_failures()[slot], generation, cycle);
+    }
+
+    /// Sums active counts from one contiguous 16-slot atomic array at `(generation, cur_epoch)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[AtomicU64; SLIDING_WINDOW_BUCKETS]` - Contiguous 16-slot atomic counter array.
+    /// - `u32` - Active circuit breaker generation.
+    /// - `u64` - Current bucket epoch.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Sum of active counts matching `(generation, cur_epoch)`.
+    #[inline(always)]
+    fn sum_array_at_epoch(
+        counters: &[AtomicU64; SLIDING_WINDOW_BUCKETS],
+        generation: u32,
+        cur_epoch: u64,
+    ) -> u64 {
+        let cur_slot: usize = (cur_epoch as usize) & SLIDING_WINDOW_MASK;
+        let cur_cycle: u64 = (cur_epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+        let gen_shifted: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
+        let tag_cur: u64 = gen_shifted | cur_cycle;
+        if cur_epoch < SLIDING_WINDOW_LAST_SLOT {
+            let mut total: u64 = 0;
+            let mut idx: usize = 0;
+            while idx <= cur_slot {
+                let word: u64 = counters[idx].load(Ordering::Relaxed);
+                let mask: u64 = u64::from((word >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
+                total += (word & BUCKET_COUNT_MASK) & mask;
+                idx += 1;
+            }
+            return total;
+        }
+        let prev_cycle: u64 = cur_cycle.wrapping_sub(1) & BUCKET_CYCLE_MASK;
+        let tag_prev: u64 = gen_shifted | prev_cycle;
+        let mut total: u64 = 0;
+        let mut idx: usize = 0;
+        while idx < SLIDING_WINDOW_BUCKETS {
+            let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
+            let word: u64 = counters[idx].load(Ordering::Relaxed);
+            let mask: u64 = u64::from((word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
+            total += (word & BUCKET_COUNT_MASK) & mask;
+            idx += 1;
+        }
+        total
+    }
+
+    /// Sums active successes across all stripes and 16 ring buckets at `(generation, cur_epoch)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Active circuit breaker generation.
+    /// - `u64` - Current bucket epoch.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Total window successes.
+    #[inline(always)]
+    pub(crate) fn sum_successes_at_epoch(&self, generation: u32, cur_epoch: u64) -> u64 {
+        let mut total: u64 = 0;
+        for stripe in self.get_successes() {
+            total += Self::sum_array_at_epoch(stripe.get_value(), generation, cur_epoch);
+        }
+        total
     }
 
     /// Sums active failures across the 16 ring buckets at `(generation, cur_epoch)`.
@@ -288,37 +374,10 @@ impl SlidingWindow {
     /// - `u64` - Total window failures.
     #[inline(always)]
     pub(crate) fn sum_failures_at_epoch(&self, generation: u32, cur_epoch: u64) -> u64 {
-        let buckets: &[WindowBucket; SLIDING_WINDOW_BUCKETS] = self.get_buckets();
-        let cur_slot: usize = (cur_epoch as usize) & SLIDING_WINDOW_MASK;
-        let cur_cycle: u64 = (cur_epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
-        let gen_shifted: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
-        let tag_cur: u64 = gen_shifted | cur_cycle;
-        if cur_epoch < SLIDING_WINDOW_LAST_SLOT {
-            let mut total: u64 = 0;
-            let mut idx: usize = 0;
-            while idx <= cur_slot {
-                let word: u64 = buckets[idx].get_failures().load(Ordering::Relaxed);
-                let mask: u64 = u64::from((word >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
-                total += (word & BUCKET_COUNT_MASK) & mask;
-                idx += 1;
-            }
-            return total;
-        }
-        let prev_cycle: u64 = cur_cycle.wrapping_sub(1) & BUCKET_CYCLE_MASK;
-        let tag_prev: u64 = gen_shifted | prev_cycle;
-        let mut total: u64 = 0;
-        let mut idx: usize = 0;
-        while idx < SLIDING_WINDOW_BUCKETS {
-            let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
-            let word: u64 = buckets[idx].get_failures().load(Ordering::Relaxed);
-            let mask: u64 = u64::from((word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
-            total += (word & BUCKET_COUNT_MASK) & mask;
-            idx += 1;
-        }
-        total
+        Self::sum_array_at_epoch(self.get_failures(), generation, cur_epoch)
     }
 
-    /// Sums active `(successes, failures)` across the 16 ring buckets at `(generation, cur_epoch)` in one pass.
+    /// Sums active `(successes, failures)` across the 16 ring buckets at `(generation, cur_epoch)`.
     ///
     /// # Arguments
     ///
@@ -330,48 +389,10 @@ impl SlidingWindow {
     /// - `(u64, u64)` - Tuple of `(window_successes, window_failures)`.
     #[inline(always)]
     pub(crate) fn sum_at_epoch(&self, generation: u32, cur_epoch: u64) -> (u64, u64) {
-        let buckets: &[WindowBucket; SLIDING_WINDOW_BUCKETS] = self.get_buckets();
-        let cur_slot: usize = (cur_epoch as usize) & SLIDING_WINDOW_MASK;
-        let cur_cycle: u64 = (cur_epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
-        let gen_shifted: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
-        let tag_cur: u64 = gen_shifted | cur_cycle;
-        if cur_epoch < SLIDING_WINDOW_LAST_SLOT {
-            let mut total_s: u64 = 0;
-            let mut total_f: u64 = 0;
-            let mut idx: usize = 0;
-            while idx <= cur_slot {
-                let bucket: &WindowBucket = &buckets[idx];
-                let s_word: u64 = bucket.get_successes().load(Ordering::Relaxed);
-                let s_mask: u64 =
-                    u64::from((s_word >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
-                total_s += (s_word & BUCKET_COUNT_MASK) & s_mask;
-                let f_word: u64 = bucket.get_failures().load(Ordering::Relaxed);
-                let f_mask: u64 =
-                    u64::from((f_word >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
-                total_f += (f_word & BUCKET_COUNT_MASK) & f_mask;
-                idx += 1;
-            }
-            return (total_s, total_f);
-        }
-        let prev_cycle: u64 = cur_cycle.wrapping_sub(1) & BUCKET_CYCLE_MASK;
-        let tag_prev: u64 = gen_shifted | prev_cycle;
-        let mut total_s: u64 = 0;
-        let mut total_f: u64 = 0;
-        let mut idx: usize = 0;
-        while idx < SLIDING_WINDOW_BUCKETS {
-            let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
-            let bucket: &WindowBucket = &buckets[idx];
-            let s_word: u64 = bucket.get_successes().load(Ordering::Relaxed);
-            let s_mask: u64 =
-                u64::from((s_word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
-            total_s += (s_word & BUCKET_COUNT_MASK) & s_mask;
-            let f_word: u64 = bucket.get_failures().load(Ordering::Relaxed);
-            let f_mask: u64 =
-                u64::from((f_word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
-            total_f += (f_word & BUCKET_COUNT_MASK) & f_mask;
-            idx += 1;
-        }
-        (total_s, total_f)
+        (
+            self.sum_successes_at_epoch(generation, cur_epoch),
+            self.sum_failures_at_epoch(generation, cur_epoch),
+        )
     }
 
     /// Sums active `(successes, failures)` across the 16 ring buckets at `(generation, now_ns)`.
@@ -443,7 +464,32 @@ impl SlidingWindow {
         let cur_gen: u64 = (generation as u64) & BUCKET_GEN_MASK;
         let cur_shifted_tag: u64 =
             ((cur_gen << BUCKET_CYCLE_BITS) | cur_cycle) << BUCKET_COUNT_BITS;
-        let mut current: u64 = atomic.load(Ordering::Relaxed);
+        let current: u64 = atomic.load(Ordering::Relaxed);
+        if (current ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX {
+            let _: u64 = atomic.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Self::increment_counter_slow(atomic, current, cur_gen, cur_cycle, cur_shifted_tag);
+    }
+
+    /// Cold CAS loop handling tag transitions, wraparound rewinds, and near-saturation counts.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Target packed atomic counter.
+    /// - `u64` - Initially observed atomic word.
+    /// - `u64` - Active 10-bit generation tag.
+    /// - `u64` - Active 28-bit ring cycle.
+    /// - `u64` - Shifted `(gen | cycle) << BUCKET_COUNT_BITS` target tag.
+    #[cold]
+    #[inline(never)]
+    fn increment_counter_slow(
+        atomic: &AtomicU64,
+        mut current: u64,
+        cur_gen: u64,
+        cur_cycle: u64,
+        cur_shifted_tag: u64,
+    ) {
         loop {
             let next: u64 = if (current ^ cur_shifted_tag) < BUCKET_COUNT_MASK {
                 current + 1

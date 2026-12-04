@@ -17,8 +17,9 @@ use lombok_macros::*;
 
 use std::{
     borrow::Cow,
+    cell::{RefCell, RefMut},
     fmt::{self, Display},
-    io::{self, Write, stdout},
+    io::{self, StdoutLock, Write, stdout},
     ops::Deref,
     slice::Iter,
     str::{Lines, from_utf8_unchecked},

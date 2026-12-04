@@ -133,6 +133,7 @@ impl RetryPolicy {
     /// # Returns
     ///
     /// - `u64` - Delay in milliseconds clamped to `max_delay_ms`.
+    #[inline]
     pub fn raw_delay_ms(&self, attempt: u32) -> u64 {
         let Self {
             initial_delay_ms,
@@ -141,10 +142,18 @@ impl RetryPolicy {
             ..
         } = self;
         let cap: u64 = (*max_delay_ms).max(*initial_delay_ms);
+        let shift: u32 = attempt.min(31);
+        if *multiplier_tenths == 20 {
+            let shifted: u128 = u128::from(*initial_delay_ms) << shift;
+            return shifted.min(u128::from(cap)) as u64;
+        }
+        if *multiplier_tenths == 10 {
+            return *initial_delay_ms;
+        }
         let mut delay: u128 = u128::from(*initial_delay_ms);
         let mult: u128 = u128::from(*multiplier_tenths);
         let capped: u128 = u128::from(cap);
-        for _ in 0..attempt.min(31) {
+        for _ in 0..shift {
             delay = delay.saturating_mul(mult) / 10;
             if delay >= capped {
                 return cap;
@@ -158,6 +167,7 @@ impl RetryPolicy {
     /// # Returns
     ///
     /// - `RetrySchedule` - Active retry schedule.
+    #[inline]
     pub fn start(&self) -> RetrySchedule {
         let seed: u64 = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_nanos() as u64,
@@ -175,16 +185,24 @@ impl RetryPolicy {
     /// # Returns
     ///
     /// - `RetrySchedule` - Active retry schedule.
+    #[inline]
     pub fn start_with_seed(&self, seed: u64) -> RetrySchedule {
         let Self {
-            initial_delay_ms, ..
+            initial_delay_ms,
+            total_timeout_ms,
+            ..
         } = self;
+        let started_at: Option<Instant> = if *total_timeout_ms > 0 {
+            Some(Instant::now())
+        } else {
+            None
+        };
         RetrySchedule {
             policy: *self,
             attempts_used: 0,
             prev_delay_ms: *initial_delay_ms,
             rng_state: splitmix_rand(seed),
-            started_at: Instant::now(),
+            started_at,
         }
     }
 
@@ -230,6 +248,7 @@ impl RetrySchedule {
     /// # Returns
     ///
     /// - `Option<Duration>` - Backoff duration to sleep before retrying, or `None` to stop.
+    #[inline(always)]
     pub fn next_delay(&mut self) -> Option<Duration> {
         self.next_delay_with_hint(None)
     }
@@ -243,6 +262,7 @@ impl RetrySchedule {
     /// # Returns
     ///
     /// - `Option<Duration>` - Effective delay within budget, or `None` if exhausted or past deadline.
+    #[inline]
     pub fn next_delay_with_hint(&mut self, retry_after: Option<Duration>) -> Option<Duration> {
         let Self {
             policy,
@@ -256,36 +276,47 @@ impl RetrySchedule {
         }
         let attempt: u32 = *attempts_used;
         *attempts_used += 1;
-        let base_ms: u64 = policy.raw_delay_ms(attempt);
-        *rng_state = splitmix_rand(*rng_state);
-        let entropy: u64 = *rng_state;
         let jittered_ms: u64 = match policy.jitter {
-            JitterMode::None => base_ms,
-            JitterMode::Full => rand_inclusive(entropy, base_ms),
+            JitterMode::None => policy.raw_delay_ms(attempt),
+            JitterMode::Full => {
+                let base_ms: u64 = policy.raw_delay_ms(attempt);
+                let entropy: u64 = splitmix_rand(*rng_state);
+                *rng_state = entropy;
+                rand_inclusive(entropy, base_ms)
+            }
             JitterMode::Equal => {
-                let half: u64 = base_ms / 2;
+                let base_ms: u64 = policy.raw_delay_ms(attempt);
+                let entropy: u64 = splitmix_rand(*rng_state);
+                *rng_state = entropy;
+                let half: u64 = base_ms >> 1;
                 half + rand_inclusive(entropy, base_ms - half)
             }
             JitterMode::Decorrelated => {
+                let entropy: u64 = splitmix_rand(*rng_state);
+                *rng_state = entropy;
                 let lo: u64 = policy.initial_delay_ms;
                 let hi: u64 = (*prev_delay_ms).saturating_mul(3).max(lo);
                 let span: u64 = hi.saturating_sub(lo);
                 let sampled: u64 = lo.saturating_add(rand_inclusive(entropy, span));
                 let cap: u64 = policy.max_delay_ms.max(lo);
-                sampled.min(cap)
+                let val: u64 = sampled.min(cap);
+                *prev_delay_ms = val.max(lo);
+                val
             }
         };
-        *prev_delay_ms = jittered_ms.max(policy.initial_delay_ms);
-        let hint_ms: u64 = match retry_after {
-            Some(dur) => u64::try_from(dur.as_millis())
-                .unwrap_or(policy.max_delay_ms)
-                .min(policy.max_delay_ms.max(policy.initial_delay_ms)),
-            None => 0,
+        let chosen_ms: u64 = match retry_after {
+            Some(dur) => {
+                let hint_ms: u64 = u64::try_from(dur.as_millis())
+                    .unwrap_or(policy.max_delay_ms)
+                    .min(policy.max_delay_ms.max(policy.initial_delay_ms));
+                jittered_ms.max(hint_ms)
+            }
+            None => jittered_ms,
         };
-        let chosen_ms: u64 = jittered_ms.max(hint_ms);
-        if policy.total_timeout_ms > 0 {
-            let elapsed_ms: u64 =
-                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if policy.total_timeout_ms > 0
+            && let Some(start) = started_at
+        {
+            let elapsed_ms: u64 = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             if elapsed_ms.saturating_add(chosen_ms) >= policy.total_timeout_ms {
                 return None;
             }

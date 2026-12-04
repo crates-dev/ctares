@@ -108,7 +108,7 @@ impl SnowflakeId {
             buf[idx] = BASE62_ALPHABET[rem];
             value /= 62;
         }
-        String::from_utf8_lossy(&buf[idx..]).into_owned()
+        unsafe { String::from_utf8_unchecked(buf[idx..].to_vec()) }
     }
 
     /// Decodes a Base62 string back into a [`SnowflakeId`].
@@ -121,20 +121,19 @@ impl SnowflakeId {
     ///
     /// - `Result<Self, IdError>` - The decoded Snowflake ID or parse error.
     pub fn from_base62(input: &str) -> Result<Self, IdError> {
-        if input.is_empty() || input.len() > BASE62_STACK_CAP {
+        let bytes: &[u8] = input.as_bytes();
+        if bytes.is_empty() || bytes.len() > BASE62_STACK_CAP {
             return Err(IdError::InvalidSnowflakeString);
         }
         let mut acc: u64 = 0;
-        for &byte in input.as_bytes() {
-            let digit: u64 = match byte {
-                b'0'..=b'9' => u64::from(byte - b'0'),
-                b'A'..=b'Z' => u64::from(byte - b'A') + 10,
-                b'a'..=b'z' => u64::from(byte - b'a') + 36,
-                _ => return Err(IdError::InvalidSnowflakeString),
-            };
+        for &byte in bytes {
+            let digit: u8 = BASE62_DECODE[byte as usize];
+            if digit == 0xff {
+                return Err(IdError::InvalidSnowflakeString);
+            }
             acc = acc
                 .checked_mul(62)
-                .and_then(|v: u64| v.checked_add(digit))
+                .and_then(|v: u64| v.checked_add(u64::from(digit)))
                 .ok_or(IdError::InvalidSnowflakeString)?;
         }
         Ok(Self::from_u64(acc))
@@ -302,6 +301,13 @@ impl SnowflakeGenerator {
         } = self;
         let rel_now: u64 = now_unix_ms.saturating_sub(*epoch_ms) & TIMESTAMP_MASK;
         let mut observed: u64 = state.load(Ordering::Relaxed);
+        let init_ts: u64 = observed >> SEQUENCE_BITS;
+        if rel_now <= init_ts && init_ts < TIMESTAMP_MASK {
+            let next: u64 = state.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let next_ts: u64 = (next >> SEQUENCE_BITS) & TIMESTAMP_MASK;
+            let next_seq: u16 = (next & SEQUENCE_MASK) as u16;
+            return SnowflakeId::from_parts(next_ts, *node_id, next_seq);
+        }
         loop {
             let last_ts: u64 = observed >> SEQUENCE_BITS;
             let last_seq: u64 = observed & SEQUENCE_MASK;
@@ -313,8 +319,12 @@ impl SnowflakeGenerator {
                 ((last_ts + 1) & TIMESTAMP_MASK, 0)
             };
             let packed: u64 = (next_ts << SEQUENCE_BITS) | next_seq;
-            match state.compare_exchange_weak(observed, packed, Ordering::AcqRel, Ordering::Relaxed)
-            {
+            match state.compare_exchange_weak(
+                observed,
+                packed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => {
                     return SnowflakeId::from_parts(next_ts, *node_id, next_seq as u16);
                 }

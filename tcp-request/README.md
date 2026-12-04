@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="tcp-request logo" height="120">
+
 # tcp-request
 
-**Raw Synchronous TCP Request Client**
+**Lightweight Synchronous Raw TCP Request Client**
 
-[![crates.io](https://flat.badgen.net/crates/v/tcp-request)](https://crates.io/crates/tcp-request)
-[![docs.rs](https://img.shields.io/docsrs/tcp-request?style=flat-square)](https://docs.rs/tcp-request)
+[![Crates.io Version](https://flat.badgen.net/crates/v/tcp-request)](https://crates.io/crates/tcp-request)
+[![Docs.rs](https://img.shields.io/docsrs/tcp-request?style=flat-square)](https://docs.rs/tcp-request)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/tcp-request/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/tcp-request/latest/)
 
 </div>
 
@@ -17,42 +20,35 @@
 
 ## Overview
 
-Synchronous TCP request builder and response reader supporting timeouts, redirects, and raw byte-stream framing over `std::net::TcpStream`.
+`tcp-request` provides a synchronous raw TCP request builder and client with configurable buffer sizes, timeouts, and binary or UTF-8 text response accessors.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `request` — Fluent TCP request configuration and builder
-- `response` — Raw response framing, headers/body inspection, and error handling
-- `common` — Shared socket timeout and stream helpers
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add tcp-request
 ```
 
-```rust
-use tcp_request::*;
+## Usage
 
-// Configure a synchronous TCP request with explicit timeout and inspect the raw response.
+```rust
+use tcp_request::RequestBuilder;
+
+let mut client = RequestBuilder::new()
+    .host("127.0.0.1")
+    .port(8080)
+    .buffer(4096)
+    .timeout(5000)
+    .build();
+let _result = client.send(b"ping");
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p tcp-request --all-features --all-targets -- -D warnings
 cargo test -p tcp-request --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

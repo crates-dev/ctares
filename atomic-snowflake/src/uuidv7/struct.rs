@@ -12,6 +12,6 @@ pub struct UuidV7 {
 pub struct UuidV7Generator {
     /// Packed `(last_ms_48 << 12) | last_seq_12` atomic counter.
     pub(crate) state: AtomicU64,
-    /// Rolling SplitMix64 entropy seed for the 62-bit `rand_b` field.
-    pub(crate) seed: AtomicU64,
+    /// Immutable per-generator 64-bit entropy salt mixed with each unique `(ts, seq)` word.
+    pub(crate) seed: u64,
 }

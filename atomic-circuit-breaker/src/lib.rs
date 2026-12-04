@@ -17,7 +17,7 @@ pub(crate) use window::*;
 
 use std::{
     error::Error,
-    fmt,
+    fmt, mem,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };

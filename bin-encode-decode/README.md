@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/logo.png" alt="bin-encode-decode logo" height="120">
+
 # bin-encode-decode
 
-**Custom-Alphabet Binary Encoding & Decoding**
+**High-Speed Binary Encoding and Decoding over Custom ASCII and Unicode Alphabets**
 
-[![crates.io](https://flat.badgen.net/crates/v/bin-encode-decode)](https://crates.io/crates/bin-encode-decode)
-[![docs.rs](https://img.shields.io/docsrs/bin-encode-decode?style=flat-square)](https://docs.rs/bin-encode-decode)
+[![Crates.io Version](https://flat.badgen.net/crates/v/bin-encode-decode)](https://crates.io/crates/bin-encode-decode)
+[![Docs.rs](https://img.shields.io/docsrs/bin-encode-decode?style=flat-square)](https://docs.rs/bin-encode-decode)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
-[Workspace Overview](../README.md) · [API Docs](https://docs.rs/bin-encode-decode/latest/) · [Agent Engineering Rules](../AGENTS.md)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/bin-encode-decode/latest/)
 
 </div>
 
@@ -17,45 +20,36 @@
 
 ## Overview
 
-High-performance binary encoder and decoder supporting arbitrary custom character sets beyond standard Base64.
+`bin-encode-decode` encodes and decodes arbitrary UTF-8 payloads using caller-supplied ASCII or Unicode 64-character alphabets with cached lookup tables and zero external runtime dependencies.
 
-This package is part of the [`ctares`](../README.md) unified Rust 2024 workspace and follows the repository's strict module purity, formatting, and dependency-ordered release standards.
-
-## Responsibilities & Module Layout
-
-- `common` — Alphabet validation, lookup tables, and error types
-- `encode` — Deterministic binary-to-text encoding over user-supplied alphabets
-- `decode` — Strict character validation and binary reconstruction
-
-## Installation & Quick Start
+## Installation
 
 ```sh
 cargo add bin-encode-decode
 ```
 
-```rust
-use bin_encode_decode::*;
+## Usage
 
-let charset: &str = "0123456789abcdef";
-let encoded: String = encode(b"ctares", charset).unwrap();
-let decoded: Vec<u8> = decode(&encoded, charset).unwrap();
-assert_eq!(decoded, b"ctares");
+```rust
+use bin_encode_decode::{Charset, Decode, Encode};
+
+let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+let encoded = Encode::execute(alphabet, "ctares").unwrap();
+let decoded = Decode::execute(alphabet, &encoded).unwrap();
+assert_eq!(decoded, "ctares");
+
+let mut codec = Charset::new();
+let bound = codec.charset(alphabet);
+assert_eq!(bound.decode(&bound.encode("hello").unwrap()).unwrap(), "hello");
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test checks from the workspace root:
 
 ```sh
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p bin-encode-decode --all-features --all-targets -- -D warnings
 cargo test -p bin-encode-decode --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, CLI flag, or module-boundary change per [`../AGENTS.md`](../AGENTS.md#4-unified-documentation--skill-maintenance-policy).
-- Project-level standards and release workflows live in [`../.agents/skills/ctares/SKILL.md`](../.agents/skills/ctares/SKILL.md).
 
 ## License
 

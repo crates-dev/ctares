@@ -7,10 +7,14 @@
 /// - Nothing. This macro prints directly to standard output.
 #[macro_export]
 macro_rules! cout {
-    ($($args: tt)*) => {
-        ::std::print!($($args)*);
-        let _: ::std::io::Result<()> = ::std::io::Write::flush(&mut ::std::io::stdout());
-    };
+    ($($args: tt)*) => {{
+        let mut stdout_lock: ::std::io::StdoutLock<'_> = ::std::io::stdout().lock();
+        let _: ::std::io::Result<()> = ::std::io::Write::write_fmt(
+            &mut stdout_lock,
+            ::std::format_args!($($args)*),
+        );
+        let _: ::std::io::Result<()> = ::std::io::Write::flush(&mut stdout_lock);
+    }};
 }
 
 /// Print a newline character and flush the standard output buffer.
@@ -37,7 +41,13 @@ macro_rules! endl {
 #[macro_export]
 macro_rules! cout_endl {
     ($($args:tt)*) => {{
-        ::std::println!($($args)*);
-        let _: ::std::io::Result<()> = ::std::io::Write::flush(&mut ::std::io::stdout());
+        let mut stdout_lock: ::std::io::StdoutLock<'_> = ::std::io::stdout().lock();
+        let _: ::std::io::Result<()> = ::std::io::Write::write_fmt(
+            &mut stdout_lock,
+            ::std::format_args!($($args)*),
+        );
+        let newline: &[u8] = &[b'\n'];
+        let _: ::std::io::Result<()> = ::std::io::Write::write_all(&mut stdout_lock, newline);
+        let _: ::std::io::Result<()> = ::std::io::Write::flush(&mut stdout_lock);
     }};
 }

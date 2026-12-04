@@ -428,10 +428,9 @@ impl<K> ShardMap<K> {
         loop {
             let tag: u8 = unsafe { *ctrl.get_unchecked(idx) };
             if tag == h2 {
-                if let Some(slot) = unsafe { slots.get_unchecked(idx) }
-                    && slot.get_hash() == hash
-                    && slot.get_key().borrow() == key
-                {
+                let slot: &ShardSlot<K> =
+                    unsafe { slots.get_unchecked(idx).as_ref().unwrap_unchecked() };
+                if slot.get_hash() == hash && slot.get_key().borrow() == key {
                     return Some(slot.get_entry());
                 }
             } else if tag == SLOT_EMPTY {
@@ -960,8 +959,19 @@ impl<K> KeyedShard<K> {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
         Self {
+            count: AtomicUsize::new(0),
             map: ShardRwLock::new(ShardMap::new()),
         }
+    }
+
+    /// Returns a reference to the atomic per-shard entry counter.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicUsize` - Reference to per-shard entry count.
+    #[inline(always)]
+    pub(crate) fn get_count(&self) -> &AtomicUsize {
+        &self.count
     }
 
     /// Returns a reference to the shard `ShardRwLock`.
@@ -1068,6 +1078,7 @@ where
             hasher,
             max_entries,
             per_shard_capacity,
+            total_len: AtomicUsize::new(0),
             reader_slots: reader_vec.into_boxed_slice(),
             shards: shard_vec.into_boxed_slice(),
         })
@@ -1141,6 +1152,16 @@ where
     #[inline(always)]
     pub fn effective_capacity(&self) -> usize {
         KEYED_SHARD_COUNT.saturating_mul(self.get_per_shard_capacity())
+    }
+
+    /// Returns a reference to the atomic total entry count across all shards.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicUsize` - Reference to the total live entry counter.
+    #[inline(always)]
+    pub(crate) fn get_total_len(&self) -> &AtomicUsize {
+        &self.total_len
     }
 
     /// Returns the slice of 32 cache-line-isolated per-thread reader slots.
@@ -1323,8 +1344,9 @@ where
             entry.touch(now_ns);
             return policy.check_n_atomic(entry.get_state(), now_ns, cost);
         }
+        let prev_len: usize = guard.len();
         let cap: usize = self.get_per_shard_capacity();
-        if guard.len() >= cap {
+        if prev_len >= cap {
             let _: usize = guard.retain_active(policy, now_ns);
             if guard.len() >= cap {
                 guard.evict_oldest();
@@ -1333,6 +1355,15 @@ where
         let entry: KeyEntry = KeyEntry::new(policy.initial_state_at_ns(now_ns), now_ns);
         let decision: RateLimitDecision = policy.check_n_atomic(entry.get_state(), now_ns, cost);
         guard.insert_with_hash(hash, key.to_owned(), entry);
+        let new_len: usize = guard.len();
+        shard.get_count().store(new_len, Ordering::Relaxed);
+        if new_len > prev_len {
+            self.get_total_len()
+                .fetch_add(new_len - prev_len, Ordering::Relaxed);
+        } else if prev_len > new_len {
+            self.get_total_len()
+                .fetch_sub(prev_len - new_len, Ordering::Relaxed);
+        }
         decision
     }
 
@@ -1398,7 +1429,12 @@ where
         let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
         let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(self.get_reader_slots());
-        guard.remove_by_hash(hash, key)
+        let removed: bool = guard.remove_by_hash(hash, key);
+        if removed {
+            shard.get_count().store(guard.len(), Ordering::Relaxed);
+            self.get_total_len().fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
     }
 
     /// Evicts all currently idle entries across all 64 shards using the embedded monotonic clock.
@@ -1420,22 +1456,44 @@ where
     ///
     /// - `usize` - Total number of evicted keys.
     pub fn evict_idle_at_ns(&self, now_ns: u64) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let reader_slots: &[ReaderSlot] = self.get_reader_slots();
         let mut removed: usize = 0;
         for shard in self.get_shards() {
+            if shard.get_count().load(Ordering::Relaxed) == 0 {
+                continue;
+            }
             let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(reader_slots);
-            removed += guard.retain_active(policy, now_ns);
+            let evicted: usize = guard.retain_active(policy, now_ns);
+            if evicted > 0 {
+                shard.get_count().store(guard.len(), Ordering::Relaxed);
+                self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
+                removed += evicted;
+            }
         }
         removed
     }
 
     /// Clears all tracked keys across all 64 shards.
     pub fn clear(&self) {
+        if self.is_empty() {
+            return;
+        }
         let reader_slots: &[ReaderSlot] = self.get_reader_slots();
         for shard in self.get_shards() {
+            if shard.get_count().load(Ordering::Relaxed) == 0 {
+                continue;
+            }
             let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(reader_slots);
+            let prev_len: usize = guard.len();
             guard.clear();
+            shard.get_count().store(0, Ordering::Relaxed);
+            if prev_len > 0 {
+                self.get_total_len().fetch_sub(prev_len, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1444,14 +1502,9 @@ where
     /// # Returns
     ///
     /// - `usize` - Approximate total entry count across shards.
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        let reader_slot: &ReaderSlot = self.current_reader_slot();
-        let mut total: usize = 0;
-        for shard in self.get_shards() {
-            let guard: ShardReadGuard<'_, ShardMap<K>> = shard.read_map(reader_slot);
-            total += guard.len();
-        }
-        total
+        self.get_total_len().load(Ordering::Relaxed)
     }
 
     /// Returns `true` if no keys are currently tracked across any shard.
@@ -1459,14 +1512,8 @@ where
     /// # Returns
     ///
     /// - `bool` - `true` when every shard is empty.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        let reader_slot: &ReaderSlot = self.current_reader_slot();
-        for shard in self.get_shards() {
-            let guard: ShardReadGuard<'_, ShardMap<K>> = shard.read_map(reader_slot);
-            if !guard.is_empty() {
-                return false;
-            }
-        }
-        true
+        self.len() == 0
     }
 }

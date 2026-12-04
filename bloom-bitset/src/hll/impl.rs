@@ -61,23 +61,18 @@ impl HyperLogLog {
     /// - `&[u8]` - Element bytes to observe.
     #[inline]
     pub fn insert(&mut self, item: &[u8]) {
-        let (h, _): (u64, u64) = hash_pair(item);
+        let h: u64 = hash_one(item);
         let Self {
             precision,
             registers,
         } = self;
         let p: u32 = u32::from(*precision);
         let idx: usize = (h >> (64 - p)) as usize;
-        let shifted: u64 = h << p;
-        let max_bits: u32 = 64 - p;
-        let zeros: u32 = if shifted == 0 {
-            max_bits
-        } else {
-            shifted.leading_zeros().min(max_bits)
-        };
-        let rank: u8 = (zeros + 1) as u8;
-        if rank > registers[idx] {
-            registers[idx] = rank;
+        let shifted: u64 = (h << p) | (1u64 << (p - 1));
+        let rank: u8 = (shifted.leading_zeros() + 1) as u8;
+        let slot: &mut u8 = unsafe { registers.get_unchecked_mut(idx) };
+        if rank > *slot {
+            *slot = rank;
         }
     }
 
@@ -134,10 +129,8 @@ impl HyperLogLog {
         let mut sum: f64 = 0.0;
         let mut zeros: usize = 0;
         for &reg in registers {
-            if reg == 0 {
-                zeros += 1;
-            }
-            sum += 2.0f64.powi(-i32::from(reg));
+            zeros += usize::from(reg == 0);
+            sum += HLL_POW2_NEG[(reg as usize).min(64)];
         }
         let raw: f64 = alpha * mf * mf / sum;
         if raw <= 2.5 * mf && zeros > 0 {

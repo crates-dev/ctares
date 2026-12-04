@@ -83,25 +83,16 @@ impl FromStr for Currency {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let bytes: &[u8] = text.as_bytes();
         if bytes.len() == 3 {
-            let upper: [u8; 3] = [
-                bytes[0].to_ascii_uppercase(),
-                bytes[1].to_ascii_uppercase(),
-                bytes[2].to_ascii_uppercase(),
-            ];
-            if upper == CURRENCY_USD_BYTES {
-                return Ok(Currency::Usd);
-            }
-            if upper == CURRENCY_EUR_BYTES {
-                return Ok(Currency::Eur);
-            }
-            if upper == CURRENCY_GBP_BYTES {
-                return Ok(Currency::Gbp);
-            }
-            if upper == CURRENCY_JPY_BYTES {
-                return Ok(Currency::Jpy);
-            }
-            if upper == CURRENCY_CHF_BYTES {
-                return Ok(Currency::Chf);
+            let packed: u32 = ((bytes[0] & ASCII_UPPER_MASK) as u32)
+                | (((bytes[1] & ASCII_UPPER_MASK) as u32) << 8)
+                | (((bytes[2] & ASCII_UPPER_MASK) as u32) << 16);
+            match packed {
+                CURRENCY_USD_U32 => return Ok(Currency::Usd),
+                CURRENCY_EUR_U32 => return Ok(Currency::Eur),
+                CURRENCY_GBP_U32 => return Ok(Currency::Gbp),
+                CURRENCY_JPY_U32 => return Ok(Currency::Jpy),
+                CURRENCY_CHF_U32 => return Ok(Currency::Chf),
+                _ => {}
             }
         }
         Err(StripeParseError::UnknownCurrency(text.to_ascii_uppercase()))
@@ -262,7 +253,52 @@ impl Display for Money {
     /// # Returns
     ///
     /// A `Formatter` writing the decimal amount and its currency code.
+    #[inline]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} {}", self.to_major(), self.currency_code())
+        let amount: i64 = self.get_amount();
+        let currency: Currency = self.get_currency();
+        let code_bytes: &[u8] = currency.code().as_bytes();
+        let mut buf: [u8; 32] = [0u8; 32];
+        let mut pos: usize = 32;
+        pos -= 3;
+        buf[pos] = code_bytes[0];
+        buf[pos + 1] = code_bytes[1];
+        buf[pos + 2] = code_bytes[2];
+        pos -= 1;
+        buf[pos] = SPACE;
+        let negative: bool = amount < 0;
+        let abs: u64 = amount.unsigned_abs();
+        let mut major: u64 = if currency.exponent() == DEFAULT_CURRENCY_EXPONENT {
+            let minor: usize = (abs % 100) as usize * 2;
+            pos -= 3;
+            buf[pos] = UNRESERVED_DOT;
+            buf[pos + 1] = DIGIT_PAIRS[minor];
+            buf[pos + 2] = DIGIT_PAIRS[minor + 1];
+            abs / 100
+        } else {
+            abs
+        };
+        while major >= 100 {
+            let rem: usize = (major % 100) as usize * 2;
+            major /= 100;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[rem];
+            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        }
+        if major >= 10 {
+            let rem: usize = (major as usize) * 2;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[rem];
+            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        } else {
+            pos -= 1;
+            buf[pos] = ASCII_ZERO_BYTE + major as u8;
+        }
+        if negative {
+            pos -= 1;
+            buf[pos] = ASCII_MINUS_BYTE;
+        }
+        let text: &str = unsafe { str::from_utf8_unchecked(&buf[pos..]) };
+        formatter.write_str(text)
     }
 }

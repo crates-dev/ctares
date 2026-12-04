@@ -4,6 +4,7 @@ use super::*;
 ///
 /// Each normal request deposits `deposit_permille` credits (e.g. `200` = 20% retry ratio);
 /// each retry consumes `1000` credits. A minimum reserve guarantees retries work at low QPS.
+#[repr(align(64))]
 #[derive(Debug)]
 pub struct RetryBudget {
     /// Available retry credits in milli-retries (`1000` = 1 retry).

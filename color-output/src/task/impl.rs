@@ -36,17 +36,19 @@ impl<'a> Task<'a> {
     ///
     /// - `&mut Self` - The task instance after execution.
     pub fn run_all(&mut self) -> &mut Self {
-        let mut capacity: usize = 0;
-        for text in self.get_text_list().iter() {
-            capacity += text.get_text().len() + 48;
-        }
-        let mut output_str: String = String::with_capacity(capacity);
-        for text in self.get_text_list().iter() {
-            text.write_display_str(&mut output_str);
-        }
+        OUTPUT_SCRATCH.with(|cell: &RefCell<String>| {
+            let mut output_str: RefMut<'_, String> = cell.borrow_mut();
+            output_str.clear();
+            for text in self.get_text_list().iter() {
+                text.write_display_str(&mut output_str);
+            }
+            write_stdout_bytes(output_str.as_bytes());
+            if output_str.capacity() > MAX_SCRATCH_CAPACITY {
+                output_str.clear();
+                output_str.shrink_to(256);
+            }
+        });
         self.get_mut_text_list().clear();
-        print!("{output_str}");
-        stdout().flush().unwrap();
         self
     }
 }

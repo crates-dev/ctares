@@ -15,10 +15,11 @@ pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
 use {r#static::*, r#type::*};
 
 use std::{
+    cell::{self, RefCell},
     error, fmt,
     fs::{File, OpenOptions, create_dir_all, remove_file},
     hash::BuildHasherDefault,
-    io::{BufWriter, Error, ErrorKind, Read, Write},
+    io::{Error, ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 

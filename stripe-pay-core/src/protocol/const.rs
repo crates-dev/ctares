@@ -168,20 +168,36 @@ pub(crate) const UNRESERVED_LUT: [bool; 256] = {
     table
 };
 
-/// Uppercase ISO 4217 code bytes for USD.
-pub(crate) const CURRENCY_USD_BYTES: [u8; 3] = *b"USD";
+/// Uppercase ASCII mask clearing bit `0x20` for letter normalization.
+pub(crate) const ASCII_UPPER_MASK: u8 = !0x20;
 
-/// Uppercase ISO 4217 code bytes for EUR.
-pub(crate) const CURRENCY_EUR_BYTES: [u8; 3] = *b"EUR";
+/// Packed 3-byte little-endian currency code for USD.
+pub(crate) const CURRENCY_USD_U32: u32 =
+    (b'U' as u32) | ((b'S' as u32) << 8) | ((b'D' as u32) << 16);
 
-/// Uppercase ISO 4217 code bytes for GBP.
-pub(crate) const CURRENCY_GBP_BYTES: [u8; 3] = *b"GBP";
+/// Packed 3-byte little-endian currency code for EUR.
+pub(crate) const CURRENCY_EUR_U32: u32 =
+    (b'E' as u32) | ((b'U' as u32) << 8) | ((b'R' as u32) << 16);
 
-/// Uppercase ISO 4217 code bytes for JPY.
-pub(crate) const CURRENCY_JPY_BYTES: [u8; 3] = *b"JPY";
+/// Packed 3-byte little-endian currency code for GBP.
+pub(crate) const CURRENCY_GBP_U32: u32 =
+    (b'G' as u32) | ((b'B' as u32) << 8) | ((b'P' as u32) << 16);
 
-/// Uppercase ISO 4217 code bytes for CHF.
-pub(crate) const CURRENCY_CHF_BYTES: [u8; 3] = *b"CHF";
+/// Packed 3-byte little-endian currency code for JPY.
+pub(crate) const CURRENCY_JPY_U32: u32 =
+    (b'J' as u32) | ((b'P' as u32) << 8) | ((b'Y' as u32) << 16);
+
+/// Packed 3-byte little-endian currency code for CHF.
+pub(crate) const CURRENCY_CHF_U32: u32 =
+    (b'C' as u32) | ((b'H' as u32) << 8) | ((b'F' as u32) << 16);
+
+/// Precomputed two-digit ASCII lookup table for `00..=99`.
+pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
 
 /// High-bit mask used to detect non-ASCII UTF-8 bytes.
 pub(crate) const ASCII_HIGH_BIT: u8 = 0x80;

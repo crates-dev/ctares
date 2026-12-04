@@ -11,6 +11,7 @@ impl Default for TcpRequest {
     fn default() -> Self {
         Self {
             config: Config::default(),
+            resolved_addr: None,
         }
     }
 }
@@ -31,11 +32,22 @@ impl TcpRequest {
     fn write_payload(stream: &mut TcpStream, data: &[u8]) -> Result<(), RequestError> {
         let total_len: usize = data.len() + SPLIT_REQUEST_BYTES.len();
         if total_len <= TCP_WRITE_STACK_BUF_SIZE {
-            let mut stack_buf: [u8; TCP_WRITE_STACK_BUF_SIZE] = [0u8; TCP_WRITE_STACK_BUF_SIZE];
-            stack_buf[..data.len()].copy_from_slice(data);
-            stack_buf[data.len()..total_len].copy_from_slice(SPLIT_REQUEST_BYTES);
+            let mut stack_buf: [MaybeUninit<u8>; TCP_WRITE_STACK_BUF_SIZE] =
+                [MaybeUninit::uninit(); TCP_WRITE_STACK_BUF_SIZE];
+            let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `total_len <= TCP_WRITE_STACK_BUF_SIZE`, both sources are non-overlapping
+            // with `stack_buf`, and only the initialized prefix `..total_len` is borrowed.
+            let filled: &[u8] = unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                ptr::copy_nonoverlapping(
+                    SPLIT_REQUEST_BYTES.as_ptr(),
+                    dst.add(data.len()),
+                    SPLIT_REQUEST_BYTES.len(),
+                );
+                slice::from_raw_parts(dst.cast_const(), total_len)
+            };
             return stream
-                .write_all(&stack_buf[..total_len])
+                .write_all(filled)
                 .map_err(|_: io::Error| RequestError::RequestError);
         }
         let mut written: usize = 0;
@@ -122,21 +134,27 @@ impl TcpRequest {
     #[inline]
     fn get_connection_stream(&self) -> Result<TcpStream, RequestError> {
         let config: &Config = self.get_config();
-        let port: u16 = config.port as u16;
-        let timeout: Duration = Duration::from_millis(config.timeout);
-        let tcp_stream: TcpStream = if let Ok(ip) = config.host.parse::<IpAddr>() {
-            TcpStream::connect(SocketAddr::new(ip, port))
+        let tcp_stream: TcpStream = if let Some(addr) = self.resolved_addr {
+            TcpStream::connect(addr)
         } else {
-            TcpStream::connect((config.host.as_str(), port))
+            let port: u16 = config.port as u16;
+            if let Ok(ip) = config.host.parse::<IpAddr>() {
+                TcpStream::connect(SocketAddr::new(ip, port))
+            } else {
+                TcpStream::connect((config.host.as_str(), port))
+            }
         }
         .map_err(|_: io::Error| RequestError::TcpStreamConnectError)?;
         let _: io::Result<()> = tcp_stream.set_nodelay(true);
-        tcp_stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|_: io::Error| RequestError::SetReadTimeoutError)?;
-        tcp_stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|_: io::Error| RequestError::SetWriteTimeoutError)?;
+        if config.timeout != DEFAULT_TIMEOUT {
+            let timeout: Duration = Duration::from_millis(config.timeout);
+            tcp_stream
+                .set_read_timeout(Some(timeout))
+                .map_err(|_: io::Error| RequestError::SetReadTimeoutError)?;
+            tcp_stream
+                .set_write_timeout(Some(timeout))
+                .map_err(|_: io::Error| RequestError::SetWriteTimeoutError)?;
+        }
         Ok(tcp_stream)
     }
 }

@@ -33,3 +33,12 @@ pub(crate) const SLIDING_WINDOW_LAST_SLOT: u64 = (SLIDING_WINDOW_BUCKETS - 1) as
 
 /// Half-ring threshold for monotonic modular generation comparison.
 pub(crate) const BUCKET_GEN_HALF: u64 = 1u64 << (BUCKET_GEN_BITS - 1);
+
+/// Number of cache-line-isolated success stripes eliminating atomic RMW address stalls.
+pub(crate) const SUCCESS_STRIPE_COUNT: usize = 4;
+
+/// Mask selecting one of the four cache-line-isolated success stripes (`0..4`).
+pub(crate) const SUCCESS_STRIPE_MASK: usize = SUCCESS_STRIPE_COUNT - 1;
+
+/// Headroom below `BUCKET_COUNT_MASK` allowing wait-free `fetch_add` without tag overflow.
+pub(crate) const BUCKET_COUNT_SAFE_MAX: u64 = BUCKET_COUNT_MASK - 65_535;

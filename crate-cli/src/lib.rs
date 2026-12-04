@@ -40,7 +40,7 @@ pub(crate) use std::{
     process::{ExitStatus, Output, Stdio},
     str::{Split, SplitWhitespace, from_utf8},
     sync::{
-        Arc, LazyLock,
+        LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
     thread::{Scope, ScopedJoinHandle, available_parallelism, scope},
@@ -51,7 +51,6 @@ pub(crate) use {
     color_output::*,
     log::{self, SetLoggerError},
     lombok_macros::*,
-    regex::{Captures, Match, Regex},
     tidy::{
         self, Eol, Language, Options, Shared, Whitespace, Wrap,
         css::Dialect,
@@ -62,8 +61,6 @@ pub(crate) use {
     tokio::{
         fs::{ReadDir, read_dir, read_to_string, write},
         process::Command,
-        spawn,
-        task::JoinHandle,
         time::{Duration, sleep},
     },
     toml::{Value, from_str},

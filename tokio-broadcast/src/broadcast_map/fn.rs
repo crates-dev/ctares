@@ -27,9 +27,7 @@ pub(crate) fn folded_mul(lhs: u64, rhs: u64) -> u64 {
 /// - `u64` - Little-endian 64-bit integer.
 #[inline(always)]
 fn read_u64_le(bytes: &[u8]) -> u64 {
-    u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ])
+    u64::from_le(unsafe { bytes.as_ptr().cast::<u64>().read_unaligned() })
 }
 
 /// Reads an unaligned little-endian `u32` from the start of a 4-byte window.
@@ -43,7 +41,7 @@ fn read_u64_le(bytes: &[u8]) -> u64 {
 /// - `u64` - Zero-extended little-endian 32-bit integer.
 #[inline(always)]
 fn read_u32_le(bytes: &[u8]) -> u64 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64
+    u32::from_le(unsafe { bytes.as_ptr().cast::<u32>().read_unaligned() }) as u64
 }
 
 /// Hashes an arbitrary byte slice into a high-avalanche 64-bit digest.
@@ -59,15 +57,12 @@ fn read_u32_le(bytes: &[u8]) -> u64 {
 #[inline(always)]
 pub(crate) fn hash_bytes(seed: u64, input: &[u8]) -> u64 {
     let len: usize = input.len();
-    let mut state: u64 = seed ^ folded_mul(seed ^ HASH_SECRET_0, HASH_SECRET_1);
+    let mut state: u64 = seed;
     let (a, b): (u64, u64) = if len <= 16 {
-        if len >= 4 {
-            let head: u64 = read_u32_le(input);
-            let tail: u64 = read_u32_le(&input[len - 4..]);
-            let delta: usize = (len >> 3) << 2;
-            let mid_head: u64 = read_u32_le(&input[delta..]);
-            let mid_tail: u64 = read_u32_le(&input[len - 4 - delta..]);
-            ((head << 32) | mid_tail, (tail << 32) | mid_head)
+        if len >= 8 {
+            (read_u64_le(input), read_u64_le(&input[len - 8..]))
+        } else if len >= 4 {
+            (read_u32_le(input), read_u32_le(&input[len - 4..]))
         } else if len > 0 {
             let v: u64 = ((input[0] as u64) << 45)
                 | ((input[len >> 1] as u64) << 24)

@@ -29,7 +29,7 @@ impl Default for Context {
     /// - `Self` - A new instance with default values.
     #[inline(always)]
     fn default() -> Self {
-        Self(arc_rwlock(ContextData::default()))
+        Self(Arc::new(sync::RwLock::new(ContextData::default())))
     }
 }
 
@@ -73,11 +73,11 @@ impl Context {
     /// - `Self` - A new Context instance.
     #[inline(always)]
     pub fn new(socket: &ArcRwLockUdpSocket, request: &[u8], client_addr: SocketAddr) -> Self {
-        Self(arc_rwlock(ContextData::new(
+        Self(Arc::new(sync::RwLock::new(ContextData::new(
             socket.clone(),
             request.to_vec(),
             client_addr,
-        )))
+        ))))
     }
 
     /// Creates a new Context taking ownership of `socket` and `request` without cloning the packet.
@@ -97,25 +97,37 @@ impl Context {
         request: Vec<u8>,
         client_addr: SocketAddr,
     ) -> Self {
-        Self(arc_rwlock(ContextData::new(socket, request, client_addr)))
+        Self(Arc::new(sync::RwLock::new(ContextData::new(
+            socket,
+            request,
+            client_addr,
+        ))))
     }
 
     /// Acquires a read lock on the inner context data.
     ///
     /// # Returns
     ///
-    /// - `RwLockReadGuard<'_, ContextData>` - The read guard for the inner context.
-    async fn read(&self) -> RwLockReadGuard<'_, ContextData> {
-        self.0.read().await
+    /// - `sync::RwLockReadGuard<'_, ContextData>` - The read guard for the inner context.
+    #[inline(always)]
+    fn read_sync(&self) -> sync::RwLockReadGuard<'_, ContextData> {
+        self.0
+            .read()
+            .unwrap_or_else(|err: PoisonError<sync::RwLockReadGuard<'_, ContextData>>| {
+                err.into_inner()
+            })
     }
 
     /// Acquires a write lock on the inner context data.
     ///
     /// # Returns
     ///
-    /// - `RwLockWriteGuard<'_, ContextData>` - The write guard for the inner context.
-    async fn write(&self) -> RwLockWriteGuard<'_, ContextData> {
-        self.0.write().await
+    /// - `sync::RwLockWriteGuard<'_, ContextData>` - The write guard for the inner context.
+    #[inline(always)]
+    fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ContextData> {
+        self.0.write().unwrap_or_else(
+            |err: PoisonError<sync::RwLockWriteGuard<'_, ContextData>>| err.into_inner(),
+        )
     }
 
     /// Checks if the context has been marked as aborted.
@@ -123,8 +135,9 @@ impl Context {
     /// # Returns
     ///
     /// - `bool` - True if the context is aborted, otherwise false.
+    #[inline(always)]
     pub async fn get_aborted(&self) -> bool {
-        self.read().await.get_aborted()
+        self.read_sync().get_aborted()
     }
 
     /// Sets the aborted flag for the context.
@@ -132,18 +145,21 @@ impl Context {
     /// # Arguments
     ///
     /// - `bool` - The aborted state to set.
+    #[inline(always)]
     pub async fn set_aborted(&self, aborted: bool) {
-        self.write().await.set_aborted(aborted);
+        self.write_sync().set_aborted(aborted);
     }
 
     /// Marks the context as aborted.
+    #[inline(always)]
     pub async fn aborted(&self) {
-        self.set_aborted(true).await;
+        self.write_sync().set_aborted(true);
     }
 
     /// Cancels the aborted state of the context.
+    #[inline(always)]
     pub async fn cancel_aborted(&self) {
-        self.set_aborted(false).await;
+        self.write_sync().set_aborted(false);
     }
 
     /// Retrieves the underlying network socket, if available.
@@ -151,8 +167,9 @@ impl Context {
     /// # Returns
     ///
     /// - `Option<ArcRwLockUdpSocket>` - The thread-safe, shareable network socket if it exists.
+    #[inline(always)]
     pub async fn try_get_socket(&self) -> Option<ArcRwLockUdpSocket> {
-        self.read().await.get_socket()
+        self.read_sync().get_socket()
     }
 
     /// Retrieves the underlying network socket.
@@ -164,6 +181,7 @@ impl Context {
     /// # Panics
     ///
     /// - If the network socket is not found.
+    #[inline(always)]
     pub async fn get_socket(&self) -> ArcRwLockUdpSocket {
         self.try_get_socket().await.unwrap()
     }
@@ -173,8 +191,9 @@ impl Context {
     /// # Returns
     ///
     /// - `Vec<u8>` - A clone of the current request.
+    #[inline(always)]
     pub async fn get_request(&self) -> Vec<u8> {
-        self.read().await.get_request().clone()
+        self.read_sync().get_request().clone()
     }
 
     /// Retrieves the current response.
@@ -182,8 +201,9 @@ impl Context {
     /// # Returns
     ///
     /// - `Response` - A clone of the current response.
+    #[inline(always)]
     pub async fn get_response(&self) -> Response {
-        self.read().await.get_response().clone()
+        self.read_sync().get_response().clone()
     }
 
     /// Retrieves the client address, if available.
@@ -191,8 +211,9 @@ impl Context {
     /// # Returns
     ///
     /// - `Option<SocketAddr>` - The client address if present.
+    #[inline(always)]
     pub async fn try_get_client_addr(&self) -> Option<SocketAddr> {
-        self.read().await.get_client_addr()
+        self.read_sync().get_client_addr()
     }
 
     /// Retrieves the client address.
@@ -256,8 +277,7 @@ impl Context {
         K: AsRef<str>,
         V: AnySendSyncClone,
     {
-        self.write()
-            .await
+        self.write_sync()
             .get_mut_attributes()
             .insert(key.as_ref().to_owned(), Arc::new(value));
         self
@@ -277,8 +297,7 @@ impl Context {
         V: AnySendSyncClone,
         K: AsRef<str>,
     {
-        self.read()
-            .await
+        self.read_sync()
             .get_attributes()
             .get(key.as_ref())
             .and_then(|arc: &Arc<dyn Any + Send + Sync>| arc.downcast_ref::<V>())
@@ -319,7 +338,7 @@ impl Context {
     where
         K: AsRef<str>,
     {
-        self.write().await.get_mut_attributes().remove(key.as_ref());
+        self.write_sync().get_mut_attributes().remove(key.as_ref());
         self
     }
 
@@ -329,7 +348,7 @@ impl Context {
     ///
     /// - `&Self` - A reference to the modified context.
     pub async fn clear_attributes(&self) -> &Self {
-        self.write().await.get_mut_attributes().clear();
+        self.write_sync().get_mut_attributes().clear();
         self
     }
 
@@ -347,7 +366,7 @@ impl Context {
         T: Into<Vec<u8>>,
     {
         let (socket_opt, addr_opt): (Option<ArcRwLockUdpSocket>, Option<SocketAddr>) = {
-            let ctx: RwLockReadGuard<'_, ContextData> = self.read().await;
+            let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             (ctx.get_socket(), ctx.get_client_addr())
         };
         let Some(socket_lock) = socket_opt else {
