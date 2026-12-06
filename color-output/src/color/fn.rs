@@ -13,30 +13,21 @@ use super::*;
 /// - `usize` - Number of ASCII bytes written (1, 2, or 3).
 #[inline(always)]
 pub(crate) fn write_u8_to_bytes(buf: &mut [u8], pos: usize, value: u8) -> usize {
-    if value >= 100 {
-        let hundreds: u8 = value / 100;
-        let rem: usize = (value % 100) as usize * 2;
-        buf[pos] = ASCII_ZERO + hundreds;
-        buf[pos + 1] = DIGIT_PAIRS[rem];
-        buf[pos + 2] = DIGIT_PAIRS[rem + 1];
-        3
-    } else if value >= 10 {
-        let idx: usize = (value as usize) * 2;
-        buf[pos] = DIGIT_PAIRS[idx];
-        buf[pos + 1] = DIGIT_PAIRS[idx + 1];
-        2
-    } else {
-        buf[pos] = ASCII_ZERO + value;
-        1
+    let idx: usize = value as usize;
+    let len: usize = U8_DEC_LEN[idx] as usize;
+    let digits: &[u8; 4] = &U8_DEC_SEMI_BYTES[idx];
+    unsafe {
+        copy_nonoverlapping(digits.as_ptr(), buf.as_mut_ptr().add(pos), len);
     }
+    len
 }
 
-/// Writes the ANSI SGR color parameter for `color_type` into a stack byte buffer.
+/// Writes the ANSI SGR color parameter for `color_type` into a raw stack pointer with at least 20 bytes slack.
 ///
 /// # Arguments
 ///
-/// - `&mut [u8]` - Destination ASCII byte buffer with at least 17 bytes remaining.
-/// - `usize` - Starting write index.
+/// - `*mut u8` - Destination raw byte pointer.
+/// - `usize` - Starting write offset.
 /// - `&ColorType` - Color specification to format.
 /// - `DisplayType` - Whether foreground or background SGR codes are emitted.
 ///
@@ -44,8 +35,8 @@ pub(crate) fn write_u8_to_bytes(buf: &mut [u8], pos: usize, value: u8) -> usize 
 ///
 /// - `usize` - Number of ASCII bytes written.
 #[inline(always)]
-fn write_color_type_to_bytes(
-    buf: &mut [u8],
+unsafe fn write_color_type_ptr(
+    dst: *mut u8,
     mut pos: usize,
     color_type: &ColorType,
     display_type: DisplayType,
@@ -55,7 +46,9 @@ fn write_color_type_to_bytes(
         ColorType::Use(color) => {
             let bytes: &[u8] = color.as_str(display_type).as_bytes();
             let len: usize = bytes.len();
-            buf[pos..pos + len].copy_from_slice(bytes);
+            unsafe {
+                copy_nonoverlapping(bytes.as_ptr(), dst.add(pos), len);
+            }
             pos += len;
         }
         ColorType::Rgb(r, g, b) => {
@@ -63,53 +56,57 @@ fn write_color_type_to_bytes(
                 DisplayType::Text => RGB_FG_PREFIX.as_bytes(),
                 DisplayType::Background => RGB_BG_PREFIX.as_bytes(),
             };
-            let len: usize = prefix.len();
-            buf[pos..pos + len].copy_from_slice(prefix);
-            pos += len;
-            pos += write_u8_to_bytes(buf, pos, *r);
-            buf[pos] = SEMICOLON_BYTE;
-            pos += 1;
-            pos += write_u8_to_bytes(buf, pos, *g);
-            buf[pos] = SEMICOLON_BYTE;
-            pos += 1;
-            pos += write_u8_to_bytes(buf, pos, *b);
+            let rl: usize = U8_DEC_LEN[*r as usize] as usize;
+            let gl: usize = U8_DEC_LEN[*g as usize] as usize;
+            let bl: usize = U8_DEC_LEN[*b as usize] as usize;
+            unsafe {
+                copy_nonoverlapping(prefix.as_ptr(), dst.add(pos), 5);
+                pos += 5;
+                copy_nonoverlapping(U8_DEC_SEMI_BYTES[*r as usize].as_ptr(), dst.add(pos), 4);
+                pos += rl + 1;
+                copy_nonoverlapping(U8_DEC_SEMI_BYTES[*g as usize].as_ptr(), dst.add(pos), 4);
+                pos += gl + 1;
+                copy_nonoverlapping(U8_DEC_SEMI_BYTES[*b as usize].as_ptr(), dst.add(pos), 4);
+                pos += bl;
+            }
         }
         ColorType::Color256(code) => {
             if *code > MAX_HEX_COLOR {
                 return 0;
             }
-            let prefix: &[u8] = match display_type {
-                DisplayType::Text => COLOR256_FG_PREFIX.as_bytes(),
-                DisplayType::Background => COLOR256_BG_PREFIX.as_bytes(),
-            };
             let red: u8 = ((code >> 16) & 0xFF) as u8;
             let green: u8 = ((code >> 8) & 0xFF) as u8;
             let blue: u8 = (code & 0xFF) as u8;
-            let color_index: u8 = rgb_to_256_color_index(red, green, blue) as u8;
-            let len: usize = prefix.len();
-            buf[pos..pos + len].copy_from_slice(prefix);
+            let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
+            let table: &[[u8; 8]; 256] = match display_type {
+                DisplayType::Text => &COLOR256_FG_BYTES,
+                DisplayType::Background => &COLOR256_BG_BYTES,
+            };
+            let len: usize = COLOR256_STR_LEN[color_index] as usize;
+            unsafe {
+                copy_nonoverlapping(table[color_index].as_ptr(), dst.add(pos), 8);
+            }
             pos += len;
-            pos += write_u8_to_bytes(buf, pos, color_index);
         }
     }
     pos - start
 }
 
-/// Formats the complete ANSI CSI opening prefix into a stack buffer.
+/// Formats the complete ANSI CSI opening prefix into an uninitialized 48-byte stack buffer.
 ///
 /// # Arguments
 ///
-/// - `&mut [u8; 48]` - Destination stack byte buffer.
+/// - `*mut u8` - Destination stack buffer pointer (at least 48 bytes).
 /// - `&ColorType` - Text color specification.
 /// - `&ColorType` - Background color specification.
 /// - `bool` - Whether bold styling is applied.
 ///
 /// # Returns
 ///
-/// - `usize` - Number of ASCII bytes written to `prefix`.
+/// - `usize` - Number of ASCII bytes written to `dst`.
 #[inline(always)]
-fn build_styled_prefix(
-    prefix: &mut [u8; 48],
+unsafe fn build_styled_prefix_ptr(
+    dst: *mut u8,
     color: &ColorType,
     bg_color: &ColorType,
     bold: bool,
@@ -119,21 +116,21 @@ fn build_styled_prefix(
     } else {
         *color
     };
-    let csi: &[u8] = CSI.as_bytes();
-    let mut pos: usize = csi.len();
-    prefix[..pos].copy_from_slice(csi);
-    if bold {
-        let bold_bytes: &[u8] = SGR_BOLD.as_bytes();
-        prefix[pos..pos + bold_bytes.len()].copy_from_slice(bold_bytes);
-        pos += bold_bytes.len();
-        prefix[pos] = SEMICOLON_BYTE;
+    let mut pos: usize = 2;
+    unsafe {
+        *dst = ESC_BYTE;
+        *dst.add(1) = CSI_LBRACKET_BYTE;
+        if bold {
+            *dst.add(2) = SGR_BOLD_BYTE;
+            *dst.add(3) = SEMICOLON_BYTE;
+            pos = 4;
+        }
+        pos += write_color_type_ptr(dst, pos, bg_color, DisplayType::Background);
+        *dst.add(pos) = SEMICOLON_BYTE;
         pos += 1;
+        pos += write_color_type_ptr(dst, pos, &adjusted_color, DisplayType::Text);
+        *dst.add(pos) = SGR_BYTE;
     }
-    pos += write_color_type_to_bytes(prefix, pos, bg_color, DisplayType::Background);
-    prefix[pos] = SEMICOLON_BYTE;
-    pos += 1;
-    pos += write_color_type_to_bytes(prefix, pos, &adjusted_color, DisplayType::Text);
-    prefix[pos] = SGR_BYTE;
     pos + 1
 }
 
@@ -169,11 +166,12 @@ pub(crate) fn write_styled_segment(
     bold: bool,
     endl: bool,
 ) {
-    let mut prefix: [u8; 48] = [0u8; 48];
-    let prefix_len: usize = build_styled_prefix(&mut prefix, color, bg_color, bold);
+    let mut prefix: MaybeUninit<[u8; 48]> = MaybeUninit::uninit();
+    let prefix_ptr: *mut u8 = prefix.as_mut_ptr().cast::<u8>();
+    let prefix_len: usize = unsafe { build_styled_prefix_ptr(prefix_ptr, color, bg_color, bold) };
     let total_add: usize = prefix_len + text.len() + SGR_RESET.len() + usize::from(endl);
     buf.reserve(total_add);
-    let prefix_str: &str = unsafe { from_utf8_unchecked(&prefix[..prefix_len]) };
+    let prefix_str: &str = unsafe { from_utf8_unchecked(from_raw_parts(prefix_ptr, prefix_len)) };
     buf.push_str(prefix_str);
     buf.push_str(text);
     buf.push_str(SGR_RESET);
@@ -203,18 +201,26 @@ pub(crate) fn write_styled_segment_owned(
     bold: bool,
     endl: bool,
 ) -> String {
-    let mut prefix: [u8; 48] = [0u8; 48];
-    let prefix_len: usize = build_styled_prefix(&mut prefix, color, bg_color, bold);
+    let text_bytes: &[u8] = text.as_bytes();
+    let text_len: usize = text_bytes.len();
     let reset: &[u8] = SGR_RESET.as_bytes();
-    let total_len: usize = prefix_len + text.len() + reset.len() + usize::from(endl);
+    let extra_nl: usize = usize::from(endl);
+    let mut prefix: MaybeUninit<[u8; 48]> = MaybeUninit::uninit();
+    let prefix_ptr: *mut u8 = prefix.as_mut_ptr().cast::<u8>();
+    let prefix_len: usize = unsafe { build_styled_prefix_ptr(prefix_ptr, color, bg_color, bold) };
+    let total_len: usize = prefix_len + text_len + reset.len() + extra_nl;
     let mut out: Vec<u8> = Vec::with_capacity(total_len);
-    out.extend_from_slice(&prefix[..prefix_len]);
-    out.extend_from_slice(text.as_bytes());
-    out.extend_from_slice(reset);
-    if endl {
-        out.push(LINE_FEED_BYTE);
+    let dst: *mut u8 = out.as_mut_ptr();
+    unsafe {
+        copy_nonoverlapping(prefix_ptr, dst, prefix_len);
+        copy_nonoverlapping(text_bytes.as_ptr(), dst.add(prefix_len), text_len);
+        copy_nonoverlapping(reset.as_ptr(), dst.add(prefix_len + text_len), reset.len());
+        if endl {
+            *dst.add(prefix_len + text_len + reset.len()) = LINE_FEED_BYTE;
+        }
+        out.set_len(total_len);
+        String::from_utf8_unchecked(out)
     }
-    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// Generates color code for foreground colors in 256 colors.
@@ -234,13 +240,18 @@ pub fn color256_fg_color(code: u32) -> String {
     let red: u8 = ((code >> 16) & 0xFF) as u8;
     let green: u8 = ((code >> 8) & 0xFF) as u8;
     let blue: u8 = (code & 0xFF) as u8;
-    let color_index: u8 = rgb_to_256_color_index(red, green, blue) as u8;
-    let mut buf: [u8; 8] = [0u8; 8];
-    let prefix: &[u8] = COLOR256_FG_PREFIX.as_bytes();
-    let mut pos: usize = prefix.len();
-    buf[..pos].copy_from_slice(prefix);
-    pos += write_u8_to_bytes(&mut buf, pos, color_index);
-    unsafe { String::from_utf8_unchecked(buf[..pos].to_vec()) }
+    let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
+    let len: usize = COLOR256_STR_LEN[color_index] as usize;
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    unsafe {
+        copy_nonoverlapping(
+            COLOR256_FG_BYTES[color_index].as_ptr(),
+            out.as_mut_ptr(),
+            len,
+        );
+        out.set_len(len);
+        String::from_utf8_unchecked(out)
+    }
 }
 
 /// Generates color code for background colors in 256 colors.
@@ -260,13 +271,54 @@ pub fn color256_bg_color(code: u32) -> String {
     let red: u8 = ((code >> 16) & 0xFF) as u8;
     let green: u8 = ((code >> 8) & 0xFF) as u8;
     let blue: u8 = (code & 0xFF) as u8;
-    let color_index: u8 = rgb_to_256_color_index(red, green, blue) as u8;
-    let mut buf: [u8; 8] = [0u8; 8];
-    let prefix: &[u8] = COLOR256_BG_PREFIX.as_bytes();
-    let mut pos: usize = prefix.len();
-    buf[..pos].copy_from_slice(prefix);
-    pos += write_u8_to_bytes(&mut buf, pos, color_index);
-    unsafe { String::from_utf8_unchecked(buf[..pos].to_vec()) }
+    let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
+    let len: usize = COLOR256_STR_LEN[color_index] as usize;
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    unsafe {
+        copy_nonoverlapping(
+            COLOR256_BG_BYTES[color_index].as_ptr(),
+            out.as_mut_ptr(),
+            len,
+        );
+        out.set_len(len);
+        String::from_utf8_unchecked(out)
+    }
+}
+
+/// Formats an RGB SGR sequence (`"38;2;R;G;B"` or `"48;2;R;G;B"`) via branchless 4-byte LUT stores.
+///
+/// # Arguments
+///
+/// - `&[u8]` - 5-byte prefix (`RGB_FG_PREFIX` or `RGB_BG_PREFIX`).
+/// - `u8` - Red channel (`0..=255`).
+/// - `u8` - Green channel (`0..=255`).
+/// - `u8` - Blue channel (`0..=255`).
+///
+/// # Returns
+///
+/// - `String` - Exact-capacity formatted RGB SGR parameter string.
+#[inline(always)]
+fn format_rgb_sgr(prefix: &[u8], r: u8, g: u8, b: u8) -> String {
+    let rl: usize = U8_DEC_LEN[r as usize] as usize;
+    let gl: usize = U8_DEC_LEN[g as usize] as usize;
+    let bl: usize = U8_DEC_LEN[b as usize] as usize;
+    let total_len: usize = 7 + rl + gl + bl;
+    let mut buf: MaybeUninit<[u8; 24]> = MaybeUninit::uninit();
+    let ptr: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+    let mut out: Vec<u8> = Vec::with_capacity(total_len);
+    unsafe {
+        copy_nonoverlapping(prefix.as_ptr(), ptr, 5);
+        copy_nonoverlapping(U8_DEC_SEMI_BYTES[r as usize].as_ptr(), ptr.add(5), 4);
+        copy_nonoverlapping(U8_DEC_SEMI_BYTES[g as usize].as_ptr(), ptr.add(6 + rl), 4);
+        copy_nonoverlapping(
+            U8_DEC_SEMI_BYTES[b as usize].as_ptr(),
+            ptr.add(7 + rl + gl),
+            4,
+        );
+        copy_nonoverlapping(ptr, out.as_mut_ptr(), total_len);
+        out.set_len(total_len);
+        String::from_utf8_unchecked(out)
+    }
 }
 
 /// Generates color code for true color foreground colors.
@@ -282,18 +334,7 @@ pub fn color256_bg_color(code: u32) -> String {
 /// - `String` - Color code for the true color foreground
 #[inline(always)]
 pub fn rgb_fg_color(r: u8, g: u8, b: u8) -> String {
-    let mut buf: [u8; 16] = [0u8; 16];
-    let prefix: &[u8] = RGB_FG_PREFIX.as_bytes();
-    let mut pos: usize = prefix.len();
-    buf[..pos].copy_from_slice(prefix);
-    pos += write_u8_to_bytes(&mut buf, pos, r);
-    buf[pos] = SEMICOLON_BYTE;
-    pos += 1;
-    pos += write_u8_to_bytes(&mut buf, pos, g);
-    buf[pos] = SEMICOLON_BYTE;
-    pos += 1;
-    pos += write_u8_to_bytes(&mut buf, pos, b);
-    unsafe { String::from_utf8_unchecked(buf[..pos].to_vec()) }
+    format_rgb_sgr(RGB_FG_PREFIX.as_bytes(), r, g, b)
 }
 
 /// Generates color code for true color background colors.
@@ -309,18 +350,7 @@ pub fn rgb_fg_color(r: u8, g: u8, b: u8) -> String {
 /// - `String` - Color code for the true color background
 #[inline(always)]
 pub fn rgb_bg_color(r: u8, g: u8, b: u8) -> String {
-    let mut buf: [u8; 16] = [0u8; 16];
-    let prefix: &[u8] = RGB_BG_PREFIX.as_bytes();
-    let mut pos: usize = prefix.len();
-    buf[..pos].copy_from_slice(prefix);
-    pos += write_u8_to_bytes(&mut buf, pos, r);
-    buf[pos] = SEMICOLON_BYTE;
-    pos += 1;
-    pos += write_u8_to_bytes(&mut buf, pos, g);
-    buf[pos] = SEMICOLON_BYTE;
-    pos += 1;
-    pos += write_u8_to_bytes(&mut buf, pos, b);
-    unsafe { String::from_utf8_unchecked(buf[..pos].to_vec()) }
+    format_rgb_sgr(RGB_BG_PREFIX.as_bytes(), r, g, b)
 }
 
 /// Converts RGB values to 256-color palette index with high precision.
@@ -337,17 +367,11 @@ pub fn rgb_bg_color(r: u8, g: u8, b: u8) -> String {
 #[inline(always)]
 pub(crate) fn rgb_to_256_color_index(r: u8, g: u8, b: u8) -> u32 {
     if r == g && g == b {
-        if r < 8 {
-            return 16;
-        }
-        if r > 248 {
-            return 231;
-        }
-        return 232 + ((r as u32 - 8) * 24 / 248);
+        return u32::from(COLOR256_GRAYSCALE_INDEX[r as usize]);
     }
-    let r_index: u32 = COLOR256_CUBE_INDEX[r as usize] as u32;
-    let g_index: u32 = COLOR256_CUBE_INDEX[g as usize] as u32;
-    let b_index: u32 = COLOR256_CUBE_INDEX[b as usize] as u32;
+    let r_index: u32 = u32::from(COLOR256_CUBE_INDEX[r as usize]);
+    let g_index: u32 = u32::from(COLOR256_CUBE_INDEX[g as usize]);
+    let b_index: u32 = u32::from(COLOR256_CUBE_INDEX[b as usize]);
     16 + 36 * r_index + 6 * g_index + b_index
 }
 
@@ -357,11 +381,11 @@ pub(crate) fn rgb_to_256_color_index(r: u8, g: u8, b: u8) -> u32 {
 ///
 /// - `ColorOutput` - The output configuration
 pub fn output(output: ColorOutput) {
-    OUTPUT_SCRATCH.with(|cell: &RefCell<String>| {
-        let mut buf: RefMut<'_, String> = cell.borrow_mut();
+    OUTPUT_SCRATCH.with(|cell: &UnsafeCell<String>| {
+        let buf: &mut String = unsafe { &mut *cell.get() };
         buf.clear();
         write_styled_segment(
-            &mut buf,
+            buf,
             output.text,
             &output.color,
             &output.bg_color,
@@ -386,12 +410,12 @@ pub fn output(output: ColorOutput) {
 ///
 /// - `()` - No return value
 pub fn output_list(output_list: &Vec<ColorOutput>) {
-    OUTPUT_SCRATCH.with(|cell: &RefCell<String>| {
-        let mut buf: RefMut<'_, String> = cell.borrow_mut();
+    OUTPUT_SCRATCH.with(|cell: &UnsafeCell<String>| {
+        let buf: &mut String = unsafe { &mut *cell.get() };
         buf.clear();
         for item in output_list {
             write_styled_segment(
-                &mut buf,
+                buf,
                 item.text,
                 &item.color,
                 &item.bg_color,

@@ -12,28 +12,76 @@ impl HmacSha256Key {
     ///
     /// - `Self` - Reusable precomputed HMAC-SHA256 key.
     pub fn new(key: &[u8]) -> Self {
-        let mut block: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
-        if key.len() > SHA256_BLOCK_LEN {
-            let digest: [u8; SHA256_DIGEST_LEN] = sha256(key);
-            block[..SHA256_DIGEST_LEN].copy_from_slice(&digest);
-        } else {
-            block[..key.len()].copy_from_slice(key);
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            let mut inner_state: [u32; 8] = [0u32; 8];
+            let mut outer_state: [u32; 8] = [0u32; 8];
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target and both arrays hold 8 `u32` words.
+            unsafe {
+                let ((in_abcd, in_efgh), (out_abcd, out_efgh)): (
+                    (uint32x4_t, uint32x4_t),
+                    (uint32x4_t, uint32x4_t),
+                ) = hmac_key_regs_aarch64(key, SHA256_K.as_ptr());
+                vst1q_u32(inner_state.as_mut_ptr(), in_abcd);
+                vst1q_u32(inner_state.as_mut_ptr().add(4), in_efgh);
+                vst1q_u32(outer_state.as_mut_ptr(), out_abcd);
+                vst1q_u32(outer_state.as_mut_ptr().add(4), out_efgh);
+            }
+            Self {
+                inner_state,
+                outer_state,
+            }
         }
-        let mut ipad: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
-        let mut opad: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
-        let mut i: usize = 0;
-        while i < SHA256_BLOCK_LEN {
-            ipad[i] = block[i] ^ HMAC_IPAD_BYTE;
-            opad[i] = block[i] ^ HMAC_OPAD_BYTE;
-            i += 1;
-        }
-        let mut inner_state: [u32; 8] = SHA256_INIT_STATE;
-        sha256_compress(&mut inner_state, &ipad);
-        let mut outer_state: [u32; 8] = SHA256_INIT_STATE;
-        sha256_compress(&mut outer_state, &opad);
-        Self {
-            inner_state,
-            outer_state,
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                let mut inner_state: [u32; 8] = [0u32; 8];
+                let mut outer_state: [u32; 8] = [0u32; 8];
+                // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
+                unsafe {
+                    let ((in_abcd, in_efgh), (out_abcd, out_efgh)): (
+                        (uint32x4_t, uint32x4_t),
+                        (uint32x4_t, uint32x4_t),
+                    ) = hmac_key_regs_aarch64(key, SHA256_K.as_ptr());
+                    vst1q_u32(inner_state.as_mut_ptr(), in_abcd);
+                    vst1q_u32(inner_state.as_mut_ptr().add(4), in_efgh);
+                    vst1q_u32(outer_state.as_mut_ptr(), out_abcd);
+                    vst1q_u32(outer_state.as_mut_ptr().add(4), out_efgh);
+                }
+                return Self {
+                    inner_state,
+                    outer_state,
+                };
+            }
+            let mut block: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            if key.len() > SHA256_BLOCK_LEN {
+                let digest: [u8; SHA256_DIGEST_LEN] = sha256(key);
+                block[..SHA256_DIGEST_LEN].copy_from_slice(&digest);
+            } else {
+                block[..key.len()].copy_from_slice(key);
+            }
+            let mut ipad: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            let mut opad: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            let mut i: usize = 0;
+            while i < SHA256_BLOCK_LEN {
+                ipad[i] = block[i] ^ HMAC_IPAD_BYTE;
+                opad[i] = block[i] ^ HMAC_OPAD_BYTE;
+                i += 1;
+            }
+            let mut inner_state: [u32; 8] = SHA256_INIT_STATE;
+            sha256_compress(&mut inner_state, &ipad);
+            let mut outer_state: [u32; 8] = SHA256_INIT_STATE;
+            sha256_compress(&mut outer_state, &opad);
+            Self {
+                inner_state,
+                outer_state,
+            }
         }
     }
 
@@ -52,12 +100,38 @@ impl HmacSha256Key {
         outer_state: &[u32; 8],
         inner_digest: &[u8; SHA256_DIGEST_LEN],
     ) -> [u8; SHA256_DIGEST_LEN] {
-        let mut outer_block: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
-        outer_block[..SHA256_DIGEST_LEN].copy_from_slice(inner_digest);
-        outer_block[SHA256_DIGEST_LEN..SHA256_BLOCK_LEN].copy_from_slice(&SHA256_OUTER_PAD_TAIL);
-        let mut state: [u32; 8] = *outer_state;
-        sha256_compress(&mut state, &outer_block);
-        sha256_state_to_bytes(&state)
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            // SAFETY: ARMv8 `sha2` is guaranteed; `outer_state` has 8 words and `inner_digest` has 32 bytes.
+            unsafe {
+                let out_abcd: uint32x4_t = vld1q_u32(outer_state.as_ptr());
+                let out_efgh: uint32x4_t = vld1q_u32(outer_state.as_ptr().add(4));
+                let in_abcd: uint32x4_t =
+                    vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(inner_digest.as_ptr())));
+                let in_efgh: uint32x4_t =
+                    vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(inner_digest.as_ptr().add(16))));
+                hmac_finish_outer_regs_aarch64(
+                    out_abcd,
+                    out_efgh,
+                    in_abcd,
+                    in_efgh,
+                    SHA256_K.as_ptr(),
+                )
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            let mut outer_block: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            outer_block[..SHA256_DIGEST_LEN].copy_from_slice(inner_digest);
+            outer_block[SHA256_DIGEST_LEN..SHA256_BLOCK_LEN]
+                .copy_from_slice(&SHA256_OUTER_PAD_TAIL);
+            let mut state: [u32; 8] = *outer_state;
+            sha256_compress(&mut state, &outer_block);
+            sha256_state_to_bytes(&state)
+        }
     }
 
     /// Computes the 32-byte HMAC-SHA256 authentication tag of `message`.
@@ -75,9 +149,27 @@ impl HmacSha256Key {
             inner_state,
             outer_state,
         } = self;
-        let inner_digest: [u8; SHA256_DIGEST_LEN] =
-            sha256_oneshot_from_state(*inner_state, SHA256_BLOCK_LEN as u64, message);
-        Self::finish_outer(outer_state, &inner_digest)
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+            unsafe { hmac_sha256_sign_aarch64(inner_state, outer_state, message) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
+                return unsafe { hmac_sha256_sign_aarch64(inner_state, outer_state, message) };
+            }
+            let inner_digest: [u8; SHA256_DIGEST_LEN] =
+                sha256_oneshot_from_state(*inner_state, SHA256_BLOCK_LEN as u64, message);
+            Self::finish_outer(outer_state, &inner_digest)
+        }
     }
 
     /// Computes the 32-byte HMAC-SHA256 tag over multiple disjoint byte slices without concatenating.

@@ -108,3 +108,212 @@ fn test_live_monotonic_clock_methods() {
     assert!(!keyed.check("live-ip").is_allowed());
     assert!(!keyed.peek("live-ip").is_allowed());
 }
+
+#[test]
+fn test_keyed_all_policies_hasher_lengths_collisions_and_eviction() {
+    let gcra_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(100, 3).unwrap();
+    let fw_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(2, 1_000).unwrap();
+    let tb_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(4, 1, 500).unwrap();
+    assert_eq!(RateLimitPolicy::Gcra(gcra_cfg).limit(), 3);
+    assert_eq!(RateLimitPolicy::FixedWindow(fw_cfg).limit(), 2);
+    assert_eq!(RateLimitPolicy::TokenBucket(tb_cfg).limit(), 4);
+    let str_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 128).unwrap();
+    assert_eq!(str_lim.get_policy(), RateLimitPolicy::Gcra(gcra_cfg));
+    assert_eq!(str_lim.get_max_entries(), 128);
+    assert_eq!(str_lim.evict_idle_at_ns(0), 0);
+    assert_eq!(str_lim.evict_idle(), 0);
+    str_lim.clear();
+    assert!(!str_lim.remove("missing-on-empty"));
+    let sample_keys: [&str; 8] = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "abcd",
+        "abcdefgh",
+        "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef012345678",
+    ];
+    for key in sample_keys {
+        assert!(str_lim.check_at_ns(key, 0).is_allowed());
+    }
+    assert!(str_lim.check_at_ns("a", 2_000_000).is_allowed());
+    let dbg_str: String = format!("{str_lim:?}");
+    assert!(dbg_str.contains("ShardRwLock"));
+    assert_eq!(str_lim.evict_idle_at_ns(0), 0);
+    str_lim.clear();
+    assert!(str_lim.is_empty());
+    let lim_u16: KeyedRateLimiter<u16> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 64).unwrap();
+    assert!(lim_u16.check_at_ns(&1u16, 0).is_allowed());
+    let lim_u32: KeyedRateLimiter<u32> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 64).unwrap();
+    assert!(lim_u32.check_at_ns(&1u32, 0).is_allowed());
+    let lim_u128: KeyedRateLimiter<u128> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 64).unwrap();
+    assert!(lim_u128.check_at_ns(&1u128, 0).is_allowed());
+    let lim_usize: KeyedRateLimiter<usize> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 64).unwrap();
+    assert!(lim_usize.check_at_ns(&1usize, 0).is_allowed());
+    let fw_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(fw_cfg), 128).unwrap();
+    assert_eq!(fw_lim.peek_at_ns("fw-absent", 100).get_remaining(), 2);
+    assert!(fw_lim.check_at_ns("fw-key", 100).is_allowed());
+    assert_eq!(fw_lim.peek_at_ns("fw-key", 100).get_remaining(), 1);
+    assert_eq!(fw_lim.evict_idle_at_ns(2_000), 1);
+    let tb_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(tb_cfg), 128).unwrap();
+    assert_eq!(tb_lim.peek_at_ns("tb-absent", 0).get_remaining(), 4);
+    assert!(tb_lim.check_at_ns("tb-key", 0).is_allowed());
+    assert_eq!(tb_lim.peek_at_ns("tb-key", 0).get_remaining(), 3);
+    assert_eq!(tb_lim.evict_idle_at_ns(5_000), 1);
+    let col_lim: KeyedRateLimiter<CollidingKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 128).unwrap();
+    assert!(col_lim.check_at_ns(&CollidingKey(1), 0).is_allowed());
+    assert!(col_lim.check_at_ns(&CollidingKey(2), 500).is_allowed());
+    assert_eq!(col_lim.peek_at_ns(&CollidingKey(2), 500).get_remaining(), 2);
+    assert!(col_lim.remove(&CollidingKey(2)));
+    assert!(!col_lim.remove(&CollidingKey(99)));
+    assert!(col_lim.check_at_ns(&CollidingKey(2), 500).is_allowed());
+    assert_eq!(col_lim.evict_idle_at_ns(500), 1);
+    assert_eq!(col_lim.len(), 1);
+    assert!(col_lim.check_at_ns(&CollidingKey(1), 500).is_allowed());
+    assert!(
+        col_lim
+            .check_at_ns(&CollidingKey(2), 5_000_000)
+            .is_allowed()
+    );
+    assert!(
+        col_lim
+            .check_at_ns(&CollidingKey(1), 2_000_000)
+            .is_allowed()
+    );
+    assert!(
+        col_lim
+            .check_at_ns(&CollidingKey(3), 5_000_000)
+            .is_allowed()
+    );
+    assert_eq!(col_lim.len(), 2);
+    assert!(
+        col_lim
+            .check_at_ns(&CollidingKey(4), 50_000_000)
+            .is_allowed()
+    );
+    assert_eq!(col_lim.len(), 1);
+    col_lim.clear();
+    assert!(col_lim.is_empty());
+    let long_gcra: GcraConfig = GcraConfig::from_emission_interval_ns(100_000_000, 3).unwrap();
+    let ord_lim: KeyedRateLimiter<CollidingKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(long_gcra), 192).unwrap();
+    assert!(
+        ord_lim
+            .check_at_ns(&CollidingKey(1), 5_000_000)
+            .is_allowed()
+    );
+    assert!(
+        ord_lim
+            .check_at_ns(&CollidingKey(2), 2_000_000)
+            .is_allowed()
+    );
+    assert!(
+        ord_lim
+            .check_at_ns(&CollidingKey(3), 8_000_000)
+            .is_allowed()
+    );
+    assert!(
+        ord_lim
+            .check_at_ns(&CollidingKey(4), 10_000_000)
+            .is_allowed()
+    );
+    assert!(
+        ord_lim
+            .check_at_ns(&CollidingKey(5), 11_000_000)
+            .is_allowed()
+    );
+    let h2_lim: KeyedRateLimiter<u64> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 65_536).unwrap();
+    for k in 0..7_000u64 {
+        let _: RateLimitDecision = h2_lim.check_at_ns(&k, 0);
+    }
+    for k in 7_000..12_000u64 {
+        assert!(!h2_lim.remove(&k));
+    }
+    for k in (0..7_000u64).rev() {
+        assert!(h2_lim.remove(&k));
+    }
+}
+
+#[test]
+fn test_keyed_concurrent_insert_race_overflow_readers_and_evict_race() {
+    let cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1_000, 100).unwrap();
+    let lim: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(cfg), 1024).unwrap());
+    for round in 0..40u32 {
+        let key: CollidingKey = CollidingKey(round);
+        let bar: Arc<Barrier> = Arc::new(Barrier::new(6));
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(6);
+        for _ in 0..6usize {
+            let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&lim);
+            let b_ref: Arc<Barrier> = Arc::clone(&bar);
+            handles.push(thread::spawn(move || {
+                b_ref.wait();
+                let _: RateLimitDecision = l_ref.check_at_ns(&key, 0);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+    let ov_lim: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(cfg), 256).unwrap());
+    assert!(ov_lim.check_at_ns(&CollidingKey(0), 0).is_allowed());
+    let writers_left: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(6));
+    let bar_ov: Arc<Barrier> = Arc::new(Barrier::new(48));
+    let mut ov_handles: Vec<JoinHandle<()>> = Vec::with_capacity(48);
+    for tid in 0..48u32 {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&ov_lim);
+        let left_ref: Arc<AtomicUsize> = Arc::clone(&writers_left);
+        let b_ref: Arc<Barrier> = Arc::clone(&bar_ov);
+        ov_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            if tid < 6 {
+                for step in 0..2_500u32 {
+                    let k: CollidingKey = CollidingKey(100 + tid * 10 + (step % 4));
+                    let _: RateLimitDecision = l_ref.check_at_ns(&k, step as u64);
+                    let _: bool = l_ref.remove(&k);
+                }
+                let _: usize = left_ref.fetch_sub(1, Ordering::Release);
+            } else {
+                while left_ref.load(Ordering::Acquire) > 0 {
+                    let _: RateLimitDecision = l_ref.peek_at_ns(&CollidingKey(0), 0);
+                }
+            }
+        }));
+    }
+    for handle in ov_handles {
+        handle.join().unwrap();
+    }
+    let ev_lim: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(cfg), 256).unwrap());
+    for round in 0..80u64 {
+        let _: RateLimitDecision = ev_lim.check_at_ns(&CollidingKey(1), round * 10_000);
+        let bar_ev: Arc<Barrier> = Arc::new(Barrier::new(4));
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+        for tid in 0..4usize {
+            let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&ev_lim);
+            let b_ref: Arc<Barrier> = Arc::clone(&bar_ev);
+            handles.push(thread::spawn(move || {
+                b_ref.wait();
+                if tid.is_multiple_of(2) {
+                    let _: usize = l_ref.evict_idle_at_ns(round * 10_000 + 5_000);
+                } else {
+                    l_ref.clear();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+}

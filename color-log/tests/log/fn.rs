@@ -260,3 +260,85 @@ fn test_common_log_formatting_and_rotation() {
     assert_eq!(file_count, 2);
     let _: io::Result<()> = remove_dir_all(&base_dir);
 }
+
+#[test]
+fn test_color_log_edge_paths_and_cache_eviction() {
+    let cr_line: String = common_log("carriage\r");
+    assert!(cr_line.ends_with(" carriage\n"));
+    let handled: String = log_handler("handled_msg");
+    assert!(handled.ends_with(" handled_msg\n"));
+    let root: PathBuf = temp_dir().join(format!("color_log_cov_full_{}", process::id()));
+    let _: io::Result<()> = remove_dir_all(&root);
+    let root_str: String = root.to_string_lossy().into_owned();
+    let probe: FileLogger = FileLogger::new(&root_str, 16);
+    probe.info("seed_to_discover_utc_date_dir", common_log);
+    let probe_info: PathBuf = root.join(INFO_DIR);
+    let date_entry: PathBuf = read_dir(&probe_info)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let date_name: String = date_entry
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut slash_logger: FileLogger = FileLogger::new(&root_str, 8);
+    slash_logger.set_info_dir("/slash_dir");
+    slash_logger.info("exceeding eight bytes first", common_log);
+    slash_logger.info("exceeding eight bytes second", common_log);
+    let weird_dir: PathBuf = root.join("weird_scan").join(&date_name);
+    create_dir_all(&weird_dir).unwrap();
+    write(weird_dir.join("nodot"), b"x").unwrap();
+    write(weird_dir.join(format!("{date_name}.5")), b"x").unwrap();
+    write(weird_dir.join(format!("{date_name}.abc.log")), b"x").unwrap();
+    write(
+        weird_dir.join(format!("{date_name}.999999999999999999999999999999.log")),
+        b"x",
+    )
+    .unwrap();
+    write(weird_dir.join(format!("{date_name}..log")), b"x").unwrap();
+    write(
+        weird_dir.join(format!("{date_name}.10.log")),
+        b"already_over_limit_bytes",
+    )
+    .unwrap();
+    let mut weird_logger: FileLogger = FileLogger::new(&root_str, 8);
+    weird_logger.set_info_dir("weird_scan");
+    weird_logger.info("triggers_cold_rotate_to_11", common_log);
+    let rotated_11_exists: bool = weird_dir.join(format!("{date_name}.11.log")).exists();
+    let blocked_init_dir: PathBuf = root.join("blocked_init").join(&date_name);
+    create_dir_all(blocked_init_dir.join(format!("{date_name}.1.log"))).unwrap();
+    let mut blocked_init_logger: FileLogger = FileLogger::new(&root_str, 4096);
+    blocked_init_logger.set_info_dir("blocked_init");
+    blocked_init_logger.info("open_fails_eisdir", common_log);
+    let fallback_ok_dir: PathBuf = root.join("rot_fallback_ok").join(&date_name);
+    create_dir_all(&fallback_ok_dir).unwrap();
+    let mut fallback_ok_logger: FileLogger = FileLogger::new(&root_str, 8);
+    fallback_ok_logger.set_info_dir("rot_fallback_ok");
+    fallback_ok_logger.info("first_exceeds_limit_bytes", common_log);
+    create_dir_all(fallback_ok_dir.join(format!("{date_name}.2.log"))).unwrap();
+    write(fallback_ok_dir.join(format!("{date_name}.3.log")), b"").unwrap();
+    fallback_ok_logger.info("falls_back_to_3", common_log);
+    let fallback_3_exists: bool = fallback_ok_dir.join(format!("{date_name}.3.log")).exists();
+    let fallback_fail_dir: PathBuf = root.join("rot_fallback_fail").join(&date_name);
+    create_dir_all(&fallback_fail_dir).unwrap();
+    let mut fallback_fail_logger: FileLogger = FileLogger::new(&root_str, 200);
+    fallback_fail_logger.set_info_dir("rot_fallback_fail");
+    let big_first: String = "x".repeat(250);
+    fallback_fail_logger.info(&big_first, common_log);
+    create_dir_all(fallback_fail_dir.join(format!("{date_name}.2.log"))).unwrap();
+    fallback_fail_logger.info("fallback_also_fails_evict", common_log);
+    let mut evict_idx: usize = 0;
+    while evict_idx < 66 {
+        let mut evict_logger: FileLogger = FileLogger::new(&root_str, 1024);
+        let dir_name: String = format!("evict_{evict_idx}");
+        evict_logger.set_info_dir(&dir_name);
+        evict_logger.info("ok", common_log);
+        evict_idx += 1;
+    }
+    let _: io::Result<()> = remove_dir_all(&root);
+    assert!(rotated_11_exists);
+    assert!(fallback_3_exists);
+}

@@ -50,3 +50,32 @@ fn test_sliding_window_rate_threshold_and_expiration() {
     count_cb.record_failure_at_ns(50);
     assert_eq!(count_cb.state(), CircuitState::Open);
 }
+
+#[test]
+fn test_window_power_of_two_stale_cycle_and_stale_generation() {
+    let cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(None)
+        .with_failure_threshold(Some(1_000_000))
+        .with_minimum_calls(1_000_000)
+        .with_window_ns(256)
+        .with_cooldown_ns(10)
+        .with_half_open_max_probes(1)
+        .with_half_open_success_threshold(1);
+    let cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    cb.record_failure_at_ns(512);
+    cb.record_failure_at_ns(0);
+    assert_eq!(cb.snapshot_at_ns(512).get_window_failures(), 1);
+    let gen_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    gen_cb.record_failure_at_ns(0);
+    for cycle in 0..171u64 {
+        let base: u64 = cycle * 100;
+        gen_cb.force_open_at_ns(base);
+        let probe: CircuitDecision = gen_cb.try_acquire_at_ns(base + 20);
+        assert!(probe.is_allowed());
+        gen_cb.record_success_for_at_ns(probe, base + 30);
+    }
+    assert_eq!(gen_cb.state(), CircuitState::Closed);
+    gen_cb.record_failure_at_ns(0);
+    assert_eq!(gen_cb.snapshot_at_ns(0).get_window_failures(), 0);
+}

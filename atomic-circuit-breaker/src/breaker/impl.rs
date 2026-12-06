@@ -149,7 +149,7 @@ impl CircuitBreaker {
         if (current >> STATE_SHIFT) == STATE_CLOSED {
             return true;
         }
-        self.try_acquire_at_ns(self.get_clock().now_ns())
+        self.try_acquire_slow_at_ns(self.get_clock().now_ns())
             .is_allowed()
     }
 
@@ -169,7 +169,7 @@ impl CircuitBreaker {
         if (current >> STATE_SHIFT) == STATE_CLOSED {
             return true;
         }
-        self.try_acquire_at_ns(now_ns).is_allowed()
+        self.try_acquire_slow_at_ns(now_ns).is_allowed()
     }
 
     /// Evaluates admission using the embedded clock, returning a detailed `CircuitDecision`.
@@ -596,32 +596,22 @@ impl CircuitBreaker {
         }
         let target_gen: u32 = decision.get_generation();
         let state_atomic: &AtomicU64 = self.get_state_word();
-        let mut current: u64 = state_atomic.load(Ordering::Acquire);
-        loop {
-            let tag: u64 = current >> STATE_SHIFT;
-            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            if tag != STATE_HALF_OPEN || generation != target_gen {
-                return;
-            }
-            let dispatched: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
-            let succeeded: u16 = (current & AUX_MASK) as u16;
-            if dispatched == 0 {
-                return;
-            }
-            let next_word: u64 =
-                Self::pack_state(STATE_HALF_OPEN, generation, dispatched - 1, succeeded);
-            match state_atomic.compare_exchange_weak(
-                current,
-                next_word,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(observed) => {
-                    current = observed;
+        let _: Result<u64, u64> =
+            state_atomic.try_update(Ordering::AcqRel, Ordering::Acquire, |current: u64| {
+                let tag: u64 = current >> STATE_SHIFT;
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                if tag != STATE_HALF_OPEN || generation != target_gen {
+                    return None;
                 }
-            }
-        }
+                let dispatched: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
+                let succeeded: u16 = (current & AUX_MASK) as u16;
+                Some(Self::pack_state(
+                    STATE_HALF_OPEN,
+                    generation,
+                    dispatched.saturating_sub(1),
+                    succeeded,
+                ))
+            });
     }
 
     /// Internal lock-free success recording with optional generation matching.
@@ -634,18 +624,33 @@ impl CircuitBreaker {
     #[inline(always)]
     pub(crate) fn record_success_internal(&self, expected_gen: Option<u32>, now_ns: u64) {
         let current: u64 = self.get_state_word().load(Ordering::Relaxed);
-        let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-        if let Some(req_gen) = expected_gen
-            && req_gen != generation
-        {
-            return;
+        if let Some(req_gen) = expected_gen {
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            if req_gen != generation {
+                return;
+            }
         }
         if (current & !(GEN_MASK << GEN_SHIFT)) == 0 {
-            self.get_window().record_success(generation, now_ns);
+            self.get_window()
+                .record_success((current >> GEN_SHIFT) as u32, now_ns);
             return;
         }
+        self.record_success_slow(expected_gen, current, now_ns);
+    }
+
+    /// Cold path handling `Closed` streak clearing and `HalfOpen` probe completion.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<u32>` - Optional generation guard from a `CircuitDecision`.
+    /// - `u64` - Observed packed state word.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    #[cold]
+    #[inline(never)]
+    fn record_success_slow(&self, expected_gen: Option<u32>, current: u64, now_ns: u64) {
         let tag: u64 = current >> STATE_SHIFT;
         if tag == STATE_CLOSED {
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
             self.get_window().record_success(generation, now_ns);
             self.clear_closed_consecutive_slow(current, generation);
             return;
@@ -818,27 +823,28 @@ impl CircuitBreaker {
         }
         let fail_limit_opt: Option<u64> = cfg.get_failure_threshold();
         let bps_opt: Option<u32> = cfg.get_failure_rate_bps();
-        if fail_limit_opt.is_none() && bps_opt.is_none() {
-            return false;
-        }
         let min_calls: u64 = cfg.get_minimum_calls();
-        if bps_opt.is_none()
-            && let Some(fail_limit) = fail_limit_opt
-        {
-            let failures: u64 = self
-                .get_window()
-                .sum_failures_at_epoch(generation, cur_epoch);
-            if failures < fail_limit {
-                return false;
+        let bps: u32 = match bps_opt {
+            Some(val) => val,
+            None => {
+                let Some(fail_limit) = fail_limit_opt else {
+                    return false;
+                };
+                let failures: u64 = self
+                    .get_window()
+                    .sum_failures_at_epoch(generation, cur_epoch);
+                if failures < fail_limit {
+                    return false;
+                }
+                if failures >= min_calls {
+                    return true;
+                }
+                let successes: u64 = self
+                    .get_window()
+                    .sum_successes_at_epoch(generation, cur_epoch);
+                return successes.saturating_add(failures) >= min_calls;
             }
-            if failures >= min_calls {
-                return true;
-            }
-            let successes: u64 = self
-                .get_window()
-                .sum_successes_at_epoch(generation, cur_epoch);
-            return successes.saturating_add(failures) >= min_calls;
-        }
+        };
         let (successes, failures): (u64, u64) =
             self.get_window().sum_at_epoch(generation, cur_epoch);
         let total: u64 = successes.saturating_add(failures);
@@ -850,14 +856,9 @@ impl CircuitBreaker {
         {
             return true;
         }
-        if let Some(bps) = bps_opt {
-            let lhs: u64 = failures.wrapping_mul(FAILURE_RATE_BPS_SCALE as u64);
-            let rhs: u64 = total.wrapping_mul(bps as u64);
-            if lhs >= rhs {
-                return true;
-            }
-        }
-        false
+        let lhs: u64 = failures.wrapping_mul(FAILURE_RATE_BPS_SCALE as u64);
+        let rhs: u64 = total.wrapping_mul(bps as u64);
+        lhs >= rhs
     }
 
     /// Atomically transitions the breaker from `target_gen` into `Open(target_gen + 1)`.
@@ -874,9 +875,8 @@ impl CircuitBreaker {
         let state_atomic: &AtomicU64 = self.get_state_word();
         let mut current: u64 = state_atomic.load(Ordering::Acquire);
         loop {
-            let tag: u64 = current >> STATE_SHIFT;
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            if generation != target_gen || tag == STATE_OPEN {
+            if generation != target_gen {
                 return;
             }
             self.store_opened_at(next_gen, now_ns);

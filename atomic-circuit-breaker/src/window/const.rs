@@ -34,11 +34,23 @@ pub(crate) const SLIDING_WINDOW_LAST_SLOT: u64 = (SLIDING_WINDOW_BUCKETS - 1) as
 /// Half-ring threshold for monotonic modular generation comparison.
 pub(crate) const BUCKET_GEN_HALF: u64 = 1u64 << (BUCKET_GEN_BITS - 1);
 
-/// Number of cache-line-isolated success stripes eliminating atomic RMW address stalls.
+/// Number of thread-affinity stripe groups preventing cross-core cache-line bouncing.
+pub(crate) const SUCCESS_THREAD_GROUPS: usize = 8;
+
+/// Bitmask selecting one of the eight thread-affinity stripe groups (`0..8`).
+pub(crate) const SUCCESS_THREAD_GROUP_MASK: usize = SUCCESS_THREAD_GROUPS - 1;
+
+/// Left-shift converting a thread-affinity group index into its 4-lane stripe base offset.
+pub(crate) const SUCCESS_STRIPE_SHIFT: u32 = 2;
+
+/// Number of cache-line-isolated ILP lanes per thread group (`2^2 = 4`).
 pub(crate) const SUCCESS_STRIPE_COUNT: usize = 4;
 
-/// Mask selecting one of the four cache-line-isolated success stripes (`0..4`).
+/// Mask selecting one of the four ILP lanes within a thread group (`0..4`).
 pub(crate) const SUCCESS_STRIPE_MASK: usize = SUCCESS_STRIPE_COUNT - 1;
+
+/// Total cache-line-isolated success stripes (`8` thread groups x `4` ILP lanes = `32`).
+pub(crate) const SUCCESS_TOTAL_STRIPES: usize = SUCCESS_THREAD_GROUPS * SUCCESS_STRIPE_COUNT;
 
 /// Headroom below `BUCKET_COUNT_MASK` allowing wait-free `fetch_add` without tag overflow.
 pub(crate) const BUCKET_COUNT_SAFE_MAX: u64 = BUCKET_COUNT_MASK - 65_535;

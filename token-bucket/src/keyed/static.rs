@@ -1,6 +1,6 @@
 use super::*;
 
-/// Global monotonic counter assigning thread-local reader slot indices across threads.
+/// Global monotonic counter assigning thread-local reader slot indices on non-macOS targets.
 pub(crate) static NEXT_READER_SLOT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {

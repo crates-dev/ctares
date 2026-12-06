@@ -177,3 +177,231 @@ fn test_cidr_set_dense_subtables_and_equality() {
     }
     assert!(!set_v6.contains_v6_cidr(Ipv6Cidr::parse("2001::/16").unwrap()));
 }
+
+#[test]
+fn test_cidr_set_fast_v6_slices_and_builders() {
+    let default_set: IpCidrSet = IpCidrSet::default();
+    assert!(default_set.is_empty());
+    assert!(IpCidrSet::from_cidrs(&[]).is_empty());
+    let from_v6_first: IpCidrSet =
+        IpCidrSet::from_cidrs(&[IpCidr::parse("2001:db8::/64").unwrap()]);
+    assert!(!from_v6_first.is_empty());
+    assert!(
+        IpCidrSet::parse_list::<[&str; 0], &str>([])
+            .unwrap()
+            .is_empty()
+    );
+    let parsed_v6_first: IpCidrSet = IpCidrSet::parse_list(["2001:db8::/64"]).unwrap();
+    assert_eq!(parsed_v6_first.v6_range_count(), 1);
+    assert!(
+        IpCidrSet::parse_list_or_hosts::<[&str; 0], &str>([])
+            .unwrap()
+            .is_empty()
+    );
+    let hosts_v4: IpCidrSet = IpCidrSet::parse_list_or_hosts(["10.0.0.1", "10.0.0.2/32"]).unwrap();
+    assert!(hosts_v4.contains_v4(Ipv4Addr::new(10, 0, 0, 1)));
+    let hosts_v6: IpCidrSet = IpCidrSet::parse_list_or_hosts(["::1", "::2/128"]).unwrap();
+    assert!(hosts_v6.contains_v6(Ipv6Addr::LOCALHOST));
+    let empty_iter_set: IpCidrSet = iter::empty::<IpCidr>().collect();
+    assert!(empty_iter_set.is_empty());
+    let v4_iter_set: IpCidrSet = [IpCidr::parse("10.0.0.0/24").unwrap()]
+        .into_iter()
+        .collect();
+    assert!(!v4_iter_set.is_empty());
+    assert_eq!(v4_iter_set.v4_range_count(), 1);
+    let mut str_builder: IpCidrSetBuilder = IpCidrSet::builder();
+    str_builder.insert_str("10.0.0.0/24").unwrap();
+    str_builder.insert_str_or_host("10.0.1.1").unwrap();
+    let built_str: IpCidrSet = str_builder.build();
+    assert!(built_str.contains_mapped(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+    assert!(!built_str.contains_mapped(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert!(hosts_v6.contains_mapped(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    let any_all: IpCidrSet = IpCidrSet::parse_list(["0.0.0.0/0", "::/0"]).unwrap();
+    assert!(any_all.contains_v4_cidr(Ipv4Cidr::parse("10.0.0.0/8").unwrap()));
+    assert!(any_all.contains_v6_cidr(Ipv6Cidr::parse("2001:db8::/32").unwrap()));
+    assert!(any_all.contains_cidr(IpCidr::parse("2001:db8::/32").unwrap()));
+    assert!(!default_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8::/32").unwrap()));
+    let mut v4_b: IpCidrSetBuilder = IpCidrSet::builder();
+    v4_b.insert_v4(Ipv4Cidr::parse("192.1.0.0/24").unwrap());
+    v4_b.insert_v4(Ipv4Cidr::parse("192.3.0.0/24").unwrap());
+    v4_b.insert_v4(Ipv4Cidr::parse("192.5.0.0/24").unwrap());
+    v4_b.insert_v4(Ipv4Cidr::parse("10.5.0.0/16").unwrap());
+    let mut j: u8 = 0;
+    while j < 12 {
+        v4_b.insert_v4(Ipv4Cidr::new(Ipv4Addr::new(10, 6, j * 2 + 2, 0), 24).unwrap());
+        j += 1;
+    }
+    v4_b.insert_v4(Ipv4Cidr::parse("172.0.0.0/7").unwrap());
+    let v4_set: IpCidrSet = v4_b.build();
+    assert!(v4_set.contains_v4(Ipv4Addr::new(192, 3, 0, 1)));
+    assert!(!v4_set.contains_v4(Ipv4Addr::new(192, 0, 0, 1)));
+    assert!(!v4_set.contains_v4(Ipv4Addr::new(192, 2, 0, 1)));
+    assert!(!v4_set.contains_v4(Ipv4Addr::new(192, 9, 0, 1)));
+    assert!(v4_set.contains_v4_cidr(Ipv4Cidr::parse("192.3.0.0/24").unwrap()));
+    assert!(!v4_set.contains_v4_cidr(Ipv4Cidr::parse("192.0.0.0/24").unwrap()));
+    assert!(!v4_set.contains_v4_cidr(Ipv4Cidr::parse("192.3.0.0/23").unwrap()));
+    assert!(!v4_set.contains_v4_cidr(Ipv4Cidr::parse("192.9.0.0/24").unwrap()));
+    assert!(v4_set.contains_v4(Ipv4Addr::new(10, 5, 1, 1)));
+    assert!(!v4_set.contains_v4(Ipv4Addr::new(10, 6, 0, 1)));
+    assert!(v4_set.contains_v4(Ipv4Addr::new(10, 6, 4, 1)));
+    assert!(!v4_set.contains_v4(Ipv4Addr::new(10, 6, 5, 1)));
+    assert!(!v4_set.contains_v4(Ipv4Addr::new(10, 6, 250, 1)));
+    assert!(!v4_set.contains_v4_cidr(Ipv4Cidr::parse("10.6.0.0/24").unwrap()));
+    assert!(v4_set.contains_v4_cidr(Ipv4Cidr::parse("10.6.4.0/24").unwrap()));
+    assert!(!v4_set.contains_v4_cidr(Ipv4Cidr::parse("10.6.1.0/24").unwrap()));
+    assert!(!v4_set.contains_v4_cidr(Ipv4Cidr::parse("10.6.4.0/23").unwrap()));
+    assert!(v4_set.contains_v4_cidr(Ipv4Cidr::parse("172.0.0.0/7").unwrap()));
+    assert!(!v4_set.contains_v4_cidr(Ipv4Cidr::parse("172.0.0.0/6").unwrap()));
+    let mut v4_small_span: IpCidrSetBuilder = IpCidrSet::builder();
+    v4_small_span.insert_v4(Ipv4Cidr::parse("20.0.0.0/7").unwrap());
+    v4_small_span.insert_v4(Ipv4Cidr::parse("24.0.0.0/7").unwrap());
+    let v4_span_set: IpCidrSet = v4_small_span.build();
+    assert!(v4_span_set.contains_v4_cidr(Ipv4Cidr::parse("20.0.0.0/7").unwrap()));
+    assert!(!v4_span_set.contains_v4_cidr(Ipv4Cidr::parse("20.0.0.0/6").unwrap()));
+    let single_v6_fast: IpCidrSet = IpCidrSet::parse_list(["2001:db8:1:2::/64"]).unwrap();
+    assert!(single_v6_fast.contains_v6(Ipv6Addr::from_str("2001:db8:1:2::1").unwrap()));
+    assert!(!single_v6_fast.contains_v6(Ipv6Addr::from_str("2001:db8:1:3::1").unwrap()));
+    assert!(
+        single_v6_fast.contains_v6_u128(u128::from(Ipv6Addr::from_str("2001:db8:1:2::1").unwrap()))
+    );
+    assert!(
+        !single_v6_fast
+            .contains_v6_u128(u128::from(Ipv6Addr::from_str("2001:db8:1:3::1").unwrap()))
+    );
+    assert!(single_v6_fast.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1:2::/64").unwrap()));
+    assert!(!single_v6_fast.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1:3::/64").unwrap()));
+    let fast_small_sub0: IpCidrSet =
+        IpCidrSet::parse_list(["2001:db8:1:0::/64", "2001:db8:1:2::/64"]).unwrap();
+    assert!(fast_small_sub0.contains_v6(Ipv6Addr::from_str("2001:db8:1:2::9").unwrap()));
+    assert!(!fast_small_sub0.contains_v6(Ipv6Addr::from_str("2001:db8:1:1::9").unwrap()));
+    let mut fast_b: IpCidrSetBuilder = IpCidrSet::builder();
+    fast_b.insert_v6(Ipv6Cidr::parse("2001:db8:1:0000::/64").unwrap());
+    fast_b.insert_v6(Ipv6Cidr::parse("2001:db8:1:0002::/64").unwrap());
+    fast_b.insert_v6(Ipv6Cidr::parse("2001:db8:1:0010::/60").unwrap());
+    fast_b.insert_v6(Ipv6Cidr::parse("2001:db8:1:0024::/64").unwrap());
+    fast_b.insert_v6(Ipv6Cidr::parse("2001:db8:1:0040::/64").unwrap());
+    fast_b.insert_v6(Ipv6Cidr::parse("2001:db8:1:0fff::/64").unwrap());
+    let fast_set: IpCidrSet = fast_b.build();
+    assert!(fast_set.contains_v6(Ipv6Addr::from_str("2001:db8:1:0002::5").unwrap()));
+    assert!(!fast_set.contains_v6(Ipv6Addr::from_str("2001:db8:1:0001::5").unwrap()));
+    assert!(fast_set.contains_v6(Ipv6Addr::from_str("2001:db8:1:0015::5").unwrap()));
+    assert!(fast_set.contains_v6(Ipv6Addr::from_str("2001:db8:1:0024::5").unwrap()));
+    assert!(!fast_set.contains_v6(Ipv6Addr::from_str("2001:db8:2::1").unwrap()));
+    assert!(fast_set.contains_v6_u128(u128::from(
+        Ipv6Addr::from_str("2001:db8:1:0002::5").unwrap()
+    )));
+    assert!(!fast_set.contains_v6_u128(u128::from(
+        Ipv6Addr::from_str("2001:db8:1:0001::5").unwrap()
+    )));
+    assert!(fast_set.contains_v6_u128(u128::from(
+        Ipv6Addr::from_str("2001:db8:1:0024::5").unwrap()
+    )));
+    assert!(!fast_set.contains_v6_u128(u128::from(Ipv6Addr::from_str("2001:db8:2::1").unwrap())));
+    assert!(fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1:0002::/64").unwrap()));
+    assert!(!fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1:0001::/64").unwrap()));
+    assert!(!fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1:0030::/64").unwrap()));
+    assert!(fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1:0024::/64").unwrap()));
+    assert!(!fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1:0020::/62").unwrap()));
+    assert!(!fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1:0024::/63").unwrap()));
+    assert!(!fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1:0000::/56").unwrap()));
+    assert!(!fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8::/32").unwrap()));
+    assert!(!fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1::/44").unwrap()));
+    assert!(!fast_set.contains_v6_cidr(Ipv6Cidr::parse("2001:db8:1::/48").unwrap()));
+    let v6_lo_zero_hi_not_max: IpCidrSet = IpCidrSet::parse_list(["2001:db8::/128"]).unwrap();
+    assert!(v6_lo_zero_hi_not_max.contains_v6(Ipv6Addr::from_str("2001:db8::").unwrap()));
+    let mut fast_med: IpCidrSetBuilder = IpCidrSet::builder();
+    let mut fm: u16 = 0;
+    while fm < 20 {
+        fast_med.insert_v6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0xdb8, 1, fm * 2, 0, 0, 0, 0), 64).unwrap(),
+        );
+        fm += 1;
+    }
+    let fast_med_set: IpCidrSet = fast_med.build();
+    assert!(fast_med_set.contains_v6(Ipv6Addr::new(0x2001, 0xdb8, 1, 4, 0, 0, 0, 1)));
+    let mut fast_lg: IpCidrSetBuilder = IpCidrSet::builder();
+    let mut fl: u16 = 0;
+    while fl < 70 {
+        fast_lg.insert_v6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0xdb8, 1, fl * 2, 0, 0, 0, 0), 64).unwrap(),
+        );
+        fl += 1;
+    }
+    let fast_lg_set: IpCidrSet = fast_lg.build();
+    assert!(fast_lg_set.contains_v6(Ipv6Addr::new(0x2001, 0xdb8, 1, 10, 0, 0, 0, 1)));
+    let reject_sub_shift: IpCidrSet =
+        IpCidrSet::parse_list(["2001:0:0:0::/64", "2001:80:0:0::/64"]).unwrap();
+    assert!(reject_sub_shift.contains_v6(Ipv6Addr::from_str("2001:80::1").unwrap()));
+    let mut gen_v6: IpCidrSetBuilder = IpCidrSet::builder();
+    gen_v6.insert_v6(Ipv6Cidr::parse("::1/128").unwrap());
+    gen_v6.insert_v6(Ipv6Cidr::parse("2000::/8").unwrap());
+    gen_v6.insert_v6(Ipv6Cidr::parse("2100::/9").unwrap());
+    gen_v6.insert_v6(Ipv6Cidr::parse("2100:1::/48").unwrap());
+    let mut k1: u16 = 0;
+    while k1 < 12 {
+        gen_v6.insert_v6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2200, 0, 0, 0, 0, 0, 0, k1 * 2), 128).unwrap(),
+        );
+        k1 += 1;
+    }
+    let mut k2: u16 = 0;
+    while k2 < 70 {
+        gen_v6.insert_v6(Ipv6Cidr::new(Ipv6Addr::new(0x2300, 0, 0, 0, 0, 0, k2, 0), 112).unwrap());
+        k2 += 1;
+    }
+    let mut k3: u16 = 0;
+    while k3 < 64 {
+        gen_v6.insert_v6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2400, 0, 0, 0, 0, 0, 0, k3 * 2), 128).unwrap(),
+        );
+        k3 += 1;
+    }
+    let mut k4: u16 = 0;
+    while k4 < 6 {
+        gen_v6.insert_v6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2500, 0, 0, 0, 0, 0, 0, k4 * 2 + 2), 128).unwrap(),
+        );
+        k4 += 1;
+    }
+    let mut k5: u16 = 0;
+    while k5 < 3 {
+        gen_v6.insert_v6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2600, 0, 0, 0, 0, 0, 0, k5 * 2 + 2), 128).unwrap(),
+        );
+        k5 += 1;
+    }
+    let gen_v6_set: IpCidrSet = gen_v6.build();
+    assert!(gen_v6_set.contains_v6(Ipv6Addr::from_str("2000::1").unwrap()));
+    assert!(gen_v6_set.contains_v6_cidr(Ipv6Cidr::parse("2000::/16").unwrap()));
+    assert!(!gen_v6_set.contains_v6_cidr(Ipv6Cidr::parse("2000::/7").unwrap()));
+    assert!(gen_v6_set.contains_v6(Ipv6Addr::new(0x2400, 0, 0, 0, 0, 0, 0, 4)));
+    assert!(!gen_v6_set.contains_v6_cidr(Ipv6Cidr::parse("2400:1::/64").unwrap()));
+    assert!(gen_v6_set.contains_v6(Ipv6Addr::new(0x2500, 0, 0, 0, 0, 0, 0, 4)));
+    assert!(!gen_v6_set.contains_v6(Ipv6Addr::new(0x2500, 0, 0, 0, 0, 0, 0, 0)));
+    assert!(!gen_v6_set.contains_v6(Ipv6Addr::new(0x2500, 0, 0, 0, 0, 0, 0, 5)));
+    assert!(!gen_v6_set.contains_v6(Ipv6Addr::new(0x2500, 0, 0, 0, 0, 0, 0, 200)));
+    assert!(
+        gen_v6_set.contains_v6_cidr(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2500, 0, 0, 0, 0, 0, 0, 4), 128).unwrap()
+        )
+    );
+    assert!(
+        !gen_v6_set.contains_v6_cidr(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2500, 0, 0, 0, 0, 0, 0, 0), 128).unwrap()
+        )
+    );
+    assert!(
+        !gen_v6_set.contains_v6_cidr(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2500, 0, 0, 0, 0, 0, 0, 4), 127).unwrap()
+        )
+    );
+    assert!(!gen_v6_set.contains_v6(Ipv6Addr::new(0x2600, 0, 0, 0, 0, 0, 0, 200)));
+    assert!(
+        !gen_v6_set.contains_v6_cidr(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2600, 0, 0, 0, 0, 0, 0, 0), 128).unwrap()
+        )
+    );
+    assert!(!gen_v6_set.contains_v6_cidr(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2600, 0, 0, 0, 0, 0, 0, 200), 128).unwrap()
+    ));
+}

@@ -13,7 +13,7 @@ impl fmt::Display for Lang {
     /// # Returns
     ///
     /// - `fmt::Result` - The result of the formatting operation.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let lang_str: &str = match self {
             Lang::EnUsUtf8 => LANG_EN_US_NAME,
@@ -42,13 +42,10 @@ impl fmt::Display for Lang {
 impl Lang {
     /// Returns the UTC offset in seconds for the corresponding language.
     ///
-    /// Each language is associated with a specific UTC offset,
-    /// indicating the difference from Coordinated Universal Time (UTC).
-    ///
     /// # Returns
     ///
     /// - `u64` - The UTC offset in seconds.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn value(&self) -> u64 {
         LANG_OFFSETS[*self as usize]
     }
@@ -62,13 +59,13 @@ impl Lang {
     /// # Returns
     ///
     /// - `Option<Self>` - The matched `Lang` variant, or `None` if unrecognized.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != LOCALE_BYTE_LEN || &bytes[5..] != UTF8_LOCALE_SUFFIX {
             return None;
         }
-        let prefix: &[u8; 5] = bytes[..5].try_into().ok()?;
-        match prefix {
+        let prefix: [u8; 5] = [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]];
+        match &prefix {
             LANG_EN_US_PREFIX => Some(Lang::EnUsUtf8),
             LANG_ZH_CN_PREFIX => Some(Lang::ZhCnUtf8),
             LANG_FR_FR_PREFIX => Some(Lang::FrFrUtf8),
@@ -91,31 +88,7 @@ impl Lang {
     }
 }
 
-/// Inherent implementation of [`TimeFormatCache`].
-impl TimeFormatCache {
-    /// Creates an unpopulated per-thread timestamp cache sentinel.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Empty timestamp format cache.
-    #[inline(always)]
-    pub(crate) const fn new() -> Self {
-        Self {
-            ymd_day: u64::MAX,
-            ymd: (0, 0, 0),
-            date_day: u64::MAX,
-            date_buf: [0u8; 10],
-            datetime_sec: u64::MAX,
-            datetime_buf: [0u8; 19],
-            gmt_sec: u64::MAX,
-            gmt_buf: [0u8; 29],
-        }
-    }
-}
-
 /// Implementation of FromStr trait for Lang.
-///
-/// Allows parsing a string into a Lang variant.
 impl FromStr for Lang {
     /// The error type for parsing operations.
     type Err = ();
@@ -129,7 +102,7 @@ impl FromStr for Lang {
     /// # Returns
     ///
     /// - `Result<Self, Self::Err>` - The parsed Lang variant or an error.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::from_bytes(s.as_bytes()).ok_or(())
     }

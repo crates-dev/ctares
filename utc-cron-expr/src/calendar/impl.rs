@@ -148,13 +148,7 @@ impl fmt::Display for UtcDateTime {
         let hour: u8 = self.get_hour();
         let minute: u8 = self.get_minute();
         let second: u8 = self.get_second();
-        if (0..=9999).contains(&year)
-            && month <= 99
-            && day <= 99
-            && hour <= 99
-            && minute <= 99
-            && second <= 99
-        {
+        if (0..=9999).contains(&year) {
             let y: usize = year as usize;
             let yh: usize = (y / 100) * 2;
             let yl: usize = (y % 100) * 2;

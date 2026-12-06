@@ -1,6 +1,6 @@
 use super::*;
 
-/// Lightweight non-cryptographic FNV-1a hasher for fast exact-literal lookups.
+/// Lightweight non-cryptographic 8-byte WyHash hasher for fast exact-literal lookups.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FastHasher {
     /// Running 64-bit hash state.
@@ -11,7 +11,7 @@ pub(crate) struct FastHasher {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FastBuildHasher;
 
-/// High-throughput multi-pattern glob set with O(1) length-gated exact-literal fast path.
+/// High-throughput multi-pattern glob set with O(1) exact-literal and 64-way anchor bitmask prefiltering.
 #[derive(Clone, Debug)]
 pub struct GlobSet {
     /// Fast exact-literal lookup table for wildcard-free patterns.
@@ -24,4 +24,10 @@ pub struct GlobSet {
     pub(crate) wildcard_count: usize,
     /// Contiguous flattened wildcard branches `(branch, path_aware)`.
     pub(crate) branches: Vec<(CompiledBranch, bool)>,
+    /// Bitmask of branches `0..64` compatible with each leading candidate byte (`0..256`).
+    pub(crate) first_masks: [u64; 256],
+    /// Bitmask of branches `0..64` compatible with each trailing candidate byte (`0..256`).
+    pub(crate) last_masks: [u64; 256],
+    /// Bitmask of branches `0..64` compatible with an empty candidate string.
+    pub(crate) empty_mask: u64,
 }

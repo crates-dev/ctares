@@ -7,11 +7,15 @@ pub struct UuidV7 {
     pub(crate) raw: u128,
 }
 
-/// Lock-free monotonic RFC 9562 UUIDv7 generator (`48-bit ts | ver=7 | 12-bit seq | var=10 | 62-bit rnd`).
+/// Lock-free monotonic RFC 9562 UUIDv7 generator with zero-RMW owner lane and disjoint shared lane.
 #[derive(Debug)]
 pub struct UuidV7Generator {
-    /// Packed `(last_ms_48 << 12) | last_seq_12` atomic counter.
-    pub(crate) state: AtomicU64,
-    /// Immutable per-generator 64-bit entropy salt mixed with each unique `(ts, seq)` word.
+    /// Immutable per-generator 64-bit entropy salt.
     pub(crate) seed: u64,
+    /// Non-zero thread token owning `owner_state` (`0` = unclaimed).
+    pub(crate) owner_tid: AtomicU64,
+    /// Owner-thread `(last_ms_48 << 12) | seq_12` updated via `Relaxed` load/store.
+    pub(crate) owner_state: AtomicU64,
+    /// Shared non-owner `(last_ms_48 << 12) | seq_12` atomic state (`rand_b` bit 61 = `1`).
+    pub(crate) state: PaddedAtomicU64,
 }

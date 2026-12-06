@@ -1,4 +1,5 @@
 mod currency;
+mod error;
 mod form;
 mod identifier;
 mod money;

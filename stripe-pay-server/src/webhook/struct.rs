@@ -23,13 +23,17 @@ pub struct WebhookEvent {
 
 /// Thread-local cache holding precomputed HMAC-SHA256 midstates and formatted timestamp prefix.
 pub(crate) struct WebhookHmacCache {
-    /// Cached webhook signing secret bytes.
-    pub(crate) secret: Vec<u8>,
+    /// Inline secret bytes cache for secrets up to `INLINE_SECRET_CAP` bytes.
+    pub(crate) secret_inline: [u8; INLINE_SECRET_CAP],
+    /// Byte length of the cached secret.
+    pub(crate) secret_len: usize,
+    /// Heap fallback for secrets exceeding `INLINE_SECRET_CAP` bytes.
+    pub(crate) secret_heap: Vec<u8>,
     /// Precomputed SHA-256 state after compressing `key ^ 0x36`.
     pub(crate) inner_state: [u32; 8],
     /// Precomputed SHA-256 state after compressing `key ^ 0x5c`.
     pub(crate) outer_state: [u32; 8],
-    /// Whether `inner_state` / `outer_state` are initialized for `secret`.
+    /// Whether `inner_state` / `outer_state` are initialized for the cached secret.
     pub(crate) has_key: bool,
     /// Last formatted Unix timestamp in seconds.
     pub(crate) last_ts: i64,

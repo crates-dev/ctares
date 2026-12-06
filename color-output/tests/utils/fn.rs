@@ -70,4 +70,7 @@ fn test_print_type() {
     println!("==========");
     println_error!("{msg}{msg}");
     println!("==========");
+    __println_text(ColorType::default(), ColorType::default(), "");
+    let long_msg: String = "z".repeat(9000);
+    __println_text(ColorType::default(), ColorType::default(), &long_msg);
 }

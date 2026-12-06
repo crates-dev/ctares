@@ -49,9 +49,7 @@ impl ServerConfig {
     /// - `sync::RwLockReadGuard<'_, ServerConfigData>` - The read guard.
     #[inline(always)]
     pub(crate) fn read_sync(&self) -> sync::RwLockReadGuard<'_, ServerConfigData> {
-        self.0.read().unwrap_or_else(
-            |err: PoisonError<sync::RwLockReadGuard<'_, ServerConfigData>>| err.into_inner(),
-        )
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Acquires a write lock on the inner configuration data.
@@ -61,9 +59,7 @@ impl ServerConfig {
     /// - `sync::RwLockWriteGuard<'_, ServerConfigData>` - The write guard.
     #[inline(always)]
     pub(crate) fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ServerConfigData> {
-        self.0.write().unwrap_or_else(
-            |err: PoisonError<sync::RwLockWriteGuard<'_, ServerConfigData>>| err.into_inner(),
-        )
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Gets a clone of the inner configuration data.

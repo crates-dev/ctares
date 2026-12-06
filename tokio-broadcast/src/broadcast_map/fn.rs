@@ -16,32 +16,61 @@ pub(crate) fn folded_mul(lhs: u64, rhs: u64) -> u64 {
     (product as u64) ^ ((product >> 64) as u64)
 }
 
-/// Reads an unaligned little-endian `u64` from the start of an 8-byte window.
+/// Reads an unaligned little-endian `u64` at byte `offset` from `ptr`.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Slice containing at least 8 bytes.
+/// - `*const u8` - Base byte pointer.
+/// - `usize` - Byte offset with at least 8 readable bytes remaining.
 ///
 /// # Returns
 ///
 /// - `u64` - Little-endian 64-bit integer.
 #[inline(always)]
-fn read_u64_le(bytes: &[u8]) -> u64 {
-    u64::from_le(unsafe { bytes.as_ptr().cast::<u64>().read_unaligned() })
+unsafe fn read_u64_le_at(ptr: *const u8, offset: usize) -> u64 {
+    u64::from_le(unsafe { ptr.add(offset).cast::<u64>().read_unaligned() })
 }
 
-/// Reads an unaligned little-endian `u32` from the start of a 4-byte window.
+/// Reads an unaligned little-endian `u32` at byte `offset` from `ptr`.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Slice containing at least 4 bytes.
+/// - `*const u8` - Base byte pointer.
+/// - `usize` - Byte offset with at least 4 readable bytes remaining.
 ///
 /// # Returns
 ///
 /// - `u64` - Zero-extended little-endian 32-bit integer.
 #[inline(always)]
-fn read_u32_le(bytes: &[u8]) -> u64 {
-    u32::from_le(unsafe { bytes.as_ptr().cast::<u32>().read_unaligned() }) as u64
+unsafe fn read_u32_le_at(ptr: *const u8, offset: usize) -> u64 {
+    u32::from_le(unsafe { ptr.add(offset).cast::<u32>().read_unaligned() }) as u64
+}
+
+/// Out-of-line streaming hash path for byte slices longer than 16 bytes.
+///
+/// # Arguments
+///
+/// - `u64` - Initial hash state seed.
+/// - `&[u8]` - Byte slice with length strictly greater than 16.
+///
+/// # Returns
+///
+/// - `u64` - Finalized 64-bit hash value.
+#[inline(never)]
+fn hash_bytes_long(seed: u64, input: &[u8]) -> u64 {
+    let len: usize = input.len();
+    let ptr: *const u8 = input.as_ptr();
+    let mut state: u64 = seed;
+    let mut offset: usize = 0;
+    while len - offset > 16 {
+        let w0: u64 = unsafe { read_u64_le_at(ptr, offset) };
+        let w1: u64 = unsafe { read_u64_le_at(ptr, offset + 8) };
+        state = folded_mul(w0 ^ HASH_SECRET_0, w1 ^ state);
+        offset += 16;
+    }
+    let a: u64 = unsafe { read_u64_le_at(ptr, len - 16) };
+    let b: u64 = unsafe { read_u64_le_at(ptr, len - 8) }.rotate_left(32);
+    folded_mul(a ^ HASH_SECRET_1 ^ (len as u64), b ^ state ^ HASH_SECRET_2)
 }
 
 /// Hashes an arbitrary byte slice into a high-avalanche 64-bit digest.
@@ -57,56 +86,77 @@ fn read_u32_le(bytes: &[u8]) -> u64 {
 #[inline(always)]
 pub(crate) fn hash_bytes(seed: u64, input: &[u8]) -> u64 {
     let len: usize = input.len();
-    let mut state: u64 = seed;
-    let (a, b): (u64, u64) = if len <= 16 {
-        if len >= 8 {
-            (read_u64_le(input), read_u64_le(&input[len - 8..]))
-        } else if len >= 4 {
-            (read_u32_le(input), read_u32_le(&input[len - 4..]))
-        } else if len > 0 {
-            let v: u64 = ((input[0] as u64) << 45)
-                | ((input[len >> 1] as u64) << 24)
-                | (input[len - 1] as u64);
-            (v, 0)
-        } else {
-            (0, 0)
-        }
-    } else {
-        let mut cursor: &[u8] = input;
-        if cursor.len() > 32 {
-            let mut lane1: u64 = state;
-            let mut lane2: u64 = state;
-            while cursor.len() > 32 {
-                state = folded_mul(
-                    read_u64_le(cursor) ^ HASH_SECRET_0,
-                    read_u64_le(&cursor[8..]) ^ state,
-                );
-                lane1 = folded_mul(
-                    read_u64_le(&cursor[16..]) ^ HASH_SECRET_1,
-                    read_u64_le(&cursor[24..]) ^ lane1,
-                );
-                lane2 = lane2.wrapping_add(state ^ lane1);
-                cursor = &cursor[32..];
-            }
-            state ^= lane1 ^ lane2;
-        }
-        while cursor.len() > 16 {
-            state = folded_mul(
-                read_u64_le(cursor) ^ HASH_SECRET_0,
-                read_u64_le(&cursor[8..]) ^ state,
-            );
-            cursor = &cursor[16..];
-        }
+    if len > 16 {
+        return hash_bytes_long(seed, input);
+    }
+    let ptr: *const u8 = input.as_ptr();
+    let (a, b): (u64, u64) = if len >= 8 {
         (
-            read_u64_le(&input[len - 16..]),
-            read_u64_le(&input[len - 8..]),
+            unsafe { read_u64_le_at(ptr, 0) },
+            unsafe { read_u64_le_at(ptr, len - 8) }.rotate_left(32),
         )
+    } else if len >= 4 {
+        (
+            unsafe { read_u32_le_at(ptr, 0) },
+            unsafe { read_u32_le_at(ptr, len - 4) }.rotate_left(32),
+        )
+    } else if len > 0 {
+        let v: u64 = ((unsafe { *ptr } as u64) << 45)
+            | ((unsafe { *ptr.add(len >> 1) } as u64) << 24)
+            | (unsafe { *ptr.add(len - 1) } as u64);
+        (v, 0)
+    } else {
+        (0, 0)
     };
-    let mixed_a: u64 = a ^ HASH_SECRET_1;
-    let mixed_b: u64 = b ^ state;
-    let full: u128 = (mixed_a as u128).wrapping_mul(mixed_b as u128);
-    folded_mul(
-        (full as u64) ^ HASH_SECRET_0 ^ (len as u64),
-        ((full >> 64) as u64) ^ HASH_SECRET_2,
-    )
+    folded_mul(a ^ HASH_SECRET_1 ^ (len as u64), b ^ seed ^ HASH_SECRET_2)
+}
+
+/// Out-of-line byte equality path for slices longer than 16 bytes or shorter than 4 bytes.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First byte slice.
+/// - `&[u8]` - Second byte slice of identical length.
+///
+/// # Returns
+///
+/// - `bool` - `true` if both slices are identical.
+#[inline(never)]
+fn fast_bytes_eq_fallback(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+/// Compares two byte slices with an inline unaligned word fast path for short keys (`4..=16` bytes).
+///
+/// # Arguments
+///
+/// - `&[u8]` - First byte slice.
+/// - `&[u8]` - Second byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` if both slices are identical.
+#[inline(always)]
+pub(crate) fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    let len: usize = a.len();
+    if len != b.len() {
+        return false;
+    }
+    if len <= 16 {
+        let a_ptr: *const u8 = a.as_ptr();
+        let b_ptr: *const u8 = b.as_ptr();
+        if len >= 8 {
+            let diff_lo: u64 = unsafe { read_u64_le_at(a_ptr, 0) ^ read_u64_le_at(b_ptr, 0) };
+            let diff_hi: u64 =
+                unsafe { read_u64_le_at(a_ptr, len - 8) ^ read_u64_le_at(b_ptr, len - 8) };
+            return (diff_lo | diff_hi) == 0;
+        }
+        if len >= 4 {
+            let diff_lo: u64 = unsafe { read_u32_le_at(a_ptr, 0) ^ read_u32_le_at(b_ptr, 0) };
+            let diff_hi: u64 =
+                unsafe { read_u32_le_at(a_ptr, len - 4) ^ read_u32_le_at(b_ptr, len - 4) };
+            return (diff_lo | diff_hi) == 0;
+        }
+    }
+    fast_bytes_eq_fallback(a, b)
 }

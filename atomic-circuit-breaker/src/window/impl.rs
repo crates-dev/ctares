@@ -27,26 +27,26 @@ impl<T> CachePadded<T> {
     }
 }
 
-/// Construction and branchless quotient evaluation for `FastDivU64`.
+/// Construction and quotient evaluation for `FastDivU64`.
 impl FastDivU64 {
     /// Precomputes Granlund-Montgomery reciprocal parameters for any `divisor >= 1`.
     ///
     /// # Arguments
     ///
-    /// - `u64` - Positive divisor (`0` is clamped to `1`).
+    /// - `u64` - Positive divisor (`>= 1`).
     ///
     /// # Returns
     ///
     /// - `Self` - Precomputed exact divider.
     #[inline(always)]
     pub(crate) const fn new(divisor: u64) -> Self {
-        let d: u64 = if divisor == 0 { 1 } else { divisor };
+        let d: u64 = divisor;
         if d.is_power_of_two() {
             return Self {
                 mul: 0,
                 sh1: 0,
                 sh2: d.trailing_zeros(),
-                mode: 0,
+                simple: false,
             };
         }
         let sh: u32 = 63 - d.leading_zeros();
@@ -60,19 +60,17 @@ impl FastDivU64 {
                 mul: simple_mul,
                 sh1: 0,
                 sh2: sh,
-                mode: 1,
+                simple: true,
             };
         }
         let l: u32 = 64 - (d - 1).leading_zeros();
-        let sh1: u32 = 1;
-        let sh2: u32 = l - 1;
         let num: u128 = (1u128 << 64) * ((1u128 << l) - d_u128);
         let mul: u64 = ((num / d_u128) as u64) + 1;
         Self {
             mul,
-            sh1,
-            sh2,
-            mode: 2,
+            sh1: 1,
+            sh2: l - 1,
+            simple: false,
         }
     }
 
@@ -106,14 +104,14 @@ impl FastDivU64 {
         self.sh2
     }
 
-    /// Returns the division dispatch mode.
+    /// Returns whether single `umulh` exact division is active.
     ///
     /// # Returns
     ///
-    /// - `u8` - Mode (`0` pow2, `1` simple `umulh`, `2` general 65-bit).
+    /// - `bool` - `true` when `(mul * n >> 64) >> sh2` is exact for all `u64`.
     #[inline(always)]
-    pub(crate) fn get_mode(&self) -> u8 {
-        self.mode
+    pub(crate) fn get_simple(&self) -> bool {
+        self.simple
     }
 
     /// Computes exact `n / divisor` without hardware integer division.
@@ -127,14 +125,25 @@ impl FastDivU64 {
     /// - `u64` - Exact unsigned quotient.
     #[inline(always)]
     pub(crate) fn div(&self, n: u64) -> u64 {
-        let mode: u8 = self.get_mode();
-        if mode == 1 {
+        if self.get_simple() {
             return ((((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64)
                 >> self.get_sh2();
         }
-        if mode == 0 {
-            return n >> self.get_sh2();
-        }
+        self.div_non_simple(n)
+    }
+
+    /// Fallback exact quotient computation for power-of-two and 65-bit Granlund-Montgomery divisors.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Exact unsigned quotient.
+    #[cold]
+    #[inline(never)]
+    fn div_non_simple(&self, n: u64) -> u64 {
         let t1: u64 = (((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64;
         (((n.wrapping_sub(t1)) >> self.get_sh1()).wrapping_add(t1)) >> self.get_sh2()
     }
@@ -142,6 +151,40 @@ impl FastDivU64 {
 
 /// Lock-free recording, aggregation, and clearing operations for `SlidingWindow`.
 impl SlidingWindow {
+    /// Returns a loop-hoistable thread-affinity group index in `0..SUCCESS_THREAD_GROUPS`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Thread stripe group index (`0..8`).
+    #[inline(always)]
+    fn current_thread_group() -> usize {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let raw: u64;
+            unsafe {
+                asm!(
+                    "mrs {}, tpidrro_el0",
+                    out(reg) raw,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            ((raw >> 14) as usize) & SUCCESS_THREAD_GROUP_MASK
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            THREAD_STRIPE_GROUP.with(|cell: &Cell<usize>| {
+                let cached: usize = cell.get();
+                if cached != usize::MAX {
+                    return cached;
+                }
+                let next: usize =
+                    NEXT_THREAD_GROUP.fetch_add(1, Ordering::Relaxed) & SUCCESS_THREAD_GROUP_MASK;
+                cell.set(next);
+                next
+            })
+        }
+    }
+
     /// Creates a zeroed 16-slot atomic counter array.
     ///
     /// # Returns
@@ -182,15 +225,12 @@ impl SlidingWindow {
     pub(crate) fn new(window_ns: u64) -> Self {
         let bucket_ns: u64 = window_ns.div_ceil(SLIDING_WINDOW_BUCKETS as u64).max(1);
         let fast_div: FastDivU64 = FastDivU64::new(bucket_ns);
+        let successes: [CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES] =
+            from_fn(|_: usize| CachePadded::new(Self::new_counter_array()));
         Self {
             fast_div,
             bucket_ns,
-            successes: [
-                CachePadded::new(Self::new_counter_array()),
-                CachePadded::new(Self::new_counter_array()),
-                CachePadded::new(Self::new_counter_array()),
-                CachePadded::new(Self::new_counter_array()),
-            ],
+            successes,
             failures: CachePadded::new(Self::new_counter_array()),
         }
     }
@@ -215,15 +255,15 @@ impl SlidingWindow {
         self.bucket_ns
     }
 
-    /// Returns the striped 16-slot atomic success counter arrays.
+    /// Returns the thread-grouped striped 16-slot atomic success counter arrays.
     ///
     /// # Returns
     ///
-    /// - `&[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_STRIPE_COUNT]` - Reference to all success stripes.
+    /// - `&[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES]` - Reference to all success stripes.
     #[inline(always)]
     pub(crate) fn get_successes(
         &self,
-    ) -> &[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_STRIPE_COUNT] {
+    ) -> &[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES] {
         &self.successes
     }
 
@@ -265,7 +305,7 @@ impl SlidingWindow {
         }
     }
 
-    /// Records a single success for `(generation, now_ns)` on a wait-free striped bucket counter.
+    /// Records a single success on the calling thread's dedicated 4-lane stripe group.
     ///
     /// # Arguments
     ///
@@ -274,17 +314,24 @@ impl SlidingWindow {
     #[inline(always)]
     pub(crate) fn record_success(&self, generation: u32, now_ns: u64) {
         let epoch: u64 = self.epoch_of(now_ns);
-        let lane: usize = ((now_ns >> 2) as usize) & SUCCESS_STRIPE_MASK;
+        let group: usize = Self::current_thread_group();
+        let lane: usize =
+            (group << SUCCESS_STRIPE_SHIFT) | (((now_ns >> 2) as usize) & SUCCESS_STRIPE_MASK);
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
         Self::increment_counter(
-            &self.get_successes()[lane].get_value()[slot],
+            unsafe {
+                self.get_successes()
+                    .get_unchecked(lane)
+                    .get_value()
+                    .get_unchecked(slot)
+            },
             generation,
             cycle,
         );
     }
 
-    /// Records a single failure for `(generation, epoch)` using one lock-free CAS.
+    /// Records a single failure for `(generation, epoch)` using one lock-free atomic increment.
     ///
     /// # Arguments
     ///
@@ -294,7 +341,11 @@ impl SlidingWindow {
     pub(crate) fn record_failure_at_epoch(&self, generation: u32, epoch: u64) {
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
-        Self::increment_counter(&self.get_failures()[slot], generation, cycle);
+        Self::increment_counter(
+            unsafe { self.get_failures().get_unchecked(slot) },
+            generation,
+            cycle,
+        );
     }
 
     /// Sums active counts from one contiguous 16-slot atomic array at `(generation, cur_epoch)`.
@@ -343,7 +394,7 @@ impl SlidingWindow {
         total
     }
 
-    /// Sums active successes across all stripes and 16 ring buckets at `(generation, cur_epoch)`.
+    /// Sums active successes across all owner and shared stripes at `(generation, cur_epoch)`.
     ///
     /// # Arguments
     ///
@@ -422,7 +473,7 @@ impl SlidingWindow {
     ///
     /// # Returns
     ///
-    /// - `Option<u64>` - Next packed word to CAS, or `None` when saturated or stale.
+    /// - `Option<u64>` - Next packed word to store or CAS, or `None` when saturated or stale.
     #[cold]
     #[inline(never)]
     fn next_word_slow(
@@ -432,15 +483,11 @@ impl SlidingWindow {
         cur_shifted_tag: u64,
     ) -> Option<u64> {
         let stored_tag: u64 = current >> BUCKET_COUNT_BITS;
-        let cur_tag: u64 = cur_shifted_tag >> BUCKET_COUNT_BITS;
-        if stored_tag == cur_tag {
-            return None;
-        }
         let stored_gen: u64 = stored_tag >> BUCKET_CYCLE_BITS;
         if stored_gen == cur_gen {
             let stored_cycle: u64 = stored_tag & BUCKET_CYCLE_MASK;
             let cycle_diff: u64 = cur_cycle.wrapping_sub(stored_cycle) & BUCKET_CYCLE_MASK;
-            if cycle_diff >= BUCKET_CYCLE_HALF {
+            if cycle_diff.wrapping_sub(1) >= BUCKET_CYCLE_HALF - 1 {
                 return None;
             }
         } else if current != 0 {
@@ -452,7 +499,7 @@ impl SlidingWindow {
         Some(cur_shifted_tag | 1)
     }
 
-    /// Atomically increments a single tagged bucket counter while guarding against stale rewinds.
+    /// Atomically increments a single tagged bucket counter in one `fetch_add` on the hot path.
     ///
     /// # Arguments
     ///
@@ -461,37 +508,45 @@ impl SlidingWindow {
     /// - `u64` - Wrapped 28-bit ring cycle.
     #[inline(always)]
     pub(crate) fn increment_counter(atomic: &AtomicU64, generation: u32, cur_cycle: u64) {
-        let cur_gen: u64 = (generation as u64) & BUCKET_GEN_MASK;
-        let cur_shifted_tag: u64 =
-            ((cur_gen << BUCKET_CYCLE_BITS) | cur_cycle) << BUCKET_COUNT_BITS;
-        let current: u64 = atomic.load(Ordering::Relaxed);
-        if (current ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX {
-            let _: u64 = atomic.fetch_add(1, Ordering::Relaxed);
+        let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cur_cycle << BUCKET_COUNT_BITS);
+        let prev: u64 = atomic.fetch_add(1, Ordering::Relaxed);
+        if (prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX {
             return;
         }
-        Self::increment_counter_slow(atomic, current, cur_gen, cur_cycle, cur_shifted_tag);
+        Self::increment_counter_fixup(
+            atomic,
+            prev,
+            (generation as u64) & BUCKET_GEN_MASK,
+            cur_cycle,
+            cur_shifted_tag,
+        );
     }
 
-    /// Cold CAS loop handling tag transitions, wraparound rewinds, and near-saturation counts.
+    /// Cold fixup handling tag rollovers, stale rewind rollback, and count saturation.
     ///
     /// # Arguments
     ///
     /// - `&AtomicU64` - Target packed atomic counter.
-    /// - `u64` - Initially observed atomic word.
+    /// - `u64` - Pre-increment word observed from speculative `fetch_add`.
     /// - `u64` - Active 10-bit generation tag.
     /// - `u64` - Active 28-bit ring cycle.
     /// - `u64` - Shifted `(gen | cycle) << BUCKET_COUNT_BITS` target tag.
     #[cold]
     #[inline(never)]
-    fn increment_counter_slow(
+    fn increment_counter_fixup(
         atomic: &AtomicU64,
-        mut current: u64,
+        prev: u64,
         cur_gen: u64,
         cur_cycle: u64,
         cur_shifted_tag: u64,
     ) {
+        if Self::next_word_slow(prev, cur_gen, cur_cycle, cur_shifted_tag).is_none() {
+            let _: u64 = atomic.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let mut current: u64 = atomic.load(Ordering::Relaxed);
         loop {
-            let next: u64 = if (current ^ cur_shifted_tag) < BUCKET_COUNT_MASK {
+            let next: u64 = if (current ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX {
                 current + 1
             } else {
                 match Self::next_word_slow(current, cur_gen, cur_cycle, cur_shifted_tag) {

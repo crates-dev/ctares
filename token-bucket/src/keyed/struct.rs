@@ -9,35 +9,45 @@ pub(crate) struct KeyEntry {
     pub(crate) last_seen_ns: AtomicU64,
 }
 
-/// Occupied entry stored inside a single `ShardMap` bucket.
+/// Read-only key metadata stored separately from mutable `KeyEntry` atomics to eliminate false sharing.
 #[derive(Debug)]
-pub(crate) struct ShardSlot<K> {
+pub(crate) struct ShardKey<K> {
     /// Precomputed 64-bit hash of `key` avoiding redundant re-hashing on probe or rehash.
     pub(crate) hash: u64,
     /// Owned key value.
     pub(crate) key: K,
-    /// Per-key atomic rate-limit state and LRU timestamp.
-    pub(crate) entry: KeyEntry,
 }
 
-/// Zero-dependency open-addressing shard map keyed by precomputed 64-bit hash and `K`.
+/// Zero-dependency SoA open-addressing shard map isolating read-only keys from mutable atomic entries.
 #[derive(Debug)]
 pub(crate) struct ShardMap<K> {
     /// 1-byte per-slot control metadata (`0` empty, `1` tombstone, `0x80|h2` occupied).
     pub(crate) ctrl: Vec<u8>,
-    /// Parallel slot storage holding occupied `(hash, key, entry)` records.
-    pub(crate) slots: Vec<Option<ShardSlot<K>>>,
+    /// Parallel read-only `(hash, key)` slot storage staying Shared across cores during hot reads.
+    pub(crate) keys: Vec<Option<ShardKey<K>>>,
+    /// Parallel mutable per-key atomic state storage separated from read-only keys.
+    pub(crate) entries: Vec<KeyEntry>,
     /// Number of live keys stored in the table.
     pub(crate) len: usize,
     /// Number of tombstone markers currently present in `ctrl`.
     pub(crate) tombstones: usize,
 }
 
-/// Cache-line-isolated per-thread reader counter eliminating cross-core RWLock bouncing.
+/// Cache-line-isolated per-thread reader slot eliminating cross-core RWLock bouncing and RMW ops.
 #[repr(align(128))]
 #[derive(Debug)]
 pub(crate) struct ReaderSlot {
-    /// Active concurrent reader count for threads assigned to this cache line.
+    /// Non-zero OS thread token owning exclusive store access to `active` (`0` = unclaimed).
+    pub(crate) owner_tid: AtomicU64,
+    /// Active reentrant reader nesting count updated with plain `SeqCst`/`Release` stores by `owner_tid`.
+    pub(crate) active: AtomicU32,
+}
+
+/// Cache-line-isolated shared fallback reader counter used only when >32 threads collide on a slot.
+#[repr(align(128))]
+#[derive(Debug)]
+pub(crate) struct OverflowReaders {
+    /// Active concurrent reader count for overflow threads.
     pub(crate) readers: AtomicU32,
 }
 
@@ -49,10 +59,12 @@ pub(crate) struct ShardRwLock<T> {
     pub(crate) data: UnsafeCell<T>,
 }
 
-/// Panic-safe RAII shared read guard releasing its thread-local `ReaderSlot` on drop.
+/// Panic-safe RAII shared read guard releasing its `ReaderSlot` (or `OverflowReaders`) on drop.
 pub(crate) struct ShardReadGuard<'a, T> {
-    /// Thread-local reader counter slot decremented on drop.
-    pub(crate) slot: &'a ReaderSlot,
+    /// Target atomic reader counter released on drop.
+    pub(crate) counter: &'a AtomicU32,
+    /// Previous nesting depth for owned-slot `store`, or `GUARD_SHARED_OVERFLOW` for `fetch_sub`.
+    pub(crate) owned_prev: u32,
     /// Raw pointer to the protected shard map (avoids live `&T` aliasing across `Drop`).
     pub(crate) data: *const T,
 }
@@ -88,8 +100,10 @@ pub struct KeyedRateLimiter<K> {
     pub(crate) per_shard_capacity: usize,
     /// Atomic total live entry counter across all shards for O(1) `len` / `is_empty`.
     pub(crate) total_len: AtomicUsize,
-    /// Fixed array of 32 cache-line-isolated per-thread reader counters.
+    /// Fixed array of 32 cache-line-isolated per-thread reader slots.
     pub(crate) reader_slots: Box<[ReaderSlot]>,
+    /// Shared fallback reader counter for threads colliding past 32 active slots.
+    pub(crate) overflow_readers: OverflowReaders,
     /// Fixed array of 64 cache-line-aligned shards.
     pub(crate) shards: Box<[KeyedShard<K>]>,
 }

@@ -33,8 +33,9 @@ use std::{
     pin::Pin,
     sync::{
         self, Arc, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{self, Waker},
 };
 
 use {

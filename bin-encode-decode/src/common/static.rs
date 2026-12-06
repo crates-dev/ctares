@@ -1,18 +1,19 @@
 use super::*;
 
 thread_local! {
-    /// Thread-local 1-entry cache for 64-byte ASCII charset validation and decode LUT.
-    pub(crate) static ASCII_CHARSET_CACHE: RefCell<AsciiCharsetCache> = const {
-        RefCell::new(AsciiCharsetCache {
+    /// Thread-local 1-entry cache for 64-byte ASCII charset validation and LUTs.
+    pub(crate) static ASCII_CHARSET_CACHE: UnsafeCell<AsciiCharsetCache> = const {
+        UnsafeCell::new(AsciiCharsetCache {
             valid: false,
             charset: [0u8; CHARSET_LEN],
+            encode_lut: [0u32; DECODE_LUT_LEN],
             decode_lut: [INVALID_DECODE_VAL; DECODE_LUT_LEN],
         })
     };
 
     /// Thread-local 1-entry cache for Unicode charset encode/decode tables.
-    pub(crate) static UNICODE_CHARSET_CACHE: RefCell<UnicodeCharsetCache> = const {
-        RefCell::new(UnicodeCharsetCache {
+    pub(crate) static UNICODE_CHARSET_CACHE: UnsafeCell<UnicodeCharsetCache> = const {
+        UnsafeCell::new(UnicodeCharsetCache {
             raw: Vec::new(),
             prefixes: [[0u8; 16]; 4],
             prefix_lens: [0usize; 4],

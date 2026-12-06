@@ -43,3 +43,470 @@ async fn test_out_of_order_duplicate_and_incomplete_merge() {
     assert_eq!(merged, b"AAAABBBBCCCCDDDD");
     let _: io::Result<()> = remove_dir_all(&base_dir);
 }
+
+#[tokio::test]
+async fn test_chunkify_errors_display_and_overflow_bitmap() {
+    let errors: [ChunkStrategyError; 15] = [
+        ChunkStrategyError::MissingFileId,
+        ChunkStrategyError::InvalidChunkIndex,
+        ChunkStrategyError::MissingChunkIndex,
+        ChunkStrategyError::InvalidTotalChunks,
+        ChunkStrategyError::MissingTotalChunks,
+        ChunkStrategyError::MissingFileName,
+        ChunkStrategyError::EmptyChunkData,
+        ChunkStrategyError::CreateDirectory(String::from("d")),
+        ChunkStrategyError::CreateChunkFile(String::from("c")),
+        ChunkStrategyError::WriteChunk(String::from("w")),
+        ChunkStrategyError::CreateOutputFile(String::from("o")),
+        ChunkStrategyError::ReadChunk(String::from("r")),
+        ChunkStrategyError::WriteOutput(String::from("wo")),
+        ChunkStrategyError::Merge,
+        ChunkStrategyError::IndexOutOfBounds(5, 3),
+    ];
+    for err in errors {
+        let text: String = format!("{err}");
+        assert!(!text.is_empty());
+        let bytes: Vec<u8> = Vec::from(err);
+        assert_eq!(bytes, text.into_bytes());
+    }
+    let oob_new: Result<ChunkStrategy<'_>, ChunkStrategyError> = ChunkStrategy::new(
+        2,
+        "./uploads",
+        "oob_new",
+        "out.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    );
+    assert!(matches!(
+        oob_new,
+        Err(ChunkStrategyError::IndexOutOfBounds(2, 2))
+    ));
+    let base: PathBuf = temp_dir().join(format!("chunkify_cov_a_{}", process::id()));
+    let _: io::Result<()> = remove_dir_all(&base);
+    let base_str: String = base.to_string_lossy().into_owned();
+    let s66: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "many66",
+        "many66.bin",
+        66,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    let oob_save: Result<(), ChunkStrategyError> = s66.save_chunk(b"x", 66).await;
+    assert!(matches!(
+        oob_save,
+        Err(ChunkStrategyError::IndexOutOfBounds(66, 66))
+    ));
+    let mut i: usize = 0;
+    while i < 66 {
+        s66.save_chunk(b"ab", i).await.unwrap();
+        i += 1;
+    }
+    s66.save_chunk(b"ab", 65).await.unwrap();
+    s66.merge_chunks().await.unwrap();
+    let merged66: Vec<u8> = read(base.join("many66.bin")).unwrap();
+    let reuse_a: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "reuse_id",
+        "reuse.bin",
+        3,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    reuse_a.save_chunk(b"aa", 0).await.unwrap();
+    let reuse_mismatch: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "reuse_id",
+        "reuse.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    let mismatch_err: Result<(), ChunkStrategyError> = reuse_mismatch.merge_chunks().await;
+    let reuse_b: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "reuse_id",
+        "reuse.bin",
+        70,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    reuse_b.save_chunk(b"bb", 0).await.unwrap();
+    let reuse_c: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "reuse_id",
+        "reuse.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    reuse_c.save_chunk(b"cc", 0).await.unwrap();
+    reuse_c.save_chunk(b"dd", 1).await.unwrap();
+    reuse_c.merge_chunks().await.unwrap();
+    let merged_reuse: Vec<u8> = read(base.join("reuse.bin")).unwrap();
+    let _: io::Result<()> = remove_dir_all(&base);
+    assert_eq!(merged66.len(), 132);
+    assert!(matches!(mismatch_err, Err(ChunkStrategyError::Merge)));
+    assert_eq!(merged_reuse, b"ccdd");
+}
+
+#[tokio::test]
+async fn test_chunkify_cache_pool_streaming_and_io_errors() {
+    let base: PathBuf = temp_dir().join(format!("chunkify_cov_b_{}", process::id()));
+    let _: io::Result<()> = remove_dir_all(&base);
+    let base_str: String = base.to_string_lossy().into_owned();
+    let pool_64k: Vec<u8> = vec![1u8; 64 * 1024];
+    let s_64k: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "pool64",
+        "pool64.bin",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_64k.save_chunk(&pool_64k, 0).await.unwrap();
+    s_64k.merge_chunks().await.unwrap();
+    let pool_128k: Vec<u8> = vec![2u8; 128 * 1024];
+    let s_128k: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "pool128",
+        "pool128.bin",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_128k.save_chunk(&pool_128k, 0).await.unwrap();
+    s_128k.merge_chunks().await.unwrap();
+    let pool_16k: Vec<u8> = vec![3u8; 16 * 1024];
+    let s_16k: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "pool16",
+        "pool16.bin",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    let s_128k_overlap: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "pool128ov",
+        "pool128ov.bin",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_16k.save_chunk(&pool_16k, 0).await.unwrap();
+    s_128k_overlap.save_chunk(&pool_128k, 0).await.unwrap();
+    s_128k_overlap.merge_chunks().await.unwrap();
+    s_16k.merge_chunks().await.unwrap();
+    let big_768k: Vec<u8> = vec![4u8; 768 * 1024];
+    let s_over_pool: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "overpool",
+        "overpool.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_over_pool.save_chunk(&big_768k, 0).await.unwrap();
+    s_over_pool.save_chunk(&big_768k, 1).await.unwrap();
+    s_over_pool.merge_chunks().await.unwrap();
+    let over_cache: Vec<u8> = vec![5u8; 64 * 1024 * 1024 + 1];
+    let s_over_cache: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "overcache",
+        "overcache.bin",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_over_cache.save_chunk(&over_cache, 0).await.unwrap();
+    s_over_cache.merge_chunks().await.unwrap();
+    let exact_32k: Vec<u8> = vec![6u8; 32 * 1024];
+    let s_exact64k: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "exact64k",
+        "exact64k.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_exact64k.save_chunk(&exact_32k, 1).await.unwrap();
+    s_exact64k.save_chunk(&exact_32k, 0).await.unwrap();
+    s_exact64k.merge_chunks().await.unwrap();
+    let nested_dir: PathBuf = base.join("nested_root");
+    let nested_str: String = nested_dir.to_string_lossy().into_owned();
+    let s_nested: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &nested_str,
+        "nest",
+        "nest.bin",
+        1,
+        |id: &str, idx: usize| format!("sub/{id}.{idx}"),
+    )
+    .unwrap();
+    s_nested.save_chunk(b"hi", 0).await.unwrap();
+    s_nested.merge_chunks().await.unwrap();
+    let ro_nested_dir: PathBuf = base.join("ro_nested_dir");
+    create_dir_all(&ro_nested_dir).unwrap();
+    set_permissions(&ro_nested_dir, Permissions::from_mode(0o555)).unwrap();
+    let ro_nested_str: String = ro_nested_dir.to_string_lossy().into_owned();
+    let s_nested_err: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &ro_nested_str,
+        "nesterr",
+        "nesterr.bin",
+        1,
+        |id: &str, idx: usize| format!("missing_nested/{id}.{idx}"),
+    )
+    .unwrap();
+    let r_nested_err: Result<(), ChunkStrategyError> = s_nested_err.save_chunk(b"x", 0).await;
+    set_permissions(&ro_nested_dir, Permissions::from_mode(0o755)).unwrap();
+    let empty_rel_dir: PathBuf = base.join("empty_rel_new");
+    let empty_rel_str: String = empty_rel_dir.to_string_lossy().into_owned();
+    let s_empty_rel: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &empty_rel_str,
+        "erel",
+        "out.bin",
+        1,
+        |_: &str, _: usize| String::new(),
+    )
+    .unwrap();
+    let r_empty_rel_1: Result<(), ChunkStrategyError> = s_empty_rel.save_chunk(b"x", 0).await;
+    let r_empty_rel_2: Result<(), ChunkStrategyError> = s_empty_rel.save_chunk(b"x", 0).await;
+    let ro_dir: PathBuf = base.join("ro_dir");
+    create_dir_all(&ro_dir).unwrap();
+    set_permissions(&ro_dir, Permissions::from_mode(0o555)).unwrap();
+    let ro_child_str: String = ro_dir.join("missing_sub").to_string_lossy().into_owned();
+    let s_ro: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &ro_child_str,
+        "ro",
+        "ro.bin",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    let r_ro: Result<(), ChunkStrategyError> = s_ro.save_chunk(b"x", 0).await;
+    set_permissions(&ro_dir, Permissions::from_mode(0o755)).unwrap();
+    let unwritable_name: &str = if Path::new("/dev/full").exists() {
+        "full"
+    } else {
+        "urandom"
+    };
+    let unwritable_abs: String = format!("/dev/{unwritable_name}");
+    let s_write_err: ChunkStrategy<'_> =
+        ChunkStrategy::new(0, "/dev", "werr", "out.bin", 1, move |_: &str, _: usize| {
+            unwritable_name.to_owned()
+        })
+        .unwrap();
+    let r_write_err: Result<(), ChunkStrategyError> = s_write_err.save_chunk(b"x", 0).await;
+    let s_rm_loop_err: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "rmloop",
+        "rmloop.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_rm_loop_err.save_chunk(b"a", 0).await.unwrap();
+    s_rm_loop_err.save_chunk(b"b", 1).await.unwrap();
+    remove_file(base.join("rmloop.1")).unwrap();
+    let r_rm_loop_err: Result<(), ChunkStrategyError> = s_rm_loop_err.merge_chunks().await;
+    let s_ren_notfound: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "rennf",
+        "rennf.bin",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_ren_notfound.save_chunk(b"a", 0).await.unwrap();
+    remove_file(base.join("rennf.0")).unwrap();
+    let r_ren_notfound: Result<(), ChunkStrategyError> = s_ren_notfound.merge_chunks().await;
+    let s_ren_dir_err: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "rendir",
+        "rendir_out",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_ren_dir_err.save_chunk(b"a", 0).await.unwrap();
+    create_dir_all(base.join("rendir_out")).unwrap();
+    let r_ren_dir_err: Result<(), ChunkStrategyError> = s_ren_dir_err.merge_chunks().await;
+    let s_exdev_ok: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "exdevok",
+        "/dev/null",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_exdev_ok.save_chunk(b"ok", 0).await.unwrap();
+    let r_exdev_ok: Result<(), ChunkStrategyError> = s_exdev_ok.merge_chunks().await;
+    let s_exdev_werr: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "exdevwerr",
+        &unwritable_abs,
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_exdev_werr.save_chunk(b"ok", 0).await.unwrap();
+    let r_exdev_werr: Result<(), ChunkStrategyError> = s_exdev_werr.merge_chunks().await;
+    let ro_sub: PathBuf = base.join("ro_sub_rm");
+    create_dir_all(&ro_sub).unwrap();
+    let ro_sub_str: String = ro_sub.to_string_lossy().into_owned();
+    let s_exdev_rm_err: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &ro_sub_str,
+        "exdevrm",
+        "/dev/null",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_exdev_rm_err.save_chunk(b"ok", 0).await.unwrap();
+    set_permissions(&ro_sub, Permissions::from_mode(0o555)).unwrap();
+    let r_exdev_rm_err: Result<(), ChunkStrategyError> = s_exdev_rm_err.merge_chunks().await;
+    set_permissions(&ro_sub, Permissions::from_mode(0o755)).unwrap();
+    let s_same_ok: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "sameok",
+        "sameok.0",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_same_ok.save_chunk(b"same", 0).await.unwrap();
+    let r_same_ok: Result<(), ChunkStrategyError> = s_same_ok.merge_chunks().await;
+    let s_same_rm_err: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "samerm",
+        "samerm.0",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_same_rm_err.save_chunk(b"a", 0).await.unwrap();
+    s_same_rm_err.save_chunk(b"b", 1).await.unwrap();
+    remove_file(base.join("samerm.1")).unwrap();
+    let r_same_rm_err: Result<(), ChunkStrategyError> = s_same_rm_err.merge_chunks().await;
+    let s_stream_create_err: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "scerr",
+        "scerr_out",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_stream_create_err.save_chunk(b"b", 1).await.unwrap();
+    s_stream_create_err.save_chunk(b"a", 0).await.unwrap();
+    create_dir_all(base.join("scerr_out")).unwrap();
+    let r_stream_create_err: Result<(), ChunkStrategyError> =
+        s_stream_create_err.merge_chunks().await;
+    let s_stream_open_err: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "soerr",
+        "soerr.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_stream_open_err.save_chunk(b"b", 1).await.unwrap();
+    s_stream_open_err.save_chunk(b"a", 0).await.unwrap();
+    remove_file(base.join("soerr.0")).unwrap();
+    let r_stream_open_err: Result<(), ChunkStrategyError> = s_stream_open_err.merge_chunks().await;
+    let s_stream_read_err: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "srerr",
+        "srerr.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_stream_read_err.save_chunk(b"b", 1).await.unwrap();
+    s_stream_read_err.save_chunk(b"a", 0).await.unwrap();
+    remove_file(base.join("srerr.0")).unwrap();
+    create_dir_all(base.join("srerr.0")).unwrap();
+    let r_stream_read_err: Result<(), ChunkStrategyError> = s_stream_read_err.merge_chunks().await;
+    let _: io::Result<()> = remove_dir_all(&base);
+    assert!(matches!(
+        r_nested_err,
+        Err(ChunkStrategyError::WriteChunk(_))
+    ));
+    assert!(matches!(
+        r_empty_rel_1,
+        Err(ChunkStrategyError::WriteChunk(_))
+    ));
+    assert!(matches!(
+        r_empty_rel_2,
+        Err(ChunkStrategyError::WriteChunk(_))
+    ));
+    assert!(matches!(r_ro, Err(ChunkStrategyError::CreateDirectory(_))));
+    assert!(matches!(
+        r_write_err,
+        Err(ChunkStrategyError::WriteChunk(_))
+    ));
+    assert!(matches!(
+        r_rm_loop_err,
+        Err(ChunkStrategyError::ReadChunk(_))
+    ));
+    assert!(matches!(
+        r_ren_notfound,
+        Err(ChunkStrategyError::ReadChunk(_))
+    ));
+    assert!(matches!(
+        r_ren_dir_err,
+        Err(ChunkStrategyError::CreateOutputFile(_))
+    ));
+    assert!(r_exdev_ok.is_ok());
+    assert!(matches!(
+        r_exdev_werr,
+        Err(ChunkStrategyError::WriteOutput(_))
+    ));
+    assert!(matches!(
+        r_exdev_rm_err,
+        Err(ChunkStrategyError::ReadChunk(_))
+    ));
+    assert!(r_same_ok.is_ok());
+    assert!(matches!(
+        r_same_rm_err,
+        Err(ChunkStrategyError::ReadChunk(_))
+    ));
+    assert!(matches!(
+        r_stream_create_err,
+        Err(ChunkStrategyError::CreateOutputFile(_))
+    ));
+    assert!(matches!(
+        r_stream_open_err,
+        Err(ChunkStrategyError::ReadChunk(_))
+    ));
+    assert!(matches!(
+        r_stream_read_err,
+        Err(ChunkStrategyError::ReadChunk(_))
+    ));
+}

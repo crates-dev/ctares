@@ -16,6 +16,12 @@ pub(crate) const MERGE_WRITER_CAPACITY: usize = 64 * 1024;
 /// Stack copy buffer size in bytes used while streaming each chunk file.
 pub(crate) const MERGE_COPY_BUF_SIZE: usize = 32 * 1024;
 
+/// Maximum per-upload in-memory cache budget (64 MiB) avoiding redundant merge reads.
+pub(crate) const MAX_CACHED_MERGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum retained capacity (1 MiB) of the thread-local sequential cache buffer pool.
+pub(crate) const MAX_POOLED_SEQ_CACHE_CAP: usize = 1024 * 1024;
+
 /// Error message for a missing `X-File-Id` header.
 pub(crate) const MSG_MISSING_FILE_ID_HEADER: &str = "Missing X-File-Id header";
 

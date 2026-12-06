@@ -51,10 +51,7 @@ impl IpCidr {
         }
     }
 
-    /// Classifies whether a non-empty CIDR input targets IPv6 by inspecting at most the first 5 bytes.
-    ///
-    /// Every valid IPv6 literal contains `:` within its first 5 bytes (`xxxx:` or `::`), whereas
-    /// every valid IPv4 literal contains `.` within its first 4 bytes and never `:`.
+    /// Classifies whether a non-empty CIDR input targets IPv6 without scanning twice on IPv4 inputs.
     ///
     /// # Arguments
     ///
@@ -65,7 +62,16 @@ impl IpCidr {
     /// - `bool` - `true` when the input should be parsed as IPv6.
     #[inline(always)]
     fn is_ipv6_input(bytes: &[u8]) -> bool {
-        let probe_len: usize = bytes.len().min(FAMILY_PROBE_BYTES);
+        let len: usize = bytes.len();
+        if len >= 4
+            && bytes[0] != ASCII_COLON
+            && (bytes[1] == CIDR_ASCII_DOT
+                || bytes[2] == CIDR_ASCII_DOT
+                || bytes[3] == CIDR_ASCII_DOT)
+        {
+            return false;
+        }
+        let probe_len: usize = len.min(FAMILY_PROBE_BYTES);
         let mut idx: usize = 0;
         while idx < probe_len {
             let b: u8 = bytes[idx];
@@ -91,13 +97,14 @@ impl IpCidr {
     /// - `Result<Self, IpCidrError>` - The parsed canonical `IpCidr` or a parse error.
     #[inline(always)]
     pub fn parse(input: &str) -> Result<Self, IpCidrError> {
-        if input.is_empty() {
+        let bytes: &[u8] = input.as_bytes();
+        if bytes.is_empty() {
             return Err(IpCidrError::EmptyInput);
         }
-        if Self::is_ipv6_input(input.as_bytes()) {
-            Ok(Self::V6(Ipv6Cidr::parse(input)?))
+        if !Self::is_ipv6_input(bytes) {
+            Ok(Self::V4(Ipv4Cidr::parse_bytes(bytes, true, false)?))
         } else {
-            Ok(Self::V4(Ipv4Cidr::parse(input)?))
+            Ok(Self::V6(Ipv6Cidr::parse(input)?))
         }
     }
 
@@ -112,13 +119,14 @@ impl IpCidr {
     /// - `Result<Self, IpCidrError>` - The parsed canonical `IpCidr` or an error.
     #[inline(always)]
     pub fn parse_strict(input: &str) -> Result<Self, IpCidrError> {
-        if input.is_empty() {
+        let bytes: &[u8] = input.as_bytes();
+        if bytes.is_empty() {
             return Err(IpCidrError::EmptyInput);
         }
-        if Self::is_ipv6_input(input.as_bytes()) {
-            Ok(Self::V6(Ipv6Cidr::parse_strict(input)?))
+        if !Self::is_ipv6_input(bytes) {
+            Ok(Self::V4(Ipv4Cidr::parse_bytes(bytes, true, true)?))
         } else {
-            Ok(Self::V4(Ipv4Cidr::parse_strict(input)?))
+            Ok(Self::V6(Ipv6Cidr::parse_strict(input)?))
         }
     }
 
@@ -133,13 +141,14 @@ impl IpCidr {
     /// - `Result<Self, IpCidrError>` - The parsed canonical `IpCidr` or an error.
     #[inline(always)]
     pub fn parse_or_host(input: &str) -> Result<Self, IpCidrError> {
-        if input.is_empty() {
+        let bytes: &[u8] = input.as_bytes();
+        if bytes.is_empty() {
             return Err(IpCidrError::EmptyInput);
         }
-        if Self::is_ipv6_input(input.as_bytes()) {
-            Ok(Self::V6(Ipv6Cidr::parse_or_host(input)?))
+        if !Self::is_ipv6_input(bytes) {
+            Ok(Self::V4(Ipv4Cidr::parse_bytes(bytes, false, false)?))
         } else {
-            Ok(Self::V4(Ipv4Cidr::parse_or_host(input)?))
+            Ok(Self::V6(Ipv6Cidr::parse_or_host(input)?))
         }
     }
 

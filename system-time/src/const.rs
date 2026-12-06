@@ -42,6 +42,15 @@ pub(crate) const GMT_COMMA: u8 = b',';
 /// Trailing GMT zone suffix in RFC 1123 formatted timestamps.
 pub(crate) const GMT_SUFFIX: [u8; 4] = *b" GMT";
 
+/// Byte length of formatted `YYYY-MM-DD` buffers.
+pub(crate) const DATE_BUF_LEN: usize = 10;
+
+/// Byte length of formatted `YYYY-MM-DD HH:MM:SS` buffers.
+pub(crate) const DATETIME_BUF_LEN: usize = 19;
+
+/// Byte length of formatted RFC 1123 GMT buffers.
+pub(crate) const GMT_BUF_LEN: usize = 29;
+
 /// Number of seconds in one minute.
 pub(crate) const SECONDS_PER_MINUTE: u64 = 60;
 
@@ -53,6 +62,19 @@ pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
 
 /// Number of hours in one day.
 pub(crate) const HOURS_PER_DAY: u64 = 24;
+
+/// Number of nanoseconds per second.
+pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
+
+/// Number of nanoseconds per millisecond.
+pub(crate) const NANOS_PER_MILLI: u64 = 1_000_000;
+
+/// Number of nanoseconds per microsecond.
+pub(crate) const NANOS_PER_MICRO: u64 = 1_000;
+
+/// Monotonic calibration window (`1ms`) before re-anchoring against `SystemTime::now()`.
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) const CLOCK_RESYNC_NS: u64 = 1_000_000;
 
 /// Maximum year formatted into fixed-width 4-digit buffers.
 pub(crate) const MAX_FOUR_DIGIT_YEAR: u64 = 9_999;

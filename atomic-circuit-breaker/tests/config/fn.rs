@@ -89,4 +89,31 @@ fn test_config_validation_and_error_display() {
             .is_empty()
     );
     assert!(!CircuitBreakerError::DurationOverflow.to_string().is_empty());
+    assert_eq!(
+        CircuitBreakerConfig::new().with_window(Duration::MAX),
+        Err(CircuitBreakerError::DurationOverflow)
+    );
+    assert_eq!(
+        CircuitBreakerConfig::new().with_cooldown(Duration::MAX),
+        Err(CircuitBreakerError::DurationOverflow)
+    );
+    assert_eq!(
+        CircuitBreakerConfig::new()
+            .with_half_open_max_probes(2)
+            .with_half_open_success_threshold(0)
+            .validate(),
+        Err(CircuitBreakerError::InvalidHalfOpenConfig)
+    );
+    assert_eq!(
+        CircuitBreakerConfig::new()
+            .with_failure_rate_bps(Some(0))
+            .validate(),
+        Err(CircuitBreakerError::InvalidFailureRate)
+    );
+    let inner_err: CallError<&str> = CallError::Inner("downstream failure");
+    assert_eq!(inner_err.to_string(), "downstream failure");
+    let def_clock: CircuitClock = CircuitClock::default();
+    let _: u64 = def_clock.now_ns();
+    let from_clock: CircuitClock = CircuitClock::from_instant(Instant::now());
+    let _: u64 = from_clock.now_ns();
 }

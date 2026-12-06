@@ -12,17 +12,12 @@ impl FormField {
     /// # Returns
     ///
     /// - `Self` - the field.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn new(key: String, value: String) -> Self {
         Self { key, value }
     }
 
     /// Percent-encode a form key or value for Stripe's request body.
-    ///
-    /// Stripe expects `application/x-www-form-urlencoded`, which
-    /// encodes a space as `+` and every other reserved character as
-    /// `%XX` over uppercase hex digits. Encoding the bracketed key is
-    /// what turns `metadata[order_id]` into `metadata%5Border_id%5D`.
     ///
     /// # Arguments
     ///
@@ -31,16 +26,87 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - the percent-encoded text.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn percent_encode(raw: &str) -> String {
+        let bytes: &[u8] = raw.as_bytes();
+        if bytes.len() <= STACK_PERCENT_ENCODE_LIMIT {
+            let mut stack: [MaybeUninit<u8>; STACK_PERCENT_ENCODE_BUF] =
+                [MaybeUninit::uninit(); STACK_PERCENT_ENCODE_BUF];
+            let stack_ptr: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            // SAFETY: `bytes.len() <= 85` produces at most 255 bytes (`<= STACK_PERCENT_ENCODE_BUF`).
+            let written: usize = unsafe { Self::percent_encode_raw(bytes, stack_ptr) };
+            let mut out: Vec<u8> = Vec::with_capacity(written);
+            // SAFETY: `out` has capacity `written` and `stack_ptr[..written]` is pure ASCII.
+            unsafe {
+                copy_nonoverlapping(stack_ptr, out.as_mut_ptr(), written);
+                out.set_len(written);
+                return String::from_utf8_unchecked(out);
+            }
+        }
+        Self::percent_encode_long(raw)
+    }
+
+    /// Cold fallback percent-encoding inputs longer than `STACK_PERCENT_ENCODE_LIMIT` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw key or value to escape.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Percent-encoded string.
+    #[cold]
+    #[inline(never)]
+    fn percent_encode_long(raw: &str) -> String {
         let bytes: &[u8] = raw.as_bytes();
         let extra: usize = Self::encoded_extra_len(bytes);
         if extra == 0 && !bytes.contains(&SPACE) {
             return String::from(raw);
         }
-        let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + extra);
-        Self::percent_encode_into(bytes, &mut out);
-        unsafe { String::from_utf8_unchecked(out) }
+        let total: usize = bytes.len() + extra;
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        // SAFETY: `out` has exact capacity `total` and `percent_encode_raw` writes pure ASCII.
+        unsafe {
+            let written: usize = Self::percent_encode_raw(bytes, out.as_mut_ptr());
+            out.set_len(written);
+            String::from_utf8_unchecked(out)
+        }
+    }
+
+    /// Percent-encodes `bytes` directly to `dst` in a single unchecked pass and returns bytes written.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw input bytes.
+    /// - `*mut u8` - Destination pointer with capacity for at least `bytes.len() * 3` (or exact encoded) bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of ASCII bytes written.
+    #[inline(always)]
+    pub(crate) unsafe fn percent_encode_raw(bytes: &[u8], dst: *mut u8) -> usize {
+        let mut p: *mut u8 = dst;
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        // SAFETY: Caller guarantees sufficient writable capacity at `dst`.
+        unsafe {
+            while idx < len {
+                let byte: u8 = *bytes.get_unchecked(idx);
+                let mapped: u8 = *FORM_ENCODE_LUT.get_unchecked(byte as usize);
+                if mapped != 0 {
+                    *p = mapped;
+                    p = p.add(1);
+                } else {
+                    let hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(byte as usize);
+                    *p = PERCENT_BYTE;
+                    *p.add(1) = hex[0];
+                    *p.add(2) = hex[1];
+                    p = p.add(3);
+                }
+                idx += 1;
+            }
+            p.offset_from(dst) as usize
+        }
     }
 
     /// Computes additional bytes beyond `bytes.len()` required by `%XX` escapes.
@@ -59,7 +125,7 @@ impl FormField {
         let len: usize = bytes.len();
         while idx < len {
             let byte: u8 = bytes[idx];
-            if !UNRESERVED_LUT[byte as usize] && byte != SPACE {
+            if FORM_ENCODE_LUT[byte as usize] == 0 {
                 extra += 2;
             }
             idx += 1;
@@ -75,32 +141,16 @@ impl FormField {
     /// - `&mut Vec<u8>` - Destination ASCII byte buffer.
     #[inline(always)]
     pub(crate) fn percent_encode_into(bytes: &[u8], out: &mut Vec<u8>) {
-        let len: usize = bytes.len();
-        let mut run_start: usize = 0;
-        let mut idx: usize = 0;
-        while idx < len {
-            let byte: u8 = bytes[idx];
-            if UNRESERVED_LUT[byte as usize] {
-                idx += 1;
-                continue;
-            }
-            if run_start < idx {
-                out.extend_from_slice(&bytes[run_start..idx]);
-            }
-            if byte == SPACE {
-                out.push(PLUS_BYTE);
-            } else {
-                out.extend_from_slice(&[
-                    PERCENT_BYTE,
-                    HEX_UPPER[(byte >> 4) as usize],
-                    HEX_UPPER[(byte & 0x0F) as usize],
-                ]);
-            }
-            idx += 1;
-            run_start = idx;
+        let max_add: usize = bytes.len() * 3;
+        if out.capacity() - out.len() < max_add {
+            let exact_add: usize = bytes.len() + Self::encoded_extra_len(bytes);
+            out.reserve(exact_add);
         }
-        if run_start < len {
-            out.extend_from_slice(&bytes[run_start..len]);
+        let base: usize = out.len();
+        // SAFETY: `out` has spare capacity for all encoded bytes of `bytes`.
+        unsafe {
+            let written: usize = Self::percent_encode_raw(bytes, out.as_mut_ptr().add(base));
+            out.set_len(base + written);
         }
     }
 
@@ -176,12 +226,6 @@ impl FormField {
 
     /// Return whether a byte may appear in a form body unescaped.
     ///
-    /// This is the RFC 3986 unreserved set plus the five characters
-    /// `application/x-www-form-urlencoded` also passes through:
-    /// alphanumerics and `-` `_` `.` `~`. Brackets deliberately fall
-    /// outside the set, which is what turns `metadata[order_id]` into
-    /// `metadata%5Border_id%5D`.
-    ///
     /// # Arguments
     ///
     /// - `u8` - the byte to classify.
@@ -189,7 +233,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `bool` - `true` when the byte needs no percent-escaping.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn is_unreserved(byte: u8) -> bool {
         UNRESERVED_LUT[byte as usize]
     }
@@ -203,20 +247,53 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - the full parameter name `metadata[order_id]`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn metadata_key(key: &str) -> String {
-        let mut full: String = String::with_capacity(METADATA_PREFIX.len() + key.len() + 2);
-        full.push_str(METADATA_PREFIX);
-        full.push(FORM_OPEN_BRACKET);
-        full.push_str(key);
-        full.push(FORM_CLOSE_BRACKET);
-        full
+        let key_bytes: &[u8] = key.as_bytes();
+        let prefix_len: usize = METADATA_PREFIX.len();
+        let total: usize = prefix_len + 1 + key_bytes.len() + 1;
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        let dst: *mut u8 = out.as_mut_ptr();
+        // SAFETY: `out` has capacity `total` and all written bytes form valid UTF-8.
+        unsafe {
+            copy_nonoverlapping(METADATA_PREFIX.as_ptr(), dst, prefix_len);
+            *dst.add(prefix_len) = FORM_OPEN_BRACKET as u8;
+            copy_nonoverlapping(key_bytes.as_ptr(), dst.add(prefix_len + 1), key_bytes.len());
+            *dst.add(total - 1) = FORM_CLOSE_BRACKET as u8;
+            out.set_len(total);
+            String::from_utf8_unchecked(out)
+        }
+    }
+
+    /// Wraps an owned metadata key into `metadata[<key>]`, reusing its heap buffer when possible.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Bare owned metadata key.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Bracketed metadata parameter name.
+    #[inline(always)]
+    pub(crate) fn metadata_key_owned(key: String) -> String {
+        let mut buf: Vec<u8> = key.into_bytes();
+        let old_len: usize = buf.len();
+        let prefix_len: usize = METADATA_PREFIX.len();
+        let total: usize = prefix_len + 1 + old_len + 1;
+        buf.reserve_exact(prefix_len + 2);
+        let ptr_buf: *mut u8 = buf.as_mut_ptr();
+        // SAFETY: `buf` has capacity `>= total`, `ptr::copy` supports overlap, and result is valid UTF-8.
+        unsafe {
+            copy(ptr_buf, ptr_buf.add(prefix_len + 1), old_len);
+            copy_nonoverlapping(METADATA_PREFIX.as_ptr(), ptr_buf, prefix_len);
+            *ptr_buf.add(prefix_len) = FORM_OPEN_BRACKET as u8;
+            *ptr_buf.add(total - 1) = FORM_CLOSE_BRACKET as u8;
+            buf.set_len(total);
+            String::from_utf8_unchecked(buf)
+        }
     }
 
     /// Build the bracketed key Stripe uses for one `expand[]` entry.
-    ///
-    /// Stripe takes repeated list parameters as `expand[0]`, `expand[1]`,
-    /// so a caller expanding two fields must get two distinct keys.
     ///
     /// # Arguments
     ///
@@ -225,7 +302,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - the full parameter name `expand[0]`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn expand_key(index: usize) -> String {
         let mut digit_buf: [u8; 20] = [0u8; 20];
         let digits: &[u8] = Self::format_usize_stack(index, &mut digit_buf);
@@ -238,46 +315,182 @@ impl FormField {
     }
 }
 
+/// Default empty construction for [`FormParams`].
+impl Default for FormParams {
+    /// Returns an empty `FormParams` instance with zero heap allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty parameter builder.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Clone implementation preserving inline vs heap representation for [`FormParams`].
+impl Clone for FormParams {
+    /// Clones all stored fields while staying heap-free for `<= 4` parameters.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Cloned parameter builder.
+    fn clone(&self) -> Self {
+        let mut copy: Self = Self::new();
+        for field in self.get_fields() {
+            copy.set(field.get_key().clone(), field.get_value().clone());
+        }
+        copy
+    }
+}
+
+/// Debug formatting for [`FormParams`].
+impl fmt::Debug for FormParams {
+    /// Formats `FormParams` with its ordered `fields` slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FormParams")
+            .field("fields", &self.get_fields())
+            .finish()
+    }
+}
+
+/// Equality comparison over active fields for [`FormParams`].
+impl PartialEq for FormParams {
+    /// Compares two `FormParams` builders by their ordered field slices.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other `FormParams` instance.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when both contain identical ordered fields.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn eq(&self, other: &Self) -> bool {
+        self.get_fields() == other.get_fields()
+    }
+}
+
+/// Total equality marker for [`FormParams`].
+impl Eq for FormParams {}
+
+/// Drop implementation releasing initialized inline `FormField` values.
+impl Drop for FormParams {
+    /// Drops any initialized inline `FormField` entries when `heap` was not used.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn drop(&mut self) {
+        let count: usize = self.get_inline_len() as usize;
+        self.set_inline_len(0);
+        let mut idx: usize = 0;
+        while idx < count {
+            unsafe {
+                ptr::drop_in_place(self.get_mut_inline()[idx].as_mut_ptr());
+            }
+            idx += 1;
+        }
+    }
+}
+
 /// Inherent implementation of [`FormParams`].
 impl FormParams {
-    /// Build an empty parameter set.
+    /// Build an empty parameter set with zero heap allocation.
     ///
     /// # Returns
     ///
     /// - `Self` - a builder with no fields.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn new() -> Self {
-        Self { fields: Vec::new() }
+        Self {
+            inline_len: 0,
+            inline: [const { MaybeUninit::uninit() }; FORM_INLINE_CAP],
+            heap: Vec::new(),
+        }
+    }
+
+    /// Returns the number of initialized inline slots.
+    ///
+    /// # Returns
+    ///
+    /// - `u8` - Inline element count (`0..=8`).
+    #[inline(always)]
+    fn get_inline_len(&self) -> u8 {
+        self.inline_len
+    }
+
+    /// Sets the number of initialized inline slots.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Updated inline count.
+    #[inline(always)]
+    fn set_inline_len(&mut self, len: u8) {
+        self.inline_len = len;
+    }
+
+    /// Returns a shared reference to the inline array.
+    ///
+    /// # Returns
+    ///
+    /// - `&[MaybeUninit<FormField>; FORM_INLINE_CAP]` - Inline buffer reference.
+    #[inline(always)]
+    fn get_inline(&self) -> &[MaybeUninit<FormField>; FORM_INLINE_CAP] {
+        &self.inline
+    }
+
+    /// Returns a mutable reference to the inline array.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut [MaybeUninit<FormField>; FORM_INLINE_CAP]` - Mutable inline buffer reference.
+    #[inline(always)]
+    fn get_mut_inline(&mut self) -> &mut [MaybeUninit<FormField>; FORM_INLINE_CAP] {
+        &mut self.inline
+    }
+
+    /// Returns a shared reference to the spill vector.
+    ///
+    /// # Returns
+    ///
+    /// - `&Vec<FormField>` - Heap vector reference.
+    #[inline(always)]
+    fn get_heap(&self) -> &Vec<FormField> {
+        &self.heap
+    }
+
+    /// Returns a mutable reference to the spill vector.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Vec<FormField>` - Mutable heap vector reference.
+    #[inline(always)]
+    fn get_mut_heap(&mut self) -> &mut Vec<FormField> {
+        &mut self.heap
     }
 
     /// Return the fields in insertion order.
     ///
-    /// `#[derive(Getter)]` cannot express this accessor: a `clone`
-    /// getter hands back an owned `Vec` whose borrow dies at the end
-    /// of the statement, and a `deref` getter breaks the matching
-    /// `GetterMut` signature. A slice is the only return type that lets
-    /// `encode` sort the fields in place.
-    ///
     /// # Returns
     ///
     /// - `&[FormField]` - the fields, in insertion order.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn get_fields(&self) -> &[FormField] {
-        &self.fields
-    }
-
-    /// Return a mutable view of the fields.
-    ///
-    /// Kept crate-private on purpose: the public `set` builder is the
-    /// only path that should add a field, because it is what preserves
-    /// the one-entry-per-key invariant.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Vec<FormField>` - the fields, for in-place maintenance.
-    #[inline(always)]
-    fn get_mut_fields(&mut self) -> &mut Vec<FormField> {
-        &mut self.fields
+        if !self.get_heap().is_empty() {
+            return self.get_heap().as_slice();
+        }
+        unsafe {
+            slice::from_raw_parts(
+                self.get_inline().as_ptr().cast::<FormField>(),
+                self.get_inline_len() as usize,
+            )
+        }
     }
 
     /// Return the number of fields in the builder.
@@ -285,7 +498,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `usize` - the field count.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn len(&self) -> usize {
         self.get_fields().len()
     }
@@ -295,9 +508,9 @@ impl FormParams {
     /// # Returns
     ///
     /// - `bool` - `true` when there is nothing to encode.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn is_empty(&self) -> bool {
-        self.get_fields().is_empty()
+        self.len() == 0
     }
 
     /// Add a field, replacing any existing field with the same key.
@@ -310,17 +523,79 @@ impl FormParams {
     /// # Returns
     ///
     /// - `&mut Self` - the builder with the field added or replaced.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn set(&mut self, key: String, value: String) -> &mut Self {
-        let fields: &mut Vec<FormField> = self.get_mut_fields();
-        for field in fields.iter_mut() {
-            if *field.get_key() == key {
-                field.value = value;
+        if !self.get_heap().is_empty() {
+            for field in self.get_mut_heap().iter_mut() {
+                if *field.get_key() == key {
+                    field.value = value;
+                    return self;
+                }
+            }
+            self.get_mut_heap().push(FormField::new(key, value));
+            return self;
+        }
+        let inline_count: usize = self.get_inline_len() as usize;
+        let mut idx: usize = 0;
+        while idx < inline_count {
+            let existing: &mut FormField = unsafe { self.get_mut_inline()[idx].assume_init_mut() };
+            if *existing.get_key() == key {
+                existing.value = value;
                 return self;
             }
+            idx += 1;
         }
-        fields.push(FormField::new(key, value));
+        if inline_count < FORM_INLINE_CAP {
+            self.get_mut_inline()[inline_count].write(FormField::new(key, value));
+            self.set_inline_len((inline_count + 1) as u8);
+            return self;
+        }
+        self.spill_to_heap_and_push(key, value);
         self
+    }
+
+    /// Moves all inline fields to heap storage and appends the next distinct field.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Next parameter key.
+    /// - `String` - Next parameter value.
+    #[cold]
+    #[inline(never)]
+    fn spill_to_heap_and_push(&mut self, key: String, value: String) {
+        self.set_inline_len(0);
+        let mut spilled: Vec<FormField> = Vec::with_capacity(FORM_INLINE_CAP * 2);
+        let mut idx: usize = 0;
+        while idx < FORM_INLINE_CAP {
+            // SAFETY: Caller only invokes spill when all `FORM_INLINE_CAP` slots are initialized.
+            let item: FormField = unsafe { self.get_inline()[idx].assume_init_read() };
+            spilled.push(item);
+            idx += 1;
+        }
+        spilled.push(FormField::new(key, value));
+        *self.get_mut_heap() = spilled;
+    }
+
+    /// Constructs the metadata key limit error on the cold path.
+    ///
+    /// # Returns
+    ///
+    /// - `StripeError` - Malformed metadata key error.
+    #[cold]
+    #[inline(never)]
+    fn metadata_key_err() -> StripeError {
+        StripeError::Malformed(String::from(METADATA_KEY_LIMIT_MESSAGE))
+    }
+
+    /// Constructs the metadata value limit error on the cold path.
+    ///
+    /// # Returns
+    ///
+    /// - `StripeError` - Malformed metadata value error.
+    #[cold]
+    #[inline(never)]
+    fn metadata_value_err() -> StripeError {
+        StripeError::Malformed(String::from(METADATA_VALUE_LIMIT_MESSAGE))
     }
 
     /// Add a field and return the builder by value.
@@ -333,17 +608,13 @@ impl FormParams {
     /// # Returns
     ///
     /// - `Self` - the builder with the field added or replaced.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn with(mut self, key: String, value: String) -> Self {
         self.set(key, value);
         self
     }
 
     /// Add a nested metadata entry using Stripe's bracket notation.
-    ///
-    /// Stripe limits metadata keys to 40 characters and values to 500;
-    /// both are checked here so a bad key fails at build time rather
-    /// than as an opaque 400 from the API.
     ///
     /// # Arguments
     ///
@@ -352,102 +623,60 @@ impl FormParams {
     ///
     /// # Returns
     ///
-    /// - `Result<Self, StripeError>` - the builder, or the reason the
-    ///   key or value exceeded Stripe's documented limits.
-    #[inline]
+    /// - `Result<Self, StripeError>` - the builder, or the validation error.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn with_metadata(mut self, key: String, value: String) -> Result<Self, StripeError> {
         if key.is_empty()
             || (key.len() > METADATA_KEY_MAX_CHARS && key.chars().count() > METADATA_KEY_MAX_CHARS)
         {
-            return Err(StripeError::Malformed(String::from(
-                METADATA_KEY_LIMIT_MESSAGE,
-            )));
+            return Err(Self::metadata_key_err());
         }
         if value.len() > METADATA_VALUE_MAX_CHARS
             && value.chars().count() > METADATA_VALUE_MAX_CHARS
         {
-            return Err(StripeError::Malformed(String::from(
-                METADATA_VALUE_LIMIT_MESSAGE,
-            )));
+            return Err(Self::metadata_value_err());
         }
-        self.set(FormField::metadata_key(&key), value);
+        let full_key: String = FormField::metadata_key_owned(key);
+        self.set(full_key, value);
         Ok(self)
     }
 
-    /// Return the body as a percent-encoded `key=value` string.
+    /// Encodes one `key=value` pair directly at `dst` and returns bytes written.
     ///
-    /// Keys are sorted so the same logical request always produces the
-    /// same body, which makes request signing and test fixtures
-    /// reproducible.
+    /// # Arguments
+    ///
+    /// - `&FormField` - Field to encode.
+    /// - `*mut u8` - Writable destination pointer with room for `(key.len() + value.len()) * 3 + 1` bytes.
     ///
     /// # Returns
     ///
-    /// - `String` - the encoded body.
-    pub fn encode(&self) -> String {
-        let fields: &[FormField] = self.get_fields();
-        let count: usize = fields.len();
-        if count == 0 {
-            return String::new();
+    /// - `usize` - Number of ASCII bytes written.
+    #[inline(always)]
+    unsafe fn write_encoded_field_raw(field: &FormField, dst: *mut u8) -> usize {
+        // SAFETY: Caller guarantees sufficient writable capacity at `dst`.
+        unsafe {
+            let k_len: usize = FormField::percent_encode_raw(field.get_key().as_bytes(), dst);
+            *dst.add(k_len) = FORM_KEY_VALUE_BYTE;
+            let v_len: usize =
+                FormField::percent_encode_raw(field.get_value().as_bytes(), dst.add(k_len + 1));
+            k_len + 1 + v_len
         }
-        let mut raw_len: usize = count.saturating_sub(1);
-        for field in fields {
-            raw_len += field.get_key().len() + 1 + field.get_value().len();
-        }
+    }
+
+    /// Cold fallback encoding large or many-field parameter lists on the heap.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[FormField]` - Non-empty field slice.
+    /// - `usize` - Raw unescaped total length.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Sorted percent-encoded form body.
+    #[cold]
+    #[inline(never)]
+    fn encode_slow(fields: &[FormField], raw_len: usize) -> String {
         let mut out: Vec<u8> = Vec::with_capacity(raw_len + 24);
-        if count == 1 {
-            Self::write_encoded_field(&fields[0], &mut out);
-            return unsafe { String::from_utf8_unchecked(out) };
-        }
-        if count <= STACK_SORT_LIMIT {
-            let mut already_sorted: bool = true;
-            let mut k: usize = 1;
-            while k < count {
-                if fields[k - 1].get_key().as_str() > fields[k].get_key().as_str() {
-                    already_sorted = false;
-                    break;
-                }
-                k += 1;
-            }
-            if already_sorted {
-                let mut out_idx: usize = 0;
-                while out_idx < count {
-                    if out_idx > 0 {
-                        out.push(FORM_PAIR_BYTE);
-                    }
-                    Self::write_encoded_field(&fields[out_idx], &mut out);
-                    out_idx += 1;
-                }
-                return unsafe { String::from_utf8_unchecked(out) };
-            }
-            let mut order: [usize; STACK_SORT_LIMIT] = [0usize; STACK_SORT_LIMIT];
-            let mut idx: usize = 0;
-            while idx < count {
-                order[idx] = idx;
-                idx += 1;
-            }
-            let active: &mut [usize] = &mut order[..count];
-            let mut i: usize = 1;
-            while i < count {
-                let current: usize = active[i];
-                let current_key: &str = fields[current].get_key().as_str();
-                let mut j: usize = i;
-                while j > 0 && fields[active[j - 1]].get_key().as_str() > current_key {
-                    active[j] = active[j - 1];
-                    j -= 1;
-                }
-                active[j] = current;
-                i += 1;
-            }
-            let mut out_idx: usize = 0;
-            while out_idx < count {
-                if out_idx > 0 {
-                    out.push(FORM_PAIR_BYTE);
-                }
-                Self::write_encoded_field(&fields[active[out_idx]], &mut out);
-                out_idx += 1;
-            }
-            return unsafe { String::from_utf8_unchecked(out) };
-        }
         let mut sorted: Vec<&FormField> = fields.iter().collect();
         sorted.sort_unstable_by(|left: &&FormField, right: &&FormField| {
             left.get_key().cmp(right.get_key())
@@ -460,7 +689,96 @@ impl FormParams {
             first = false;
             Self::write_encoded_field(field, &mut out);
         }
+        // SAFETY: `write_encoded_field` emits pure ASCII bytes.
         unsafe { String::from_utf8_unchecked(out) }
+    }
+
+    /// Return the body as a percent-encoded `key=value` string.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - the encoded body.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn encode(&self) -> String {
+        let fields: &[FormField] = self.get_fields();
+        let count: usize = fields.len();
+        if count == 0 {
+            return String::new();
+        }
+        let mut raw_kv_len: usize = 0;
+        let mut idx: usize = 0;
+        while idx < count {
+            raw_kv_len += fields[idx].get_key().len() + fields[idx].get_value().len();
+            idx += 1;
+        }
+        let sep_bytes: usize = count * 2 - 1;
+        if count <= STACK_SORT_LIMIT && raw_kv_len * 3 + sep_bytes <= STACK_FORM_ENCODE_BUF {
+            let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
+                [MaybeUninit::uninit(); STACK_FORM_ENCODE_BUF];
+            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let mut pos: usize = 0;
+            let mut already_sorted: bool = true;
+            let mut check_i: usize = 1;
+            while check_i < count {
+                if fields[check_i - 1].get_key().as_bytes() > fields[check_i].get_key().as_bytes() {
+                    already_sorted = false;
+                    break;
+                }
+                check_i += 1;
+            }
+            // SAFETY: Maximum encoded length `raw_kv_len * 3 + sep_bytes <= STACK_FORM_ENCODE_BUF`.
+            unsafe {
+                if already_sorted {
+                    let mut out_idx: usize = 0;
+                    while out_idx < count {
+                        if out_idx > 0 {
+                            *base.add(pos) = FORM_PAIR_BYTE;
+                            pos += 1;
+                        }
+                        pos += Self::write_encoded_field_raw(&fields[out_idx], base.add(pos));
+                        out_idx += 1;
+                    }
+                } else {
+                    let mut order: [u8; STACK_SORT_LIMIT] = [0u8; STACK_SORT_LIMIT];
+                    let mut k: usize = 0;
+                    while k < count {
+                        order[k] = k as u8;
+                        k += 1;
+                    }
+                    let mut i: usize = 1;
+                    while i < count {
+                        let current: u8 = order[i];
+                        let current_key: &[u8] = fields[current as usize].get_key().as_bytes();
+                        let mut j: usize = i;
+                        while j > 0
+                            && fields[order[j - 1] as usize].get_key().as_bytes() > current_key
+                        {
+                            order[j] = order[j - 1];
+                            j -= 1;
+                        }
+                        order[j] = current;
+                        i += 1;
+                    }
+                    let mut out_idx: usize = 0;
+                    while out_idx < count {
+                        if out_idx > 0 {
+                            *base.add(pos) = FORM_PAIR_BYTE;
+                            pos += 1;
+                        }
+                        pos += Self::write_encoded_field_raw(
+                            &fields[order[out_idx] as usize],
+                            base.add(pos),
+                        );
+                        out_idx += 1;
+                    }
+                }
+                let mut out: Vec<u8> = Vec::with_capacity(pos);
+                copy_nonoverlapping(base, out.as_mut_ptr(), pos);
+                out.set_len(pos);
+                return String::from_utf8_unchecked(out);
+            }
+        }
+        Self::encode_slow(fields, raw_kv_len + sep_bytes)
     }
 
     /// Appends one percent-encoded `key=value` pair into `out`.
@@ -478,41 +796,33 @@ impl FormParams {
 
     /// Build the request body for creating a PaymentIntent.
     ///
-    /// Stripe creates a PaymentIntent with a flat form body; the amount
-    /// travels as a minor-unit integer and the currency as its ISO 4217
-    /// code, exactly as `Money` stores them.
-    ///
     /// # Arguments
     ///
     /// - `Money` - the amount to capture.
-    /// - `Option<String>` - the customer to charge, or `None` for an
-    ///   intent that is not yet attached to a customer.
+    /// - `Option<String>` - the customer to charge, or `None`.
     ///
     /// # Returns
     ///
     /// - `String` - the encoded request body.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn encode_create_payment_intent(amount: Money, customer: Option<String>) -> String {
         let mut amt_buf: [u8; 20] = [0u8; 20];
         let amt_bytes: &[u8] = FormField::format_i64_stack(amount.get_amount(), &mut amt_buf);
         let cur_bytes: &[u8] = amount.currency_code().as_bytes();
-        let cust_extra: usize = match customer.as_deref() {
-            Some(cust) => {
-                1 + FORM_CUSTOMER.len()
-                    + 1
-                    + cust.len()
-                    + FormField::encoded_extra_len(cust.as_bytes())
-            }
+        let cust_cap: usize = match customer.as_deref() {
+            Some(cust) => 1 + FORM_CUSTOMER.len() + 1 + cust.len() + 8,
             None => 0,
         };
-        let total_len: usize = FORM_AMOUNT.len()
-            + 1
-            + amt_bytes.len()
-            + 1
-            + FORM_CURRENCY.len()
-            + 1
-            + cur_bytes.len()
-            + cust_extra;
-        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        let mut out: Vec<u8> = Vec::with_capacity(
+            FORM_AMOUNT.len()
+                + 1
+                + amt_bytes.len()
+                + 1
+                + FORM_CURRENCY.len()
+                + 1
+                + cur_bytes.len()
+                + cust_cap,
+        );
         out.extend_from_slice(FORM_AMOUNT.as_bytes());
         out.push(FORM_KEY_VALUE_BYTE);
         out.extend_from_slice(amt_bytes);
@@ -534,8 +844,7 @@ impl FormParams {
     /// # Arguments
     ///
     /// - `&str` - the charge being refunded.
-    /// - `Option<Money>` - the amount to return, or `None` to refund
-    ///   the charge's full remaining balance.
+    /// - `Option<Money>` - the amount to return, or `None` for full balance.
     /// - `RefundReason` - why the money is being returned.
     ///
     /// # Returns
@@ -584,15 +893,11 @@ impl FormParams {
 
     /// Build the request body for confirming a PaymentIntent.
     ///
-    /// Confirmation names the payment method and may set the return URL
-    /// the browser lands on once 3-D Secure finishes.
-    ///
     /// # Arguments
     ///
     /// - `&str` - the PaymentIntent to confirm.
     /// - `&str` - the payment method to charge.
-    /// - `Option<&str>` - the browser return URL, or `None` when the
-    ///   payment method owes no redirect.
+    /// - `Option<&str>` - the browser return URL, or `None`.
     ///
     /// # Returns
     ///
@@ -649,9 +954,6 @@ impl FormParams {
     }
 
     /// Build the request body for creating a Customer.
-    ///
-    /// Stripe accepts a customer's email and description as flat form
-    /// fields; both are optional.
     ///
     /// # Arguments
     ///

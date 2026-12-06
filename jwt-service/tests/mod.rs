@@ -2,9 +2,13 @@ mod jwt;
 
 use jwt_service::*;
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use {
-    jsonwebtoken::{Algorithm, EncodingKey, Validation, crypto::sign},
+    jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation, crypto::sign, errors},
+    serde::{Deserialize, Serialize, Serializer, ser},
     serde_json::{Value, json},
 };

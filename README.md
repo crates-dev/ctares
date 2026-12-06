@@ -72,6 +72,7 @@ Verify the full workspace locally:
 cargo run -p crate-cli -- fmt --check
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo test --workspace --all-features
+cargo run --release -p crate-cli -- coverage --line-threshold 100 --branch-threshold 100 --inc-line-threshold 100 --inc-branch-threshold 100 --base-ref origin/master --show-missed
 ```
 
 ---
@@ -80,9 +81,9 @@ cargo test --workspace --all-features
 
 ### Toolchain & Unified Formatter
 
-| Crate                                | Path         | crates.io                                                                                      | docs.rs                                                                                            | Responsibility                                                                                      |
-| :----------------------------------- | :----------- | :--------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------- |
-| [`crate-cli`](./crate-cli/README.md) | `crate-cli/` | [![crates.io](https://flat.badgen.net/crates/v/crate-cli)](https://crates.io/crates/crate-cli) | [![docs.rs](https://img.shields.io/docsrs/crate-cli?style=flat-square)](https://docs.rs/crate-cli) | Cargo lifecycle CLI (`bump`, `sync`, `publish`, `fmt`) with VS Code-aligned multi-format formatting |
+| Crate                                | Path         | crates.io                                                                                      | docs.rs                                                                                            | Responsibility                                                                                                  |
+| :----------------------------------- | :----------- | :--------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
+| [`crate-cli`](./crate-cli/README.md) | `crate-cli/` | [![crates.io](https://flat.badgen.net/crates/v/crate-cli)](https://crates.io/crates/crate-cli) | [![docs.rs](https://img.shields.io/docsrs/crate-cli?style=flat-square)](https://docs.rs/crate-cli) | Cargo lifecycle CLI (`bump`, `sync`, `publish`, `fmt`, `coverage`) with multi-format formatting & coverage gate |
 
 ### Procedural & Declarative Macros
 

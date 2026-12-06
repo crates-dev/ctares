@@ -40,7 +40,7 @@ impl Display for ChargeStatus {
     /// # Returns
     ///
     /// A `Formatter` writing the status as Stripe spells it.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }

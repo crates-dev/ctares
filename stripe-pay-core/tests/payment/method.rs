@@ -31,3 +31,11 @@ fn create_customer_omits_absent_optional_fields() {
     let body: String = FormParams::encode_create_customer(None, None);
     assert_eq!(body, String::new());
 }
+
+#[test]
+fn create_customer_handles_single_present_optional_field() {
+    let email_only: String = FormParams::encode_create_customer(Some("a@b.c"), None);
+    assert_eq!(email_only, "email=a%40b.c");
+    let desc_only: String = FormParams::encode_create_customer(None, Some("vip buyer"));
+    assert_eq!(desc_only, "description=vip+buyer");
+}

@@ -75,3 +75,96 @@ fn test_fixed_window_concurrent_exact_limit() {
     }
     assert_eq!(admitted.load(Ordering::Acquire), 200);
 }
+
+#[test]
+fn test_fixed_window_edge_paths_rewind_and_contention() {
+    assert_eq!(
+        FixedWindowConfig::new(10, Duration::MAX),
+        Err(RateLimitError::Overflow)
+    );
+    let max_win_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(10, u64::MAX).unwrap();
+    assert_eq!(max_win_cfg.get_window_ns(), u64::MAX);
+    let big_win: u64 = 1_000_000_000_000_000_000;
+    let big_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(10, big_win).unwrap();
+    let big_lim: FixedWindowLimiter =
+        FixedWindowLimiter::with_clock(big_cfg, MonotonicClock::new());
+    assert!(big_lim.check_n_at_ns(18 * big_win, 10).is_allowed());
+    assert!(!big_lim.check_at_ns(18 * big_win + 1).is_allowed());
+    big_lim.reset();
+    assert!(big_lim.check_n(2).is_allowed());
+    assert!(big_lim.peek().is_allowed());
+    let cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(4, 1_000).unwrap();
+    let cell: FixedWindowCell = FixedWindowCell::default();
+    assert!(cell.is_idle_at_ns(&cfg, 0));
+    assert!(cell.check_n_at_ns(&cfg, 5_000, 4).is_allowed());
+    assert!(!cell.check_n_at_ns(&cfg, 5_100, 1).is_allowed());
+    assert!(!cell.is_idle_at_ns(&cfg, 5_000));
+    assert!(cell.is_idle_at_ns(&cfg, 6_000));
+    assert!(!cell.is_idle_at_ns(&cfg, 0));
+    let ahead_peek: RateLimitDecision = cell.peek_at_ns(&cfg, 0);
+    assert!(!ahead_peek.is_allowed());
+    assert!(ahead_peek.get_retry_after_ns() > 1_000);
+    let ahead_zero: RateLimitDecision = cell.check_n_at_ns(&cfg, 0, 0);
+    assert!(ahead_zero.is_allowed());
+    assert!(ahead_zero.get_reset_after_ns() > 1_000);
+    let ahead_over: RateLimitDecision = cell.check_n_at_ns(&cfg, 0, 5);
+    assert!(!ahead_over.is_allowed());
+    assert!(ahead_over.get_reset_after_ns() > 1_000);
+    let ahead_deny: RateLimitDecision = cell.check_n_at_ns(&cfg, 0, 1);
+    assert!(!ahead_deny.is_allowed());
+    assert!(ahead_deny.get_retry_after_ns() > 1_000);
+    let conc_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(100_000, 1_000).unwrap();
+    let conc_lim: Arc<FixedWindowLimiter> = Arc::new(FixedWindowLimiter::new(conc_cfg));
+    let _: RateLimitDecision = conc_lim.check_at_ns(1_000);
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<FixedWindowLimiter> = Arc::clone(&conc_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            for step in 1..=1_500u64 {
+                let _: RateLimitDecision = lim.check_at_ns(1_000);
+                let _: RateLimitDecision = lim.check_at_ns((step + 2) * 1_000);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let fast_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(50_000, 1_000_000).unwrap();
+    let fast_lim: Arc<FixedWindowLimiter> = Arc::new(FixedWindowLimiter::new(fast_cfg));
+    let bar_fast: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut fast_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<FixedWindowLimiter> = Arc::clone(&fast_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar_fast);
+        fast_handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..4_000usize {
+                let _: RateLimitDecision = lim.check_at_ns(500);
+            }
+        }));
+    }
+    for handle in fast_handles {
+        handle.join().unwrap();
+    }
+    let big_conc_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(50_000, big_win).unwrap();
+    let big_conc_lim: Arc<FixedWindowLimiter> = Arc::new(FixedWindowLimiter::new(big_conc_cfg));
+    let _: RateLimitDecision = big_conc_lim.check_at_ns(18 * big_win);
+    let bar_big: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut big_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<FixedWindowLimiter> = Arc::clone(&big_conc_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar_big);
+        big_handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..4_000usize {
+                let _: RateLimitDecision = lim.check_at_ns(18 * big_win);
+            }
+        }));
+    }
+    for handle in big_handles {
+        handle.join().unwrap();
+    }
+}

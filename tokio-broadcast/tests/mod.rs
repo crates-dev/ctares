@@ -5,8 +5,11 @@ use tokio_broadcast::*;
 
 use std::{
     hash::BuildHasherDefault,
-    sync::{Arc, Barrier},
-    thread,
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::Duration,
 };
 

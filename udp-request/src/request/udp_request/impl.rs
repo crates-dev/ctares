@@ -57,8 +57,8 @@ impl UdpRequest {
             return (Vec::new(), true);
         }
         let read_len: usize = cfg_buffer_size.min(UDP_MAX_DATAGRAM_SIZE);
-        UDP_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
-            let mut scratch: RefMut<'_, Vec<u8>> = cell.borrow_mut();
+        UDP_READ_SCRATCH.with(|cell: &UnsafeCell<Vec<u8>>| {
+            let scratch: &mut Vec<u8> = unsafe { &mut *cell.get() };
             if scratch.len() < read_len {
                 scratch.resize(read_len, 0u8);
             }
@@ -84,17 +84,12 @@ impl UdpRequest {
         config: &Config,
         resolved_addr: Option<SocketAddr>,
     ) -> Result<UdpSocket, RequestError> {
-        let socket: UdpSocket = UdpSocket::bind(UDP_BIND_ADDR)
-            .map_err(|_: io::Error| RequestError::UdpSocketCreateError)?;
+        let socket: UdpSocket =
+            UdpSocket::bind(UDP_BIND_ADDR).or(Err(RequestError::UdpSocketCreateError))?;
         if let Some(addr) = resolved_addr {
             socket.connect(addr)
         } else {
-            let port: u16 = config.port as u16;
-            if let Ok(ip) = config.host.parse::<IpAddr>() {
-                socket.connect(SocketAddr::new(ip, port))
-            } else {
-                socket.connect((config.host.as_str(), port))
-            }
+            socket.connect((config.host.as_str(), config.port as u16))
         }
         .map_err(|_: io::Error| RequestError::UdpSocketConnectError)?;
         if config.timeout != DEFAULT_TIMEOUT {
@@ -104,7 +99,7 @@ impl UdpRequest {
                 .map_err(|_: io::Error| RequestError::SetReadTimeoutError)?;
             socket
                 .set_write_timeout(Some(timeout))
-                .map_err(|_: io::Error| RequestError::SetWriteTimeoutError)?;
+                .or(Err(RequestError::SetWriteTimeoutError))?;
         }
         Ok(socket)
     }

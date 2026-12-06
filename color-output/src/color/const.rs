@@ -1,20 +1,23 @@
 /// Default color (no formatting).
 pub(crate) const DEFAULT: &str = "";
 
+/// ASCII escape byte (`0x1b`) starting CSI sequences.
+pub(crate) const ESC_BYTE: u8 = 0x1b;
+
+/// ASCII opening bracket byte (`[`) starting CSI sequences.
+pub(crate) const CSI_LBRACKET_BYTE: u8 = b'[';
+
+/// ASCII digit `1` byte for SGR bold attribute.
+pub(crate) const SGR_BOLD_BYTE: u8 = b'1';
+
 /// Semicolon byte separator used in stack ANSI buffers.
 pub(crate) const SEMICOLON_BYTE: u8 = b';';
-
-/// Control Sequence Introducer (CSI), starts an ANSI escape sequence.
-pub(crate) const CSI: &str = "\x1b[";
 
 /// Select Graphic Rendition (SGR) final ASCII byte.
 pub(crate) const SGR_BYTE: u8 = b'm';
 
 /// Reset all graphic rendition attributes.
 pub(crate) const SGR_RESET: &str = "\x1b[0m";
-
-/// SGR parameter: bold or increased intensity.
-pub(crate) const SGR_BOLD: &str = "1";
 
 /// Precomputed bold default-color SGR prefix used by timestamped log macros.
 pub(crate) const DEFAULT_BOLD_PREFIX: &str = "\x1b[1;;38;2;255;255;255m";
@@ -27,12 +30,6 @@ pub(crate) const LINE_FEED: char = '\n';
 
 /// Line feed byte.
 pub(crate) const LINE_FEED_BYTE: u8 = b'\n';
-
-/// Opening bracket character for timestamp formatting.
-pub(crate) const OPEN_BRACKET: char = '[';
-
-/// Closing bracket character for timestamp formatting.
-pub(crate) const CLOSE_BRACKET: char = ']';
 
 /// Opening bracket byte for stack timestamp formatting.
 pub(crate) const OPEN_BRACKET_BYTE: u8 = b'[';
@@ -52,17 +49,11 @@ pub(crate) const TIME_COLON_BYTE: u8 = b':';
 /// Maximum year formatted in the fixed 4-digit stack buffer path.
 pub(crate) const MAX_FOUR_DIGIT_YEAR: u64 = 9999;
 
-/// ASCII digit zero byte.
-pub(crate) const ASCII_ZERO: u8 = b'0';
-
 /// Maximum valid 24-bit RGB hexadecimal color code.
 pub(crate) const MAX_HEX_COLOR: u32 = 0xFFFFFF;
 
 /// Prefix for 256-color foreground SGR sequences.
 pub(crate) const COLOR256_FG_PREFIX: &str = "38;5;";
-
-/// Prefix for 256-color background SGR sequences.
-pub(crate) const COLOR256_BG_PREFIX: &str = "48;5;";
 
 /// Prefix for 24-bit RGB foreground SGR sequences.
 pub(crate) const RGB_FG_PREFIX: &str = "38;2;";
@@ -129,6 +120,120 @@ pub(crate) const BG_CYAN: &str = "46";
 
 /// ANSI escape code for white background.
 pub(crate) const BG_WHITE: &str = "47";
+
+/// Precomputed ASCII decimal digits followed by `;` for every `u8` (`0..=255`).
+pub(crate) const U8_DEC_SEMI_BYTES: [[u8; 4]; 256] = {
+    let mut table: [[u8; 4]; 256] = [[0u8; 4]; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let v: u8 = i as u8;
+        if v >= 100 {
+            table[i] = [
+                b'0' + (v / 100),
+                b'0' + ((v / 10) % 10),
+                b'0' + (v % 10),
+                b';',
+            ];
+        } else if v >= 10 {
+            table[i] = [b'0' + (v / 10), b'0' + (v % 10), b';', 0];
+        } else {
+            table[i] = [b'0' + v, b';', 0, 0];
+        }
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed ASCII decimal digit counts (`1`, `2`, or `3`) for every `u8` (`0..=255`).
+pub(crate) const U8_DEC_LEN: [u8; 256] = {
+    let mut table: [u8; 256] = [0u8; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = if i >= 100 {
+            3
+        } else if i >= 10 {
+            2
+        } else {
+            1
+        };
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed 256-color grayscale palette indices for `r == g == b` (`0..=255`).
+pub(crate) const COLOR256_GRAYSCALE_INDEX: [u8; 256] = {
+    let mut table: [u8; 256] = [0u8; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = if i < 8 {
+            16
+        } else if i > 248 {
+            231
+        } else {
+            (232 + ((i - 8) * 24 / 248)) as u8
+        };
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed `"38;5;NNN"` ASCII bytes for every 256-color palette index (`0..=255`).
+pub(crate) const COLOR256_FG_BYTES: [[u8; 8]; 256] = {
+    let mut table: [[u8; 8]; 256] = [[0u8; 8]; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let mut row: [u8; 8] = [b'3', b'8', b';', b'5', b';', 0, 0, 0];
+        let v: u8 = i as u8;
+        if v >= 100 {
+            row[5] = b'0' + (v / 100);
+            row[6] = b'0' + ((v / 10) % 10);
+            row[7] = b'0' + (v % 10);
+        } else if v >= 10 {
+            row[5] = b'0' + (v / 10);
+            row[6] = b'0' + (v % 10);
+        } else {
+            row[5] = b'0' + v;
+        }
+        table[i] = row;
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed `"48;5;NNN"` ASCII bytes for every 256-color palette index (`0..=255`).
+pub(crate) const COLOR256_BG_BYTES: [[u8; 8]; 256] = {
+    let mut table: [[u8; 8]; 256] = [[0u8; 8]; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let mut row: [u8; 8] = [b'4', b'8', b';', b'5', b';', 0, 0, 0];
+        let v: u8 = i as u8;
+        if v >= 100 {
+            row[5] = b'0' + (v / 100);
+            row[6] = b'0' + ((v / 10) % 10);
+            row[7] = b'0' + (v % 10);
+        } else if v >= 10 {
+            row[5] = b'0' + (v / 10);
+            row[6] = b'0' + (v % 10);
+        } else {
+            row[5] = b'0' + v;
+        }
+        table[i] = row;
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed byte lengths (`6`, `7`, or `8`) for `"38;5;NNN"` / `"48;5;NNN"` entries.
+pub(crate) const COLOR256_STR_LEN: [u8; 256] = {
+    let mut table: [u8; 256] = [0u8; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = 5 + U8_DEC_LEN[i];
+        i += 1;
+    }
+    table
+};
 
 /// Precomputed 6-level color cube index for each 8-bit RGB channel value.
 pub(crate) const COLOR256_CUBE_INDEX: [u8; 256] = [

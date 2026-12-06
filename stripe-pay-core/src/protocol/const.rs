@@ -149,6 +149,29 @@ pub(crate) const ASCII_ZERO_BYTE: u8 = b'0';
 /// Uppercase hexadecimal alphabet for RFC 3986 percent-encoding.
 pub(crate) const HEX_UPPER: [u8; 16] = *b"0123456789ABCDEF";
 
+/// Precomputed two-byte uppercase hexadecimal pairs for all 256 byte values.
+pub(crate) const HEX_UPPER_PAIRS: [[u8; 2]; 256] = {
+    let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        table[b] = [HEX_UPPER[b >> 4], HEX_UPPER[b & 0x0F]];
+        b += 1;
+    }
+    table
+};
+
+/// Inline field capacity of [`FormParams`] before spilling to heap storage.
+pub(crate) const FORM_INLINE_CAP: usize = 8;
+
+/// Maximum input byte length percent-encoded in a single pass on the stack (`85 * 3 <= 256`).
+pub(crate) const STACK_PERCENT_ENCODE_LIMIT: usize = 85;
+
+/// Stack scratch buffer size for single-pass `FormField::percent_encode`.
+pub(crate) const STACK_PERCENT_ENCODE_BUF: usize = 256;
+
+/// Stack scratch buffer size for single-pass `FormParams::encode`.
+pub(crate) const STACK_FORM_ENCODE_BUF: usize = 512;
+
 /// Maximum field count sorted on the stack inside `FormParams::encode`.
 pub(crate) const STACK_SORT_LIMIT: usize = 16;
 
@@ -167,6 +190,36 @@ pub(crate) const UNRESERVED_LUT: [bool; 256] = {
     }
     table
 };
+
+/// Single-lookup form-encoding table: unreserved -> self, `' '` -> `'+'`, escaped -> `0`.
+pub(crate) const FORM_ENCODE_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [0u8; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        if UNRESERVED_LUT[b] {
+            table[b] = b as u8;
+        } else if b as u8 == SPACE {
+            table[b] = PLUS_BYTE;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// Space-prefixed ISO 4217 display suffix for USD.
+pub(crate) const SPACED_CODE_USD: &[u8; 4] = b" USD";
+
+/// Space-prefixed ISO 4217 display suffix for EUR.
+pub(crate) const SPACED_CODE_EUR: &[u8; 4] = b" EUR";
+
+/// Space-prefixed ISO 4217 display suffix for GBP.
+pub(crate) const SPACED_CODE_GBP: &[u8; 4] = b" GBP";
+
+/// Space-prefixed ISO 4217 display suffix for JPY.
+pub(crate) const SPACED_CODE_JPY: &[u8; 4] = b" JPY";
+
+/// Space-prefixed ISO 4217 display suffix for CHF.
+pub(crate) const SPACED_CODE_CHF: &[u8; 4] = b" CHF";
 
 /// Uppercase ASCII mask clearing bit `0x20` for letter normalization.
 pub(crate) const ASCII_UPPER_MASK: u8 = !0x20;

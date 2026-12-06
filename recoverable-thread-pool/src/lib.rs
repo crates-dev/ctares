@@ -15,6 +15,7 @@ use std::{
     collections::VecDeque,
     fmt::{self, Debug, Formatter},
     future::Future,
+    hint::spin_loop,
     mem,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{

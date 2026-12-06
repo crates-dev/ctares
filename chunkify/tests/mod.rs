@@ -4,8 +4,9 @@ use chunkify::*;
 
 use std::{
     env::temp_dir,
-    fs::{read, remove_dir_all},
+    fs::{Permissions, create_dir_all, read, remove_dir_all, remove_file, set_permissions},
     io,
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process,
 };

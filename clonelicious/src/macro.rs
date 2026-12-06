@@ -36,17 +36,11 @@ macro_rules! clone {
 
     ( $( $var:ident ),* => move |$( $arg:ident $(: $ty:ty)? ),*| $body:block ) => {{
         $( let $var = $var.clone(); )*
-        move |$( $arg $(: $ty)? ),*| {
-            $( let $var = $var.clone(); )*
-            $body
-        }
+        move |$( $arg $(: $ty)? ),*| $body
     }};
 
     ( $( $var:ident ),* => |$( $arg:ident $(: $ty:ty)? ),*| $body:block ) => {{
         $( let $var = $var.clone(); )*
-        move |$( $arg $(: $ty)? ),*| {
-            $( let $var = $var.clone(); )*
-            $body
-        }
+        move |$( $arg $(: $ty)? ),*| $body
     }};
 }

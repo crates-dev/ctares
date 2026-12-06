@@ -86,15 +86,25 @@ fn prefixed_ident_from_index(prefix: &str, mut index: usize) -> Ident {
     let digit_slice: &[u8] = &digits[pos..];
     let prefix_bytes: &[u8] = prefix.as_bytes();
     let total_len: usize = prefix_bytes.len() + digit_slice.len();
-    if total_len <= 32 {
-        let mut buf: [u8; 32] = [0u8; 32];
-        buf[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
-        buf[prefix_bytes.len()..total_len].copy_from_slice(digit_slice);
-        let name: &str = unsafe { from_utf8_unchecked(&buf[..total_len]) };
-        return Ident::new(name, Span::call_site());
-    }
-    let digit_str: &str = unsafe { from_utf8_unchecked(digit_slice) };
-    prefixed_ident_from_str(prefix, digit_str)
+    let mut buf: [u8; 32] = [0u8; 32];
+    buf[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+    buf[prefix_bytes.len()..total_len].copy_from_slice(digit_slice);
+    let name: &str = unsafe { from_utf8_unchecked(&buf[..total_len]) };
+    Ident::new(name, Span::call_site())
+}
+
+/// Returns the identifier of a named struct or enum field.
+///
+/// # Arguments
+///
+/// - `&Field` - Named field whose identifier is extracted.
+///
+/// # Returns
+///
+/// - `&Ident` - Reference to the field identifier.
+#[inline(always)]
+fn named_field_ident(field: &Field) -> &Ident {
+    field.ident.as_ref().expect(FIELD_SHOULD_HAVE_A_NAME)
 }
 
 /// Strips the `"r#"` prefix from a raw identifier name slice without allocating.
@@ -111,7 +121,7 @@ fn clean_attr_name(attr_str: &str) -> &str {
     attr_str.strip_prefix(RAW_IDENT_PREFIX).unwrap_or(attr_str)
 }
 
-/// Returns the final path segment identifier of a `Type::Path`, if any.
+/// Returns the final path segment of a `Type::Path`, if any.
 ///
 /// # Arguments
 ///
@@ -119,156 +129,60 @@ fn clean_attr_name(attr_str: &str) -> &str {
 ///
 /// # Returns
 ///
-/// - `Option<&Ident>` - The last path segment identifier if `ty` is a `Type::Path`.
+/// - `Option<&PathSegment>` - The last path segment if `ty` is a `Type::Path`.
 #[inline(always)]
-fn last_type_ident(ty: &Type) -> Option<&Ident> {
+fn last_type_segment(ty: &Type) -> Option<&PathSegment> {
     if let Type::Path(type_path) = ty {
-        type_path
-            .path
-            .segments
-            .last()
-            .map(|seg: &PathSegment| &seg.ident)
+        type_path.path.segments.last()
     } else {
         None
     }
 }
 
-/// Checks if a type is an Option<T> type.
+/// Extracts the first generic type argument from a `PathSegment` (e.g. `Option<T>`, `Box<T>`).
 ///
 /// # Arguments
 ///
-/// - `&Type` - The type to check.
-///
-/// # Returns
-///
-/// - `bool` - true if the type is Option<T>, false otherwise.
-#[inline(always)]
-fn is_option_type(ty: &Type) -> bool {
-    last_type_ident(ty).is_some_and(|ident: &Ident| ident == OPTION_TYPE)
-}
-
-/// Checks if a type is a Result<T, E> type.
-///
-/// # Arguments
-///
-/// - `&Type` - The type to check.
-///
-/// # Returns
-///
-/// - `bool` - true if the type is Result<T, E>, false otherwise.
-#[inline(always)]
-fn is_result_type(ty: &Type) -> bool {
-    last_type_ident(ty).is_some_and(|ident: &Ident| ident == RESULT_TYPE)
-}
-
-/// Extracts the first generic type argument from a `Type::Path` (e.g. `Option<T>`, `Box<T>`).
-///
-/// # Arguments
-///
-/// - `&Type` - The parameterized type to inspect.
+/// - `&PathSegment` - The parameterized path segment to inspect.
 ///
 /// # Returns
 ///
 /// - `Option<&Type>` - Borrowed reference to the first type argument, if present.
 #[inline(always)]
-fn first_angle_type_arg(ty: &Type) -> Option<&Type> {
-    if let Type::Path(type_path) = ty
-        && let Some(segment) = type_path.path.segments.last()
-        && let PathArguments::AngleBracketed(args) = &segment.arguments
-        && let Some(GenericArgument::Type(inner_ty)) = args.args.first()
-    {
-        return Some(inner_ty);
-    }
-    None
-}
-
-/// Extracts the inner type from an Option<T> type without cloning.
-///
-/// # Arguments
-///
-/// - `&Type` - The Option type.
-///
-/// # Returns
-///
-/// - `Option<&Type>` - Some containing the borrowed inner type T, or None if extraction fails.
-#[inline(always)]
-fn extract_option_inner_type(ty: &Type) -> Option<&Type> {
-    if is_option_type(ty) {
-        first_angle_type_arg(ty)
-    } else {
-        None
+fn first_angle_type_arg(segment: &PathSegment) -> Option<&Type> {
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    match args.args.first() {
+        Some(GenericArgument::Type(inner_ty)) => Some(inner_ty),
+        _ => None,
     }
 }
 
-/// Extracts the success and error types from a Result<T, E> type without cloning or Vec allocation.
+/// Extracts the success and error types from a `Result<T, E>` path segment without cloning.
 ///
 /// # Arguments
 ///
-/// - `&Type` - The Result type.
+/// - `&PathSegment` - The `Result` path segment.
 ///
 /// # Returns
 ///
 /// - `Option<(&Type, &Type)>` - Some containing `(T, E)`, or None if extraction fails.
 #[inline(always)]
-fn extract_result_types(ty: &Type) -> Option<(&Type, &Type)> {
-    if let Type::Path(type_path) = ty
-        && let Some(segment) = type_path.path.segments.last()
-        && segment.ident == RESULT_TYPE
-        && let PathArguments::AngleBracketed(args) = &segment.arguments
-    {
-        let mut ok_ty: Option<&Type> = None;
-        for arg in &args.args {
-            if let GenericArgument::Type(inner_ty) = arg {
-                if let Some(first_ty) = ok_ty {
-                    return Some((first_ty, inner_ty));
-                }
-                ok_ty = Some(inner_ty);
+fn extract_result_types(segment: &PathSegment) -> Option<(&Type, &Type)> {
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    let mut ok_ty: Option<&Type> = None;
+    for arg in &args.args {
+        if let GenericArgument::Type(inner_ty) = arg {
+            if let Some(first_ty) = ok_ty {
+                return Some((first_ty, inner_ty));
             }
+            ok_ty = Some(inner_ty);
         }
     }
     None
-}
-
-/// Checks if a type is a Box<T> type.
-///
-/// # Arguments
-///
-/// - `&Type` - The type to check.
-///
-/// # Returns
-///
-/// - `bool` - true if the type is Box<T>, false otherwise.
-#[inline(always)]
-fn is_box_type(ty: &Type) -> bool {
-    last_type_ident(ty).is_some_and(|ident: &Ident| ident == BOX_TYPE)
-}
-
-/// Checks if a type is an Rc<T> type.
-///
-/// # Arguments
-///
-/// - `&Type` - The type to check.
-///
-/// # Returns
-///
-/// - `bool` - true if the type is Rc<T>, false otherwise.
-#[inline(always)]
-fn is_rc_type(ty: &Type) -> bool {
-    last_type_ident(ty).is_some_and(|ident: &Ident| ident == RC_TYPE)
-}
-
-/// Checks if a type is an Arc<T> type.
-///
-/// # Arguments
-///
-/// - `&Type` - The type to check.
-///
-/// # Returns
-///
-/// - `bool` - true if the type is Arc<T>, false otherwise.
-#[inline(always)]
-fn is_arc_type(ty: &Type) -> bool {
-    last_type_ident(ty).is_some_and(|ident: &Ident| ident == ARC_TYPE)
 }
 
 /// Emits a setter method directly into `out` in a single `quote!` expansion without
@@ -549,21 +463,28 @@ fn normalize_angle_bracketed_args(args: &mut AngleBracketedGenericArguments) {
 ///
 /// # Arguments
 ///
-/// - `&Type` - Pre-normalized field type.
+/// - `&'a Type` - Pre-normalized field type.
+/// - `Option<&'a PathSegment>` - Final path segment of `normalized_ty`, if any.
 /// - `bool` - Whether `normalized_ty` is `Option<T>`.
 /// - `bool` - Whether `normalized_ty` is `Result<T, E>`.
 ///
 /// # Returns
 ///
-/// - `&Type` - Inner unwrapped type if applicable, otherwise `normalized_ty`.
+/// - `&'a Type` - Inner unwrapped type if applicable, otherwise `normalized_ty`.
 #[inline(always)]
-fn deref_return_type(normalized_ty: &Type, is_opt: bool, is_res: bool) -> &Type {
-    if (is_opt
-        || is_res
-        || is_arc_type(normalized_ty)
-        || is_rc_type(normalized_ty)
-        || is_box_type(normalized_ty))
-        && let Some(ty) = first_angle_type_arg(normalized_ty)
+fn deref_return_type<'a>(
+    normalized_ty: &'a Type,
+    last_seg: Option<&'a PathSegment>,
+    is_opt: bool,
+    is_res: bool,
+) -> &'a Type {
+    if let Some(seg) = last_seg
+        && (is_opt
+            || is_res
+            || seg.ident == ARC_TYPE
+            || seg.ident == RC_TYPE
+            || seg.ident == BOX_TYPE)
+        && let Some(ty) = first_angle_type_arg(seg)
     {
         return ty;
     }
@@ -589,12 +510,16 @@ fn emit_named_get_methods(
     normalized_ty: &Type,
     return_type: ReturnType,
 ) {
-    let is_opt: bool = is_option_type(normalized_ty);
-    let is_res: bool = !is_opt && is_result_type(normalized_ty);
+    let last_seg: Option<&PathSegment> = last_type_segment(normalized_ty);
+    let is_opt: bool = last_seg.is_some_and(|seg: &PathSegment| seg.ident == OPTION_TYPE);
+    let is_res: bool =
+        !is_opt && last_seg.is_some_and(|seg: &PathSegment| seg.ident == RESULT_TYPE);
     let getter_tokens: proc_macro2::TokenStream = match return_type {
         ReturnType::Reference => {
             if is_opt || is_res {
-                let return_ty: &Type = first_angle_type_arg(normalized_ty).unwrap_or(normalized_ty);
+                let return_ty: &Type = last_seg
+                    .and_then(first_angle_type_arg)
+                    .unwrap_or(normalized_ty);
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -623,7 +548,7 @@ fn emit_named_get_methods(
             }
         },
         ReturnType::Deref => {
-            let return_ty: &Type = deref_return_type(normalized_ty, is_opt, is_res);
+            let return_ty: &Type = deref_return_type(normalized_ty, last_seg, is_opt, is_res);
             if is_opt {
                 quote! {
                     #[inline(always)]
@@ -644,14 +569,16 @@ fn emit_named_get_methods(
                         }
                     }
                 }
-            } else if is_box_type(normalized_ty) {
+            } else if last_seg.is_some_and(|seg: &PathSegment| seg.ident == BOX_TYPE) {
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
                         *self.#attr_name_ident
                     }
                 }
-            } else if is_rc_type(normalized_ty) || is_arc_type(normalized_ty) {
+            } else if last_seg
+                .is_some_and(|seg: &PathSegment| seg.ident == RC_TYPE || seg.ident == ARC_TYPE)
+            {
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -693,7 +620,7 @@ fn emit_named_get_methods(
             }
         },
         ReturnType::Deref => {
-            if let Some(inner_ty) = extract_option_inner_type(normalized_ty) {
+            if is_opt && let Some(inner_ty) = last_seg.and_then(first_angle_type_arg) {
                 quote! {
                     #[inline(always)]
                     #vis fn #try_get_name(&self) -> Option<&(#inner_ty)> {
@@ -703,7 +630,8 @@ fn emit_named_get_methods(
                         }
                     }
                 }
-            } else if let Some((ok_ty, err_ty)) = extract_result_types(normalized_ty) {
+            } else if is_res && let Some((ok_ty, err_ty)) = last_seg.and_then(extract_result_types)
+            {
                 quote! {
                     #[inline(always)]
                     #vis fn #try_get_name(&self) -> Result<&(#ok_ty), &#err_ty> {
@@ -740,12 +668,16 @@ fn emit_tuple_get_methods(
     normalized_ty: &Type,
     return_type: ReturnType,
 ) {
-    let is_opt: bool = is_option_type(normalized_ty);
-    let is_res: bool = !is_opt && is_result_type(normalized_ty);
+    let last_seg: Option<&PathSegment> = last_type_segment(normalized_ty);
+    let is_opt: bool = last_seg.is_some_and(|seg: &PathSegment| seg.ident == OPTION_TYPE);
+    let is_res: bool =
+        !is_opt && last_seg.is_some_and(|seg: &PathSegment| seg.ident == RESULT_TYPE);
     let getter_tokens: proc_macro2::TokenStream = match return_type {
         ReturnType::Reference => {
             if is_opt || is_res {
-                let return_ty: &Type = first_angle_type_arg(normalized_ty).unwrap_or(normalized_ty);
+                let return_ty: &Type = last_seg
+                    .and_then(first_angle_type_arg)
+                    .unwrap_or(normalized_ty);
                 quote! {
                     #[inline(always)]
                     #vis fn #get_name(&self) -> #return_ty {
@@ -774,7 +706,7 @@ fn emit_tuple_get_methods(
             }
         },
         ReturnType::Deref => {
-            let return_ty: &Type = deref_return_type(normalized_ty, is_opt, is_res);
+            let return_ty: &Type = deref_return_type(normalized_ty, last_seg, is_opt, is_res);
             if is_opt {
                 quote! {
                     #[inline(always)]
@@ -830,7 +762,7 @@ fn emit_tuple_get_methods(
             }
         },
         ReturnType::Deref => {
-            if let Some(inner_ty) = extract_option_inner_type(normalized_ty) {
+            if is_opt && let Some(inner_ty) = last_seg.and_then(first_angle_type_arg) {
                 quote! {
                     #[inline(always)]
                     #vis fn #try_get_name(&self) -> Option<&(#inner_ty)> {
@@ -840,7 +772,8 @@ fn emit_tuple_get_methods(
                         }
                     }
                 }
-            } else if let Some((ok_ty, err_ty)) = extract_result_types(normalized_ty) {
+            } else if is_res && let Some((ok_ty, err_ty)) = last_seg.and_then(extract_result_types)
+            {
                 quote! {
                     #[inline(always)]
                     #vis fn #try_get_name(&self) -> Result<&(#ok_ty), &#err_ty> {
@@ -871,7 +804,7 @@ fn emit_tuple_get_methods(
 ///
 /// - `FieldAccessorConfigs` - Skip bitmask plus the first non-skipped `get`, `get_mut`, and `set` configs.
 #[inline(always)]
-fn collect_field_accessor_configs(
+pub(crate) fn collect_field_accessor_configs(
     attrs: &[Attribute],
     need_getter: bool,
     need_getter_mut: bool,
@@ -962,7 +895,7 @@ fn emit_named_getter_setter(
     if !do_get && !do_get_mut && !do_set {
         return;
     }
-    let attr_name_ident: &Ident = field.ident.as_ref().expect(FIELD_SHOULD_HAVE_A_NAME);
+    let attr_name_ident: &Ident = named_field_ident(field);
     let attr_name_str: String = attr_name_ident.to_string();
     let clean_name: &str = clean_attr_name(&attr_name_str);
     let normalized_ty: Cow<'_, Type> = normalize_signature_type_cow(&field.ty);
@@ -1060,25 +993,24 @@ fn emit_tuple_getter_setter(
     }
 }
 
-/// Processes the input token stream to generate `Lombok`-style boilerplate code.
+/// Expands `Lombok`-style accessor methods for a parsed [`DeriveInput`].
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The input tokens to be processed.
+/// - `&DeriveInput` - Parsed derive input item.
 /// - `bool` - Whether to generate getter functions.
 /// - `bool` - Whether to generate mutable getter functions.
 /// - `bool` - Whether to generate setter functions.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The transformed tokens with `Lombok`-style data code.
-pub(crate) fn inner_lombok_data(
-    input: TokenStream,
+/// - `proc_macro2::TokenStream` - Generated `impl` block token stream.
+pub(crate) fn expand_lombok_data(
+    input: &DeriveInput,
     need_getter: bool,
     need_getter_mut: bool,
     need_setter: bool,
-) -> TokenStream {
-    let input: DeriveInput = parse_macro_input!(input as DeriveInput);
+) -> proc_macro2::TokenStream {
     let name: &Ident = &input.ident;
     let (impl_generics, ty_generics, where_clause): (
         ImplGenerics<'_>,
@@ -1115,13 +1047,34 @@ pub(crate) fn inner_lombok_data(
         },
         _ => panic!("{}", UNSUPPORTED_DATA_DERIVE),
     }
-    let expanded: proc_macro2::TokenStream = quote! {
+    quote! {
     /// Implements `impl #impl_generics #name #ty_generics #where_clause`.
             impl #impl_generics #name #ty_generics #where_clause {
                 #methods
             }
-        };
-    expanded.into()
+        }
+}
+
+/// Processes the input token stream to generate `Lombok`-style boilerplate code.
+///
+/// # Arguments
+///
+/// - `TokenStream` - The input tokens to be processed.
+/// - `bool` - Whether to generate getter functions.
+/// - `bool` - Whether to generate mutable getter functions.
+/// - `bool` - Whether to generate setter functions.
+///
+/// # Returns
+///
+/// - `TokenStream` - The transformed tokens with `Lombok`-style data code.
+pub(crate) fn inner_lombok_data(
+    input: TokenStream,
+    need_getter: bool,
+    need_getter_mut: bool,
+    need_setter: bool,
+) -> TokenStream {
+    let input: DeriveInput = parse_macro_input!(input as DeriveInput);
+    expand_lombok_data(&input, need_getter, need_getter_mut, need_setter).into()
 }
 
 /// Implements the `std::fmt::Display` trait for a given struct or enum.
@@ -1238,17 +1191,16 @@ fn should_skip_field_for_debug(field: &Field) -> bool {
     false
 }
 
-/// Generates a custom Debug implementation respecting `#[debug(skip)]`.
+/// Expands a custom `Debug` implementation respecting `#[debug(skip)]` for a parsed [`DeriveInput`].
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The input token stream to parse.
+/// - `&DeriveInput` - Parsed derive input item.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The generated `Debug` implementation.
-pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
-    let input: DeriveInput = parse_macro_input!(input as DeriveInput);
+/// - `proc_macro2::TokenStream` - Generated `Debug` implementation token stream.
+pub(crate) fn expand_custom_debug(input: &DeriveInput) -> proc_macro2::TokenStream {
     let name: &Ident = &input.ident;
     let generics: &Generics = &input.generics;
     let (impl_generics, ty_generics, where_clause): (
@@ -1259,16 +1211,14 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
     match &input.data {
         Data::Struct(data_struct) => {
             let struct_name_str: String = name.to_string();
-            let expanded: proc_macro2::TokenStream = match &data_struct.fields {
+            match &data_struct.fields {
                 Fields::Named(named) => {
                     let mut debug_fields: proc_macro2::TokenStream =
                         proc_macro2::TokenStream::new();
                     let mut fast_writes: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
                     let mut kept_count: usize = 0;
                     for field in &named.named {
-                        let Some(field_name) = field.ident.as_ref() else {
-                            continue;
-                        };
+                        let field_name: &Ident = named_field_ident(field);
                         if !should_skip_field_for_debug(field) {
                             let field_name_str: String = field_name.to_string();
                             debug_fields.extend(quote! {
@@ -1424,8 +1374,7 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                                             }
                                         }
                 }
-            };
-            TokenStream::from(expanded)
+            }
         }
         Data::Enum(data_enum) => {
             let mut variants: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
@@ -1442,7 +1391,7 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                             proc_macro2::TokenStream::new();
                         let mut kept_count: usize = 0;
                         for field in &fields_named.named {
-                            let field_name: &Ident = field.ident.as_ref().unwrap();
+                            let field_name: &Ident = named_field_ident(field);
                             field_patterns.push(field_name);
                             if !should_skip_field_for_debug(field) {
                                 let field_name_str: String = field_name.to_string();
@@ -1541,7 +1490,7 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                 };
                 variants.extend(arm);
             }
-            let expanded: proc_macro2::TokenStream = quote! {
+            quote! {
             /// Implements `impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause`.
                             impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
             /// Formats the [`Self`] via the supplied formatter.
@@ -1560,13 +1509,26 @@ pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
                                     }
                                 }
                             }
-                        };
-            TokenStream::from(expanded)
+                        }
         }
         Data::Union(_) => {
             panic!("Debug derive is not supported for unions")
         }
     }
+}
+
+/// Generates a custom Debug implementation respecting `#[debug(skip)]`.
+///
+/// # Arguments
+///
+/// - `TokenStream` - The input token stream to parse.
+///
+/// # Returns
+///
+/// - `TokenStream` - The generated `Debug` implementation.
+pub(crate) fn inner_custom_debug(input: TokenStream) -> TokenStream {
+    let input: DeriveInput = parse_macro_input!(input as DeriveInput);
+    expand_custom_debug(&input).into()
 }
 
 /// Checks if a field should be skipped for New constructor generation without heap allocation.
@@ -1591,7 +1553,7 @@ fn should_skip_field_for_new(field: &Field) -> bool {
     false
 }
 
-/// Generates a constructor function for a struct with the specified visibility.
+/// Expands a `new` constructor implementation for a parsed [`DeriveInput`].
 ///
 /// # Arguments
 ///
@@ -1600,8 +1562,11 @@ fn should_skip_field_for_new(field: &Field) -> bool {
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The generated constructor implementation.
-pub(crate) fn inner_new_constructor(input: &DeriveInput, visibility: Visibility) -> TokenStream {
+/// - `proc_macro2::TokenStream` - The generated constructor token stream.
+pub(crate) fn expand_new_constructor(
+    input: &DeriveInput,
+    visibility: Visibility,
+) -> proc_macro2::TokenStream {
     let name: &Ident = &input.ident;
     let generics: &Generics = &input.generics;
     let (impl_generics, ty_generics, where_clause): (
@@ -1617,9 +1582,7 @@ pub(crate) fn inner_new_constructor(input: &DeriveInput, visibility: Visibility)
                     let mut field_initializers: proc_macro2::TokenStream =
                         proc_macro2::TokenStream::new();
                     for field in &named_fields.named {
-                        let Some(original_name) = field.ident.as_ref() else {
-                            continue;
-                        };
+                        let original_name: &Ident = named_field_ident(field);
                         if !should_skip_field_for_new(field) {
                             let field_type: &Type = &field.ty;
                             params.extend(quote! { #original_name: #field_type, });
@@ -1655,7 +1618,7 @@ pub(crate) fn inner_new_constructor(input: &DeriveInput, visibility: Visibility)
             },
             _ => panic!("{}", UNSUPPORTED_NEW_DERIVE),
         };
-    let expanded: proc_macro2::TokenStream = quote! {
+    quote! {
     /// Implements `impl #impl_generics #name #ty_generics #where_clause`.
             impl #impl_generics #name #ty_generics #where_clause {
                 #[inline(always)]
@@ -1663,6 +1626,19 @@ pub(crate) fn inner_new_constructor(input: &DeriveInput, visibility: Visibility)
                     Self #constructor_fields
                 }
             }
-        };
-    expanded.into()
+        }
+}
+
+/// Generates a constructor function for a struct with the specified visibility.
+///
+/// # Arguments
+///
+/// - `&DeriveInput` - The derive input representing the struct.
+/// - `Visibility` - The visibility for the generated constructor function.
+///
+/// # Returns
+///
+/// - `TokenStream` - The generated constructor implementation.
+pub(crate) fn inner_new_constructor(input: &DeriveInput, visibility: Visibility) -> TokenStream {
+    expand_new_constructor(input, visibility).into()
 }

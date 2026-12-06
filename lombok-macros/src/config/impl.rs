@@ -1,5 +1,6 @@
 use super::*;
 
+/// Inherent implementation of [`FuncTypeFlags`].
 impl FuncTypeFlags {
     /// Inserts `func_type` into the bitmask set.
     ///
@@ -9,16 +10,6 @@ impl FuncTypeFlags {
     #[inline(always)]
     pub(crate) fn insert(&mut self, func_type: FuncType) {
         self.0 |= func_type.bit();
-    }
-
-    /// Inserts all known function types into the bitmask set.
-    #[inline(always)]
-    pub(crate) fn insert_all(&mut self) {
-        self.0 |= FuncType::Get.bit()
-            | FuncType::GetMut.bit()
-            | FuncType::Set.bit()
-            | FuncType::Debug.bit()
-            | FuncType::New.bit();
     }
 
     /// Checks whether `func_type` is present in the bitmask set.

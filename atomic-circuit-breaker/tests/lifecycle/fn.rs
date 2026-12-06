@@ -117,8 +117,91 @@ fn test_multi_cycle_and_monotonic_clock_methods() {
         assert_eq!(cb.state(), CircuitState::Closed);
         cycle += 1;
     }
-    let live_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    let live_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(1))
+        .with_failure_rate_bps(None)
+        .with_window(Duration::from_secs(60))
+        .unwrap()
+        .with_cooldown(Duration::from_secs(60))
+        .unwrap()
+        .with_half_open_max_probes(1);
+    let live_cb: CircuitBreaker = CircuitBreaker::new(live_cfg).unwrap();
     assert!(live_cb.allow());
     live_cb.record_success();
     assert_eq!(live_cb.snapshot().get_window_successes(), 1);
+    live_cb.record_failure();
+    assert_eq!(live_cb.state(), CircuitState::Open);
+    assert!(!live_cb.allow());
+    let live_open_snap: CircuitSnapshot = live_cb.snapshot_at_ns(0);
+    assert_eq!(live_open_snap.get_state(), CircuitState::Open);
+    assert!(live_open_snap.get_generation() >= 1);
+    assert_eq!(live_open_snap.get_half_open_dispatched(), 0);
+    let _: u64 = live_open_snap.get_retry_after_ns();
+    assert_eq!(live_open_snap.failure_rate(), 0.0);
+    live_cb.reset();
+    let closed_dec: CircuitDecision = live_cb.try_acquire_at_ns(0);
+    assert!(closed_dec.is_allowed());
+    assert_eq!(closed_dec.get_state(), CircuitState::Closed);
+    live_cb.force_open();
+    assert_eq!(live_cb.state(), CircuitState::Open);
+    live_cb.record_success_at_ns(100);
+    live_cb.record_failure_at_ns(100);
+    let rejected_dec: CircuitDecision = live_cb.try_acquire_at_ns(0);
+    assert!(!rejected_dec.is_allowed());
+    live_cb.record_success_for_at_ns(rejected_dec, 100);
+    live_cb.record_failure_for_at_ns(rejected_dec, 100);
+    live_cb.record_failure_for_at_ns(closed_dec, 100);
+}
+
+#[test]
+fn test_half_open_guard_cancel_and_combined_trip_predicates() {
+    let cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(1))
+        .with_failure_rate_bps(None)
+        .with_window_ns(256)
+        .with_cooldown_ns(1)
+        .with_half_open_max_probes(2)
+        .with_half_open_success_threshold(2);
+    let cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    cb.force_open_at_ns(0);
+    let g1: CircuitGuard<'_> = cb.acquire_guard().unwrap();
+    assert!(g1.get_decision().is_probe());
+    assert_eq!(cb.snapshot().get_half_open_dispatched(), 1);
+    g1.cancel();
+    assert_eq!(cb.snapshot().get_half_open_dispatched(), 0);
+    let g2: CircuitGuard<'_> = cb.acquire_guard().unwrap();
+    cb.force_open_at_ns(0);
+    g2.cancel();
+    let g3: CircuitGuard<'_> = cb.acquire_guard().unwrap();
+    cb.force_open_at_ns(0);
+    let g4: CircuitGuard<'_> = cb.acquire_guard().unwrap();
+    g3.cancel();
+    g4.cancel();
+    let count_trip_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(None)
+        .with_failure_threshold(Some(3))
+        .with_minimum_calls(3)
+        .with_window_ns(256)
+        .with_cooldown_ns(100);
+    let count_cb: CircuitBreaker = CircuitBreaker::new(count_trip_cfg).unwrap();
+    count_cb.record_failure_at_ns(0);
+    count_cb.record_failure_at_ns(16);
+    count_cb.record_failure_at_ns(32);
+    assert_eq!(count_cb.state(), CircuitState::Open);
+    let both_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_threshold(Some(2))
+        .with_failure_rate_bps(Some(9_000))
+        .with_minimum_calls(4)
+        .with_window_ns(256)
+        .with_cooldown_ns(100);
+    let both_cb: CircuitBreaker = CircuitBreaker::new(both_cfg).unwrap();
+    both_cb.record_success_at_ns(0);
+    both_cb.record_success_at_ns(16);
+    both_cb.record_success_at_ns(32);
+    both_cb.record_failure_at_ns(48);
+    assert_eq!(both_cb.state(), CircuitState::Closed);
+    both_cb.record_failure_at_ns(64);
+    assert_eq!(both_cb.state(), CircuitState::Open);
 }

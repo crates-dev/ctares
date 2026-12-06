@@ -450,3 +450,146 @@ async fn test_resolve_publish_order_ignores_path_only_dev_dependencies() {
     assert_eq!(package_names(&packages), vec!["core", "macros", "facade"]);
     let _ = fs::remove_dir_all(&temp_dir).await;
 }
+
+#[tokio::test]
+async fn test_publish_discovery_errors_globs_and_date_branches() {
+    let err_sync: PublishError = PublishError::SyncFailed(SyncError::ManifestParseError);
+    assert!(err_sync.to_string().contains("workspace sync failed"));
+    let err_ord: PublishError = PublishError::InvalidPublishOrder("bad order".to_owned());
+    assert!(err_ord.to_string().contains("bad order"));
+    let feb_wait: u64 =
+        parse_rate_limit_wait_secs("Please try again after Mon, 02, Feb 2020 01:02:03 GMT")
+            .unwrap();
+    assert_eq!(feb_wait, 30);
+    assert!(
+        parse_rate_limit_wait_secs("Please try again after Mon, xx Feb 2020 01:02:03 GMT")
+            .is_none()
+    );
+    assert!(
+        parse_rate_limit_wait_secs("Please try again after Mon, 02 Foo 2020 01:02:03 GMT")
+            .is_none()
+    );
+    let root: PathBuf = temp_dir().join(format!("crate_cli_pub_edges_{}", process::id()));
+    let _: io::Result<()> = fs::remove_dir_all(&root).await;
+    fs::create_dir_all(&root).await.unwrap();
+    let bad_root: PathBuf = root.join("bad.toml");
+    fs::write(&bad_root, "[workspace\nbroken").await.unwrap();
+    assert!(matches!(
+        resolve_publish_order(bad_root.to_str().unwrap())
+            .await
+            .unwrap_err(),
+        PublishError::ManifestParseError
+    ));
+    let no_ws: PathBuf = root.join("no_ws");
+    fs::create_dir_all(&no_ws).await.unwrap();
+    fs::write(
+        no_ws.join("Cargo.toml"),
+        "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\nwsdep = { workspace = true }\nnotws = { workspace = false }\n\n[build-dependencies]\nbdep = { path = \"../none\" }\n\n[dev-dependencies]\nvdev = { path = \"../none\", version = \"0.1.0\" }\n",
+    )
+    .await
+    .unwrap();
+    let solo_pkgs: Vec<Package> = resolve_publish_order(no_ws.join("Cargo.toml").to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(package_names(&solo_pkgs), vec!["solo"]);
+    let ws_no_members: PathBuf = root.join("ws_no_members");
+    fs::create_dir_all(&ws_no_members).await.unwrap();
+    fs::write(ws_no_members.join("Cargo.toml"), "[workspace]\n")
+        .await
+        .unwrap();
+    assert!(
+        resolve_publish_order(ws_no_members.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let glob_ws: PathBuf = root.join("glob_ws");
+    fs::create_dir_all(glob_ws.join("crates/pkg1"))
+        .await
+        .unwrap();
+    fs::create_dir_all(glob_ws.join("crates/empty_dir"))
+        .await
+        .unwrap();
+    fs::write(glob_ws.join("crates/file.txt"), "hello")
+        .await
+        .unwrap();
+    fs::write(
+        glob_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [123, \"missing_dir\", \"missing_glob/*\", \"crates/*\"]\n\n[workspace.package]\nversion = \"3.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        glob_ws.join("crates/pkg1/Cargo.toml"),
+        "[package]\nname = \"pkg1\"\n",
+    )
+    .await
+    .unwrap();
+    let glob_pkgs: Vec<Package> =
+        resolve_publish_order(glob_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(glob_pkgs.len(), 1);
+    assert_eq!(glob_pkgs[0].get_version(), "3.0.0");
+    let bad_member_ws: PathBuf = root.join("bad_member_ws");
+    fs::create_dir_all(bad_member_ws.join("m")).await.unwrap();
+    fs::write(
+        bad_member_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m\"]\n",
+    )
+    .await
+    .unwrap();
+    fs::write(bad_member_ws.join("m/Cargo.toml"), "[package\nbad")
+        .await
+        .unwrap();
+    assert!(matches!(
+        resolve_publish_order(bad_member_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        PublishError::ManifestParseError
+    ));
+    fs::write(
+        bad_member_ws.join("m/Cargo.toml"),
+        "[package]\nname = \"m\"\nversion.workspace = false\n",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        resolve_publish_order(bad_member_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        PublishError::ManifestParseError
+    ));
+    fs::write(
+        bad_member_ws.join("m/Cargo.toml"),
+        "[package]\nname = \"m\"\n",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        resolve_publish_order(bad_member_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        PublishError::ManifestParseError
+    ));
+    let root_no_dep_ws: PathBuf = root.join("root_no_dep_ws");
+    fs::create_dir_all(&root_no_dep_ws).await.unwrap();
+    fs::write(
+        root_no_dep_ws.join("Cargo.toml"),
+        "[package]\nname = \"rpkg\"\nversion = \"1.0.0\"\n\n[workspace]\nmembers = [\"child\"]\n",
+    )
+    .await
+    .unwrap();
+    create_test_package(
+        &root_no_dep_ws,
+        "child",
+        "\n[dependencies]\nrpkg = { path = \"..\" }\n",
+    )
+    .await;
+    let ordered_root: Vec<Package> =
+        resolve_publish_order(root_no_dep_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(package_names(&ordered_root), vec!["rpkg", "child"]);
+    let _: io::Result<()> = fs::remove_dir_all(&root).await;
+}

@@ -128,4 +128,96 @@ fn test_version_edge_cases_and_errors() {
         format!("{}", VersionError::ParseError(String::from("oops"))),
         "Parse error: oops"
     );
+    assert_eq!(
+        format!("{}", VersionError::MajorVersionError),
+        "Major version parsing error"
+    );
+    assert_eq!(
+        format!("{}", VersionError::MinorVersionError),
+        "Minor version parsing error"
+    );
+    assert_eq!(
+        format!("{}", VersionError::PatchVersionError),
+        "Patch version parsing error"
+    );
+    assert_eq!(
+        CompareVersion::compare_version(".1.2", "1.0.0").unwrap_err(),
+        VersionError::MajorVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1..2", "1.0.0").unwrap_err(),
+        VersionError::MinorVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.", "1.0.0").unwrap_err(),
+        VersionError::PatchVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("12345", "0.0.12345").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1a.2.3", "1.0.0").unwrap_err(),
+        VersionError::MajorVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1234.", "1.0.0").unwrap_err(),
+        VersionError::PatchVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.234", "1.0.234").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.23.4", "1.23.4").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2a.4", "1.0.0").unwrap_err(),
+        VersionError::MinorVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.1234567890.0", "1.1234567890.0").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.23.", "1.0.0").unwrap_err(),
+        VersionError::PatchVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.34", "1.2.34").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.1234567890", "1.2.1234567890").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2-beta", "1.0.2-beta").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.3", "1.2.bad").unwrap_err(),
+        VersionError::PatchVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.3", "1.3.0").unwrap(),
+        VersionLevel::Less
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.3-beta", "1.2.3-alpha").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::matches_version_range("1.2.3", "").unwrap_err(),
+        VersionError::InvalidRangeFormat
+    );
+    assert_eq!(
+        CompareVersion::matches_version_range("bad.2.3", "^1.0.0").unwrap_err(),
+        VersionError::MajorVersionError
+    );
+    assert_eq!(
+        CompareVersion::matches_version_range("1.2.3", "^1.bad.0").unwrap_err(),
+        VersionError::MinorVersionError
+    );
 }

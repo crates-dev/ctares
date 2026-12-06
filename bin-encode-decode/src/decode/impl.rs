@@ -51,49 +51,112 @@ impl Decode {
     ///
     /// - `Result<String, DecodeError>` - Result of decoding operation.
     pub fn execute(charset: &str, decode_str: &str) -> Result<String, DecodeError> {
-        if charset.is_ascii() {
-            let charset_bytes: &[u8] = charset.as_bytes();
-            let bytes: &[u8] = decode_str.as_bytes();
-            let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len() / 4);
-            if charset_bytes.len() == CHARSET_LEN {
-                return ASCII_CHARSET_CACHE.with(|cell: &RefCell<AsciiCharsetCache>| {
-                    let mut cache: RefMut<'_, AsciiCharsetCache> = cell.borrow_mut();
-                    if !cache.valid || cache.charset.as_slice() != charset_bytes {
-                        let lut: [u8; DECODE_LUT_LEN] =
-                            Charset::build_ascii_decode_lut_exact(charset_bytes)
-                                .ok_or(DecodeError::CharsetError)?;
+        let charset_bytes: &[u8] = charset.as_bytes();
+        let bytes: &[u8] = decode_str.as_bytes();
+        if charset_bytes.len() == CHARSET_LEN {
+            let cached_res: Option<Result<String, DecodeError>> = ASCII_CHARSET_CACHE.with(
+                |cell: &UnsafeCell<AsciiCharsetCache>| -> Option<Result<String, DecodeError>> {
+                    let cache: &mut AsciiCharsetCache = unsafe { &mut *cell.get() };
+                    if !(cache.valid && cache.charset.as_slice() == charset_bytes) {
+                        if !charset.is_ascii() {
+                            return None;
+                        }
+                        let Some(lut) = Charset::build_ascii_decode_lut_exact(charset_bytes) else {
+                            return Some(Err(DecodeError::CharsetError));
+                        };
+                        let c0: u8 = charset_bytes[0];
+                        let mut b: usize = 0;
+                        while b < DECODE_LUT_LEN {
+                            let b2: u8 = charset_bytes[b >> 6];
+                            let b3: u8 = charset_bytes[b & (SIX_BIT_MASK as usize)];
+                            cache.encode_lut[b] = u32::from_ne_bytes([c0, c0, b2, b3]);
+                            b += 1;
+                        }
                         cache.charset.copy_from_slice(charset_bytes);
                         cache.decode_lut = lut;
                         cache.valid = true;
                     }
                     let lut: &[u8; DECODE_LUT_LEN] = &cache.decode_lut;
-                    let c0_pair: u16 = u16::from_ne_bytes([charset_bytes[0], charset_bytes[0]]);
+                    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len() >> 2);
+                    let c0: u8 = charset_bytes[0];
+                    let c0_pair: u16 = u16::from_ne_bytes([c0, c0]);
                     let mut pos: usize = 0;
+                    let len: usize = bytes.len();
+                    let in_ptr: *const u8 = bytes.as_ptr();
+                    let lut_ptr: *const u8 = lut.as_ptr();
                     let out_ptr: *mut u8 = decoded.as_mut_ptr();
                     let mut out_len: usize = 0;
                     let mut ascii_or: u8 = 0;
-                    for &[b0, b1, b2_in, b3] in bytes.as_chunks::<4>().0 {
-                        if u16::from_ne_bytes([b0, b1]) != c0_pair {
-                            break;
-                        }
-                        let v2: u8 = lut[b2_in as usize];
-                        let v3: u8 = lut[b3 as usize];
-                        if ((v2 >> 2) | (v3 & !SIX_BIT_MASK)) != 0 {
-                            break;
-                        }
-                        let b2: u8 = (v2 << 6) | v3;
-                        ascii_or |= b2;
+                    while pos + 16 <= len {
                         unsafe {
-                            *out_ptr.add(out_len) = b2;
+                            let p0: u16 = in_ptr.add(pos).cast::<u16>().read_unaligned();
+                            let p1: u16 = in_ptr.add(pos + 4).cast::<u16>().read_unaligned();
+                            let p2: u16 = in_ptr.add(pos + 8).cast::<u16>().read_unaligned();
+                            let p3: u16 = in_ptr.add(pos + 12).cast::<u16>().read_unaligned();
+                            let diff01: u16 = (p0 ^ c0_pair) | (p1 ^ c0_pair);
+                            let diff23: u16 = (p2 ^ c0_pair) | (p3 ^ c0_pair);
+                            if (diff01 | diff23) != 0 {
+                                break;
+                            }
+                            let a2: u8 = *lut_ptr.add(*in_ptr.add(pos + 2) as usize);
+                            let a3: u8 = *lut_ptr.add(*in_ptr.add(pos + 3) as usize);
+                            let b2: u8 = *lut_ptr.add(*in_ptr.add(pos + 6) as usize);
+                            let b3: u8 = *lut_ptr.add(*in_ptr.add(pos + 7) as usize);
+                            let c2: u8 = *lut_ptr.add(*in_ptr.add(pos + 10) as usize);
+                            let c3: u8 = *lut_ptr.add(*in_ptr.add(pos + 11) as usize);
+                            let d2: u8 = *lut_ptr.add(*in_ptr.add(pos + 14) as usize);
+                            let d3: u8 = *lut_ptr.add(*in_ptr.add(pos + 15) as usize);
+                            let ab2: u8 = a2 | b2;
+                            let cd2: u8 = c2 | d2;
+                            let ab3: u8 = a3 | b3;
+                            let cd3: u8 = c3 | d3;
+                            let hi2: u8 = (ab2 | cd2) >> 2;
+                            let hi3: u8 = (ab3 | cd3) & !SIX_BIT_MASK;
+                            if (hi2 | hi3) != 0 {
+                                break;
+                            }
+                            let r0: u8 = (a2 << 6) | a3;
+                            let r1: u8 = (b2 << 6) | b3;
+                            let r2: u8 = (c2 << 6) | c3;
+                            let r3: u8 = (d2 << 6) | d3;
+                            if r0 != 0 && r1 != 0 && r2 != 0 && r3 != 0 {
+                                let or01: u8 = r0 | r1;
+                                let or23: u8 = r2 | r3;
+                                ascii_or |= or01 | or23;
+                                out_ptr
+                                    .add(out_len)
+                                    .cast::<u32>()
+                                    .write_unaligned(u32::from_ne_bytes([r0, r1, r2, r3]));
+                                out_len += 4;
+                                pos += 16;
+                                continue;
+                            }
                         }
-                        out_len += usize::from(b2 != 0);
-                        pos += 4;
+                        break;
+                    }
+                    while pos + 4 <= len {
+                        unsafe {
+                            let p0: u16 = in_ptr.add(pos).cast::<u16>().read_unaligned();
+                            if p0 != c0_pair {
+                                break;
+                            }
+                            let v2: u8 = *lut_ptr.add(*in_ptr.add(pos + 2) as usize);
+                            let v3: u8 = *lut_ptr.add(*in_ptr.add(pos + 3) as usize);
+                            if ((v2 >> 2) | (v3 & !SIX_BIT_MASK)) != 0 {
+                                break;
+                            }
+                            let byte_out: u8 = (v2 << 6) | v3;
+                            ascii_or |= byte_out;
+                            *out_ptr.add(out_len) = byte_out;
+                            out_len += usize::from(byte_out != 0);
+                            pos += 4;
+                        }
                     }
                     unsafe {
                         decoded.set_len(out_len);
                     }
-                    if pos == bytes.len() && (ascii_or & 0x80) == 0 {
-                        return Ok(unsafe { String::from_utf8_unchecked(decoded) });
+                    if pos == len && (ascii_or & 0x80) == 0 {
+                        return Some(Ok(unsafe { String::from_utf8_unchecked(decoded) }));
                     }
                     let mut group: [usize; 4] = [0usize; 4];
                     let mut group_len: usize = 0;
@@ -114,9 +177,14 @@ impl Decode {
                             }
                         }
                     }
-                    Ok(String::from_utf8(decoded).unwrap_or_default())
-                });
+                    Some(Ok(String::from_utf8(decoded).unwrap_or_default()))
+                },
+            );
+            if let Some(res) = cached_res {
+                return res;
             }
+        } else if charset.is_ascii() {
+            let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len() >> 2);
             let lut: [usize; DECODE_LUT_LEN] =
                 Charset::build_ascii_decode_lut_general(charset_bytes)
                     .ok_or(DecodeError::CharsetError)?;
@@ -141,85 +209,85 @@ impl Decode {
             }
             return Ok(String::from_utf8(decoded).unwrap_or_default());
         }
-        let charset_bytes: &[u8] = charset.as_bytes();
-        UNICODE_CHARSET_CACHE.with(|cell: &RefCell<UnicodeCharsetCache>| {
-            let mut cache: RefMut<'_, UnicodeCharsetCache> = cell.borrow_mut();
-            if cache.raw.as_slice() != charset_bytes {
-                let table: [char; CHARSET_LEN] = Charset::build_unicode_encode_table(charset)
-                    .ok_or(DecodeError::CharsetError)?;
-                let decode_table: [(u32, u32); UNICODE_HASH_SLOTS] =
-                    Charset::build_unicode_decode_table(charset)
-                        .ok_or(DecodeError::CharsetError)?;
-                let mut idx: usize = 0;
-                while idx < CHARSET_LEN {
-                    let encoded: &str = table[idx].encode_utf8(&mut cache.utf8_bufs[idx]);
-                    cache.utf8_lens[idx] = encoded.len() as u8;
-                    idx += 1;
-                }
-                let c0_len: usize = cache.utf8_lens[0] as usize;
-                let c0_pair_len: usize = c0_len * 2;
-                let mut p: usize = 0;
-                while p < 4 {
-                    let l2: usize = cache.utf8_lens[p] as usize;
-                    let c0_bytes: [u8; 4] = cache.utf8_bufs[0];
-                    let p_bytes: [u8; 4] = cache.utf8_bufs[p];
-                    cache.prefixes[p][..c0_len].copy_from_slice(&c0_bytes[..c0_len]);
-                    cache.prefixes[p][c0_len..c0_pair_len].copy_from_slice(&c0_bytes[..c0_len]);
-                    cache.prefixes[p][c0_pair_len..c0_pair_len + l2]
-                        .copy_from_slice(&p_bytes[..l2]);
-                    cache.prefix_lens[p] = c0_pair_len + l2;
-                    p += 1;
-                }
-                cache.max_bytes_per_in = c0_pair_len + 8;
-                cache.decode_table = decode_table;
-                cache.raw.clear();
-                cache.raw.extend_from_slice(charset_bytes);
-            }
-            let table: &[(u32, u32); UNICODE_HASH_SLOTS] = &cache.decode_table;
-            let mut decoded: Vec<u8> = Vec::with_capacity(decode_str.len() / 4);
-            let mut group: [usize; 4] = [0usize; 4];
-            let mut group_len: usize = 0;
-            let mut ascii_or: u8 = 0;
-            for ch in decode_str.chars() {
-                let key: u32 = ch as u32;
-                let mut slot: usize =
-                    (key.wrapping_mul(UNICODE_HASH_MULT) >> 25) as usize & UNICODE_HASH_MASK;
-                loop {
-                    let entry: (u32, u32) = table[slot];
-                    if entry.1 == UNICODE_EMPTY_SLOT {
-                        break;
+        UNICODE_CHARSET_CACHE.with(
+            |cell: &UnsafeCell<UnicodeCharsetCache>| -> Result<String, DecodeError> {
+                let cache: &mut UnicodeCharsetCache = unsafe { &mut *cell.get() };
+                if cache.raw.as_slice() != charset_bytes {
+                    let UnicodeTables {
+                        encode: table,
+                        decode: decode_table,
+                    } = Charset::build_unicode_tables(charset).ok_or(DecodeError::CharsetError)?;
+                    let mut idx: usize = 0;
+                    while idx < CHARSET_LEN {
+                        let encoded: &str = table[idx].encode_utf8(&mut cache.utf8_bufs[idx]);
+                        cache.utf8_lens[idx] = encoded.len() as u8;
+                        idx += 1;
                     }
-                    if entry.0 == key {
-                        group[group_len] = entry.1 as usize;
-                        group_len += 1;
-                        if group_len == 4 {
-                            let v0: usize = group[0];
-                            let v1: usize = group[1];
-                            let v2: usize = group[2];
-                            let v3: usize = group[3];
-                            let hi_a: usize = v0 | v1;
-                            let hi_b: usize = (v2 >> 2) | (v3 >> 6);
-                            if (hi_a | hi_b) == 0 {
-                                let b2: u8 = ((v2 << 6) | v3) as u8;
-                                if b2 != 0 {
-                                    ascii_or |= b2;
-                                    decoded.push(b2);
-                                }
-                            } else {
-                                ascii_or = 0x80;
-                                Self::push_decoded_group(&mut decoded, v0, v1, v2, v3);
-                            }
-                            group_len = 0;
+                    let c0_len: usize = cache.utf8_lens[0] as usize;
+                    let c0_pair_len: usize = c0_len * 2;
+                    let mut p: usize = 0;
+                    while p < 4 {
+                        let l2: usize = cache.utf8_lens[p] as usize;
+                        let c0_bytes: [u8; 4] = cache.utf8_bufs[0];
+                        let p_bytes: [u8; 4] = cache.utf8_bufs[p];
+                        cache.prefixes[p][..c0_len].copy_from_slice(&c0_bytes[..c0_len]);
+                        cache.prefixes[p][c0_len..c0_pair_len].copy_from_slice(&c0_bytes[..c0_len]);
+                        cache.prefixes[p][c0_pair_len..c0_pair_len + l2]
+                            .copy_from_slice(&p_bytes[..l2]);
+                        cache.prefix_lens[p] = c0_pair_len + l2;
+                        p += 1;
+                    }
+                    cache.max_bytes_per_in = c0_pair_len + 8;
+                    cache.decode_table = decode_table;
+                    cache.raw.clear();
+                    cache.raw.extend_from_slice(charset_bytes);
+                }
+                let table: &[(u32, u32); UNICODE_HASH_SLOTS] = &cache.decode_table;
+                let mut decoded: Vec<u8> = Vec::with_capacity(decode_str.len() >> 2);
+                let mut group: [usize; 4] = [0usize; 4];
+                let mut group_len: usize = 0;
+                let mut ascii_or: u8 = 0;
+                for ch in decode_str.chars() {
+                    let key: u32 = ch as u32;
+                    let mut slot: usize =
+                        (key.wrapping_mul(UNICODE_HASH_MULT) >> 25) as usize & UNICODE_HASH_MASK;
+                    loop {
+                        let entry: (u32, u32) = table[slot];
+                        if entry.1 == UNICODE_EMPTY_SLOT {
+                            break;
                         }
-                        break;
+                        if entry.0 == key {
+                            group[group_len] = entry.1 as usize;
+                            group_len += 1;
+                            if group_len == 4 {
+                                let v0: usize = group[0];
+                                let v1: usize = group[1];
+                                let v2: usize = group[2];
+                                let v3: usize = group[3];
+                                let hi_a: usize = v0 | v1;
+                                let hi_b: usize = (v2 >> 2) | (v3 >> 6);
+                                if (hi_a | hi_b) == 0 {
+                                    let b2: u8 = ((v2 << 6) | v3) as u8;
+                                    if b2 != 0 {
+                                        ascii_or |= b2;
+                                        decoded.push(b2);
+                                    }
+                                } else {
+                                    ascii_or = 0x80;
+                                    Self::push_decoded_group(&mut decoded, v0, v1, v2, v3);
+                                }
+                                group_len = 0;
+                            }
+                            break;
+                        }
+                        slot = (slot + 1) & UNICODE_HASH_MASK;
                     }
-                    slot = (slot + 1) & UNICODE_HASH_MASK;
                 }
-            }
-            if (ascii_or & 0x80) == 0 {
-                return Ok(unsafe { String::from_utf8_unchecked(decoded) });
-            }
-            Ok(String::from_utf8(decoded).unwrap_or_default())
-        })
+                if (ascii_or & 0x80) == 0 {
+                    return Ok(unsafe { String::from_utf8_unchecked(decoded) });
+                }
+                Ok(String::from_utf8(decoded).unwrap_or_default())
+            },
+        )
     }
 }

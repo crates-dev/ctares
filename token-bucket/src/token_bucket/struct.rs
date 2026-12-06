@@ -13,6 +13,8 @@ pub struct TokenBucketConfig {
     pub(crate) step_ns_div: FastDivU64,
     /// Precomputed reciprocal divider for `step_tokens`.
     pub(crate) step_tokens_div: FastDivU64,
+    /// Precomputed ceiling `capacity.div_ceil(step_tokens)` avoiding overflow checks on refill.
+    pub(crate) max_refill_steps: u64,
     /// Bit width reserved for the available token counter (`1..=32`).
     pub(crate) token_bits: u32,
     /// Bitmask extracting the token counter from the packed state word.

@@ -7,6 +7,28 @@ pub struct SnowflakeId {
     pub(crate) raw: u64,
 }
 
+/// One-time calibrated monotonic-to-Unix-millisecond clock anchor avoiding per-call syscalls.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClockAnchor {
+    /// Calibrated hardware counter reading aligned to a millisecond boundary.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) base_ticks: u64,
+    /// Calibrated monotonic `Instant` origin on non-aarch64 targets.
+    #[cfg(not(target_arch = "aarch64"))]
+    pub(crate) base_instant: Instant,
+    /// Unix wall-clock timestamp in milliseconds captured at calibration.
+    pub(crate) base_unix_ms: u64,
+    /// Granlund-Montgomery reciprocal multiplier for `ticks_per_ms`.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) div_mul: u64,
+    /// First Granlund-Montgomery right shift count (`0` for power-of-two, `1` otherwise).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) div_sh1: u32,
+    /// Final Granlund-Montgomery right shift count.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) div_sh2: u32,
+}
+
 /// Lock-free monotonic 64-bit Snowflake ID generator safe for multi-threaded sharing.
 #[derive(Debug)]
 pub struct SnowflakeGenerator {
@@ -14,6 +36,10 @@ pub struct SnowflakeGenerator {
     pub(crate) epoch_ms: u64,
     /// Fixed 10-bit node identifier (`0..=1023`).
     pub(crate) node_id: u16,
-    /// Packed `(last_relative_ms << 12) | last_sequence` atomic state.
-    pub(crate) state: AtomicU64,
+    /// Pre-shifted `(node_id << 12)` bitfield avoiding per-call shift/mask.
+    pub(crate) shifted_node: u64,
+    /// Read-mostly lower bound of `state`'s relative timestamp enabling single-`fetch_add` fast paths.
+    pub(crate) ts_floor: AtomicU64,
+    /// Cache-line-isolated packed `(last_relative_ms << 12) | last_sequence` atomic state.
+    pub(crate) state: PaddedAtomicU64,
 }

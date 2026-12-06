@@ -2,3 +2,17 @@
 pub(crate) struct EchoHandler;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PanicHandler;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingEchoHandler;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttrEchoHandler;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CloneRetainHandler;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AbortingHandler;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SecondStageHandler;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConnectErrTriggerHandler;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelfShutdownHandler;

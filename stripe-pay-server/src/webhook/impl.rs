@@ -10,7 +10,9 @@ impl WebhookHmacCache {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
-            secret: Vec::new(),
+            secret_inline: [0u8; INLINE_SECRET_CAP],
+            secret_len: 0,
+            secret_heap: Vec::new(),
             inner_state: SHA256_IV,
             outer_state: SHA256_IV,
             has_key: false,
@@ -21,47 +23,96 @@ impl WebhookHmacCache {
         }
     }
 
-    /// Returns precomputed `(inner_state, outer_state)` for `secret_bytes`, caching across calls.
+    /// Recomputes and stores HMAC-SHA256 midstates on the cold cache-miss path.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Webhook signing secret bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `([u32; 8], [u32; 8])` - Cached HMAC-SHA256 midstates.
-    #[inline(always)]
-    pub(crate) fn get_or_init_states(&mut self, secret_bytes: &[u8]) -> ([u32; 8], [u32; 8]) {
-        if self.has_key && self.secret.as_slice() == secret_bytes {
-            return (self.inner_state, self.outer_state);
-        }
+    #[cold]
+    #[inline(never)]
+    fn set_states_slow(&mut self, secret_bytes: &[u8]) {
+        let Self {
+            secret_inline,
+            secret_len,
+            secret_heap,
+            inner_state,
+            outer_state,
+            has_key,
+            ..
+        } = self;
         let (inner, outer): ([u32; 8], [u32; 8]) = hmac_sha256_key_states(secret_bytes);
-        self.secret.clear();
-        self.secret.extend_from_slice(secret_bytes);
-        self.inner_state = inner;
-        self.outer_state = outer;
-        self.has_key = true;
-        (inner, outer)
+        let len: usize = secret_bytes.len();
+        if len <= INLINE_SECRET_CAP {
+            secret_inline[..len].copy_from_slice(secret_bytes);
+            secret_heap.clear();
+        } else {
+            secret_heap.clear();
+            secret_heap.extend_from_slice(secret_bytes);
+        }
+        *secret_len = len;
+        *inner_state = inner;
+        *outer_state = outer;
+        *has_key = true;
     }
 
-    /// Returns the cached `"{timestamp}."` ASCII prefix, reformatting only when `timestamp` changes.
+    /// Reformats and caches the `"{timestamp}."` prefix on the cold timestamp-miss path.
     ///
     /// # Arguments
     ///
     /// - `i64` - Signed Unix timestamp in seconds.
+    #[cold]
+    #[inline(never)]
+    fn set_ts_prefix_slow(&mut self, timestamp: i64) {
+        let Self {
+            last_ts,
+            has_ts,
+            ts_buf,
+            ts_start,
+            ..
+        } = self;
+        let start: usize = WebhookEvent::format_timestamp_prefix(timestamp, ts_buf);
+        *last_ts = timestamp;
+        *ts_start = start;
+        *has_ts = true;
+    }
+
+    /// Ensures cached midstates and timestamp prefix match `(secret_bytes, timestamp)` and returns references.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Webhook signing secret bytes.
+    /// - `i64` - Signed Unix timestamp in seconds.
     ///
     /// # Returns
     ///
-    /// - `&[u8]` - Formatted `"{timestamp}."` ASCII bytes.
+    /// - `(&[u32; 8], &[u32; 8], &[u8])` - Cached `(inner_state, outer_state, ts_prefix)`.
     #[inline(always)]
-    pub(crate) fn get_or_format_timestamp_prefix(&mut self, timestamp: i64) -> &[u8] {
-        if !self.has_ts || self.last_ts != timestamp {
-            let start: usize = WebhookEvent::format_timestamp_prefix(timestamp, &mut self.ts_buf);
-            self.last_ts = timestamp;
-            self.ts_start = start;
-            self.has_ts = true;
+    pub(crate) fn get_or_prepare(
+        &mut self,
+        secret_bytes: &[u8],
+        timestamp: i64,
+    ) -> (&[u32; 8], &[u32; 8], &[u8]) {
+        let len: usize = secret_bytes.len();
+        let key_hit: bool = if self.has_key && self.secret_len == len {
+            if len <= INLINE_SECRET_CAP {
+                bytes_eq_inline(&self.secret_inline[..len], secret_bytes)
+            } else {
+                self.secret_heap.as_slice() == secret_bytes
+            }
+        } else {
+            false
+        };
+        if !key_hit {
+            self.set_states_slow(secret_bytes);
         }
-        &self.ts_buf[self.ts_start..]
+        if !self.has_ts || self.last_ts != timestamp {
+            self.set_ts_prefix_slow(timestamp);
+        }
+        (
+            &self.inner_state,
+            &self.outer_state,
+            &self.ts_buf[self.ts_start..],
+        )
     }
 }
 
@@ -184,15 +235,15 @@ impl WebhookEvent {
         if secret.is_empty() {
             return Err(WebhookError::EmptySecret);
         }
-        let digest: [u8; DIGEST_RAW_BYTES] =
-            WEBHOOK_HMAC_CACHE.with(|cell: &RefCell<WebhookHmacCache>| {
-                let mut cache: RefMut<'_, WebhookHmacCache> = cell.borrow_mut();
-                let (inner, outer): ([u32; 8], [u32; 8]) =
-                    cache.get_or_init_states(secret.as_bytes());
-                let ts_prefix: &[u8] = cache.get_or_format_timestamp_prefix(timestamp);
-                hmac_sha256_two_parts(inner, outer, ts_prefix, payload.as_bytes())
+        let hex: [u8; DIGEST_HEX_CHARS] =
+            WEBHOOK_HMAC_CACHE.with(|cell: &UnsafeCell<WebhookHmacCache>| {
+                // SAFETY: `WEBHOOK_HMAC_CACHE` is thread-local and never re-entrantly borrowed.
+                let cache: &mut WebhookHmacCache = unsafe { &mut *cell.get() };
+                let (inner, outer, ts_prefix): (&[u32; 8], &[u32; 8], &[u8]) =
+                    cache.get_or_prepare(secret.as_bytes(), timestamp);
+                hmac_sha256_two_parts_hex(inner, outer, ts_prefix, payload.as_bytes())
             });
-        Ok(encode_hex_32(&digest))
+        Ok(hex)
     }
 
     /// Sign the payload the way Stripe does.
@@ -214,8 +265,11 @@ impl WebhookEvent {
         let hex_buf: [u8; DIGEST_HEX_CHARS] =
             Self::compute_signature_hex_buf(self.get_timestamp(), self.get_payload(), secret)?;
         let mut out: Vec<u8> = Vec::with_capacity(DIGEST_HEX_CHARS);
-        out.extend_from_slice(&hex_buf);
-        Ok(unsafe { String::from_utf8_unchecked(out) })
+        unsafe {
+            copy_nonoverlapping(hex_buf.as_ptr(), out.as_mut_ptr(), DIGEST_HEX_CHARS);
+            out.set_len(DIGEST_HEX_CHARS);
+            Ok(String::from_utf8_unchecked(out))
+        }
     }
 
     /// Evaluates whether `timestamp` lies within `tolerance` seconds of `now`.
@@ -274,13 +328,18 @@ impl WebhookEvent {
         if secret.is_empty() {
             return Err(WebhookError::EmptySecret);
         }
-        let sig_bytes: &[u8] = signature.as_bytes();
-        if sig_bytes.len() != DIGEST_HEX_CHARS {
-            return Err(WebhookError::SignatureMismatch);
-        }
-        let expected: [u8; DIGEST_HEX_CHARS] =
-            Self::compute_signature_hex_buf(timestamp, payload, secret)?;
-        if Self::constant_time_eq(&expected, sig_bytes) {
+        let sig_bytes: &[u8; DIGEST_HEX_CHARS] = match signature.as_bytes().try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => return Err(WebhookError::SignatureMismatch),
+        };
+        let matched: bool = WEBHOOK_HMAC_CACHE.with(|cell: &UnsafeCell<WebhookHmacCache>| {
+            // SAFETY: `WEBHOOK_HMAC_CACHE` is thread-local and never re-entrantly borrowed.
+            let cache: &mut WebhookHmacCache = unsafe { &mut *cell.get() };
+            let (inner, outer, ts_prefix): (&[u32; 8], &[u32; 8], &[u8]) =
+                cache.get_or_prepare(secret.as_bytes(), timestamp);
+            hmac_sha256_two_parts_verify(inner, outer, ts_prefix, payload.as_bytes(), sig_bytes)
+        });
+        if matched {
             return Ok(());
         }
         Err(WebhookError::SignatureMismatch)
@@ -333,18 +392,56 @@ impl WebhookEvent {
     /// # Returns
     ///
     /// - `Result<(i64, &'a str), WebhookError>` - Parsed timestamp and borrowed signature slice.
-    #[inline]
+    #[inline(always)]
     fn parse_signature_header_ref<'a>(header: &'a str) -> Result<(i64, &'a str), WebhookError> {
+        let bytes: &[u8] = header.as_bytes();
+        let len: usize = bytes.len();
         let mut timestamp: Option<i64> = None;
         let mut signature: Option<&'a str> = None;
-        for entry in header.split(TIMESTAMP_SEPARATOR) {
-            let Some((key, value)) = entry.split_once(KEY_VALUE_SEPARATOR) else {
-                continue;
-            };
-            if key == TIMESTAMP_FIELD {
-                timestamp = parse_i64_ascii(value.as_bytes());
-            } else if key == SIGNATURE_SCHEME {
-                signature = Some(value);
+        let mut idx: usize = 0;
+        while idx < len {
+            let b0: u8 = bytes[idx];
+            if b0 == TIMESTAMP_KEY_BYTE
+                && idx + 1 < len
+                && bytes[idx + 1] == KEY_VALUE_SEPARATOR_BYTE
+            {
+                let val_start: usize = idx + 2;
+                let mut cur: usize = val_start;
+                let mut acc: u64 = 0;
+                let mut fast_ok: bool = true;
+                while cur < len {
+                    let b: u8 = bytes[cur];
+                    if b == TIMESTAMP_SEPARATOR_BYTE {
+                        break;
+                    }
+                    let d: u8 = b.wrapping_sub(ASCII_ZERO);
+                    if d > 9 {
+                        fast_ok = false;
+                        cur = find_comma(bytes, cur + 1);
+                        break;
+                    }
+                    acc = acc.wrapping_mul(10).wrapping_add(u64::from(d));
+                    cur += 1;
+                }
+                let digits_len: usize = cur - val_start;
+                if fast_ok && digits_len > 0 && digits_len <= 18 {
+                    timestamp = Some(acc as i64);
+                } else {
+                    timestamp = parse_i64_ascii(&bytes[val_start..cur]);
+                }
+                idx = cur + 1;
+            } else if b0 == SCHEME_KEY_V_BYTE
+                && idx + 2 < len
+                && bytes[idx + 1] == SCHEME_KEY_ONE_BYTE
+                && bytes[idx + 2] == KEY_VALUE_SEPARATOR_BYTE
+            {
+                let val_start: usize = idx + 3;
+                let end: usize = find_comma(bytes, val_start);
+                signature = Some(&header[val_start..end]);
+                idx = end + 1;
+            } else {
+                let end: usize = find_comma(bytes, idx);
+                idx = end + 1;
             }
         }
         let resolved_timestamp: i64 = match timestamp {
@@ -437,41 +534,5 @@ impl WebhookEvent {
             timestamp,
             String::from(signature),
         ))
-    }
-
-    /// Compare two byte slices without leaking their contents through
-    /// timing.
-    ///
-    /// A webhook digest is attacker-supplied, so an early-exit
-    /// comparison would leak how many leading bytes matched.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - the digest this crate computed.
-    /// - `&[u8]` - the digest the caller supplied.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when the two slices are equal.
-    #[inline(always)]
-    fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-        if left.len() != right.len() {
-            return false;
-        }
-        let (l_chunks, l_rem): (&[[u8; 8]], &[u8]) = left.as_chunks::<8>();
-        let (r_chunks, r_rem): (&[[u8; 8]], &[u8]) = right.as_chunks::<8>();
-        let mut diff_word: u64 = 0;
-        let mut idx: usize = 0;
-        while idx < l_chunks.len() {
-            diff_word |= u64::from_ne_bytes(l_chunks[idx]) ^ u64::from_ne_bytes(r_chunks[idx]);
-            idx += 1;
-        }
-        let mut rem_diff: u8 = 0;
-        let mut r_idx: usize = 0;
-        while r_idx < l_rem.len() {
-            rem_diff |= l_rem[r_idx] ^ r_rem[r_idx];
-            r_idx += 1;
-        }
-        black_box(diff_word | u64::from(rem_diff)) == 0
     }
 }

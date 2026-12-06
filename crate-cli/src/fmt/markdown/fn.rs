@@ -1,5 +1,541 @@
 use super::*;
 
+/// Appends `count` ASCII `-` characters to `out` in bulk chunks.
+///
+/// # Arguments
+///
+/// - `&mut String` - Destination Markdown buffer.
+/// - `usize` - Number of dashes to append.
+#[inline(always)]
+fn push_dashes(out: &mut String, count: usize) {
+    let mut remaining: usize = count;
+    while remaining >= MD_DASHES_CHUNK.len() {
+        out.push_str(MD_DASHES_CHUNK);
+        remaining -= MD_DASHES_CHUNK.len();
+    }
+    if remaining > 0 {
+        out.push_str(&MD_DASHES_CHUNK[..remaining]);
+    }
+}
+
+/// Returns `true` when `text` is clean single-line plain ASCII with no Markdown inline syntax or double spaces.
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed candidate text slice.
+///
+/// # Returns
+///
+/// - `bool` - Whether Prettier leaves this text completely unmodified.
+#[inline]
+fn is_fast_md_plain_text(text: &str) -> bool {
+    let bytes: &[u8] = text.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut prev_space: bool = false;
+    let mut prev_colon: bool = false;
+    for &b in bytes {
+        if b == MD_BYTE_SPACE {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+            prev_colon = false;
+            continue;
+        }
+        if prev_colon && b == MD_BYTE_SLASH {
+            return false;
+        }
+        let allowed: bool = b.is_ascii_alphanumeric()
+            || b == MD_BYTE_DOT
+            || b == MD_BYTE_DASH
+            || b == MD_BYTE_COLON
+            || b == MD_BYTE_SLASH
+            || b == MD_BYTE_LPAREN
+            || b == MD_BYTE_RPAREN
+            || b == MD_BYTE_BANG
+            || b == MD_BYTE_PLUS
+            || b == b','
+            || b == b';'
+            || b == b'?'
+            || b == b'=';
+        if !allowed {
+            return false;
+        }
+        prev_colon = b == MD_BYTE_COLON;
+        prev_space = false;
+    }
+    true
+}
+
+/// Parses a clean GFM pipe-table row `| c1 | c2 |` into trimmed plain-ASCII cell slices.
+///
+/// # Arguments
+///
+/// - `&'a str` - Raw table line without trailing CR/LF.
+/// - `&mut [&'a str; MD_FAST_TABLE_MAX_COLS]` - Destination cell slice array.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Column count on success, or `None` if malformed or unsupported.
+#[inline]
+fn parse_fast_md_table_row<'a>(
+    line: &'a str,
+    cells: &mut [&'a str; MD_FAST_TABLE_MAX_COLS],
+) -> Option<usize> {
+    let bytes: &[u8] = line.as_bytes();
+    if bytes.len() < 3 || bytes[bytes.len() - 1] != MD_BYTE_PIPE {
+        return None;
+    }
+    let mut col: usize = 0;
+    let mut start: usize = 1;
+    let end_limit: usize = bytes.len() - 1;
+    let mut i: usize = 1;
+    while i <= end_limit {
+        if i == end_limit || bytes[i] == MD_BYTE_PIPE {
+            if col >= MD_FAST_TABLE_MAX_COLS {
+                return None;
+            }
+            let cell: &'a str = line[start..i].trim_matches(TEXT_SPACE);
+            if !cell.is_empty() && !is_fast_md_plain_text(cell) {
+                return None;
+            }
+            cells[col] = cell;
+            col += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Some(col)
+}
+
+/// Parses a GFM table delimiter row `|---|---:|` and verifies it matches `expected_cols`.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate delimiter line without trailing CR/LF.
+/// - `usize` - Expected column count from the header row.
+/// - `&mut [FastMdTableAlign; MD_FAST_TABLE_MAX_COLS]` - Destination column alignments.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the row is a valid GFM alignment delimiter row.
+#[inline]
+fn parse_fast_md_table_delim(
+    line: &str,
+    expected_cols: usize,
+    aligns: &mut [FastMdTableAlign; MD_FAST_TABLE_MAX_COLS],
+) -> bool {
+    let bytes: &[u8] = line.as_bytes();
+    if bytes.len() < 3 || bytes[0] != MD_BYTE_PIPE || bytes[bytes.len() - 1] != MD_BYTE_PIPE {
+        return false;
+    }
+    let mut col: usize = 0;
+    let mut start: usize = 1;
+    let end_limit: usize = bytes.len() - 1;
+    let mut i: usize = 1;
+    while i <= end_limit {
+        if i == end_limit || bytes[i] == MD_BYTE_PIPE {
+            if col >= expected_cols {
+                return false;
+            }
+            let cell: &[u8] = line[start..i].trim_matches(TEXT_SPACE).as_bytes();
+            if cell.is_empty() {
+                return false;
+            }
+            let left_colon: bool = cell[0] == MD_BYTE_COLON;
+            let right_colon: bool = cell[cell.len() - 1] == MD_BYTE_COLON;
+            let dash_start: usize = usize::from(left_colon);
+            let dash_end: usize = cell.len().saturating_sub(usize::from(right_colon));
+            if dash_end <= dash_start {
+                return false;
+            }
+            for &b in &cell[dash_start..dash_end] {
+                if b != MD_BYTE_DASH {
+                    return false;
+                }
+            }
+            aligns[col] = match (left_colon, right_colon) {
+                (true, true) => FastMdTableAlign::Center,
+                (true, false) => FastMdTableAlign::Left,
+                (false, true) => FastMdTableAlign::Right,
+                (false, false) => FastMdTableAlign::None,
+            };
+            col += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    col == expected_cols
+}
+
+/// Writes one aligned GFM table row into `out`.
+///
+/// # Arguments
+///
+/// - `&[&str]` - Trimmed ASCII cells for this row.
+/// - `&[usize]` - Column display widths.
+/// - `&[FastMdTableAlign]` - Column alignments.
+/// - `&mut String` - Destination formatted buffer.
+#[inline]
+fn write_fast_md_table_row(
+    cells: &[&str],
+    widths: &[usize],
+    aligns: &[FastMdTableAlign],
+    out: &mut String,
+) {
+    out.push_str(MD_TABLE_CELL_OPEN);
+    for col in 0..cells.len() {
+        if col > 0 {
+            out.push_str(MD_TABLE_CELL_SEP);
+        }
+        let cell: &str = cells[col];
+        let pad: usize = widths[col] - cell.len();
+        match aligns[col] {
+            FastMdTableAlign::None | FastMdTableAlign::Left => {
+                out.push_str(cell);
+                push_spaces(out, pad);
+            }
+            FastMdTableAlign::Right => {
+                push_spaces(out, pad);
+                out.push_str(cell);
+            }
+            FastMdTableAlign::Center => {
+                let left_pad: usize = pad >> 1;
+                let right_pad: usize = pad - left_pad;
+                push_spaces(out, left_pad);
+                out.push_str(cell);
+                push_spaces(out, right_pad);
+            }
+        }
+    }
+    out.push_str(MD_TABLE_ROW_CLOSE);
+}
+
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean top-level ASCII Markdown composed of ATX headings, tight lists, ASCII GFM tables, and fenced code blocks.
+///
+/// # Arguments
+///
+/// - `&str` - Raw Markdown source text.
+///
+/// # Returns
+///
+/// - `Option<String>` - Formatted Markdown on fast-path hit, or `None` to fall back to `tidy::markdown`.
+fn try_format_markdown_fast(input: &str) -> Option<String> {
+    let bytes: &[u8] = input.as_bytes();
+    let total_len: usize = bytes.len();
+    if total_len == 0 {
+        return None;
+    }
+    let mut out: String = String::with_capacity(total_len + (total_len >> 1) + 32);
+    let mut prev_block: FastMdBlockKind = FastMdBlockKind::None;
+    let mut saw_blank: bool = false;
+    let mut prev_ul_indent: usize = 0;
+    let mut expected_ol_num: usize = 1;
+    let mut cursor: usize = 0;
+    while cursor < total_len {
+        let line_start: usize = cursor;
+        while cursor < total_len && bytes[cursor] != MD_BYTE_LF {
+            cursor += 1;
+        }
+        let mut line_end: usize = cursor;
+        if cursor < total_len {
+            cursor += 1;
+        }
+        if line_end > line_start && bytes[line_end - 1] == MD_BYTE_CR {
+            line_end -= 1;
+        }
+        let raw_line: &str = &input[line_start..line_end];
+        let raw_bytes: &[u8] = &bytes[line_start..line_end];
+        let trimmed_all: &str = raw_line.trim_matches(TEXT_SPACE);
+        if trimmed_all.is_empty() {
+            saw_blank = true;
+            continue;
+        }
+        if !raw_line.is_ascii() {
+            return None;
+        }
+        let first: u8 = raw_bytes[0];
+        if first == MD_BYTE_HASH {
+            let mut level: usize = 0;
+            while level < raw_bytes.len() && raw_bytes[level] == MD_BYTE_HASH {
+                level += 1;
+            }
+            if level > MD_MAX_HEADING_LEVEL
+                || level >= raw_bytes.len()
+                || raw_bytes[level] != MD_BYTE_SPACE
+            {
+                return None;
+            }
+            let heading_text: &str = raw_line[(level + 1)..].trim_matches(TEXT_SPACE);
+            if heading_text.is_empty()
+                || heading_text.as_bytes()[heading_text.len() - 1] == MD_BYTE_HASH
+                || !is_fast_md_plain_text(heading_text)
+            {
+                return None;
+            }
+            if prev_block != FastMdBlockKind::None {
+                out.push(TEXT_LF);
+            }
+            out.push_str(&MD_HASHES_CHUNK[..level]);
+            out.push(TEXT_SPACE);
+            out.push_str(heading_text);
+            out.push(TEXT_LF);
+            prev_block = FastMdBlockKind::Heading;
+            saw_blank = false;
+            continue;
+        }
+        if let Some(after_fence) = raw_line.strip_prefix(MD_FENCE_BACKTICK) {
+            if raw_bytes.len() > 3 && raw_bytes[3] == MD_BYTE_BACKTICK {
+                return None;
+            }
+            let lang_raw: &str = after_fence.trim_matches(TEXT_SPACE);
+            let mut lang_buf: [u8; 16] = [0u8; 16];
+            let lang_lower: &str = if lang_raw.is_empty() {
+                ""
+            } else {
+                for &b in lang_raw.as_bytes() {
+                    if !(b.is_ascii_alphanumeric() || b == MD_BYTE_DASH) {
+                        return None;
+                    }
+                }
+                lowercase_embed_lang(lang_raw, &mut lang_buf)?
+            };
+            if MD_FAST_DELEGATE_LANGS.contains(&lang_lower) {
+                return None;
+            }
+            let body_start: usize = cursor;
+            let mut body_end: usize = cursor;
+            let mut found_close: bool = false;
+            while cursor < total_len {
+                let fl_start: usize = cursor;
+                while cursor < total_len && bytes[cursor] != MD_BYTE_LF {
+                    cursor += 1;
+                }
+                let mut fl_end: usize = cursor;
+                if cursor < total_len {
+                    cursor += 1;
+                }
+                if fl_end > fl_start && bytes[fl_end - 1] == MD_BYTE_CR {
+                    fl_end -= 1;
+                }
+                if &input[fl_start..fl_end] == MD_FENCE_BACKTICK {
+                    body_end = fl_start;
+                    found_close = true;
+                    break;
+                }
+            }
+            if !found_close || body_end <= body_start {
+                return None;
+            }
+            let body: &str = &input[body_start..body_end];
+            let formatted_body: Option<String> = match lang_lower {
+                MD_EMBED_JSON => Some(try_format_json_fast(body)?),
+                MD_EMBED_YAML_FULL | MD_EMBED_YML => Some(try_format_yaml_fast(body)?),
+                _ => None,
+            };
+            if prev_block != FastMdBlockKind::None {
+                out.push(TEXT_LF);
+            }
+            out.push_str(MD_FENCE_BACKTICK);
+            out.push_str(lang_raw);
+            out.push(TEXT_LF);
+            match formatted_body {
+                Some(fmt_str) => out.push_str(&fmt_str),
+                None => {
+                    if body.as_bytes().contains(&MD_BYTE_CR) {
+                        return None;
+                    }
+                    out.push_str(body);
+                }
+            }
+            out.push_str(MD_FENCE_BACKTICK);
+            out.push(TEXT_LF);
+            prev_block = FastMdBlockKind::CodeFence;
+            saw_blank = false;
+            continue;
+        }
+        if first == MD_BYTE_PIPE {
+            let mut rows: [[&str; MD_FAST_TABLE_MAX_COLS]; MD_FAST_TABLE_MAX_ROWS] =
+                [[""; MD_FAST_TABLE_MAX_COLS]; MD_FAST_TABLE_MAX_ROWS];
+            let cols: usize = parse_fast_md_table_row(raw_line, &mut rows[0])?;
+            let delim_start: usize = cursor;
+            if delim_start >= total_len {
+                return None;
+            }
+            while cursor < total_len && bytes[cursor] != MD_BYTE_LF {
+                cursor += 1;
+            }
+            let mut delim_end: usize = cursor;
+            if cursor < total_len {
+                cursor += 1;
+            }
+            if delim_end > delim_start && bytes[delim_end - 1] == MD_BYTE_CR {
+                delim_end -= 1;
+            }
+            let mut aligns: [FastMdTableAlign; MD_FAST_TABLE_MAX_COLS] =
+                [FastMdTableAlign::None; MD_FAST_TABLE_MAX_COLS];
+            if !parse_fast_md_table_delim(&input[delim_start..delim_end], cols, &mut aligns) {
+                return None;
+            }
+            let mut widths: [usize; MD_FAST_TABLE_MAX_COLS] =
+                [MD_FAST_TABLE_MIN_WIDTH; MD_FAST_TABLE_MAX_COLS];
+            for col in 0..cols {
+                widths[col] = widths[col].max(rows[0][col].len());
+            }
+            let mut row_count: usize = 1;
+            while cursor < total_len {
+                let row_start: usize = cursor;
+                let mut row_scan: usize = cursor;
+                while row_scan < total_len && bytes[row_scan] != MD_BYTE_LF {
+                    row_scan += 1;
+                }
+                let mut row_end: usize = row_scan;
+                if row_end > row_start && bytes[row_end - 1] == MD_BYTE_CR {
+                    row_end -= 1;
+                }
+                let row_str: &str = &input[row_start..row_end];
+                if row_str.is_empty() || row_str.as_bytes()[0] != MD_BYTE_PIPE {
+                    break;
+                }
+                if !row_str.is_ascii() || row_count >= MD_FAST_TABLE_MAX_ROWS {
+                    return None;
+                }
+                let row_cols: usize = parse_fast_md_table_row(row_str, &mut rows[row_count])?;
+                if row_cols != cols {
+                    return None;
+                }
+                for col in 0..cols {
+                    widths[col] = widths[col].max(rows[row_count][col].len());
+                }
+                row_count += 1;
+                cursor = if row_scan < total_len {
+                    row_scan + 1
+                } else {
+                    total_len
+                };
+            }
+            if row_count < 2 {
+                return None;
+            }
+            if prev_block != FastMdBlockKind::None {
+                out.push(TEXT_LF);
+            }
+            write_fast_md_table_row(&rows[0][..cols], &widths[..cols], &aligns[..cols], &mut out);
+            out.push_str(MD_TABLE_CELL_OPEN);
+            for col in 0..cols {
+                if col > 0 {
+                    out.push_str(MD_TABLE_CELL_SEP);
+                }
+                let w: usize = widths[col];
+                match aligns[col] {
+                    FastMdTableAlign::None => push_dashes(&mut out, w),
+                    FastMdTableAlign::Left => {
+                        out.push(':');
+                        push_dashes(&mut out, w - 1);
+                    }
+                    FastMdTableAlign::Right => {
+                        push_dashes(&mut out, w - 1);
+                        out.push(':');
+                    }
+                    FastMdTableAlign::Center => {
+                        out.push(':');
+                        push_dashes(&mut out, w - 2);
+                        out.push(':');
+                    }
+                }
+            }
+            out.push_str(MD_TABLE_ROW_CLOSE);
+            for row in rows.iter().take(row_count).skip(1) {
+                write_fast_md_table_row(&row[..cols], &widths[..cols], &aligns[..cols], &mut out);
+            }
+            prev_block = FastMdBlockKind::Table;
+            saw_blank = false;
+            continue;
+        }
+        let indent: usize = raw_bytes
+            .iter()
+            .take_while(|&&b: &&u8| b == MD_BYTE_SPACE)
+            .count();
+        let rest_bytes: &[u8] = &raw_bytes[indent..];
+        let rest_str: &str = &raw_line[indent..];
+        if rest_bytes.len() >= 3
+            && (rest_bytes[0] == MD_BYTE_STAR || rest_bytes[0] == MD_BYTE_DASH)
+            && rest_bytes[1] == MD_BYTE_SPACE
+        {
+            if (indent & 1) != 0 {
+                return None;
+            }
+            if prev_block == FastMdBlockKind::UnorderedList {
+                if saw_blank || indent > prev_ul_indent + PRETTIER_TAB_WIDTH {
+                    return None;
+                }
+            } else if indent != 0 {
+                return None;
+            }
+            let item: &str = rest_str[2..].trim_matches(TEXT_SPACE);
+            if !is_fast_md_plain_text(item) {
+                return None;
+            }
+            if prev_block != FastMdBlockKind::None && prev_block != FastMdBlockKind::UnorderedList {
+                out.push(TEXT_LF);
+            }
+            push_spaces(&mut out, indent);
+            out.push_str(MD_UNORDERED_PREFIX);
+            out.push_str(item);
+            out.push(TEXT_LF);
+            prev_block = FastMdBlockKind::UnorderedList;
+            prev_ul_indent = indent;
+            saw_blank = false;
+            continue;
+        }
+        if indent == 0 && first.is_ascii_digit() {
+            let mut d: usize = 0;
+            let mut num: usize = 0;
+            while d < raw_bytes.len() && d < 3 && raw_bytes[d].is_ascii_digit() {
+                num = num * 10 + (raw_bytes[d] - b'0') as usize;
+                d += 1;
+            }
+            if d + 2 <= raw_bytes.len()
+                && raw_bytes[d] == MD_BYTE_DOT
+                && raw_bytes[d + 1] == MD_BYTE_SPACE
+            {
+                let item: &str = raw_line[(d + 2)..].trim_matches(TEXT_SPACE);
+                if !is_fast_md_plain_text(item) {
+                    return None;
+                }
+                if prev_block == FastMdBlockKind::OrderedList {
+                    if saw_blank || num != expected_ol_num {
+                        return None;
+                    }
+                } else if num != 1 {
+                    return None;
+                } else {
+                    expected_ol_num = 1;
+                }
+                if prev_block != FastMdBlockKind::None && prev_block != FastMdBlockKind::OrderedList
+                {
+                    out.push(TEXT_LF);
+                }
+                out.push_str(&raw_line[..d]);
+                out.push_str(MD_ORDERED_SEP);
+                out.push_str(item);
+                out.push(TEXT_LF);
+                prev_block = FastMdBlockKind::OrderedList;
+                expected_ol_num += 1;
+                saw_blank = false;
+                continue;
+            }
+        }
+        return None;
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
 /// Formats Markdown (`.md` / `.markdown` / `.mdx`) matching VS Code `esbenp.prettier-vscode` (Prettier 3.7.4: `tabWidth: 2`, `singleQuote: true`, `semi: true`, `printWidth: 80`, `proseWrap: "preserve"`, `embeddedLanguageFormatting: "auto"`, LF).
 ///
 /// # Arguments
@@ -10,6 +546,9 @@ use super::*;
 ///
 /// - `String` - Formatted Markdown document matching Prettier 3.7.4.
 pub fn format_markdown(input: &str) -> String {
+    if let Some(fast) = try_format_markdown_fast(input) {
+        return fast;
+    }
     format_markdown_inner(input, PRETTIER_PRINT_WIDTH, 0)
 }
 
@@ -55,7 +594,7 @@ fn format_markdown_inner(input: &str, width: usize, depth: usize) -> String {
 fn lowercase_embed_lang<'a>(lang: &str, buf: &'a mut [u8; 16]) -> Option<&'a str> {
     let bytes: &[u8] = lang.as_bytes();
     let len: usize = bytes.len();
-    if len == 0 || len > buf.len() {
+    if len > buf.len() {
         return None;
     }
     for (dst, &src) in buf[..len].iter_mut().zip(bytes.iter()) {
@@ -104,9 +643,10 @@ fn format_markdown_embedded(code: Code<'_>, base_opts: &Options, depth: usize) -
     let lang: &str = lowercase_embed_lang(code.lang, &mut lang_buf)?;
     let default_width: bool = code.width == PRETTIER_PRINT_WIDTH;
     match lang {
-        MD_EMBED_YAML_FULL | "yml" => {
+        MD_EMBED_YAML_FULL | MD_EMBED_YML => {
             if default_width {
-                tidy::yaml::format(code.text, &base_opts.yaml).ok()
+                try_format_yaml_fast(code.text)
+                    .or_else(|| tidy::yaml::format(code.text, &base_opts.yaml).ok())
             } else {
                 let mut yaml_opts: tidy::yaml::Options = base_opts.yaml.clone();
                 yaml_opts.width = code.width;
@@ -115,7 +655,7 @@ fn format_markdown_embedded(code: Code<'_>, base_opts: &Options, depth: usize) -
         }
         MD_EMBED_JSON => {
             if default_width {
-                tidy::json::format(code.text, &VSCODE_JSON_OPTIONS).ok()
+                format_json(code.text).ok()
             } else {
                 let mut json_opts: tidy::json::Options = VSCODE_JSON_OPTIONS.clone();
                 json_opts.width = code.width;
@@ -278,6 +818,30 @@ fn format_markdown_embedded(code: Code<'_>, base_opts: &Options, depth: usize) -
     }
 }
 
+/// Checks in a single byte scan whether `input` contains either `***` or `___`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw Markdown text.
+///
+/// # Returns
+///
+/// - `bool` - `true` if a triple-star or triple-underscore run appears anywhere.
+#[inline]
+fn has_triple_emphasis_marker(input: &str) -> bool {
+    let bytes: &[u8] = input.as_bytes();
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    while i + 2 < len {
+        let b: u8 = bytes[i];
+        if (b == MD_BYTE_STAR || b == MD_BYTE_UNDER) && bytes[i + 1] == b && bytes[i + 2] == b {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Pre-pass rewriting triple emphasis (`***...***` and `___...___`) to `**_..._**` outside frontmatter, code blocks, thematic breaks, and inline code spans.
 ///
 /// Preserves explicit `_**...**_` spans verbatim so `tidy::markdown` matches Prettier 3.7.4 across all four bold-italic delimiter combinations.
@@ -290,7 +854,7 @@ fn format_markdown_embedded(code: Code<'_>, base_opts: &Options, depth: usize) -
 ///
 /// - `Cow<'_, str>` - Borrowed input when unchanged, or pre-normalized Markdown ready for `tidy::markdown`.
 fn normalize_markdown_triple_emphasis_prepass(input: &str) -> Cow<'_, str> {
-    if !input.contains(MD_TRIPLE_STAR) && !input.contains(MD_TRIPLE_UNDER) {
+    if !has_triple_emphasis_marker(input) {
         return Cow::Borrowed(input);
     }
     let has_trailing_lf: bool = input.ends_with(TEXT_LF);
@@ -664,7 +1228,7 @@ fn find_closing_triple_emphasis(line: &str, start: usize, delim: u8) -> Option<u
     let len: usize = bytes.len();
     let mut i: usize = start;
     while i + 2 < len {
-        if bytes[i] == b'\\' && i + 1 < len {
+        if bytes[i] == b'\\' {
             i += 2;
             continue;
         }
@@ -673,8 +1237,7 @@ fn find_closing_triple_emphasis(line: &str, start: usize, delim: u8) -> Option<u
             continue;
         }
         if bytes[i] == delim && bytes[i + 1] == delim && bytes[i + 2] == delim {
-            let prev_ok: bool =
-                i > start && bytes[i - 1] != delim && !bytes[i - 1].is_ascii_whitespace();
+            let prev_ok: bool = bytes[i - 1] != delim && !bytes[i - 1].is_ascii_whitespace();
             let next_not_delim: bool = i + 3 >= len || bytes[i + 3] != delim;
             let under_boundary_ok: bool = delim != MD_BYTE_UNDER
                 || i + 3 >= len
@@ -706,10 +1269,10 @@ fn has_adjacent_marker_lines(input: &str, marker: &str) -> bool {
     let mut pos: usize = 0;
     while let Some(rel) = input[pos..].find(marker) {
         let after_marker: usize = pos + rel + marker.len();
-        let Some(nl_rel) = input[after_marker..].find(TEXT_LF) else {
-            return false;
-        };
-        let next_start: usize = after_marker + nl_rel + 1;
+        let nl_rel: usize = input[after_marker..]
+            .find(TEXT_LF)
+            .unwrap_or(input.len() - after_marker);
+        let next_start: usize = (after_marker + nl_rel + 1).min(input.len());
         let next_end: usize = match input[next_start..].find(TEXT_LF) {
             Some(next_nl) => next_start + next_nl,
             None => input.len(),
@@ -745,12 +1308,7 @@ fn normalize_markdown_prettier_quirks(input: String) -> String {
     if !may_have_link_title && !may_have_empty_fence {
         return input;
     }
-    let has_trailing_lf: bool = input.ends_with(TEXT_LF);
-    let body: &str = if has_trailing_lf {
-        &input[..input.len() - 1]
-    } else {
-        input.as_str()
-    };
+    let body: &str = input.strip_suffix(TEXT_LF).unwrap_or(input.as_str());
     let mut out: Option<String> = None;
     let mut line_start: usize = 0;
     let mut active_fence: Option<(char, usize, usize)> = None;
@@ -860,19 +1418,10 @@ fn normalize_markdown_prettier_quirks(input: String) -> String {
                         && (is_thematic_break_line(stripped)
                             || is_atx_heading_or_dash_break(stripped));
                     if line.contains('"') {
-                        let step_def: Cow<'_, str> = normalize_link_def_title(line, stripped);
-                        match step_def {
-                            Cow::Borrowed(s) => {
-                                rewritten = normalize_inline_prettier_line(s);
-                            }
-                            Cow::Owned(s) => {
-                                let final_line: String = match normalize_inline_prettier_line(&s) {
-                                    Cow::Borrowed(_) => s,
-                                    Cow::Owned(inline_changed) => inline_changed,
-                                };
-                                rewritten = Cow::Owned(final_line);
-                            }
-                        }
+                        rewritten = match normalize_link_def_title(line, stripped) {
+                            Cow::Borrowed(s) => normalize_inline_prettier_line(s),
+                            Cow::Owned(s) => Cow::Owned(s),
+                        };
                     }
                 }
             }
@@ -894,9 +1443,7 @@ fn normalize_markdown_prettier_quirks(input: String) -> String {
     }
     match out {
         Some(mut buf) => {
-            if has_trailing_lf {
-                buf.push(TEXT_LF);
-            }
+            buf.push_str(&input[body.len()..]);
             buf
         }
         None => input,
@@ -960,9 +1507,6 @@ fn strip_blockquote_and_measure_indent(line: &str) -> (usize, usize, usize, &str
 fn parse_list_marker(stripped: &str) -> Option<(usize, &str)> {
     let bytes: &[u8] = stripped.as_bytes();
     let len: usize = bytes.len();
-    if len == 0 {
-        return None;
-    }
     let marker_len: usize =
         if bytes[0] == MD_BYTE_DASH || bytes[0] == MD_BYTE_STAR || bytes[0] == MD_BYTE_PLUS {
             1
@@ -972,10 +1516,7 @@ fn parse_list_marker(stripped: &str) -> Option<(usize, &str)> {
                 .take(9)
                 .take_while(|&&b: &&u8| b.is_ascii_digit())
                 .count();
-            if digits == 0
-                || digits >= len
-                || (bytes[digits] != MD_BYTE_DOT && bytes[digits] != MD_BYTE_RPAREN)
-            {
+            if digits >= len || (bytes[digits] != MD_BYTE_DOT && bytes[digits] != MD_BYTE_RPAREN) {
                 return None;
             }
             digits + 1
@@ -1019,9 +1560,6 @@ fn parse_list_marker(stripped: &str) -> Option<(usize, &str)> {
 #[inline(always)]
 fn is_atx_heading_or_dash_break(stripped: &str) -> bool {
     let bytes: &[u8] = stripped.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
     if bytes[0] == MD_BYTE_HASH {
         let hashes: usize = bytes
             .iter()
@@ -1121,7 +1659,7 @@ fn normalize_link_def_title<'a>(line: &'a str, trimmed: &str) -> Cow<'a, str> {
         }
         i += 1;
     }
-    if i + 1 >= len || bytes[i] != MD_BYTE_RBRACKET || bytes[i + 1] != MD_BYTE_COLON {
+    if i + 1 >= len || bytes[i + 1] != MD_BYTE_COLON {
         return Cow::Borrowed(line);
     }
     i += 2;
@@ -1170,7 +1708,7 @@ fn normalize_link_def_title<'a>(line: &'a str, trimmed: &str) -> Cow<'a, str> {
 ///
 /// - `Cow<'_, str>` - Borrowed line when unchanged, or normalized Markdown line.
 fn normalize_inline_prettier_line(line: &str) -> Cow<'_, str> {
-    if !line.contains("](") || !line.contains('"') {
+    if !line.contains("](") {
         return Cow::Borrowed(line);
     }
     let bytes: &[u8] = line.as_bytes();
@@ -1422,7 +1960,7 @@ fn convert_double_title_to_prettier(inner: &str) -> Option<(char, String, char)>
     let mut out: String = String::with_capacity(len);
     let mut i: usize = 0;
     while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
+        if bytes[i] == b'\\' {
             if bytes[i + 1] == MD_BYTE_DQUOTE {
                 out.push('"');
             } else {

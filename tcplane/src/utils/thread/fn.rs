@@ -10,8 +10,5 @@ use super::*;
 /// - `usize` - The number of available threads, or 1 if the value cannot be determined.
 #[inline(always)]
 pub fn get_thread_count() -> usize {
-    *THREAD_COUNT_CACHE.get_or_init(|| match available_parallelism() {
-        Ok(count) => count.get(),
-        Err(_) => 1,
-    })
+    *THREAD_COUNT_CACHE.get_or_init(|| available_parallelism().map_or(1, NonZeroUsize::get))
 }

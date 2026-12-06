@@ -1,0 +1,222 @@
+use super::*;
+
+/// Configuration controlling `cargo llvm-cov` execution, passthrough arguments, and optional metric gates.
+///
+/// Every metric threshold defaults to `None` so omitted metrics are reported without gating.
+#[derive(Clone, Data, Debug, PartialEq)]
+pub struct CoverageOptions {
+    /// Path to root or crate `Cargo.toml`.
+    pub(crate) manifest_path: String,
+    /// Optional minimum full line coverage percentage (`0.0..=100.0`).
+    #[get(type(copy))]
+    pub(crate) line_threshold: Option<f64>,
+    /// Optional minimum full branch coverage percentage (`0.0..=100.0`).
+    #[get(type(copy))]
+    pub(crate) branch_threshold: Option<f64>,
+    /// Optional minimum full region coverage percentage (`0.0..=100.0`).
+    #[get(type(copy))]
+    pub(crate) region_threshold: Option<f64>,
+    /// Optional minimum full function coverage percentage (`0.0..=100.0`).
+    #[get(type(copy))]
+    pub(crate) function_threshold: Option<f64>,
+    /// Optional minimum full instantiation coverage percentage (`0.0..=100.0`).
+    #[get(type(copy))]
+    pub(crate) instantiation_threshold: Option<f64>,
+    /// Optional minimum incremental line coverage percentage (`0.0..=100.0`).
+    #[get(type(copy))]
+    pub(crate) inc_line_threshold: Option<f64>,
+    /// Optional minimum incremental branch coverage percentage (`0.0..=100.0`).
+    #[get(type(copy))]
+    pub(crate) inc_branch_threshold: Option<f64>,
+    /// Optional minimum incremental region coverage percentage (`0.0..=100.0`).
+    #[get(type(copy))]
+    pub(crate) inc_region_threshold: Option<f64>,
+    /// Optional minimum incremental function coverage percentage (`0.0..=100.0`).
+    #[get(type(copy))]
+    pub(crate) inc_function_threshold: Option<f64>,
+    /// Git base reference used to compute incremental changed lines.
+    pub(crate) base_ref: String,
+    /// Optional rustup toolchain name (`None` auto-selects `nightly` when branch coverage is active).
+    pub(crate) toolchain: Option<String>,
+    /// Optional explicit directory forwarded to `cargo llvm-cov --target-dir`.
+    pub(crate) target_dir: Option<PathBuf>,
+    /// Optional `-p` / `--package` filters.
+    pub(crate) packages: Vec<String>,
+    /// Package names or relative directory prefixes excluded from workspace coverage.
+    pub(crate) excludes: Vec<String>,
+    /// Whether `--all-features` is passed to `cargo llvm-cov`.
+    #[get(type(copy))]
+    pub(crate) all_features: bool,
+    /// Whether `--no-clean` is passed to `cargo llvm-cov` to retain prior profile artifacts.
+    #[get(type(copy))]
+    pub(crate) keep_profraw: bool,
+    /// Whether `--branch` is explicitly requested even without branch threshold flags.
+    #[get(type(copy))]
+    pub(crate) branch: bool,
+    /// Optional limit on uncovered files printed in summary output (`None` prints on gate failure only).
+    #[get(type(copy))]
+    pub(crate) show_missed: Option<usize>,
+    /// Optional path where the structured JSON coverage report will be written.
+    pub(crate) json_out: Option<PathBuf>,
+    /// Optional path where raw `cargo llvm-cov --json` output will be saved.
+    pub(crate) raw_json_out: Option<PathBuf>,
+    /// Optional existing raw `cargo llvm-cov --json` file to evaluate without running Cargo.
+    pub(crate) input_json: Option<PathBuf>,
+    /// Extra flags forwarded directly to `cargo llvm-cov` before `--`.
+    pub(crate) cargo_args: Vec<String>,
+    /// Passthrough arguments forwarded after `--` to the test binaries.
+    pub(crate) test_args: Vec<String>,
+    /// Cargo executable path or name (`"cargo"` by default).
+    pub(crate) cargo_bin: String,
+    /// Git executable path or name (`"git"` by default).
+    pub(crate) git_bin: String,
+}
+
+/// Per-file line, branch, region, and function coverage metrics with missed coordinates.
+#[derive(Clone, Debug, Eq, Getter, PartialEq, Serialize)]
+pub struct FileCoverageStat {
+    /// Workspace-relative source file path.
+    pub(crate) path: String,
+    /// Covered executable line count.
+    #[get(type(copy))]
+    pub(crate) lines_covered: usize,
+    /// Total executable line count.
+    #[get(type(copy))]
+    pub(crate) lines_total: usize,
+    /// Covered branch outcome count.
+    #[get(type(copy))]
+    pub(crate) branches_covered: usize,
+    /// Total branch outcome count.
+    #[get(type(copy))]
+    pub(crate) branches_total: usize,
+    /// Covered code region count.
+    #[get(type(copy))]
+    pub(crate) regions_covered: usize,
+    /// Total code region count.
+    #[get(type(copy))]
+    pub(crate) regions_total: usize,
+    /// Covered function count.
+    #[get(type(copy))]
+    pub(crate) functions_covered: usize,
+    /// Total function count.
+    #[get(type(copy))]
+    pub(crate) functions_total: usize,
+    /// Sorted 1-based line numbers with zero executions.
+    pub(crate) missed_lines: Vec<usize>,
+    /// Missed branch tuples `[line, col, true_count, false_count]`.
+    pub(crate) missed_branches: Vec<[usize; 4]>,
+}
+
+/// Coverage counter summary storing covered count, total count, and computed percentage.
+#[derive(Clone, Copy, Debug, Getter, New, PartialEq, Serialize)]
+pub struct MetricCoverage {
+    /// Covered item count.
+    #[get(type(copy))]
+    pub(crate) covered: usize,
+    /// Total instrumented item count.
+    #[get(type(copy))]
+    pub(crate) total: usize,
+    /// Coverage percentage in `0.0..=100.0`.
+    #[get(type(copy))]
+    pub(crate) percent: f64,
+}
+
+/// Aggregated full and incremental multi-metric coverage report.
+#[derive(Clone, Debug, Getter, PartialEq, Serialize)]
+pub struct CoverageReport {
+    /// Full workspace line coverage metric.
+    #[get(type(copy))]
+    pub(crate) full_lines: MetricCoverage,
+    /// Full workspace branch coverage metric.
+    #[get(type(copy))]
+    pub(crate) full_branches: MetricCoverage,
+    /// Full workspace code region coverage metric.
+    #[get(type(copy))]
+    pub(crate) full_regions: MetricCoverage,
+    /// Full workspace deduplicated function coverage metric.
+    #[get(type(copy))]
+    pub(crate) full_functions: MetricCoverage,
+    /// Full workspace raw instantiation coverage metric.
+    #[get(type(copy))]
+    pub(crate) full_instantiations: MetricCoverage,
+    /// Incremental changed-line coverage metric.
+    #[get(type(copy))]
+    pub(crate) inc_lines: MetricCoverage,
+    /// Incremental changed-branch coverage metric.
+    #[get(type(copy))]
+    pub(crate) inc_branches: MetricCoverage,
+    /// Incremental changed-region coverage metric.
+    #[get(type(copy))]
+    pub(crate) inc_regions: MetricCoverage,
+    /// Incremental changed-function coverage metric.
+    #[get(type(copy))]
+    pub(crate) inc_functions: MetricCoverage,
+    /// List of failed metric threshold descriptions (empty when all requested gates passed).
+    pub(crate) failed_gates: Vec<String>,
+    /// Whether all explicitly configured coverage thresholds were satisfied.
+    #[get(type(copy))]
+    pub(crate) passed: bool,
+    /// Per-file breakdown sorted by path.
+    pub(crate) files: Vec<FileCoverageStat>,
+}
+
+/// Top-level `cargo llvm-cov --json` document.
+#[derive(Deserialize)]
+pub(crate) struct LlvmExportRoot {
+    /// Exported coverage data sets.
+    #[serde(default)]
+    pub(crate) data: Vec<LlvmExportData>,
+}
+
+/// Single coverage data entry in `cargo llvm-cov --json` output.
+#[derive(Deserialize)]
+pub(crate) struct LlvmExportData {
+    /// Per-file coverage entries.
+    #[serde(default)]
+    pub(crate) files: Vec<LlvmFileEntry>,
+    /// Per-function instantiation coverage entries.
+    #[serde(default)]
+    pub(crate) functions: Vec<LlvmFunctionEntry>,
+}
+
+/// Per-file coverage record in `cargo llvm-cov --json`.
+#[derive(Deserialize)]
+pub(crate) struct LlvmFileEntry {
+    /// Source file path recorded in debug/coverage mapping.
+    #[serde(default)]
+    pub(crate) filename: String,
+    /// Raw coverage segments `[line, col, count, has_count, is_entry, is_gap]`.
+    #[serde(default)]
+    pub(crate) segments: Vec<serde_json::Value>,
+    /// Raw branch regions `[l_start, c_start, l_end, c_end, true_cnt, false_cnt, ...]`.
+    #[serde(default)]
+    pub(crate) branches: Vec<serde_json::Value>,
+}
+
+/// Per-function instantiation record in `cargo llvm-cov --json`.
+#[derive(Deserialize)]
+pub(crate) struct LlvmFunctionEntry {
+    /// Execution count of the function entry block.
+    #[serde(default)]
+    pub(crate) count: usize,
+    /// Filenames referenced by region `file_id` indices (`filenames[0]` is primary file).
+    #[serde(default)]
+    pub(crate) filenames: Vec<String>,
+    /// Raw function regions `[l_start, c_start, l_end, c_end, count, file_id, expanded_file_id, kind]`.
+    #[serde(default)]
+    pub(crate) regions: Vec<serde_json::Value>,
+}
+
+/// Merged per-file coverage accumulators across all LLVM export entries and instantiations.
+pub(crate) struct MergedFileAccum {
+    /// Canonical filesystem path of the tracked source file.
+    pub(crate) resolved_file: PathBuf,
+    /// Maximum execution count observed for each executable 1-based line number.
+    pub(crate) lines: HashMap<usize, usize>,
+    /// Accumulated `(true_count, false_count)` totals keyed by branch coordinate span.
+    pub(crate) branches: HashMap<CoverageSpanKey, (usize, usize)>,
+    /// Maximum execution count keyed by code region coordinate span.
+    pub(crate) regions: HashMap<CoverageSpanKey, usize>,
+    /// Maximum entry execution count keyed by deduplicated function span.
+    pub(crate) functions: HashMap<CoverageSpanKey, usize>,
+}

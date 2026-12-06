@@ -104,6 +104,34 @@ impl Context {
         ))))
     }
 
+    /// Resets an unshared `Context` in place for the next datagram, reusing its allocation and request buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Incoming packet bytes to copy into the request buffer.
+    /// - `SocketAddr` - The client's socket address.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if the `Context` was uniquely owned and reset in place, `false` otherwise.
+    #[inline(always)]
+    pub(crate) fn reset_if_unique(&mut self, data: &[u8], client_addr: SocketAddr) -> bool {
+        let Self(arc_lock) = self;
+        if let Some(rw_lock) = Arc::get_mut(arc_lock) {
+            let inner: &mut ContextData = rw_lock.get_mut().unwrap_or_else(PoisonError::into_inner);
+            inner.aborted = false;
+            inner.request.clear();
+            inner.request.extend_from_slice(data);
+            inner.response.data.clear();
+            inner.client_addr = Some(client_addr);
+            if !inner.attributes.is_empty() {
+                inner.attributes.clear();
+            }
+            return true;
+        }
+        false
+    }
+
     /// Acquires a read lock on the inner context data.
     ///
     /// # Returns
@@ -111,11 +139,7 @@ impl Context {
     /// - `sync::RwLockReadGuard<'_, ContextData>` - The read guard for the inner context.
     #[inline(always)]
     fn read_sync(&self) -> sync::RwLockReadGuard<'_, ContextData> {
-        self.0
-            .read()
-            .unwrap_or_else(|err: PoisonError<sync::RwLockReadGuard<'_, ContextData>>| {
-                err.into_inner()
-            })
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Acquires a write lock on the inner context data.
@@ -125,9 +149,7 @@ impl Context {
     /// - `sync::RwLockWriteGuard<'_, ContextData>` - The write guard for the inner context.
     #[inline(always)]
     fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ContextData> {
-        self.0.write().unwrap_or_else(
-            |err: PoisonError<sync::RwLockWriteGuard<'_, ContextData>>| err.into_inner(),
-        )
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Checks if the context has been marked as aborted.
@@ -365,17 +387,19 @@ impl Context {
     where
         T: Into<Vec<u8>>,
     {
-        let (socket_opt, addr_opt): (Option<ArcRwLockUdpSocket>, Option<SocketAddr>) = {
-            let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
-            (ctx.get_socket(), ctx.get_client_addr())
-        };
-        let Some(socket_lock) = socket_opt else {
-            return Err(ResponseError::SocketNotAvailable);
-        };
-        let Some(addr) = addr_opt else {
-            return Err(ResponseError::AddressNotAvailable);
-        };
         let payload: Vec<u8> = data.into();
+        let (socket_lock, addr): (ArcRwLockUdpSocket, SocketAddr) = {
+            let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
+            let (Some(sock_ref), Some(addr)) = (ctx.socket.as_ref(), ctx.client_addr) else {
+                return Err(ResponseError::SocketNotAvailable);
+            };
+            if let Ok(guard) = sock_ref.get_socket().try_read()
+                && guard.try_send_to(&payload, addr).is_ok()
+            {
+                return Ok(());
+            }
+            (sock_ref.clone(), addr)
+        };
         let socket: RwLockReadGuard<'_, UdpSocket> = socket_lock.get_read_lock().await;
         socket
             .send_to(&payload, addr)

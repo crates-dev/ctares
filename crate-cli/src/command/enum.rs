@@ -11,6 +11,8 @@ pub enum CommandType {
     /// [workspace.package].version declared in the workspace root and the
     /// `[package].name` declared in each member crate.
     Sync,
+    /// Run unit test line and branch coverage gate
+    Coverage,
     /// Show help
     Help,
     /// Show version

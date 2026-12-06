@@ -397,9 +397,27 @@ impl GcraCell {
         }
         let increment: u64 = cost.wrapping_mul(config.get_emission_interval_ns());
         let max_used_before: u64 = burst_offset - increment;
+        let idle_tat: u64 = now_ns.saturating_add(increment);
         let mut current: u64 = tat_atomic.load(Ordering::Relaxed);
         loop {
-            let used_before: u64 = current.saturating_sub(now_ns);
+            if current <= now_ns {
+                match tat_atomic.compare_exchange_weak(
+                    current,
+                    idle_tat,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let remaining: u64 = config.div_interval(max_used_before);
+                        return RateLimitDecision::new(true, remaining, increment, 0, burst);
+                    }
+                    Err(observed) => {
+                        current = observed;
+                        continue;
+                    }
+                }
+            }
+            let used_before: u64 = current - now_ns;
             if used_before > max_used_before {
                 let remaining: u64 = config.div_interval(burst_offset.saturating_sub(used_before));
                 let retry_ns: u64 = used_before - max_used_before;

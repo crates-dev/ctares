@@ -59,6 +59,55 @@ fn test_ipv6_strict_and_invalid_inputs() {
         net.last_address(),
         Ipv6Addr::from_str("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff").unwrap()
     );
+    assert!(sub.overlaps(net));
+    let other_v6: Ipv6Cidr = Ipv6Cidr::parse("fe80::/10").unwrap();
+    assert!(!net.overlaps(other_v6));
+    assert_eq!(
+        Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 129),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(
+        Ipv6Cidr::new_strict(Ipv6Addr::UNSPECIFIED, 129),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(
+        Ipv6Cidr::new_strict(Ipv6Addr::from_str("2001:db8::1").unwrap(), 32),
+        Err(IpCidrError::NonCanonicalNetwork)
+    );
+    assert!(Ipv6Cidr::new_strict(Ipv6Addr::from_str("2001:db8::").unwrap(), 32).is_ok());
+    assert_eq!(
+        Ipv6Cidr::parse("g::/64"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv6Cidr::parse("2001:/64"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv6Cidr::parse("::ffff:192.0.2.1x/96"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv6Cidr::parse("2001x::/64"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv6Cidr::parse("2001:db8::/"),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(
+        Ipv6Cidr::parse("2001:db8::/1000"),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(
+        Ipv6Cidr::parse("2001:db8::/a"),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(
+        Ipv6Cidr::parse("2001:db8::/6a"),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(Ipv6Cidr::from_str("2001:db8::/32").unwrap(), net);
 }
 
 #[test]

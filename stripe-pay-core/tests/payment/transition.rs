@@ -79,3 +79,28 @@ fn card_details_reject_a_tail_that_is_not_four_digits() {
         CardDetails::new(CardBrand::Visa, String::from("4242424242424242"), 12, 2030);
     assert!(!card.has_four_digit_tail());
 }
+
+#[test]
+fn card_brand_variants_and_non_ascii_last4_paths_are_covered() {
+    let brands: [(CardBrand, &str); 8] = [
+        (CardBrand::Visa, "visa"),
+        (CardBrand::Mastercard, "mastercard"),
+        (CardBrand::Amex, "amex"),
+        (CardBrand::Discover, "discover"),
+        (CardBrand::Jcb, "jcb"),
+        (CardBrand::Diners, "diners"),
+        (CardBrand::Unionpay, "unionpay"),
+        (CardBrand::Other, "other"),
+    ];
+    for (brand, wire) in brands {
+        assert_eq!(brand.as_str(), wire);
+        assert_eq!(format!("{}", brand), wire);
+        assert_eq!(wire.parse::<CardBrand>().unwrap(), brand);
+    }
+    let four_byte_three_char: CardDetails =
+        CardDetails::new(CardBrand::Visa, String::from("éa1"), 12, 2030);
+    assert!(!four_byte_three_char.has_four_digit_tail());
+    let four_unicode_chars: CardDetails =
+        CardDetails::new(CardBrand::Visa, String::from("éééé"), 12, 2030);
+    assert!(four_unicode_chars.has_four_digit_tail());
+}

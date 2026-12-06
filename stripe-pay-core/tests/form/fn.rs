@@ -143,3 +143,60 @@ fn form_create_refund_includes_a_partial_amount() {
     );
     assert_eq!(body, "amount=500&charge=ch_1Def789&reason=fraudulent");
 }
+
+#[test]
+fn form_encoding_covers_long_inputs_heap_spill_traits_and_sorting() {
+    let long_plain: String = "a".repeat(100);
+    assert_eq!(FormField::percent_encode(&long_plain), long_plain);
+    let long_spaces: String = "a ".repeat(50);
+    assert_eq!(FormField::percent_encode(&long_spaces), "a+".repeat(50));
+    let long_reserved: String = "a=".repeat(50);
+    assert_eq!(FormField::percent_encode(&long_reserved), "a%3D".repeat(50));
+    assert!(FormField::is_unreserved(b'A'));
+    assert!(!FormField::is_unreserved(b' '));
+    assert_eq!(FormField::expand_key(12), "expand[12]");
+    assert_eq!(FormField::expand_key(1234), "expand[1234]");
+    assert_eq!(
+        FormParams::encode_create_payment_intent(Money::from_minor(-5, Currency::Usd), None),
+        "amount=-5&currency=USD"
+    );
+    assert_eq!(
+        FormParams::encode_create_payment_intent(Money::from_minor(42, Currency::Usd), None),
+        "amount=42&currency=USD"
+    );
+    let empty_default: FormParams = FormParams::default();
+    assert_eq!(empty_default, FormParams::new());
+    assert_eq!(empty_default.encode(), "");
+    assert!(format!("{:?}", empty_default).contains("FormParams"));
+    let sorted_pair: FormParams = FormParams::new()
+        .with(String::from("a"), String::from("1"))
+        .with(String::from("b"), String::from("2"));
+    assert_eq!(sorted_pair.encode(), "a=1&b=2");
+    assert_eq!(sorted_pair.clone(), sorted_pair);
+    let unsorted_triple: FormParams = FormParams::new()
+        .with(String::from("c"), String::from("3"))
+        .with(String::from("a"), String::from("1"))
+        .with(String::from("b"), String::from("2"));
+    assert_eq!(unsorted_triple.encode(), "a=1&b=2&c=3");
+    let mut spilled: FormParams = FormParams::new();
+    let mut i: usize = 0;
+    while i < 18 {
+        spilled.set(format!("k{i:02}"), format!("v{i}="));
+        i += 1;
+    }
+    spilled.set(String::from("k00"), String::from("updated"));
+    assert_eq!(spilled.len(), 18);
+    let spilled_clone: FormParams = spilled.clone();
+    assert_eq!(spilled_clone, spilled);
+    let slow_by_count: String = spilled.encode();
+    assert!(slow_by_count.starts_with("k00=updated&k01=v1%3D"));
+    let slow_by_len: String = FormParams::new()
+        .with(String::from("b"), "x=".repeat(120))
+        .with(String::from("a"), "y=".repeat(120))
+        .encode();
+    assert!(slow_by_len.starts_with("a=y%3D"));
+    let mb_key: String = "é".repeat(25);
+    let mb_val: String = "é".repeat(300);
+    let meta_params: FormParams = FormParams::new().with_metadata(mb_key, mb_val).unwrap();
+    assert_eq!(meta_params.len(), 1);
+}

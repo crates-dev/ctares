@@ -32,7 +32,7 @@ impl Display for CardBrand {
     /// # Returns
     ///
     /// A `Formatter` writing the brand as Stripe spells it.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
@@ -95,7 +95,7 @@ impl CardDetails {
     /// # Returns
     ///
     /// - `bool` - `true` when the value is four characters long.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn has_four_digit_tail(&self) -> bool {
         let tail: &str = self.get_last4();
         let bytes: &[u8] = tail.as_bytes();

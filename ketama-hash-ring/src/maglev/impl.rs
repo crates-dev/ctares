@@ -2,33 +2,24 @@ use super::*;
 
 /// Branchless Granlund-Montgomery remainder implementation for [`FastDivU64`].
 impl FastDivU64 {
-    /// Precomputes exact unsigned reciprocal parameters for `divisor >= 1`.
+    /// Precomputes exact unsigned reciprocal parameters for `divisor >= 2`.
     ///
     /// # Arguments
     ///
-    /// - `u64` - Positive divisor (`0` is clamped to `1`).
+    /// - `u64` - Prime divisor (`>= 3`).
     ///
     /// # Returns
     ///
     /// - `Self` - Precomputed exact divider.
     #[inline(always)]
     pub(crate) const fn new(divisor: u64) -> Self {
-        let d: u64 = if divisor == 0 { 1 } else { divisor };
-        if d == 1 {
-            return Self {
-                divisor: 1,
-                mul: 0,
-                sh1: 0,
-                sh2: 0,
-            };
-        }
-        let l: u32 = 64 - (d - 1).leading_zeros();
+        let l: u32 = 64 - (divisor - 1).leading_zeros();
         let sh1: u32 = 1;
         let sh2: u32 = l - 1;
-        let num: u128 = (1u128 << 64) * ((1u128 << l) - (d as u128));
-        let mul: u64 = ((num / (d as u128)) as u64) + 1;
+        let num: u128 = (1u128 << 64) * ((1u128 << l) - (divisor as u128));
+        let mul: u64 = ((num / (divisor as u128)) as u64) + 1;
         Self {
-            divisor: d,
+            divisor,
             mul,
             sh1,
             sh2,
@@ -181,6 +172,90 @@ impl<N> MaglevHash<N> {
         diff.wrapping_add(m & mask)
     }
 
+    /// Fills a compact Maglev preference table of prime size `m` using 4-way branchless probing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u32]` - Mutable per-node probe cursors.
+    /// - `&[[u32; 4]]` - Precomputed 1x..4x per-node probe strides modulo `m`.
+    /// - `usize` - Prime lookup table size `m`.
+    /// - `T` - Sentinel value indicating an unoccupied slot.
+    /// - `F` - Index encoder converting node index `usize` into `T`.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<T>` - Populated lookup table of length `m`.
+    #[inline(always)]
+    fn fill_entries<T, F>(
+        cursors: &mut [u32],
+        strides: &[[u32; 4]],
+        m: usize,
+        empty: T,
+        encode: F,
+    ) -> Vec<T>
+    where
+        T: Copy + PartialEq,
+        F: Fn(usize) -> T,
+    {
+        let n: usize = cursors.len();
+        let m_u32: u32 = m as u32;
+        let cur_ptr: *mut u32 = cursors.as_mut_ptr();
+        let stride_ptr: *const [u32; 4] = strides.as_ptr();
+        let mut entry: Vec<T> = vec![empty; m];
+        let entry_ptr: *mut T = entry.as_mut_ptr();
+        let mut filled: usize = 0;
+        while filled < m {
+            let mut i: usize = 0;
+            while i < n {
+                let cur_slot: &mut u32 = unsafe { &mut *cur_ptr.add(i) };
+                let [s1, s2, s3, s4]: [u32; 4] = unsafe { *stride_ptr.add(i) };
+                let mut c: u32 = *cur_slot;
+                let encoded: T = encode(i);
+                loop {
+                    let c1: u32 = Self::step_mod_u32(c, s1, m_u32);
+                    if unsafe { *entry_ptr.add(c as usize) } == empty {
+                        unsafe {
+                            *entry_ptr.add(c as usize) = encoded;
+                        }
+                        *cur_slot = c1;
+                        break;
+                    }
+                    let c2: u32 = Self::step_mod_u32(c, s2, m_u32);
+                    if unsafe { *entry_ptr.add(c1 as usize) } == empty {
+                        unsafe {
+                            *entry_ptr.add(c1 as usize) = encoded;
+                        }
+                        *cur_slot = c2;
+                        break;
+                    }
+                    let c3: u32 = Self::step_mod_u32(c, s3, m_u32);
+                    if unsafe { *entry_ptr.add(c2 as usize) } == empty {
+                        unsafe {
+                            *entry_ptr.add(c2 as usize) = encoded;
+                        }
+                        *cur_slot = c3;
+                        break;
+                    }
+                    let c4: u32 = Self::step_mod_u32(c, s4, m_u32);
+                    if unsafe { *entry_ptr.add(c3 as usize) } == empty {
+                        unsafe {
+                            *entry_ptr.add(c3 as usize) = encoded;
+                        }
+                        *cur_slot = c4;
+                        break;
+                    }
+                    c = c4;
+                }
+                filled += 1;
+                if filled == m {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        entry
+    }
+
     /// Populates the compact Maglev preference table of prime size `m` using 4-way parallel branchless probing.
     ///
     /// # Arguments
@@ -210,170 +285,30 @@ impl<N> MaglevHash<N> {
             cursors.push(offset);
             strides.push([s1, s2, s3, s4]);
         }
-        let cur_ptr: *mut u32 = cursors.as_mut_ptr();
-        let stride_ptr: *const [u32; 4] = strides.as_ptr();
         if n < usize::from(u8::MAX) {
-            let empty: u8 = u8::MAX;
-            let mut entry: Vec<u8> = vec![empty; m];
-            let entry_ptr: *mut u8 = entry.as_mut_ptr();
-            let mut filled: usize = 0;
-            while filled < m {
-                let mut i: usize = 0;
-                while i < n {
-                    let cur_slot: &mut u32 = unsafe { &mut *cur_ptr.add(i) };
-                    let [s1, s2, s3, s4]: [u32; 4] = unsafe { *stride_ptr.add(i) };
-                    let mut c: u32 = *cur_slot;
-                    loop {
-                        let c1: u32 = Self::step_mod_u32(c, s1, m_u32);
-                        if unsafe { *entry_ptr.add(c as usize) } == empty {
-                            unsafe {
-                                *entry_ptr.add(c as usize) = i as u8;
-                            }
-                            *cur_slot = c1;
-                            break;
-                        }
-                        let c2: u32 = Self::step_mod_u32(c, s2, m_u32);
-                        if unsafe { *entry_ptr.add(c1 as usize) } == empty {
-                            unsafe {
-                                *entry_ptr.add(c1 as usize) = i as u8;
-                            }
-                            *cur_slot = c2;
-                            break;
-                        }
-                        let c3: u32 = Self::step_mod_u32(c, s3, m_u32);
-                        if unsafe { *entry_ptr.add(c2 as usize) } == empty {
-                            unsafe {
-                                *entry_ptr.add(c2 as usize) = i as u8;
-                            }
-                            *cur_slot = c3;
-                            break;
-                        }
-                        let c4: u32 = Self::step_mod_u32(c, s4, m_u32);
-                        if unsafe { *entry_ptr.add(c3 as usize) } == empty {
-                            unsafe {
-                                *entry_ptr.add(c3 as usize) = i as u8;
-                            }
-                            *cur_slot = c4;
-                            break;
-                        }
-                        c = c4;
-                    }
-                    filled += 1;
-                    if filled == m {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            return MaglevTable::U8(entry);
+            return MaglevTable::U8(Self::fill_entries(
+                &mut cursors,
+                &strides,
+                m,
+                u8::MAX,
+                |i: usize| i as u8,
+            ));
         }
         if n < usize::from(u16::MAX) {
-            let empty: u16 = u16::MAX;
-            let mut entry: Vec<u16> = vec![empty; m];
-            let entry_ptr: *mut u16 = entry.as_mut_ptr();
-            let mut filled: usize = 0;
-            while filled < m {
-                let mut i: usize = 0;
-                while i < n {
-                    let cur_slot: &mut u32 = unsafe { &mut *cur_ptr.add(i) };
-                    let [s1, s2, s3, s4]: [u32; 4] = unsafe { *stride_ptr.add(i) };
-                    let mut c: u32 = *cur_slot;
-                    loop {
-                        let c1: u32 = Self::step_mod_u32(c, s1, m_u32);
-                        if unsafe { *entry_ptr.add(c as usize) } == empty {
-                            unsafe {
-                                *entry_ptr.add(c as usize) = i as u16;
-                            }
-                            *cur_slot = c1;
-                            break;
-                        }
-                        let c2: u32 = Self::step_mod_u32(c, s2, m_u32);
-                        if unsafe { *entry_ptr.add(c1 as usize) } == empty {
-                            unsafe {
-                                *entry_ptr.add(c1 as usize) = i as u16;
-                            }
-                            *cur_slot = c2;
-                            break;
-                        }
-                        let c3: u32 = Self::step_mod_u32(c, s3, m_u32);
-                        if unsafe { *entry_ptr.add(c2 as usize) } == empty {
-                            unsafe {
-                                *entry_ptr.add(c2 as usize) = i as u16;
-                            }
-                            *cur_slot = c3;
-                            break;
-                        }
-                        let c4: u32 = Self::step_mod_u32(c, s4, m_u32);
-                        if unsafe { *entry_ptr.add(c3 as usize) } == empty {
-                            unsafe {
-                                *entry_ptr.add(c3 as usize) = i as u16;
-                            }
-                            *cur_slot = c4;
-                            break;
-                        }
-                        c = c4;
-                    }
-                    filled += 1;
-                    if filled == m {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            return MaglevTable::U16(entry);
+            return MaglevTable::U16(Self::fill_entries(
+                &mut cursors,
+                &strides,
+                m,
+                u16::MAX,
+                |i: usize| i as u16,
+            ));
         }
-        let empty: u32 = u32::MAX;
-        let mut entry: Vec<u32> = vec![empty; m];
-        let entry_ptr: *mut u32 = entry.as_mut_ptr();
-        let mut filled: usize = 0;
-        while filled < m {
-            let mut i: usize = 0;
-            while i < n {
-                let cur_slot: &mut u32 = unsafe { &mut *cur_ptr.add(i) };
-                let [s1, s2, s3, s4]: [u32; 4] = unsafe { *stride_ptr.add(i) };
-                let mut c: u32 = *cur_slot;
-                loop {
-                    let c1: u32 = Self::step_mod_u32(c, s1, m_u32);
-                    if unsafe { *entry_ptr.add(c as usize) } == empty {
-                        unsafe {
-                            *entry_ptr.add(c as usize) = i as u32;
-                        }
-                        *cur_slot = c1;
-                        break;
-                    }
-                    let c2: u32 = Self::step_mod_u32(c, s2, m_u32);
-                    if unsafe { *entry_ptr.add(c1 as usize) } == empty {
-                        unsafe {
-                            *entry_ptr.add(c1 as usize) = i as u32;
-                        }
-                        *cur_slot = c2;
-                        break;
-                    }
-                    let c3: u32 = Self::step_mod_u32(c, s3, m_u32);
-                    if unsafe { *entry_ptr.add(c2 as usize) } == empty {
-                        unsafe {
-                            *entry_ptr.add(c2 as usize) = i as u32;
-                        }
-                        *cur_slot = c3;
-                        break;
-                    }
-                    let c4: u32 = Self::step_mod_u32(c, s4, m_u32);
-                    if unsafe { *entry_ptr.add(c3 as usize) } == empty {
-                        unsafe {
-                            *entry_ptr.add(c3 as usize) = i as u32;
-                        }
-                        *cur_slot = c4;
-                        break;
-                    }
-                    c = c4;
-                }
-                filled += 1;
-                if filled == m {
-                    break;
-                }
-                i += 1;
-            }
-        }
-        MaglevTable::U32(entry)
+        MaglevTable::U32(Self::fill_entries(
+            &mut cursors,
+            &strides,
+            m,
+            u32::MAX,
+            |i: usize| i as u32,
+        ))
     }
 }

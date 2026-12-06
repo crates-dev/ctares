@@ -4,7 +4,7 @@ use color_log::*;
 
 use std::{
     env::temp_dir,
-    fs::{read_dir, remove_dir_all},
+    fs::{create_dir_all, read_dir, remove_dir_all, write},
     io,
     path::PathBuf,
     process,

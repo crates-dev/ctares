@@ -74,6 +74,38 @@ impl ArcRwLockStream {
         self.0.write().await
     }
 
+    /// Converts a stream I/O error into a `ResponseError::WriteError`.
+    ///
+    /// # Arguments
+    ///
+    /// - `io::Error` - The underlying stream I/O error.
+    ///
+    /// # Returns
+    ///
+    /// - `ResponseError` - The mapped write error.
+    fn map_write_error(error: io::Error) -> ResponseError {
+        ResponseError::WriteError(error.to_string())
+    }
+
+    /// Attempts a synchronous non-blocking full write if the stream lock is uncontended.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Payload bytes to send.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Number of bytes written immediately, if lock and socket were ready.
+    #[inline(always)]
+    pub(crate) fn try_write_immediate(&self, bytes: &[u8]) -> Option<usize> {
+        if let Ok(guard) = self.0.try_write()
+            && let Ok(n) = guard.try_write(bytes)
+        {
+            return Some(n);
+        }
+        None
+    }
+
     /// Attempts to send data through the stream.
     ///
     /// # Arguments
@@ -87,11 +119,20 @@ impl ArcRwLockStream {
     where
         D: AsRef<[u8]>,
     {
+        let bytes: &[u8] = data.as_ref();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let offset: usize = match self.try_write_immediate(bytes) {
+            Some(written) if written >= bytes.len() => return Ok(()),
+            Some(written) => written,
+            None => 0,
+        };
         let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
         stream
-            .write_all(data.as_ref())
+            .write_all(&bytes[offset..])
             .await
-            .map_err(|error: io::Error| ResponseError::WriteError(error.to_string()))?;
+            .map_err(Self::map_write_error)?;
         Ok(())
     }
 
@@ -117,11 +158,11 @@ impl ArcRwLockStream {
     ///
     /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
     pub async fn try_flush(&self) -> Result<(), ResponseError> {
+        if self.0.try_write().is_ok() {
+            return Ok(());
+        }
         let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
-        stream
-            .flush()
-            .await
-            .map_err(|error: io::Error| ResponseError::FlushError(error.to_string()))?;
+        let _: io::Result<()> = stream.flush().await;
         Ok(())
     }
 
@@ -168,10 +209,7 @@ impl ArcRwLockStream {
     /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
     pub async fn try_shutdown(&self) -> Result<(), ResponseError> {
         let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
-        stream
-            .shutdown()
-            .await
-            .map_err(|error: io::Error| ResponseError::WriteError(error.to_string()))?;
+        stream.shutdown().await.map_err(Self::map_write_error)?;
         Ok(())
     }
 

@@ -11,7 +11,13 @@ mod generate;
 mod parse;
 mod visibility;
 
+#[cfg(test)]
+#[path = "../tests/internal/mod.rs"]
+mod internal;
+
 use {config::*, func::*, generate::*, parse::*, visibility::*};
+
+use std::{borrow::Cow, iter::Peekable, str::from_utf8_unchecked};
 
 use {
     proc_macro::TokenStream,
@@ -26,13 +32,6 @@ use {
         parse_macro_input, parse_quote,
         token::Paren,
     },
-};
-
-use std::{
-    borrow::Cow,
-    fmt::{self, Display, Formatter},
-    iter::Peekable,
-    str::{FromStr, from_utf8_unchecked},
 };
 
 /// A procedural macro that automatically generates getter methods for struct and enum fields.

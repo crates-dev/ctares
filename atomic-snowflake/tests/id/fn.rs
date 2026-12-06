@@ -99,3 +99,248 @@ fn test_uuidv7_rfc9562_and_codec() {
         IdError::InvalidUuidFormat
     );
 }
+
+#[test]
+fn test_error_display_and_snowflake_edge_codecs() {
+    let errors: [IdError; 6] = [
+        IdError::NodeIdOutOfRange,
+        IdError::InvalidUlidLength,
+        IdError::InvalidUlidCharacter,
+        IdError::UlidOverflow,
+        IdError::InvalidUuidFormat,
+        IdError::InvalidSnowflakeString,
+    ];
+    for err in errors {
+        assert!(!err.to_string().is_empty());
+    }
+    let composed: SnowflakeId = SnowflakeId::from_parts(123, 7, 45);
+    assert_eq!(composed.timestamp_offset_ms(), 123);
+    assert_eq!(
+        composed.timestamp_ms(DEFAULT_SNOWFLAKE_EPOCH_MS),
+        DEFAULT_SNOWFLAKE_EPOCH_MS + 123
+    );
+    assert_eq!(composed.node_id(), 7);
+    assert_eq!(composed.sequence(), 45);
+    let raw_u64: u64 = u64::from(composed);
+    assert_eq!(SnowflakeId::from(raw_u64), composed);
+    assert_eq!(SnowflakeId::from_u64(0).to_base62(), "0");
+    assert_eq!(SnowflakeId::from_u64(5).to_base62(), "5");
+    let two_digit: String = SnowflakeId::from_u64(100).to_base62();
+    assert_eq!(SnowflakeId::from_base62(&two_digit).unwrap().as_u64(), 100);
+    let max_b62: String = SnowflakeId::from_u64(u64::MAX).to_base62();
+    assert_eq!(max_b62.len(), 11);
+    assert_eq!(
+        SnowflakeId::from_base62(&max_b62).unwrap().as_u64(),
+        u64::MAX
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("123456789012").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("abc$def").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("lYGhA16ahy$").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("zzzzzzzzzzz").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    assert_eq!(
+        SnowflakeId::from_str("not-a-number").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    let generator: SnowflakeGenerator = SnowflakeGenerator::with_epoch(11, 5_000).unwrap();
+    assert_eq!(generator.get_epoch_ms(), 5_000);
+    assert_eq!(generator.get_node_id(), 11);
+    let mut prev: SnowflakeId = generator.next_id_at(5_000);
+    for _ in 0..4_096usize {
+        let next: SnowflakeId = generator.next_id_at(5_000);
+        assert!(next > prev);
+        prev = next;
+    }
+    let near_max_ts: u64 = 5_000 + ((1u64 << 41) - 1) - 10;
+    let hi_id: SnowflakeId = generator.next_id_at(near_max_ts);
+    assert_eq!(hi_id.timestamp_ms(5_000), near_max_ts);
+    let slow_gen: Arc<SnowflakeGenerator> = Arc::new(SnowflakeGenerator::new(19).unwrap());
+    let sf_ts: Arc<AtomicU64> = Arc::new(AtomicU64::new(DEFAULT_SNOWFLAKE_EPOCH_MS + 10_000));
+    let bar_sf: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut sf_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let g_ref: Arc<SnowflakeGenerator> = Arc::clone(&slow_gen);
+        let ts_ref: Arc<AtomicU64> = Arc::clone(&sf_ts);
+        let b_ref: Arc<Barrier> = Arc::clone(&bar_sf);
+        sf_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            for _ in 0..4_000usize {
+                let ts_val: u64 = ts_ref.fetch_add(1, Ordering::Relaxed);
+                let _: SnowflakeId = g_ref.next_id_at(ts_val);
+            }
+        }));
+    }
+    for handle in sf_handles {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn test_ulid_edge_codecs_rollover_and_multithreaded() {
+    let composed: Ulid = Ulid::from_parts(1_700_000_000_123, 0x1234_5678);
+    assert_eq!(composed.timestamp_ms(), 1_700_000_000_123);
+    assert_eq!(composed.random(), 0x1234_5678);
+    let stack_bytes: [u8; ULID_STR_LEN] = composed.encode_stack();
+    let text: String = composed.to_string();
+    assert_eq!(text.as_bytes(), &stack_bytes);
+    assert_eq!(Ulid::from_str(&text).unwrap(), composed);
+    assert_eq!(
+        Ulid::parse("$0000000000000000000000000").unwrap_err(),
+        IdError::InvalidUlidCharacter
+    );
+    assert_eq!(
+        Ulid::parse("0000000000000000000000000$").unwrap_err(),
+        IdError::InvalidUlidCharacter
+    );
+    let default_gen: UlidGenerator = UlidGenerator::default();
+    let live_u1: Ulid = default_gen.next_ulid();
+    let live_u2: Ulid = default_gen.next_ulid();
+    assert!(live_u2 > live_u1);
+    let ts: u64 = 1_700_000_000_000;
+    let owner_overflow_seed: u64 = (u64::MAX ^ ts).wrapping_sub(0x9e37_79b9_7f4a_7c15);
+    let owner_gen: UlidGenerator = UlidGenerator::with_seed(owner_overflow_seed);
+    let o1: Ulid = owner_gen.next_ulid_at(ts);
+    let o2: Ulid = owner_gen.next_ulid_at(ts);
+    assert!(o2 > o1);
+    assert_eq!(o2.as_u128() as u64, 0);
+    for _ in 0..24usize {
+        let race_gen: Arc<UlidGenerator> = Arc::new(UlidGenerator::with_seed(7));
+        let bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+        let mut handles: Vec<JoinHandle<Ulid>> = Vec::with_capacity(4);
+        for _ in 0..4usize {
+            let g_ref: Arc<UlidGenerator> = Arc::clone(&race_gen);
+            let b_ref: Arc<Barrier> = Arc::clone(&bar);
+            handles.push(thread::spawn(move || {
+                b_ref.wait();
+                g_ref.next_ulid_at(ts)
+            }));
+        }
+        for handle in handles {
+            let _: Ulid = handle.join().unwrap();
+        }
+    }
+    let shared_overflow_seed: u64 = (u64::MAX ^ ts) ^ 0x517c_c1b7_2722_0a95;
+    let shared_gen: Arc<UlidGenerator> = Arc::new(UlidGenerator::with_seed(shared_overflow_seed));
+    let _: Ulid = shared_gen.next_ulid_at(1);
+    let sg_ref: Arc<UlidGenerator> = Arc::clone(&shared_gen);
+    let h_roll: JoinHandle<()> = thread::spawn(move || {
+        let s1: Ulid = sg_ref.next_ulid_at(ts);
+        let s2: Ulid = sg_ref.next_ulid_at(ts);
+        let s3: Ulid = sg_ref.next_ulid_at(ts);
+        assert_eq!(s1.as_u128() as u64, u64::MAX);
+        assert_eq!(s2.as_u128() as u64, 0);
+        assert_eq!(s3.as_u128() as u64, 1);
+    });
+    h_roll.join().unwrap();
+    let contend_ulid: Arc<UlidGenerator> = Arc::new(UlidGenerator::with_seed(99));
+    let _: Ulid = contend_ulid.next_ulid_at(1);
+    let ulid_ts: Arc<AtomicU64> = Arc::new(AtomicU64::new(10_000));
+    let bar_ulid: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut ulid_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let g_ref: Arc<UlidGenerator> = Arc::clone(&contend_ulid);
+        let ts_ref: Arc<AtomicU64> = Arc::clone(&ulid_ts);
+        let b_ref: Arc<Barrier> = Arc::clone(&bar_ulid);
+        ulid_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            for _ in 0..4_000usize {
+                let ts_val: u64 = ts_ref.fetch_add(1, Ordering::Relaxed);
+                let _: Ulid = g_ref.next_ulid_at(ts_val);
+            }
+        }));
+    }
+    for handle in ulid_handles {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn test_uuidv7_edge_codecs_and_multithreaded() {
+    let default_gen: UuidV7Generator = UuidV7Generator::default();
+    let u1: UuidV7 = default_gen.next_uuid();
+    let u2: UuidV7 = default_gen.next_uuid();
+    assert!(u2 > u1);
+    let stack_bytes: [u8; UUID_STR_LEN] = u2.encode_stack();
+    let text: String = u2.to_string();
+    assert_eq!(text.as_bytes(), &stack_bytes);
+    assert_eq!(UuidV7::from_str(&text).unwrap(), u2);
+    assert_eq!(
+        UuidV7::parse("01234567_89ab-7cde-8f01-23456789abcd").unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    assert_eq!(
+        UuidV7::parse("01234567-89ab-7cde-8f01-23456789abcg").unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    assert_eq!(
+        UuidV7::parse("0123456789ab7cde8f0123456789abcg").unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    for _ in 0..24usize {
+        let race_gen: Arc<UuidV7Generator> = Arc::new(UuidV7Generator::with_seed(13));
+        let bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+        let mut handles: Vec<JoinHandle<UuidV7>> = Vec::with_capacity(4);
+        for _ in 0..4usize {
+            let g_ref: Arc<UuidV7Generator> = Arc::clone(&race_gen);
+            let b_ref: Arc<Barrier> = Arc::clone(&bar);
+            handles.push(thread::spawn(move || {
+                b_ref.wait();
+                g_ref.next_uuid_at(1_700_000_000_000)
+            }));
+        }
+        for handle in handles {
+            let _: UuidV7 = handle.join().unwrap();
+        }
+    }
+    let shared_gen: Arc<UuidV7Generator> = Arc::new(UuidV7Generator::with_seed(42));
+    let _: UuidV7 = shared_gen.next_uuid_at(1);
+    let sg_ref: Arc<UuidV7Generator> = Arc::clone(&shared_gen);
+    thread::spawn(move || {
+        let a: UuidV7 = sg_ref.next_uuid_at(1_000);
+        let b: UuidV7 = sg_ref.next_uuid_at(1_000);
+        assert!(b > a);
+        let max_ts48: u64 = (1u64 << 48) - 1;
+        let first_max: UuidV7 = sg_ref.next_uuid_at(max_ts48);
+        assert_eq!(first_max.timestamp_ms(), max_ts48);
+        for _ in 0..4_097usize {
+            let _: UuidV7 = sg_ref.next_uuid_at(max_ts48);
+        }
+    })
+    .join()
+    .unwrap();
+    let contend_gen: Arc<UuidV7Generator> = Arc::new(UuidV7Generator::with_seed(77));
+    let _: UuidV7 = contend_gen.next_uuid_at(1);
+    let uuid_ts: Arc<AtomicU64> = Arc::new(AtomicU64::new(10_000));
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let g_ref: Arc<UuidV7Generator> = Arc::clone(&contend_gen);
+        let ts_ref: Arc<AtomicU64> = Arc::clone(&uuid_ts);
+        let b_ref: Arc<Barrier> = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            b_ref.wait();
+            for _ in 0..4_000usize {
+                let ts_val: u64 = ts_ref.fetch_add(1, Ordering::Relaxed);
+                let _: UuidV7 = g_ref.next_uuid_at(ts_val);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}

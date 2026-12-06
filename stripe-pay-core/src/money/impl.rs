@@ -7,6 +7,7 @@ impl Currency {
     /// # Returns
     ///
     /// - `&'static str` - the three-letter uppercase currency code.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn code(&self) -> &'static str {
         match self {
             Currency::Usd => "USD",
@@ -14,6 +15,22 @@ impl Currency {
             Currency::Gbp => "GBP",
             Currency::Jpy => "JPY",
             Currency::Chf => "CHF",
+        }
+    }
+
+    /// Returns the 4-byte space-prefixed ISO 4217 suffix (`" USD"`, etc.) for fast display formatting.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static [u8; 4]` - Four-byte ASCII display suffix.
+    #[inline(always)]
+    pub(crate) const fn spaced_code(&self) -> &'static [u8; 4] {
+        match self {
+            Currency::Usd => SPACED_CODE_USD,
+            Currency::Eur => SPACED_CODE_EUR,
+            Currency::Gbp => SPACED_CODE_GBP,
+            Currency::Jpy => SPACED_CODE_JPY,
+            Currency::Chf => SPACED_CODE_CHF,
         }
     }
 
@@ -26,6 +43,7 @@ impl Currency {
     /// # Returns
     ///
     /// - `u32` - the exponent Stripe uses when serializing amounts.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn exponent(&self) -> u32 {
         match self {
             Currency::Usd | Currency::Eur | Currency::Gbp | Currency::Chf => {
@@ -40,6 +58,7 @@ impl Currency {
     /// # Returns
     ///
     /// - `u32` - `100` for two-decimal currencies and `1` for JPY.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn minor_units_divisor(&self) -> u32 {
         match self {
             Currency::Usd | Currency::Eur | Currency::Gbp | Currency::Chf => MINOR_UNITS_DIVISOR,
@@ -59,7 +78,7 @@ impl Display for Currency {
     /// # Returns
     ///
     /// A `Formatter` writing the uppercase currency code.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.code())
     }
@@ -79,7 +98,7 @@ impl FromStr for Currency {
     ///
     /// - `Result<Self, Self::Err>` - the parsed currency, or the
     ///   reason the code was not recognised.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let bytes: &[u8] = text.as_bytes();
         if bytes.len() == 3 {
@@ -110,6 +129,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - a zero-valued amount.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn zero(currency: Currency) -> Self {
         Self {
             amount: 0,
@@ -130,6 +150,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - the amount, unchanged.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn from_minor(amount: i64, currency: Currency) -> Self {
         Self { amount, currency }
     }
@@ -147,6 +168,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - the amount converted into minor units.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn from_major(amount: i64, currency: Currency) -> Self {
         let scale: i64 = currency.minor_units_divisor() as i64;
         Self {
@@ -160,6 +182,7 @@ impl Money {
     /// # Returns
     ///
     /// - `&'static str` - the three-letter uppercase currency code.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn currency_code(&self) -> &'static str {
         self.get_currency().code()
     }
@@ -170,6 +193,7 @@ impl Money {
     ///
     /// - `Decimal` - the minor-unit count rescaled by the currency's
     ///   exponent, so `200` USD reads back as `2.00`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn to_major(&self) -> Decimal {
         Decimal::new(self.get_amount(), self.get_currency().exponent())
     }
@@ -186,6 +210,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - the same minor-unit count under a new currency.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn with_currency(&self, currency: Currency) -> Self {
         Self {
             amount: self.get_amount(),
@@ -198,6 +223,7 @@ impl Money {
     /// # Returns
     ///
     /// - `bool` - `true` when the amount is below zero.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn is_negative(&self) -> bool {
         self.get_amount() < 0
     }
@@ -207,6 +233,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - the absolute value of the amount.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn abs(&self) -> Self {
         Self {
             amount: self.get_amount().abs(),
@@ -224,6 +251,7 @@ impl Money {
     ///
     /// - `Result<Self, StripeParseError>` - the sum, or an error when
     ///   the currencies differ or the addition overflows `i64`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn checked_add(&self, other: Self) -> Result<Self, StripeParseError> {
         if self.get_currency() != other.get_currency() {
             return Err(StripeParseError::CurrencyMismatch {
@@ -253,52 +281,65 @@ impl Display for Money {
     /// # Returns
     ///
     /// A `Formatter` writing the decimal amount and its currency code.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let amount: i64 = self.get_amount();
         let currency: Currency = self.get_currency();
-        let code_bytes: &[u8] = currency.code().as_bytes();
-        let mut buf: [u8; 32] = [0u8; 32];
-        let mut pos: usize = 32;
-        pos -= 3;
-        buf[pos] = code_bytes[0];
-        buf[pos + 1] = code_bytes[1];
-        buf[pos + 2] = code_bytes[2];
-        pos -= 1;
-        buf[pos] = SPACE;
-        let negative: bool = amount < 0;
-        let abs: u64 = amount.unsigned_abs();
-        let mut major: u64 = if currency.exponent() == DEFAULT_CURRENCY_EXPONENT {
-            let minor: usize = (abs % 100) as usize * 2;
-            pos -= 3;
-            buf[pos] = UNRESERVED_DOT;
-            buf[pos + 1] = DIGIT_PAIRS[minor];
-            buf[pos + 2] = DIGIT_PAIRS[minor + 1];
-            abs / 100
-        } else {
-            abs
+        let mut buf: [MaybeUninit<u8>; 32] = [MaybeUninit::uninit(); 32];
+        let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+        let mut pos: usize = 28;
+        // SAFETY: All writes stay strictly within `0..32`, and `pos..32` is valid ASCII.
+        let text: &str = unsafe {
+            copy_nonoverlapping(currency.spaced_code().as_ptr(), base.add(pos), 4);
+            let negative: bool = amount < 0;
+            let abs: u64 = amount.unsigned_abs();
+            let mut major: u64 = if currency.exponent() == DEFAULT_CURRENCY_EXPONENT {
+                let minor: usize = (abs % 100) as usize * 2;
+                pos -= 3;
+                *base.add(pos) = UNRESERVED_DOT;
+                copy_nonoverlapping(DIGIT_PAIRS.as_ptr().add(minor), base.add(pos + 1), 2);
+                abs / 100
+            } else {
+                abs
+            };
+            if major < 10_000 {
+                let mut m32: u32 = major as u32;
+                if m32 >= 100 {
+                    let rem: usize = (m32 % 100) as usize * 2;
+                    m32 /= 100;
+                    pos -= 2;
+                    copy_nonoverlapping(DIGIT_PAIRS.as_ptr().add(rem), base.add(pos), 2);
+                }
+                if m32 >= 10 {
+                    let rem: usize = (m32 as usize) * 2;
+                    pos -= 2;
+                    copy_nonoverlapping(DIGIT_PAIRS.as_ptr().add(rem), base.add(pos), 2);
+                } else {
+                    pos -= 1;
+                    *base.add(pos) = ASCII_ZERO_BYTE + m32 as u8;
+                }
+            } else {
+                while major >= 100 {
+                    let rem: usize = (major % 100) as usize * 2;
+                    major /= 100;
+                    pos -= 2;
+                    copy_nonoverlapping(DIGIT_PAIRS.as_ptr().add(rem), base.add(pos), 2);
+                }
+                if major >= 10 {
+                    let rem: usize = (major as usize) * 2;
+                    pos -= 2;
+                    copy_nonoverlapping(DIGIT_PAIRS.as_ptr().add(rem), base.add(pos), 2);
+                } else {
+                    pos -= 1;
+                    *base.add(pos) = ASCII_ZERO_BYTE + major as u8;
+                }
+            }
+            if negative {
+                pos -= 1;
+                *base.add(pos) = ASCII_MINUS_BYTE;
+            }
+            str::from_utf8_unchecked(slice::from_raw_parts(base.add(pos), 32 - pos))
         };
-        while major >= 100 {
-            let rem: usize = (major % 100) as usize * 2;
-            major /= 100;
-            pos -= 2;
-            buf[pos] = DIGIT_PAIRS[rem];
-            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
-        }
-        if major >= 10 {
-            let rem: usize = (major as usize) * 2;
-            pos -= 2;
-            buf[pos] = DIGIT_PAIRS[rem];
-            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
-        } else {
-            pos -= 1;
-            buf[pos] = ASCII_ZERO_BYTE + major as u8;
-        }
-        if negative {
-            pos -= 1;
-            buf[pos] = ASCII_MINUS_BYTE;
-        }
-        let text: &str = unsafe { str::from_utf8_unchecked(&buf[pos..]) };
         formatter.write_str(text)
     }
 }

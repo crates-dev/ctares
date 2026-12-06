@@ -9,6 +9,8 @@ pub struct FixedWindowConfig {
     pub(crate) window_ns: u64,
     /// Precomputed reciprocal divider for `window_ns`.
     pub(crate) window_div: FastDivU64,
+    /// Largest window index `w` for which `w * window_ns <= u64::MAX - window_ns` (division-free fast path).
+    pub(crate) max_direct_win: u64,
     /// Bit width reserved for the request counter (`1..=32`).
     pub(crate) count_bits: u32,
     /// Bitmask extracting the request counter from the packed state word.

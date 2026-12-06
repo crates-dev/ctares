@@ -9,13 +9,11 @@ use super::*;
 /// - `&mut Item` - Slot holding the value to replace.
 /// - `&str` - New string content.
 pub(crate) fn set_item_string_preserving_decor(slot: &mut Item, new_string: &str) {
-    let mut replacement: Item = value(new_string);
-    if let Some(old_value) = slot.as_value()
-        && let Some(new_value) = replacement.as_value_mut()
-    {
+    let mut new_value: toml_edit::Value = new_string.into();
+    if let Some(old_value) = slot.as_value() {
         *new_value.decor_mut() = old_value.decor().clone();
     }
-    *slot = replacement;
+    *slot = Item::Value(new_value);
 }
 
 /// Read the workspace root version from a manifest: prefer
@@ -45,36 +43,24 @@ fn read_root_version(doc: &DocumentMut) -> Option<String> {
         .map(|version: &str| version.to_string())
 }
 
-/// Resolve a member's own version: literal `[package].version`, or the
-/// shared workspace version when the member uses `version.workspace = true`.
+/// Resolve a member's own literal `[package].version` for heterogeneous virtual workspaces.
 ///
 /// # Arguments
 ///
 /// - `&DocumentMut` - Parsed member manifest.
-/// - `Option<&str>` - Shared workspace version, if any.
 ///
 /// # Returns
 ///
-/// - `Result<String, SyncError>` - The member's effective version.
-fn read_member_version(
-    member_doc: &DocumentMut,
-    workspace_version: Option<&str>,
-) -> Result<String, SyncError> {
+/// - `Result<String, SyncError>` - The member's literal version.
+fn read_member_version(member_doc: &DocumentMut) -> Result<String, SyncError> {
     let version_item: &Item = member_doc
         .get(TOML_PACKAGE)
         .and_then(|package: &Item| package.get(TOML_VERSION))
         .ok_or_else(|| SyncError::MemberNameMissing(CARGO_TOML.to_string()))?;
-    if let Some(version) = version_item.as_str() {
-        return Ok(version.to_string());
-    }
-    let inherits: bool = version_item
-        .get(TOML_WORKSPACE)
-        .and_then(|workspace_item: &Item| workspace_item.as_bool())
-        .unwrap_or(false);
-    if inherits && let Some(version) = workspace_version {
-        return Ok(version.to_string());
-    }
-    Err(SyncError::WorkspaceVersionMissing(CARGO_TOML.to_string()))
+    version_item
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| SyncError::WorkspaceVersionMissing(CARGO_TOML.to_string()))
 }
 
 /// Read `[workspace.members]` list from a workspace manifest.
@@ -160,18 +146,26 @@ fn index_workspace_dep_entries(doc: &DocumentMut) -> HashMap<String, (String, Op
 /// - `&mut dyn TableLike` - Mutable `[workspace.dependencies]` table.
 /// - `&str` - Dep LHS alias of the entry to update.
 /// - `&str` - Workspace version to write into the entry's `version` field.
-fn rewrite_entry_version(deps: &mut dyn TableLike, current_alias: &str, workspace_version: &str) {
-    let Some(entry) = deps.get_mut(current_alias) else {
-        return;
-    };
-    match entry.get_mut(TOML_VERSION) {
+///
+/// # Returns
+///
+/// - `Result<(), SyncError>` - `Ok(())` once updated, or `SyncError::ManifestParseError` if the entry is not a table.
+fn rewrite_entry_version(
+    deps: &mut dyn TableLike,
+    current_alias: &str,
+    workspace_version: &str,
+) -> Result<(), SyncError> {
+    let entry_table: &mut dyn TableLike = deps
+        .get_mut(current_alias)
+        .and_then(|entry: &mut Item| entry.as_table_like_mut())
+        .ok_or(SyncError::ManifestParseError)?;
+    match entry_table.get_mut(TOML_VERSION) {
         Some(version_slot) => set_item_string_preserving_decor(version_slot, workspace_version),
         None => {
-            if let Some(entry_table) = entry.as_table_like_mut() {
-                entry_table.insert(TOML_VERSION, value(workspace_version));
-            }
+            entry_table.insert(TOML_VERSION, value(workspace_version));
         }
     }
+    Ok(())
 }
 
 /// Align every local path entry under `[workspace.dependencies]` with the
@@ -240,7 +234,7 @@ pub async fn execute_sync(manifest_path: &str) -> Result<SyncReport, SyncError> 
         member_paths.push(".".to_string());
     }
     member_paths.extend(members.iter().cloned());
-    let base_dir: &Path = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir: &Path = path.parent().unwrap_or(Path::new("."));
     for member_path in &member_paths {
         let member_manifest_path: PathBuf = base_dir.join(member_path).join(CARGO_TOML);
         if !member_manifest_path.exists() {
@@ -258,7 +252,7 @@ pub async fn execute_sync(manifest_path: &str) -> Result<SyncReport, SyncError> 
         // entry to the member's own version.
         let target_version: String = match &workspace_version {
             Some(version) => version.clone(),
-            None => read_member_version(&member_doc, None)?,
+            None => read_member_version(&member_doc)?,
         };
         let (current_alias, existing_version): (String, Option<String>) =
             match dep_index.get(member_path.as_str()) {
@@ -283,11 +277,12 @@ pub async fn execute_sync(manifest_path: &str) -> Result<SyncReport, SyncError> 
             .and_then(|workspace: &mut Item| workspace.get_mut(TOML_DEPENDENCIES))
             .and_then(|deps_item: &mut Item| deps_item.as_table_like_mut())
             .ok_or(SyncError::ManifestParseError)?;
-        rewrite_entry_version(deps, &current_alias, &target_version);
+        rewrite_entry_version(deps, &current_alias, &target_version)?;
         if alias_needs_rename {
-            if let Some(entry) = deps.remove(&current_alias) {
-                deps.insert(&canonical_alias, entry);
-            }
+            let entry: Item = deps
+                .remove(&current_alias)
+                .ok_or(SyncError::ManifestParseError)?;
+            deps.insert(&canonical_alias, entry);
             log::info!(
                 "sync: {} renamed {} -> {}",
                 member_path,

@@ -17,10 +17,12 @@ use lombok_macros::*;
 
 use std::{
     borrow::Cow,
-    cell::{RefCell, RefMut},
+    cell::UnsafeCell,
     fmt::{self, Display},
     io::{self, StdoutLock, Write, stdout},
+    mem::MaybeUninit,
     ops::Deref,
-    slice::Iter,
+    ptr::copy_nonoverlapping,
+    slice::{Iter, from_raw_parts},
     str::{Lines, from_utf8_unchecked},
 };

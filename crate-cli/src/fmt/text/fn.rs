@@ -20,22 +20,18 @@ pub fn normalize_line_endings(input: &str) -> String {
     let mut idx: usize = first_cr;
     let len: usize = bytes.len();
     while idx < len {
-        if bytes[idx] == b'\r' {
-            out.push(TEXT_LF);
-            if idx + 1 < len && bytes[idx + 1] == b'\n' {
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-            let start: usize = idx;
-            while idx < len && bytes[idx] != b'\r' {
-                idx += 1;
-            }
-            if idx > start {
-                out.push_str(&input[start..idx]);
-            }
+        out.push(TEXT_LF);
+        if idx + 1 < len && bytes[idx + 1] == b'\n' {
+            idx += 2;
         } else {
             idx += 1;
+        }
+        let start: usize = idx;
+        while idx < len && bytes[idx] != b'\r' {
+            idx += 1;
+        }
+        if idx > start {
+            out.push_str(&input[start..idx]);
         }
     }
     out
@@ -167,13 +163,9 @@ pub fn str_display_width(text: &str) -> usize {
             idx += 1;
             continue;
         }
-        let rest: &str = &text[idx..];
-        if let Some(ch) = rest.chars().next() {
-            width += char_display_width(ch);
-            idx += ch.len_utf8();
-        } else {
-            break;
-        }
+        let ch: char = text[idx..].chars().next().unwrap_or('\0');
+        width += char_display_width(ch);
+        idx += ch.len_utf8();
     }
     width
 }

@@ -45,42 +45,29 @@ pub(crate) fn parse_new_visibility(input: &DeriveInput) -> Visibility {
             let mut iter: IntoIter = meta_list.tokens.clone().into_iter();
             while let Some(token) = iter.next() {
                 match token {
-                    TokenTree::Ident(ident) => {
-                        if let Some(parsed_visibility) = visibility_from_ident(&ident) {
-                            match parsed_visibility {
-                                Visibility::Public => {
-                                    if let Some(TokenTree::Group(group)) = iter.next() {
-                                        if group.delimiter() == Delimiter::Parenthesis {
-                                            let mut inner: IntoIter = group.stream().into_iter();
-                                            let vis_ident: Option<Ident> = match inner.next() {
-                                                Some(TokenTree::Ident(id))
-                                                    if inner.next().is_none() =>
-                                                {
-                                                    Some(id)
-                                                }
-                                                _ => None,
-                                            };
-                                            visibility = vis_ident
-                                                .as_ref()
-                                                .and_then(visibility_from_ident)
-                                                .expect(VISIBILITY_PARSE_FAILURE);
-                                        }
-                                    } else {
-                                        visibility = Visibility::Public;
+                    TokenTree::Ident(ident) => match visibility_from_ident(&ident) {
+                        Some(Visibility::Public) => {
+                            return if let Some(TokenTree::Group(group)) = iter.next()
+                                && group.delimiter() == Delimiter::Parenthesis
+                            {
+                                let mut inner: IntoIter = group.stream().into_iter();
+                                let vis_ident: Option<Ident> = match inner.next() {
+                                    Some(TokenTree::Ident(id)) if inner.next().is_none() => {
+                                        Some(id)
                                     }
-                                    break;
-                                }
-                                Visibility::Private => {
-                                    visibility = Visibility::Private;
-                                    break;
-                                }
-                                _ => {
-                                    visibility = parsed_visibility;
-                                    break;
-                                }
-                            }
+                                    _ => None,
+                                };
+                                vis_ident
+                                    .as_ref()
+                                    .and_then(visibility_from_ident)
+                                    .expect(VISIBILITY_PARSE_FAILURE)
+                            } else {
+                                Visibility::Public
+                            };
                         }
-                    }
+                        Some(other) => return other,
+                        None => {}
+                    },
                     TokenTree::Group(group) => {
                         for sub_token in group.stream().into_iter() {
                             if let TokenTree::Ident(ident) = sub_token {

@@ -300,11 +300,7 @@ impl<'a> CircuitGuard<'a> {
     /// - `CircuitDecision` - Admitted decision permit.
     #[inline(always)]
     pub(crate) fn new(breaker: &'a CircuitBreaker, decision: CircuitDecision) -> Self {
-        Self {
-            breaker,
-            decision,
-            completed: false,
-        }
+        Self { breaker, decision }
     }
 
     /// Returns a reference to the owning `CircuitBreaker`.
@@ -333,31 +329,6 @@ impl<'a> CircuitGuard<'a> {
     #[inline(always)]
     pub fn get_decision(&self) -> CircuitDecision {
         self.decision
-    }
-
-    /// Returns whether this guard has already been marked completed or cancelled.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The guard.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` if finalized.
-    #[inline(always)]
-    pub(crate) fn get_completed(&self) -> bool {
-        self.completed
-    }
-
-    /// Sets the guard completion flag.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The guard.
-    /// - `bool` - New completion state.
-    #[inline(always)]
-    pub(crate) fn set_completed(&mut self, value: bool) {
-        self.completed = value;
     }
 
     /// Marks the guarded call as successful and consumes the guard.
@@ -409,9 +380,6 @@ impl Drop for CircuitGuard<'_> {
     /// - `&Self` - The guard being dropped.
     #[inline(always)]
     fn drop(&mut self) {
-        if !self.get_completed() {
-            self.set_completed(true);
-            self.get_breaker().record_failure_for(self.get_decision());
-        }
+        self.get_breaker().record_failure_for(self.get_decision());
     }
 }

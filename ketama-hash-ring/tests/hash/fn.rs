@@ -65,3 +65,123 @@ fn test_maglev_table_balance_and_minimal_disruption() {
     }
     assert!(kept * 100 / stayed_eligible >= 90);
 }
+
+#[test]
+fn test_hash_bytes_all_length_classes_and_hash_key() {
+    let h0: u64 = hash_bytes(b"");
+    let h1: u64 = hash_bytes(b"a");
+    let h3: u64 = hash_bytes(b"abc");
+    let h4: u64 = hash_bytes(b"abcd");
+    let h8: u64 = hash_bytes(b"abcdefgh");
+    let h16: u64 = hash_bytes(b"0123456789abcdef");
+    let h24: u64 = hash_bytes(b"0123456789abcdef01234567");
+    let h32: u64 = hash_bytes(b"0123456789abcdef0123456789abcdef");
+    let h48: u64 = hash_bytes(b"0123456789abcdef0123456789abcdef0123456789abcdef");
+    let h80: u64 = hash_bytes(&[b'x'; 80]);
+    assert_ne!(h0, h1);
+    assert_ne!(h1, h3);
+    assert_ne!(h3, h4);
+    assert_ne!(h4, h8);
+    assert_ne!(h8, h16);
+    assert_ne!(h16, h24);
+    assert_ne!(h24, h32);
+    assert_ne!(h32, h48);
+    assert_ne!(h48, h80);
+    assert_eq!(hash_key("consistent-key"), hash_key("consistent-key"));
+    assert_ne!(hash_key(&1u64), hash_key(&2u64));
+}
+
+#[test]
+fn test_consistent_hash_ring_edge_and_large_bucket_paths() {
+    let mut ring: ConsistentHashRing<&str> = ConsistentHashRing::default();
+    assert!(ring.is_empty());
+    assert_eq!(ring.get(b"any"), None);
+    assert!(ring.get_replicas(b"any", 3).is_empty());
+    assert_eq!(ring.remove_node("missing"), None);
+    ring.add_node("only", "v1");
+    assert!(ring.get_replicas(b"any", 0).is_empty());
+    ring.add_weighted_node("only", "v1-updated", 1);
+    assert_eq!(ring.get(b"any"), Some(&"v1-updated"));
+    ring.add_weighted_node("only", "v1-reweighted", 2);
+    assert_eq!(ring.virtual_len(), DEFAULT_VIRTUAL_NODES * 2);
+    assert_eq!(ring.remove_node("only"), Some("v1-reweighted"));
+    assert!(ring.is_empty());
+    let mut tiny: ConsistentHashRing<usize> = ConsistentHashRing::new(1);
+    tiny.add_node("n0", 0);
+    tiny.add_node("n1", 1);
+    tiny.add_node("n2", 2);
+    for i in 0..64u32 {
+        let key: [u8; 4] = i.to_le_bytes();
+        assert!(tiny.get(&key).is_some());
+        let all: Vec<&usize> = tiny.get_replicas(&key, 3);
+        assert_eq!(all.len(), 3);
+        let two: Vec<&usize> = tiny.get_replicas(&key, 2);
+        assert_eq!(two.len(), 2);
+    }
+    let mut big_bucket: ConsistentHashRing<usize> = ConsistentHashRing::new(20_000);
+    big_bucket.add_node("dense", 7);
+    let mut max_point: u64 = 0;
+    for v in 0..20_000u64 {
+        let h: u64 = hash_bytes_seeded(b"dense", v + 1);
+        if h > max_point {
+            max_point = h;
+        }
+    }
+    let mut wrapped: bool = false;
+    for i in 0..200_000u32 {
+        let key: [u8; 4] = i.to_le_bytes();
+        let h: u64 = hash_bytes(&key);
+        if i < 512 {
+            assert_eq!(big_bucket.get(&key), Some(&7));
+        }
+        if h > max_point {
+            assert_eq!(big_bucket.get(&key), Some(&7));
+            wrapped = true;
+            break;
+        }
+    }
+    assert!(wrapped);
+    let mut many_single: ConsistentHashRing<usize> = ConsistentHashRing::new(1);
+    for i in 0..260usize {
+        many_single.add_node(format!("node-{i}"), i);
+    }
+    for i in 0..16u32 {
+        let key: [u8; 4] = i.to_le_bytes();
+        assert_eq!(many_single.get_replicas(&key, 260).len(), 260);
+        assert_eq!(many_single.get_replicas(&key, 5).len(), 5);
+    }
+    let mut many_dup: ConsistentHashRing<usize> = ConsistentHashRing::new(2);
+    for i in 0..260usize {
+        many_dup.add_node(format!("dup-{i}"), i);
+    }
+    assert_eq!(many_dup.get_replicas(b"replica-key", 260).len(), 260);
+}
+
+#[test]
+fn test_maglev_empty_primes_and_all_table_widths() {
+    let empty: MaglevHash<usize> = MaglevHash::new(Vec::new());
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.table_size(), DEFAULT_MAGLEV_TABLE_SIZE);
+    assert_eq!(empty.get(b"key"), None);
+    let p3: MaglevHash<usize> = MaglevHash::with_table_size(vec![("a".to_string(), 1)], 1);
+    assert_eq!(p3.table_size(), 3);
+    assert!(!p3.is_empty());
+    assert_eq!(p3.len(), 1);
+    let p11: MaglevHash<usize> = MaglevHash::with_table_size(vec![("a".to_string(), 1)], 8);
+    assert_eq!(p11.table_size(), 11);
+    let p29: MaglevHash<usize> = MaglevHash::with_table_size(vec![("a".to_string(), 1)], 25);
+    assert_eq!(p29.table_size(), 29);
+    let p53: MaglevHash<usize> = MaglevHash::with_table_size(vec![("a".to_string(), 1)], 49);
+    assert_eq!(p53.table_size(), 53);
+    let nodes_u16: Vec<(String, usize)> = (0..260usize)
+        .map(|i: usize| (format!("u16-{i}"), i))
+        .collect();
+    let mag_u16: MaglevHash<usize> = MaglevHash::with_table_size(nodes_u16, 521);
+    assert_eq!(mag_u16.len(), 260);
+    assert!(mag_u16.get(b"probe-u16").is_some());
+    let nodes_u32: Vec<(String, usize)> = vec![(String::new(), 42usize); 65_535];
+    let mag_u32: MaglevHash<usize> = MaglevHash::with_table_size(nodes_u32, 17);
+    assert_eq!(mag_u32.len(), 65_535);
+    assert_eq!(mag_u32.get(b"probe-u32"), Some(&42));
+}

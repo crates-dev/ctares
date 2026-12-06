@@ -16,9 +16,13 @@ pub use {clock::*, decision::*, error::*, fixed_window::*, gcra::*, keyed::*, to
 
 pub(crate) use hasher::*;
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::asm;
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+use std::cell::Cell;
 use std::{
     borrow::Borrow,
-    cell::{Cell, UnsafeCell},
+    cell::UnsafeCell,
     error::Error,
     fmt,
     hash::{BuildHasher, Hash, Hasher},

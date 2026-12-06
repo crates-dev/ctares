@@ -1,6 +1,50 @@
 use super::*;
 
-/// Computes a fast 64-bit hash of a byte slice with a seed using FNV-1a + SplitMix64 finalization.
+/// Computes a 128-bit folded multiplication mix (`(a * b) ^ ((a * b) >> 64)`).
+///
+/// # Arguments
+///
+/// - `u64` - First 64-bit word.
+/// - `u64` - Second 64-bit word.
+///
+/// # Returns
+///
+/// - `u64` - Folded 64-bit mixed output.
+#[inline(always)]
+fn wymix(a: u64, b: u64) -> u64 {
+    let prod: u128 = (a as u128).wrapping_mul(b as u128);
+    (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+/// Reads an unaligned little-endian `u64` from `ptr`.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 8 valid bytes.
+///
+/// # Returns
+///
+/// - `u64` - Little-endian 64-bit word.
+#[inline(always)]
+unsafe fn read_u64_le(ptr: *const u8) -> u64 {
+    u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() })
+}
+
+/// Reads an unaligned little-endian `u32` from `ptr` zero-extended to `u64`.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 4 valid bytes.
+///
+/// # Returns
+///
+/// - `u64` - Zero-extended 32-bit word.
+#[inline(always)]
+unsafe fn read_u32_le(ptr: *const u8) -> u64 {
+    u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() }) as u64
+}
+
+/// Computes a fast 64-bit hash of a byte slice with a seed using 8-byte unaligned WyHash.
 ///
 /// # Arguments
 ///
@@ -12,15 +56,55 @@ use super::*;
 /// - `u64` - Well-avalanched 64-bit digest.
 #[inline(always)]
 pub fn hash_bytes_seeded(bytes: &[u8], seed: u64) -> u64 {
-    let mut h: u64 = FNV_OFFSET_BASIS ^ seed;
-    for &byte in bytes {
-        h ^= u64::from(byte);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h = h.wrapping_add(SPLITMIX_INC);
-    h = (h ^ (h >> 30)).wrapping_mul(SPLITMIX_M1);
-    h = (h ^ (h >> 27)).wrapping_mul(SPLITMIX_M2);
-    h ^ (h >> 31)
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut state: u64 = seed ^ WYHASH_S0;
+    let (a, b): (u64, u64) = if len <= 16 {
+        if len >= 8 {
+            unsafe { (read_u64_le(ptr), read_u64_le(ptr.add(len - 8))) }
+        } else if len >= 4 {
+            unsafe { (read_u32_le(ptr), read_u32_le(ptr.add(len - 4))) }
+        } else if len > 0 {
+            let v: u64 = ((bytes[0] as u64) << 16)
+                | ((bytes[len >> 1] as u64) << 8)
+                | (bytes[len - 1] as u64);
+            (v, 0)
+        } else {
+            (0, 0)
+        }
+    } else if len <= 32 {
+        unsafe {
+            state = wymix(
+                read_u64_le(ptr) ^ WYHASH_S1,
+                read_u64_le(ptr.add(8)) ^ state,
+            );
+            (
+                read_u64_le(ptr.add(len - 16)),
+                read_u64_le(ptr.add(len - 8)),
+            )
+        }
+    } else {
+        let mut off: usize = 0;
+        while off + 16 < len {
+            unsafe {
+                state = wymix(
+                    read_u64_le(ptr.add(off)) ^ WYHASH_S1,
+                    read_u64_le(ptr.add(off + 8)) ^ state,
+                );
+            }
+            off += 16;
+        }
+        unsafe {
+            (
+                read_u64_le(ptr.add(len - 16)),
+                read_u64_le(ptr.add(len - 8)),
+            )
+        }
+    };
+    wymix(
+        WYHASH_S0 ^ (len as u64),
+        wymix(a ^ WYHASH_S1, b ^ state ^ WYHASH_S2),
+    )
 }
 
 /// Computes a fast 64-bit hash of a byte slice with zero seed.
@@ -74,14 +158,14 @@ pub fn jump_consistent_hash(mut key: u64, buckets: u32) -> u32 {
     if buckets <= 1 {
         return 0;
     }
-    let limit: i64 = i64::from(buckets);
-    let mut b: i64 = -1;
-    let mut j: i64 = 0;
+    let limit: u64 = u64::from(buckets);
+    let mut b: u64 = 0;
+    let mut j: u64 = 0;
     while j < limit {
         b = j;
         key = key.wrapping_mul(JUMP_MULTIPLIER).wrapping_add(1);
-        let denom: f64 = ((key >> 33) + 1) as f64;
-        j = (((b + 1) as f64) * (JUMP_SCALE / denom)) as i64;
+        let denom: u64 = (key >> 33) + 1;
+        j = ((b + 1) << 31) / denom;
     }
     b as u32
 }

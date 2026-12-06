@@ -53,11 +53,7 @@ impl PartialEq for ServerConfig {
         if Arc::ptr_eq(&self.0, &other.0) {
             return true;
         }
-        if let (Ok(s), Ok(o)) = (self.0.try_read(), other.0.try_read()) {
-            *s == *o
-        } else {
-            false
-        }
+        *self.read_sync() == *other.read_sync()
     }
 }
 
@@ -101,9 +97,7 @@ impl ServerConfig {
     /// - `sync::RwLockReadGuard<'_, ServerConfigData>` - A read guard for the inner configuration.
     #[inline(always)]
     fn read_sync(&self) -> sync::RwLockReadGuard<'_, ServerConfigData> {
-        self.0.read().unwrap_or_else(
-            |err: PoisonError<sync::RwLockReadGuard<'_, ServerConfigData>>| err.into_inner(),
-        )
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Acquires a write lock on the server configuration.
@@ -113,9 +107,7 @@ impl ServerConfig {
     /// - `sync::RwLockWriteGuard<'_, ServerConfigData>` - A write guard for the inner configuration.
     #[inline(always)]
     fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ServerConfigData> {
-        self.0.write().unwrap_or_else(
-            |err: PoisonError<sync::RwLockWriteGuard<'_, ServerConfigData>>| err.into_inner(),
-        )
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Retrieves a clone of the inner server configuration.

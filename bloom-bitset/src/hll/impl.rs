@@ -94,7 +94,7 @@ impl HyperLogLog {
             precision: other_p,
             registers: other_regs,
         } = other;
-        if *precision != *other_p || registers.len() != other_regs.len() {
+        if *precision != *other_p {
             return false;
         }
         for (dst, &src) in registers.iter_mut().zip(other_regs.iter()) {

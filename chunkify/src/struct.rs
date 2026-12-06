@@ -1,15 +1,23 @@
 use super::*;
 
-/// Tracks per-file chunk upload completion with zero-allocation inline bitset for `<= 64` chunks.
+/// Tracks per-file chunk upload completion with zero-allocation inline bitset and sequential merge buffer.
 pub(crate) struct ChunkUploadState {
     /// Expected total chunk count for this file.
     pub(crate) total_chunks: usize,
     /// Inline bitset tracking uploaded flags for chunks `0..64`.
     pub(crate) inline_mask: u64,
     /// Overflow bitset words for uploads exceeding 64 chunks.
-    pub(crate) overflow: Vec<u64>,
+    pub(crate) overflow: Vec<u8>,
     /// Number of distinct chunks uploaded so far.
     pub(crate) uploaded_count: usize,
+    /// Contiguous in-order chunk payload buffer eliminating merge re-reads when chunks arrive sequentially.
+    pub(crate) seq_cache: Vec<u8>,
+    /// Whether `seq_cache` holds exact contiguous bytes for chunks `0..uploaded_count`.
+    pub(crate) seq_valid: bool,
+    /// Open file descriptor for the first sequential chunk enabling zero-create rename+append merges on Unix.
+    pub(crate) first_chunk_file: Option<File>,
+    /// Byte length already written to `first_chunk_file`.
+    pub(crate) first_chunk_len: usize,
 }
 
 /// Configuration for chunking operations.

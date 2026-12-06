@@ -126,3 +126,109 @@ fn test_long_charset_index_255_and_above() {
         "?é"
     );
 }
+
+#[test]
+fn test_error_display_and_charset_immutability() {
+    let enc_err_msg: String = format!("{}", EncodeError::CharsetError);
+    assert!(enc_err_msg.contains("EncodeError"));
+    let dec_err_msg: String = format!("{}", DecodeError::CharsetError);
+    assert!(dec_err_msg.contains("DecodeError"));
+    let cs_a: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_=";
+    let cs_b: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    let mut holder: Charset<'_> = Charset::new();
+    holder.charset(cs_a);
+    holder.charset(cs_b);
+    let encoded: String = holder.encode("abc").unwrap();
+    assert_eq!(encoded, Encode::execute(cs_a, "abc").unwrap());
+    assert_eq!(holder.decode(&encoded).unwrap(), "abc");
+}
+
+#[test]
+fn test_ascii_cache_switch_tails_and_fast_decode_exits() {
+    let cs_a: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_=";
+    let cs_b: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    let enc_a: String = Encode::execute(cs_a, "abc").unwrap();
+    assert_eq!(Decode::execute(cs_a, &enc_a).unwrap(), "abc");
+    let enc_b: String = Encode::execute(cs_b, "a").unwrap();
+    assert_eq!(Decode::execute(cs_b, &enc_b).unwrap(), "a");
+    let enc_a2: String = Encode::execute(cs_a, "ab").unwrap();
+    assert_eq!(Decode::execute(cs_a, &enc_a2).unwrap(), "ab");
+    let mut non_ascii_64: String = String::from("α");
+    non_ascii_64.push_str(&cs_a[..62]);
+    assert_eq!(non_ascii_64.len(), 64);
+    assert!(Encode::execute(&non_ascii_64, "hi").is_err());
+    assert!(Decode::execute(&non_ascii_64, "aaaa").is_err());
+    assert_eq!(Decode::execute(cs_a, "aaba").unwrap(), "@");
+    assert_eq!(Decode::execute(cs_a, "aaaa").unwrap(), "");
+    assert_eq!(Decode::execute(cs_a, "!aaaa").unwrap(), "");
+    assert_eq!(Decode::execute(cs_a, "baaa").unwrap(), "\u{4}");
+    assert_eq!(Decode::execute(cs_a, "aaeb").unwrap(), "\u{1}\u{1}");
+    assert_eq!(
+        Decode::execute(cs_a, "aaebaaebaaebaaeb").unwrap(),
+        "\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}"
+    );
+    assert_eq!(Decode::execute(cs_a, "aaaaaaba").unwrap(), "@");
+    assert_eq!(Decode::execute(cs_a, "aaaaaabaaabaaaba").unwrap(), "@@@");
+    assert_eq!(Decode::execute(cs_a, "aabaaaaaaabaaaba").unwrap(), "@@@");
+    assert_eq!(Decode::execute(cs_a, "aabaaabaaaaaaaba").unwrap(), "@@@");
+    assert_eq!(Decode::execute(cs_a, "aabaaabaaabaaaaa").unwrap(), "@@@");
+    let bytes: &[u8] = cs_a.as_bytes();
+    let ac_combined: usize = ((b'A' as usize) << 16) | (b'C' as usize);
+    let ac_group: String = [
+        bytes[(ac_combined >> 18) & 0x3F] as char,
+        bytes[(ac_combined >> 12) & 0x3F] as char,
+        bytes[(ac_combined >> 6) & 0x3F] as char,
+        bytes[ac_combined & 0x3F] as char,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(Decode::execute(cs_a, &ac_group).unwrap(), "AC");
+    let ab_combined: usize = ((b'A' as usize) << 16) | ((b'B' as usize) << 8);
+    let ab_group: String = [
+        bytes[(ab_combined >> 18) & 0x3F] as char,
+        bytes[(ab_combined >> 12) & 0x3F] as char,
+        bytes[(ab_combined >> 6) & 0x3F] as char,
+        bytes[ab_combined & 0x3F] as char,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(Decode::execute(cs_a, &ab_group).unwrap(), "AB");
+    let general_ascii: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_=ab";
+    assert_eq!(Decode::execute(general_ascii, "!aaba!aaaa!").unwrap(), "@");
+}
+
+#[test]
+fn test_unicode_collisions_cache_hit_and_edge_cases() {
+    let too_many_unicode: String = (0x4E00u32..0x4E41u32).filter_map(char::from_u32).collect();
+    assert!(Encode::execute(&too_many_unicode, "a").is_err());
+    assert!(Decode::execute(&too_many_unicode, "一二三四").is_err());
+    let mut colliding_unicode: String = (0x4E00u32..0x4E3Fu32).filter_map(char::from_u32).collect();
+    let collider: char = char::from_u32(0x4E5E).unwrap();
+    colliding_unicode.push(collider);
+    let enc1: String = Encode::execute(&colliding_unicode, "abc?").unwrap();
+    let enc2: String = Encode::execute(&colliding_unicode, "abc?").unwrap();
+    assert_eq!(enc1, enc2);
+    let u0: char = colliding_unicode.chars().next().unwrap();
+    let mut noisy_unicode: String = String::from("!");
+    noisy_unicode.push_str(&enc1);
+    noisy_unicode.push(u0);
+    noisy_unicode.push(u0);
+    noisy_unicode.push(u0);
+    noisy_unicode.push(u0);
+    assert_eq!(
+        Decode::execute(&colliding_unicode, &noisy_unicode).unwrap(),
+        "abc?"
+    );
+    let fresh_unicode: String = (0x4E80u32..0x4EC0u32).filter_map(char::from_u32).collect();
+    let f0: char = fresh_unicode.chars().next().unwrap();
+    let f1: char = fresh_unicode.chars().nth(1).unwrap();
+    let fresh_encoded: String = [f0, f0, f1, f0].into_iter().collect();
+    assert_eq!(
+        Decode::execute(&fresh_unicode, &fresh_encoded).unwrap(),
+        "@"
+    );
+    assert_eq!(
+        Decode::execute(&fresh_unicode, &fresh_encoded).unwrap(),
+        "@"
+    );
+}

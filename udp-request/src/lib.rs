@@ -14,7 +14,7 @@ use common::*;
 use lombok_macros::*;
 
 use std::{
-    cell::{RefCell, RefMut},
+    cell::UnsafeCell,
     error::Error,
     fmt::{self, Debug, Display},
     io,

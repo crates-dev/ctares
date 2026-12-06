@@ -59,3 +59,265 @@ fn test_parse_retry_after_seconds_and_http_date() {
     );
     assert_eq!(parse_retry_after_at("not-a-date", 1_000), None);
 }
+
+#[test]
+fn test_policy_defaults_getters_raw_delay_and_slow_paths() {
+    let def: RetryPolicy = RetryPolicy::default();
+    assert_eq!(def.get_max_retries(), DEFAULT_MAX_RETRIES);
+    assert_eq!(def.get_initial_delay_ms(), DEFAULT_INITIAL_DELAY_MS);
+    assert_eq!(def.get_max_delay_ms(), DEFAULT_MAX_DELAY_MS);
+    let clamped: RetryPolicy = RetryPolicy::new(4, 100, 1_000).with_multiplier_tenths(5);
+    assert_eq!(clamped.raw_delay_ms(0), 100);
+    assert_eq!(clamped.raw_delay_ms(5), 100);
+    assert_eq!(def.raw_delay_ms(0), 100);
+    assert_eq!(def.raw_delay_ms(2), 400);
+    let custom: RetryPolicy = RetryPolicy::new(10, 100, 250).with_multiplier_tenths(15);
+    assert_eq!(custom.raw_delay_ms(0), 100);
+    assert_eq!(custom.raw_delay_ms(1), 150);
+    assert_eq!(custom.raw_delay_ms(5), 250);
+    let full_long: RetryPolicy = RetryPolicy::new(33, 1, 10).with_jitter(JitterMode::Full);
+    let mut full_long_s: RetrySchedule = full_long.start_with_seed(1);
+    for _ in 0..33u32 {
+        assert!(full_long_s.next_delay().is_some());
+    }
+    assert_eq!(full_long_s.attempts_used(), 33);
+    assert!(full_long_s.next_delay().is_none());
+    let full_slow_long: RetryPolicy = RetryPolicy::new(33, 1, 10)
+        .with_jitter(JitterMode::Full)
+        .with_total_timeout_ms(1_000_000);
+    let mut full_slow_s: RetrySchedule = full_slow_long.start_with_seed(2);
+    for _ in 0..33u32 {
+        assert!(full_slow_s.next_delay().is_some());
+    }
+    let full_custom: RetryPolicy = RetryPolicy::new(2, 10, 100)
+        .with_jitter(JitterMode::Full)
+        .with_multiplier_tenths(15);
+    let mut full_custom_s: RetrySchedule = full_custom.start_with_seed(3);
+    assert!(full_custom_s.next_delay().is_some());
+    let none_long: RetryPolicy = RetryPolicy::new(33, 1, 10).with_jitter(JitterMode::None);
+    let mut none_long_s: RetrySchedule = none_long.start_with_seed(4);
+    for _ in 0..33u32 {
+        assert!(none_long_s.next_delay().is_some());
+    }
+    let none_custom: RetryPolicy = RetryPolicy::new(2, 10, 100)
+        .with_jitter(JitterMode::None)
+        .with_multiplier_tenths(15);
+    let mut none_custom_s: RetrySchedule = none_custom.start_with_seed(5);
+    assert_eq!(none_custom_s.next_delay(), Some(Duration::from_millis(10)));
+    assert_eq!(none_custom_s.next_delay(), Some(Duration::from_millis(15)));
+    let eq_long: RetryPolicy = RetryPolicy::new(33, 2, 10).with_jitter(JitterMode::Equal);
+    let mut eq_long_s: RetrySchedule = eq_long.start_with_seed(6);
+    for _ in 0..33u32 {
+        assert!(eq_long_s.next_delay().is_some());
+    }
+    let eq_custom: RetryPolicy = RetryPolicy::new(2, 10, 100)
+        .with_jitter(JitterMode::Equal)
+        .with_multiplier_tenths(15);
+    let mut eq_custom_s: RetrySchedule = eq_custom.start_with_seed(7);
+    assert!(eq_custom_s.next_delay().is_some());
+    let timeout_hit: RetryPolicy = RetryPolicy::new(3, 500, 1_000)
+        .with_jitter(JitterMode::None)
+        .with_total_timeout_ms(100);
+    let mut timeout_s: RetrySchedule = timeout_hit.start_with_seed(8);
+    assert_eq!(timeout_s.next_delay(), None);
+    let huge_ms: u64 = (u32::MAX as u64) + 100;
+    let huge_policy: RetryPolicy =
+        RetryPolicy::new(2, huge_ms, huge_ms).with_jitter(JitterMode::Full);
+    let mut huge_s: RetrySchedule = huge_policy.start_with_seed(9);
+    assert!(huge_s.next_delay().is_some());
+    let huge_none: RetryPolicy =
+        RetryPolicy::new(1, huge_ms, huge_ms).with_jitter(JitterMode::None);
+    let mut huge_none_s: RetrySchedule = huge_none.start_with_seed(10);
+    assert_eq!(
+        huge_none_s.next_delay(),
+        Some(Duration::from_millis(huge_ms))
+    );
+    let max_policy: RetryPolicy =
+        RetryPolicy::new(1, u64::MAX, u64::MAX).with_jitter(JitterMode::Full);
+    let mut max_s: RetrySchedule = max_policy.start_with_seed(11);
+    assert!(max_s.next_delay().is_some());
+    let hint_policy: RetryPolicy = RetryPolicy::new(2, 10, 500)
+        .with_jitter(JitterMode::None)
+        .with_total_timeout_ms(200);
+    let mut hint_s: RetrySchedule = hint_policy.start_with_seed(12);
+    assert_eq!(
+        hint_s.next_delay_with_hint(Some(Duration::from_millis(50))),
+        Some(Duration::from_millis(50))
+    );
+    assert_eq!(
+        hint_s.next_delay_with_hint(Some(Duration::from_millis(400))),
+        None
+    );
+    assert_eq!(hint_s.next_delay_with_hint(None), None);
+    let hint_no_deadline: RetryPolicy = RetryPolicy::new(2, 10, 500).with_jitter(JitterMode::None);
+    let mut hint_nd_s: RetrySchedule = hint_no_deadline.start_with_seed(13);
+    assert_eq!(
+        hint_nd_s.next_delay_with_hint(None),
+        Some(Duration::from_millis(10))
+    );
+    let non_retry: Result<u32, &'static str> =
+        RetryPolicy::new(3, 1, 10).execute_sync(|| Err("fatal"), |e: &&'static str| *e == "temp");
+    assert_eq!(non_retry, Err("fatal"));
+    let exhausted: Result<u32, &'static str> = RetryPolicy::new(1, 1, 1)
+        .with_jitter(JitterMode::None)
+        .execute_sync(|| Err("temp"), |e: &&'static str| *e == "temp");
+    assert_eq!(exhausted, Err("temp"));
+}
+
+#[test]
+fn test_retry_budget_full_deposit_and_concurrent_contention() {
+    let full_budget: RetryBudget = RetryBudget::new(20, 4);
+    full_budget.deposit();
+    assert_eq!(full_budget.available_retries(), 4);
+    let budget: Arc<RetryBudget> = Arc::new(RetryBudget::new(100, 100_000));
+    for _ in 0..50_000usize {
+        assert!(budget.try_withdraw());
+    }
+    let barrier: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let budget_ref: Arc<RetryBudget> = Arc::clone(&budget);
+        let bar_ref: Arc<Barrier> = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar_ref.wait();
+            for _ in 0..10_000usize {
+                budget_ref.deposit();
+                let _: bool = budget_ref.try_withdraw();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert!(budget.available_retries() <= 100_000);
+}
+
+#[test]
+fn test_parse_retry_after_edge_cases_and_slow_dates() {
+    assert_eq!(parse_retry_after_at("", 1_000), None);
+    assert_eq!(parse_retry_after_at("   ", 1_000), None);
+    assert_eq!(
+        parse_retry_after_at(" 120", 1_000),
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(
+        parse_retry_after_at("120 ", 1_000),
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(
+        parse_retry_after_at("\u{00a0}120", 1_000),
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(
+        parse_retry_after_at("120\u{00a0}", 1_000),
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(parse_retry_after_at("12a", 1_000), None);
+    assert_eq!(
+        parse_retry_after_at("18446744073709551615", 1_000),
+        Some(Duration::from_secs(u64::MAX))
+    );
+    assert_eq!(parse_retry_after_at("1000000000000000000a", 1_000), None);
+    assert_eq!(parse_retry_after_at("99999999999999999999", 1_000), None);
+    assert_eq!(parse_retry_after(""), None);
+    assert_eq!(parse_retry_after("42"), Some(Duration::from_secs(42)));
+    assert_eq!(
+        parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(Duration::from_secs(0))
+    );
+    assert!(parse_retry_after("Thu, 01 Jan 2099 00:00:00 GMT").is_some());
+    assert_eq!(parse_retry_after("invalid"), None);
+    assert_eq!(
+        parse_retry_after_at("Sun; 06 Nov 1994 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at(",un, 06 Nov 1994 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("S,n, 06 Nov 1994 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Su,, 06 Nov 1994 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 06 Foo 1994 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 0a Nov 1994 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 32 Nov 1994 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 06 Nov 1969 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 06 Nov 1994 24:00:00 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 06 Nov 1994 08:60:00 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 06 Nov 1994 08:49:61 GMT", 0),
+        None
+    );
+    let months: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    for month in months {
+        let date: String = format!("Sun, 6 {month} 2026 8:49:37 GMT");
+        assert!(parse_retry_after_at(&date, 0).is_some());
+    }
+    assert_eq!(parse_retry_after_at("Sun, 6 Foo 2026 8:49:37 GMT", 0), None);
+    assert_eq!(parse_retry_after_at("Sun, 6 Jan 2026 :49:37 GMT", 0), None);
+    assert_eq!(
+        parse_retry_after_at("Sun, 6 Jan 20260 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 6a Jan 2026 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 6 Jan 2026 08:49:37 GMT extra", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 6 Jan 2026 08:49:37 UTC", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 6 Jan 2026 08:49:37:00 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 0 Jan 2026 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 6 Jan 1969 08:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 6 Jan 2026 24:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 6 Jan 2026 08:60:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        parse_retry_after_at("Sun, 6 Jan 2026 08:49:61 GMT", 0),
+        None
+    );
+}
