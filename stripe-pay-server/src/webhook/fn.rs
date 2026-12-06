@@ -673,8 +673,7 @@ fn hmac_sha256_two_parts_portable(
     let len2: usize = part2.len();
     let total_msg: usize = len1 + len2;
     let mut buf: [u8; 64] = [0u8; 64];
-    let buf_len: usize;
-    if total_msg >= 64 {
+    let buf_len: usize = if total_msg >= 64 {
         let take: usize = 64 - len1;
         buf[..len1].copy_from_slice(part1);
         buf[len1..64].copy_from_slice(&part2[..take]);
@@ -685,12 +684,12 @@ fn hmac_sha256_two_parts_portable(
         }
         buf = [0u8; 64];
         buf[..tail.len()].copy_from_slice(tail);
-        buf_len = tail.len();
+        tail.len()
     } else {
         buf[..len1].copy_from_slice(part1);
         buf[len1..total_msg].copy_from_slice(part2);
-        buf_len = total_msg;
-    }
+        total_msg
+    };
     buf[buf_len] = 0x80;
     if buf_len >= 56 {
         sha256_compress(&mut inner, &buf);

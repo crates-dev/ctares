@@ -554,17 +554,23 @@ async fn test_server_run_all_paths() {
         .unwrap()
         .unwrap();
     assert_eq!(r_m1, b"second");
-    let mut c_m_long: TcpStream = TcpStream::connect(addr_multi).await.unwrap();
-    c_m_long
-        .write_all(b"0123456789abcdef1234\r\n\r\n")
-        .await
-        .unwrap();
-    let mut r_m_long: Vec<u8> = Vec::new();
-    let _: usize = timeout(Duration::from_secs(2), c_m_long.read_to_end(&mut r_m_long))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(r_m_long, b"second");
+    let mut long_clients: Vec<TcpStream> = Vec::with_capacity(12);
+    for _ in 0..12usize {
+        let mut c_m_long: TcpStream = TcpStream::connect(addr_multi).await.unwrap();
+        c_m_long
+            .write_all(b"0123456789abcdef1234\r\n\r\n")
+            .await
+            .unwrap();
+        long_clients.push(c_m_long);
+    }
+    for mut c_m_long in long_clients {
+        let mut r_m_long: Vec<u8> = Vec::new();
+        let _: usize = timeout(Duration::from_secs(2), c_m_long.read_to_end(&mut r_m_long))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_m_long, b"second");
+    }
     let mut c_m_wb: TcpStream = TcpStream::connect(addr_multi).await.unwrap();
     sleep(Duration::from_millis(15)).await;
     c_m_wb.write_all(b"wb\r\n\r\n").await.unwrap();

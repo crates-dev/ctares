@@ -953,10 +953,16 @@ pub async fn execute_coverage(options: &CoverageOptions) -> Result<CoverageRepor
         let (raw_json_path, remove_raw_after): (PathBuf, bool) =
             match options.try_get_raw_json_out() {
                 Some(custom) => (custom.clone(), false),
-                None => (
-                    temp_dir().join(format!("crate-cov-{}-{COV_RAW_JSON_FILE}", process::id())),
-                    true,
-                ),
+                None => {
+                    let seq: usize = COVERAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    (
+                        temp_dir().join(format!(
+                            "crate-cov-{}-{seq}-{COV_RAW_JSON_FILE}",
+                            process::id()
+                        )),
+                        true,
+                    )
+                }
             };
         let parent: &Path = raw_json_path.parent().unwrap_or(Path::new(""));
         if !parent.as_os_str().is_empty() {
