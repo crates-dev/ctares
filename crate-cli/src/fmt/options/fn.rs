@@ -18,8 +18,8 @@ pub(crate) fn build_vscode_tidy_options() -> Options {
         bracket_spacing: Some(true),
         bracket_same_line: Some(false),
         single_attribute_per_line: Some(false),
-        ignore: None,
         format_embedded: Some(true),
+        ..Shared::default()
     };
     opts.share(&shared);
     opts.js.semi = true;
