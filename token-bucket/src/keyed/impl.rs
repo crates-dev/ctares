@@ -880,6 +880,21 @@ impl<T> ShardRwLock<T> {
         }
     }
 
+    /// Spins briefly before yielding the current thread during write-lock contention.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut u32` - Per-loop spin counter incremented on each retry.
+    #[inline(always)]
+    fn backoff_spin(spins: &mut u32) {
+        *spins += 1;
+        if *spins < RW_SPIN_LIMIT {
+            spin_loop();
+        } else {
+            yield_now();
+        }
+    }
+
     /// Acquires an exclusive write lock and drains all reader slots and overflow readers via Dekker ordering.
     ///
     /// # Arguments
@@ -902,32 +917,17 @@ impl<T> ShardRwLock<T> {
             .compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
-            spins += 1;
-            if spins < RW_SPIN_LIMIT {
-                spin_loop();
-            } else {
-                yield_now();
-            }
+            Self::backoff_spin(&mut spins);
         }
         for slot in reader_slots {
             let mut drain_spins: u32 = 0;
             while slot.get_active().load(Ordering::SeqCst) != 0 {
-                drain_spins += 1;
-                if drain_spins < RW_SPIN_LIMIT {
-                    spin_loop();
-                } else {
-                    yield_now();
-                }
+                Self::backoff_spin(&mut drain_spins);
             }
         }
         let mut overflow_spins: u32 = 0;
         while overflow.get_readers().load(Ordering::SeqCst) != 0 {
-            overflow_spins += 1;
-            if overflow_spins < RW_SPIN_LIMIT {
-                spin_loop();
-            } else {
-                yield_now();
-            }
+            Self::backoff_spin(&mut overflow_spins);
         }
         ShardWriteGuard { lock: self }
     }

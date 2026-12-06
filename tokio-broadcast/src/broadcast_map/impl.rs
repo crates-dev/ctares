@@ -320,6 +320,21 @@ impl<T: BroadcastTrait> BroadcastShard<T> {
         }
     }
 
+    /// Spins briefly before yielding the current thread during write-lock contention.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut u32` - Per-loop spin counter incremented on each retry.
+    #[inline(always)]
+    fn backoff_spin(spins: &mut u32) {
+        *spins += 1;
+        if *spins < RW_SPIN_LIMIT {
+            spin_loop();
+        } else {
+            yield_now();
+        }
+    }
+
     /// Acquires an exclusive write guard, blocking new readers and draining active readers.
     ///
     /// # Returns
@@ -343,21 +358,11 @@ impl<T: BroadcastTrait> BroadcastShard<T> {
             {
                 break;
             }
-            spins += 1;
-            if spins < RW_SPIN_LIMIT {
-                spin_loop();
-            } else {
-                yield_now();
-            }
+            Self::backoff_spin(&mut spins);
         }
         let mut drain_spins: u32 = 0;
         while (state.load(Ordering::Acquire) & !RW_WRITER_BIT) != 0 {
-            drain_spins += 1;
-            if drain_spins < RW_SPIN_LIMIT {
-                spin_loop();
-            } else {
-                yield_now();
-            }
+            Self::backoff_spin(&mut drain_spins);
         }
         BroadcastWriteGuard { shard: self }
     }

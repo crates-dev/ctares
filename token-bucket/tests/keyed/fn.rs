@@ -8,9 +8,9 @@ fn test_keyed_limiter_policies_and_bounded_eviction() {
         RateLimitError::ZeroCapacity
     );
     let keyed: KeyedRateLimiter<String> =
-        KeyedRateLimiter::new(RateLimitPolicy::from(gcra_cfg), 64).unwrap();
+        KeyedRateLimiter::new(RateLimitPolicy::from(gcra_cfg), 128).unwrap();
     assert!(keyed.is_empty());
-    assert_eq!(keyed.effective_capacity(), 64);
+    assert_eq!(keyed.effective_capacity(), 128);
     assert_eq!(keyed.peek_at_ns("client-a", 0).get_remaining(), 3);
     assert!(keyed.is_empty());
     assert!(keyed.check_at_ns("client-a", 0).is_allowed());
