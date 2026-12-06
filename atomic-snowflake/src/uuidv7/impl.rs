@@ -412,7 +412,7 @@ impl UuidV7Generator {
             return UuidV7::from_u128((u128::from(hi) << 64) | u128::from(lo));
         }
         let shared_atomic: &AtomicU64 = &state.inner;
-        let mut observed: u64 = shared_atomic.load(Ordering::Relaxed);
+        let observed: u64 = shared_atomic.load(Ordering::Relaxed);
         let init_ts: u64 = observed >> 12;
         let (final_ts, seq): (u64, u64) = if ts_48 <= init_ts && init_ts < ULID_TS_MASK_48 {
             let next: u64 = shared_atomic
@@ -420,27 +420,24 @@ impl UuidV7Generator {
                 .wrapping_add(1);
             ((next >> 12) & ULID_TS_MASK_48, next & UUID_V7_SEQ_MASK)
         } else {
-            loop {
-                let last_ts: u64 = observed >> 12;
-                let last_seq: u64 = observed & UUID_V7_SEQ_MASK;
-                let (next_ts, next_seq): (u64, u64) = if ts_48 > last_ts {
-                    (ts_48, 0)
-                } else if last_seq < UUID_V7_SEQ_MASK {
-                    (last_ts, last_seq + 1)
-                } else {
-                    ((last_ts + 1) & ULID_TS_MASK_48, 0)
-                };
-                let packed: u64 = (next_ts << 12) | next_seq;
-                match shared_atomic.compare_exchange_weak(
-                    observed,
-                    packed,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break (next_ts, next_seq),
-                    Err(actual) => observed = actual,
-                }
-            }
+            let mut out_ts: u64 = 0;
+            let mut out_seq: u64 = 0;
+            let _: Result<u64, u64> =
+                shared_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: u64| {
+                    let last_ts: u64 = cur >> 12;
+                    let last_seq: u64 = cur & UUID_V7_SEQ_MASK;
+                    let (next_ts, next_seq): (u64, u64) = if ts_48 > last_ts {
+                        (ts_48, 0)
+                    } else if last_seq < UUID_V7_SEQ_MASK {
+                        (last_ts, last_seq + 1)
+                    } else {
+                        ((last_ts + 1) & ULID_TS_MASK_48, 0)
+                    };
+                    out_ts = next_ts;
+                    out_seq = next_seq;
+                    Some((next_ts << 12) | next_seq)
+                });
+            (out_ts, out_seq)
         };
         let hi: u64 = ((final_ts << 16) | UUID_V7_VERSION_NIBBLE) | seq;
         let entropy: u64 = (*seed ^ hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);

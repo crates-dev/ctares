@@ -6,7 +6,7 @@ use super::*;
 ///
 /// - `&mut String` - Destination Markdown buffer.
 /// - `usize` - Number of dashes to append.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn push_dashes(out: &mut String, count: usize) {
     let mut remaining: usize = count;
     while remaining >= MD_DASHES_CHUNK.len() {
@@ -590,7 +590,7 @@ fn format_markdown_inner(input: &str, width: usize, depth: usize) -> String {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Lowercased language slice if short enough to match a Prettier language.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn lowercase_embed_lang<'a>(lang: &str, buf: &'a mut [u8; 16]) -> Option<&'a str> {
     let bytes: &[u8] = lang.as_bytes();
     let len: usize = bytes.len();
@@ -993,7 +993,7 @@ fn normalize_markdown_triple_emphasis_prepass(input: &str) -> Cow<'_, str> {
 /// # Returns
 ///
 /// - `bool` - Whether the line is a `*` or `_` thematic break.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_thematic_break_line(stripped: &str) -> bool {
     let mut marker: u8 = 0;
     let mut count: usize = 0;
@@ -1459,7 +1459,7 @@ fn normalize_markdown_prettier_quirks(input: String) -> String {
 /// # Returns
 ///
 /// - `(usize, usize, usize, &str)` - Blockquote depth, byte offset right after the last `>`, remaining column indentation (tab stop = 4), and content slice.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn strip_blockquote_and_measure_indent(line: &str) -> (usize, usize, usize, &str) {
     let bytes: &[u8] = line.as_bytes();
     let len: usize = bytes.len();
@@ -1503,7 +1503,7 @@ fn strip_blockquote_and_measure_indent(line: &str) -> (usize, usize, usize, &str
 /// # Returns
 ///
 /// - `Option<(usize, &str)>` - Marker content column width and remaining text on the line when `stripped` starts a list item.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn parse_list_marker(stripped: &str) -> Option<(usize, &str)> {
     let bytes: &[u8] = stripped.as_bytes();
     let len: usize = bytes.len();
@@ -1557,7 +1557,7 @@ fn parse_list_marker(stripped: &str) -> Option<(usize, &str)> {
 /// # Returns
 ///
 /// - `bool` - Whether the line terminates any paragraph and permits a following indented code block.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_atx_heading_or_dash_break(stripped: &str) -> bool {
     let bytes: &[u8] = stripped.as_bytes();
     if bytes[0] == MD_BYTE_HASH {
@@ -1595,7 +1595,7 @@ fn is_atx_heading_or_dash_break(stripped: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<(char, usize)>` - Fence character and delimiter length if an opening fence starts here.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn parse_opening_fence(stripped: &str) -> Option<(char, usize)> {
     let bytes: &[u8] = stripped.as_bytes();
     let first: u8 = *bytes.first()?;
@@ -1623,7 +1623,7 @@ fn parse_opening_fence(stripped: &str) -> Option<(char, usize)> {
 /// # Returns
 ///
 /// - `bool` - Whether this line closes the active fenced code block.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_closing_fence(stripped: &str, fence_ch: char, fence_len: usize) -> bool {
     let trimmed: &[u8] = stripped.trim_end_matches([TEXT_SPACE, TEXT_TAB]).as_bytes();
     let target: u8 = fence_ch as u8;

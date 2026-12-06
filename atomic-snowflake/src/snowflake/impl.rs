@@ -372,36 +372,28 @@ impl SnowflakeGenerator {
             ..
         } = self;
         let atomic: &AtomicU64 = &state.inner;
-        let mut observed: u64 = atomic.load(Ordering::Relaxed);
-        loop {
-            let last_ts: u64 = observed >> SEQUENCE_BITS;
-            let last_seq: u64 = observed & SEQUENCE_MASK;
-            let (next_ts, next_seq): (u64, u64) = if rel_now > last_ts {
-                (rel_now, 0)
-            } else if last_seq < SEQUENCE_MASK {
-                (last_ts, last_seq + 1)
-            } else {
-                ((last_ts + 1) & TIMESTAMP_MASK, 0)
-            };
-            let packed: u64 = (next_ts << SEQUENCE_BITS) | next_seq;
-            match atomic.compare_exchange_weak(
-                observed,
-                packed,
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    if next_ts > 0 && next_ts < TIMESTAMP_MASK - 65_536 {
-                        let _: u64 = ts_floor.fetch_max(next_ts, Ordering::Release);
-                    } else if next_ts >= TIMESTAMP_MASK - 65_536 {
-                        ts_floor.store(0, Ordering::Release);
-                    }
-                    return SnowflakeId::from_u64(
-                        (next_ts << TIMESTAMP_SHIFT) | *shifted_node | next_seq,
-                    );
-                }
-                Err(actual) => observed = actual,
-            }
+        let mut out_ts: u64 = 0;
+        let mut out_seq: u64 = 0;
+        let _: Result<u64, u64> =
+            atomic.try_update(Ordering::Release, Ordering::Relaxed, |observed: u64| {
+                let last_ts: u64 = observed >> SEQUENCE_BITS;
+                let last_seq: u64 = observed & SEQUENCE_MASK;
+                let (next_ts, next_seq): (u64, u64) = if rel_now > last_ts {
+                    (rel_now, 0)
+                } else if last_seq < SEQUENCE_MASK {
+                    (last_ts, last_seq + 1)
+                } else {
+                    ((last_ts + 1) & TIMESTAMP_MASK, 0)
+                };
+                out_ts = next_ts;
+                out_seq = next_seq;
+                Some((next_ts << SEQUENCE_BITS) | next_seq)
+            });
+        if out_ts > 0 && out_ts < TIMESTAMP_MASK - 65_536 {
+            let _: u64 = ts_floor.fetch_max(out_ts, Ordering::Release);
+        } else if out_ts >= TIMESTAMP_MASK - 65_536 {
+            ts_floor.store(0, Ordering::Release);
         }
+        SnowflakeId::from_u64((out_ts << TIMESTAMP_SHIFT) | *shifted_node | out_seq)
     }
 }

@@ -10,7 +10,7 @@ use super::*;
 /// # Returns
 ///
 /// - `Option<bool>` - `Some(saw_newline)` when no blank line occurred, or `None` to fall back to `tidy`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn skip_fast_json_ws(bytes: &[u8], pos: &mut usize) -> Option<bool> {
     let len: usize = bytes.len();
     let mut i: usize = *pos;
@@ -53,7 +53,7 @@ fn skip_fast_json_ws(bytes: &[u8], pos: &mut usize) -> Option<bool> {
 /// # Returns
 ///
 /// - `Option<(u32, u32)>` - Inclusive-start/exclusive-end byte range of the quoted string.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn parse_fast_json_string(bytes: &[u8], pos: &mut usize) -> Option<(u32, u32)> {
     let len: usize = bytes.len();
     let start: usize = *pos;

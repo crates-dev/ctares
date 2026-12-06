@@ -9,7 +9,7 @@ use super::*;
 /// # Returns
 ///
 /// - `bool` - Whether `key` is a simple plain YAML key.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_fast_yaml_key(key: &[u8]) -> bool {
     if key.is_empty() {
         return false;

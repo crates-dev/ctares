@@ -286,6 +286,18 @@ async fn test_chunkify_cache_pool_streaming_and_io_errors() {
     .unwrap();
     let r_empty_rel_1: Result<(), ChunkStrategyError> = s_empty_rel.save_chunk(b"x", 0).await;
     let r_empty_rel_2: Result<(), ChunkStrategyError> = s_empty_rel.save_chunk(b"x", 0).await;
+    let dot_rel_dir: PathBuf = base.join("dot_rel_new");
+    let dot_rel_str: String = dot_rel_dir.to_string_lossy().into_owned();
+    let s_dot_rel: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &dot_rel_str,
+        "drel",
+        "out.bin",
+        1,
+        |_: &str, _: usize| String::from("."),
+    )
+    .unwrap();
+    let r_dot_rel: Result<(), ChunkStrategyError> = s_dot_rel.save_chunk(b"x", 0).await;
     let ro_dir: PathBuf = base.join("ro_dir");
     create_dir_all(&ro_dir).unwrap();
     set_permissions(&ro_dir, Permissions::from_mode(0o555)).unwrap();
@@ -466,6 +478,7 @@ async fn test_chunkify_cache_pool_streaming_and_io_errors() {
         r_empty_rel_2,
         Err(ChunkStrategyError::WriteChunk(_))
     ));
+    assert!(matches!(r_dot_rel, Err(ChunkStrategyError::WriteChunk(_))));
     assert!(matches!(r_ro, Err(ChunkStrategyError::CreateDirectory(_))));
     assert!(matches!(
         r_write_err,

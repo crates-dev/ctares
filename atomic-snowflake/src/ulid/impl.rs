@@ -477,40 +477,37 @@ impl UlidGenerator {
         }
         let hi_atomic: &AtomicU64 = &hi_state.inner;
         let lo_atomic: &AtomicU64 = &lo_state.inner;
-        let mut observed_hi: u64 = hi_atomic.load(Ordering::Relaxed);
-        loop {
-            let last_ts: u64 = observed_hi >> 16;
-            let (target_hi, next_lo, store_lo): (u64, u64, bool) = if ts_48 <= last_ts {
-                let next_lo: u64 = lo_atomic.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-                if next_lo != 0 {
-                    let raw: u128 = (u128::from(observed_hi) << 64) | u128::from(next_lo);
-                    return Ulid::from_u128(raw);
-                }
-                let next_hi_val: u64 = observed_hi.wrapping_add(1);
-                let next_ts: u64 = (next_hi_val >> 16) & ULID_TS_MASK_48;
-                let next_r_hi: u64 = 0x8000 | (next_hi_val & 0x7fff);
-                ((next_ts << 16) | next_r_hi, next_lo, false)
-            } else {
-                let s1: u64 = seed.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-                let r_lo: u64 = wymix64(s1 ^ ts_48, 0xbf58_476d_1ce4_e5b9);
-                let r_hi: u64 = 0x8000 | ((r_lo >> 49) & 0x7fff);
-                ((ts_48 << 16) | r_hi, r_lo, true)
-            };
-            match hi_atomic.compare_exchange_weak(
-                observed_hi,
-                target_hi,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    if store_lo {
-                        lo_atomic.store(next_lo, Ordering::Relaxed);
+        let mut out_raw: u128 = 0;
+        let mut out_lo: u64 = 0;
+        let mut store_lo: bool = false;
+        let _: Result<u64, u64> =
+            hi_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |observed_hi: u64| {
+                let last_ts: u64 = observed_hi >> 16;
+                let (target_hi, next_lo, need_store): (u64, u64, bool) = if ts_48 <= last_ts {
+                    let next_lo: u64 = lo_atomic.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                    if next_lo != 0 {
+                        store_lo = false;
+                        out_raw = (u128::from(observed_hi) << 64) | u128::from(next_lo);
+                        return None;
                     }
-                    let raw: u128 = (u128::from(target_hi) << 64) | u128::from(next_lo);
-                    return Ulid::from_u128(raw);
-                }
-                Err(actual) => observed_hi = actual,
-            }
+                    let next_hi_val: u64 = observed_hi.wrapping_add(1);
+                    let next_ts: u64 = (next_hi_val >> 16) & ULID_TS_MASK_48;
+                    let next_r_hi: u64 = 0x8000 | (next_hi_val & 0x7fff);
+                    ((next_ts << 16) | next_r_hi, next_lo, false)
+                } else {
+                    let s1: u64 = seed.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+                    let r_lo: u64 = wymix64(s1 ^ ts_48, 0xbf58_476d_1ce4_e5b9);
+                    let r_hi: u64 = 0x8000 | ((r_lo >> 49) & 0x7fff);
+                    ((ts_48 << 16) | r_hi, r_lo, true)
+                };
+                store_lo = need_store;
+                out_lo = next_lo;
+                out_raw = (u128::from(target_hi) << 64) | u128::from(next_lo);
+                Some(target_hi)
+            });
+        if store_lo {
+            lo_atomic.store(out_lo, Ordering::Relaxed);
         }
+        Ulid::from_u128(out_raw)
     }
 }

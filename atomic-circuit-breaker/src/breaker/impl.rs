@@ -225,71 +225,51 @@ impl CircuitBreaker {
     #[inline(never)]
     fn try_acquire_slow_at_ns(&self, now_ns: u64) -> CircuitDecision {
         let state_atomic: &AtomicU64 = self.get_state_word();
-        let mut current: u64 = state_atomic.load(Ordering::Acquire);
         let cooldown_ns: u64 = self.get_config().get_cooldown_ns();
         let max_probes: u16 = self.get_config().get_half_open_max_probes();
-        loop {
-            let tag: u64 = current >> STATE_SHIFT;
-            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            if tag == STATE_CLOSED {
-                return CircuitDecision::new(true, CircuitState::Closed, generation, 0, false);
-            }
-            if tag == STATE_OPEN {
-                let opened_at: u64 = self.load_opened_at_relaxed(generation);
-                let elapsed: u64 = now_ns.saturating_sub(opened_at);
-                if elapsed < cooldown_ns {
-                    return CircuitDecision::new(
-                        false,
-                        CircuitState::Open,
-                        generation,
-                        cooldown_ns - elapsed,
-                        false,
-                    );
-                }
-                let next_gen: u32 = Self::next_generation(generation);
-                let half_open_word: u64 = Self::pack_state(STATE_HALF_OPEN, next_gen, 1, 0);
-                match state_atomic.compare_exchange_weak(
-                    current,
-                    half_open_word,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        return CircuitDecision::new(
-                            true,
-                            CircuitState::HalfOpen,
-                            next_gen,
-                            0,
-                            true,
+        let mut decision: CircuitDecision =
+            CircuitDecision::new(true, CircuitState::Closed, 0, 0, false);
+        let _: Result<u64, u64> =
+            state_atomic.try_update(Ordering::AcqRel, Ordering::Acquire, |current: u64| {
+                let tag: u64 = current >> STATE_SHIFT;
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                if tag == STATE_OPEN {
+                    let opened_at: u64 = self.load_opened_at_relaxed(generation);
+                    let elapsed: u64 = now_ns.saturating_sub(opened_at);
+                    if elapsed < cooldown_ns {
+                        decision = CircuitDecision::new(
+                            false,
+                            CircuitState::Open,
+                            generation,
+                            cooldown_ns - elapsed,
+                            false,
                         );
+                        return None;
                     }
-                    Err(observed) => {
-                        current = observed;
-                        continue;
-                    }
+                    let next_gen: u32 = Self::next_generation(generation);
+                    decision =
+                        CircuitDecision::new(true, CircuitState::HalfOpen, next_gen, 0, true);
+                    return Some(Self::pack_state(STATE_HALF_OPEN, next_gen, 1, 0));
                 }
-            }
-            let dispatched: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
-            let succeeded: u16 = (current & AUX_MASK) as u16;
-            if dispatched >= max_probes {
-                return CircuitDecision::new(false, CircuitState::HalfOpen, generation, 0, false);
-            }
-            let next_word: u64 =
-                Self::pack_state(STATE_HALF_OPEN, generation, dispatched + 1, succeeded);
-            match state_atomic.compare_exchange_weak(
-                current,
-                next_word,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return CircuitDecision::new(true, CircuitState::HalfOpen, generation, 0, true);
-                }
-                Err(observed) => {
-                    current = observed;
-                }
-            }
-        }
+                let dispatched: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
+                let succeeded: u16 = (current & AUX_MASK) as u16;
+                let can_probe: bool = (tag == STATE_HALF_OPEN) & (dispatched < max_probes);
+                let allowed: bool = (tag == STATE_CLOSED) | can_probe;
+                decision = CircuitDecision::new(
+                    allowed,
+                    Self::decode_state(current),
+                    generation,
+                    0,
+                    can_probe,
+                );
+                can_probe.then_some(Self::pack_state(
+                    STATE_HALF_OPEN,
+                    generation,
+                    dispatched.wrapping_add(1),
+                    succeeded,
+                ))
+            });
+        decision
     }
 
     /// Acquires an RAII `CircuitGuard` using the embedded clock, returning `Err` when rejected.
@@ -524,26 +504,13 @@ impl CircuitBreaker {
     /// - `&Self` - The circuit breaker.
     pub fn reset(&self) {
         let state_atomic: &AtomicU64 = self.get_state_word();
-        let mut current: u64 = state_atomic.load(Ordering::Acquire);
-        loop {
-            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            let next_gen: u32 = Self::next_generation(generation);
-            let closed_word: u64 = Self::pack_state(STATE_CLOSED, next_gen, 0, 0);
-            match state_atomic.compare_exchange_weak(
-                current,
-                closed_word,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.get_window().clear();
-                    return;
-                }
-                Err(observed) => {
-                    current = observed;
-                }
-            }
-        }
+        let _: Result<u64, u64> =
+            state_atomic.try_update(Ordering::AcqRel, Ordering::Acquire, |current: u64| {
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                let next_gen: u32 = Self::next_generation(generation);
+                Some(Self::pack_state(STATE_CLOSED, next_gen, 0, 0))
+            });
+        self.get_window().clear();
     }
 
     /// Forces the breaker into `Open` starting cooldown at the current monotonic time.
@@ -564,24 +531,13 @@ impl CircuitBreaker {
     /// - `u64` - Monotonic timestamp in nanoseconds.
     pub fn force_open_at_ns(&self, now_ns: u64) {
         let state_atomic: &AtomicU64 = self.get_state_word();
-        let mut current: u64 = state_atomic.load(Ordering::Acquire);
-        loop {
-            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            let next_gen: u32 = Self::next_generation(generation);
-            self.store_opened_at(next_gen, now_ns);
-            let open_word: u64 = Self::pack_state(STATE_OPEN, next_gen, 0, 0);
-            match state_atomic.compare_exchange_weak(
-                current,
-                open_word,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(observed) => {
-                    current = observed;
-                }
-            }
-        }
+        let _: Result<u64, u64> =
+            state_atomic.try_update(Ordering::AcqRel, Ordering::Acquire, |current: u64| {
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                let next_gen: u32 = Self::next_generation(generation);
+                self.store_opened_at(next_gen, now_ns);
+                Some(Self::pack_state(STATE_OPEN, next_gen, 0, 0))
+            });
     }
 
     /// Releases a cancelled `HalfOpen` probe slot if the breaker is still in the same generation.
@@ -690,38 +646,28 @@ impl CircuitBreaker {
     fn record_success_half_open(&self, expected_gen: Option<u32>) {
         let state_atomic: &AtomicU64 = self.get_state_word();
         let success_threshold: u16 = self.get_config().get_half_open_success_threshold();
-        let mut current: u64 = state_atomic.load(Ordering::Acquire);
-        loop {
-            let tag: u64 = current >> STATE_SHIFT;
-            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            if let Some(req_gen) = expected_gen
-                && req_gen != generation
-            {
-                return;
-            }
-            if tag != STATE_HALF_OPEN {
-                return;
-            }
-            let dispatched: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
-            let succeeded: u16 = (current & AUX_MASK) as u16;
-            let next_succeeded: u16 = succeeded.saturating_add(1);
-            let next_word: u64 = if next_succeeded >= success_threshold {
-                Self::pack_state(STATE_CLOSED, Self::next_generation(generation), 0, 0)
-            } else {
-                Self::pack_state(STATE_HALF_OPEN, generation, dispatched, next_succeeded)
-            };
-            match state_atomic.compare_exchange_weak(
-                current,
-                next_word,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(observed) => {
-                    current = observed;
+        let _: Result<u64, u64> =
+            state_atomic.try_update(Ordering::AcqRel, Ordering::Acquire, |current: u64| {
+                let tag: u64 = current >> STATE_SHIFT;
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                if let Some(req_gen) = expected_gen
+                    && req_gen != generation
+                {
+                    return None;
                 }
-            }
-        }
+                if tag != STATE_HALF_OPEN {
+                    return None;
+                }
+                let dispatched: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
+                let succeeded: u16 = (current & AUX_MASK) as u16;
+                let next_succeeded: u16 = succeeded.saturating_add(1);
+                let next_word: u64 = if next_succeeded >= success_threshold {
+                    Self::pack_state(STATE_CLOSED, Self::next_generation(generation), 0, 0)
+                } else {
+                    Self::pack_state(STATE_HALF_OPEN, generation, dispatched, next_succeeded)
+                };
+                Some(next_word)
+            });
     }
 
     /// Internal lock-free failure recording and threshold evaluation with optional generation matching.
@@ -768,30 +714,23 @@ impl CircuitBreaker {
     /// - `u16` - Updated consecutive failure count (`0` if state transitioned away).
     #[inline(always)]
     pub(crate) fn increment_closed_consecutive(&self, target_gen: u32, initial_word: u64) -> u16 {
+        let _: u64 = initial_word;
+        let expected_prefix: u64 = target_gen as u64;
         let state_atomic: &AtomicU64 = self.get_state_word();
-        let mut current: u64 = initial_word;
-        loop {
-            let tag: u64 = current >> STATE_SHIFT;
-            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            if tag != STATE_CLOSED || generation != target_gen {
-                return 0;
-            }
+        match state_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
             let consec: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
-            if consec == u16::MAX {
-                return u16::MAX;
-            }
-            let next_consec: u16 = consec + 1;
-            let next_word: u64 = Self::pack_state(STATE_CLOSED, generation, next_consec, 0);
-            match state_atomic.compare_exchange_weak(
-                current,
-                next_word,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return next_consec,
-                Err(observed) => {
-                    current = observed;
-                }
+            let can_inc: bool = ((current >> GEN_SHIFT) == expected_prefix) & (consec < u16::MAX);
+            can_inc.then_some(Self::pack_state(
+                STATE_CLOSED,
+                target_gen,
+                consec.wrapping_add(1),
+                0,
+            ))
+        }) {
+            Ok(prev) => (((prev >> HI_AUX_SHIFT) & AUX_MASK) as u16) + 1,
+            Err(current) => {
+                let is_same_closed: bool = (current >> GEN_SHIFT) == expected_prefix;
+                u16::from(is_same_closed) * u16::MAX
             }
         }
     }
@@ -873,25 +812,14 @@ impl CircuitBreaker {
         let next_gen: u32 = Self::next_generation(target_gen);
         let open_word: u64 = Self::pack_state(STATE_OPEN, next_gen, 0, 0);
         let state_atomic: &AtomicU64 = self.get_state_word();
-        let mut current: u64 = state_atomic.load(Ordering::Acquire);
-        loop {
-            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            if generation != target_gen {
-                return;
-            }
-            self.store_opened_at(next_gen, now_ns);
-            match state_atomic.compare_exchange_weak(
-                current,
-                open_word,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(observed) => {
-                    current = observed;
-                }
-            }
-        }
+        let _: Result<u64, u64> =
+            state_atomic.try_update(Ordering::AcqRel, Ordering::Acquire, |current: u64| {
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                (generation == target_gen).then(|| {
+                    self.store_opened_at(next_gen, now_ns);
+                    open_word
+                })
+            });
     }
 
     /// Stores the open timestamp into the slot assigned to `generation`.

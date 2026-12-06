@@ -324,9 +324,9 @@ fn test_color_log_edge_paths_and_cache_eviction() {
     let fallback_3_exists: bool = fallback_ok_dir.join(format!("{date_name}.3.log")).exists();
     let fallback_fail_dir: PathBuf = root.join("rot_fallback_fail").join(&date_name);
     create_dir_all(&fallback_fail_dir).unwrap();
-    let mut fallback_fail_logger: FileLogger = FileLogger::new(&root_str, 200);
+    let mut fallback_fail_logger: FileLogger = FileLogger::new(&root_str, 65_536);
     fallback_fail_logger.set_info_dir("rot_fallback_fail");
-    let big_first: String = "x".repeat(250);
+    let big_first: String = "x".repeat(66_000);
     fallback_fail_logger.info(&big_first, common_log);
     create_dir_all(fallback_fail_dir.join(format!("{date_name}.2.log"))).unwrap();
     fallback_fail_logger.info("fallback_also_fails_evict", common_log);

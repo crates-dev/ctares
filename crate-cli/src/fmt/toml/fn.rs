@@ -9,7 +9,7 @@ use super::*;
 /// # Returns
 ///
 /// - `bool` - Whether `b` is allowed in an unquoted TOML bare key.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_toml_bare_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == TOML_BYTE_UNDER || b == TOML_BYTE_DASH
 }
@@ -20,7 +20,7 @@ fn is_toml_bare_key_byte(b: u8) -> bool {
 ///
 /// - `&[u8]` - Single TOML line bytes.
 /// - `&mut usize` - Current byte offset.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn skip_toml_spaces(line: &[u8], pos: &mut usize) {
     let len: usize = line.len();
     let mut i: usize = *pos;

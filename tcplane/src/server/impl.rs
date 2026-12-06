@@ -433,9 +433,6 @@ impl Server {
         TCP_INITIAL_READ_BUF.with(|cell: &UnsafeCell<[u8; DEFAULT_BUFFER_SIZE]>| {
             let scratch: &mut [u8; DEFAULT_BUFFER_SIZE] = unsafe { &mut *cell.get() };
             let n: usize = stream.try_read(&mut scratch[..first_cap])?;
-            if n == 0 {
-                return Ok((Vec::new(), true));
-            }
             let filled: &[u8] = &scratch[..n];
             if filled.ends_with(SPLIT_REQUEST_BYTES) {
                 let end_pos: usize = n.saturating_sub(SPLIT_REQUEST_BYTES.len());

@@ -510,48 +510,42 @@ impl TokenBucketCell {
             return Self::check_n_atomic_edge(atomic, config, cur_step_low, base_rem_ns, cost);
         }
         let cur_step_shifted: u64 = cur_step_low << token_bits;
-        let mut current: u64 = atomic.load(Ordering::Relaxed);
-        loop {
-            let stored_step_low: u64 = current >> token_bits;
-            let stored_tokens: u64 = current & token_mask;
-            let forward_diff: u64 = cur_step_low.wrapping_sub(stored_step_low) & step_mask;
-            if forward_diff >= step_half {
-                return Self::check_n_atomic_rewind(
-                    atomic,
-                    config,
-                    cur_step_low,
-                    base_rem_ns,
-                    cost,
-                );
-            }
-            let available: u64 = if step_tokens == 1 {
-                (stored_tokens + forward_diff).min(capacity)
-            } else if forward_diff >= config.get_max_refill_steps() {
-                capacity
-            } else {
-                (stored_tokens + forward_diff.wrapping_mul(step_tokens)).min(capacity)
-            };
-            if available < cost {
-                return Self::denied_decision(config, 0, base_rem_ns, available, cost, capacity);
-            }
-            let remaining: u64 = available - cost;
-            let next_packed: u64 = cur_step_shifted | remaining;
-            match atomic.compare_exchange_weak(
-                current,
-                next_packed,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    let reset_after_ns: u64 =
-                        Self::time_until_tokens_at(config, 0, base_rem_ns, remaining, capacity);
-                    return RateLimitDecision::new(true, remaining, reset_after_ns, 0, capacity);
+        let mut decision: RateLimitDecision =
+            RateLimitDecision::new(false, 0, base_rem_ns, 0, capacity);
+        let _: Result<u64, u64> =
+            atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
+                let stored_step_low: u64 = current >> token_bits;
+                let stored_tokens: u64 = current & token_mask;
+                let forward_diff: u64 = cur_step_low.wrapping_sub(stored_step_low) & step_mask;
+                if forward_diff >= step_half {
+                    decision = Self::check_n_atomic_rewind(
+                        atomic,
+                        config,
+                        cur_step_low,
+                        base_rem_ns,
+                        cost,
+                    );
+                    return None;
                 }
-                Err(observed) => {
-                    current = observed;
+                let available: u64 = if step_tokens == 1 {
+                    (stored_tokens + forward_diff).min(capacity)
+                } else if forward_diff >= config.get_max_refill_steps() {
+                    capacity
+                } else {
+                    (stored_tokens + forward_diff.wrapping_mul(step_tokens)).min(capacity)
+                };
+                if available < cost {
+                    decision =
+                        Self::denied_decision(config, 0, base_rem_ns, available, cost, capacity);
+                    return None;
                 }
-            }
-        }
+                let remaining: u64 = available - cost;
+                let reset_after_ns: u64 =
+                    Self::time_until_tokens_at(config, 0, base_rem_ns, remaining, capacity);
+                decision = RateLimitDecision::new(true, remaining, reset_after_ns, 0, capacity);
+                Some(cur_step_shifted | remaining)
+            });
+        decision
     }
 
     /// Cold handler for zero-cost or over-capacity token-bucket requests.

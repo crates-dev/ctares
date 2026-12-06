@@ -404,7 +404,7 @@ pub async fn execute_unified_fmt(root: &Path, check: bool) -> Result<UnifiedFmtR
 /// # Returns
 ///
 /// - `bool` - Whether the file is actively formatted by `format_workspace_text_files`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_active_text_format(kind: FileFormatKind) -> bool {
     !matches!(
         kind,
@@ -566,7 +566,7 @@ fn load_prettier_ignore(root: &Path) -> Vec<PrettierIgnoreRule> {
 /// # Returns
 ///
 /// - `Cow<'a, str>` - Forward-slash relative path.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn to_relative_posix<'a>(root: &Path, child: &'a Path) -> Cow<'a, str> {
     let rel: &'a Path = child.strip_prefix(root).unwrap_or(child);
     let lossy: Cow<'a, str> = rel.to_string_lossy();
@@ -659,7 +659,7 @@ fn rule_matches_path(rule: &PrettierIgnoreRule, rel_path: &str, is_dir: bool) ->
 /// # Returns
 ///
 /// - `bool` - Whether the glob matches.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn match_pattern_against(pattern: &str, anchored: bool, rel_path: &str) -> bool {
     if anchored {
         return glob_match_path(pattern.as_bytes(), rel_path.as_bytes());
@@ -782,7 +782,7 @@ fn glob_match_path(pat: &[u8], text: &[u8]) -> bool {
 /// # Returns
 ///
 /// - `cmp::Ordering` - Lexicographical ordering of their lowercased forms.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn cmp_trait_lowercase(a: &str, b: &str) -> cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         let ab: &[u8] = a.as_bytes();

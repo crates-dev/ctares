@@ -63,7 +63,7 @@ pub(crate) fn build_vscode_tidy_options() -> Options {
 /// # Returns
 ///
 /// - `&'static Options` - Shared immutable multi-language formatter options.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn vscode_tidy_options_ref() -> &'static Options {
     &VSCODE_TIDY_OPTIONS
 }
@@ -77,7 +77,7 @@ pub(crate) fn vscode_tidy_options_ref() -> &'static Options {
 /// # Returns
 ///
 /// - `String` - Same allocation truncated before trailing `\n` characters.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn trim_trailing_lf_in_place(mut text: String) -> String {
     while text.ends_with(TEXT_LF) {
         let _: Option<char> = text.pop();

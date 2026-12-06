@@ -544,23 +544,12 @@ impl SlidingWindow {
             let _: u64 = atomic.fetch_sub(1, Ordering::Relaxed);
             return;
         }
-        let mut current: u64 = atomic.load(Ordering::Relaxed);
-        loop {
-            let next: u64 = if (current ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX {
-                current + 1
-            } else {
-                match Self::next_word_slow(current, cur_gen, cur_cycle, cur_shifted_tag) {
-                    Some(word) => word,
-                    None => return,
-                }
-            };
-            match atomic.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return,
-                Err(observed) => {
-                    current = observed;
-                }
-            }
-        }
+        let _: Result<u64, u64> =
+            atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
+                let is_same: bool = (current ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX;
+                is_same
+                    .then_some(current.wrapping_add(1))
+                    .or_else(|| Self::next_word_slow(current, cur_gen, cur_cycle, cur_shifted_tag))
+            });
     }
 }
