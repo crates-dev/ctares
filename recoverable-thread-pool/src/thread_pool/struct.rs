@@ -13,6 +13,8 @@ pub(crate) struct WorkerQueue {
 /// Cache-line-isolated per-worker queue slot minimizing producer/worker lock contention.
 #[repr(align(128))]
 pub(crate) struct WorkerSlot {
+    /// Approximate queued task count avoiding peer `try_lock` storms and kernel waits.
+    pub(crate) pending: AtomicUsize,
     /// Protected per-worker ring buffer and sleep state.
     pub(crate) state: Mutex<WorkerQueue>,
     /// Condition variable waking the owning worker only when sleeping.
@@ -23,7 +25,7 @@ pub(crate) struct WorkerSlot {
 pub(crate) struct SharedQueue {
     /// Per-worker sharded queue slots.
     pub(crate) slots: Box<[WorkerSlot]>,
-    /// Round-robin dispatch cursor across worker slots.
+    /// Batched round-robin dispatch cursor across worker slots.
     pub(crate) next_slot: AtomicUsize,
 }
 

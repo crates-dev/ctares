@@ -1,5 +1,385 @@
 use super::*;
 
+/// Returns `true` when `key` is a clean unquoted ASCII YAML mapping key safe for fast-path formatting.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate key bytes before `:`.
+///
+/// # Returns
+///
+/// - `bool` - Whether `key` is a simple plain YAML key.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn is_fast_yaml_key(key: &[u8]) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let first: u8 = key[0];
+    if !first.is_ascii_alphabetic() && first != YAML_BYTE_UNDER {
+        return false;
+    }
+    for &b in key {
+        if !(b.is_ascii_alphanumeric() || b == YAML_BYTE_UNDER || b == YAML_BYTE_DASH) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `val` is a clean single-line plain ASCII YAML scalar that Prettier preserves verbatim.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed scalar bytes.
+///
+/// # Returns
+///
+/// - `bool` - Whether Prettier leaves this plain scalar completely unchanged.
+#[inline]
+fn is_fast_yaml_plain_scalar(val: &[u8]) -> bool {
+    let len: usize = val.len();
+    if len == 0 {
+        return false;
+    }
+    let first: u8 = val[0];
+    if !(first.is_ascii_alphanumeric() || first == YAML_BYTE_UNDER || first == YAML_BYTE_SLASH) {
+        return false;
+    }
+    let mut prev_space: bool = false;
+    let mut prev_colon: bool = false;
+    for &b in val {
+        if b == YAML_BYTE_SPACE {
+            if prev_space || prev_colon {
+                return false;
+            }
+            prev_space = true;
+            prev_colon = false;
+            continue;
+        }
+        if !(YAML_BYTE_SPACE..YAML_BYTE_DEL).contains(&b)
+            || b == YAML_BYTE_DQUOTE
+            || b == YAML_BYTE_LBRACKET
+            || b == YAML_BYTE_RBRACKET
+            || b == YAML_BYTE_COMMA
+            || b == b'%'
+            || b == b'`'
+        {
+            return false;
+        }
+        prev_colon = b == YAML_BYTE_COLON;
+        prev_space = false;
+    }
+    !prev_colon
+}
+
+/// Validates and formats a clean YAML double-quoted string (`"..."` -> `'...'`) with no apostrophe or backslash escapes.
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed candidate value slice.
+/// - `&mut String` - Destination formatted buffer.
+///
+/// # Returns
+///
+/// - `bool` - `true` if `val` was a clean double-quoted string emitted as `'...'`.
+#[inline]
+fn write_fast_yaml_dquoted(val: &str, out: &mut String) -> bool {
+    let bytes: &[u8] = val.as_bytes();
+    if bytes.len() < 2 || bytes[bytes.len() - 1] != YAML_BYTE_DQUOTE {
+        return false;
+    }
+    let inner: &[u8] = &bytes[1..(bytes.len() - 1)];
+    for &b in inner {
+        if !(YAML_BYTE_SPACE..YAML_BYTE_DEL).contains(&b) || b == YAML_BYTE_DQUOTE {
+            return false;
+        }
+    }
+    out.push('\'');
+    out.push_str(&val[1..(val.len() - 1)]);
+    out.push('\'');
+    true
+}
+
+/// Validates and formats a single-line YAML value (clean `"..."`, single-line flow array `[...]`, or safe plain scalar).
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed value text after `: `.
+/// - `&mut String` - Destination formatted buffer.
+///
+/// # Returns
+///
+/// - `bool` - `true` when emitted cleanly, `false` to fall back to `tidy::yaml::format`.
+#[inline]
+fn write_fast_yaml_value(val: &str, out: &mut String) -> bool {
+    let bytes: &[u8] = val.as_bytes();
+    match bytes[0] {
+        YAML_BYTE_DQUOTE => write_fast_yaml_dquoted(val, out),
+        YAML_BYTE_LBRACKET => {
+            if bytes[bytes.len() - 1] != YAML_BYTE_RBRACKET {
+                return false;
+            }
+            let inner: &str = val[1..(val.len() - 1)].trim_matches(TEXT_SPACE);
+            if inner.is_empty() {
+                out.push_str("[]");
+                return true;
+            }
+            out.push('[');
+            let mut pos: usize = 0;
+            let inner_bytes: &[u8] = inner.as_bytes();
+            let inner_len: usize = inner_bytes.len();
+            let mut first: bool = true;
+            loop {
+                while pos < inner_len && inner_bytes[pos] == YAML_BYTE_SPACE {
+                    pos += 1;
+                }
+                if pos >= inner_len {
+                    return false;
+                }
+                if !first {
+                    out.push_str(YAML_COMMA_SPACE);
+                }
+                first = false;
+                if inner_bytes[pos] == YAML_BYTE_DQUOTE {
+                    let start: usize = pos;
+                    pos += 1;
+                    while pos < inner_len && inner_bytes[pos] != YAML_BYTE_DQUOTE {
+                        pos += 1;
+                    }
+                    if pos >= inner_len {
+                        return false;
+                    }
+                    pos += 1;
+                    if !write_fast_yaml_dquoted(&inner[start..pos], out) {
+                        return false;
+                    }
+                } else {
+                    let start: usize = pos;
+                    while pos < inner_len
+                        && inner_bytes[pos] != YAML_BYTE_COMMA
+                        && inner_bytes[pos] != YAML_BYTE_SPACE
+                    {
+                        pos += 1;
+                    }
+                    let token: &str = &inner[start..pos];
+                    if !is_fast_yaml_plain_scalar(token.as_bytes()) {
+                        return false;
+                    }
+                    out.push_str(token);
+                }
+                while pos < inner_len && inner_bytes[pos] == YAML_BYTE_SPACE {
+                    pos += 1;
+                }
+                if pos == inner_len {
+                    out.push(']');
+                    return true;
+                }
+                if inner_bytes[pos] == YAML_BYTE_COMMA {
+                    pos += 1;
+                    continue;
+                }
+                return false;
+            }
+        }
+        _ => {
+            if !is_fast_yaml_plain_scalar(bytes) {
+                return false;
+            }
+            out.push_str(val);
+            true
+        }
+    }
+}
+
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean block ASCII YAML without comments, block scalars, anchors, escapes, or lines exceeding 80 columns.
+///
+/// # Arguments
+///
+/// - `&str` - Raw YAML source text.
+///
+/// # Returns
+///
+/// - `Option<String>` - Formatted YAML on fast-path hit, or `None` to fall back to `tidy::yaml::format`.
+pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
+    let bytes: &[u8] = input.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    for &b in bytes {
+        if b >= 0x80
+            || b == b'\r'
+            || b == b'\t'
+            || b == YAML_BYTE_HASH
+            || b == YAML_BYTE_SQUOTE
+            || b == YAML_BYTE_BACKSLASH
+            || b == YAML_BYTE_DOLLAR
+            || b == b'{'
+            || b == b'}'
+            || b == b'|'
+            || b == b'>'
+            || b == b'&'
+            || b == b'*'
+            || b == b'!'
+            || b == b'?'
+        {
+            return None;
+        }
+    }
+    let mut out: String = String::with_capacity(bytes.len() + 32);
+    let mut scopes: [(usize, usize, bool); YAML_FAST_MAX_DEPTH] =
+        [(0, 0, false); YAML_FAST_MAX_DEPTH];
+    let mut scope_len: usize = 1;
+    let mut pending_parent: Option<(usize, usize)> = None;
+    let mut prev_blank: bool = false;
+    let mut line_start: usize = 0;
+    let total_len: usize = bytes.len();
+    while line_start < total_len {
+        let mut line_end: usize = line_start;
+        while line_end < total_len && bytes[line_end] != YAML_BYTE_LF {
+            line_end += 1;
+        }
+        let next_start: usize = if line_end < total_len {
+            line_end + 1
+        } else {
+            total_len
+        };
+        let line: &str = &input[line_start..line_end];
+        let line_bytes: &[u8] = &bytes[line_start..line_end];
+        line_start = next_start;
+        let mut raw_indent: usize = 0;
+        while raw_indent < line_bytes.len() && line_bytes[raw_indent] == YAML_BYTE_SPACE {
+            raw_indent += 1;
+        }
+        if raw_indent == line_bytes.len() {
+            let invalid_blank: bool = out.is_empty() || prev_blank;
+            if invalid_blank || pending_parent.is_some() {
+                return None;
+            }
+            prev_blank = true;
+            continue;
+        }
+        if line_bytes[line_bytes.len() - 1] == YAML_BYTE_SPACE || (raw_indent & 1) != 0 {
+            return None;
+        }
+        if prev_blank {
+            out.push(TEXT_LF);
+            prev_blank = false;
+        }
+        let rest: &str = &line[raw_indent..];
+        let rest_bytes: &[u8] = &line_bytes[raw_indent..];
+        let is_seq_item: bool = rest_bytes.len() >= 2
+            && rest_bytes[0] == YAML_BYTE_DASH
+            && rest_bytes[1] == YAML_BYTE_SPACE;
+        let out_indent: usize = if let Some((parent_orig, parent_out)) = pending_parent.take() {
+            let expected_out: usize = parent_out + PRETTIER_TAB_WIDTH;
+            if is_seq_item
+                && (raw_indent == parent_orig || raw_indent == parent_orig + PRETTIER_TAB_WIDTH)
+            {
+                if scope_len >= YAML_FAST_MAX_DEPTH {
+                    return None;
+                }
+                scopes[scope_len] = (raw_indent, expected_out, true);
+                scope_len += 1;
+                expected_out
+            } else if !is_seq_item && raw_indent == parent_orig + PRETTIER_TAB_WIDTH {
+                if scope_len >= YAML_FAST_MAX_DEPTH {
+                    return None;
+                }
+                scopes[scope_len] = (raw_indent, expected_out, false);
+                scope_len += 1;
+                expected_out
+            } else {
+                return None;
+            }
+        } else {
+            while scope_len > 1 && scopes[scope_len - 1].0 > raw_indent {
+                scope_len -= 1;
+            }
+            let top: (usize, usize, bool) = scopes[scope_len - 1];
+            if top.0 != raw_indent || top.2 != is_seq_item {
+                return None;
+            }
+            top.1
+        };
+        let out_line_start: usize = out.len();
+        push_spaces(&mut out, out_indent);
+        let entry_str: &str = if is_seq_item {
+            out.push_str(YAML_SEQ_PREFIX);
+            let after_dash: &str = &rest[YAML_SEQ_PREFIX.len()..];
+            if after_dash.as_bytes()[0] == YAML_BYTE_SPACE {
+                return None;
+            }
+            after_dash
+        } else {
+            rest
+        };
+        let entry_bytes: &[u8] = entry_str.as_bytes();
+        let mut colon_pos: Option<usize> = None;
+        for (i, &b) in entry_bytes.iter().enumerate() {
+            if b == YAML_BYTE_COLON {
+                if i + 1 == entry_bytes.len() || entry_bytes[i + 1] == YAML_BYTE_SPACE {
+                    colon_pos = Some(i);
+                    break;
+                }
+                break;
+            }
+            if b == YAML_BYTE_SPACE || b == YAML_BYTE_DQUOTE || b == YAML_BYTE_LBRACKET {
+                break;
+            }
+        }
+        if let Some(cpos) = colon_pos {
+            let key: &str = &entry_str[..cpos];
+            if !is_fast_yaml_key(key.as_bytes()) {
+                return None;
+            }
+            if is_seq_item {
+                if scope_len >= YAML_FAST_MAX_DEPTH {
+                    return None;
+                }
+                scopes[scope_len] = (
+                    raw_indent + PRETTIER_TAB_WIDTH,
+                    out_indent + PRETTIER_TAB_WIDTH,
+                    false,
+                );
+                scope_len += 1;
+            }
+            out.push_str(key);
+            if cpos + 1 == entry_bytes.len() {
+                out.push(':');
+                let (key_orig, key_out): (usize, usize) = if is_seq_item {
+                    (
+                        raw_indent + PRETTIER_TAB_WIDTH,
+                        out_indent + PRETTIER_TAB_WIDTH,
+                    )
+                } else {
+                    (raw_indent, out_indent)
+                };
+                pending_parent = Some((key_orig, key_out));
+            } else {
+                let val: &str = entry_str[(cpos + 1)..].trim_start_matches(TEXT_SPACE);
+                out.push_str(YAML_COLON_SPACE);
+                if !write_fast_yaml_value(val, &mut out) {
+                    return None;
+                }
+            }
+        } else if is_seq_item {
+            if !write_fast_yaml_value(entry_str, &mut out) {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        if out.len() - out_line_start > PRETTIER_PRINT_WIDTH {
+            return None;
+        }
+        out.push(TEXT_LF);
+    }
+    if pending_parent.is_some() {
+        return None;
+    }
+    Some(out)
+}
+
 /// Formats YAML / YML content matching VS Code `esbenp.prettier-vscode` (Prettier 3.7.4: `tabWidth: 2`, `singleQuote: true`, `printWidth: 80`, `bracketSpacing: true`, `proseWrap: "preserve"`, LF).
 ///
 /// # Arguments
@@ -11,6 +391,9 @@ use super::*;
 /// - `String` - Formatted YAML text, or unchanged input if syntax errors occur.
 #[inline]
 pub fn format_yaml(input: &str) -> String {
+    if let Some(fast) = try_format_yaml_fast(input) {
+        return fast;
+    }
     let opts: &'static Options = vscode_tidy_options_ref();
     tidy::yaml::format(input, &opts.yaml).unwrap_or_else(|_: tidy::Error| input.to_string())
 }
@@ -27,15 +410,14 @@ pub fn format_yaml(input: &str) -> String {
 /// - `String` - Formatted YAML or JSON text, or unchanged input if syntax errors occur.
 #[inline]
 pub(crate) fn format_yaml_with_path(input: &str, path: &Path) -> String {
-    let opts: &'static Options = vscode_tidy_options_ref();
     let needs_rc_path: bool = path
         .file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|name: &str| FMT_NAME_YAML.contains(&name));
     if !needs_rc_path {
-        return tidy::yaml::format(input, &opts.yaml)
-            .unwrap_or_else(|_: tidy::Error| input.to_string());
+        return format_yaml(input);
     }
+    let opts: &'static Options = vscode_tidy_options_ref();
     let mut yaml_opts: tidy::yaml::Options = opts.yaml.clone();
     yaml_opts.filepath = Some(path.to_string_lossy().into_owned());
     tidy::yaml::format(input, &yaml_opts).unwrap_or_else(|_: tidy::Error| input.to_string())

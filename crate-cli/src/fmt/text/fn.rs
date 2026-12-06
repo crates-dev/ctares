@@ -20,22 +20,18 @@ pub fn normalize_line_endings(input: &str) -> String {
     let mut idx: usize = first_cr;
     let len: usize = bytes.len();
     while idx < len {
-        if bytes[idx] == b'\r' {
-            out.push(TEXT_LF);
-            if idx + 1 < len && bytes[idx + 1] == b'\n' {
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-            let start: usize = idx;
-            while idx < len && bytes[idx] != b'\r' {
-                idx += 1;
-            }
-            if idx > start {
-                out.push_str(&input[start..idx]);
-            }
+        out.push(TEXT_LF);
+        if idx + 1 < len && bytes[idx + 1] == b'\n' {
+            idx += 2;
         } else {
             idx += 1;
+        }
+        let start: usize = idx;
+        while idx < len && bytes[idx] != b'\r' {
+            idx += 1;
+        }
+        if idx > start {
+            out.push_str(&input[start..idx]);
         }
     }
     out
@@ -113,7 +109,7 @@ pub fn format_plain_text(input: &str, preserve_tabs: bool) -> String {
 /// # Returns
 ///
 /// - `usize` - Display width (`0` for combining marks, `2` for East Asian wide/fullwidth/emoji characters, `1` otherwise).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub fn char_display_width(ch: char) -> usize {
     let code: u32 = ch as u32;
     if (0x20..0x7F).contains(&code) {
@@ -167,13 +163,9 @@ pub fn str_display_width(text: &str) -> usize {
             idx += 1;
             continue;
         }
-        let rest: &str = &text[idx..];
-        if let Some(ch) = rest.chars().next() {
-            width += char_display_width(ch);
-            idx += ch.len_utf8();
-        } else {
-            break;
-        }
+        let ch: char = text[idx..].chars().next().unwrap_or('\0');
+        width += char_display_width(ch);
+        idx += ch.len_utf8();
     }
     width
 }
@@ -187,7 +179,7 @@ pub fn str_display_width(text: &str) -> usize {
 /// # Returns
 ///
 /// - `bool` - Whether the character occupies two display columns.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_wide_codepoint(code: u32) -> bool {
     (0x1100..=0x115F).contains(&code)
         || (0x2329..=0x232A).contains(&code)
@@ -210,7 +202,7 @@ fn is_wide_codepoint(code: u32) -> bool {
 ///
 /// - `&mut String` - Destination string buffer.
 /// - `usize` - Number of ASCII space characters to append.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn push_spaces(out: &mut String, count: usize) {
     let mut remaining: usize = count;
     while remaining >= TEXT_SPACES_CHUNK.len() {

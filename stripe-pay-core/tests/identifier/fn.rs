@@ -78,3 +78,46 @@ fn identifier_parsed_value_always_has_a_matching_prefix() {
     let parsed: StripeId = StripeId::parse("re_2Ghi012").unwrap();
     assert!(parsed.has_valid_prefix());
 }
+
+#[test]
+fn identifier_covers_all_kinds_prefixes_object_names_and_guards() {
+    let kinds: [(StripeIdKind, &str, &str, &str); 7] = [
+        (
+            StripeIdKind::CheckoutSession,
+            "cs",
+            "checkout.session",
+            "cs_1",
+        ),
+        (StripeIdKind::Charge, "ch", "charge", "ch_1"),
+        (StripeIdKind::Customer, "cus", "customer", "cus_1"),
+        (StripeIdKind::PaymentIntent, "pi", "payment_intent", "pi_1"),
+        (StripeIdKind::PaymentMethod, "pm", "payment_method", "pm_1"),
+        (StripeIdKind::Refund, "re", "refund", "re_1"),
+        (StripeIdKind::Event, "evt", "event", "evt_1"),
+    ];
+    for (kind, prefix, obj_name, sample) in kinds {
+        assert_eq!(kind.prefix(), prefix);
+        assert_eq!(kind.object_name(), obj_name);
+        let parsed: StripeId = StripeId::parse(sample).unwrap();
+        assert_eq!(parsed.get_kind(), kind);
+        assert!(parsed.has_valid_prefix());
+    }
+    assert!(!StripeIdKind::PaymentIntent.matches_prefix("pi"));
+    assert!(!StripeIdKind::PaymentIntent.matches_prefix("xx_123"));
+    assert!(matches!(
+        StripeId::parse("cus"),
+        Err(StripeParseError::UnrecognisedId(_))
+    ));
+    assert!(matches!(
+        StripeId::parse("cusX1"),
+        Err(StripeParseError::UnrecognisedId(_))
+    ));
+    assert!(matches!(
+        StripeId::parse("evt"),
+        Err(StripeParseError::UnrecognisedId(_))
+    ));
+    assert!(matches!(
+        StripeId::parse("evtX1"),
+        Err(StripeParseError::UnrecognisedId(_))
+    ));
+}

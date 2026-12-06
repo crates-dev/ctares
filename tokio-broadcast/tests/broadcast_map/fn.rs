@@ -149,3 +149,128 @@ async fn test_existing_channel_keeps_capacity_and_pending_receivers() {
     assert_eq!(first.recv().await, Ok(2));
     assert_eq!(second.recv().await, Ok(2));
 }
+
+#[tokio::test]
+async fn test_short_keys_collisions_debug_replace_and_rehash() {
+    let map: BroadcastMap<u64> = BroadcastMap::new();
+    let mut r_a: Receiver<u64> = map.subscribe_or_insert("a", 8);
+    let mut r_ab: Receiver<u64> = map.subscribe_or_insert("ab", 8);
+    let mut r_abc: Receiver<u64> = map.subscribe_or_insert("abc", 8);
+    assert_eq!(map.send("a", 1), Some(1));
+    assert_eq!(map.send("ab", 2), Some(1));
+    assert_eq!(map.send("abc", 3), Some(1));
+    assert_eq!(r_a.recv().await, Ok(1));
+    assert_eq!(r_ab.recv().await, Ok(2));
+    assert_eq!(r_abc.recv().await, Ok(3));
+    let dbg_str: String = format!("{map:?}");
+    assert!(dbg_str.contains("abc"));
+    let replaced: Option<Broadcast<u64>> = map.insert("a", 16);
+    assert!(replaced.is_some());
+    let k31: &str = "aaaaaaaaaaaaaaaabbbbbbbcccccccc";
+    let k32: &str = "aaaaaaaaaaaaaaaa^bbbbbbbcccccccc";
+    let k32a: &str = "aaaaaaaabbbbbbbbcccccccccccccccc";
+    let k32b: &str = "bbbbbbbbaaaaaaaacccccccccccccccc";
+    let mut rx_k31: Receiver<u64> = map.subscribe_or_insert(k31, 8);
+    assert!(map.subscribe(k32).is_none());
+    assert!(map.unsubscribe(k32).is_none());
+    let mut rx_k32: Receiver<u64> = map.subscribe_or_insert(k32, 8);
+    assert_eq!(map.send(k31, 31), Some(1));
+    assert_eq!(map.send(k32, 32), Some(1));
+    assert_eq!(rx_k31.recv().await, Ok(31));
+    assert_eq!(rx_k32.recv().await, Ok(32));
+    assert!(map.unsubscribe(k31).is_some());
+    assert!(map.unsubscribe(k32).is_some());
+    assert!(map.insert("h2c_14066", 8).is_none());
+    assert!(map.insert("h2c_43831", 8).is_none());
+    assert!(map.insert("h2c_80295", 8).is_none());
+    assert_eq!(map.receiver_count("h2c_80295"), Some(0));
+    assert!(map.unsubscribe("h2c_80295").is_some());
+    assert!(map.unsubscribe("h2c_43831").is_some());
+    assert!(map.unsubscribe("h2c_14066").is_some());
+    let mut rx_a: Receiver<u64> = map.subscribe_or_insert(k32a, 8);
+    let mut rx_b: Receiver<u64> = map.subscribe_or_insert(k32b, 8);
+    assert_eq!(map.send(k32a, 100), Some(1));
+    assert_eq!(map.send(k32b, 200), Some(1));
+    assert_eq!(rx_a.recv().await, Ok(100));
+    assert_eq!(rx_b.recv().await, Ok(200));
+    assert!(map.unsubscribe(k32a).is_some());
+    assert!(map.unsubscribe(k32b).is_some());
+    let shard0_keys: [&str; 10] = [
+        "s0_17", "s0_21", "s0_44", "s0_74", "s0_92", "s0_103", "s0_136", "s0_147", "s0_164",
+        "s0_171",
+    ];
+    let grow_map: BroadcastMap<u64> = BroadcastMap::new();
+    let grow_keys: [&str; 8] = [
+        k31, k32, "rk_16", "rk_27", "rk_30", "rk_51", "rk_85", "rk_88",
+    ];
+    for key in grow_keys {
+        assert!(grow_map.insert(key, 4).is_none());
+    }
+    for key in grow_keys {
+        assert_eq!(grow_map.receiver_count(key), Some(0));
+    }
+    let compact_map: BroadcastMap<u64> = BroadcastMap::new();
+    for key in &shard0_keys[0..6] {
+        assert!(compact_map.insert(key, 4).is_none());
+    }
+    for key in &shard0_keys[0..4] {
+        assert!(compact_map.unsubscribe(key).is_some());
+    }
+    assert!(compact_map.insert(shard0_keys[6], 4).is_none());
+    assert_eq!(compact_map.receiver_count(shard0_keys[4]), Some(0));
+    assert_eq!(compact_map.receiver_count(shard0_keys[6]), Some(0));
+    let two_tomb_map: BroadcastMap<u64> = BroadcastMap::new();
+    assert!(two_tomb_map.insert("h2c_14066", 4).is_none());
+    assert!(two_tomb_map.insert("h2c_43831", 4).is_none());
+    assert!(two_tomb_map.insert("h2c_80295", 4).is_none());
+    assert!(two_tomb_map.unsubscribe("h2c_14066").is_some());
+    assert!(two_tomb_map.unsubscribe("h2c_43831").is_some());
+    assert!(two_tomb_map.insert("h2c_80295", 8).is_some());
+    assert!(two_tomb_map.insert(k31, 4).is_none());
+}
+
+#[test]
+fn test_concurrent_shard_read_write_contention() {
+    let map: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
+    let _rx: Receiver<u64> = map.subscribe_or_insert("s0_17", 64);
+    let writers_left: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(6));
+    let barrier: Arc<Barrier> = Arc::new(Barrier::new(10));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(10);
+    for tid in 0..6usize {
+        let map_ref: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+        let left_ref: Arc<AtomicUsize> = Arc::clone(&writers_left);
+        let bar_ref: Arc<Barrier> = Arc::clone(&barrier);
+        let key: &'static str = match tid {
+            0 => "s0_21",
+            1 => "s0_44",
+            2 => "s0_74",
+            3 => "s0_92",
+            4 => "s0_103",
+            _ => "s0_136",
+        };
+        handles.push(thread::spawn(move || {
+            bar_ref.wait();
+            for _ in 0..4_000usize {
+                let _: Option<Broadcast<u64>> = map_ref.insert(key, 4);
+                let _: Option<Broadcast<u64>> = map_ref.unsubscribe(key);
+            }
+            let _: usize = left_ref.fetch_sub(1, Ordering::Release);
+        }));
+    }
+    for _ in 0..4usize {
+        let map_ref: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+        let left_ref: Arc<AtomicUsize> = Arc::clone(&writers_left);
+        let bar_ref: Arc<Barrier> = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar_ref.wait();
+            while left_ref.load(Ordering::Acquire) > 0 {
+                let _: Option<usize> = map_ref.receiver_count("s0_17");
+                let _: Option<usize> = map_ref.receiver_count("s0_147");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(map.receiver_count("s0_17"), Some(1));
+}

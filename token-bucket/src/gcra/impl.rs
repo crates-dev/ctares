@@ -397,29 +397,31 @@ impl GcraCell {
         }
         let increment: u64 = cost.wrapping_mul(config.get_emission_interval_ns());
         let max_used_before: u64 = burst_offset - increment;
-        let mut current: u64 = tat_atomic.load(Ordering::Relaxed);
-        loop {
-            let used_before: u64 = current.saturating_sub(now_ns);
+        let idle_tat: u64 = now_ns.saturating_add(increment);
+        match tat_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
+            if current <= now_ns {
+                return Some(idle_tat);
+            }
+            let used_before: u64 = current - now_ns;
             if used_before > max_used_before {
+                return None;
+            }
+            Some(now_ns.saturating_add(used_before + increment))
+        }) {
+            Ok(prev) => {
+                let new_used: u64 = if prev <= now_ns {
+                    increment
+                } else {
+                    (prev - now_ns) + increment
+                };
+                let remaining: u64 = config.div_interval(burst_offset - new_used);
+                RateLimitDecision::new(true, remaining, new_used, 0, burst)
+            }
+            Err(current) => {
+                let used_before: u64 = current - now_ns;
                 let remaining: u64 = config.div_interval(burst_offset.saturating_sub(used_before));
                 let retry_ns: u64 = used_before - max_used_before;
-                return RateLimitDecision::new(false, remaining, used_before, retry_ns, burst);
-            }
-            let new_used: u64 = used_before + increment;
-            let stored_tat: u64 = now_ns.saturating_add(new_used);
-            match tat_atomic.compare_exchange_weak(
-                current,
-                stored_tat,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    let remaining: u64 = config.div_interval(burst_offset - new_used);
-                    return RateLimitDecision::new(true, remaining, new_used, 0, burst);
-                }
-                Err(observed) => {
-                    current = observed;
-                }
+                RateLimitDecision::new(false, remaining, used_before, retry_ns, burst)
             }
         }
     }
@@ -476,48 +478,34 @@ impl GcraCell {
         }
         let increment: u128 = (cost as u128).saturating_mul(interval);
         let horizon: u128 = now.saturating_add(burst_offset);
-        let mut current: u64 = tat_atomic.load(Ordering::Relaxed);
-        loop {
-            let current_u128: u128 = current as u128;
-            let effective_tat: u128 = if current_u128 > now {
-                current_u128
-            } else {
-                now
-            };
+        match tat_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
+            let effective_tat: u128 = (current as u128).max(now);
             let new_tat: u128 = effective_tat.saturating_add(increment);
             if new_tat > horizon {
+                return None;
+            }
+            Some(Self::clamp_u128_to_u64(new_tat))
+        }) {
+            Ok(prev) => {
+                let effective_tat: u128 = (prev as u128).max(now);
+                let new_tat: u128 = effective_tat.saturating_add(increment);
+                let used_ns: u128 = new_tat - now;
+                let remaining: u64 = (burst_offset.saturating_sub(used_ns) / interval) as u64;
+                RateLimitDecision::new(true, remaining, Self::clamp_u128_to_u64(used_ns), 0, burst)
+            }
+            Err(current) => {
+                let effective_tat: u128 = (current as u128).max(now);
+                let new_tat: u128 = effective_tat.saturating_add(increment);
                 let used_ns: u128 = effective_tat - now;
                 let remaining: u64 = (burst_offset.saturating_sub(used_ns) / interval) as u64;
                 let retry_ns: u128 = new_tat - horizon;
-                return RateLimitDecision::new(
+                RateLimitDecision::new(
                     false,
                     remaining,
                     Self::clamp_u128_to_u64(used_ns),
                     Self::clamp_u128_to_u64(retry_ns),
                     burst,
-                );
-            }
-            let stored_tat: u64 = Self::clamp_u128_to_u64(new_tat);
-            match tat_atomic.compare_exchange_weak(
-                current,
-                stored_tat,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    let used_ns: u128 = new_tat - now;
-                    let remaining: u64 = (burst_offset.saturating_sub(used_ns) / interval) as u64;
-                    return RateLimitDecision::new(
-                        true,
-                        remaining,
-                        Self::clamp_u128_to_u64(used_ns),
-                        0,
-                        burst,
-                    );
-                }
-                Err(observed) => {
-                    current = observed;
-                }
+                )
             }
         }
     }

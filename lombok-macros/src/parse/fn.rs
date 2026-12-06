@@ -53,19 +53,14 @@ pub(crate) fn parse_attr_args(tokens: proc_macro2::TokenStream, config: &mut Con
         match token {
             TokenTree::Ident(ident) => {
                 if ident == SKIP {
-                    match config.func_type {
-                        FuncType::Unknown => config.skip_flags.insert_all(),
-                        other => config.skip_flags.insert(other),
-                    }
+                    config.skip_flags.insert(config.func_type);
                 } else if ident == PUB {
-                    let next_is_vis_group: bool = matches!(
-                        tokens_iter.peek(),
-                        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis
-                    );
-                    if next_is_vis_group {
-                        if let Some(TokenTree::Group(group)) = tokens_iter.next()
-                            && let Some(inner_ident) = single_group_ident(&group.stream())
-                        {
+                    if let Some(TokenTree::Group(group)) = tokens_iter.peek()
+                        && group.delimiter() == Delimiter::Parenthesis
+                    {
+                        let inner: proc_macro2::TokenStream = group.stream();
+                        tokens_iter.next();
+                        if let Some(inner_ident) = single_group_ident(&inner) {
                             if inner_ident == CRATE {
                                 config.visibility = Visibility::PublicCrate;
                             } else if inner_ident == SUPER {
@@ -80,9 +75,9 @@ pub(crate) fn parse_attr_args(tokens: proc_macro2::TokenStream, config: &mut Con
                 } else if ident == CUSTOM_TYPE
                     && let Some(TokenTree::Group(group)) = tokens_iter.peek()
                     && group.delimiter() == Delimiter::Parenthesis
-                    && let Some(TokenTree::Group(group)) = tokens_iter.next()
                 {
                     let inner: proc_macro2::TokenStream = group.stream();
+                    tokens_iter.next();
                     if config.func_type.is_get() {
                         config.return_type = ReturnType::from_token_stream(&inner);
                     } else if config.func_type.is_set() {

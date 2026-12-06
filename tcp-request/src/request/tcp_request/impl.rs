@@ -31,9 +31,8 @@ impl TcpRequest {
     #[inline]
     fn write_payload(stream: &mut TcpStream, data: &[u8]) -> Result<(), RequestError> {
         let total_len: usize = data.len() + SPLIT_REQUEST_BYTES.len();
-        if total_len <= TCP_WRITE_STACK_BUF_SIZE {
-            let mut stack_buf: [MaybeUninit<u8>; TCP_WRITE_STACK_BUF_SIZE] =
-                [MaybeUninit::uninit(); TCP_WRITE_STACK_BUF_SIZE];
+        let res: io::Result<()> = if total_len <= TCP_WRITE_STACK_BUF_SIZE {
+            let mut stack_buf: MaybeUninit<[u8; TCP_WRITE_STACK_BUF_SIZE]> = MaybeUninit::uninit();
             let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
             // SAFETY: `total_len <= TCP_WRITE_STACK_BUF_SIZE`, both sources are non-overlapping
             // with `stack_buf`, and only the initialized prefix `..total_len` is borrowed.
@@ -46,30 +45,13 @@ impl TcpRequest {
                 );
                 slice::from_raw_parts(dst.cast_const(), total_len)
             };
-            return stream
-                .write_all(filled)
-                .map_err(|_: io::Error| RequestError::RequestError);
-        }
-        let mut written: usize = 0;
-        while written < total_len {
-            let write_res: io::Result<usize> = if written < data.len() {
-                let slices: [IoSlice<'_>; 2] = [
-                    IoSlice::new(&data[written..]),
-                    IoSlice::new(SPLIT_REQUEST_BYTES),
-                ];
-                stream.write_vectored(&slices)
-            } else {
-                let tail_off: usize = written - data.len();
-                stream.write(&SPLIT_REQUEST_BYTES[tail_off..])
-            };
-            match write_res {
-                Ok(0) => return Err(RequestError::RequestError),
-                Ok(n) => written += n,
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return Err(RequestError::RequestError),
-            }
-        }
-        Ok(())
+            stream.write_all(filled)
+        } else {
+            stream
+                .write_all(data)
+                .and_then(|(): ()| stream.write_all(SPLIT_REQUEST_BYTES))
+        };
+        res.map_err(|_: io::Error| RequestError::RequestError)
     }
 
     /// Sends data through the TCP connection.
@@ -108,13 +90,17 @@ impl TcpRequest {
             return Ok(Box::new(Vec::<u8>::new()));
         }
         let chunk_size: usize = cfg_buffer_size.min(TCP_READ_CHUNK_CAP);
-        let response_bytes: Vec<u8> = TCP_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
-            let mut scratch: RefMut<'_, Vec<u8>> = cell.borrow_mut();
+        let response_bytes: Vec<u8> = TCP_READ_SCRATCH.with(|cell: &UnsafeCell<Vec<u8>>| {
+            let scratch: &mut Vec<u8> = unsafe { &mut *cell.get() };
             if scratch.len() < chunk_size {
                 scratch.resize(chunk_size, 0u8);
             }
             let buf: &mut [u8] = &mut scratch[..chunk_size];
-            let mut out: Vec<u8> = Vec::new();
+            let first_n: usize = match stream.read(buf) {
+                Ok(0) | Err(_) => return Vec::new(),
+                Ok(n) => n,
+            };
+            let mut out: Vec<u8> = buf[..first_n].to_vec();
             while let Ok(n) = stream.read(buf) {
                 if n == 0 {
                     break;
@@ -130,30 +116,23 @@ impl TcpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<TcpStream, RequestError>` - The TCP stream or error.
+    /// - `io::Result<TcpStream>` - The TCP stream or I/O error.
     #[inline]
-    fn get_connection_stream(&self) -> Result<TcpStream, RequestError> {
-        let config: &Config = self.get_config();
-        let tcp_stream: TcpStream = if let Some(addr) = self.resolved_addr {
-            TcpStream::connect(addr)
+    fn get_connection_stream(&self) -> io::Result<TcpStream> {
+        let Self {
+            config,
+            resolved_addr,
+        } = self;
+        let tcp_stream: TcpStream = if let Some(addr) = *resolved_addr {
+            TcpStream::connect(addr)?
         } else {
             let port: u16 = config.port as u16;
-            if let Ok(ip) = config.host.parse::<IpAddr>() {
-                TcpStream::connect(SocketAddr::new(ip, port))
-            } else {
-                TcpStream::connect((config.host.as_str(), port))
-            }
-        }
-        .map_err(|_: io::Error| RequestError::TcpStreamConnectError)?;
-        let _: io::Result<()> = tcp_stream.set_nodelay(true);
+            TcpStream::connect((config.host.as_str(), port))?
+        };
         if config.timeout != DEFAULT_TIMEOUT {
             let timeout: Duration = Duration::from_millis(config.timeout);
-            tcp_stream
-                .set_read_timeout(Some(timeout))
-                .map_err(|_: io::Error| RequestError::SetReadTimeoutError)?;
-            tcp_stream
-                .set_write_timeout(Some(timeout))
-                .map_err(|_: io::Error| RequestError::SetWriteTimeoutError)?;
+            tcp_stream.set_read_timeout(Some(timeout))?;
+            tcp_stream.set_write_timeout(Some(timeout))?;
         }
         Ok(tcp_stream)
     }
@@ -176,7 +155,7 @@ impl RequestTrait for TcpRequest {
     fn send(&mut self, data: &[u8]) -> Self::RequestResult {
         let mut stream: TcpStream = self
             .get_connection_stream()
-            .map_err(|_: RequestError| RequestError::TcpStreamConnectError)?;
+            .map_err(|_: io::Error| RequestError::TcpStreamConnectError)?;
         self.send_request(&mut stream, data)
     }
 }

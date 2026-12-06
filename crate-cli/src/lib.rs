@@ -2,25 +2,27 @@
 //!
 //! A command-line tool for managing Cargo package lifecycles:
 //! version bump, workspace dependency sync,
-//! members-ordered publish and code formatting.
+//! members-ordered publish, unit test coverage gates and code formatting.
 
 mod bump;
 mod cli;
 mod command;
 mod config;
+mod coverage;
 mod fmt;
 mod help;
 mod logger;
 mod manifest;
 mod message;
 mod publish;
+mod runner;
 mod sync;
 mod tool;
 mod version;
 
 pub use {
-    bump::*, command::*, config::*, fmt::*, help::*, logger::*, manifest::*, publish::*, sync::*,
-    version::*,
+    bump::*, command::*, config::*, coverage::*, fmt::*, help::*, logger::*, manifest::*,
+    publish::*, runner::*, sync::*, version::*,
 };
 
 pub(crate) use {cli::*, message::*, tool::*};
@@ -28,16 +30,16 @@ pub(crate) use {cli::*, message::*, tool::*};
 pub(crate) use std::{
     borrow::Cow,
     cmp,
-    collections::HashMap,
-    env::args,
+    collections::{HashMap, HashSet},
+    env::{args, temp_dir},
     error::Error,
     ffi::{OsStr, OsString},
-    fmt::Arguments,
+    fmt::{Arguments, Display, Formatter},
     fs::{self, DirEntry, FileType},
     io::{self, ErrorKind},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    process::{ExitStatus, Output, Stdio},
+    process::{self, ExitStatus, Output, Stdio},
     str::{Split, SplitWhitespace, from_utf8},
     sync::{
         LazyLock,
@@ -51,6 +53,7 @@ pub(crate) use {
     color_output::*,
     log::{self, SetLoggerError},
     lombok_macros::*,
+    serde::{Deserialize, Serialize},
     tidy::{
         self, Eol, Language, Options, Shared, Whitespace, Wrap,
         css::Dialect,

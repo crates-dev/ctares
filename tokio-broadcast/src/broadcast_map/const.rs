@@ -1,8 +1,41 @@
-/// Primary 64-bit mixing secret for `BroadcastMapHasher`.
+/// Primary 64-bit mixing secret for `BroadcastMap` string hashing.
 pub(crate) const HASH_SECRET_0: u64 = 0x2d35_8dcc_aa6c_78a5;
 
-/// Secondary 64-bit mixing secret for `BroadcastMapHasher`.
+/// Secondary 64-bit mixing secret for `BroadcastMap` string hashing.
 pub(crate) const HASH_SECRET_1: u64 = 0x8bb8_4b93_962e_acc9;
 
-/// Tertiary 64-bit mixing secret for `BroadcastMapHasher`.
+/// Tertiary 64-bit mixing secret for `BroadcastMap` string hashing.
 pub(crate) const HASH_SECRET_2: u64 = 0x4b33_a62e_d433_d4a3;
+
+/// Number of cache-line-aligned shards inside `BroadcastMap`.
+pub(crate) const MAP_SHARD_COUNT: usize = 16;
+
+/// Bitmask mapping shifted hash bits into `0..MAP_SHARD_COUNT`.
+pub(crate) const MAP_SHARD_MASK: usize = MAP_SHARD_COUNT - 1;
+
+/// Bit shift selecting shard bits independent of table index and H2 tag bits.
+pub(crate) const MAP_SHARD_SHIFT: u32 = 50;
+
+/// Bit 0 indicating an active or waiting exclusive writer on a shard lock.
+pub(crate) const RW_WRITER_BIT: u32 = 1;
+
+/// Reader unit added/subtracted on shard lock state (`state >> 1` = active readers).
+pub(crate) const RW_READER_UNIT: u32 = 2;
+
+/// Number of `spin_loop` iterations before yielding to the OS scheduler under contention.
+pub(crate) const RW_SPIN_LIMIT: u32 = 32;
+
+/// Control byte marking an empty open-addressing slot.
+pub(crate) const SLOT_EMPTY: u8 = 0;
+
+/// Control byte marking a previously occupied deleted slot.
+pub(crate) const SLOT_TOMBSTONE: u8 = 1;
+
+/// High bit set on occupied slot tags (`0x80..=0xFF`).
+pub(crate) const SLOT_OCCUPIED_BIT: u8 = 0x80;
+
+/// Right shift extracting the 7-bit H2 fingerprint from a 64-bit hash.
+pub(crate) const SLOT_H2_SHIFT: u32 = 57;
+
+/// Minimum power-of-two capacity allocated when a shard receives its first entry.
+pub(crate) const SHARD_TABLE_MIN_CAP: usize = 8;

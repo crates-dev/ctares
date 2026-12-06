@@ -10,24 +10,6 @@ where
 {
 }
 
-/// Inherent implementation of [`LogTimeCache`].
-impl LogTimeCache {
-    /// Creates an empty timestamp and date cache sentinel.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Unpopulated cache sentinel.
-    #[inline(always)]
-    pub(crate) const fn new() -> Self {
-        Self {
-            sec: u64::MAX,
-            ts_buf: [0u8; 20],
-            day: u64::MAX,
-            date_buf: [0u8; 10],
-        }
-    }
-}
-
 /// Default implementation for FileLogger configuration.
 impl Default for FileLogger {
     /// Creates default FileLogger configuration.
@@ -94,25 +76,20 @@ impl FileLogger {
         !self.is_enable()
     }
 
-    /// Writes log data synchronously to specified directory.
+    /// Writes enabled log data synchronously to the specified directory.
     ///
     /// # Arguments
     ///
     /// - `T` - The data to be logged, which will be converted to string slice.
     /// - `L` - The log formatting function.
     /// - `&str` - The subdirectory for log file.
-    ///
-    /// # Returns
-    ///
-    /// - `&Self` - Reference to self for method chaining.
-    fn write_sync<T, L>(&self, data: T, func: L, dir: &str) -> &Self
+    #[cold]
+    #[inline(never)]
+    fn write_sync_enabled<T, L>(&self, data: T, func: L, dir: &str)
     where
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        if self.is_disable() {
-            return self;
-        }
         let out: String = func(data);
         write_log_bytes(
             dir,
@@ -120,7 +97,6 @@ impl FileLogger {
             self.get_limit_file_size(),
             out.as_bytes(),
         );
-        self
     }
 
     /// Writes log data asynchronously to specified directory.
@@ -163,12 +139,17 @@ impl FileLogger {
     /// # Returns
     ///
     /// - `&Self` - Reference to self.
+    #[inline(always)]
     pub fn trace<T, L>(&self, data: T, func: L) -> &Self
     where
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        self.write_sync(data, func, self.get_trace_dir())
+        if self.is_disable() {
+            return self;
+        }
+        self.write_sync_enabled(data, func, self.get_trace_dir());
+        self
     }
 
     /// Logs trace message asynchronously.
@@ -199,12 +180,17 @@ impl FileLogger {
     /// # Returns
     ///
     /// - `&Self` - Reference to self.
+    #[inline(always)]
     pub fn debug<T, L>(&self, data: T, func: L) -> &Self
     where
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        self.write_sync(data, func, self.get_debug_dir())
+        if self.is_disable() {
+            return self;
+        }
+        self.write_sync_enabled(data, func, self.get_debug_dir());
+        self
     }
 
     /// Logs debug message asynchronously.
@@ -235,12 +221,17 @@ impl FileLogger {
     /// # Returns
     ///
     /// - `&Self` - Reference to self.
+    #[inline(always)]
     pub fn info<T, L>(&self, data: T, func: L) -> &Self
     where
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        self.write_sync(data, func, self.get_info_dir())
+        if self.is_disable() {
+            return self;
+        }
+        self.write_sync_enabled(data, func, self.get_info_dir());
+        self
     }
 
     /// Logs info message asynchronously.
@@ -271,12 +262,17 @@ impl FileLogger {
     /// # Returns
     ///
     /// - `&Self` - Reference to self.
+    #[inline(always)]
     pub fn warn<T, L>(&self, data: T, func: L) -> &Self
     where
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        self.write_sync(data, func, self.get_warn_dir())
+        if self.is_disable() {
+            return self;
+        }
+        self.write_sync_enabled(data, func, self.get_warn_dir());
+        self
     }
 
     /// Logs warn message asynchronously.
@@ -307,12 +303,17 @@ impl FileLogger {
     /// # Returns
     ///
     /// - `&Self` - Reference to self.
+    #[inline(always)]
     pub fn error<T, L>(&self, data: T, func: L) -> &Self
     where
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        self.write_sync(data, func, self.get_error_dir())
+        if self.is_disable() {
+            return self;
+        }
+        self.write_sync_enabled(data, func, self.get_error_dir());
+        self
     }
 
     /// Logs error message asynchronously.

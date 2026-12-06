@@ -12,5 +12,5 @@ pub use {calendar::*, error::*, schedule::*};
 use std::{
     error::Error,
     fmt,
-    str::{self, FromStr, SplitAsciiWhitespace},
+    str::{self, FromStr},
 };

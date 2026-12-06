@@ -37,7 +37,7 @@ impl Display for RefundReason {
     /// # Returns
     ///
     /// A `Formatter` writing the reason as Stripe spells it.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }

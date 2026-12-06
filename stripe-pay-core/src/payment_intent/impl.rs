@@ -47,7 +47,7 @@ impl PaymentIntentStatus {
     /// # Returns
     ///
     /// - `bool` - `true` when the transition is reachable.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn can_transition_to(&self, next: &PaymentIntentStatus) -> bool {
         (PAYMENT_INTENT_TRANSITION_MASKS[*self as usize] & (1u8 << (*next as u8))) != 0
     }
@@ -64,7 +64,7 @@ impl Display for PaymentIntentStatus {
     /// # Returns
     ///
     /// A `Formatter` writing the status as Stripe spells it.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }

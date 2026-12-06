@@ -84,77 +84,95 @@ impl ChunkUploadState {
     /// - `Self` - Fresh upload state with zero uploaded chunks.
     #[inline(always)]
     fn with_total(total_chunks: usize) -> Self {
-        let overflow: Vec<u64> = if total_chunks > 64 {
-            vec![0u64; (total_chunks - 64).div_ceil(64)]
+        let overflow: Vec<u8> = if total_chunks > 64 {
+            vec![0u8; (total_chunks - 64).div_ceil(8)]
         } else {
             Vec::new()
         };
+        let seq_cache: Vec<u8> = SEQ_CACHE_POOL.with(|cell: &UnsafeCell<Vec<u8>>| {
+            let slot: &mut Vec<u8> = unsafe { &mut *cell.get() };
+            let mut reused: Vec<u8> = mem::take(slot);
+            reused.clear();
+            reused
+        });
         Self {
             total_chunks,
             inline_mask: 0,
             overflow,
             uploaded_count: 0,
+            seq_cache,
+            seq_valid: true,
+            first_chunk_file: None,
+            first_chunk_len: 0,
         }
     }
 
-    /// Returns whether every chunk `0..total_chunks` has been uploaded.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - Expected total chunk count.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when complete.
-    #[inline(always)]
-    fn is_complete(&self, total_chunks: usize) -> bool {
-        let Self {
-            total_chunks: expected,
-            uploaded_count,
-            ..
-        } = self;
-        *expected == total_chunks && *uploaded_count == total_chunks
-    }
-
-    /// Marks `chunk_index` uploaded, resetting state if `total_chunks` changed.
+    /// Marks `chunk_index` uploaded and appends to `seq_cache` when chunks arrive sequentially.
     ///
     /// # Arguments
     ///
     /// - `usize` - Chunk index to mark uploaded.
     /// - `usize` - Expected total chunk count.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<(), ChunkStrategyError>` - `Ok(())` on success, or `IndexOutOfBounds` if out of range.
+    /// - `usize` - Configured starting chunk index.
+    /// - `&[u8]` - Uploaded chunk bytes.
+    /// - `Option<File>` - Optional open file handle for the initial chunk on Unix.
     #[inline(always)]
     fn mark_uploaded(
         &mut self,
         chunk_index: usize,
         total_chunks: usize,
-    ) -> Result<(), ChunkStrategyError> {
+        start_chunk_index: usize,
+        chunk_data: &[u8],
+        first_handle: Option<File>,
+    ) {
         let Self {
             total_chunks: state_total,
             inline_mask,
             overflow,
             uploaded_count,
+            seq_cache,
+            seq_valid,
+            first_chunk_file,
+            first_chunk_len,
         } = self;
         if *state_total != total_chunks {
             *state_total = total_chunks;
             *inline_mask = 0;
             *uploaded_count = 0;
-            let extra_words: usize = if total_chunks > 64 {
-                (total_chunks - 64).div_ceil(64)
+            let extra_bytes: usize = if total_chunks > 64 {
+                (total_chunks - 64).div_ceil(8)
             } else {
                 0
             };
             overflow.clear();
-            overflow.resize(extra_words, 0);
+            overflow.resize(extra_bytes, 0);
+            seq_cache.clear();
+            *seq_valid = true;
+            *first_chunk_file = None;
+            *first_chunk_len = 0;
         }
-        if chunk_index >= *state_total {
-            return Err(ChunkStrategyError::IndexOutOfBounds(
-                chunk_index,
-                total_chunks,
-            ));
+        if *seq_valid {
+            let expected_idx: usize = start_chunk_index.saturating_add(*uploaded_count);
+            let next_bytes: usize = seq_cache.len().saturating_add(chunk_data.len());
+            if chunk_index == expected_idx && next_bytes <= MAX_CACHED_MERGE_BYTES {
+                if *uploaded_count == 0 {
+                    let est: usize = total_chunks
+                        .saturating_sub(start_chunk_index)
+                        .saturating_mul(chunk_data.len())
+                        .min(MAX_CACHED_MERGE_BYTES);
+                    if seq_cache.capacity() < est {
+                        seq_cache.reserve(est - seq_cache.len());
+                    }
+                    *first_chunk_file = first_handle;
+                    *first_chunk_len = chunk_data.len();
+                }
+                seq_cache.extend_from_slice(chunk_data);
+            } else {
+                *seq_valid = false;
+                *seq_cache = Vec::new();
+                *first_chunk_file = None;
+                *first_chunk_len = 0;
+            }
         }
         if chunk_index < 64 {
             let bit: u64 = 1u64 << chunk_index;
@@ -162,16 +180,15 @@ impl ChunkUploadState {
                 *inline_mask |= bit;
                 *uploaded_count += 1;
             }
-            return Ok(());
+            return;
         }
         let extra_idx: usize = chunk_index - 64;
-        let word_idx: usize = extra_idx >> 6;
-        let bit: u64 = 1u64 << (extra_idx & 63);
-        if (overflow[word_idx] & bit) == 0 {
-            overflow[word_idx] |= bit;
+        let byte_idx: usize = extra_idx >> 3;
+        let bit: u8 = 1u8 << (extra_idx & 7);
+        if (overflow[byte_idx] & bit) == 0 {
+            overflow[byte_idx] |= bit;
             *uploaded_count += 1;
         }
-        Ok(())
     }
 }
 
@@ -233,22 +250,94 @@ impl<'a> ChunkStrategy<'a> {
         (self.get_file_name_func())(file_id, chunk_index)
     }
 
-    /// Builds the full `PathBuf` for a chunk file.
+    /// Returns a sequential cache buffer to the thread-local pool for reuse on future uploads.
     ///
     /// # Arguments
     ///
-    /// - `&'a str` - File identifier
-    /// - `usize` - Chunk index (0-based)
+    /// - `Vec<u8>` - Cache buffer to recycle.
+    #[inline(always)]
+    fn recycle_seq_cache(mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_POOLED_SEQ_CACHE_CAP {
+            return;
+        }
+        buf.clear();
+        SEQ_CACHE_POOL.with(|cell: &UnsafeCell<Vec<u8>>| {
+            let slot: &mut Vec<u8> = unsafe { &mut *cell.get() };
+            if slot.capacity() < buf.capacity() {
+                *slot = buf;
+            }
+        });
+    }
+
+    /// Formats a chunk write I/O error with its file path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Chunk file path.
+    /// - `Error` - Underlying I/O error.
     ///
     /// # Returns
     ///
-    /// - `PathBuf` - Full path to chunk file
-    #[inline(always)]
-    fn get_chunk_path_buf(&self, file_id: &'a str, chunk_index: usize) -> PathBuf {
-        Path::new(self.get_upload_dir()).join(self.get_chunk_json_path(file_id, chunk_index))
+    /// - `ChunkStrategyError` - Formatted `WriteChunk` error.
+    #[cold]
+    #[inline(never)]
+    fn map_write_chunk_err(chunk_path: &Path, error: Error) -> ChunkStrategyError {
+        ChunkStrategyError::WriteChunk(format!(
+            "Failed to write chunk to {}: {error}",
+            chunk_path.display()
+        ))
     }
 
-    /// Writes chunk bytes to `chunk_path`, creating directories lazily only when missing.
+    /// Formats a chunk read I/O error with its file path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Chunk file path.
+    /// - `Error` - Underlying I/O error.
+    ///
+    /// # Returns
+    ///
+    /// - `ChunkStrategyError` - Formatted `ReadChunk` error.
+    #[cold]
+    #[inline(never)]
+    fn map_read_chunk_err(chunk_path: &Path, error: Error) -> ChunkStrategyError {
+        ChunkStrategyError::ReadChunk(format!(
+            "Failed to read chunk from {}: {error}",
+            chunk_path.display()
+        ))
+    }
+
+    /// Formats an output file creation I/O error.
+    ///
+    /// # Arguments
+    ///
+    /// - `Error` - Underlying I/O error.
+    ///
+    /// # Returns
+    ///
+    /// - `ChunkStrategyError` - Formatted `CreateOutputFile` error.
+    #[cold]
+    #[inline(never)]
+    fn map_create_output_err(error: Error) -> ChunkStrategyError {
+        ChunkStrategyError::CreateOutputFile(error.to_string())
+    }
+
+    /// Formats an output file write I/O error.
+    ///
+    /// # Arguments
+    ///
+    /// - `Error` - Underlying I/O error.
+    ///
+    /// # Returns
+    ///
+    /// - `ChunkStrategyError` - Formatted `WriteOutput` error.
+    #[cold]
+    #[inline(never)]
+    fn map_write_output_err(error: Error) -> ChunkStrategyError {
+        ChunkStrategyError::WriteOutput(error.to_string())
+    }
+
+    /// Writes chunk bytes to `chunk_path`, creating directories lazily only when missing, and returns the open `File`.
     ///
     /// # Arguments
     ///
@@ -257,102 +346,138 @@ impl<'a> ChunkStrategy<'a> {
     ///
     /// # Returns
     ///
-    /// - `Result<(), ChunkStrategyError>` - Result of the write operation.
+    /// - `Result<File, ChunkStrategyError>` - Open file positioned at end of written chunk or error.
     fn write_chunk_file(
         &self,
         chunk_path: &Path,
         chunk_data: &[u8],
-    ) -> Result<(), ChunkStrategyError> {
-        let open_res: Result<File, Error> = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(chunk_path);
-        let mut file: File = match open_res {
+    ) -> Result<File, ChunkStrategyError> {
+        let mut file: File = match File::create(chunk_path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let upload_dir: &Path = Path::new(self.get_upload_dir());
                 create_dir_all(upload_dir)
                     .map_err(|err: Error| ChunkStrategyError::CreateDirectory(err.to_string()))?;
-                if let Some(parent_dir) = chunk_path.parent()
-                    && parent_dir != upload_dir
-                {
-                    create_dir_all(parent_dir).map_err(|err: Error| {
-                        ChunkStrategyError::WriteChunk(format!(
-                            "Failed to write chunk to {}: {err}",
-                            chunk_path.display()
-                        ))
-                    })?;
+                let parent_dir: &Path = chunk_path.parent().unwrap_or(upload_dir);
+                if parent_dir != upload_dir {
+                    create_dir_all(parent_dir)
+                        .map_err(|err: Error| Self::map_write_chunk_err(chunk_path, err))?;
                 }
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(chunk_path)
-                    .map_err(|err: Error| {
-                        ChunkStrategyError::WriteChunk(format!(
-                            "Failed to write chunk to {}: {err}",
-                            chunk_path.display()
-                        ))
-                    })?
+                File::create(chunk_path)
+                    .map_err(|err: Error| Self::map_write_chunk_err(chunk_path, err))?
             }
             Err(error) => {
-                return Err(ChunkStrategyError::WriteChunk(format!(
-                    "Failed to write chunk to {}: {error}",
-                    chunk_path.display()
-                )));
+                return Err(Self::map_write_chunk_err(chunk_path, error));
             }
         };
-        Write::write_all(&mut file, chunk_data).map_err(|error: Error| {
-            ChunkStrategyError::WriteChunk(format!(
-                "Failed to write chunk to {}: {error}",
-                chunk_path.display()
-            ))
-        })?;
-        Ok(())
+        Write::write_all(&mut file, chunk_data)
+            .map_err(|error: Error| Self::map_write_chunk_err(chunk_path, error))?;
+        Ok(file)
     }
 
-    /// Streams all uploaded chunk files into the final merged file using a reusable thread-local buffer.
+    /// Merges all uploaded chunks into the final file, renaming and appending the first chunk on Unix when sequential.
+    ///
+    /// # Arguments
+    ///
+    /// - `ChunkUploadState` - Completed upload state removed from `UPLOADING_FILES`.
     ///
     /// # Returns
     ///
     /// - `Result<(), ChunkStrategyError>` - Result of the merge I/O operation.
-    fn merge_chunks_sync(&self) -> Result<(), ChunkStrategyError> {
+    fn merge_chunks_with_state(&self, state: ChunkUploadState) -> Result<(), ChunkStrategyError> {
         let upload_dir: &str = self.get_upload_dir();
-        let final_path: PathBuf = Path::new(upload_dir).join(self.get_file_name());
-        let mut output_file: File = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&final_path)
-            .map_err(|error: Error| ChunkStrategyError::CreateOutputFile(error.to_string()))?;
         let file_id: &'a str = self.get_file_id();
         let start_idx: usize = self.get_start_chunk_index();
         let total_chunks: usize = self.get_total_chunks();
+        let final_path: PathBuf = Path::new(upload_dir).join(self.get_file_name());
         let mut chunk_path: PathBuf = PathBuf::with_capacity(upload_dir.len() + file_id.len() + 32);
-        MERGE_SCRATCH_BUF.with(|cell: &RefCell<Vec<u8>>| {
-            let mut buf: cell::RefMut<'_, Vec<u8>> = cell.borrow_mut();
-            buf.clear();
-            if buf.capacity() < MERGE_WRITER_CAPACITY {
-                buf.reserve(MERGE_WRITER_CAPACITY);
+        let ChunkUploadState {
+            seq_cache,
+            seq_valid,
+            first_chunk_file,
+            first_chunk_len,
+            ..
+        } = state;
+        if seq_valid {
+            if cfg!(unix)
+                && let Some(mut first_file) = first_chunk_file
+            {
+                chunk_path.push(upload_dir);
+                chunk_path.push(self.get_chunk_json_path(file_id, start_idx));
+                let first_path: PathBuf = chunk_path.clone();
+                for idx in (start_idx + 1)..total_chunks {
+                    chunk_path.clear();
+                    chunk_path.push(upload_dir);
+                    chunk_path.push(self.get_chunk_json_path(file_id, idx));
+                    if let Err(error) = remove_file(&chunk_path) {
+                        Self::recycle_seq_cache(seq_cache);
+                        return Err(Self::map_read_chunk_err(&chunk_path, error));
+                    }
+                }
+                match rename(&first_path, &final_path) {
+                    Ok(()) => {
+                        let tail: &[u8] = &seq_cache[first_chunk_len..];
+                        let write_res: Result<(), Error> = if tail.is_empty() {
+                            Ok(())
+                        } else {
+                            first_file.write_all(tail)
+                        };
+                        Self::recycle_seq_cache(seq_cache);
+                        return write_res.map_err(Self::map_write_output_err);
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        Self::recycle_seq_cache(seq_cache);
+                        return Err(Self::map_read_chunk_err(&first_path, error));
+                    }
+                    Err(_) => {
+                        drop(first_file);
+                        let mut output_file: File =
+                            File::create(&final_path).map_err(Self::map_create_output_err)?;
+                        if let Err(error) = remove_file(&first_path) {
+                            Self::recycle_seq_cache(seq_cache);
+                            return Err(Self::map_read_chunk_err(&first_path, error));
+                        }
+                        let write_res: Result<(), Error> = output_file.write_all(&seq_cache);
+                        Self::recycle_seq_cache(seq_cache);
+                        return write_res.map_err(Self::map_write_output_err);
+                    }
+                }
             }
+            let mut output_file: File =
+                File::create(&final_path).map_err(Self::map_create_output_err)?;
             for idx in start_idx..total_chunks {
                 chunk_path.clear();
                 chunk_path.push(upload_dir);
                 chunk_path.push(self.get_chunk_json_path(file_id, idx));
-                let mut chunk_file: File = File::open(&chunk_path).map_err(|error: Error| {
-                    ChunkStrategyError::ReadChunk(format!(
-                        "Failed to read chunk from {}: {error}",
-                        chunk_path.display()
-                    ))
-                })?;
+                if let Err(error) = remove_file(&chunk_path) {
+                    Self::recycle_seq_cache(seq_cache);
+                    return Err(Self::map_read_chunk_err(&chunk_path, error));
+                }
+            }
+            let write_res: Result<(), Error> = output_file.write_all(&seq_cache);
+            Self::recycle_seq_cache(seq_cache);
+            return write_res.map_err(Self::map_write_output_err);
+        }
+        drop(first_chunk_file);
+        Self::recycle_seq_cache(seq_cache);
+        let mut output_file: File =
+            File::create(&final_path).map_err(Self::map_create_output_err)?;
+        MERGE_SCRATCH_BUF.with(|cell: &RefCell<Vec<u8>>| {
+            let mut buf: cell::RefMut<'_, Vec<u8>> = cell.borrow_mut();
+            buf.clear();
+            for idx in start_idx..total_chunks {
+                chunk_path.clear();
+                chunk_path.push(upload_dir);
+                chunk_path.push(self.get_chunk_json_path(file_id, idx));
+                let mut chunk_file: File = File::open(&chunk_path)
+                    .map_err(|error: Error| Self::map_read_chunk_err(&chunk_path, error))?;
                 loop {
                     let existing_len: usize = buf.len();
                     let cap: usize = buf.capacity();
                     if existing_len == cap {
-                        output_file.write_all(&buf).map_err(|error: Error| {
-                            ChunkStrategyError::WriteOutput(error.to_string())
-                        })?;
+                        output_file
+                            .write_all(&buf)
+                            .map_err(Self::map_write_output_err)?;
                         buf.clear();
                     }
                     let cur_len: usize = buf.len();
@@ -360,12 +485,7 @@ impl<'a> ChunkStrategy<'a> {
                     buf.resize(cur_len + avail, 0);
                     let bytes_read: usize = chunk_file
                         .read(&mut buf[cur_len..cur_len + avail])
-                        .map_err(|error: Error| {
-                            ChunkStrategyError::ReadChunk(format!(
-                                "Failed to read chunk from {}: {error}",
-                                chunk_path.display()
-                            ))
-                        })?;
+                        .map_err(|error: Error| Self::map_read_chunk_err(&chunk_path, error))?;
                     buf.truncate(cur_len + bytes_read);
                     if bytes_read == 0 {
                         break;
@@ -377,7 +497,7 @@ impl<'a> ChunkStrategy<'a> {
             if !buf.is_empty() {
                 output_file
                     .write_all(&buf)
-                    .map_err(|error: Error| ChunkStrategyError::WriteOutput(error.to_string()))?;
+                    .map_err(Self::map_write_output_err)?;
                 buf.clear();
             }
             Ok(())
@@ -404,15 +524,52 @@ impl<'a> HandleStrategy<'a> for ChunkStrategy<'a> {
     ) -> Result<(), ChunkStrategyError> {
         let file_id: &'a str = self.get_file_id();
         let total_chunks: usize = self.get_total_chunks();
-        let chunk_path: PathBuf = self.get_chunk_path_buf(file_id, chunk_index);
-        self.write_chunk_file(&chunk_path, chunk_data)?;
-        if let Some(mut state) = UPLOADING_FILES.get_mut(file_id) {
-            return state.mark_uploaded(chunk_index, total_chunks);
+        let start_idx: usize = self.get_start_chunk_index();
+        if chunk_index >= total_chunks {
+            return Err(ChunkStrategyError::IndexOutOfBounds(
+                chunk_index,
+                total_chunks,
+            ));
+        }
+        let upload_dir: &str = self.get_upload_dir();
+        let rel: String = self.get_chunk_json_path(file_id, chunk_index);
+        let file: File = CHUNK_PATH_SCRATCH.with(|cell: &UnsafeCell<PathBuf>| {
+            let path: &mut PathBuf = unsafe { &mut *cell.get() };
+            path.clear();
+            path.push(upload_dir);
+            path.push(&rel);
+            self.write_chunk_file(path, chunk_data)
+        })?;
+        let first_handle: Option<File> =
+            if cfg!(unix) && chunk_index == start_idx && rel != *self.get_file_name() {
+                Some(file)
+            } else {
+                drop(file);
+                None
+            };
+        if chunk_index > start_idx
+            && let Some(mut state) = UPLOADING_FILES.get_mut(file_id)
+        {
+            state.mark_uploaded(
+                chunk_index,
+                total_chunks,
+                start_idx,
+                chunk_data,
+                first_handle,
+            );
+            return Ok(());
         }
         let mut entry: RefMut<'_, String, ChunkUploadState> = UPLOADING_FILES
             .entry(file_id.to_owned())
             .or_insert_with(|| ChunkUploadState::with_total(total_chunks));
-        entry.mark_uploaded(chunk_index, total_chunks)
+        entry.mark_uploaded(
+            chunk_index,
+            total_chunks,
+            start_idx,
+            chunk_data,
+            first_handle,
+        );
+        Ok(())
     }
 
     /// Merges all chunks into the final file.
@@ -423,13 +580,14 @@ impl<'a> HandleStrategy<'a> for ChunkStrategy<'a> {
     async fn merge_chunks(&self) -> Result<(), ChunkStrategyError> {
         let file_id: &'a str = self.get_file_id();
         let total_chunks: usize = self.get_total_chunks();
-        let removed: Option<(String, ChunkUploadState)> = UPLOADING_FILES
-            .remove_if(file_id, |_: &String, state: &ChunkUploadState| {
-                state.is_complete(total_chunks)
-            });
-        if removed.is_none() {
+        let required_chunks: usize = total_chunks.saturating_sub(self.get_start_chunk_index());
+        let Some((_, state)) =
+            UPLOADING_FILES.remove_if(file_id, |_: &String, state: &ChunkUploadState| {
+                state.total_chunks == total_chunks && state.uploaded_count == required_chunks
+            })
+        else {
             return Err(ChunkStrategyError::Merge);
-        }
-        self.merge_chunks_sync()
+        };
+        self.merge_chunks_with_state(state)
     }
 }

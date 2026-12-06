@@ -135,3 +135,74 @@ pub(crate) const MD_BYTE_PLUS: u8 = b'+';
 
 /// ASCII colon byte used in link reference definitions.
 pub(crate) const MD_BYTE_COLON: u8 = b':';
+
+/// ASCII pipe byte used in GFM tables.
+pub(crate) const MD_BYTE_PIPE: u8 = b'|';
+
+/// ASCII space byte (` `).
+pub(crate) const MD_BYTE_SPACE: u8 = b' ';
+
+/// ASCII line feed byte (`\n`).
+pub(crate) const MD_BYTE_LF: u8 = b'\n';
+
+/// ASCII carriage return byte (`\r`).
+pub(crate) const MD_BYTE_CR: u8 = b'\r';
+
+/// Maximum GFM table columns supported on the stack by the fast Markdown formatter.
+pub(crate) const MD_FAST_TABLE_MAX_COLS: usize = 16;
+
+/// Maximum GFM table rows (including header) supported on the stack by the fast Markdown formatter.
+pub(crate) const MD_FAST_TABLE_MAX_ROWS: usize = 32;
+
+/// Minimum Prettier GFM table column width (`3` characters for `---`).
+pub(crate) const MD_FAST_TABLE_MIN_WIDTH: usize = 3;
+
+/// Maximum ATX heading level (`######`).
+pub(crate) const MD_MAX_HEADING_LEVEL: usize = 6;
+
+/// Pre-built 6-hash prefix slice for emitting ATX headings.
+pub(crate) const MD_HASHES_CHUNK: &str = "######";
+
+/// Pre-built 32-dash block used to emit GFM table separator bars in bulk.
+pub(crate) const MD_DASHES_CHUNK: &str = "--------------------------------";
+
+/// Formatted unordered list bullet prefix (`- `).
+pub(crate) const MD_UNORDERED_PREFIX: &str = "- ";
+
+/// Formatted ordered list delimiter suffix (`. `).
+pub(crate) const MD_ORDERED_SEP: &str = ". ";
+
+/// Formatted GFM table cell boundary (`| `).
+pub(crate) const MD_TABLE_CELL_OPEN: &str = "| ";
+
+/// Formatted GFM table trailing cell boundary (` |\n`).
+pub(crate) const MD_TABLE_ROW_CLOSE: &str = " |\n";
+
+/// Formatted GFM table inner cell separator (` | `).
+pub(crate) const MD_TABLE_CELL_SEP: &str = " | ";
+
+/// Short embedded YAML language alias (`yml`).
+pub(crate) const MD_EMBED_YML: &str = "yml";
+
+/// Languages formatted by Prettier inside Markdown fences that require delegating to `tidy`.
+pub(crate) const MD_FAST_DELEGATE_LANGS: &[&str] = &[
+    "jsonc",
+    "json5",
+    "markdown",
+    "md",
+    "javascript",
+    "js",
+    "mjs",
+    "cjs",
+    "jsx",
+    "typescript",
+    "ts",
+    "mts",
+    "cts",
+    "tsx",
+    "css",
+    "scss",
+    "less",
+    "html",
+    "vue",
+];

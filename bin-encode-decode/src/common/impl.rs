@@ -89,17 +89,6 @@ impl<'a> Charset<'a> {
             return false;
         }
         let mut seen: [u64; 2] = [0u64; 2];
-        if bytes.len() == CHARSET_LEN {
-            for &byte in bytes {
-                let word: usize = (byte >> 6) as usize;
-                let bit: u64 = 1u64 << (byte & SIX_BIT_MASK);
-                if (seen[word] & bit) != 0 {
-                    return false;
-                }
-                seen[word] |= bit;
-            }
-            return true;
-        }
         for &byte in bytes {
             let word: usize = (byte >> 6) as usize;
             seen[word] |= 1u64 << (byte & SIX_BIT_MASK);
@@ -158,7 +147,7 @@ impl<'a> Charset<'a> {
         }
     }
 
-    /// Validates a non-ASCII charset and extracts its first 64 characters for encoding.
+    /// Validates a non-ASCII charset in a single pass and builds both encode and decode tables.
     ///
     /// # Arguments
     ///
@@ -166,62 +155,21 @@ impl<'a> Charset<'a> {
     ///
     /// # Returns
     ///
-    /// - `Option<[char; CHARSET_LEN]>` - First 64 characters if the charset has exactly 64 unique characters.
-    pub(crate) fn build_unicode_encode_table(charset: &str) -> Option<[char; CHARSET_LEN]> {
-        let mut occupied: [bool; UNICODE_HASH_SLOTS] = [false; UNICODE_HASH_SLOTS];
-        let mut keys: [char; UNICODE_HASH_SLOTS] = [NULL_CHAR; UNICODE_HASH_SLOTS];
-        let mut table: [char; CHARSET_LEN] = [NULL_CHAR; CHARSET_LEN];
-        let mut unique_count: usize = 0;
-        for (total_count, ch) in charset.chars().enumerate() {
-            if total_count < CHARSET_LEN {
-                table[total_count] = ch;
-            }
-            let mut slot: usize =
-                (((ch as u32).wrapping_mul(UNICODE_HASH_MULT)) >> 25) as usize & UNICODE_HASH_MASK;
-            loop {
-                if !occupied[slot] {
-                    if unique_count == CHARSET_LEN {
-                        return None;
-                    }
-                    occupied[slot] = true;
-                    keys[slot] = ch;
-                    unique_count += 1;
-                    break;
-                }
-                if keys[slot] == ch {
-                    break;
-                }
-                slot = (slot + 1) & UNICODE_HASH_MASK;
-            }
-        }
-        if unique_count == CHARSET_LEN {
-            Some(table)
-        } else {
-            None
-        }
-    }
-
-    /// Validates a non-ASCII charset and builds a stack open-addressed lookup table for decoding.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - Candidate Unicode character set.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<[(u32, u32); UNICODE_HASH_SLOTS]>` - Compact hash table mapping Unicode scalars to first positions.
-    pub(crate) fn build_unicode_decode_table(
-        charset: &str,
-    ) -> Option<[(u32, u32); UNICODE_HASH_SLOTS]> {
-        let mut table: [(u32, u32); UNICODE_HASH_SLOTS] =
+    /// - `Option<UnicodeTables>` - Encode and decode tables when the charset has exactly 64 unique characters.
+    pub(crate) fn build_unicode_tables(charset: &str) -> Option<UnicodeTables> {
+        let mut decode: [(u32, u32); UNICODE_HASH_SLOTS] =
             [(0u32, UNICODE_EMPTY_SLOT); UNICODE_HASH_SLOTS];
+        let mut encode: [char; CHARSET_LEN] = [NULL_CHAR; CHARSET_LEN];
         let mut unique_count: usize = 0;
         for (pos, ch) in charset.chars().enumerate() {
+            if pos < CHARSET_LEN {
+                encode[pos] = ch;
+            }
             let key: u32 = ch as u32;
             let mut slot: usize =
                 (key.wrapping_mul(UNICODE_HASH_MULT) >> 25) as usize & UNICODE_HASH_MASK;
             loop {
-                let entry: &mut (u32, u32) = &mut table[slot];
+                let entry: &mut (u32, u32) = &mut decode[slot];
                 if entry.1 == UNICODE_EMPTY_SLOT {
                     if unique_count == CHARSET_LEN {
                         return None;
@@ -237,7 +185,7 @@ impl<'a> Charset<'a> {
             }
         }
         if unique_count == CHARSET_LEN {
-            Some(table)
+            Some(UnicodeTables { encode, decode })
         } else {
             None
         }

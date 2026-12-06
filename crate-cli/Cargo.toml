@@ -7,8 +7,8 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 exclude.workspace = true
-description = """A command-line tool for managing Cargo package lifecycles: version bump, workspace dependency sync, members-ordered publish and code formatting."""
-keywords = ["cargo", "workspace", "publish", "semver", "cli"]
+description = """A command-line tool for managing Cargo package lifecycles: version bump, workspace dependency sync, members-ordered publish, unit test coverage gates and code formatting."""
+keywords = ["cargo", "workspace", "publish", "coverage", "cli"]
 categories = ["command-line-interface", "development-tools"]
 
 [[bin]]
@@ -22,7 +22,12 @@ lombok-macros = { workspace = true }
 log = { workspace = true }
 tidy = { workspace = true }
 toml = { workspace = true }
+serde = { workspace = true }
 tokio = { workspace = true }
 which = { workspace = true }
 thiserror = { workspace = true }
 toml_edit = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,5 +1,9 @@
 use super::*;
 
+fn sync_tmp_dir(name: &str) -> PathBuf {
+    temp_dir().join(format!("ctares_sync_{}_{}", process::id(), name))
+}
+
 #[test]
 fn test_sync_report_creation() {
     let report: SyncReport = SyncReport::new(
@@ -54,7 +58,8 @@ fn test_sync_error_from_io() {
 
 #[tokio::test]
 async fn test_execute_sync_idempotent_when_already_synced() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_idempotent");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_idempotent");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     let member_dir: PathBuf = tmp_dir.join("alpha");
@@ -87,11 +92,13 @@ edition = "2024"
         .await
         .unwrap();
     assert!(!second_report.get_file_changed());
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_sync_rewrites_version_literal() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_rewrite_version");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_rewrite_version");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     let member_dir: PathBuf = tmp_dir.join("beta");
@@ -125,11 +132,13 @@ edition = "2024"
         .await
         .unwrap();
     assert!(!second_report.get_file_changed());
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_sync_renames_dep_alias_to_match_member_crate_name() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_rename_alias");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_rename_alias");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     let member_dir: PathBuf = tmp_dir.join("gamma");
@@ -161,11 +170,13 @@ edition = "2024"
     let updated: String = read_to_string(&workspace_manifest).await.unwrap();
     assert!(updated.contains(r#"gamma = { path = "gamma", version = "0.3.0" }"#));
     assert!(!updated.contains("stale_alias"));
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_sync_handles_multiple_members() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_multiple");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_multiple");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     for member in ["one", "two", "three"] {
@@ -208,11 +219,13 @@ three = { path = "three", version = "0.0.0" }
             "expected preserved inline-form workspace.dependencies.{member} entry in:\n{updated}"
         );
     }
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_sync_errors_on_missing_member_manifest() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_missing_member");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_missing_member");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     let workspace_content: &str = r#"[workspace]
@@ -229,11 +242,13 @@ version = "1.0.0"
         SyncError::MemberManifestMissing(_) => {}
         other => panic!("expected MemberManifestMissing, got {other:?}"),
     }
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_sync_errors_on_missing_workspace_version() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_no_version");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_no_version");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     let member_dir: PathBuf = tmp_dir.join("inheritor");
@@ -258,11 +273,13 @@ inheritor = { path = "inheritor", version = "0.1.0" }
     let result: Result<SyncReport, SyncError> =
         execute_sync(workspace_manifest.to_str().unwrap()).await;
     assert!(result.is_err());
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_sync_heterogeneous_workspace_uses_member_versions() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_heterogeneous");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_heterogeneous");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     for (name, version) in [("alpha", "1.2.1"), ("beta", "0.7.1")] {
@@ -291,11 +308,13 @@ beta = { path = "beta", version = "0.0.0" }
     let synced: String = read_to_string(&workspace_manifest).await.unwrap();
     assert!(synced.contains("alpha = { path = \"alpha\", version = \"1.2.1\" }"));
     assert!(synced.contains("beta = { path = \"beta\", version = \"0.7.1\" }"));
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_sync_skips_members_without_dep_entry() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_no_dep");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_no_dep");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     let member_dir: PathBuf = tmp_dir.join("solo");
@@ -322,11 +341,13 @@ version = "0.1.0"
         .unwrap();
     assert!(!report.get_file_changed());
     assert_eq!(report.get_versioned_entries().len(), 0);
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_sync_preserves_manifest_formatting() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_preserve_format");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_preserve_format");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     let member_dir: PathBuf = tmp_dir.join("delta");
@@ -376,11 +397,13 @@ edition = "2024"
     assert!(report.get_file_changed());
     let updated: String = read_to_string(&workspace_manifest).await.unwrap();
     assert_eq!(updated, expected_content);
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_sync_falls_back_to_package_version() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_sync_package_version_fallback");
+    let tmp_dir: PathBuf = sync_tmp_dir("test_sync_package_version_fallback");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let workspace_manifest: PathBuf = tmp_dir.join("Cargo.toml");
     let member_dir: PathBuf = tmp_dir.join("epsilon");
@@ -414,4 +437,106 @@ edition = "2024"
     let updated: String = read_to_string(&workspace_manifest).await.unwrap();
     assert!(updated.contains(r#"epsilon = { path = "epsilon", version = "2.0.0" }"#));
     assert!(updated.contains("[package]\nname = \"root\"\nversion = \"2.0.0\""));
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+}
+
+#[tokio::test]
+async fn test_execute_sync_error_and_edge_branches() {
+    let tmp_dir: PathBuf = sync_tmp_dir("edge_branches");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+    create_dir_all(&tmp_dir).await.unwrap();
+    let bad_root: PathBuf = tmp_dir.join("bad.toml");
+    write(&bad_root, "[workspace\nbroken").await.unwrap();
+    assert!(matches!(
+        execute_sync(bad_root.to_str().unwrap()).await.unwrap_err(),
+        SyncError::ManifestParseError
+    ));
+    let no_members: PathBuf = tmp_dir.join("no_members.toml");
+    write(&no_members, "[workspace.package]\nversion = \"1.0.0\"\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        execute_sync(no_members.to_str().unwrap())
+            .await
+            .unwrap_err(),
+        SyncError::WorkspaceMembersMissing(_)
+    ));
+    let empty_members: PathBuf = tmp_dir.join("empty_members.toml");
+    write(
+        &empty_members,
+        "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"1.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    let empty_rep: SyncReport = execute_sync(empty_members.to_str().unwrap()).await.unwrap();
+    assert!(!empty_rep.get_file_changed());
+    let ws_cases: PathBuf = tmp_dir.join("ws_cases");
+    create_dir_all(ws_cases.join("m1")).await.unwrap();
+    write(
+        ws_cases.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m1\"]\n\n[workspace.dependencies]\nm1 = { path = \"m1\" }\n",
+    )
+    .await
+    .unwrap();
+    write(ws_cases.join("m1/Cargo.toml"), "[package\nbad")
+        .await
+        .unwrap();
+    assert!(matches!(
+        execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        SyncError::ManifestParseError
+    ));
+    write(
+        ws_cases.join("m1/Cargo.toml"),
+        "[package]\nversion = \"1.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        SyncError::MemberNameMissing(_)
+    ));
+    write(ws_cases.join("m1/Cargo.toml"), "[package]\nname = \"m1\"\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        SyncError::MemberNameMissing(_)
+    ));
+    write(
+        ws_cases.join("m1/Cargo.toml"),
+        "[package]\nname = \"m1\"\nversion = \"1.2.3\"\n",
+    )
+    .await
+    .unwrap();
+    let inserted_rep: SyncReport = execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(inserted_rep.get_file_changed());
+    let after_insert: String = read_to_string(ws_cases.join("Cargo.toml")).await.unwrap();
+    assert!(after_insert.contains("version = \"1.2.3\""));
+    let ws_table_ver: PathBuf = tmp_dir.join("ws_table_ver");
+    create_dir_all(ws_table_ver.join("m2")).await.unwrap();
+    write(
+        ws_table_ver.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m2\"]\n\n[workspace.package]\nversion = \"2.0.0\"\n\n[workspace.dependencies.m2]\npath = \"m2\"\n[workspace.dependencies.m2.version]\nfoo = 1\n",
+    )
+    .await
+    .unwrap();
+    write(
+        ws_table_ver.join("m2/Cargo.toml"),
+        "[package]\nname = \"m2\"\nversion = \"2.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    let table_rep: SyncReport = execute_sync(ws_table_ver.join("Cargo.toml").to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(table_rep.get_file_changed());
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }

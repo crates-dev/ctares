@@ -5,6 +5,8 @@ pub struct CountingBloomFilter {
     pub(crate) nibbles: Vec<u8>,
     /// Total number of 4-bit counter slots.
     pub(crate) slot_count: usize,
+    /// Bitmask (`slot_count - 1`) when `slot_count` is a power of two, else `0`.
+    pub(crate) slot_mask: usize,
     /// Number of hash probes per element (`1..=16`).
     pub(crate) hash_count: u32,
 }

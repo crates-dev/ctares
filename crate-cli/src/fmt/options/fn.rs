@@ -18,8 +18,8 @@ pub(crate) fn build_vscode_tidy_options() -> Options {
         bracket_spacing: Some(true),
         bracket_same_line: Some(false),
         single_attribute_per_line: Some(false),
-        ignore: None,
         format_embedded: Some(true),
+        ..Shared::default()
     };
     opts.share(&shared);
     opts.js.semi = true;
@@ -63,7 +63,7 @@ pub(crate) fn build_vscode_tidy_options() -> Options {
 /// # Returns
 ///
 /// - `&'static Options` - Shared immutable multi-language formatter options.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn vscode_tidy_options_ref() -> &'static Options {
     &VSCODE_TIDY_OPTIONS
 }
@@ -77,7 +77,7 @@ pub(crate) fn vscode_tidy_options_ref() -> &'static Options {
 /// # Returns
 ///
 /// - `String` - Same allocation truncated before trailing `\n` characters.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn trim_trailing_lf_in_place(mut text: String) -> String {
     while text.ends_with(TEXT_LF) {
         let _: Option<char> = text.pop();
@@ -97,13 +97,7 @@ fn trim_trailing_lf_in_place(mut text: String) -> String {
 /// - `Option<String>` - Formatted embedded text or `None` to defer to `tidy` built-in handling.
 pub(crate) fn format_markup_embedded(request: Request<'_>, opts: &Options) -> Option<String> {
     if request.kind == Kind::FrontMatter && request.lang == EMBED_LANG_YAML {
-        let formatted: String = if request.width == opts.yaml.width {
-            tidy::yaml::format(request.code, &opts.yaml).ok()?
-        } else {
-            let mut yaml_opts: tidy::yaml::Options = opts.yaml.clone();
-            yaml_opts.width = request.width;
-            tidy::yaml::format(request.code, &yaml_opts).ok()?
-        };
+        let formatted: String = tidy::yaml::format(request.code, &opts.yaml).ok()?;
         return Some(trim_trailing_lf_in_place(formatted));
     }
     if request.kind != Kind::Block || request.attribute {
@@ -146,9 +140,7 @@ fn indent_embedded_lines(formatted: String, indent_width: usize) -> String {
     }
     let mut out: String = String::with_capacity(trimmed.len() + indent_width * 4);
     let mut lines: Split<'_, char> = trimmed.split(TEXT_LF);
-    if let Some(first) = lines.next() {
-        out.push_str(first);
-    }
+    out.push_str(lines.next().unwrap_or_default());
     for line in lines {
         out.push(TEXT_LF);
         if !line.is_empty() {

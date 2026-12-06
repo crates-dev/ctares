@@ -45,3 +45,22 @@ fn currency_display_renders_iso_code() {
     let gbp: Currency = Currency::Gbp;
     assert_eq!(format!("{}", gbp), "GBP");
 }
+
+#[test]
+fn currency_covers_all_iso_codes_and_invalid_lengths() {
+    assert_eq!(Currency::Eur.code(), "EUR");
+    assert_eq!(Currency::Gbp.code(), "GBP");
+    assert_eq!(Currency::Chf.code(), "CHF");
+    assert_eq!("EUR".parse::<Currency>().unwrap(), Currency::Eur);
+    assert_eq!("gbp".parse::<Currency>().unwrap(), Currency::Gbp);
+    assert_eq!("jPy".parse::<Currency>().unwrap(), Currency::Jpy);
+    assert_eq!("chf".parse::<Currency>().unwrap(), Currency::Chf);
+    assert!(matches!(
+        "US".parse::<Currency>(),
+        Err(StripeParseError::UnknownCurrency(_))
+    ));
+    assert!(matches!(
+        "USDD".parse::<Currency>(),
+        Err(StripeParseError::UnknownCurrency(_))
+    ));
+}

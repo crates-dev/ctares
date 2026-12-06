@@ -12,12 +12,14 @@ pub struct Charset<'a>(
     pub &'a str,
 );
 
-/// Cached exact-length 64-byte ASCII charset validation and decode lookup table.
+/// Cached exact-length 64-byte ASCII charset validation, encode LUT, and decode LUT.
 pub(crate) struct AsciiCharsetCache {
-    /// Whether `charset` and `decode_lut` hold a valid cached entry.
+    /// Whether `charset`, `encode_lut`, and `decode_lut` hold a valid cached entry.
     pub(crate) valid: bool,
     /// Last validated 64-byte ASCII charset.
     pub(crate) charset: [u8; CHARSET_LEN],
+    /// Precomputed 256-entry 4-byte `u32` encode table (`[c0, c0, b2, b3]` per input byte).
+    pub(crate) encode_lut: [u32; DECODE_LUT_LEN],
     /// Precomputed 256-byte ASCII decode lookup table for `charset`.
     pub(crate) decode_lut: [u8; DECODE_LUT_LEN],
 }
@@ -38,4 +40,12 @@ pub(crate) struct UnicodeCharsetCache {
     pub(crate) max_bytes_per_in: usize,
     /// Open-addressed Unicode scalar-to-position decode table.
     pub(crate) decode_table: [(u32, u32); UNICODE_HASH_SLOTS],
+}
+
+/// Validated Unicode encode and open-addressed decode lookup tables.
+pub(crate) struct UnicodeTables {
+    /// First 64 charset characters used for encoding.
+    pub(crate) encode: [char; CHARSET_LEN],
+    /// Open-addressed Unicode scalar-to-position decode table.
+    pub(crate) decode: [(u32, u32); UNICODE_HASH_SLOTS],
 }

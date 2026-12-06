@@ -90,7 +90,6 @@ pub(crate) fn get_second_element_from_filename(dir_path: &str) -> usize {
                 continue;
             }
             pos += 1;
-            let start: usize = pos;
             let mut val: usize = 0;
             let mut valid: bool = false;
             while pos < len && bytes[pos] != POINT_BYTE {
@@ -112,7 +111,7 @@ pub(crate) fn get_second_element_from_filename(dir_path: &str) -> usize {
                 valid = true;
                 pos += 1;
             }
-            if valid && pos > start {
+            if valid {
                 res_idx = val.max(res_idx);
             }
         }
@@ -120,40 +119,33 @@ pub(crate) fn get_second_element_from_filename(dir_path: &str) -> usize {
     res_idx.max(DEFAULT_LOG_FILE_START_IDX)
 }
 
-/// Populates `date_buf` with cached `YYYY-MM-DD` for `day_num` when year fits 4 digits.
+/// Populates `date_buf` with cached `YYYY-MM-DD` for `day_num`.
 ///
 /// # Arguments
 ///
 /// - `u64` - Whole UTC days since Unix epoch.
 /// - `&mut [u8; 10]` - Destination 10-byte ASCII date buffer.
-///
-/// # Returns
-///
-/// - `bool` - `true` if `date_buf` was populated, `false` if year exceeds `9999`.
 #[inline(always)]
-fn fill_cached_date(day_num: u64, date_buf: &mut [u8; 10]) -> bool {
-    LOG_TIME_CACHE.with(|cell: &RefCell<LogTimeCache>| {
-        let mut cache: RefMut<'_, LogTimeCache> = cell.borrow_mut();
+fn fill_cached_date(day_num: u64, date_buf: &mut [u8; 10]) {
+    LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
+        let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
         if cache.day == day_num {
             *date_buf = cache.date_buf;
-            return true;
+            return;
         }
         let (year, month, day): (u64, u64, u64) = compute_date(day_num);
-        if year > MAX_FOUR_DIGIT_YEAR {
-            return false;
-        }
-        write_four_digits(&mut cache.date_buf, 0, year);
+        let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
+        write_four_digits(&mut cache.date_buf, 0, clamped_year);
         cache.date_buf[4] = DATE_DASH;
         write_two_digits(&mut cache.date_buf, 5, month);
         cache.date_buf[7] = DATE_DASH;
         write_two_digits(&mut cache.date_buf, 8, day);
         cache.day = day_num;
         *date_buf = cache.date_buf;
-        true
-    })
+    });
 }
 
-/// Builds the full log file path for a specific `(system_dir, base_path, date_str, idx)` tuple.
+/// Builds the full log file path and parent directory length for a `(system_dir, base_path, date_str, idx)` tuple.
 ///
 /// # Arguments
 ///
@@ -164,9 +156,14 @@ fn fill_cached_date(day_num: u64, date_buf: &mut [u8; 10]) -> bool {
 ///
 /// # Returns
 ///
-/// - `String` - Complete path to the target log file.
+/// - `(String, usize)` - Complete path to the target log file and parent directory prefix length.
 #[inline(always)]
-fn build_log_file_path(system_dir: &str, base_path: &str, date_str: &str, idx: usize) -> String {
+fn build_log_file_path(
+    system_dir: &str,
+    base_path: &str,
+    date_str: &str,
+    idx: usize,
+) -> (String, usize) {
     let base_trimmed: &str = base_path.trim_end_matches(ROOT_PATH);
     let dir_trimmed: &str = system_dir
         .trim_start_matches(ROOT_PATH)
@@ -180,35 +177,35 @@ fn build_log_file_path(system_dir: &str, base_path: &str, date_str: &str, idx: u
     combined_path.push_str(dir_trimmed);
     combined_path.push_str(ROOT_PATH);
     combined_path.push_str(date_str);
+    let dir_prefix_len: usize = combined_path.len();
     append_log_file_name(&mut combined_path, date_str, idx);
-    combined_path
+    (combined_path, dir_prefix_len)
 }
 
-/// Opens a log file in append mode, creating parent directories lazily if missing.
+/// Opens a log file in append mode, creating `dir_path` lazily if missing.
 ///
 /// # Arguments
 ///
 /// - `&str` - Target log file path.
+/// - `&str` - Parent directory path to create on `NotFound`.
 ///
 /// # Returns
 ///
 /// - `Result<File, Error>` - Opened append-mode file handle or I/O error.
 #[inline(always)]
-fn open_append_file(path: &str) -> Result<File, Error> {
+fn open_append_file(path: &str, dir_path: &str) -> Result<File, Error> {
     let open_result: Result<File, Error> = OpenOptions::new().create(true).append(true).open(path);
     match open_result {
         Ok(file) => Ok(file),
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            if let Some(parent_dir) = Path::new(path).parent() {
-                let _: Result<(), Error> = create_dir_all(parent_dir);
-            }
+            let _: Result<(), Error> = create_dir_all(dir_path);
             OpenOptions::new().create(true).append(true).open(path)
         }
         Err(err) => Err(err),
     }
 }
 
-/// Resolves log file path, active index, and existing file byte size for a directory and day.
+/// Resolves log file path, parent directory length, active index, and existing file byte size for a directory and day.
 ///
 /// # Arguments
 ///
@@ -219,13 +216,13 @@ fn open_append_file(path: &str) -> Result<File, Error> {
 ///
 /// # Returns
 ///
-/// - `(String, usize, usize)` - Tuple of `(file_path, rotation_idx, current_file_size)`.
+/// - `(String, usize, usize, usize)` - Tuple of `(file_path, dir_prefix_len, rotation_idx, current_file_size)`.
 fn resolve_log_path_and_meta(
     system_dir: &str,
     base_path: &str,
     date_str: &str,
     limit_file_size: usize,
-) -> (String, usize, usize) {
+) -> (String, usize, usize, usize) {
     let base_trimmed: &str = base_path.trim_end_matches(ROOT_PATH);
     let dir_trimmed: &str = system_dir
         .trim_start_matches(ROOT_PATH)
@@ -246,12 +243,12 @@ fn resolve_log_path_and_meta(
         .map(|info: Metadata| info.len())
         .unwrap_or_default() as usize;
     if file_size <= limit_file_size {
-        return (combined_path, idx, file_size);
+        return (combined_path, dir_prefix_len, idx, file_size);
     }
     combined_path.truncate(dir_prefix_len);
     let next_idx: usize = idx + 1;
     append_log_file_name(&mut combined_path, date_str, next_idx);
-    (combined_path, next_idx, 0)
+    (combined_path, dir_prefix_len, next_idx, 0)
 }
 
 /// Opens (creating parent directories lazily on `NotFound`) and appends log bytes to disk.
@@ -269,47 +266,36 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
         .as_secs();
     let day_num: u64 = total_seconds / SECONDS_PER_DAY;
     let mut date_buf: [u8; 10] = [0u8; 10];
-    let fallback_date: String;
-    let date_str: &str = if fill_cached_date(day_num, &mut date_buf) {
-        unsafe { from_utf8_unchecked(&date_buf) }
-    } else {
-        fallback_date = date();
-        &fallback_date
-    };
+    fill_cached_date(day_num, &mut date_buf);
+    let date_str: &str = unsafe { from_utf8_unchecked(&date_buf) };
     let cache_mutex: &Mutex<Vec<CachedLogFile>> =
         LOG_FILE_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
-    let mut cache: MutexGuard<'_, Vec<CachedLogFile>> = cache_mutex
-        .lock()
-        .unwrap_or_else(|err: PoisonError<MutexGuard<'_, Vec<CachedLogFile>>>| err.into_inner());
-    let existing_pos: Option<usize> = cache
-        .iter()
-        .position(|entry: &CachedLogFile| entry.base_path == base_path && entry.dir == dir);
+    let mut cache: MutexGuard<'_, Vec<CachedLogFile>> =
+        cache_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let existing_pos: Option<usize> = cache.iter().position(|entry: &CachedLogFile| {
+        (entry.day, entry.base_path.as_str(), entry.dir.as_str()) == (day_num, base_path, dir)
+    });
     if let Some(pos) = existing_pos {
         let entry: &mut CachedLogFile = &mut cache[pos];
-        if entry.day == day_num {
-            if entry.file_size <= limit_file_size {
-                if Write::write_all(&mut entry.file, out).is_ok() {
-                    entry.file_size = entry.file_size.saturating_add(out.len());
-                    return;
-                }
-            } else {
-                let next_idx: usize = entry.idx + 1;
-                let next_path: String = build_log_file_path(dir, base_path, date_str, next_idx);
-                if let Ok(mut file) = open_append_file(&next_path)
-                    && Write::write_all(&mut file, out).is_ok()
-                {
-                    entry.idx = next_idx;
-                    entry.file_size = out.len();
-                    entry.file = file;
-                    return;
-                }
-            }
+        if entry.file_size <= limit_file_size {
+            let _: Result<(), Error> = Write::write_all(&mut entry.file, out);
+            entry.file_size = entry.file_size.saturating_add(out.len());
+            return;
         }
-        let (path, idx, file_size): (String, usize, usize) =
+        let next_idx: usize = entry.idx + 1;
+        let (next_path, next_dir_len): (String, usize) =
+            build_log_file_path(dir, base_path, date_str, next_idx);
+        if let Ok(mut file) = open_append_file(&next_path, &next_path[..next_dir_len]) {
+            let _: Result<(), Error> = Write::write_all(&mut file, out);
+            entry.idx = next_idx;
+            entry.file_size = out.len();
+            entry.file = file;
+            return;
+        }
+        let (path, dir_len, idx, file_size): (String, usize, usize, usize) =
             resolve_log_path_and_meta(dir, base_path, date_str, limit_file_size);
-        if let Ok(mut file) = open_append_file(&path)
-            && Write::write_all(&mut file, out).is_ok()
-        {
+        if let Ok(mut file) = open_append_file(&path, &path[..dir_len]) {
+            let _: Result<(), Error> = Write::write_all(&mut file, out);
             entry.day = day_num;
             entry.idx = idx;
             entry.file_size = file_size.saturating_add(out.len());
@@ -319,11 +305,10 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
         }
         return;
     }
-    let (path, idx, file_size): (String, usize, usize) =
+    let (path, dir_len, idx, file_size): (String, usize, usize, usize) =
         resolve_log_path_and_meta(dir, base_path, date_str, limit_file_size);
-    if let Ok(mut file) = open_append_file(&path)
-        && Write::write_all(&mut file, out).is_ok()
-    {
+    if let Ok(mut file) = open_append_file(&path, &path[..dir_len]) {
+        let _: Result<(), Error> = Write::write_all(&mut file, out);
         if cache.len() >= MAX_CACHED_LOG_FILES {
             let _: CachedLogFile = cache.remove(0);
         }
@@ -338,26 +323,73 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
     }
 }
 
+/// Formats a single-line log payload directly from the thread-local cached timestamp.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed single-line message bytes without `\r` or `\n`.
+///
+/// # Returns
+///
+/// - `String` - Formatted timestamped line ending with `\n`.
+#[inline(always)]
+fn format_single_line_fast(trimmed: &[u8]) -> String {
+    let local_seconds: u64 = timestamp();
+    LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
+        let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
+        if cache.sec != local_seconds {
+            let (year, month, day, hour, minute, second, _, _): (
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+            ) = calculate_time();
+            let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
+            write_four_digits(&mut cache.ts_buf, 0, clamped_year);
+            cache.ts_buf[4] = DATE_DASH;
+            write_two_digits(&mut cache.ts_buf, 5, month);
+            cache.ts_buf[7] = DATE_DASH;
+            write_two_digits(&mut cache.ts_buf, 8, day);
+            cache.ts_buf[10] = SPACE_BYTE;
+            write_two_digits(&mut cache.ts_buf, 11, hour);
+            cache.ts_buf[13] = TIME_COLON;
+            write_two_digits(&mut cache.ts_buf, 14, minute);
+            cache.ts_buf[16] = TIME_COLON;
+            write_two_digits(&mut cache.ts_buf, 17, second);
+            cache.ts_buf[19] = SPACE_BYTE;
+            cache.sec = local_seconds;
+        }
+        let msg_len: usize = trimmed.len();
+        let total_len: usize = 20 + msg_len + 1;
+        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        let dst: *mut u8 = out.as_mut_ptr();
+        unsafe {
+            copy_nonoverlapping(cache.ts_buf.as_ptr(), dst, 20);
+            copy_nonoverlapping(trimmed.as_ptr(), dst.add(20), msg_len);
+            *dst.add(20 + msg_len) = BR_BYTE;
+            out.set_len(total_len);
+            String::from_utf8_unchecked(out)
+        }
+    })
+}
+
 /// Populates `ts_buf` with cached `"YYYY-MM-DD HH:MM:SS "` for the current Unix second.
 ///
 /// # Arguments
 ///
 /// - `&mut [u8; 20]` - Destination 20-byte ASCII timestamp prefix buffer.
-///
-/// # Returns
-///
-/// - `bool` - `true` if `ts_buf` was populated, `false` if year exceeds `9999`.
 #[inline(always)]
-fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) -> bool {
-    let total_seconds: u64 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    LOG_TIME_CACHE.with(|cell: &RefCell<LogTimeCache>| {
-        let mut cache: RefMut<'_, LogTimeCache> = cell.borrow_mut();
-        if cache.sec == total_seconds {
+fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) {
+    let local_seconds: u64 = timestamp();
+    LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
+        let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
+        if cache.sec == local_seconds {
             *ts_buf = cache.ts_buf;
-            return true;
+            return;
         }
         let (year, month, day, hour, minute, second, _, _): (
             u64,
@@ -369,10 +401,8 @@ fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) -> bool {
             u64,
             u64,
         ) = calculate_time();
-        if year > MAX_FOUR_DIGIT_YEAR {
-            return false;
-        }
-        write_four_digits(&mut cache.ts_buf, 0, year);
+        let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
+        write_four_digits(&mut cache.ts_buf, 0, clamped_year);
         cache.ts_buf[4] = DATE_DASH;
         write_two_digits(&mut cache.ts_buf, 5, month);
         cache.ts_buf[7] = DATE_DASH;
@@ -384,10 +414,9 @@ fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) -> bool {
         cache.ts_buf[16] = TIME_COLON;
         write_two_digits(&mut cache.ts_buf, 17, second);
         cache.ts_buf[19] = SPACE_BYTE;
-        cache.sec = total_seconds;
+        cache.sec = local_seconds;
         *ts_buf = cache.ts_buf;
-        true
-    })
+    });
 }
 
 /// Formats log data with timestamp for each line.
@@ -405,32 +434,20 @@ where
     T: AsRef<str>,
 {
     let input: &str = data.as_ref();
-    if input.is_empty() {
+    let input_bytes: &[u8] = input.as_bytes();
+    if input_bytes.is_empty() {
         return String::new();
+    }
+    if !input_bytes.contains(&BR_BYTE) {
+        let trimmed: &[u8] = match input_bytes.strip_suffix(b"\r") {
+            Some(rest) => rest,
+            None => input_bytes,
+        };
+        return format_single_line_fast(trimmed);
     }
     let mut ts_buf: [u8; 20] = [0u8; 20];
-    let fallback_ts: String;
-    let ts_prefix: &str = if fill_cached_timestamp(&mut ts_buf) {
-        unsafe { from_utf8_unchecked(&ts_buf) }
-    } else {
-        let mut s: String = time();
-        s.push(SPACE_CHAR);
-        fallback_ts = s;
-        &fallback_ts
-    };
-    let input_bytes: &[u8] = input.as_bytes();
-    if !input_bytes.contains(&BR_BYTE) {
-        let trimmed: &str = input.strip_suffix('\r').unwrap_or(input);
-        let mut out: Vec<u8> = Vec::with_capacity(ts_prefix.len() + trimmed.len() + 1);
-        out.extend_from_slice(ts_prefix.as_bytes());
-        out.extend_from_slice(trimmed.as_bytes());
-        out.push(BR_BYTE);
-        return unsafe { String::from_utf8_unchecked(out) };
-    }
-    let mut lines: Lines<'_> = input.lines();
-    let Some(first_line) = lines.next() else {
-        return String::new();
-    };
+    fill_cached_timestamp(&mut ts_buf);
+    let ts_prefix: &str = unsafe { from_utf8_unchecked(&ts_buf) };
     let line_count: usize = input_bytes
         .iter()
         .filter(|&&byte: &&u8| byte == BR_BYTE)
@@ -438,10 +455,7 @@ where
         + 1;
     let mut log_string: String =
         String::with_capacity(input.len() + line_count * (ts_prefix.len() + 1));
-    log_string.push_str(ts_prefix);
-    log_string.push_str(first_line);
-    log_string.push(BR_CHAR);
-    for line in lines {
+    for line in input.lines() {
         log_string.push_str(ts_prefix);
         log_string.push_str(line);
         log_string.push(BR_CHAR);

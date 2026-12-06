@@ -12,8 +12,8 @@ use super::*;
 pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     let bytes: &[u8] = pattern.as_bytes();
     let len: usize = bytes.len();
-    let mut open_idx: Option<usize> = None;
-    let mut close_idx: Option<usize> = None;
+    let mut open_idx: usize = 0;
+    let mut brace_span: Option<(usize, usize)> = None;
     let mut depth: usize = 0;
     let mut in_class: bool = false;
     let mut idx: usize = 0;
@@ -41,7 +41,7 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
         }
         if b == b'{' {
             if depth == 0 {
-                open_idx = Some(idx);
+                open_idx = idx;
             }
             depth += 1;
         } else if b == b'}' {
@@ -50,7 +50,7 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
             }
             depth -= 1;
             if depth == 0 {
-                close_idx = Some(idx);
+                brace_span = Some((open_idx, idx));
                 break;
             }
         }
@@ -62,11 +62,8 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     if depth != 0 {
         return Err(GlobError::UnclosedBrace);
     }
-    let Some(start) = open_idx else {
+    let Some((start, end)) = brace_span else {
         return Ok(vec![pattern.to_owned()]);
-    };
-    let Some(end) = close_idx else {
-        return Err(GlobError::UnclosedBrace);
     };
     let prefix: &str = &pattern[..start];
     let suffix: &str = &pattern[end + 1..];
@@ -78,9 +75,6 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     while pos < end {
         let b: u8 = bytes[pos];
         if b == b'\\' {
-            if pos + 1 >= end {
-                return Err(GlobError::TrailingEscape);
-            }
             let next_len: usize = pattern[pos + 1..end]
                 .chars()
                 .next()
@@ -171,6 +165,47 @@ fn build_char_class(negated: bool, ranges: &[(char, char)]) -> CharClass {
     }
 }
 
+/// Decodes the UTF-8 character starting at byte offset `idx` in `pattern`.
+///
+/// # Arguments
+///
+/// - `&str` - Source UTF-8 string slice.
+/// - `&[u8]` - Raw byte view of `pattern`.
+/// - `usize` - Valid UTF-8 character boundary offset within `pattern`.
+///
+/// # Returns
+///
+/// - `char` - Decoded Unicode scalar value at `idx`.
+#[inline(always)]
+fn char_at(pattern: &str, bytes: &[u8], idx: usize) -> char {
+    if bytes[idx] < 128 {
+        char::from(bytes[idx])
+    } else {
+        pattern[idx..].chars().next().unwrap_or_default()
+    }
+}
+
+/// Reads one possibly backslash-escaped character inside a `[...]` class and advances `idx`.
+///
+/// # Arguments
+///
+/// - `&str` - Source UTF-8 pattern string.
+/// - `&[u8]` - Raw byte view of `pattern`.
+/// - `&mut usize` - Current byte cursor, advanced past the consumed character.
+///
+/// # Returns
+///
+/// - `char` - Decoded character value.
+#[inline(always)]
+fn read_class_char(pattern: &str, bytes: &[u8], idx: &mut usize) -> char {
+    if bytes[*idx] == b'\\' {
+        *idx += 1;
+    }
+    let ch: char = char_at(pattern, bytes, *idx);
+    *idx += ch.len_utf8();
+    ch
+}
+
 /// Collects a slice of pure `GlobToken::Literal` tokens into a `String`, or returns `None`.
 ///
 /// # Arguments
@@ -182,20 +217,66 @@ fn build_char_class(negated: bool, ranges: &[(char, char)]) -> CharClass {
 /// - `Option<String>` - Literal string if every token is `GlobToken::Literal`.
 #[inline]
 fn collect_literals(tokens: &[GlobToken]) -> Option<String> {
-    let mut byte_len: usize = 0;
+    let mut out: String = String::with_capacity(tokens.len());
     for tok in tokens {
         match tok {
-            GlobToken::Literal(c) => byte_len += c.len_utf8(),
+            GlobToken::Literal(c) => out.push(*c),
             _ => return None,
         }
     }
-    let mut out: String = String::with_capacity(byte_len);
-    for tok in tokens {
-        if let GlobToken::Literal(c) = tok {
-            out.push(*c);
+    Some(out)
+}
+
+/// Builds a `CompiledBranch::Tokens` stripping leading and trailing literal runs for O(1) prechecks.
+///
+/// # Arguments
+///
+/// - `Vec<GlobToken>` - Full token sequence.
+/// - `Vec<CharClass>` - Character class table.
+///
+/// # Returns
+///
+/// - `CompiledBranch` - Compiled general token branch with prefix/suffix guards.
+fn build_tokens_branch(tokens: Vec<GlobToken>, classes: Vec<CharClass>) -> CompiledBranch {
+    let mut pre_end: usize = 0;
+    let mut prefix: String = String::new();
+    for tok in &tokens {
+        match tok {
+            GlobToken::Literal(ch) => {
+                prefix.push(*ch);
+                pre_end += 1;
+            }
+            _ => break,
         }
     }
-    Some(out)
+    let mut suf_start: usize = tokens.len();
+    let mut rev_suffix: Vec<char> = Vec::new();
+    for tok in tokens[pre_end..].iter().rev() {
+        match tok {
+            GlobToken::Literal(ch) => {
+                rev_suffix.push(*ch);
+                suf_start -= 1;
+            }
+            _ => break,
+        }
+    }
+    let suffix: String = rev_suffix.into_iter().rev().collect();
+    let mid_tokens: Vec<GlobToken> = tokens[pre_end..suf_start].to_vec();
+    let mut min_mid_bytes: usize = 0;
+    for tok in &mid_tokens {
+        match tok {
+            GlobToken::Literal(ch) => min_mid_bytes += ch.len_utf8(),
+            GlobToken::AnyChar | GlobToken::Class(_) => min_mid_bytes += 1,
+            GlobToken::Star | GlobToken::DoubleStar => {}
+        }
+    }
+    CompiledBranch::Tokens {
+        min_len: prefix.len() + suffix.len() + min_mid_bytes,
+        prefix,
+        suffix,
+        tokens: mid_tokens,
+        classes,
+    }
 }
 
 /// Compiles one brace-free glob pattern string into an optimized [`CompiledBranch`].
@@ -215,23 +296,12 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
     let mut classes: Vec<CharClass> = Vec::new();
     let mut idx: usize = 0;
     while idx < len {
-        let ch: char = if bytes[idx] < 128 {
-            char::from(bytes[idx])
-        } else {
-            pattern[idx..].chars().next().unwrap_or_default()
-        };
+        let ch: char = char_at(pattern, bytes, idx);
         let ch_len: usize = ch.len_utf8();
         match ch {
             '\\' => {
                 idx += 1;
-                if idx >= len {
-                    return Err(GlobError::TrailingEscape);
-                }
-                let esc: char = if bytes[idx] < 128 {
-                    char::from(bytes[idx])
-                } else {
-                    pattern[idx..].chars().next().unwrap_or_default()
-                };
+                let esc: char = char_at(pattern, bytes, idx);
                 tokens.push(GlobToken::Literal(esc));
                 idx += esc.len_utf8();
             }
@@ -250,16 +320,11 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
                 } else {
                     GlobToken::Star
                 };
-                if tokens.last() != Some(&tok) {
-                    tokens.push(tok);
-                }
+                tokens.push(tok);
                 idx += 1;
             }
             '[' => {
                 idx += 1;
-                if idx >= len {
-                    return Err(GlobError::UnclosedClass);
-                }
                 let negated: bool = bytes[idx] == b'!' || bytes[idx] == b'^';
                 if negated {
                     idx += 1;
@@ -274,44 +339,14 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
                         break;
                     }
                     first_in_class = false;
-                    let start_ch: char = if bytes[idx] == b'\\' {
-                        idx += 1;
-                        if idx >= len {
-                            return Err(GlobError::TrailingEscape);
-                        }
-                        if bytes[idx] < 128 {
-                            char::from(bytes[idx])
-                        } else {
-                            pattern[idx..].chars().next().unwrap_or_default()
-                        }
-                    } else if bytes[idx] < 128 {
-                        char::from(bytes[idx])
-                    } else {
-                        pattern[idx..].chars().next().unwrap_or_default()
-                    };
-                    idx += start_ch.len_utf8();
+                    let start_ch: char = read_class_char(pattern, bytes, &mut idx);
                     if idx + 1 < len && bytes[idx] == b'-' && bytes[idx + 1] != b']' {
                         idx += 1;
-                        let end_ch: char = if bytes[idx] == b'\\' {
-                            idx += 1;
-                            if idx >= len {
-                                return Err(GlobError::TrailingEscape);
-                            }
-                            if bytes[idx] < 128 {
-                                char::from(bytes[idx])
-                            } else {
-                                pattern[idx..].chars().next().unwrap_or_default()
-                            }
-                        } else if bytes[idx] < 128 {
-                            char::from(bytes[idx])
-                        } else {
-                            pattern[idx..].chars().next().unwrap_or_default()
-                        };
+                        let end_ch: char = read_class_char(pattern, bytes, &mut idx);
                         if start_ch > end_ch {
                             return Err(GlobError::InvalidRange);
                         }
                         ranges.push((start_ch, end_ch));
-                        idx += end_ch.len_utf8();
                     } else {
                         ranges.push((start_ch, start_ch));
                     }
@@ -332,19 +367,16 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
     if let Some(exact) = collect_literals(&tokens) {
         return Ok(CompiledBranch::Exact(exact));
     }
-    if let Some((last, init)) = tokens.split_last()
-        && let Some(prefix) = collect_literals(init)
-    {
-        match last {
+    let last_idx: usize = tokens.len() - 1;
+    if let Some(prefix) = collect_literals(&tokens[..last_idx]) {
+        match tokens[last_idx] {
             GlobToken::DoubleStar => return Ok(CompiledBranch::Prefix(prefix)),
             GlobToken::Star => return Ok(CompiledBranch::StarPrefix(prefix)),
             _ => {}
         }
     }
-    if let Some((first, tail)) = tokens.split_first()
-        && let Some(suffix) = collect_literals(tail)
-    {
-        match first {
+    if let Some(suffix) = collect_literals(&tokens[1..]) {
+        match tokens[0] {
             GlobToken::DoubleStar => return Ok(CompiledBranch::Suffix(suffix)),
             GlobToken::Star => return Ok(CompiledBranch::StarSuffix(suffix)),
             _ => {}
@@ -352,8 +384,8 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
     }
     if tokens.len() >= 3
         && tokens[0] == GlobToken::DoubleStar
-        && tokens[tokens.len() - 1] == GlobToken::DoubleStar
-        && let Some(mid) = collect_literals(&tokens[1..tokens.len() - 1])
+        && tokens[last_idx] == GlobToken::DoubleStar
+        && let Some(mid) = collect_literals(&tokens[1..last_idx])
     {
         return Ok(CompiledBranch::Contains(mid));
     }
@@ -366,17 +398,25 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
     {
         return Ok(CompiledBranch::DoubleStarSlashStarSuffix(suffix));
     }
-    let mut wild_pos: Option<usize> = None;
+    let mut wild_is_double: Option<bool> = None;
     let mut single_wild: bool = true;
-    for (i, tok) in tokens.iter().enumerate() {
-        match tok {
-            GlobToken::Literal(_) => {}
+    let mut prefix: String = String::new();
+    let mut suffix: String = String::new();
+    for tok in &tokens {
+        match *tok {
+            GlobToken::Literal(c) => {
+                if wild_is_double.is_some() {
+                    suffix.push(c);
+                } else {
+                    prefix.push(c);
+                }
+            }
             GlobToken::Star | GlobToken::DoubleStar => {
-                if wild_pos.is_some() {
+                if wild_is_double.is_some() {
                     single_wild = false;
                     break;
                 }
-                wild_pos = Some(i);
+                wild_is_double = Some(*tok == GlobToken::DoubleStar);
             }
             _ => {
                 single_wild = false;
@@ -384,20 +424,45 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
             }
         }
     }
-    if single_wild
-        && let Some(pos) = wild_pos
-        && pos > 0
-        && pos + 1 < tokens.len()
-        && let Some(prefix) = collect_literals(&tokens[..pos])
-        && let Some(suffix) = collect_literals(&tokens[pos + 1..])
-    {
-        return match tokens[pos] {
-            GlobToken::DoubleStar => Ok(CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix }),
-            GlobToken::Star => Ok(CompiledBranch::PrefixStarSuffix { prefix, suffix }),
-            _ => Ok(CompiledBranch::Tokens { tokens, classes }),
+    if single_wild {
+        return if wild_is_double == Some(true) {
+            Ok(CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix })
+        } else {
+            Ok(CompiledBranch::PrefixStarSuffix { prefix, suffix })
         };
     }
-    Ok(CompiledBranch::Tokens { tokens, classes })
+    Ok(build_tokens_branch(tokens, classes))
+}
+
+/// Extracts optional required first and last ASCII bytes for `GlobSet` bitmask prefiltering.
+///
+/// # Arguments
+///
+/// - `&CompiledBranch` - Compiled glob branch.
+///
+/// # Returns
+///
+/// - `(Option<u8>, Option<u8>)` - `(required_first_byte, required_last_byte)`.
+pub(crate) fn branch_anchor_bytes(branch: &CompiledBranch) -> (Option<u8>, Option<u8>) {
+    match branch {
+        CompiledBranch::Exact(s) => (s.as_bytes().first().copied(), s.as_bytes().last().copied()),
+        CompiledBranch::Prefix(p) | CompiledBranch::StarPrefix(p) => {
+            (p.as_bytes().first().copied(), None)
+        }
+        CompiledBranch::Suffix(s)
+        | CompiledBranch::StarSuffix(s)
+        | CompiledBranch::DoubleStarSlashStarSuffix(s) => (None, s.as_bytes().last().copied()),
+        CompiledBranch::PrefixStarSuffix { prefix, suffix }
+        | CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix } => (
+            prefix.as_bytes().first().copied(),
+            suffix.as_bytes().last().copied(),
+        ),
+        CompiledBranch::Contains(_) => (None, None),
+        CompiledBranch::Tokens { prefix, suffix, .. } => (
+            prefix.as_bytes().first().copied(),
+            suffix.as_bytes().last().copied(),
+        ),
+    }
 }
 
 /// Evaluates whether a compiled [`CompiledBranch`] matches `candidate`.
@@ -411,7 +476,7 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
 /// # Returns
 ///
 /// - `bool` - `true` if `candidate` matches `branch`.
-#[inline]
+#[inline(always)]
 pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware: bool) -> bool {
     match branch {
         CompiledBranch::Exact(lit) => candidate == lit.as_str(),
@@ -443,8 +508,21 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
             candidate.ends_with(suf.as_str())
                 && candidate.as_bytes()[..candidate.len() - suf.len()].contains(&PATH_SEP_BYTE)
         }
-        CompiledBranch::Tokens { tokens, classes } => {
-            match_tokens(tokens, classes, candidate, path_aware)
+        CompiledBranch::Tokens {
+            prefix,
+            suffix,
+            min_len,
+            tokens,
+            classes,
+        } => {
+            if candidate.len() < *min_len
+                || !candidate.starts_with(prefix.as_str())
+                || !candidate.ends_with(suffix.as_str())
+            {
+                return false;
+            }
+            let mid: &str = &candidate[prefix.len()..candidate.len() - suffix.len()];
+            match_tokens(tokens, classes, mid, path_aware)
         }
     }
 }
@@ -537,7 +615,6 @@ fn match_tokens_ascii(
     let mut bi: usize = 0;
     let mut star_ti: Option<usize> = None;
     let mut star_bi: usize = 0;
-    let mut star_is_double: bool = false;
     let mut dstar_ti: Option<usize> = None;
     let mut dstar_bi: usize = 0;
     while bi < blen {
@@ -554,7 +631,6 @@ fn match_tokens_ascii(
                 GlobToken::Star => {
                     star_ti = Some(ti);
                     star_bi = bi;
-                    star_is_double = !path_aware;
                     ti += 1;
                     continue;
                 }
@@ -580,7 +656,7 @@ fn match_tokens_ascii(
             }
         }
         if let Some(s_ti) = star_ti
-            && (star_is_double || bytes[star_bi] != PATH_SEP_BYTE)
+            && bytes[star_bi] != PATH_SEP_BYTE
         {
             star_bi += 1;
             bi = star_bi;
@@ -627,15 +703,10 @@ fn match_tokens_utf8(
     let mut bi: usize = 0;
     let mut star_ti: Option<usize> = None;
     let mut star_bi: usize = 0;
-    let mut star_is_double: bool = false;
     let mut dstar_ti: Option<usize> = None;
     let mut dstar_bi: usize = 0;
     while bi < blen {
-        let ch: char = if bytes[bi] < 128 {
-            char::from(bytes[bi])
-        } else {
-            text[bi..].chars().next().unwrap_or_default()
-        };
+        let ch: char = char_at(text, bytes, bi);
         let ch_len: usize = ch.len_utf8();
         if ti < tlen {
             match tokens[ti] {
@@ -649,7 +720,6 @@ fn match_tokens_utf8(
                 GlobToken::Star => {
                     star_ti = Some(ti);
                     star_bi = bi;
-                    star_is_double = !path_aware;
                     ti += 1;
                     continue;
                 }
@@ -675,25 +745,15 @@ fn match_tokens_utf8(
             }
         }
         if let Some(s_ti) = star_ti
-            && (star_is_double || bytes[star_bi] != PATH_SEP_BYTE)
+            && bytes[star_bi] != PATH_SEP_BYTE
         {
-            let step: usize = if bytes[star_bi] < 128 {
-                1
-            } else {
-                text[star_bi..].chars().next().map_or(1, char::len_utf8)
-            };
-            star_bi += step;
+            star_bi += char_at(text, bytes, star_bi).len_utf8();
             bi = star_bi;
             ti = s_ti + 1;
             continue;
         }
         if let Some(ds_ti) = dstar_ti {
-            let step: usize = if bytes[dstar_bi] < 128 {
-                1
-            } else {
-                text[dstar_bi..].chars().next().map_or(1, char::len_utf8)
-            };
-            dstar_bi += step;
+            dstar_bi += char_at(text, bytes, dstar_bi).len_utf8();
             bi = dstar_bi;
             ti = ds_ti + 1;
             star_ti = None;

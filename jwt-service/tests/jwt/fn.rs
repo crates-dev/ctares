@@ -215,3 +215,980 @@ fn test_get_from_token_aud_when_validate_aud_disabled_and_duplicate_keys() {
     );
     assert!(jwt_service.get_from_token(&dup_token, "role").is_err());
 }
+
+fn sign_raw_hs256_b64(payload_b64: &str, secret: &[u8]) -> String {
+    let header_b64: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9";
+    let signing_input: String = format!("{header_b64}.{payload_b64}");
+    let sig_b64: String = sign(
+        signing_input.as_bytes(),
+        &EncodingKey::from_secret(secret),
+        Algorithm::HS256,
+    )
+    .unwrap();
+    format!("{signing_input}.{sig_b64}")
+}
+
+fn sign_raw_hs256_bytes(payload_bytes: &[u8], secret: &[u8]) -> String {
+    let payload_b64: String = encode_test_b64url(payload_bytes);
+    sign_raw_hs256_b64(&payload_b64, secret)
+}
+
+fn sign_custom_header_hs256(payload_json: &str, secret: &[u8]) -> String {
+    let header_b64: String = encode_test_b64url(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let payload_b64: String = encode_test_b64url(payload_json.as_bytes());
+    let signing_input: String = format!("{header_b64}.{payload_b64}");
+    let sig_b64: String = sign(
+        signing_input.as_bytes(),
+        &EncodingKey::from_secret(secret),
+        Algorithm::HS256,
+    )
+    .unwrap();
+    format!("{signing_input}.{sig_b64}")
+}
+
+fn now_secs() -> usize {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as usize
+}
+
+#[test]
+fn test_models_display_and_error_conversions() {
+    let config: JwtConfig = JwtConfig::with_settings("sec".to_string(), 120, "iss_one".to_string());
+    assert_eq!(config.get_secret(), "sec");
+    assert_eq!(config.get_expiration_seconds(), 120);
+    assert_eq!(config.get_issuer(), "iss_one");
+    let std_claims: JwtExtraJwtClaims = JwtExtraJwtClaims::new("s1", "i1", 100, 10, 10);
+    assert_eq!(std_claims.get_sub(), "s1");
+    assert_eq!(std_claims.get_iss(), "i1");
+    assert_eq!(std_claims.get_exp(), 100);
+    assert_eq!(std_claims.get_iat(), 10);
+    assert_eq!(std_claims.get_nbf(), 10);
+    let mut extra_claims: ExtraJwtClaims = ExtraJwtClaims::new("s2", "i2", 200)
+        .insert("k1".to_string(), json!("v1"))
+        .insert("k2".to_string(), json!(42));
+    assert_eq!(extra_claims.remove("k1"), Some(json!("v1")));
+    assert_eq!(extra_claims.remove("missing"), None);
+    assert_eq!(JwtValidationError::Expired.to_string(), "Token has expired");
+    assert_eq!(
+        JwtValidationError::InvalidSignature.to_string(),
+        "Invalid token signature"
+    );
+    assert_eq!(
+        JwtValidationError::InvalidIssuer.to_string(),
+        "Invalid token issuer"
+    );
+    assert_eq!(
+        JwtValidationError::InvalidSubject.to_string(),
+        "Invalid token subject"
+    );
+    assert_eq!(
+        JwtValidationError::NotYetValid.to_string(),
+        "Token is not yet valid"
+    );
+    assert_eq!(JwtValidationError::Malformed.to_string(), "Malformed token");
+    assert_eq!(
+        JwtValidationError::Other("custom_err".to_string()).to_string(),
+        "custom_err"
+    );
+    assert_eq!(
+        JwtValidationError::from(errors::Error::from(errors::ErrorKind::ExpiredSignature)),
+        JwtValidationError::Expired
+    );
+    assert_eq!(
+        JwtValidationError::from(errors::Error::from(errors::ErrorKind::InvalidSignature)),
+        JwtValidationError::InvalidSignature
+    );
+    assert_eq!(
+        JwtValidationError::from(errors::Error::from(errors::ErrorKind::InvalidIssuer)),
+        JwtValidationError::InvalidIssuer
+    );
+    assert_eq!(
+        JwtValidationError::from(errors::Error::from(errors::ErrorKind::InvalidSubject)),
+        JwtValidationError::InvalidSubject
+    );
+    assert_eq!(
+        JwtValidationError::from(errors::Error::from(errors::ErrorKind::ImmatureSignature)),
+        JwtValidationError::NotYetValid
+    );
+    let other_err: JwtValidationError =
+        JwtValidationError::from(errors::Error::from(errors::ErrorKind::InvalidToken));
+    assert!(matches!(other_err, JwtValidationError::Other(_)));
+}
+
+#[test]
+fn test_payload_and_key_length_sweeps_for_simd_and_sha256_boundaries() {
+    let jwt_service: JwtService = create_test_jwt_service();
+    for sub_len in 0..=80usize {
+        let sub: String = "a".repeat(sub_len);
+        let tok: JwtToken = jwt_service.generate_token(&sub).unwrap();
+        let parsed: JwtExtraJwtClaims = jwt_service.validate_token(tok.get_token()).unwrap();
+        assert_eq!(parsed.get_sub(), &sub);
+    }
+    let long_exp_service: JwtService = JwtService::from(JwtConfig::new(
+        "test_secret_key".to_string(),
+        10_000_000_000,
+        "test_issuer".to_string(),
+    ));
+    let tok_fast_11: JwtToken = long_exp_service.generate_token("u_fast_11").unwrap();
+    let tok_fast_11_hit: JwtToken = long_exp_service.generate_token("u_fast_11b").unwrap();
+    assert_eq!(
+        long_exp_service
+            .validate_token(tok_fast_11.get_token())
+            .unwrap()
+            .get_sub(),
+        "u_fast_11"
+    );
+    assert_eq!(
+        long_exp_service
+            .validate_token(tok_fast_11_hit.get_token())
+            .unwrap()
+            .get_sub(),
+        "u_fast_11b"
+    );
+    let long_sub_200: String = "z".repeat(200);
+    let tok_slow_11: JwtToken = long_exp_service.generate_token(&long_sub_200).unwrap();
+    assert_eq!(
+        long_exp_service
+            .validate_token(tok_slow_11.get_token())
+            .unwrap()
+            .get_sub(),
+        &long_sub_200
+    );
+    let escaped_ctrl_sub: String = "a\"b\\c\x01d".to_string();
+    let tok_ctrl: JwtToken = jwt_service.generate_token(&escaped_ctrl_sub).unwrap();
+    assert_eq!(
+        jwt_service
+            .validate_token(tok_ctrl.get_token())
+            .unwrap()
+            .get_sub(),
+        &escaped_ctrl_sub
+    );
+    let ctrl_only_tok: JwtToken = jwt_service.generate_token("ctrl\x01only").unwrap();
+    assert_eq!(
+        jwt_service
+            .validate_token(ctrl_only_tok.get_token())
+            .unwrap()
+            .get_sub(),
+        "ctrl\x01only"
+    );
+    let slash_only_tok: JwtToken = jwt_service.generate_token("slash\\only").unwrap();
+    assert_eq!(
+        jwt_service
+            .validate_token(slash_only_tok.get_token())
+            .unwrap()
+            .get_sub(),
+        "slash\\only"
+    );
+    let escaped_iss_service: JwtService = JwtService::from(JwtConfig::new(
+        "test_secret_key".to_string(),
+        3600,
+        "iss\"\\esc".to_string(),
+    ));
+    let tok_esc_iss: JwtToken = escaped_iss_service.generate_token("plain_sub").unwrap();
+    assert_eq!(
+        escaped_iss_service
+            .validate_token(tok_esc_iss.get_token())
+            .unwrap()
+            .get_iss(),
+        "iss\"\\esc"
+    );
+    let huge_sub: String = "h".repeat(5000);
+    let tok_huge: JwtToken = jwt_service.generate_token(&huge_sub).unwrap();
+    assert_eq!(
+        jwt_service
+            .validate_token(tok_huge.get_token())
+            .unwrap()
+            .get_sub(),
+        &huge_sub
+    );
+    assert_eq!(
+        jwt_service
+            .get_subject_from_token(tok_huge.get_token())
+            .unwrap(),
+        huge_sub
+    );
+    assert!(!jwt_service.is_token_expired(tok_huge.get_token()).unwrap());
+    let key_variants: Vec<String> = vec![
+        String::new(),
+        String::new(),
+        "a".to_string(),
+        "b".to_string(),
+        "abc".to_string(),
+        "abd".to_string(),
+        "12345678AAAA".to_string(),
+        "12345678BBBB".to_string(),
+        "AAAAAAAA12345678".to_string(),
+        "BBBBBBBB12345678".to_string(),
+        "k".repeat(65),
+        "k".repeat(65),
+        "m".repeat(120),
+        "m".repeat(120),
+        "n".repeat(120),
+    ];
+    for secret in key_variants {
+        let svc: JwtService = JwtService::from(JwtConfig::new(secret, 3600, "iss".to_string()));
+        let t: JwtToken = svc.generate_token("u").unwrap();
+        assert_eq!(svc.validate_token(t.get_token()).unwrap().get_sub(), "u");
+    }
+}
+
+#[test]
+fn test_validation_matrix_and_key_fallbacks() {
+    let now: usize = now_secs();
+    let cfg: JwtConfig = JwtConfig::new(
+        "test_secret_key".to_string(),
+        3600,
+        "test_issuer".to_string(),
+    );
+    let rsa_enc_svc: JwtService = JwtService::new(
+        cfg.clone(),
+        EncodingKey::from_rsa_der(&[]),
+        DecodingKey::from_secret(b"test_secret_key"),
+        Validation::new(Algorithm::HS256),
+    );
+    assert!(rsa_enc_svc.generate_token("u").is_err());
+    assert!(
+        rsa_enc_svc
+            .generate_token_with_claims("u", TestCustomClaims::default())
+            .is_err()
+    );
+    assert!(
+        rsa_enc_svc
+            .generate_token_with_extra_claims("u", HashMap::new())
+            .is_err()
+    );
+    let base_svc: JwtService = create_test_jwt_service();
+    let valid_tok: JwtToken = base_svc.generate_token("user_sub").unwrap();
+    let rsa_n_e_svc: JwtService = JwtService::new(
+        cfg.clone(),
+        EncodingKey::from_secret(b"test_secret_key"),
+        DecodingKey::from_rsa_components("AQAB", "AQAB").unwrap(),
+        Validation::new(Algorithm::HS256),
+    );
+    assert!(rsa_n_e_svc.validate_token(valid_tok.get_token()).is_err());
+    let rsa_der_dec_svc: JwtService = JwtService::new(
+        cfg.clone(),
+        EncodingKey::from_secret(b"test_secret_key"),
+        DecodingKey::from_rsa_der(&[0u8; 4]),
+        Validation::new(Algorithm::HS256),
+    );
+    assert!(
+        rsa_der_dec_svc
+            .validate_token(valid_tok.get_token())
+            .is_err()
+    );
+    let mut v_empty_algs: Validation = Validation::new(Algorithm::HS256);
+    v_empty_algs.algorithms.clear();
+    let mut svc: JwtService = create_test_jwt_service();
+    svc.set_validation(v_empty_algs);
+    assert!(svc.validate_token(valid_tok.get_token()).is_err());
+    let mut v_aud: Validation = Validation::new(Algorithm::HS256);
+    v_aud.set_audience(&["my_aud"]);
+    v_aud.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_aud);
+    assert!(svc.validate_token(valid_tok.get_token()).is_ok());
+    let mut v_reject_soon: Validation = Validation::new(Algorithm::HS256);
+    v_reject_soon.reject_tokens_expiring_in_less_than = 10;
+    v_reject_soon.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_reject_soon);
+    assert_eq!(
+        svc.validate_token(valid_tok.get_token()).unwrap().get_sub(),
+        "user_sub"
+    );
+    let mut v_hs384: Validation = Validation::new(Algorithm::HS384);
+    v_hs384.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_hs384);
+    assert!(svc.validate_token(valid_tok.get_token()).is_err());
+    let mut v_mixed_non_hmac: Validation = Validation::new(Algorithm::HS256);
+    v_mixed_non_hmac.algorithms = vec![Algorithm::HS256, Algorithm::RS256];
+    v_mixed_non_hmac.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_mixed_non_hmac);
+    assert!(svc.validate_token(valid_tok.get_token()).is_err());
+    let mut v_hmac_no_hs256: Validation = Validation::new(Algorithm::HS384);
+    v_hmac_no_hs256.algorithms = vec![Algorithm::HS384, Algorithm::HS512];
+    v_hmac_no_hs256.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_hmac_no_hs256);
+    assert!(svc.validate_token(valid_tok.get_token()).is_err());
+    let mut v_hmac_multi: Validation = Validation::new(Algorithm::HS256);
+    v_hmac_multi.algorithms = vec![Algorithm::HS384, Algorithm::HS256];
+    v_hmac_multi.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_hmac_multi);
+    assert_eq!(
+        svc.validate_token(valid_tok.get_token()).unwrap().get_sub(),
+        "user_sub"
+    );
+    let single_req_cases: [&str; 6] = ["exp", "sub", "iss", "iat", "nbf", "aud"];
+    for req_claim in single_req_cases {
+        let mut v_req: Validation = Validation::new(Algorithm::HS256);
+        v_req.required_spec_claims = HashSet::from([req_claim.to_string()]);
+        v_req.set_issuer(&["test_issuer"]);
+        svc.set_validation(v_req);
+        let res: Result<JwtExtraJwtClaims, JwtValidationError> =
+            svc.validate_token(valid_tok.get_token());
+        if req_claim == "aud" {
+            assert!(res.is_err());
+        } else {
+            assert!(res.is_ok());
+        }
+    }
+    let mut v_req_empty: Validation = Validation::new(Algorithm::HS256);
+    v_req_empty.required_spec_claims.clear();
+    v_req_empty.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_req_empty);
+    assert!(svc.validate_token(valid_tok.get_token()).is_ok());
+    let mut v_req_all5: Validation = Validation::new(Algorithm::HS256);
+    v_req_all5.required_spec_claims = HashSet::from([
+        "exp".to_string(),
+        "sub".to_string(),
+        "iss".to_string(),
+        "iat".to_string(),
+        "nbf".to_string(),
+    ]);
+    v_req_all5.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_req_all5);
+    assert!(svc.validate_token(valid_tok.get_token()).is_ok());
+    let mut v_req_multi_bad: Validation = Validation::new(Algorithm::HS256);
+    v_req_multi_bad.required_spec_claims = HashSet::from(["exp".to_string(), "aud".to_string()]);
+    v_req_multi_bad.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_req_multi_bad);
+    assert!(svc.validate_token(valid_tok.get_token()).is_err());
+    let mut v_no_time: Validation = Validation::new(Algorithm::HS256);
+    v_no_time.validate_exp = false;
+    v_no_time.validate_nbf = false;
+    v_no_time.iss = None;
+    v_no_time.sub = Some("user_sub".to_string());
+    svc.set_validation(v_no_time.clone());
+    assert!(svc.validate_token(valid_tok.get_token()).is_ok());
+    v_no_time.sub = Some("other_sub".to_string());
+    svc.set_validation(v_no_time);
+    assert_eq!(
+        svc.validate_token(valid_tok.get_token()).unwrap_err(),
+        JwtValidationError::InvalidSubject
+    );
+    let mut v_nbf: Validation = Validation::new(Algorithm::HS256);
+    v_nbf.validate_exp = false;
+    v_nbf.validate_nbf = true;
+    v_nbf.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_nbf);
+    assert!(svc.validate_token(valid_tok.get_token()).is_ok());
+    let future_nbf_payload: String = format!(
+        r#"{{"sub":"u","iss":"test_issuer","exp":{},"iat":{},"nbf":{}}}"#,
+        now + 7200,
+        now,
+        now + 3600
+    );
+    let future_nbf_tok: String = sign_raw_hs256_payload(&future_nbf_payload, b"test_secret_key");
+    assert_eq!(
+        svc.validate_token(&future_nbf_tok).unwrap_err(),
+        JwtValidationError::NotYetValid
+    );
+    let mut v_iss_empty: Validation = Validation::new(Algorithm::HS256);
+    v_iss_empty.iss = Some(HashSet::new());
+    svc.set_validation(v_iss_empty);
+    assert_eq!(
+        svc.validate_token(valid_tok.get_token()).unwrap_err(),
+        JwtValidationError::InvalidIssuer
+    );
+    let mut v_iss_multi: Validation = Validation::new(Algorithm::HS256);
+    v_iss_multi.set_issuer(&["test_issuer", "second_issuer"]);
+    svc.set_validation(v_iss_multi);
+    assert!(svc.validate_token(valid_tok.get_token()).is_ok());
+    let mut v_iss_multi_miss: Validation = Validation::new(Algorithm::HS256);
+    v_iss_multi_miss.set_issuer(&["other_one", "other_two"]);
+    svc.set_validation(v_iss_multi_miss);
+    assert_eq!(
+        svc.validate_token(valid_tok.get_token()).unwrap_err(),
+        JwtValidationError::InvalidIssuer
+    );
+    let mut v_req_no_nbf: Validation = Validation::new(Algorithm::HS256);
+    v_req_no_nbf.required_spec_claims = HashSet::from(["exp".to_string(), "sub".to_string()]);
+    v_req_no_nbf.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_req_no_nbf);
+    let mut extra: HashMap<String, Value> = HashMap::new();
+    extra.insert("k".to_string(), json!(1));
+    let extra_tok: JwtToken = base_svc
+        .generate_token_with_extra_claims("u", extra)
+        .unwrap();
+    assert!(
+        svc.validate_token_with_extra_claims(extra_tok.get_token())
+            .is_ok()
+    );
+    let mut v_req_multi_nbf: Validation = Validation::new(Algorithm::HS256);
+    v_req_multi_nbf.required_spec_claims = HashSet::from(["exp".to_string(), "nbf".to_string()]);
+    v_req_multi_nbf.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_req_multi_nbf);
+    assert!(
+        svc.validate_token_with_extra_claims(extra_tok.get_token())
+            .is_err()
+    );
+    let mut v_req_single_nbf: Validation = Validation::new(Algorithm::HS256);
+    v_req_single_nbf.required_spec_claims = HashSet::from(["nbf".to_string()]);
+    v_req_single_nbf.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_req_single_nbf);
+    assert!(
+        svc.validate_token_with_extra_claims(extra_tok.get_token())
+            .is_err()
+    );
+    let mut v_req_zero: Validation = Validation::new(Algorithm::HS256);
+    v_req_zero.required_spec_claims.clear();
+    v_req_zero.set_issuer(&["test_issuer"]);
+    svc.set_validation(v_req_zero);
+    assert!(
+        svc.validate_token_with_extra_claims(extra_tok.get_token())
+            .is_ok()
+    );
+}
+
+#[test]
+fn test_malformed_tokens_b64url_and_standard_parser_edges() {
+    let jwt_service: JwtService = create_test_jwt_service();
+    let now: usize = now_secs();
+    let future_exp: usize = now + 3600;
+    let hdr: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9";
+    let bad_split_tokens: Vec<String> = vec![
+        "short".to_string(),
+        format!("{hdr}.{}", "A".repeat(42)),
+        format!("wrong_header.e30.{}", "A".repeat(43)),
+        format!("{hdr}.e30X{}", "A".repeat(43)),
+        format!("{hdr}.a.b.{}", "A".repeat(43)),
+        format!("{hdr}.{}a.b.{}", "A".repeat(16), "A".repeat(43)),
+        format!("{hdr}.a.b{}.{}", "A".repeat(16), "A".repeat(43)),
+    ];
+    for tok in &bad_split_tokens {
+        assert!(jwt_service.validate_token(tok).is_err());
+    }
+    let good_tok: JwtToken = jwt_service.generate_token("u").unwrap();
+    let last_dot: usize = good_tok.get_token().rfind('.').unwrap();
+    let prefix: &str = &good_tok.get_token()[..=last_dot];
+    let bad_sig_char: String = format!("{prefix}!{}", "A".repeat(42));
+    assert!(jwt_service.validate_token(&bad_sig_char).is_err());
+    let bad_sig_bits: String = format!("{prefix}{}B", "A".repeat(42));
+    assert!(jwt_service.validate_token(&bad_sig_bits).is_err());
+    let bad_sig_valid_b64: String = format!("{prefix}{}", "A".repeat(43));
+    assert_eq!(
+        jwt_service.validate_token(&bad_sig_valid_b64).unwrap_err(),
+        JwtValidationError::InvalidSignature
+    );
+    let bad_b64_payloads: Vec<String> = vec![
+        "AAAAA".to_string(),
+        "!!!!".to_string(),
+        "AB".to_string(),
+        "AAB".to_string(),
+        format!("!{}", "A".repeat(67)),
+        "A".repeat(64),
+        "A".repeat(66),
+        "A".repeat(67),
+        format!("{}!", "A".repeat(351)),
+    ];
+    for payload_b64 in &bad_b64_payloads {
+        let tok: String = sign_raw_hs256_b64(payload_b64, b"test_secret_key");
+        assert!(jwt_service.validate_token(&tok).is_err());
+        assert!(jwt_service.get_subject_from_token(&tok).is_err());
+    }
+    let utf8_sub_tok: JwtToken = jwt_service.generate_token("用户_é").unwrap();
+    assert_eq!(
+        jwt_service
+            .validate_token(utf8_sub_tok.get_token())
+            .unwrap()
+            .get_sub(),
+        "用户_é"
+    );
+    let mut bad_utf8_payload: Vec<u8> = b"{\"sub\":\"".to_vec();
+    bad_utf8_payload.extend_from_slice(&[0xff, 0xfe]);
+    bad_utf8_payload.extend_from_slice(
+        format!(r#"","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now}}}"#).as_bytes(),
+    );
+    let bad_utf8_tok: String = sign_raw_hs256_bytes(&bad_utf8_payload, b"test_secret_key");
+    assert!(jwt_service.validate_token(&bad_utf8_tok).is_err());
+    let zero_exp_payload: String =
+        r#"{"sub":"u","iss":"test_issuer","exp":0,"iat":0,"nbf":0}"#.to_string();
+    let zero_exp_tok: String = sign_raw_hs256_payload(&zero_exp_payload, b"test_secret_key");
+    assert_eq!(
+        jwt_service.validate_token(&zero_exp_tok).unwrap_err(),
+        JwtValidationError::Expired
+    );
+    let parser_edge_payloads: Vec<String> = vec![
+        r#"{"sub":"a\nb","iss":"test_issuer","exp":1,"iat":1,"nbf":1}"#.to_string(),
+        "{\"sub\":\"a\nb\",\"iss\":\"test_issuer\",\"exp\":1,\"iat\":1,\"nbf\":1}".to_string(),
+        r#"{"sub":"unterminated"#.to_string(),
+        r#"{"iss":"test_issuer","sub":"u","exp":4102444800,"iat":1700000000,"nbf":1700000000}"#
+            .to_string(),
+        r#"{"sub":"u","x":"test_issuer","exp":1,"iat":1,"nbf":1}"#.to_string(),
+        r#"{"sub":"u","iss":"a\\b","exp":4102444800,"iat":1700000000,"nbf":1700000000}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","x":1,"iat":1,"nbf":1}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":"1","iat":1,"nbf":1}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":0"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":01,"iat":1,"nbf":1}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":12a,"iat":1,"nbf":1}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":99999999999999999999,"iat":1,"nbf":1}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":18446744073709551616,"iat":1,"nbf":1}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":123"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"x":1,"nbf":1}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":"1","nbf":1}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"x":1}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"nbf":"1"}"#.to_string(),
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1700000000,"nbf":1700000000} "#
+            .to_string(),
+        r#"{"sub":"a","iss":"test_issuer","exp":4102444800,"iat":1700000000,"nbf":1700000000,"au":1,"audx":2,"a":3}"#
+            .to_string(),
+        r#"{"a":1,"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1700000000,"nbf":1700000000,"b":"a"}"#
+            .to_string(),
+    ];
+    for payload in &parser_edge_payloads {
+        let tok: String = sign_raw_hs256_payload(payload, b"test_secret_key");
+        let _: Result<JwtExtraJwtClaims, JwtValidationError> = jwt_service.validate_token(&tok);
+    }
+    let long_expired_sub: String = "e".repeat(300);
+    let long_expired_payload: String =
+        format!(r#"{{"sub":"{long_expired_sub}","iss":"test_issuer","exp":1,"iat":1,"nbf":1}}"#);
+    let long_expired_tok: String =
+        sign_raw_hs256_payload(&long_expired_payload, b"test_secret_key");
+    assert_eq!(
+        jwt_service.validate_token(&long_expired_tok).unwrap_err(),
+        JwtValidationError::Expired
+    );
+    let reordered_expired_payload: String =
+        r#"{"iss":"test_issuer","sub":"u","exp":1,"iat":1,"nbf":1}"#.to_string();
+    let reordered_expired_tok: String =
+        sign_raw_hs256_payload(&reordered_expired_payload, b"test_secret_key");
+    assert_eq!(
+        jwt_service
+            .validate_token(&reordered_expired_tok)
+            .unwrap_err(),
+        JwtValidationError::Expired
+    );
+    let mut no_aud_svc: JwtService = create_test_jwt_service();
+    let mut no_aud_val: Validation = Validation::new(Algorithm::HS256);
+    no_aud_val.validate_aud = false;
+    no_aud_val.set_issuer(&["test_issuer"]);
+    no_aud_svc.set_validation(no_aud_val);
+    let with_aud_payload: String = format!(
+        r#"{{"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now},"aud":"x"}}"#
+    );
+    let with_aud_tok: String = sign_raw_hs256_payload(&with_aud_payload, b"test_secret_key");
+    assert!(no_aud_svc.validate_token(&with_aud_tok).is_ok());
+    assert!(jwt_service.validate_token(&with_aud_tok).is_err());
+    let tail_quote_payload: &str = r#"{"a":"x"}"#;
+    let tail_quote_tok: String = sign_raw_hs256_payload(tail_quote_payload, b"test_secret_key");
+    assert!(jwt_service.validate_token(&tail_quote_tok).is_err());
+    let custom_hdr_payload: String = format!(
+        r#"{{"sub":"hdr_u","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now}}}"#
+    );
+    let custom_hdr_tok: String = sign_custom_header_hs256(&custom_hdr_payload, b"test_secret_key");
+    assert_eq!(
+        jwt_service
+            .validate_token(&custom_hdr_tok)
+            .unwrap()
+            .get_sub(),
+        "hdr_u"
+    );
+    assert_eq!(
+        jwt_service.get_subject_from_token(&custom_hdr_tok).unwrap(),
+        "hdr_u"
+    );
+    assert!(!jwt_service.is_token_expired(&custom_hdr_tok).unwrap());
+}
+
+#[test]
+fn test_subject_expiry_and_custom_claims_paths() {
+    let jwt_service: JwtService = create_test_jwt_service();
+    let now: usize = now_secs();
+    let future_exp: usize = now + 3600;
+    let wrong_secret_tok: String = sign_raw_hs256_payload(
+        &format!(r#"{{"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now}}}"#),
+        b"wrong_secret",
+    );
+    assert!(
+        jwt_service
+            .get_subject_from_token(&wrong_secret_tok)
+            .is_err()
+    );
+    assert!(jwt_service.is_token_expired(&wrong_secret_tok).is_err());
+    let expired_fast_payload: String =
+        r#"{"sub":"u","iss":"test_issuer","exp":1,"iat":1,"nbf":1}"#.to_string();
+    let expired_fast_tok: String =
+        sign_raw_hs256_payload(&expired_fast_payload, b"test_secret_key");
+    assert!(
+        jwt_service
+            .get_subject_from_token(&expired_fast_tok)
+            .is_err()
+    );
+    assert!(jwt_service.is_token_expired(&expired_fast_tok).is_err());
+    let leeway_expired_payload: String = format!(
+        r#"{{"sub":"u","iss":"test_issuer","exp":{},"iat":{},"nbf":{}}}"#,
+        now - 10,
+        now - 20,
+        now - 20
+    );
+    let leeway_expired_tok: String =
+        sign_raw_hs256_payload(&leeway_expired_payload, b"test_secret_key");
+    assert!(jwt_service.is_token_expired(&leeway_expired_tok).unwrap());
+    let reordered_ok_payload: String = format!(
+        r#"{{"iss":"test_issuer","sub":"reord_u","exp":{future_exp},"iat":{now},"nbf":{now}}}"#
+    );
+    let reordered_ok_tok: String =
+        sign_raw_hs256_payload(&reordered_ok_payload, b"test_secret_key");
+    assert_eq!(
+        jwt_service
+            .get_subject_from_token(&reordered_ok_tok)
+            .unwrap(),
+        "reord_u"
+    );
+    assert!(!jwt_service.is_token_expired(&reordered_ok_tok).unwrap());
+    let reordered_bad_iss: String = format!(
+        r#"{{"iss":"bad_issuer","sub":"reord_u","exp":{future_exp},"iat":{now},"nbf":{now}}}"#
+    );
+    let reordered_bad_iss_tok: String =
+        sign_raw_hs256_payload(&reordered_bad_iss, b"test_secret_key");
+    assert!(
+        jwt_service
+            .get_subject_from_token(&reordered_bad_iss_tok)
+            .is_err()
+    );
+    let invalid_json_tok: String = sign_raw_hs256_payload("{}", b"test_secret_key");
+    assert!(
+        jwt_service
+            .get_subject_from_token(&invalid_json_tok)
+            .is_err()
+    );
+    assert!(jwt_service.is_token_expired(&invalid_json_tok).is_err());
+    let mut no_aud_svc: JwtService = create_test_jwt_service();
+    let mut no_aud_val: Validation = Validation::new(Algorithm::HS256);
+    no_aud_val.validate_aud = false;
+    no_aud_val.set_issuer(&["test_issuer"]);
+    no_aud_svc.set_validation(no_aud_val);
+    let aud_std_payload: String = format!(
+        r#"{{"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now},"aud":"x"}}"#
+    );
+    let aud_std_tok: String = sign_raw_hs256_payload(&aud_std_payload, b"test_secret_key");
+    assert_eq!(
+        no_aud_svc.get_subject_from_token(&aud_std_tok).unwrap(),
+        "u"
+    );
+    let custom_claims: TestCustomClaims = TestCustomClaims {
+        tenant: "acme".to_string(),
+        level: 7,
+    };
+    let custom_tok: JwtToken = jwt_service
+        .generate_token_with_claims("cust_u", custom_claims.clone())
+        .unwrap();
+    let validated_custom: CustomExtraJwtClaims<TestCustomClaims> = jwt_service
+        .validate_token_with_claims::<TestCustomClaims, _>(custom_tok.get_token())
+        .unwrap();
+    assert_eq!(validated_custom.get_custom(), &custom_claims);
+    assert_eq!(validated_custom.get_sub(), "cust_u");
+    assert!(
+        jwt_service
+            .generate_token_with_claims("u", FailingSerializeClaims)
+            .is_err()
+    );
+    assert_eq!(
+        jwt_service
+            .validate_token_with_claims::<TestCustomClaims, _>(&wrong_secret_tok)
+            .unwrap_err(),
+        JwtValidationError::InvalidSignature
+    );
+    assert!(
+        jwt_service
+            .validate_token_with_claims::<TestCustomClaims, _>("bad.token")
+            .is_err()
+    );
+    assert!(
+        jwt_service
+            .validate_token_with_claims::<TestCustomClaims, _>(&invalid_json_tok)
+            .is_err()
+    );
+    let expired_custom_payload: String =
+        r#"{"tenant":"acme","level":1,"sub":"u","iss":"test_issuer","exp":1,"iat":1}"#.to_string();
+    let expired_custom_tok: String =
+        sign_raw_hs256_payload(&expired_custom_payload, b"test_secret_key");
+    assert_eq!(
+        jwt_service
+            .validate_token_with_claims::<TestCustomClaims, _>(&expired_custom_tok)
+            .unwrap_err(),
+        JwtValidationError::Expired
+    );
+    let aud_custom_payload: String = format!(
+        r#"{{"tenant":"acme","level":1,"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now},"aud":"x"}}"#
+    );
+    let aud_custom_tok: String = sign_raw_hs256_payload(&aud_custom_payload, b"test_secret_key");
+    assert!(
+        no_aud_svc
+            .validate_token_with_claims::<TestCustomClaims, _>(&aud_custom_tok)
+            .is_ok()
+    );
+    let custom_hdr_custom_payload: String = format!(
+        r#"{{"tenant":"acme","level":2,"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now}}}"#
+    );
+    let custom_hdr_custom_tok: String =
+        sign_custom_header_hs256(&custom_hdr_custom_payload, b"test_secret_key");
+    let mut nbf_svc: JwtService = create_test_jwt_service();
+    let mut nbf_val: Validation = Validation::new(Algorithm::HS256);
+    nbf_val.validate_nbf = true;
+    nbf_val.set_issuer(&["test_issuer"]);
+    nbf_svc.set_validation(nbf_val);
+    assert_eq!(
+        nbf_svc
+            .validate_token_with_claims::<TestCustomClaims, _>(&custom_hdr_custom_tok)
+            .unwrap()
+            .get_custom()
+            .level,
+        2
+    );
+    assert_eq!(
+        jwt_service
+            .validate_token_with_extra_claims(&wrong_secret_tok)
+            .unwrap_err(),
+        JwtValidationError::InvalidSignature
+    );
+    assert!(
+        jwt_service
+            .validate_token_with_extra_claims("bad.token")
+            .is_err()
+    );
+    assert!(
+        jwt_service
+            .validate_token_with_extra_claims(&invalid_json_tok)
+            .is_err()
+    );
+    assert_eq!(
+        jwt_service
+            .validate_token_with_extra_claims(&expired_custom_tok)
+            .unwrap_err(),
+        JwtValidationError::Expired
+    );
+    assert!(
+        no_aud_svc
+            .validate_token_with_extra_claims(&aud_custom_tok)
+            .is_ok()
+    );
+    assert!(
+        nbf_svc
+            .validate_token_with_extra_claims(&custom_hdr_custom_tok)
+            .is_ok()
+    );
+    assert_eq!(
+        nbf_svc
+            .get_from_token(&custom_hdr_custom_tok, "tenant")
+            .unwrap(),
+        Some(json!("acme"))
+    );
+    assert!(nbf_svc.get_from_token("bad.token", "tenant").is_err());
+    assert_eq!(
+        jwt_service
+            .get_from_token(&wrong_secret_tok, "tenant")
+            .unwrap_err(),
+        JwtValidationError::InvalidSignature
+    );
+    assert!(jwt_service.get_from_token("bad.token", "tenant").is_err());
+}
+
+#[test]
+fn test_extract_extra_claim_fast_and_single_field_visitor_full_matrix() {
+    let jwt_service: JwtService = create_test_jwt_service();
+    let mut no_aud_svc: JwtService = create_test_jwt_service();
+    let mut no_aud_val: Validation = Validation::new(Algorithm::HS256);
+    no_aud_val.validate_aud = false;
+    no_aud_val.set_issuer(&["test_issuer"]);
+    no_aud_svc.set_validation(no_aud_val);
+    let now: usize = now_secs();
+    let future_exp: usize = now + 3600;
+    let rich_fast_payload: String = format!(
+        r#"{{"s":"v","n":42,"z":0,"t":true,"f":false,"nu":null,"sub":"u","iss":"test_issuer","iat":0,"exp":{future_exp}}}"#
+    );
+    let rich_fast_tok: String = sign_raw_hs256_payload(&rich_fast_payload, b"test_secret_key");
+    assert_eq!(
+        jwt_service.get_from_token(&rich_fast_tok, "s").unwrap(),
+        Some(json!("v"))
+    );
+    assert_eq!(
+        jwt_service.get_from_token(&rich_fast_tok, "n").unwrap(),
+        Some(json!(42))
+    );
+    assert_eq!(
+        jwt_service.get_from_token(&rich_fast_tok, "z").unwrap(),
+        Some(json!(0))
+    );
+    assert_eq!(
+        jwt_service.get_from_token(&rich_fast_tok, "t").unwrap(),
+        Some(json!(true))
+    );
+    assert_eq!(
+        jwt_service.get_from_token(&rich_fast_tok, "f").unwrap(),
+        Some(json!(false))
+    );
+    assert_eq!(
+        jwt_service.get_from_token(&rich_fast_tok, "nu").unwrap(),
+        Some(json!(null))
+    );
+    assert_eq!(
+        jwt_service.get_from_token(&rich_fast_tok, "none").unwrap(),
+        None
+    );
+    let end_iat_payload: String =
+        format!(r#"{{"sub":"u","iss":"test_issuer","exp":{future_exp},"a":1,"iat":{now}}}"#);
+    let end_iat_tok: String = sign_raw_hs256_payload(&end_iat_payload, b"test_secret_key");
+    assert_eq!(
+        jwt_service.get_from_token(&end_iat_tok, "a").unwrap(),
+        Some(json!(1))
+    );
+    let zero_exp_fast: String =
+        r#"{"sub":"u","iss":"test_issuer","exp":0,"iat":1,"k":"v"}"#.to_string();
+    let zero_exp_fast_tok: String = sign_raw_hs256_payload(&zero_exp_fast, b"test_secret_key");
+    assert_eq!(
+        jwt_service
+            .get_from_token(&zero_exp_fast_tok, "k")
+            .unwrap_err(),
+        JwtValidationError::Expired
+    );
+    let aud_fast_payload: String = format!(
+        r#"{{"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now},"aud":"svc","k":"v"}}"#
+    );
+    let aud_fast_tok: String = sign_raw_hs256_payload(&aud_fast_payload, b"test_secret_key");
+    assert!(jwt_service.get_from_token(&aud_fast_tok, "k").is_err());
+    assert_eq!(
+        no_aud_svc.get_from_token(&aud_fast_tok, "aud").unwrap(),
+        Some(json!("svc"))
+    );
+    let slow_valid_payload: String = format!(
+        r#"{{"sub":"u\"1","iss":"test_issuer","exp":{future_exp},"iat":{now},"aud":"svc","obj":{{"a":1}},"other":2}}"#
+    );
+    let slow_valid_tok: String = sign_raw_hs256_payload(&slow_valid_payload, b"test_secret_key");
+    assert!(jwt_service.get_from_token(&slow_valid_tok, "obj").is_err());
+    assert_eq!(
+        no_aud_svc.get_from_token(&slow_valid_tok, "aud").unwrap(),
+        Some(json!("svc"))
+    );
+    assert_eq!(
+        no_aud_svc.get_from_token(&slow_valid_tok, "obj").unwrap(),
+        Some(json!({"a": 1}))
+    );
+    let slow_expired_payload: String =
+        r#"{"sub":"u","iss":"test_issuer","exp":1,"iat":1,"obj":{}}"#.to_string();
+    let slow_expired_tok: String =
+        sign_raw_hs256_payload(&slow_expired_payload, b"test_secret_key");
+    assert_eq!(
+        jwt_service
+            .get_from_token(&slow_expired_tok, "obj")
+            .unwrap_err(),
+        JwtValidationError::Expired
+    );
+    let slow_huge_payload: String = format!(
+        r#"{{"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now},"obj":{{"big":"{}"}}}}"#,
+        "x".repeat(5000)
+    );
+    let slow_huge_tok: String = sign_raw_hs256_payload(&slow_huge_payload, b"test_secret_key");
+    assert!(jwt_service.get_from_token(&slow_huge_tok, "obj").is_ok());
+    let edge_payloads: Vec<(&str, &str)> = vec![
+        ("a", "k"),
+        ("[1,2,3]", "k"),
+        (r#"{"a":1} "#, "k"),
+        ("{}", "k"),
+        (r#"{ "sub":"u"}"#, "k"),
+        (
+            r#"{"\u0073ub":"u","iss":"test_issuer","exp":4102444800,"iat":1}"#,
+            "k",
+        ),
+        (r#"{"sub" :"u"}"#, "k"),
+        (
+            r#"{"sub":123,"iss":"test_issuer","exp":4102444800,"iat":1}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"a\\b","iss":"test_issuer","exp":4102444800,"iat":1}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","iss":"test_issuer","exp":4102444800,"iat":1}"#,
+            "k",
+        ),
+        (r#"{"sub":"u","iss":123,"exp":4102444800,"iat":1}"#, "k"),
+        (r#"{"sub":"u","iss":"a\\b","exp":4102444800,"iat":1}"#, "k"),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"exp":4102444800,"iat":1}"#,
+            "k",
+        ),
+        (r#"{"sub":"u","iss":"test_issuer","exp":"x","iat":1}"#, "k"),
+        (r#"{"sub":"u","iss":"test_issuer","exp":12a,"iat":1}"#, "k"),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":99999999999999999999,"iat":1}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":18446744073709551616,"iat":1}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"iat":2}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":"x"}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":12a}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":"a\\b"}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":1.5}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":01}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":99999999999999999999}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":18446744073709551616}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":1}"#,
+            "k",
+        ),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1}{"x":1}"#,
+            "k",
+        ),
+        (r#"{"sub":"u" "iss":"test_issuer"}"#, "k"),
+        (r#"{"sub":"u","iss":"test_issuer","iat":1}"#, "k"),
+        (r#"{"sub":"u","iss":"test_issuer","exp":4102444800}"#, "k"),
+        (r#"{"iss":"test_issuer","exp":4102444800,"iat":1}"#, "k"),
+        (r#"{"sub":"u","exp":4102444800,"iat":1}"#, "k"),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"x":{}} trailing"#,
+            "k",
+        ),
+        (r#"{"sub":"u","iss":"test_issuer","iat":1,"x":{}}"#, "k"),
+        (
+            r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"x":{}}"#,
+            "k",
+        ),
+        (
+            r#"{"iss":"test_issuer","exp":4102444800,"iat":1,"x":{}}"#,
+            "k",
+        ),
+        (r#"{"sub":"u","exp":4102444800,"iat":1,"x":{}}"#, "k"),
+        (r#"{1:2}"#, "k"),
+        (r#"{"aud":bad}"#, "aud"),
+        (r#"{"aud":bad}"#, "k"),
+        (r#"{"k":bad}"#, "k"),
+        (r#"{"x":bad}"#, "k"),
+    ];
+    for (payload, target_key) in edge_payloads {
+        let tok: String = sign_raw_hs256_payload(payload, b"test_secret_key");
+        let _: Result<Option<Value>, JwtValidationError> =
+            jwt_service.get_from_token(&tok, target_key);
+    }
+}

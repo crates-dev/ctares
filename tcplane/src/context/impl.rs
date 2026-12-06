@@ -103,11 +103,7 @@ impl Context {
     /// - `sync::RwLockReadGuard<'_, ContextData>` - The read guard.
     #[inline(always)]
     pub(crate) fn read_sync(&self) -> sync::RwLockReadGuard<'_, ContextData> {
-        self.0
-            .read()
-            .unwrap_or_else(|err: PoisonError<sync::RwLockReadGuard<'_, ContextData>>| {
-                err.into_inner()
-            })
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Acquires a write lock on the inner context data.
@@ -117,9 +113,7 @@ impl Context {
     /// - `sync::RwLockWriteGuard<'_, ContextData>` - The write guard.
     #[inline(always)]
     pub(crate) fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ContextData> {
-        self.0.write().unwrap_or_else(
-            |err: PoisonError<sync::RwLockWriteGuard<'_, ContextData>>| err.into_inner(),
-        )
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Checks if the context has been marked as aborted.
@@ -323,22 +317,19 @@ impl Context {
     /// - `Option<SocketAddr>` - The socket address if available.
     #[inline(always)]
     pub async fn try_get_socket_addr(&self) -> Option<SocketAddr> {
-        let fallback_stream: Option<ArcRwLockStream> = {
+        let fallback_stream: ArcRwLockStream = {
             let guard: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             match guard.stream.as_ref() {
                 Some(stream) => {
                     if let Some(cached) = stream.cached_peer_addr() {
                         return Some(cached);
                     }
-                    Some(stream.clone())
+                    stream.clone()
                 }
                 None => return None,
             }
         };
-        if let Some(stream) = fallback_stream {
-            return stream.try_get_peer_addr().await;
-        }
-        None
+        fallback_stream.try_get_peer_addr().await
     }
 
     /// Gets the socket address.
@@ -529,17 +520,25 @@ impl Context {
     where
         D: AsRef<[u8]>,
     {
-        let stream: ArcRwLockStream = {
+        let bytes: &[u8] = data.as_ref();
+        let (stream, offset): (ArcRwLockStream, usize) = {
             let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             if ctx.aborted || ctx.closed {
                 return Err(ResponseError::Terminated);
             }
-            match ctx.stream.as_ref() {
-                Some(s) => s.clone(),
-                None => return Err(ResponseError::NotFoundStream),
+            let Some(s) = ctx.stream.as_ref() else {
+                return Err(ResponseError::NotFoundStream);
+            };
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            match s.try_write_immediate(bytes) {
+                Some(written) if written >= bytes.len() => return Ok(()),
+                Some(written) => (s.clone(), written),
+                None => (s.clone(), 0),
             }
         };
-        stream.try_send(data).await
+        stream.try_send(&bytes[offset..]).await
     }
 
     /// Sends data through the stream.
@@ -592,12 +591,16 @@ impl Context {
     ///
     /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
     pub async fn try_shutdown(&self) -> Result<(), ResponseError> {
-        if let Some(stream) = self.try_get_stream().await {
-            let result: Result<(), ResponseError> = stream.try_shutdown().await;
-            self.close().await;
-            return result;
-        }
-        Err(ResponseError::NotFoundStream)
+        let stream: ArcRwLockStream = {
+            let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
+            let Some(ref s) = ctx.stream else {
+                return Err(ResponseError::NotFoundStream);
+            };
+            s.clone()
+        };
+        let result: Result<(), ResponseError> = stream.try_shutdown().await;
+        self.close().await;
+        result
     }
 
     /// Shuts down the stream.

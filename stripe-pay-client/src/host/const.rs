@@ -25,6 +25,10 @@ pub(crate) const OPTIONS_MID: &[u8] = b"\",locale:\"\"";
 /// Static suffix closing Stripe.js options JSON.
 pub(crate) const OPTIONS_SUFFIX: &[u8] = b"\"\"}";
 
+/// Combined byte length of the static prefix, separator, and suffix in Stripe.js options JSON.
+pub(crate) const OPTIONS_FIXED_LEN: usize =
+    OPTIONS_PREFIX.len() + OPTIONS_MID.len() + OPTIONS_SUFFIX.len();
+
 /// ASCII printable non-whitespace lower bound for fast mountability checks.
 pub(crate) const ASCII_PRINTABLE_MIN: u8 = b' ';
 

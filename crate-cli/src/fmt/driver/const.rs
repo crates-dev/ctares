@@ -32,6 +32,18 @@ pub(crate) const FMT_EXT_YAML: &[&str] = &["yml", "yaml"];
 /// Exact filenames formatted via Prettier's YAML/JSON auto-detecting RC parser.
 pub(crate) const FMT_NAME_YAML: &[&str] = &[".prettierrc"];
 
+/// Exact filename for `composer.json` (`json-stringify` fast check).
+pub(crate) const FMT_NAME_COMPOSER_JSON: &str = "composer.json";
+
+/// Exact filename for git `commit-msg` hook (`PlainText` fast check).
+pub(crate) const FMT_NAME_COMMIT_MSG: &str = "commit-msg";
+
+/// Exact filename for git `pre-commit` hook (`PlainText` fast check).
+pub(crate) const FMT_NAME_PRE_COMMIT: &str = "pre-commit";
+
+/// Exact filename for git `pre-push` hook (`PlainText` fast check).
+pub(crate) const FMT_NAME_PRE_PUSH: &str = "pre-push";
+
 /// Exact filenames formatted with Prettier's `json-stringify` parser.
 pub(crate) const FMT_NAME_JSON_STRINGIFY: &[&str] =
     &["package.json", "package-lock.json", "composer.json"];

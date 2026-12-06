@@ -26,21 +26,22 @@ pub use tokio;
 
 use std::{
     any::Any,
-    cell::{RefCell, RefMut},
+    cell::UnsafeCell,
     collections::HashMap,
     error::Error,
     fmt::{self, Display},
     future::Future,
     io::{self, ErrorKind},
-    mem::{self, ManuallyDrop},
+    mem::ManuallyDrop,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
         self, Arc, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    task::{self, Poll},
+    task::{self, Poll, Waker},
     thread::available_parallelism,
 };
 

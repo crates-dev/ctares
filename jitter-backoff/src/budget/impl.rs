@@ -31,17 +31,11 @@ impl RetryBudget {
             max_tokens,
             deposit_permille,
         } = self;
-        let mut cur: u64 = tokens.load(Ordering::Relaxed);
-        loop {
-            if cur >= *max_tokens {
-                return;
-            }
-            let next: u64 = cur.saturating_add(*deposit_permille).min(*max_tokens);
-            match tokens.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
+        let _: Result<u64, u64> =
+            tokens.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: u64| {
+                (cur < *max_tokens)
+                    .then_some(cur.saturating_add(*deposit_permille).min(*max_tokens))
+            });
     }
 
     /// Attempts to withdraw one retry credit (`1000` milli-retries).
@@ -52,17 +46,11 @@ impl RetryBudget {
     #[inline(always)]
     pub fn try_withdraw(&self) -> bool {
         let Self { tokens, .. } = self;
-        let mut cur: u64 = tokens.load(Ordering::Relaxed);
-        loop {
-            if cur < 1000 {
-                return false;
-            }
-            let next: u64 = cur - 1000;
-            match tokens.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
+        tokens
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: u64| {
+                cur.checked_sub(1000)
+            })
+            .is_ok()
     }
 
     /// Returns the number of full retries currently available in the budget.

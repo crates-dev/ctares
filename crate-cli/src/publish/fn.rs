@@ -152,7 +152,8 @@ async fn read_package_manifest(
     let path: PathBuf = manifest_path
         .parent()
         .filter(|p: &&Path| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), |p: &Path| p.to_path_buf());
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
     let local_dependencies: Vec<String> = extract_local_dependencies(&doc, manifest_path)?;
     Ok(Package {
         name,
@@ -233,13 +234,10 @@ fn validate_publish_order(packages: &[Package]) -> Result<(), PublishError> {
         .enumerate()
         .map(|(index, package): (usize, &Package)| (package.name.clone(), index))
         .collect();
-    for package in packages {
-        let Some(package_position) = position.get(&package.name) else {
-            continue;
-        };
+    for (package_position, package) in packages.iter().enumerate() {
         for dep in &package.local_dependencies {
             if let Some(dep_position) = position.get(dep)
-                && dep_position > package_position
+                && *dep_position > package_position
             {
                 return Err(PublishError::InvalidPublishOrder(format!(
                     "{} depends on {} but is listed before it in [workspace.members]",
@@ -270,9 +268,7 @@ fn validate_publish_order(packages: &[Package]) -> Result<(), PublishError> {
 ///
 /// - `Result<(), PublishError>` - Success or `InvalidPublishOrder`
 fn position_root_package(packages: &mut Vec<Package>) -> Result<(), PublishError> {
-    let Some(root) = packages.pop() else {
-        return Ok(());
-    };
+    let root: Package = packages.pop().ok_or(PublishError::ManifestParseError)?;
     let earliest_dependent: Option<usize> = packages
         .iter()
         .enumerate()
@@ -617,10 +613,9 @@ pub async fn execute_publish(
                     result.retries
                 );
             }
-        } else if let Some(error) = &result.error {
-            log::error!("Failed to publish {}: {error}", result.package_name);
         } else {
-            log::error!("Failed to publish {}", result.package_name);
+            let err_msg: &str = result.error.as_deref().unwrap_or("");
+            log::error!("Failed to publish {}: {err_msg}", result.package_name);
         }
         results.push(result);
     }

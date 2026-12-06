@@ -15,9 +15,10 @@ where
             let _: R = runtime.block_on(future);
             return;
         }
-        if let Ok(runtime) = Builder::new_current_thread().enable_all().build() {
-            let runtime_ref: &Runtime = cell.get_or_init(|| runtime);
-            let _: R = runtime_ref.block_on(future);
-        }
+        let _: Option<R> = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .map(|runtime: Runtime| cell.get_or_init(|| runtime).block_on(future));
     });
 }

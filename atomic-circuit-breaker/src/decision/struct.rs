@@ -43,6 +43,4 @@ pub struct CircuitGuard<'a> {
     pub(crate) breaker: &'a CircuitBreaker,
     /// Permit decision carrying state and generation identity.
     pub(crate) decision: CircuitDecision,
-    /// Whether the caller has already finalized or cancelled this guard.
-    pub(crate) completed: bool,
 }

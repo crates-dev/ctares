@@ -3,17 +3,31 @@ set -euo pipefail
 
 export PYTHONDONTWRITEBYTECODE=1
 REPO_ROOT="$(git rev-parse --show-toplevel)"
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
-python3 - "$REPO_ROOT" <<'PY'
+if [[ ! -f "$REPO_ROOT/Cargo.toml" ]]; then
+    exit 0
+fi
+
+STAGED_ANY="$(git -C "$REPO_ROOT" diff --cached --name-only --diff-filter=ACMR || true)"
+if [[ -z "$STAGED_ANY" ]]; then
+    exit 0
+fi
+
+cd "$REPO_ROOT"
+
+echo "pre-commit (.githooks/ctares): building crate-cli ..."
+cargo build --release -p crate-cli
+CRATE_BIN="$REPO_ROOT/target/release/crate"
+
+python3 - "$REPO_ROOT" "$CRATE_BIN" <<'PY'
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 repo = Path(sys.argv[1]).resolve()
-if not (repo / "Cargo.toml").is_file():
-    sys.exit(0)
+binary = sys.argv[2]
 
 
 def git_nul(*args: str) -> set[str]:
@@ -26,33 +40,13 @@ def git_nul(*args: str) -> set[str]:
     return {os.fsdecode(part) for part in out.split(b"\0") if part}
 
 
-staged = git_nul("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
-if not staged:
-    sys.exit(0)
-
 pre_dirty = git_nul("diff", "--name-only", "-z")
 
-env = dict(os.environ)
-extra_bins = [str(Path.home() / ".cargo" / "bin"), str(Path.home() / ".local" / "bin")]
-path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-for bin_dir in reversed(extra_bins):
-    if bin_dir not in path_parts:
-        path_parts.insert(0, bin_dir)
-env["PATH"] = os.pathsep.join(path_parts)
-
-binary = shutil.which("crate", path=env["PATH"])
-if binary is None:
-    print(
-        "pre-commit (.githooks): 'crate' (crate-cli) not found on PATH. "
-        "Install with: cargo install crate-cli",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-
-print("pre-commit (.githooks/ctares): running crate fmt ...", flush=True)
-result = subprocess.run([binary, "fmt"], cwd=str(repo), env=env)
-if result.returncode != 0:
-    sys.exit(result.returncode)
+print("pre-commit (.githooks/ctares): running crate fmt (double-pass) ...", flush=True)
+for _ in range(2):
+    result = subprocess.run([binary, "fmt"], cwd=str(repo))
+    if result.returncode != 0:
+        sys.exit(result.returncode)
 
 post_dirty = git_nul("diff", "--name-only", "-z")
 to_stage = sorted(
@@ -85,3 +79,33 @@ if [[ "${GLOBAL_PRE_COMMIT_ACTIVE:-0}" != "1" ]]; then
         fi
     fi
 fi
+
+echo "pre-commit (.githooks/ctares): [ci check] verifying formatting ..."
+cargo fmt --all -- --check
+"$CRATE_BIN" fmt --check
+
+echo "pre-commit (.githooks/ctares): [ci clippy] running clippy (-D warnings) ..."
+cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+echo "pre-commit (.githooks/ctares): [ci tests] running workspace tests ..."
+cargo test --workspace --all-features
+
+if git rev-parse --verify origin/master >/dev/null 2>&1; then
+    BASE_REF="origin/master"
+elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+    BASE_REF="HEAD~1"
+else
+    BASE_REF="HEAD"
+fi
+
+echo "pre-commit (.githooks/ctares): [ci coverage] enforcing 100% full & incremental line/branch coverage (base: $BASE_REF) ..."
+"$CRATE_BIN" coverage \
+    --line-threshold 100 \
+    --branch-threshold 100 \
+    --inc-line-threshold 100 \
+    --inc-branch-threshold 100 \
+    --base-ref "$BASE_REF" \
+    --show-missed
+
+echo "pre-commit (.githooks/ctares): [ci build] checking release workspace build ..."
+cargo check --release --workspace --all-features

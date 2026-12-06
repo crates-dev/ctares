@@ -52,7 +52,7 @@ impl StripeIdKind {
     ///
     /// - `bool` - `true` when the value starts with this family's
     ///   prefix followed by an underscore.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn matches_prefix(&self, value: &str) -> bool {
         let prefix: &[u8] = self.prefix().as_bytes();
         let bytes: &[u8] = value.as_bytes();
@@ -79,7 +79,7 @@ impl StripeId {
     /// # Returns
     ///
     /// - `Self` - the typed identifier.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn new(kind: StripeIdKind, raw: String) -> Self {
         Self { kind, raw }
     }
@@ -100,7 +100,7 @@ impl StripeId {
     ///
     /// - `Result<Self, StripeParseError>` - the typed identifier, or an
     ///   error when the value carries no known family prefix.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn parse(raw: &str) -> Result<Self, StripeParseError> {
         let bytes: &[u8] = raw.as_bytes();
         let kind: StripeIdKind = if bytes.len() >= 3 {
@@ -133,7 +133,7 @@ impl StripeId {
     /// # Returns
     ///
     /// - `bool` - `true` when the stored value still matches its family.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn has_valid_prefix(&self) -> bool {
         self.get_kind().matches_prefix(self.get_raw())
     }
@@ -150,7 +150,7 @@ impl Display for StripeId {
     /// # Returns
     ///
     /// A `Formatter` writing the identifier's raw wire value.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.get_raw())
     }

@@ -31,5 +31,8 @@ pub use lombok_macros::*;
 
 use std::{
     fmt::{self, Display, Formatter},
+    mem::MaybeUninit,
+    ptr::{self, copy, copy_nonoverlapping},
+    slice,
     str::{self, FromStr},
 };

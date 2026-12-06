@@ -1,5 +1,9 @@
 use super::*;
 
+fn bump_tmp_dir(name: &str) -> PathBuf {
+    temp_dir().join(format!("ctares_bump_{}_{}", process::id(), name))
+}
+
 #[test]
 fn test_bump_version_type_enum() {
     assert_eq!(BumpVersionType::Patch, BumpVersionType::Patch);
@@ -32,7 +36,8 @@ fn test_version_clone() {
 
 #[tokio::test]
 async fn test_execute_bump_integration() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     let content: &str = r#"[package]
@@ -47,11 +52,13 @@ edition = "2024"
     assert_eq!(result.unwrap(), "0.1.1");
     let updated_content: String = read_to_string(&manifest_path).await.unwrap();
     assert!(updated_content.contains("version = \"0.1.1\""));
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_minor() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_minor");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_minor");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     let content: &str = r#"[package]
@@ -64,11 +71,13 @@ edition = "2024"
         execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Minor).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.2.0");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_major() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_major");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_major");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     let content: &str = r#"[package]
@@ -81,11 +90,13 @@ edition = "2024"
         execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Major).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "1.0.0");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_alpha() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_alpha");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_alpha");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     let content: &str = r#"[package]
@@ -98,11 +109,13 @@ edition = "2024"
         execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Alpha).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.1.0-alpha");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_beta() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_beta");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_beta");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     let content: &str = r#"[package]
@@ -115,11 +128,13 @@ edition = "2024"
         execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Beta).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.1.0-beta.1");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_rc() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_rc");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_rc");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     let content: &str = r#"[package]
@@ -132,11 +147,13 @@ edition = "2024"
         execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Rc).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.1.0-rc.1");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_release() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_release");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_release");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     let content: &str = r#"[package]
@@ -149,11 +166,13 @@ edition = "2024"
         execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Release).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.1.0");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_no_version_field() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_no_version");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_no_version");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     let content: &str = r#"[package]
@@ -164,11 +183,13 @@ edition = "2024"
     let result: Result<String, Box<dyn error::Error>> =
         execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
     assert!(result.is_err());
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_preserves_manifest_formatting() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_preserve_format");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_preserve_format");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     let content: &str = r#"[package]
@@ -210,11 +231,13 @@ opt-level = 3
     assert_eq!(result.unwrap(), "21.5.3");
     let updated: String = read_to_string(&manifest_path).await.unwrap();
     assert_eq!(updated, expected);
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_virtual_workspace_members() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_ws_members");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_ws_members");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(tmp_dir.join("alpha")).await.unwrap();
     create_dir_all(tmp_dir.join("beta")).await.unwrap();
     let root_content: &str = r#"[workspace]
@@ -293,11 +316,13 @@ version = "2.4.0"
 edition = "2024"
 "#
     );
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_virtual_workspace_glob_members() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_ws_glob");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_ws_glob");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(tmp_dir.join("crates/one")).await.unwrap();
     create_dir_all(tmp_dir.join("crates/two")).await.unwrap();
     create_dir_all(tmp_dir.join("crates/notacrate"))
@@ -332,11 +357,13 @@ members = ["crates/*"]
         .await
         .unwrap();
     assert!(two.contains("version = \"1.2.4\""));
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_shared_version_monorepo_leaves_members_untouched() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_ws_shared");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_ws_shared");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(tmp_dir.join("core")).await.unwrap();
     let root_content: &str = r#"[workspace]
 members = ["core"]
@@ -363,11 +390,13 @@ edition.workspace = true
         .await
         .unwrap();
     assert_eq!(core_after, core_content);
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_virtual_workspace_skips_inherited_member() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_ws_skip_inherited");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_ws_skip_inherited");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(tmp_dir.join("a")).await.unwrap();
     create_dir_all(tmp_dir.join("b")).await.unwrap();
     let root_content: &str = r#"[workspace]
@@ -400,11 +429,13 @@ edition = "2024"
     assert!(a.contains("version = \"1.0.1\""));
     let b_after: String = read_to_string(tmp_dir.join("b/Cargo.toml")).await.unwrap();
     assert_eq!(b_after, b_content);
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_empty_workspace_without_package_errors() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_ws_empty");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_ws_empty");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(&tmp_dir).await.unwrap();
     let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
     write(&manifest_path, "[workspace]\nmembers = []\n")
@@ -413,11 +444,13 @@ async fn test_execute_bump_empty_workspace_without_package_errors() {
     let result: Result<String, Box<dyn error::Error>> =
         execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
     assert!(result.is_err());
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
 
 #[tokio::test]
 async fn test_execute_bump_virtual_workspace_prerelease_members() {
-    let tmp_dir: PathBuf = PathBuf::from("./tmp/test_bump_ws_prerelease");
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_ws_prerelease");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
     create_dir_all(tmp_dir.join("rc")).await.unwrap();
     write(
         tmp_dir.join("Cargo.toml"),
@@ -440,4 +473,168 @@ async fn test_execute_bump_virtual_workspace_prerelease_members() {
     assert_eq!(result.unwrap(), "1 workspace members");
     let rc: String = read_to_string(tmp_dir.join("rc/Cargo.toml")).await.unwrap();
     assert!(rc.contains("version = \"0.1.0-alpha.2\""));
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+}
+
+#[tokio::test]
+async fn test_execute_bump_error_and_realign_edge_cases() {
+    let tmp_dir: PathBuf = bump_tmp_dir("edge_cases");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+    create_dir_all(&tmp_dir).await.unwrap();
+    let bad_toml: PathBuf = tmp_dir.join("bad.toml");
+    write(&bad_toml, "[package\nname =").await.unwrap();
+    assert!(
+        execute_bump(bad_toml.to_str().unwrap(), &BumpVersionType::Patch)
+            .await
+            .is_err()
+    );
+    let non_str_ver: PathBuf = tmp_dir.join("non_str.toml");
+    write(&non_str_ver, "[package]\nname = \"x\"\nversion = 123\n")
+        .await
+        .unwrap();
+    assert!(
+        execute_bump(non_str_ver.to_str().unwrap(), &BumpVersionType::Patch)
+            .await
+            .is_err()
+    );
+    let four_part_ver: PathBuf = tmp_dir.join("four_part.toml");
+    write(
+        &four_part_ver,
+        "[package]\nname = \"x\"\nversion = \"1.2.3.4\"\n",
+    )
+    .await
+    .unwrap();
+    assert!(
+        execute_bump(four_part_ver.to_str().unwrap(), &BumpVersionType::Patch)
+            .await
+            .is_err()
+    );
+    let pre_only: PathBuf = tmp_dir.join("pre_only.toml");
+    write(
+        &pre_only,
+        "[package]\nname = \"x\"\nversion = \"0.1.0-alpha\"\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        execute_bump(pre_only.to_str().unwrap(), &BumpVersionType::Alpha)
+            .await
+            .unwrap(),
+        "0.1.0-alpha.1"
+    );
+    let ws_missing: PathBuf = tmp_dir.join("ws_missing");
+    create_dir_all(&ws_missing).await.unwrap();
+    write(
+        ws_missing.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"nope\"]\n",
+    )
+    .await
+    .unwrap();
+    assert!(
+        execute_bump(
+            ws_missing.join("Cargo.toml").to_str().unwrap(),
+            &BumpVersionType::Patch
+        )
+        .await
+        .is_err()
+    );
+    let ws_bad_member: PathBuf = tmp_dir.join("ws_bad_member");
+    create_dir_all(ws_bad_member.join("m")).await.unwrap();
+    write(
+        ws_bad_member.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m\"]\n",
+    )
+    .await
+    .unwrap();
+    write(ws_bad_member.join("m/Cargo.toml"), "[package\nbroken")
+        .await
+        .unwrap();
+    assert!(
+        execute_bump(
+            ws_bad_member.join("Cargo.toml").to_str().unwrap(),
+            &BumpVersionType::Patch
+        )
+        .await
+        .is_err()
+    );
+    write(
+        ws_bad_member.join("m/Cargo.toml"),
+        "[package]\nname = \"m\"\n",
+    )
+    .await
+    .unwrap();
+    assert!(
+        execute_bump(
+            ws_bad_member.join("Cargo.toml").to_str().unwrap(),
+            &BumpVersionType::Patch
+        )
+        .await
+        .is_err()
+    );
+    write(
+        ws_bad_member.join("m/Cargo.toml"),
+        "[package]\nname = \"m\"\nversion = \"bad\"\n",
+    )
+    .await
+    .unwrap();
+    assert!(
+        execute_bump(
+            ws_bad_member.join("Cargo.toml").to_str().unwrap(),
+            &BumpVersionType::Patch
+        )
+        .await
+        .is_err()
+    );
+    write(
+        ws_bad_member.join("m/Cargo.toml"),
+        "[package]\nname = \"m\"\nversion.workspace = true\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        execute_bump(
+            ws_bad_member.join("Cargo.toml").to_str().unwrap(),
+            &BumpVersionType::Patch
+        )
+        .await
+        .unwrap(),
+        "0 workspace members"
+    );
+    let ws_realign: PathBuf = tmp_dir.join("ws_realign");
+    create_dir_all(ws_realign.join("crates/a")).await.unwrap();
+    create_dir_all(ws_realign.join("crates/b")).await.unwrap();
+    create_dir_all(ws_realign.join("unbumped")).await.unwrap();
+    write(ws_realign.join("crates/plain.txt"), "not a dir")
+        .await
+        .unwrap();
+    write(
+        ws_realign.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"missing_glob/*\", \"crates/*\"]\n\n[workspace.dependencies]\next = \"1.0\"\nmissing_dep = { path = \"no_such_dir\", version = \"0.1.0\" }\nunbumped = { path = \"unbumped\", version = \"0.1.0\" }\nalready = { path = \"crates/b\", version = \"1.0.1\" }\n",
+    )
+    .await
+    .unwrap();
+    write(
+        ws_realign.join("crates/a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[target]\nnon_table = 1\n\n[target.'cfg(unix)'.dependencies]\nb = { path = \"../b\", version = \"1.0.0\" }\n",
+    )
+    .await
+    .unwrap();
+    write(
+        ws_realign.join("crates/b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"1.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    let res: String = execute_bump(
+        ws_realign.join("Cargo.toml").to_str().unwrap(),
+        &BumpVersionType::Patch,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res, "2 workspace members");
+    let a_after: String = read_to_string(ws_realign.join("crates/a/Cargo.toml"))
+        .await
+        .unwrap();
+    assert!(a_after.contains("version = \"1.0.1\""));
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }

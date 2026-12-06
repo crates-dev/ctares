@@ -1,7 +1,8 @@
 //! atomic-circuit-breaker
 //!
-//! Zero-dependency, lock-free atomic sliding-window circuit breaker with CAS
-//! probe gating, monotonic clock support, and RAII permit guards.
+//! Lock-free, zero-allocation state-machine circuit breaker (`Closed` / `Open` / `HalfOpen`)
+//! with striped sliding-window failure-rate tracking, consecutive-failure tripping,
+//! cooldown recovery, and atomic `HalfOpen` probe gating.
 
 mod breaker;
 mod clock;
@@ -15,9 +16,14 @@ pub use {breaker::*, clock::*, config::*, decision::*, error::*, state::*};
 
 pub(crate) use window::*;
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use std::arch::asm;
 use std::{
+    array::from_fn,
     error::Error,
     fmt, mem,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+use std::{cell::Cell, sync::atomic::AtomicUsize};

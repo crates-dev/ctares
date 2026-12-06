@@ -13,12 +13,17 @@ pub use r#fn::*;
 
 use {r#const::*, r#enum::*, r#static::*, r#struct::*};
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::asm;
+#[cfg(not(target_arch = "aarch64"))]
+use std::time::Instant;
 use std::{
-    cell::{RefCell, RefMut},
+    cell::UnsafeCell,
     env,
     ffi::OsString,
-    fmt::{self, Write},
-    str::{FromStr, from_utf8_unchecked},
+    fmt,
+    ptr::copy_nonoverlapping,
+    str::FromStr,
     sync::OnceLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };

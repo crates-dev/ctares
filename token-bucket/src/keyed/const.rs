@@ -13,11 +13,15 @@ pub(crate) const SEED_MIX_SALT: u64 = 0x517C_C1B7_2722_0A95;
 /// Number of cache-line-isolated per-thread reader slots eliminating cross-core lock bouncing.
 pub(crate) const READER_SLOT_COUNT: usize = 32;
 
-/// Bitmask mapping thread slot counters into `0..READER_SLOT_COUNT`.
+/// Bitmask mapping thread slot indices into `0..READER_SLOT_COUNT`.
 pub(crate) const READER_SLOT_MASK: usize = READER_SLOT_COUNT - 1;
 
 /// Uninitialized sentinel for zero-overhead `const` thread-local reader slot storage.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 pub(crate) const READER_SLOT_UNINIT: usize = usize::MAX;
+
+/// Sentinel stored in `ShardReadGuard::owned_prev` indicating a shared `overflow_readers` release.
+pub(crate) const GUARD_SHARED_OVERFLOW: u32 = u32::MAX;
 
 /// Number of `spin_loop` iterations before yielding to the OS scheduler under write contention.
 pub(crate) const RW_SPIN_LIMIT: u32 = 32;
@@ -36,3 +40,6 @@ pub(crate) const SLOT_H2_SHIFT: u32 = 57;
 
 /// Minimum power-of-two slot capacity allocated when a shard map receives its first entry.
 pub(crate) const SHARD_MAP_MIN_CAP: usize = 8;
+
+/// Timestamp coarsening threshold (`~1ms`) avoiding redundant cache-line writes in `KeyEntry::touch`.
+pub(crate) const TOUCH_COARSEN_NS: u64 = 1 << 20;

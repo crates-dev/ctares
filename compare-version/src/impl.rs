@@ -24,148 +24,272 @@ impl fmt::Display for VersionError {
 }
 
 impl<'a> Version<'a> {
-    /// Parses a non-negative base-10 `u32` from a string slice using an overflow-free fast path.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - The numeric component slice to parse.
+    /// Returns the packed `(major << 32) | minor` 64-bit key.
     ///
     /// # Returns
     ///
-    /// - `Option<u32>` - Parsed integer on success, or `None` on invalid input.
+    /// - `u64` - Packed major and minor components.
     #[inline(always)]
-    fn parse_u32_fast(s: &str) -> Option<u32> {
+    pub(crate) fn get_maj_min(&self) -> u64 {
+        self.maj_min
+    }
+
+    /// Returns the patch version component.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Patch component.
+    #[inline(always)]
+    pub(crate) fn get_patch(&self) -> u32 {
+        self.patch
+    }
+
+    /// Returns the optional pre-release suffix.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'a str>` - Pre-release suffix slice if present.
+    #[inline(always)]
+    pub(crate) fn get_pre_release(&self) -> Option<&'a str> {
+        self.pre_release
+    }
+
+    /// Packs `(major, minor)` into a monotonic `u64` key.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Major component.
+    /// - `u32` - Minor component.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Packed `(major << 32) | minor` word.
+    #[inline(always)]
+    const fn pack_maj_min(major: u32, minor: u32) -> u64 {
+        ((major as u64) << 32) | (minor as u64)
+    }
+
+    /// Converts an internal `Copy` error tag into a `VersionError` on cold error paths.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Internal error tag (`ERR_TAG_MAJOR`, `ERR_TAG_MINOR`, or `ERR_TAG_PATCH`).
+    ///
+    /// # Returns
+    ///
+    /// - `VersionError` - Corresponding public error variant.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn tag_to_error(tag: u8) -> VersionError {
+        match tag {
+            ERR_TAG_MAJOR => VersionError::MajorVersionError,
+            ERR_TAG_MINOR => VersionError::MinorVersionError,
+            _ => VersionError::PatchVersionError,
+        }
+    }
+
+    /// Parses a non-negative base-10 `u32` component on the cold fallback path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Component string slice.
+    /// - `u8` - Error tag returned when parsing fails.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<u32, u8>` - Parsed integer or error tag.
+    #[inline(always)]
+    fn parse_component_tag(s: &str, err_tag: u8) -> Result<u32, u8> {
         let bytes: &[u8] = s.as_bytes();
         let len: usize = bytes.len();
         if len == 0 {
-            return None;
+            return Err(err_tag);
         }
         if len <= MAX_FAST_U32_DIGITS {
-            let mut value: u32 = 0;
-            for &byte in bytes {
-                let digit: u8 = byte.wrapping_sub(ASCII_ZERO);
-                if digit > 9 {
-                    return s.parse::<u32>().ok();
+            let mut val: u32 = 0;
+            let mut idx: usize = 0;
+            let mut all_digits: bool = true;
+            while idx < len {
+                let d: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
+                if d > 9 {
+                    all_digits = false;
+                    break;
                 }
-                value = value * 10 + digit as u32;
+                val = val * 10 + u32::from(d);
+                idx += 1;
             }
-            return Some(value);
+            if all_digits {
+                return Ok(val);
+            }
         }
-        s.parse::<u32>().ok()
+        s.parse::<u32>().map_err(|_: ParseIntError| err_tag)
     }
 
-    /// Parses a version string via a compact byte scanner matching exact `rsplit_once` semantics.
+    /// Parses a standard `major.minor.patch[-pre]` version in a single forward pass with zero drop glue.
+    ///
+    /// Falls back to `parse_slow` for non-standard forms (`a.b`, `a`, `a.b.c.d`, `a.b.c-pre.1`,
+    /// leading `+`, 10-digit components, or invalid input) preserving exact `rsplit_once('.')` semantics.
     ///
     /// # Arguments
     ///
-    /// - `&'a str` - A string slice that holds the version in the format 'x.y.z'.
+    /// - `&'a str` - Input version string slice.
     ///
     /// # Returns
     ///
-    /// - `Result<Self, VersionError>` - A `Result` indicating the parsed `Version` struct on success, or a `VersionError` on failure.
-    #[inline]
-    pub(crate) fn parse(version: &'a str) -> Result<Self, VersionError> {
+    /// - `Result<Self, u8>` - Parsed `Version` on success or compact error tag.
+    #[inline(always)]
+    pub(crate) fn parse_fast(version: &'a str) -> Result<Self, u8> {
         let bytes: &[u8] = version.as_bytes();
         let len: usize = bytes.len();
-        let mut last_dot: usize = len;
-        let mut i: usize = len;
-        while i > 0 {
-            i -= 1;
-            if bytes[i] == DOT_SEP {
-                last_dot = i;
-                break;
-            }
+        if len < 5 {
+            return Self::parse_slow(version);
         }
-        let (major, minor, patch_start): (u32, u32, usize) = if last_dot < len {
-            let mut idx: usize = 0;
-            let mut maj: u32 = 0;
-            let mut maj_ok: bool = false;
-            while idx < last_dot && bytes[idx] != DOT_SEP {
-                let d: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
-                if d > 9 || idx >= MAX_FAST_U32_DIGITS {
-                    let dot_end: usize = bytes[idx..last_dot]
-                        .iter()
-                        .position(|b: &u8| *b == DOT_SEP)
-                        .map_or(last_dot, |p: usize| idx + p);
-                    maj = Self::parse_u32_fast(&version[..dot_end])
-                        .ok_or(VersionError::MajorVersionError)?;
-                    maj_ok = true;
-                    idx = dot_end;
-                    break;
-                }
-                maj = maj * 10 + u32::from(d);
-                maj_ok = true;
-                idx += 1;
+        let d0: u8 = unsafe { *bytes.get_unchecked(0) }.wrapping_sub(ASCII_ZERO);
+        if d0 > 9 {
+            return Self::parse_slow(version);
+        }
+        let mut major: u32 = u32::from(d0);
+        let mut i: usize = 1;
+        loop {
+            if i >= len {
+                return Self::parse_slow(version);
             }
-            if !maj_ok {
-                return Err(VersionError::MajorVersionError);
-            }
-            let min: u32 = if idx < last_dot {
-                idx += 1;
-                let min_start: usize = idx;
-                let mut m: u32 = 0;
-                let mut min_ok: bool = false;
-                while idx < last_dot && bytes[idx] != DOT_SEP {
-                    let d: u8 = bytes[idx].wrapping_sub(ASCII_ZERO);
-                    if d > 9 || (idx - min_start) >= MAX_FAST_U32_DIGITS {
-                        let dot_end: usize = bytes[idx..last_dot]
-                            .iter()
-                            .position(|b: &u8| *b == DOT_SEP)
-                            .map_or(last_dot, |p: usize| idx + p);
-                        m = Self::parse_u32_fast(&version[min_start..dot_end])
-                            .ok_or(VersionError::MinorVersionError)?;
-                        min_ok = true;
-                        break;
-                    }
-                    m = m * 10 + u32::from(d);
-                    min_ok = true;
-                    idx += 1;
-                }
-                if !min_ok {
-                    return Err(VersionError::MinorVersionError);
-                }
-                m
-            } else {
-                0
-            };
-            (maj, min, last_dot + 1)
-        } else {
-            (0, 0, 0)
-        };
-        let mut p_idx: usize = patch_start;
-        let mut patch: u32 = 0;
-        let mut patch_ok: bool = false;
-        let mut pre_release: Option<&'a str> = None;
-        while p_idx < len {
-            let b: u8 = bytes[p_idx];
-            if b == DASH_SEP {
-                pre_release = Some(&version[p_idx + 1..]);
+            let b: u8 = unsafe { *bytes.get_unchecked(i) };
+            if b == DOT_SEP {
+                i += 1;
                 break;
             }
             let d: u8 = b.wrapping_sub(ASCII_ZERO);
-            if d > 9 || (p_idx - patch_start) >= MAX_FAST_U32_DIGITS {
-                let dash_pos: usize = bytes[p_idx..len]
-                    .iter()
-                    .position(|byte: &u8| *byte == DASH_SEP)
-                    .map_or(len, |p: usize| p_idx + p);
-                patch = Self::parse_u32_fast(&version[patch_start..dash_pos])
-                    .ok_or(VersionError::PatchVersionError)?;
-                patch_ok = true;
-                if dash_pos < len {
-                    pre_release = Some(&version[dash_pos + 1..]);
-                }
+            if d > 9 || i >= MAX_FAST_U32_DIGITS {
+                return Self::parse_slow(version);
+            }
+            major = major * 10 + u32::from(d);
+            i += 1;
+        }
+        if i >= len {
+            return Self::parse_slow(version);
+        }
+        let m0: u8 = unsafe { *bytes.get_unchecked(i) }.wrapping_sub(ASCII_ZERO);
+        if m0 > 9 {
+            return Self::parse_slow(version);
+        }
+        let min_start: usize = i;
+        let mut minor: u32 = u32::from(m0);
+        i += 1;
+        loop {
+            if i >= len {
+                return Self::parse_slow(version);
+            }
+            let b: u8 = unsafe { *bytes.get_unchecked(i) };
+            if b == DOT_SEP {
+                i += 1;
                 break;
             }
-            patch = patch * 10 + u32::from(d);
-            patch_ok = true;
-            p_idx += 1;
+            let d: u8 = b.wrapping_sub(ASCII_ZERO);
+            if d > 9 || (i - min_start) >= MAX_FAST_U32_DIGITS {
+                return Self::parse_slow(version);
+            }
+            minor = minor * 10 + u32::from(d);
+            i += 1;
         }
-        if !patch_ok {
-            return Err(VersionError::PatchVersionError);
+        if i >= len {
+            return Self::parse_slow(version);
+        }
+        let p0: u8 = unsafe { *bytes.get_unchecked(i) }.wrapping_sub(ASCII_ZERO);
+        if p0 > 9 {
+            return Self::parse_slow(version);
+        }
+        let patch_start: usize = i;
+        let mut patch: u32 = u32::from(p0);
+        i += 1;
+        let mut pre_release: Option<&'a str> = None;
+        while i < len {
+            let b: u8 = unsafe { *bytes.get_unchecked(i) };
+            let d: u8 = b.wrapping_sub(ASCII_ZERO);
+            if d <= 9 {
+                if (i - patch_start) >= MAX_FAST_U32_DIGITS {
+                    return Self::parse_slow(version);
+                }
+                patch = patch * 10 + u32::from(d);
+                i += 1;
+                continue;
+            }
+            if b == DASH_SEP {
+                let pre_start: usize = i + 1;
+                let mut j: usize = pre_start;
+                while j < len {
+                    if unsafe { *bytes.get_unchecked(j) } == DOT_SEP {
+                        return Self::parse_slow(version);
+                    }
+                    j += 1;
+                }
+                pre_release = Some(unsafe { version.get_unchecked(pre_start..) });
+                break;
+            }
+            return Self::parse_slow(version);
         }
         Ok(Self {
-            major,
-            minor,
+            maj_min: Self::pack_maj_min(major, minor),
+            patch,
+            pre_release,
+        })
+    }
+
+    /// Cold fallback byte scanner preserving exact `rsplit_once('.')` semantics for all edge-case inputs.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Input version string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, u8>` - Parsed `Version` or error tag.
+    #[cold]
+    #[inline(never)]
+    fn parse_slow(version: &'a str) -> Result<Self, u8> {
+        let bytes: &[u8] = version.as_bytes();
+        let len: usize = bytes.len();
+        let mut last_dot: usize = len;
+        let mut scan: usize = len;
+        while scan > 0 {
+            scan -= 1;
+            if bytes[scan] == DOT_SEP {
+                last_dot = scan;
+                break;
+            }
+        }
+        let (maj_min, patch_start): (u64, usize) = if last_dot < len {
+            let mut d1: usize = 0;
+            while d1 < last_dot && bytes[d1] != DOT_SEP {
+                d1 += 1;
+            }
+            let major: u32 = Self::parse_component_tag(&version[..d1], ERR_TAG_MAJOR)?;
+            let minor: u32 = if d1 < last_dot {
+                let min_start: usize = d1 + 1;
+                let mut d2: usize = min_start;
+                while d2 < last_dot && bytes[d2] != DOT_SEP {
+                    d2 += 1;
+                }
+                Self::parse_component_tag(&version[min_start..d2], ERR_TAG_MINOR)?
+            } else {
+                0
+            };
+            (Self::pack_maj_min(major, minor), last_dot + 1)
+        } else {
+            (0, 0)
+        };
+        let mut dash: usize = patch_start;
+        while dash < len && bytes[dash] != DASH_SEP {
+            dash += 1;
+        }
+        let patch: u32 = Self::parse_component_tag(&version[patch_start..dash], ERR_TAG_PATCH)?;
+        let pre_release: Option<&'a str> = if dash < len {
+            Some(&version[dash + 1..])
+        } else {
+            None
+        };
+        Ok(Self {
+            maj_min,
             patch,
             pre_release,
         })
@@ -186,9 +310,33 @@ impl CompareVersion {
     /// - `Result<VersionLevel, VersionError>` - A `Result` indicating the comparison result on success, or a `VersionError` on failure.
     #[inline(always)]
     pub fn compare_version(version1: &str, version2: &str) -> Result<VersionLevel, VersionError> {
-        let v1: Version<'_> = Version::parse(version1)?;
-        let v2: Version<'_> = Version::parse(version2)?;
-        match v1.cmp(&v2) {
+        let v1: Version<'_> = match Version::parse_fast(version1) {
+            Ok(v) => v,
+            Err(tag) => return Err(Version::tag_to_error(tag)),
+        };
+        let v2: Version<'_> = match Version::parse_fast(version2) {
+            Ok(v) => v,
+            Err(tag) => return Err(Version::tag_to_error(tag)),
+        };
+        let mm1: u64 = v1.get_maj_min();
+        let mm2: u64 = v2.get_maj_min();
+        if mm1 != mm2 {
+            return Ok(if mm1 > mm2 {
+                VersionLevel::Greater
+            } else {
+                VersionLevel::Less
+            });
+        }
+        let p1: u32 = v1.get_patch();
+        let p2: u32 = v2.get_patch();
+        if p1 != p2 {
+            return Ok(if p1 > p2 {
+                VersionLevel::Greater
+            } else {
+                VersionLevel::Less
+            });
+        }
+        match v1.get_pre_release().cmp(&v2.get_pre_release()) {
             Ordering::Greater => Ok(VersionLevel::Greater),
             Ordering::Less => Ok(VersionLevel::Less),
             Ordering::Equal => Ok(VersionLevel::Equal),
@@ -207,26 +355,39 @@ impl CompareVersion {
     /// - `Result<bool, VersionError>` - A `Result` indicating whether the version matches the range on success, or a `VersionError` on failure.
     #[inline(always)]
     pub fn matches_version_range(version: &str, range: &str) -> Result<bool, VersionError> {
-        let target_version: Version<'_> = Version::parse(version)?;
-        let first_byte: u8 = match range.as_bytes().first() {
-            Some(&b) => b,
-            None => return Err(VersionError::InvalidRangeFormat),
-        };
-        if first_byte == CARET_PREFIX as u8 {
-            let base_version: Version<'_> = Version::parse(&range[1..])?;
-            Ok(target_version.major == base_version.major
-                && (target_version.minor > base_version.minor
-                    || (target_version.minor == base_version.minor
-                        && (target_version.patch, target_version.pre_release)
-                            >= (base_version.patch, base_version.pre_release))))
-        } else if first_byte == TILDE_PREFIX as u8 {
-            let base_version: Version<'_> = Version::parse(&range[1..])?;
-            Ok(target_version.major == base_version.major
-                && target_version.minor == base_version.minor
-                && (target_version.patch, target_version.pre_release)
-                    >= (base_version.patch, base_version.pre_release))
-        } else {
-            Err(VersionError::InvalidRangeFormat)
+        let range_bytes: &[u8] = range.as_bytes();
+        if range_bytes.is_empty() {
+            return Err(VersionError::InvalidRangeFormat);
         }
+        let first_byte: u8 = unsafe { *range_bytes.get_unchecked(0) };
+        if first_byte != CARET_BYTE && first_byte != TILDE_BYTE {
+            return Err(VersionError::InvalidRangeFormat);
+        }
+        let target: Version<'_> = match Version::parse_fast(version) {
+            Ok(v) => v,
+            Err(tag) => return Err(Version::tag_to_error(tag)),
+        };
+        let base: Version<'_> = match Version::parse_fast(unsafe { range.get_unchecked(1..) }) {
+            Ok(v) => v,
+            Err(tag) => return Err(Version::tag_to_error(tag)),
+        };
+        let t_mm: u64 = target.get_maj_min();
+        let b_mm: u64 = base.get_maj_min();
+        if first_byte == CARET_BYTE {
+            if (t_mm >> 32) != (b_mm >> 32) {
+                return Ok(false);
+            }
+            if t_mm != b_mm {
+                return Ok(t_mm > b_mm);
+            }
+        } else if t_mm != b_mm {
+            return Ok(false);
+        }
+        let tp: u32 = target.get_patch();
+        let bp: u32 = base.get_patch();
+        if tp != bp {
+            return Ok(tp > bp);
+        }
+        Ok(target.get_pre_release() >= base.get_pre_release())
     }
 }

@@ -215,3 +215,103 @@ fn test_luminance_lut_and_formatting_regressions() {
         "\x1b[1;40;38;2;10;20;30mhello\x1b[0m\n"
     );
 }
+
+#[test]
+fn test_color_all_variants_and_contrast_paths() {
+    let all_colors: [Color; 9] = [
+        Color::Red,
+        Color::Green,
+        Color::Blue,
+        Color::Yellow,
+        Color::Black,
+        Color::White,
+        Color::Default,
+        Color::Magenta,
+        Color::Cyan,
+    ];
+    for color in all_colors {
+        let fg: String = color.get_str(DisplayType::Text);
+        let bg: String = color.get_str(DisplayType::Background);
+        let ty: ColorType = ColorType::Use(color);
+        assert_eq!(format!("{ty}"), fg);
+        assert_eq!(ty.get_str(DisplayType::Text), fg);
+        assert_eq!(ty.get_str(DisplayType::Background), bg);
+        let rgb_tuple: (u8, u8, u8) = ColorContrast::extract_rgb_from_color_type(&ty);
+        assert!(ColorContrast::calculate_luminance(rgb_tuple.0, rgb_tuple.1, rgb_tuple.2) >= 0.0);
+    }
+    let c256: ColorType = ColorType::Color256(0x112233);
+    assert_eq!(c256.get_str(DisplayType::Text), color256_fg_color(0x112233));
+    assert_eq!(
+        c256.get_str(DisplayType::Background),
+        color256_bg_color(0x112233)
+    );
+    let c256_eq_rg: String = color256_fg_color(0x222244);
+    assert!(c256_eq_rg.starts_with("38;5;"));
+    let rgb_ty: ColorType = ColorType::Rgb(12, 34, 56);
+    assert_eq!(rgb_ty.get_str(DisplayType::Text), "38;2;12;34;56");
+    assert_eq!(rgb_ty.get_str(DisplayType::Background), "48;2;12;34;56");
+    assert!(ColorContrast::calculate_contrast_ratio((0, 0, 0), (255, 255, 255)) > 20.0);
+    assert!(ColorContrast::has_sufficient_contrast(
+        &ColorType::Rgb(0, 0, 0),
+        &ColorType::Rgb(255, 255, 255),
+    ));
+    assert!(!ColorContrast::has_sufficient_contrast(
+        &ColorType::Rgb(100, 100, 100),
+        &ColorType::Rgb(110, 110, 110),
+    ));
+    assert_eq!(
+        ColorContrast::darken_color_for_contrast((0, 0, 0), (255, 255, 255)),
+        ColorType::Rgb(0, 0, 0)
+    );
+    assert_eq!(
+        ColorContrast::darken_color_for_contrast((255, 255, 255), (100, 100, 100)),
+        ColorType::Rgb(0, 0, 0)
+    );
+    assert_eq!(
+        ColorContrast::lighten_color_for_contrast((10, 10, 10), (150, 150, 150)),
+        ColorType::Rgb(255, 255, 255)
+    );
+    let lightened_ok: ColorType =
+        ColorContrast::lighten_color_for_contrast((100, 100, 100), (0, 0, 0));
+    assert!(matches!(lightened_ok, ColorType::Rgb(_, _, _)));
+    let mut builder: ColorOutputBuilder<'_> = ColorOutputBuilder::default();
+    builder
+        .text("rgb_bg_and_invalid_256")
+        .color(ColorType::Color256(0x01000000))
+        .bg_color(ColorType::Rgb(10, 20, 30))
+        .endl(true);
+    builder.output();
+    let long_text: String = "a".repeat(9000);
+    output(
+        ColorOutputBuilder::new()
+            .text(&long_text)
+            .color(ColorType::Use(Color::Green))
+            .bg_color(ColorType::Rgb(1, 2, 3))
+            .endl(true)
+            .build(),
+    );
+    let list_default: ColorOutputList<'_> = ColorOutputList::default();
+    assert_eq!(list_default.len(), 1);
+    let iter_count: usize = list_default.iter().count();
+    assert_eq!(iter_count, 1);
+    let into_iter_count: usize = (&list_default).into_iter().count();
+    assert_eq!(into_iter_count, 1);
+    let mut list_builder: ColorOutputListBuilder<'_> = ColorOutputListBuilder::default();
+    let mut b1: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let item1: ColorOutput<'_> = b1
+        .text(&long_text)
+        .color(ColorType::Use(Color::Magenta))
+        .bg_color(ColorType::Use(Color::White))
+        .build();
+    let mut b2: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let item2: ColorOutput<'_> = b2.text("second").build();
+    list_builder.add(item1);
+    list_builder.add(item2);
+    assert_eq!(list_builder.query_idx(1), item2);
+    assert_eq!(list_builder.query_idx(99), ColorOutput::default());
+    list_builder.run_idx(99);
+    list_builder.run_idx(1);
+    list_builder.remove(99);
+    list_builder.remove(1);
+    list_builder.run();
+}

@@ -7,14 +7,23 @@ pub(crate) const DOT_SEP: u8 = b'.';
 /// Dash separator byte before a pre-release suffix.
 pub(crate) const DASH_SEP: u8 = b'-';
 
-/// Caret prefix for major-compatible version ranges.
-pub(crate) const CARET_PREFIX: char = '^';
+/// Caret prefix byte for major-compatible version ranges.
+pub(crate) const CARET_BYTE: u8 = b'^';
 
-/// Tilde prefix for minor-compatible version ranges.
-pub(crate) const TILDE_PREFIX: char = '~';
+/// Tilde prefix byte for minor-compatible version ranges.
+pub(crate) const TILDE_BYTE: u8 = b'~';
 
 /// Maximum decimal digit length that cannot overflow `u32`.
 pub(crate) const MAX_FAST_U32_DIGITS: usize = 9;
+
+/// Internal error tag for major version parsing failure.
+pub(crate) const ERR_TAG_MAJOR: u8 = 1;
+
+/// Internal error tag for minor version parsing failure.
+pub(crate) const ERR_TAG_MINOR: u8 = 2;
+
+/// Internal error tag for patch version parsing failure.
+pub(crate) const ERR_TAG_PATCH: u8 = 3;
 
 /// Error message for unsupported version range syntax.
 pub(crate) const INVALID_RANGE_MSG: &str =

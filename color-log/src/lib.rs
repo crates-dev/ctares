@@ -23,12 +23,12 @@ pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*};
 use r#static::*;
 
 use std::{
-    cell::{RefCell, RefMut},
+    cell::UnsafeCell,
     ffi::OsString,
     fs::{File, Metadata, OpenOptions, create_dir_all, metadata, read_dir},
     io::{Error, ErrorKind, Write},
-    path::Path,
-    str::{Lines, from_utf8_unchecked},
+    ptr::copy_nonoverlapping,
+    str::from_utf8_unchecked,
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };

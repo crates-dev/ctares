@@ -69,6 +69,21 @@ impl ElementConfig {
         }
     }
 
+    /// Cold Unicode whitespace fallback when the first byte is not printable ASCII.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate client secret string.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any non-whitespace character exists.
+    #[cold]
+    #[inline(never)]
+    fn has_non_whitespace(secret: &str) -> bool {
+        !secret.trim().is_empty()
+    }
+
     /// Return whether the configuration can mount an element.
     ///
     /// Stripe rejects an empty client secret, so a blank one has to
@@ -81,10 +96,14 @@ impl ElementConfig {
     pub fn is_mountable(&self) -> bool {
         let secret: &str = self.get_client_secret();
         let bytes: &[u8] = secret.as_bytes();
-        if !bytes.is_empty() && bytes[0] > ASCII_PRINTABLE_MIN && bytes[0] < ASCII_MAX_BYTE {
+        if bytes.is_empty() {
+            return false;
+        }
+        let first: u8 = bytes[0];
+        if first > ASCII_PRINTABLE_MIN && first < ASCII_MAX_BYTE {
             return true;
         }
-        !secret.trim().is_empty()
+        Self::has_non_whitespace(secret)
     }
 
     /// Render the options object Stripe.js expects for an element.
@@ -98,21 +117,22 @@ impl ElementConfig {
     ///
     /// - `Result<String, ElementError>` - the JSON options, or
     ///   `MissingClientSecret` when the configuration is unusable.
-    #[inline]
+    #[inline(always)]
     pub fn build_options(&self) -> Result<String, ElementError> {
-        if !self.is_mountable() {
+        let secret_str: &str = self.get_client_secret();
+        let secret: &[u8] = secret_str.as_bytes();
+        if secret.is_empty()
+            || ((secret[0] <= ASCII_PRINTABLE_MIN || secret[0] >= ASCII_MAX_BYTE)
+                && !Self::has_non_whitespace(secret_str))
+        {
             return Err(ElementError::MissingClientSecret);
         }
-        let secret: &[u8] = self.get_client_secret().as_bytes();
         let locale: &[u8] = self.effective_locale().as_bytes();
-        let total: usize = OPTIONS_PREFIX.len()
-            + secret.len()
-            + OPTIONS_MID.len()
-            + locale.len()
-            + OPTIONS_SUFFIX.len();
+        let total: usize = OPTIONS_FIXED_LEN + secret.len() + locale.len();
         let mut out: Vec<u8> = Vec::with_capacity(total);
         let dst: *mut u8 = out.as_mut_ptr();
         let mut offset: usize = 0;
+        // SAFETY: `out` has capacity `total` and all slices are valid UTF-8.
         unsafe {
             copy_nonoverlapping(OPTIONS_PREFIX.as_ptr(), dst, OPTIONS_PREFIX.len());
             offset += OPTIONS_PREFIX.len();

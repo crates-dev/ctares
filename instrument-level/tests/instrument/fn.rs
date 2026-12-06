@@ -5,6 +5,21 @@ fn traced_add(a: i32, b: i32) -> i32 {
     a + b
 }
 
+#[instrument_trace]
+extern "Rust" fn traced_extern(a: i32) -> i32 {
+    a + 1
+}
+
+#[instrument_trace]
+async fn traced_async(a: i32) -> i32 {
+    a + 2
+}
+
+#[instrument_trace(name = "custom_trace_span")]
+fn traced_named(a: i32) -> i32 {
+    a + 3
+}
+
 #[instrument_debug(skip(secret))]
 fn debug_with_skip(x: i32, secret: &str) -> usize {
     x as usize + secret.len()
@@ -37,4 +52,10 @@ fn test_all_instrument_levels() {
     assert!(flipped);
     let len: usize = error_skip_all("hello");
     assert_eq!(len, 5);
+    assert_eq!(traced_extern(4), 5);
+    assert_eq!(traced_named(4), 7);
+    let mut fut: Pin<Box<dyn Future<Output = i32>>> = Box::pin(traced_async(4));
+    let mut cx: Context<'_> = Context::from_waker(Waker::noop());
+    let poll_val: Poll<i32> = fut.as_mut().poll(&mut cx);
+    assert_eq!(poll_val, Poll::Ready(6));
 }

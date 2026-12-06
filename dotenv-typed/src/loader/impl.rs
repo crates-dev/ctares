@@ -22,6 +22,198 @@ impl EnvConfig {
         cfg
     }
 
+    /// Creates an empty [`EnvConfig`] with preallocated arena, entry, and hash-bucket capacities.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Initial byte capacity for the string arena.
+    /// - `usize` - Estimated number of distinct key-value entries.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Preallocated empty configuration.
+    #[inline(always)]
+    pub(crate) fn with_capacity_hint(arena_cap: usize, entry_cap: usize) -> Self {
+        let table_cap: usize = (entry_cap.max(4) * 2).next_power_of_two();
+        Self {
+            arena: String::with_capacity(arena_cap),
+            entries: Vec::with_capacity(entry_cap),
+            buckets: vec![0u32; table_cap],
+            prefix: String::new(),
+        }
+    }
+
+    /// Rehashes all entries into a larger power-of-two open-addressing bucket table.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - New power-of-two bucket table length.
+    #[cold]
+    fn rehash(&mut self, new_cap: usize) {
+        let Self {
+            entries, buckets, ..
+        } = self;
+        let cap: usize = new_cap.max(8).next_power_of_two();
+        let mask: usize = cap - 1;
+        let mut next: Vec<u32> = vec![0u32; cap];
+        let mut idx: usize = 0;
+        let len: usize = entries.len();
+        while idx < len {
+            let mut slot: usize = (entries[idx].hash as usize) & mask;
+            while next[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = (idx as u32) + 1;
+            idx += 1;
+        }
+        *buckets = next;
+    }
+
+    /// Resolves the byte range `(val_start, val_end)` in `arena` for a key with precomputed hash.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Exact key string to locate.
+    /// - `u64` - Precomputed FNV-1a 64-bit hash of `key`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(usize, usize)>` - Value byte slice range inside `arena` if present.
+    #[inline(always)]
+    pub(crate) fn lookup_value_range(&self, key: &str, hash: u64) -> Option<(usize, usize)> {
+        let Self {
+            arena,
+            entries,
+            buckets,
+            ..
+        } = self;
+        let cap: usize = buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask: usize = cap - 1;
+        let arena_bytes: &[u8] = arena.as_bytes();
+        let key_bytes: &[u8] = key.as_bytes();
+        let mut slot: usize = (hash as usize) & mask;
+        loop {
+            let raw: u32 = unsafe { *buckets.get_unchecked(slot) };
+            if raw == 0 {
+                return None;
+            }
+            let entry: &EnvEntry = unsafe { entries.get_unchecked((raw - 1) as usize) };
+            if unsafe { arena_bytes.get_unchecked(entry.key_start..entry.key_end) } == key_bytes {
+                return Some((entry.val_start, entry.val_end));
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Inserts or updates an entry whose value has already been written into `arena[val_start..val_end]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Key string slice.
+    /// - `u64` - Precomputed FNV-1a 64-bit hash of `key`.
+    /// - `usize` - Start offset of the value inside `arena`.
+    /// - `usize` - End offset of the value inside `arena`.
+    #[inline(always)]
+    pub(crate) fn upsert_arena_value(
+        &mut self,
+        key: &str,
+        key_hash: u64,
+        val_start: usize,
+        val_end: usize,
+    ) {
+        let needs_rehash: bool = {
+            let Self {
+                entries, buckets, ..
+            } = self;
+            buckets.is_empty() || (entries.len() + 1) * 2 > buckets.len()
+        };
+        if needs_rehash {
+            let cur_cap: usize = {
+                let Self { buckets, .. } = self;
+                buckets.len()
+            };
+            self.rehash((cur_cap * 2).max(16));
+        }
+        let Self {
+            arena,
+            entries,
+            buckets,
+            ..
+        } = self;
+        let mask: usize = buckets.len() - 1;
+        let key_bytes: &[u8] = key.as_bytes();
+        let mut slot: usize = (key_hash as usize) & mask;
+        loop {
+            let raw: u32 = unsafe { *buckets.get_unchecked(slot) };
+            if raw == 0 {
+                let key_start: usize = arena.len();
+                arena.push_str(key);
+                let key_end: usize = arena.len();
+                let entry_idx: usize = entries.len();
+                entries.push(EnvEntry {
+                    key_start,
+                    key_end,
+                    val_start,
+                    val_end,
+                    hash: key_hash,
+                });
+                unsafe {
+                    *buckets.get_unchecked_mut(slot) = (entry_idx as u32) + 1;
+                }
+                return;
+            }
+            let entry: &mut EnvEntry = unsafe { entries.get_unchecked_mut((raw - 1) as usize) };
+            if unsafe {
+                arena
+                    .as_bytes()
+                    .get_unchecked(entry.key_start..entry.key_end)
+            } == key_bytes
+            {
+                entry.val_start = val_start;
+                entry.val_end = val_end;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Inserts or overrides a `(key, value)` pair by appending into the arena.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Key string slice.
+    /// - `&str` - Value string slice.
+    #[inline(always)]
+    pub(crate) fn insert_kv(&mut self, key: &str, value: &str) {
+        let key_hash: u64 = hash_key_bytes(key.as_bytes());
+        let (val_start, val_end): (usize, usize) = {
+            let Self { arena, .. } = self;
+            let start: usize = arena.len();
+            arena.push_str(value);
+            (start, arena.len())
+        };
+        self.upsert_arena_value(key, key_hash, val_start, val_end);
+    }
+
+    /// Materializes the arena entries into a newly allocated `BTreeMap<String, String>`.
+    ///
+    /// # Returns
+    ///
+    /// - `BTreeMap<String, String>` - Ordered map of all stored key-value pairs.
+    pub(crate) fn to_btree_map(&self) -> BTreeMap<String, String> {
+        let Self { arena, entries, .. } = self;
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for entry in entries {
+            let k: String = arena[entry.key_start..entry.key_end].to_owned();
+            let v: String = arena[entry.val_start..entry.val_end].to_owned();
+            map.insert(k, v);
+        }
+        map
+    }
+
     /// Creates an [`EnvConfig`] by parsing `.env` text directly.
     ///
     /// # Arguments
@@ -31,12 +223,12 @@ impl EnvConfig {
     /// # Returns
     ///
     /// - `Result<Self, EnvError>` - Populated config or syntax error.
+    #[inline]
     pub fn from_dotenv_str(content: &str) -> Result<Self, EnvError> {
-        let parsed: BTreeMap<String, String> = parse_dotenv(content)?;
-        Ok(Self {
-            values: parsed,
-            prefix: String::new(),
-        })
+        let est_entries: usize = (content.len() / 24).clamp(8, 256);
+        let mut cfg: Self = Self::with_capacity_hint(content.len(), est_entries);
+        parse_dotenv_into(content, &mut cfg)?;
+        Ok(cfg)
     }
 
     /// Sets an automatic key prefix applied to all subsequent lookups (e.g. `"APP_"`).
@@ -70,9 +262,7 @@ impl EnvConfig {
     pub fn merge_dotenv_file(&mut self, path: &Path) -> Result<&mut Self, EnvError> {
         let content: String =
             fs::read_to_string(path).map_err(|e: io::Error| EnvError::Io(e.to_string()))?;
-        let parsed: BTreeMap<String, String> = parse_dotenv(&content)?;
-        let Self { values, .. } = self;
-        values.extend(parsed);
+        parse_dotenv_into(&content, self)?;
         Ok(self)
     }
 
@@ -82,9 +272,8 @@ impl EnvConfig {
     ///
     /// - `&mut Self` - Mutable reference for chaining.
     pub fn merge_process_env(&mut self) -> &mut Self {
-        let Self { values, .. } = self;
         for (k, v) in env::vars() {
-            values.insert(k, v);
+            self.insert_kv(&k, &v);
         }
         self
     }
@@ -104,8 +293,9 @@ impl EnvConfig {
         K: Into<String>,
         V: Into<String>,
     {
-        let Self { values, .. } = self;
-        values.insert(key.into(), value.into());
+        let k: String = key.into();
+        let v: String = value.into();
+        self.insert_kv(&k, &v);
         self
     }
 
@@ -120,23 +310,57 @@ impl EnvConfig {
     /// - `Option<&str>` - Borrowed value if present.
     #[inline]
     pub fn get(&self, key: &str) -> Option<&str> {
-        let Self { values, prefix } = self;
+        let Self {
+            arena,
+            entries,
+            buckets,
+            prefix,
+        } = self;
+        let cap: usize = buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask: usize = cap - 1;
+        let arena_bytes: &[u8] = arena.as_bytes();
+        let key_bytes: &[u8] = key.as_bytes();
         if prefix.is_empty() {
-            return values.get(key).map(String::as_str);
+            let hash: u64 = hash_key_bytes(key_bytes);
+            let mut slot: usize = (hash as usize) & mask;
+            loop {
+                let raw: u32 = unsafe { *buckets.get_unchecked(slot) };
+                if raw == 0 {
+                    return None;
+                }
+                let entry: &EnvEntry = unsafe { entries.get_unchecked((raw - 1) as usize) };
+                if unsafe { arena_bytes.get_unchecked(entry.key_start..entry.key_end) } == key_bytes
+                {
+                    return Some(unsafe { arena.get_unchecked(entry.val_start..entry.val_end) });
+                }
+                slot = (slot + 1) & mask;
+            }
         }
-        let prefix_len: usize = prefix.len();
-        let total: usize = prefix_len + key.len();
-        if total <= 128 {
-            let mut stack_buf: [u8; 128] = [0u8; 128];
-            stack_buf[..prefix_len].copy_from_slice(prefix.as_bytes());
-            stack_buf[prefix_len..total].copy_from_slice(key.as_bytes());
-            let full: &str = unsafe { str::from_utf8_unchecked(&stack_buf[..total]) };
-            return values.get(full).map(String::as_str);
+        let prefix_bytes: &[u8] = prefix.as_bytes();
+        let full_len: usize = prefix_bytes.len() + key_bytes.len();
+        let hash: u64 = hash_key_bytes_cont(hash_key_bytes(prefix_bytes), key_bytes);
+        let mut slot: usize = (hash as usize) & mask;
+        loop {
+            let raw: u32 = unsafe { *buckets.get_unchecked(slot) };
+            if raw == 0 {
+                return None;
+            }
+            let entry: &EnvEntry = unsafe { entries.get_unchecked((raw - 1) as usize) };
+            let stored: &[u8] =
+                unsafe { arena_bytes.get_unchecked(entry.key_start..entry.key_end) };
+            if stored.len() == full_len
+                && (
+                    unsafe { stored.get_unchecked(..prefix_bytes.len()) },
+                    unsafe { stored.get_unchecked(prefix_bytes.len()..) },
+                ) == (prefix_bytes, key_bytes)
+            {
+                return Some(unsafe { arena.get_unchecked(entry.val_start..entry.val_end) });
+            }
+            slot = (slot + 1) & mask;
         }
-        let mut full: String = String::with_capacity(total);
-        full.push_str(prefix);
-        full.push_str(key);
-        values.get(&full).map(String::as_str)
     }
 
     /// Returns a required non-empty string value or [`EnvError::MissingKey`].
@@ -321,8 +545,8 @@ impl EnvConfig {
     /// - `usize` - Entry count.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        let Self { values, .. } = self;
-        values.len()
+        let Self { entries, .. } = self;
+        entries.len()
     }
 
     /// Returns whether zero entries are stored.

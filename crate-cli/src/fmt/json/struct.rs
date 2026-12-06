@@ -1,0 +1,17 @@
+use super::*;
+
+/// Stack-allocated flat arena holding parsed nodes, object entries, and array items for fast JSON formatting.
+pub(crate) struct FastJsonArena {
+    /// Flat AST node buffer.
+    pub(crate) nodes: [FastJsonNode; JSON_FAST_MAX_NODES],
+    /// Number of valid nodes in `nodes`.
+    pub(crate) node_len: usize,
+    /// Flat object entry buffer `(key_start, key_end, value_node_idx)`.
+    pub(crate) entries: [(u32, u32, u16); JSON_FAST_MAX_ENTRIES],
+    /// Number of valid entries in `entries`.
+    pub(crate) entry_len: usize,
+    /// Flat primitive array item buffer `(start, end)`.
+    pub(crate) items: [(u32, u32); JSON_FAST_MAX_ITEMS],
+    /// Number of valid items in `items`.
+    pub(crate) item_len: usize,
+}

@@ -46,9 +46,15 @@ pub(crate) enum CompiledBranch {
     Contains(String),
     /// `**/*<suffix>` where `<suffix>` contains no `/` (must end with suffix and have `/` before it).
     DoubleStarSlashStarSuffix(String),
-    /// General token sequence evaluated in linear/iterative time.
+    /// General token sequence with pre-extracted literal prefix/suffix guards.
     Tokens {
-        /// Compact token array.
+        /// Mandatory leading literal prefix (empty when none).
+        prefix: String,
+        /// Mandatory trailing literal suffix (empty when none).
+        suffix: String,
+        /// Minimum candidate byte length required by fixed literals.
+        min_len: usize,
+        /// Remaining middle token slice after stripping `prefix` and `suffix`.
         tokens: Vec<GlobToken>,
         /// Side table of compiled character classes referenced by `GlobToken::Class`.
         classes: Vec<CharClass>,

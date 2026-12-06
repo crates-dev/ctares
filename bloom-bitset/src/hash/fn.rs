@@ -1,6 +1,22 @@
 use super::*;
 
-/// Finalizes a 64-bit integer with SplitMix64 bit-mixing.
+/// Computes a 128-bit folded multiplication mix (`(a * b) ^ ((a * b) >> 64)`).
+///
+/// # Arguments
+///
+/// - `u64` - First 64-bit operand.
+/// - `u64` - Second 64-bit operand.
+///
+/// # Returns
+///
+/// - `u64` - Folded 64-bit product.
+#[inline(always)]
+pub(crate) fn wymix(a: u64, b: u64) -> u64 {
+    let r: u128 = (a as u128).wrapping_mul(b as u128);
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+/// Finalizes a 64-bit integer with folded 128-bit avalanching.
 ///
 /// # Arguments
 ///
@@ -10,14 +26,41 @@ use super::*;
 ///
 /// - `u64` - Well-mixed 64-bit hash.
 #[inline(always)]
-pub(crate) fn mix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(MIX_INC);
-    x = (x ^ (x >> 30)).wrapping_mul(MIX_M1);
-    x = (x ^ (x >> 27)).wrapping_mul(MIX_M2);
-    x ^ (x >> 31)
+pub(crate) fn mix64(x: u64) -> u64 {
+    wymix(x ^ MIX_INC, MIX_M1)
 }
 
-/// Computes one fast word-wide 64-bit hash of `bytes` for HyperLogLog insertion.
+/// Reads an unaligned 64-bit little-endian integer at byte offset `off`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source slice with `bytes.len() >= off + 8`.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `u64` - Little-endian 64-bit word.
+#[inline(always)]
+fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
+    unsafe { bytes.as_ptr().add(off).cast::<u64>().read_unaligned() }.to_le()
+}
+
+/// Reads an unaligned 32-bit little-endian integer at byte offset `off`, zero-extended to `u64`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source slice with `bytes.len() >= off + 4`.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `u64` - Zero-extended 32-bit little-endian word.
+#[inline(always)]
+fn read_u32_le(bytes: &[u8], off: usize) -> u64 {
+    u64::from(unsafe { bytes.as_ptr().add(off).cast::<u32>().read_unaligned() }.to_le())
+}
+
+/// Computes one fast WyHash-style 64-bit digest of `bytes`.
 ///
 /// # Arguments
 ///
@@ -28,25 +71,46 @@ pub(crate) fn mix64(mut x: u64) -> u64 {
 /// - `u64` - Well-mixed 64-bit digest.
 #[inline(always)]
 pub(crate) fn hash_one(bytes: &[u8]) -> u64 {
-    let mut h1: u64 = FNV_OFFSET ^ (bytes.len() as u64);
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let w: u64 = u64::from_le_bytes(*chunk);
-        h1 = (h1.rotate_left(19) ^ w).wrapping_mul(MIX_M1);
-    }
-    if !rem.is_empty() {
-        let mut tail: u64 = 0;
-        let mut shift: u32 = 0;
-        for &b in rem {
-            tail |= u64::from(b) << shift;
-            shift += 8;
+    let len: usize = bytes.len();
+    let seed: u64 = FNV_OFFSET ^ (len as u64);
+    let (a, b): (u64, u64) = if len <= 16 {
+        if len >= 8 {
+            (read_u64_le(bytes, 0), read_u64_le(bytes, len - 8))
+        } else if len >= 4 {
+            (read_u32_le(bytes, 0), read_u32_le(bytes, len - 4))
+        } else if len > 0 {
+            let b0: u64 = u64::from(bytes[0]);
+            let b1: u64 = u64::from(bytes[len >> 1]);
+            let b2: u64 = u64::from(bytes[len - 1]);
+            ((b0 << 16) | (b1 << 8) | b2, 0)
+        } else {
+            (0, 0)
         }
-        h1 = (h1.rotate_left(19) ^ tail).wrapping_mul(MIX_M1);
-    }
-    mix64(h1)
+    } else if len <= 32 {
+        let s1: u64 = wymix(read_u64_le(bytes, 0) ^ MIX_M1, read_u64_le(bytes, 8) ^ seed);
+        (
+            read_u64_le(bytes, len - 16) ^ s1,
+            read_u64_le(bytes, len - 8),
+        )
+    } else {
+        let mut s: u64 = seed;
+        let mut i: usize = 0;
+        while i + 16 <= len {
+            s = wymix(
+                read_u64_le(bytes, i) ^ MIX_M1,
+                read_u64_le(bytes, i + 8) ^ s,
+            );
+            i += 16;
+        }
+        (
+            read_u64_le(bytes, len - 16) ^ s,
+            read_u64_le(bytes, len - 8),
+        )
+    };
+    wymix(a ^ MIX_M2, b ^ seed)
 }
 
-/// Computes two independent 64-bit hashes `(h1, h2)` of `bytes` using word-wide mixing.
+/// Computes two independent 64-bit hashes `(h1, h2)` of `bytes` from one folded 128-bit mix.
 ///
 /// # Arguments
 ///
@@ -57,25 +121,11 @@ pub(crate) fn hash_one(bytes: &[u8]) -> u64 {
 /// - `(u64, u64)` - Two independent 64-bit digests for double-hashing and block selection.
 #[inline(always)]
 pub(crate) fn hash_pair(bytes: &[u8]) -> (u64, u64) {
-    let mut h1: u64 = FNV_OFFSET ^ (bytes.len() as u64);
-    let mut h2: u64 = FNV_OFFSET ^ SECOND_SEED;
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let w: u64 = u64::from_le_bytes(*chunk);
-        h1 = (h1.rotate_left(19) ^ w).wrapping_mul(MIX_M1);
-        h2 = (h2.rotate_left(23) ^ w.wrapping_mul(MIX_M2)).wrapping_mul(FNV_PRIME);
-    }
-    if !rem.is_empty() {
-        let mut tail: u64 = 0;
-        let mut shift: u32 = 0;
-        for &b in rem {
-            tail |= u64::from(b) << shift;
-            shift += 8;
-        }
-        h1 = (h1.rotate_left(19) ^ tail).wrapping_mul(MIX_M1);
-        h2 = (h2.rotate_left(23) ^ tail.wrapping_mul(MIX_M2)).wrapping_mul(FNV_PRIME);
-    }
-    (mix64(h1), mix64(h2))
+    let base: u64 = hash_one(bytes);
+    let prod: u128 = (base ^ SECOND_SEED) as u128 * (MIX_M1 as u128);
+    let lo: u64 = prod as u64;
+    let hi: u64 = (prod >> 64) as u64;
+    (base, lo ^ hi ^ MIX_INC)
 }
 
 /// Computes two independent 64-bit digests for any [`Hash`] key.

@@ -206,7 +206,9 @@ impl KeyEntry {
     /// - `u64` - Current monotonic timestamp in nanoseconds.
     #[inline(always)]
     pub(crate) fn touch(&self, now_ns: u64) {
-        self.get_last_seen_ns().store(now_ns, Ordering::Relaxed);
+        if now_ns.wrapping_sub(self.load_last_seen_ns()) >= TOUCH_COARSEN_NS {
+            self.get_last_seen_ns().store(now_ns, Ordering::Relaxed);
+        }
     }
 
     /// Loads the recorded last-seen timestamp in nanoseconds.
@@ -220,22 +222,21 @@ impl KeyEntry {
     }
 }
 
-/// Accessors for `ShardSlot`.
-impl<K> ShardSlot<K> {
-    /// Creates a new occupied shard slot.
+/// Accessors for `ShardKey`.
+impl<K> ShardKey<K> {
+    /// Creates a new read-only key metadata slot.
     ///
     /// # Arguments
     ///
     /// - `u64` - Precomputed 64-bit hash of `key`.
     /// - `K` - Owned key value.
-    /// - `KeyEntry` - Per-key atomic rate-limit state.
     ///
     /// # Returns
     ///
-    /// - `Self` - Constructed slot record.
+    /// - `Self` - Constructed key metadata record.
     #[inline(always)]
-    pub(crate) fn new(hash: u64, key: K, entry: KeyEntry) -> Self {
-        Self { hash, key, entry }
+    pub(crate) fn new(hash: u64, key: K) -> Self {
+        Self { hash, key }
     }
 
     /// Returns the precomputed 64-bit hash of the stored key.
@@ -257,19 +258,9 @@ impl<K> ShardSlot<K> {
     pub(crate) fn get_key(&self) -> &K {
         &self.key
     }
-
-    /// Returns a reference to the stored atomic rate-limit entry.
-    ///
-    /// # Returns
-    ///
-    /// - `&KeyEntry` - Entry reference.
-    #[inline(always)]
-    pub(crate) fn get_entry(&self) -> &KeyEntry {
-        &self.entry
-    }
 }
 
-/// Single-hash open-addressing map operations for `ShardMap`.
+/// Single-hash SoA open-addressing map operations for `ShardMap`.
 impl<K> ShardMap<K> {
     /// Creates an empty `ShardMap` with zero heap allocation.
     ///
@@ -280,7 +271,8 @@ impl<K> ShardMap<K> {
     pub(crate) const fn new() -> Self {
         Self {
             ctrl: Vec::new(),
-            slots: Vec::new(),
+            keys: Vec::new(),
+            entries: Vec::new(),
             len: 0,
             tombstones: 0,
         }
@@ -320,24 +312,44 @@ impl<K> ShardMap<K> {
         &mut self.ctrl
     }
 
-    /// Returns the slot storage slice.
+    /// Returns the read-only key metadata slice.
     ///
     /// # Returns
     ///
-    /// - `&[Option<ShardSlot<K>>]` - Slot slice.
+    /// - `&[Option<ShardKey<K>>]` - Key slot slice.
     #[inline(always)]
-    fn get_slots(&self) -> &[Option<ShardSlot<K>>] {
-        &self.slots
+    fn get_keys(&self) -> &[Option<ShardKey<K>>] {
+        &self.keys
     }
 
-    /// Returns mutable access to the slot storage vector.
+    /// Returns mutable access to the key metadata vector.
     ///
     /// # Returns
     ///
-    /// - `&mut Vec<Option<ShardSlot<K>>>` - Mutable slot vector.
+    /// - `&mut Vec<Option<ShardKey<K>>>` - Mutable key vector.
     #[inline(always)]
-    fn get_mut_slots(&mut self) -> &mut Vec<Option<ShardSlot<K>>> {
-        &mut self.slots
+    fn get_mut_keys(&mut self) -> &mut Vec<Option<ShardKey<K>>> {
+        &mut self.keys
+    }
+
+    /// Returns the mutable atomic entry slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&[KeyEntry]` - Entry slice.
+    #[inline(always)]
+    fn get_entries(&self) -> &[KeyEntry] {
+        &self.entries
+    }
+
+    /// Returns mutable access to the atomic entry vector.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Vec<KeyEntry>` - Mutable entry vector.
+    #[inline(always)]
+    fn get_mut_entries(&mut self) -> &mut Vec<KeyEntry> {
+        &mut self.entries
     }
 
     /// Returns the live entry count field.
@@ -390,16 +402,6 @@ impl<K> ShardMap<K> {
         self.tombstones = tombstones;
     }
 
-    /// Returns whether the shard map contains zero live entries.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when empty.
-    #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Looks up `key` using its precomputed 64-bit `hash` without re-hashing.
     ///
     /// # Arguments
@@ -423,15 +425,27 @@ impl<K> ShardMap<K> {
         }
         let mask: usize = cap - 1;
         let h2: u8 = Self::h2_tag(hash);
-        let slots: &[Option<ShardSlot<K>>] = self.get_slots();
+        let keys: &[Option<ShardKey<K>>] = self.get_keys();
+        let entries: &[KeyEntry] = self.get_entries();
         let mut idx: usize = (hash as usize) & mask;
         loop {
             let tag: u8 = unsafe { *ctrl.get_unchecked(idx) };
             if tag == h2 {
-                let slot: &ShardSlot<K> =
-                    unsafe { slots.get_unchecked(idx).as_ref().unwrap_unchecked() };
-                if slot.get_hash() == hash && slot.get_key().borrow() == key {
-                    return Some(slot.get_entry());
+                let slot: &ShardKey<K> =
+                    unsafe { keys.get_unchecked(idx).as_ref().unwrap_unchecked() };
+                if slot.get_hash() == hash {
+                    let entry: &KeyEntry = unsafe { entries.get_unchecked(idx) };
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        asm!(
+                            "prfm pstl1keep, [{}]",
+                            in(reg) entry as *const KeyEntry,
+                            options(nostack, preserves_flags),
+                        );
+                    }
+                    if slot.get_key().borrow() == key {
+                        return Some(entry);
+                    }
                 }
             } else if tag == SLOT_EMPTY {
                 return None;
@@ -440,30 +454,36 @@ impl<K> ShardMap<K> {
         }
     }
 
-    /// Rebuilds the open-addressing table at power-of-two capacity `new_cap`.
+    /// Rebuilds the SoA open-addressing table at power-of-two capacity `new_cap`.
     ///
     /// # Arguments
     ///
     /// - `usize` - New power-of-two slot capacity (`>= SHARD_MAP_MIN_CAP`).
     fn rehash(&mut self, new_cap: usize) {
         let mut new_ctrl: Vec<u8> = vec![SLOT_EMPTY; new_cap];
-        let mut new_slots: Vec<Option<ShardSlot<K>>> = Vec::with_capacity(new_cap);
+        let mut new_keys: Vec<Option<ShardKey<K>>> = Vec::with_capacity(new_cap);
+        let mut new_entries: Vec<KeyEntry> = Vec::with_capacity(new_cap);
         let mut init_idx: usize = 0;
         while init_idx < new_cap {
-            new_slots.push(None);
+            new_keys.push(None);
+            new_entries.push(KeyEntry::new(0, 0));
             init_idx += 1;
         }
         let mask: usize = new_cap - 1;
-        let old_slots: Vec<Option<ShardSlot<K>>> = mem::replace(self.get_mut_slots(), new_slots);
-        for slot in old_slots.into_iter().flatten() {
-            let hash: u64 = slot.get_hash();
-            let h2: u8 = Self::h2_tag(hash);
-            let mut idx: usize = (hash as usize) & mask;
-            while new_ctrl[idx] != SLOT_EMPTY {
-                idx = (idx + 1) & mask;
+        let old_keys: Vec<Option<ShardKey<K>>> = mem::replace(self.get_mut_keys(), new_keys);
+        let old_entries: Vec<KeyEntry> = mem::replace(self.get_mut_entries(), new_entries);
+        for (maybe_key, entry) in old_keys.into_iter().zip(old_entries) {
+            if let Some(slot) = maybe_key {
+                let hash: u64 = slot.get_hash();
+                let h2: u8 = Self::h2_tag(hash);
+                let mut idx: usize = (hash as usize) & mask;
+                while new_ctrl[idx] != SLOT_EMPTY {
+                    idx = (idx + 1) & mask;
+                }
+                new_ctrl[idx] = h2;
+                self.get_mut_keys()[idx] = Some(slot);
+                self.get_mut_entries()[idx] = entry;
             }
-            new_ctrl[idx] = h2;
-            self.get_mut_slots()[idx] = Some(slot);
         }
         *self.get_mut_ctrl() = new_ctrl;
         self.set_tombstones(0);
@@ -476,10 +496,7 @@ impl<K> ShardMap<K> {
     /// - `u64` - Precomputed 64-bit hash of `key`.
     /// - `K` - Owned key value.
     /// - `KeyEntry` - Per-key atomic rate-limit state.
-    pub(crate) fn insert_with_hash(&mut self, hash: u64, key: K, entry: KeyEntry)
-    where
-        K: Eq,
-    {
+    pub(crate) fn insert_with_hash(&mut self, hash: u64, key: K, entry: KeyEntry) {
         let mut cap: usize = self.get_ctrl().len();
         if cap == 0 {
             self.rehash(SHARD_MAP_MIN_CAP);
@@ -496,33 +513,19 @@ impl<K> ShardMap<K> {
         let mask: usize = cap - 1;
         let h2: u8 = Self::h2_tag(hash);
         let mut idx: usize = (hash as usize) & mask;
-        let mut first_tombstone: Option<usize> = None;
         loop {
             let tag: u8 = self.get_ctrl()[idx];
-            if tag == h2 {
-                if let Some(slot) = &self.get_slots()[idx]
-                    && slot.get_hash() == hash
-                    && *slot.get_key() == key
-                {
-                    self.get_mut_slots()[idx] = Some(ShardSlot::new(hash, key, entry));
-                    return;
+            if tag < SLOT_OCCUPIED_BIT {
+                if tag == SLOT_TOMBSTONE {
+                    let next_tombs: usize = self.get_tombstones() - 1;
+                    self.set_tombstones(next_tombs);
                 }
-            } else if tag == SLOT_EMPTY {
-                let target: usize = match first_tombstone {
-                    Some(tomb_idx) => {
-                        let next_tombs: usize = self.get_tombstones() - 1;
-                        self.set_tombstones(next_tombs);
-                        tomb_idx
-                    }
-                    None => idx,
-                };
-                self.get_mut_ctrl()[target] = h2;
-                self.get_mut_slots()[target] = Some(ShardSlot::new(hash, key, entry));
+                self.get_mut_ctrl()[idx] = h2;
+                self.get_mut_keys()[idx] = Some(ShardKey::new(hash, key));
+                self.get_mut_entries()[idx] = entry;
                 let next_len: usize = self.len() + 1;
                 self.set_len(next_len);
                 return;
-            } else if tag == SLOT_TOMBSTONE && first_tombstone.is_none() {
-                first_tombstone = Some(idx);
             }
             idx = (idx + 1) & mask;
         }
@@ -553,12 +556,15 @@ impl<K> ShardMap<K> {
         loop {
             let tag: u8 = self.get_ctrl()[idx];
             if tag == h2 {
-                if let Some(slot) = &self.get_slots()[idx]
-                    && slot.get_hash() == hash
-                    && slot.get_key().borrow() == key
-                {
+                let slot: &ShardKey<K> = unsafe {
+                    self.get_keys()
+                        .get_unchecked(idx)
+                        .as_ref()
+                        .unwrap_unchecked()
+                };
+                if slot.get_hash() == hash && slot.get_key().borrow() == key {
                     self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
-                    self.get_mut_slots()[idx] = None;
+                    self.get_mut_keys()[idx] = None;
                     let next_len: usize = self.len() - 1;
                     self.set_len(next_len);
                     let next_tombs: usize = self.get_tombstones() + 1;
@@ -584,22 +590,15 @@ impl<K> ShardMap<K> {
     /// - `usize` - Number of idle entries removed.
     pub(crate) fn retain_active(&mut self, policy: &RateLimitPolicy, now_ns: u64) -> usize {
         let cap: usize = self.get_ctrl().len();
-        if cap == 0 || self.is_empty() {
-            return 0;
-        }
         let mut removed: usize = 0;
         let mut idx: usize = 0;
         while idx < cap {
-            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT {
-                let is_idle: bool = match &self.get_slots()[idx] {
-                    Some(slot) => policy.is_idle_atomic(slot.get_entry().get_state(), now_ns),
-                    None => false,
-                };
-                if is_idle {
-                    self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
-                    self.get_mut_slots()[idx] = None;
-                    removed += 1;
-                }
+            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT
+                && policy.is_idle_atomic(self.get_entries()[idx].get_state(), now_ns)
+            {
+                self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
+                self.get_mut_keys()[idx] = None;
+                removed += 1;
             }
             idx += 1;
         }
@@ -620,38 +619,31 @@ impl<K> ShardMap<K> {
     /// Evicts the least-recently-used entry in place without cloning or re-hashing the key.
     pub(crate) fn evict_oldest(&mut self) {
         let cap: usize = self.get_ctrl().len();
-        let mut oldest_idx: Option<usize> = None;
+        let mut oldest_idx: usize = usize::MAX;
         let mut oldest_ts: u64 = u64::MAX;
         let mut idx: usize = 0;
         while idx < cap {
-            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT
-                && let Some(slot) = &self.get_slots()[idx]
-            {
-                let ts: u64 = slot.get_entry().load_last_seen_ns();
-                if oldest_idx.is_none() || ts < oldest_ts {
+            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT {
+                let ts: u64 = self.get_entries()[idx].load_last_seen_ns();
+                if oldest_idx == usize::MAX || ts < oldest_ts {
                     oldest_ts = ts;
-                    oldest_idx = Some(idx);
+                    oldest_idx = idx;
                 }
             }
             idx += 1;
         }
-        if let Some(evict_idx) = oldest_idx {
-            self.get_mut_ctrl()[evict_idx] = SLOT_TOMBSTONE;
-            self.get_mut_slots()[evict_idx] = None;
-            let next_len: usize = self.len() - 1;
-            self.set_len(next_len);
-            let next_tombs: usize = self.get_tombstones() + 1;
-            self.set_tombstones(next_tombs);
-        }
+        self.get_mut_ctrl()[oldest_idx] = SLOT_TOMBSTONE;
+        self.get_mut_keys()[oldest_idx] = None;
+        let next_len: usize = self.len() - 1;
+        self.set_len(next_len);
+        let next_tombs: usize = self.get_tombstones() + 1;
+        self.set_tombstones(next_tombs);
     }
 
     /// Removes all entries while retaining allocated slot capacity.
     pub(crate) fn clear(&mut self) {
-        if self.is_empty() && self.get_tombstones() == 0 {
-            return;
-        }
         self.get_mut_ctrl().fill(SLOT_EMPTY);
-        for slot in self.get_mut_slots().iter_mut() {
+        for slot in self.get_mut_keys().iter_mut() {
             *slot = None;
         }
         self.set_len(0);
@@ -661,11 +653,47 @@ impl<K> ShardMap<K> {
 
 /// Accessors for `ReaderSlot`.
 impl ReaderSlot {
-    /// Creates a zeroed cache-line-isolated reader counter slot.
+    /// Creates an unclaimed zeroed cache-line-isolated reader slot.
     ///
     /// # Returns
     ///
-    /// - `Self` - Zeroed reader slot.
+    /// - `Self` - Unclaimed reader slot.
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            owner_tid: AtomicU64::new(0),
+            active: AtomicU32::new(0),
+        }
+    }
+
+    /// Returns a reference to the owner thread token cell.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicU64` - Owner token reference.
+    #[inline(always)]
+    pub(crate) fn get_owner_tid(&self) -> &AtomicU64 {
+        &self.owner_tid
+    }
+
+    /// Returns a reference to the atomic reader nesting depth counter.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicU32` - Reader count reference.
+    #[inline(always)]
+    pub(crate) fn get_active(&self) -> &AtomicU32 {
+        &self.active
+    }
+}
+
+/// Accessors for `OverflowReaders`.
+impl OverflowReaders {
+    /// Creates a zeroed shared overflow reader counter.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Zeroed overflow counter.
     #[inline(always)]
     pub(crate) const fn new() -> Self {
         Self {
@@ -673,18 +701,18 @@ impl ReaderSlot {
         }
     }
 
-    /// Returns a reference to the atomic reader counter.
+    /// Returns a reference to the atomic overflow reader counter.
     ///
     /// # Returns
     ///
-    /// - `&AtomicU32` - Reader count reference.
+    /// - `&AtomicU32` - Overflow reader counter reference.
     #[inline(always)]
     pub(crate) fn get_readers(&self) -> &AtomicU32 {
         &self.readers
     }
 }
 
-/// Asymmetric reader-zero-sharing RW lock operations for `ShardRwLock`.
+/// Asymmetric zero-RMW reader-side Dekker RW lock operations for `ShardRwLock`.
 impl<T> ShardRwLock<T> {
     /// Creates a new unlocked `ShardRwLock` wrapping `value`.
     ///
@@ -723,46 +751,113 @@ impl<T> ShardRwLock<T> {
         &self.data
     }
 
-    /// Acquires a shared read lock using the caller's thread-local `ReaderSlot`.
-    ///
-    /// Executes zero writes to any shard-shared cache line when no writer is active.
+    /// Acquires a shared read lock using the caller's owned `ReaderSlot` with zero RMW ops.
     ///
     /// # Arguments
     ///
-    /// - `&'a self` - The shard RW lock.
-    /// - `&'a ReaderSlot` - Caller's thread-local cache-line-isolated reader slot.
+    /// - `&'a self` - Target shard RW lock.
+    /// - `&'a ReaderSlot` - Caller's cache-line-isolated reader slot.
+    /// - `&'a OverflowReaders` - Shared fallback counter if another thread owns `slot`.
+    /// - `u64` - Non-zero thread identifier of the caller.
     ///
     /// # Returns
     ///
     /// - `ShardReadGuard<'a, T>` - Panic-safe shared read guard.
     #[inline(always)]
-    pub(crate) fn read_with_slot<'a>(&'a self, slot: &'a ReaderSlot) -> ShardReadGuard<'a, T> {
-        slot.get_readers().fetch_add(1, Ordering::SeqCst);
-        if self.get_writer_flag().load(Ordering::SeqCst) == 0 {
-            return ShardReadGuard {
-                slot,
-                data: self.get_data().get() as *const T,
-            };
+    pub(crate) fn read_with_slot<'a>(
+        &'a self,
+        slot: &'a ReaderSlot,
+        overflow: &'a OverflowReaders,
+        tid: u64,
+    ) -> ShardReadGuard<'a, T> {
+        if slot.get_owner_tid().load(Ordering::Relaxed) == tid {
+            let active: &AtomicU32 = slot.get_active();
+            let prev: u32 = active.load(Ordering::Relaxed);
+            active.store(prev + 1, Ordering::SeqCst);
+            if self.get_writer_flag().load(Ordering::SeqCst) == 0 {
+                return ShardReadGuard {
+                    counter: active,
+                    owned_prev: prev,
+                    data: self.get_data().get() as *const T,
+                };
+            }
+            return self.read_slow_owned(active, prev);
         }
-        self.read_slow(slot)
+        self.read_unowned(slot, overflow, tid)
     }
 
-    /// Cold contention path for `read_with_slot` when a writer holds or drains the shard.
+    /// Cold path claiming an unclaimed `ReaderSlot` or falling back to `OverflowReaders`.
     ///
     /// # Arguments
     ///
-    /// - `&'a self` - The shard RW lock.
-    /// - `&'a ReaderSlot` - Caller's thread-local reader slot.
+    /// - `&'a self` - Target shard RW lock.
+    /// - `&'a ReaderSlot` - Candidate reader slot.
+    /// - `&'a OverflowReaders` - Shared overflow fallback counter.
+    /// - `u64` - Non-zero thread identifier of the caller.
     ///
     /// # Returns
     ///
     /// - `ShardReadGuard<'a, T>` - Panic-safe shared read guard.
     #[cold]
     #[inline(never)]
-    fn read_slow<'a>(&'a self, slot: &'a ReaderSlot) -> ShardReadGuard<'a, T> {
-        let readers: &AtomicU32 = slot.get_readers();
+    fn read_unowned<'a>(
+        &'a self,
+        slot: &'a ReaderSlot,
+        overflow: &'a OverflowReaders,
+        tid: u64,
+    ) -> ShardReadGuard<'a, T> {
+        let owner: u64 = match slot.get_owner_tid().compare_exchange(
+            0,
+            tid,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => tid,
+            Err(existing) => existing,
+        };
+        if owner == tid {
+            return self.read_slow_owned(slot.get_active(), 0);
+        }
+        let shared: &AtomicU32 = overflow.get_readers();
         let writer_flag: &AtomicU32 = self.get_writer_flag();
-        readers.fetch_sub(1, Ordering::Release);
+        let mut spins: u32 = 0;
+        loop {
+            shared.fetch_add(1, Ordering::SeqCst);
+            if writer_flag.load(Ordering::SeqCst) == 0 {
+                return ShardReadGuard {
+                    counter: shared,
+                    owned_prev: GUARD_SHARED_OVERFLOW,
+                    data: self.get_data().get() as *const T,
+                };
+            }
+            shared.fetch_sub(1, Ordering::Release);
+            while writer_flag.load(Ordering::Acquire) != 0 {
+                spins += 1;
+                if spins < RW_SPIN_LIMIT {
+                    spin_loop();
+                } else {
+                    yield_now();
+                }
+            }
+        }
+    }
+
+    /// Cold contention path for an owned `ReaderSlot` when a writer holds or drains the shard.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target shard RW lock.
+    /// - `&'a AtomicU32` - Owned thread-private reader nesting counter.
+    /// - `u32` - Previous nesting depth prior to failed entry.
+    ///
+    /// # Returns
+    ///
+    /// - `ShardReadGuard<'a, T>` - Panic-safe shared read guard.
+    #[cold]
+    #[inline(never)]
+    fn read_slow_owned<'a>(&'a self, active: &'a AtomicU32, prev: u32) -> ShardReadGuard<'a, T> {
+        let writer_flag: &AtomicU32 = self.get_writer_flag();
+        active.store(prev, Ordering::Release);
         let mut spins: u32 = 0;
         loop {
             while writer_flag.load(Ordering::Acquire) != 0 {
@@ -773,28 +868,34 @@ impl<T> ShardRwLock<T> {
                     yield_now();
                 }
             }
-            readers.fetch_add(1, Ordering::SeqCst);
+            active.store(prev + 1, Ordering::SeqCst);
             if writer_flag.load(Ordering::SeqCst) == 0 {
                 return ShardReadGuard {
-                    slot,
+                    counter: active,
+                    owned_prev: prev,
                     data: self.get_data().get() as *const T,
                 };
             }
-            readers.fetch_sub(1, Ordering::Release);
+            active.store(prev, Ordering::Release);
         }
     }
 
-    /// Acquires an exclusive write lock and drains all active reader slots via Dekker ordering.
+    /// Acquires an exclusive write lock and drains all reader slots and overflow readers via Dekker ordering.
     ///
     /// # Arguments
     ///
     /// - `&[ReaderSlot]` - All per-thread reader slots belonging to the parent limiter.
+    /// - `&OverflowReaders` - Shared overflow reader counter belonging to the parent limiter.
     ///
     /// # Returns
     ///
     /// - `ShardWriteGuard<'_, T>` - Panic-safe exclusive write guard.
     #[inline]
-    pub(crate) fn write_draining(&self, reader_slots: &[ReaderSlot]) -> ShardWriteGuard<'_, T> {
+    pub(crate) fn write_draining(
+        &self,
+        reader_slots: &[ReaderSlot],
+        overflow: &OverflowReaders,
+    ) -> ShardWriteGuard<'_, T> {
         let writer_flag: &AtomicU32 = self.get_writer_flag();
         let mut spins: u32 = 0;
         while writer_flag
@@ -810,13 +911,22 @@ impl<T> ShardRwLock<T> {
         }
         for slot in reader_slots {
             let mut drain_spins: u32 = 0;
-            while slot.get_readers().load(Ordering::SeqCst) != 0 {
+            while slot.get_active().load(Ordering::SeqCst) != 0 {
                 drain_spins += 1;
                 if drain_spins < RW_SPIN_LIMIT {
                     spin_loop();
                 } else {
                     yield_now();
                 }
+            }
+        }
+        let mut overflow_spins: u32 = 0;
+        while overflow.get_readers().load(Ordering::SeqCst) != 0 {
+            overflow_spins += 1;
+            if overflow_spins < RW_SPIN_LIMIT {
+                spin_loop();
+            } else {
+                yield_now();
             }
         }
         ShardWriteGuard { lock: self }
@@ -829,7 +939,7 @@ unsafe impl<T: Send + Sync> Sync for ShardRwLock<T> {}
 
 /// Debug formatting for `ShardRwLock`.
 impl<T: fmt::Debug> fmt::Debug for ShardRwLock<T> {
-    /// Formats lock status without acquiring reader slots.
+    /// Formats lock status without acquiring a guard.
     ///
     /// # Arguments
     ///
@@ -850,14 +960,24 @@ impl<T: fmt::Debug> fmt::Debug for ShardRwLock<T> {
 
 /// Accessors for `ShardReadGuard`.
 impl<'a, T> ShardReadGuard<'a, T> {
-    /// Returns a reference to the thread-local reader slot held by this guard.
+    /// Returns a reference to the active reader counter held by this guard.
     ///
     /// # Returns
     ///
-    /// - `&'a ReaderSlot` - Reader slot reference.
+    /// - `&'a AtomicU32` - Reader counter reference.
     #[inline(always)]
-    fn get_slot(&self) -> &'a ReaderSlot {
-        self.slot
+    fn get_counter(&self) -> &'a AtomicU32 {
+        self.counter
+    }
+
+    /// Returns the previous owned nesting depth or `GUARD_SHARED_OVERFLOW`.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Owned previous count or shared sentinel.
+    #[inline(always)]
+    fn get_owned_prev(&self) -> u32 {
+        self.owned_prev
     }
 
     /// Returns a raw pointer to the protected data.
@@ -868,6 +988,17 @@ impl<'a, T> ShardReadGuard<'a, T> {
     #[inline(always)]
     fn get_data(&self) -> *const T {
         self.data
+    }
+
+    /// Cold release path decrementing the shared overflow reader counter.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU32` - Shared overflow reader counter.
+    #[cold]
+    #[inline(never)]
+    fn release_overflow(counter: &AtomicU32) {
+        counter.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -888,12 +1019,15 @@ impl<T> Deref for ShardReadGuard<'_, T> {
 
 /// Release on drop for `ShardReadGuard`.
 impl<T> Drop for ShardReadGuard<'_, T> {
-    /// Releases one shared reader count on the thread-local slot with `Release` ordering.
+    /// Releases the reader slot with `Release` ordering (plain store for owned slots).
     #[inline(always)]
     fn drop(&mut self) {
-        self.get_slot()
-            .get_readers()
-            .fetch_sub(1, Ordering::Release);
+        let prev: u32 = self.get_owned_prev();
+        if prev != GUARD_SHARED_OVERFLOW {
+            self.get_counter().store(prev, Ordering::Release);
+        } else {
+            Self::release_overflow(self.get_counter());
+        }
     }
 }
 
@@ -984,19 +1118,26 @@ impl<K> KeyedShard<K> {
         &self.map
     }
 
-    /// Acquires a shared read guard on the shard map using `slot`.
+    /// Acquires a shared read guard on the shard map using the caller's thread slot.
     ///
     /// # Arguments
     ///
-    /// - `&'a self` - The shard instance.
+    /// - `&'a self` - Target keyed shard.
     /// - `&'a ReaderSlot` - Caller's thread-local reader slot.
+    /// - `&'a OverflowReaders` - Limiter-wide overflow counter.
+    /// - `u64` - Non-zero OS thread token.
     ///
     /// # Returns
     ///
     /// - `ShardReadGuard<'a, ShardMap<K>>` - Shared read guard.
     #[inline(always)]
-    pub(crate) fn read_map<'a>(&'a self, slot: &'a ReaderSlot) -> ShardReadGuard<'a, ShardMap<K>> {
-        self.get_map().read_with_slot(slot)
+    pub(crate) fn read_map<'a>(
+        &'a self,
+        slot: &'a ReaderSlot,
+        overflow: &'a OverflowReaders,
+        tid: u64,
+    ) -> ShardReadGuard<'a, ShardMap<K>> {
+        self.get_map().read_with_slot(slot, overflow, tid)
     }
 
     /// Acquires an exclusive write guard on the shard map, draining all active readers.
@@ -1004,6 +1145,7 @@ impl<K> KeyedShard<K> {
     /// # Arguments
     ///
     /// - `&[ReaderSlot]` - All per-thread reader slots of the parent limiter.
+    /// - `&OverflowReaders` - Overflow reader counter of the parent limiter.
     ///
     /// # Returns
     ///
@@ -1012,8 +1154,9 @@ impl<K> KeyedShard<K> {
     pub(crate) fn write_map(
         &self,
         reader_slots: &[ReaderSlot],
+        overflow: &OverflowReaders,
     ) -> ShardWriteGuard<'_, ShardMap<K>> {
-        self.get_map().write_draining(reader_slots)
+        self.get_map().write_draining(reader_slots, overflow)
     }
 }
 
@@ -1080,6 +1223,7 @@ where
             per_shard_capacity,
             total_len: AtomicUsize::new(0),
             reader_slots: reader_vec.into_boxed_slice(),
+            overflow_readers: OverflowReaders::new(),
             shards: shard_vec.into_boxed_slice(),
         })
     }
@@ -1174,24 +1318,56 @@ where
         &self.reader_slots
     }
 
-    /// Returns the current thread's dedicated cache-line-isolated `ReaderSlot`.
+    /// Returns the limiter-wide shared overflow reader counter.
     ///
     /// # Returns
     ///
-    /// - `&ReaderSlot` - Thread-local reader counter slot.
+    /// - `&OverflowReaders` - Overflow reader counter reference.
     #[inline(always)]
-    pub(crate) fn current_reader_slot(&self) -> &ReaderSlot {
-        let slot_idx: usize = THREAD_READER_SLOT.with(|cell: &Cell<usize>| {
-            let cached: usize = cell.get();
-            if cached != READER_SLOT_UNINIT {
-                return cached;
+    pub(crate) fn get_overflow_readers(&self) -> &OverflowReaders {
+        &self.overflow_readers
+    }
+
+    /// Returns `(thread_token, reader_slot)` for the calling OS thread with zero TLS calls on macOS ARM64.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, &ReaderSlot)` - Non-zero thread token and its cache-line-isolated reader slot.
+    #[inline(always)]
+    pub(crate) fn current_thread_reader(&self) -> (u64, &ReaderSlot) {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let raw: u64;
+            unsafe {
+                asm!(
+                    "mrs {}, tpidrro_el0",
+                    out(reg) raw,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
             }
-            let assigned: usize =
-                NEXT_READER_SLOT.fetch_add(1, Ordering::Relaxed) & READER_SLOT_MASK;
-            cell.set(assigned);
-            assigned
-        });
-        unsafe { self.get_reader_slots().get_unchecked(slot_idx) }
+            let tid: u64 = (raw & !7) | 1;
+            let slot_idx: usize = ((raw >> 14) as usize) & READER_SLOT_MASK;
+            (tid, unsafe {
+                self.get_reader_slots().get_unchecked(slot_idx)
+            })
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            let raw_id: usize = THREAD_READER_SLOT.with(|cell: &Cell<usize>| {
+                let cached: usize = cell.get();
+                if cached != READER_SLOT_UNINIT {
+                    return cached;
+                }
+                let assigned: usize = NEXT_READER_SLOT.fetch_add(1, Ordering::Relaxed);
+                cell.set(assigned);
+                assigned
+            });
+            let tid: u64 = ((raw_id as u64) << 1) | 1;
+            let slot_idx: usize = raw_id & READER_SLOT_MASK;
+            (tid, unsafe {
+                self.get_reader_slots().get_unchecked(slot_idx)
+            })
+        }
     }
 
     /// Returns the slice of 64 shards.
@@ -1291,7 +1467,7 @@ where
     /// # Returns
     ///
     /// - `RateLimitDecision` - Admission decision and nanosecond timings.
-    #[inline]
+    #[inline(always)]
     pub fn check_n_at_ns<Q>(&self, key: &Q, now_ns: u64, cost: u64) -> RateLimitDecision
     where
         K: Borrow<Q>,
@@ -1300,12 +1476,15 @@ where
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
-        let reader_slot: &ReaderSlot = self.current_reader_slot();
+        let (tid, reader_slot): (u64, &ReaderSlot) = self.current_thread_reader();
         {
-            let guard: ShardReadGuard<'_, ShardMap<K>> = shard.read_map(reader_slot);
+            let guard: ShardReadGuard<'_, ShardMap<K>> =
+                shard.read_map(reader_slot, self.get_overflow_readers(), tid);
             if let Some(entry) = guard.get_by_hash(hash, key) {
+                let decision: RateLimitDecision =
+                    policy.check_n_atomic(entry.get_state(), now_ns, cost);
                 entry.touch(now_ns);
-                return policy.check_n_atomic(entry.get_state(), now_ns, cost);
+                return decision;
             }
         }
         self.check_n_at_ns_insert(shard, hash, key, now_ns, cost)
@@ -1339,10 +1518,13 @@ where
         Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     {
         let policy: &RateLimitPolicy = self.get_policy_ref();
-        let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(self.get_reader_slots());
+        let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
+            shard.write_map(self.get_reader_slots(), self.get_overflow_readers());
         if let Some(entry) = guard.get_by_hash(hash, key) {
+            let decision: RateLimitDecision =
+                policy.check_n_atomic(entry.get_state(), now_ns, cost);
             entry.touch(now_ns);
-            return policy.check_n_atomic(entry.get_state(), now_ns, cost);
+            return decision;
         }
         let prev_len: usize = guard.len();
         let cap: usize = self.get_per_shard_capacity();
@@ -1404,8 +1586,9 @@ where
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
-        let reader_slot: &ReaderSlot = self.current_reader_slot();
-        let guard: ShardReadGuard<'_, ShardMap<K>> = shard.read_map(reader_slot);
+        let (tid, reader_slot): (u64, &ReaderSlot) = self.current_thread_reader();
+        let guard: ShardReadGuard<'_, ShardMap<K>> =
+            shard.read_map(reader_slot, self.get_overflow_readers(), tid);
         match guard.get_by_hash(hash, key) {
             Some(entry) => policy.peek_atomic(entry.get_state(), now_ns),
             None => policy.peek_absent_at_ns(now_ns),
@@ -1428,7 +1611,8 @@ where
     {
         let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
-        let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(self.get_reader_slots());
+        let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
+            shard.write_map(self.get_reader_slots(), self.get_overflow_readers());
         let removed: bool = guard.remove_by_hash(hash, key);
         if removed {
             shard.get_count().store(guard.len(), Ordering::Relaxed);
@@ -1461,12 +1645,14 @@ where
         }
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let reader_slots: &[ReaderSlot] = self.get_reader_slots();
+        let overflow: &OverflowReaders = self.get_overflow_readers();
         let mut removed: usize = 0;
         for shard in self.get_shards() {
             if shard.get_count().load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(reader_slots);
+            let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
+                shard.write_map(reader_slots, overflow);
             let evicted: usize = guard.retain_active(policy, now_ns);
             if evicted > 0 {
                 shard.get_count().store(guard.len(), Ordering::Relaxed);
@@ -1483,17 +1669,17 @@ where
             return;
         }
         let reader_slots: &[ReaderSlot] = self.get_reader_slots();
+        let overflow: &OverflowReaders = self.get_overflow_readers();
         for shard in self.get_shards() {
             if shard.get_count().load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(reader_slots);
+            let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
+                shard.write_map(reader_slots, overflow);
             let prev_len: usize = guard.len();
             guard.clear();
             shard.get_count().store(0, Ordering::Relaxed);
-            if prev_len > 0 {
-                self.get_total_len().fetch_sub(prev_len, Ordering::Relaxed);
-            }
+            self.get_total_len().fetch_sub(prev_len, Ordering::Relaxed);
         }
     }
 

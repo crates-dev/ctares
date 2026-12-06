@@ -4,7 +4,7 @@
 
 # crate-cli
 
-**Cargo Workspace Lifecycle CLI and VS Code-Aligned Unified Formatter**
+**Cargo Workspace Lifecycle CLI, Coverage Gate & VS Code-Aligned Unified Formatter**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/crate-cli)](https://crates.io/crates/crate-cli)
 [![Docs.rs](https://img.shields.io/docsrs/crate-cli?style=flat-square)](https://docs.rs/crate-cli)
@@ -20,7 +20,7 @@
 
 ## Overview
 
-`crate-cli` is the workspace management CLI and reusable formatting library of the [`ctares`](../README.md) workspace. It automates version bumping (`bump`), workspace dependency synchronization (`sync`), dependency-ordered publishing (`publish`), and VS Code Prettier/Taplo-aligned multi-language text and Rust formatting (`fmt`).
+`crate-cli` is the workspace management CLI and reusable formatting and coverage library of the [`ctares`](../README.md) workspace. It automates version bumping (`bump`), workspace dependency synchronization (`sync`), dependency-ordered publishing (`publish`), VS Code Prettier/Taplo-aligned multi-language text and Rust formatting (`fmt`), and full plus incremental LLVM line and branch coverage gating (`coverage` / `cov`).
 
 ## Installation
 
@@ -39,10 +39,21 @@ cargo add crate-cli
 ```sh
 crate fmt
 crate fmt --check
+crate coverage
+crate coverage \
+  --line-threshold 100 \
+  --branch-threshold 100 \
+  --inc-line-threshold 100 \
+  --inc-branch-threshold 100 \
+  --base-ref origin/master \
+  --show-missed
+crate coverage -p compare_version --region-threshold 100 --function-threshold 100 --cargo-arg=--locked -- --nocapture
 crate bump minor
 crate sync
 crate publish
 ```
+
+Omitted metric thresholds are not gated by default; pass any combination of `--line-threshold`, `--branch-threshold`, `--region-threshold`, `--function-threshold`, `--instantiation-threshold`, `--inc-line-threshold`, `--inc-branch-threshold`, `--inc-region-threshold`, and `--inc-function-threshold` to enforce gates. Unrecognized flags before `--` and arguments after `--` are forwarded directly to `cargo llvm-cov`.
 
 ```rust
 use std::path::Path;
@@ -60,6 +71,7 @@ assert!(!formatted.is_empty());
 cargo run -p crate-cli -- fmt --check
 cargo clippy -p crate-cli --all-features --all-targets -- -D warnings
 cargo test -p crate-cli --all-features
+cargo run --release -p crate-cli -- coverage --line-threshold 100 --branch-threshold 100 --inc-line-threshold 100 --inc-branch-threshold 100 --base-ref origin/master --show-missed
 ```
 
 ## License

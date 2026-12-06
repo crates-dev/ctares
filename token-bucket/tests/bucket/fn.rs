@@ -78,3 +78,103 @@ fn test_token_bucket_concurrent_exact_capacity() {
     }
     assert_eq!(admitted.load(Ordering::Acquire), 150);
 }
+
+#[test]
+fn test_token_bucket_edge_paths_step_tokens_rewind_and_clock() {
+    let def_clock: MonotonicClock = MonotonicClock::default();
+    let _: u64 = def_clock.now_ns();
+    let from_clock: MonotonicClock = MonotonicClock::from_instant(Instant::now());
+    let _: u64 = from_clock.elapsed_ns_at(Instant::now());
+    assert_eq!(
+        TokenBucketConfig::new(10, 1, Duration::ZERO),
+        Err(RateLimitError::ZeroPeriod)
+    );
+    assert_eq!(
+        TokenBucketConfig::new(10, 1, Duration::MAX),
+        Err(RateLimitError::Overflow)
+    );
+    let dur_cfg: TokenBucketConfig =
+        TokenBucketConfig::new(10, 2, Duration::from_millis(10)).unwrap();
+    let clocked: TokenBucketLimiter =
+        TokenBucketLimiter::with_clock(dur_cfg, MonotonicClock::new());
+    assert!(clocked.check().is_allowed());
+    clocked.reset();
+    let step_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(100, 3, 10).unwrap();
+    assert_eq!(step_cfg.get_step_tokens(), 3);
+    assert_eq!(step_cfg.get_step_ns(), 10);
+    let cell: TokenBucketCell = TokenBucketCell::full(&step_cfg);
+    assert!(cell.is_idle_at_ns(&step_cfg, 0));
+    let drained: RateLimitDecision = cell.check_n_at_ns(&step_cfg, 0, 100);
+    assert!(drained.is_allowed());
+    assert!(!cell.is_idle_at_ns(&step_cfg, 0));
+    let empty_peek: RateLimitDecision = cell.peek_at_ns(&step_cfg, 0);
+    assert!(!empty_peek.is_allowed());
+    assert!(empty_peek.get_retry_after_ns() > 0);
+    let denied_step: RateLimitDecision = cell.check_n_at_ns(&step_cfg, 0, 5);
+    assert!(!denied_step.is_allowed());
+    assert!(denied_step.get_retry_after_ns() > 0);
+    assert_eq!(cell.peek_at_ns(&step_cfg, 20).get_remaining(), 6);
+    assert_eq!(cell.peek_at_ns(&step_cfg, 500).get_remaining(), 100);
+    let refilled_part: RateLimitDecision = cell.check_n_at_ns(&step_cfg, 20, 2);
+    assert!(refilled_part.is_allowed());
+    assert_eq!(refilled_part.get_remaining(), 4);
+    let refilled_full: RateLimitDecision = cell.check_n_at_ns(&step_cfg, 600, 10);
+    assert!(refilled_full.is_allowed());
+    assert_eq!(refilled_full.get_remaining(), 90);
+    let zero_cost: RateLimitDecision = cell.check_n_at_ns(&step_cfg, 600, 0);
+    assert!(zero_cost.is_allowed());
+    let over_cap: RateLimitDecision = cell.check_n_at_ns(&step_cfg, 600, 101);
+    assert!(!over_cap.is_allowed());
+    assert_eq!(over_cap.get_retry_after_ns(), u64::MAX);
+    let rewind_peek: RateLimitDecision = cell.peek_at_ns(&step_cfg, 0);
+    assert!(rewind_peek.is_allowed());
+    assert_eq!(rewind_peek.get_remaining(), 90);
+    let rewind_ok: RateLimitDecision = cell.check_n_at_ns(&step_cfg, 0, 85);
+    assert!(rewind_ok.is_allowed());
+    assert_eq!(rewind_ok.get_remaining(), 5);
+    let rewind_deny: RateLimitDecision = cell.check_n_at_ns(&step_cfg, 0, 10);
+    assert!(!rewind_deny.is_allowed());
+    let unit_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(10, 1, 10).unwrap();
+    let unit_cell: TokenBucketCell = TokenBucketCell::full(&unit_cfg);
+    assert!(unit_cell.check_n_at_ns(&unit_cfg, 0, 10).is_allowed());
+    assert_eq!(unit_cell.peek_at_ns(&unit_cfg, 30).get_remaining(), 3);
+    let conc_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(10_000, 1, 1_000).unwrap();
+    let conc_lim: Arc<TokenBucketLimiter> = Arc::new(TokenBucketLimiter::new(conc_cfg));
+    let _: RateLimitDecision = conc_lim.check_at_ns(100_000);
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for tid in 0..8usize {
+        let lim: Arc<TokenBucketLimiter> = Arc::clone(&conc_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..1_000usize {
+                if tid.is_multiple_of(2) {
+                    let _: RateLimitDecision = lim.check_at_ns(0);
+                } else {
+                    let _: u64 = lim.refund_at_ns(100_000, 1);
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let fwd_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(8_000, 1, 1_000_000).unwrap();
+    let fwd_lim: Arc<TokenBucketLimiter> = Arc::new(TokenBucketLimiter::new(fwd_cfg));
+    let bar_fwd: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut fwd_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<TokenBucketLimiter> = Arc::clone(&fwd_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar_fwd);
+        fwd_handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..1_000usize {
+                let _: RateLimitDecision = lim.check_at_ns(0);
+            }
+        }));
+    }
+    for handle in fwd_handles {
+        handle.join().unwrap();
+    }
+}

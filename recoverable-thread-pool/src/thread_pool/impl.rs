@@ -33,8 +33,9 @@ impl SharedQueue {
         let mut idx: usize = 0;
         while idx < worker_count {
             slots.push(WorkerSlot {
+                pending: AtomicUsize::new(0),
                 state: Mutex::new(WorkerQueue {
-                    jobs: VecDeque::with_capacity(128),
+                    jobs: VecDeque::with_capacity(256),
                     sleeping: false,
                     closed: false,
                 }),
@@ -48,7 +49,7 @@ impl SharedQueue {
         }
     }
 
-    /// Pushes a task into the next round-robin worker slot and wakes it only if sleeping.
+    /// Pushes a task into a 64-task-batched worker slot and wakes it only if sleeping.
     ///
     /// # Arguments
     ///
@@ -70,24 +71,17 @@ impl SharedQueue {
             };
             return Err(SendError(job));
         }
-        let cursor: usize = next_slot.fetch_add(1, Ordering::Relaxed);
+        let cursor: usize = next_slot.fetch_add(1, Ordering::Relaxed) >> 6;
         let slot_idx: usize = if len.is_power_of_two() {
             cursor & (len - 1)
         } else {
             cursor % len
         };
         let slot: &WorkerSlot = &slots[slot_idx];
-        let mut guard: MutexGuard<'_, WorkerQueue> = slot
-            .state
-            .lock()
-            .unwrap_or_else(|err: PoisonError<MutexGuard<'_, WorkerQueue>>| err.into_inner());
-        if guard.closed {
-            let job: Box<dyn RecoverableFunction> = match task {
-                PoolTask::Raw(job) | PoolTask::Guarded(job) => job,
-            };
-            return Err(SendError(job));
-        }
+        let mut guard: MutexGuard<'_, WorkerQueue> =
+            slot.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.jobs.push_back(task);
+        slot.pending.store(guard.jobs.len(), Ordering::Release);
         let should_notify: bool = guard.sleeping;
         drop(guard);
         if should_notify {
@@ -96,7 +90,7 @@ impl SharedQueue {
         Ok(())
     }
 
-    /// Drains a full batch of tasks for worker `worker_idx`, stealing from siblings before parking.
+    /// Drains a full batch of tasks for worker `worker_idx`, stealing from busy peers before parking.
     ///
     /// # Arguments
     ///
@@ -111,65 +105,45 @@ impl SharedQueue {
         let Self { slots, .. } = self;
         let len: usize = slots.len();
         let own: &WorkerSlot = &slots[worker_idx];
-        loop {
-            {
-                let mut guard: MutexGuard<'_, WorkerQueue> = own.state.lock().unwrap_or_else(
-                    |err: PoisonError<MutexGuard<'_, WorkerQueue>>| err.into_inner(),
-                );
-                if !guard.jobs.is_empty() {
-                    mem::swap(batch, &mut guard.jobs);
-                    return true;
+        if own.pending.load(Ordering::Acquire) == 0 {
+            let mut offset: usize = 1;
+            while offset < len && batch.is_empty() {
+                let peer_idx: usize = (worker_idx + offset) % len;
+                let peer: &WorkerSlot = &slots[peer_idx];
+                if peer.pending.load(Ordering::Relaxed) > 0
+                    && let Ok(mut peer_guard) = peer.state.try_lock()
+                {
+                    let split_at: usize = peer_guard.jobs.len() >> 1;
+                    batch.extend(peer_guard.jobs.drain(split_at..));
+                    peer.pending.store(peer_guard.jobs.len(), Ordering::Release);
                 }
-                if guard.closed {
-                    return false;
-                }
+                offset += 1;
             }
-            if len > 1 {
-                let mut offset: usize = 1;
-                while offset < len {
-                    let peer_idx: usize = (worker_idx + offset) % len;
-                    if let Ok(mut peer_guard) = slots[peer_idx].state.try_lock() {
-                        let peer_len: usize = peer_guard.jobs.len();
-                        if peer_len > 1 {
-                            let split_at: usize = peer_len / 2;
-                            batch.extend(peer_guard.jobs.drain(split_at..));
-                            return true;
-                        }
-                        if peer_len == 1
-                            && let Some(stolen) = peer_guard.jobs.pop_back()
-                        {
-                            batch.push_back(stolen);
-                            return true;
-                        }
-                    }
-                    offset += 1;
-                }
-            }
-            let mut guard: MutexGuard<'_, WorkerQueue> = own
-                .state
-                .lock()
-                .unwrap_or_else(|err: PoisonError<MutexGuard<'_, WorkerQueue>>| err.into_inner());
-            if !guard.jobs.is_empty() {
-                mem::swap(batch, &mut guard.jobs);
+            if !batch.is_empty() {
                 return true;
             }
-            if guard.closed {
-                return false;
+            let mut spins: u32 = 0;
+            while spins < 64 && own.pending.load(Ordering::Acquire) == 0 {
+                spin_loop();
+                spins += 1;
             }
+        }
+        let mut guard: MutexGuard<'_, WorkerQueue> =
+            own.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while guard.jobs.is_empty() && !guard.closed {
             guard.sleeping = true;
             guard = own
                 .condvar
                 .wait(guard)
-                .unwrap_or_else(|err: PoisonError<MutexGuard<'_, WorkerQueue>>| err.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             guard.sleeping = false;
-            if !guard.jobs.is_empty() {
-                mem::swap(batch, &mut guard.jobs);
-                return true;
-            }
-            if guard.closed {
-                return false;
-            }
         }
+        if !guard.jobs.is_empty() {
+            mem::swap(batch, &mut guard.jobs);
+            own.pending.store(0, Ordering::Release);
+            return true;
+        }
+        false
     }
 
     /// Marks every worker slot closed and wakes all sleeping worker threads to drain and exit.
@@ -177,11 +151,11 @@ impl SharedQueue {
     pub(crate) fn close(&self) {
         let Self { slots, .. } = self;
         for slot in slots.iter() {
-            let mut guard: MutexGuard<'_, WorkerQueue> = slot
-                .state
-                .lock()
-                .unwrap_or_else(|err: PoisonError<MutexGuard<'_, WorkerQueue>>| err.into_inner());
+            let mut guard: MutexGuard<'_, WorkerQueue> =
+                slot.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.closed = true;
+            slot.pending
+                .store(guard.jobs.len().max(1), Ordering::Release);
             drop(guard);
             slot.condvar.notify_one();
         }

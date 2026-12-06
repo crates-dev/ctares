@@ -121,3 +121,81 @@ fn test_gcra_concurrent_exact_burst_admission() {
     }
     assert_eq!(admitted.load(Ordering::Acquire), 100);
 }
+
+#[test]
+fn test_gcra_edge_paths_u128_fallback_and_idle_contention() {
+    assert_eq!(
+        GcraConfig::from_interval(Duration::MAX, 1),
+        Err(RateLimitError::Overflow)
+    );
+    let interval_cfg: GcraConfig = GcraConfig::from_interval(Duration::from_millis(10), 5).unwrap();
+    let clocked: GcraLimiter = GcraLimiter::with_clock(interval_cfg, MonotonicClock::new());
+    assert!(clocked.check().is_allowed());
+    assert_eq!(
+        GcraConfig::per_period(1_000_000, Duration::from_nanos(1), 1),
+        Err(RateLimitError::Overflow)
+    );
+    assert_eq!(
+        GcraConfig::per_period(1, Duration::MAX, 1),
+        Err(RateLimitError::Overflow)
+    );
+    let cell: GcraCell = GcraCell::default();
+    assert!(cell.is_idle_at_ns(0));
+    let huge_interval: u64 = (1u64 << 63) + 1;
+    let u128_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(huge_interval, 2).unwrap();
+    let u128_cell: GcraCell = GcraCell::new();
+    let p_idle: RateLimitDecision = u128_cell.peek_at_ns(&u128_cfg, 0);
+    assert!(p_idle.is_allowed());
+    assert_eq!(p_idle.get_remaining(), 2);
+    assert!(u128_cell.check_n_at_ns(&u128_cfg, 0, 0).is_allowed());
+    assert!(!u128_cell.check_n_at_ns(&u128_cfg, 0, 3).is_allowed());
+    let first: RateLimitDecision = u128_cell.check_n_at_ns(&u128_cfg, 0, 1);
+    assert!(first.is_allowed());
+    assert!(u128_cell.check_n_at_ns(&u128_cfg, 0, 0).is_allowed());
+    assert!(!u128_cell.check_n_at_ns(&u128_cfg, 0, 3).is_allowed());
+    let second: RateLimitDecision = u128_cell.check_n_at_ns(&u128_cfg, 0, 1);
+    assert!(second.is_allowed());
+    let third: RateLimitDecision = u128_cell.check_n_at_ns(&u128_cfg, 0, 1);
+    assert!(!third.is_allowed());
+    let p_full: RateLimitDecision = u128_cell.peek_at_ns(&u128_cfg, 0);
+    assert!(!p_full.is_allowed());
+    assert!(p_full.get_retry_after_ns() > 0);
+    let u128_conc_cfg: GcraConfig =
+        GcraConfig::from_emission_interval_ns(u64::MAX / 4_096, 100_000).unwrap();
+    let u128_lim: Arc<GcraLimiter> = Arc::new(GcraLimiter::new(u128_conc_cfg));
+    let bar_u128: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut u128_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<GcraLimiter> = Arc::clone(&u128_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar_u128);
+        u128_handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..500usize {
+                let _: RateLimitDecision = lim.check_at_ns(0);
+            }
+        }));
+    }
+    for handle in u128_handles {
+        handle.join().unwrap();
+    }
+    let idle_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(10, 100).unwrap();
+    let idle_lim: Arc<GcraLimiter> = Arc::new(GcraLimiter::new(idle_cfg));
+    let idle_ts: Arc<AtomicU64> = Arc::new(AtomicU64::new(100_000));
+    let bar_idle: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut idle_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<GcraLimiter> = Arc::clone(&idle_lim);
+        let ts_ref: Arc<AtomicU64> = Arc::clone(&idle_ts);
+        let b: Arc<Barrier> = Arc::clone(&bar_idle);
+        idle_handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..4_000usize {
+                let ts_val: u64 = ts_ref.fetch_add(100_000, Ordering::Relaxed);
+                let _: RateLimitDecision = lim.check_at_ns(ts_val);
+            }
+        }));
+    }
+    for handle in idle_handles {
+        handle.join().unwrap();
+    }
+}

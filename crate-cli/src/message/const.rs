@@ -7,9 +7,6 @@ pub(crate) const PRERELEASE_BETA: &str = "beta";
 /// Literal prefix of a Rust `#[derive(...)]` attribute.
 pub(crate) const DERIVE_PREFIX: &str = "#[derive(";
 
-/// Attribute head token matched by the derive-sorting parser (`#[derive`).
-pub(crate) const DERIVE_HEAD: &str = "#[derive";
-
 /// Error message when installing the clippy component fails.
 pub(crate) const ERROR_CLIPPY_INSTALL_FAILED: &str = "failed to install cargo-clippy";
 
@@ -18,10 +15,6 @@ pub(crate) const ERROR_CLIPPY_FIX_FAILED: &str = "cargo clippy --fix failed";
 
 /// Error message when `cargo fmt` exits non-zero.
 pub(crate) const ERROR_FMT_FAILED: &str = "cargo fmt failed";
-
-/// Error message when `[workspace.package].version` is absent from a manifest.
-pub(crate) const ERROR_WORKSPACE_PACKAGE_VERSION_MISSING: &str =
-    "workspace.package.version not found";
 
 /// Error message when `[package].version` is absent from a manifest.
 pub(crate) const ERROR_PACKAGE_VERSION_MISSING: &str = "package.version not found";

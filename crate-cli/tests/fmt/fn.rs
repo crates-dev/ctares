@@ -981,3 +981,858 @@ async fn test_prettierignore_globstar_negation_pruning_and_single_file_format_pa
     assert_eq!(read_to_string(&single_md).await.unwrap(), "# Title\n");
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
+
+#[test]
+fn test_fmt_text_web_options_full_coverage() {
+    assert_eq!(normalize_line_endings("plain\nline\n"), "plain\nline\n");
+    assert_eq!(normalize_line_endings("a\r\nb\rc\r\r\n"), "a\nb\nc\n\n");
+    assert_eq!(normalize_line_endings("a\r"), "a\n");
+    assert_eq!(format_plain_text("", false), "");
+    assert_eq!(format_plain_text("   \t \r\n\r\n", false), "");
+    assert_eq!(format_plain_text("a\nb\n", false), "a\nb\n");
+    assert_eq!(format_plain_text("a\r", false), "a\n");
+    assert_eq!(
+        format_plain_text("\t\titem\rline2\r\n", false),
+        "    item\nline2\n"
+    );
+    assert_eq!(
+        format_plain_text(
+            "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\tx",
+            false
+        )
+        .len(),
+        68
+    );
+    assert_eq!(char_display_width('a'), 1);
+    assert_eq!(char_display_width('\x07'), 0);
+    assert_eq!(char_display_width('\u{0085}'), 0);
+    let zero_chars: [char; 7] = [
+        '\u{0301}', '\u{1AB0}', '\u{1DC0}', '\u{20D0}', '\u{FE0F}', '\u{FE20}', '\u{200D}',
+    ];
+    for ch in zero_chars {
+        assert_eq!(char_display_width(ch), 0);
+    }
+    let wide_chars: [char; 13] = [
+        '\u{1100}',
+        '\u{2329}',
+        '\u{2E80}',
+        '\u{3042}',
+        '\u{AC00}',
+        '\u{F900}',
+        '\u{FE10}',
+        '\u{FE30}',
+        '\u{FF01}',
+        '\u{FFE0}',
+        '\u{1F600}',
+        '\u{20000}',
+        '\u{30000}',
+    ];
+    for ch in wide_chars {
+        assert_eq!(char_display_width(ch), 2);
+    }
+    assert_eq!(char_display_width('\u{00E9}'), 1);
+    assert_eq!(str_display_width("abc\x01"), 3);
+    assert_eq!(str_display_width("a\u{00E9}\u{3042}\x01"), 4);
+    let invalid_ts: &str = "export const x: = (((\n";
+    assert_eq!(format_typescript(invalid_ts), invalid_ts);
+    let invalid_tsx: &str = "export const X = () => <div\n";
+    assert_eq!(format_tsx(invalid_tsx), invalid_tsx);
+    let invalid_vue: &str = "<template><img src=\"a\"></img></template>\n";
+    assert_eq!(format_vue(invalid_vue), invalid_vue);
+    let invalid_css: &str = "body { color: ;;; {{{ }\n";
+    assert_eq!(format_css(invalid_css), invalid_css);
+    let css_with_fm: &str = "---\na: \"1\"\n---\nbody{color:\"red\"}\n";
+    let css_fm_out: String = format_css(css_with_fm);
+    assert!(css_fm_out.contains("a: '1'"));
+    let html_embedded: &str = concat!(
+        "---\n",
+        "title: \"demo\"\n",
+        "---\n",
+        "<div style=\"color: red\">\n",
+        "  <style lang=\"scss\">\n",
+        "    .a { color: \"red\"; }\n\n",
+        "    .b { color: \"blue\"; }\n",
+        "  </style>\n",
+        "  <style lang=\"less\">\n",
+        "    @c: #fff;\n",
+        "    .x { color: @c; }\n",
+        "  </style>\n",
+        "  <style>.one{color:\"red\"}</style>\n",
+        "</div>\n",
+    );
+    let html_emb_out: String = format_html(html_embedded);
+    assert!(html_emb_out.contains("title: 'demo'"));
+    let html_toml_fm: &str = "+++\ntitle = \"x\"\n+++\n<div><style>/* hi */</style></div>\n";
+    let _: String = format_html(html_toml_fm);
+    let md_json5: &str = "```json5\n{a: 'b',}\n```\n";
+    let md_json5_out: String = format_markdown(md_json5);
+    assert!(md_json5_out.contains("```json5"));
+    let md_nested_html_fm: &str =
+        "- item\n\n  ```html\n  ---\n  k: \"v\"\n  ---\n  <p>hi</p>\n  ```\n";
+    let md_nested_out: String = format_markdown(md_nested_html_fm);
+    assert!(md_nested_out.contains("k: 'v'"));
+}
+
+#[test]
+fn test_fmt_toml_fast_and_fallback_full_coverage() {
+    let toml_fast_cases: [&str; 6] = [
+        "[package]\nname = \"demo\"\nflag = true\noff = false\nzero = 0\nnum = 42\nneg = -7\n",
+        "[[bin.item]]\narr_empty = []\narr_vals = [\"a\", true, false, 0, 12, -3]\n",
+        "inline = { a = 1, b = [2, 3], c = \"x\" }\n",
+        "k = 1\r\n\r\n\r\nk2 = 2\r\n",
+        "  k = \"trimmed\"  \n",
+        "a = 1\nb = 2",
+    ];
+    for case in toml_fast_cases {
+        let out: String = format_toml(case);
+        assert!(!out.is_empty());
+    }
+    let toml_fallback_cases: [&str; 42] = [
+        "",
+        "\n\nk = 1\n",
+        "# comment\nk = 1\n",
+        "k = 'single'\n",
+        "k = \"esc\\n\"\n",
+        "k = \"non-ascii-\u{00E9}\"\n",
+        "\tk = 1\n",
+        "[bad\n",
+        "[[bad]\n",
+        "[[bad]]x\n",
+        "[a..b]\n",
+        "[.a]\n",
+        "[a.]\n",
+        "[a b]\n",
+        "= 1\n",
+        "k\n",
+        "k 1\n",
+        "k =\n",
+        "k = \"\"\"multi\"\"\"\n",
+        "k = \"unterminated\n",
+        "k = \"\x01\"\n",
+        "k = tru\n",
+        "k = truex\n",
+        "k = fals\n",
+        "k = falsex\n",
+        "k = -\n",
+        "k = -0\n",
+        "k = 01\n",
+        "k = 0_1\n",
+        "k = 1_000\n",
+        "k = -a\n",
+        "k = 1.5\n",
+        "k = 2026-01-01\n",
+        "k = 10:00:00\n",
+        "k = 1+2\n",
+        "k = @\n",
+        "k = 1 extra\n",
+        "k = [\n",
+        "k = [1\n",
+        "k = [1,\n",
+        "k = [1,]\n",
+        "k = [1 2]\n",
+    ];
+    for case in toml_fallback_cases {
+        let _: String = format_toml(case);
+    }
+    let toml_inline_fallback_cases: [&str; 12] = [
+        "k = {\n",
+        "k = {}\n",
+        "k = { = 1 }\n",
+        "k = { a }\n",
+        "k = { a 1 }\n",
+        "k = { a = { b = 1 } }\n",
+        "k = { a = 1\n",
+        "k = { a = 1,\n",
+        "k = { a = 1, }\n",
+        "k = { a = 1 b = 2 }\n",
+        "k = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+        "k = [\"a\" = 1]\n",
+    ];
+    for case in toml_inline_fallback_cases {
+        let _: String = format_toml(case);
+    }
+    let toml_branch_cases: [&str; 5] = [
+        "[]\n",
+        "k = \"\"\n",
+        "k = \"\"x\n",
+        "k = 123abc\n",
+        "k = { a",
+    ];
+    for case in toml_branch_cases {
+        let _: String = format_toml(case);
+    }
+}
+
+#[test]
+fn test_fmt_yaml_fast_and_fallback_full_coverage() {
+    let yaml_fast_cases: [&str; 6] = [
+        "a: 1\n\nb: /path/ok\n_c: \"hello\"\narr_empty: []\narr: [1, \"two\", _x]\n",
+        "root:\n  child:\n    - item1\n    - \"item2\"\n    - key: val\n      sub:\n        - nested\n",
+        "seq:\n- a\n- b\n",
+        "seq:\n  - a\n  - b\n",
+        "a: 1\nb: 2",
+        "k: foo:bar baz\n",
+    ];
+    for case in yaml_fast_cases {
+        let out: String = format_yaml(case);
+        assert!(!out.is_empty());
+    }
+    let mut deep_map: String = String::new();
+    let mut deep_seq: String = String::new();
+    let mut deep_seq_map: String = String::new();
+    for depth in 0..18 {
+        let pad: String = "  ".repeat(depth);
+        deep_map.push_str(&format!("{pad}k{depth}:\n"));
+        deep_seq.push_str(&format!("{pad}k{depth}:\n"));
+        deep_seq_map.push_str(&format!("{pad}- k{depth}:\n"));
+    }
+    deep_map.push_str(&format!("{}leaf: 1\n", "  ".repeat(18)));
+    deep_seq.push_str(&format!("{}- leaf\n", "  ".repeat(18)));
+    deep_seq_map.push_str(&format!("{}leaf: 1\n", "  ".repeat(18)));
+    let yaml_fallback_cases: [String; 47] = [
+        "".to_owned(),
+        "a: \u{00E9}\n".to_owned(),
+        "a: 1\r\n".to_owned(),
+        "a:\t1\n".to_owned(),
+        "a: 1 # c\n".to_owned(),
+        "a: 's'\n".to_owned(),
+        "a: \"\\n\"\n".to_owned(),
+        "a: $x\n".to_owned(),
+        "a: {b: 1}\n".to_owned(),
+        "a: |\n  hi\n".to_owned(),
+        "a: >\n  hi\n".to_owned(),
+        "a: &anc 1\n".to_owned(),
+        "a: *anc\n".to_owned(),
+        "a: !tag 1\n".to_owned(),
+        "a: ? k\n".to_owned(),
+        "\na: 1\n".to_owned(),
+        "a: 1\n\n\nb: 2\n".to_owned(),
+        "a:\n\n  b: 1\n".to_owned(),
+        "a: 1 \n".to_owned(),
+        " a: 1\n".to_owned(),
+        ": 1\n".to_owned(),
+        "1key: 1\n".to_owned(),
+        "a.b: 1\n".to_owned(),
+        "a:  \n".to_owned(),
+        "a: -bad\n".to_owned(),
+        "a: two  spaces\n".to_owned(),
+        "a: foo: bar\n".to_owned(),
+        "a: foo:\n".to_owned(),
+        "a: foo%bar\n".to_owned(),
+        "a: foo`bar\n".to_owned(),
+        "a: foo[bar\n".to_owned(),
+        "a: foo]bar\n".to_owned(),
+        "a: foo,bar\n".to_owned(),
+        "a: foo\"bar\n".to_owned(),
+        "a: \"\x01\"\n".to_owned(),
+        "a: \"unterminated\n".to_owned(),
+        "a: \"x\"y\"\n".to_owned(),
+        "a: [1, 2\n".to_owned(),
+        "a: [1, ]\n".to_owned(),
+        "a: [\"unterminated]\n".to_owned(),
+        "a: [\"bad\x01\"]\n".to_owned(),
+        "a: [, 1]\n".to_owned(),
+        "a: [1 2]\n".to_owned(),
+        "a:\n    bad_indent: 1\n".to_owned(),
+        "a: 1\n- seq_at_map_scope\n".to_owned(),
+        "a:\n  -  double_space\n".to_owned(),
+        "a:\n  -\n".to_owned(),
+    ];
+    for case in &yaml_fallback_cases {
+        let _: String = format_yaml(case);
+    }
+    let mut deep_seq15: String = String::new();
+    for depth in 0..16 {
+        let pad: String = "  ".repeat(depth);
+        deep_seq15.push_str(&format!("{pad}k{depth}:\n"));
+    }
+    deep_seq15.push_str(&format!("{}- leaf\n", "  ".repeat(16)));
+    let mut deep_seq_map14: String = String::new();
+    for depth in 0..15 {
+        let pad: String = "  ".repeat(depth);
+        deep_seq_map14.push_str(&format!("{pad}k{depth}:\n"));
+    }
+    deep_seq_map14.push_str(&format!("{}- item: 1\n", "  ".repeat(15)));
+    let yaml_more_cases: [String; 20] = [
+        "bare_line_without_colon\n".to_owned(),
+        "a:\n  - \"unterminated\n".to_owned(),
+        "a: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+            .to_owned(),
+        "dangling:\n".to_owned(),
+        "a: [a, \"b\"]\n".to_owned(),
+        "k: \"ok\"\n".to_owned(),
+        "a-b: 1\n".to_owned(),
+        "a: x\x01y\n".to_owned(),
+        "a: \"\n".to_owned(),
+        "a: foo}bar\n".to_owned(),
+        "a:\n    - bad_deep_seq\n".to_owned(),
+        "  a: 1\n".to_owned(),
+        "a:\n  - http://x\n".to_owned(),
+        "a:\n  - hello world\n".to_owned(),
+        "a:\n  - [1, 2]\n".to_owned(),
+        "a:\n  - k:\n      v: 1\n".to_owned(),
+        deep_map,
+        deep_seq,
+        deep_seq15,
+        deep_seq_map14,
+    ];
+    let _: String = format_yaml(&deep_seq_map);
+    for case in &yaml_more_cases {
+        let _: String = format_yaml(case);
+    }
+    let rc_json: &str = "{\"singleQuote\": true}\n";
+    assert!(format_text_by_path(Path::new(".prettierrc"), rc_json).contains("singleQuote"));
+    assert_eq!(
+        format_text_by_path(Path::new(".prettierrc"), "a: [[\n"),
+        "a: [[\n"
+    );
+    assert_eq!(format_yaml("a: [[\n"), "a: [[\n");
+}
+
+#[test]
+fn test_fmt_json_fast_and_fallback_full_coverage() {
+    let json_fast_cases: [&str; 8] = [
+        "{}",
+        "[]",
+        "{\"t\": true, \"f\": false, \"n\": null, \"z\": 0, \"pos\": 123, \"neg\": -45}",
+        "{\"empty_obj\": {}, \"empty_arr\": []}",
+        "{\r\n\"a\": 1,\r\"b\": [1, 2, 3]\r\n}",
+        "[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"b\"]",
+        "{\n\"k\": 1\n}",
+        "{\"a\": 1, \"b\": \"two\"}",
+    ];
+    for case in json_fast_cases {
+        let out: String = format_json(case).unwrap();
+        assert!(!out.is_empty());
+    }
+    let mut big_str: String = String::with_capacity(66_000);
+    big_str.push_str("{\"k\":\"");
+    big_str.push_str(&"a".repeat(65_600));
+    big_str.push_str("\"}");
+    assert!(format_json(&big_str).is_ok());
+    let mut many_entries: String = String::from("{");
+    for idx in 0..66 {
+        if idx > 0 {
+            many_entries.push(',');
+        }
+        many_entries.push_str(&format!("\"k{idx}\":1"));
+    }
+    many_entries.push('}');
+    assert!(format_json(&many_entries).is_ok());
+    let mut two_half_objs: String = String::from("{\"a\":{");
+    for idx in 0..33 {
+        if idx > 0 {
+            two_half_objs.push(',');
+        }
+        two_half_objs.push_str(&format!("\"a{idx}\":1"));
+    }
+    two_half_objs.push_str("},\"b\":{");
+    for idx in 0..33 {
+        if idx > 0 {
+            two_half_objs.push(',');
+        }
+        two_half_objs.push_str(&format!("\"b{idx}\":1"));
+    }
+    two_half_objs.push_str("}}");
+    assert!(format_json(&two_half_objs).is_ok());
+    let mut many_nodes: String = String::from("{\"a\":{");
+    for idx in 0..31 {
+        if idx > 0 {
+            many_nodes.push(',');
+        }
+        many_nodes.push_str(&format!("\"n{idx}\":[]"));
+    }
+    many_nodes.push_str("},\"b\":{");
+    for idx in 0..33 {
+        if idx > 0 {
+            many_nodes.push(',');
+        }
+        many_nodes.push_str(&format!("\"m{idx}\":[]"));
+    }
+    many_nodes.push_str("}}");
+    assert!(format_json(&many_nodes).is_ok());
+    let mut many_items: String = String::from("[");
+    for idx in 0..66 {
+        if idx > 0 {
+            many_items.push(',');
+        }
+        many_items.push_str(&idx.to_string());
+    }
+    many_items.push(']');
+    assert!(format_json(&many_items).is_ok());
+    let deep_obj: &str =
+        "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":1}}}}}}}}}";
+    assert!(format_json(deep_obj).is_ok());
+    let deep_arr: &str = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":[1]}}}}}}}}";
+    assert!(format_json(deep_arr).is_ok());
+    let json_fallback_cases: [&str; 38] = [
+        "",
+        "   ",
+        "{\n\n\"a\": 1}",
+        "{\r\n\r\n\"a\": 1}",
+        "{\r\r\"a\": 1}",
+        "{\"a\": \"esc\\n\"}",
+        "{\"a\": \"\x01\"}",
+        "{\"a\": \"\u{00E9}\"}",
+        "{\"a\": \"unterminated",
+        "{1: 2}",
+        "{\"a\": tru}",
+        "{\"a\": fals}",
+        "{\"a\": nul}",
+        "{\"a\": -}",
+        "{\"a\": -0}",
+        "{\"a\": 01}",
+        "{\"a\": -a}",
+        "{\"a\": 1.5}",
+        "{\"a\": 1e2}",
+        "{\"a\": 1E2}",
+        "{\"a\": @}",
+        "{",
+        "{\n}",
+        "{\"a\"",
+        "{\"a\" 1}",
+        "{\"a\": 1",
+        "{\"a\": 1,",
+        "{\"a\": 1,}",
+        "{\"a\": 1 2}",
+        "[",
+        "[\n]",
+        "[1",
+        "[1,",
+        "[1,]",
+        "[1 2]",
+        "{\"a\": 1} trailing",
+        "{\"a\": 1, \"b\": [1, 2]}",
+        "{\n  \"a\": 1\n}",
+    ];
+    for case in json_fallback_cases {
+        let _: Result<String, io::Error> = format_json(case);
+    }
+    let mut flat_64: String = String::from("{");
+    for idx in 0..64 {
+        if idx > 0 {
+            flat_64.push(',');
+        }
+        flat_64.push_str(&format!("\"k{idx}\":{idx}"));
+    }
+    flat_64.push('}');
+    assert!(format_json(&flat_64).is_ok());
+    for case in ["{\"a\":1}\r", "-", "0"] {
+        let _: Result<String, io::Error> = format_json(case);
+    }
+    assert!(format_json_stringify("{invalid").is_err());
+    assert_eq!(format_jsonc("{invalid"), "{invalid");
+    assert_eq!(
+        format_text_by_path(Path::new("bad.json"), "{invalid"),
+        "{invalid"
+    );
+    assert_eq!(
+        format_text_by_path(Path::new("package.json"), "{invalid"),
+        "{invalid"
+    );
+}
+
+#[tokio::test]
+async fn test_fmt_driver_detect_ignore_and_parallel_full_coverage() {
+    let extra_kinds: [(&str, FileFormatKind); 25] = [
+        ("", FileFormatKind::Unsupported),
+        ("commit-msg", FileFormatKind::PlainText),
+        ("pre-push", FileFormatKind::PlainText),
+        (".hidden_unknown", FileFormatKind::Unsupported),
+        ("DockerfileX", FileFormatKind::Unsupported),
+        ("LICENSE.bak", FileFormatKind::Unsupported),
+        ("Makefile.other", FileFormatKind::Unsupported),
+        ("makefile", FileFormatKind::PlainTextPreserveTabs),
+        ("custom.unknown", FileFormatKind::Unsupported),
+        ("prefix.bin", FileFormatKind::Unsupported),
+        ("a.", FileFormatKind::Unsupported),
+        ("a.12345678901234567", FileFormatKind::Unsupported),
+        ("a.rx", FileFormatKind::Unsupported),
+        ("a.mk", FileFormatKind::PlainText),
+        ("a.mx", FileFormatKind::Unsupported),
+        ("a.tx", FileFormatKind::Unsupported),
+        ("a.yx", FileFormatKind::Unsupported),
+        ("a.jx", FileFormatKind::Unsupported),
+        ("a.cx", FileFormatKind::Unsupported),
+        ("a.sx", FileFormatKind::Unsupported),
+        ("a.lx", FileFormatKind::Unsupported),
+        ("a.hx", FileFormatKind::Unsupported),
+        ("a.vx", FileFormatKind::Unsupported),
+        ("a.wx", FileFormatKind::Unsupported),
+        ("a.conf", FileFormatKind::PlainText),
+    ];
+    for (name, expected) in extra_kinds {
+        assert_eq!(detect_format_kind(Path::new(name)), expected);
+    }
+    assert_eq!(format_text_by_path(Path::new(""), "raw"), "raw");
+    assert_eq!(format_text_by_path(Path::new("/"), "raw"), "raw");
+    assert!(
+        format_text_by_path(Path::new("a.tsx"), "export const X = () => <div />\n").contains("div")
+    );
+    assert!(format_text_by_path(Path::new("a.scss"), ".a{color:\"red\"}\n").contains("red"));
+    assert!(format_text_by_path(Path::new("a.less"), ".a{color:\"red\"}\n").contains("red"));
+    assert!(
+        format_text_by_path(Path::new("a.vue"), "<template><div /></template>\n").contains("div")
+    );
+    let root: PathBuf = temp_dir().join(format!("crate_cli_fmt_drv_{}", process::id()));
+    let _: io::Result<()> = remove_dir_all(&root).await;
+    create_dir_all(root.join("plain_ignore")).await.unwrap();
+    write(
+        root.join("plain_ignore/.prettierignore"),
+        "# comment\n\n/\n/anchored.js\nskip_dir/\nfoo?.js\n**bar.js\na?b.js\n/a?b.js\n**/z*.js\na*/b*\n",
+    )
+    .await
+    .unwrap();
+    create_dir_all(root.join("plain_ignore/skip_dir"))
+        .await
+        .unwrap();
+    create_dir_all(root.join("plain_ignore/a")).await.unwrap();
+    write(root.join("plain_ignore/a/b.js"), "const ab = \"1\"\n")
+        .await
+        .unwrap();
+    write(root.join("plain_ignore/anchored.js"), "const a = \"1\"\n")
+        .await
+        .unwrap();
+    write(root.join("plain_ignore/skip_dir/x.js"), "const b = \"2\"\n")
+        .await
+        .unwrap();
+    write(root.join("plain_ignore/foo1.js"), "const c = \"3\"\n")
+        .await
+        .unwrap();
+    write(root.join("plain_ignore/zzbar.js"), "const d = \"4\"\n")
+        .await
+        .unwrap();
+    let long_seg: String = "a".repeat(140);
+    let long_dir: PathBuf = root.join("plain_ignore").join(&long_seg).join(&long_seg);
+    create_dir_all(&long_dir).await.unwrap();
+    write(long_dir.join("ok.js"), "const e = \"5\"\n")
+        .await
+        .unwrap();
+    #[cfg(unix)]
+    {
+        write(
+            root.join("plain_ignore/back\\slash.js"),
+            "const f = \"6\"\n",
+        )
+        .await
+        .unwrap();
+        let bad_utf8: PathBuf = root.join("plain_ignore/bad_utf8.js");
+        write(&bad_utf8, [0xFFu8, 0xFEu8]).await.unwrap();
+        let _: io::Result<Output> = Command::new("mkfifo")
+            .arg(root.join("plain_ignore/pipe_fifo"))
+            .output();
+    }
+    let plain_rep: UnifiedFmtReport =
+        format_workspace_text_files(&root.join("plain_ignore"), false).unwrap();
+    assert!(plain_rep.get_files_formatted() >= 1);
+    let anc_dir: PathBuf = root.join("ancestor_ignore");
+    create_dir_all(anc_dir.join("foo")).await.unwrap();
+    write(anc_dir.join(".prettierignore"), "foo/\n!foo/\n")
+        .await
+        .unwrap();
+    write(anc_dir.join("foo/bar.js"), "const z = \"1\"\n")
+        .await
+        .unwrap();
+    let anc_rep: UnifiedFmtReport = format_workspace_text_files(&anc_dir, false).unwrap();
+    assert_eq!(anc_rep.get_files_scanned(), 0);
+    let missing_rep: UnifiedFmtReport =
+        format_workspace_text_files(&root.join("nonexistent_entry"), false).unwrap();
+    assert_eq!(missing_rep.get_files_scanned(), 0);
+    let single_unsupported: PathBuf = root.join("plain.py");
+    write(&single_unsupported, "x=1\n").await.unwrap();
+    let single_unsup_rep: UnifiedFmtReport =
+        format_workspace_text_files(&single_unsupported, false).unwrap();
+    assert_eq!(single_unsup_rep.get_files_scanned(), 0);
+    let par_dir: PathBuf = root.join("parallel_text");
+    create_dir_all(&par_dir).await.unwrap();
+    for idx in 0..24 {
+        let content: &str = if idx % 2 == 0 {
+            "#   Unformatted\n"
+        } else {
+            "# Formatted\n"
+        };
+        write(par_dir.join(format!("f{idx:02}.md")), content)
+            .await
+            .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let ro_path: PathBuf = par_dir.join("f00.md");
+        set_permissions(&ro_path, Permissions::from_mode(0o444)).unwrap();
+        assert!(format_workspace_text_files(&par_dir, false).is_err());
+        set_permissions(&ro_path, Permissions::from_mode(0o644)).unwrap();
+        for idx in 0..24 {
+            let content: &str = if idx % 2 == 0 {
+                "#   Unformatted\n"
+            } else {
+                "# Formatted\n"
+            };
+            write(par_dir.join(format!("f{idx:02}.md")), content)
+                .await
+                .unwrap();
+        }
+    }
+    let par_rep: UnifiedFmtReport = format_workspace_text_files(&par_dir, false).unwrap();
+    assert_eq!(par_rep.get_files_scanned(), 24);
+    assert_eq!(par_rep.get_files_formatted(), 12);
+    let _: io::Result<()> = remove_dir_all(&root).await;
+}
+
+#[test]
+fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
+    let long_cell: String = "a".repeat(36);
+    let exact_32: String = "b".repeat(32);
+    let fast_md: String = format!(
+        concat!(
+            "# Heading 1\n",
+            "## Heading with a,b;c?d=e+f!g(h)/i-j.k:l\n",
+            "```\n",
+            "plain code\n",
+            "```\n",
+            "```plain-text\n",
+            "dash lang\n",
+            "```\n",
+            "```json\n",
+            "{{\"k\": 1}}\n",
+            "```\n",
+            "```yaml\n",
+            "a: \"b\"\n",
+            "```\n",
+            "| Left | Center | Right | None | Empty |\n",
+            "|:-----|:------:|------:|------|-------|\n",
+            "| {long_cell} | x | y | {exact_32} | |\n",
+            "| 1 | 2 | 3 | 4 | 5 |\n",
+            "- ul1\n",
+            "  - ul2\n",
+            "1. ol1\n",
+            "2. ol2\n",
+            "```rust\n",
+            "fn main() {{}}\n",
+            "```\n",
+        ),
+        long_cell = long_cell,
+        exact_32 = exact_32
+    );
+    let fast_out: String = format_markdown(&fast_md);
+    assert!(fast_out.contains("# Heading 1"));
+    assert!(fast_out.contains("| :---"));
+    assert!(fast_out.contains("1. ol1\n2. ol2\n"));
+    let crlf_table: &str = "| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\n\r\n```txt\r\nhi\r\n```\r\n";
+    let _: String = format_markdown(crlf_table);
+    let mut wide_row: String = String::from("|");
+    let mut wide_delim: String = String::from("|");
+    for idx in 0..17 {
+        wide_row.push_str(&format!(" c{idx} |"));
+        wide_delim.push_str("---|");
+    }
+    let mut tall_table: String = String::from("| A |\n|---|\n");
+    for idx in 0..33 {
+        tall_table.push_str(&format!("| r{idx} |\n"));
+    }
+    let md_fast_bailouts: [String; 42] = [
+        "".to_owned(),
+        "   \n   \n".to_owned(),
+        "# \u{00E9}\n".to_owned(),
+        "# heading  two  spaces\n".to_owned(),
+        "# http://example.com\n".to_owned(),
+        "####### too deep\n".to_owned(),
+        "#\n".to_owned(),
+        "#no_space\n".to_owned(),
+        "#   \n".to_owned(),
+        "# trailing #\n".to_owned(),
+        "# *em*\n".to_owned(),
+        "````txt\nhi\n````\n".to_owned(),
+        "```bad lang!\nhi\n```\n".to_owned(),
+        "```js\nconst a = \"x\"\n```\n".to_owned(),
+        "```txt\nunclosed".to_owned(),
+        "```txt\n```\n".to_owned(),
+        "```txt\nline\r\n```\n".to_owned(),
+        "```json\n{invalid}\n```\n".to_owned(),
+        "```yaml\na: [[\n```\n".to_owned(),
+        "|\n".to_owned(),
+        "| a\n".to_owned(),
+        format!("{wide_row}\n{wide_delim}\n{wide_row}\n"),
+        "| *em* |\n|---|\n| x |\n".to_owned(),
+        "| a |\n".to_owned(),
+        "| a |\nnot_delim\n".to_owned(),
+        "| a |\n|---|---|\n| 1 |\n".to_owned(),
+        "| a |\n| |\n| 1 |\n".to_owned(),
+        "| a |\n|:|\n| 1 |\n".to_owned(),
+        "| a |\n|-x-|\n| 1 |\n".to_owned(),
+        "| a | b |\n|---|\n| 1 | 2 |\n".to_owned(),
+        "| a |\n|---|\n".to_owned(),
+        "| a |\n|---|\n| \u{00E9} |\n".to_owned(),
+        "| a | b |\n|---|---|\n| 1 |\n".to_owned(),
+        "| a |\n|---|\n| 1 |\n\ntext\n".to_owned(),
+        tall_table,
+        " - odd_ul\n".to_owned(),
+        "- a\n\n- b\n".to_owned(),
+        "- a\n    - deep\n".to_owned(),
+        "  - leading_indent\n".to_owned(),
+        "- *em*\n".to_owned(),
+        "1. a\n\n2. b\n".to_owned(),
+        "2. bad_start\n".to_owned(),
+    ];
+    for case in &md_fast_bailouts {
+        let _: String = format_markdown(case);
+    }
+    let md_more_bailouts: [&str; 14] = [
+        "1. a\n3. skip\n",
+        "1. *em*\n",
+        "1234. too_many_digits\n",
+        "1a not_ol\n",
+        "1.no_space\n",
+        "| a |\n|---|\n| 1 |",
+        "-   \n",
+        "# HeadingNoNewline",
+        "| a |\n|---|",
+        "| a |\n\n",
+        "| a |\n|---\n",
+        "-\n",
+        "1\n",
+        "2. badstart\n",
+    ];
+    for case in md_more_bailouts {
+        let _: String = format_markdown(case);
+    }
+    let md_embedded_all: &str = concat!(
+        "```superlongunknownlanguage123\nraw\n```\n\n",
+        "```jsonc\n{\"a\": 1, /* c */}\n```\n\n",
+        "```json5\n{a: '1',}\n```\n\n",
+        "```cjs\nmodule.exports = \"x\"\n```\n\n",
+        "```jsx\nconst a = <div className='x' />\n```\n\n",
+        "```cts\nconst x: number = 1\n```\n\n",
+        "```tsx\nconst X = () => <div className='x' />\n```\n\n",
+        "```css\n---\na: \"1\"\n---\nbody{color:\"red\"}\n```\n\n",
+        "```scss\n.a { .b { color: \"red\"; } }\n```\n\n",
+        "```less\n@x: 1;\n.a { width: @x; }\n```\n\n",
+        "```html\n<style>body{color:\"red\"}</style>\n```\n\n",
+        "```vue\n<template><div /></template>\n<style>.a{color:\"red\"}</style>\n```\n\n",
+        "- list\n\n",
+        "  ```yaml\n  a: \"1\"\n  ```\n\n",
+        "  ```json\n  {\"a\": 1}\n  ```\n\n",
+        "  ```jsonc\n  {\"a\": 1,}\n  ```\n\n",
+        "  ```json5\n  {a: '1',}\n  ```\n\n",
+        "  ```js\n  const x = \"1\"\n  ```\n\n",
+        "  ```ts\n  const x: string = \"1\"\n  ```\n\n",
+        "  ```css\n  ---\n  k: \"v\"\n  ---\n  body{color:\"red\"}\n  ```\n\n",
+        "  ```html\n  <style>body{color:\"red\"}</style>\n  ```\n\n",
+        "  ```vue\n  <template><div /></template>\n  <style>.a{color:\"red\"}</style>\n  ```\n\n",
+        "  ````md\n  ```txt\n  inner\n  ```\n  ````\n",
+    );
+    let emb_out: String = format_markdown(md_embedded_all);
+    assert!(emb_out.contains("```vue"));
+    let deep_md_embed: &str = concat!(
+        "```````markdown\n",
+        "``````markdown\n",
+        "`````markdown\n",
+        "````markdown\n",
+        "```markdown\n",
+        "# level 5\n",
+        "```\n",
+        "````\n",
+        "`````\n",
+        "``````\n",
+        "```````\n",
+    );
+    let _: String = format_markdown(deep_md_embed);
+    let triple_em_cases: [&str; 12] = [
+        "---\ntitle: ***keep***\n---\n\n***bold*** and ___under___",
+        "+++\ntitle = \"***keep***\"\n+++\n\n***bold***\r\n",
+        "---\nno closing frontmatter ***bold***\n",
+        "```txt\n***keep***\n```\n\n~~~txt\n***keep2***\n~~~\n\n***after***\n",
+        "> - item\n>\n>   ***quoted***\n\nparagraph ***a***\n    indented_cont ***b***\n",
+        "\tcode ***keep***\n\n* * *\n\n* _ *\n\n# Heading\n\n    indented ***keep***\n\n####### not heading\n\n- - -\n\n- - x\n\n***end***\n",
+        "\\***esc*** \\é ***ok*** `***code***` `` `***c2***` `` ``unclosed ***x***\n",
+        "[a]( https://x.com \"title \\\"q\\\"\" ) [b](https://y.com (paren) ) [c](https://z.com) [d](<https://a.com/\\>x>) [e](<bad<>) [f](<unclosed) [g](bad(unbal) [h](ok(bal)) ***ok***\n",
+        "<https://a.com/***x***> <span>***y***</span> <!-***z***-> <1not> <a<b <unclosed < ***ok***\n",
+        "a___no___ ***\\*x*** ***`***`y*** ***unclosed ****four**** *** space*** ***x***é ___a___b ***ok***\n",
+        "1) ordered\n1.\n-     five_spaces\n+\titem\n1234567890. too_long\n1x not_list\n-no_space\n``not_fence\n```backtick`in_info\n***ok***\n",
+        "***a***\r\n",
+    ];
+    for case in triple_em_cases {
+        let _: String = format_markdown(case);
+    }
+    let quirks_cases: [&str; 12] = [
+        "---\na: \"1\"\n---\n\n[a](https://x.com \"t\")\n",
+        "+++\na = \"1\"\n+++\n\n[a](https://x.com \"t\")\n",
+        "---\nno close [a](https://x.com \"t\")\n",
+        "```\n```\n\n> ```\n> ```\n\n~~~\n~~~\n",
+        "```txt\nline\n```\n\n```\n```\n",
+        "- item\n  - nested\n    ```\n    ```\n\noutside [a](https://x.com \"t\")\n",
+        "para [a](https://x.com \"t\")\n    cont [b](https://y.com \"u\")\n",
+        "[^fn]: not link def \"title\"\n[esc\\]]: https://x.com \"title\"\n[no_colon] \"t\"\n[no_dest]: \n[no_title]: https://x.com\n[unclosed]: https://x.com \"open\n[trailing]: https://x.com \"t\" extra\n[keep_dq]: https://x.com \"it's (keep)\"\n[paren]: https://x.com \"it's \\\"quoted\\\"\"\n[esc_utf]: https://x.com \"\\é \\\"q\\\" \\a é\"\n",
+        "\\é \\[x](https://x.com \"t\") `code \"[a](https://x.com \"t\")\"` [ok]( https://x.com \"t\" ) [bad](https://x.com \"t\" x) [no_t](https://x.com) [u](https://x.com \"unclosed) é\n",
+        "[def]: https://x.com \"t\" [inline](https://y.com \"u\")\n",
+        "```txt\nline1\n```",
+        "~~~\n~~~\n\n[a](https://x.com \"keep 'single'\")\n",
+    ];
+    for case in quirks_cases {
+        let _: String = format_markdown(case);
+    }
+    let extra_triple_cases: [&str; 22] = [
+        "```txt\n    ```\n```\n\n***after***\n",
+        "*\t*\t*\n\n-\t-\t-\n\n___under___\n",
+        "***ok*** \\",
+        "***ok*** \\x",
+        "***ok*** `code`",
+        "***ok*** ]",
+        "***ok*** ]x",
+        "***ok*** *",
+        "foo ***",
+        "*****five*****",
+        "\\***only_escaped***\n",
+        "***x*** [a](   ",
+        "***x*** [a](\thttps://x.com)",
+        "***x*** [a](https://x.com",
+        "***x*** [a](https://x.com\t't')",
+        "***x*** [a](<https://x.com>x)",
+        "***x*** [a](https://x.com \"unclosed",
+        "***x*** [a](https://x.com \"\\",
+        "***x*** [a](https://x.com \"t\"   ",
+        "***x*** [a](https://x.com \"t\"\t)",
+        "***x*** [a](https://x.com \"t\" extra)",
+        "***x*** [a](https://x.com \"t\"",
+    ];
+    for case in extra_triple_cases {
+        let _: String = format_markdown(case);
+    }
+    let extra_triple_more: [&str; 9] = [
+        "***x*** <a",
+        ">a\n\n***x***\n",
+        "123\n\n-   \n\n#\n\n#\tH\n\n#nospace\n\n***x***\n",
+        "`code` ***ok***\n",
+        "***x*** [a](https://x.com   ",
+        "***x*** [a](<https://x.com\\",
+        "***x*** [a](https://x.com\\",
+        "***x*** [a]()",
+        "***x*** [a](bad(unbal",
+    ];
+    for case in extra_triple_more {
+        let _: String = format_markdown(case);
+    }
+    let extra_quirks_cases: [&str; 19] = [
+        "[a](https://x.com \"t\")\n\n```txt\n    ```\nbody\n```\n",
+        "***\n\n[a](https://x.com \"t\")\n",
+        "[def]: https://x.com \"see [a](https://y.com \\\"u\\\")\"\n",
+        "[^fn]: \"x\"\n\n[def]: https://x.com \"t\"\n",
+        "[a\\]]: https://x.com \"t\"\n",
+        "[unclosed \"x\"\n\n[def]: https://x.com \"t\"\n",
+        "[no_colon] \"x\"\n\n[def]: https://x.com \"t\"\n",
+        "[a]: <unclosed \"x\"\n",
+        "[a]:\t\"x\"\n",
+        "[a]: https://x.com\t\"t\"\n",
+        "[p1]: https://x.com \"it's \\\"q\\\" (p\"\n\n[p2]: https://x.com \"it's \\\"q\\\" p)\"\n",
+        "\"q\" x](   )\n",
+        "\"q\" x](\ta\t\"t\"\t)\n",
+        "\"q\" x](\n\n\"q\" x](a\\b \"t\")\n\n\"q\" x](a\t\n",
+        "\"q\" x](<a\\>>\"t\")\n\n\"q\" x](a \"t\"  \n\n\"q\" x](a \"t\" x)\n",
+        "\"q\" x](a \"t\") `code` \\x ]\n\n\"q\" x](a \"t\\\"\")\n\n\"q\" x](a \"\\\\\"\n",
+        "[a](https://x.com \"t\") `code`\n",
+        "`code` [a](https://x.com \"t\")\n",
+        "<!--\n***\n[\"\\\n[\"a\"]:\n[\"a\"]:\thttps://x.com\t\"t\"\n[\"a\"]: https://x.com   \n\"q\" x](\thttps://x.com\t\"t\"\t)\n\"q\" x](https://x.com   \n[p1]: https://x.com \"it's \\\"q\\\" (p\"\n[p2]: https://x.com \"it's \\\"q\\\" p)\"\n-->\n",
+    ];
+    for case in extra_quirks_cases {
+        let _: String = format_markdown(case);
+    }
+}

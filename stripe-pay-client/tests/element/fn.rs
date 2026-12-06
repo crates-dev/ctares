@@ -58,3 +58,13 @@ fn a_whitespace_only_client_secret_is_not_mountable() {
     let config: ElementConfig = ElementConfig::new(String::from("   "));
     assert!(!config.is_mountable());
 }
+
+#[test]
+fn non_ascii_and_leading_space_client_secrets_are_classified_properly() {
+    let unicode_space: ElementConfig = ElementConfig::new(String::from("\u{2003}"));
+    assert!(!unicode_space.is_mountable());
+    let unicode_text: ElementConfig = ElementConfig::new(String::from("é_secret"));
+    assert!(unicode_text.is_mountable());
+    let leading_space_valid: ElementConfig = ElementConfig::new(String::from("  pi_1"));
+    assert!(leading_space_valid.is_mountable());
+}

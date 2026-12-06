@@ -28,37 +28,27 @@ pub fn __println_text(color: ColorType, bg_color: ColorType, text: &str) {
     };
     let (year, month, day, hour, minute, second, _, _): (u64, u64, u64, u64, u64, u64, u64, u64) =
         calculate_time();
+    let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
     let mut time_buf: [u8; 21] = [0u8; 21];
-    let fallback_tag: String;
-    let time_tag: &str = if year <= MAX_FOUR_DIGIT_YEAR {
-        time_buf[0] = OPEN_BRACKET_BYTE;
-        write_two_digits(&mut time_buf, 1, year / 100);
-        write_two_digits(&mut time_buf, 3, year % 100);
-        time_buf[5] = DATE_DASH_BYTE;
-        write_two_digits(&mut time_buf, 6, month);
-        time_buf[8] = DATE_DASH_BYTE;
-        write_two_digits(&mut time_buf, 9, day);
-        time_buf[11] = SPACE_BYTE;
-        write_two_digits(&mut time_buf, 12, hour);
-        time_buf[14] = TIME_COLON_BYTE;
-        write_two_digits(&mut time_buf, 15, minute);
-        time_buf[17] = TIME_COLON_BYTE;
-        write_two_digits(&mut time_buf, 18, second);
-        time_buf[20] = CLOSE_BRACKET_BYTE;
-        unsafe { from_utf8_unchecked(&time_buf) }
-    } else {
-        let now: String = time();
-        let mut s: String = String::with_capacity(now.len() + 2);
-        s.push(OPEN_BRACKET);
-        s.push_str(&now);
-        s.push(CLOSE_BRACKET);
-        fallback_tag = s;
-        &fallback_tag
-    };
-    OUTPUT_SCRATCH.with(|cell: &RefCell<String>| {
-        let mut output_buf: RefMut<'_, String> = cell.borrow_mut();
+    time_buf[0] = OPEN_BRACKET_BYTE;
+    write_two_digits(&mut time_buf, 1, clamped_year / 100);
+    write_two_digits(&mut time_buf, 3, clamped_year % 100);
+    time_buf[5] = DATE_DASH_BYTE;
+    write_two_digits(&mut time_buf, 6, month);
+    time_buf[8] = DATE_DASH_BYTE;
+    write_two_digits(&mut time_buf, 9, day);
+    time_buf[11] = SPACE_BYTE;
+    write_two_digits(&mut time_buf, 12, hour);
+    time_buf[14] = TIME_COLON_BYTE;
+    write_two_digits(&mut time_buf, 15, minute);
+    time_buf[17] = TIME_COLON_BYTE;
+    write_two_digits(&mut time_buf, 18, second);
+    time_buf[20] = CLOSE_BRACKET_BYTE;
+    let time_tag: &str = unsafe { from_utf8_unchecked(&time_buf) };
+    OUTPUT_SCRATCH.with(|cell: &UnsafeCell<String>| {
+        let output_buf: &mut String = unsafe { &mut *cell.get() };
         output_buf.clear();
-        write_styled_segment(&mut output_buf, time_tag, &color, &bg_color, true, false);
+        write_styled_segment(output_buf, time_tag, &color, &bg_color, true, false);
         let time_seg_len: usize = output_buf.len();
         output_buf.push_str(DEFAULT_BOLD_PREFIX);
         output_buf.push_str(first_line);

@@ -238,3 +238,167 @@ fn verify_webhook_rejects_a_forged_request() {
     );
     assert_eq!(outcome, Err(WebhookError::SignatureMismatch));
 }
+
+#[test]
+fn webhook_payload_sizes_long_secrets_cache_and_timestamps() {
+    let long_secret_65: String = "s".repeat(65);
+    let long_secret_120: String = "k".repeat(120);
+    let long_secret_120_other: String = "m".repeat(120);
+    let short_secret_a: &str = "whsec_1111111111A";
+    let short_secret_b: &str = "whsec_1111111111B";
+    let short_secret_c: &str = "whsec_2222222222A";
+    let payload_lens: [usize; 10] = [0, 1, 3, 4, 7, 20, 53, 111, 117, 119];
+    for len in payload_lens {
+        let body: String = "p".repeat(len);
+        let sig: String = WebhookEvent::new(body.clone(), 1614556800, String::new())
+            .compute_signature(SECRET)
+            .unwrap();
+        let ev: WebhookEvent = WebhookEvent::new(body.clone(), 1614556800, sig.clone());
+        assert_eq!(ev.verify_signature(SECRET), Ok(()));
+        let header: String = format!("t=1614556800,v1={sig}");
+        assert!(
+            WebhookEvent::verify_webhook(
+                &header,
+                &body,
+                SECRET,
+                1614556800,
+                DEFAULT_TOLERANCE_SECONDS
+            )
+            .is_ok()
+        );
+    }
+    let ev_zero: WebhookEvent = WebhookEvent::new(String::from("ab"), 0, String::new());
+    let sig_zero: String = ev_zero.compute_signature(short_secret_a).unwrap();
+    assert_eq!(
+        WebhookEvent::new(String::from("ab"), 0, sig_zero).verify_signature(short_secret_a),
+        Ok(())
+    );
+    let sig_b: String = ev_zero.compute_signature(short_secret_b).unwrap();
+    assert_eq!(
+        WebhookEvent::new(String::from("ab"), 0, sig_b).verify_signature(short_secret_b),
+        Ok(())
+    );
+    let sig_c: String = ev_zero.compute_signature(short_secret_c).unwrap();
+    assert_eq!(
+        WebhookEvent::new(String::from("ab"), 0, sig_c).verify_signature(short_secret_c),
+        Ok(())
+    );
+    let ev_neg: WebhookEvent = WebhookEvent::new(String::from("hi"), -5, String::new());
+    let sig_neg: String = ev_neg.compute_signature(&long_secret_65).unwrap();
+    assert_eq!(
+        WebhookEvent::new(String::from("hi"), -5, sig_neg).verify_signature(&long_secret_65),
+        Ok(())
+    );
+    let ev_two: WebhookEvent = WebhookEvent::new(String::from("hi"), 42, String::new());
+    let sig_120: String = ev_two.compute_signature(&long_secret_120).unwrap();
+    assert_eq!(
+        WebhookEvent::new(String::from("hi"), 42, sig_120).verify_signature(&long_secret_120),
+        Ok(())
+    );
+    let sig_120_other: String = ev_two.compute_signature(&long_secret_120_other).unwrap();
+    assert_eq!(
+        WebhookEvent::new(String::from("hi"), 42, sig_120_other)
+            .verify_signature(&long_secret_120_other),
+        Ok(())
+    );
+    assert_eq!(ev_two.verify_signature(""), Err(WebhookError::EmptySecret));
+    assert!(!ev_two.is_timestamp_fresh(42, -1));
+    assert_eq!(
+        WebhookError::TimestampOutOfTolerance.message(),
+        "webhook timestamp is outside the accepted tolerance"
+    );
+    let stale_header: String = String::from("t=100,v1=deadbeef");
+    assert_eq!(
+        WebhookEvent::verify_webhook(&stale_header, PAYLOAD, SECRET, 1000, 10),
+        Err(WebhookError::TimestampOutOfTolerance)
+    );
+}
+
+#[test]
+fn signature_header_parser_covers_all_delimiter_and_integer_paths() {
+    let trailing_t: WebhookEvent =
+        WebhookEvent::parse_signature_header("v1=abc,t=123", PAYLOAD).unwrap();
+    assert_eq!(trailing_t.get_timestamp(), 123);
+    assert_eq!(trailing_t.get_signature(), "abc");
+    let unknown_and_trailing_keys: WebhookEvent =
+        WebhookEvent::parse_signature_header("foo=bar,tx=1,v1x=bad,t=10,v1=ok,v", PAYLOAD).unwrap();
+    assert_eq!(unknown_and_trailing_keys.get_timestamp(), 10);
+    assert_eq!(unknown_and_trailing_keys.get_signature(), "ok");
+    let end_with_t: WebhookEvent =
+        WebhookEvent::parse_signature_header("t=10,v1=ok,t", PAYLOAD).unwrap();
+    assert_eq!(end_with_t.get_timestamp(), 10);
+    let end_with_v1: WebhookEvent =
+        WebhookEvent::parse_signature_header("t=10,v1=ok,v1", PAYLOAD).unwrap();
+    assert_eq!(end_with_v1.get_signature(), "ok");
+    let long_prefix: WebhookEvent = WebhookEvent::parse_signature_header(
+        "v0=0123456789abcdef0123456789abcdef,t=7,v1=sig",
+        PAYLOAD,
+    )
+    .unwrap();
+    assert_eq!(long_prefix.get_timestamp(), 7);
+    assert_eq!(long_prefix.get_signature(), "sig");
+    let neg_ts: WebhookEvent =
+        WebhookEvent::parse_signature_header("t=-100,v1=abc", PAYLOAD).unwrap();
+    assert_eq!(neg_ts.get_timestamp(), -100);
+    let plus_ts: WebhookEvent =
+        WebhookEvent::parse_signature_header("t=+100,v1=abc", PAYLOAD).unwrap();
+    assert_eq!(plus_ts.get_timestamp(), 100);
+    let min_ts: WebhookEvent =
+        WebhookEvent::parse_signature_header("t=-9223372036854775808,v1=abc", PAYLOAD).unwrap();
+    assert_eq!(min_ts.get_timestamp(), i64::MIN);
+    let max_ts: WebhookEvent =
+        WebhookEvent::parse_signature_header("t=9223372036854775807,v1=abc", PAYLOAD).unwrap();
+    assert_eq!(max_ts.get_timestamp(), i64::MAX);
+    assert_eq!(
+        WebhookEvent::parse_signature_header("t=,v1=abc", PAYLOAD),
+        Err(WebhookError::MissingSignature)
+    );
+    assert_eq!(
+        WebhookEvent::parse_signature_header("t=-,v1=abc", PAYLOAD),
+        Err(WebhookError::MissingSignature)
+    );
+    assert_eq!(
+        WebhookEvent::parse_signature_header("t=+,v1=abc", PAYLOAD),
+        Err(WebhookError::MissingSignature)
+    );
+    assert_eq!(
+        WebhookEvent::parse_signature_header("t=-9223372036854775809,v1=abc", PAYLOAD),
+        Err(WebhookError::MissingSignature)
+    );
+    assert_eq!(
+        WebhookEvent::parse_signature_header("t=9223372036854775808,v1=abc", PAYLOAD),
+        Err(WebhookError::MissingSignature)
+    );
+    assert_eq!(
+        WebhookEvent::parse_signature_header("t=99999999999999999999999,v1=abc", PAYLOAD),
+        Err(WebhookError::MissingSignature)
+    );
+}
+
+#[test]
+fn secret_from_env_handles_missing_empty_and_present_values() {
+    unsafe {
+        remove_var("STRIPE_WEBHOOK_SECRET");
+    }
+    assert_eq!(
+        WebhookEvent::secret_from_env(),
+        Err(WebhookError::EmptySecret)
+    );
+    unsafe {
+        set_var("STRIPE_WEBHOOK_SECRET", "");
+    }
+    assert_eq!(
+        WebhookEvent::secret_from_env(),
+        Err(WebhookError::EmptySecret)
+    );
+    unsafe {
+        set_var("STRIPE_WEBHOOK_SECRET", "whsec_env_test");
+    }
+    assert_eq!(
+        WebhookEvent::secret_from_env(),
+        Ok(String::from("whsec_env_test"))
+    );
+    unsafe {
+        remove_var("STRIPE_WEBHOOK_SECRET");
+    }
+}

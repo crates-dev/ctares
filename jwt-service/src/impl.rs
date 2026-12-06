@@ -277,23 +277,6 @@ impl<'de> Visitor<'de> for BorrowedStrVisitor {
     {
         Ok(BorrowedStr(Cow::Owned(String::from(v))))
     }
-
-    /// Takes ownership of an already-allocated string.
-    ///
-    /// # Arguments
-    ///
-    /// - `String` - Owned string.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, E>` - Owned string wrapper.
-    #[inline(always)]
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Ok(BorrowedStr(Cow::Owned(v)))
-    }
 }
 
 /// Zero-copy `Deserialize` implementation for `BorrowedStr`.
@@ -462,10 +445,17 @@ impl JwtTlsScratch {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
-            hmac_key: Vec::new(),
+            hmac_key_inline: [0u8; INLINE_HMAC_KEY_CAP],
+            hmac_key_len: 0,
+            hmac_key_heap: Vec::new(),
             hmac_ready: false,
             inner_state: [0u32; 8],
             outer_state: [0u32; 8],
+            last_exp: 0,
+            last_now: 0,
+            ts_tail_ready: false,
+            ts_tail_buf: [0u8; JSON_TS_TAIL_BUF_LEN],
+            ts_tail_len: 0,
             json_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
             payload_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
         }
@@ -511,7 +501,153 @@ impl JwtTlsScratch {
         &self.payload_buf
     }
 
-    /// Ensures the cached HS256 midstates match `key_bytes` and computes the 32-byte tag.
+    /// Recomputes and caches HS256 midstates on the cold cache-miss path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Secret key bytes.
+    #[cold]
+    #[inline(never)]
+    fn set_hmac_key_slow(&mut self, key_bytes: &[u8]) {
+        let Self {
+            hmac_key_inline,
+            hmac_key_len,
+            hmac_key_heap,
+            hmac_ready,
+            inner_state,
+            outer_state,
+            ..
+        } = self;
+        let (inner, outer): ([u32; 8], [u32; 8]) = hmac_sha256_midstate(key_bytes);
+        let len: usize = key_bytes.len();
+        if len <= INLINE_HMAC_KEY_CAP {
+            hmac_key_inline[..len].copy_from_slice(key_bytes);
+            hmac_key_heap.clear();
+        } else {
+            hmac_key_heap.clear();
+            hmac_key_heap.extend_from_slice(key_bytes);
+        }
+        *hmac_key_len = len;
+        *inner_state = inner;
+        *outer_state = outer;
+        *hmac_ready = true;
+    }
+
+    /// Formats a `usize` as ASCII decimal digits directly into a stack slice and returns bytes written.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination slice with at least 20 writable bytes.
+    /// - `usize` - Non-negative integer to format.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of ASCII digit bytes written.
+    #[inline(always)]
+    fn write_usize_ascii_buf(dst: &mut [u8], mut value: usize) -> usize {
+        let mut digits: [u8; 20] = [0u8; 20];
+        let mut pos: usize = 20;
+        while value >= 100 {
+            let pair_idx: usize = (value % 100) * 2;
+            value /= 100;
+            pos -= 2;
+            digits[pos] = DIGIT_PAIRS[pair_idx];
+            digits[pos + 1] = DIGIT_PAIRS[pair_idx + 1];
+        }
+        if value >= 10 {
+            let pair_idx: usize = value * 2;
+            pos -= 2;
+            digits[pos] = DIGIT_PAIRS[pair_idx];
+            digits[pos + 1] = DIGIT_PAIRS[pair_idx + 1];
+        } else {
+            pos -= 1;
+            digits[pos] = ASCII_DIGIT_ZERO + (value as u8);
+        }
+        let len: usize = 20 - pos;
+        dst[..len].copy_from_slice(&digits[pos..]);
+        len
+    }
+
+    /// Reformats the cached `","exp":<exp>,"iat":<now>,"nbf":<now>}` JSON tail on the cold path.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Expiration Unix timestamp.
+    /// - `usize` - Issued-at and not-before Unix timestamp.
+    #[cold]
+    #[inline(never)]
+    fn set_ts_tail_slow(&mut self, exp: usize, now: usize) {
+        let Self {
+            last_exp,
+            last_now,
+            ts_tail_ready,
+            ts_tail_buf,
+            ts_tail_len,
+            ..
+        } = self;
+        let mut off: usize = 0;
+        ts_tail_buf[off..off + JSON_EXP_PREFIX.len()].copy_from_slice(JSON_EXP_PREFIX);
+        off += JSON_EXP_PREFIX.len();
+        off += Self::write_usize_ascii_buf(&mut ts_tail_buf[off..], exp);
+        ts_tail_buf[off..off + JSON_IAT_PREFIX.len()].copy_from_slice(JSON_IAT_PREFIX);
+        off += JSON_IAT_PREFIX.len();
+        let now_start: usize = off;
+        let now_len: usize = Self::write_usize_ascii_buf(&mut ts_tail_buf[off..], now);
+        off += now_len;
+        ts_tail_buf[off..off + JSON_NBF_PREFIX.len()].copy_from_slice(JSON_NBF_PREFIX);
+        off += JSON_NBF_PREFIX.len();
+        ts_tail_buf.copy_within(now_start..now_start + now_len, off);
+        off += now_len;
+        ts_tail_buf[off] = JSON_CLOSE_BRACE;
+        off += 1;
+        *last_exp = exp;
+        *last_now = now;
+        *ts_tail_len = off;
+        *ts_tail_ready = true;
+    }
+
+    /// Ensures the cached HS256 midstates match `key_bytes` and returns `(inner_state, outer_state)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Secret key bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `(&[u32; 8], &[u32; 8])` - Cached inner and outer midstates.
+    #[inline(always)]
+    fn get_or_init_hmac_states(&mut self, key_bytes: &[u8]) -> (&[u32; 8], &[u32; 8]) {
+        let len: usize = key_bytes.len();
+        let hit: bool = {
+            let Self {
+                hmac_key_inline,
+                hmac_key_len,
+                hmac_key_heap,
+                hmac_ready,
+                ..
+            } = self;
+            if *hmac_ready && *hmac_key_len == len {
+                if len <= INLINE_HMAC_KEY_CAP {
+                    bytes_eq_inline(&hmac_key_inline[..len], key_bytes)
+                } else {
+                    hmac_key_heap.as_slice() == key_bytes
+                }
+            } else {
+                false
+            }
+        };
+        if !hit {
+            self.set_hmac_key_slow(key_bytes);
+        }
+        let Self {
+            inner_state,
+            outer_state,
+            ..
+        } = self;
+        (inner_state, outer_state)
+    }
+
+    /// Computes the canonical 43-byte Base64URL HS256 signature for `message`.
     ///
     /// # Arguments
     ///
@@ -520,50 +656,79 @@ impl JwtTlsScratch {
     ///
     /// # Returns
     ///
-    /// - `[u8; SHA256_DIGEST_LEN]` - Computed 32-byte HMAC-SHA256 digest.
+    /// - `[u8; HS256_SIGNATURE_B64_LEN]` - Canonical 43-byte Base64URL signature.
     #[inline(always)]
-    fn sign_hs256_bytes(&mut self, key_bytes: &[u8], message: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
-        let Self {
-            hmac_key,
-            hmac_ready,
-            inner_state,
-            outer_state,
-            ..
-        } = self;
-        if !*hmac_ready || hmac_key.as_slice() != key_bytes {
-            let (inner, outer): ([u32; 8], [u32; 8]) = hmac_sha256_midstate(key_bytes);
-            hmac_key.clear();
-            hmac_key.extend_from_slice(key_bytes);
-            *inner_state = inner;
-            *outer_state = outer;
-            *hmac_ready = true;
-        }
-        hmac_sha256_from_midstate(inner_state, outer_state, message)
+    fn sign_hs256_b64(
+        &mut self,
+        key_bytes: &[u8],
+        message: &[u8],
+    ) -> [u8; HS256_SIGNATURE_B64_LEN] {
+        let (inner, outer): (&[u32; 8], &[u32; 8]) = self.get_or_init_hmac_states(key_bytes);
+        hmac_sha256_b64_from_midstate(inner, outer, message)
     }
 
-    /// Verifies `message` against a stack-decoded 32-byte `expected_sig` using cached HS256 midstates.
+    /// Verifies `message` against candidate 43-byte Base64URL `sig_b64` using cached HS256 midstates.
+    ///
+    /// Returns `Ok(true)` when verified, `Ok(false)` when `sig_b64` is malformed Base64URL so caller
+    /// falls back to `jsonwebtoken::decode`, or `Err(InvalidSignature)` on valid Base64URL mismatch.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Secret key bytes.
     /// - `&[u8]` - Signed input (`header_b64.payload_b64`).
-    /// - `&[u8; SHA256_DIGEST_LEN]` - Decoded candidate signature bytes.
+    /// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature bytes.
     ///
     /// # Returns
     ///
-    /// - `Result<(), JwtValidationError>` - Ok on matching signature or `InvalidSignature`.
+    /// - `Result<bool, JwtValidationError>` - Verification result.
     #[inline(always)]
-    fn verify_hs256(
+    fn verify_hs256_b64(
         &mut self,
         key_bytes: &[u8],
         message: &[u8],
-        expected_sig: &[u8; SHA256_DIGEST_LEN],
-    ) -> Result<(), JwtValidationError> {
-        let computed: [u8; SHA256_DIGEST_LEN] = self.sign_hs256_bytes(key_bytes, message);
-        if constant_time_eq_32(&computed, expected_sig) {
-            Ok(())
-        } else {
-            Err(JwtValidationError::InvalidSignature)
+        sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
+    ) -> Result<bool, JwtValidationError> {
+        let computed: [u8; HS256_SIGNATURE_B64_LEN] = self.sign_hs256_b64(key_bytes, message);
+        if constant_time_eq_43(&computed, sig_b64) {
+            return Ok(true);
+        }
+        if !is_valid_b64url_sig_43(sig_b64) {
+            return Ok(false);
+        }
+        Err(JwtValidationError::InvalidSignature)
+    }
+
+    /// Encodes raw JSON `payload_json` into a signed HS256 JWT string.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Serialized JSON claims bytes.
+    /// - `&EncodingKey` - HMAC encoding key.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Complete `header.payload.signature` JWT string.
+    #[inline(always)]
+    fn finalize_hs256_slice(&mut self, payload_json: &[u8], key: &EncodingKey) -> String {
+        let payload_b64_len: usize = Self::b64url_encoded_len(payload_json.len());
+        let signed_len: usize = HS256_HEADER_PREFIX.len() + payload_b64_len;
+        let total_len: usize = signed_len + 1 + HS256_SIGNATURE_B64_LEN;
+        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        let dst: *mut u8 = out.as_mut_ptr();
+        // SAFETY: `out` has capacity `total_len`; all writes stay strictly within `0..total_len`.
+        unsafe {
+            copy_nonoverlapping(HS256_HEADER_PREFIX.as_ptr(), dst, HS256_HEADER_PREFIX.len());
+            b64url_encode_raw(payload_json, dst.add(HS256_HEADER_PREFIX.len()));
+            out.set_len(signed_len);
+            let sig_b64: [u8; HS256_SIGNATURE_B64_LEN] = self.sign_hs256_b64(key.as_bytes(), &out);
+            *dst.add(signed_len) = JWT_DOT_BYTE;
+            copy_nonoverlapping(
+                sig_b64.as_ptr(),
+                dst.add(signed_len + 1),
+                HS256_SIGNATURE_B64_LEN,
+            );
+            out.set_len(total_len);
+            String::from_utf8_unchecked(out)
         }
     }
 
@@ -575,76 +740,184 @@ impl JwtTlsScratch {
     ///
     /// # Returns
     ///
-    /// - `Result<String, String>` - Complete `header.payload.signature` JWT string.
-    fn finalize_hs256_token(&mut self, key: &EncodingKey) -> Result<String, String> {
+    /// - `String` - Complete `header.payload.signature` JWT string.
+    #[inline(always)]
+    fn finalize_hs256_token(&mut self, key: &EncodingKey) -> String {
         let json_len: usize = self.get_json_buf().len();
         let payload_b64_len: usize = Self::b64url_encoded_len(json_len);
-        let total_len: usize =
-            HS256_HEADER_PREFIX.len() + payload_b64_len + 1 + HS256_SIGNATURE_B64_LEN;
+        let signed_len: usize = HS256_HEADER_PREFIX.len() + payload_b64_len;
+        let total_len: usize = signed_len + 1 + HS256_SIGNATURE_B64_LEN;
         let mut out: Vec<u8> = Vec::with_capacity(total_len);
-        out.extend_from_slice(HS256_HEADER_PREFIX.as_bytes());
-        Self::b64url_encode_into(self.get_json_buf(), &mut out);
-        let sig_bytes: [u8; SHA256_DIGEST_LEN] = self.sign_hs256_bytes(key.as_bytes(), &out);
-        out.push(JWT_DOT_BYTE);
-        Self::b64url_encode_into(&sig_bytes, &mut out);
+        let dst: *mut u8 = out.as_mut_ptr();
+        // SAFETY: `out` has capacity `total_len`; all writes stay strictly within `0..total_len`.
+        unsafe {
+            copy_nonoverlapping(HS256_HEADER_PREFIX.as_ptr(), dst, HS256_HEADER_PREFIX.len());
+            b64url_encode_raw(self.get_json_buf(), dst.add(HS256_HEADER_PREFIX.len()));
+            out.set_len(signed_len);
+            let sig_b64: [u8; HS256_SIGNATURE_B64_LEN] = self.sign_hs256_b64(key.as_bytes(), &out);
+            *dst.add(signed_len) = JWT_DOT_BYTE;
+            copy_nonoverlapping(
+                sig_b64.as_ptr(),
+                dst.add(signed_len + 1),
+                HS256_SIGNATURE_B64_LEN,
+            );
+            out.set_len(total_len);
+        }
         if self.get_json_buf().capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
             let buf: &mut Vec<u8> = self.get_mut_json_buf();
             buf.clear();
             buf.shrink_to(INITIAL_SCRATCH_CAPACITY);
         }
-        Ok(unsafe { String::from_utf8_unchecked(out) })
+        // SAFETY: Header prefix, Base64URL payload, dot, and Base64URL signature are pure ASCII.
+        unsafe { String::from_utf8_unchecked(out) }
     }
 
-    /// Encodes standard claims into `json_buf` without intermediate String allocations and signs.
+    /// Appends `bytes` as JSON-escaped string contents into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination JSON byte buffer.
+    /// - `&[u8]` - Raw UTF-8 string bytes.
+    fn push_json_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+        let mut chunk_start: usize = 0;
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        while idx < len {
+            let b: u8 = bytes[idx];
+            if b == JSON_QUOTE || b == JSON_BACKSLASH {
+                out.extend_from_slice(&bytes[chunk_start..idx]);
+                out.push(JSON_BACKSLASH);
+                out.push(b);
+                chunk_start = idx + 1;
+            } else if b < JSON_CONTROL_LIMIT {
+                out.extend_from_slice(&bytes[chunk_start..idx]);
+                out.extend_from_slice(JSON_UNICODE_ESCAPE_PREFIX);
+                out.push(HEX_LOWER[(b >> 4) as usize]);
+                out.push(HEX_LOWER[(b & 0x0f) as usize]);
+                chunk_start = idx + 1;
+            }
+            idx += 1;
+        }
+        out.extend_from_slice(&bytes[chunk_start..len]);
+    }
+
+    /// Encodes standard claims on the cold fallback path (long payloads or strings needing JSON escaping).
     ///
     /// # Arguments
     ///
     /// - `&str` - Subject claim.
     /// - `&str` - Issuer claim.
     /// - `usize` - Expiration timestamp.
-    /// - `usize` - Issued-at timestamp.
-    /// - `usize` - Not-before timestamp.
+    /// - `usize` - Issued-at and not-before timestamp.
     /// - `&EncodingKey` - HMAC encoding key.
     ///
     /// # Returns
     ///
-    /// - `Result<String, String>` - Encoded JWT string.
+    /// - `String` - Encoded JWT string.
+    #[cold]
+    #[inline(never)]
+    fn encode_standard_hs256_slow(
+        &mut self,
+        sub: &str,
+        iss: &str,
+        exp: usize,
+        now: usize,
+        key: &EncodingKey,
+    ) -> String {
+        let sub_bytes: &[u8] = sub.as_bytes();
+        let iss_bytes: &[u8] = iss.as_bytes();
+        let buf: &mut Vec<u8> = self.get_mut_json_buf();
+        buf.clear();
+        buf.reserve(sub_bytes.len() + iss_bytes.len() + 96);
+        buf.extend_from_slice(JSON_SUB_PREFIX);
+        Self::push_json_escaped(buf, sub_bytes);
+        buf.extend_from_slice(JSON_ISS_PREFIX);
+        Self::push_json_escaped(buf, iss_bytes);
+        buf.extend_from_slice(JSON_EXP_PREFIX);
+        Self::push_usize_ascii(buf, exp);
+        buf.extend_from_slice(JSON_IAT_PREFIX);
+        Self::push_usize_ascii(buf, now);
+        buf.extend_from_slice(JSON_NBF_PREFIX);
+        Self::push_usize_ascii(buf, now);
+        buf.push(JSON_CLOSE_BRACE);
+        self.finalize_hs256_token(key)
+    }
+
+    /// Encodes standard claims without intermediate String allocations and signs with HS256.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Subject claim.
+    /// - `&str` - Issuer claim.
+    /// - `usize` - Expiration timestamp.
+    /// - `usize` - Issued-at and not-before timestamp.
+    /// - `&EncodingKey` - HMAC encoding key.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Encoded JWT string.
+    #[inline(always)]
     pub(crate) fn encode_standard_hs256(
         &mut self,
         sub: &str,
         iss: &str,
         exp: usize,
-        iat: usize,
-        nbf: usize,
+        now: usize,
         key: &EncodingKey,
-    ) -> Result<String, String> {
-        let buf: &mut Vec<u8> = self.get_mut_json_buf();
-        buf.clear();
-        if !Self::needs_json_escape(sub.as_bytes()) && !Self::needs_json_escape(iss.as_bytes()) {
-            buf.reserve(sub.len() + iss.len() + 96);
-            buf.extend_from_slice(JSON_SUB_PREFIX);
-            buf.extend_from_slice(sub.as_bytes());
-            buf.extend_from_slice(JSON_ISS_PREFIX);
-            buf.extend_from_slice(iss.as_bytes());
-            buf.extend_from_slice(JSON_EXP_PREFIX);
-            Self::push_usize_ascii(buf, exp);
-            buf.extend_from_slice(JSON_IAT_PREFIX);
-            Self::push_usize_ascii(buf, iat);
-            buf.extend_from_slice(JSON_NBF_PREFIX);
-            Self::push_usize_ascii(buf, nbf);
-            buf.push(JSON_CLOSE_BRACE);
-        } else {
-            let claims: BorrowedStandardClaims<'_> = BorrowedStandardClaims {
-                sub,
-                iss,
-                exp,
-                iat,
-                nbf,
+    ) -> String {
+        let sub_bytes: &[u8] = sub.as_bytes();
+        let iss_bytes: &[u8] = iss.as_bytes();
+        if JSON_SUB_PREFIX.len()
+            + sub_bytes.len()
+            + JSON_ISS_PREFIX.len()
+            + iss_bytes.len()
+            + JSON_TS_TAIL_BUF_LEN
+            <= STACK_JSON_BUF_LEN
+            && !Self::needs_json_escape(sub_bytes)
+            && !Self::needs_json_escape(iss_bytes)
+        {
+            let tail_hit: bool = {
+                let Self {
+                    last_exp,
+                    last_now,
+                    ts_tail_ready,
+                    ..
+                } = self;
+                *ts_tail_ready && ((*last_exp ^ exp) | (*last_now ^ now)) == 0
             };
-            serde_json::to_writer(buf, &claims)
-                .map_err(|error: serde_json::Error| error.to_string())?;
+            if !tail_hit {
+                self.set_ts_tail_slow(exp, now);
+            }
+            let tail_len: usize = {
+                let Self { ts_tail_len, .. } = self;
+                *ts_tail_len
+            };
+            let mut stack_json: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+            let base_ptr: *mut u8 = stack_json.as_mut_ptr().cast::<u8>();
+            let mut off: usize = 0;
+            // SAFETY: Total written length is bounded by `STACK_JSON_BUF_LEN` and every byte in `0..off` is initialized.
+            let payload_slice: &[u8] = unsafe {
+                let Self { ts_tail_buf, .. } = self;
+                copy_nonoverlapping(JSON_SUB_PREFIX.as_ptr(), base_ptr, JSON_SUB_PREFIX.len());
+                off += JSON_SUB_PREFIX.len();
+                copy_short_bytes(sub_bytes.as_ptr(), base_ptr.add(off), sub_bytes.len());
+                off += sub_bytes.len();
+                copy_nonoverlapping(
+                    JSON_ISS_PREFIX.as_ptr(),
+                    base_ptr.add(off),
+                    JSON_ISS_PREFIX.len(),
+                );
+                off += JSON_ISS_PREFIX.len();
+                copy_short_bytes(iss_bytes.as_ptr(), base_ptr.add(off), iss_bytes.len());
+                off += iss_bytes.len();
+                copy_short_bytes(ts_tail_buf.as_ptr(), base_ptr.add(off), tail_len);
+                off += tail_len;
+                slice::from_raw_parts(base_ptr, off)
+            };
+            return self.finalize_hs256_slice(payload_slice, key);
         }
-        self.finalize_hs256_token(key)
+        self.encode_standard_hs256_slow(sub, iss, exp, now, key)
     }
 
     /// Encodes arbitrary serializable claims into `json_buf` and signs with HS256.
@@ -668,7 +941,44 @@ impl JwtTlsScratch {
         let buf: &mut Vec<u8> = self.get_mut_json_buf();
         buf.clear();
         serde_json::to_writer(buf, claims).map_err(|error: serde_json::Error| error.to_string())?;
-        self.finalize_hs256_token(key)
+        Ok(self.finalize_hs256_token(key))
+    }
+
+    /// Verifies an HS256 token signature and returns its Base64URL payload slice when eligible.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a [u8]` - Raw JWT token bytes.
+    /// - `&DecodingKey` - Decoding key.
+    /// - `&Validation` - Validation rules.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<&'a [u8]>, JwtValidationError>` - Verified payload Base64URL slice, `None` for fallback, or error.
+    #[inline]
+    pub(crate) fn verify_hs256_token<'a>(
+        &mut self,
+        token: &'a [u8],
+        key: &DecodingKey,
+        validation: &Validation,
+    ) -> Result<Option<&'a [u8]>, JwtValidationError> {
+        let DecodingKeyKind::SecretOrDer(secret) = key.kind() else {
+            return Ok(None);
+        };
+        if key.family() != AlgorithmFamily::Hmac {
+            return Ok(None);
+        }
+        let key_bytes: &[u8] = secret.as_slice();
+        if !Self::validation_supports_hs256_fast(validation) {
+            return Ok(None);
+        }
+        let Some((dot1, dot2, sig_b64)) = Self::split_hs256_parts(token) else {
+            return Ok(None);
+        };
+        if !self.verify_hs256_b64(key_bytes, &token[..dot2], sig_b64)? {
+            return Ok(None);
+        }
+        Ok(Some(&token[dot1 + 1..dot2]))
     }
 
     /// Verifies an HS256 token with the standard header and decodes its payload into `payload_buf`.
@@ -685,31 +995,16 @@ impl JwtTlsScratch {
     /// # Returns
     ///
     /// - `Result<bool, JwtValidationError>` - Fast-path status or validation error.
+    #[inline]
     pub(crate) fn verify_and_decode_payload(
         &mut self,
         token: &[u8],
         key: &DecodingKey,
         validation: &Validation,
     ) -> Result<bool, JwtValidationError> {
-        if key.family() != AlgorithmFamily::Hmac {
-            return Ok(false);
-        }
-        let key_bytes: &[u8] = match key.kind() {
-            DecodingKeyKind::SecretOrDer(secret) => secret.as_slice(),
-            DecodingKeyKind::RsaModulusExponent { .. } => return Ok(false),
-        };
-        if !Self::validation_supports_hs256_fast(validation) {
-            return Ok(false);
-        }
-        let Some((dot1, dot2)) = Self::split_hs256_parts(token) else {
+        let Some(payload_b64) = self.verify_hs256_token(token, key, validation)? else {
             return Ok(false);
         };
-        let sig_b64: &[u8] = &token[dot2 + 1..];
-        let Some(sig_bytes) = b64url_decode_sig_32(sig_b64) else {
-            return Ok(false);
-        };
-        self.verify_hs256(key_bytes, &token[..dot2], &sig_bytes)?;
-        let payload_b64: &[u8] = &token[dot1 + 1..dot2];
         let payload_buf: &mut Vec<u8> = self.get_mut_payload_buf();
         payload_buf.clear();
         Ok(Self::b64url_decode_into(payload_b64, payload_buf))
@@ -723,6 +1018,46 @@ impl JwtTlsScratch {
             buf.clear();
             buf.shrink_to(INITIAL_SCRATCH_CAPACITY);
         }
+    }
+
+    /// Checks multi-algorithm and multi-required-claim validation configurations on the cold path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Validation` - Validation configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when HS256 fast path applies.
+    #[cold]
+    #[inline(never)]
+    fn validation_supports_hs256_slow(validation: &Validation) -> bool {
+        if validation.algorithms.len() > 1 {
+            let mut has_hs256: bool = false;
+            for alg in &validation.algorithms {
+                if alg.family() != AlgorithmFamily::Hmac {
+                    return false;
+                }
+                if *alg == Algorithm::HS256 {
+                    has_hs256 = true;
+                }
+            }
+            if !has_hs256 {
+                return false;
+            }
+        }
+        for req in &validation.required_spec_claims {
+            let req_str: &str = req.as_str();
+            if req_str != CLAIM_EXP
+                && req_str != CLAIM_SUB
+                && req_str != CLAIM_ISS
+                && req_str != CLAIM_IAT
+                && req_str != CLAIM_NBF
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Checks whether `validation` can be evaluated cleanly on the HS256 fast path.
@@ -742,30 +1077,25 @@ impl JwtTlsScratch {
         {
             return false;
         }
-        let mut has_hs256: bool = false;
-        for alg in &validation.algorithms {
-            if alg.family() != AlgorithmFamily::Hmac {
+        if validation.algorithms.len() == 1 {
+            if validation.algorithms[0] != Algorithm::HS256 {
                 return false;
             }
-            if *alg == Algorithm::HS256 {
-                has_hs256 = true;
+            if validation.required_spec_claims.len() <= 1 {
+                return match validation.required_spec_claims.iter().next() {
+                    None => true,
+                    Some(req) => {
+                        let req_str: &str = req.as_str();
+                        req_str == CLAIM_EXP
+                            || req_str == CLAIM_SUB
+                            || req_str == CLAIM_ISS
+                            || req_str == CLAIM_IAT
+                            || req_str == CLAIM_NBF
+                    }
+                };
             }
         }
-        if !has_hs256 {
-            return false;
-        }
-        for req in &validation.required_spec_claims {
-            let req_str: &str = req.as_str();
-            if req_str != CLAIM_EXP
-                && req_str != CLAIM_SUB
-                && req_str != CLAIM_ISS
-                && req_str != CLAIM_IAT
-                && req_str != CLAIM_NBF
-            {
-                return false;
-            }
-        }
-        true
+        Self::validation_supports_hs256_slow(validation)
     }
 
     /// Checks whether `validation` requires `nbf` or enables `nbf` checking.
@@ -779,9 +1109,17 @@ impl JwtTlsScratch {
     /// - `bool` - `true` if `nbf` must be inspected.
     #[inline(always)]
     pub(crate) fn validation_needs_nbf(validation: &Validation) -> bool {
-        validation.validate_nbf
-            || (!validation.required_spec_claims.is_empty()
-                && validation.required_spec_claims.contains(CLAIM_NBF))
+        if validation.validate_nbf {
+            return true;
+        }
+        let req_len: usize = validation.required_spec_claims.len();
+        if req_len <= 1 {
+            return match validation.required_spec_claims.iter().next() {
+                Some(s) => s == CLAIM_NBF,
+                None => false,
+            };
+        }
+        validation.required_spec_claims.contains(CLAIM_NBF)
     }
 
     /// Validates the canonical HS256 header prefix and locates the two `.` delimiters.
@@ -792,23 +1130,26 @@ impl JwtTlsScratch {
     ///
     /// # Returns
     ///
-    /// - `Option<(usize, usize)>` - Indices of the first and second `.` bytes for HS256 tokens.
+    /// - `Option<(usize, usize, &[u8; HS256_SIGNATURE_B64_LEN])>` - Indices of the two `.` bytes and the 43-byte signature slice.
     #[inline(always)]
-    pub(crate) fn split_hs256_parts(bytes: &[u8]) -> Option<(usize, usize)> {
+    pub(crate) fn split_hs256_parts(
+        bytes: &[u8],
+    ) -> Option<(usize, usize, &[u8; HS256_SIGNATURE_B64_LEN])> {
         let prefix: &[u8] = HS256_HEADER_PREFIX.as_bytes();
         let dot1: usize = HS256_HEADER_B64.len();
-        let min_len: usize = prefix.len() + 1 + HS256_SIGNATURE_B64_LEN;
-        if bytes.len() < min_len || !bytes.starts_with(prefix) {
+        let (head, sig_b64): (&[u8], &[u8; HS256_SIGNATURE_B64_LEN]) =
+            bytes.split_last_chunk::<HS256_SIGNATURE_B64_LEN>()?;
+        if head.len() <= prefix.len() || !head.starts_with(prefix) {
             return None;
         }
-        let dot2: usize = bytes.len() - HS256_SIGNATURE_B64_LEN - 1;
-        if bytes[dot2] != JWT_DOT_BYTE {
+        let dot2: usize = head.len() - 1;
+        if head[dot2] != JWT_DOT_BYTE {
             return None;
         }
-        if bytes[dot1 + 1..dot2].contains(&JWT_DOT_BYTE) {
+        if contains_byte_fast(&head[dot1 + 1..dot2], JWT_DOT_BYTE) {
             return None;
         }
-        Some((dot1, dot2))
+        Some((dot1, dot2, sig_b64))
     }
 
     /// Returns whether `bytes` contains `"aud"` or any JSON escape sequence that could hide `"aud"`.
@@ -844,6 +1185,22 @@ impl JwtTlsScratch {
         false
     }
 
+    /// Checks multi-issuer membership on the cold path to keep SipHash out of the hot verifier.
+    ///
+    /// # Arguments
+    ///
+    /// - `&HashSet<String>` - Allowed issuer set.
+    /// - `&str` - Candidate token issuer.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff `iss` is present in `set`.
+    #[cold]
+    #[inline(never)]
+    fn iss_set_contains_slow(set: &HashSet<String>, iss: &str) -> bool {
+        set.contains(iss)
+    }
+
     /// Validates standard claims against `validation` using `jsonwebtoken` semantics.
     ///
     /// # Arguments
@@ -871,13 +1228,7 @@ impl JwtTlsScratch {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            if exp_u64 < validation.reject_tokens_expiring_in_less_than {
-                return Err(JwtValidationError::Other(String::new()));
-            }
-            if validation.validate_exp
-                && exp_u64 - validation.reject_tokens_expiring_in_less_than
-                    < now.saturating_sub(validation.leeway)
-            {
+            if validation.validate_exp && exp_u64 < now.saturating_sub(validation.leeway) {
                 return Err(JwtValidationError::Expired);
             }
             if let Some(nbf_val) = nbf
@@ -892,10 +1243,18 @@ impl JwtTlsScratch {
         {
             return Err(JwtValidationError::InvalidSubject);
         }
-        if let Some(correct_iss) = validation.iss.as_ref()
-            && !correct_iss.contains(iss)
-        {
-            return Err(JwtValidationError::InvalidIssuer);
+        if let Some(correct_iss) = validation.iss.as_ref() {
+            let ok: bool = if correct_iss.len() <= 1 {
+                match correct_iss.iter().next() {
+                    Some(s) => s == iss,
+                    None => false,
+                }
+            } else {
+                Self::iss_set_contains_slow(correct_iss, iss)
+            };
+            if !ok {
+                return Err(JwtValidationError::InvalidIssuer);
+            }
         }
         Ok(())
     }
@@ -968,50 +1327,6 @@ impl JwtTlsScratch {
         full_groups * 4 + if rem == 0 { 0 } else { rem + 1 }
     }
 
-    /// Encodes `input` using unpadded base64url directly into `out`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - Input bytes.
-    /// - `&mut Vec<u8>` - Destination buffer with sufficient capacity.
-    #[inline(always)]
-    pub(crate) fn b64url_encode_into(input: &[u8], out: &mut Vec<u8>) {
-        let add_len: usize = Self::b64url_encoded_len(input.len());
-        out.reserve(add_len);
-        let base: usize = out.len();
-        let mut dst: *mut u8 = unsafe { out.as_mut_ptr().add(base) };
-        let (chunks, rem): (&[[u8; 3]], &[u8]) = input.as_chunks::<3>();
-        for chunk in chunks {
-            let n: usize =
-                ((chunk[0] as usize) << 16) | ((chunk[1] as usize) << 8) | (chunk[2] as usize);
-            unsafe {
-                *dst = B64URL_ENCODE_TABLE[(n >> 18) & 0x3F];
-                *dst.add(1) = B64URL_ENCODE_TABLE[(n >> 12) & 0x3F];
-                *dst.add(2) = B64URL_ENCODE_TABLE[(n >> 6) & 0x3F];
-                *dst.add(3) = B64URL_ENCODE_TABLE[n & 0x3F];
-                dst = dst.add(4);
-            }
-        }
-        if rem.len() == 1 {
-            let b0: usize = rem[0] as usize;
-            unsafe {
-                *dst = B64URL_ENCODE_TABLE[b0 >> 2];
-                *dst.add(1) = B64URL_ENCODE_TABLE[(b0 & 0x03) << 4];
-            }
-        } else if rem.len() == 2 {
-            let b0: usize = rem[0] as usize;
-            let b1: usize = rem[1] as usize;
-            unsafe {
-                *dst = B64URL_ENCODE_TABLE[b0 >> 2];
-                *dst.add(1) = B64URL_ENCODE_TABLE[((b0 & 0x03) << 4) | (b1 >> 4)];
-                *dst.add(2) = B64URL_ENCODE_TABLE[(b1 & 0x0F) << 2];
-            }
-        }
-        unsafe {
-            out.set_len(base + add_len);
-        }
-    }
-
     /// Decodes unpadded base64url `input` into `out`, returning `false` on malformed input.
     ///
     /// # Arguments
@@ -1029,56 +1344,18 @@ impl JwtTlsScratch {
         if rem == 1 {
             return false;
         }
-        let full_groups: usize = len >> 2;
-        let decoded_len: usize = full_groups * 3 + if rem == 0 { 0 } else { rem - 1 };
+        let decoded_len: usize = (len >> 2) * 3 + if rem == 0 { 0 } else { rem - 1 };
         out.reserve(decoded_len);
         let base: usize = out.len();
-        let mut dst: *mut u8 = unsafe { out.as_mut_ptr().add(base) };
-        let mut bad: u8 = 0;
-        let (chunks, tail): (&[[u8; 4]], &[u8]) = input.as_chunks::<4>();
-        for chunk in chunks {
-            let c0: u8 = B64URL_DECODE_TABLE[chunk[0] as usize];
-            let c1: u8 = B64URL_DECODE_TABLE[chunk[1] as usize];
-            let c2: u8 = B64URL_DECODE_TABLE[chunk[2] as usize];
-            let c3: u8 = B64URL_DECODE_TABLE[chunk[3] as usize];
-            bad |= c0 | c1;
-            bad |= c2 | c3;
-            unsafe {
-                *dst = (c0 << 2) | (c1 >> 4);
-                *dst.add(1) = (c1 << 4) | (c2 >> 2);
-                *dst.add(2) = (c2 << 6) | c3;
-                dst = dst.add(3);
-            }
-        }
-        if rem == 2 {
-            let c0: u8 = B64URL_DECODE_TABLE[tail[0] as usize];
-            let c1: u8 = B64URL_DECODE_TABLE[tail[1] as usize];
-            bad |= c0 | c1;
-            if (c1 & 0x0F) != 0 {
-                return false;
-            }
-            unsafe {
-                *dst = (c0 << 2) | (c1 >> 4);
-            }
-        } else if rem == 3 {
-            let c0: u8 = B64URL_DECODE_TABLE[tail[0] as usize];
-            let c1: u8 = B64URL_DECODE_TABLE[tail[1] as usize];
-            let c2: u8 = B64URL_DECODE_TABLE[tail[2] as usize];
-            bad |= c0 | c1;
-            bad |= c2;
-            if (c2 & 0x03) != 0 {
-                return false;
-            }
-            unsafe {
-                *dst = (c0 << 2) | (c1 >> 4);
-                *dst.add(1) = (c1 << 4) | (c2 >> 2);
-            }
-        }
-        if (bad & 0x80) != 0 {
+        // SAFETY: `out` has reserved at least `decoded_len` spare bytes past `base`.
+        let written: Option<usize> =
+            unsafe { b64url_decode_raw(input, out.as_mut_ptr().add(base)) };
+        let Some(actual) = written else {
             return false;
-        }
+        };
+        // SAFETY: `b64url_decode_raw` initialized exactly `actual` bytes at `base..base + actual`.
         unsafe {
-            out.set_len(base + decoded_len);
+            out.set_len(base + actual);
         }
         true
     }
@@ -1086,6 +1363,39 @@ impl JwtTlsScratch {
 
 /// Implementation block for JwtService core functionality.
 impl JwtService {
+    /// Fallback token signer for non-HMAC encoding keys.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Subject claim.
+    /// - `&str` - Issuer claim.
+    /// - `usize` - Expiration timestamp.
+    /// - `usize` - Issued-at and not-before timestamp.
+    /// - `&EncodingKey` - Encoding key.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, String>` - Encoded JWT string or error.
+    #[cold]
+    #[inline(never)]
+    fn generate_token_fallback(
+        sub_str: &str,
+        iss_str: &str,
+        exp: usize,
+        now: usize,
+        key: &EncodingKey,
+    ) -> Result<String, String> {
+        let claims: BorrowedStandardClaims<'_> = BorrowedStandardClaims {
+            sub: sub_str,
+            iss: iss_str,
+            exp,
+            iat: now,
+            nbf: now,
+        };
+        encode(&Header::new(Algorithm::HS256), &claims, key)
+            .map_err(|error: errors::Error| error.to_string())
+    }
+
     /// Generates a JWT token for the given subject.
     ///
     /// # Arguments
@@ -1109,26 +1419,102 @@ impl JwtService {
         let iss_str: &str = self.get_config().get_issuer().as_str();
         let key: &EncodingKey = self.get_encoding_key();
         let token: String = if key.family() == AlgorithmFamily::Hmac {
-            JWT_TLS_SCRATCH.with(|cell: &RefCell<JwtTlsScratch>| {
-                cell.borrow_mut()
-                    .encode_standard_hs256(sub_str, iss_str, exp, now, now, key)
-            })?
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                scratch.encode_standard_hs256(sub_str, iss_str, exp, now, key)
+            })
         } else {
-            let claims: BorrowedStandardClaims<'_> = BorrowedStandardClaims {
-                sub: sub_str,
-                iss: iss_str,
-                exp,
-                iat: now,
-                nbf: now,
-            };
-            encode(&Header::new(Algorithm::HS256), &claims, key)
-                .map_err(|error: errors::Error| error.to_string())?
+            Self::generate_token_fallback(sub_str, iss_str, exp, now, key)?
         };
         Ok(JwtToken {
             token,
             token_type: String::from(BEARER),
             expires_in: expiration_seconds,
         })
+    }
+
+    /// Cold fallback decoding standard claims via `serde_json` or heap scratch when the fast stack parser declines.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut JwtTlsScratch` - Thread-local scratch buffers.
+    /// - `&[u8]` - Base64URL payload slice.
+    /// - `&Validation` - Validation settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<JwtExtraJwtClaims, JwtValidationError>>` - Validated claims, error, or `None` for full fallback.
+    #[cold]
+    #[inline(never)]
+    fn validate_token_payload_slow(
+        scratch: &mut JwtTlsScratch,
+        payload_b64: &[u8],
+        validation: &Validation,
+    ) -> Option<Result<JwtExtraJwtClaims, JwtValidationError>> {
+        let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
+        payload_buf.clear();
+        if !JwtTlsScratch::b64url_decode_into(payload_b64, payload_buf) {
+            return None;
+        }
+        let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
+        if let Some((sub, iss, exp, iat, nbf)) = parse_standard_claims_fast(payload_slice) {
+            let outcome: Option<Result<JwtExtraJwtClaims, JwtValidationError>> =
+                match JwtTlsScratch::validate_standard_claims(validation, exp, Some(nbf), sub, iss)
+                {
+                    Ok(()) => Some(Ok(JwtExtraJwtClaims {
+                        sub: sub.to_owned(),
+                        iss: iss.to_owned(),
+                        exp,
+                        iat,
+                        nbf,
+                    })),
+                    Err(err) => Some(Err(err)),
+                };
+            scratch.trim_payload_buf();
+            return outcome;
+        }
+        if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
+            return None;
+        }
+        let parsed: JwtExtraJwtClaims = match serde_json::from_slice(payload_slice) {
+            Ok(claims) => claims,
+            Err(_) => return None,
+        };
+        scratch.trim_payload_buf();
+        match JwtTlsScratch::validate_standard_claims(
+            validation,
+            parsed.get_exp(),
+            Some(parsed.get_nbf()),
+            parsed.get_sub().as_str(),
+            parsed.get_iss().as_str(),
+        ) {
+            Ok(()) => Some(Ok(parsed)),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    /// Cold fallback invoking `jsonwebtoken::decode` for non-standard tokens.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw JWT token string.
+    /// - `&DecodingKey` - Decoding key.
+    /// - `&Validation` - Validation rules.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<JwtExtraJwtClaims, JwtValidationError>` - Validated claims or error.
+    #[cold]
+    #[inline(never)]
+    fn validate_token_fallback(
+        token_str: &str,
+        key: &DecodingKey,
+        validation: &Validation,
+    ) -> Result<JwtExtraJwtClaims, JwtValidationError> {
+        let token_data: TokenData<JwtExtraJwtClaims> =
+            decode::<JwtExtraJwtClaims>(token_str, key, validation)?;
+        Ok(token_data.claims)
     }
 
     /// Validates a JWT token and returns its claims.
@@ -1148,70 +1534,52 @@ impl JwtService {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
         let fast_result: Option<Result<JwtExtraJwtClaims, JwtValidationError>> = JWT_TLS_SCRATCH
-            .with(|cell: &RefCell<JwtTlsScratch>| {
-                let mut scratch: RefMut<'_, JwtTlsScratch> = cell.borrow_mut();
-                let verified: bool = match scratch.verify_and_decode_payload(
-                    token_str.as_bytes(),
-                    key,
-                    validation,
-                ) {
-                    Ok(flag) => flag,
-                    Err(err) => return Some(Err(err)),
-                };
-                if !verified {
-                    return None;
-                }
-                let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
-                if let Some((sub, iss, exp, iat, nbf)) = parse_standard_claims_fast(payload_slice) {
-                    let check_res: Result<(), JwtValidationError> =
-                        JwtTlsScratch::validate_standard_claims(
+            .with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let payload_b64: &[u8] =
+                    match scratch.verify_hs256_token(token_str.as_bytes(), key, validation) {
+                        Ok(Some(slice)) => slice,
+                        Ok(None) => return None,
+                        Err(err) => return Some(Err(err)),
+                    };
+                if payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
+                    let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                        [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+                    let stack_ptr: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+                    // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
+                    let decoded_len: usize =
+                        (unsafe { b64url_decode_raw(payload_b64, stack_ptr) })?;
+                    // SAFETY: `b64url_decode_raw` initialized exactly `decoded_len` bytes at `stack_ptr`.
+                    let payload_slice: &[u8] =
+                        unsafe { slice::from_raw_parts(stack_ptr, decoded_len) };
+                    if let Some((sub, iss, exp, iat, nbf)) =
+                        parse_standard_claims_fast(payload_slice)
+                    {
+                        return match JwtTlsScratch::validate_standard_claims(
                             validation,
                             exp,
                             Some(nbf),
                             sub,
                             iss,
-                        );
-                    let outcome: Option<Result<JwtExtraJwtClaims, JwtValidationError>> =
-                        match check_res {
+                        ) {
                             Ok(()) => Some(Ok(JwtExtraJwtClaims {
-                                sub: sub.to_owned(),
-                                iss: iss.to_owned(),
+                                sub: clone_short_str(sub),
+                                iss: clone_short_str(iss),
                                 exp,
                                 iat,
                                 nbf,
                             })),
-                            Err(JwtValidationError::Other(_)) => None,
                             Err(err) => Some(Err(err)),
                         };
-                    scratch.trim_payload_buf();
-                    return outcome;
+                    }
                 }
-                if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
-                    return None;
-                }
-                let parsed: JwtExtraJwtClaims = match serde_json::from_slice(payload_slice) {
-                    Ok(claims) => claims,
-                    Err(_) => return None,
-                };
-                scratch.trim_payload_buf();
-                match JwtTlsScratch::validate_standard_claims(
-                    validation,
-                    parsed.get_exp(),
-                    Some(parsed.get_nbf()),
-                    parsed.get_sub().as_str(),
-                    parsed.get_iss().as_str(),
-                ) {
-                    Ok(()) => Some(Ok(parsed)),
-                    Err(JwtValidationError::Other(_)) => None,
-                    Err(err) => Some(Err(err)),
-                }
+                Self::validate_token_payload_slow(scratch, payload_b64, validation)
             });
         if let Some(outcome) = fast_result {
             return outcome;
         }
-        let token_data: TokenData<JwtExtraJwtClaims> =
-            decode::<JwtExtraJwtClaims>(token_str, key, validation)?;
-        Ok(token_data.claims)
+        Self::validate_token_fallback(token_str, key, validation)
     }
 
     /// Extracts the subject from a JWT token.
@@ -1231,8 +1599,8 @@ impl JwtService {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
         let fast_result: Option<Result<String, JwtValidationError>> =
-            JWT_TLS_SCRATCH.with(|cell: &RefCell<JwtTlsScratch>| {
-                let mut scratch: RefMut<'_, JwtTlsScratch> = cell.borrow_mut();
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
                 let verified: bool = match scratch.verify_and_decode_payload(
                     token_str.as_bytes(),
                     key,
@@ -1256,7 +1624,6 @@ impl JwtService {
                         );
                     let result: Option<Result<String, JwtValidationError>> = match check_res {
                         Ok(()) => Some(Ok(sub.to_owned())),
-                        Err(JwtValidationError::Other(_)) => None,
                         Err(err) => Some(Err(err)),
                     };
                     scratch.trim_payload_buf();
@@ -1281,7 +1648,6 @@ impl JwtService {
                     );
                 let result: Option<Result<String, JwtValidationError>> = match check_res {
                     Ok(()) => Some(Ok(parsed.sub.into_owned())),
-                    Err(JwtValidationError::Other(_)) => None,
                     Err(err) => Some(Err(err)),
                 };
                 scratch.trim_payload_buf();
@@ -1314,8 +1680,8 @@ impl JwtService {
         let default_validation: &Validation =
             DEFAULT_HS256_VALIDATION.get_or_init(|| Validation::new(Algorithm::HS256));
         let fast_result: Option<Result<bool, JwtValidationError>> =
-            JWT_TLS_SCRATCH.with(|cell: &RefCell<JwtTlsScratch>| {
-                let mut scratch: RefMut<'_, JwtTlsScratch> = cell.borrow_mut();
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
                 let verified: bool = match scratch.verify_and_decode_payload(
                     token_str.as_bytes(),
                     key,
@@ -1354,15 +1720,14 @@ impl JwtService {
                 }
                 Some(Ok(exp_u64 < now))
             });
-        match fast_result {
-            Some(Ok(expired)) => return Ok(expired),
-            Some(Err(JwtValidationError::Expired)) => {
-                return Err(errors::Error::from(errors::ErrorKind::ExpiredSignature).to_string());
-            }
-            Some(Err(JwtValidationError::InvalidSignature)) => {
-                return Err(errors::Error::from(errors::ErrorKind::InvalidSignature).to_string());
-            }
-            _ => {}
+        if let Some(outcome) = fast_result {
+            return match outcome {
+                Ok(expired) => Ok(expired),
+                Err(JwtValidationError::Expired) => {
+                    Err(errors::Error::from(errors::ErrorKind::ExpiredSignature).to_string())
+                }
+                Err(_) => Err(errors::Error::from(errors::ErrorKind::InvalidSignature).to_string()),
+            };
         }
         match decode::<JwtExtraJwtClaims>(token_str, key, default_validation) {
             Ok(token_data) => {
@@ -1412,8 +1777,9 @@ impl JwtService {
         };
         let key: &EncodingKey = self.get_encoding_key();
         let token: String = if key.family() == AlgorithmFamily::Hmac {
-            JWT_TLS_SCRATCH.with(|cell: &RefCell<JwtTlsScratch>| {
-                cell.borrow_mut().encode_serializable_hs256(&borrowed, key)
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                scratch.encode_serializable_hs256(&borrowed, key)
             })?
         } else {
             encode(&Header::new(Algorithm::HS256), &borrowed, key)
@@ -1448,8 +1814,8 @@ impl JwtService {
         let validation: &Validation = self.get_validation();
         if !JwtTlsScratch::validation_needs_nbf(validation) {
             let fast_result: Option<Result<CustomExtraJwtClaims<U>, JwtValidationError>> =
-                JWT_TLS_SCRATCH.with(|cell: &RefCell<JwtTlsScratch>| {
-                    let mut scratch: RefMut<'_, JwtTlsScratch> = cell.borrow_mut();
+                JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
                     let verified: bool = match scratch.verify_and_decode_payload(
                         token_str.as_bytes(),
                         key,
@@ -1480,7 +1846,6 @@ impl JwtService {
                         parsed.get_iss().as_str(),
                     ) {
                         Ok(()) => Some(Ok(parsed)),
-                        Err(JwtValidationError::Other(_)) => None,
                         Err(err) => Some(Err(err)),
                     }
                 });
@@ -1525,8 +1890,9 @@ impl JwtService {
         };
         let key: &EncodingKey = self.get_encoding_key();
         let token: String = if key.family() == AlgorithmFamily::Hmac {
-            JWT_TLS_SCRATCH.with(|cell: &RefCell<JwtTlsScratch>| {
-                cell.borrow_mut().encode_serializable_hs256(&borrowed, key)
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                scratch.encode_serializable_hs256(&borrowed, key)
             })?
         } else {
             encode(&Header::new(Algorithm::HS256), &borrowed, key)
@@ -1560,8 +1926,8 @@ impl JwtService {
         let validation: &Validation = self.get_validation();
         if !JwtTlsScratch::validation_needs_nbf(validation) {
             let fast_result: Option<Result<ExtraJwtClaims, JwtValidationError>> = JWT_TLS_SCRATCH
-                .with(|cell: &RefCell<JwtTlsScratch>| {
-                    let mut scratch: RefMut<'_, JwtTlsScratch> = cell.borrow_mut();
+                .with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
                     let verified: bool = match scratch.verify_and_decode_payload(
                         token_str.as_bytes(),
                         key,
@@ -1591,7 +1957,6 @@ impl JwtService {
                         parsed.get_iss().as_str(),
                     ) {
                         Ok(()) => Some(Ok(parsed)),
-                        Err(JwtValidationError::Other(_)) => None,
                         Err(err) => Some(Err(err)),
                     }
                 });
@@ -1629,8 +1994,8 @@ impl JwtService {
         let validation: &Validation = self.get_validation();
         if !JwtTlsScratch::validation_needs_nbf(validation) {
             let fast_result: Option<Result<Option<Value>, JwtValidationError>> = JWT_TLS_SCRATCH
-                .with(|cell: &RefCell<JwtTlsScratch>| {
-                    let mut scratch: RefMut<'_, JwtTlsScratch> = cell.borrow_mut();
+                .with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
                     let verified: bool = match scratch.verify_and_decode_payload(
                         token_str.as_bytes(),
                         key,
@@ -1643,6 +2008,24 @@ impl JwtService {
                         return None;
                     }
                     let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
+                    if let Some((sub, iss, exp, saw_aud, found)) =
+                        extract_extra_claim_fast(payload_slice, target_key)
+                    {
+                        if validation.validate_aud && saw_aud {
+                            return None;
+                        }
+                        let check_res: Result<(), JwtValidationError> =
+                            JwtTlsScratch::validate_standard_claims(
+                                validation, exp, None, sub, iss,
+                            );
+                        let outcome: Option<Result<Option<Value>, JwtValidationError>> =
+                            match check_res {
+                                Ok(()) => Some(Ok(found)),
+                                Err(err) => Some(Err(err)),
+                            };
+                        scratch.trim_payload_buf();
+                        return outcome;
+                    }
                     let mut de: serde_json::Deserializer<SliceRead<'_>> =
                         serde_json::Deserializer::from_slice(payload_slice);
                     let captured: SingleFieldCapture<'_> =
@@ -1673,7 +2056,6 @@ impl JwtService {
                     let outcome: Option<Result<Option<Value>, JwtValidationError>> = match check_res
                     {
                         Ok(()) => Some(Ok(captured.target_value)),
-                        Err(JwtValidationError::Other(_)) => None,
                         Err(err) => Some(Err(err)),
                     };
                     scratch.trim_payload_buf();

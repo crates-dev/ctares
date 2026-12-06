@@ -11,44 +11,50 @@ use super::*;
 /// - `FileFormatKind` - Matched formatting strategy or `FileFormatKind::Unsupported`.
 #[inline]
 fn detect_format_kind_name(name: &str) -> FileFormatKind {
-    if let Some(&first_byte) = name.as_bytes().first() {
-        match first_byte {
-            FMT_BYTE_DOT => {
-                if FMT_NAME_YAML.contains(&name) {
-                    return FileFormatKind::Yaml;
-                }
-                if FMT_NAME_PRESERVE_TABS.contains(&name) {
-                    return FileFormatKind::PlainTextPreserveTabs;
-                }
-                if FMT_NAME_PLAIN_TEXT.contains(&name) || name.starts_with(FMT_PREFIX_DOTENV) {
-                    return FileFormatKind::PlainText;
-                }
+    match name.as_bytes().first().copied().unwrap_or(0) {
+        FMT_BYTE_DOT => {
+            if FMT_NAME_YAML.contains(&name) {
+                return FileFormatKind::Yaml;
             }
-            FMT_BYTE_UPPER_D => {
-                if FMT_NAME_PLAIN_TEXT.contains(&name) || name.starts_with(FMT_PREFIX_DOCKERFILE) {
-                    return FileFormatKind::PlainText;
-                }
+            if FMT_NAME_PRESERVE_TABS.contains(&name) {
+                return FileFormatKind::PlainTextPreserveTabs;
             }
-            FMT_BYTE_UPPER_L => {
-                if FMT_NAME_PLAIN_TEXT.contains(&name) {
-                    return FileFormatKind::PlainText;
-                }
+            if FMT_NAME_PLAIN_TEXT.contains(&name) || name.starts_with(FMT_PREFIX_DOTENV) {
+                return FileFormatKind::PlainText;
             }
-            FMT_BYTE_UPPER_M | FMT_BYTE_LOWER_M => {
-                if FMT_NAME_PRESERVE_TABS.contains(&name) {
-                    return FileFormatKind::PlainTextPreserveTabs;
-                }
-            }
-            FMT_BYTE_LOWER_C | FMT_BYTE_LOWER_P => {
-                if FMT_NAME_JSON_STRINGIFY.contains(&name) {
-                    return FileFormatKind::JsonStringify;
-                }
-                if FMT_NAME_PLAIN_TEXT.contains(&name) {
-                    return FileFormatKind::PlainText;
-                }
-            }
-            _ => {}
         }
+        FMT_BYTE_UPPER_D => {
+            if FMT_NAME_PLAIN_TEXT.contains(&name) || name.starts_with(FMT_PREFIX_DOCKERFILE) {
+                return FileFormatKind::PlainText;
+            }
+        }
+        FMT_BYTE_UPPER_L => {
+            if FMT_NAME_PLAIN_TEXT.contains(&name) {
+                return FileFormatKind::PlainText;
+            }
+        }
+        FMT_BYTE_UPPER_M | FMT_BYTE_LOWER_M => {
+            if FMT_NAME_PRESERVE_TABS.contains(&name) {
+                return FileFormatKind::PlainTextPreserveTabs;
+            }
+        }
+        FMT_BYTE_LOWER_C => {
+            if name == FMT_NAME_COMPOSER_JSON {
+                return FileFormatKind::JsonStringify;
+            }
+            if name == FMT_NAME_COMMIT_MSG {
+                return FileFormatKind::PlainText;
+            }
+        }
+        FMT_BYTE_LOWER_P => {
+            if FMT_NAME_JSON_STRINGIFY.contains(&name) {
+                return FileFormatKind::JsonStringify;
+            }
+            if name == FMT_NAME_PRE_COMMIT || name == FMT_NAME_PRE_PUSH {
+                return FileFormatKind::PlainText;
+            }
+        }
+        _ => {}
     }
     let raw_ext: &str = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => ext,
@@ -63,10 +69,7 @@ fn detect_format_kind_name(name: &str) -> FileFormatKind {
     for (dst, &src) in stack_buf[..ext_len].iter_mut().zip(ext_bytes.iter()) {
         *dst = src.to_ascii_lowercase();
     }
-    let ext: &str = match from_utf8(&stack_buf[..ext_len]) {
-        Ok(s) => s,
-        Err(_) => return FileFormatKind::Unsupported,
-    };
+    let ext: &str = from_utf8(&stack_buf[..ext_len]).unwrap_or_default();
     match stack_buf[0] {
         FMT_BYTE_LOWER_R if ext == FMT_EXT_RUST => FileFormatKind::Rust,
         FMT_BYTE_LOWER_M => {
@@ -221,7 +224,14 @@ fn format_text_by_kind(kind: FileFormatKind, path: &Path, input: &str) -> String
 /// - `String` - Formatted text content (or unchanged input when no-op, unsupported, or syntactically invalid).
 #[inline]
 pub fn format_text_by_path(path: &Path, input: &str) -> String {
-    format_text_by_kind(detect_format_kind(path), path, input)
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return input.to_string();
+    };
+    let kind: FileFormatKind = detect_format_kind_name(name);
+    if kind == FileFormatKind::Yaml && !FMT_NAME_YAML.contains(&name) {
+        return format_yaml(input);
+    }
+    format_text_by_kind(kind, path, input)
 }
 
 /// Formats a single file on disk (or checks it in `--check` mode) and returns its display path if changed.
@@ -315,10 +325,10 @@ pub fn format_workspace_text_files(
                             break;
                         }
                         let (ref path, kind): (PathBuf, FileFormatKind) = files_ref[idx];
-                        let res: Result<Option<String>, io::Error> =
-                            format_single_text_file(path, kind, check);
-                        if !matches!(res, Ok(None)) {
-                            local.push((idx, res));
+                        match format_single_text_file(path, kind, check) {
+                            Ok(Some(changed)) => local.push((idx, Ok(changed))),
+                            Ok(None) => {}
+                            Err(err) => local.push((idx, Err(err))),
                         }
                     }
                     local
@@ -326,9 +336,7 @@ pub fn format_workspace_text_files(
             }
             let mut collected: Vec<Vec<IndexedFmtOutcome>> = Vec::with_capacity(worker_count);
             for handle in handles {
-                if let Ok(part) = handle.join() {
-                    collected.push(part);
-                }
+                collected.push(handle.join().unwrap_or_default());
             }
             collected
         });
@@ -338,9 +346,7 @@ pub fn format_workspace_text_files(
         }
         merged.sort_by_key(|(idx, _): &IndexedFmtOutcome| *idx);
         for (_, res) in merged {
-            if let Some(changed) = res? {
-                changed_files.push(changed);
-            }
+            changed_files.push(res?);
         }
     }
     let formatted_count: usize = changed_files.len();
@@ -372,8 +378,8 @@ pub async fn execute_unified_fmt(root: &Path, check: bool) -> Result<UnifiedFmtR
         let parent: PathBuf = root
             .parent()
             .filter(|p: &&Path| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
         (parent, root.to_path_buf())
     } else {
         (root.to_path_buf(), root.join(CARGO_TOML))
@@ -398,7 +404,7 @@ pub async fn execute_unified_fmt(root: &Path, check: bool) -> Result<UnifiedFmtR
 /// # Returns
 ///
 /// - `bool` - Whether the file is actively formatted by `format_workspace_text_files`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_active_text_format(kind: FileFormatKind) -> bool {
     !matches!(
         kind,
@@ -471,9 +477,8 @@ fn collect_text_files_in_dir(
         }
         if file_type.is_dir() {
             let name_os: OsString = entry.file_name();
-            if let Some(name) = name_os.to_str()
-                && FMT_SKIP_DIRS.contains(&name)
-            {
+            let name: &str = name_os.to_str().unwrap_or_default();
+            if FMT_SKIP_DIRS.contains(&name) {
                 continue;
             }
             let child: PathBuf = entry.path();
@@ -486,9 +491,7 @@ fn collect_text_files_in_dir(
             collect_text_files_in_dir(root, &child, ignore_rules, has_negated_rules, out)?;
         } else if file_type.is_file() {
             let name_os: OsString = entry.file_name();
-            let Some(name) = name_os.to_str() else {
-                continue;
-            };
+            let name: &str = name_os.to_str().unwrap_or_default();
             let kind: FileFormatKind = detect_format_kind_name(name);
             if !is_active_text_format(kind) {
                 continue;
@@ -563,7 +566,7 @@ fn load_prettier_ignore(root: &Path) -> Vec<PrettierIgnoreRule> {
 /// # Returns
 ///
 /// - `Cow<'a, str>` - Forward-slash relative path.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn to_relative_posix<'a>(root: &Path, child: &'a Path) -> Cow<'a, str> {
     let rel: &'a Path = child.strip_prefix(root).unwrap_or(child);
     let lossy: Cow<'a, str> = rel.to_string_lossy();
@@ -592,9 +595,6 @@ fn is_prettier_ignored(
     rules: &[PrettierIgnoreRule],
     check_ancestors: bool,
 ) -> bool {
-    if rules.is_empty() || rel_path.is_empty() {
-        return false;
-    }
     if !check_ancestors {
         for rule in rules {
             if (!rule.get_dir_only() || is_dir)
@@ -659,7 +659,7 @@ fn rule_matches_path(rule: &PrettierIgnoreRule, rel_path: &str, is_dir: bool) ->
 /// # Returns
 ///
 /// - `bool` - Whether the glob matches.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn match_pattern_against(pattern: &str, anchored: bool, rel_path: &str) -> bool {
     if anchored {
         return glob_match_path(pattern.as_bytes(), rel_path.as_bytes());
@@ -782,7 +782,7 @@ fn glob_match_path(pat: &[u8], text: &[u8]) -> bool {
 /// # Returns
 ///
 /// - `cmp::Ordering` - Lexicographical ordering of their lowercased forms.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn cmp_trait_lowercase(a: &str, b: &str) -> cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         let ab: &[u8] = a.as_bytes();
@@ -815,22 +815,16 @@ fn find_derive_content_span(line: &str) -> Option<(usize, usize)> {
     let bytes: &[u8] = line.as_bytes();
     let len: usize = bytes.len();
     let mut search_from: usize = 0;
-    while let Some(rel) = line[search_from..].find(DERIVE_HEAD) {
-        let mut cursor: usize = search_from + rel + DERIVE_HEAD.len();
-        while cursor < len && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
+    while let Some(rel) = line[search_from..].find(DERIVE_PREFIX) {
+        let content_start: usize = search_from + rel + DERIVE_PREFIX.len();
+        let mut close: usize = content_start;
+        while close < len && bytes[close] != b')' {
+            close += 1;
         }
-        if cursor < len && bytes[cursor] == b'(' {
-            let content_start: usize = cursor + 1;
-            let mut close: usize = content_start;
-            while close < len && bytes[close] != b')' {
-                close += 1;
-            }
-            if close > content_start && close + 1 < len && bytes[close + 1] == b']' {
-                return Some((content_start, close));
-            }
+        if close > content_start && close + 1 < len && bytes[close + 1] == b']' {
+            return Some((content_start, close));
         }
-        search_from = search_from + rel + DERIVE_HEAD.len();
+        search_from = content_start;
     }
     None
 }
@@ -897,9 +891,6 @@ fn sort_derive_in_line(line: &str) -> Option<String> {
         }
         sorted_traits.push_str(tr);
     }
-    if sorted_traits == derive_content {
-        return None;
-    }
     let mut result: String = String::with_capacity(line.len() + sorted_traits.len());
     result.push_str(&line[..content_start]);
     result.push_str(&sorted_traits);
@@ -921,7 +912,6 @@ fn format_derive_in_file_sync(file_path: &Path) -> Result<bool, io::Error> {
     if !content.contains(DERIVE_PREFIX) {
         return Ok(false);
     }
-    let mut modified: bool = false;
     let mut new_content: Option<String> = None;
     let mut line_start: usize = 0;
     let bytes: &[u8] = content.as_bytes();
@@ -941,7 +931,6 @@ fn format_derive_in_file_sync(file_path: &Path) -> Result<bool, io::Error> {
         if trimmed.starts_with(DERIVE_PREFIX)
             && let Some(sorted) = sort_derive_in_line(line)
         {
-            modified = true;
             let buf: &mut String = new_content.get_or_insert_with(|| {
                 let mut s: String = String::with_capacity(total_len + 16);
                 s.push_str(&content[..line_start]);
@@ -959,10 +948,11 @@ fn format_derive_in_file_sync(file_path: &Path) -> Result<bool, io::Error> {
             total_len
         };
     }
-    if modified && let Some(updated) = new_content {
+    if let Some(updated) = new_content {
         fs::write(file_path, updated)?;
+        return Ok(true);
     }
-    Ok(modified)
+    Ok(false)
 }
 
 /// Find all Rust files in workspace synchronously.
@@ -1016,10 +1006,7 @@ fn find_rust_files_in_dir_sync(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(
         let file_type: FileType = entry.file_type()?;
         if file_type.is_file() {
             let name_os: OsString = entry.file_name();
-            if name_os
-                .to_str()
-                .is_some_and(|name: &str| name.ends_with(".rs"))
-            {
+            if name_os.to_str().unwrap_or_default().ends_with(".rs") {
                 files.push(entry.path());
             }
         } else if file_type.is_dir() {
@@ -1088,10 +1075,8 @@ async fn format_derive_attributes(manifest_path: &str) -> Result<(), io::Error> 
             }
             let mut captured: Option<io::Error> = None;
             for handle in handles {
-                if let Ok(Err(err)) = handle.join()
-                    && captured.is_none()
-                {
-                    captured = Some(err);
+                if let Ok(Err(err)) = handle.join() {
+                    let _: &mut io::Error = captured.get_or_insert(err);
                 }
             }
             captured
@@ -1105,6 +1090,34 @@ async fn format_derive_attributes(manifest_path: &str) -> Result<(), io::Error> 
         log::info!("Sorted derive attributes in {modified_count} files");
     }
     Ok(())
+}
+
+/// Logs non-empty stdout and stderr lines from an external formatting or linting subprocess.
+///
+/// # Arguments
+///
+/// - `&Output` - Captured child process output.
+fn log_command_output(output: &Output) {
+    let stdout: String = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr: String = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stdout.is_empty() {
+        for line in stdout.lines() {
+            log::info!("{line}");
+        }
+    }
+    if !stderr.is_empty() {
+        let succeeded: bool = output.status.success();
+        for line in stderr.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            if succeeded {
+                log::info!("{line}");
+            } else {
+                log::error!("{line}");
+            }
+        }
+    }
 }
 
 /// Runs `cargo fmt` with optional manifest path and `--check` flag.
@@ -1128,30 +1141,7 @@ async fn run_cargo_fmt(manifest_path: Option<&str>, check: bool) -> Result<(), i
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let output: Output = cmd.output().await?;
-    let stdout: String = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr: String = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !stdout.is_empty() {
-        for line in stdout.lines() {
-            log::info!("{line}");
-        }
-    }
-    if !stderr.is_empty() {
-        if output.status.success() {
-            for line in stderr.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                log::info!("{line}");
-            }
-        } else {
-            for line in stderr.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                log::error!("{line}");
-            }
-        }
-    }
+    log_command_output(&output);
     if !output.status.success() {
         return Err(io::Error::other(ERROR_FMT_FAILED));
     }
@@ -1182,30 +1172,7 @@ async fn install_cargo_clippy() -> Result<(), io::Error> {
         .stderr(Stdio::piped())
         .output()
         .await?;
-    let stdout: String = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr: String = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !stdout.is_empty() {
-        for line in stdout.lines() {
-            log::info!("{line}");
-        }
-    }
-    if !stderr.is_empty() {
-        if output.status.success() {
-            for line in stderr.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                log::info!("{line}");
-            }
-        } else {
-            for line in stderr.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                log::error!("{line}");
-            }
-        }
-    }
+    log_command_output(&output);
     if !output.status.success() {
         return Err(io::Error::other(ERROR_CLIPPY_INSTALL_FAILED));
     }
@@ -1236,30 +1203,7 @@ async fn execute_clippy_fix(args: &Args) -> Result<(), io::Error> {
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let output: Output = cmd.output().await?;
-    let stdout: String = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr: String = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !stdout.is_empty() {
-        for line in stdout.lines() {
-            log::info!("{line}");
-        }
-    }
-    if !stderr.is_empty() {
-        if output.status.success() {
-            for line in stderr.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                log::info!("{line}");
-            }
-        } else {
-            for line in stderr.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                log::error!("{line}");
-            }
-        }
-    }
+    log_command_output(&output);
     if !output.status.success() {
         return Err(io::Error::other(ERROR_CLIPPY_FIX_FAILED));
     }

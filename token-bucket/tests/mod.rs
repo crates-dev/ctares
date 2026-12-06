@@ -7,10 +7,11 @@ mod keyed;
 use token_bucket::*;
 
 use std::{
+    hash::{Hash, Hasher},
     hint::black_box,
     sync::{
         Arc, Barrier,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},

@@ -97,3 +97,43 @@ fn money_display_renders_major_units_and_code() {
     let amount: Money = Money::from_minor(1_099, Currency::Usd);
     assert_eq!(format!("{}", amount), "10.99 USD");
 }
+
+#[test]
+fn money_display_covers_all_currencies_magnitudes_and_signs() {
+    assert_eq!(
+        format!("{}", Money::from_minor(505, Currency::Usd)),
+        "5.05 USD"
+    );
+    assert_eq!(
+        format!("{}", Money::from_minor(12_345, Currency::Eur)),
+        "123.45 EUR"
+    );
+    assert_eq!(
+        format!("{}", Money::from_minor(123_456, Currency::Gbp)),
+        "1234.56 GBP"
+    );
+    assert_eq!(
+        format!("{}", Money::from_minor(1_000_000, Currency::Usd)),
+        "10000.00 USD"
+    );
+    assert_eq!(
+        format!("{}", Money::from_minor(12_345_678, Currency::Chf)),
+        "123456.78 CHF"
+    );
+    assert_eq!(
+        format!("{}", Money::from_minor(50, Currency::Chf)),
+        "0.50 CHF"
+    );
+    assert_eq!(
+        format!("{}", Money::from_minor(-1_099, Currency::Eur)),
+        "-10.99 EUR"
+    );
+    assert_eq!(
+        format!("{}", Money::from_minor(123_456, Currency::Jpy)),
+        "123456 JPY"
+    );
+    assert_eq!(
+        format!("{}", Money::from_minor(-7, Currency::Jpy)),
+        "-7 JPY"
+    );
+}

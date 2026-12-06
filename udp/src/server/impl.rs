@@ -79,11 +79,7 @@ impl PartialEq for Server {
         if Arc::ptr_eq(&self.0, &other.0) {
             return true;
         }
-        if let (Ok(s), Ok(o)) = (self.0.try_read(), other.0.try_read()) {
-            *s == *o
-        } else {
-            false
-        }
+        *self.read_sync() == *other.read_sync()
     }
 }
 
@@ -114,11 +110,7 @@ impl Server {
     /// - `sync::RwLockReadGuard<'_, ServerData>` - The read guard for ServerData.
     #[inline(always)]
     fn read_sync(&self) -> sync::RwLockReadGuard<'_, ServerData> {
-        self.0
-            .read()
-            .unwrap_or_else(|err: PoisonError<sync::RwLockReadGuard<'_, ServerData>>| {
-                err.into_inner()
-            })
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Acquires a write lock on the inner server data.
@@ -128,11 +120,7 @@ impl Server {
     /// - `sync::RwLockWriteGuard<'_, ServerData>` - The write guard for ServerData.
     #[inline(always)]
     fn write_sync(&self) -> sync::RwLockWriteGuard<'_, ServerData> {
-        self.0
-            .write()
-            .unwrap_or_else(|err: PoisonError<sync::RwLockWriteGuard<'_, ServerData>>| {
-                err.into_inner()
-            })
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sets the server configuration.
@@ -254,6 +242,8 @@ impl Server {
         let server: Server = self.clone();
         let (wait_sender, wait_receiver) = channel(());
         let (shutdown_sender, mut shutdown_receiver) = channel(());
+        let shutdown_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let loop_shutdown_flag: Arc<AtomicBool> = Arc::clone(&shutdown_flag);
         let buffer_size: usize = self
             .read_sync()
             .get_server_config()
@@ -263,45 +253,73 @@ impl Server {
             self.capture_hook_snapshot();
         let _: JoinHandle<()> = spawn(async move {
             let mut buf: Vec<u8> = vec![0u8; buffer_size];
+            let mut cached_ctx: Option<Context> = None;
+            let mut shutdown_fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                let _: Result<(), RecvError> = shutdown_receiver.changed().await;
+            });
             loop {
-                tokio::select! {
+                if loop_shutdown_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let recv_res: io::Result<(usize, SocketAddr)> = tokio::select! {
                     biased;
-                    recv_res = async {
+                    res = async {
                         let guard: RwLockReadGuard<'_, UdpSocket> = socket.get_read_lock().await;
                         guard.recv_from(&mut buf).await
-                    } => {
-                        match recv_res {
-                            Ok((data_len, client_addr)) => {
-                                let current_version: u64 = server.1.load(Ordering::Acquire);
-                                if current_version != cached_version {
-                                    let refreshed: (u64, Arc<Vec<ServerHookHandler>>) =
-                                        server.capture_hook_snapshot();
-                                    cached_version = refreshed.0;
-                                    hooks = refreshed.1;
-                                }
-                                if hooks.is_empty() {
-                                    continue;
-                                }
-                                let data: Vec<u8> = buf[..data_len].to_vec();
-                                let task_socket: ArcRwLockUdpSocket = socket.clone();
-                                let task_hooks: Arc<Vec<ServerHookHandler>> = Arc::clone(&hooks);
-                                spawn(async move {
-                                    Self::handle_request_with_hooks(
-                                        task_socket,
-                                        data,
-                                        client_addr,
-                                        task_hooks,
-                                    )
-                                    .await;
-                                });
-                            }
-                            Err(e) => {
-                                eprintln!("UDP receive error: {e}");
-                            }
+                    } => res,
+                    _ = &mut shutdown_fut => break,
+                };
+                match recv_res {
+                    Ok((data_len, client_addr)) => {
+                        let current_version: u64 = server.1.load(Ordering::Acquire);
+                        if current_version != cached_version {
+                            let refreshed: (u64, Arc<Vec<ServerHookHandler>>) =
+                                server.capture_hook_snapshot();
+                            cached_version = refreshed.0;
+                            hooks = refreshed.1;
                         }
+                        if hooks.is_empty() {
+                            continue;
+                        }
+                        if hooks.len() == 1 {
+                            let ctx: Context = if let Some(mut prev) = cached_ctx.take()
+                                && prev.reset_if_unique(&buf[..data_len], client_addr)
+                            {
+                                prev
+                            } else {
+                                Context::from_owned(
+                                    socket.clone(),
+                                    buf[..data_len].to_vec(),
+                                    client_addr,
+                                )
+                            };
+                            let mut fut: SendableAsyncTask<()> = hooks[0](&ctx);
+                            let mut poll_cx: task::Context<'_> =
+                                task::Context::from_waker(Waker::noop());
+                            if fut.as_mut().poll(&mut poll_cx).is_pending() {
+                                drop(ctx);
+                                spawn(fut);
+                            } else {
+                                drop(fut);
+                                cached_ctx = Some(ctx);
+                            }
+                            continue;
+                        }
+                        let data: Vec<u8> = buf[..data_len].to_vec();
+                        let task_socket: ArcRwLockUdpSocket = socket.clone();
+                        let task_hooks: Arc<Vec<ServerHookHandler>> = Arc::clone(&hooks);
+                        spawn(async move {
+                            Self::handle_request_with_hooks(
+                                task_socket,
+                                data,
+                                client_addr,
+                                task_hooks,
+                            )
+                            .await;
+                        });
                     }
-                    _ = shutdown_receiver.changed() => {
-                        break;
+                    Err(e) => {
+                        eprintln!("UDP receive error: {e}");
                     }
                 }
             }
@@ -315,7 +333,9 @@ impl Server {
         });
         let shutdown_hook: SharedAsyncTaskFactory<()> = Arc::new(move || {
             let shutdown_sender_clone: Sender<()> = shutdown_sender.clone();
+            let shutdown_flag_clone: Arc<AtomicBool> = Arc::clone(&shutdown_flag);
             Box::pin(async move {
+                shutdown_flag_clone.store(true, Ordering::Release);
                 let _: Result<(), SendError<()>> = shutdown_sender_clone.send(());
             })
         });

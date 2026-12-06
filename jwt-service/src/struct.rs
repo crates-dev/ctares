@@ -193,14 +193,28 @@ pub(crate) struct BorrowedStrVisitor;
 
 /// Thread-local reusable HMAC-SHA256 midstate cache and encoding/decoding buffers.
 pub(crate) struct JwtTlsScratch {
-    /// Secret bytes associated with the cached HS256 midstates.
-    pub(crate) hmac_key: Vec<u8>,
-    /// Whether `inner_state` and `outer_state` hold valid midstates for `hmac_key`.
+    /// Inline secret bytes cache for HS256 secrets up to `INLINE_HMAC_KEY_CAP` bytes.
+    pub(crate) hmac_key_inline: [u8; INLINE_HMAC_KEY_CAP],
+    /// Byte length of the cached HS256 secret.
+    pub(crate) hmac_key_len: usize,
+    /// Heap fallback for HS256 secrets exceeding `INLINE_HMAC_KEY_CAP` bytes.
+    pub(crate) hmac_key_heap: Vec<u8>,
+    /// Whether `inner_state` and `outer_state` hold valid midstates for the cached key.
     pub(crate) hmac_ready: bool,
     /// Precomputed inner `SHA256(key ^ ipad)` 8-word midstate.
     pub(crate) inner_state: [u32; 8],
     /// Precomputed outer `SHA256(key ^ opad)` 8-word midstate.
     pub(crate) outer_state: [u32; 8],
+    /// Cached `exp` timestamp for the formatted JSON tail.
+    pub(crate) last_exp: usize,
+    /// Cached `iat`/`nbf` timestamp for the formatted JSON tail.
+    pub(crate) last_now: usize,
+    /// Whether `ts_tail_buf[..ts_tail_len]` holds valid formatted tail bytes.
+    pub(crate) ts_tail_ready: bool,
+    /// Cached `","exp":<exp>,"iat":<now>,"nbf":<now>}` suffix bytes.
+    pub(crate) ts_tail_buf: [u8; JSON_TS_TAIL_BUF_LEN],
+    /// Valid byte length inside `ts_tail_buf`.
+    pub(crate) ts_tail_len: usize,
     /// Reusable JSON serialization scratch buffer.
     pub(crate) json_buf: Vec<u8>,
     /// Reusable base64url-decoded payload scratch buffer.

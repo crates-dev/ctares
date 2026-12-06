@@ -25,14 +25,8 @@ pub(crate) const PRIVATE: &str = "private";
 /// Constant for the "crate" visibility modifier.
 pub(crate) const CRATE: &str = "crate";
 
-/// Constant for the "pub(crate)" visibility modifier.
-pub(crate) const PUB_CRATE: &str = "pub(crate)";
-
 /// Constant for the "super" visibility modifier.
 pub(crate) const SUPER: &str = "super";
-
-/// Constant for the "pub(super)" visibility modifier.
-pub(crate) const PUB_SUPER: &str = "pub(super)";
 
 /// Constant for return clone type.
 pub(crate) const CLONE: &str = "clone";

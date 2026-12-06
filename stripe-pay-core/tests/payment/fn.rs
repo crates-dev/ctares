@@ -178,3 +178,30 @@ fn refund_deserializes_a_stripe_response_body() {
     assert_eq!(refund.get_reason(), RefundReason::Duplicate);
     assert!(!refund.is_succeeded());
 }
+
+#[test]
+fn payment_charge_and_refund_enums_cover_all_variants_and_display() {
+    assert_eq!(
+        PaymentIntentStatus::RequiresAction.as_str(),
+        "requires_action"
+    );
+    assert_eq!(
+        PaymentIntentStatus::RequiresConfirmation.as_str(),
+        "requires_confirmation"
+    );
+    assert_eq!(PaymentIntentStatus::Processing.as_str(), "processing");
+    assert_eq!(PaymentIntentStatus::Canceled.as_str(), "canceled");
+    assert_eq!(format!("{}", PaymentIntentStatus::Processing), "processing");
+    assert_eq!(ChargeStatus::Pending.as_str(), "pending");
+    assert_eq!(ChargeStatus::Failed.as_str(), "failed");
+    assert_eq!(format!("{}", ChargeStatus::Succeeded), "succeeded");
+    assert_eq!(PaymentMethodKind::Card.as_str(), "card");
+    assert_eq!(PaymentMethodKind::SepaDebit.as_str(), "sepa_debit");
+    assert_eq!(PaymentMethodKind::BankTransfer.as_str(), "us_bank_account");
+    assert_eq!(PaymentMethodKind::Wallet.as_str(), "wallet");
+    assert_eq!(
+        RefundReason::OrderCancellation.as_str(),
+        "order_cancellation"
+    );
+    assert_eq!(format!("{}", RefundReason::Duplicate), "duplicate");
+}

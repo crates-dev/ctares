@@ -15,10 +15,10 @@ use common::*;
 use lombok_macros::*;
 
 use std::{
-    cell::{RefCell, RefMut},
+    cell::UnsafeCell,
     error::Error,
     fmt::{self, Debug, Display},
-    io::{self, ErrorKind, IoSlice, Read, Write},
+    io::{self, Read, Write},
     mem::{MaybeUninit, take},
     net::{IpAddr, SocketAddr, TcpStream},
     ptr, slice,

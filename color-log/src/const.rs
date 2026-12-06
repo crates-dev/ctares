@@ -46,9 +46,6 @@ pub(crate) const BR_CHAR: char = '\n';
 /// Line break byte.
 pub(crate) const BR_BYTE: u8 = b'\n';
 
-/// Space separator character between timestamp and log line.
-pub(crate) const SPACE_CHAR: char = ' ';
-
 /// ASCII digit zero byte.
 pub(crate) const ASCII_ZERO: u8 = b'0';
 

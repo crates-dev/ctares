@@ -14,6 +14,23 @@ pub(crate) const TIMESTAMP_MASK: u64 = (1u64 << 41) - 1;
 pub(crate) const BASE62_ALPHABET: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 pub(crate) const BASE62_STACK_CAP: usize = 11;
+pub(crate) const BASE62_RADIX_SQ: u64 = 3844;
+pub(crate) const ZERO_STR: &str = "0";
+
+/// Precomputed 2-character Base62 digit pairs (`0..3844`).
+pub(crate) const BASE62_PAIRS: [[u8; 2]; 3844] = {
+    let mut pairs: [[u8; 2]; 3844] = [[0u8; 2]; 3844];
+    let mut hi: usize = 0;
+    while hi < 62 {
+        let mut lo: usize = 0;
+        while lo < 62 {
+            pairs[hi * 62 + lo] = [BASE62_ALPHABET[hi], BASE62_ALPHABET[lo]];
+            lo += 1;
+        }
+        hi += 1;
+    }
+    pairs
+};
 
 /// Base62 ASCII decoding table (`0xff` marks invalid bytes).
 pub(crate) const BASE62_DECODE: [u8; 256] = {

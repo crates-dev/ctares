@@ -40,12 +40,12 @@ fn parse_version(version_str: &str) -> Option<Version> {
 ///
 /// # Returns
 ///
-/// - `Option<(&str, u64)>` - Tuple of (pre_release_type, number) if parsed successfully
-fn parse_prerelease(prerelease: &str) -> Option<(&str, u64)> {
+/// - `(&str, u64)` - Tuple of (pre_release_type, number)
+fn parse_prerelease(prerelease: &str) -> (&str, u64) {
     let mut parts: Split<'_, char> = prerelease.split('.');
-    let pre_type: &str = parts.next()?;
+    let pre_type: &str = parts.next().unwrap_or(prerelease);
     let number: u64 = parts.next().and_then(|s: &str| s.parse().ok()).unwrap_or(0);
-    Some((pre_type, number))
+    (pre_type, number)
 }
 
 /// Get the next pre-release version string
@@ -61,10 +61,8 @@ fn parse_prerelease(prerelease: &str) -> Option<(&str, u64)> {
 fn get_next_prerelease(current: Option<&String>, target_type: &str) -> String {
     match current {
         Some(pre) => {
-            if let Some((pre_type, number)) = parse_prerelease(pre)
-                && pre_type == target_type
-                && number > 0
-            {
+            let (pre_type, number): (&str, u64) = parse_prerelease(pre);
+            if pre_type == target_type && number > 0 {
                 return format!("{}.{}", target_type, number + 1);
             }
             format!("{target_type}.1")
@@ -241,10 +239,10 @@ fn realign_dep_versions(
         let Some(new_version) = bumped.get(&canonical) else {
             continue;
         };
-        if entry.get(TOML_VERSION).is_none() {
-            continue;
-        }
-        let Some(version_slot) = entry.get_mut(TOML_VERSION) else {
+        let Some(version_slot) = entry
+            .as_table_like_mut()
+            .and_then(|table: &mut dyn TableLike| table.get_mut(TOML_VERSION))
+        else {
             continue;
         };
         if version_slot.as_str() == Some(new_version.as_str()) {
@@ -254,6 +252,22 @@ fn realign_dep_versions(
         changed = true;
     }
     changed
+}
+
+/// Parses a manifest document and reports its display path on TOML parse failure.
+///
+/// # Arguments
+///
+/// - `&Path` - Path to the manifest being parsed.
+/// - `&str` - Raw manifest contents.
+///
+/// # Returns
+///
+/// - `Result<DocumentMut, Box<dyn Error>>` - Parsed document or formatted parse error.
+fn parse_manifest_doc(path: &Path, content: &str) -> Result<DocumentMut, Box<dyn Error>> {
+    content
+        .parse()
+        .map_err(|e: TomlError| format!("failed to parse {}: {}", path.display(), e).into())
 }
 
 /// Realign member-to-member path dependency versions inside one member
@@ -275,9 +289,7 @@ async fn realign_member_manifest(
     bumped: &HashMap<PathBuf, String>,
 ) -> Result<(), Box<dyn Error>> {
     let member_content: String = read_to_string(member_manifest_path).await?;
-    let mut member_doc: DocumentMut = member_content.parse().map_err(|e: TomlError| {
-        format!("failed to parse {}: {}", member_manifest_path.display(), e)
-    })?;
+    let mut member_doc: DocumentMut = parse_manifest_doc(member_manifest_path, &member_content)?;
     let mut changed: bool = false;
     for section in [
         TOML_DEPENDENCIES,
@@ -348,7 +360,7 @@ async fn bump_workspace_members(
     doc: &mut DocumentMut,
     bump_type: &BumpVersionType,
 ) -> Result<String, Box<dyn Error>> {
-    let root_dir: &Path = root_path.parent().unwrap_or_else(|| Path::new("."));
+    let root_dir: &Path = root_path.parent().unwrap_or(Path::new("."));
     let member_entries: Vec<String> = doc
         .get(TOML_WORKSPACE)
         .and_then(|workspace: &Item| workspace.get(TOML_MEMBERS))
@@ -379,12 +391,12 @@ async fn bump_workspace_members(
             .into());
         }
         let member_content: String = read_to_string(&member_manifest_path).await?;
-        let mut member_doc: DocumentMut = member_content.parse().map_err(|e: TomlError| {
-            format!("failed to parse {}: {}", member_manifest_path.display(), e)
-        })?;
+        let mut member_doc: DocumentMut =
+            parse_manifest_doc(&member_manifest_path, &member_content)?;
         let version_slot: &mut Item = member_doc
             .get_mut(TOML_PACKAGE)
-            .and_then(|package: &mut Item| package.get_mut(TOML_VERSION))
+            .and_then(|package: &mut Item| package.as_table_like_mut())
+            .and_then(|package: &mut dyn TableLike| package.get_mut(TOML_VERSION))
             .ok_or_else(|| -> Box<dyn Error> {
                 format!(
                     "package.version not found in {}",
@@ -456,9 +468,7 @@ pub async fn execute_bump(
 ) -> Result<String, Box<dyn Error>> {
     let path: &Path = Path::new(manifest_path);
     let content: String = read_to_string(path).await?;
-    let mut doc: DocumentMut = content
-        .parse()
-        .map_err(|e: TomlError| format!("failed to parse {}: {}", manifest_path, e))?;
+    let mut doc: DocumentMut = parse_manifest_doc(path, &content)?;
     let has_workspace_version: bool = doc
         .get(TOML_WORKSPACE)
         .and_then(|workspace: &Item| workspace.get(TOML_PACKAGE))
@@ -473,14 +483,18 @@ pub async fn execute_bump(
     if !has_workspace_version && !has_root_package && has_members {
         return bump_workspace_members(path, &mut doc, bump_type).await;
     }
-    let version_slot: &mut Item = if has_workspace_version {
-        doc.get_mut(TOML_WORKSPACE)
-            .and_then(|workspace: &mut Item| workspace.get_mut(TOML_PACKAGE))
-            .and_then(|package: &mut Item| package.get_mut(TOML_VERSION))
-            .ok_or_else(|| -> Box<dyn Error> { ERROR_WORKSPACE_PACKAGE_VERSION_MISSING.into() })?
+    let version_slot: &mut Item = if let Some(slot) = doc
+        .get_mut(TOML_WORKSPACE)
+        .and_then(|workspace: &mut Item| workspace.as_table_like_mut())
+        .and_then(|workspace: &mut dyn TableLike| workspace.get_mut(TOML_PACKAGE))
+        .and_then(|package: &mut Item| package.as_table_like_mut())
+        .and_then(|package: &mut dyn TableLike| package.get_mut(TOML_VERSION))
+    {
+        slot
     } else if has_root_package {
         doc.get_mut(TOML_PACKAGE)
-            .and_then(|package: &mut Item| package.get_mut(TOML_VERSION))
+            .and_then(|package: &mut Item| package.as_table_like_mut())
+            .and_then(|package: &mut dyn TableLike| package.get_mut(TOML_VERSION))
             .ok_or_else(|| -> Box<dyn Error> { ERROR_PACKAGE_VERSION_MISSING.into() })?
     } else {
         return Err(ERROR_NO_VERSION_SLOT.into());

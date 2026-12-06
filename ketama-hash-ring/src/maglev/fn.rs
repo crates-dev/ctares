@@ -1,20 +1,17 @@
-/// Tests whether `n` is a prime integer.
+/// Tests whether an odd integer `n >= 3` is prime.
 ///
 /// # Arguments
 ///
-/// - `usize` - Candidate integer.
+/// - `usize` - Odd candidate integer (`>= 3`).
 ///
 /// # Returns
 ///
 /// - `bool` - `true` if `n` is prime.
 pub(crate) fn is_prime(n: usize) -> bool {
-    if n < 2 {
-        return false;
-    }
-    if n == 2 || n == 3 {
+    if n == 3 {
         return true;
     }
-    if n.is_multiple_of(2) || n.is_multiple_of(3) {
+    if n.is_multiple_of(3) {
         return false;
     }
     let mut factor: usize = 5;

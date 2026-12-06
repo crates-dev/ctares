@@ -61,3 +61,168 @@ fn test_rfc6238_totp_sha256_and_signed_tokens() {
         Some(b"hello world!".as_slice())
     );
 }
+
+#[test]
+fn test_sha256_streaming_all_block_boundaries_and_hex_errors() {
+    assert_eq!(
+        hex_encode(&sha256(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let lengths: [usize; 12] = [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 192, 257];
+    for len in lengths {
+        let mut data: Vec<u8> = Vec::with_capacity(len);
+        let mut i: usize = 0;
+        while i < len {
+            data.push((i as u8).wrapping_mul(31).wrapping_add(7));
+            i += 1;
+        }
+        let oneshot: [u8; 32] = sha256(&data);
+        let mut hasher_default: Sha256 = Sha256::default();
+        hasher_default.update(&data);
+        assert_eq!(hasher_default.finalize(), oneshot);
+        let mut hasher_chunked: Sha256 = Sha256::new();
+        let split1: usize = len.min(10);
+        let split2: usize = len.min(20);
+        hasher_chunked.update(&data[..split1]);
+        hasher_chunked.update(&data[split1..split2]);
+        hasher_chunked.update(&data[split2..]);
+        assert_eq!(hasher_chunked.finalize(), oneshot);
+    }
+    let mut exact_block_hasher: Sha256 = Sha256::new();
+    let block64: [u8; 64] = [0x5a; 64];
+    exact_block_hasher.update(&block64[..10]);
+    exact_block_hasher.update(&block64[10..]);
+    exact_block_hasher.update(&block64);
+    let combined128: [u8; 128] = [0x5a; 128];
+    assert_eq!(exact_block_hasher.finalize(), sha256(&combined128));
+    assert_eq!(hex_decode(""), Some(Vec::new()));
+    assert_eq!(hex_decode("DEADBEEF"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+    assert_eq!(hex_decode("abc"), None);
+    assert_eq!(hex_decode("zz"), None);
+    assert_eq!(hex_decode("0g"), None);
+    let a32: [u8; 32] = [0x11; 32];
+    let mut b32: [u8; 32] = [0x11; 32];
+    assert!(constant_time_eq(&a32, &b32));
+    b32[0] = 0x12;
+    assert!(!constant_time_eq(&a32, &b32));
+    assert!(constant_time_eq(b"", b""));
+}
+
+#[test]
+fn test_hmac_key_variants_and_hkdf_edge_cases() {
+    let short_key: HmacSha256Key = HmacSha256Key::new(b"short-key");
+    let key32: HmacSha256Key = HmacSha256Key::new(&[0x33; 32]);
+    let key64: HmacSha256Key = HmacSha256Key::new(&[0x44; 64]);
+    let key131: HmacSha256Key = HmacSha256Key::new(&[0xaa; 131]);
+    let msg: &[u8] = b"Test Using Larger Than Block-Size Key - Hash Key First";
+    assert_eq!(key131.sign(msg), hmac_sha256(&[0xaa; 131], msg));
+    assert!(key131.verify(msg, &hmac_sha256(&[0xaa; 131], msg)));
+    assert!(!key131.verify(msg, &[0u8; 32]));
+    assert!(!key131.verify(msg, &[0u8; 16]));
+    assert_eq!(
+        short_key.sign_parts(&[b"hello ", b"world"]),
+        short_key.sign(b"hello world")
+    );
+    assert_eq!(key32.sign(b""), hmac_sha256(&[0x33; 32], b""));
+    assert_eq!(
+        key64.sign(&[0x77; 128]),
+        hmac_sha256(&[0x44; 64], &[0x77; 128])
+    );
+    let ikm: [u8; 22] = [0x0b; 22];
+    let mut okm: [u8; 42] = [0u8; 42];
+    assert!(hkdf_sha256(b"", &ikm, b"", &mut okm));
+    assert_eq!(
+        hex_encode(&okm),
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+    );
+    let mut empty_out: [u8; 0] = [];
+    assert!(hkdf_sha256(b"salt", &ikm, b"info", &mut empty_out));
+    let mut oversize: Vec<u8> = vec![0u8; 255 * 32 + 1];
+    assert!(!hkdf_sha256(b"salt", &ikm, b"info", &mut oversize));
+}
+
+#[test]
+fn test_base64url_simd_scalar_padding_and_malformed_inputs() {
+    let lengths: [usize; 14] = [0, 1, 2, 3, 12, 15, 47, 48, 49, 50, 51, 52, 53, 100];
+    for len in lengths {
+        let mut raw: Vec<u8> = Vec::with_capacity(len);
+        let mut i: usize = 0;
+        while i < len {
+            raw.push((i as u8).wrapping_mul(17).wrapping_add(3));
+            i += 1;
+        }
+        let encoded: String = base64url_encode(&raw);
+        assert_eq!(base64url_decode(&encoded).as_deref(), Some(raw.as_slice()));
+        assert_eq!(
+            base64url_decode_bytes(encoded.as_bytes()).as_deref(),
+            Some(raw.as_slice())
+        );
+    }
+    assert_eq!(base64url_decode("YQ==").as_deref(), Some(b"a".as_slice()));
+    assert_eq!(base64url_decode("YWI=").as_deref(), Some(b"ab".as_slice()));
+    assert_eq!(base64url_decode("YWI").as_deref(), Some(b"ab".as_slice()));
+    assert_eq!(
+        base64url_decode("YWJj=").as_deref(),
+        Some(b"abc".as_slice())
+    );
+    assert_eq!(base64url_decode("A"), None);
+    assert_eq!(base64url_decode("!!!!"), None);
+    assert_eq!(base64url_decode("Y!"), None);
+    assert_eq!(base64url_decode("YW!"), None);
+    let mut bad_long: String = "A".repeat(68);
+    bad_long.replace_range(5..6, "!");
+    assert_eq!(base64url_decode(&bad_long), None);
+    let mut bad_long_tail: String = "A".repeat(68);
+    bad_long_tail.replace_range(66..67, "!");
+    assert_eq!(base64url_decode(&bad_long_tail), None);
+}
+
+#[test]
+fn test_signed_token_edge_cases_and_totp_clamping() {
+    let secret: &[u8] = b"signing-key";
+    let codec: SignedTokenCodec = SignedTokenCodec::new(secret);
+    let tok_single: String = codec.sign(b"a", 5);
+    assert_eq!(codec.verify_utf8(&tok_single, 5).as_deref(), Some("a"));
+    let tok_two: String = codec.sign(b"ab", 42);
+    assert_eq!(codec.verify_utf8(&tok_two, 42).as_deref(), Some("ab"));
+    let tok_padded: String = format!("{tok_single}=");
+    assert_eq!(codec.verify_utf8(&tok_padded, 5).as_deref(), Some("a"));
+    let tok_bin: String = codec.sign(&[0xff, 0xfe], 2_000);
+    assert_eq!(codec.verify(&tok_bin, 1_000), Some(vec![0xff, 0xfe]));
+    assert_eq!(codec.verify_utf8(&tok_bin, 1_000), None);
+    assert_eq!(codec.verify("nodot", 0), None);
+    assert_eq!(codec.verify("one.dot", 0), None);
+    assert_eq!(
+        codec.verify("YQ.1.2.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 0),
+        None
+    );
+    let bad_b64_sig: String = format!("YQ.100.{}!", "A".repeat(42));
+    assert_eq!(codec.verify(&bad_b64_sig, 0), None);
+    let wrong_sig: String = format!("YQ.100.{}", "A".repeat(43));
+    assert_eq!(codec.verify(&wrong_sig, 0), None);
+    let empty_exp_signed: &str = "YQ.";
+    let empty_exp_sig: String = base64url_encode(&hmac_sha256(secret, empty_exp_signed.as_bytes()));
+    assert_eq!(
+        codec.verify(&format!("{empty_exp_signed}.{empty_exp_sig}"), 0),
+        None
+    );
+    let alpha_exp_signed: &str = "YQ.abc";
+    let alpha_exp_sig: String = base64url_encode(&hmac_sha256(secret, alpha_exp_signed.as_bytes()));
+    assert_eq!(
+        codec.verify(&format!("{alpha_exp_signed}.{alpha_exp_sig}"), 0),
+        None
+    );
+    let overflow_exp_signed: &str = "YQ.999999999999999999999999";
+    let overflow_exp_sig: String =
+        base64url_encode(&hmac_sha256(secret, overflow_exp_signed.as_bytes()));
+    assert_eq!(
+        codec.verify(&format!("{overflow_exp_signed}.{overflow_exp_sig}"), 0),
+        None
+    );
+    let code6: u32 = hotp_sha256(secret, 1, 3);
+    assert_eq!(code6, hotp_sha256(secret, 1, 6));
+    let code9: u32 = hotp_sha256(secret, 1, 12);
+    assert_eq!(code9, hotp_sha256(secret, 1, 9));
+    let code_zero_period: u32 = totp_sha256(secret, 10, 0, 6);
+    assert!(verify_totp_sha256(secret, code_zero_period, 10, 0, 6, 0));
+}

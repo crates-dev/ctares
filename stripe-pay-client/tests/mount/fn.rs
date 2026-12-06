@@ -96,3 +96,59 @@ fn preflight_reports_a_missing_script_last() {
         Err(ElementError::StripeJsUnavailable)
     );
 }
+
+#[test]
+fn element_options_cover_all_secret_lengths_and_whitespace_edge_cases() {
+    let blank_ascii: ElementConfig = ElementConfig::new(String::from("   "));
+    assert_eq!(
+        blank_ascii.build_options(),
+        Err(ElementError::MissingClientSecret)
+    );
+    let blank_unicode: ElementConfig = ElementConfig::new(String::from("\u{2003}"));
+    assert_eq!(
+        blank_unicode.build_options(),
+        Err(ElementError::MissingClientSecret)
+    );
+    let leading_space: ElementConfig =
+        ElementConfig::new(String::from(" pi_1")).with_locale(String::from("en"));
+    assert_eq!(
+        leading_space.build_options().unwrap(),
+        "{clientSecret:\" pi_1\",locale:\"\"en\"\"}"
+    );
+    let unicode_secret: ElementConfig =
+        ElementConfig::new(String::from("é_secret")).with_locale(String::from("fr"));
+    assert_eq!(
+        unicode_secret.build_options().unwrap(),
+        "{clientSecret:\"é_secret\",locale:\"\"fr\"\"}"
+    );
+    let len_1: ElementConfig =
+        ElementConfig::new(String::from("a")).with_locale(String::from("de"));
+    assert_eq!(
+        len_1.build_options().unwrap(),
+        "{clientSecret:\"a\",locale:\"\"de\"\"}"
+    );
+    let len_3: ElementConfig =
+        ElementConfig::new(String::from("abc")).with_locale(String::from("jp"));
+    assert_eq!(
+        len_3.build_options().unwrap(),
+        "{clientSecret:\"abc\",locale:\"\"jp\"\"}"
+    );
+    let secret_20: String = "s".repeat(20);
+    let len_20: ElementConfig = ElementConfig::new(secret_20.clone());
+    assert_eq!(
+        len_20.build_options().unwrap(),
+        format!("{{clientSecret:\"{secret_20}\",locale:\"\"{DEFAULT_LOCALE}\"\"}}")
+    );
+    let secret_40: String = "m".repeat(40);
+    let len_40: ElementConfig = ElementConfig::new(secret_40.clone());
+    assert_eq!(
+        len_40.build_options().unwrap(),
+        format!("{{clientSecret:\"{secret_40}\",locale:\"\"{DEFAULT_LOCALE}\"\"}}")
+    );
+    let secret_80: String = "l".repeat(80);
+    let len_80: ElementConfig = ElementConfig::new(secret_80.clone());
+    assert_eq!(
+        len_80.build_options().unwrap(),
+        format!("{{clientSecret:\"{secret_80}\",locale:\"\"{DEFAULT_LOCALE}\"\"}}")
+    );
+}
