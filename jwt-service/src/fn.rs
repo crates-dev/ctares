@@ -1,5 +1,46 @@
 use super::*;
 
+/// Reads the ARMv8 virtual timer count register in a single userspace instruction.
+///
+/// # Returns
+///
+/// - `u64` - Monotonic hardware counter ticks.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) fn read_hw_counter() -> u64 {
+    let ticks: u64;
+    // SAFETY: `cntvct_el0` is an unprivileged read-only architectural counter on ARMv8.
+    unsafe {
+        asm!(
+            "mrs {}, cntvct_el0",
+            out(reg) ticks,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ticks
+}
+
+/// Reads the ARMv8 timer frequency register in Hz.
+///
+/// # Returns
+///
+/// - `u64` - Counter frequency in ticks per second.
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
+pub(crate) fn read_hw_freq() -> u64 {
+    let freq: u64;
+    // SAFETY: `cntfrq_el0` is an unprivileged read-only architectural frequency register on ARMv8.
+    unsafe {
+        asm!(
+            "mrs {}, cntfrq_el0",
+            out(reg) freq,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    freq.max(1_000)
+}
+
 /// Copies `len` bytes from `src` to non-overlapping `dst`, inlining `len <= 64` to avoid libc `memcpy`.
 ///
 /// # Arguments
@@ -637,7 +678,7 @@ unsafe fn hmac_sha256_regs_aarch64(
                 );
                 (abcd, efgh) = sha256_block_regs_aarch64(abcd, efgh, zero, zero, zero, p3, k_ptr);
             } else {
-                buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+                write_unaligned(buf.as_mut_ptr().add(56).cast::<u64>(), total_bits.to_be());
                 (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), k_ptr);
             }
         }
@@ -650,7 +691,44 @@ unsafe fn hmac_sha256_regs_aarch64(
     }
 }
 
-/// Encodes finalized NEON `(abcd, efgh)` words into a 43-byte unpadded Base64URL signature array.
+/// Encodes the first 12 bytes of `chunk` into 16 Base64URL ASCII bytes purely in NEON registers.
+///
+/// # Arguments
+///
+/// - `uint8x16_t` - Input vector holding 12 bytes in lanes `0..12`.
+/// - `uint8x16_t` - Shuffle table `B64URL_SIG_SHUF`.
+/// - `uint32x4_t` - Even-field bit mask `0x0FC0_FC00`.
+/// - `uint32x4_t` - Odd-field bit mask `0x003F_03F0`.
+/// - `int16x8_t` - Even-field right-shift vector `[-10, -6, ...]`.
+/// - `int16x8_t` - Odd-field left-shift vector `[4, 8, ...]`.
+/// - `uint8x16x4_t` - 64-byte Base64URL ASCII lookup table.
+///
+/// # Returns
+///
+/// - `uint8x16_t` - 16 Base64URL ASCII bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn b64url_encode_12_aarch64(
+    chunk: uint8x16_t,
+    shuf: uint8x16_t,
+    mask_even: uint32x4_t,
+    mask_odd: uint32x4_t,
+    shift_even: int16x8_t,
+    shift_odd: int16x8_t,
+    tbl: uint8x16x4_t,
+) -> uint8x16_t {
+    // SAFETY: Pure NEON register arithmetic; baseline on aarch64.
+    unsafe {
+        let words: uint32x4_t = vreinterpretq_u32_u8(vqtbl1q_u8(chunk, shuf));
+        let even_u16: uint16x8_t = vreinterpretq_u16_u32(vandq_u32(words, mask_even));
+        let odd_u16: uint16x8_t = vreinterpretq_u16_u32(vandq_u32(words, mask_odd));
+        let even_idx: uint8x16_t = vreinterpretq_u8_u16(vshlq_u16(even_u16, shift_even));
+        let odd_idx: uint8x16_t = vreinterpretq_u8_u16(vshlq_u16(odd_u16, shift_odd));
+        vqtbl4q_u8(tbl, vorrq_u8(even_idx, odd_idx))
+    }
+}
+
+/// Encodes finalized NEON `(abcd, efgh)` words into three 16-byte vectors covering bytes `0..16`, `16..32`, and `27..43`.
 ///
 /// # Arguments
 ///
@@ -659,20 +737,25 @@ unsafe fn hmac_sha256_regs_aarch64(
 ///
 /// # Returns
 ///
-/// - `[u8; HS256_SIGNATURE_B64_LEN]` - Canonical 43-byte Base64URL HS256 signature.
+/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Base64URL vectors for offsets `0..16`, `16..32`, and `27..43`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
-unsafe fn b64url_encode_sig_regs_aarch64(
+unsafe fn b64url_encode_sig_regs_vecs_aarch64(
     abcd: uint32x4_t,
     efgh: uint32x4_t,
-) -> [u8; HS256_SIGNATURE_B64_LEN] {
-    // SAFETY: Stack buffers have 48, 64, and 43 bytes respectively; NEON is baseline on aarch64.
+) -> (uint8x16_t, uint8x16_t, uint8x16_t) {
+    // SAFETY: Constant NEON tables have 16/64 readable bytes; all operations are pure NEON registers.
     unsafe {
-        let mut raw_buf: MaybeUninit<[u8; 48]> = MaybeUninit::uninit();
-        let raw_ptr: *mut u8 = raw_buf.as_mut_ptr().cast::<u8>();
-        vst1q_u8(raw_ptr, vrev32q_u8(vreinterpretq_u8_u32(abcd)));
-        vst1q_u8(raw_ptr.add(16), vrev32q_u8(vreinterpretq_u8_u32(efgh)));
-        vst1q_u8(raw_ptr.add(32), vdupq_n_u8(0));
+        let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(abcd));
+        let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(efgh));
+        let zero: uint8x16_t = vdupq_n_u8(0);
+        let c1: uint8x16_t = vextq_u8(b0, b1, 12);
+        let c2: uint8x16_t = vextq_u8(b1, zero, 8);
+        let shuf: uint8x16_t = vld1q_u8(B64URL_SIG_SHUF.as_ptr());
+        let mask_even: uint32x4_t = vdupq_n_u32(0x0FC0_FC00);
+        let mask_odd: uint32x4_t = vdupq_n_u32(0x003F_03F0);
+        let shift_even: int16x8_t = vld1q_s16(B64URL_SIG_SHIFT_EVEN.as_ptr());
+        let shift_odd: int16x8_t = vld1q_s16(B64URL_SIG_SHIFT_ODD.as_ptr());
         let tbl_ptr: *const u8 = B64URL_ENCODE_TABLE.as_ptr();
         let tbl: uint8x16x4_t = uint8x16x4_t(
             vld1q_u8(tbl_ptr),
@@ -680,32 +763,68 @@ unsafe fn b64url_encode_sig_regs_aarch64(
             vld1q_u8(tbl_ptr.add(32)),
             vld1q_u8(tbl_ptr.add(48)),
         );
-        let mask_3f: uint8x16_t = vdupq_n_u8(0x3f);
-        let v: uint8x16x3_t = vld3q_u8(raw_ptr);
-        let i0: uint8x16_t = vshrq_n_u8(v.0, 2);
-        let i1: uint8x16_t = vandq_u8(vsliq_n_u8(vshrq_n_u8(v.1, 4), v.0, 4), mask_3f);
-        let i2: uint8x16_t = vandq_u8(vsliq_n_u8(vshrq_n_u8(v.2, 6), v.1, 2), mask_3f);
-        let i3: uint8x16_t = vandq_u8(v.2, mask_3f);
-        let mut enc_buf: MaybeUninit<[u8; 64]> = MaybeUninit::uninit();
-        let enc_ptr: *mut u8 = enc_buf.as_mut_ptr().cast::<u8>();
-        vst4q_u8(
-            enc_ptr,
-            uint8x16x4_t(
-                vqtbl4q_u8(tbl, i0),
-                vqtbl4q_u8(tbl, i1),
-                vqtbl4q_u8(tbl, i2),
-                vqtbl4q_u8(tbl, i3),
-            ),
-        );
-        let mut out: MaybeUninit<[u8; HS256_SIGNATURE_B64_LEN]> = MaybeUninit::uninit();
-        let out_ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
-        vst1q_u8(out_ptr, vld1q_u8(enc_ptr));
-        vst1q_u8(out_ptr.add(16), vld1q_u8(enc_ptr.add(16)));
-        vst1q_u8(
-            out_ptr.add(HS256_SIGNATURE_B64_LEN - 16),
-            vld1q_u8(enc_ptr.add(HS256_SIGNATURE_B64_LEN - 16)),
-        );
-        out.assume_init()
+        let e0: uint8x16_t =
+            b64url_encode_12_aarch64(b0, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+        let e1: uint8x16_t =
+            b64url_encode_12_aarch64(c1, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+        let e2: uint8x16_t =
+            b64url_encode_12_aarch64(c2, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+        (e0, e1, vextq_u8(e1, e2, 11))
+    }
+}
+
+/// Encodes finalized NEON `(abcd, efgh)` words directly into `out_ptr` (43 writable bytes).
+///
+/// # Arguments
+///
+/// - `uint32x4_t` - Final `[a, b, c, d]` state vector.
+/// - `uint32x4_t` - Final `[e, f, g, h]` state vector.
+/// - `*mut u8` - Destination pointer with at least 43 writable bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn b64url_encode_sig_regs_into_aarch64(
+    abcd: uint32x4_t,
+    efgh: uint32x4_t,
+    out_ptr: *mut u8,
+) {
+    // SAFETY: Caller guarantees 43 writable bytes at `out_ptr`.
+    unsafe {
+        let (e0, e1, e2_tail): (uint8x16_t, uint8x16_t, uint8x16_t) =
+            b64url_encode_sig_regs_vecs_aarch64(abcd, efgh);
+        vst1q_u8(out_ptr, e0);
+        vst1q_u8(out_ptr.add(16), e1);
+        vst1q_u8(out_ptr.add(HS256_SIGNATURE_B64_LEN - 16), e2_tail);
+    }
+}
+
+/// Compares finalized NEON `(abcd, efgh)` words directly against a 43-byte Base64URL signature in constant time.
+///
+/// # Arguments
+///
+/// - `uint32x4_t` - Final `[a, b, c, d]` state vector.
+/// - `uint32x4_t` - Final `[e, f, g, h]` state vector.
+/// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff all 43 Base64URL signature bytes match in constant time.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn b64url_verify_sig_regs_aarch64(
+    abcd: uint32x4_t,
+    efgh: uint32x4_t,
+    sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
+) -> bool {
+    // SAFETY: `sig_b64` has exact length 43 (`>= 32`).
+    unsafe {
+        let (e0, e1, e2_tail): (uint8x16_t, uint8x16_t, uint8x16_t) =
+            b64url_encode_sig_regs_vecs_aarch64(abcd, efgh);
+        let bp: *const u8 = sig_b64.as_ptr();
+        let d0: uint8x16_t = veorq_u8(e0, vld1q_u8(bp));
+        let d1: uint8x16_t = veorq_u8(e1, vld1q_u8(bp.add(16)));
+        let d2: uint8x16_t = veorq_u8(e2_tail, vld1q_u8(bp.add(HS256_SIGNATURE_B64_LEN - 16)));
+        let diff: uint8x16_t = vorrq_u8(vorrq_u8(d0, d1), d2);
+        black_box(vmaxvq_u8(diff)) == 0
     }
 }
 
@@ -749,23 +868,75 @@ fn hmac_sha256_from_midstate_portable(
     out
 }
 
-/// Computes the canonical 43-byte Base64URL HS256 signature directly onto the stack.
+/// Computes the canonical 43-byte Base64URL HS256 signature directly into `out_ptr`.
 ///
 /// # Arguments
 ///
 /// - `&[u32; 8]` - Precomputed inner midstate.
 /// - `&[u32; 8]` - Precomputed outer midstate.
 /// - `&[u8]` - Signing input (`header_b64.payload_b64`).
-///
-/// # Returns
-///
-/// - `[u8; HS256_SIGNATURE_B64_LEN]` - Canonical 43-byte Base64URL HS256 signature.
+/// - `*mut u8` - Destination pointer with at least 43 writable bytes.
 #[inline]
-pub(crate) fn hmac_sha256_b64_from_midstate(
+pub(crate) unsafe fn hmac_sha256_b64_into(
     inner_state: &[u32; 8],
     outer_state: &[u32; 8],
     message: &[u8],
-) -> [u8; HS256_SIGNATURE_B64_LEN] {
+    out_ptr: *mut u8,
+) {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+    {
+        // SAFETY: ARMv8 `sha2` is guaranteed on this target; caller guarantees 43 writable bytes at `out_ptr`.
+        unsafe {
+            let (abcd, efgh): (uint32x4_t, uint32x4_t) =
+                hmac_sha256_regs_aarch64(inner_state, outer_state, message);
+            b64url_encode_sig_regs_into_aarch64(abcd, efgh, out_ptr);
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(not(debug_assertions))]
+        if has_aarch64_sha2() {
+            // SAFETY: Runtime check confirmed ARMv8 `sha2` support; caller guarantees 43 writable bytes.
+            unsafe {
+                let (abcd, efgh): (uint32x4_t, uint32x4_t) =
+                    hmac_sha256_regs_aarch64(inner_state, outer_state, message);
+                b64url_encode_sig_regs_into_aarch64(abcd, efgh, out_ptr);
+            }
+            return;
+        }
+        let digest: [u8; SHA256_DIGEST_LEN] =
+            hmac_sha256_from_midstate_portable(inner_state, outer_state, message);
+        // SAFETY: Caller guarantees 43 writable bytes at `out_ptr`.
+        unsafe {
+            b64url_encode_raw(&digest, out_ptr);
+        }
+    }
+}
+
+/// Verifies a 43-byte Base64URL HS256 signature directly against precomputed midstates in constant time.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `&[u8]` - Signing input (`header_b64.payload_b64`).
+/// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature array.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff all 43 Base64URL signature bytes match in constant time.
+#[inline]
+pub(crate) fn hmac_sha256_verify_b64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    message: &[u8],
+    sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
+) -> bool {
     #[cfg(target_arch = "aarch64")]
     #[cfg(target_endian = "little")]
     #[cfg(any(target_feature = "sha2", target_os = "macos"))]
@@ -774,7 +945,7 @@ pub(crate) fn hmac_sha256_b64_from_midstate(
         unsafe {
             let (abcd, efgh): (uint32x4_t, uint32x4_t) =
                 hmac_sha256_regs_aarch64(inner_state, outer_state, message);
-            b64url_encode_sig_regs_aarch64(abcd, efgh)
+            b64url_verify_sig_regs_aarch64(abcd, efgh, sig_b64)
         }
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
@@ -788,17 +959,17 @@ pub(crate) fn hmac_sha256_b64_from_midstate(
             return unsafe {
                 let (abcd, efgh): (uint32x4_t, uint32x4_t) =
                     hmac_sha256_regs_aarch64(inner_state, outer_state, message);
-                b64url_encode_sig_regs_aarch64(abcd, efgh)
+                b64url_verify_sig_regs_aarch64(abcd, efgh, sig_b64)
             };
         }
         let digest: [u8; SHA256_DIGEST_LEN] =
             hmac_sha256_from_midstate_portable(inner_state, outer_state, message);
-        let mut out: [u8; HS256_SIGNATURE_B64_LEN] = [0u8; HS256_SIGNATURE_B64_LEN];
-        // SAFETY: `out` holds exactly 43 bytes (`b64url_encoded_len(32)`).
+        let mut expected: [u8; HS256_SIGNATURE_B64_LEN] = [0u8; HS256_SIGNATURE_B64_LEN];
+        // SAFETY: `expected` holds 43 writable bytes.
         unsafe {
-            b64url_encode_raw(&digest, out.as_mut_ptr());
+            b64url_encode_raw(&digest, expected.as_mut_ptr());
         }
-        out
+        constant_time_eq_43(&expected, sig_b64)
     }
 }
 
@@ -812,40 +983,26 @@ pub(crate) fn hmac_sha256_b64_from_midstate(
 /// # Returns
 ///
 /// - `bool` - `true` iff all 43 bytes match in constant time.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
 #[inline(always)]
-pub(crate) fn constant_time_eq_43(
+fn constant_time_eq_43(
     a: &[u8; HS256_SIGNATURE_B64_LEN],
     b: &[u8; HS256_SIGNATURE_B64_LEN],
 ) -> bool {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        // SAFETY: Both `a` and `b` have length 43 (`>= 32`), covering overlapping 16-byte spans `[0..16]`, `[16..32]`, `[27..43]`.
-        unsafe {
-            let ap: *const u8 = a.as_ptr();
-            let bp: *const u8 = b.as_ptr();
-            let d0: uint8x16_t = veorq_u8(vld1q_u8(ap), vld1q_u8(bp));
-            let d1: uint8x16_t = veorq_u8(vld1q_u8(ap.add(16)), vld1q_u8(bp.add(16)));
-            let d2: uint8x16_t = veorq_u8(vld1q_u8(ap.add(27)), vld1q_u8(bp.add(27)));
-            let diff: uint8x16_t = vorrq_u8(vorrq_u8(d0, d1), d2);
-            black_box(vmaxvq_u8(diff)) == 0
-        }
+    let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
+    let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
+    let mut diff64: u64 = 0;
+    let mut i: usize = 0;
+    while i < 5 {
+        diff64 |= u64::from_ne_bytes(a_chunks[i]) ^ u64::from_ne_bytes(b_chunks[i]);
+        i += 1;
     }
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-    {
-        let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
-        let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
-        let mut diff64: u64 = 0;
-        let mut i: usize = 0;
-        while i < 5 {
-            diff64 |= u64::from_ne_bytes(a_chunks[i]) ^ u64::from_ne_bytes(b_chunks[i]);
-            i += 1;
-        }
-        let diff8: u8 = (a_rem[0] ^ b_rem[0]) | (a_rem[1] ^ b_rem[1]) | (a_rem[2] ^ b_rem[2]);
-        black_box(diff64 | u64::from(diff8)) == 0
-    }
+    let diff8: u8 = (a_rem[0] ^ b_rem[0]) | (a_rem[1] ^ b_rem[1]) | (a_rem[2] ^ b_rem[2]);
+    black_box(diff64 | u64::from(diff8)) == 0
 }
 
-/// Compares two equally-sized byte slices inline using 8-byte words without libc `bcmp` calls.
+/// Compares two equally-sized byte slices inline using NEON / byte loops without libc `bcmp` calls.
 ///
 /// # Arguments
 ///
@@ -857,18 +1014,26 @@ pub(crate) fn constant_time_eq_43(
 /// - `bool` - `true` iff all bytes match.
 #[inline(always)]
 pub(crate) fn bytes_eq_inline(left: &[u8], right: &[u8]) -> bool {
-    let (l_chunks, l_rem): (&[[u8; 8]], &[u8]) = left.as_chunks::<8>();
-    let (r_chunks, r_rem): (&[[u8; 8]], &[u8]) = right.as_chunks::<8>();
-    let mut i: usize = 0;
-    while i < l_chunks.len() {
-        if u64::from_ne_bytes(l_chunks[i]) != u64::from_ne_bytes(r_chunks[i]) {
-            return false;
+    let len: usize = left.len();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if len >= 16 {
+        let lp: *const u8 = left.as_ptr();
+        let rp: *const u8 = right.as_ptr();
+        // SAFETY: `len >= 16` guarantees all 16-byte loads within `0..len` are in bounds.
+        unsafe {
+            let mut acc: uint8x16_t =
+                veorq_u8(vld1q_u8(lp.add(len - 16)), vld1q_u8(rp.add(len - 16)));
+            let mut off: usize = 0;
+            while off + 16 < len {
+                acc = vorrq_u8(acc, veorq_u8(vld1q_u8(lp.add(off)), vld1q_u8(rp.add(off))));
+                off += 16;
+            }
+            return vmaxvq_u8(acc) == 0;
         }
-        i += 1;
     }
     let mut j: usize = 0;
-    while j < l_rem.len() {
-        if l_rem[j] != r_rem[j] {
+    while j < len {
+        if left[j] != right[j] {
             return false;
         }
         j += 1;
@@ -890,21 +1055,22 @@ pub(crate) fn bytes_eq_inline(left: &[u8], right: &[u8]) -> bool {
 pub(crate) fn contains_byte_fast(bytes: &[u8], needle: u8) -> bool {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
-        let (chunks, rem): (&[[u8; 16]], &[u8]) = bytes.as_chunks::<16>();
-        if !chunks.is_empty() {
-            // SAFETY: Each chunk is a 16-byte array and NEON is baseline on aarch64.
+        let len: usize = bytes.len();
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: `len >= 16` guarantees all 16-byte loads within `0..len` are in bounds.
             unsafe {
                 let target: uint8x16_t = vdupq_n_u8(needle);
-                let mut acc: uint8x16_t = vdupq_n_u8(0);
-                for chunk in chunks {
-                    acc = vorrq_u8(acc, vceqq_u8(vld1q_u8(chunk.as_ptr()), target));
+                let mut acc: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(len - 16)), target);
+                let mut off: usize = 0;
+                while off + 16 < len {
+                    acc = vorrq_u8(acc, vceqq_u8(vld1q_u8(ptr.add(off)), target));
+                    off += 16;
                 }
-                if vmaxvq_u8(acc) != 0 {
-                    return true;
-                }
+                return vmaxvq_u8(acc) != 0;
             }
         }
-        for &b in rem {
+        for &b in bytes {
             if b == needle {
                 return true;
             }
@@ -1248,6 +1414,31 @@ fn scan_plain_json_str(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
     None
 }
 
+/// Parses 8 contiguous ASCII decimal digits at `ptr` using SWAR arithmetic.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 8 readable bytes.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Parsed 8-digit value (`0..=99_999_999`), or `None` if any byte is not `'0'..='9'`.
+#[inline(always)]
+unsafe fn parse_8_digits_swar(ptr: *const u8) -> Option<u64> {
+    // SAFETY: Caller guarantees at least 8 readable bytes at `ptr`.
+    let raw: u64 = u64::from_le(unsafe { read_unaligned(ptr.cast::<u64>()) });
+    let sub: u64 = raw.wrapping_sub(0x3030_3030_3030_3030);
+    let hi: u64 = raw.wrapping_add(0x4646_4646_4646_4646);
+    if ((sub | hi) & 0x8080_8080_8080_8080) != 0 {
+        return None;
+    }
+    let t1: u64 =
+        (sub & 0x00FF_00FF_00FF_00FF).wrapping_mul(10) + ((sub >> 8) & 0x00FF_00FF_00FF_00FF);
+    let t2: u64 =
+        (t1 & 0x0000_FFFF_0000_FFFF).wrapping_mul(100) + ((t1 >> 16) & 0x0000_FFFF_0000_FFFF);
+    Some((t2 & 0xFFFF_FFFF).wrapping_mul(10_000) + (t2 >> 32))
+}
+
 /// Scans a non-negative ASCII JSON integer starting at `start` up to `terminator`.
 ///
 /// # Arguments
@@ -1278,6 +1469,26 @@ fn scan_json_usize(bytes: &[u8], start: usize, terminator: u8) -> Option<(usize,
         return None;
     }
     let mut val: usize = d0 as usize;
+    if start + 8 <= len {
+        // SAFETY: `start + 8 <= len` guarantees 8 readable bytes at `bytes.as_ptr().add(start)`.
+        if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(start)) } {
+            val = chunk8 as usize;
+            idx = start + 8;
+        }
+    }
+    let fast_end: usize = len.min(start + 18);
+    while idx < fast_end {
+        let b: u8 = bytes[idx];
+        if b == terminator {
+            return Some((val, idx));
+        }
+        let d: u8 = b.wrapping_sub(ASCII_DIGIT_ZERO);
+        if d > 9 {
+            return None;
+        }
+        val = val * 10 + (d as usize);
+        idx += 1;
+    }
     while idx < len {
         let b: u8 = bytes[idx];
         if b == terminator {

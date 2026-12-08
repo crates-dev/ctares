@@ -1,20 +1,87 @@
 use super::*;
 
-/// Attempts to rewrite a synchronous `#[instrument_trace]` function with empty `attr`
-/// into an `#[inline]` function guarded by `::tracing::level_enabled!(::tracing::Level::TRACE)`.
+/// Extracts simple `ident: Type` parameter names from a function parameter list token stream.
+///
+/// Returns `None` when any parameter uses `self` or a non-identifier pattern so callers
+/// can fall back to `#[::tracing::instrument]`.
 ///
 /// # Arguments
 ///
+/// - `TokenStream` - Parenthesized parameter list token stream.
+///
+/// # Returns
+///
+/// - `Option<Vec<Ident>>` - Extracted parameter identifiers to record as Debug fields, or `None`.
+#[inline(always)]
+fn extract_simple_param_idents(params: TokenStream) -> Option<Vec<Ident>> {
+    let tokens: Vec<TokenTree> = params.into_iter().collect();
+    let mut idents: Vec<Ident> = Vec::new();
+    let mut pos: usize = 0;
+    let len: usize = tokens.len();
+    while pos < len {
+        if let TokenTree::Ident(first) = &tokens[pos]
+            && first.to_string() == MUT_IDENT
+        {
+            pos += 1;
+        }
+        let Some(TokenTree::Ident(param_ident)) = tokens.get(pos) else {
+            return None;
+        };
+        if !matches!(tokens.get(pos + 1), Some(TokenTree::Punct(p)) if p.as_char() == COLON_CHAR) {
+            return None;
+        }
+        let name: String = param_ident.to_string();
+        if name == SELF_IDENT {
+            return None;
+        }
+        if name != UNDERSCORE_IDENT {
+            idents.push(param_ident.clone());
+        }
+        pos += 2;
+        let mut angle_depth: usize = 0;
+        while pos < len {
+            if let TokenTree::Punct(p) = &tokens[pos] {
+                let ch: char = p.as_char();
+                if ch == '<' {
+                    angle_depth += 1;
+                } else if ch == '>' {
+                    angle_depth = angle_depth.saturating_sub(1);
+                } else if ch == COMMA_CHAR && angle_depth == 0 {
+                    pos += 1;
+                    break;
+                }
+            }
+            pos += 1;
+        }
+    }
+    Some(idents)
+}
+
+/// Attempts to rewrite a synchronous instrumented function with empty `attr`
+/// into an `#[inline(always)]` function guarded by `::tracing::level_enabled!`.
+///
+/// # Arguments
+///
+/// - `&str` - Uppercase `tracing::Level` constant name (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`).
+/// - `&str` - Tracing span macro name (`trace_span`, `debug_span`, `info_span`, `warn_span`, `error_span`).
+/// - `bool` - Whether all parameters are skipped (`skip_all`).
 /// - `&[TokenTree]` - Collected tokens of the target item.
 ///
 /// # Returns
 ///
 /// - `Option<TokenStream>` - Fast-path expanded token stream when eligible, or `None`.
 #[inline(always)]
-fn try_build_fast_sync_trace(tokens: &[TokenTree]) -> Option<TokenStream> {
+fn try_build_fast_sync(
+    level_upper: &str,
+    span_macro: &str,
+    skip_all: bool,
+    tokens: &[TokenTree],
+) -> Option<TokenStream> {
     let mut fn_name: Option<String> = None;
+    let mut params_stream: Option<TokenStream> = None;
     let mut body: Option<(usize, TokenStream)> = None;
     let mut expect_name: bool = false;
+    let mut expect_params: bool = false;
     let mut idx: usize = 0;
     while idx < tokens.len() {
         match &tokens[idx] {
@@ -22,6 +89,7 @@ fn try_build_fast_sync_trace(tokens: &[TokenTree]) -> Option<TokenStream> {
                 if expect_name {
                     fn_name = Some(ident.to_string());
                     expect_name = false;
+                    expect_params = true;
                 } else if fn_name.is_none() {
                     let text: String = ident.to_string();
                     if text == ASYNC_IDENT {
@@ -35,15 +103,28 @@ fn try_build_fast_sync_trace(tokens: &[TokenTree]) -> Option<TokenStream> {
             TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
                 body = Some((idx, group.stream()));
             }
+            TokenTree::Group(group) if expect_params => {
+                params_stream = Some(group.stream());
+                expect_params = false;
+            }
             _ => {}
         }
         idx += 1;
     }
     let span_name: String = fn_name?;
     let (last_idx, orig_body): (usize, TokenStream) = body?;
+    let field_idents: Vec<Ident> = if skip_all {
+        Vec::new()
+    } else {
+        extract_simple_param_idents(params_stream?)?
+    };
     let span: Span = Span::call_site();
-    let inline_inner: TokenStream =
-        TokenStream::from_iter([TokenTree::Ident(Ident::new(INLINE_IDENT, span))]);
+    let inline_always_args: TokenStream =
+        TokenStream::from_iter([TokenTree::Ident(Ident::new(ALWAYS_IDENT, span))]);
+    let inline_inner: TokenStream = TokenStream::from_iter([
+        TokenTree::Ident(Ident::new(INLINE_IDENT, span)),
+        TokenTree::Group(Group::new(Delimiter::Parenthesis, inline_always_args)),
+    ]);
     let mut out: TokenStream = TokenStream::from_iter([
         TokenTree::Punct(Punct::new(HASH_CHAR, Spacing::Alone)),
         TokenTree::Group(Group::new(Delimiter::Bracket, inline_inner)),
@@ -58,10 +139,17 @@ fn try_build_fast_sync_trace(tokens: &[TokenTree]) -> Option<TokenStream> {
         TokenTree::Ident(Ident::new(LEVEL_TYPE_IDENT, span)),
         TokenTree::Punct(Punct::new(COLON_CHAR, Spacing::Joint)),
         TokenTree::Punct(Punct::new(COLON_CHAR, Spacing::Alone)),
-        TokenTree::Ident(Ident::new(LEVEL_UPPER_TRACE, span)),
+        TokenTree::Ident(Ident::new(level_upper, span)),
     ]);
-    let span_args: TokenStream =
+    let mut span_args: TokenStream =
         TokenStream::from_iter([TokenTree::Literal(Literal::string(&span_name))]);
+    for param_ident in field_idents {
+        span_args.extend([
+            TokenTree::Punct(Punct::new(COMMA_CHAR, Spacing::Alone)),
+            TokenTree::Punct(Punct::new(QUESTION_CHAR, Spacing::Alone)),
+            TokenTree::Ident(param_ident),
+        ]);
+    }
     let mut else_tokens: TokenStream = TokenStream::from_iter([
         TokenTree::Ident(Ident::new(LET_IDENT, span)),
         TokenTree::Ident(Ident::new(GUARD_IDENT, span)),
@@ -71,7 +159,7 @@ fn try_build_fast_sync_trace(tokens: &[TokenTree]) -> Option<TokenStream> {
         TokenTree::Ident(Ident::new(TRACING_IDENT, span)),
         TokenTree::Punct(Punct::new(COLON_CHAR, Spacing::Joint)),
         TokenTree::Punct(Punct::new(COLON_CHAR, Spacing::Alone)),
-        TokenTree::Ident(Ident::new(TRACE_SPAN_IDENT, span)),
+        TokenTree::Ident(Ident::new(span_macro, span)),
         TokenTree::Punct(Punct::new(BANG_CHAR, Spacing::Alone)),
         TokenTree::Group(Group::new(Delimiter::Parenthesis, span_args)),
         TokenTree::Punct(Punct::new(DOT_CHAR, Spacing::Alone)),
@@ -105,6 +193,8 @@ fn try_build_fast_sync_trace(tokens: &[TokenTree]) -> Option<TokenStream> {
 /// # Arguments
 ///
 /// - `&str` - The tracing level string (`trace`, `debug`, `info`, `warn`, or `error`).
+/// - `&str` - Uppercase `tracing::Level` constant name.
+/// - `&str` - Tracing span macro name.
 /// - `bool` - Whether to include `skip_all` automatically.
 /// - `TokenStream` - Additional tracing instrument parameters.
 /// - `TokenStream` - The decorated item token stream.
@@ -115,13 +205,15 @@ fn try_build_fast_sync_trace(tokens: &[TokenTree]) -> Option<TokenStream> {
 #[inline(always)]
 fn build_instrument_attr(
     level: &str,
+    level_upper: &str,
+    span_macro: &str,
     skip_all: bool,
     attr: TokenStream,
     item: TokenStream,
 ) -> TokenStream {
-    if skip_all && attr.is_empty() {
+    if attr.is_empty() {
         let tokens: Vec<TokenTree> = item.into_iter().collect();
-        if let Some(fast) = try_build_fast_sync_trace(&tokens) {
+        if let Some(fast) = try_build_fast_sync(level_upper, span_macro, skip_all, &tokens) {
             return fast;
         }
         return build_standard_instrument_attr(
@@ -201,7 +293,14 @@ fn build_standard_instrument_attr(
 /// - `TokenStream` - The instrumented function with trace-level logging and skip_all enabled
 #[inline(always)]
 pub(crate) fn instrument_trace_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    build_instrument_attr(LEVEL_TRACE, true, attr, item)
+    build_instrument_attr(
+        LEVEL_TRACE,
+        LEVEL_UPPER_TRACE,
+        TRACE_SPAN_IDENT,
+        true,
+        attr,
+        item,
+    )
 }
 
 /// Macro for adding debug-level instrumentation to functions.
@@ -216,7 +315,14 @@ pub(crate) fn instrument_trace_macro(attr: TokenStream, item: TokenStream) -> To
 /// - `TokenStream` - The instrumented function with debug-level logging
 #[inline(always)]
 pub(crate) fn instrument_debug_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    build_instrument_attr(LEVEL_DEBUG, false, attr, item)
+    build_instrument_attr(
+        LEVEL_DEBUG,
+        LEVEL_UPPER_DEBUG,
+        DEBUG_SPAN_IDENT,
+        false,
+        attr,
+        item,
+    )
 }
 
 /// Macro for adding info-level instrumentation to functions.
@@ -231,7 +337,14 @@ pub(crate) fn instrument_debug_macro(attr: TokenStream, item: TokenStream) -> To
 /// - `TokenStream` - The instrumented function with info-level logging
 #[inline(always)]
 pub(crate) fn instrument_info_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    build_instrument_attr(LEVEL_INFO, false, attr, item)
+    build_instrument_attr(
+        LEVEL_INFO,
+        LEVEL_UPPER_INFO,
+        INFO_SPAN_IDENT,
+        false,
+        attr,
+        item,
+    )
 }
 
 /// Macro for adding warn-level instrumentation to functions.
@@ -246,7 +359,14 @@ pub(crate) fn instrument_info_macro(attr: TokenStream, item: TokenStream) -> Tok
 /// - `TokenStream` - The instrumented function with warn-level logging
 #[inline(always)]
 pub(crate) fn instrument_warn_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    build_instrument_attr(LEVEL_WARN, false, attr, item)
+    build_instrument_attr(
+        LEVEL_WARN,
+        LEVEL_UPPER_WARN,
+        WARN_SPAN_IDENT,
+        false,
+        attr,
+        item,
+    )
 }
 
 /// Macro for adding error-level instrumentation to functions.
@@ -261,5 +381,12 @@ pub(crate) fn instrument_warn_macro(attr: TokenStream, item: TokenStream) -> Tok
 /// - `TokenStream` - The instrumented function with error-level logging
 #[inline(always)]
 pub(crate) fn instrument_error_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    build_instrument_attr(LEVEL_ERROR, false, attr, item)
+    build_instrument_attr(
+        LEVEL_ERROR,
+        LEVEL_UPPER_ERROR,
+        ERROR_SPAN_IDENT,
+        false,
+        attr,
+        item,
+    )
 }

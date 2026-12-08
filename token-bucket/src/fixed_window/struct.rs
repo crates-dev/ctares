@@ -22,6 +22,7 @@ pub struct FixedWindowConfig {
 }
 
 /// Lock-free single-`AtomicU64` fixed-window state cell packing `(window_id, count)`.
+#[repr(align(128))]
 #[derive(Debug)]
 pub struct FixedWindowCell {
     /// Packed `(window_id << count_bits) | count` atomic state word.

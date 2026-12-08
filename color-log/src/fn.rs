@@ -251,6 +251,160 @@ fn resolve_log_path_and_meta(
     (combined_path, dir_prefix_len, next_idx, 0)
 }
 
+/// Reads the ARMv8 virtual counter (`cntvct_el0`) in userspace without entering the kernel.
+///
+/// # Returns
+///
+/// - `u64` - Current monotonic hardware counter tick value.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn read_hw_counter() -> u64 {
+    let cnt: u64;
+    // SAFETY: `cntvct_el0` is an unprivileged read-only architectural counter on aarch64.
+    unsafe {
+        asm!("mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack, preserves_flags));
+    }
+    cnt
+}
+
+/// Reads the ARMv8 counter frequency (`cntfrq_el0`) in ticks per second.
+///
+/// # Returns
+///
+/// - `u64` - Counter frequency in Hz.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn read_hw_freq() -> u64 {
+    let freq: u64;
+    // SAFETY: `cntfrq_el0` is an unprivileged read-only architectural register on aarch64.
+    unsafe {
+        asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+    }
+    freq
+}
+
+/// Re-anchors the per-thread UTC day cache against `SystemTime::now()` on the cold calibration path.
+///
+/// # Arguments
+///
+/// - `&mut LogTimeCache` - Thread-local time cache to refresh.
+/// - `u64` - Hardware counter reading at calibration time.
+///
+/// # Returns
+///
+/// - `u64` - Current whole UTC days since `UNIX_EPOCH`.
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
+fn reanchor_utc_day_slow(cache: &mut LogTimeCache, ticks: u64) -> u64 {
+    let freq: u64 = read_hw_freq();
+    let base_ns: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let total_sec: u64 = base_ns / NANOS_PER_SEC;
+    let day_num: u64 = total_sec / SECONDS_PER_DAY;
+    let sec_in_day: u64 = total_sec - day_num * SECONDS_PER_DAY;
+    let subsec_ns: u64 = base_ns - total_sec * NANOS_PER_SEC;
+    let rem_ns_to_day: u64 =
+        (SECONDS_PER_DAY - 1 - sec_in_day) * NANOS_PER_SEC + (NANOS_PER_SEC - subsec_ns);
+    let max_resync: u64 = (freq / 1_000).max(1);
+    let ticks_to_day: u64 =
+        (((rem_ns_to_day as u128) * (freq as u128)) / (NANOS_PER_SEC as u128)) as u64;
+    cache.anchor_ticks = ticks;
+    cache.resync_ticks = max_resync.min(ticks_to_day);
+    cache.utc_day = day_num;
+    day_num
+}
+
+/// Returns the current whole UTC day index since `UNIX_EPOCH` using a 1ms-calibrated monotonic clock on `aarch64`.
+///
+/// # Returns
+///
+/// - `u64` - Whole UTC days since `UNIX_EPOCH`.
+#[inline(always)]
+fn cached_utc_day() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ticks: u64 = read_hw_counter();
+        LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
+            // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
+            let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
+            if ticks.wrapping_sub(cache.anchor_ticks) < cache.resync_ticks {
+                return cache.utc_day;
+            }
+            reanchor_utc_day_slow(cache, ticks)
+        })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / SECONDS_PER_DAY
+    }
+}
+
+/// Checks whether `bytes` contains an ASCII newline (`\n`), accelerated with NEON on `aarch64`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Byte slice to inspect.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff `\n` appears in `bytes`.
+#[inline(always)]
+fn contains_newline_fast(bytes: &[u8]) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let len: usize = bytes.len();
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: `len >= 16` guarantees all 16-byte loads within `0..len` are in bounds.
+            unsafe {
+                let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
+                let mut acc: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(len - 16)), nl);
+                let mut off: usize = 0;
+                while off + 16 < len {
+                    acc = vorrq_u8(acc, vceqq_u8(vld1q_u8(ptr.add(off)), nl));
+                    off += 16;
+                }
+                return vmaxvq_u8(acc) != 0;
+            }
+        }
+    }
+    bytes.contains(&BR_BYTE)
+}
+
+/// Refreshes the cached `"YYYY-MM-DD HH:MM:SS "` prefix for `local_seconds` on the cold 1-second miss path.
+///
+/// # Arguments
+///
+/// - `&mut LogTimeCache` - Thread-local time cache to update.
+/// - `u64` - Current local Unix timestamp in seconds.
+#[cold]
+#[inline(never)]
+fn refresh_ts_cache(cache: &mut LogTimeCache, local_seconds: u64) {
+    let (year, month, day, hour, minute, second, _, _): (u64, u64, u64, u64, u64, u64, u64, u64) =
+        calculate_time();
+    let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
+    write_four_digits(&mut cache.ts_buf, 0, clamped_year);
+    cache.ts_buf[4] = DATE_DASH;
+    write_two_digits(&mut cache.ts_buf, 5, month);
+    cache.ts_buf[7] = DATE_DASH;
+    write_two_digits(&mut cache.ts_buf, 8, day);
+    cache.ts_buf[10] = SPACE_BYTE;
+    write_two_digits(&mut cache.ts_buf, 11, hour);
+    cache.ts_buf[13] = TIME_COLON;
+    write_two_digits(&mut cache.ts_buf, 14, minute);
+    cache.ts_buf[16] = TIME_COLON;
+    write_two_digits(&mut cache.ts_buf, 17, second);
+    cache.ts_buf[19] = SPACE_BYTE;
+    cache.sec = local_seconds;
+}
+
 /// Opens (creating parent directories lazily on `NotFound`) and appends log bytes to disk.
 ///
 /// # Arguments
@@ -260,28 +414,27 @@ fn resolve_log_path_and_meta(
 /// - `usize` - Maximum file size limit in bytes.
 /// - `&[u8]` - Pre-formatted log bytes to append.
 pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize, out: &[u8]) {
-    let total_seconds: u64 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let day_num: u64 = total_seconds / SECONDS_PER_DAY;
-    let mut date_buf: [u8; 10] = [0u8; 10];
-    fill_cached_date(day_num, &mut date_buf);
-    let date_str: &str = unsafe { from_utf8_unchecked(&date_buf) };
+    let day_num: u64 = cached_utc_day();
     let cache_mutex: &Mutex<Vec<CachedLogFile>> =
         LOG_FILE_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
     let mut cache: MutexGuard<'_, Vec<CachedLogFile>> =
         cache_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     let existing_pos: Option<usize> = cache.iter().position(|entry: &CachedLogFile| {
-        (entry.day, entry.base_path.as_str(), entry.dir.as_str()) == (day_num, base_path, dir)
+        (entry.day, entry.dir.as_str(), entry.base_path.as_str()) == (day_num, dir, base_path)
     });
     if let Some(pos) = existing_pos {
-        let entry: &mut CachedLogFile = &mut cache[pos];
+        if pos > 0 {
+            cache.swap(0, pos);
+        }
+        let entry: &mut CachedLogFile = &mut cache[0];
         if entry.file_size <= limit_file_size {
             let _: Result<(), Error> = Write::write_all(&mut entry.file, out);
             entry.file_size = entry.file_size.saturating_add(out.len());
             return;
         }
+        let mut date_buf: [u8; 10] = [0u8; 10];
+        fill_cached_date(day_num, &mut date_buf);
+        let date_str: &str = unsafe { from_utf8_unchecked(&date_buf) };
         let next_idx: usize = entry.idx + 1;
         let (next_path, next_dir_len): (String, usize) =
             build_log_file_path(dir, base_path, date_str, next_idx);
@@ -301,10 +454,13 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
             entry.file_size = file_size.saturating_add(out.len());
             entry.file = file;
         } else {
-            let _: CachedLogFile = cache.swap_remove(pos);
+            let _: CachedLogFile = cache.swap_remove(0);
         }
         return;
     }
+    let mut date_buf: [u8; 10] = [0u8; 10];
+    fill_cached_date(day_num, &mut date_buf);
+    let date_str: &str = unsafe { from_utf8_unchecked(&date_buf) };
     let (path, dir_len, idx, file_size): (String, usize, usize, usize) =
         resolve_log_path_and_meta(dir, base_path, date_str, limit_file_size);
     if let Ok(mut file) = open_append_file(&path, &path[..dir_len]) {
@@ -312,6 +468,7 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
         if cache.len() >= MAX_CACHED_LOG_FILES {
             let _: CachedLogFile = cache.remove(0);
         }
+        let new_idx: usize = cache.len();
         cache.push(CachedLogFile {
             base_path: base_path.to_owned(),
             dir: dir.to_owned(),
@@ -320,6 +477,9 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
             file_size: file_size.saturating_add(out.len()),
             file,
         });
+        if new_idx > 0 {
+            cache.swap(0, new_idx);
+        }
     }
 }
 
@@ -336,37 +496,16 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
 fn format_single_line_fast(trimmed: &[u8]) -> String {
     let local_seconds: u64 = timestamp();
     LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
+        // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
         let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
         if cache.sec != local_seconds {
-            let (year, month, day, hour, minute, second, _, _): (
-                u64,
-                u64,
-                u64,
-                u64,
-                u64,
-                u64,
-                u64,
-                u64,
-            ) = calculate_time();
-            let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
-            write_four_digits(&mut cache.ts_buf, 0, clamped_year);
-            cache.ts_buf[4] = DATE_DASH;
-            write_two_digits(&mut cache.ts_buf, 5, month);
-            cache.ts_buf[7] = DATE_DASH;
-            write_two_digits(&mut cache.ts_buf, 8, day);
-            cache.ts_buf[10] = SPACE_BYTE;
-            write_two_digits(&mut cache.ts_buf, 11, hour);
-            cache.ts_buf[13] = TIME_COLON;
-            write_two_digits(&mut cache.ts_buf, 14, minute);
-            cache.ts_buf[16] = TIME_COLON;
-            write_two_digits(&mut cache.ts_buf, 17, second);
-            cache.ts_buf[19] = SPACE_BYTE;
-            cache.sec = local_seconds;
+            refresh_ts_cache(cache, local_seconds);
         }
         let msg_len: usize = trimmed.len();
         let total_len: usize = 20 + msg_len + 1;
         let mut out: Vec<u8> = Vec::with_capacity(total_len);
         let dst: *mut u8 = out.as_mut_ptr();
+        // SAFETY: `out` has capacity `total_len`; all writes are valid UTF-8 within `0..total_len`.
         unsafe {
             copy_nonoverlapping(cache.ts_buf.as_ptr(), dst, 20);
             copy_nonoverlapping(trimmed.as_ptr(), dst.add(20), msg_len);
@@ -386,59 +525,31 @@ fn format_single_line_fast(trimmed: &[u8]) -> String {
 fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) {
     let local_seconds: u64 = timestamp();
     LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
+        // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
         let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
-        if cache.sec == local_seconds {
-            *ts_buf = cache.ts_buf;
-            return;
+        if cache.sec != local_seconds {
+            refresh_ts_cache(cache, local_seconds);
         }
-        let (year, month, day, hour, minute, second, _, _): (
-            u64,
-            u64,
-            u64,
-            u64,
-            u64,
-            u64,
-            u64,
-            u64,
-        ) = calculate_time();
-        let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
-        write_four_digits(&mut cache.ts_buf, 0, clamped_year);
-        cache.ts_buf[4] = DATE_DASH;
-        write_two_digits(&mut cache.ts_buf, 5, month);
-        cache.ts_buf[7] = DATE_DASH;
-        write_two_digits(&mut cache.ts_buf, 8, day);
-        cache.ts_buf[10] = SPACE_BYTE;
-        write_two_digits(&mut cache.ts_buf, 11, hour);
-        cache.ts_buf[13] = TIME_COLON;
-        write_two_digits(&mut cache.ts_buf, 14, minute);
-        cache.ts_buf[16] = TIME_COLON;
-        write_two_digits(&mut cache.ts_buf, 17, second);
-        cache.ts_buf[19] = SPACE_BYTE;
-        cache.sec = local_seconds;
         *ts_buf = cache.ts_buf;
     });
 }
 
-/// Formats log data with timestamp for each line.
+/// Non-generic core implementation for formatting log data with timestamps.
 ///
 /// # Arguments
 ///
-/// - `T` - The data to be logged, which will be converted to string slice.
+/// - `&str` - The input log text slice to format.
 ///
 /// # Returns
 ///
 /// - `String` - The formatted log string with timestamps.
 #[inline(always)]
-pub fn common_log<T>(data: T) -> String
-where
-    T: AsRef<str>,
-{
-    let input: &str = data.as_ref();
+fn common_log_str(input: &str) -> String {
     let input_bytes: &[u8] = input.as_bytes();
     if input_bytes.is_empty() {
         return String::new();
     }
-    if !input_bytes.contains(&BR_BYTE) {
+    if !contains_newline_fast(input_bytes) {
         let trimmed: &[u8] = match input_bytes.strip_suffix(b"\r") {
             Some(rest) => rest,
             None => input_bytes,
@@ -461,6 +572,23 @@ where
         log_string.push(BR_CHAR);
     }
     log_string
+}
+
+/// Formats log data with timestamp for each line.
+///
+/// # Arguments
+///
+/// - `T` - The data to be logged, which will be converted to string slice.
+///
+/// # Returns
+///
+/// - `String` - The formatted log string with timestamps.
+#[inline(always)]
+pub fn common_log<T>(data: T) -> String
+where
+    T: AsRef<str>,
+{
+    common_log_str(data.as_ref())
 }
 
 /// Handles log data formatting by delegating to common_log.

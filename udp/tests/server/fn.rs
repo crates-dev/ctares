@@ -269,6 +269,17 @@ async fn test_server_run_all_paths() {
         .unwrap()
         .unwrap();
     assert_eq!(&buf[..n3], b"after_attr");
+    for _ in 0..4 {
+        client.send_to(b"burst", srv_addr).await.unwrap();
+    }
+    for _ in 0..4 {
+        let (nb, _): (usize, SocketAddr) =
+            timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&buf[..nb], b"burst");
+    }
     ctrl.shutdown().await;
     ctrl.wait().await;
     let port_retain: u16 = pick_free_udp_port().await;

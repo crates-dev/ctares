@@ -230,4 +230,113 @@ fn test_dotenv_comprehensive_coverage() {
     let non_empty_secret: SecretString = SecretString::new("abc");
     assert!(!non_empty_secret.is_empty());
     assert_eq!(non_empty_secret.len(), 3);
+    let mut mid_doc: String = String::new();
+    let mut u: usize = 0;
+    while u < 18 {
+        mid_doc.push_str(&format!("PFX_AA_{u:02}=val_{u}\n"));
+        u += 1;
+    }
+    mid_doc.push_str("PFX_BB_00=coll_lo\n");
+    mid_doc.push_str("PFX_BB_17=coll_hi\n");
+    mid_doc.push_str("OTH_AA_17=other_pfx\n");
+    mid_doc.push_str("PFX_A=one\n");
+    mid_doc.push_str("PFX_=exact_prefix\n");
+    mid_doc.push_str("X=single_char_prefix\n");
+    mid_doc.push_str("PFX_AA_17=updated_17\n");
+    mid_doc.push_str("UNQUOTED_DOLLAR=prefix_${PFX_A}_1234567890_tail\n");
+    mid_doc.push_str("DQ_LONG_ESC=\"1234567890\\n${PFX_A}_trailing_text\"\n");
+    let mid_cfg: EnvConfig = EnvConfig::from_dotenv_str(&mid_doc).unwrap();
+    assert_eq!(mid_cfg.get(""), None);
+    assert_eq!(mid_cfg.get("PFX_AA_17"), Some("updated_17"));
+    assert_eq!(mid_cfg.get("PFX_BB_00"), Some("coll_lo"));
+    assert_eq!(mid_cfg.get("PFX_BB_17"), Some("coll_hi"));
+    assert_eq!(mid_cfg.get("PFX_CC_00"), None);
+    assert_eq!(mid_cfg.get("PFX_CC_17"), None);
+    assert_eq!(
+        mid_cfg.get("UNQUOTED_DOLLAR"),
+        Some("prefix_one_1234567890_tail")
+    );
+    assert_eq!(
+        mid_cfg.get("DQ_LONG_ESC"),
+        Some("1234567890\none_trailing_text")
+    );
+    let mid_prefixed: EnvConfig = mid_cfg.clone().with_prefix("PFX_");
+    assert_eq!(mid_prefixed.get("AA_17"), Some("updated_17"));
+    assert_eq!(mid_prefixed.get("BB_00"), Some("coll_lo"));
+    assert_eq!(mid_prefixed.get("BB_17"), Some("coll_hi"));
+    assert_eq!(mid_prefixed.get("CC_17"), None);
+    assert_eq!(mid_prefixed.get("AA10"), None);
+    assert_eq!(mid_prefixed.get("AA07"), None);
+    assert_eq!(mid_prefixed.get("A"), Some("one"));
+    assert_eq!(mid_prefixed.get(""), Some("exact_prefix"));
+    let other_prefixed: EnvConfig = mid_cfg.clone().with_prefix("OTH_");
+    assert_eq!(other_prefixed.get("AA_17"), Some("other_pfx"));
+    assert_eq!(other_prefixed.get("AA_00"), None);
+    let single_char_pfx: EnvConfig = mid_cfg.with_prefix("X");
+    assert_eq!(single_char_pfx.get(""), Some("single_char_prefix"));
+    let edge_doc: &str = concat!(
+        "B_BAD1=x\n",
+        "B_BAD2=xx\n",
+        "B_BAD3=foo\n",
+        "B_BAD4=abcd\n",
+        "B_BAD5=falsx\n",
+        "B_BAD5B=xxxxx\n",
+        "B_LEAD=\"  true  \"\n",
+        "D_EMPTY_S=s\n",
+        "D_EMPTY_MS=ms\n",
+        "D_OVERFLOW=99999999999999999999999999999s\n",
+        "LIST_GAPS= a , , b , \n",
+    );
+    let edge_cfg: EnvConfig = EnvConfig::from_dotenv_str(edge_doc).unwrap();
+    assert!(edge_cfg.get_bool_or("B_BAD1", false).is_err());
+    assert!(edge_cfg.get_bool_or("B_BAD2", false).is_err());
+    assert!(edge_cfg.get_bool_or("B_BAD3", false).is_err());
+    assert!(edge_cfg.get_bool_or("B_BAD4", false).is_err());
+    assert!(edge_cfg.get_bool_or("B_BAD5", false).is_err());
+    assert!(edge_cfg.get_bool_or("B_BAD5B", false).is_err());
+    assert!(edge_cfg.get_bool_or("B_LEAD", false).unwrap());
+    assert!(
+        edge_cfg
+            .get_duration_or("D_EMPTY_S", Duration::from_secs(0))
+            .is_err()
+    );
+    assert!(
+        edge_cfg
+            .get_duration_or("D_EMPTY_MS", Duration::from_secs(0))
+            .is_err()
+    );
+    assert!(
+        edge_cfg
+            .get_duration_or("D_OVERFLOW", Duration::from_secs(0))
+            .is_err()
+    );
+    assert_eq!(edge_cfg.get_list("LIST_GAPS"), vec!["a", "b"]);
+    let mut big_heap_cfg: EnvConfig = EnvConfig::new();
+    let long_prefix: &str = "VERY_LONG_HEAP_PREFIX_OVER_24_BYTES_";
+    let long_suffix: &str = "AND_A_VERY_LONG_KEY_NAME_EXCEEDING_64_BYTES_TOTAL";
+    let long_full: String = format!("{long_prefix}{long_suffix}");
+    let mut h_idx: usize = 0;
+    while h_idx < 36 {
+        big_heap_cfg.set(format!("H_{h_idx}"), format!("hv_{h_idx}"));
+        h_idx += 1;
+    }
+    big_heap_cfg.set(&long_full, "found_long");
+    assert_eq!(big_heap_cfg.get(""), None);
+    let big_prefixed: EnvConfig = big_heap_cfg.with_prefix(long_prefix);
+    assert_eq!(big_prefixed.get(long_suffix), Some("found_long"));
+    assert_eq!(
+        big_prefixed.get("MISSING_LONG_SUFFIX_OVER_64_BYTES_TOTAL_CHECK"),
+        None
+    );
+    let mut heap_ref_doc: String = String::new();
+    let mut r_idx: usize = 0;
+    while r_idx < 36 {
+        heap_ref_doc.push_str(&format!("HV_{r_idx}=x_{r_idx}\n"));
+        r_idx += 1;
+    }
+    heap_ref_doc.push_str("HV_MISSING=${DOES_NOT_EXIST_IN_HEAP}\n");
+    let heap_ref_cfg: EnvConfig = EnvConfig::from_dotenv_str(&heap_ref_doc).unwrap();
+    assert_eq!(heap_ref_cfg.get("HV_MISSING"), Some(""));
+    assert!(parse_dotenv("UNCLOSED_8=\"1234567812345678").is_err());
+    assert!(parse_dotenv("UNCLOSED_10=\"1234567890").is_err());
 }

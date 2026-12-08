@@ -18,12 +18,15 @@ use {r#const::*, r#fn::*, r#static::*};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, uint8x16x3_t, uint8x16x4_t, uint32x4_t, vaddq_u32, vandq_u8, vceqq_u8, vdupq_n_u8,
-    vdupq_n_u32, veorq_u8, vld1q_u8, vld1q_u32, vld3q_u8, vld4q_u8, vmaxvq_u8, vorrq_u8,
-    vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_u8_u32, vreinterpretq_u32_u8, vrev32q_u8, vsetq_lane_u32,
-    vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshrq_n_u8, vsliq_n_u8,
-    vst1q_u8, vst1q_u32, vst3q_u8, vst4q_u8, vsubq_u8,
+    int16x8_t, uint8x16_t, uint8x16x3_t, uint8x16x4_t, uint16x8_t, uint32x4_t, vaddq_u32, vandq_u8,
+    vandq_u32, vceqq_u8, vdupq_n_u8, vdupq_n_u32, veorq_u8, vextq_u8, vld1q_s16, vld1q_u8,
+    vld1q_u32, vld3q_u8, vld4q_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8, vqtbl4q_u8,
+    vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u16_u32, vreinterpretq_u32_u8,
+    vrev32q_u8, vsetq_lane_u32, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32,
+    vshlq_u16, vshrq_n_u8, vsliq_n_u8, vst1q_u8, vst1q_u32, vst3q_u8, vst4q_u8, vsubq_u8,
 };
+#[cfg(target_arch = "aarch64")]
+use std::arch::asm;
 #[cfg(target_arch = "aarch64")]
 #[cfg(target_endian = "little")]
 #[cfg(not(any(target_feature = "sha2", target_os = "macos")))]

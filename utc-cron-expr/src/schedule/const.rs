@@ -159,6 +159,50 @@ pub(crate) const WDAY_FRI: u32 = (b'f' as u32) | ((b'r' as u32) << 8) | ((b'i' a
 /// Packed lowercase 3-byte code for Saturday.
 pub(crate) const WDAY_SAT: u32 = (b's' as u32) | ((b'a' as u32) << 8) | ((b't' as u32) << 16);
 
+/// Multiplicative hash constant for 3-letter weekday lookup.
+pub(crate) const WDAY_HASH_MUL: u32 = 0x137;
+
+/// Right-shift amount for 3-letter weekday perfect hash.
+pub(crate) const WDAY_HASH_SHIFT: u32 = 8;
+
+/// Expected packed lowercase 3-byte codes for the 8-slot weekday hash table.
+pub(crate) const WDAY_HASH_CODES: [u32; 8] = [
+    0, WDAY_FRI, WDAY_SAT, WDAY_WED, WDAY_THU, WDAY_MON, WDAY_SUN, WDAY_TUE,
+];
+
+/// Weekday numbers (`0 = Sunday ..= 6 = Saturday`) matching [`WDAY_HASH_CODES`].
+pub(crate) const WDAY_HASH_VALS: [u8; 8] = [0, 5, 6, 3, 4, 1, 0, 2];
+
+/// Multiplicative hash constant for 3-letter month lookup.
+pub(crate) const MONTH_HASH_MUL: u32 = 0x755;
+
+/// Right-shift amount for 3-letter month perfect hash.
+pub(crate) const MONTH_HASH_SHIFT: u32 = 14;
+
+/// Expected packed lowercase 3-byte codes for the 16-slot month hash table.
+pub(crate) const MONTH_HASH_CODES: [u32; 16] = [
+    MONTH_JAN, MONTH_MAR, 0, MONTH_JUL, MONTH_OCT, MONTH_FEB, 0, MONTH_APR, 0, MONTH_DEC, 0,
+    MONTH_JUN, MONTH_NOV, MONTH_MAY, MONTH_AUG, MONTH_SEP,
+];
+
+/// Month numbers (`1..=12`) matching [`MONTH_HASH_CODES`].
+pub(crate) const MONTH_HASH_VALS: [u8; 16] = [1, 3, 0, 7, 10, 2, 0, 4, 0, 12, 0, 6, 11, 5, 8, 9];
+
+/// Bit weights for packing a 16-byte NEON mask into a 16-bit integer via pairwise adds.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NEON_BIT_WEIGHTS: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+/// ASCII space byte (`0x20`).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const CRON_SPACE_BYTE: u8 = b' ';
+
+/// ASCII printable lower bound (`0x21`, `'!'`).
+pub(crate) const CRON_PRINTABLE_MIN: u8 = 0x21;
+
+/// Width of printable ASCII range `0x21..=0x7E` (`94`).
+pub(crate) const CRON_PRINTABLE_SPAN: u8 = 0x5E;
+
 /// Precomputed bitmasks for `*/step` across `0..=59`.
 pub(crate) const STEP_MASKS_60: [u64; 60] = {
     let mut table: [u64; 60] = [0u64; 60];

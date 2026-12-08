@@ -36,7 +36,7 @@ impl Worker {
         Some(Worker { id })
     }
 
-    /// Spawns a worker backed by the internal contiguous ring-buffer queue.
+    /// Spawns a worker backed by the internal contiguous spinlock batch queue.
     ///
     /// # Arguments
     ///
@@ -49,18 +49,10 @@ impl Worker {
     pub(crate) fn spawn_pooled(id: usize, queue: Arc<SharedQueue>) -> Worker {
         spawn(move || {
             let _: Result<(), Box<dyn Any + Send>> = recoverable_spawn(|| {});
-            let mut local_batch: VecDeque<PoolTask> = VecDeque::with_capacity(128);
+            let mut local_batch: Vec<InlineTask> = Vec::with_capacity(INITIAL_QUEUE_CAP);
             while queue.drain_batch(id, &mut local_batch) {
-                while let Some(task) = local_batch.pop_front() {
-                    match task {
-                        PoolTask::Raw(job) => {
-                            let _: Result<(), Box<dyn Any + Send>> =
-                                catch_unwind(AssertUnwindSafe(job));
-                        }
-                        PoolTask::Guarded(job) => {
-                            job();
-                        }
-                    }
+                for task in local_batch.drain(..) {
+                    task.run();
                 }
             }
         });

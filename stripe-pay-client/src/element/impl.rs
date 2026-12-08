@@ -46,7 +46,7 @@ impl ElementConfig {
     /// - `Self` - the configuration with the locale set.
     #[inline(always)]
     pub fn with_locale(mut self, locale: String) -> Self {
-        self.set_locale(locale);
+        *self.get_mut_locale() = locale;
         self
     }
 
@@ -100,7 +100,8 @@ impl ElementConfig {
             return false;
         }
         let first: u8 = bytes[0];
-        if first > ASCII_PRINTABLE_MIN && first < ASCII_MAX_BYTE {
+        if first.wrapping_sub(ASCII_PRINTABLE_MIN + 1) < (ASCII_MAX_BYTE - ASCII_PRINTABLE_MIN - 1)
+        {
             return true;
         }
         Self::has_non_whitespace(secret)
@@ -122,7 +123,8 @@ impl ElementConfig {
         let secret_str: &str = self.get_client_secret();
         let secret: &[u8] = secret_str.as_bytes();
         if secret.is_empty()
-            || ((secret[0] <= ASCII_PRINTABLE_MIN || secret[0] >= ASCII_MAX_BYTE)
+            || (secret[0].wrapping_sub(ASCII_PRINTABLE_MIN + 1)
+                >= (ASCII_MAX_BYTE - ASCII_PRINTABLE_MIN - 1)
                 && !Self::has_non_whitespace(secret_str))
         {
             return Err(ElementError::MissingClientSecret);

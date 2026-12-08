@@ -333,6 +333,23 @@ async fn test_server_run_all_paths() {
         .unwrap()
         .unwrap();
     assert_eq!(r_term, b"ok:hi");
+    for payload in [
+        b"attr\r\n\r\n".as_slice(),
+        b"retain\r\n\r\n",
+        b"release\r\n\r\n",
+    ] {
+        let mut c_reuse: TcpStream = TcpStream::connect(addr1).await.unwrap();
+        c_reuse.write_all(payload).await.unwrap();
+        let mut r_reuse: Vec<u8> = Vec::new();
+        let _: usize = timeout(Duration::from_secs(2), c_reuse.read_to_end(&mut r_reuse))
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_prefix: &[u8] = &payload[..payload.len() - 4];
+        let mut expected: Vec<u8> = b"ok:".to_vec();
+        expected.extend_from_slice(expected_prefix);
+        assert_eq!(r_reuse, expected);
+    }
     let mut c_short: TcpStream = TcpStream::connect(addr1).await.unwrap();
     c_short.write_all(b"abc").await.unwrap();
     c_short.shutdown().await.unwrap();
@@ -447,6 +464,41 @@ async fn test_server_run_all_paths() {
     sleep(Duration::from_millis(15)).await;
     reset_tcp(c_wb_rst);
     sleep(Duration::from_millis(20)).await;
+    let mut c_pending_eof: TcpStream = TcpStream::connect(addr1).await.unwrap();
+    sleep(Duration::from_millis(15)).await;
+    let mut c_pending_short: TcpStream = TcpStream::connect(addr1).await.unwrap();
+    sleep(Duration::from_millis(15)).await;
+    let mut c_pending_go: TcpStream = TcpStream::connect(addr1).await.unwrap();
+    c_pending_go.write_all(b"go\r\n\r\n").await.unwrap();
+    let mut r_pending_go: Vec<u8> = Vec::new();
+    let _: usize = timeout(
+        Duration::from_secs(2),
+        c_pending_go.read_to_end(&mut r_pending_go),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(r_pending_go, b"ok:go");
+    c_pending_eof.shutdown().await.unwrap();
+    let mut r_pending_eof: Vec<u8> = Vec::new();
+    let _: usize = timeout(
+        Duration::from_secs(2),
+        c_pending_eof.read_to_end(&mut r_pending_eof),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(r_pending_eof, b"ok:");
+    c_pending_short.write_all(b"ps").await.unwrap();
+    let mut r_pending_short: Vec<u8> = Vec::new();
+    let _: usize = timeout(
+        Duration::from_secs(2),
+        c_pending_short.read_to_end(&mut r_pending_short),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(r_pending_short, b"ok:ps");
     ctrl1.shutdown().await;
     ctrl1.wait().await;
     let port_rst: u16 = pick_free_tcp_port().await;

@@ -1,25 +1,79 @@
 use super::*;
 
-/// Computes the FNV-1a 64-bit hash continuing from an existing hash state.
+/// Computes a folded 128-bit multiplication mix (`(a * b) ^ ((a * b) >> 64)`).
 ///
 /// # Arguments
 ///
-/// - `u64` - Initial or intermediate FNV-1a hash state.
-/// - `&[u8]` - Input byte slice to absorb.
+/// - `u64` - First 64-bit input word.
+/// - `u64` - Second 64-bit input word.
 ///
 /// # Returns
 ///
-/// - `u64` - Updated FNV-1a 64-bit hash.
+/// - `u64` - Mixed 64-bit value.
 #[inline(always)]
-pub(crate) fn hash_key_bytes_cont(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
+fn wymix(a: u64, b: u64) -> u64 {
+    let prod: u128 = (a as u128).wrapping_mul(b as u128);
+    (prod as u64) ^ ((prod >> 64) as u64)
 }
 
-/// Computes the FNV-1a 64-bit hash of a key byte slice.
+/// Computes a 1-byte occupied fingerprint (`bit 7 = 1`) for a full key slice in O(1).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full key bytes.
+///
+/// # Returns
+///
+/// - `u8` - Non-zero fingerprint byte with bit 7 set.
+#[inline(always)]
+pub(crate) fn tag_single(bytes: &[u8]) -> u8 {
+    let len: usize = bytes.len();
+    if len == 0 {
+        return 0x80;
+    }
+    let last: u8 = unsafe { *bytes.get_unchecked(len - 1) };
+    let prev: u8 = if len >= 2 {
+        unsafe { *bytes.get_unchecked(len - 2) }
+    } else {
+        0
+    };
+    (last.wrapping_mul(31) ^ prev ^ (len as u8)) | 0x80
+}
+
+/// Computes the exact same 1-byte fingerprint for concatenated `prefix || key` without copying.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Non-empty prefix bytes.
+/// - `&[u8]` - Unprefixed key bytes.
+///
+/// # Returns
+///
+/// - `u8` - Identical fingerprint to `tag_single(&[prefix, key].concat())`.
+#[inline(always)]
+pub(crate) fn tag_prefixed(prefix: &[u8], key: &[u8]) -> u8 {
+    let p_len: usize = prefix.len();
+    let k_len: usize = key.len();
+    let total: usize = p_len + k_len;
+    let (last, prev): (u8, u8) = if k_len >= 2 {
+        (unsafe { *key.get_unchecked(k_len - 1) }, unsafe {
+            *key.get_unchecked(k_len - 2)
+        })
+    } else if k_len == 1 {
+        (unsafe { *key.get_unchecked(0) }, unsafe {
+            *prefix.get_unchecked(p_len - 1)
+        })
+    } else if p_len >= 2 {
+        (unsafe { *prefix.get_unchecked(p_len - 1) }, unsafe {
+            *prefix.get_unchecked(p_len - 2)
+        })
+    } else {
+        (unsafe { *prefix.get_unchecked(0) }, 0)
+    };
+    (last.wrapping_mul(31) ^ prev ^ (total as u8)) | 0x80
+}
+
+/// Computes a fast 64-bit WyHash over `bytes` using unaligned 8-byte/4-byte loads.
 ///
 /// # Arguments
 ///
@@ -27,56 +81,120 @@ pub(crate) fn hash_key_bytes_cont(mut hash: u64, bytes: &[u8]) -> u64 {
 ///
 /// # Returns
 ///
-/// - `u64` - FNV-1a 64-bit hash.
+/// - `u64` - Well-avalanched 64-bit hash digest.
 #[inline(always)]
 pub(crate) fn hash_key_bytes(bytes: &[u8]) -> u64 {
-    hash_key_bytes_cont(FNV_OFFSET_BASIS, bytes)
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut state: u64 = WYHASH_S0;
+    let (a, b): (u64, u64) = if len >= 8 {
+        let mut off: usize = 0;
+        while off + 16 < len {
+            let w0: u64 = u64::from_le(unsafe { ptr.add(off).cast::<u64>().read_unaligned() });
+            let w1: u64 = u64::from_le(unsafe { ptr.add(off + 8).cast::<u64>().read_unaligned() });
+            state = wymix(w0 ^ WYHASH_S1, w1 ^ state);
+            off += 16;
+        }
+        let lo: u64 = u64::from_le(unsafe {
+            ptr.add(len.saturating_sub(16))
+                .cast::<u64>()
+                .read_unaligned()
+        });
+        let hi: u64 = u64::from_le(unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() });
+        (lo, hi)
+    } else if len >= 4 {
+        let lo: u64 = u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() }) as u64;
+        let hi: u64 =
+            u32::from_le(unsafe { ptr.add(len - 4).cast::<u32>().read_unaligned() }) as u64;
+        (lo, hi)
+    } else if len > 0 {
+        let v: u64 =
+            ((bytes[0] as u64) << 16) | ((bytes[len >> 1] as u64) << 8) | (bytes[len - 1] as u64);
+        (v, 0)
+    } else {
+        (0, 0)
+    };
+    wymix(
+        WYHASH_S0 ^ (len as u64),
+        wymix(a ^ WYHASH_S1, b ^ state ^ WYHASH_S2),
+    )
+}
+
+/// Scans `bytes[start..]` for the next ASCII LF (`\n`) using 8-byte SWAR reads.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full `.env` byte buffer.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - Index of the next `\n` byte, or `bytes.len()` if none remains.
+#[inline(always)]
+fn find_lf(bytes: &[u8], start: usize) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut p: usize = start;
+    #[cfg(target_endian = "little")]
+    while p + 8 <= len {
+        let word: u64 = unsafe { ptr.add(p).cast::<u64>().read_unaligned() };
+        let xor: u64 = word ^ SWAR_LF;
+        let has_zero: u64 = xor.wrapping_sub(SWAR_LO) & !xor & SWAR_HI;
+        if has_zero != 0 {
+            return p + ((has_zero.trailing_zeros() as usize) >> 3);
+        }
+        p += 8;
+    }
+    while p < len {
+        if unsafe { *ptr.add(p) } == BYTE_LF {
+            return p;
+        }
+        p += 1;
+    }
+    len
 }
 
 /// Expands `$VAR` and `${VAR}` references directly into `cfg.arena` without intermediate allocations.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw or unescaped string slice to expand.
+/// - `&str` - Raw or unescaped string slice containing at least one `$`.
+/// - `usize` - Byte offset of the first `$` in `raw`.
 /// - `&mut EnvConfig` - Configuration arena and hash index for resolving variable references.
 #[inline(always)]
-fn interpolate_into_arena(raw: &str, cfg: &mut EnvConfig) {
+fn interpolate_into_arena(raw: &str, first_dollar: usize, cfg: &mut EnvConfig) {
     let bytes: &[u8] = raw.as_bytes();
     let len: usize = bytes.len();
-    let mut first_dollar: usize = len;
-    let mut scan: usize = 0;
-    while scan < len {
-        if unsafe { *bytes.get_unchecked(scan) } == BYTE_DOLLAR {
-            first_dollar = scan;
-            break;
-        }
-        scan += 1;
-    }
-    if first_dollar == len {
-        cfg.arena.push_str(raw);
-        return;
-    }
+    let ptr: *const u8 = bytes.as_ptr();
     let mut lit_start: usize = 0;
     let mut i: usize = first_dollar;
     while i < len {
+        #[cfg(target_endian = "little")]
+        while i + 8 <= len {
+            let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+            let xd: u64 = word ^ SWAR_DOLLAR;
+            let has_dollar: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
+            if has_dollar == 0 {
+                i += 8;
+                continue;
+            }
+            i += (has_dollar.trailing_zeros() as usize) >> 3;
+            break;
+        }
+        if i >= len {
+            break;
+        }
         if unsafe { *bytes.get_unchecked(i) } == BYTE_DOLLAR {
             if i + 1 < len && unsafe { *bytes.get_unchecked(i + 1) } == BYTE_LBRACE {
                 let mut end_brace: usize = i + 2;
-                let mut var_hash: u64 = FNV_OFFSET_BASIS;
-                while end_brace < len {
-                    let b: u8 = unsafe { *bytes.get_unchecked(end_brace) };
-                    if b == BYTE_RBRACE {
-                        break;
-                    }
-                    var_hash ^= u64::from(b);
-                    var_hash = var_hash.wrapping_mul(FNV_PRIME);
+                while end_brace < len && unsafe { *bytes.get_unchecked(end_brace) } != BYTE_RBRACE {
                     end_brace += 1;
                 }
                 if end_brace < len {
                     cfg.arena
                         .push_str(unsafe { raw.get_unchecked(lit_start..i) });
                     let var_name: &str = unsafe { raw.get_unchecked(i + 2..end_brace) };
-                    if let Some((vs, ve)) = cfg.lookup_value_range(var_name, var_hash) {
+                    if let Some((vs, ve)) = cfg.lookup_value_range(var_name) {
                         unsafe {
                             cfg.arena.as_mut_vec().extend_from_within(vs..ve);
                         }
@@ -92,19 +210,11 @@ fn interpolate_into_arena(raw: &str, cfg: &mut EnvConfig) {
                         .push_str(unsafe { raw.get_unchecked(lit_start..i) });
                     let start: usize = i + 1;
                     let mut end: usize = start + 1;
-                    let mut var_hash: u64 =
-                        (FNV_OFFSET_BASIS ^ u64::from(next_b)).wrapping_mul(FNV_PRIME);
-                    while end < len {
-                        let b: u8 = unsafe { *bytes.get_unchecked(end) };
-                        if !KEY_CONT_LUT[b as usize] {
-                            break;
-                        }
-                        var_hash ^= u64::from(b);
-                        var_hash = var_hash.wrapping_mul(FNV_PRIME);
+                    while end < len && KEY_CONT_LUT[unsafe { *bytes.get_unchecked(end) } as usize] {
                         end += 1;
                     }
                     let var_name: &str = unsafe { raw.get_unchecked(start..end) };
-                    if let Some((vs, ve)) = cfg.lookup_value_range(var_name, var_hash) {
+                    if let Some((vs, ve)) = cfg.lookup_value_range(var_name) {
                         unsafe {
                             cfg.arena.as_mut_vec().extend_from_within(vs..ve);
                         }
@@ -123,30 +233,56 @@ fn interpolate_into_arena(raw: &str, cfg: &mut EnvConfig) {
     }
 }
 
-/// Parses a double-quoted value supporting `\n`, `\r`, `\t`, `\"`, `\\`, and `$VAR` interpolation directly into `cfg.arena`.
+/// Parses a double-quoted value supporting `\n`, `\r`, `\t`, `\"`, `\\`, and `$VAR` interpolation.
+///
+/// Returns zero-copy arena range `(arena_start, arena_end)` when no escapes or `$` are present.
 ///
 /// # Arguments
 ///
 /// - `&str` - Slice starting after the opening `"`.
+/// - `usize` - Starting offset of `rest` inside `cfg.arena`.
 /// - `usize` - 1-based line number for error reporting.
 /// - `&mut EnvConfig` - Target configuration arena and variable index.
 ///
 /// # Returns
 ///
-/// - `Result<(), EnvError>` - `Ok(())` on success or syntax error on unclosed quote.
+/// - `Result<(usize, usize), EnvError>` - Arena `(val_start, val_end)` range or syntax error.
 #[inline(always)]
 fn parse_double_quoted_into(
     rest: &str,
+    rest_arena_off: usize,
     line_no: usize,
     cfg: &mut EnvConfig,
-) -> Result<(), EnvError> {
+) -> Result<(usize, usize), EnvError> {
     let bytes: &[u8] = rest.as_bytes();
     let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
     let mut scan: usize = 0;
     let mut has_escape: bool = false;
-    let mut has_dollar: bool = false;
+    let mut first_dollar: usize = usize::MAX;
     let mut close_idx: Option<usize> = None;
     while scan < len {
+        #[cfg(target_endian = "little")]
+        while scan + 8 <= len {
+            let word: u64 = unsafe { ptr.add(scan).cast::<u64>().read_unaligned() };
+            let xq: u64 = word ^ SWAR_DQUOTE;
+            let has_q: u64 = xq.wrapping_sub(SWAR_LO) & !xq & SWAR_HI;
+            let xb: u64 = word ^ SWAR_BSLASH;
+            let has_b: u64 = xb.wrapping_sub(SWAR_LO) & !xb & SWAR_HI;
+            let xd: u64 = word ^ SWAR_DOLLAR;
+            let has_d: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
+            let has_qb: u64 = has_q | has_b;
+            let any: u64 = has_qb | has_d;
+            if any == 0 {
+                scan += 8;
+                continue;
+            }
+            scan += (any.trailing_zeros() as usize) >> 3;
+            break;
+        }
+        if scan >= len {
+            break;
+        }
         let b: u8 = unsafe { *bytes.get_unchecked(scan) };
         if b == BYTE_DQUOTE {
             close_idx = Some(scan);
@@ -164,7 +300,7 @@ fn parse_double_quoted_into(
             let esc_b: u8 = unsafe { *bytes.get_unchecked(scan) };
             if esc_b < 128 {
                 if esc_b == BYTE_DOLLAR {
-                    has_dollar = true;
+                    first_dollar = first_dollar.min(scan);
                 }
                 scan += 1;
             } else {
@@ -174,7 +310,7 @@ fn parse_double_quoted_into(
             continue;
         }
         if b == BYTE_DOLLAR {
-            has_dollar = true;
+            first_dollar = first_dollar.min(scan);
         }
         scan += 1;
     }
@@ -184,21 +320,23 @@ fn parse_double_quoted_into(
             detail: ERR_UNCLOSED_QUOTE.to_owned(),
         });
     };
-    let inner: &str = unsafe { rest.get_unchecked(..end) };
     if !has_escape {
-        if has_dollar {
-            interpolate_into_arena(inner, cfg);
-        } else {
-            cfg.arena.push_str(inner);
+        if first_dollar == usize::MAX {
+            return Ok((rest_arena_off, rest_arena_off + end));
         }
-        return Ok(());
+        let val_start: usize = cfg.arena.len();
+        interpolate_into_arena(unsafe { rest.get_unchecked(..end) }, first_dollar, cfg);
+        return Ok((val_start, cfg.arena.len()));
     }
+    let inner: &str = unsafe { rest.get_unchecked(..end) };
     let mut unescaped: String = String::with_capacity(end);
     let inner_bytes: &[u8] = inner.as_bytes();
     let mut lit_start: usize = 0;
     let mut i: usize = 0;
+    let mut unesc_first_dollar: usize = usize::MAX;
     while i < end {
-        if inner_bytes[i] == BYTE_BSLASH {
+        let b: u8 = inner_bytes[i];
+        if b == BYTE_BSLASH {
             if lit_start < i {
                 unescaped.push_str(&inner[lit_start..i]);
             }
@@ -211,6 +349,7 @@ fn parse_double_quoted_into(
                 '\\' => unescaped.push('\\'),
                 '$' => {
                     unescaped.push('\\');
+                    unesc_first_dollar = unesc_first_dollar.min(unescaped.len());
                     unescaped.push('$');
                 }
                 other => unescaped.push(other),
@@ -219,20 +358,24 @@ fn parse_double_quoted_into(
             lit_start = i;
             continue;
         }
+        if b == BYTE_DOLLAR {
+            unesc_first_dollar = unesc_first_dollar.min(unescaped.len() + (i - lit_start));
+        }
         i += 1;
     }
     if lit_start < end {
         unescaped.push_str(&inner[lit_start..end]);
     }
-    if has_dollar {
-        interpolate_into_arena(&unescaped, cfg);
+    let val_start: usize = cfg.arena.len();
+    if unesc_first_dollar != usize::MAX {
+        interpolate_into_arena(&unescaped, unesc_first_dollar, cfg);
     } else {
         cfg.arena.push_str(&unescaped);
     }
-    Ok(())
+    Ok((val_start, cfg.arena.len()))
 }
 
-/// Strips an inline `" #..."` comment and trailing ASCII whitespace from an unquoted `.env` value.
+/// Scans an unquoted `.env` value in one SWAR-accelerated pass for `" #"` comments and `$`.
 ///
 /// # Arguments
 ///
@@ -240,32 +383,53 @@ fn parse_double_quoted_into(
 ///
 /// # Returns
 ///
-/// - `&str` - Trimmed value slice before any `" #"` inline comment.
+/// - `(usize, usize)` - `(trimmed_end_offset, first_dollar_offset_or_max)`.
 #[inline(always)]
-fn strip_inline_comment_and_trim(val: &str) -> &str {
+fn scan_unquoted_value(val: &str) -> (usize, usize) {
     let bytes: &[u8] = val.as_bytes();
     let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
     let mut end: usize = len;
+    let mut first_dollar: usize = if unsafe { *ptr } == BYTE_DOLLAR {
+        0
+    } else {
+        usize::MAX
+    };
     let mut i: usize = 1;
+    #[cfg(target_endian = "little")]
+    while i + 8 <= len {
+        let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+        let xh: u64 = word ^ SWAR_HASH;
+        let has_hash: u64 = xh.wrapping_sub(SWAR_LO) & !xh & SWAR_HI;
+        let xd: u64 = word ^ SWAR_DOLLAR;
+        let has_dollar: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
+        if (has_hash | has_dollar) == 0 {
+            i += 8;
+            continue;
+        }
+        break;
+    }
     while i < len {
-        if unsafe { *bytes.get_unchecked(i) } == BYTE_HASH
-            && unsafe { *bytes.get_unchecked(i - 1) } == BYTE_SPACE
-        {
+        let b: u8 = unsafe { *ptr.add(i) };
+        if b == BYTE_HASH && unsafe { *ptr.add(i - 1) } == BYTE_SPACE {
             end = i - 1;
             break;
         }
+        if b == BYTE_DOLLAR {
+            first_dollar = first_dollar.min(i);
+        }
         i += 1;
     }
-    while unsafe { *bytes.get_unchecked(end - 1) }.is_ascii_whitespace() {
+    while unsafe { *ptr.add(end - 1) }.is_ascii_whitespace() {
         end -= 1;
     }
-    if unsafe { *bytes.get_unchecked(end - 1) } >= 0x80 {
-        return unsafe { val.get_unchecked(..end) }.trim_end();
+    if unsafe { *ptr.add(end - 1) } >= 0x80 {
+        end = unsafe { val.get_unchecked(..end) }.trim_end().len();
     }
-    unsafe { val.get_unchecked(..end) }
+    (end, first_dollar)
 }
 
-/// Parses `.env` content directly into `cfg`'s single-allocation arena and open-addressing index.
+/// Parses `.env` content directly into `cfg`'s contiguous arena and index.
 ///
 /// # Arguments
 ///
@@ -275,17 +439,17 @@ fn strip_inline_comment_and_trim(val: &str) -> &str {
 /// # Returns
 ///
 /// - `Result<(), EnvError>` - `Ok(())` on success or syntax error.
+#[inline]
 pub(crate) fn parse_dotenv_into(content: &str, cfg: &mut EnvConfig) -> Result<(), EnvError> {
     let bytes: &[u8] = content.as_bytes();
     let total_len: usize = bytes.len();
+    let base: usize = cfg.arena.len();
+    cfg.arena.push_str(content);
     let mut line_start: usize = 0;
     let mut line_no: usize = 0;
     while line_start < total_len {
         line_no += 1;
-        let mut line_end: usize = line_start;
-        while line_end < total_len && unsafe { *bytes.get_unchecked(line_end) } != BYTE_LF {
-            line_end += 1;
-        }
+        let mut line_end: usize = find_lf(bytes, line_start);
         let next_line_start: usize = line_end + 1;
         if line_end > line_start && unsafe { *bytes.get_unchecked(line_end - 1) } == BYTE_CR {
             line_end -= 1;
@@ -318,16 +482,13 @@ pub(crate) fn parse_dotenv_into(content: &str, cfg: &mut EnvConfig) -> Result<()
         let key_start: usize = s;
         let first_b: u8 = unsafe { *bytes.get_unchecked(s) };
         let mut key_valid: bool = first_b.is_ascii_alphabetic() || first_b == BYTE_UNDERSCORE;
-        let mut key_hash: u64 = FNV_OFFSET_BASIS;
         let mut key_end: usize = key_start;
         let mut eq_pos: usize = line_end;
         if key_valid {
-            key_hash = (key_hash ^ u64::from(first_b)).wrapping_mul(FNV_PRIME);
             let mut k: usize = s + 1;
             while k < line_end {
                 let b: u8 = unsafe { *bytes.get_unchecked(k) };
                 if KEY_CONT_LUT[b as usize] {
-                    key_hash = (key_hash ^ u64::from(b)).wrapping_mul(FNV_PRIME);
                     k += 1;
                     continue;
                 }
@@ -376,17 +537,15 @@ pub(crate) fn parse_dotenv_into(content: &str, cfg: &mut EnvConfig) -> Result<()
                 detail: ERR_INVALID_KEY.to_owned(),
             });
         }
-        let key: &str = unsafe { content.get_unchecked(key_start..key_end) };
         let mut val_pos: usize = eq_pos + 1;
         while val_pos < line_end && unsafe { *bytes.get_unchecked(val_pos) }.is_ascii_whitespace() {
             val_pos += 1;
         }
-        let val_start: usize = cfg.arena.len();
-        if val_pos < line_end {
+        let (val_start, val_end): (usize, usize) = if val_pos < line_end {
             let lead: u8 = unsafe { *bytes.get_unchecked(val_pos) };
             if lead == BYTE_DQUOTE {
                 let after_dq: &str = unsafe { content.get_unchecked(val_pos + 1..line_end) };
-                parse_double_quoted_into(after_dq, line_no, cfg)?;
+                parse_double_quoted_into(after_dq, base + val_pos + 1, line_no, cfg)?
             } else if lead == BYTE_SQUOTE {
                 let mut close_sq: usize = val_pos + 1;
                 while close_sq < line_end
@@ -400,16 +559,26 @@ pub(crate) fn parse_dotenv_into(content: &str, cfg: &mut EnvConfig) -> Result<()
                         detail: ERR_UNCLOSED_QUOTE.to_owned(),
                     });
                 }
-                cfg.arena
-                    .push_str(unsafe { content.get_unchecked(val_pos + 1..close_sq) });
+                (base + val_pos + 1, base + close_sq)
             } else {
                 let raw_val: &str = unsafe { content.get_unchecked(val_pos..line_end) };
-                let clean: &str = strip_inline_comment_and_trim(raw_val);
-                interpolate_into_arena(clean, cfg);
+                let (clean_len, first_dollar): (usize, usize) = scan_unquoted_value(raw_val);
+                if first_dollar == usize::MAX {
+                    (base + val_pos, base + val_pos + clean_len)
+                } else {
+                    let vs: usize = cfg.arena.len();
+                    interpolate_into_arena(
+                        unsafe { raw_val.get_unchecked(..clean_len) },
+                        first_dollar,
+                        cfg,
+                    );
+                    (vs, cfg.arena.len())
+                }
             }
-        }
-        let val_end: usize = cfg.arena.len();
-        cfg.upsert_arena_value(key, key_hash, val_start, val_end);
+        } else {
+            (0, 0)
+        };
+        cfg.upsert_arena_entry(base + key_start, base + key_end, val_start, val_end);
     }
     Ok(())
 }

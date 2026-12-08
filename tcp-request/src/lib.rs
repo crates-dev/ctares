@@ -10,12 +10,11 @@ mod response;
 
 pub use {request::*, response::*};
 
-use common::*;
+use {common::*, response::InlineResponse};
 
 use lombok_macros::*;
 
 use std::{
-    cell::UnsafeCell,
     error::Error,
     fmt::{self, Debug, Display},
     io::{self, Read, Write},

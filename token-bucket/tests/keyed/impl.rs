@@ -5,6 +5,10 @@ impl Hash for CollidingKey {
     where
         H: Hasher,
     {
-        state.write_u64(0);
+        if self.0 < 10_000 {
+            state.write_u64(0);
+        } else {
+            state.write_u64(u64::from(self.0));
+        }
     }
 }

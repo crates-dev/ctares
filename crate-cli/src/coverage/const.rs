@@ -10,8 +10,14 @@ pub const DEFAULT_SHOW_MISSED_FILES: usize = 50;
 /// Default `git` binary name.
 pub(crate) const COV_GIT_BIN: &str = "git";
 
-/// `target` directory name under workspace root.
-pub(crate) const COV_TARGET_SUBDIR: &str = "target";
+/// `target/` leading path prefix excluded from production source accounting.
+pub(crate) const PATH_PREFIX_TARGET: &str = "target/";
+
+/// `tests/` leading path prefix excluded from production source accounting.
+pub(crate) const PATH_PREFIX_TESTS: &str = "tests/";
+
+/// `/target/` path segment marker excluded from production source accounting.
+pub(crate) const PATH_SEG_TARGET: &str = "/target/";
 
 /// Default filename where `cargo llvm-cov --json` writes its raw export.
 pub(crate) const COV_RAW_JSON_FILE: &str = "llvm-cov-export.json";

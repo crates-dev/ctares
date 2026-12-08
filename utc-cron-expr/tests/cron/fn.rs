@@ -64,6 +64,9 @@ fn test_cron_calendar_display_and_errors() {
     assert_eq!(days_in_month(2025, 1), 31);
     assert_eq!(days_in_month(2025, 0), 30);
     assert_eq!(days_in_month(2025, 13), 30);
+    let leap_mar: i64 = days_from_civil(2024, 3, 1);
+    assert_eq!(civil_from_days(leap_mar), (2024, 3, 1));
+    assert_eq!(days_from_civil(2024, 0, 1), days_from_civil(2023, 12, 1));
     let neg_days: i64 = days_from_civil(-1, 1, 1);
     assert_eq!(civil_from_days(neg_days), (-1, 1, 1));
     let very_neg: (i32, u8, u8) = civil_from_days(-800_000);
@@ -109,6 +112,14 @@ fn test_cron_parser_all_syntax_and_edges() {
         CronSchedule::parse("* * * * * * *").unwrap_err(),
         CronError::InvalidFieldCount
     );
+    assert_eq!(
+        CronSchedule::parse("10 20 30 40 50 60 70").unwrap_err(),
+        CronError::InvalidFieldCount
+    );
+    assert!(CronSchedule::parse("*/15\t8-20\t1,15\t*\tMON-FRI").is_ok());
+    assert!(CronSchedule::parse("*/15  8-20 1,15 * MON-FRI").is_ok());
+    assert!(CronSchedule::parse("0 0 1 1 1").is_ok());
+    assert!(CronSchedule::parse("30 15 8 29 FEB *").is_ok());
     assert!(CronSchedule::parse("@yearly").is_ok());
     assert!(CronSchedule::parse("@annually").is_ok());
     assert!(CronSchedule::parse("@monthly").is_ok());
@@ -235,6 +246,9 @@ fn test_cron_matching_and_next_after_branches() {
     let dom_only_sched: CronSchedule = CronSchedule::parse("0 0 15 * *").unwrap();
     let pre_1970: i64 = days_from_civil(1969, 12, 15) * 86_400;
     assert!(dom_only_sched.matches_unix_secs(pre_1970));
+    assert!(!dom_only_sched.matches_unix_secs(pre_1970 + 1));
+    assert!(!dom_only_sched.matches_unix_secs(pre_1970 + 60));
+    assert!(!dom_only_sched.matches_unix_secs(pre_1970 + 3600));
     assert!(dom_only_sched.matches_datetime(UtcDateTime::from_unix_secs(pre_1970)));
     assert!(!dom_only_sched.matches_datetime(UtcDateTime::from_unix_secs(pre_1970 + 86_400)));
     let dow_only_sched: CronSchedule = CronSchedule::parse("0 0 * * 1").unwrap();
@@ -307,4 +321,49 @@ fn test_cron_matching_and_next_after_branches() {
     );
     let impossible: CronSchedule = CronSchedule::parse("0 0 31 FEB *").unwrap();
     assert!(impossible.next_after(day_base).is_none());
+    let feb_or_apr: CronSchedule = CronSchedule::parse("0 0 30 FEB,APR *").unwrap();
+    assert_eq!(
+        feb_or_apr
+            .next_after(days_from_civil(2026, 1, 15) * 86_400)
+            .unwrap(),
+        days_from_civil(2026, 4, 30) * 86_400
+    );
+    let later_dom: CronSchedule = CronSchedule::parse("0 12 20 * *").unwrap();
+    assert_eq!(
+        later_dom
+            .next_after(days_from_civil(2026, 6, 15) * 86_400)
+            .unwrap(),
+        days_from_civil(2026, 6, 20) * 86_400 + 12 * 3600
+    );
+    assert_eq!(
+        later_dom
+            .next_after(days_from_civil(2026, 6, 25) * 86_400)
+            .unwrap(),
+        days_from_civil(2026, 7, 20) * 86_400 + 12 * 3600
+    );
+    let wd_months: CronSchedule = CronSchedule::parse("0 9 15 JAN,MAR MON").unwrap();
+    assert_eq!(
+        wd_months
+            .next_after(days_from_civil(2026, 1, 5) * 86_400 + 8 * 3600)
+            .unwrap(),
+        days_from_civil(2026, 1, 5) * 86_400 + 9 * 3600
+    );
+    assert_eq!(
+        wd_months
+            .next_after(days_from_civil(2026, 1, 5) * 86_400 + 10 * 3600)
+            .unwrap(),
+        days_from_civil(2026, 1, 12) * 86_400 + 9 * 3600
+    );
+    assert_eq!(
+        wd_months
+            .next_after(days_from_civil(2026, 1, 26) * 86_400 + 10 * 3600)
+            .unwrap(),
+        days_from_civil(2026, 3, 2) * 86_400 + 9 * 3600
+    );
+    assert_eq!(
+        wd_months
+            .next_after(days_from_civil(2026, 1, 30) * 86_400)
+            .unwrap(),
+        days_from_civil(2026, 3, 2) * 86_400 + 9 * 3600
+    );
 }

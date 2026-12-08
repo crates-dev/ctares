@@ -108,6 +108,20 @@ async fn test_more_log_first() {
         write_data
     })
     .await;
+    log.trace("disabled", common_log)
+        .debug("disabled", common_log)
+        .info("disabled", common_log)
+        .warn("disabled", common_log)
+        .error("disabled", common_log);
+    log.async_trace("disabled", common_log).await;
+    log.async_debug("disabled", common_log).await;
+    log.async_info("disabled", common_log).await;
+    log.async_warn("disabled", common_log).await;
+    log.async_error("disabled", common_log).await;
+    let long_single: String = common_log("0123456789abcdef0123456789abcdef");
+    assert!(long_single.ends_with("0123456789abcdef0123456789abcdef\n"));
+    let long_multi: String = common_log("0123456789abcdef0123456789abcdef\nsecond_line_here");
+    assert_eq!(long_multi.lines().count(), 2);
 }
 
 #[tokio::test]

@@ -40,6 +40,38 @@ fn error_skip_all(v: &str) -> usize {
     v.len()
 }
 
+#[instrument_debug]
+fn debug_fast(mut x: Result<&i32, i32>, _: u8) -> (i32, u8) {
+    let val: i32 = *x.unwrap_or(&0);
+    x = Err(val);
+    (x.unwrap_or(&val).to_owned(), 1)
+}
+
+#[instrument_info]
+fn info_fast_pattern((a, b): (i32, i32)) -> i32 {
+    a + b
+}
+
+#[instrument_error]
+fn error_fast_val(v: i32) -> i32 {
+    v * 3
+}
+
+#[derive(Debug)]
+struct SampleReceiver(i32);
+
+impl SampleReceiver {
+    #[instrument_warn]
+    fn warn_self(self, extra: i32) -> i32 {
+        self.0 + extra
+    }
+
+    #[instrument_warn]
+    fn warn_self_typed(self: Box<Self>) -> i32 {
+        self.0
+    }
+}
+
 #[test]
 fn test_all_instrument_levels() {
     let sum: i32 = traced_add(3, 4);
@@ -52,6 +84,11 @@ fn test_all_instrument_levels() {
     assert!(flipped);
     let len: usize = error_skip_all("hello");
     assert_eq!(len, 5);
+    assert_eq!(debug_fast(Ok(&9), 1), (9, 1));
+    assert_eq!(info_fast_pattern((2, 3)), 5);
+    assert_eq!(error_fast_val(4), 12);
+    assert_eq!(SampleReceiver(7).warn_self(1), 8);
+    assert_eq!(Box::new(SampleReceiver(8)).warn_self_typed(), 8);
     assert_eq!(traced_extern(4), 5);
     assert_eq!(traced_named(4), 7);
     let mut fut: Pin<Box<dyn Future<Output = i32>>> = Box::pin(traced_async(4));

@@ -193,6 +193,15 @@ pub(crate) struct BorrowedStrVisitor;
 
 /// Thread-local reusable HMAC-SHA256 midstate cache and encoding/decoding buffers.
 pub(crate) struct JwtTlsScratch {
+    /// Hardware counter anchor captured at last wall-clock calibration (`aarch64`).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) anchor_ticks: u64,
+    /// Hardware tick budget (`<= 1ms` and within `anchor_sec`) before re-anchoring.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) resync_ticks: u64,
+    /// Cached whole Unix seconds at last wall-clock calibration.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) anchor_sec: u64,
     /// Inline secret bytes cache for HS256 secrets up to `INLINE_HMAC_KEY_CAP` bytes.
     pub(crate) hmac_key_inline: [u8; INLINE_HMAC_KEY_CAP],
     /// Byte length of the cached HS256 secret.

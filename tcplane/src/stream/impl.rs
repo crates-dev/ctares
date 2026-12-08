@@ -106,20 +106,16 @@ impl ArcRwLockStream {
         None
     }
 
-    /// Attempts to send data through the stream.
+    /// Attempts to send raw bytes through the stream without generic monomorphization duplication.
     ///
     /// # Arguments
     ///
-    /// - `D` - Data that can be converted to a byte slice.
+    /// - `&[u8]` - Byte slice to send.
     ///
     /// # Returns
     ///
     /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
-    pub async fn try_send<D>(&self, data: D) -> Result<(), ResponseError>
-    where
-        D: AsRef<[u8]>,
-    {
-        let bytes: &[u8] = data.as_ref();
+    pub(crate) async fn try_send_bytes(&self, bytes: &[u8]) -> Result<(), ResponseError> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -134,6 +130,23 @@ impl ArcRwLockStream {
             .await
             .map_err(Self::map_write_error)?;
         Ok(())
+    }
+
+    /// Attempts to send data through the stream.
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Data that can be converted to a byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    #[inline(always)]
+    pub async fn try_send<D>(&self, data: D) -> Result<(), ResponseError>
+    where
+        D: AsRef<[u8]>,
+    {
+        self.try_send_bytes(data.as_ref()).await
     }
 
     /// Sends data through the stream.

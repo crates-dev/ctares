@@ -195,18 +195,16 @@ fn extract_result_types(segment: &PathSegment) -> Option<(&Type, &Type)> {
 /// - `&Ident` - Generated setter method name.
 /// - `&Type` - Pre-normalized field type.
 /// - `Option<&proc_macro2::TokenStream>` - Optional custom parameter type override.
-/// - `&A` - Field access token (`Ident` or tuple `Index`).
+/// - `&proc_macro2::TokenStream` - Field access tokens (`ident` or tuple index).
 #[inline(always)]
-fn emit_setter_method<A>(
+fn emit_setter_method(
     out: &mut proc_macro2::TokenStream,
     vis: Visibility,
     set_name: &Ident,
     normalized_ty: &Type,
     param_type_override: Option<&proc_macro2::TokenStream>,
-    field_access: &A,
-) where
-    A: ToTokens,
-{
+    field_access: &proc_macro2::TokenStream,
+) {
     let method: proc_macro2::TokenStream = if let Some(override_type) = param_type_override {
         match ParameterType::from_token_stream(override_type) {
             ParameterType::AsRef => quote! {
@@ -921,13 +919,14 @@ fn emit_named_getter_setter(
         let (vis, override_opt): (Visibility, Option<proc_macro2::TokenStream>) =
             configs.set_cfg.unwrap_or((Visibility::Public, None));
         let set_name: Ident = prefixed_ident_from_str(SET_METHOD_PREFIX, clean_name);
+        let field_access: proc_macro2::TokenStream = attr_name_ident.to_token_stream();
         emit_setter_method(
             out,
             vis,
             &set_name,
             &normalized_ty,
             override_opt.as_ref(),
-            attr_name_ident,
+            &field_access,
         );
     }
 }
@@ -982,13 +981,14 @@ fn emit_tuple_getter_setter(
         let (vis, override_opt): (Visibility, Option<proc_macro2::TokenStream>) =
             configs.set_cfg.unwrap_or((Visibility::Public, None));
         let set_name: Ident = prefixed_ident_from_index(SET_METHOD_PREFIX, index);
+        let field_access: proc_macro2::TokenStream = field_index.to_token_stream();
         emit_setter_method(
             out,
             vis,
             &set_name,
             &normalized_ty,
             override_opt.as_ref(),
-            &field_index,
+            &field_access,
         );
     }
 }
@@ -1109,7 +1109,7 @@ pub(super) fn inner_display(input: TokenStream, is_format: bool) -> TokenStream 
         /// # Returns
         ///
         /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
-                        #[inline]
+                        #[inline(always)]
                         fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                             write!(f, "{0:#?}", self)
                         }
@@ -1128,7 +1128,7 @@ pub(super) fn inner_display(input: TokenStream, is_format: bool) -> TokenStream 
         /// # Returns
         ///
         /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
-                        #[inline]
+                        #[inline(always)]
                         fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                             if !f.alternate() && f.width().is_none() && f.precision().is_none() {
                                 return ::std::fmt::Debug::fmt(self, f);
@@ -1191,6 +1191,292 @@ fn should_skip_field_for_debug(field: &Field) -> bool {
     false
 }
 
+/// Returns local stack-buffered formatting definitions used by the non-alternate `CustomDebug` fast path.
+///
+/// # Returns
+///
+/// - `proc_macro2::TokenStream` - Local buffer and autoref specialization helper definitions.
+#[inline(always)]
+fn custom_debug_fast_prelude() -> proc_macro2::TokenStream {
+    quote! {
+        struct __LombokBuf<'__a, '__b> {
+            f: &'__a mut ::std::fmt::Formatter<'__b>,
+            buf: [::std::mem::MaybeUninit<u8>; 256],
+            len: usize,
+        }
+        trait __LombokBufOps {
+            /// Flushes buffered bytes into the underlying formatter.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Result of flushing buffered bytes.
+            fn flush(&mut self) -> ::std::fmt::Result;
+            /// Appends a UTF-8 string slice into the stack buffer.
+            ///
+            /// # Arguments
+            ///
+            /// - `&str` - String slice to append.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            fn push_str(&mut self, s: &str) -> ::std::fmt::Result;
+            /// Formats a string slice with Debug quotes using the fast ASCII path when possible.
+            ///
+            /// # Arguments
+            ///
+            /// - `&str` - String slice to quote and append.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            fn push_quoted_str(&mut self, s: &str) -> ::std::fmt::Result;
+        }
+        impl __LombokBufOps for __LombokBuf<'_, '_> {
+            /// Flushes buffered bytes into the underlying formatter.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Result of flushing buffered bytes.
+            #[inline(always)]
+            fn flush(&mut self) -> ::std::fmt::Result {
+                let Self { f, buf, len } = self;
+                if *len != 0 {
+                    let cur_len: usize = *len;
+                    *len = 0;
+                    let s: &str = unsafe {
+                        ::std::str::from_utf8_unchecked(::std::slice::from_raw_parts(
+                            buf.as_ptr().cast::<u8>(),
+                            cur_len,
+                        ))
+                    };
+                    f.write_str(s)?;
+                }
+                ::std::result::Result::Ok(())
+            }
+            /// Appends a UTF-8 string slice into the stack buffer.
+            ///
+            /// # Arguments
+            ///
+            /// - `&str` - String slice to append.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            #[inline(always)]
+            fn push_str(&mut self, s: &str) -> ::std::fmt::Result {
+                let bytes: &[u8] = s.as_bytes();
+                let n: usize = bytes.len();
+                let Self { f, buf, len } = self;
+                if *len + n <= 256 {
+                    unsafe {
+                        ::std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            buf.as_mut_ptr().cast::<u8>().add(*len),
+                            n,
+                        );
+                    }
+                    *len += n;
+                    return ::std::result::Result::Ok(());
+                }
+                if *len != 0 {
+                    let cur_len: usize = *len;
+                    *len = 0;
+                    let flushed: &str = unsafe {
+                        ::std::str::from_utf8_unchecked(::std::slice::from_raw_parts(
+                            buf.as_ptr().cast::<u8>(),
+                            cur_len,
+                        ))
+                    };
+                    f.write_str(flushed)?;
+                }
+                if n <= 256 {
+                    unsafe {
+                        ::std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            buf.as_mut_ptr().cast::<u8>(),
+                            n,
+                        );
+                    }
+                    *len = n;
+                    return ::std::result::Result::Ok(());
+                }
+                f.write_str(s)
+            }
+            /// Formats a string slice with Debug quotes using the fast ASCII path when possible.
+            ///
+            /// # Arguments
+            ///
+            /// - `&str` - String slice to quote and append.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            #[inline(always)]
+            fn push_quoted_str(&mut self, s: &str) -> ::std::fmt::Result {
+                let bytes: &[u8] = s.as_bytes();
+                let mut all_plain: bool = true;
+                for &b in bytes {
+                    if b.wrapping_sub(0x20) > 0x5E || b == b'"' || b == b'\\' {
+                        all_plain = false;
+                        break;
+                    }
+                }
+                if all_plain {
+                    let n: usize = bytes.len();
+                    let Self { buf, len, .. } = self;
+                    if *len + n + 2 <= 256 {
+                        unsafe {
+                            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>().add(*len);
+                            *dst = b'"';
+                            ::std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(1), n);
+                            *dst.add(n + 1) = b'"';
+                        }
+                        *len += n + 2;
+                        return ::std::result::Result::Ok(());
+                    }
+                    self.push_str("\"")?;
+                    self.push_str(s)?;
+                    return self.push_str("\"");
+                }
+                self.flush()?;
+                let Self { f, .. } = self;
+                ::std::fmt::Debug::fmt(s, f)
+            }
+        }
+        struct __LombokWrap<'__v, __T: ?Sized>(&'__v __T);
+        trait __LombokDbgSpec {
+            /// Formats the wrapped field value into the stack buffer.
+            ///
+            /// # Arguments
+            ///
+            /// - `&mut __LombokBuf<'_, '_>` - Target formatting buffer.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            fn __lombok_dbg(&self, buf: &mut __LombokBuf<'_, '_>) -> ::std::fmt::Result;
+        }
+        trait __LombokDbgFallback {
+            /// Formats the wrapped field value via standard `Debug::fmt`.
+            ///
+            /// # Arguments
+            ///
+            /// - `&mut __LombokBuf<'_, '_>` - Target formatting buffer.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            fn __lombok_dbg(&self, buf: &mut __LombokBuf<'_, '_>) -> ::std::fmt::Result;
+        }
+        impl __LombokDbgSpec for &__LombokWrap<'_, ::std::string::String> {
+            /// Formats a `String` field into the stack buffer.
+            ///
+            /// # Arguments
+            ///
+            /// - `&mut __LombokBuf<'_, '_>` - Target formatting buffer.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            #[inline(always)]
+            fn __lombok_dbg(&self, buf: &mut __LombokBuf<'_, '_>) -> ::std::fmt::Result {
+                let __LombokWrap(inner) = *self;
+                buf.push_quoted_str(inner.as_str())
+            }
+        }
+        impl __LombokDbgSpec for &__LombokWrap<'_, str> {
+            /// Formats a `str` field into the stack buffer.
+            ///
+            /// # Arguments
+            ///
+            /// - `&mut __LombokBuf<'_, '_>` - Target formatting buffer.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            #[inline(always)]
+            fn __lombok_dbg(&self, buf: &mut __LombokBuf<'_, '_>) -> ::std::fmt::Result {
+                let __LombokWrap(inner) = *self;
+                buf.push_quoted_str(*inner)
+            }
+        }
+        impl __LombokDbgSpec for &__LombokWrap<'_, &str> {
+            /// Formats a `&str` field into the stack buffer.
+            ///
+            /// # Arguments
+            ///
+            /// - `&mut __LombokBuf<'_, '_>` - Target formatting buffer.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            #[inline(always)]
+            fn __lombok_dbg(&self, buf: &mut __LombokBuf<'_, '_>) -> ::std::fmt::Result {
+                let __LombokWrap(inner) = *self;
+                buf.push_quoted_str(**inner)
+            }
+        }
+        impl __LombokDbgSpec for &__LombokWrap<'_, bool> {
+            /// Formats a `bool` field into the stack buffer.
+            ///
+            /// # Arguments
+            ///
+            /// - `&mut __LombokBuf<'_, '_>` - Target formatting buffer.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            #[inline(always)]
+            fn __lombok_dbg(&self, buf: &mut __LombokBuf<'_, '_>) -> ::std::fmt::Result {
+                let __LombokWrap(inner) = *self;
+                buf.push_str(if **inner { #BOOL_TRUE_LIT } else { #BOOL_FALSE_LIT })
+            }
+        }
+        impl<__T: ::std::fmt::Debug> __LombokDbgSpec for &__LombokWrap<'_, ::std::option::Option<__T>> {
+            /// Formats an `Option<T>` field into the stack buffer.
+            ///
+            /// # Arguments
+            ///
+            /// - `&mut __LombokBuf<'_, '_>` - Target formatting buffer.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            #[inline(always)]
+            fn __lombok_dbg(&self, buf: &mut __LombokBuf<'_, '_>) -> ::std::fmt::Result {
+                let __LombokWrap(inner) = *self;
+                match *inner {
+                    ::std::option::Option::Some(__v) => {
+                        buf.push_str(#SOME_OPEN_LIT)?;
+                        (&&__LombokWrap(__v)).__lombok_dbg(buf)?;
+                        buf.push_str(")")
+                    }
+                    ::std::option::Option::None => buf.push_str(#NONE_LIT),
+                }
+            }
+        }
+        impl<__T: ::std::fmt::Debug + ?Sized> __LombokDbgFallback for __LombokWrap<'_, __T> {
+            /// Formats an arbitrary `Debug` field by flushing first and delegating to `Debug::fmt`.
+            ///
+            /// # Arguments
+            ///
+            /// - `&mut __LombokBuf<'_, '_>` - Target formatting buffer.
+            ///
+            /// # Returns
+            ///
+            /// - `::std::fmt::Result` - Formatting result.
+            #[inline(always)]
+            fn __lombok_dbg(&self, buf: &mut __LombokBuf<'_, '_>) -> ::std::fmt::Result {
+                buf.flush()?;
+                let Self(inner) = self;
+                let __LombokBuf { f, .. } = buf;
+                ::std::fmt::Debug::fmt(*inner, f)
+            }
+        }
+    }
+}
+
 /// Expands a custom `Debug` implementation respecting `#[debug(skip)]` for a parsed [`DeriveInput`].
 ///
 /// # Arguments
@@ -1230,8 +1516,8 @@ pub(crate) fn expand_custom_debug(input: &DeriveInput) -> proc_macro2::TokenStre
                                 format!(", {field_name_str}: ")
                             };
                             fast_writes.extend(quote! {
-                                f.write_str(#prefix)?;
-                                ::std::fmt::Debug::fmt(&self.#field_name, f)?;
+                                __lombok_buf.push_str(#prefix)?;
+                                (&&__LombokWrap(&self.#field_name)).__lombok_dbg(&mut __lombok_buf)?;
                             });
                             kept_count += 1;
                         }
@@ -1249,13 +1535,14 @@ pub(crate) fn expand_custom_debug(input: &DeriveInput) -> proc_macro2::TokenStre
                         /// # Returns
                         ///
                         /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
-                                                        #[inline]
+                                                        #[inline(always)]
                                                         fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                                                             f.write_str(#struct_name_str)
                                                         }
                                                     }
                                                 }
                     } else {
+                        let fast_prelude: proc_macro2::TokenStream = custom_debug_fast_prelude();
                         quote! {
                         /// Implements `impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause`.
                                                     impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
@@ -1268,11 +1555,18 @@ pub(crate) fn expand_custom_debug(input: &DeriveInput) -> proc_macro2::TokenStre
                         /// # Returns
                         ///
                         /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
-                                                        #[inline]
+                                                        #[inline(always)]
                                                         fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                                                             if !f.alternate() {
+                                                                #fast_prelude
+                                                                let mut __lombok_buf: __LombokBuf<'_, '_> = __LombokBuf {
+                                                                    f,
+                                                                    buf: [::std::mem::MaybeUninit::uninit(); 256],
+                                                                    len: 0,
+                                                                };
                                                                 #fast_writes
-                                                                return f.write_str(" }");
+                                                                __lombok_buf.push_str(" }")?;
+                                                                return __lombok_buf.flush();
                                                             }
                                                             f.debug_struct(#struct_name_str)
                                                                 #debug_fields
@@ -1296,13 +1590,13 @@ pub(crate) fn expand_custom_debug(input: &DeriveInput) -> proc_macro2::TokenStre
                             if kept_count == 0 {
                                 let open: String = format!("{struct_name_str}(");
                                 fast_writes.extend(quote! {
-                                    f.write_str(#open)?;
-                                    ::std::fmt::Debug::fmt(&self.#field_index, f)?;
+                                    __lombok_buf.push_str(#open)?;
+                                    (&&__LombokWrap(&self.#field_index)).__lombok_dbg(&mut __lombok_buf)?;
                                 });
                             } else {
                                 fast_writes.extend(quote! {
-                                    f.write_str(", ")?;
-                                    ::std::fmt::Debug::fmt(&self.#field_index, f)?;
+                                    __lombok_buf.push_str(", ")?;
+                                    (&&__LombokWrap(&self.#field_index)).__lombok_dbg(&mut __lombok_buf)?;
                                 });
                             }
                             kept_count += 1;
@@ -1321,13 +1615,14 @@ pub(crate) fn expand_custom_debug(input: &DeriveInput) -> proc_macro2::TokenStre
                         /// # Returns
                         ///
                         /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
-                                                        #[inline]
+                                                        #[inline(always)]
                                                         fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                                                             f.write_str(#struct_name_str)
                                                         }
                                                     }
                                                 }
                     } else {
+                        let fast_prelude: proc_macro2::TokenStream = custom_debug_fast_prelude();
                         quote! {
                         /// Implements `impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause`.
                                                     impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
@@ -1340,11 +1635,18 @@ pub(crate) fn expand_custom_debug(input: &DeriveInput) -> proc_macro2::TokenStre
                         /// # Returns
                         ///
                         /// - `::std::fmt::Result` - A `::std::fmt::Result` value.
-                                                        #[inline]
+                                                        #[inline(always)]
                                                         fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                                                             if !f.alternate() {
+                                                                #fast_prelude
+                                                                let mut __lombok_buf: __LombokBuf<'_, '_> = __LombokBuf {
+                                                                    f,
+                                                                    buf: [::std::mem::MaybeUninit::uninit(); 256],
+                                                                    len: 0,
+                                                                };
                                                                 #fast_writes
-                                                                return f.write_str(")");
+                                                                __lombok_buf.push_str(")")?;
+                                                                return __lombok_buf.flush();
                                                             }
                                                             f.debug_tuple(#struct_name_str)
                                                                 #debug_fields

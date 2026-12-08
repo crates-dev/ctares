@@ -26,7 +26,8 @@ impl<N> ConsistentHashRing<N> {
     pub fn new(virtual_nodes: usize) -> Self {
         Self {
             virtual_nodes: virtual_nodes.max(1),
-            nodes: Vec::new(),
+            node_meta: Vec::new(),
+            values: Vec::new(),
             ring_hashes: Vec::new(),
             ring_nodes: Vec::new(),
             radix_offsets: Vec::new(),
@@ -40,8 +41,8 @@ impl<N> ConsistentHashRing<N> {
     /// - `usize` - Count of physical nodes.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        let Self { nodes, .. } = self;
-        nodes.len()
+        let Self { values, .. } = self;
+        values.len()
     }
 
     /// Returns whether the ring has zero physical nodes.
@@ -65,7 +66,7 @@ impl<N> ConsistentHashRing<N> {
         ring_hashes.len()
     }
 
-    /// Rebuilds the 1025-entry radix prefix boundary table over sorted `ring_hashes`.
+    /// Rebuilds the 4097-entry radix prefix boundary table over sorted `ring_hashes`.
     fn rebuild_radix_index(&mut self) {
         let Self {
             ring_hashes,
@@ -159,22 +160,24 @@ impl<N> ConsistentHashRing<N> {
     {
         let id_str: String = id.into();
         let effective_weight: usize = weight.max(1);
-        let Self { nodes, .. } = self;
-        if let Some(existing) = nodes.iter_mut().find(|n: &&mut RingNode<N>| n.id == id_str) {
-            let same_weight: bool = existing.weight == effective_weight;
-            existing.value = value;
-            existing.weight = effective_weight;
+        let Self {
+            node_meta, values, ..
+        } = self;
+        if let Some(pos) = node_meta.iter().position(|m: &RingNodeMeta| m.id == id_str) {
+            let same_weight: bool = node_meta[pos].weight == effective_weight;
+            values[pos] = value;
+            node_meta[pos].weight = effective_weight;
             if !same_weight {
                 self.rebuild_ring();
             }
             return;
         }
-        let node_idx: usize = nodes.len();
-        nodes.push(RingNode {
+        let node_idx: usize = node_meta.len();
+        node_meta.push(RingNodeMeta {
             id: id_str,
             weight: effective_weight,
-            value,
         });
+        values.push(value);
         self.merge_new_node(node_idx);
     }
 
@@ -188,11 +191,14 @@ impl<N> ConsistentHashRing<N> {
     ///
     /// - `Option<N>` - The removed node payload, or `None` if absent.
     pub fn remove_node(&mut self, id: &str) -> Option<N> {
-        let Self { nodes, .. } = self;
-        let pos: usize = nodes.iter().position(|n: &RingNode<N>| n.id == id)?;
-        let removed: RingNode<N> = nodes.swap_remove(pos);
+        let Self {
+            node_meta, values, ..
+        } = self;
+        let pos: usize = node_meta.iter().position(|m: &RingNodeMeta| m.id == id)?;
+        let _: RingNodeMeta = node_meta.swap_remove(pos);
+        let removed: N = values.swap_remove(pos);
         self.rebuild_ring();
-        Some(removed.value)
+        Some(removed)
     }
 
     /// Resolves the primary physical node responsible for `key`.
@@ -207,7 +213,7 @@ impl<N> ConsistentHashRing<N> {
     #[inline(always)]
     pub fn get(&self, key: &[u8]) -> Option<&N> {
         let Self {
-            nodes,
+            values,
             ring_hashes,
             ring_nodes,
             ..
@@ -217,7 +223,7 @@ impl<N> ConsistentHashRing<N> {
         }
         let slot: usize = self.locate_slot(hash_bytes(key));
         let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
-        Some(unsafe { &nodes.get_unchecked(node_idx).value })
+        Some(unsafe { values.get_unchecked(node_idx) })
     }
 
     /// Resolves up to `count` distinct physical nodes clockwise around the ring for `key`.
@@ -230,14 +236,15 @@ impl<N> ConsistentHashRing<N> {
     /// # Returns
     ///
     /// - `Vec<&N>` - Up to `count.min(self.len())` distinct nodes in preference order.
+    #[inline]
     pub fn get_replicas(&self, key: &[u8], count: usize) -> Vec<&N> {
         let Self {
-            nodes,
+            values,
             ring_hashes,
             ring_nodes,
             ..
         } = self;
-        let node_count: usize = nodes.len();
+        let node_count: usize = values.len();
         let wanted: usize = count.min(node_count);
         let ring_len: usize = ring_hashes.len();
         if wanted == 0 {
@@ -245,37 +252,79 @@ impl<N> ConsistentHashRing<N> {
         }
         let mut slot: usize = self.locate_slot(hash_bytes(key));
         let mut out: Vec<&N> = Vec::with_capacity(wanted);
-        if node_count <= 256 {
-            let mut seen: [u64; 4] = [0u64; 4];
-            let mut visited: usize = 0;
-            while visited < ring_len && out.len() < wanted {
+        let dst: *mut &N = out.as_mut_ptr();
+        let first_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
+        unsafe {
+            *dst = values.get_unchecked(first_idx);
+        }
+        let mut found: usize = 1;
+        slot += 1;
+        if slot == ring_len {
+            slot = 0;
+        }
+        if node_count <= 64 {
+            let mut seen: u64 = 1u64 << first_idx;
+            while found < wanted {
                 let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
-                let word: &mut u64 = unsafe { seen.get_unchecked_mut(node_idx >> 6) };
-                let bit: u64 = 1u64 << (node_idx & 63);
-                if (*word & bit) == 0 {
-                    *word |= bit;
-                    out.push(unsafe { &nodes.get_unchecked(node_idx).value });
+                let bit: u64 = 1u64 << node_idx;
+                if (seen & bit) == 0 {
+                    seen |= bit;
+                    unsafe {
+                        *dst.add(found) = values.get_unchecked(node_idx);
+                    }
+                    found += 1;
                 }
                 slot += 1;
                 if slot == ring_len {
                     slot = 0;
                 }
-                visited += 1;
+            }
+            unsafe {
+                out.set_len(wanted);
+            }
+            return out;
+        }
+        if node_count <= 256 {
+            let mut seen: [u64; 4] = [0u64; 4];
+            seen[first_idx >> 6] = 1u64 << (first_idx & 63);
+            while found < wanted {
+                let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
+                let word: &mut u64 = unsafe { seen.get_unchecked_mut(node_idx >> 6) };
+                let bit: u64 = 1u64 << (node_idx & 63);
+                if (*word & bit) == 0 {
+                    *word |= bit;
+                    unsafe {
+                        *dst.add(found) = values.get_unchecked(node_idx);
+                    }
+                    found += 1;
+                }
+                slot += 1;
+                if slot == ring_len {
+                    slot = 0;
+                }
+            }
+            unsafe {
+                out.set_len(wanted);
             }
             return out;
         }
         let mut seen: HashSet<usize> = HashSet::with_capacity(wanted);
-        let mut visited: usize = 0;
-        while visited < ring_len && out.len() < wanted {
+        let _: bool = seen.insert(first_idx);
+        while found < wanted {
             let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
             if seen.insert(node_idx) {
-                out.push(&nodes[node_idx].value);
+                unsafe {
+                    *dst.add(found) = values.get_unchecked(node_idx);
+                }
+                found += 1;
             }
             slot += 1;
             if slot == ring_len {
                 slot = 0;
             }
-            visited += 1;
+        }
+        unsafe {
+            out.set_len(wanted);
         }
         out
     }
@@ -284,17 +333,17 @@ impl<N> ConsistentHashRing<N> {
     ///
     /// # Arguments
     ///
-    /// - `usize` - Index of the newly appended node in `self.nodes`.
+    /// - `usize` - Index of the newly appended node in `self.node_meta`.
     fn merge_new_node(&mut self, node_idx: usize) {
         let Self {
             virtual_nodes,
-            nodes,
+            node_meta,
             ring_hashes,
             ring_nodes,
             ..
         } = self;
-        let vcount: usize = nodes[node_idx].weight.saturating_mul(*virtual_nodes);
-        let id_bytes: &[u8] = nodes[node_idx].id.as_bytes();
+        let vcount: usize = node_meta[node_idx].weight.saturating_mul(*virtual_nodes);
+        let id_bytes: &[u8] = node_meta[node_idx].id.as_bytes();
         let mut new_points: Vec<u64> = Vec::with_capacity(vcount);
         for v in 0..vcount {
             new_points.push(hash_bytes_seeded(id_bytes, (v as u64).wrapping_add(1)));
@@ -304,7 +353,8 @@ impl<N> ConsistentHashRing<N> {
         let node_u32: u32 = node_idx as u32;
         if old_len == 0 {
             *ring_hashes = new_points;
-            *ring_nodes = vec![node_u32; vcount];
+            ring_nodes.clear();
+            ring_nodes.resize(vcount, node_u32);
             self.rebuild_radix_index();
             return;
         }
@@ -342,20 +392,20 @@ impl<N> ConsistentHashRing<N> {
     fn rebuild_ring(&mut self) {
         let Self {
             virtual_nodes,
-            nodes,
+            node_meta,
             ring_hashes,
             ring_nodes,
             ..
         } = self;
         let vnodes_per_weight: usize = *virtual_nodes;
-        let total_vnodes: usize = nodes
+        let total_vnodes: usize = node_meta
             .iter()
-            .map(|n: &RingNode<N>| n.weight.saturating_mul(vnodes_per_weight))
+            .map(|m: &RingNodeMeta| m.weight.saturating_mul(vnodes_per_weight))
             .sum();
         let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(total_vnodes);
-        for (node_idx, node) in nodes.iter().enumerate() {
-            let vcount: usize = node.weight.saturating_mul(vnodes_per_weight);
-            let id_bytes: &[u8] = node.id.as_bytes();
+        for (node_idx, meta) in node_meta.iter().enumerate() {
+            let vcount: usize = meta.weight.saturating_mul(vnodes_per_weight);
+            let id_bytes: &[u8] = meta.id.as_bytes();
             let node_u32: u32 = node_idx as u32;
             for v in 0..vcount {
                 let point: u64 = hash_bytes_seeded(id_bytes, (v as u64).wrapping_add(1));

@@ -29,13 +29,9 @@ macro_rules! execute {
 #[macro_export]
 macro_rules! execute_async {
     ($path: path, $array: expr) => {
-        async {
-            $path($array).await
-        }
+        $path($array)
     };
     ($path: path, $array: expr, $($arg: expr),*) => {
-        async {
-            $path($array, $($arg),*).await
-        }
+        $path($array, $($arg),*)
     };
 }

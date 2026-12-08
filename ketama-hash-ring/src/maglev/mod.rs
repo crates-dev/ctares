@@ -6,6 +6,6 @@ mod r#struct;
 
 pub use {r#const::*, r#struct::MaglevHash};
 
-pub(crate) use {r#enum::*, r#fn::*, r#struct::*};
+pub(crate) use {r#enum::*, r#fn::*};
 
 use super::*;

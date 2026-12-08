@@ -46,6 +46,31 @@ pub(crate) enum CompiledBranch {
     Contains(String),
     /// `**/*<suffix>` where `<suffix>` contains no `/` (must end with suffix and have `/` before it).
     DoubleStarSlashStarSuffix(String),
+    /// `<prefix>**/*<suffix>` where `<suffix>` contains no `/` (path-aware).
+    PrefixDoubleStarSlashStarSuffix {
+        /// Leading literal prefix.
+        prefix: String,
+        /// Trailing literal suffix.
+        suffix: String,
+    },
+    /// `**<mid>**/*<suffix>` where `<suffix>` contains no `/` (path-aware).
+    DoubleStarMidDoubleStarSlashStarSuffix {
+        /// Required middle literal substring.
+        mid: String,
+        /// Trailing literal suffix.
+        suffix: String,
+    },
+    /// `<prefix>*<mid>*<suffix>` where `<mid>` contains `/` at byte offset `slash_offset` (path-aware).
+    PrefixStarSlashMidStarSuffix {
+        /// Leading literal prefix.
+        prefix: String,
+        /// Middle literal containing at least one `/`.
+        mid: String,
+        /// Byte offset of the first `/` inside `mid`.
+        slash_offset: usize,
+        /// Trailing literal suffix.
+        suffix: String,
+    },
     /// General token sequence with pre-extracted literal prefix/suffix guards.
     Tokens {
         /// Mandatory leading literal prefix (empty when none).

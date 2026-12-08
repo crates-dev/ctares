@@ -49,6 +49,12 @@ pub(crate) const SUCCESS_STRIPE_COUNT: usize = 4;
 /// Mask selecting one of the four ILP lanes within a thread group (`0..4`).
 pub(crate) const SUCCESS_STRIPE_MASK: usize = SUCCESS_STRIPE_COUNT - 1;
 
+/// Number of contiguous owner-exclusive ILP lanes per bucket (`2^3 = 8`, 64 bytes per slot).
+pub(crate) const OWNER_ILP_LANES: usize = 8;
+
+/// Mask selecting one of the eight owner-exclusive ILP lanes (`0..8`).
+pub(crate) const OWNER_ILP_MASK: usize = OWNER_ILP_LANES - 1;
+
 /// Total cache-line-isolated success stripes (`8` thread groups x `4` ILP lanes = `32`).
 pub(crate) const SUCCESS_TOTAL_STRIPES: usize = SUCCESS_THREAD_GROUPS * SUCCESS_STRIPE_COUNT;
 

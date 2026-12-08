@@ -37,25 +37,24 @@ where
     #[inline(always)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this: &mut Self = unsafe { self.get_unchecked_mut() };
-        let inner: Pin<&mut F> = unsafe { Pin::new_unchecked(&mut *this.0) };
-        match catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(output)) => {
-                this.1 = true;
-                if mem::needs_drop::<F>() {
-                    match catch_unwind(AssertUnwindSafe(|| unsafe {
+        match catch_unwind(AssertUnwindSafe(|| {
+            let inner: Pin<&mut F> = unsafe { Pin::new_unchecked(&mut *this.0) };
+            match inner.poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(output) => {
+                    this.1 = true;
+                    unsafe {
                         ManuallyDrop::drop(&mut this.0);
-                    })) {
-                        Ok(()) => Poll::Ready(Ok(output)),
-                        Err(payload) => Poll::Ready(Err(payload)),
                     }
-                } else {
-                    Poll::Ready(Ok(output))
+                    Poll::Ready(output)
                 }
             }
+        })) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
             Err(payload) => {
-                this.1 = true;
-                if mem::needs_drop::<F>() {
+                if !this.1 {
+                    this.1 = true;
                     let _: Result<(), Box<dyn Any + Send>> =
                         catch_unwind(AssertUnwindSafe(|| unsafe {
                             ManuallyDrop::drop(&mut this.0);
@@ -74,12 +73,9 @@ impl<F> Drop for CatchUnwindFuture<F> {
     fn drop(&mut self) {
         if !self.1 {
             self.1 = true;
-            if mem::needs_drop::<F>() {
-                let _: Result<(), Box<dyn Any + Send>> =
-                    catch_unwind(AssertUnwindSafe(|| unsafe {
-                        ManuallyDrop::drop(&mut self.0);
-                    }));
-            }
+            let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| unsafe {
+                ManuallyDrop::drop(&mut self.0);
+            }));
         }
     }
 }

@@ -2,20 +2,87 @@ use super::*;
 
 /// Implements the `BroadcastMapTrait` for any type that also implements `Clone` and `Debug`.
 /// This blanket implementation allows any clonable and debuggable type to be used in the broadcast system.
-impl<T: Clone + Debug> BroadcastMapTrait for T {}
+impl<T> BroadcastMapTrait for T where T: Clone + Debug {}
 
-/// Open-addressing hash table operations for `BroadcastShardTable`.
-impl<T: BroadcastTrait> BroadcastShardTable<T> {
-    /// Creates an empty shard table with zero heap allocation.
+/// Compact UTF-8 key operations for `SmallKey`.
+impl SmallKey {
+    /// Constructs a `SmallKey` storing short strings inline and longer strings on the heap.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Source UTF-8 key slice.
     ///
     /// # Returns
     ///
-    /// - `Self` - Empty table.
+    /// - `Self` - Compact inline or heap-backed key.
     #[inline(always)]
-    pub(super) const fn new() -> Self {
+    pub(super) fn from_slice(key: &str) -> Self {
+        let raw: &[u8] = key.as_bytes();
+        let len: usize = raw.len();
+        if len <= SMALL_KEY_CAP {
+            let mut buf: [u8; SMALL_KEY_CAP] = [0u8; SMALL_KEY_CAP];
+            buf[..len].copy_from_slice(raw);
+            return Self::Inline {
+                len: len as u8,
+                bytes: buf,
+            };
+        }
+        Self::Heap(key.to_owned())
+    }
+
+    /// Borrows the key's underlying UTF-8 bytes without allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - UTF-8 byte slice of the stored key.
+    #[inline(always)]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => unsafe { bytes.get_unchecked(..(*len as usize)) },
+            Self::Heap(text) => text.as_bytes(),
+        }
+    }
+
+    /// Borrows the key as a UTF-8 string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&str` - String slice view of the stored key.
+    #[inline(always)]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, bytes } => unsafe {
+                str::from_utf8_unchecked(bytes.get_unchecked(..(*len as usize)))
+            },
+            Self::Heap(text) => text.as_str(),
+        }
+    }
+}
+
+/// Open-addressing hash table operations for `BroadcastShardTable`.
+impl<T> BroadcastShardTable<T>
+where
+    T: BroadcastTrait,
+{
+    /// Allocates an empty open-addressing table with power-of-two capacity `cap`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Power-of-two slot capacity (`>= SHARD_TABLE_MIN_CAP`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty table with pre-allocated `ctrl` and `slots`.
+    fn with_capacity(cap: usize) -> Self {
+        let mut slots: Vec<Option<BroadcastSlot<T>>> = Vec::with_capacity(cap);
+        let mut idx: usize = 0;
+        while idx < cap {
+            slots.push(None);
+            idx += 1;
+        }
         Self {
-            ctrl: Vec::new(),
-            slots: Vec::new(),
+            ctrl: vec![SLOT_EMPTY; cap],
+            slots,
             len: 0,
             tombstones: 0,
         }
@@ -35,6 +102,48 @@ impl<T: BroadcastTrait> BroadcastShardTable<T> {
         SLOT_OCCUPIED_BIT | ((hash >> SLOT_H2_SHIFT) as u8)
     }
 
+    /// Inserts a known-unique `slot` into freshly cleared `ctrl` and `slots` buffers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Control metadata slice of power-of-two length.
+    /// - `&mut [Option<BroadcastSlot<T>>]` - Parallel slot storage slice of identical length.
+    /// - `BroadcastSlot<T>` - Unique slot entry to place.
+    #[inline(always)]
+    fn place_unique(
+        ctrl: &mut [u8],
+        slots: &mut [Option<BroadcastSlot<T>>],
+        slot: BroadcastSlot<T>,
+    ) {
+        let mask: usize = ctrl.len() - 1;
+        let hash: u64 = slot.hash;
+        let h2: u8 = Self::h2_tag(hash);
+        let mut idx: usize = (hash as usize) & mask;
+        while ctrl[idx] != SLOT_EMPTY {
+            idx = (idx + 1) & mask;
+        }
+        ctrl[idx] = h2;
+        slots[idx] = Some(slot);
+    }
+
+    /// Creates a table initialized with two distinct slots when promoting from `ShardStorage::One`.
+    ///
+    /// # Arguments
+    ///
+    /// - `BroadcastSlot<T>` - Existing single slot.
+    /// - `BroadcastSlot<T>` - Newly inserted distinct slot.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Populated open-addressing table holding both entries.
+    pub(super) fn from_two(first: BroadcastSlot<T>, second: BroadcastSlot<T>) -> Self {
+        let mut table: Self = Self::with_capacity(SHARD_TABLE_MIN_CAP);
+        Self::place_unique(&mut table.ctrl, &mut table.slots, first);
+        Self::place_unique(&mut table.ctrl, &mut table.slots, second);
+        table.len = 2;
+        table
+    }
+
     /// Looks up a channel by precomputed `hash` and string `key`.
     ///
     /// # Arguments
@@ -45,14 +154,10 @@ impl<T: BroadcastTrait> BroadcastShardTable<T> {
     /// # Returns
     ///
     /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn get_by_hash(&self, hash: u64, key: &str) -> Option<&Broadcast<T>> {
         let Self { ctrl, slots, .. } = self;
-        let cap: usize = ctrl.len();
-        if cap == 0 {
-            return None;
-        }
-        let mask: usize = cap - 1;
+        let mask: usize = ctrl.len() - 1;
         let h2: u8 = Self::h2_tag(hash);
         let key_bytes: &[u8] = key.as_bytes();
         let mut idx: usize = (hash as usize) & mask;
@@ -90,17 +195,9 @@ impl<T: BroadcastTrait> BroadcastShardTable<T> {
             new_slots.push(None);
             init_idx += 1;
         }
-        let mask: usize = new_cap - 1;
         let old_slots: Vec<Option<BroadcastSlot<T>>> = mem::replace(slots, new_slots);
         for slot in old_slots.into_iter().flatten() {
-            let hash: u64 = slot.hash;
-            let h2: u8 = Self::h2_tag(hash);
-            let mut idx: usize = (hash as usize) & mask;
-            while new_ctrl[idx] != SLOT_EMPTY {
-                idx = (idx + 1) & mask;
-            }
-            new_ctrl[idx] = h2;
-            slots[idx] = Some(slot);
+            Self::place_unique(&mut new_ctrl, slots, slot);
         }
         *ctrl = new_ctrl;
         *tombstones = 0;
@@ -121,10 +218,6 @@ impl<T: BroadcastTrait> BroadcastShardTable<T> {
             } = self;
             (ctrl.len(), *len, *tombstones)
         };
-        if cap == 0 {
-            self.rehash(SHARD_TABLE_MIN_CAP);
-            return SHARD_TABLE_MIN_CAP;
-        }
         if (live + tombs + 1) * 8 >= cap * 7 {
             let next_cap: usize = if (live + 1) * 2 <= cap { cap } else { cap * 2 };
             self.rehash(next_cap);
@@ -181,7 +274,7 @@ impl<T: BroadcastTrait> BroadcastShardTable<T> {
                 ctrl[target] = h2;
                 slots[target] = Some(BroadcastSlot {
                     hash,
-                    key: key.to_owned(),
+                    key: SmallKey::from_slice(key),
                     value,
                 });
                 *len += 1;
@@ -210,11 +303,7 @@ impl<T: BroadcastTrait> BroadcastShardTable<T> {
             len,
             tombstones,
         } = self;
-        let cap: usize = ctrl.len();
-        if cap == 0 {
-            return None;
-        }
-        let mask: usize = cap - 1;
+        let mask: usize = ctrl.len() - 1;
         let h2: u8 = Self::h2_tag(hash);
         let key_bytes: &[u8] = key.as_bytes();
         let mut idx: usize = (hash as usize) & mask;
@@ -239,8 +328,107 @@ impl<T: BroadcastTrait> BroadcastShardTable<T> {
     }
 }
 
+/// Inline-or-table storage operations for `ShardStorage`.
+impl<T> ShardStorage<T>
+where
+    T: BroadcastTrait,
+{
+    /// Looks up a channel by precomputed `hash` and string `key`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&str` - Key string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
+    #[inline(always)]
+    pub(super) fn get_by_hash(&self, hash: u64, key: &str) -> Option<&Broadcast<T>> {
+        match self {
+            Self::One(slot) => {
+                if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key.as_bytes()) {
+                    Some(&slot.value)
+                } else {
+                    None
+                }
+            }
+            Self::Empty => None,
+            Self::Many(table) => table.get_by_hash(hash, key),
+        }
+    }
+
+    /// Inserts or replaces `(hash, key, value)`, promoting `One` to `Many` on distinct keys.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&str` - Key string slice.
+    /// - `Broadcast<T>` - Channel value to store.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Broadcast<T>>` - Previous channel if replaced.
+    #[inline]
+    pub(super) fn insert_with_hash(
+        &mut self,
+        hash: u64,
+        key: &str,
+        value: Broadcast<T>,
+    ) -> Option<Broadcast<T>> {
+        if let Self::Many(table) = self {
+            return table.insert_with_hash(hash, key, value);
+        }
+        if let Self::One(slot) = self
+            && slot.hash == hash
+            && fast_bytes_eq(slot.key.as_bytes(), key.as_bytes())
+        {
+            return Some(mem::replace(&mut slot.value, value));
+        }
+        let incoming: BroadcastSlot<T> = BroadcastSlot {
+            hash,
+            key: SmallKey::from_slice(key),
+            value,
+        };
+        *self = match mem::replace(self, Self::Empty) {
+            Self::One(existing) => {
+                Self::Many(Box::new(BroadcastShardTable::from_two(existing, incoming)))
+            }
+            _ => Self::One(incoming),
+        };
+        None
+    }
+
+    /// Removes and returns the channel matching `(hash, key)`, if present.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&str` - Key string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Broadcast<T>>` - Removed channel if present.
+    #[inline]
+    pub(super) fn remove_by_hash(&mut self, hash: u64, key: &str) -> Option<Broadcast<T>> {
+        if let Self::Many(table) = self {
+            return table.remove_by_hash(hash, key);
+        }
+        if let Self::One(slot) = mem::replace(self, Self::Empty) {
+            if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key.as_bytes()) {
+                return Some(slot.value);
+            }
+            *self = Self::One(slot);
+        }
+        None
+    }
+}
+
 /// Inline Acquire/Release RW lock operations for `BroadcastShard`.
-impl<T: BroadcastTrait> BroadcastShard<T> {
+impl<T> BroadcastShard<T>
+where
+    T: BroadcastTrait,
+{
     /// Creates a new unlocked empty shard.
     ///
     /// # Returns
@@ -250,24 +438,24 @@ impl<T: BroadcastTrait> BroadcastShard<T> {
     pub(super) const fn new() -> Self {
         Self {
             state: AtomicU32::new(0),
-            table: UnsafeCell::new(BroadcastShardTable::new()),
+            storage: UnsafeCell::new(ShardStorage::Empty),
         }
     }
 
-    /// Creates a new unlocked shard wrapping a pre-populated `table`.
+    /// Creates a new unlocked shard wrapping pre-populated `storage`.
     ///
     /// # Arguments
     ///
-    /// - `BroadcastShardTable<T>` - Initial shard table.
+    /// - `ShardStorage<T>` - Initial shard storage.
     ///
     /// # Returns
     ///
     /// - `Self` - Constructed shard.
     #[inline(always)]
-    pub(super) const fn from_table(table: BroadcastShardTable<T>) -> Self {
+    pub(super) const fn from_storage(storage: ShardStorage<T>) -> Self {
         Self {
             state: AtomicU32::new(0),
-            table: UnsafeCell::new(table),
+            storage: UnsafeCell::new(storage),
         }
     }
 
@@ -278,13 +466,10 @@ impl<T: BroadcastTrait> BroadcastShard<T> {
     /// - `BroadcastReadGuard<'_, T>` - Panic-safe shared read guard.
     #[inline(always)]
     pub(super) fn read(&self) -> BroadcastReadGuard<'_, T> {
-        let Self { state, table } = self;
+        let Self { state, .. } = self;
         let prev: u32 = state.fetch_add(RW_READER_UNIT, Ordering::Acquire);
         if (prev & RW_WRITER_BIT) == 0 {
-            return BroadcastReadGuard {
-                shard: self,
-                table: table.get() as *const BroadcastShardTable<T>,
-            };
+            return BroadcastReadGuard { shard: self };
         }
         self.read_slow()
     }
@@ -297,30 +482,21 @@ impl<T: BroadcastTrait> BroadcastShard<T> {
     #[cold]
     #[inline(never)]
     fn read_slow(&self) -> BroadcastReadGuard<'_, T> {
-        let Self { state, table } = self;
-        state.fetch_sub(RW_READER_UNIT, Ordering::Release);
+        let Self { state, .. } = self;
         let mut spins: u32 = 0;
         loop {
+            state.fetch_sub(RW_READER_UNIT, Ordering::Release);
             while (state.load(Ordering::Relaxed) & RW_WRITER_BIT) != 0 {
-                spins += 1;
-                if spins < RW_SPIN_LIMIT {
-                    spin_loop();
-                } else {
-                    yield_now();
-                }
+                Self::backoff_spin(&mut spins);
             }
             let prev: u32 = state.fetch_add(RW_READER_UNIT, Ordering::Acquire);
             if (prev & RW_WRITER_BIT) == 0 {
-                return BroadcastReadGuard {
-                    shard: self,
-                    table: table.get() as *const BroadcastShardTable<T>,
-                };
+                return BroadcastReadGuard { shard: self };
             }
-            state.fetch_sub(RW_READER_UNIT, Ordering::Release);
         }
     }
 
-    /// Spins briefly before yielding the current thread during write-lock contention.
+    /// Spins briefly before yielding the current thread during lock contention.
     ///
     /// # Arguments
     ///
@@ -368,68 +544,93 @@ impl<T: BroadcastTrait> BroadcastShard<T> {
     }
 }
 
-unsafe impl<T: BroadcastTrait> Send for BroadcastShard<T> where Broadcast<T>: Send {}
+unsafe impl<T> Send for BroadcastShard<T>
+where
+    T: BroadcastTrait,
+    Broadcast<T>: Send,
+{
+}
 
-unsafe impl<T: BroadcastTrait> Sync for BroadcastShard<T> where Broadcast<T>: Send + Sync {}
+unsafe impl<T> Sync for BroadcastShard<T>
+where
+    T: BroadcastTrait,
+    Broadcast<T>: Send + Sync,
+{
+}
 
 /// Deref support for `BroadcastReadGuard`.
-impl<T: BroadcastTrait> Deref for BroadcastReadGuard<'_, T> {
-    type Target = BroadcastShardTable<T>;
+impl<T> Deref for BroadcastReadGuard<'_, T>
+where
+    T: BroadcastTrait,
+{
+    type Target = ShardStorage<T>;
 
-    /// Returns a shared reference to the protected shard table.
+    /// Returns a shared reference to the protected shard storage.
     ///
     /// # Returns
     ///
-    /// - `&Self::Target` - Protected table reference.
+    /// - `&Self::Target` - Protected storage reference.
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        let Self { table, .. } = self;
-        unsafe { &**table }
+        let Self { shard } = self;
+        unsafe { &*shard.storage.get() }
     }
 }
 
 /// Release on drop for `BroadcastReadGuard`.
-impl<T: BroadcastTrait> Drop for BroadcastReadGuard<'_, T> {
+impl<T> Drop for BroadcastReadGuard<'_, T>
+where
+    T: BroadcastTrait,
+{
     /// Releases one shared reader unit with `Release` ordering.
     #[inline(always)]
     fn drop(&mut self) {
-        let Self { shard, .. } = self;
+        let Self { shard } = self;
         shard.state.fetch_sub(RW_READER_UNIT, Ordering::Release);
     }
 }
 
 /// Deref support for `BroadcastWriteGuard`.
-impl<T: BroadcastTrait> Deref for BroadcastWriteGuard<'_, T> {
-    type Target = BroadcastShardTable<T>;
+impl<T> Deref for BroadcastWriteGuard<'_, T>
+where
+    T: BroadcastTrait,
+{
+    type Target = ShardStorage<T>;
 
-    /// Returns a shared reference to the protected shard table.
+    /// Returns a shared reference to the protected shard storage.
     ///
     /// # Returns
     ///
-    /// - `&Self::Target` - Protected table reference.
+    /// - `&Self::Target` - Protected storage reference.
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
         let Self { shard } = self;
-        unsafe { &*shard.table.get() }
+        unsafe { &*shard.storage.get() }
     }
 }
 
 /// DerefMut support for `BroadcastWriteGuard`.
-impl<T: BroadcastTrait> DerefMut for BroadcastWriteGuard<'_, T> {
-    /// Returns an exclusive mutable reference to the protected shard table.
+impl<T> DerefMut for BroadcastWriteGuard<'_, T>
+where
+    T: BroadcastTrait,
+{
+    /// Returns an exclusive mutable reference to the protected shard storage.
     ///
     /// # Returns
     ///
-    /// - `&mut Self::Target` - Protected mutable table reference.
+    /// - `&mut Self::Target` - Protected mutable storage reference.
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
         let Self { shard } = self;
-        unsafe { &mut *shard.table.get() }
+        unsafe { &mut *shard.storage.get() }
     }
 }
 
 /// Release on drop for `BroadcastWriteGuard`.
-impl<T: BroadcastTrait> Drop for BroadcastWriteGuard<'_, T> {
+impl<T> Drop for BroadcastWriteGuard<'_, T>
+where
+    T: BroadcastTrait,
+{
     /// Clears `RW_WRITER_BIT` with `Release` ordering.
     #[inline(always)]
     fn drop(&mut self) {
@@ -439,7 +640,10 @@ impl<T: BroadcastTrait> Drop for BroadcastWriteGuard<'_, T> {
 }
 
 /// Core 16-shard lookup and mutation helpers for `BroadcastShardedMap`.
-impl<T: BroadcastTrait> BroadcastShardedMap<T> {
+impl<T> BroadcastShardedMap<T>
+where
+    T: BroadcastTrait,
+{
     /// Creates a new empty 16-shard storage container.
     ///
     /// # Returns
@@ -447,14 +651,8 @@ impl<T: BroadcastTrait> BroadcastShardedMap<T> {
     /// - `Self` - Empty sharded map.
     #[inline(always)]
     pub(super) fn new() -> Self {
-        let mut shards: Vec<BroadcastShard<T>> = Vec::with_capacity(MAP_SHARD_COUNT);
-        let mut idx: usize = 0;
-        while idx < MAP_SHARD_COUNT {
-            shards.push(BroadcastShard::new());
-            idx += 1;
-        }
         Self {
-            shards: shards.into_boxed_slice(),
+            shards: Box::new(array::from_fn(|_: usize| BroadcastShard::new())),
         }
     }
 
@@ -478,29 +676,33 @@ impl<T: BroadcastTrait> BroadcastShardedMap<T> {
 }
 
 /// Isolated deep-table clone for `BroadcastShardedMap`.
-impl<T: BroadcastTrait> Clone for BroadcastShardedMap<T> {
-    /// Clones every shard table independently while sharing underlying `Broadcast<T>` senders.
+impl<T> Clone for BroadcastShardedMap<T>
+where
+    T: BroadcastTrait,
+{
+    /// Clones every shard storage independently while sharing underlying `Broadcast<T>` senders.
     ///
     /// # Returns
     ///
     /// - `Self` - Independently mutable clone of the sharded map.
     fn clone(&self) -> Self {
         let Self { shards } = self;
-        let mut cloned: Vec<BroadcastShard<T>> = Vec::with_capacity(MAP_SHARD_COUNT);
-        for shard in shards.iter() {
-            let guard: BroadcastReadGuard<'_, T> = shard.read();
-            let table_copy: BroadcastShardTable<T> = (*guard).clone();
-            drop(guard);
-            cloned.push(BroadcastShard::from_table(table_copy));
-        }
-        Self {
-            shards: cloned.into_boxed_slice(),
-        }
+        let cloned: Box<[BroadcastShard<T>; MAP_SHARD_COUNT]> =
+            Box::new(array::from_fn(|idx: usize| {
+                let guard: BroadcastReadGuard<'_, T> = shards[idx].read();
+                let storage_copy: ShardStorage<T> = (*guard).clone();
+                drop(guard);
+                BroadcastShard::from_storage(storage_copy)
+            }));
+        Self { shards: cloned }
     }
 }
 
 /// Debug formatting for `BroadcastShardedMap`.
-impl<T: BroadcastTrait> fmt::Debug for BroadcastShardedMap<T> {
+impl<T> fmt::Debug for BroadcastShardedMap<T>
+where
+    T: BroadcastTrait,
+{
     /// Formats all live `(key, channel)` entries across all 16 shards.
     ///
     /// # Arguments
@@ -515,8 +717,16 @@ impl<T: BroadcastTrait> fmt::Debug for BroadcastShardedMap<T> {
         let mut map_dbg: fmt::DebugMap<'_, '_> = f.debug_map();
         for shard in shards.iter() {
             let guard: BroadcastReadGuard<'_, T> = shard.read();
-            for slot in guard.slots.iter().flatten() {
-                map_dbg.entry(&slot.key, &slot.value);
+            match &*guard {
+                ShardStorage::Empty => {}
+                ShardStorage::One(slot) => {
+                    map_dbg.entry(&slot.key.as_str(), &slot.value);
+                }
+                ShardStorage::Many(table) => {
+                    for slot in table.slots.iter().flatten() {
+                        map_dbg.entry(&slot.key.as_str(), &slot.value);
+                    }
+                }
             }
         }
         map_dbg.finish()
@@ -526,7 +736,10 @@ impl<T: BroadcastTrait> fmt::Debug for BroadcastShardedMap<T> {
 /// Provides a default implementation for `BroadcastMap` instances.
 ///
 /// The default broadcast map is initialized with 16 cache-line-aligned shards.
-impl<T: BroadcastTrait> Default for BroadcastMap<T> {
+impl<T> Default for BroadcastMap<T>
+where
+    T: BroadcastTrait,
+{
     /// Creates a new, empty `BroadcastMap` instance.
     ///
     /// # Returns
@@ -539,7 +752,10 @@ impl<T: BroadcastTrait> Default for BroadcastMap<T> {
 }
 
 /// Implements core functionalities for the `BroadcastMap` struct.
-impl<T: BroadcastTrait> BroadcastMap<T> {
+impl<T> BroadcastMap<T>
+where
+    T: BroadcastTrait,
+{
     /// Creates a new, empty `BroadcastMap` instance.
     ///
     /// This is a convenience constructor that simply calls `default()`.

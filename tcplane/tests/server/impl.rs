@@ -52,6 +52,13 @@ impl ServerHook for InlineEchoHandler {
 
     async fn handle(self, ctx: &Context) {
         let req: Vec<u8> = ctx.get_request().await;
+        if req == b"attr" {
+            let _: &Context = ctx.set_data("k", 1u8).await;
+        } else if req == b"retain" {
+            *RETAINED_CTX.lock().unwrap() = Some(ctx.clone());
+        } else if req == b"release" {
+            *RETAINED_CTX.lock().unwrap() = None;
+        }
         let mut resp: Vec<u8> = b"ok:".to_vec();
         resp.extend_from_slice(&req);
         let _: Result<(), ResponseError> = ctx.try_send(resp).await;

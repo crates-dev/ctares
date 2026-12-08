@@ -1,5 +1,79 @@
 use super::*;
 
+/// Invokes an inline unguarded task stored directly in `storage`, catching unwinding panics.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Pointer to the inline closure storage.
+pub(crate) unsafe fn invoke_inline_raw<F>(storage: *mut u8)
+where
+    F: RecoverableFunction,
+{
+    let job: F = unsafe { ptr::read(storage.cast::<F>()) };
+    let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(job));
+}
+
+/// Invokes a boxed unguarded task stored as a raw pointer in `storage`, catching unwinding panics.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Pointer to the inline storage holding `*mut F`.
+pub(crate) unsafe fn invoke_boxed_raw<F>(storage: *mut u8)
+where
+    F: RecoverableFunction,
+{
+    let raw: *mut F = unsafe { ptr::read(storage.cast::<*mut F>()) };
+    let job: Box<F> = unsafe { Box::from_raw(raw) };
+    let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(*job));
+}
+
+/// Invokes an inline already-guarded task stored directly in `storage`.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Pointer to the inline closure storage.
+pub(crate) unsafe fn invoke_inline_guarded<F>(storage: *mut u8)
+where
+    F: RecoverableFunction,
+{
+    let job: F = unsafe { ptr::read(storage.cast::<F>()) };
+    job();
+}
+
+/// Invokes a boxed already-guarded task stored as a raw pointer in `storage`.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Pointer to the inline storage holding `*mut F`.
+pub(crate) unsafe fn invoke_boxed_guarded<F>(storage: *mut u8)
+where
+    F: RecoverableFunction,
+{
+    let raw: *mut F = unsafe { ptr::read(storage.cast::<*mut F>()) };
+    let job: Box<F> = unsafe { Box::from_raw(raw) };
+    (*job)();
+}
+
+/// Returns the cached current-thread Tokio runtime, initializing it once on first async job.
+///
+/// # Arguments
+///
+/// - `&OnceCell<Runtime>` - Thread-local cell storing the worker's cached runtime.
+///
+/// # Returns
+///
+/// - `Option<&Runtime>` - Borrowed runtime reference if available.
+fn get_or_create_worker_runtime(cell: &OnceCell<Runtime>) -> Option<&Runtime> {
+    if let Some(runtime) = cell.get() {
+        return Some(runtime);
+    }
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()
+        .map(|runtime: Runtime| cell.get_or_init(|| runtime))
+}
+
 /// Drives an async future to completion on the calling worker thread's cached Tokio runtime.
 ///
 /// # Arguments
@@ -11,14 +85,7 @@ where
     F: Future<Output = R>,
 {
     WORKER_RUNTIME.with(|cell: &OnceCell<Runtime>| {
-        if let Some(runtime) = cell.get() {
-            let _: R = runtime.block_on(future);
-            return;
-        }
-        let _: Option<R> = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()
-            .map(|runtime: Runtime| cell.get_or_init(|| runtime).block_on(future));
+        let _: Option<R> =
+            get_or_create_worker_runtime(cell).map(|runtime: &Runtime| runtime.block_on(future));
     });
 }

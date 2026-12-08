@@ -47,6 +47,7 @@ fn test_counting_bloom_insert_and_remove() {
     assert!(cbf.contains(b"beta"));
     assert!(cbf.remove(b"beta"));
     assert!(!cbf.contains(b"beta"));
+    assert!(!cbf.remove(b"beta"));
 }
 
 #[test]
@@ -127,17 +128,42 @@ fn test_counting_bloom_edge_cases() {
     non_pow2.clear();
     assert!(!non_pow2.contains(b"reset"));
     let mut sat: CountingBloomFilter = CountingBloomFilter::with_slots(64, 3);
+    assert!(!sat.contains(b"absent"));
     for _ in 0..16u8 {
         sat.insert(b"hot");
     }
     assert!(sat.remove(b"hot"));
     assert!(sat.contains(b"hot"));
+    let unaligned_large: CountingBloomFilter = CountingBloomFilter::with_slots(130, 3);
+    assert_eq!(unaligned_large.slot_len(), 130);
     let mut base: CountingBloomFilter = CountingBloomFilter::with_slots(2, 3);
     base.insert(&[0u8]);
     for probe in 1u8..16u8 {
         let mut copy: CountingBloomFilter = base.clone();
         assert!(copy.remove(&[probe]));
     }
+    let mut wide_cbf: CountingBloomFilter = CountingBloomFilter::with_slots(128, 12);
+    assert!(!wide_cbf.contains(b"wide"));
+    assert!(!wide_cbf.remove(b"wide"));
+    wide_cbf.insert(b"wide");
+    assert!(wide_cbf.contains(b"wide"));
+    assert!(wide_cbf.remove(b"wide"));
+    assert!(!wide_cbf.contains(b"wide"));
+    for _ in 0..16u8 {
+        wide_cbf.insert(b"wide-sat");
+    }
+    assert!(wide_cbf.remove(b"wide-sat"));
+    assert!(wide_cbf.contains(b"wide-sat"));
+    let mut narrow_cbf: CountingBloomFilter = CountingBloomFilter::with_slots(128, 4);
+    for _ in 0..16u8 {
+        narrow_cbf.insert(b"narrow-sat");
+    }
+    assert!(narrow_cbf.remove(b"narrow-sat"));
+    assert!(narrow_cbf.contains(b"narrow-sat"));
+    let mut wide_bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(1, 16);
+    assert!(!wide_bf.contains(b"wide-bf"));
+    assert!(wide_bf.insert(b"wide-bf"));
+    assert!(wide_bf.contains(b"wide-bf"));
 }
 
 #[test]

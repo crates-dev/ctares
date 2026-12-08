@@ -373,6 +373,34 @@ fn signature_header_parser_covers_all_delimiter_and_integer_paths() {
         WebhookEvent::parse_signature_header("t=99999999999999999999999,v1=abc", PAYLOAD),
         Err(WebhookError::MissingSignature)
     );
+    let long_v0_comma: WebhookEvent = WebhookEvent::parse_signature_header(
+        "v0=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123,t=9,v1=sig",
+        PAYLOAD,
+    )
+    .unwrap();
+    assert_eq!(long_v0_comma.get_timestamp(), 9);
+    assert_eq!(long_v0_comma.get_signature(), "sig");
+    let comma_in_64: WebhookEvent = WebhookEvent::parse_signature_header(
+        "t=10,v1=0123456789abcdef0123456789abcdef,v0=0123456789abcdef0123456789abcdef0123456789",
+        PAYLOAD,
+    )
+    .unwrap();
+    assert_eq!(comma_in_64.get_timestamp(), 10);
+    assert_eq!(
+        comma_in_64.get_signature(),
+        "0123456789abcdef0123456789abcdef"
+    );
+    let short_ev: WebhookEvent = WebhookEvent::new(String::from("ab"), 1, String::new());
+    let s1: String = short_ev.compute_signature("short_a").unwrap();
+    assert_eq!(
+        WebhookEvent::new(String::from("ab"), 1, s1).verify_signature("short_a"),
+        Ok(())
+    );
+    let s2: String = short_ev.compute_signature("short_b").unwrap();
+    assert_eq!(
+        WebhookEvent::new(String::from("ab"), 1, s2).verify_signature("short_b"),
+        Ok(())
+    );
 }
 
 #[test]

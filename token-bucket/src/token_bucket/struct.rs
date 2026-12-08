@@ -26,6 +26,7 @@ pub struct TokenBucketConfig {
 }
 
 /// Lock-free single-`AtomicU64` token-bucket state cell packing `(last_step, tokens)`.
+#[repr(align(128))]
 #[derive(Debug)]
 pub struct TokenBucketCell {
     /// Packed `(last_step << token_bits) | tokens` atomic state word.

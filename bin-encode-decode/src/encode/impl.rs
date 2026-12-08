@@ -21,7 +21,20 @@ impl Encode {
             let cached_res: Option<Result<String, EncodeError>> = ASCII_CHARSET_CACHE.with(
                 |cell: &UnsafeCell<AsciiCharsetCache>| -> Option<Result<String, EncodeError>> {
                     let cache: &mut AsciiCharsetCache = unsafe { &mut *cell.get() };
-                    if !(cache.valid && cache.charset.as_slice() == table) {
+                    #[cfg(target_arch = "aarch64")]
+                    let cache_hit: bool = cache.valid
+                        && unsafe {
+                            let a: *const u8 = cache.charset.as_ptr();
+                            let b: *const u8 = table.as_ptr();
+                            let d0: uint8x16_t = veorq_u8(vld1q_u8(a), vld1q_u8(b));
+                            let d1: uint8x16_t = veorq_u8(vld1q_u8(a.add(16)), vld1q_u8(b.add(16)));
+                            let d2: uint8x16_t = veorq_u8(vld1q_u8(a.add(32)), vld1q_u8(b.add(32)));
+                            let d3: uint8x16_t = veorq_u8(vld1q_u8(a.add(48)), vld1q_u8(b.add(48)));
+                            vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) == 0
+                        };
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let cache_hit: bool = cache.valid && cache.charset.as_slice() == table;
+                    if !cache_hit {
                         if !charset.is_ascii() {
                             return None;
                         }
@@ -38,6 +51,12 @@ impl Encode {
                         }
                         cache.charset.copy_from_slice(table);
                         cache.decode_lut = lut;
+                        cache.simd_decode_lut = [0u8; 128];
+                        let mut s_idx: usize = 0;
+                        while s_idx < CHARSET_LEN {
+                            cache.simd_decode_lut[table[s_idx] as usize] = (s_idx as u8) | 0x80;
+                            s_idx += 1;
+                        }
                         cache.valid = true;
                     }
                     let out_len: usize = input.len() * 4;
@@ -47,6 +66,46 @@ impl Encode {
                     let mut idx: usize = 0;
                     let len: usize = input.len();
                     let in_ptr: *const u8 = input.as_ptr();
+                    #[cfg(target_arch = "aarch64")]
+                    if len >= 16 {
+                        unsafe {
+                            let tbl_ptr: *const u8 = cache.charset.as_ptr();
+                            let tbl: uint8x16x4_t = uint8x16x4_t(
+                                vld1q_u8(tbl_ptr),
+                                vld1q_u8(tbl_ptr.add(16)),
+                                vld1q_u8(tbl_ptr.add(32)),
+                                vld1q_u8(tbl_ptr.add(48)),
+                            );
+                            let c0_vec: uint8x16_t = vdupq_n_u8(cache.charset[0]);
+                            let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+                            let out_ptr: *mut u8 = out.as_mut_ptr();
+                            while idx + 16 <= len {
+                                let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                                let b2_idx: uint8x16_t = vshrq_n_u8(raw, 6);
+                                let b3_idx: uint8x16_t = vandq_u8(raw, mask63);
+                                let b2: uint8x16_t = vqtbl1q_u8(tbl.0, b2_idx);
+                                let b3: uint8x16_t = vqtbl4q_u8(tbl, b3_idx);
+                                vst4q_u8(
+                                    out_ptr.add(idx * 4),
+                                    uint8x16x4_t(c0_vec, c0_vec, b2, b3),
+                                );
+                                idx += 16;
+                            }
+                            if idx < len {
+                                let tail: usize = len - 16;
+                                let raw: uint8x16_t = vld1q_u8(in_ptr.add(tail));
+                                let b2_idx: uint8x16_t = vshrq_n_u8(raw, 6);
+                                let b3_idx: uint8x16_t = vandq_u8(raw, mask63);
+                                let b2: uint8x16_t = vqtbl1q_u8(tbl.0, b2_idx);
+                                let b3: uint8x16_t = vqtbl4q_u8(tbl, b3_idx);
+                                vst4q_u8(
+                                    out_ptr.add(tail * 4),
+                                    uint8x16x4_t(c0_vec, c0_vec, b2, b3),
+                                );
+                                idx = len;
+                            }
+                        }
+                    }
                     while idx + 4 <= len {
                         unsafe {
                             let x0: usize = *in_ptr.add(idx) as usize;

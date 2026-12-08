@@ -97,6 +97,11 @@ fn test_version_edge_cases_and_errors() {
         VersionLevel::Equal
     );
     assert_eq!(
+        CompareVersion::compare_version("1.2.3-a.4-beta", "1.2.4-beta").unwrap(),
+        VersionLevel::Equal
+    );
+    assert!(CompareVersion::compare_version("1.2.x", "1.2.3").is_err());
+    assert_eq!(
         CompareVersion::compare_version("+1.2.3", "1.2.3").unwrap(),
         VersionLevel::Equal
     );

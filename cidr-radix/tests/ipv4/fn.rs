@@ -201,6 +201,50 @@ fn test_ipv4_strict_and_invalid_inputs() {
         Ipv4Cidr::parse("10.0.0.0/a"),
         Err(IpCidrError::InvalidPrefixLength)
     );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.3.04/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.3.1a/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.3.300/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.3.1a2/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.3.12a/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.3.256/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.3.4/24"),
+        Ok(Ipv4Cidr::new(Ipv4Addr::new(1, 2, 3, 4), 24).unwrap())
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.123/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2345/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.3.4.5/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse("1.2.3.1234/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
 }
 
 #[test]

@@ -881,3 +881,130 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
     }
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
+
+#[tokio::test]
+async fn test_evaluate_tracks_target_prefixed_crate_and_excludes_nested_target_dir() {
+    let root: PathBuf = make_cov_temp_dir("target_prefix").await;
+    let src_dir: PathBuf = root.join("target-utils/src");
+    create_dir_all(&src_dir).await.unwrap();
+    let crate_src: PathBuf = src_dir.join("lib.rs");
+    write(&crate_src, "pub fn a() {}\npub fn b() {}\n")
+        .await
+        .unwrap();
+    let canon_root: PathBuf = canonicalize(&root).unwrap();
+    let canon_src: PathBuf = canonicalize(&crate_src).unwrap();
+    let alias_src: PathBuf = canon_root.join("target-utils/src/../src/lib.rs");
+    let sibling_src: PathBuf = canon_root.join("ignored-extra/src/lib.rs");
+    let root_target: PathBuf = canon_root.join("target/debug/gen.rs");
+    let nested_target: PathBuf = canon_root.join("sub/target/debug/gen.rs");
+    let raw_json: String = serde_json::json!({
+        "data": [{
+            "files": [
+                {
+                    "filename": canon_src.to_string_lossy(),
+                    "segments": [
+                        [1, 1, 1, true, true, false],
+                        [2, 1, 0, true, true, false],
+                        [3, 1, 0, false, false, false]
+                    ],
+                    "branches": []
+                },
+                {
+                    "filename": alias_src.to_string_lossy(),
+                    "segments": [
+                        [1, 1, 0, true, true, false],
+                        [2, 1, 2, true, true, false],
+                        [3, 1, 0, false, false, false]
+                    ],
+                    "branches": []
+                },
+                {
+                    "filename": sibling_src.to_string_lossy(),
+                    "segments": [
+                        [1, 1, 1, true, true, false],
+                        [2, 1, 0, false, false, false]
+                    ],
+                    "branches": []
+                },
+                {
+                    "filename": root_target.to_string_lossy(),
+                    "segments": [
+                        [1, 1, 0, true, true, false],
+                        [2, 1, 0, false, false, false]
+                    ],
+                    "branches": []
+                },
+                {
+                    "filename": nested_target.to_string_lossy(),
+                    "segments": [
+                        [1, 1, 0, true, true, false],
+                        [2, 1, 0, false, false, false]
+                    ],
+                    "branches": []
+                }
+            ],
+            "functions": []
+        }]
+    })
+    .to_string();
+    let mut opts: CoverageOptions = CoverageOptions::default();
+    opts.set_excludes(vec!["ignored".to_owned()]);
+    opts.set_line_threshold(Some(100.0));
+    let report: CoverageReport =
+        evaluate_llvm_cov_export(&canon_root, &raw_json, &HashMap::new(), &opts).unwrap();
+    assert!(report.get_passed());
+    assert_eq!(report.get_files().len(), 2);
+    assert_eq!(report.get_files()[0].get_path(), "ignored-extra/src/lib.rs");
+    assert_eq!(report.get_files()[1].get_path(), "target-utils/src/lib.rs");
+    assert_eq!(report.get_full_lines().get_covered(), 3);
+    assert_eq!(report.get_full_lines().get_total(), 3);
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_execute_coverage_passthrough_output_path_reads_and_preserves_file() {
+    let root: PathBuf = make_cov_temp_dir("passthrough_out").await;
+    let manifest: PathBuf = root.join("Cargo.toml");
+    let src_dir: PathBuf = root.join("src");
+    create_dir_all(&src_dir).await.unwrap();
+    write(
+        &manifest,
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .await
+    .unwrap();
+    let src_file: PathBuf = src_dir.join("lib.rs");
+    write(&src_file, "pub fn z() {}\n").await.unwrap();
+    let canon_src: PathBuf = canonicalize(&src_file).unwrap();
+    let stub: PathBuf = root.join("fake_cargo_passthrough.sh");
+    let script: String = format!(
+        "#!/bin/sh\nOUT=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output-path)\n      shift\n      OUT=\"$1\"\n      ;;\n    --output-path=*)\n      OUT=\"${{1#--output-path=}}\"\n      ;;\n  esac\n  shift\ndone\ncat <<'EOF' > \"$OUT\"\n{{\"data\":[{{\"files\":[{{\"filename\":\"{}\",\"segments\":[[1,1,1,true,true,false],[2,1,0,false,false,false]],\"branches\":[]}}],\"functions\":[]}}]}}\nEOF\n",
+        canon_src.display()
+    );
+    write(&stub, script).await.unwrap();
+    set_permissions(&stub, Permissions::from_mode(0o755)).unwrap();
+    let out_spaced: PathBuf = root.join("out_spaced/custom.json");
+    let mut opts_spaced: CoverageOptions = CoverageOptions::default();
+    opts_spaced.set_manifest_path(manifest.to_string_lossy().into_owned());
+    opts_spaced.set_cargo_bin(stub.to_string_lossy().into_owned());
+    opts_spaced.set_line_threshold(Some(100.0));
+    opts_spaced.set_cargo_args(vec![
+        "--output-path-extra".to_owned(),
+        "--output-path".to_owned(),
+        out_spaced.to_string_lossy().into_owned(),
+    ]);
+    let rep_spaced: CoverageReport = execute_coverage(&opts_spaced).await.unwrap();
+    assert!(rep_spaced.get_passed());
+    assert!(out_spaced.exists());
+    let out_inline: PathBuf = root.join("out_inline/custom.json");
+    let mut opts_inline: CoverageOptions = CoverageOptions::default();
+    opts_inline.set_manifest_path(manifest.to_string_lossy().into_owned());
+    opts_inline.set_cargo_bin(stub.to_string_lossy().into_owned());
+    opts_inline.set_line_threshold(Some(100.0));
+    opts_inline.set_cargo_args(vec![format!("--output-path={}", out_inline.display())]);
+    let rep_inline: CoverageReport = execute_coverage(&opts_inline).await.unwrap();
+    assert!(rep_inline.get_passed());
+    assert!(out_inline.exists());
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+}

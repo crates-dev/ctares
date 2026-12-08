@@ -151,13 +151,13 @@ impl FastDivU64 {
 
 /// Lock-free recording, aggregation, and clearing operations for `SlidingWindow`.
 impl SlidingWindow {
-    /// Returns a loop-hoistable thread-affinity group index in `0..SUCCESS_THREAD_GROUPS`.
+    /// Returns a loop-hoistable unique non-zero 64-bit token identifying the calling OS thread.
     ///
     /// # Returns
     ///
-    /// - `usize` - Thread stripe group index (`0..8`).
+    /// - `u64` - Unique non-zero thread token.
     #[inline(always)]
-    fn current_thread_group() -> usize {
+    fn current_thread_token() -> u64 {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let raw: u64;
@@ -168,7 +168,32 @@ impl SlidingWindow {
                     options(pure, nomem, nostack, preserves_flags),
                 );
             }
-            ((raw >> 14) as usize) & SUCCESS_THREAD_GROUP_MASK
+            (raw & !7) | 1
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            THREAD_TOKEN.with(|cell: &Cell<u64>| {
+                let cached: u64 = cell.get();
+                if cached != 0 {
+                    return cached;
+                }
+                let next: u64 = NEXT_THREAD_TOKEN.fetch_add(2, Ordering::Relaxed);
+                cell.set(next);
+                next
+            })
+        }
+    }
+
+    /// Returns a loop-hoistable thread-affinity group index in `0..SUCCESS_THREAD_GROUPS`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Thread stripe group index (`0..8`).
+    #[inline(always)]
+    fn current_thread_group() -> usize {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            ((Self::current_thread_token() >> 14) as usize) & SUCCESS_THREAD_GROUP_MASK
         }
         #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
         {
@@ -225,14 +250,40 @@ impl SlidingWindow {
     pub(crate) fn new(window_ns: u64) -> Self {
         let bucket_ns: u64 = window_ns.div_ceil(SLIDING_WINDOW_BUCKETS as u64).max(1);
         let fast_div: FastDivU64 = FastDivU64::new(bucket_ns);
+        let owner_successes: CachePadded<[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS]> =
+            CachePadded::new(from_fn(|_: usize| from_fn(|_: usize| AtomicU64::new(0))));
         let successes: [CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES] =
             from_fn(|_: usize| CachePadded::new(Self::new_counter_array()));
         Self {
             fast_div,
             bucket_ns,
+            owner_tid: AtomicU64::new(0),
+            owner_successes,
             successes,
             failures: CachePadded::new(Self::new_counter_array()),
         }
+    }
+
+    /// Returns a reference to the sticky owner thread token atomic.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicU64` - Reference to the owner thread token.
+    #[inline(always)]
+    pub(crate) fn get_owner_tid(&self) -> &AtomicU64 {
+        &self.owner_tid
+    }
+
+    /// Returns the owner-exclusive 16-slot x 8-lane atomic success counter matrix.
+    ///
+    /// # Returns
+    ///
+    /// - `&[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS]` - Reference to owner success buckets.
+    #[inline(always)]
+    pub(crate) fn get_owner_successes(
+        &self,
+    ) -> &[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS] {
+        self.owner_successes.get_value()
     }
 
     /// Returns the precomputed reciprocal epoch divider.
@@ -295,6 +346,11 @@ impl SlidingWindow {
     /// Explicitly clears all 16 ring buckets for both successes and failures.
     #[inline(always)]
     pub(crate) fn clear(&self) {
+        for stripe in self.get_owner_successes() {
+            for counter in stripe {
+                counter.store(0, Ordering::Release);
+            }
+        }
         for stripe in self.get_successes() {
             for counter in stripe.get_value() {
                 counter.store(0, Ordering::Release);
@@ -305,7 +361,7 @@ impl SlidingWindow {
         }
     }
 
-    /// Records a single success on the calling thread's dedicated 4-lane stripe group.
+    /// Records a single success using the owner-exclusive load/store fast path or shared atomic stripes.
     ///
     /// # Arguments
     ///
@@ -313,12 +369,64 @@ impl SlidingWindow {
     /// - `u64` - Current monotonic timestamp in nanoseconds.
     #[inline(always)]
     pub(crate) fn record_success(&self, generation: u32, now_ns: u64) {
+        let tid: u64 = Self::current_thread_token();
+        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
+        let lane: usize = ((now_ns >> 2) as usize) & OWNER_ILP_MASK;
+        let atomic: &AtomicU64 = unsafe {
+            self.get_owner_successes()
+                .get_unchecked(0)
+                .get_unchecked(lane)
+        };
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        let cur_shifted_tag: u64 = (generation as u64) << 54;
+        if (owner == tid)
+            & (now_ns < self.get_bucket_ns())
+            & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX)
+        {
+            atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
+            return;
+        }
+        self.record_success_general(generation, now_ns, tid, owner);
+    }
+
+    /// Cold path handling multi-epoch owner updates, initial ownership claim, and concurrent writers.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Calling thread token.
+    /// - `u64` - Previously observed owner thread token.
+    #[cold]
+    #[inline(never)]
+    fn record_success_general(&self, generation: u32, now_ns: u64, tid: u64, owner: u64) {
+        let actual_owner: u64 = if owner == 0 {
+            let _: Result<u64, u64> =
+                self.get_owner_tid()
+                    .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
+            self.get_owner_tid().load(Ordering::Relaxed)
+        } else {
+            owner
+        };
         let epoch: u64 = self.epoch_of(now_ns);
+        let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
+        let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+        if actual_owner == tid {
+            let lane: usize = ((now_ns >> 2) as usize) & OWNER_ILP_MASK;
+            Self::increment_owner_counter(
+                unsafe {
+                    self.get_owner_successes()
+                        .get_unchecked(slot)
+                        .get_unchecked(lane)
+                },
+                generation,
+                cycle,
+            );
+            return;
+        }
         let group: usize = Self::current_thread_group();
         let lane: usize =
             (group << SUCCESS_STRIPE_SHIFT) | (((now_ns >> 2) as usize) & SUCCESS_STRIPE_MASK);
-        let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
-        let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
         Self::increment_counter(
             unsafe {
                 self.get_successes()
@@ -406,7 +514,31 @@ impl SlidingWindow {
     /// - `u64` - Total window successes.
     #[inline(always)]
     pub(crate) fn sum_successes_at_epoch(&self, generation: u32, cur_epoch: u64) -> u64 {
+        let cur_slot: usize = (cur_epoch as usize) & SLIDING_WINDOW_MASK;
+        let cur_cycle: u64 = (cur_epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+        let gen_shifted: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
+        let tag_cur: u64 = gen_shifted | cur_cycle;
+        let prev_cycle: u64 = cur_cycle.wrapping_sub(1) & BUCKET_CYCLE_MASK;
+        let tag_prev: u64 = gen_shifted | prev_cycle;
+        let owner_buckets: &[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS] =
+            self.get_owner_successes();
         let mut total: u64 = 0;
+        let limit: usize = if cur_epoch < SLIDING_WINDOW_LAST_SLOT {
+            cur_slot + 1
+        } else {
+            SLIDING_WINDOW_BUCKETS
+        };
+        let mut idx: usize = 0;
+        while idx < limit {
+            let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
+            for counter in &owner_buckets[idx] {
+                let word: u64 = counter.load(Ordering::Relaxed);
+                let mask: u64 =
+                    u64::from((word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
+                total += (word & BUCKET_COUNT_MASK) & mask;
+            }
+            idx += 1;
+        }
         for stripe in self.get_successes() {
             total += Self::sum_array_at_epoch(stripe.get_value(), generation, cur_epoch);
         }
@@ -497,6 +629,53 @@ impl SlidingWindow {
             }
         }
         Some(cur_shifted_tag | 1)
+    }
+
+    /// Increments an owner-exclusive tagged bucket counter with one relaxed load and store.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Target owner-exclusive packed atomic counter.
+    /// - `u32` - Active generation.
+    /// - `u64` - Wrapped 28-bit ring cycle.
+    #[inline(always)]
+    fn increment_owner_counter(atomic: &AtomicU64, generation: u32, cur_cycle: u64) {
+        let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cur_cycle << BUCKET_COUNT_BITS);
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        if (prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX {
+            atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
+            return;
+        }
+        Self::increment_owner_fixup(
+            atomic,
+            prev,
+            (generation as u64) & BUCKET_GEN_MASK,
+            cur_cycle,
+            cur_shifted_tag,
+        );
+    }
+
+    /// Cold fixup handling owner-lane tag rollovers, stale rewinds, and saturation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Target owner-exclusive packed atomic counter.
+    /// - `u64` - Observed packed word prior to update.
+    /// - `u64` - Active 10-bit generation tag.
+    /// - `u64` - Active 28-bit ring cycle.
+    /// - `u64` - Shifted `(gen | cycle) << BUCKET_COUNT_BITS` target tag.
+    #[cold]
+    #[inline(never)]
+    fn increment_owner_fixup(
+        atomic: &AtomicU64,
+        prev: u64,
+        cur_gen: u64,
+        cur_cycle: u64,
+        cur_shifted_tag: u64,
+    ) {
+        if let Some(next_word) = Self::next_word_slow(prev, cur_gen, cur_cycle, cur_shifted_tag) {
+            atomic.store(next_word, Ordering::Relaxed);
+        }
     }
 
     /// Atomically increments a single tagged bucket counter in one `fetch_add` on the hot path.

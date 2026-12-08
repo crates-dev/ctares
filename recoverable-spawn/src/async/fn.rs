@@ -10,6 +10,7 @@ use super::*;
 ///
 /// - `Result<(), JoinError>` - `Err(JoinError)` wrapping the original panic payload.
 #[cold]
+#[inline(never)]
 async fn spawn_panic_join_error(payload: Box<dyn Any + Send>) -> Result<(), JoinError> {
     spawn(async move {
         resume_unwind(payload);
@@ -32,14 +33,14 @@ where
     F: AsyncRecoverableFunction,
 {
     ensure_silent_panic_hook();
-    let future: F::Future = match catch_unwind(AssertUnwindSafe(|| func.call())) {
-        Ok(fut) => fut,
-        Err(payload) => return spawn_panic_join_error(payload).await,
+    let panic_payload: Box<dyn Any + Send> = match catch_unwind(AssertUnwindSafe(|| func.call())) {
+        Ok(future) => match CatchUnwindFuture::new(future).await {
+            Ok(_) => return Ok(()),
+            Err(payload) => payload,
+        },
+        Err(payload) => payload,
     };
-    match CatchUnwindFuture::new(future).await {
-        Ok(_) => Ok(()),
-        Err(payload) => spawn_panic_join_error(payload).await,
-    }
+    spawn_panic_join_error(panic_payload).await
 }
 
 /// Executes an error-handling function within a panic-safe context.
@@ -61,14 +62,15 @@ where
     E: AsyncErrorHandlerFunction,
 {
     ensure_silent_panic_hook();
-    let future: E::Future = match catch_unwind(AssertUnwindSafe(|| func.call(error))) {
-        Ok(fut) => fut,
-        Err(payload) => return spawn_panic_join_error(payload).await,
-    };
-    match CatchUnwindFuture::new(future).await {
-        Ok(()) => Ok(()),
-        Err(payload) => spawn_panic_join_error(payload).await,
-    }
+    let panic_payload: Box<dyn Any + Send> =
+        match catch_unwind(AssertUnwindSafe(|| func.call(error))) {
+            Ok(future) => match CatchUnwindFuture::new(future).await {
+                Ok(()) => return Ok(()),
+                Err(payload) => payload,
+            },
+            Err(payload) => payload,
+        };
+    spawn_panic_join_error(panic_payload).await
 }
 
 /// Converts a panic-captured error value into a string.
@@ -94,7 +96,7 @@ pub fn tokio_error_to_string(err: &JoinError) -> String {
 /// # Returns
 ///
 /// - `Result<(), JoinError>` - The spawn operation result.
-#[inline]
+#[inline(always)]
 pub async fn async_recoverable_spawn<F>(function: F) -> Result<(), JoinError>
 where
     F: AsyncRecoverableFunction,

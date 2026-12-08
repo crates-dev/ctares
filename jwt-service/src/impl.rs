@@ -445,6 +445,12 @@ impl JwtTlsScratch {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(target_arch = "aarch64")]
+            anchor_ticks: 0,
+            #[cfg(target_arch = "aarch64")]
+            resync_ticks: 0,
+            #[cfg(target_arch = "aarch64")]
+            anchor_sec: 0,
             hmac_key_inline: [0u8; INLINE_HMAC_KEY_CAP],
             hmac_key_len: 0,
             hmac_key_heap: Vec::new(),
@@ -458,6 +464,72 @@ impl JwtTlsScratch {
             ts_tail_len: 0,
             json_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
             payload_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
+        }
+    }
+
+    /// Re-anchors the per-thread monotonic hardware counter against `SystemTime::now()`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Observed hardware counter ticks.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Whole Unix seconds since `UNIX_EPOCH`.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn reanchor_clock_slow(&mut self, ticks: u64) -> u64 {
+        let freq: u64 = read_hw_freq();
+        let base_ns: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let sec: u64 = base_ns / NANOS_PER_SEC;
+        let subsec_ns: u64 = base_ns - sec * NANOS_PER_SEC;
+        let max_resync: u64 = (freq / 1_000).max(1);
+        let rem_ns_to_sec: u64 = NANOS_PER_SEC - subsec_ns;
+        let ticks_to_sec: u64 =
+            (((rem_ns_to_sec as u128) * (freq as u128)) / (NANOS_PER_SEC as u128)) as u64;
+        let Self {
+            anchor_ticks,
+            resync_ticks,
+            anchor_sec,
+            ..
+        } = self;
+        *anchor_ticks = ticks;
+        *resync_ticks = max_resync.min(ticks_to_sec);
+        *anchor_sec = sec;
+        sec
+    }
+
+    /// Returns whole Unix seconds since `UNIX_EPOCH` using a 1ms-calibrated monotonic clock on `aarch64`.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Whole Unix seconds since `UNIX_EPOCH`.
+    #[inline(always)]
+    pub(crate) fn cached_unix_sec(&mut self) -> u64 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let ticks: u64 = read_hw_counter();
+            let Self {
+                anchor_ticks,
+                resync_ticks,
+                anchor_sec,
+                ..
+            } = self;
+            if ticks.wrapping_sub(*anchor_ticks) < *resync_ticks {
+                return *anchor_sec;
+            }
+            self.reanchor_clock_slow(ticks)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
         }
     }
 
@@ -647,24 +719,20 @@ impl JwtTlsScratch {
         (inner_state, outer_state)
     }
 
-    /// Computes the canonical 43-byte Base64URL HS256 signature for `message`.
+    /// Computes the canonical 43-byte Base64URL HS256 signature for `message` directly into `out_ptr`.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Secret key bytes.
     /// - `&[u8]` - Signing input (`header_b64.payload_b64`).
-    ///
-    /// # Returns
-    ///
-    /// - `[u8; HS256_SIGNATURE_B64_LEN]` - Canonical 43-byte Base64URL signature.
+    /// - `*mut u8` - Destination pointer with at least 43 writable bytes.
     #[inline(always)]
-    fn sign_hs256_b64(
-        &mut self,
-        key_bytes: &[u8],
-        message: &[u8],
-    ) -> [u8; HS256_SIGNATURE_B64_LEN] {
+    unsafe fn sign_hs256_b64_into(&mut self, key_bytes: &[u8], message: &[u8], out_ptr: *mut u8) {
         let (inner, outer): (&[u32; 8], &[u32; 8]) = self.get_or_init_hmac_states(key_bytes);
-        hmac_sha256_b64_from_midstate(inner, outer, message)
+        // SAFETY: Caller guarantees 43 writable bytes at `out_ptr`.
+        unsafe {
+            hmac_sha256_b64_into(inner, outer, message, out_ptr);
+        }
     }
 
     /// Verifies `message` against candidate 43-byte Base64URL `sig_b64` using cached HS256 midstates.
@@ -688,8 +756,8 @@ impl JwtTlsScratch {
         message: &[u8],
         sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
     ) -> Result<bool, JwtValidationError> {
-        let computed: [u8; HS256_SIGNATURE_B64_LEN] = self.sign_hs256_b64(key_bytes, message);
-        if constant_time_eq_43(&computed, sig_b64) {
+        let (inner, outer): (&[u32; 8], &[u32; 8]) = self.get_or_init_hmac_states(key_bytes);
+        if hmac_sha256_verify_b64(inner, outer, message, sig_b64) {
             return Ok(true);
         }
         if !is_valid_b64url_sig_43(sig_b64) {
@@ -720,13 +788,8 @@ impl JwtTlsScratch {
             copy_nonoverlapping(HS256_HEADER_PREFIX.as_ptr(), dst, HS256_HEADER_PREFIX.len());
             b64url_encode_raw(payload_json, dst.add(HS256_HEADER_PREFIX.len()));
             out.set_len(signed_len);
-            let sig_b64: [u8; HS256_SIGNATURE_B64_LEN] = self.sign_hs256_b64(key.as_bytes(), &out);
             *dst.add(signed_len) = JWT_DOT_BYTE;
-            copy_nonoverlapping(
-                sig_b64.as_ptr(),
-                dst.add(signed_len + 1),
-                HS256_SIGNATURE_B64_LEN,
-            );
+            self.sign_hs256_b64_into(key.as_bytes(), &out, dst.add(signed_len + 1));
             out.set_len(total_len);
             String::from_utf8_unchecked(out)
         }
@@ -754,13 +817,8 @@ impl JwtTlsScratch {
             copy_nonoverlapping(HS256_HEADER_PREFIX.as_ptr(), dst, HS256_HEADER_PREFIX.len());
             b64url_encode_raw(self.get_json_buf(), dst.add(HS256_HEADER_PREFIX.len()));
             out.set_len(signed_len);
-            let sig_b64: [u8; HS256_SIGNATURE_B64_LEN] = self.sign_hs256_b64(key.as_bytes(), &out);
             *dst.add(signed_len) = JWT_DOT_BYTE;
-            copy_nonoverlapping(
-                sig_b64.as_ptr(),
-                dst.add(signed_len + 1),
-                HS256_SIGNATURE_B64_LEN,
-            );
+            self.sign_hs256_b64_into(key.as_bytes(), &out, dst.add(signed_len + 1));
             out.set_len(total_len);
         }
         if self.get_json_buf().capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
@@ -942,6 +1000,27 @@ impl JwtTlsScratch {
         buf.clear();
         serde_json::to_writer(buf, claims).map_err(|error: serde_json::Error| error.to_string())?;
         Ok(self.finalize_hs256_token(key))
+    }
+
+    /// Encodes `BorrowedExtraClaims` into `json_buf` and signs with HS256.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BorrowedExtraClaims<'_>` - Borrowed standard + extra map claims.
+    /// - `&EncodingKey` - HMAC encoding key.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Encoded JWT string.
+    pub(crate) fn encode_extra_claims_hs256(
+        &mut self,
+        claims: &BorrowedExtraClaims<'_>,
+        key: &EncodingKey,
+    ) -> String {
+        let buf: &mut Vec<u8> = self.get_mut_json_buf();
+        buf.clear();
+        let _: Result<(), serde_json::Error> = serde_json::to_writer(buf, claims);
+        self.finalize_hs256_token(key)
     }
 
     /// Verifies an HS256 token signature and returns its Base64URL payload slice when eligible.
@@ -1206,6 +1285,7 @@ impl JwtTlsScratch {
     /// # Arguments
     ///
     /// - `&Validation` - Validation settings.
+    /// - `u64` - Current Unix timestamp in seconds.
     /// - `usize` - Token `exp` claim.
     /// - `Option<usize>` - Token `nbf` claim when present.
     /// - `&str` - Token `sub` claim.
@@ -1217,26 +1297,21 @@ impl JwtTlsScratch {
     #[inline(always)]
     pub(crate) fn validate_standard_claims(
         validation: &Validation,
+        now: u64,
         exp: usize,
         nbf: Option<usize>,
         sub: &str,
         iss: &str,
     ) -> Result<(), JwtValidationError> {
         let exp_u64: u64 = exp as u64;
-        if validation.validate_exp || validation.validate_nbf {
-            let now: u64 = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if validation.validate_exp && exp_u64 < now.saturating_sub(validation.leeway) {
-                return Err(JwtValidationError::Expired);
-            }
-            if let Some(nbf_val) = nbf
-                && validation.validate_nbf
-                && (nbf_val as u64) > now.saturating_add(validation.leeway)
-            {
-                return Err(JwtValidationError::NotYetValid);
-            }
+        if validation.validate_exp && exp_u64 < now.saturating_sub(validation.leeway) {
+            return Err(JwtValidationError::Expired);
+        }
+        if let Some(nbf_val) = nbf
+            && validation.validate_nbf
+            && (nbf_val as u64) > now.saturating_add(validation.leeway)
+        {
+            return Err(JwtValidationError::NotYetValid);
         }
         if let Some(correct_sub) = validation.sub.as_deref()
             && sub != correct_sub
@@ -1396,6 +1471,43 @@ impl JwtService {
             .map_err(|error: errors::Error| error.to_string())
     }
 
+    /// Non-generic core for generating a JWT token for the given subject slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The subject (user identifier) to include in the token.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<JwtToken, String>` - The generated token on success, or an error message on failure.
+    #[inline]
+    fn generate_token_str(&self, sub_str: &str) -> Result<JwtToken, String> {
+        let expiration_seconds: u64 = self.get_config().get_expiration_seconds();
+        let iss_str: &str = self.get_config().get_issuer().as_str();
+        let key: &EncodingKey = self.get_encoding_key();
+        let token: String = if key.family() == AlgorithmFamily::Hmac {
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let now: usize = scratch.cached_unix_sec() as usize;
+                let exp: usize = now + expiration_seconds as usize;
+                scratch.encode_standard_hs256(sub_str, iss_str, exp, now, key)
+            })
+        } else {
+            let now: usize = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as usize;
+            let exp: usize = now + expiration_seconds as usize;
+            Self::generate_token_fallback(sub_str, iss_str, exp, now, key)?
+        };
+        Ok(JwtToken {
+            token,
+            token_type: clone_short_str(BEARER),
+            expires_in: expiration_seconds,
+        })
+    }
+
     /// Generates a JWT token for the given subject.
     ///
     /// # Arguments
@@ -1405,33 +1517,12 @@ impl JwtService {
     /// # Returns
     ///
     /// - `Result<JwtToken, String>` - The generated token on success, or an error message on failure.
+    #[inline(always)]
     pub fn generate_token<S>(&self, subject: S) -> Result<JwtToken, String>
     where
         S: AsRef<str>,
     {
-        let now: usize = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as usize;
-        let expiration_seconds: u64 = self.get_config().get_expiration_seconds();
-        let exp: usize = now + expiration_seconds as usize;
-        let sub_str: &str = subject.as_ref();
-        let iss_str: &str = self.get_config().get_issuer().as_str();
-        let key: &EncodingKey = self.get_encoding_key();
-        let token: String = if key.family() == AlgorithmFamily::Hmac {
-            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
-                // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
-                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                scratch.encode_standard_hs256(sub_str, iss_str, exp, now, key)
-            })
-        } else {
-            Self::generate_token_fallback(sub_str, iss_str, exp, now, key)?
-        };
-        Ok(JwtToken {
-            token,
-            token_type: String::from(BEARER),
-            expires_in: expiration_seconds,
-        })
+        self.generate_token_str(subject.as_ref())
     }
 
     /// Cold fallback decoding standard claims via `serde_json` or heap scratch when the fast stack parser declines.
@@ -1452,6 +1543,7 @@ impl JwtService {
         payload_b64: &[u8],
         validation: &Validation,
     ) -> Option<Result<JwtExtraJwtClaims, JwtValidationError>> {
+        let now: u64 = scratch.cached_unix_sec();
         let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
         payload_buf.clear();
         if !JwtTlsScratch::b64url_decode_into(payload_b64, payload_buf) {
@@ -1460,8 +1552,14 @@ impl JwtService {
         let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
         if let Some((sub, iss, exp, iat, nbf)) = parse_standard_claims_fast(payload_slice) {
             let outcome: Option<Result<JwtExtraJwtClaims, JwtValidationError>> =
-                match JwtTlsScratch::validate_standard_claims(validation, exp, Some(nbf), sub, iss)
-                {
+                match JwtTlsScratch::validate_standard_claims(
+                    validation,
+                    now,
+                    exp,
+                    Some(nbf),
+                    sub,
+                    iss,
+                ) {
                     Ok(()) => Some(Ok(JwtExtraJwtClaims {
                         sub: sub.to_owned(),
                         iss: iss.to_owned(),
@@ -1484,6 +1582,7 @@ impl JwtService {
         scratch.trim_payload_buf();
         match JwtTlsScratch::validate_standard_claims(
             validation,
+            now,
             parsed.get_exp(),
             Some(parsed.get_nbf()),
             parsed.get_sub().as_str(),
@@ -1517,20 +1616,17 @@ impl JwtService {
         Ok(token_data.claims)
     }
 
-    /// Validates a JWT token and returns its claims.
+    /// Non-generic core for validating a JWT token slice and returning its claims.
     ///
     /// # Arguments
     ///
-    /// - `T` - The JWT token to validate.
+    /// - `&str` - The JWT token slice to validate.
     ///
     /// # Returns
     ///
     /// - `Result<JwtExtraJwtClaims, JwtValidationError>` - The claims on success, or a validation error on failure.
-    pub fn validate_token<T>(&self, token: T) -> Result<JwtExtraJwtClaims, JwtValidationError>
-    where
-        T: AsRef<str>,
-    {
-        let token_str: &str = token.as_ref();
+    #[inline]
+    fn validate_token_str(&self, token_str: &str) -> Result<JwtExtraJwtClaims, JwtValidationError> {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
         let fast_result: Option<Result<JwtExtraJwtClaims, JwtValidationError>> = JWT_TLS_SCRATCH
@@ -1556,8 +1652,10 @@ impl JwtService {
                     if let Some((sub, iss, exp, iat, nbf)) =
                         parse_standard_claims_fast(payload_slice)
                     {
+                        let now: u64 = scratch.cached_unix_sec();
                         return match JwtTlsScratch::validate_standard_claims(
                             validation,
+                            now,
                             exp,
                             Some(nbf),
                             sub,
@@ -1582,20 +1680,33 @@ impl JwtService {
         Self::validate_token_fallback(token_str, key, validation)
     }
 
-    /// Extracts the subject from a JWT token.
+    /// Validates a JWT token and returns its claims.
     ///
     /// # Arguments
     ///
-    /// - `T` - The JWT token to extract the subject from.
+    /// - `T` - The JWT token to validate.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<JwtExtraJwtClaims, JwtValidationError>` - The claims on success, or a validation error on failure.
+    #[inline(always)]
+    pub fn validate_token<T>(&self, token: T) -> Result<JwtExtraJwtClaims, JwtValidationError>
+    where
+        T: AsRef<str>,
+    {
+        self.validate_token_str(token.as_ref())
+    }
+
+    /// Non-generic core for extracting the subject from a JWT token slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The JWT token slice to extract the subject from.
     ///
     /// # Returns
     ///
     /// - `Result<String, String>` - The subject on success, or an error message on failure.
-    pub fn get_subject_from_token<T>(&self, token: T) -> Result<String, String>
-    where
-        T: AsRef<str>,
-    {
-        let token_str: &str = token.as_ref();
+    fn get_subject_from_token_str(&self, token_str: &str) -> Result<String, String> {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
         let fast_result: Option<Result<String, JwtValidationError>> =
@@ -1612,11 +1723,13 @@ impl JwtService {
                 if !verified {
                     return None;
                 }
+                let now: u64 = scratch.cached_unix_sec();
                 let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
                 if let Some((sub, iss, exp, _, nbf)) = parse_standard_claims_fast(payload_slice) {
                     let check_res: Result<(), JwtValidationError> =
                         JwtTlsScratch::validate_standard_claims(
                             validation,
+                            now,
                             exp,
                             Some(nbf),
                             sub,
@@ -1641,6 +1754,7 @@ impl JwtService {
                 let check_res: Result<(), JwtValidationError> =
                     JwtTlsScratch::validate_standard_claims(
                         validation,
+                        now,
                         parsed.exp,
                         Some(parsed.nbf),
                         parsed.sub.as_ref(),
@@ -1657,25 +1771,38 @@ impl JwtService {
             return outcome.map_err(|e: JwtValidationError| e.to_string());
         }
         let claims: JwtExtraJwtClaims = self
-            .validate_token(token_str)
+            .validate_token_str(token_str)
             .map_err(|e: JwtValidationError| e.to_string())?;
         Ok(claims.sub)
     }
 
-    /// Checks if a JWT token is expired.
+    /// Extracts the subject from a JWT token.
     ///
     /// # Arguments
     ///
-    /// - `T` - The JWT token to check.
+    /// - `T` - The JWT token to extract the subject from.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, String>` - The subject on success, or an error message on failure.
+    #[inline(always)]
+    pub fn get_subject_from_token<T>(&self, token: T) -> Result<String, String>
+    where
+        T: AsRef<str>,
+    {
+        self.get_subject_from_token_str(token.as_ref())
+    }
+
+    /// Non-generic core for checking if a JWT token slice is expired.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The JWT token slice to check.
     ///
     /// # Returns
     ///
     /// - `Result<bool, String>` - True if expired, false otherwise, or an error message on failure.
-    pub fn is_token_expired<T>(&self, token: T) -> Result<bool, String>
-    where
-        T: AsRef<str>,
-    {
-        let token_str: &str = token.as_ref();
+    fn is_token_expired_str(&self, token_str: &str) -> Result<bool, String> {
         let key: &DecodingKey = self.get_decoding_key();
         let default_validation: &Validation =
             DEFAULT_HS256_VALIDATION.get_or_init(|| Validation::new(Algorithm::HS256));
@@ -1693,6 +1820,7 @@ impl JwtService {
                 if !verified {
                     return None;
                 }
+                let now: u64 = scratch.cached_unix_sec();
                 let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
                 let exp_u64: u64 =
                     if let Some((_, _, exp, _, _)) = parse_standard_claims_fast(payload_slice) {
@@ -1708,10 +1836,6 @@ impl JwtService {
                             };
                         parsed.exp as u64
                     };
-                let now: u64 = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
                 let expired_beyond_leeway: bool =
                     exp_u64 < now.saturating_sub(default_validation.leeway);
                 scratch.trim_payload_buf();
@@ -1740,10 +1864,73 @@ impl JwtService {
             Err(error) => Err(error.to_string()),
         }
     }
+
+    /// Checks if a JWT token is expired.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - The JWT token to check.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, String>` - True if expired, false otherwise, or an error message on failure.
+    #[inline(always)]
+    pub fn is_token_expired<T>(&self, token: T) -> Result<bool, String>
+    where
+        T: AsRef<str>,
+    {
+        self.is_token_expired_str(token.as_ref())
+    }
 }
 
 /// Implementation block for JwtService with custom claims support.
 impl JwtService {
+    /// Non-generic HMAC-or-fallback encoding helper for custom claims.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The subject (user identifier) to include in the token.
+    /// - `&U` - The custom claims reference to include in the token payload.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<JwtToken, String>` - The generated token on success, or an error message on failure.
+    fn generate_token_with_claims_str<U>(
+        &self,
+        sub_str: &str,
+        claims: &U,
+    ) -> Result<JwtToken, String>
+    where
+        U: Serialize,
+    {
+        let expiration_seconds: u64 = self.get_config().get_expiration_seconds();
+        let iss_str: &str = self.get_config().get_issuer().as_str();
+        let key: &EncodingKey = self.get_encoding_key();
+        let token: String = JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+            // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
+            let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+            let now: usize = scratch.cached_unix_sec() as usize;
+            let borrowed: BorrowedCustomClaims<'_, U> = BorrowedCustomClaims {
+                custom: claims,
+                sub: sub_str,
+                iss: iss_str,
+                exp: now + expiration_seconds as usize,
+                iat: now,
+            };
+            if key.family() == AlgorithmFamily::Hmac {
+                scratch.encode_serializable_hs256(&borrowed, key)
+            } else {
+                encode(&Header::new(Algorithm::HS256), &borrowed, key)
+                    .map_err(|error: errors::Error| error.to_string())
+            }
+        })?;
+        Ok(JwtToken {
+            token,
+            token_type: clone_short_str(BEARER),
+            expires_in: expiration_seconds,
+        })
+    }
+
     /// Generates a JWT token with custom claims.
     ///
     /// # Arguments
@@ -1754,6 +1941,7 @@ impl JwtService {
     /// # Returns
     ///
     /// - `Result<JwtToken, String>` - The generated token on success, or an error message on failure.
+    #[inline(always)]
     pub fn generate_token_with_claims<U, S>(
         &self,
         subject: S,
@@ -1763,33 +1951,92 @@ impl JwtService {
         U: Clone + Default + Serialize + for<'de> Deserialize<'de>,
         S: AsRef<str>,
     {
-        let now: usize = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as usize;
-        let expiration_seconds: u64 = self.get_config().get_expiration_seconds();
-        let borrowed: BorrowedCustomClaims<'_, U> = BorrowedCustomClaims {
-            custom: &claims,
-            sub: subject.as_ref(),
-            iss: self.get_config().get_issuer().as_str(),
-            exp: now + expiration_seconds as usize,
-            iat: now,
-        };
-        let key: &EncodingKey = self.get_encoding_key();
-        let token: String = if key.family() == AlgorithmFamily::Hmac {
+        self.generate_token_with_claims_str(subject.as_ref(), &claims)
+    }
+
+    /// Verifies and decodes an HS256 token payload into `scratch.payload_buf` when `validate_token_with_claims` can use the fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut JwtTlsScratch` - Thread-local scratch buffer.
+    /// - `&str` - Raw JWT token string.
+    /// - `&DecodingKey` - Decoding key.
+    /// - `&Validation` - Validation configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<u64>, JwtValidationError>` - `Some(now)` when verified payload is ready in `scratch.payload_buf`, `None` for fallback, or error.
+    fn prepare_custom_claims_fast(
+        scratch: &mut JwtTlsScratch,
+        token_str: &str,
+        key: &DecodingKey,
+        validation: &Validation,
+    ) -> Result<Option<u64>, JwtValidationError> {
+        if JwtTlsScratch::validation_needs_nbf(validation) {
+            return Ok(None);
+        }
+        if !scratch.verify_and_decode_payload(token_str.as_bytes(), key, validation)? {
+            return Ok(None);
+        }
+        let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
+        if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
+            return Ok(None);
+        }
+        Ok(Some(scratch.cached_unix_sec()))
+    }
+
+    /// Validates a JWT token slice and returns its custom claims.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The JWT token slice to validate.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<CustomExtraJwtClaims<U>, JwtValidationError>` - The custom claims on success, or a validation error on failure.
+    fn validate_token_with_claims_str<U>(
+        &self,
+        token_str: &str,
+    ) -> Result<CustomExtraJwtClaims<U>, JwtValidationError>
+    where
+        U: Clone + Default + Serialize + for<'de> Deserialize<'de>,
+    {
+        let key: &DecodingKey = self.get_decoding_key();
+        let validation: &Validation = self.get_validation();
+        let fast_result: Option<Result<CustomExtraJwtClaims<U>, JwtValidationError>> =
             JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
                 let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                scratch.encode_serializable_hs256(&borrowed, key)
-            })?
-        } else {
-            encode(&Header::new(Algorithm::HS256), &borrowed, key)
-                .map_err(|error: errors::Error| error.to_string())?
-        };
-        Ok(JwtToken {
-            token,
-            token_type: String::from(BEARER),
-            expires_in: expiration_seconds,
-        })
+                let now: u64 =
+                    match Self::prepare_custom_claims_fast(scratch, token_str, key, validation) {
+                        Ok(Some(ts)) => ts,
+                        Ok(None) => return None,
+                        Err(err) => return Some(Err(err)),
+                    };
+                let parsed: CustomExtraJwtClaims<U> =
+                    match serde_json::from_slice(scratch.get_payload_buf().as_slice()) {
+                        Ok(claims) => claims,
+                        Err(_) => return None,
+                    };
+                scratch.trim_payload_buf();
+                match JwtTlsScratch::validate_standard_claims(
+                    validation,
+                    now,
+                    parsed.get_exp(),
+                    None,
+                    parsed.get_sub().as_str(),
+                    parsed.get_iss().as_str(),
+                ) {
+                    Ok(()) => Some(Ok(parsed)),
+                    Err(err) => Some(Err(err)),
+                }
+            });
+        if let Some(outcome) = fast_result {
+            return outcome;
+        }
+        let token_data: TokenData<CustomExtraJwtClaims<U>> =
+            decode::<CustomExtraJwtClaims<U>>(token_str, key, validation)?;
+        Ok(token_data.claims)
     }
 
     /// Validates a JWT token and returns its custom claims.
@@ -1801,6 +2048,7 @@ impl JwtService {
     /// # Returns
     ///
     /// - `Result<CustomExtraJwtClaims<U>, JwtValidationError>` - The custom claims on success, or a validation error on failure.
+    #[inline(always)]
     pub fn validate_token_with_claims<U, T>(
         &self,
         token: T,
@@ -1809,53 +2057,60 @@ impl JwtService {
         U: Clone + Default + Serialize + for<'de> Deserialize<'de>,
         T: AsRef<str>,
     {
-        let token_str: &str = token.as_ref();
-        let key: &DecodingKey = self.get_decoding_key();
-        let validation: &Validation = self.get_validation();
-        if !JwtTlsScratch::validation_needs_nbf(validation) {
-            let fast_result: Option<Result<CustomExtraJwtClaims<U>, JwtValidationError>> =
-                JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
-                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                    let verified: bool = match scratch.verify_and_decode_payload(
-                        token_str.as_bytes(),
-                        key,
-                        validation,
-                    ) {
-                        Ok(flag) => flag,
-                        Err(err) => return Some(Err(err)),
-                    };
-                    if !verified {
-                        return None;
-                    }
-                    let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
-                    if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice)
-                    {
-                        return None;
-                    }
-                    let parsed: CustomExtraJwtClaims<U> =
-                        match serde_json::from_slice(payload_slice) {
-                            Ok(claims) => claims,
-                            Err(_) => return None,
-                        };
-                    scratch.trim_payload_buf();
-                    match JwtTlsScratch::validate_standard_claims(
-                        validation,
-                        parsed.get_exp(),
-                        None,
-                        parsed.get_sub().as_str(),
-                        parsed.get_iss().as_str(),
-                    ) {
-                        Ok(()) => Some(Ok(parsed)),
-                        Err(err) => Some(Err(err)),
-                    }
-                });
-            if let Some(outcome) = fast_result {
-                return outcome;
-            }
-        }
-        let token_data: TokenData<CustomExtraJwtClaims<U>> =
-            decode::<CustomExtraJwtClaims<U>>(token_str, key, validation)?;
-        Ok(token_data.claims)
+        self.validate_token_with_claims_str(token.as_ref())
+    }
+
+    /// Non-generic core for generating a JWT token with extra custom fields.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The subject (user identifier) to include in the token.
+    /// - `HashMap<String, Value>` - Additional key-value pairs to include in the token payload.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<JwtToken, String>` - The generated token on success, or an error message on failure.
+    fn generate_token_with_extra_claims_str(
+        &self,
+        sub_str: &str,
+        extra: HashMap<String, Value>,
+    ) -> Result<JwtToken, String> {
+        let expiration_seconds: u64 = self.get_config().get_expiration_seconds();
+        let iss_str: &str = self.get_config().get_issuer().as_str();
+        let key: &EncodingKey = self.get_encoding_key();
+        let token: String = if key.family() == AlgorithmFamily::Hmac {
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let now: usize = scratch.cached_unix_sec() as usize;
+                let borrowed: BorrowedExtraClaims<'_> = BorrowedExtraClaims {
+                    sub: sub_str,
+                    iss: iss_str,
+                    exp: now + expiration_seconds as usize,
+                    iat: now,
+                    extra: &extra,
+                };
+                scratch.encode_extra_claims_hs256(&borrowed, key)
+            })
+        } else {
+            let now: usize = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as usize;
+            let borrowed: BorrowedExtraClaims<'_> = BorrowedExtraClaims {
+                sub: sub_str,
+                iss: iss_str,
+                exp: now + expiration_seconds as usize,
+                iat: now,
+                extra: &extra,
+            };
+            encode(&Header::new(Algorithm::HS256), &borrowed, key)
+                .map_err(|error: errors::Error| error.to_string())?
+        };
+        Ok(JwtToken {
+            token,
+            token_type: clone_short_str(BEARER),
+            expires_in: expiration_seconds,
+        })
     }
 
     /// Generates a JWT token with extra custom fields.
@@ -1868,6 +2123,7 @@ impl JwtService {
     /// # Returns
     ///
     /// - `Result<JwtToken, String>` - The generated token on success, or an error message on failure.
+    #[inline(always)]
     pub fn generate_token_with_extra_claims<S>(
         &self,
         subject: S,
@@ -1876,52 +2132,22 @@ impl JwtService {
     where
         S: AsRef<str>,
     {
-        let now: usize = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as usize;
-        let expiration_seconds: u64 = self.get_config().get_expiration_seconds();
-        let borrowed: BorrowedExtraClaims<'_> = BorrowedExtraClaims {
-            sub: subject.as_ref(),
-            iss: self.get_config().get_issuer().as_str(),
-            exp: now + expiration_seconds as usize,
-            iat: now,
-            extra: &extra,
-        };
-        let key: &EncodingKey = self.get_encoding_key();
-        let token: String = if key.family() == AlgorithmFamily::Hmac {
-            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
-                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                scratch.encode_serializable_hs256(&borrowed, key)
-            })?
-        } else {
-            encode(&Header::new(Algorithm::HS256), &borrowed, key)
-                .map_err(|error: errors::Error| error.to_string())?
-        };
-        Ok(JwtToken {
-            token,
-            token_type: String::from(BEARER),
-            expires_in: expiration_seconds,
-        })
+        self.generate_token_with_extra_claims_str(subject.as_ref(), extra)
     }
 
-    /// Validates a JWT token and returns its claims with extra fields.
+    /// Non-generic core for validating a JWT token slice and returning its extra claims.
     ///
     /// # Arguments
     ///
-    /// - `T` - The JWT token to validate.
+    /// - `&str` - The JWT token slice to validate.
     ///
     /// # Returns
     ///
     /// - `Result<ExtraJwtClaims, JwtValidationError>` - The claims with extra fields on success, or a validation error on failure.
-    pub fn validate_token_with_extra_claims<T>(
+    fn validate_token_with_extra_claims_str(
         &self,
-        token: T,
-    ) -> Result<ExtraJwtClaims, JwtValidationError>
-    where
-        T: AsRef<str>,
-    {
-        let token_str: &str = token.as_ref();
+        token_str: &str,
+    ) -> Result<ExtraJwtClaims, JwtValidationError> {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
         if !JwtTlsScratch::validation_needs_nbf(validation) {
@@ -1939,6 +2165,7 @@ impl JwtService {
                     if !verified {
                         return None;
                     }
+                    let now: u64 = scratch.cached_unix_sec();
                     let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
                     if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice)
                     {
@@ -1951,6 +2178,7 @@ impl JwtService {
                     scratch.trim_payload_buf();
                     match JwtTlsScratch::validate_standard_claims(
                         validation,
+                        now,
                         parsed.get_exp(),
                         None,
                         parsed.get_sub().as_str(),
@@ -1969,27 +2197,41 @@ impl JwtService {
         Ok(token_data.claims)
     }
 
-    /// Extracts a specific field value from a JWT token's extra claims.
+    /// Validates a JWT token and returns its claims with extra fields.
     ///
     /// # Arguments
     ///
-    /// - `T` - The JWT token to extract the field from.
-    /// - `K` - The key of the field to retrieve.
+    /// - `T` - The JWT token to validate.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<ExtraJwtClaims, JwtValidationError>` - The claims with extra fields on success, or a validation error on failure.
+    #[inline(always)]
+    pub fn validate_token_with_extra_claims<T>(
+        &self,
+        token: T,
+    ) -> Result<ExtraJwtClaims, JwtValidationError>
+    where
+        T: AsRef<str>,
+    {
+        self.validate_token_with_extra_claims_str(token.as_ref())
+    }
+
+    /// Non-generic core for extracting a specific field value from a JWT token's extra claims.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The JWT token slice to extract the field from.
+    /// - `&str` - The key of the field to retrieve.
     ///
     /// # Returns
     ///
     /// - `Result<Option<Value>, JwtValidationError>` - The field value if found, or None, or a validation error.
-    pub fn get_from_token<T, K>(
+    fn get_from_token_str(
         &self,
-        token: T,
-        field_key: K,
-    ) -> Result<Option<Value>, JwtValidationError>
-    where
-        T: AsRef<str>,
-        K: AsRef<str>,
-    {
-        let token_str: &str = token.as_ref();
-        let target_key: &str = field_key.as_ref();
+        token_str: &str,
+        target_key: &str,
+    ) -> Result<Option<Value>, JwtValidationError> {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
         if !JwtTlsScratch::validation_needs_nbf(validation) {
@@ -2007,6 +2249,7 @@ impl JwtService {
                     if !verified {
                         return None;
                     }
+                    let now: u64 = scratch.cached_unix_sec();
                     let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
                     if let Some((sub, iss, exp, saw_aud, found)) =
                         extract_extra_claim_fast(payload_slice, target_key)
@@ -2016,7 +2259,7 @@ impl JwtService {
                         }
                         let check_res: Result<(), JwtValidationError> =
                             JwtTlsScratch::validate_standard_claims(
-                                validation, exp, None, sub, iss,
+                                validation, now, exp, None, sub, iss,
                             );
                         let outcome: Option<Result<Option<Value>, JwtValidationError>> =
                             match check_res {
@@ -2048,6 +2291,7 @@ impl JwtService {
                     let check_res: Result<(), JwtValidationError> =
                         JwtTlsScratch::validate_standard_claims(
                             validation,
+                            now,
                             captured.exp,
                             None,
                             sub.as_ref(),
@@ -2065,8 +2309,31 @@ impl JwtService {
                 return outcome;
             }
         }
-        let mut claims: ExtraJwtClaims = self.validate_token_with_extra_claims(token_str)?;
+        let mut claims: ExtraJwtClaims = self.validate_token_with_extra_claims_str(token_str)?;
         Ok(claims.remove(target_key))
+    }
+
+    /// Extracts a specific field value from a JWT token's extra claims.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - The JWT token to extract the field from.
+    /// - `K` - The key of the field to retrieve.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<Value>, JwtValidationError>` - The field value if found, or None, or a validation error.
+    #[inline(always)]
+    pub fn get_from_token<T, K>(
+        &self,
+        token: T,
+        field_key: K,
+    ) -> Result<Option<Value>, JwtValidationError>
+    where
+        T: AsRef<str>,
+        K: AsRef<str>,
+    {
+        self.get_from_token_str(token.as_ref(), field_key.as_ref())
     }
 }
 

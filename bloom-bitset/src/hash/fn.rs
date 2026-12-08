@@ -60,20 +60,20 @@ fn read_u32_le(bytes: &[u8], off: usize) -> u64 {
     u64::from(unsafe { bytes.as_ptr().add(off).cast::<u32>().read_unaligned() }.to_le())
 }
 
-/// Computes one fast WyHash-style 64-bit digest of `bytes`.
+/// Extracts two 64-bit mixing lanes `(a, b)` from an arbitrary byte slice.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Input byte slice.
+/// - `u64` - Length-mixed initial seed.
 ///
 /// # Returns
 ///
-/// - `u64` - Well-mixed 64-bit digest.
+/// - `(u64, u64)` - Two 64-bit words ready for final 128-bit avalanche mixing.
 #[inline(always)]
-pub(crate) fn hash_one(bytes: &[u8]) -> u64 {
+fn extract_pair(bytes: &[u8], seed: u64) -> (u64, u64) {
     let len: usize = bytes.len();
-    let seed: u64 = FNV_OFFSET ^ (len as u64);
-    let (a, b): (u64, u64) = if len <= 16 {
+    if len <= 16 {
         if len >= 8 {
             (read_u64_le(bytes, 0), read_u64_le(bytes, len - 8))
         } else if len >= 4 {
@@ -106,11 +106,26 @@ pub(crate) fn hash_one(bytes: &[u8]) -> u64 {
             read_u64_le(bytes, len - 16) ^ s,
             read_u64_le(bytes, len - 8),
         )
-    };
+    }
+}
+
+/// Computes one fast WyHash-style 64-bit digest of `bytes`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+///
+/// # Returns
+///
+/// - `u64` - Well-mixed 64-bit digest.
+#[inline(always)]
+pub(crate) fn hash_one(bytes: &[u8]) -> u64 {
+    let seed: u64 = FNV_OFFSET ^ (bytes.len() as u64);
+    let (a, b): (u64, u64) = extract_pair(bytes, seed);
     wymix(a ^ MIX_M2, b ^ seed)
 }
 
-/// Computes two independent 64-bit hashes `(h1, h2)` of `bytes` from one folded 128-bit mix.
+/// Computes two independent 64-bit hashes `(h1, h2)` of `bytes` with parallel 128-bit avalanche mixes.
 ///
 /// # Arguments
 ///
@@ -121,11 +136,12 @@ pub(crate) fn hash_one(bytes: &[u8]) -> u64 {
 /// - `(u64, u64)` - Two independent 64-bit digests for double-hashing and block selection.
 #[inline(always)]
 pub(crate) fn hash_pair(bytes: &[u8]) -> (u64, u64) {
-    let base: u64 = hash_one(bytes);
-    let prod: u128 = (base ^ SECOND_SEED) as u128 * (MIX_M1 as u128);
-    let lo: u64 = prod as u64;
-    let hi: u64 = (prod >> 64) as u64;
-    (base, lo ^ hi ^ MIX_INC)
+    let seed: u64 = FNV_OFFSET ^ (bytes.len() as u64);
+    let (a, b): (u64, u64) = extract_pair(bytes, seed);
+    let r: u128 = ((a ^ MIX_M2) as u128).wrapping_mul((b ^ seed) as u128);
+    let lo: u64 = r as u64;
+    let hi: u64 = (r >> 64) as u64;
+    (lo ^ hi, hi ^ lo.rotate_left(32))
 }
 
 /// Computes two independent 64-bit digests for any [`Hash`] key.

@@ -221,8 +221,8 @@ unsafe fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; SHA256_BLOC
 ///
 /// - `[u8; SHA256_DIGEST_LEN]` - 32-byte big-endian SHA-256 digest.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
-#[inline]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
 unsafe fn sha256_oneshot_aarch64(
     state: [u32; 8],
     prefix_bytes: u64,
@@ -232,13 +232,8 @@ unsafe fn sha256_oneshot_aarch64(
     unsafe {
         let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
         let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
-        let (abcd, efgh): (uint32x4_t, uint32x4_t) = sha256_absorb_final_aarch64(
-            abcd0,
-            efgh0,
-            prefix_bytes,
-            data,
-            black_box(SHA256_K.as_ptr()),
-        );
+        let (abcd, efgh): (uint32x4_t, uint32x4_t) =
+            sha256_absorb_final_aarch64(abcd0, efgh0, prefix_bytes, data, SHA256_K.as_ptr());
         sha256_regs_to_bytes_aarch64(abcd, efgh)
     }
 }
@@ -628,17 +623,39 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff64: u64 = 0;
-    let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
-    let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
-    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
-        diff64 |= u64::from_ne_bytes(*ac) ^ u64::from_ne_bytes(*bc);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let (a_chunks, a_rem): (&[[u8; 16]], &[u8]) = a.as_chunks::<16>();
+        let (b_chunks, b_rem): (&[[u8; 16]], &[u8]) = b.as_chunks::<16>();
+        let mut acc: uint8x16_t = unsafe { vdupq_n_u8(0) };
+        for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+            // SAFETY: Both pointers reference valid 16-byte arrays and NEON is baseline on aarch64.
+            unsafe {
+                let va: uint8x16_t = vld1q_u8(ac.as_ptr());
+                let vb: uint8x16_t = vld1q_u8(bc.as_ptr());
+                acc = vorrq_u8(acc, veorq_u8(va, vb));
+            }
+        }
+        let mut diff8: u8 = unsafe { vmaxvq_u8(acc) };
+        for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+            diff8 |= x ^ y;
+        }
+        black_box(diff8) == 0
     }
-    let mut diff8: u8 = 0;
-    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
-        diff8 |= x ^ y;
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let mut diff64: u64 = 0;
+        let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
+        let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
+        for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+            diff64 |= u64::from_ne_bytes(*ac) ^ u64::from_ne_bytes(*bc);
+        }
+        let mut diff8: u8 = 0;
+        for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+            diff8 |= x ^ y;
+        }
+        black_box(diff64 | u64::from(diff8)) == 0
     }
-    black_box(diff64 | u64::from(diff8)) == 0
 }
 
 /// Encodes a byte slice as lowercase hexadecimal text.
@@ -650,18 +667,40 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// # Returns
 ///
 /// - `String` - Lowercase hex string of length `2 * bytes.len()`.
+#[inline]
 pub fn hex_encode(bytes: &[u8]) -> String {
     let out_len: usize = bytes.len() * 2;
     let mut out: Vec<u8> = Vec::with_capacity(out_len);
-    let dst: *mut u8 = out.as_mut_ptr();
-    let mut offset: usize = 0;
-    for &b in bytes {
-        let pair: [u8; 2] = HEX_LOWER_PAIRS[b as usize];
-        unsafe {
-            *dst.add(offset) = pair[0];
-            *dst.add(offset + 1) = pair[1];
+    let mut dst: *mut u8 = out.as_mut_ptr();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let rem: &[u8] = {
+        let (chunks, tail): (&[[u8; 16]], &[u8]) = bytes.as_chunks::<16>();
+        if !chunks.is_empty() {
+            // SAFETY: `out` has capacity `2 * bytes.len()` and NEON is baseline on aarch64.
+            unsafe {
+                let hex_tbl: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
+                let mask_0f: uint8x16_t = vdupq_n_u8(0x0f);
+                for chunk in chunks {
+                    let raw: uint8x16_t = vld1q_u8(chunk.as_ptr());
+                    let hi: uint8x16_t = vqtbl1q_u8(hex_tbl, vshrq_n_u8(raw, 4));
+                    let lo: uint8x16_t = vqtbl1q_u8(hex_tbl, vandq_u8(raw, mask_0f));
+                    vst2q_u8(dst, uint8x16x2_t(hi, lo));
+                    dst = dst.add(32);
+                }
+            }
         }
-        offset += 2;
+        tail
+    };
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let rem: &[u8] = bytes;
+    for &b in rem {
+        let pair: [u8; 2] = HEX_LOWER_PAIRS[b as usize];
+        // SAFETY: `dst` has 2 remaining writable bytes per input byte.
+        unsafe {
+            *dst = pair[0];
+            *dst.add(1) = pair[1];
+            dst = dst.add(2);
+        }
     }
     unsafe {
         out.set_len(out_len);
@@ -678,6 +717,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// # Returns
 ///
 /// - `Option<Vec<u8>>` - Decoded bytes or `None` on odd length or invalid hex digit.
+#[inline]
 pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
     let bytes: &[u8] = input.as_bytes();
     if !bytes.len().is_multiple_of(2) {
@@ -685,15 +725,66 @@ pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
     }
     let out_len: usize = bytes.len() / 2;
     let mut out: Vec<u8> = Vec::with_capacity(out_len);
+    let mut dst: *mut u8 = out.as_mut_ptr();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let rem: &[u8] = {
+        let (chunks, tail): (&[[u8; 32]], &[u8]) = bytes.as_chunks::<32>();
+        if !chunks.is_empty() {
+            // SAFETY: `out` has capacity `out_len >= chunks.len() * 16` and NEON is baseline on aarch64.
+            unsafe {
+                let v_zero: uint8x16_t = vdupq_n_u8(b'0');
+                let v_lower: uint8x16_t = vdupq_n_u8(0x20);
+                let v_a: uint8x16_t = vdupq_n_u8(b'a');
+                let v_10: uint8x16_t = vdupq_n_u8(10);
+                let v_6: uint8x16_t = vdupq_n_u8(6);
+                let mut all_valid: uint8x16_t = vdupq_n_u8(0xff);
+                for chunk in chunks {
+                    let pairs: uint8x16x2_t = vld2q_u8(chunk.as_ptr());
+                    let hi_num: uint8x16_t = vsubq_u8(pairs.0, v_zero);
+                    let hi_is_num: uint8x16_t = vcltq_u8(hi_num, v_10);
+                    let hi_hex: uint8x16_t = vsubq_u8(vorrq_u8(pairs.0, v_lower), v_a);
+                    let hi_is_hex: uint8x16_t = vcltq_u8(hi_hex, v_6);
+                    let hi_nib: uint8x16_t = vbslq_u8(hi_is_num, hi_num, vaddq_u8(hi_hex, v_10));
+                    let lo_num: uint8x16_t = vsubq_u8(pairs.1, v_zero);
+                    let lo_is_num: uint8x16_t = vcltq_u8(lo_num, v_10);
+                    let lo_hex: uint8x16_t = vsubq_u8(vorrq_u8(pairs.1, v_lower), v_a);
+                    let lo_is_hex: uint8x16_t = vcltq_u8(lo_hex, v_6);
+                    let lo_nib: uint8x16_t = vbslq_u8(lo_is_num, lo_num, vaddq_u8(lo_hex, v_10));
+                    all_valid = vandq_u8(
+                        all_valid,
+                        vandq_u8(
+                            vorrq_u8(hi_is_num, hi_is_hex),
+                            vorrq_u8(lo_is_num, lo_is_hex),
+                        ),
+                    );
+                    vst1q_u8(dst, vsliq_n_u8(lo_nib, hi_nib, 4));
+                    dst = dst.add(16);
+                }
+                if vminvq_u8(all_valid) == 0 {
+                    return None;
+                }
+            }
+        }
+        tail
+    };
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let rem: &[u8] = bytes;
     let mut i: usize = 0;
-    while i < bytes.len() {
-        let hi: u8 = HEX_DECODE[bytes[i] as usize];
-        let lo: u8 = HEX_DECODE[bytes[i + 1] as usize];
+    while i < rem.len() {
+        let hi: u8 = HEX_DECODE[rem[i] as usize];
+        let lo: u8 = HEX_DECODE[rem[i + 1] as usize];
         if (hi | lo) == 0xff {
             return None;
         }
-        out.push((hi << 4) | lo);
+        // SAFETY: `dst` has 1 writable byte per input pair.
+        unsafe {
+            *dst = (hi << 4) | lo;
+            dst = dst.add(1);
+        }
         i += 2;
+    }
+    unsafe {
+        out.set_len(out_len);
     }
     Some(out)
 }

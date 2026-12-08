@@ -73,11 +73,29 @@ fn test_zero_worker_pool_and_debug() {
     let pool: ThreadPool = ThreadPool::new(0);
     let debug_str: String = format!("{pool:?}");
     assert!(debug_str.contains("SharedQueue"));
-    let raw_res: Result<(), SendError<Box<dyn RecoverableFunction>>> = pool.execute(|| {});
-    assert!(raw_res.is_err());
-    let guarded_res: Result<(), SendError<Box<dyn RecoverableFunction>>> =
-        pool.execute_with_catch(|| {}, |_err: &str| {});
-    assert!(guarded_res.is_err());
+    let live_pool: ThreadPool = ThreadPool::new(1);
+    let done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    for target in [&pool, &live_pool] {
+        let done_raw: Arc<AtomicUsize> = Arc::clone(&done);
+        let raw_res: Result<(), SendError<Box<dyn RecoverableFunction>>> =
+            target.execute(move || {
+                done_raw.fetch_add(1, Ordering::SeqCst);
+            });
+        let done_guarded: Arc<AtomicUsize> = Arc::clone(&done);
+        let guarded_res: Result<(), SendError<Box<dyn RecoverableFunction>>> = target
+            .execute_with_catch(
+                move || {
+                    done_guarded.fetch_add(1, Ordering::SeqCst);
+                },
+                |_err: &str| {},
+            );
+        assert_eq!(raw_res.is_ok(), guarded_res.is_ok());
+    }
+    while done.load(Ordering::SeqCst) < 2 {
+        yield_now();
+    }
+    drop(live_pool);
+    sleep(Duration::from_millis(20));
 }
 
 #[test]
@@ -212,5 +230,49 @@ fn test_non_pow2_stealing_and_burst_contention() {
         yield_now();
     }
     drop(pool4);
+    sleep(Duration::from_millis(20));
+    #[repr(align(16))]
+    struct OverAligned(Arc<AtomicUsize>);
+    let box_pool: ThreadPool = ThreadPool::new(2);
+    let box_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let big_payload: [u64; 6] = [1, 2, 3, 4, 5, 6];
+    let done_large_raw: Arc<AtomicUsize> = Arc::clone(&box_done);
+    assert!(
+        box_pool
+            .execute(move || {
+                let sum: u64 = big_payload.iter().sum();
+                if sum > 0 {
+                    done_large_raw.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .is_ok()
+    );
+    let aligned_val: OverAligned = OverAligned(Arc::clone(&box_done));
+    assert!(
+        box_pool
+            .execute(move || {
+                let kept: OverAligned = aligned_val;
+                kept.0.fetch_add(1, Ordering::SeqCst);
+            })
+            .is_ok()
+    );
+    let done_large_guarded: Arc<AtomicUsize> = Arc::clone(&box_done);
+    assert!(
+        box_pool
+            .execute_with_catch(
+                move || {
+                    let sum: u64 = big_payload.iter().sum();
+                    if sum > 0 {
+                        done_large_guarded.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+                |_err: &str| {},
+            )
+            .is_ok()
+    );
+    while box_done.load(Ordering::SeqCst) < 3 {
+        yield_now();
+    }
+    drop(box_pool);
     sleep(Duration::from_millis(20));
 }

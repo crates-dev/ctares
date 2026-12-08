@@ -37,25 +37,22 @@ where
     #[inline(always)]
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
         let this: &mut Self = unsafe { self.get_unchecked_mut() };
-        let inner: Pin<&mut F> = unsafe { Pin::new_unchecked(&mut *this.0) };
-        match catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
+        let res: Result<Poll<F::Output>, Box<dyn Any + Send>> =
+            catch_unwind(AssertUnwindSafe(|| {
+                let inner: Pin<&mut F> = unsafe { Pin::new_unchecked(&mut *this.0) };
+                let polled: Poll<F::Output> = inner.poll(cx);
+                if polled.is_ready() {
+                    this.1 = true;
+                    unsafe {
+                        ManuallyDrop::drop(&mut this.0);
+                    }
+                }
+                polled
+            }));
+        match res {
             Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(output)) => {
-                this.1 = true;
-                let _: Result<(), Box<dyn Any + Send>> =
-                    catch_unwind(AssertUnwindSafe(|| unsafe {
-                        ManuallyDrop::drop(&mut this.0);
-                    }));
-                Poll::Ready(Ok(output))
-            }
-            Err(payload) => {
-                this.1 = true;
-                let _: Result<(), Box<dyn Any + Send>> =
-                    catch_unwind(AssertUnwindSafe(|| unsafe {
-                        ManuallyDrop::drop(&mut this.0);
-                    }));
-                Poll::Ready(Err(payload))
-            }
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Err(payload) => Poll::Ready(Err(payload)),
         }
     }
 }
@@ -368,31 +365,6 @@ impl Server {
         Self::finish_reading_stream(stream, buffer, buffer_size).await
     }
 
-    /// Handles an incoming connection whose initial non-blocking read returned `WouldBlock`.
-    ///
-    /// # Arguments
-    ///
-    /// - `TcpStream` - The accepted TCP stream.
-    /// - `SocketAddr` - The accepted peer socket address.
-    /// - `Arc<ServerRuntimeSnapshot>` - Shared snapshot of hooks, panic handlers, and buffer limit.
-    async fn handle_connection_after_wouldblock(
-        mut stream: TcpStream,
-        peer_addr: SocketAddr,
-        snapshot: Arc<ServerRuntimeSnapshot>,
-    ) {
-        let buffer_size: usize = snapshot.2;
-        let first_cap: usize = buffer_size.min(DEFAULT_BUFFER_SIZE);
-        let request: Vec<u8> =
-            match Self::read_after_wouldblock(&mut stream, buffer_size, first_cap).await {
-                Ok(data) => data,
-                Err(e) => {
-                    Self::run_read_error_handlers(&snapshot.3, e.to_string()).await;
-                    return;
-                }
-            };
-        Self::run_connection_hooks(stream, peer_addr, request, snapshot).await;
-    }
-
     /// Handles an incoming connection whose first chunk filled `DEFAULT_BUFFER_SIZE` without terminator.
     ///
     /// # Arguments
@@ -418,6 +390,32 @@ impl Server {
         Self::run_connection_hooks(stream, peer_addr, request, snapshot).await;
     }
 
+    /// Synchronously attempts the initial non-blocking read into a caller-supplied scratch slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TcpStream` - Ready TCP stream.
+    /// - `&mut [u8]` - Reusable scratch buffer of at least `first_cap` bytes.
+    /// - `usize` - Maximum byte count for the first read.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<(usize, bool)>` - Payload byte length in `scratch` and whether the request is complete.
+    #[inline]
+    fn try_read_initial_chunk_into(
+        stream: &TcpStream,
+        scratch: &mut [u8],
+        first_cap: usize,
+    ) -> io::Result<(usize, bool)> {
+        let n: usize = stream.try_read(&mut scratch[..first_cap])?;
+        let filled: &[u8] = &scratch[..n];
+        if filled.ends_with(SPLIT_REQUEST_BYTES) {
+            let end_pos: usize = n.saturating_sub(SPLIT_REQUEST_BYTES.len());
+            return Ok((end_pos, true));
+        }
+        Ok((n, n < first_cap))
+    }
+
     /// Synchronously attempts the initial non-blocking read into a TLS buffer that does not cross `.await`.
     ///
     /// # Arguments
@@ -432,13 +430,9 @@ impl Server {
     fn try_read_initial_chunk(stream: &TcpStream, first_cap: usize) -> io::Result<(Vec<u8>, bool)> {
         TCP_INITIAL_READ_BUF.with(|cell: &UnsafeCell<[u8; DEFAULT_BUFFER_SIZE]>| {
             let scratch: &mut [u8; DEFAULT_BUFFER_SIZE] = unsafe { &mut *cell.get() };
-            let n: usize = stream.try_read(&mut scratch[..first_cap])?;
-            let filled: &[u8] = &scratch[..n];
-            if filled.ends_with(SPLIT_REQUEST_BYTES) {
-                let end_pos: usize = n.saturating_sub(SPLIT_REQUEST_BYTES.len());
-                return Ok((filled[..end_pos].to_vec(), true));
-            }
-            Ok((filled.to_vec(), n < first_cap))
+            let (len, done): (usize, bool) =
+                Self::try_read_initial_chunk_into(stream, scratch, first_cap)?;
+            Ok((scratch[..len].to_vec(), done))
         })
     }
 
@@ -565,6 +559,9 @@ impl Server {
         let (mut cached_version, mut snapshot): (u64, Arc<ServerRuntimeSnapshot>) =
             self.capture_runtime_snapshot().await;
         let _: JoinHandle<()> = spawn(async move {
+            let mut read_buf: Vec<u8> = vec![0u8; DEFAULT_BUFFER_SIZE];
+            let mut cached_ctx: Option<Context> = None;
+            let mut pending_conn: Option<(TcpStream, SocketAddr)> = None;
             let mut shutdown_fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
                 let _: Result<(), RecvError> = shutdown_receiver.changed().await;
             });
@@ -573,12 +570,32 @@ impl Server {
                     if loop_shutdown_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    let (stream, peer_addr): (TcpStream, SocketAddr) = tokio::select! {
-                        biased;
-                        result = tcp_listener.accept() => result?,
-                        _ = &mut shutdown_fut => break,
-                    };
-                    let _: io::Result<()> = stream.set_nodelay(true);
+                    let (stream, peer_addr): (TcpStream, SocketAddr) =
+                        if let Some((p_stream, p_addr)) = pending_conn.take() {
+                            tokio::select! {
+                                biased;
+                                _ = p_stream.readable() => (p_stream, p_addr),
+                                result = tcp_listener.accept() => {
+                                    let conn_snapshot: Arc<ServerRuntimeSnapshot> =
+                                        Arc::clone(&snapshot);
+                                    spawn(Self::handle_connection(p_stream, p_addr, conn_snapshot));
+                                    let (next_stream, next_addr): (TcpStream, SocketAddr) = result?;
+                                    let _: io::Result<()> = next_stream.set_nodelay(true);
+                                    (next_stream, next_addr)
+                                }
+                                _ = &mut shutdown_fut => break,
+                            }
+                        } else {
+                            tokio::select! {
+                                biased;
+                                result = tcp_listener.accept() => {
+                                    let (next_stream, next_addr): (TcpStream, SocketAddr) = result?;
+                                    let _: io::Result<()> = next_stream.set_nodelay(true);
+                                    (next_stream, next_addr)
+                                }
+                                _ = &mut shutdown_fut => break,
+                            }
+                        };
                     let current_version: u64 = server.1.load(Ordering::Acquire);
                     if current_version != cached_version {
                         let refreshed: (u64, Arc<ServerRuntimeSnapshot>) =
@@ -588,24 +605,39 @@ impl Server {
                     }
                     if snapshot.2 > 0 && snapshot.0.len() == 1 && snapshot.1.is_empty() {
                         let first_cap: usize = snapshot.2.min(DEFAULT_BUFFER_SIZE);
-                        match Self::try_read_initial_chunk(&stream, first_cap) {
-                            Ok((request, true)) => {
+                        match Self::try_read_initial_chunk_into(&stream, &mut read_buf, first_cap) {
+                            Ok((len, true)) => {
                                 let conn_stream: ArcRwLockStream =
                                     ArcRwLockStream::from_stream_with_addr(stream, peer_addr);
-                                let ctx: Context = Self::create_context(conn_stream, request);
-                                let fut: ServerControlFuture = snapshot.0[0](ctx);
+                                let mut ctx: Context = match cached_ctx.take() {
+                                    Some(prev) => {
+                                        prev.rebind_connection(conn_stream, &read_buf[..len]);
+                                        prev
+                                    }
+                                    None => {
+                                        Self::create_context(conn_stream, read_buf[..len].to_vec())
+                                    }
+                                };
+                                let fut: ServerControlFuture = snapshot.0[0](ctx.clone());
                                 let mut unwind_fut: CatchUnwindFuture<ServerControlFuture> =
                                     CatchUnwindFuture::new(fut);
                                 let mut poll_cx: task::Context<'_> =
                                     task::Context::from_waker(Waker::noop());
                                 if Pin::new(&mut unwind_fut).poll(&mut poll_cx).is_pending() {
+                                    drop(ctx);
                                     spawn(async move {
                                         let _: Result<(), Box<dyn Any + Send>> = unwind_fut.await;
                                     });
+                                } else {
+                                    drop(unwind_fut);
+                                    if ctx.reset_for_reuse() {
+                                        cached_ctx = Some(ctx);
+                                    }
                                 }
                                 continue;
                             }
-                            Ok((initial, false)) => {
+                            Ok((len, false)) => {
+                                let initial: Vec<u8> = read_buf[..len].to_vec();
                                 let conn_snapshot: Arc<ServerRuntimeSnapshot> =
                                     Arc::clone(&snapshot);
                                 spawn(Self::handle_connection_from_initial(
@@ -617,13 +649,7 @@ impl Server {
                                 continue;
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                                let conn_snapshot: Arc<ServerRuntimeSnapshot> =
-                                    Arc::clone(&snapshot);
-                                spawn(Self::handle_connection_after_wouldblock(
-                                    stream,
-                                    peer_addr,
-                                    conn_snapshot,
-                                ));
+                                pending_conn = Some((stream, peer_addr));
                                 continue;
                             }
                             Err(e) => {

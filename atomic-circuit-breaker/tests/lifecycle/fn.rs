@@ -63,16 +63,22 @@ fn test_guard_drop_cancel_and_call_helper() {
         .with_cooldown_ns(1_000_000_000)
         .with_half_open_max_probes(1);
     let cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
-    let ok_val: Result<u32, CallError<&str>> = cb.call(|| Ok(42u32));
+    fn run_call(
+        breaker: &CircuitBreaker,
+        outcome: Result<u32, &'static str>,
+    ) -> Result<u32, CallError<&'static str>> {
+        breaker.call(|| outcome)
+    }
+    let ok_val: Result<u32, CallError<&str>> = run_call(&cb, Ok(42u32));
     assert_eq!(ok_val, Ok(42));
-    let err_val: Result<u32, CallError<&str>> = cb.call(|| Err("boom"));
+    let err_val: Result<u32, CallError<&str>> = run_call(&cb, Err("boom"));
     assert_eq!(err_val, Err(CallError::Inner("boom")));
     assert_eq!(err_val.unwrap_err().into_inner(), Some("boom"));
     {
         let _unmarked_guard: CircuitGuard<'_> = cb.acquire_guard().unwrap();
     }
     assert_eq!(cb.state(), CircuitState::Open);
-    let rejected: Result<u32, CallError<&str>> = cb.call(|| Ok(7u32));
+    let rejected: Result<u32, CallError<&str>> = run_call(&cb, Ok(7u32));
     let rej_err: CallError<&str> = rejected.unwrap_err();
     assert!(rej_err.is_rejected());
     assert!(!rej_err.to_string().is_empty());

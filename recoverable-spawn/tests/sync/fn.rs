@@ -84,4 +84,25 @@ fn test_sync_success_and_error_formatting() {
     );
     assert!(non_str_res.is_err());
     assert!(seen_non_str.load(Ordering::SeqCst));
+    for should_panic in [false, true] {
+        let catch_res: Result<(), Box<dyn Any + Send>> = recoverable_spawn_catch(
+            move || {
+                if should_panic {
+                    panic!("toggle sync catch");
+                }
+            },
+            |_err: &str| {},
+        );
+        assert_eq!(catch_res.is_err(), should_panic);
+        let finally_res: Result<(), Box<dyn Any + Send>> = recoverable_spawn_catch_finally(
+            move || {
+                if should_panic {
+                    panic!("toggle sync finally");
+                }
+            },
+            |_err: &str| {},
+            || {},
+        );
+        assert_eq!(finally_res.is_err(), should_panic);
+    }
 }

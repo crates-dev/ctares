@@ -10,7 +10,7 @@ Mandatory architectural, formatting, coverage, verification, and documentation r
 
 - **Root-Cause Redesign Over Patchwork**: Fix architectural, concurrency, performance, and formatting flaws at their source in leaf crates rather than adding caller workarounds.
 
-| Layer                     | Path                                                                                                                                                                                | Responsibility                                                                      |
+| Layer                     | Path                                                                                                                                                                                | Architectural Responsibility                                                        |
 | :------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------- |
 | Toolchain & Formatting    | `crate-cli/`                                                                                                                                                                        | Workspace CLI (`bump`, `sync`, `publish`, `fmt`, `coverage`) and multi-format tool. |
 | Macro Suite               | `lombok-macros/`, `instrument-level/`, `clonelicious/`, `future-fn/`, `std-macro-extensions/`                                                                                       | Derive, tracing, closure-capture, and standard-library hygienic macros.             |
@@ -28,33 +28,31 @@ Mandatory architectural, formatting, coverage, verification, and documentation r
 ### 2.1 Workspace, API & Tooling Standards
 
 - **Acyclic Layering & API Compatibility**: Keep internal crate dependencies acyclic in `[workspace] members` order and preserve backward-compatible public APIs within the same major version.
-- **Unified Formatting & Coverage Engine**: Keep multi-format formatting and LLVM line/branch coverage gating (`crate coverage`, supporting `--cargo-arg` and `-- <TEST_ARGS>...` passthrough, all thresholds ungated unless passed) inside `crate-cli/`.
+- **Unified Formatting & Coverage Engine**: Keep multi-format formatting and LLVM line/branch coverage gating (`crate coverage` / `crate cov`, forwarding extra cargo flags via passthrough or `--cargo-arg` and test args after `--`, with all omitted threshold flags ungated) inside `crate-cli/`.
 - **Leaf Purity & Macro Hygiene**: Keep leaf crates free of unnecessary dependencies and emit hygienic macro expansions without redundant doc bloat.
 
 ### 2.2 Quality, Coverage & Hygiene Standards
 
 - **Rust & Testing Standards**: Follow `~/.agents/skills/rust-standards` and `~/.agents/skills/unit-testing-standards` without exception; add `<crate>/tests/` unit tests first for new behavior.
-- **100% Coverage & Lowercase CI**: Enforce 100.00% full and incremental line and branch coverage in CI and `.githooks/pre-commit`, keep `crate fmt` / `cargo fmt` double-run idempotent, and keep all GitHub Actions workflow, job, and step names lowercase.
-- **Pure English & Hook Parity**: Keep code, docs, commits, and PR text pure English per `~/.agents/skills/git-standards`, reclaim test resources, and never bypass git hooks.
+- **100% Coverage & Lowercase CI**: Enforce 100% full and incremental line and branch coverage in CI and `.githooks/pre-commit`, keep `crate fmt` / `cargo fmt` double-run idempotent, and keep all GitHub Actions workflow, job, and step names lowercase.
+- **Pure English & Hook Parity**: Keep code, docs, commits, and PR text pure English per `~/.agents/skills/git-standards`, reclaim test resources, and never bypass `.githooks/`.
 
 ---
 
 ## 3. Governance, Skills & Verification
 
-Keep human-facing `README.md` files strictly free of AI/agent mentions per `~/.agents/skills/agents-standards`. Centralized skills live under `~/.agents/skills/`:
+Keep human-facing `README.md` files strictly free of AI/agent governance per `~/.agents/skills/agents-standards`, and apply required global skills under `~/.agents/skills/`:
 
-| Skill                     | Directory                                  | Domain                                                          |
-| :------------------------ | :----------------------------------------- | :-------------------------------------------------------------- |
-| `ctares`                  | `~/.agents/skills/ctares`                  | Workspace layering, `crate-cli` parity, Tier 1 release cascade  |
-| `agents-standards`        | `~/.agents/skills/agents-standards`        | `AGENTS.md`, global skill, and `README.md` governance standards |
-| `rust-standards`          | `~/.agents/skills/rust-standards`          | Mandatory Rust module layout, typing, linting & safety gates    |
-| `unit-testing-standards`  | `~/.agents/skills/unit-testing-standards`  | Test-first delivery and evidence-based correctness gates        |
-| `git-standards`           | `~/.agents/skills/git-standards`           | Pure-English commits, hook compliance & branch policy           |
-| `gh-pr-creation-workflow` | `~/.agents/skills/gh-pr-creation-workflow` | Pull request creation, CI verification & squash-merge delivery  |
+| Skill                    | Directory                                 | Domain                                                          |
+| :----------------------- | :---------------------------------------- | :-------------------------------------------------------------- |
+| `ctares`                 | `~/.agents/skills/ctares`                 | Workspace layering, `crate-cli` parity, Tier 1 release cascade  |
+| `agents-standards`       | `~/.agents/skills/agents-standards`       | `AGENTS.md`, global skill, and `README.md` governance standards |
+| `rust-standards`         | `~/.agents/skills/rust-standards`         | Mandatory Rust module layout, typing, linting & safety gates    |
+| `unit-testing-standards` | `~/.agents/skills/unit-testing-standards` | Test-first delivery and evidence-based correctness gates        |
+| `git-standards`          | `~/.agents/skills/git-standards`          | Pure-English commits, hooks, PR lifecycle & merge gates         |
 
 ### Mandatory Pre-Merge Gate Sequence
 
-1. **Format Check**: Run `cargo run -p crate-cli -- fmt` twice, then verify `cargo run -p crate-cli -- fmt --check` and `cargo fmt --all -- --check`.
-2. **Lint, Test & Build**: Pass `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo test --workspace --all-features`, `cargo check --release --workspace --all-features`, and `python3 ~/.agents/skills/rust-standards/scripts/rust_pre_commit.py .`.
-3. **100% Coverage Gate**: Pass `cargo run --release -p crate-cli -- coverage --line-threshold 100 --branch-threshold 100 --inc-line-threshold 100 --inc-branch-threshold 100 --base-ref origin/master --show-missed`.
-4. **Release & Cascade**: Bump `[workspace.package].version`, run `cargo run -p crate-cli -- sync`, verify docs, and merge via PR before cascading Tier 2–4 upgrades.
+1. **Formatting**: Run `cargo run -p crate-cli -- fmt` twice, then pass `cargo run -p crate-cli -- fmt --check` and `cargo fmt --all -- --check`.
+2. **Static Analysis, Tests & Coverage**: Pass `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo test --workspace --all-features`, `cargo check --release --workspace --all-features`, `cargo run --release -p crate-cli -- coverage --line-threshold 100 --branch-threshold 100 --inc-line-threshold 100 --inc-branch-threshold 100 --base-ref origin/master --show-missed`, plus `~/.agents/skills/rust-standards` and `~/.agents/skills/unit-testing-standards` gates.
+3. **Version Bump & PR Delivery**: Bump `[workspace.package].version`, run `cargo run -p crate-cli -- sync`, verify docs, and deliver via PR per `~/.agents/skills/git-standards` before cascading Tier 2–4 upgrades.

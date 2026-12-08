@@ -61,6 +61,10 @@ pub(crate) const TIME_COLON: u8 = b':';
 /// Number of seconds in one calendar day.
 pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
 
+/// Number of nanoseconds in one second for monotonic clock calibration.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
+
 /// Maximum year formatted in the fixed 4-digit stack buffer path.
 pub(crate) const MAX_FOUR_DIGIT_YEAR: u64 = 9999;
 

@@ -28,7 +28,7 @@ use std::{
     error::Error,
     fmt::{self, Display},
     future::Future,
-    io,
+    io::{self, ErrorKind},
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{

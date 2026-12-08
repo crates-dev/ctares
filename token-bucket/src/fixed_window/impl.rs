@@ -369,20 +369,10 @@ impl FixedWindowCell {
         let limit: u64 = config.get_limit();
         let window_ns: u64 = config.get_window_ns();
         if cost != 0 && cost <= limit && now_ns < window_ns {
+            let max_used_before: u64 = limit - cost;
             let current: u64 = atomic.load(Ordering::Relaxed);
-            if current <= config.get_count_mask() {
-                let max_used_before: u64 = limit - cost;
-                let rem_ns: u64 = window_ns - now_ns;
-                if current > max_used_before {
-                    return RateLimitDecision::new(
-                        false,
-                        limit.saturating_sub(current),
-                        rem_ns,
-                        rem_ns,
-                        limit,
-                    );
-                }
-                if atomic
+            if current <= max_used_before
+                && atomic
                     .compare_exchange_weak(
                         current,
                         current + cost,
@@ -390,15 +380,9 @@ impl FixedWindowCell {
                         Ordering::Relaxed,
                     )
                     .is_ok()
-                {
-                    return RateLimitDecision::new(
-                        true,
-                        max_used_before - current,
-                        rem_ns,
-                        0,
-                        limit,
-                    );
-                }
+            {
+                let rem_ns: u64 = window_ns - now_ns;
+                return RateLimitDecision::new(true, max_used_before - current, rem_ns, 0, limit);
             }
         }
         Self::check_n_atomic_slow(atomic, *config, now_ns, cost)

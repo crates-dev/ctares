@@ -1191,4 +1191,35 @@ fn test_extract_extra_claim_fast_and_single_field_visitor_full_matrix() {
         let _: Result<Option<Value>, JwtValidationError> =
             jwt_service.get_from_token(&tok, target_key);
     }
+    let long_secret_cfg: JwtConfig = JwtConfig::new(
+        "long_secret_key_greater_than_sixteen_bytes_0123456789",
+        3600,
+        "test_issuer",
+    );
+    let long_svc: JwtService = JwtService::from(long_secret_cfg);
+    let long_t1: JwtToken = long_svc.generate_token("u1").unwrap();
+    let long_t2: JwtToken = long_svc.generate_token("u2").unwrap();
+    assert_eq!(
+        long_svc
+            .validate_token(long_t1.get_token())
+            .unwrap()
+            .get_sub(),
+        "u1"
+    );
+    assert_eq!(
+        long_svc
+            .validate_token(long_t2.get_token())
+            .unwrap()
+            .get_sub(),
+        "u2"
+    );
+    let big_valid_payload: &str =
+        r#"{"sub":"u","iss":"test_issuer","exp":1000000000000000000,"iat":1,"nbf":1}"#;
+    let big_valid_tok: String = sign_raw_hs256_payload(big_valid_payload, b"test_secret_key");
+    let big_claims: JwtExtraJwtClaims = jwt_service.validate_token(&big_valid_tok).unwrap();
+    assert_eq!(big_claims.get_exp(), 1_000_000_000_000_000_000);
+    let big_bad_payload: &str =
+        r#"{"sub":"u","iss":"test_issuer","exp":1000000000000000000x,"iat":1,"nbf":1}"#;
+    let big_bad_tok: String = sign_raw_hs256_payload(big_bad_payload, b"test_secret_key");
+    assert!(jwt_service.validate_token(&big_bad_tok).is_err());
 }

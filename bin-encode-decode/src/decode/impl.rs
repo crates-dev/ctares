@@ -57,7 +57,20 @@ impl Decode {
             let cached_res: Option<Result<String, DecodeError>> = ASCII_CHARSET_CACHE.with(
                 |cell: &UnsafeCell<AsciiCharsetCache>| -> Option<Result<String, DecodeError>> {
                     let cache: &mut AsciiCharsetCache = unsafe { &mut *cell.get() };
-                    if !(cache.valid && cache.charset.as_slice() == charset_bytes) {
+                    #[cfg(target_arch = "aarch64")]
+                    let cache_hit: bool = cache.valid
+                        && unsafe {
+                            let a: *const u8 = cache.charset.as_ptr();
+                            let b: *const u8 = charset_bytes.as_ptr();
+                            let d0: uint8x16_t = veorq_u8(vld1q_u8(a), vld1q_u8(b));
+                            let d1: uint8x16_t = veorq_u8(vld1q_u8(a.add(16)), vld1q_u8(b.add(16)));
+                            let d2: uint8x16_t = veorq_u8(vld1q_u8(a.add(32)), vld1q_u8(b.add(32)));
+                            let d3: uint8x16_t = veorq_u8(vld1q_u8(a.add(48)), vld1q_u8(b.add(48)));
+                            vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) == 0
+                        };
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let cache_hit: bool = cache.valid && cache.charset.as_slice() == charset_bytes;
+                    if !cache_hit {
                         if !charset.is_ascii() {
                             return None;
                         }
@@ -74,6 +87,13 @@ impl Decode {
                         }
                         cache.charset.copy_from_slice(charset_bytes);
                         cache.decode_lut = lut;
+                        cache.simd_decode_lut = [0u8; 128];
+                        let mut s_idx: usize = 0;
+                        while s_idx < CHARSET_LEN {
+                            cache.simd_decode_lut[charset_bytes[s_idx] as usize] =
+                                (s_idx as u8) | 0x80;
+                            s_idx += 1;
+                        }
                         cache.valid = true;
                     }
                     let lut: &[u8; DECODE_LUT_LEN] = &cache.decode_lut;
@@ -87,6 +107,81 @@ impl Decode {
                     let out_ptr: *mut u8 = decoded.as_mut_ptr();
                     let mut out_len: usize = 0;
                     let mut ascii_or: u8 = 0;
+                    #[cfg(target_arch = "aarch64")]
+                    if len >= 64 {
+                        unsafe {
+                            let simd_ptr: *const u8 = cache.simd_decode_lut.as_ptr();
+                            let lut_lo: uint8x16x4_t = uint8x16x4_t(
+                                vld1q_u8(simd_ptr),
+                                vld1q_u8(simd_ptr.add(16)),
+                                vld1q_u8(simd_ptr.add(32)),
+                                vld1q_u8(simd_ptr.add(48)),
+                            );
+                            let lut_hi: uint8x16x4_t = uint8x16x4_t(
+                                vld1q_u8(simd_ptr.add(64)),
+                                vld1q_u8(simd_ptr.add(80)),
+                                vld1q_u8(simd_ptr.add(96)),
+                                vld1q_u8(simd_ptr.add(112)),
+                            );
+                            let c0_vec: uint8x16_t = vdupq_n_u8(c0);
+                            let v64: uint8x16_t = vdupq_n_u8(64);
+                            let v80: uint8x16_t = vdupq_n_u8(0x80);
+                            let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+                            while pos + 64 <= len {
+                                let chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(pos));
+                                let p_diff: uint8x16_t =
+                                    vorrq_u8(veorq_u8(chunk.0, c0_vec), veorq_u8(chunk.1, c0_vec));
+                                let r2: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, chunk.2),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(chunk.2, v64)),
+                                );
+                                let r3: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, chunk.3),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(chunk.3, v64)),
+                                );
+                                let dec: uint8x16_t =
+                                    vorrq_u8(vshlq_n_u8(r2, 6), vandq_u8(r3, mask63));
+                                let invalid: bool = (vmaxvq_u8(p_diff) != 0)
+                                    | (vmaxvq_u8(veorq_u8(r2, v80)) > 3)
+                                    | (vminvq_u8(r3) < 0x80)
+                                    | (vminvq_u8(dec) == 0);
+                                if invalid {
+                                    break;
+                                }
+                                ascii_or |= vmaxvq_u8(dec);
+                                vst1q_u8(out_ptr.add(out_len), dec);
+                                out_len += 16;
+                                pos += 64;
+                            }
+                            if pos < len && pos + 64 > len && (len & 3) == 0 {
+                                let tail_pos: usize = len - 64;
+                                let chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(tail_pos));
+                                let p_diff: uint8x16_t =
+                                    vorrq_u8(veorq_u8(chunk.0, c0_vec), veorq_u8(chunk.1, c0_vec));
+                                let r2: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, chunk.2),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(chunk.2, v64)),
+                                );
+                                let r3: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, chunk.3),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(chunk.3, v64)),
+                                );
+                                let dec: uint8x16_t =
+                                    vorrq_u8(vshlq_n_u8(r2, 6), vandq_u8(r3, mask63));
+                                let invalid: bool = (vmaxvq_u8(p_diff) != 0)
+                                    | (vmaxvq_u8(veorq_u8(r2, v80)) > 3)
+                                    | (vminvq_u8(r3) < 0x80)
+                                    | (vminvq_u8(dec) == 0);
+                                if !invalid {
+                                    ascii_or |= vmaxvq_u8(dec);
+                                    vst1q_u8(out_ptr.add(tail_pos >> 2), dec);
+                                    out_len = len >> 2;
+                                    pos = len;
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
                     while pos + 16 <= len {
                         unsafe {
                             let p0: u16 = in_ptr.add(pos).cast::<u16>().read_unaligned();

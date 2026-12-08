@@ -32,7 +32,7 @@ pub use lombok_macros::*;
 use std::{
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
-    ptr::{self, copy, copy_nonoverlapping},
+    ptr::{self, copy, copy_nonoverlapping, write_unaligned},
     slice,
     str::{self, FromStr},
 };

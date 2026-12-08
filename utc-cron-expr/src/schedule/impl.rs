@@ -32,6 +32,117 @@ impl CronSchedule {
         Some(unsafe { bytes.get_unchecked(start..p) })
     }
 
+    /// Splits trimmed cron expression bytes into 5 or 6 fields using scalar whitespace scanning.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Trimmed cron expression bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<([&[u8]; 6], bool), CronError>` - Fixed 6-slot field array and 6-field flag.
+    #[inline(always)]
+    fn split_fields_scalar(bytes: &[u8]) -> Result<([&[u8]; 6], bool), CronError> {
+        let len: usize = bytes.len();
+        let mut pos: usize = 0;
+        let p0: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        let p1: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        let p2: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        let p3: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        let p4: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        if pos == len {
+            Ok(([p0, p1, p2, p3, p4, &[]], false))
+        } else {
+            let p5: &[u8] =
+                Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+            if pos != len {
+                return Err(CronError::InvalidFieldCount);
+            }
+            Ok(([p0, p1, p2, p3, p4, p5], true))
+        }
+    }
+
+    /// Parses five standard cron fields (`min hr dom mon dow`) into a [`CronSchedule`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Minute field bytes (`0..=59`).
+    /// - `&[u8]` - Hour field bytes (`0..=23`).
+    /// - `&[u8]` - Day-of-month field bytes (`1..=31`).
+    /// - `&[u8]` - Month field bytes (`1..=12` or `JAN..=DEC`).
+    /// - `&[u8]` - Day-of-week field bytes (`0..=7` or `SUN..=SAT`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, CronError>` - Compiled 5-field schedule or syntax error.
+    #[inline(always)]
+    fn parse_five_fields(
+        f0: &[u8],
+        f1: &[u8],
+        f2: &[u8],
+        f3: &[u8],
+        f4: &[u8],
+    ) -> Result<Self, CronError> {
+        let (minutes, _): (u64, bool) = parse_cron_field_bytes(f0, 0, 59, CRON_MODE_NUMERIC)?;
+        let (hours, _): (u64, bool) = parse_cron_field_bytes(f1, 0, 23, CRON_MODE_NUMERIC)?;
+        let (days, dom_wild): (u64, bool) = parse_cron_field_bytes(f2, 1, 31, CRON_MODE_NUMERIC)?;
+        let (months, _): (u64, bool) = parse_cron_field_bytes(f3, 1, 12, CRON_MODE_MONTHS)?;
+        let (weekdays, dow_wild): (u64, bool) =
+            parse_cron_field_bytes(f4, 0, 6, CRON_MODE_WEEKDAYS)?;
+        Ok(Self {
+            seconds: 1,
+            minutes,
+            hours,
+            days,
+            months,
+            weekdays,
+            day_restricted: !dom_wild,
+            weekday_restricted: !dow_wild,
+        })
+    }
+
+    /// Parses six extended cron fields (`sec min hr dom mon dow`) into a [`CronSchedule`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Second field bytes (`0..=59`).
+    /// - `&[u8]` - Minute field bytes (`0..=59`).
+    /// - `&[u8]` - Hour field bytes (`0..=23`).
+    /// - `&[u8]` - Day-of-month field bytes (`1..=31`).
+    /// - `&[u8]` - Month field bytes (`1..=12` or `JAN..=DEC`).
+    /// - `&[u8]` - Day-of-week field bytes (`0..=7` or `SUN..=SAT`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, CronError>` - Compiled 6-field schedule or syntax error.
+    #[inline(always)]
+    fn parse_six_fields(
+        f0: &[u8],
+        f1: &[u8],
+        f2: &[u8],
+        f3: &[u8],
+        f4: &[u8],
+        f5: &[u8],
+    ) -> Result<Self, CronError> {
+        let (seconds, _): (u64, bool) = parse_cron_field_bytes(f0, 0, 59, CRON_MODE_NUMERIC)?;
+        let (minutes, _): (u64, bool) = parse_cron_field_bytes(f1, 0, 59, CRON_MODE_NUMERIC)?;
+        let (hours, _): (u64, bool) = parse_cron_field_bytes(f2, 0, 23, CRON_MODE_NUMERIC)?;
+        let (days, dom_wild): (u64, bool) = parse_cron_field_bytes(f3, 1, 31, CRON_MODE_NUMERIC)?;
+        let (months, _): (u64, bool) = parse_cron_field_bytes(f4, 1, 12, CRON_MODE_MONTHS)?;
+        let (weekdays, dow_wild): (u64, bool) =
+            parse_cron_field_bytes(f5, 0, 6, CRON_MODE_WEEKDAYS)?;
+        Ok(Self {
+            seconds,
+            minutes,
+            hours,
+            days,
+            months,
+            weekdays,
+            day_restricted: !dom_wild,
+            weekday_restricted: !dow_wild,
+        })
+    }
+
     /// Parses a 5-field (`min hr dom mon dow`), 6-field (`sec min hr dom mon dow`), or `@alias` cron expression.
     ///
     /// # Arguments
@@ -44,25 +155,37 @@ impl CronSchedule {
     #[inline]
     pub fn parse(expr: &str) -> Result<Self, CronError> {
         let raw_bytes: &[u8] = expr.as_bytes();
-        let mut start: usize = 0;
-        let mut end: usize = raw_bytes.len();
-        while start < end && unsafe { *raw_bytes.get_unchecked(start) }.is_ascii_whitespace() {
-            start += 1;
-        }
-        while end > start && unsafe { *raw_bytes.get_unchecked(end - 1) }.is_ascii_whitespace() {
-            end -= 1;
-        }
-        let bytes: &[u8] = if start < end
-            && (unsafe { *raw_bytes.get_unchecked(start) } >= 0x80
-                || unsafe { *raw_bytes.get_unchecked(end - 1) } >= 0x80)
-        {
-            expr.trim().as_bytes()
-        } else {
-            unsafe { raw_bytes.get_unchecked(start..end) }
-        };
-        if bytes.is_empty() {
+        let raw_len: usize = raw_bytes.len();
+        if raw_len == 0 {
             return Err(CronError::InvalidFieldCount);
         }
+        let first_b: u8 = unsafe { *raw_bytes.get_unchecked(0) };
+        let last_b: u8 = unsafe { *raw_bytes.get_unchecked(raw_len - 1) };
+        let bytes: &[u8] = if first_b.wrapping_sub(CRON_PRINTABLE_MIN) < CRON_PRINTABLE_SPAN
+            && last_b.wrapping_sub(CRON_PRINTABLE_MIN) < CRON_PRINTABLE_SPAN
+        {
+            raw_bytes
+        } else {
+            let mut start: usize = 0;
+            let mut end: usize = raw_len;
+            while start < end && unsafe { *raw_bytes.get_unchecked(start) }.is_ascii_whitespace() {
+                start += 1;
+            }
+            while end > start && unsafe { *raw_bytes.get_unchecked(end - 1) }.is_ascii_whitespace()
+            {
+                end -= 1;
+            }
+            if start >= end {
+                return Err(CronError::InvalidFieldCount);
+            }
+            if unsafe { *raw_bytes.get_unchecked(start) } >= 0x80
+                || unsafe { *raw_bytes.get_unchecked(end - 1) } >= 0x80
+            {
+                expr.trim().as_bytes()
+            } else {
+                unsafe { raw_bytes.get_unchecked(start..end) }
+            }
+        };
         if unsafe { *bytes.get_unchecked(0) } == CRON_AT_BYTE {
             let trimmed: &str = unsafe { str::from_utf8_unchecked(bytes) };
             return match trimmed {
@@ -74,52 +197,70 @@ impl CronSchedule {
                 _ => Err(CronError::InvalidFieldCount),
             };
         }
-        let mut pos: usize = 0;
-        let f0: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-        let f1: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-        let f2: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-        let f3: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-        let f4: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-        if pos == bytes.len() {
-            let (minutes, _): (u64, bool) = parse_cron_field_bytes::<0, 59, CRON_MODE_NUMERIC>(f0)?;
-            let (hours, _): (u64, bool) = parse_cron_field_bytes::<0, 23, CRON_MODE_NUMERIC>(f1)?;
-            let (days, dom_wild): (u64, bool) =
-                parse_cron_field_bytes::<1, 31, CRON_MODE_NUMERIC>(f2)?;
-            let (months, _): (u64, bool) = parse_cron_field_bytes::<1, 12, CRON_MODE_MONTHS>(f3)?;
-            let (weekdays, dow_wild): (u64, bool) =
-                parse_cron_field_bytes::<0, 6, CRON_MODE_WEEKDAYS>(f4)?;
-            return Ok(Self {
-                seconds: 1,
-                minutes,
-                hours,
-                days,
-                months,
-                weekdays,
-                day_restricted: !dom_wild,
-                weekday_restricted: !dow_wild,
-            });
+        #[cfg(target_arch = "aarch64")]
+        let (fields, is_six): ([&[u8]; 6], bool) = {
+            let len: usize = bytes.len();
+            if (16..=32).contains(&len)
+                && let Some(ws) = space_mask_neon_16_32(bytes)
+                && (ws & (ws >> 1)) == 0
+            {
+                let spaces: u32 = ws.count_ones();
+                if spaces == 4 {
+                    let s0: usize = ws.trailing_zeros() as usize;
+                    let m1: u32 = ws & (ws - 1);
+                    let s1: usize = m1.trailing_zeros() as usize;
+                    let m2: u32 = m1 & (m1 - 1);
+                    let s2: usize = m2.trailing_zeros() as usize;
+                    let m3: u32 = m2 & (m2 - 1);
+                    let s3: usize = m3.trailing_zeros() as usize;
+                    (
+                        [
+                            unsafe { bytes.get_unchecked(..s0) },
+                            unsafe { bytes.get_unchecked(s0 + 1..s1) },
+                            unsafe { bytes.get_unchecked(s1 + 1..s2) },
+                            unsafe { bytes.get_unchecked(s2 + 1..s3) },
+                            unsafe { bytes.get_unchecked(s3 + 1..len) },
+                            &[],
+                        ],
+                        false,
+                    )
+                } else if spaces == 5 {
+                    let s0: usize = ws.trailing_zeros() as usize;
+                    let m1: u32 = ws & (ws - 1);
+                    let s1: usize = m1.trailing_zeros() as usize;
+                    let m2: u32 = m1 & (m1 - 1);
+                    let s2: usize = m2.trailing_zeros() as usize;
+                    let m3: u32 = m2 & (m2 - 1);
+                    let s3: usize = m3.trailing_zeros() as usize;
+                    let m4: u32 = m3 & (m3 - 1);
+                    let s4: usize = m4.trailing_zeros() as usize;
+                    (
+                        [
+                            unsafe { bytes.get_unchecked(..s0) },
+                            unsafe { bytes.get_unchecked(s0 + 1..s1) },
+                            unsafe { bytes.get_unchecked(s1 + 1..s2) },
+                            unsafe { bytes.get_unchecked(s2 + 1..s3) },
+                            unsafe { bytes.get_unchecked(s3 + 1..s4) },
+                            unsafe { bytes.get_unchecked(s4 + 1..len) },
+                        ],
+                        true,
+                    )
+                } else {
+                    return Err(CronError::InvalidFieldCount);
+                }
+            } else {
+                Self::split_fields_scalar(bytes)?
+            }
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let (fields, is_six): ([&[u8]; 6], bool) = Self::split_fields_scalar(bytes)?;
+        if is_six {
+            Self::parse_six_fields(
+                fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
+            )
+        } else {
+            Self::parse_five_fields(fields[0], fields[1], fields[2], fields[3], fields[4])
         }
-        let f5: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-        if pos != bytes.len() {
-            return Err(CronError::InvalidFieldCount);
-        }
-        let (seconds, _): (u64, bool) = parse_cron_field_bytes::<0, 59, CRON_MODE_NUMERIC>(f0)?;
-        let (minutes, _): (u64, bool) = parse_cron_field_bytes::<0, 59, CRON_MODE_NUMERIC>(f1)?;
-        let (hours, _): (u64, bool) = parse_cron_field_bytes::<0, 23, CRON_MODE_NUMERIC>(f2)?;
-        let (days, dom_wild): (u64, bool) = parse_cron_field_bytes::<1, 31, CRON_MODE_NUMERIC>(f3)?;
-        let (months, _): (u64, bool) = parse_cron_field_bytes::<1, 12, CRON_MODE_MONTHS>(f4)?;
-        let (weekdays, dow_wild): (u64, bool) =
-            parse_cron_field_bytes::<0, 6, CRON_MODE_WEEKDAYS>(f5)?;
-        Ok(Self {
-            seconds,
-            minutes,
-            hours,
-            days,
-            months,
-            weekdays,
-            day_restricted: !dom_wild,
-            weekday_restricted: !dow_wild,
-        })
     }
 
     /// Tests whether a UTC day `(day_of_month, weekday)` matches standard POSIX cron day semantics.
@@ -197,26 +338,39 @@ impl CronSchedule {
             day_restricted,
             ..
         } = self;
-        let (days, sod): (i64, u32) = if unix_secs >= 0 {
+        let days: i64 = if unix_secs >= 0 {
             let u: u64 = unix_secs as u64;
-            let d: u64 = u / 86_400;
-            (d as i64, (u - d * 86_400) as u32)
+            let total_mins: u64 = u / 60;
+            let sec: u32 = (u - total_mins * 60) as u32;
+            if (*seconds & (1u64 << sec)) == 0 {
+                return false;
+            }
+            let total_hrs: u64 = total_mins / 60;
+            let min: u32 = (total_mins - total_hrs * 60) as u32;
+            if (*minutes & (1u64 << min)) == 0 {
+                return false;
+            }
+            let d: u64 = total_hrs / 24;
+            let hr: u32 = (total_hrs - d * 24) as u32;
+            if (*hours & (1u64 << hr)) == 0 {
+                return false;
+            }
+            d as i64
         } else {
-            (
-                unix_secs.div_euclid(86_400),
-                unix_secs.rem_euclid(86_400) as u32,
-            )
+            let d: i64 = unix_secs.div_euclid(86_400);
+            let sod: u32 = unix_secs.rem_euclid(86_400) as u32;
+            let hr: u32 = sod / 3_600;
+            let rem: u32 = sod - hr * 3_600;
+            let min: u32 = rem / 60;
+            let sec: u32 = rem - min * 60;
+            if ((*seconds & (1u64 << sec)) == 0)
+                || ((*minutes & (1u64 << min)) == 0)
+                || ((*hours & (1u64 << hr)) == 0)
+            {
+                return false;
+            }
+            d
         };
-        let hr: u32 = sod / 3_600;
-        let rem: u32 = sod - hr * 3_600;
-        let min: u32 = rem / 60;
-        let sec: u32 = rem - min * 60;
-        if ((*seconds & (1u64 << sec)) == 0)
-            || ((*minutes & (1u64 << min)) == 0)
-            || ((*hours & (1u64 << hr)) == 0)
-        {
-            return false;
-        }
         if *months == ALL_MONTHS_MASK && !*day_restricted {
             let dow: u8 = weekday_from_days(days);
             return (*weekdays & (1u64 << dow)) != 0;
@@ -259,104 +413,145 @@ impl CronSchedule {
             day_restricted,
             weekday_restricted,
         } = self;
-        let first_sec: u8 = next_set_bit(*seconds, 0)?;
-        let first_min: u8 = next_set_bit(*minutes, 0)?;
-        let first_hr: u8 = next_set_bit(*hours, 0)?;
-        let first_hms_secs: i64 =
-            i64::from(first_hr) * 3600 + i64::from(first_min) * 60 + i64::from(first_sec);
-        let mut hour: u8 = (sod / 3600) as u8;
-        let rem: u32 = sod - (hour as u32) * 3600;
-        let mut minute: u8 = (rem / 60) as u8;
-        let mut second: u8 = (rem - (minute as u32) * 60) as u8;
-        let w7: u64 = *weekdays & 0x7f;
+        let first_sec: u8 = seconds.trailing_zeros() as u8;
+        let first_min: u8 = minutes.trailing_zeros() as u8;
+        let first_hr: u8 = hours.trailing_zeros() as u8;
         if *months == ALL_MONTHS_MASK && !*day_restricted {
+            let w7: u64 = *weekdays;
             let dow: u8 = weekday_from_days(start_days);
-            if (w7 & (1u64 << dow)) != 0
-                && let Some((h, m, s)) =
+            if (w7 & (1u64 << dow)) != 0 {
+                let hour: u8 = (sod / 3600) as u8;
+                let rem: u32 = sod - (hour as u32) * 3600;
+                let minute: u8 = (rem / 60) as u8;
+                let second: u8 = (rem - (minute as u32) * 60) as u8;
+                if let Some((h, m, s)) =
                     next_hms_same_day(self, first_min, first_sec, hour, minute, second)
-            {
-                return Some(
-                    start_days * 86_400 + i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(s),
-                );
+                {
+                    return Some(
+                        start_days * 86_400
+                            + i64::from(h) * 3600
+                            + i64::from(m) * 60
+                            + i64::from(s),
+                    );
+                }
             }
+            let first_hms_secs: i64 =
+                i64::from(first_hr) * 3600 + i64::from(first_min) * 60 + i64::from(first_sec);
             let w14: u64 = w7 | (w7 << 7);
             let delta_days: i64 = i64::from((w14 >> (dow + 1)).trailing_zeros()) + 1;
             return Some((start_days + delta_days) * 86_400 + first_hms_secs);
         }
-        let first_month: u8 = next_set_bit(*months, 1)?;
-        let (mut year, mut month, mut day): (i32, u8, u8) = civil_from_days(start_days);
+        let first_hms_secs: i64 =
+            i64::from(first_hr) * 3600 + i64::from(first_min) * 60 + i64::from(first_sec);
+        let first_month: u8 = months.trailing_zeros() as u8;
+        let (mut year, mut month, day): (i32, u8, u8) = civil_from_days(start_days);
         let max_year: i32 = year.saturating_add(MAX_SEARCH_YEARS);
-        let mut month_start_days: i64 = start_days - i64::from(day - 1);
-        let mut cached_year: i32 = year;
-        let mut cached_month: u8 = month;
-        while year <= max_year {
-            match next_set_bit(*months, month) {
-                Some(next_m) if next_m == month => {}
-                Some(next_m) => {
-                    month = next_m;
-                    day = 1;
-                    hour = first_hr;
-                    minute = first_min;
-                    second = first_sec;
+        if !*weekday_restricted {
+            if (*months & (1u64 << month)) != 0 {
+                let dim: u8 = days_in_month(year, month);
+                let valid_days: u64 = *days & (((1u64 << dim) - 1) << 1);
+                if let Some(matched_day) = next_set_bit(valid_days, day) {
+                    if matched_day == day {
+                        let hour: u8 = (sod / 3600) as u8;
+                        let rem: u32 = sod - (hour as u32) * 3600;
+                        let minute: u8 = (rem / 60) as u8;
+                        let second: u8 = (rem - (minute as u32) * 60) as u8;
+                        if let Some((h, m, s)) =
+                            next_hms_same_day(self, first_min, first_sec, hour, minute, second)
+                        {
+                            return Some(
+                                start_days * 86_400
+                                    + i64::from(h) * 3600
+                                    + i64::from(m) * 60
+                                    + i64::from(s),
+                            );
+                        }
+                        if let Some(next_day) = next_set_bit(valid_days, day + 1) {
+                            return Some(
+                                (start_days + i64::from(next_day - day)) * 86_400 + first_hms_secs,
+                            );
+                        }
+                    } else {
+                        return Some(
+                            (start_days + i64::from(matched_day - day)) * 86_400 + first_hms_secs,
+                        );
+                    }
                 }
+            }
+            match next_set_bit(*months, month + 1) {
+                Some(next_m) => month = next_m,
                 None => {
                     year += 1;
                     month = first_month;
-                    day = 1;
-                    hour = first_hr;
-                    minute = first_min;
-                    second = first_sec;
-                    continue;
                 }
             }
-            if year != cached_year || month != cached_month {
-                month_start_days = days_from_civil(year, month, 1);
+            while year <= max_year {
+                let dim: u8 = days_in_month(year, month);
+                let valid_days: u64 = *days & (((1u64 << dim) - 1) << 1);
+                if valid_days != 0 {
+                    let matched_day: u8 = valid_days.trailing_zeros() as u8;
+                    return Some(
+                        days_from_civil(year, month, matched_day) * 86_400 + first_hms_secs,
+                    );
+                }
+                match next_set_bit(*months, month + 1) {
+                    Some(next_m) => month = next_m,
+                    None => {
+                        year += 1;
+                        month = first_month;
+                    }
+                }
             }
+            return None;
+        }
+        if (*months & (1u64 << month)) != 0 {
+            let month_start_days: i64 = start_days - i64::from(day - 1);
             let dim: u8 = days_in_month(year, month);
             let first_dow: u8 = weekday_from_days(month_start_days);
-            let valid_days: u64 = month_day_mask(
-                *days,
-                *weekdays,
-                *day_restricted,
-                *weekday_restricted,
-                first_dow,
-                dim,
-            );
+            let valid_days: u64 =
+                month_day_mask_weekday(*days, *weekdays, *day_restricted, first_dow, dim);
             if let Some(matched_day) = next_set_bit(valid_days, day) {
                 if matched_day == day {
+                    let hour: u8 = (sod / 3600) as u8;
+                    let rem: u32 = sod - (hour as u32) * 3600;
+                    let minute: u8 = (rem / 60) as u8;
+                    let second: u8 = (rem - (minute as u32) * 60) as u8;
                     if let Some((h, m, s)) =
                         next_hms_same_day(self, first_min, first_sec, hour, minute, second)
                     {
-                        let day_unix: i64 =
-                            (month_start_days + i64::from(matched_day - 1)) * 86_400;
                         return Some(
-                            day_unix + i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(s),
+                            start_days * 86_400
+                                + i64::from(h) * 3600
+                                + i64::from(m) * 60
+                                + i64::from(s),
                         );
                     }
-                    if let Some(next_day) = next_set_bit(valid_days, matched_day + 1) {
-                        let day_unix: i64 = (month_start_days + i64::from(next_day - 1)) * 86_400;
-                        return Some(day_unix + first_hms_secs);
+                    if let Some(next_day) = next_set_bit(valid_days, day + 1) {
+                        return Some(
+                            (start_days + i64::from(next_day - day)) * 86_400 + first_hms_secs,
+                        );
                     }
                 } else {
-                    let day_unix: i64 = (month_start_days + i64::from(matched_day - 1)) * 86_400;
-                    return Some(day_unix + first_hms_secs);
+                    return Some(
+                        (start_days + i64::from(matched_day - day)) * 86_400 + first_hms_secs,
+                    );
                 }
             }
-            month_start_days += i64::from(dim);
-            if month == 12 {
-                year += 1;
-                month = 1;
-            } else {
-                month += 1;
-            }
-            cached_year = year;
-            cached_month = month;
-            day = 1;
-            hour = first_hr;
-            minute = first_min;
-            second = first_sec;
         }
-        None
+        match next_set_bit(*months, month + 1) {
+            Some(next_m) => month = next_m,
+            None => {
+                year += 1;
+                month = first_month;
+            }
+        }
+        let next_month_start: i64 = days_from_civil(year, month, 1);
+        let dim: u8 = days_in_month(year, month);
+        let first_dow: u8 = weekday_from_days(next_month_start);
+        let valid_days: u64 =
+            month_day_mask_weekday(*days, *weekdays, *day_restricted, first_dow, dim);
+        let matched_day: u8 = valid_days.trailing_zeros() as u8;
+        Some((next_month_start + i64::from(matched_day - 1)) * 86_400 + first_hms_secs)
     }
 }
 

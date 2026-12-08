@@ -2,4 +2,4 @@ mod time;
 
 use system_time::*;
 
-use std::{str::FromStr, thread};
+use std::{str::FromStr, thread, time::Duration};

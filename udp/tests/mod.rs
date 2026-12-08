@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::{
     net::UdpSocket,
-    sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Notify, RwLock, RwLockWriteGuard},
     task::{JoinError, JoinHandle, yield_now},
     time::{sleep, timeout},
 };

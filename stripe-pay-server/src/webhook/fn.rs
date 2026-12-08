@@ -520,13 +520,14 @@ unsafe fn hmac_sha256_two_parts_regs_aarch64(
         let len2: usize = part2.len();
         let total_msg: usize = len1 + len2;
         let total_bits: u64 = ((64 + total_msg) as u64) * 8;
-        let mut buf: [u8; 64] = [0u8; 64];
+        let mut buf_uninit: MaybeUninit<[u8; 64]> = MaybeUninit::uninit();
+        let buf_ptr: *mut u8 = buf_uninit.as_mut_ptr().cast::<u8>();
         let tail_len: usize;
         if total_msg >= 64 {
             let take: usize = 64 - len1;
-            copy_short_le64(part1.as_ptr(), buf.as_mut_ptr(), len1);
-            copy_short_le64(part2.as_ptr(), buf.as_mut_ptr().add(len1), take);
-            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), kptr);
+            copy_short_le64(part1.as_ptr(), buf_ptr, len1);
+            copy_short_le64(part2.as_ptr(), buf_ptr.add(len1), take);
+            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf_ptr, kptr);
             let rest: &[u8] = &part2[take..];
             let (chunks, tail): (&[[u8; 64]], &[u8]) = rest.as_chunks::<64>();
             for chunk in chunks {
@@ -547,16 +548,25 @@ unsafe fn hmac_sha256_two_parts_regs_aarch64(
                 let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
                 return sha256_block_regs_aarch64(out_abcd, out_efgh, abcd, efgh, p0, pad3, kptr);
             }
-            buf = [0u8; 64];
-            copy_short_le64(tail.as_ptr(), buf.as_mut_ptr(), tail_len);
+            let zero_b: uint8x16_t = vdupq_n_u8(0);
+            vst1q_u8(buf_ptr, zero_b);
+            vst1q_u8(buf_ptr.add(16), zero_b);
+            vst1q_u8(buf_ptr.add(32), zero_b);
+            vst1q_u8(buf_ptr.add(48), zero_b);
+            copy_short_le64(tail.as_ptr(), buf_ptr, tail_len);
         } else {
-            copy_short_le64(part1.as_ptr(), buf.as_mut_ptr(), len1);
-            copy_short_le64(part2.as_ptr(), buf.as_mut_ptr().add(len1), len2);
+            let zero_b: uint8x16_t = vdupq_n_u8(0);
+            vst1q_u8(buf_ptr, zero_b);
+            vst1q_u8(buf_ptr.add(16), zero_b);
+            vst1q_u8(buf_ptr.add(32), zero_b);
+            vst1q_u8(buf_ptr.add(48), zero_b);
+            copy_short_le64(part1.as_ptr(), buf_ptr, len1);
+            copy_short_le64(part2.as_ptr(), buf_ptr.add(len1), len2);
             tail_len = total_msg;
         }
-        buf[tail_len] = 0x80;
+        *buf_ptr.add(tail_len) = 0x80;
         if tail_len >= 56 {
-            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), kptr);
+            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf_ptr, kptr);
             let zero: uint32x4_t = vdupq_n_u32(0);
             let p3: uint32x4_t = vsetq_lane_u32(
                 total_bits as u32,
@@ -565,8 +575,8 @@ unsafe fn hmac_sha256_two_parts_regs_aarch64(
             );
             (abcd, efgh) = sha256_block_regs_aarch64(abcd, efgh, zero, zero, zero, p3, kptr);
         } else {
-            buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
-            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), kptr);
+            write_unaligned(buf_ptr.add(56).cast::<u64>(), total_bits.to_be());
+            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf_ptr, kptr);
         }
         let out_abcd: uint32x4_t = vld1q_u32(outer.as_ptr());
         let out_efgh: uint32x4_t = vld1q_u32(outer.as_ptr().add(4));
@@ -867,7 +877,7 @@ fn constant_time_eq_64(left: &[u8; DIGEST_HEX_CHARS], right: &[u8; DIGEST_HEX_CH
     black_box(diff_word) == 0
 }
 
-/// Compares two equally-sized byte slices inline using 8-byte words without PLT `bcmp` calls.
+/// Compares two equally-sized byte slices inline using NEON / 8-byte words without PLT `bcmp` calls.
 ///
 /// # Arguments
 ///
@@ -879,18 +889,26 @@ fn constant_time_eq_64(left: &[u8; DIGEST_HEX_CHARS], right: &[u8; DIGEST_HEX_CH
 /// - `bool` - `true` iff all bytes match.
 #[inline(always)]
 pub(crate) fn bytes_eq_inline(left: &[u8], right: &[u8]) -> bool {
-    let (l_chunks, l_rem): (&[[u8; 8]], &[u8]) = left.as_chunks::<8>();
-    let (r_chunks, r_rem): (&[[u8; 8]], &[u8]) = right.as_chunks::<8>();
-    let mut i: usize = 0;
-    while i < l_chunks.len() {
-        if u64::from_ne_bytes(l_chunks[i]) != u64::from_ne_bytes(r_chunks[i]) {
-            return false;
+    let len: usize = left.len();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if len >= 16 {
+        let lp: *const u8 = left.as_ptr();
+        let rp: *const u8 = right.as_ptr();
+        // SAFETY: `len >= 16` guarantees all 16-byte loads within `0..len` are in bounds.
+        unsafe {
+            let mut acc: uint8x16_t =
+                veorq_u8(vld1q_u8(lp.add(len - 16)), vld1q_u8(rp.add(len - 16)));
+            let mut off: usize = 0;
+            while off + 16 < len {
+                acc = vorrq_u8(acc, veorq_u8(vld1q_u8(lp.add(off)), vld1q_u8(rp.add(off))));
+                off += 16;
+            }
+            return vmaxvq_u8(acc) == 0;
         }
-        i += 1;
     }
     let mut j: usize = 0;
-    while j < l_rem.len() {
-        if l_rem[j] != r_rem[j] {
+    while j < len {
+        if left[j] != right[j] {
             return false;
         }
         j += 1;
@@ -914,11 +932,12 @@ pub(crate) fn find_comma(bytes: &[u8], mut idx: usize) -> usize {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         if len - idx >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
             // SAFETY: Loop guard `idx + 16 <= len` ensures every 16-byte load is in bounds.
             unsafe {
                 let comma_v: uint8x16_t = vdupq_n_u8(TIMESTAMP_SEPARATOR_BYTE);
                 while idx + 16 <= len {
-                    let chunk: uint8x16_t = vld1q_u8(bytes.as_ptr().add(idx));
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                     if vmaxvq_u8(vceqq_u8(chunk, comma_v)) != 0 {
                         while bytes[idx] != TIMESTAMP_SEPARATOR_BYTE {
                             idx += 1;
@@ -934,6 +953,31 @@ pub(crate) fn find_comma(bytes: &[u8], mut idx: usize) -> usize {
         idx += 1;
     }
     idx
+}
+
+/// Parses 8 contiguous ASCII decimal digits at `ptr` using SWAR arithmetic.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 8 readable bytes.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Parsed 8-digit value (`0..=99_999_999`), or `None` if any byte is not `'0'..='9'`.
+#[inline(always)]
+pub(crate) unsafe fn parse_8_digits_swar(ptr: *const u8) -> Option<u64> {
+    // SAFETY: Caller guarantees at least 8 readable bytes at `ptr`.
+    let raw: u64 = u64::from_le(unsafe { read_unaligned(ptr.cast::<u64>()) });
+    let sub: u64 = raw.wrapping_sub(0x3030_3030_3030_3030);
+    let hi: u64 = raw.wrapping_add(0x4646_4646_4646_4646);
+    if ((sub | hi) & 0x8080_8080_8080_8080) != 0 {
+        return None;
+    }
+    let t1: u64 =
+        (sub & 0x00FF_00FF_00FF_00FF).wrapping_mul(10) + ((sub >> 8) & 0x00FF_00FF_00FF_00FF);
+    let t2: u64 =
+        (t1 & 0x0000_FFFF_0000_FFFF).wrapping_mul(100) + ((t1 >> 16) & 0x0000_FFFF_0000_FFFF);
+    Some((t2 & 0xFFFF_FFFF).wrapping_mul(10_000) + (t2 >> 32))
 }
 
 /// Parses a signed base-10 `i64` from ASCII bytes without generic parser overhead.

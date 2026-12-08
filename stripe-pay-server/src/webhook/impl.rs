@@ -409,6 +409,13 @@ impl WebhookEvent {
                 let mut cur: usize = val_start;
                 let mut acc: u64 = 0;
                 let mut fast_ok: bool = true;
+                if cur + 8 <= len {
+                    // SAFETY: `cur + 8 <= len` guarantees 8 readable bytes at `bytes.as_ptr().add(cur)`.
+                    if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(cur)) } {
+                        acc = chunk8;
+                        cur += 8;
+                    }
+                }
                 while cur < len {
                     let b: u8 = bytes[cur];
                     if b == TIMESTAMP_SEPARATOR_BYTE {

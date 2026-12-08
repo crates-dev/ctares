@@ -8,6 +8,7 @@ thread_local! {
             charset: [0u8; CHARSET_LEN],
             encode_lut: [0u32; DECODE_LUT_LEN],
             decode_lut: [INVALID_DECODE_VAL; DECODE_LUT_LEN],
+            simd_decode_lut: [0u8; 128],
         })
     };
 

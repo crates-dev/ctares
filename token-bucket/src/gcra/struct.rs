@@ -14,6 +14,7 @@ pub struct GcraConfig {
 }
 
 /// Lock-free single-`AtomicU64` GCRA state cell usable standalone or inside sharded maps.
+#[repr(align(128))]
 #[derive(Debug)]
 pub struct GcraCell {
     /// Theoretical Arrival Time (TAT) in monotonic nanoseconds.

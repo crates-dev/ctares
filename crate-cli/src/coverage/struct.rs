@@ -209,6 +209,8 @@ pub(crate) struct LlvmFunctionEntry {
 
 /// Merged per-file coverage accumulators across all LLVM export entries and instantiations.
 pub(crate) struct MergedFileAccum {
+    /// Workspace-relative POSIX source path.
+    pub(crate) rel_name: String,
     /// Canonical filesystem path of the tracked source file.
     pub(crate) resolved_file: PathBuf,
     /// Maximum execution count observed for each executable 1-based line number.

@@ -146,4 +146,105 @@ async fn test_async_success_pre_future_panic_and_catch_unwind_paths() {
         assert!(poll_res.is_pending());
     }
     assert!(dropped_flag.load(Ordering::SeqCst));
+    for should_panic in [false, true] {
+        let catch_res: Result<(), JoinError> = async_recoverable_spawn_catch(
+            move || async move {
+                if should_panic {
+                    panic!("toggle async catch");
+                }
+            },
+            |_err: Arc<String>| async move {},
+        )
+        .await;
+        assert_eq!(catch_res.is_err(), should_panic);
+        let finally_res: Result<(), JoinError> = async_recoverable_spawn_catch_finally(
+            move || async move {
+                if should_panic {
+                    panic!("toggle async finally");
+                }
+            },
+            |_err: Arc<String>| async move {},
+            || async move {},
+        )
+        .await;
+        assert_eq!(finally_res.is_err(), should_panic);
+    }
+    struct MultiModeFuture {
+        mode: u8,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Future for MultiModeFuture {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            match self.mode {
+                0 | 1 => Poll::Ready(()),
+                2 => panic!("multi-mode poll panic"),
+                _ => Poll::Pending,
+            }
+        }
+    }
+    impl Drop for MultiModeFuture {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+            if self.mode == 1 {
+                panic!("multi-mode drop panic");
+            }
+        }
+    }
+    let multi_dropped: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    for mode in 0u8..4u8 {
+        let drop_ref: Arc<AtomicBool> = Arc::clone(&multi_dropped);
+        let fut_res: Result<(), JoinError> = if mode == 3 {
+            let mut boxed: Pin<Box<dyn Future<Output = Result<(), JoinError>>>> =
+                Box::pin(async_run_function(move || MultiModeFuture {
+                    mode,
+                    dropped: drop_ref,
+                }));
+            assert!(boxed.as_mut().poll(&mut cx).is_pending());
+            Ok(())
+        } else {
+            async_run_function(move || {
+                if mode == 4 {
+                    panic!("unreachable pre panic");
+                }
+                MultiModeFuture {
+                    mode,
+                    dropped: drop_ref,
+                }
+            })
+            .await
+        };
+        assert_eq!(fut_res.is_err(), mode == 1 || mode == 2);
+    }
+    for mode in 0u8..3u8 {
+        let drop_ref: Arc<AtomicBool> = Arc::clone(&multi_dropped);
+        let err_res: Result<(), JoinError> = async_run_error_handle_function(
+            move |_err: Arc<String>| {
+                if mode == 1 {
+                    panic!("multi-mode err pre panic");
+                }
+                MultiModeFuture {
+                    mode: if mode == 2 { 2 } else { 0 },
+                    dropped: drop_ref,
+                }
+            },
+            Arc::new(String::from("err")),
+        )
+        .await;
+        assert_eq!(err_res.is_err(), mode > 0);
+    }
+    for mode in 0u8..3u8 {
+        let drop_ref: Arc<AtomicBool> = Arc::clone(&multi_dropped);
+        let run_res: Result<(), JoinError> = async_run_function(move || {
+            if mode == 1 {
+                panic!("multi-mode run pre panic");
+            }
+            MultiModeFuture {
+                mode: if mode == 2 { 2 } else { 0 },
+                dropped: drop_ref,
+            }
+        })
+        .await;
+        assert_eq!(run_res.is_err(), mode > 0);
+    }
 }

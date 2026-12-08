@@ -230,3 +230,96 @@ fn test_glob_set_all_branches_and_overflow_64() {
     assert!(!many_set.is_match("z_unmatched"));
     assert!(!many_set.is_match(""));
 }
+
+#[test]
+fn test_glob_specialized_wild_segments_and_swar_paths() {
+    let p_dstar_mid: GlobPattern = GlobPattern::compile("**/src/**/*.{rs,toml,md}").unwrap();
+    assert!(p_dstar_mid.is_match("workspace/crate/src/deep/nested/mod.rs"));
+    assert!(p_dstar_mid.is_match("a/src/d/b.rs"));
+    assert!(!p_dstar_mid.is_match("a/srx/src_nope/b.rs"));
+    assert!(!p_dstar_mid.is_match("workspace/crate/src/mod.rs"));
+    assert!(!p_dstar_mid.is_match("workspace/crate/lib/deep/mod.rs"));
+    assert!(!p_dstar_mid.is_match("workspace/crate/src/deep/mod.txt"));
+    assert!(!p_dstar_mid.is_match("short.rs"));
+    assert!(!p_dstar_mid.is_match("a/b/c.rs"));
+    assert!(!p_dstar_mid.is_match("a/s/b/c.rs"));
+    assert!(!p_dstar_mid.is_match("a/src/b/mod.rs_no"));
+    let p_dstar_mid_short: GlobPattern = GlobPattern::compile("**/ab/**/*.1").unwrap();
+    assert!(p_dstar_mid_short.is_match("x/ab/y/z.1"));
+    assert!(!p_dstar_mid_short.is_match("x/ac/y.1"));
+    assert!(!p_dstar_mid_short.is_match("x/abx/y.1"));
+    assert!(!p_dstar_mid_short.is_match("x/ab/y.2"));
+    assert!(!p_dstar_mid_short.is_match("x/ab/y.é"));
+    assert!(!p_dstar_mid_short.is_match(""));
+    let p_non_ascii_end: GlobPattern = GlobPattern::compile("*é").unwrap();
+    assert!(p_non_ascii_end.is_match("abé"));
+    let p_same_last_star: GlobPattern = GlobPattern::compile("ab*cd").unwrap();
+    assert!(!p_same_last_star.is_match("abd"));
+    assert!(!p_same_last_star.is_match("abxd"));
+    let p_same_last_dstar: GlobPattern = GlobPattern::compile("ab**cd").unwrap();
+    assert!(!p_same_last_dstar.is_match("abd"));
+    let p_pre_dstar_slash_star: GlobPattern = GlobPattern::compile("/static/**/*.js").unwrap();
+    assert!(p_pre_dstar_slash_star.is_match("/static/assets/js/bundle.min.js"));
+    assert!(p_pre_dstar_slash_star.is_match("/static//a.js"));
+    assert!(!p_pre_dstar_slash_star.is_match("/static/a.js"));
+    assert!(!p_pre_dstar_slash_star.is_match("/static/abcdefghijkl.js"));
+    assert!(!p_pre_dstar_slash_star.is_match("/static/.js"));
+    assert!(!p_pre_dstar_slash_star.is_match("/other/a/b.js"));
+    assert!(!p_pre_dstar_slash_star.is_match("/static/a/b.cs"));
+    assert!(!p_pre_dstar_slash_star.is_match("/st.js"));
+    let p_star_mid_star: GlobPattern = GlobPattern::compile("a*xy/z*cd").unwrap();
+    assert!(p_star_mid_star.is_match("a12xy/z34cd"));
+    assert!(!p_star_mid_star.is_match("a/cd"));
+    assert!(!p_star_mid_star.is_match("a1234567890cd"));
+    assert!(!p_star_mid_star.is_match("ax/z34cd"));
+    assert!(!p_star_mid_star.is_match("a12xy/cd"));
+    assert!(!p_star_mid_star.is_match("a12xz/z34cd"));
+    assert!(!p_star_mid_star.is_match("a12xy/z3/4cd"));
+    assert!(!p_star_mid_star.is_match("x12xy/z34cd"));
+    assert!(!p_star_mid_star.is_match("a12xy/z34xd"));
+    let p_tok_same_last: GlobPattern = GlobPattern::compile("pre?mid*end").unwrap();
+    assert!(!p_tok_same_last.is_match("preXmidYxxd"));
+    let p_star_no_slash: GlobPattern = GlobPattern::compile("a*mid*b").unwrap();
+    assert!(p_star_no_slash.is_match("a1mid2b"));
+    assert!(!p_star_no_slash.is_match("a1/mid2b"));
+    let p_trail_dstar: GlobPattern = GlobPattern::compile("?a**").unwrap();
+    assert!(p_trail_dstar.is_match("xa/b/c"));
+    assert!(!p_trail_dstar.is_match("xb/c"));
+    let p_near_miss_1: GlobPattern = GlobPattern::compile("pre**x*suf").unwrap();
+    assert!(!p_near_miss_1.is_match("pre/a/xb/suf"));
+    assert!(p_near_miss_1.is_match("pre/a/xbsuf"));
+    let p_near_miss_2: GlobPattern = GlobPattern::compile("pre**/a**/*suf").unwrap();
+    assert!(p_near_miss_2.is_match("pre/a/b/csuf"));
+    let p_near_miss_3: GlobPattern = GlobPattern::compile("**/a?b/**/*suf").unwrap();
+    assert!(p_near_miss_3.is_match("x/axb/y/zsuf"));
+    let p_near_miss_4: GlobPattern = GlobPattern::compile("a*x?y*b").unwrap();
+    assert!(p_near_miss_4.is_match("a1x_y2b"));
+    let p_near_miss_5: GlobPattern = GlobPattern::compile("**/a**/b*suf").unwrap();
+    assert!(p_near_miss_5.is_match("x/a/y/b1suf"));
+    let p_near_miss_6: GlobPattern = GlobPattern::compile("**/a*/*suf").unwrap();
+    assert!(p_near_miss_6.is_match("x/a1/2suf"));
+    let p_near_miss_7: GlobPattern = GlobPattern::compile("**/a**/?suf").unwrap();
+    assert!(p_near_miss_7.is_match("x/a/y/zsuf"));
+    let p_near_miss_8: GlobPattern = GlobPattern::compile("pre**/?suf").unwrap();
+    assert!(p_near_miss_8.is_match("pre/a/xsuf"));
+    let p_near_miss_9: GlobPattern = GlobPattern::compile("**/a**/*s/t").unwrap();
+    assert!(p_near_miss_9.is_match("x/a/y/zs/t"));
+    let p_near_miss_10: GlobPattern = GlobPattern::compile("?a**/*suf").unwrap();
+    assert!(p_near_miss_10.is_match("xa/b/csuf"));
+    let p_near_miss_11: GlobPattern = GlobPattern::compile("**/a**b*suf").unwrap();
+    assert!(p_near_miss_11.is_match("x/a/y/bzsuf"));
+    let p_near_miss_12: GlobPattern = GlobPattern::compile("*a?b").unwrap();
+    assert!(p_near_miss_12.is_match("1axb"));
+    let set: GlobSet = GlobSet::compile([
+        "/api/v*/users/*/profile",
+        "/static/**/*.{js,css,png,svg}",
+        "**/src/**/*.{rs,toml}",
+        "/healthz",
+    ])
+    .unwrap();
+    assert!(set.is_match("/api/v2/users/9912/profile"));
+    assert!(set.is_match("/static/assets/js/bundle.min.js"));
+    assert!(set.is_match("workspace/crate/src/deep/mod.rs"));
+    assert!(set.is_match("/healthz"));
+    assert!(!set.is_match("/other/nope.txt"));
+}

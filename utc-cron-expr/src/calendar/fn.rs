@@ -49,6 +49,13 @@ pub const fn days_in_month(year: i32, month: u8) -> u8 {
 /// - `i64` - Signed days since `1970-01-01`.
 #[inline(always)]
 pub const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    if year >= 1970 && year <= 2099 && month.wrapping_sub(1) < 12 {
+        let y: u32 = (year - 1970) as u32;
+        let leaps: u32 = (y + 1) >> 2;
+        let leap_cur: u32 = if month > 2 && (year & 3) == 0 { 1 } else { 0 };
+        let base: u32 = y * 365 + leaps + (DAYS_BEFORE_MONTH_COMMON[month as usize] as u32);
+        return (base + leap_cur + (day as u32) - 1) as i64;
+    }
     let y: i64 = (year as i64) - if month <= 2 { 1 } else { 0 };
     let era: i64 = if y >= 0 { y } else { y - 399 } / 400;
     let yoe: u32 = (y - era * 400) as u32;
@@ -73,6 +80,22 @@ pub const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
 /// - `(i32, u8, u8)` - `(year, month, day)`.
 #[inline(always)]
 pub const fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    if days >= 0 && days <= FAST_MAX_DAYS_2099 {
+        let d68: u32 = (days as u32) + 671;
+        let quad: u32 = d68 / 1461;
+        let rem4: u32 = d68 - quad * 1461;
+        let y_in_4: u32 = (rem4 - (rem4 == 1460) as u32) / 365;
+        let doy: u32 = rem4 - y_in_4 * 365;
+        let mp: u32 = (5 * doy + 2) / 153;
+        let d: u8 = (doy - (DAYS_BEFORE_MARCH_MONTH[mp as usize] as u32) + 1) as u8;
+        let m: u8 = if mp < 10 {
+            (mp + 3) as u8
+        } else {
+            (mp - 9) as u8
+        };
+        let year: i32 = (1968 + quad * 4 + y_in_4 + (mp >= 10) as u32) as i32;
+        return (year, m, d);
+    }
     let z: i64 = days + 719_468;
     let era: i64 = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe: u32 = (z - era * 146_097) as u32;
@@ -101,5 +124,10 @@ pub const fn civil_from_days(days: i64) -> (i32, u8, u8) {
 /// - `u8` - Weekday in `0..=6`.
 #[inline(always)]
 pub const fn weekday_from_days(days: i64) -> u8 {
-    ((days + 4).rem_euclid(7)) as u8
+    let shifted: i64 = days + 4;
+    if shifted >= 0 {
+        ((shifted as u64) % 7) as u8
+    } else {
+        shifted.rem_euclid(7) as u8
+    }
 }
