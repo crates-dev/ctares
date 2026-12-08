@@ -116,6 +116,42 @@ impl Context {
         self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Resets a uniquely owned `Context` for reuse on the next connection, closing its stream immediately.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if uniquely owned and reset, `false` if cloned elsewhere.
+    #[inline(always)]
+    pub(crate) fn reset_for_reuse(&mut self) -> bool {
+        let Self(arc_lock) = self;
+        if let Some(rw_lock) = Arc::get_mut(arc_lock) {
+            let inner: &mut ContextData = rw_lock.get_mut().unwrap_or_else(PoisonError::into_inner);
+            inner.aborted = false;
+            inner.closed = false;
+            inner.stream = None;
+            inner.response.clear();
+            if !inner.attributes.is_empty() {
+                inner.attributes.clear();
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Rebinds a reused `Context` to a new accepted stream and request payload without reallocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `ArcRwLockStream` - The accepted connection stream.
+    /// - `&[u8]` - Incoming request payload bytes.
+    #[inline(always)]
+    pub(crate) fn rebind_connection(&self, stream: ArcRwLockStream, request_bytes: &[u8]) {
+        let mut inner: sync::RwLockWriteGuard<'_, ContextData> = self.write_sync();
+        inner.stream = Some(stream);
+        inner.request.clear();
+        inner.request.extend_from_slice(request_bytes);
+    }
+
     /// Checks if the context has been marked as aborted.
     ///
     /// # Returns
@@ -507,20 +543,16 @@ impl Context {
         self
     }
 
-    /// Attempts to send data through the stream.
+    /// Attempts to send raw bytes through the stream without generic monomorphization duplication.
     ///
     /// # Arguments
     ///
-    /// - `D` - Data that can be converted to a byte slice.
+    /// - `&[u8]` - Byte slice to send.
     ///
     /// # Returns
     ///
     /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
-    pub async fn try_send<D>(&self, data: D) -> Result<(), ResponseError>
-    where
-        D: AsRef<[u8]>,
-    {
-        let bytes: &[u8] = data.as_ref();
+    async fn try_send_bytes(&self, bytes: &[u8]) -> Result<(), ResponseError> {
         let (stream, offset): (ArcRwLockStream, usize) = {
             let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             if ctx.aborted || ctx.closed {
@@ -538,7 +570,24 @@ impl Context {
                 None => (s.clone(), 0),
             }
         };
-        stream.try_send(&bytes[offset..]).await
+        stream.try_send_bytes(&bytes[offset..]).await
+    }
+
+    /// Attempts to send data through the stream.
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Data that can be converted to a byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - Ok(()) on success, or an error on failure.
+    #[inline(always)]
+    pub async fn try_send<D>(&self, data: D) -> Result<(), ResponseError>
+    where
+        D: AsRef<[u8]>,
+    {
+        self.try_send_bytes(data.as_ref()).await
     }
 
     /// Sends data through the stream.

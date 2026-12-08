@@ -127,8 +127,8 @@ impl<'a> Version<'a> {
 
     /// Parses a standard `major.minor.patch[-pre]` version in a single forward pass with zero drop glue.
     ///
-    /// Falls back to `parse_slow` for non-standard forms (`a.b`, `a`, `a.b.c.d`, `a.b.c-pre.1`,
-    /// leading `+`, 10-digit components, or invalid input) preserving exact `rsplit_once('.')` semantics.
+    /// Falls back to `parse_slow` for non-standard forms (`a.b`, `a`, `a.b.c.d`, leading `+`,
+    /// 10-digit components, or invalid input) preserving exact `rsplit_once('.')` semantics.
     ///
     /// # Arguments
     ///
@@ -143,6 +143,20 @@ impl<'a> Version<'a> {
         let len: usize = bytes.len();
         if len < 5 {
             return Self::parse_slow(version);
+        }
+        if len == 5 {
+            let b0: u8 = unsafe { *bytes.get_unchecked(0) }.wrapping_sub(ASCII_ZERO);
+            let b1: u8 = unsafe { *bytes.get_unchecked(1) };
+            let b2: u8 = unsafe { *bytes.get_unchecked(2) }.wrapping_sub(ASCII_ZERO);
+            let b3: u8 = unsafe { *bytes.get_unchecked(3) };
+            let b4: u8 = unsafe { *bytes.get_unchecked(4) }.wrapping_sub(ASCII_ZERO);
+            if (b1 == DOT_SEP) & (b3 == DOT_SEP) & (b0 <= 9) & (b2 <= 9) & (b4 <= 9) {
+                return Ok(Self {
+                    maj_min: Self::pack_maj_min(u32::from(b0), u32::from(b2)),
+                    patch: u32::from(b4),
+                    pre_release: None,
+                });
+            }
         }
         let d0: u8 = unsafe { *bytes.get_unchecked(0) }.wrapping_sub(ASCII_ZERO);
         if d0 > 9 {
@@ -216,12 +230,35 @@ impl<'a> Version<'a> {
             }
             if b == DASH_SEP {
                 let pre_start: usize = i + 1;
-                let mut j: usize = pre_start;
-                while j < len {
-                    if unsafe { *bytes.get_unchecked(j) } == DOT_SEP {
-                        return Self::parse_slow(version);
+                let mut last_dot: usize = 0;
+                let mut scan: usize = len;
+                while scan > pre_start {
+                    scan -= 1;
+                    if unsafe { *bytes.get_unchecked(scan) } == DOT_SEP {
+                        last_dot = scan;
+                        break;
                     }
-                    j += 1;
+                }
+                if last_dot != 0 {
+                    let tail_start: usize = last_dot + 1;
+                    let mut dash: usize = tail_start;
+                    while dash < len && unsafe { *bytes.get_unchecked(dash) } != DASH_SEP {
+                        dash += 1;
+                    }
+                    let tail_patch: u32 = Self::parse_component_tag(
+                        unsafe { version.get_unchecked(tail_start..dash) },
+                        ERR_TAG_PATCH,
+                    )?;
+                    let tail_pre: Option<&'a str> = if dash < len {
+                        Some(unsafe { version.get_unchecked(dash + 1..) })
+                    } else {
+                        None
+                    };
+                    return Ok(Self {
+                        maj_min: Self::pack_maj_min(major, minor),
+                        patch: tail_patch,
+                        pre_release: tail_pre,
+                    });
                 }
                 pre_release = Some(unsafe { version.get_unchecked(pre_start..) });
                 break;

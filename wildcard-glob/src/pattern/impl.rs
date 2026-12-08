@@ -41,12 +41,26 @@ impl GlobPattern {
     pub fn compile_with_mode(pattern: &str, path_aware: bool) -> Result<Self, GlobError> {
         let expanded: Vec<String> = expand_braces(pattern)?;
         let mut branches: Vec<CompiledBranch> = Vec::with_capacity(expanded.len());
+        let mut last_ascii_lo: u64 = 0;
+        let mut last_ascii_hi: u64 = 0;
         for raw in expanded {
-            branches.push(compile_branch(&raw, path_aware)?);
+            let branch: CompiledBranch = compile_branch(&raw, path_aware)?;
+            let (_, req_last): (Option<u8>, Option<u8>) = branch_anchor_bytes(&branch);
+            match req_last {
+                Some(b) if b < 64 => last_ascii_lo |= 1u64 << b,
+                Some(b) if b < 128 => last_ascii_hi |= 1u64 << (b - 64),
+                _ => {
+                    last_ascii_lo = u64::MAX;
+                    last_ascii_hi = u64::MAX;
+                }
+            }
+            branches.push(branch);
         }
         Ok(Self {
             source: pattern.to_owned(),
             path_aware,
+            last_ascii_lo,
+            last_ascii_hi,
             branches,
         })
     }
@@ -86,9 +100,24 @@ impl GlobPattern {
     pub fn is_match(&self, candidate: &str) -> bool {
         let Self {
             path_aware,
+            last_ascii_lo,
+            last_ascii_hi,
             branches,
             ..
         } = self;
+        let bytes: &[u8] = candidate.as_bytes();
+        if let Some(&last) = bytes.last()
+            && last < 128
+        {
+            let word: u64 = if last < 64 {
+                *last_ascii_lo
+            } else {
+                *last_ascii_hi
+            };
+            if ((word >> (last & 63)) & 1) == 0 {
+                return false;
+            }
+        }
         for branch in branches {
             if match_branch(branch, candidate, *path_aware) {
                 return true;

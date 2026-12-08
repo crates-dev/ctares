@@ -22,6 +22,8 @@ pub(crate) struct AsciiCharsetCache {
     pub(crate) encode_lut: [u32; DECODE_LUT_LEN],
     /// Precomputed 256-byte ASCII decode lookup table for `charset`.
     pub(crate) decode_lut: [u8; DECODE_LUT_LEN],
+    /// Precomputed 128-byte NEON ASCII decode lookup table (`idx | 0x80` for valid bytes, `0` otherwise).
+    pub(crate) simd_decode_lut: [u8; 128],
 }
 
 /// Cached Unicode charset encode prefixes and open-addressed decode table.

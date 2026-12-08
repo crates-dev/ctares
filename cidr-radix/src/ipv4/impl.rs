@@ -475,6 +475,53 @@ impl Ipv4Cidr {
         Some(val)
     }
 
+    /// Parses one IPv4 octet (`0..=255`) backwards ending at `*bwd`, preceded by `.` (`*bwd >= 4`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Full input ASCII bytes with at least 4 readable bytes before `*bwd`.
+    /// - `&mut usize` - Cursor initially at the byte following the octet; updated to the preceding `.` index.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u32>` - Parsed octet value in `0..=255`, or `None` on invalid syntax.
+    #[inline(always)]
+    fn parse_octet_back_unchecked(bytes: &[u8], bwd: &mut usize) -> Option<u32> {
+        let p: usize = *bwd;
+        let b1: u8 = unsafe { *bytes.get_unchecked(p - 1) };
+        let b2: u8 = unsafe { *bytes.get_unchecked(p - 2) };
+        let d_last: u8 = b1.wrapping_sub(ASCII_ZERO);
+        if b2 == ASCII_DOT {
+            if d_last > MAX_DECIMAL_DIGIT {
+                return None;
+            }
+            *bwd = p - 2;
+            return Some(u32::from(d_last));
+        }
+        let b3: u8 = unsafe { *bytes.get_unchecked(p - 3) };
+        let d_prev: u8 = b2.wrapping_sub(ASCII_ZERO);
+        if b3 == ASCII_DOT {
+            if d_prev.wrapping_sub(1) > 8 || d_last > MAX_DECIMAL_DIGIT {
+                return None;
+            }
+            *bwd = p - 3;
+            return Some(u32::from(d_prev) * DECIMAL_BASE + u32::from(d_last));
+        }
+        let b4: u8 = unsafe { *bytes.get_unchecked(p - 4) };
+        let d_hi: u8 = b3.wrapping_sub(ASCII_ZERO);
+        let bad_hi: bool = b4 != ASCII_DOT || d_hi.wrapping_sub(1) > 1;
+        let bad_lo: bool = d_prev > MAX_DECIMAL_DIGIT || d_last > MAX_DECIMAL_DIGIT;
+        if bad_hi || bad_lo {
+            return None;
+        }
+        let val: u32 = u32::from(d_hi) * 100 + u32::from(d_prev) * DECIMAL_BASE + u32::from(d_last);
+        if val > IPV4_MAX_OCTET {
+            return None;
+        }
+        *bwd = p - 4;
+        Some(val)
+    }
+
     /// Cold error classifier preserving exact error variants for malformed IPv4 CIDR inputs.
     ///
     /// # Arguments
@@ -543,57 +590,49 @@ impl Ipv4Cidr {
         if !(9..=18).contains(&len) {
             return Err(Self::classify_parse_error(bytes));
         }
-        let mut cur: usize = 0;
-        let Some(o0) = Self::parse_octet_delim_unchecked(bytes, &mut cur, ASCII_DOT) else {
+        let mut fwd: usize = 0;
+        let Some(o0) = Self::parse_octet_delim_unchecked(bytes, &mut fwd, ASCII_DOT) else {
             return Err(Self::classify_parse_error(bytes));
         };
-        let Some(o1) = Self::parse_octet_delim_unchecked(bytes, &mut cur, ASCII_DOT) else {
-            return Err(Self::classify_parse_error(bytes));
-        };
-        if cur + 4 > len {
-            return Err(Self::classify_parse_error(bytes));
-        }
-        let Some(o2) = Self::parse_octet_delim_unchecked(bytes, &mut cur, ASCII_DOT) else {
-            return Err(Self::classify_parse_error(bytes));
-        };
-        let o3: u32 = if cur + 4 <= len {
-            let Some(val) = Self::parse_octet_delim_unchecked(bytes, &mut cur, ASCII_SLASH) else {
+        let (mut bwd, prefix_len): (usize, u8) =
+            if unsafe { *bytes.get_unchecked(len - 3) } == ASCII_SLASH {
+                let d0: u8 = unsafe { *bytes.get_unchecked(len - 2) }.wrapping_sub(ASCII_ZERO);
+                let d1: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(ASCII_ZERO);
+                if d0.wrapping_sub(1) > 2 || d1 > MAX_DECIMAL_DIGIT {
+                    return Err(Self::classify_parse_error(bytes));
+                }
+                let p: u8 = d0 * 10 + d1;
+                if p > IPV4_MAX_PREFIX_LEN {
+                    return Err(Self::classify_parse_error(bytes));
+                }
+                (len - 3, p)
+            } else if unsafe { *bytes.get_unchecked(len - 2) } == ASCII_SLASH {
+                let p: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(ASCII_ZERO);
+                if p > MAX_DECIMAL_DIGIT {
+                    return Err(Self::classify_parse_error(bytes));
+                }
+                (len - 2, p)
+            } else {
                 return Err(Self::classify_parse_error(bytes));
             };
-            val
-        } else if cur + 3 == len {
-            let b0: u8 = unsafe { *bytes.get_unchecked(cur) };
-            let b1: u8 = unsafe { *bytes.get_unchecked(cur + 1) };
-            let d0: u8 = b0.wrapping_sub(ASCII_ZERO);
-            if b1 != ASCII_SLASH || d0 > MAX_DECIMAL_DIGIT {
-                return Err(Self::classify_parse_error(bytes));
-            }
-            cur += 2;
-            u32::from(d0)
-        } else {
+        if bwd < 7 {
+            return Err(Self::classify_parse_error(bytes));
+        }
+        let Some(o1) = Self::parse_octet_delim_unchecked(bytes, &mut fwd, ASCII_DOT) else {
             return Err(Self::classify_parse_error(bytes));
         };
-        let rem: usize = len.wrapping_sub(cur);
-        let prefix_len: u8 = if rem == 2 {
-            let d0: u8 = unsafe { *bytes.get_unchecked(cur) }.wrapping_sub(ASCII_ZERO);
-            let d1: u8 = unsafe { *bytes.get_unchecked(cur + 1) }.wrapping_sub(ASCII_ZERO);
-            if d0.wrapping_sub(1) > 2 || d1 > MAX_DECIMAL_DIGIT {
-                return Err(Self::classify_parse_error(bytes));
-            }
-            let p: u8 = d0 * 10 + d1;
-            if p > IPV4_MAX_PREFIX_LEN {
-                return Err(Self::classify_parse_error(bytes));
-            }
-            p
-        } else if rem == 1 {
-            let p: u8 = unsafe { *bytes.get_unchecked(cur) }.wrapping_sub(ASCII_ZERO);
-            if p > MAX_DECIMAL_DIGIT {
-                return Err(Self::classify_parse_error(bytes));
-            }
-            p
-        } else {
+        let Some(o3) = Self::parse_octet_back_unchecked(bytes, &mut bwd) else {
             return Err(Self::classify_parse_error(bytes));
         };
+        if bwd < 5 {
+            return Err(Self::classify_parse_error(bytes));
+        }
+        let Some(o2) = Self::parse_octet_back_unchecked(bytes, &mut bwd) else {
+            return Err(Self::classify_parse_error(bytes));
+        };
+        if fwd != bwd + 1 {
+            return Err(Self::classify_parse_error(bytes));
+        }
         let ip: u32 = (o0 << 24) | (o1 << 16) | (o2 << 8) | o3;
         let mask: u32 = Self::prefix_to_mask(prefix_len);
         let network: u32 = ip & mask;

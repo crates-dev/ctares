@@ -11,19 +11,19 @@ pub use {thread_pool::*, worker::*};
 
 use std::{
     any::Any,
-    cell::OnceCell,
-    collections::VecDeque,
+    cell::{Cell, OnceCell, UnsafeCell},
     fmt::{self, Debug, Formatter},
     future::Future,
     hint::spin_loop,
-    mem,
+    mem::{self, MaybeUninit, align_of, size_of},
     panic::{AssertUnwindSafe, catch_unwind},
+    ptr,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, RecvError, SendError},
     },
-    thread::spawn,
+    thread::{self, Thread, spawn},
 };
 
 use {

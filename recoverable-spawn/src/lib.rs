@@ -14,7 +14,7 @@ use std::{
     any::Any,
     borrow::Cow,
     future::Future,
-    mem::{self, ManuallyDrop},
+    mem::ManuallyDrop,
     panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind, resume_unwind, set_hook},
     pin::Pin,
     sync::{

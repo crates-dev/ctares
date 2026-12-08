@@ -170,6 +170,7 @@ fn test_keyed_all_policies_hasher_lengths_collisions_and_eviction() {
     assert_eq!(tb_lim.evict_idle_at_ns(5_000), 1);
     let col_lim: KeyedRateLimiter<CollidingKey> =
         KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 128).unwrap();
+    assert!(!col_lim.remove(&CollidingKey(0)));
     assert!(col_lim.check_at_ns(&CollidingKey(1), 0).is_allowed());
     assert!(col_lim.check_at_ns(&CollidingKey(2), 500).is_allowed());
     assert_eq!(col_lim.peek_at_ns(&CollidingKey(2), 500).get_remaining(), 2);
@@ -241,6 +242,14 @@ fn test_keyed_all_policies_hasher_lengths_collisions_and_eviction() {
     }
     for k in (0..7_000u64).rev() {
         assert!(h2_lim.remove(&k));
+    }
+    let col_h2_lim: KeyedRateLimiter<CollidingKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 65_536).unwrap();
+    for k in 10_000..14_000u32 {
+        let _: RateLimitDecision = col_h2_lim.check_at_ns(&CollidingKey(k), 0);
+    }
+    for k in 14_000..20_000u32 {
+        assert!(!col_h2_lim.remove(&CollidingKey(k)));
     }
 }
 

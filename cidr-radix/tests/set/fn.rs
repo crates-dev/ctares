@@ -404,4 +404,54 @@ fn test_cidr_set_fast_v6_slices_and_builders() {
     assert!(!gen_v6_set.contains_v6_cidr(
         Ipv6Cidr::new(Ipv6Addr::new(0x2600, 0, 0, 0, 0, 0, 0, 200), 128).unwrap()
     ));
+    let empty_strs: &[&str] = &[];
+    let v4_strs: &[&str] = &["10.0.0.0/24", "10.0.1.0/24"];
+    let v6_strs: &[&str] = &["2001:db8::/64", "2001:db8:1::/64"];
+    assert!(IpCidrSet::parse_list(empty_strs).unwrap().is_empty());
+    assert_eq!(IpCidrSet::parse_list(v4_strs).unwrap().v4_range_count(), 1);
+    assert_eq!(IpCidrSet::parse_list(v6_strs).unwrap().v6_range_count(), 2);
+    assert!(IpCidrSet::parse_list(&["bad"][..]).is_err());
+    assert!(IpCidrSet::parse_list(&["10.0.0.0/24", "bad"][..]).is_err());
+    assert!(
+        IpCidrSet::parse_list_or_hosts(empty_strs)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        IpCidrSet::parse_list_or_hosts(v4_strs)
+            .unwrap()
+            .v4_range_count(),
+        1
+    );
+    assert_eq!(
+        IpCidrSet::parse_list_or_hosts(v6_strs)
+            .unwrap()
+            .v6_range_count(),
+        2
+    );
+    assert!(IpCidrSet::parse_list_or_hosts(&["bad"][..]).is_err());
+    assert!(IpCidrSet::parse_list_or_hosts(&["10.0.0.1", "bad"][..]).is_err());
+    let empty_vec: Vec<IpCidr> = Vec::new();
+    let v4_vec: Vec<IpCidr> = vec![
+        IpCidr::parse("10.0.0.0/24").unwrap(),
+        IpCidr::parse("10.0.1.0/24").unwrap(),
+    ];
+    let v6_vec: Vec<IpCidr> = vec![
+        IpCidr::parse("2001:db8::/64").unwrap(),
+        IpCidr::parse("2001:db8:1::/64").unwrap(),
+    ];
+    let mut mixed_vec: Vec<IpCidr> = Vec::with_capacity(600);
+    for m_idx in 0..600u16 {
+        mixed_vec.push(IpCidr::V6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0xdb8, m_idx, 0, 0, 0, 0, 0), 48).unwrap(),
+        ));
+    }
+    let collected_empty: IpCidrSet = empty_vec.into_iter().collect();
+    assert!(collected_empty.is_empty());
+    let collected_v4: IpCidrSet = v4_vec.into_iter().collect();
+    assert_eq!(collected_v4.v4_range_count(), 1);
+    let collected_v6: IpCidrSet = v6_vec.into_iter().collect();
+    assert_eq!(collected_v6.v6_range_count(), 2);
+    let collected_mixed: IpCidrSet = mixed_vec.into_iter().collect();
+    assert_eq!(collected_mixed.v6_range_count(), 1);
 }

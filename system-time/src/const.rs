@@ -79,26 +79,32 @@ pub(crate) const CLOCK_RESYNC_NS: u64 = 1_000_000;
 /// Maximum year formatted into fixed-width 4-digit buffers.
 pub(crate) const MAX_FOUR_DIGIT_YEAR: u64 = 9_999;
 
-/// Days offset between 0000-03-01 and 1970-01-01 in Hinnant's civil calendar algorithm.
+/// Days offset between 0000-03-01 and 1970-01-01 in civil calendar arithmetic.
 pub(crate) const HINNANT_EPOCH_OFFSET: u64 = 719_468;
 
 /// Days in a 400-year Gregorian calendar era.
 pub(crate) const DAYS_PER_ERA: u64 = 146_097;
 
-/// Days in a 400-year Gregorian calendar era minus one.
-pub(crate) const DAYS_PER_ERA_MINUS_1: u32 = 146_096;
+/// Days in a 400-year Gregorian calendar era as `u32`.
+pub(crate) const DAYS_PER_ERA_U32: u32 = 146_097;
 
 /// Days in a 4-year cycle including one leap day.
-pub(crate) const DAYS_PER_4_YEARS: u32 = 1_460;
+pub(crate) const DAYS_PER_4_YEARS_PLUS_1: u32 = 1_461;
 
-/// Days in a 100-year cycle excluding the century leap day.
-pub(crate) const DAYS_PER_100_YEARS: u32 = 36_524;
+/// Fixed-point multiplier for dividing by `1461` in Neri-Schneider civil calendar arithmetic.
+pub(crate) const EAF_YEAR_OF_CENTURY_MUL: u64 = 2_939_745;
 
-/// Days in a standard non-leap year.
-pub(crate) const DAYS_PER_YEAR: u32 = 365;
+/// Multiplier converting day-of-year to shifted month index in Neri-Schneider arithmetic.
+pub(crate) const EAF_MONTH_MUL: u32 = 2_141;
+
+/// Additive bias converting day-of-year to shifted month index in Neri-Schneider arithmetic.
+pub(crate) const EAF_MONTH_BIAS: u32 = 197_913;
 
 /// Years in one Gregorian calendar era.
 pub(crate) const YEARS_PER_ERA: u64 = 400;
+
+/// Years in one Gregorian century.
+pub(crate) const YEARS_PER_CENTURY: u64 = 100;
 
 /// Byte length of all supported POSIX UTF-8 locale strings.
 pub(crate) const LOCALE_BYTE_LEN: usize = 11;

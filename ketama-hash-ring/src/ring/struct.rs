@@ -1,12 +1,10 @@
-/// One physical node entry stored in a [`ConsistentHashRing`].
+/// Metadata for one physical node stored separately from hot payloads in [`ConsistentHashRing`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RingNode<N> {
+pub(crate) struct RingNodeMeta {
     /// Unique stable identifier used to hash virtual replicas.
     pub(crate) id: String,
     /// Relative weight (`>= 1`) scaling virtual node count.
     pub(crate) weight: usize,
-    /// User-supplied node value.
-    pub(crate) value: N,
 }
 
 /// Weighted Ketama virtual-node consistent hash ring with L1 radix-indexed lookup.
@@ -14,12 +12,14 @@ pub(crate) struct RingNode<N> {
 pub struct ConsistentHashRing<N> {
     /// Virtual nodes per unit of weight.
     pub(crate) virtual_nodes: usize,
-    /// Physical nodes indexed by compact `u32`.
-    pub(crate) nodes: Vec<RingNode<N>>,
+    /// Cold physical node metadata (`id`, `weight`) parallel to `values`.
+    pub(crate) node_meta: Vec<RingNodeMeta>,
+    /// Hot contiguous physical node payloads indexed by compact `u32`.
+    pub(crate) values: Vec<N>,
     /// Sorted contiguous virtual-node hash points.
     pub(crate) ring_hashes: Vec<u64>,
     /// Parallel compact `u32` physical node index for each virtual point.
     pub(crate) ring_nodes: Vec<u32>,
-    /// 1025-entry prefix offset table narrowing searches by `target >> 54` to O(1) scan.
+    /// 4097-entry prefix offset table narrowing searches by `target >> 52` to O(1) scan.
     pub(crate) radix_offsets: Vec<u32>,
 }

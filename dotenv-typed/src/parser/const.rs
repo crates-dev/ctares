@@ -10,11 +10,35 @@ pub(crate) const ERR_INVALID_KEY: &str = "invalid environment variable key";
 /// Syntax error detail for unterminated single or double quotes.
 pub(crate) const ERR_UNCLOSED_QUOTE: &str = "unclosed quoted value";
 
-/// FNV-1a 64-bit offset basis for fast key hashing.
-pub(crate) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// WyHash 64-bit mixing secret 0.
+pub(crate) const WYHASH_S0: u64 = 0xa076_1d64_78bd_642f;
 
-/// FNV-1a 64-bit prime multiplier for fast key hashing.
-pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// WyHash 64-bit mixing secret 1.
+pub(crate) const WYHASH_S1: u64 = 0xe703_7ed1_a0b4_28db;
+
+/// WyHash 64-bit mixing secret 2.
+pub(crate) const WYHASH_S2: u64 = 0x8ebc_6af0_9c88_c6e3;
+
+/// SWAR broadcast mask for ASCII newline (`\n`).
+pub(crate) const SWAR_LF: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+
+/// SWAR broadcast mask for ASCII hash (`#`).
+pub(crate) const SWAR_HASH: u64 = 0x2323_2323_2323_2323;
+
+/// SWAR broadcast mask for ASCII dollar (`$`).
+pub(crate) const SWAR_DOLLAR: u64 = 0x2424_2424_2424_2424;
+
+/// SWAR broadcast mask for ASCII double quote (`"`).
+pub(crate) const SWAR_DQUOTE: u64 = 0x2222_2222_2222_2222;
+
+/// SWAR broadcast mask for ASCII backslash (`\`).
+pub(crate) const SWAR_BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+/// SWAR low-bit broadcast mask (`0x01` per byte).
+pub(crate) const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit broadcast mask (`0x80` per byte).
+pub(crate) const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 
 /// ASCII newline byte.
 pub(crate) const BYTE_LF: u8 = b'\n';

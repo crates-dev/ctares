@@ -73,16 +73,19 @@ pub fn hash_bytes_seeded(bytes: &[u8], seed: u64) -> u64 {
             (0, 0)
         }
     } else if len <= 32 {
-        unsafe {
-            state = wymix(
-                read_u64_le(ptr) ^ WYHASH_S1,
-                read_u64_le(ptr.add(8)) ^ state,
-            );
+        let (p0, p1): (u64, u64) = unsafe {
             (
-                read_u64_le(ptr.add(len - 16)),
-                read_u64_le(ptr.add(len - 8)),
+                wymix(
+                    read_u64_le(ptr) ^ WYHASH_S1,
+                    read_u64_le(ptr.add(8)) ^ state,
+                ),
+                wymix(
+                    read_u64_le(ptr.add(len - 16)) ^ WYHASH_S1,
+                    read_u64_le(ptr.add(len - 8)) ^ WYHASH_S2,
+                ),
             )
-        }
+        };
+        return wymix(WYHASH_S0 ^ (len as u64), p0 ^ p1);
     } else {
         let mut off: usize = 0;
         while off + 16 < len {
@@ -158,14 +161,29 @@ pub fn jump_consistent_hash(mut key: u64, buckets: u32) -> u32 {
     if buckets <= 1 {
         return 0;
     }
-    let limit: u64 = u64::from(buckets);
-    let mut b: u64 = 0;
-    let mut j: u64 = 0;
-    while j < limit {
+    let limit_f: f64 = f64::from(buckets);
+    let mut b: f64 = 0.0;
+    let mut j: f64 = 0.0;
+    loop {
+        let k1: u64 = key.wrapping_mul(JUMP_MULTIPLIER).wrapping_add(1);
+        let k2: u64 = k1.wrapping_mul(JUMP_MULTIPLIER).wrapping_add(1);
+        let k3: u64 = k2.wrapping_mul(JUMP_MULTIPLIER).wrapping_add(1);
+        let k4: u64 = k3.wrapping_mul(JUMP_MULTIPLIER).wrapping_add(1);
+        let r1: f64 = JUMP_SCALE / (((k1 >> 33) + 1) as f64);
+        let r2: f64 = JUMP_SCALE / (((k2 >> 33) + 1) as f64);
+        let r3: f64 = JUMP_SCALE / (((k3 >> 33) + 1) as f64);
+        let r4: f64 = JUMP_SCALE / (((k4 >> 33) + 1) as f64);
+        j = ((j + 1.0) * r1).floor();
+        b = if j < limit_f { j } else { b };
+        j = ((j + 1.0) * r2).floor();
+        b = if j < limit_f { j } else { b };
+        j = ((j + 1.0) * r3).floor();
+        b = if j < limit_f { j } else { b };
+        j = ((j + 1.0) * r4).floor();
+        if j >= limit_f {
+            return b as u32;
+        }
         b = j;
-        key = key.wrapping_mul(JUMP_MULTIPLIER).wrapping_add(1);
-        let denom: u64 = (key >> 33) + 1;
-        j = ((b + 1) << 31) / denom;
+        key = k4;
     }
-    b as u32
 }

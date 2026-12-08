@@ -266,9 +266,7 @@ impl ColorContrast {
     /// - `f64` - Relative luminance value (0.0-1.0)
     #[inline(always)]
     pub fn calculate_luminance(r: u8, g: u8, b: u8) -> f64 {
-        0.2126 * SRGB_TO_LINEAR[r as usize]
-            + 0.7152 * SRGB_TO_LINEAR[g as usize]
-            + 0.0722 * SRGB_TO_LINEAR[b as usize]
+        SRGB_LUM_R[r as usize] + SRGB_LUM_G[g as usize] + SRGB_LUM_B[b as usize]
     }
 
     /// Calculates the contrast ratio between two colors.

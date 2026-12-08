@@ -235,6 +235,39 @@ pub(crate) const COLOR256_STR_LEN: [u8; 256] = {
     table
 };
 
+/// Precomputed native-endian `u64` words of `"38;5;NNN"` for single-store formatting.
+pub(crate) const COLOR256_FG_U64: [u64; 256] = {
+    let mut table: [u64; 256] = [0u64; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = u64::from_ne_bytes(COLOR256_FG_BYTES[i]);
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed native-endian `u64` words of `"48;5;NNN"` for single-store formatting.
+pub(crate) const COLOR256_BG_U64: [u64; 256] = {
+    let mut table: [u64; 256] = [0u64; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = u64::from_ne_bytes(COLOR256_BG_BYTES[i]);
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed native-endian `u32` words of decimal `u8` digits followed by `;`.
+pub(crate) const U8_DEC_SEMI_U32: [u32; 256] = {
+    let mut table: [u32; 256] = [0u32; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = u32::from_ne_bytes(U8_DEC_SEMI_BYTES[i]);
+        i += 1;
+    }
+    table
+};
+
 /// Precomputed 6-level color cube index for each 8-bit RGB channel value.
 pub(crate) const COLOR256_CUBE_INDEX: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -506,3 +539,36 @@ pub(crate) const SRGB_TO_LINEAR: [f64; 256] = [
     0.9911020971138298,
     1.0,
 ];
+
+/// Precomputed red-channel WCAG luminance contribution (`0.2126 * SRGB_TO_LINEAR[r]`).
+pub(crate) const SRGB_LUM_R: [f64; 256] = {
+    let mut table: [f64; 256] = [0.0; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = 0.2126 * SRGB_TO_LINEAR[i];
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed green-channel WCAG luminance contribution (`0.7152 * SRGB_TO_LINEAR[g]`).
+pub(crate) const SRGB_LUM_G: [f64; 256] = {
+    let mut table: [f64; 256] = [0.0; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = 0.7152 * SRGB_TO_LINEAR[i];
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed blue-channel WCAG luminance contribution (`0.0722 * SRGB_TO_LINEAR[b]`).
+pub(crate) const SRGB_LUM_B: [f64; 256] = {
+    let mut table: [f64; 256] = [0.0; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = 0.0722 * SRGB_TO_LINEAR[i];
+        i += 1;
+    }
+    table
+};

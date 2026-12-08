@@ -159,6 +159,22 @@ pub(crate) const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
 /// Prefix for Unicode-escaped JSON control bytes (`\u00XX`).
 pub(crate) const JSON_UNICODE_ESCAPE_PREFIX: &[u8] = b"\\u00";
 
+/// Number of nanoseconds in one second for monotonic clock calibration.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
+
+/// NEON byte-shuffle indices expanding 12 input bytes into four 32-bit Base64URL bit-extraction words.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_SIG_SHUF: [u8; 16] = [1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10];
+
+/// NEON signed 16-bit lane right-shift counts for even Base64URL 6-bit fields (`-10`, `-6`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_SIG_SHIFT_EVEN: [i16; 8] = [-10, -6, -10, -6, -10, -6, -10, -6];
+
+/// NEON signed 16-bit lane left-shift counts for odd Base64URL 6-bit fields (`+4`, `+8`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_SIG_SHIFT_ODD: [i16; 8] = [4, 8, 4, 8, 4, 8, 4, 8];
+
 /// Precomputed two-digit ASCII decimal pairs from `00` to `99`.
 pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

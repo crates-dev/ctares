@@ -73,12 +73,40 @@ impl FormField {
         }
     }
 
-    /// Percent-encodes `bytes` directly to `dst` in a single unchecked pass and returns bytes written.
+    /// Writes one already-classified byte (`mapped != 0` or `%XX`) at `p` and returns updated pointer.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Destination pointer with at least 3 writable bytes.
+    /// - `u8` - Original input byte.
+    /// - `u8` - Pre-looked-up `FORM_ENCODE_LUT[byte]` entry (`0` when `%XX` escaping is required).
+    ///
+    /// # Returns
+    ///
+    /// - `*mut u8` - Pointer advanced by 1 or 3 bytes.
+    #[inline(always)]
+    unsafe fn write_encoded_byte_raw(p: *mut u8, byte: u8, mapped: u8) -> *mut u8 {
+        // SAFETY: Caller guarantees at least 3 writable bytes at `p`.
+        unsafe {
+            if mapped != 0 {
+                *p = mapped;
+                p.add(1)
+            } else {
+                let hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(byte as usize);
+                *p = PERCENT_BYTE;
+                *p.add(1) = hex[0];
+                *p.add(2) = hex[1];
+                p.add(3)
+            }
+        }
+    }
+
+    /// Percent-encodes `bytes` directly to `dst` using 4-byte fast chunks and returns bytes written.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Raw input bytes.
-    /// - `*mut u8` - Destination pointer with capacity for at least `bytes.len() * 3` (or exact encoded) bytes.
+    /// - `*mut u8` - Destination pointer with capacity for at least `encoded_len` bytes.
     ///
     /// # Returns
     ///
@@ -86,23 +114,35 @@ impl FormField {
     #[inline(always)]
     pub(crate) unsafe fn percent_encode_raw(bytes: &[u8], dst: *mut u8) -> usize {
         let mut p: *mut u8 = dst;
-        let mut idx: usize = 0;
+        let src: *const u8 = bytes.as_ptr();
         let len: usize = bytes.len();
+        let mut idx: usize = 0;
         // SAFETY: Caller guarantees sufficient writable capacity at `dst`.
         unsafe {
-            while idx < len {
-                let byte: u8 = *bytes.get_unchecked(idx);
-                let mapped: u8 = *FORM_ENCODE_LUT.get_unchecked(byte as usize);
-                if mapped != 0 {
-                    *p = mapped;
-                    p = p.add(1);
+            while idx + 4 <= len {
+                let b0: u8 = *src.add(idx);
+                let b1: u8 = *src.add(idx + 1);
+                let b2: u8 = *src.add(idx + 2);
+                let b3: u8 = *src.add(idx + 3);
+                let m0: u8 = *FORM_ENCODE_LUT.get_unchecked(b0 as usize);
+                let m1: u8 = *FORM_ENCODE_LUT.get_unchecked(b1 as usize);
+                let m2: u8 = *FORM_ENCODE_LUT.get_unchecked(b2 as usize);
+                let m3: u8 = *FORM_ENCODE_LUT.get_unchecked(b3 as usize);
+                if (m0 != 0) & (m1 != 0) & (m2 != 0) & (m3 != 0) {
+                    write_unaligned(p.cast::<u32>(), u32::from_ne_bytes([m0, m1, m2, m3]));
+                    p = p.add(4);
                 } else {
-                    let hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(byte as usize);
-                    *p = PERCENT_BYTE;
-                    *p.add(1) = hex[0];
-                    *p.add(2) = hex[1];
-                    p = p.add(3);
+                    p = Self::write_encoded_byte_raw(p, b0, m0);
+                    p = Self::write_encoded_byte_raw(p, b1, m1);
+                    p = Self::write_encoded_byte_raw(p, b2, m2);
+                    p = Self::write_encoded_byte_raw(p, b3, m3);
                 }
+                idx += 4;
+            }
+            while idx < len {
+                let byte: u8 = *src.add(idx);
+                let mapped: u8 = *FORM_ENCODE_LUT.get_unchecked(byte as usize);
+                p = Self::write_encoded_byte_raw(p, byte, mapped);
                 idx += 1;
             }
             p.offset_from(dst) as usize

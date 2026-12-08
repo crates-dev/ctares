@@ -42,7 +42,7 @@ fn item_header_rejects_non_item_kind() {
 #[test]
 fn parse_new_visibility_ignores_unknown_ident_and_defaults_public() {
     let input: DeriveInput = parse_quote! {
-        #[new(other)]
+        #[new(other, foo, bar, baz)]
         struct UnknownVis;
     };
     assert_eq!(parse_new_visibility(&input), Visibility::Public);
@@ -234,4 +234,158 @@ fn expand_lombok_data_covers_bare_attrs_cross_mode_and_type_normalization() {
         }
     };
     assert!(!expand_lombok_data(&norm_input, true, false, false).is_empty());
+    let mut group_input: DeriveInput = parse_quote! {
+        struct GroupNorm {
+            g: u8,
+        }
+    };
+    if let Data::Struct(ref mut s) = group_input.data
+        && let Fields::Named(ref mut named) = s.fields
+        && let Some(field) = named.named.first_mut()
+    {
+        field.ty = Type::Group(TypeGroup {
+            attrs: Vec::new(),
+            group_token: Default::default(),
+            elem: Box::new(parse_quote!(*const dyn Fn())),
+        });
+    }
+    assert!(!expand_lombok_data(&group_input, true, false, false).is_empty());
+}
+
+#[test]
+fn item_header_covers_all_valid_shapes() {
+    let cases: [proc_macro2::TokenStream; 7] = [
+        quote! { #[doc = "a"] pub(crate) struct S<T> where T: Copy { x: T } },
+        quote! { pub struct Plain { x: u8 } },
+        quote! { pub enum E { A } },
+        quote! { union U { a: u8 } },
+        quote! { struct TupWhere<T>(T) where T: Copy; },
+        quote! { struct TupPlain(u8); },
+        quote! { struct Unit; },
+    ];
+    for case in cases {
+        let parsed: Result<ItemHeader, Error> = parse2(case);
+        assert!(parsed.is_ok());
+    }
+}
+
+#[test]
+fn parse_new_visibility_covers_all_variants() {
+    let pub_bare: DeriveInput = parse_quote! { #[new(pub)] struct A; };
+    assert_eq!(parse_new_visibility(&pub_bare), Visibility::Public);
+    let pub_crate: DeriveInput = parse_quote! { #[new(pub(crate))] struct B; };
+    assert_eq!(parse_new_visibility(&pub_crate), Visibility::PublicCrate);
+    let pub_super: DeriveInput = parse_quote! { #[new(pub(super))] struct C; };
+    assert_eq!(parse_new_visibility(&pub_super), Visibility::PublicSuper);
+    let pub_bracket: DeriveInput = parse_quote! { #[new(pub[x])] struct D; };
+    assert_eq!(parse_new_visibility(&pub_bracket), Visibility::Public);
+    let crate_kw: DeriveInput = parse_quote! { #[new(crate)] struct E; };
+    assert_eq!(parse_new_visibility(&crate_kw), Visibility::PublicCrate);
+    let super_kw: DeriveInput = parse_quote! { #[new(super)] struct F; };
+    assert_eq!(parse_new_visibility(&super_kw), Visibility::PublicSuper);
+    let priv_kw: DeriveInput = parse_quote! { #[new(private)] struct G; };
+    assert_eq!(parse_new_visibility(&priv_kw), Visibility::Private);
+    let grouped: DeriveInput = parse_quote! { #[new((private, 123))] struct H; };
+    assert_eq!(parse_new_visibility(&grouped), Visibility::Private);
+    let punct: DeriveInput = parse_quote! { #[new(+)] struct I; };
+    assert_eq!(parse_new_visibility(&punct), Visibility::Public);
+    let other_attr: DeriveInput = parse_quote! { #[doc = "x"] #[repr(C)] struct J; };
+    assert_eq!(parse_new_visibility(&other_attr), Visibility::Public);
+}
+
+#[test]
+fn expand_custom_debug_and_new_and_data_all_shapes() {
+    let long_field: Ident = Ident::new(&"a".repeat(130), Span::call_site());
+    let data_named: DeriveInput = parse_quote! {
+        struct FullNamed {
+            #[get(skip)]
+            #[get_mut(skip)]
+            #[set(skip)]
+            skipped: u8,
+            #[get(type(copy))]
+            #[get_mut(pub(crate))]
+            #[get_mut(pub(super))]
+            #[set(type(Into<u64>))]
+            num: u64,
+            #[get(type(clone))]
+            #[set(type(AsRef<str>))]
+            text: String,
+            #[set(type(u32))]
+            direct_set: u32,
+            #[get(type(deref))]
+            opt_val: Option<u32>,
+            #[get(type(deref))]
+            res_val: Result<u32, String>,
+            #[get(type(deref))]
+            box_val: Box<u32>,
+            #[get(type(deref))]
+            rc_val: std::rc::Rc<u32>,
+            #[get(type(deref))]
+            arc_val: std::sync::Arc<u32>,
+            #[get(type(deref))]
+            custom_deref: MyRef,
+            #[get(type(deref))]
+            non_path_deref: (u8, u8),
+            opt_default: Option<u32>,
+            #[get(type(clone))]
+            opt_clone: Option<u32>,
+            #[get(type(copy))]
+            opt_copy: Option<u32>,
+            res_default: Result<u32, String>,
+            #long_field: Option<u8>,
+        }
+    };
+    assert!(!expand_lombok_data(&data_named, true, true, true).is_empty());
+    let data_tuple: DeriveInput = parse_quote! {
+        struct FullTuple(
+            #[get(skip)] #[get_mut(skip)] #[set(skip)] u8,
+            #[get(type(copy))] #[set(type(Into<u64>))] u64,
+            #[get(type(clone))] #[set(type(AsRef<str>))] String,
+            #[set(type(u32))] u32,
+            #[get(type(deref))] Option<u32>,
+            #[get(type(deref))] Result<u32, String>,
+            #[get(type(deref))] Box<u32>,
+            #[get(type(deref))] std::rc::Rc<u32>,
+            #[get(type(deref))] std::sync::Arc<u32>,
+            #[get(type(deref))] MyRef,
+            #[get(type(deref))] (u8, u8),
+            Option<u32>,
+            #[get(type(clone))] Option<u32>,
+            #[get(type(copy))] Option<u32>,
+            Result<u32, String>,
+        );
+    };
+    assert!(!expand_lombok_data(&data_tuple, true, true, true).is_empty());
+    assert!(!expand_lombok_data(&data_tuple, false, true, false).is_empty());
+    assert!(!expand_lombok_data(&data_tuple, false, false, true).is_empty());
+    let data_unit: DeriveInput = parse_quote! { struct UnitData; };
+    assert!(!expand_lombok_data(&data_unit, true, true, true).is_empty());
+    let dbg_cases: [DeriveInput; 7] = [
+        parse_quote! { struct D1 { a: u8, #[debug(skip)] b: u8, #[debug(other)] #[other(skip)] c: String } },
+        parse_quote! { struct D2 { #[debug(skip)] a: u8 } },
+        parse_quote! { struct D3(u8, #[debug(skip)] u8, String); },
+        parse_quote! { struct D4(#[debug(skip)] u8); },
+        parse_quote! { struct D5; },
+        parse_quote! {
+            enum DE {
+                Named { a: u8, #[debug(skip)] b: u8, c: String },
+                NamedAllSkip { #[debug(skip)] a: u8 },
+                Unnamed(u8, #[debug(skip)] u8, String),
+                UnnamedAllSkip(#[debug(skip)] u8),
+                Unit,
+            }
+        },
+        parse_quote! { struct D6 { #[other] a: u8 } },
+    ];
+    for dbg_case in dbg_cases {
+        assert!(!expand_custom_debug(&dbg_case).is_empty());
+    }
+    let new_cases: [DeriveInput; 3] = [
+        parse_quote! { struct N1 { a: u8, #[new(skip)] b: u8, #[new(other)] #[other(skip)] #[other] c: u8 } },
+        parse_quote! { struct N2(u8, #[new(skip)] u8); },
+        parse_quote! { struct N3; },
+    ];
+    for new_case in new_cases {
+        assert!(!expand_new_constructor(&new_case, Visibility::Public).is_empty());
+    }
 }

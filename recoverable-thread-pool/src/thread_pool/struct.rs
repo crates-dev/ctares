@@ -1,32 +1,38 @@
 use super::*;
 
-/// Per-worker ring-buffer task queue and sleep flag.
+/// Small-buffer-optimized executable task eliminating per-job heap allocations for closures up to 24 bytes.
+pub(crate) struct InlineTask {
+    /// Inline storage holding either the closure value directly or a raw `*mut F` heap box pointer.
+    pub(crate) storage: [MaybeUninit<usize>; INLINE_TASK_WORDS],
+    /// Monomorphized thunk moving and executing the stored task.
+    pub(crate) invoke: unsafe fn(*mut u8),
+}
+
+/// Per-worker task buffer and park/close state protected by an inline spinlock.
 pub(crate) struct WorkerQueue {
-    /// Queued tasks awaiting batch drain by the owning worker or a stealer.
-    pub(crate) jobs: VecDeque<PoolTask>,
-    /// Whether the owning worker is currently parked on its condition variable.
-    pub(crate) sleeping: bool,
+    /// Contiguous task queue swapped in O(1) into the worker's local batch.
+    pub(crate) jobs: Vec<InlineTask>,
+    /// Handle of the owning worker thread while parked, taken on wakeup.
+    pub(crate) parker: Option<Thread>,
     /// Shutdown marker set when the owning pool is dropped.
     pub(crate) closed: bool,
 }
 
-/// Cache-line-isolated per-worker queue slot minimizing producer/worker lock contention.
+/// Cache-line-isolated per-worker queue slot with inline spinlock hot path and thread parking.
 #[repr(align(128))]
 pub(crate) struct WorkerSlot {
-    /// Approximate queued task count avoiding peer `try_lock` storms and kernel waits.
+    /// Inline spinlock protecting `queue` without OS mutex syscall overhead on hot pushes.
+    pub(crate) locked: AtomicBool,
+    /// Approximate queued task count avoiding unnecessary lock touches by idle stealers.
     pub(crate) pending: AtomicUsize,
-    /// Protected per-worker ring buffer and sleep state.
-    pub(crate) state: Mutex<WorkerQueue>,
-    /// Condition variable waking the owning worker only when sleeping.
-    pub(crate) condvar: Condvar,
+    /// Protected per-worker contiguous task queue and park state.
+    pub(crate) queue: UnsafeCell<WorkerQueue>,
 }
 
 /// Sharded pool queue distributing tasks across per-worker cache-line-aligned slots.
 pub(crate) struct SharedQueue {
     /// Per-worker sharded queue slots.
     pub(crate) slots: Box<[WorkerSlot]>,
-    /// Batched round-robin dispatch cursor across worker slots.
-    pub(crate) next_slot: AtomicUsize,
 }
 
 /// A thread pool that can execute tasks concurrently.

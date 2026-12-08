@@ -232,3 +232,27 @@ fn test_unicode_collisions_cache_hit_and_edge_cases() {
         "@"
     );
 }
+
+#[test]
+fn test_simd_overlapping_tail_and_fallback_edges() {
+    let cs: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_=";
+    let payload21: &str = "0123456789abcdefghijk";
+    let enc21: String = Encode::execute(cs, payload21).unwrap();
+    assert_eq!(Decode::execute(cs, &enc21).unwrap(), payload21);
+    let payload16: &str = "0123456789abcdef";
+    let enc16: String = Encode::execute(cs, payload16).unwrap();
+    assert_eq!(Decode::execute(cs, &enc16).unwrap(), payload16);
+    let mut non_mult4: String = enc16.clone();
+    non_mult4.push('!');
+    assert_eq!(Decode::execute(cs, &non_mult4).unwrap(), payload16);
+    let mut bad_tail: String = enc16.clone();
+    bad_tail.push_str("aaaa");
+    assert_eq!(Decode::execute(cs, &bad_tail).unwrap(), payload16);
+    let mut early_break: String = String::from("aaaa");
+    early_break.push_str(&enc21);
+    early_break.push_str(&enc21);
+    assert_eq!(
+        Decode::execute(cs, &early_break).unwrap(),
+        format!("{payload21}{payload21}")
+    );
+}

@@ -22,7 +22,7 @@ use std::{
     io::{self, StdoutLock, Write, stdout},
     mem::MaybeUninit,
     ops::Deref,
-    ptr::copy_nonoverlapping,
+    ptr::{copy_nonoverlapping, write_unaligned},
     slice::{Iter, from_raw_parts},
     str::{Lines, from_utf8_unchecked},
 };

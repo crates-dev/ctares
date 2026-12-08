@@ -22,4 +22,9 @@ pub struct UdpRequest {
     #[get_mut(skip)]
     #[set(skip)]
     pub(crate) resolved_addr: Option<SocketAddr>,
+    /// Reusable read buffer owned by this request instance to avoid thread-local lookup.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) scratch: Vec<u8>,
 }

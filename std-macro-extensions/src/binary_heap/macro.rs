@@ -14,6 +14,6 @@ macro_rules! binary_heap {
         std::collections::BinaryHeap::new()
     };
     ($($elem:expr),*) => {
-        std::collections::BinaryHeap::from(vec![$($elem),*])
+        std::collections::BinaryHeap::from([$($elem),*])
     };
 }

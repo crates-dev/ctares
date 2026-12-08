@@ -339,6 +339,95 @@ impl Ipv6Cidr {
         }
     }
 
+    /// Parses an `8..=16`-byte pure hex/colon IPv6 address (no leading/trailing `:`) via 2-load SWAR.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - IPv6 address bytes of length `8..=16` (excluding `/prefix`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u128>` - Parsed host-order IPv6 address, or `None` to fall back to the general parser.
+    #[inline(always)]
+    fn parse_addr_swar_8_16(addr: &[u8]) -> Option<u128> {
+        let len: usize = addr.len();
+        let ptr: *const u8 = addr.as_ptr();
+        let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned().to_le() };
+        let w1: u64 = unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned().to_le() };
+        let w0_7: u64 = w0 & SWAR_LO7;
+        let w1_7: u64 = w1 & SWAR_LO7;
+        let dc0: u64 = w0_7.wrapping_add(SWAR_ADD_DIG_LO) & !w0_7.wrapping_add(SWAR_ADD_DIG_HI);
+        let dc1: u64 = w1_7.wrapping_add(SWAR_ADD_DIG_LO) & !w1_7.wrapping_add(SWAR_ADD_DIG_HI);
+        let wl0: u64 = w0_7 | SWAR_LOWER;
+        let wl1: u64 = w1_7 | SWAR_LOWER;
+        let ha0: u64 = wl0.wrapping_add(SWAR_ADD_HEX_LO) & !wl0.wrapping_add(SWAR_ADD_HEX_HI);
+        let ha1: u64 = wl1.wrapping_add(SWAR_ADD_HEX_LO) & !wl1.wrapping_add(SWAR_ADD_HEX_HI);
+        let v0: u64 = ((dc0 | ha0) & !w0) & SWAR_HI1;
+        let v1: u64 = ((dc1 | ha1) & !w1) & SWAR_HI1;
+        if (v0 & v1) != SWAR_HI1 {
+            return None;
+        }
+        let x0: u64 = w0 ^ SWAR_COLON;
+        let x1: u64 = w1 ^ SWAR_COLON;
+        let c0: u64 = x0.wrapping_sub(SWAR_ONES) & !x0 & SWAR_HI1;
+        let c1: u64 = x1.wrapping_sub(SWAR_ONES) & !x1 & SWAR_HI1;
+        let m0: u32 = ((c0 >> 7).wrapping_mul(SWAR_PACK_BITS_MAGIC) >> 56) as u32;
+        let m1: u32 = ((c1 >> 7).wrapping_mul(SWAR_PACK_BITS_MAGIC) >> 56) as u32;
+        let overlap: usize = 16 - len;
+        let colon_mask: u32 = m0 | ((m1 >> overlap) << 8);
+        if (colon_mask & 1) != 0 || (colon_mask & (1u32 << (len - 1))) != 0 || colon_mask == 0 {
+            return None;
+        }
+        let nibs0: u64 = (w0 & SWAR_NIBBLE_MASK) + ((w0 >> 6) & SWAR_ONES).wrapping_mul(9);
+        let nibs1: u64 = (w1 & SWAR_NIBBLE_MASK) + ((w1 >> 6) & SWAR_ONES).wrapping_mul(9);
+        let nibs: u128 = u128::from(nibs0) | (u128::from(nibs1) << ((len - 8) * 8));
+        let mut pre: u128 = 0;
+        let mut post: u128 = 0;
+        let mut pre_count: u32 = 0;
+        let mut post_count: u32 = 0;
+        let mut has_compress: bool = false;
+        let mut start: usize = 0;
+        let mut rem: u32 = colon_mask | (1u32 << len);
+        while rem != 0 {
+            let cpos: usize = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let gl: usize = cpos - start;
+            if gl == 0 {
+                if has_compress {
+                    return None;
+                }
+                has_compress = true;
+            } else {
+                if gl > 4 {
+                    return None;
+                }
+                let raw4: u32 = (nibs >> (start * 8)) as u32;
+                let be: u32 = raw4.swap_bytes();
+                let p1: u32 = (be | (be >> 4)) & 0x00FF_00FF;
+                let p2: u32 = (p1 | (p1 >> 8)) & 0x0000_FFFF;
+                let val: u128 = u128::from(p2 >> ((4 - gl) * 4));
+                if has_compress {
+                    post = (post << 16) | val;
+                    post_count += 1;
+                } else {
+                    pre = (pre << 16) | val;
+                    pre_count += 1;
+                }
+            }
+            start = cpos + 1;
+        }
+        if has_compress {
+            if pre_count + post_count >= IPV6_GROUP_COUNT as u32 {
+                return None;
+            }
+            Some((pre << ((IPV6_GROUP_COUNT as u32 - pre_count) * 16)) | post)
+        } else if pre_count == IPV6_GROUP_COUNT as u32 {
+            Some(pre)
+        } else {
+            None
+        }
+    }
+
     /// Internal single-pass zero-allocation IPv6 CIDR parser.
     ///
     /// # Arguments
@@ -361,118 +450,206 @@ impl Ipv6Cidr {
         if len == 0 {
             return Err(IpCidrError::EmptyInput);
         }
-        let mut groups: [u16; IPV6_GROUP_COUNT] = [0u16; IPV6_GROUP_COUNT];
-        let mut count: usize = 0;
-        let mut compress_pos: usize = IPV6_NO_COMPRESS;
+        if require_slash && (11..=20).contains(&len) {
+            let fast_split: Option<(usize, u8)> = if unsafe { *bytes.get_unchecked(len - 3) }
+                == IPV6_ASCII_SLASH
+            {
+                let d0: u8 = unsafe { *bytes.get_unchecked(len - 2) }.wrapping_sub(IPV6_ASCII_ZERO);
+                let d1: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(IPV6_ASCII_ZERO);
+                if d0.wrapping_sub(1) <= 8 && d1 <= IPV6_MAX_DECIMAL_DIGIT {
+                    Some((len - 3, d0 * 10 + d1))
+                } else {
+                    None
+                }
+            } else if unsafe { *bytes.get_unchecked(len - 4) } == IPV6_ASCII_SLASH {
+                let d0: u8 = unsafe { *bytes.get_unchecked(len - 3) }.wrapping_sub(IPV6_ASCII_ZERO);
+                let d1: u8 = unsafe { *bytes.get_unchecked(len - 2) }.wrapping_sub(IPV6_ASCII_ZERO);
+                let d2: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(IPV6_ASCII_ZERO);
+                if d0 == 1 && d1 <= IPV6_MAX_DECIMAL_DIGIT && d2 <= IPV6_MAX_DECIMAL_DIGIT {
+                    let v: u8 = 100 + d1 * 10 + d2;
+                    if v <= IPV6_MAX_PREFIX_LEN {
+                        Some((len - 4, v))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if unsafe { *bytes.get_unchecked(len - 2) } == IPV6_ASCII_SLASH {
+                let d0: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(IPV6_ASCII_ZERO);
+                if d0 <= IPV6_MAX_DECIMAL_DIGIT {
+                    Some((len - 2, d0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((addr_len, prefix_len)) = fast_split
+                && (8..=16).contains(&addr_len)
+                && let Some(raw) =
+                    Self::parse_addr_swar_8_16(unsafe { bytes.get_unchecked(..addr_len) })
+            {
+                let mask: u128 = Self::prefix_to_mask(prefix_len);
+                let network: u128 = raw & mask;
+                if strict_canonical && raw != network {
+                    return Err(IpCidrError::NonCanonicalNetwork);
+                }
+                return Ok(Self {
+                    network,
+                    mask,
+                    prefix_len,
+                });
+            }
+        }
+        let mut pre: u128 = 0;
+        let mut post: u128 = 0;
+        let mut pre_count: u32 = 0;
+        let mut post_count: u32 = 0;
+        let mut has_compress: bool = false;
         let mut idx: usize = 0;
-        if bytes[0] == IPV6_ASCII_COLON {
-            if len < 2 || bytes[1] != IPV6_ASCII_COLON {
+        if unsafe { *bytes.get_unchecked(0) } == IPV6_ASCII_COLON {
+            if len < 2 || unsafe { *bytes.get_unchecked(1) } != IPV6_ASCII_COLON {
                 return Err(IpCidrError::InvalidIpAddress);
             }
-            compress_pos = 0;
+            has_compress = true;
             idx = 2;
-            if idx < len && bytes[idx] == IPV6_ASCII_COLON {
+            if idx < len && unsafe { *bytes.get_unchecked(idx) } == IPV6_ASCII_COLON {
                 return Err(IpCidrError::InvalidIpAddress);
             }
         }
-        while idx < len && bytes[idx] != IPV6_ASCII_SLASH {
-            if count >= IPV6_GROUP_COUNT {
+        while idx < len {
+            let b0: u8 = unsafe { *bytes.get_unchecked(idx) };
+            if b0 == IPV6_ASCII_SLASH {
+                break;
+            }
+            if pre_count + post_count >= IPV6_GROUP_COUNT as u32 {
                 return Err(IpCidrError::InvalidIpAddress);
             }
             let group_start: usize = idx;
-            let first_nib: u8 = IPV6_HEX_LUT[bytes[idx] as usize];
-            if first_nib > IPV6_MAX_HEX_VALUE {
+            let n0: u8 = unsafe { *IPV6_HEX_LUT.get_unchecked(b0 as usize) };
+            if n0 > IPV6_MAX_HEX_VALUE {
                 return Err(IpCidrError::InvalidIpAddress);
             }
-            let mut val: u16 = first_nib as u16;
+            let mut val: u16 = u16::from(n0);
             idx += 1;
-            let mut digits: usize = 1;
-            while idx < len {
-                let nib: u8 = IPV6_HEX_LUT[bytes[idx] as usize];
-                if nib > IPV6_MAX_HEX_VALUE {
-                    break;
+            let mut delim: u8 = 0;
+            if idx < len {
+                let b1: u8 = unsafe { *bytes.get_unchecked(idx) };
+                let n1: u8 = unsafe { *IPV6_HEX_LUT.get_unchecked(b1 as usize) };
+                if n1 <= IPV6_MAX_HEX_VALUE {
+                    val = (val << 4) | u16::from(n1);
+                    idx += 1;
+                    if idx < len {
+                        let b2: u8 = unsafe { *bytes.get_unchecked(idx) };
+                        let n2: u8 = unsafe { *IPV6_HEX_LUT.get_unchecked(b2 as usize) };
+                        if n2 <= IPV6_MAX_HEX_VALUE {
+                            val = (val << 4) | u16::from(n2);
+                            idx += 1;
+                            if idx < len {
+                                let b3: u8 = unsafe { *bytes.get_unchecked(idx) };
+                                let n3: u8 = unsafe { *IPV6_HEX_LUT.get_unchecked(b3 as usize) };
+                                if n3 <= IPV6_MAX_HEX_VALUE {
+                                    val = (val << 4) | u16::from(n3);
+                                    idx += 1;
+                                    if idx < len {
+                                        delim = unsafe { *bytes.get_unchecked(idx) };
+                                        if unsafe { *IPV6_HEX_LUT.get_unchecked(delim as usize) }
+                                            <= IPV6_MAX_HEX_VALUE
+                                        {
+                                            return Err(IpCidrError::InvalidIpAddress);
+                                        }
+                                    }
+                                } else {
+                                    delim = b3;
+                                }
+                            }
+                        } else {
+                            delim = b2;
+                        }
+                    }
+                } else {
+                    delim = b1;
                 }
-                digits += 1;
-                if digits > IPV6_MAX_GROUP_DIGITS {
-                    return Err(IpCidrError::InvalidIpAddress);
-                }
-                val = (val << 4) | (nib as u16);
-                idx += 1;
             }
-            if idx == len || bytes[idx] == IPV6_ASCII_SLASH {
-                groups[count] = val;
-                count += 1;
-                break;
-            }
-            let delim: u8 = bytes[idx];
             if delim == IPV6_ASCII_COLON {
-                groups[count] = val;
-                count += 1;
+                if has_compress {
+                    post = (post << 16) | u128::from(val);
+                    post_count += 1;
+                } else {
+                    pre = (pre << 16) | u128::from(val);
+                    pre_count += 1;
+                }
                 idx += 1;
-                if idx == len || bytes[idx] == IPV6_ASCII_SLASH {
+                if idx == len || unsafe { *bytes.get_unchecked(idx) } == IPV6_ASCII_SLASH {
                     return Err(IpCidrError::InvalidIpAddress);
                 }
-                if bytes[idx] == IPV6_ASCII_COLON {
-                    if compress_pos <= IPV6_GROUP_COUNT {
+                if unsafe { *bytes.get_unchecked(idx) } == IPV6_ASCII_COLON {
+                    if has_compress {
                         return Err(IpCidrError::InvalidIpAddress);
                     }
-                    compress_pos = count;
+                    has_compress = true;
                     idx += 1;
-                    if idx == len || bytes[idx] == IPV6_ASCII_SLASH {
+                    if idx == len || unsafe { *bytes.get_unchecked(idx) } == IPV6_ASCII_SLASH {
                         break;
                     }
-                    if bytes[idx] == IPV6_ASCII_COLON {
+                    if unsafe { *bytes.get_unchecked(idx) } == IPV6_ASCII_COLON {
                         return Err(IpCidrError::InvalidIpAddress);
                     }
                 }
+            } else if idx == len || delim == IPV6_ASCII_SLASH {
+                if has_compress {
+                    post = (post << 16) | u128::from(val);
+                    post_count += 1;
+                } else {
+                    pre = (pre << 16) | u128::from(val);
+                    pre_count += 1;
+                }
+                break;
             } else if delim == IPV6_ASCII_DOT {
-                if count > IPV6_MAX_EMBEDDED_V4_GROUPS {
+                if pre_count + post_count > IPV6_MAX_EMBEDDED_V4_GROUPS as u32 {
                     return Err(IpCidrError::InvalidIpAddress);
                 }
                 let mut v4_idx: usize = group_start;
                 let v4: u32 = Ipv4Cidr::parse_addr_u32(bytes, &mut v4_idx)?;
                 idx = v4_idx;
-                if idx < len && bytes[idx] != IPV6_ASCII_SLASH {
+                if idx < len && unsafe { *bytes.get_unchecked(idx) } != IPV6_ASCII_SLASH {
                     return Err(IpCidrError::InvalidIpAddress);
                 }
-                groups[count] = (v4 >> 16) as u16;
-                groups[count + 1] = (v4 & 0xFFFF) as u16;
-                count += 2;
+                if has_compress {
+                    post = (post << 32) | u128::from(v4);
+                    post_count += 2;
+                } else {
+                    pre = (pre << 32) | u128::from(v4);
+                    pre_count += 2;
+                }
                 break;
             } else {
                 return Err(IpCidrError::InvalidIpAddress);
             }
         }
-        if compress_pos <= IPV6_GROUP_COUNT {
-            if count >= IPV6_GROUP_COUNT {
+        let raw: u128 = if has_compress {
+            if pre_count + post_count >= IPV6_GROUP_COUNT as u32 {
                 return Err(IpCidrError::InvalidIpAddress);
             }
-            let zero_groups: usize = IPV6_GROUP_COUNT - count;
-            let mut i: usize = count;
-            while i > compress_pos {
-                i -= 1;
-                groups[i + zero_groups] = groups[i];
-                groups[i] = 0;
+            if pre_count == 0 {
+                post
+            } else {
+                (pre << ((IPV6_GROUP_COUNT as u32 - pre_count) * 16)) | post
             }
-        } else if count != IPV6_GROUP_COUNT {
-            return Err(IpCidrError::InvalidIpAddress);
-        }
-        let hi: u64 = ((groups[0] as u64) << 48)
-            | ((groups[1] as u64) << 32)
-            | ((groups[2] as u64) << 16)
-            | (groups[3] as u64);
-        let lo: u64 = ((groups[4] as u64) << 48)
-            | ((groups[5] as u64) << 32)
-            | ((groups[6] as u64) << 16)
-            | (groups[7] as u64);
-        let raw: u128 = ((hi as u128) << 64) | (lo as u128);
+        } else {
+            if pre_count != IPV6_GROUP_COUNT as u32 {
+                return Err(IpCidrError::InvalidIpAddress);
+            }
+            pre
+        };
         let prefix_len: u8 = if idx == len {
             if require_slash {
                 return Err(IpCidrError::InvalidSyntax);
             }
             IPV6_MAX_PREFIX_LEN
         } else {
-            Self::parse_prefix_bytes(&bytes[idx + 1..])?
+            Self::parse_prefix_bytes(unsafe { bytes.get_unchecked(idx + 1..) })?
         };
         let mask: u128 = Self::prefix_to_mask(prefix_len);
         let network: u128 = raw & mask;
@@ -498,33 +675,36 @@ impl Ipv6Cidr {
     #[inline(always)]
     pub(crate) fn parse_prefix_bytes(bytes: &[u8]) -> Result<u8, IpCidrError> {
         let len: usize = bytes.len();
-        if len == 0 || len > 3 {
-            return Err(IpCidrError::InvalidPrefixLength);
-        }
-        let first: u8 = bytes[0].wrapping_sub(IPV6_ASCII_ZERO);
-        if first > IPV6_MAX_DECIMAL_DIGIT {
-            return Err(IpCidrError::InvalidPrefixLength);
-        }
-        if len == 1 {
-            return Ok(first);
-        }
-        if first == 0 {
-            return Err(IpCidrError::InvalidPrefixLength);
-        }
-        let mut value: u16 = first as u16;
-        let mut idx: usize = 1;
-        while idx < len {
-            let d: u8 = bytes[idx].wrapping_sub(IPV6_ASCII_ZERO);
-            if d > IPV6_MAX_DECIMAL_DIGIT {
+        if len == 2 {
+            let d0: u8 = unsafe { *bytes.get_unchecked(0) }.wrapping_sub(IPV6_ASCII_ZERO);
+            let d1: u8 = unsafe { *bytes.get_unchecked(1) }.wrapping_sub(IPV6_ASCII_ZERO);
+            if d0.wrapping_sub(1) > 8 || d1 > IPV6_MAX_DECIMAL_DIGIT {
                 return Err(IpCidrError::InvalidPrefixLength);
             }
-            value = value * 10 + (d as u16);
-            idx += 1;
+            return Ok(d0 * 10 + d1);
         }
-        if value > IPV6_MAX_PREFIX_LEN as u16 {
-            return Err(IpCidrError::InvalidPrefixLength);
+        if len == 3 {
+            let d0: u8 = unsafe { *bytes.get_unchecked(0) }.wrapping_sub(IPV6_ASCII_ZERO);
+            let d1: u8 = unsafe { *bytes.get_unchecked(1) }.wrapping_sub(IPV6_ASCII_ZERO);
+            let d2: u8 = unsafe { *bytes.get_unchecked(2) }.wrapping_sub(IPV6_ASCII_ZERO);
+            let bad_hi: bool = d0 != 1 || d1 > IPV6_MAX_DECIMAL_DIGIT;
+            if bad_hi || d2 > IPV6_MAX_DECIMAL_DIGIT {
+                return Err(IpCidrError::InvalidPrefixLength);
+            }
+            let value: u8 = 100 + d1 * 10 + d2;
+            if value > IPV6_MAX_PREFIX_LEN {
+                return Err(IpCidrError::InvalidPrefixLength);
+            }
+            return Ok(value);
         }
-        Ok(value as u8)
+        if len == 1 {
+            let d0: u8 = unsafe { *bytes.get_unchecked(0) }.wrapping_sub(IPV6_ASCII_ZERO);
+            if d0 > IPV6_MAX_DECIMAL_DIGIT {
+                return Err(IpCidrError::InvalidPrefixLength);
+            }
+            return Ok(d0);
+        }
+        Err(IpCidrError::InvalidPrefixLength)
     }
 }
 

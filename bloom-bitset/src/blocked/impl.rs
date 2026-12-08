@@ -43,6 +43,59 @@ impl BlockedBloomFilter {
         }
     }
 
+    /// Computes the four 128-bit NEON probe bitmasks for a 512-bit block (`16 x u32` lanes).
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Secondary 64-bit hash word.
+    /// - `u32` - Active probe count (`1..=16`).
+    ///
+    /// # Returns
+    ///
+    /// - `[uint32x4_t; 4]` - Four NEON vectors covering all 16 lanes of the 512-bit block.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn build_masks_neon(h2: u64, hash_count: u32) -> [uint32x4_t; 4] {
+        unsafe {
+            let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+            let vrot: uint32x4_t = vdupq_n_u32(((h2 >> 32) as u32) & 15);
+            let v15: uint32x4_t = vdupq_n_u32(15);
+            let vk: uint32x4_t = vdupq_n_u32(hash_count);
+            let vone: uint32x4_t = vdupq_n_u32(1);
+            let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+            let idx_ptr: *const u32 = LANE_INDICES.as_ptr();
+            let s0: int32x4_t =
+                vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh, vld1q_u32(salt_ptr))));
+            let s1: int32x4_t =
+                vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh, vld1q_u32(salt_ptr.add(4)))));
+            let s2: int32x4_t =
+                vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh, vld1q_u32(salt_ptr.add(8)))));
+            let s3: int32x4_t = vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(
+                vh,
+                vld1q_u32(salt_ptr.add(12)),
+            )));
+            let a0: uint32x4_t = vcltq_u32(vandq_u32(vsubq_u32(vld1q_u32(idx_ptr), vrot), v15), vk);
+            let a1: uint32x4_t = vcltq_u32(
+                vandq_u32(vsubq_u32(vld1q_u32(idx_ptr.add(4)), vrot), v15),
+                vk,
+            );
+            let a2: uint32x4_t = vcltq_u32(
+                vandq_u32(vsubq_u32(vld1q_u32(idx_ptr.add(8)), vrot), v15),
+                vk,
+            );
+            let a3: uint32x4_t = vcltq_u32(
+                vandq_u32(vsubq_u32(vld1q_u32(idx_ptr.add(12)), vrot), v15),
+                vk,
+            );
+            [
+                vandq_u32(vshlq_u32(vone, s0), a0),
+                vandq_u32(vshlq_u32(vone, s1), a1),
+                vandq_u32(vshlq_u32(vone, s2), a2),
+                vandq_u32(vshlq_u32(vone, s3), a3),
+            ]
+        }
+    }
+
     /// Inserts `item` into the filter and returns `true` if at least one bit changed from `0` to `1`.
     ///
     /// # Arguments
@@ -52,25 +105,127 @@ impl BlockedBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `true` when `item` was definitely not previously present.
-    #[inline]
+    #[inline(always)]
     pub fn insert(&mut self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
         let Self { blocks, hash_count } = self;
+        let k: u32 = *hash_count;
+        if k <= 8 {
+            let half_count: usize = blocks.len() << 1;
+            let half_idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                unsafe {
+                    let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+                    let rot: usize = ((h2 >> 32) as usize) & 7;
+                    let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+                    let one_ptr: *const u32 = ACTIVE_ONE_8
+                        .get_unchecked((k - 1) as usize)
+                        .get_unchecked(rot)
+                        .as_ptr();
+                    let s0: int32x4_t = vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(
+                        vh,
+                        vld1q_u32(salt_ptr),
+                    )));
+                    let s1: int32x4_t = vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(
+                        vh,
+                        vld1q_u32(salt_ptr.add(4)),
+                    )));
+                    let mask0: uint32x4_t = vshlq_u32(vld1q_u32(one_ptr), s0);
+                    let mask1: uint32x4_t = vshlq_u32(vld1q_u32(one_ptr.add(4)), s1);
+                    let ptr: *mut u32 = blocks.as_mut_ptr().cast::<u32>().add(half_idx << 3);
+                    let b0: uint32x4_t = vld1q_u32(ptr);
+                    let b1: uint32x4_t = vld1q_u32(ptr.add(4));
+                    let m0: uint32x4_t = vbicq_u32(mask0, b0);
+                    let m1: uint32x4_t = vbicq_u32(mask1, b1);
+                    vst1q_u32(ptr, vorrq_u32(b0, mask0));
+                    vst1q_u32(ptr.add(4), vorrq_u32(b1, mask1));
+                    return vmaxvq_u32(vorrq_u32(m0, m1)) != 0;
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let block: &mut BloomBlock = unsafe { blocks.get_unchecked_mut(half_idx >> 1) };
+                let word_base: usize = (half_idx & 1) << 2;
+                let h_lo: u32 = h2 as u32;
+                let rot: usize = ((h2 >> 32) as usize) & 7;
+                let mut changed: bool = false;
+                let mut step: usize = 0;
+                while step < k as usize {
+                    let lane: usize = (rot + step) & 7;
+                    let shift: u32 = (h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 27;
+                    let word: &mut u64 =
+                        unsafe { block.words.get_unchecked_mut(word_base + (lane >> 1)) };
+                    let bit_shift: u32 = shift + (((lane & 1) as u32) << 5);
+                    let mask: u64 = 1u64 << bit_shift;
+                    let prev: u64 = *word;
+                    *word = prev | mask;
+                    changed |= (prev & mask) == 0;
+                    step += 1;
+                }
+                return changed;
+            }
+        }
+        self.insert_wide(h1, h2)
+    }
+
+    /// Cold 512-bit block insert fallback when `hash_count > 8`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Primary 64-bit hash selecting the 512-bit block.
+    /// - `u64` - Secondary 64-bit hash deriving intra-block bit masks.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one bit changed from `0` to `1`.
+    #[cold]
+    #[inline(never)]
+    fn insert_wide(&mut self, h1: u64, h2: u64) -> bool {
+        let Self { blocks, hash_count } = self;
+        let k: u32 = *hash_count;
         let block_idx: usize = (((h1 as u128).wrapping_mul(blocks.len() as u128)) >> 64) as usize;
         let block: &mut BloomBlock = unsafe { blocks.get_unchecked_mut(block_idx) };
-        let step: u64 = h1.rotate_left(17) | 1;
-        let mut changed: bool = false;
-        let mut probe: u64 = h2;
-        for _ in 0..*hash_count {
-            let bit: usize = (probe as usize) & (BLOCK_BITS - 1);
-            let word: &mut u64 = unsafe { block.words.get_unchecked_mut(bit >> 6) };
-            let mask: u64 = 1u64 << (bit & 63);
-            let prev: u64 = *word;
-            *word = prev | mask;
-            changed |= (prev & mask) == 0;
-            probe = probe.wrapping_add(step);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unsafe {
+                let masks: [uint32x4_t; 4] = Self::build_masks_neon(h2, k);
+                let ptr: *mut u32 = block.words.as_mut_ptr().cast::<u32>();
+                let b0: uint32x4_t = vld1q_u32(ptr);
+                let b1: uint32x4_t = vld1q_u32(ptr.add(4));
+                let b2: uint32x4_t = vld1q_u32(ptr.add(8));
+                let b3: uint32x4_t = vld1q_u32(ptr.add(12));
+                let m0: uint32x4_t = vbicq_u32(masks[0], b0);
+                let m1: uint32x4_t = vbicq_u32(masks[1], b1);
+                let m2: uint32x4_t = vbicq_u32(masks[2], b2);
+                let m3: uint32x4_t = vbicq_u32(masks[3], b3);
+                vst1q_u32(ptr, vorrq_u32(b0, masks[0]));
+                vst1q_u32(ptr.add(4), vorrq_u32(b1, masks[1]));
+                vst1q_u32(ptr.add(8), vorrq_u32(b2, masks[2]));
+                vst1q_u32(ptr.add(12), vorrq_u32(b3, masks[3]));
+                let diff: uint32x4_t = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+                vmaxvq_u32(diff) != 0
+            }
         }
-        changed
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let h_lo: u32 = h2 as u32;
+            let rot: usize = ((h2 >> 32) as usize) & 15;
+            let mut changed: bool = false;
+            let mut step: usize = 0;
+            while step < k as usize {
+                let lane: usize = (rot + step) & 15;
+                let shift: u32 = (h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 27;
+                let word: &mut u64 = unsafe { block.words.get_unchecked_mut(lane >> 1) };
+                let bit_shift: u32 = shift + (((lane & 1) as u32) << 5);
+                let mask: u64 = 1u64 << bit_shift;
+                let prev: u64 = *word;
+                *word = prev | mask;
+                changed |= (prev & mask) == 0;
+                step += 1;
+            }
+            changed
+        }
     }
 
     /// Tests whether `item` may be present in the filter (zero false negatives).
@@ -82,24 +237,110 @@ impl BlockedBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `false` if definitely absent, `true` if probably present.
-    #[inline]
+    #[inline(always)]
     pub fn contains(&self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
         let Self { blocks, hash_count } = self;
+        let k: u32 = *hash_count;
+        if k <= 8 {
+            let half_count: usize = blocks.len() << 1;
+            let half_idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                unsafe {
+                    let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+                    let rot: usize = ((h2 >> 32) as usize) & 7;
+                    let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+                    let one_ptr: *const u32 = ACTIVE_ONE_8
+                        .get_unchecked((k - 1) as usize)
+                        .get_unchecked(rot)
+                        .as_ptr();
+                    let s0: int32x4_t = vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(
+                        vh,
+                        vld1q_u32(salt_ptr),
+                    )));
+                    let s1: int32x4_t = vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(
+                        vh,
+                        vld1q_u32(salt_ptr.add(4)),
+                    )));
+                    let mask0: uint32x4_t = vshlq_u32(vld1q_u32(one_ptr), s0);
+                    let mask1: uint32x4_t = vshlq_u32(vld1q_u32(one_ptr.add(4)), s1);
+                    let ptr: *const u32 = blocks.as_ptr().cast::<u32>().add(half_idx << 3);
+                    let m0: uint32x4_t = vbicq_u32(mask0, vld1q_u32(ptr));
+                    let m1: uint32x4_t = vbicq_u32(mask1, vld1q_u32(ptr.add(4)));
+                    return vmaxvq_u32(vorrq_u32(m0, m1)) == 0;
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let block: &BloomBlock = unsafe { blocks.get_unchecked(half_idx >> 1) };
+                let word_base: usize = (half_idx & 1) << 2;
+                let h_lo: u32 = h2 as u32;
+                let rot: usize = ((h2 >> 32) as usize) & 7;
+                let mut step: usize = 0;
+                while step < k as usize {
+                    let lane: usize = (rot + step) & 7;
+                    let shift: u32 = (h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 27;
+                    let word: u64 = unsafe { *block.words.get_unchecked(word_base + (lane >> 1)) };
+                    let bit_shift: u32 = shift + (((lane & 1) as u32) << 5);
+                    if (word & (1u64 << bit_shift)) == 0 {
+                        return false;
+                    }
+                    step += 1;
+                }
+                return true;
+            }
+        }
+        self.contains_wide(h1, h2)
+    }
+
+    /// Cold 512-bit block membership fallback when `hash_count > 8`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Primary 64-bit hash selecting the 512-bit block.
+    /// - `u64` - Secondary 64-bit hash deriving intra-block bit masks.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `false` if definitely absent, `true` if probably present.
+    #[cold]
+    #[inline(never)]
+    fn contains_wide(&self, h1: u64, h2: u64) -> bool {
+        let Self { blocks, hash_count } = self;
+        let k: u32 = *hash_count;
         let block_idx: usize = (((h1 as u128).wrapping_mul(blocks.len() as u128)) >> 64) as usize;
         let block: &BloomBlock = unsafe { blocks.get_unchecked(block_idx) };
-        let step: u64 = h1.rotate_left(17) | 1;
-        let mut probe: u64 = h2;
-        for _ in 0..*hash_count {
-            let bit: usize = (probe as usize) & (BLOCK_BITS - 1);
-            let word: u64 = unsafe { *block.words.get_unchecked(bit >> 6) };
-            let mask: u64 = 1u64 << (bit & 63);
-            if (word & mask) == 0 {
-                return false;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unsafe {
+                let masks: [uint32x4_t; 4] = Self::build_masks_neon(h2, k);
+                let ptr: *const u32 = block.words.as_ptr().cast::<u32>();
+                let m0: uint32x4_t = vbicq_u32(masks[0], vld1q_u32(ptr));
+                let m1: uint32x4_t = vbicq_u32(masks[1], vld1q_u32(ptr.add(4)));
+                let m2: uint32x4_t = vbicq_u32(masks[2], vld1q_u32(ptr.add(8)));
+                let m3: uint32x4_t = vbicq_u32(masks[3], vld1q_u32(ptr.add(12)));
+                let miss: uint32x4_t = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+                vmaxvq_u32(miss) == 0
             }
-            probe = probe.wrapping_add(step);
         }
-        true
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let h_lo: u32 = h2 as u32;
+            let rot: usize = ((h2 >> 32) as usize) & 15;
+            let mut step: usize = 0;
+            while step < k as usize {
+                let lane: usize = (rot + step) & 15;
+                let shift: u32 = (h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 27;
+                let word: u64 = unsafe { *block.words.get_unchecked(lane >> 1) };
+                let bit_shift: u32 = shift + (((lane & 1) as u32) << 5);
+                if (word & (1u64 << bit_shift)) == 0 {
+                    return false;
+                }
+                step += 1;
+            }
+            true
+        }
     }
 
     /// Clears all bits to zero while keeping allocated capacity.

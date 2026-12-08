@@ -205,3 +205,16 @@ fn payment_charge_and_refund_enums_cover_all_variants_and_display() {
     );
     assert_eq!(format!("{}", RefundReason::Duplicate), "duplicate");
 }
+
+#[test]
+fn payment_charge_and_refund_reject_unknown_currency_on_get_amount() {
+    let pi_body: &str = r#"{"id":"pi_bad","amount":100,"currency":"ZZZ","status":"succeeded","next_action":"none"}"#;
+    let intent: PaymentIntent = serde_json::from_str(pi_body).unwrap();
+    assert!(intent.get_amount().is_err());
+    let ch_body: &str = r#"{"id":"ch_bad","amount":100,"currency":"ZZZ","status":"succeeded","payment_method_kind":"card","disputed":false}"#;
+    let charge: Charge = serde_json::from_str(ch_body).unwrap();
+    assert!(charge.get_amount().is_err());
+    let re_body: &str = r#"{"id":"re_bad","charge":"ch_bad","amount":100,"currency":"ZZZ","reason":"duplicate","succeeded":true}"#;
+    let refund: Refund = serde_json::from_str(re_body).unwrap();
+    assert!(refund.get_amount().is_err());
+}

@@ -274,3 +274,31 @@ fn test_concurrent_shard_read_write_contention() {
     }
     assert_eq!(map.receiver_count("s0_17"), Some(1));
 }
+
+#[test]
+fn test_heap_key_debug_and_one_or_many_shard_miss_paths() {
+    let map: BroadcastMap<u64> = BroadcastMap::new();
+    let long_key: String = "heap_key_exceeding_twenty_two_bytes".to_owned();
+    assert!(map.insert(&long_key, 4).is_none());
+    assert!(map.insert(&long_key, 8).is_some());
+    let dbg_single: String = format!("{map:?}");
+    assert!(dbg_single.contains(&long_key));
+    let s0_map: BroadcastMap<u64> = BroadcastMap::new();
+    assert!(s0_map.insert("s0_17", 4).is_none());
+    assert!(s0_map.receiver_count("s0_21").is_none());
+    assert!(s0_map.unsubscribe("s0_21").is_none());
+    assert!(s0_map.insert("s0_21", 4).is_none());
+    assert!(s0_map.unsubscribe("s0_44").is_none());
+    assert!(s0_map.unsubscribe("s0_17").is_some());
+    assert!(s0_map.unsubscribe("s0_21").is_some());
+    let col_map: BroadcastMap<u64> = BroadcastMap::new();
+    let k31: &str = "aaaaaaaaaaaaaaaabbbbbbbcccccccc";
+    let k32: &str = "aaaaaaaaaaaaaaaa^bbbbbbbcccccccc";
+    assert!(col_map.insert(k31, 4).is_none());
+    assert!(col_map.unsubscribe(k32).is_none());
+    assert!(col_map.insert("rk_16", 4).is_none());
+    assert!(col_map.insert(k32, 4).is_none());
+    assert!(col_map.unsubscribe(k32).is_some());
+    assert!(col_map.unsubscribe(k31).is_some());
+    assert!(col_map.unsubscribe("rk_16").is_some());
+}

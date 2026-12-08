@@ -227,17 +227,120 @@ fn collect_literals(tokens: &[GlobToken]) -> Option<String> {
     Some(out)
 }
 
-/// Builds a `CompiledBranch::Tokens` stripping leading and trailing literal runs for O(1) prechecks.
+/// Returns the byte offset of the first `/` in `bytes`, or `None` if absent.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Byte slice to scan.
+///
+/// # Returns
+///
+/// - `Option<usize>` - First index of `b'/'`, or `None`.
+#[inline(always)]
+fn find_slash(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut i: usize = 0;
+    #[cfg(target_endian = "little")]
+    while i + 8 <= len {
+        let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+        let xor: u64 = word ^ SWAR_SLASH;
+        let has_zero: u64 = xor.wrapping_sub(SWAR_LO) & !xor & SWAR_HI;
+        if has_zero != 0 {
+            return Some(i + ((has_zero.trailing_zeros() as usize) >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        if unsafe { *ptr.add(i) } == PATH_SEP_BYTE {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns whether `bytes` contains at least one `/` byte.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Byte slice to scan.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `b'/'` appears in `bytes`.
+#[inline(always)]
+fn contains_slash(bytes: &[u8]) -> bool {
+    find_slash(bytes).is_some()
+}
+
+/// Finds the first occurrence of non-empty `needle` inside `haystack` (`needle.len() <= haystack.len()`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Haystack byte slice (`haystack.len() >= needle.len()`).
+/// - `&[u8]` - Non-empty needle byte slice.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Starting offset of the first match, or `None`.
+#[inline(always)]
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen: usize = needle.len();
+    let hlen: usize = haystack.len();
+    let first: u8 = unsafe { *needle.get_unchecked(0) };
+    let last_idx: usize = nlen - 1;
+    let last: u8 = unsafe { *needle.get_unchecked(last_idx) };
+    let limit: usize = hlen - nlen;
+    let hptr: *const u8 = haystack.as_ptr();
+    let mut i: usize = 0;
+    #[cfg(target_endian = "little")]
+    {
+        let splat: u64 = u64::from(first).wrapping_mul(SWAR_LO);
+        while i + 8 <= limit + 1 {
+            let word: u64 = unsafe { hptr.add(i).cast::<u64>().read_unaligned() };
+            let xor: u64 = word ^ splat;
+            let mut hits: u64 = xor.wrapping_sub(SWAR_LO) & !xor & SWAR_HI;
+            while hits != 0 {
+                let off: usize = i + ((hits.trailing_zeros() as usize) >> 3);
+                if unsafe { *hptr.add(off + last_idx) } == last
+                    && unsafe { haystack.get_unchecked(off..off + nlen) } == needle
+                {
+                    return Some(off);
+                }
+                hits &= hits - 1;
+            }
+            i += 8;
+        }
+    }
+    while i <= limit {
+        if unsafe { *hptr.add(i) } == first
+            && unsafe { *hptr.add(i + last_idx) } == last
+            && unsafe { haystack.get_unchecked(i..i + nlen) } == needle
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Builds a specialized or general `CompiledBranch` after stripping leading and trailing literal runs.
 ///
 /// # Arguments
 ///
 /// - `Vec<GlobToken>` - Full token sequence.
 /// - `Vec<CharClass>` - Character class table.
+/// - `bool` - Whether single-segment wildcards stop at `/`.
 ///
 /// # Returns
 ///
-/// - `CompiledBranch` - Compiled general token branch with prefix/suffix guards.
-fn build_tokens_branch(tokens: Vec<GlobToken>, classes: Vec<CharClass>) -> CompiledBranch {
+/// - `CompiledBranch` - Compiled branch with prefix/suffix guards or specialized fast path.
+fn build_tokens_branch(
+    tokens: Vec<GlobToken>,
+    classes: Vec<CharClass>,
+    path_aware: bool,
+) -> CompiledBranch {
     let mut pre_end: usize = 0;
     let mut prefix: String = String::new();
     for tok in &tokens {
@@ -262,6 +365,40 @@ fn build_tokens_branch(tokens: Vec<GlobToken>, classes: Vec<CharClass>) -> Compi
     }
     let suffix: String = rev_suffix.into_iter().rev().collect();
     let mid_tokens: Vec<GlobToken> = tokens[pre_end..suf_start].to_vec();
+    let mlen: usize = mid_tokens.len();
+    if path_aware && !contains_slash(suffix.as_bytes()) {
+        if mlen == 3
+            && mid_tokens[0] == GlobToken::DoubleStar
+            && mid_tokens[1] == GlobToken::Literal(PATH_SEP)
+            && mid_tokens[2] == GlobToken::Star
+        {
+            return CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix };
+        }
+        if prefix.is_empty()
+            && mlen >= 5
+            && mid_tokens[0] == GlobToken::DoubleStar
+            && mid_tokens[mlen - 3] == GlobToken::DoubleStar
+            && mid_tokens[mlen - 2] == GlobToken::Literal(PATH_SEP)
+            && mid_tokens[mlen - 1] == GlobToken::Star
+            && let Some(mid) = collect_literals(&mid_tokens[1..mlen - 3])
+        {
+            return CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { mid, suffix };
+        }
+    }
+    if path_aware
+        && mlen >= 3
+        && mid_tokens[0] == GlobToken::Star
+        && mid_tokens[mlen - 1] == GlobToken::Star
+        && let Some(mid) = collect_literals(&mid_tokens[1..mlen - 1])
+        && let Some(slash_offset) = find_slash(mid.as_bytes())
+    {
+        return CompiledBranch::PrefixStarSlashMidStarSuffix {
+            prefix,
+            mid,
+            slash_offset,
+            suffix,
+        };
+    }
     let mut min_mid_bytes: usize = 0;
     for tok in &mid_tokens {
         match tok {
@@ -431,7 +568,7 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
             Ok(CompiledBranch::PrefixStarSuffix { prefix, suffix })
         };
     }
-    Ok(build_tokens_branch(tokens, classes))
+    Ok(build_tokens_branch(tokens, classes, path_aware))
 }
 
 /// Extracts optional required first and last ASCII bytes for `GlobSet` bitmask prefiltering.
@@ -451,9 +588,14 @@ pub(crate) fn branch_anchor_bytes(branch: &CompiledBranch) -> (Option<u8>, Optio
         }
         CompiledBranch::Suffix(s)
         | CompiledBranch::StarSuffix(s)
-        | CompiledBranch::DoubleStarSlashStarSuffix(s) => (None, s.as_bytes().last().copied()),
+        | CompiledBranch::DoubleStarSlashStarSuffix(s)
+        | CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { suffix: s, .. } => {
+            (None, s.as_bytes().last().copied())
+        }
         CompiledBranch::PrefixStarSuffix { prefix, suffix }
-        | CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix } => (
+        | CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix }
+        | CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix }
+        | CompiledBranch::PrefixStarSlashMidStarSuffix { prefix, suffix, .. } => (
             prefix.as_bytes().first().copied(),
             suffix.as_bytes().last().copied(),
         ),
@@ -506,7 +648,54 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
         CompiledBranch::Contains(sub) => candidate.contains(sub.as_str()),
         CompiledBranch::DoubleStarSlashStarSuffix(suf) => {
             candidate.ends_with(suf.as_str())
-                && candidate.as_bytes()[..candidate.len() - suf.len()].contains(&PATH_SEP_BYTE)
+                && contains_slash(&candidate.as_bytes()[..candidate.len() - suf.len()])
+        }
+        CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix } => {
+            let p_len: usize = prefix.len();
+            let s_len: usize = suffix.len();
+            candidate.len() > p_len + s_len
+                && candidate.starts_with(prefix.as_str())
+                && candidate.ends_with(suffix.as_str())
+                && contains_slash(&candidate.as_bytes()[p_len..candidate.len() - s_len])
+        }
+        CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { mid, suffix } => {
+            let s_len: usize = suffix.len();
+            let m_len: usize = mid.len();
+            if candidate.len() <= m_len + s_len || !candidate.ends_with(suffix.as_str()) {
+                return false;
+            }
+            let head: &[u8] = &candidate.as_bytes()[..candidate.len() - s_len];
+            let Some(pos) = find_bytes(head, mid.as_bytes()) else {
+                return false;
+            };
+            contains_slash(&head[pos + m_len..])
+        }
+        CompiledBranch::PrefixStarSlashMidStarSuffix {
+            prefix,
+            mid,
+            slash_offset,
+            suffix,
+        } => {
+            let p_len: usize = prefix.len();
+            let s_len: usize = suffix.len();
+            let m_len: usize = mid.len();
+            if candidate.len() < p_len + m_len + s_len
+                || !candidate.starts_with(prefix.as_str())
+                || !candidate.ends_with(suffix.as_str())
+            {
+                return false;
+            }
+            let body: &[u8] = &candidate.as_bytes()[p_len..candidate.len() - s_len];
+            let Some(fs) = find_slash(body) else {
+                return false;
+            };
+            if fs < *slash_offset {
+                return false;
+            }
+            let pos: usize = fs - *slash_offset;
+            pos + m_len <= body.len()
+                && &body[pos..pos + m_len] == mid.as_bytes()
+                && !contains_slash(&body[pos + m_len..])
         }
         CompiledBranch::Tokens {
             prefix,
@@ -546,10 +735,7 @@ pub(crate) fn match_tokens(
     text: &str,
     path_aware: bool,
 ) -> bool {
-    if text.is_ascii() {
-        return match_tokens_ascii(tokens, classes, text.as_bytes(), path_aware);
-    }
-    match_tokens_utf8(tokens, classes, text, path_aware)
+    match_tokens_ascii(tokens, classes, text, path_aware)
 }
 
 /// Tests whether an ASCII byte matches a compiled [`CharClass`] in O(1).
@@ -591,24 +777,26 @@ fn match_class_char(cls: &CharClass, ch: char) -> bool {
     in_set != cls.negated
 }
 
-/// Evaluates a token sequence against an ASCII byte slice with zero heap allocation.
+/// Evaluates a token sequence against ASCII input bytes, delegating lazily to UTF-8 on any byte `>= 128`.
 ///
 /// # Arguments
 ///
 /// - `&[GlobToken]` - Compiled glob tokens.
 /// - `&[CharClass]` - Side table of character classes.
-/// - `&[u8]` - ASCII input bytes.
+/// - `&str` - Candidate string slice.
 /// - `bool` - Whether single-segment wildcards exclude `/`.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when matched.
+#[inline]
 fn match_tokens_ascii(
     tokens: &[GlobToken],
     classes: &[CharClass],
-    bytes: &[u8],
+    text: &str,
     path_aware: bool,
 ) -> bool {
+    let bytes: &[u8] = text.as_bytes();
     let tlen: usize = tokens.len();
     let blen: usize = bytes.len();
     let mut ti: usize = 0;
@@ -618,10 +806,16 @@ fn match_tokens_ascii(
     let mut dstar_ti: Option<usize> = None;
     let mut dstar_bi: usize = 0;
     while bi < blen {
-        let byte: u8 = bytes[bi];
+        let byte: u8 = unsafe { *bytes.get_unchecked(bi) };
+        if byte >= 128 {
+            return match_tokens_utf8(tokens, classes, text, path_aware);
+        }
         if ti < tlen {
-            match tokens[ti] {
+            match unsafe { *tokens.get_unchecked(ti) } {
                 GlobToken::DoubleStar => {
+                    if ti + 1 == tlen {
+                        return true;
+                    }
                     dstar_ti = Some(ti);
                     dstar_bi = bi;
                     star_ti = None;
@@ -629,10 +823,19 @@ fn match_tokens_ascii(
                     continue;
                 }
                 GlobToken::Star => {
-                    star_ti = Some(ti);
-                    star_bi = bi;
-                    ti += 1;
-                    continue;
+                    if ti + 1 == tlen {
+                        if !contains_slash(&bytes[bi..]) {
+                            return true;
+                        }
+                        if dstar_ti.is_none() {
+                            return false;
+                        }
+                    } else {
+                        star_ti = Some(ti);
+                        star_bi = bi;
+                        ti += 1;
+                        continue;
+                    }
                 }
                 GlobToken::AnyChar if !path_aware || byte != PATH_SEP_BYTE => {
                     ti += 1;
@@ -646,7 +849,10 @@ fn match_tokens_ascii(
                 }
                 GlobToken::Class(cls_idx)
                     if (!path_aware || byte != PATH_SEP_BYTE)
-                        && match_class_ascii(&classes[cls_idx as usize], byte) =>
+                        && match_class_ascii(
+                            unsafe { classes.get_unchecked(cls_idx as usize) },
+                            byte,
+                        ) =>
                 {
                     ti += 1;
                     bi += 1;
@@ -656,7 +862,7 @@ fn match_tokens_ascii(
             }
         }
         if let Some(s_ti) = star_ti
-            && bytes[star_bi] != PATH_SEP_BYTE
+            && unsafe { *bytes.get_unchecked(star_bi) } != PATH_SEP_BYTE
         {
             star_bi += 1;
             bi = star_bi;

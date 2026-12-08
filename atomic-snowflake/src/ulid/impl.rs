@@ -102,24 +102,22 @@ impl Ulid {
         let raw: u128 = self.as_u128();
         let hi: u64 = (raw >> 64) as u64;
         let lo: u64 = raw as u64;
-        let p0: [u8; 2] = CROCKFORD_PAIRS[(hi >> 56) as usize];
-        let p1: [u8; 2] = CROCKFORD_PAIRS[((hi >> 46) & 0x3ff) as usize];
-        let p2: [u8; 2] = CROCKFORD_PAIRS[((hi >> 36) & 0x3ff) as usize];
-        let p3: [u8; 2] = CROCKFORD_PAIRS[((hi >> 26) & 0x3ff) as usize];
-        let p4: [u8; 2] = CROCKFORD_PAIRS[((hi >> 16) & 0x3ff) as usize];
-        let p5: [u8; 2] = CROCKFORD_PAIRS[((hi >> 6) & 0x3ff) as usize];
-        let p6: [u8; 2] = CROCKFORD_PAIRS[(((hi & 0x3f) << 4) | (lo >> 60)) as usize];
-        let p7: [u8; 2] = CROCKFORD_PAIRS[((lo >> 50) & 0x3ff) as usize];
-        let p8: [u8; 2] = CROCKFORD_PAIRS[((lo >> 40) & 0x3ff) as usize];
-        let p9: [u8; 2] = CROCKFORD_PAIRS[((lo >> 30) & 0x3ff) as usize];
-        let p10: [u8; 2] = CROCKFORD_PAIRS[((lo >> 20) & 0x3ff) as usize];
-        let p11: [u8; 2] = CROCKFORD_PAIRS[((lo >> 10) & 0x3ff) as usize];
-        let p12: [u8; 2] = CROCKFORD_PAIRS[(lo & 0x3ff) as usize];
-        [
-            p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], p4[0], p4[1], p5[0], p5[1],
-            p6[0], p6[1], p7[0], p7[1], p8[0], p8[1], p9[0], p9[1], p10[0], p10[1], p11[0], p11[1],
-            p12[0], p12[1],
-        ]
+        let pairs: [u16; 13] = [
+            CROCKFORD_PAIRS_U16[(hi >> 56) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((hi >> 46) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((hi >> 36) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((hi >> 26) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((hi >> 16) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((hi >> 6) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[(((hi & 0x3f) << 4) | (lo >> 60)) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((lo >> 50) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((lo >> 40) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((lo >> 30) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((lo >> 20) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[((lo >> 10) & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[(lo & 0x3ff) as usize] & 0x7f7f,
+        ];
+        unsafe { transmute::<[u16; 13], [u8; ULID_STR_LEN]>(pairs) }
     }
 
     /// Encodes the ULID into a 26-byte ASCII buffer using ARM64 NEON 32-byte table lookups.
@@ -206,101 +204,156 @@ impl Ulid {
     /// # Returns
     ///
     /// - `Result<Self, IdError>` - The parsed ULID or an error on invalid length, character, or overflow.
-    #[inline]
+    #[inline(always)]
     pub fn parse(input: &str) -> Result<Self, IdError> {
         let Ok(b): Result<&[u8; ULID_STR_LEN], _> = input.as_bytes().try_into() else {
             return Err(IdError::InvalidUlidLength);
         };
-        let d0: u8 = CROCKFORD_DECODE[b[0] as usize];
-        if d0 == 0xff {
-            return Err(IdError::InvalidUlidCharacter);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            let ptr: *const u8 = b.as_ptr();
+            let (hi, lo): (u64, u64) = unsafe {
+                let v0: uint8x16_t = vld1q_u8(ptr);
+                let v1: uint8x16_t = vld1q_u8(ptr.add(10));
+                let va: uint8x16_t = vdupq_n_u8(b'a');
+                let v30: uint8x16_t = vdupq_n_u8(b'0');
+                let v50: uint8x16_t = vdupq_n_u8(b'0' + 0x20);
+                let idx0: uint8x16_t = vsubq_u8(v0, vbslq_u8(vcgeq_u8(v0, va), v50, v30));
+                let idx1: uint8x16_t = vsubq_u8(v1, vbslq_u8(vcgeq_u8(v1, va), v50, v30));
+                let lut: uint8x16x4_t = vld1q_u8_x4(CROCKFORD_NEON_LUT.as_ptr());
+                let d0: uint8x16_t = vqtbl4q_u8(lut, idx0);
+                let d1: uint8x16_t = vqtbl4q_u8(lut, idx1);
+                let min_valid: u8 = vminvq_u8(vandq_u8(d0, d1));
+                let first: u8 = vgetq_lane_u8::<0>(d0);
+                if min_valid < 0x80 || first > 0x87 {
+                    if first < 0x80 {
+                        return Err(IdError::InvalidUlidCharacter);
+                    }
+                    if first > 0x87 {
+                        return Err(IdError::UlidOverflow);
+                    }
+                    return Err(IdError::InvalidUlidCharacter);
+                }
+                let mask5: uint8x16_t = vdupq_n_u8(0x1f);
+                let s0: uint8x16_t = vandq_u8(d0, mask5);
+                let s1: uint8x16_t = vandq_u8(d1, mask5);
+                let e8: uint8x16_t = vuzp1q_u8(s0, s1);
+                let o8: uint8x16_t = vuzp2q_u8(s0, s1);
+                let p0: uint16x8_t = vaddw_u8(vshll_n_u8::<5>(vget_low_u8(e8)), vget_low_u8(o8));
+                let p1: uint16x8_t = vaddw_high_u8(vshll_high_n_u8::<5>(e8), o8);
+                let e16: uint16x8_t = vuzp1q_u16(p0, p1);
+                let o16: uint16x8_t = vuzp2q_u16(p0, p1);
+                let q0: uint32x4_t =
+                    vaddw_u16(vshll_n_u16::<10>(vget_low_u16(e16)), vget_low_u16(o16));
+                let q1: uint32x4_t = vaddw_high_u16(vshll_high_n_u16::<10>(e16), o16);
+                let e32: uint32x4_t = vuzp1q_u32(q0, q1);
+                let o32: uint32x4_t = vuzp2q_u32(q0, q1);
+                let o0: uint64x2_t =
+                    vaddw_u32(vshll_n_u32::<20>(vget_low_u32(e32)), vget_low_u32(o32));
+                let o1: uint64x2_t = vaddw_high_u32(vshll_high_n_u32::<20>(e32), o32);
+                let w0: u64 = vgetq_lane_u64::<0>(o0);
+                let w1: u64 = vgetq_lane_u64::<1>(o0);
+                let mid10: u64 = u64::from(vgetq_lane_u16::<3>(p1));
+                let w2: u64 = vgetq_lane_u64::<1>(o1);
+                ((w0 << 26) | (w1 >> 14), (w1 << 50) | (mid10 << 40) | w2)
+            };
+            Ok(Self {
+                raw: (u128::from(hi) << 64) | u128::from(lo),
+            })
         }
-        if d0 > 7 {
-            return Err(IdError::UlidOverflow);
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let d0: u8 = CROCKFORD_DECODE[b[0] as usize];
+            if d0 == 0xff {
+                return Err(IdError::InvalidUlidCharacter);
+            }
+            if d0 > 7 {
+                return Err(IdError::UlidOverflow);
+            }
+            let d1: u8 = CROCKFORD_DECODE[b[1] as usize];
+            let d2: u8 = CROCKFORD_DECODE[b[2] as usize];
+            let d3: u8 = CROCKFORD_DECODE[b[3] as usize];
+            let d4: u8 = CROCKFORD_DECODE[b[4] as usize];
+            let d5: u8 = CROCKFORD_DECODE[b[5] as usize];
+            let d6: u8 = CROCKFORD_DECODE[b[6] as usize];
+            let d7: u8 = CROCKFORD_DECODE[b[7] as usize];
+            let d8: u8 = CROCKFORD_DECODE[b[8] as usize];
+            let d9: u8 = CROCKFORD_DECODE[b[9] as usize];
+            let d10: u8 = CROCKFORD_DECODE[b[10] as usize];
+            let d11: u8 = CROCKFORD_DECODE[b[11] as usize];
+            let d12: u8 = CROCKFORD_DECODE[b[12] as usize];
+            let d13: u8 = CROCKFORD_DECODE[b[13] as usize];
+            let d14: u8 = CROCKFORD_DECODE[b[14] as usize];
+            let d15: u8 = CROCKFORD_DECODE[b[15] as usize];
+            let d16: u8 = CROCKFORD_DECODE[b[16] as usize];
+            let d17: u8 = CROCKFORD_DECODE[b[17] as usize];
+            let d18: u8 = CROCKFORD_DECODE[b[18] as usize];
+            let d19: u8 = CROCKFORD_DECODE[b[19] as usize];
+            let d20: u8 = CROCKFORD_DECODE[b[20] as usize];
+            let d21: u8 = CROCKFORD_DECODE[b[21] as usize];
+            let d22: u8 = CROCKFORD_DECODE[b[22] as usize];
+            let d23: u8 = CROCKFORD_DECODE[b[23] as usize];
+            let d24: u8 = CROCKFORD_DECODE[b[24] as usize];
+            let d25: u8 = CROCKFORD_DECODE[b[25] as usize];
+            let bad: u8 = d1
+                | d2
+                | d3
+                | d4
+                | d5
+                | d6
+                | d7
+                | d8
+                | d9
+                | d10
+                | d11
+                | d12
+                | d13
+                | d14
+                | d15
+                | d16
+                | d17
+                | d18
+                | d19
+                | d20
+                | d21
+                | d22
+                | d23
+                | d24
+                | d25;
+            if (bad & 0x80) != 0 {
+                return Err(IdError::InvalidUlidCharacter);
+            }
+            let hi: u64 = (u64::from(d0) << 61)
+                | (u64::from(d1) << 56)
+                | (u64::from(d2) << 51)
+                | (u64::from(d3) << 46)
+                | (u64::from(d4) << 41)
+                | (u64::from(d5) << 36)
+                | (u64::from(d6) << 31)
+                | (u64::from(d7) << 26)
+                | (u64::from(d8) << 21)
+                | (u64::from(d9) << 16)
+                | (u64::from(d10) << 11)
+                | (u64::from(d11) << 6)
+                | (u64::from(d12) << 1)
+                | u64::from(d13 >> 4);
+            let lo: u64 = (u64::from(d13 & 0x0f) << 60)
+                | (u64::from(d14) << 55)
+                | (u64::from(d15) << 50)
+                | (u64::from(d16) << 45)
+                | (u64::from(d17) << 40)
+                | (u64::from(d18) << 35)
+                | (u64::from(d19) << 30)
+                | (u64::from(d20) << 25)
+                | (u64::from(d21) << 20)
+                | (u64::from(d22) << 15)
+                | (u64::from(d23) << 10)
+                | (u64::from(d24) << 5)
+                | u64::from(d25);
+            Ok(Self {
+                raw: (u128::from(hi) << 64) | u128::from(lo),
+            })
         }
-        let d1: u8 = CROCKFORD_DECODE[b[1] as usize];
-        let d2: u8 = CROCKFORD_DECODE[b[2] as usize];
-        let d3: u8 = CROCKFORD_DECODE[b[3] as usize];
-        let d4: u8 = CROCKFORD_DECODE[b[4] as usize];
-        let d5: u8 = CROCKFORD_DECODE[b[5] as usize];
-        let d6: u8 = CROCKFORD_DECODE[b[6] as usize];
-        let d7: u8 = CROCKFORD_DECODE[b[7] as usize];
-        let d8: u8 = CROCKFORD_DECODE[b[8] as usize];
-        let d9: u8 = CROCKFORD_DECODE[b[9] as usize];
-        let d10: u8 = CROCKFORD_DECODE[b[10] as usize];
-        let d11: u8 = CROCKFORD_DECODE[b[11] as usize];
-        let d12: u8 = CROCKFORD_DECODE[b[12] as usize];
-        let d13: u8 = CROCKFORD_DECODE[b[13] as usize];
-        let d14: u8 = CROCKFORD_DECODE[b[14] as usize];
-        let d15: u8 = CROCKFORD_DECODE[b[15] as usize];
-        let d16: u8 = CROCKFORD_DECODE[b[16] as usize];
-        let d17: u8 = CROCKFORD_DECODE[b[17] as usize];
-        let d18: u8 = CROCKFORD_DECODE[b[18] as usize];
-        let d19: u8 = CROCKFORD_DECODE[b[19] as usize];
-        let d20: u8 = CROCKFORD_DECODE[b[20] as usize];
-        let d21: u8 = CROCKFORD_DECODE[b[21] as usize];
-        let d22: u8 = CROCKFORD_DECODE[b[22] as usize];
-        let d23: u8 = CROCKFORD_DECODE[b[23] as usize];
-        let d24: u8 = CROCKFORD_DECODE[b[24] as usize];
-        let d25: u8 = CROCKFORD_DECODE[b[25] as usize];
-        let bad: u8 = d1
-            | d2
-            | d3
-            | d4
-            | d5
-            | d6
-            | d7
-            | d8
-            | d9
-            | d10
-            | d11
-            | d12
-            | d13
-            | d14
-            | d15
-            | d16
-            | d17
-            | d18
-            | d19
-            | d20
-            | d21
-            | d22
-            | d23
-            | d24
-            | d25;
-        if (bad & 0x80) != 0 {
-            return Err(IdError::InvalidUlidCharacter);
-        }
-        let hi: u64 = (u64::from(d0) << 61)
-            | (u64::from(d1) << 56)
-            | (u64::from(d2) << 51)
-            | (u64::from(d3) << 46)
-            | (u64::from(d4) << 41)
-            | (u64::from(d5) << 36)
-            | (u64::from(d6) << 31)
-            | (u64::from(d7) << 26)
-            | (u64::from(d8) << 21)
-            | (u64::from(d9) << 16)
-            | (u64::from(d10) << 11)
-            | (u64::from(d11) << 6)
-            | (u64::from(d12) << 1)
-            | u64::from(d13 >> 4);
-        let lo: u64 = (u64::from(d13 & 0x0f) << 60)
-            | (u64::from(d14) << 55)
-            | (u64::from(d15) << 50)
-            | (u64::from(d16) << 45)
-            | (u64::from(d17) << 40)
-            | (u64::from(d18) << 35)
-            | (u64::from(d19) << 30)
-            | (u64::from(d20) << 25)
-            | (u64::from(d21) << 20)
-            | (u64::from(d22) << 15)
-            | (u64::from(d23) << 10)
-            | (u64::from(d24) << 5)
-            | u64::from(d25);
-        Ok(Self {
-            raw: (u128::from(hi) << 64) | u128::from(lo),
-        })
     }
 }
 
@@ -438,16 +491,11 @@ impl UlidGenerator {
             owner_hi,
             owner_lo,
             owner_seed,
-            hi_state,
-            lo_state,
-            seed,
+            ..
         } = self;
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let tid: u64 = fast_thread_token();
-        let mut owner: u64 = owner_tid.load(Ordering::Relaxed);
-        if owner == 0 {
-            owner = self.claim_owner(tid);
-        }
+        let owner: u64 = owner_tid.load(Ordering::Relaxed);
         if owner == tid {
             let observed_hi: u64 = owner_hi.load(Ordering::Relaxed);
             let last_ts: u64 = observed_hi >> 16;
@@ -464,6 +512,49 @@ impl UlidGenerator {
                 owner_hi.store(packed, Ordering::Relaxed);
                 return Ulid::from_u128((u128::from(packed) << 64) | u128::from(next_lo));
             }
+            let s1: u64 = owner_seed
+                .load(Ordering::Relaxed)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            owner_seed.store(s1, Ordering::Relaxed);
+            let r_lo: u64 = wymix64(s1 ^ ts_48, 0xbf58_476d_1ce4_e5b9);
+            let r_hi: u64 = (r_lo >> 49) & 0x7fff;
+            let new_hi: u64 = (ts_48 << 16) | r_hi;
+            owner_hi.store(new_hi, Ordering::Relaxed);
+            owner_lo.store(r_lo, Ordering::Relaxed);
+            return Ulid::from_u128((u128::from(new_hi) << 64) | u128::from(r_lo));
+        }
+        self.next_ulid_at_slow(ts_48, tid, owner)
+    }
+
+    /// Cold path claiming initial ownership or advancing the multi-threaded atomic ULID state.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Masked 48-bit Unix millisecond timestamp.
+    /// - `u64` - Calling thread token.
+    /// - `u64` - Observed owner token (`0` if unclaimed).
+    ///
+    /// # Returns
+    ///
+    /// - `Ulid` - A unique, monotonically increasing ULID.
+    #[cold]
+    #[inline(never)]
+    fn next_ulid_at_slow(&self, ts_48: u64, tid: u64, owner: u64) -> Ulid {
+        let Self {
+            owner_hi,
+            owner_lo,
+            owner_seed,
+            hi_state,
+            lo_state,
+            seed,
+            ..
+        } = self;
+        let actual_owner: u64 = if owner == 0 {
+            self.claim_owner(tid)
+        } else {
+            owner
+        };
+        if actual_owner == tid {
             let s1: u64 = owner_seed
                 .load(Ordering::Relaxed)
                 .wrapping_add(0x9e37_79b9_7f4a_7c15);

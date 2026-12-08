@@ -1,5 +1,199 @@
 use super::*;
 
+/// Default empty inline entry store for [`EntryStore`].
+impl Default for EntryStore {
+    /// Creates an empty zero-allocation inline entry buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty inline entry store.
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            items: [EnvEntry::default(); INLINE_ENTRY_CAP],
+            inline_len: 0,
+            heap: Vec::new(),
+        }
+    }
+}
+
+/// Inline/heap entry access and promotion methods for [`EntryStore`].
+impl EntryStore {
+    /// Creates an [`EntryStore`] pre-sized for `cap` expected entries.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Estimated number of entries.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Inline store when `cap <= 16`, or preallocated heap capacity.
+    #[inline(always)]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        let heap: Vec<EnvEntry> = if cap <= INLINE_ENTRY_CAP {
+            Vec::new()
+        } else {
+            Vec::with_capacity(cap)
+        };
+        Self {
+            items: [EnvEntry::default(); INLINE_ENTRY_CAP],
+            inline_len: 0,
+            heap,
+        }
+    }
+
+    /// Returns the number of stored entries.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Active entry count.
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        let Self {
+            inline_len, heap, ..
+        } = self;
+        if heap.is_empty() {
+            *inline_len
+        } else {
+            heap.len()
+        }
+    }
+
+    /// Returns a contiguous slice view over all stored entries.
+    ///
+    /// # Returns
+    ///
+    /// - `&[EnvEntry]` - Active entry slice.
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[EnvEntry] {
+        let Self {
+            items,
+            inline_len,
+            heap,
+        } = self;
+        if heap.is_empty() {
+            unsafe { items.get_unchecked(..*inline_len) }
+        } else {
+            heap.as_slice()
+        }
+    }
+
+    /// Returns a mutable entry reference at index `idx` without bounds checking.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Valid entry index (`< self.len()`).
+    ///
+    /// # Returns
+    ///
+    /// - `&mut EnvEntry` - Mutable reference to the entry.
+    #[inline(always)]
+    pub(crate) unsafe fn get_unchecked_mut(&mut self, idx: usize) -> &mut EnvEntry {
+        let Self { items, heap, .. } = self;
+        if heap.is_empty() {
+            unsafe { items.get_unchecked_mut(idx) }
+        } else {
+            unsafe { heap.get_unchecked_mut(idx) }
+        }
+    }
+
+    /// Appends `entry`, promoting from inline storage to heap on the 17th entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `EnvEntry` - Entry to append.
+    #[inline(always)]
+    pub(crate) fn push(&mut self, entry: EnvEntry) {
+        let Self {
+            items,
+            inline_len,
+            heap,
+        } = self;
+        if heap.is_empty() {
+            if *inline_len < INLINE_ENTRY_CAP {
+                unsafe {
+                    *items.get_unchecked_mut(*inline_len) = entry;
+                }
+                *inline_len += 1;
+                return;
+            }
+            heap.reserve(INLINE_ENTRY_CAP * 2);
+            heap.extend_from_slice(items);
+        }
+        heap.push(entry);
+    }
+}
+
+/// Default empty inline tag table for [`BucketTable`].
+impl Default for BucketTable {
+    /// Creates a zeroed 32-byte inline SIMD tag array without heap allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty inline tag table.
+    #[inline(always)]
+    fn default() -> Self {
+        Self::InlineTags([0u8; INLINE_TAG_CAP])
+    }
+}
+
+/// Default empty inline prefix for [`KeyPrefix`].
+impl Default for KeyPrefix {
+    /// Creates an empty inline prefix without heap allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty key prefix.
+    #[inline(always)]
+    fn default() -> Self {
+        Self::Inline {
+            buf: [0u8; INLINE_PREFIX_CAP],
+            len: 0,
+        }
+    }
+}
+
+/// Prefix construction and byte-slice accessors for [`KeyPrefix`].
+impl KeyPrefix {
+    /// Builds a [`KeyPrefix`] storing up to 24 bytes inline without retaining a heap buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Prefix string.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Inline or heap-backed key prefix.
+    #[inline(always)]
+    pub(crate) fn from_string(s: String) -> Self {
+        let bytes: &[u8] = s.as_bytes();
+        if bytes.len() <= INLINE_PREFIX_CAP {
+            let mut buf: [u8; INLINE_PREFIX_CAP] = [0u8; INLINE_PREFIX_CAP];
+            unsafe {
+                copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), bytes.len());
+            }
+            return Self::Inline {
+                buf,
+                len: bytes.len() as u8,
+            };
+        }
+        Self::Heap(s)
+    }
+
+    /// Returns the stored prefix as a byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Raw UTF-8 prefix bytes.
+    #[inline(always)]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => unsafe { buf.get_unchecked(..(*len as usize)) },
+            Self::Heap(s) => s.as_bytes(),
+        }
+    }
+}
+
 /// Layering and typed extraction methods for [`EnvConfig`].
 impl EnvConfig {
     /// Creates an empty [`EnvConfig`] without reading process environment variables.
@@ -22,7 +216,7 @@ impl EnvConfig {
         cfg
     }
 
-    /// Creates an empty [`EnvConfig`] with preallocated arena, entry, and hash-bucket capacities.
+    /// Creates an empty [`EnvConfig`] with preallocated arena and entry capacities.
     ///
     /// # Arguments
     ///
@@ -34,16 +228,59 @@ impl EnvConfig {
     /// - `Self` - Preallocated empty configuration.
     #[inline(always)]
     pub(crate) fn with_capacity_hint(arena_cap: usize, entry_cap: usize) -> Self {
-        let table_cap: usize = (entry_cap.max(4) * 2).next_power_of_two();
+        let buckets: BucketTable = if entry_cap <= INLINE_TAG_CAP {
+            BucketTable::InlineTags([0u8; INLINE_TAG_CAP])
+        } else {
+            let table_cap: usize = (entry_cap * 2).next_power_of_two();
+            BucketTable::Heap(vec![0u32; table_cap])
+        };
         Self {
             arena: String::with_capacity(arena_cap),
-            entries: Vec::with_capacity(entry_cap),
-            buckets: vec![0u32; table_cap],
-            prefix: String::new(),
+            entries: EntryStore::with_capacity(entry_cap),
+            buckets,
+            prefix: KeyPrefix::default(),
         }
     }
 
-    /// Rehashes all entries into a larger power-of-two open-addressing bucket table.
+    /// Matches `needle` against 16 contiguous tag bytes, returning a 4-bit-per-lane bitmask.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to 16 readable tag bytes.
+    /// - `u8` - Non-zero target tag byte.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Bitmask with nibble `i` set to `0xf` iff `tags[i] == needle`.
+    #[inline(always)]
+    unsafe fn match_tags_16(tags_ptr: *const u8, needle: u8) -> u64 {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: Caller guarantees 16 readable bytes at `tags_ptr` and NEON is baseline on aarch64.
+            unsafe {
+                let v: uint8x16_t = vld1q_u8(tags_ptr);
+                let eq: uint8x16_t = vceqq_u8(v, vdupq_n_u8(needle));
+                vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                )
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let mut mask: u64 = 0;
+            let mut i: usize = 0;
+            while i < 16 {
+                if unsafe { *tags_ptr.add(i) } == needle {
+                    mask |= 0xfu64 << (i * 4);
+                }
+                i += 1;
+            }
+            mask
+        }
+    }
+
+    /// Rehashes all stored entries into a power-of-two heap open-addressing bucket table.
     ///
     /// # Arguments
     ///
@@ -51,91 +288,236 @@ impl EnvConfig {
     #[cold]
     fn rehash(&mut self, new_cap: usize) {
         let Self {
-            entries, buckets, ..
+            arena,
+            entries,
+            buckets,
+            ..
         } = self;
-        let cap: usize = new_cap.max(8).next_power_of_two();
+        let cap: usize = new_cap.max(INLINE_TAG_CAP * 4).next_power_of_two();
         let mask: usize = cap - 1;
         let mut next: Vec<u32> = vec![0u32; cap];
+        let arena_bytes: &[u8] = arena.as_bytes();
+        let slice: &[EnvEntry] = entries.as_slice();
         let mut idx: usize = 0;
-        let len: usize = entries.len();
+        let len: usize = slice.len();
         while idx < len {
-            let mut slot: usize = (entries[idx].hash as usize) & mask;
+            let entry: &EnvEntry = &slice[idx];
+            let key_bytes: &[u8] = &arena_bytes[entry.key_start as usize..entry.key_end as usize];
+            let hash: u64 = hash_key_bytes(key_bytes);
+            let mut slot: usize = (hash as usize) & mask;
             while next[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
             next[slot] = (idx as u32) + 1;
             idx += 1;
         }
-        *buckets = next;
+        *buckets = BucketTable::Heap(next);
     }
 
-    /// Resolves the byte range `(val_start, val_end)` in `arena` for a key with precomputed hash.
+    /// Finds the entry index matching exact `key_bytes` in the 32-entry SIMD tag table.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8; INLINE_TAG_CAP]` - 32-byte tag table.
+    /// - `&[EnvEntry]` - Active entry slice.
+    /// - `&[u8]` - Arena byte buffer.
+    /// - `&[u8]` - Target key bytes.
+    /// - `u8` - Precomputed 1-byte fingerprint of `key_bytes`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Matching entry index if found.
+    #[inline(always)]
+    fn find_in_tags_single(
+        tags: &[u8; INLINE_TAG_CAP],
+        entries: &[EnvEntry],
+        arena_bytes: &[u8],
+        key_bytes: &[u8],
+        tag: u8,
+    ) -> Option<usize> {
+        let mut m0: u64 = unsafe { Self::match_tags_16(tags.as_ptr(), tag) };
+        while m0 != 0 {
+            let idx: usize = (m0.trailing_zeros() >> 2) as usize;
+            m0 &= !(0xfu64 << (idx * 4));
+            let entry: &EnvEntry = unsafe { entries.get_unchecked(idx) };
+            if unsafe {
+                arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+            } == key_bytes
+            {
+                return Some(idx);
+            }
+        }
+        if entries.len() > 16 {
+            let mut m1: u64 = unsafe { Self::match_tags_16(tags.as_ptr().add(16), tag) };
+            while m1 != 0 {
+                let rel: usize = (m1.trailing_zeros() >> 2) as usize;
+                m1 &= !(0xfu64 << (rel * 4));
+                let idx: usize = 16 + rel;
+                let entry: &EnvEntry = unsafe { entries.get_unchecked(idx) };
+                if unsafe {
+                    arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+                } == key_bytes
+                {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    /// Finds the entry index matching `prefix_bytes || key_bytes` in the 32-entry SIMD tag table.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8; INLINE_TAG_CAP]` - 32-byte tag table.
+    /// - `&[EnvEntry]` - Active entry slice.
+    /// - `&[u8]` - Arena byte buffer.
+    /// - `&[u8]` - Non-empty prefix bytes.
+    /// - `&[u8]` - Unprefixed key bytes.
+    /// - `u8` - Precomputed 1-byte fingerprint of `prefix_bytes || key_bytes`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Matching entry index if found.
+    #[inline(always)]
+    fn find_in_tags_prefixed(
+        tags: &[u8; INLINE_TAG_CAP],
+        entries: &[EnvEntry],
+        arena_bytes: &[u8],
+        prefix_bytes: &[u8],
+        key_bytes: &[u8],
+        tag: u8,
+    ) -> Option<usize> {
+        let p_len: usize = prefix_bytes.len();
+        let full_len: usize = p_len + key_bytes.len();
+        let mut m0: u64 = unsafe { Self::match_tags_16(tags.as_ptr(), tag) };
+        while m0 != 0 {
+            let idx: usize = (m0.trailing_zeros() >> 2) as usize;
+            m0 &= !(0xfu64 << (idx * 4));
+            let entry: &EnvEntry = unsafe { entries.get_unchecked(idx) };
+            let stored: &[u8] = unsafe {
+                arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+            };
+            if stored.len() == full_len
+                && unsafe { stored.get_unchecked(..p_len) } == prefix_bytes
+                && unsafe { stored.get_unchecked(p_len..) } == key_bytes
+            {
+                return Some(idx);
+            }
+        }
+        if entries.len() > 16 {
+            let mut m1: u64 = unsafe { Self::match_tags_16(tags.as_ptr().add(16), tag) };
+            while m1 != 0 {
+                let rel: usize = (m1.trailing_zeros() >> 2) as usize;
+                m1 &= !(0xfu64 << (rel * 4));
+                let idx: usize = 16 + rel;
+                let entry: &EnvEntry = unsafe { entries.get_unchecked(idx) };
+                let stored: &[u8] = unsafe {
+                    arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+                };
+                if stored.len() == full_len
+                    && unsafe { stored.get_unchecked(..p_len) } == prefix_bytes
+                    && unsafe { stored.get_unchecked(p_len..) } == key_bytes
+                {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves the byte range `(val_start, val_end)` in `arena` for an exact unprefixed key.
     ///
     /// # Arguments
     ///
     /// - `&str` - Exact key string to locate.
-    /// - `u64` - Precomputed FNV-1a 64-bit hash of `key`.
     ///
     /// # Returns
     ///
     /// - `Option<(usize, usize)>` - Value byte slice range inside `arena` if present.
     #[inline(always)]
-    pub(crate) fn lookup_value_range(&self, key: &str, hash: u64) -> Option<(usize, usize)> {
+    pub(crate) fn lookup_value_range(&self, key: &str) -> Option<(usize, usize)> {
         let Self {
             arena,
             entries,
             buckets,
             ..
         } = self;
-        let cap: usize = buckets.len();
-        if cap == 0 {
+        let slice: &[EnvEntry] = entries.as_slice();
+        if slice.is_empty() {
             return None;
         }
-        let mask: usize = cap - 1;
         let arena_bytes: &[u8] = arena.as_bytes();
         let key_bytes: &[u8] = key.as_bytes();
-        let mut slot: usize = (hash as usize) & mask;
-        loop {
-            let raw: u32 = unsafe { *buckets.get_unchecked(slot) };
-            if raw == 0 {
-                return None;
+        match buckets {
+            BucketTable::InlineTags(tags) => {
+                let tag: u8 = tag_single(key_bytes);
+                let idx: usize =
+                    Self::find_in_tags_single(tags, slice, arena_bytes, key_bytes, tag)?;
+                let entry: &EnvEntry = unsafe { slice.get_unchecked(idx) };
+                Some((entry.val_start as usize, entry.val_end as usize))
             }
-            let entry: &EnvEntry = unsafe { entries.get_unchecked((raw - 1) as usize) };
-            if unsafe { arena_bytes.get_unchecked(entry.key_start..entry.key_end) } == key_bytes {
-                return Some((entry.val_start, entry.val_end));
+            BucketTable::Heap(table) => {
+                let hash: u64 = hash_key_bytes(key_bytes);
+                let mask: usize = table.len() - 1;
+                let mut slot: usize = (hash as usize) & mask;
+                loop {
+                    let raw: u32 = unsafe { *table.get_unchecked(slot) };
+                    if raw == 0 {
+                        return None;
+                    }
+                    let entry: &EnvEntry = unsafe { slice.get_unchecked((raw - 1) as usize) };
+                    if unsafe {
+                        arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+                    } == key_bytes
+                    {
+                        return Some((entry.val_start as usize, entry.val_end as usize));
+                    }
+                    slot = (slot + 1) & mask;
+                }
             }
-            slot = (slot + 1) & mask;
         }
     }
 
-    /// Inserts or updates an entry whose value has already been written into `arena[val_start..val_end]`.
+    /// Inserts or updates an entry whose key and value are already stored in `arena`.
     ///
     /// # Arguments
     ///
-    /// - `&str` - Key string slice.
-    /// - `u64` - Precomputed FNV-1a 64-bit hash of `key`.
+    /// - `usize` - Start offset of the key inside `arena`.
+    /// - `usize` - End offset of the key inside `arena`.
     /// - `usize` - Start offset of the value inside `arena`.
     /// - `usize` - End offset of the value inside `arena`.
     #[inline(always)]
-    pub(crate) fn upsert_arena_value(
+    pub(crate) fn upsert_arena_entry(
         &mut self,
-        key: &str,
-        key_hash: u64,
+        key_start: usize,
+        key_end: usize,
         val_start: usize,
         val_end: usize,
     ) {
-        let needs_rehash: bool = {
+        let rehash_to: usize = {
             let Self {
                 entries, buckets, ..
             } = self;
-            buckets.is_empty() || (entries.len() + 1) * 2 > buckets.len()
+            match buckets {
+                BucketTable::InlineTags(_) => {
+                    if entries.len() >= INLINE_TAG_CAP {
+                        INLINE_TAG_CAP * 4
+                    } else {
+                        0
+                    }
+                }
+                BucketTable::Heap(table) => {
+                    if (entries.len() + 1) * 2 > table.len() {
+                        table.len() * 2
+                    } else {
+                        0
+                    }
+                }
+            }
         };
-        if needs_rehash {
-            let cur_cap: usize = {
-                let Self { buckets, .. } = self;
-                buckets.len()
-            };
-            self.rehash((cur_cap * 2).max(16));
+        if rehash_to != 0 {
+            self.rehash(rehash_to);
         }
         let Self {
             arena,
@@ -143,40 +525,63 @@ impl EnvConfig {
             buckets,
             ..
         } = self;
-        let mask: usize = buckets.len() - 1;
-        let key_bytes: &[u8] = key.as_bytes();
-        let mut slot: usize = (key_hash as usize) & mask;
-        loop {
-            let raw: u32 = unsafe { *buckets.get_unchecked(slot) };
-            if raw == 0 {
-                let key_start: usize = arena.len();
-                arena.push_str(key);
-                let key_end: usize = arena.len();
-                let entry_idx: usize = entries.len();
+        let arena_bytes: &[u8] = arena.as_bytes();
+        let key_bytes: &[u8] = unsafe { arena_bytes.get_unchecked(key_start..key_end) };
+        match buckets {
+            BucketTable::InlineTags(tags) => {
+                let tag: u8 = tag_single(key_bytes);
+                let slice: &[EnvEntry] = entries.as_slice();
+                if let Some(existing_idx) =
+                    Self::find_in_tags_single(tags, slice, arena_bytes, key_bytes, tag)
+                {
+                    let entry: &mut EnvEntry = unsafe { entries.get_unchecked_mut(existing_idx) };
+                    entry.val_start = val_start as u32;
+                    entry.val_end = val_end as u32;
+                    return;
+                }
+                let idx: usize = entries.len();
                 entries.push(EnvEntry {
-                    key_start,
-                    key_end,
-                    val_start,
-                    val_end,
-                    hash: key_hash,
+                    key_start: key_start as u32,
+                    key_end: key_end as u32,
+                    val_start: val_start as u32,
+                    val_end: val_end as u32,
                 });
                 unsafe {
-                    *buckets.get_unchecked_mut(slot) = (entry_idx as u32) + 1;
+                    *tags.get_unchecked_mut(idx) = tag;
                 }
-                return;
             }
-            let entry: &mut EnvEntry = unsafe { entries.get_unchecked_mut((raw - 1) as usize) };
-            if unsafe {
-                arena
-                    .as_bytes()
-                    .get_unchecked(entry.key_start..entry.key_end)
-            } == key_bytes
-            {
-                entry.val_start = val_start;
-                entry.val_end = val_end;
-                return;
+            BucketTable::Heap(table) => {
+                let key_hash: u64 = hash_key_bytes(key_bytes);
+                let mask: usize = table.len() - 1;
+                let mut slot: usize = (key_hash as usize) & mask;
+                loop {
+                    let raw: u32 = unsafe { *table.get_unchecked(slot) };
+                    if raw == 0 {
+                        let entry_idx: usize = entries.len();
+                        entries.push(EnvEntry {
+                            key_start: key_start as u32,
+                            key_end: key_end as u32,
+                            val_start: val_start as u32,
+                            val_end: val_end as u32,
+                        });
+                        unsafe {
+                            *table.get_unchecked_mut(slot) = (entry_idx as u32) + 1;
+                        }
+                        return;
+                    }
+                    let entry: &mut EnvEntry =
+                        unsafe { entries.get_unchecked_mut((raw - 1) as usize) };
+                    if unsafe {
+                        arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+                    } == key_bytes
+                    {
+                        entry.val_start = val_start as u32;
+                        entry.val_end = val_end as u32;
+                        return;
+                    }
+                    slot = (slot + 1) & mask;
+                }
             }
-            slot = (slot + 1) & mask;
         }
     }
 
@@ -188,14 +593,15 @@ impl EnvConfig {
     /// - `&str` - Value string slice.
     #[inline(always)]
     pub(crate) fn insert_kv(&mut self, key: &str, value: &str) {
-        let key_hash: u64 = hash_key_bytes(key.as_bytes());
-        let (val_start, val_end): (usize, usize) = {
+        let (key_start, key_end, val_start, val_end): (usize, usize, usize, usize) = {
             let Self { arena, .. } = self;
-            let start: usize = arena.len();
+            let ks: usize = arena.len();
+            arena.push_str(key);
+            let ke: usize = arena.len();
             arena.push_str(value);
-            (start, arena.len())
+            (ks, ke, ke, arena.len())
         };
-        self.upsert_arena_value(key, key_hash, val_start, val_end);
+        self.upsert_arena_entry(key_start, key_end, val_start, val_end);
     }
 
     /// Materializes the arena entries into a newly allocated `BTreeMap<String, String>`.
@@ -206,9 +612,9 @@ impl EnvConfig {
     pub(crate) fn to_btree_map(&self) -> BTreeMap<String, String> {
         let Self { arena, entries, .. } = self;
         let mut map: BTreeMap<String, String> = BTreeMap::new();
-        for entry in entries {
-            let k: String = arena[entry.key_start..entry.key_end].to_owned();
-            let v: String = arena[entry.val_start..entry.val_end].to_owned();
+        for entry in entries.as_slice() {
+            let k: String = arena[entry.key_start as usize..entry.key_end as usize].to_owned();
+            let v: String = arena[entry.val_start as usize..entry.val_end as usize].to_owned();
             map.insert(k, v);
         }
         map
@@ -226,7 +632,8 @@ impl EnvConfig {
     #[inline]
     pub fn from_dotenv_str(content: &str) -> Result<Self, EnvError> {
         let est_entries: usize = (content.len() / 24).clamp(8, 256);
-        let mut cfg: Self = Self::with_capacity_hint(content.len(), est_entries);
+        let arena_cap: usize = content.len() + (content.len() >> 2);
+        let mut cfg: Self = Self::with_capacity_hint(arena_cap, est_entries);
         parse_dotenv_into(content, &mut cfg)?;
         Ok(cfg)
     }
@@ -240,12 +647,14 @@ impl EnvConfig {
     /// # Returns
     ///
     /// - `Self` - Updated configuration.
+    #[inline(always)]
     pub fn with_prefix<S>(self, prefix: S) -> Self
     where
         S: Into<String>,
     {
+        let stored: KeyPrefix = KeyPrefix::from_string(prefix.into());
         Self {
-            prefix: prefix.into(),
+            prefix: stored,
             ..self
         }
     }
@@ -299,6 +708,42 @@ impl EnvConfig {
         self
     }
 
+    /// Probes the heap open-addressing bucket table for `full_key`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32]` - Power-of-two heap bucket table.
+    /// - `&[u8]` - Full key bytes (including any active prefix).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Borrowed value slice from `arena` if present.
+    #[inline(always)]
+    fn probe_heap_table(&self, table: &[u32], full_key: &[u8]) -> Option<&str> {
+        let Self { arena, entries, .. } = self;
+        let slice: &[EnvEntry] = entries.as_slice();
+        let arena_bytes: &[u8] = arena.as_bytes();
+        let hash: u64 = hash_key_bytes(full_key);
+        let mask: usize = table.len() - 1;
+        let mut slot: usize = (hash as usize) & mask;
+        loop {
+            let raw: u32 = unsafe { *table.get_unchecked(slot) };
+            if raw == 0 {
+                return None;
+            }
+            let entry: &EnvEntry = unsafe { slice.get_unchecked((raw - 1) as usize) };
+            if unsafe {
+                arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+            } == full_key
+            {
+                return Some(unsafe {
+                    arena.get_unchecked(entry.val_start as usize..entry.val_end as usize)
+                });
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
     /// Resolves a key with any configured prefix and returns its borrowed value.
     ///
     /// # Arguments
@@ -316,51 +761,110 @@ impl EnvConfig {
             buckets,
             prefix,
         } = self;
-        let cap: usize = buckets.len();
-        if cap == 0 {
+        let slice: &[EnvEntry] = entries.as_slice();
+        if slice.is_empty() {
             return None;
         }
-        let mask: usize = cap - 1;
-        let arena_bytes: &[u8] = arena.as_bytes();
+        let prefix_bytes: &[u8] = prefix.as_bytes();
         let key_bytes: &[u8] = key.as_bytes();
-        if prefix.is_empty() {
-            let hash: u64 = hash_key_bytes(key_bytes);
-            let mut slot: usize = (hash as usize) & mask;
-            loop {
-                let raw: u32 = unsafe { *buckets.get_unchecked(slot) };
-                if raw == 0 {
-                    return None;
+        match buckets {
+            BucketTable::InlineTags(tags) => {
+                let arena_bytes: &[u8] = arena.as_bytes();
+                let idx: usize = if prefix_bytes.is_empty() {
+                    let tag: u8 = tag_single(key_bytes);
+                    Self::find_in_tags_single(tags, slice, arena_bytes, key_bytes, tag)?
+                } else {
+                    let tag: u8 = tag_prefixed(prefix_bytes, key_bytes);
+                    Self::find_in_tags_prefixed(
+                        tags,
+                        slice,
+                        arena_bytes,
+                        prefix_bytes,
+                        key_bytes,
+                        tag,
+                    )?
+                };
+                let entry: &EnvEntry = unsafe { slice.get_unchecked(idx) };
+                Some(unsafe {
+                    arena.get_unchecked(entry.val_start as usize..entry.val_end as usize)
+                })
+            }
+            BucketTable::Heap(table) => {
+                if prefix_bytes.is_empty() {
+                    return self.probe_heap_table(table, key_bytes);
                 }
-                let entry: &EnvEntry = unsafe { entries.get_unchecked((raw - 1) as usize) };
-                if unsafe { arena_bytes.get_unchecked(entry.key_start..entry.key_end) } == key_bytes
-                {
-                    return Some(unsafe { arena.get_unchecked(entry.val_start..entry.val_end) });
+                let full_len: usize = prefix_bytes.len() + key_bytes.len();
+                if full_len <= STACK_KEY_BUF_CAP {
+                    let mut stack_buf: [u8; STACK_KEY_BUF_CAP] = [0u8; STACK_KEY_BUF_CAP];
+                    unsafe {
+                        copy_nonoverlapping(
+                            prefix_bytes.as_ptr(),
+                            stack_buf.as_mut_ptr(),
+                            prefix_bytes.len(),
+                        );
+                        copy_nonoverlapping(
+                            key_bytes.as_ptr(),
+                            stack_buf.as_mut_ptr().add(prefix_bytes.len()),
+                            key_bytes.len(),
+                        );
+                    }
+                    return self
+                        .probe_heap_table(table, unsafe { stack_buf.get_unchecked(..full_len) });
                 }
-                slot = (slot + 1) & mask;
+                let mut heap_key: Vec<u8> = Vec::with_capacity(full_len);
+                heap_key.extend_from_slice(prefix_bytes);
+                heap_key.extend_from_slice(key_bytes);
+                self.probe_heap_table(table, &heap_key)
             }
         }
-        let prefix_bytes: &[u8] = prefix.as_bytes();
-        let full_len: usize = prefix_bytes.len() + key_bytes.len();
-        let hash: u64 = hash_key_bytes_cont(hash_key_bytes(prefix_bytes), key_bytes);
-        let mut slot: usize = (hash as usize) & mask;
-        loop {
-            let raw: u32 = unsafe { *buckets.get_unchecked(slot) };
-            if raw == 0 {
+    }
+
+    /// Trims leading and trailing ASCII whitespace in a single byte scan.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Input string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&str` - Trimmed slice.
+    #[inline(always)]
+    fn trim_fast(s: &str) -> &str {
+        let bytes: &[u8] = s.as_bytes();
+        let mut start: usize = 0;
+        let mut end: usize = bytes.len();
+        while start < end && unsafe { *bytes.get_unchecked(start) }.is_ascii_whitespace() {
+            start += 1;
+        }
+        while end > start && unsafe { *bytes.get_unchecked(end - 1) }.is_ascii_whitespace() {
+            end -= 1;
+        }
+        unsafe { s.get_unchecked(start..end) }
+    }
+
+    /// Parses an unsigned ASCII decimal integer directly from bytes without generic `FromStr` overhead.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Trimmed ASCII digit slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Parsed integer or `None` on empty, non-digit, or overflow.
+    #[inline(always)]
+    fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut val: u64 = 0;
+        for &b in bytes {
+            let d: u8 = b.wrapping_sub(b'0');
+            if d > 9 {
                 return None;
             }
-            let entry: &EnvEntry = unsafe { entries.get_unchecked((raw - 1) as usize) };
-            let stored: &[u8] =
-                unsafe { arena_bytes.get_unchecked(entry.key_start..entry.key_end) };
-            if stored.len() == full_len
-                && (
-                    unsafe { stored.get_unchecked(..prefix_bytes.len()) },
-                    unsafe { stored.get_unchecked(prefix_bytes.len()..) },
-                ) == (prefix_bytes, key_bytes)
-            {
-                return Some(unsafe { arena.get_unchecked(entry.val_start..entry.val_end) });
-            }
-            slot = (slot + 1) & mask;
+            val = val.checked_mul(10)?.checked_add(u64::from(d))?;
         }
+        Some(val)
     }
 
     /// Returns a required non-empty string value or [`EnvError::MissingKey`].
@@ -452,25 +956,32 @@ impl EnvConfig {
         let Some(raw) = self.get(key) else {
             return Ok(default);
         };
-        let trimmed: &str = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(default);
-        }
-        if trimmed == "1"
-            || trimmed.eq_ignore_ascii_case(TRUE_STR)
-            || trimmed.eq_ignore_ascii_case("yes")
-            || trimmed.eq_ignore_ascii_case("on")
-        {
-            return Ok(true);
-        }
-        if trimmed == "0"
-            || trimmed.eq_ignore_ascii_case(FALSE_STR)
-            || trimmed.eq_ignore_ascii_case("no")
-            || trimmed.eq_ignore_ascii_case("off")
-        {
-            return Ok(false);
-        }
-        Err(EnvError::ParseError {
+        let b: &[u8] = Self::trim_fast(raw).as_bytes();
+        let parsed: Option<bool> = match b.len() {
+            0 => return Ok(default),
+            1 if b[0] == b'1' => Some(true),
+            1 if b[0] == b'0' => Some(false),
+            2 => match u16::from_le_bytes([b[0], b[1]]) | 0x2020 {
+                BOOL_ON_U16 => Some(true),
+                BOOL_NO_U16 => Some(false),
+                _ => None,
+            },
+            3 => match u32::from_le_bytes([b[0], b[1], b[2], 0]) | 0x0020_2020 {
+                BOOL_YES_U32 => Some(true),
+                BOOL_OFF_U32 => Some(false),
+                _ => None,
+            },
+            4 if (u32::from_le_bytes([b[0], b[1], b[2], b[3]]) | 0x2020_2020) == BOOL_TRUE_U32 => {
+                Some(true)
+            }
+            5 if (u32::from_le_bytes([b[0], b[1], b[2], b[3]]) | 0x2020_2020) == BOOL_FALS_U32
+                && (b[4] | 0x20) == b'e' =>
+            {
+                Some(false)
+            }
+            _ => None,
+        };
+        parsed.ok_or_else(|| EnvError::ParseError {
             key: key.to_owned(),
             detail: ERR_INVALID_BOOL.to_owned(),
         })
@@ -491,26 +1002,31 @@ impl EnvConfig {
         let Some(raw) = self.get(key) else {
             return Ok(default);
         };
-        let trimmed: &str = raw.trim();
-        if trimmed.is_empty() {
+        let trimmed: &str = Self::trim_fast(raw);
+        let bytes: &[u8] = trimmed.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 {
             return Ok(default);
         }
-        let parsed: Option<Duration> = if let Some(ms) = trimmed.strip_suffix("ms") {
-            ms.trim().parse::<u64>().ok().map(Duration::from_millis)
-        } else if let Some(s) = trimmed.strip_suffix('s') {
-            s.trim().parse::<u64>().ok().map(Duration::from_secs)
-        } else if let Some(m) = trimmed.strip_suffix('m') {
-            m.trim()
-                .parse::<u64>()
-                .ok()
+        let last: u8 = unsafe { *bytes.get_unchecked(len - 1) };
+        let parsed: Option<Duration> = if last == b's' {
+            if len >= 2 && unsafe { *bytes.get_unchecked(len - 2) } == b'm' {
+                let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 2) });
+                Self::parse_u64_ascii(num.as_bytes()).map(Duration::from_millis)
+            } else {
+                let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 1) });
+                Self::parse_u64_ascii(num.as_bytes()).map(Duration::from_secs)
+            }
+        } else if last == b'm' {
+            let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 1) });
+            Self::parse_u64_ascii(num.as_bytes())
                 .map(|v: u64| Duration::from_secs(v.saturating_mul(60)))
-        } else if let Some(h) = trimmed.strip_suffix('h') {
-            h.trim()
-                .parse::<u64>()
-                .ok()
+        } else if last == b'h' {
+            let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 1) });
+            Self::parse_u64_ascii(num.as_bytes())
                 .map(|v: u64| Duration::from_secs(v.saturating_mul(3600)))
         } else {
-            trimmed.parse::<u64>().ok().map(Duration::from_millis)
+            Self::parse_u64_ascii(bytes).map(Duration::from_millis)
         };
         parsed.ok_or_else(|| EnvError::ParseError {
             key: key.to_owned(),
@@ -527,15 +1043,42 @@ impl EnvConfig {
     /// # Returns
     ///
     /// - `Vec<String>` - List of trimmed entries (empty if key is absent).
+    #[inline]
     pub fn get_list(&self, key: &str) -> Vec<String> {
         let Some(raw) = self.get(key) else {
             return Vec::new();
         };
-        raw.split(',')
-            .map(|part: &str| part.trim())
-            .filter(|part: &&str| !part.is_empty())
-            .map(str::to_owned)
-            .collect()
+        let bytes: &[u8] = raw.as_bytes();
+        let len: usize = bytes.len();
+        let mut commas: usize = 0;
+        let mut idx: usize = 0;
+        while idx < len {
+            if unsafe { *bytes.get_unchecked(idx) } == b',' {
+                commas += 1;
+            }
+            idx += 1;
+        }
+        let mut out: Vec<String> = Vec::with_capacity(commas + 1);
+        let mut part_start: usize = 0;
+        let mut p: usize = 0;
+        while p <= len {
+            if p == len || unsafe { *bytes.get_unchecked(p) } == b',' {
+                let mut s: usize = part_start;
+                let mut e: usize = p;
+                while s < e && unsafe { *bytes.get_unchecked(s) }.is_ascii_whitespace() {
+                    s += 1;
+                }
+                while e > s && unsafe { *bytes.get_unchecked(e - 1) }.is_ascii_whitespace() {
+                    e -= 1;
+                }
+                if s < e {
+                    out.push(unsafe { raw.get_unchecked(s..e) }.to_owned());
+                }
+                part_start = p + 1;
+            }
+            p += 1;
+        }
+        out
     }
 
     /// Returns the total number of stored entries.

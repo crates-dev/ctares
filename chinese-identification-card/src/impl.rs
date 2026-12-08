@@ -42,6 +42,7 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `bool` - `true` when every byte is in `b'0'..=b'9'`.
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn is_eight_ascii_digits(word: u64) -> bool {
         let non_ascii: u64 = word & 0x8080_8080_8080_8080;
@@ -49,6 +50,41 @@ impl ChineseIdCard {
         let gt_nine: u64 = word.wrapping_add(0x4646_4646_4646_4646);
         let lo_hi: u64 = non_ascii | lt_zero;
         ((lo_hi | gt_nine) & 0x8080_8080_8080_8080) == 0
+    }
+
+    /// Validates a Chinese ID card number directly from its raw ASCII bytes using NEON SIMD.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate ID card number bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Validation result.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn is_valid_id_bytes(bytes: &[u8]) -> bool {
+        if bytes.len() != ID_CARD_LEN {
+            return false;
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        let d16: u8 = unsafe { *ptr.add(16) }.wrapping_sub(ASCII_ZERO);
+        let (max_digit, sum16): (u8, u32) = unsafe {
+            let raw: uint8x16_t = vld1q_u8(ptr);
+            let digits: uint8x16_t = vsubq_u8(raw, vdupq_n_u8(ASCII_ZERO));
+            let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
+            let max_d: u8 = vmaxvq_u8(digits);
+            let lo: uint16x8_t = vmull_u8(vget_low_u8(digits), vget_low_u8(weights));
+            let acc: uint16x8_t = vmlal_high_u8(lo, digits, weights);
+            (max_d, vaddlvq_u16(acc))
+        };
+        if max_digit.max(d16) > 9 {
+            return false;
+        }
+        let sum: u32 = sum16 + (u32::from(d16) << 1);
+        let q: u32 = (sum * 2979) >> 15;
+        let rem: usize = (sum - q * 11) as usize;
+        unsafe { *CHECK_CODES.get_unchecked(rem) == *ptr.add(ID_BODY_LEN) }
     }
 
     /// Validates a Chinese ID card number directly from its raw ASCII bytes.
@@ -60,6 +96,7 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `bool` - Validation result.
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn is_valid_id_bytes(bytes: &[u8]) -> bool {
         if bytes.len() != ID_CARD_LEN {
@@ -95,6 +132,56 @@ impl ChineseIdCard {
         CHECK_CODES[rem] == bytes[ID_BODY_LEN]
     }
 
+    /// Converts an erased reference back to `String` via `T::to_string`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const ()` - Erased pointer to the `T` instance.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Formatted string representation.
+    #[inline(always)]
+    fn to_string_erased<T>(ptr: *const ()) -> String
+    where
+        T: ToString,
+    {
+        unsafe { &*ptr.cast::<T>() }.to_string()
+    }
+
+    /// Dispatches known string-like types without heap allocation before falling back to `ToString`.
+    ///
+    /// # Arguments
+    ///
+    /// - `TypeId` - Lifetime-erased type identifier of the caller argument.
+    /// - `*const ()` - Erased pointer to the caller argument.
+    /// - `ToStringErasedFn` - Fallback conversion function for arbitrary `ToString` types.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Validation result.
+    #[inline(always)]
+    fn is_valid_id_erased(tid: TypeId, ptr: *const (), to_string_fn: ToStringErasedFn) -> bool {
+        if tid == TypeId::of::<&'static str>() {
+            let slice: &str = unsafe { *ptr.cast::<&str>() };
+            return Self::is_valid_id_bytes(slice.as_bytes());
+        }
+        if tid == TypeId::of::<&'static String>() {
+            let string_ref: &String = unsafe { *ptr.cast::<&String>() };
+            return Self::is_valid_id_bytes(string_ref.as_bytes());
+        }
+        if tid == TypeId::of::<String>() {
+            let owned_ref: &String = unsafe { &*ptr.cast::<String>() };
+            return Self::is_valid_id_bytes(owned_ref.as_bytes());
+        }
+        if tid == TypeId::of::<Cow<'static, str>>() {
+            let cow_ref: &Cow<'_, str> = unsafe { &*ptr.cast::<Cow<'_, str>>() };
+            return Self::is_valid_id_bytes(cow_ref.as_bytes());
+        }
+        let id_number_string: String = to_string_fn(ptr);
+        Self::is_valid_id_bytes(id_number_string.as_bytes())
+    }
+
     /// Validates whether a given string represents a valid Chinese ID card number.
     ///
     /// # Arguments
@@ -109,28 +196,11 @@ impl ChineseIdCard {
     where
         T: ToString,
     {
-        let tid: TypeId = Self::erased_type_id::<T>();
-        if size_of::<T>() == size_of::<&str>() && tid == TypeId::of::<&'static str>() {
-            let slice: &str = unsafe { *(&id_number as *const T).cast::<&str>() };
-            return Self::is_valid_id_bytes(slice.as_bytes());
-        }
-        if size_of::<T>() == size_of::<&String>() && tid == TypeId::of::<&'static String>() {
-            let string_ref: &String = unsafe { *(&id_number as *const T).cast::<&String>() };
-            return Self::is_valid_id_bytes(string_ref.as_bytes());
-        }
-        if size_of::<T>() == size_of::<String>() && tid == TypeId::of::<String>() {
-            let owned_ref: &String = unsafe { &*(&id_number as *const T).cast::<String>() };
-            return Self::is_valid_id_bytes(owned_ref.as_bytes());
-        }
-        if size_of::<T>() == size_of::<Cow<'static, str>>()
-            && tid == TypeId::of::<Cow<'static, str>>()
-        {
-            let cow_ref: &Cow<'_, str> =
-                unsafe { &*(&id_number as *const T).cast::<Cow<'_, str>>() };
-            return Self::is_valid_id_bytes(cow_ref.as_bytes());
-        }
-        let id_number_string: String = id_number.to_string();
-        Self::is_valid_id_bytes(id_number_string.as_bytes())
+        Self::is_valid_id_erased(
+            Self::erased_type_id::<T>(),
+            (&raw const id_number).cast::<()>(),
+            Self::to_string_erased::<T>,
+        )
     }
 
     /// Checks whether a given string represents an invalid Chinese ID card number.

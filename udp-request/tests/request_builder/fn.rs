@@ -6,7 +6,7 @@ fn test_udp_request_roundtrip_reuse_and_hostname() {
     let port: usize = server_socket.local_addr().unwrap().port() as usize;
     let server: JoinHandle<()> = spawn(move || {
         let mut buf: [u8; 1024] = [0u8; 1024];
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (n, peer): (usize, SocketAddr) = server_socket.recv_from(&mut buf).unwrap();
             let mut reply: Vec<u8> = b"echo:".to_vec();
             reply.extend_from_slice(&buf[..n]);
@@ -38,6 +38,11 @@ fn test_udp_request_roundtrip_reuse_and_hostname() {
         .build();
     let fourth: BoxResponseTrait = zero_buf_req.send(b"four").unwrap();
     assert!(fourth.binary().is_empty());
+    let long_payload: Vec<u8> = vec![b'a'; 80];
+    let fifth: BoxResponseTrait = req.send(&long_payload).unwrap();
+    let expected_fifth: String = format!("echo:{}", "a".repeat(80));
+    assert_eq!(fifth.text(), expected_fifth);
+    assert_eq!(fifth.binary(), expected_fifth.as_bytes().to_vec());
     server.join().unwrap();
 }
 

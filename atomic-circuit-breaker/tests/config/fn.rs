@@ -13,6 +13,10 @@ fn test_config_validation_and_error_display() {
         Err(CircuitBreakerError::NoTripCondition)
     );
     assert_eq!(
+        CircuitBreaker::new(no_trip).unwrap_err(),
+        CircuitBreakerError::NoTripCondition
+    );
+    assert_eq!(
         CircuitBreakerConfig::new().with_window_ns(0).validate(),
         Err(CircuitBreakerError::ZeroWindow)
     );

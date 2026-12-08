@@ -15,4 +15,9 @@ pub struct TcpRequest {
     #[get_mut(skip)]
     #[set(skip)]
     pub(crate) resolved_addr: Option<SocketAddr>,
+    /// Reusable per-request read buffer eliminating TLS lookups and repeated allocations.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) scratch: Vec<u8>,
 }

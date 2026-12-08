@@ -5,6 +5,7 @@ use super::*;
 /// # Arguments
 ///
 /// - `&[u8]` - Oversized secret key bytes.
+/// - `*const u32` - Pointer to `SHA256_K`.
 ///
 /// # Returns
 ///
@@ -13,12 +14,12 @@ use super::*;
 #[cold]
 #[inline(never)]
 #[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
-unsafe fn hmac_hash_long_key_aarch64(key: &[u8]) -> (uint32x4_t, uint32x4_t) {
+unsafe fn hmac_hash_long_key_aarch64(key: &[u8], k_ptr: *const u32) -> (uint32x4_t, uint32x4_t) {
     // SAFETY: Caller guarantees ARMv8 `sha2` support.
     unsafe {
         let iv_abcd: uint32x4_t = vld1q_u32(SHA256_INIT_STATE.as_ptr());
         let iv_efgh: uint32x4_t = vld1q_u32(SHA256_INIT_STATE.as_ptr().add(4));
-        sha256_absorb_final_aarch64(iv_abcd, iv_efgh, 0, key, SHA256_K.as_ptr())
+        sha256_absorb_final_aarch64(iv_abcd, iv_efgh, 0, key, k_ptr)
     }
 }
 
@@ -39,7 +40,7 @@ pub(crate) unsafe fn hmac_key_regs_aarch64(
     key: &[u8],
     k_ptr: *const u32,
 ) -> ((uint32x4_t, uint32x4_t), (uint32x4_t, uint32x4_t)) {
-    // SAFETY: Caller guarantees ARMv8 `sha2` support and `k_ptr` points to 64 `u32` constants.
+    // SAFETY: Caller guarantees ARMv8 `sha2` support.
     unsafe {
         let iv_abcd: uint32x4_t = vld1q_u32(SHA256_INIT_STATE.as_ptr());
         let iv_efgh: uint32x4_t = vld1q_u32(SHA256_INIT_STATE.as_ptr().add(4));
@@ -56,7 +57,7 @@ pub(crate) unsafe fn hmac_key_regs_aarch64(
                 zero,
             )
         } else if key.len() > SHA256_BLOCK_LEN {
-            let (h_abcd, h_efgh): (uint32x4_t, uint32x4_t) = hmac_hash_long_key_aarch64(key);
+            let (h_abcd, h_efgh): (uint32x4_t, uint32x4_t) = hmac_hash_long_key_aarch64(key, k_ptr);
             let zero: uint32x4_t = vdupq_n_u32(0);
             (h_abcd, h_efgh, zero, zero)
         } else {
@@ -115,7 +116,7 @@ pub(crate) unsafe fn hmac_finish_outer_regs_aarch64(
     inner_efgh: uint32x4_t,
     k_ptr: *const u32,
 ) -> [u8; SHA256_DIGEST_LEN] {
-    // SAFETY: Caller guarantees ARMv8 `sha2` support and `k_ptr` points to 64 `u32` constants.
+    // SAFETY: Caller guarantees ARMv8 `sha2` support.
     unsafe {
         let zero: uint32x4_t = vdupq_n_u32(0);
         let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
@@ -171,8 +172,8 @@ unsafe fn hmac_sha256_oneshot_aarch64(key: &[u8], message: &[u8]) -> [u8; SHA256
 ///
 /// - `[u8; SHA256_DIGEST_LEN]` - 32-byte HMAC-SHA256 authentication tag.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
-#[inline]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
 pub(crate) unsafe fn hmac_sha256_sign_aarch64(
     inner_state: &[u32; 8],
     outer_state: &[u32; 8],
@@ -180,7 +181,7 @@ pub(crate) unsafe fn hmac_sha256_sign_aarch64(
 ) -> [u8; SHA256_DIGEST_LEN] {
     // SAFETY: Caller guarantees ARMv8 `sha2` support; both midstates have 8 `u32` words.
     unsafe {
-        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let k_ptr: *const u32 = SHA256_K.as_ptr();
         let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
         let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
         let (done_abcd, done_efgh): (uint32x4_t, uint32x4_t) =

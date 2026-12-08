@@ -35,6 +35,15 @@ pub struct FileLogger {
 
 /// Per-thread formatted timestamp and date prefix cache for log lines and file paths.
 pub(crate) struct LogTimeCache {
+    /// Hardware counter anchor captured at last UTC-day wall-clock calibration (`aarch64`).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) anchor_ticks: u64,
+    /// Hardware tick budget (`<= 1ms` and within `utc_day`) before re-anchoring (`aarch64`).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) resync_ticks: u64,
+    /// Cached UTC day index at last wall-clock calibration (`aarch64`).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) utc_day: u64,
     /// Cached UTC Unix second for `ts_buf`.
     pub(crate) sec: u64,
     /// Cached `"YYYY-MM-DD HH:MM:SS "` ASCII prefix.

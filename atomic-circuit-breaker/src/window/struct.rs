@@ -21,14 +21,18 @@ pub(crate) struct FastDivU64 {
     pub(crate) simple: bool,
 }
 
-/// Inline 16-bucket SoA lock-free atomic sliding window with thread-grouped ILP success stripes.
+/// Inline 16-bucket SoA lock-free atomic sliding window with single-owner fast path and thread-grouped ILP success stripes.
 #[derive(Debug)]
 pub(crate) struct SlidingWindow {
     /// Precomputed reciprocal divider for `bucket_ns`.
     pub(crate) fast_div: FastDivU64,
     /// Duration of one ring bucket in nanoseconds (`>= 1`).
     pub(crate) bucket_ns: u64,
-    /// Cache-line-isolated 32-way (`8` thread groups x `4` ILP lanes) success ring counters.
+    /// Sticky non-zero thread token of the single-owner fast-path writer (`0` = unclaimed).
+    pub(crate) owner_tid: AtomicU64,
+    /// Cache-line-isolated 8-lane ILP success ring counters exclusively written by `owner_tid`.
+    pub(crate) owner_successes: CachePadded<[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS]>,
+    /// Cache-line-isolated 32-way (`8` thread groups x `4` ILP lanes) success ring counters for concurrent writers.
     pub(crate) successes: [CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES],
     /// Cache-line-isolated failure ring counters (`16` slots).
     pub(crate) failures: CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>,

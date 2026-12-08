@@ -465,6 +465,69 @@ async fn test_chunkify_cache_pool_streaming_and_io_errors() {
     remove_file(base.join("srerr.0")).unwrap();
     create_dir_all(base.join("srerr.0")).unwrap();
     let r_stream_read_err: Result<(), ChunkStrategyError> = s_stream_read_err.merge_chunks().await;
+    let s_overwrite_long: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "ovw_long",
+        "ovw.bin",
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_overwrite_long.save_chunk(b"0123456789", 0).await.unwrap();
+    s_overwrite_long.save_chunk(b"abcdefghij", 1).await.unwrap();
+    s_overwrite_long.merge_chunks().await.unwrap();
+    let s_overwrite_short: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "ovw_short",
+        "ovw.bin",
+        1,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_overwrite_short.save_chunk(b"tiny", 0).await.unwrap();
+    s_overwrite_short.merge_chunks().await.unwrap();
+    assert_eq!(read(base.join("ovw.bin")).unwrap(), b"tiny");
+    let s_same_cerr: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "samecerr",
+        "samecerr_out",
+        1,
+        |_: &str, _: usize| String::from("samecerr_out"),
+    )
+    .unwrap();
+    s_same_cerr.save_chunk(b"a", 0).await.unwrap();
+    remove_file(base.join("samecerr_out")).unwrap();
+    create_dir_all(base.join("samecerr_out")).unwrap();
+    let r_same_cerr: Result<(), ChunkStrategyError> = s_same_cerr.merge_chunks().await;
+    let big_65k: Vec<u8> = vec![0x5Au8; 65 * 1024];
+    let s_stream_werr_mid: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "swmid",
+        &unwritable_abs,
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_stream_werr_mid.save_chunk(b"z", 1).await.unwrap();
+    s_stream_werr_mid.save_chunk(&big_65k, 0).await.unwrap();
+    let r_stream_werr_mid: Result<(), ChunkStrategyError> = s_stream_werr_mid.merge_chunks().await;
+    let s_stream_werr_tail: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &base_str,
+        "swtail",
+        &unwritable_abs,
+        2,
+        |id: &str, idx: usize| format!("{id}.{idx}"),
+    )
+    .unwrap();
+    s_stream_werr_tail.save_chunk(b"b", 1).await.unwrap();
+    s_stream_werr_tail.save_chunk(b"a", 0).await.unwrap();
+    let r_stream_werr_tail: Result<(), ChunkStrategyError> =
+        s_stream_werr_tail.merge_chunks().await;
     let _: io::Result<()> = remove_dir_all(&base);
     assert!(matches!(
         r_nested_err,
@@ -521,5 +584,17 @@ async fn test_chunkify_cache_pool_streaming_and_io_errors() {
     assert!(matches!(
         r_stream_read_err,
         Err(ChunkStrategyError::ReadChunk(_))
+    ));
+    assert!(matches!(
+        r_same_cerr,
+        Err(ChunkStrategyError::CreateOutputFile(_))
+    ));
+    assert!(matches!(
+        r_stream_werr_mid,
+        Err(ChunkStrategyError::WriteOutput(_))
+    ));
+    assert!(matches!(
+        r_stream_werr_tail,
+        Err(ChunkStrategyError::WriteOutput(_))
     ));
 }

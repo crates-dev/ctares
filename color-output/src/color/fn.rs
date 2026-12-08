@@ -242,13 +242,9 @@ pub fn color256_fg_color(code: u32) -> String {
     let blue: u8 = (code & 0xFF) as u8;
     let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
     let len: usize = COLOR256_STR_LEN[color_index] as usize;
-    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut out: Vec<u8> = Vec::with_capacity(8);
     unsafe {
-        copy_nonoverlapping(
-            COLOR256_FG_BYTES[color_index].as_ptr(),
-            out.as_mut_ptr(),
-            len,
-        );
+        write_unaligned(out.as_mut_ptr().cast::<u64>(), COLOR256_FG_U64[color_index]);
         out.set_len(len);
         String::from_utf8_unchecked(out)
     }
@@ -273,19 +269,15 @@ pub fn color256_bg_color(code: u32) -> String {
     let blue: u8 = (code & 0xFF) as u8;
     let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
     let len: usize = COLOR256_STR_LEN[color_index] as usize;
-    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut out: Vec<u8> = Vec::with_capacity(8);
     unsafe {
-        copy_nonoverlapping(
-            COLOR256_BG_BYTES[color_index].as_ptr(),
-            out.as_mut_ptr(),
-            len,
-        );
+        write_unaligned(out.as_mut_ptr().cast::<u64>(), COLOR256_BG_U64[color_index]);
         out.set_len(len);
         String::from_utf8_unchecked(out)
     }
 }
 
-/// Formats an RGB SGR sequence (`"38;2;R;G;B"` or `"48;2;R;G;B"`) via branchless 4-byte LUT stores.
+/// Formats an RGB SGR sequence (`"38;2;R;G;B"` or `"48;2;R;G;B"`) via direct branchless LUT stores.
 ///
 /// # Arguments
 ///
@@ -296,26 +288,24 @@ pub fn color256_bg_color(code: u32) -> String {
 ///
 /// # Returns
 ///
-/// - `String` - Exact-capacity formatted RGB SGR parameter string.
+/// - `String` - Formatted RGB SGR parameter string.
 #[inline(always)]
 fn format_rgb_sgr(prefix: &[u8], r: u8, g: u8, b: u8) -> String {
     let rl: usize = U8_DEC_LEN[r as usize] as usize;
     let gl: usize = U8_DEC_LEN[g as usize] as usize;
     let bl: usize = U8_DEC_LEN[b as usize] as usize;
     let total_len: usize = 7 + rl + gl + bl;
-    let mut buf: MaybeUninit<[u8; 24]> = MaybeUninit::uninit();
-    let ptr: *mut u8 = buf.as_mut_ptr().cast::<u8>();
-    let mut out: Vec<u8> = Vec::with_capacity(total_len);
+    let b_arr: &[u8; 4] = &U8_DEC_SEMI_BYTES[b as usize];
+    let mut out: Vec<u8> = Vec::with_capacity(16);
+    let dst: *mut u8 = out.as_mut_ptr();
     unsafe {
-        copy_nonoverlapping(prefix.as_ptr(), ptr, 5);
-        copy_nonoverlapping(U8_DEC_SEMI_BYTES[r as usize].as_ptr(), ptr.add(5), 4);
-        copy_nonoverlapping(U8_DEC_SEMI_BYTES[g as usize].as_ptr(), ptr.add(6 + rl), 4);
-        copy_nonoverlapping(
-            U8_DEC_SEMI_BYTES[b as usize].as_ptr(),
-            ptr.add(7 + rl + gl),
-            4,
-        );
-        copy_nonoverlapping(ptr, out.as_mut_ptr(), total_len);
+        copy_nonoverlapping(prefix.as_ptr(), dst, 5);
+        write_unaligned(dst.add(5).cast::<u32>(), U8_DEC_SEMI_U32[r as usize]);
+        write_unaligned(dst.add(6 + rl).cast::<u32>(), U8_DEC_SEMI_U32[g as usize]);
+        let b_dst: *mut u8 = dst.add(7 + rl + gl);
+        *b_dst = b_arr[0];
+        *b_dst.add(bl >> 1) = b_arr[bl >> 1];
+        *b_dst.add(bl - 1) = b_arr[bl - 1];
         out.set_len(total_len);
         String::from_utf8_unchecked(out)
     }

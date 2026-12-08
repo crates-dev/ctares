@@ -19,13 +19,9 @@ thread_local! {
             anchor_unix_ns: 0,
             anchor_sec: 0,
             anchor_subsec_ns: 0,
-            ymd_day: u64::MAX,
             ymd: (0, 0, 0),
-            date_day: u64::MAX,
             date_buf: [0u8; DATE_BUF_LEN],
-            datetime_sec: u64::MAX,
             datetime_buf: [0u8; DATETIME_BUF_LEN],
-            gmt_sec: u64::MAX,
             gmt_buf: [0u8; GMT_BUF_LEN],
         })
     };

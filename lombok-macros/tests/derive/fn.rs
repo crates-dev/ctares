@@ -553,3 +553,41 @@ fn type_normalization_covers_macro_group_type() {
     }
     define_grouped_getter!(*const dyn Fn());
 }
+
+#[test]
+fn custom_debug_fast_path_matches_std_debug_for_all_types() {
+    #[derive(New)]
+    #[new(other)]
+    struct NewUnknownIdent;
+    let _: NewUnknownIdent = NewUnknownIdent::new();
+    #[derive(CustomDebug)]
+    struct FastDbg {
+        id: u32,
+        plain: String,
+        escaped: String,
+        long_text: String,
+        flag_t: bool,
+        flag_f: bool,
+        opt_some: Option<String>,
+        opt_none: Option<u32>,
+        slice_ref: &'static str,
+    }
+    let long_s: String = "x".repeat(300);
+    let item: FastDbg = FastDbg {
+        id: 255,
+        plain: String::from("hello world"),
+        escaped: String::from("a\"b\\c\nd"),
+        long_text: long_s.clone(),
+        flag_t: true,
+        flag_f: false,
+        opt_some: Some(String::from("ok")),
+        opt_none: None,
+        slice_ref: "static-str",
+    };
+    let expected: String = format!(
+        "FastDbg {{ id: 255, plain: \"hello world\", escaped: \"a\\\"b\\\\c\\nd\", long_text: \"{long_s}\", flag_t: true, flag_f: false, opt_some: Some(\"ok\"), opt_none: None, slice_ref: \"static-str\" }}"
+    );
+    assert_eq!(format!("{item:?}"), expected);
+    assert!(format!("{item:x?}").contains("id: ff"));
+    assert!(format!("{item:#?}").contains('\n'));
+}

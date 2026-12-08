@@ -177,4 +177,36 @@ fn test_token_bucket_edge_paths_step_tokens_rewind_and_clock() {
     for handle in fwd_handles {
         handle.join().unwrap();
     }
+    assert!(TokenBucketLimiter::per_second(0, 1).is_err());
+    let ps_lim: TokenBucketLimiter = TokenBucketLimiter::per_second(10, 100).unwrap();
+    assert!(ps_lim.check_at_ns(0).is_allowed());
+    let fast_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(10, 1, 1).unwrap();
+    let fast_lim: TokenBucketLimiter = TokenBucketLimiter::new(fast_cfg);
+    assert!(fast_lim.check_n_at_ns(0, 0).is_allowed());
+    assert!(!fast_lim.check_n_at_ns(0, 11).is_allowed());
+    assert!(fast_lim.check_n_at_ns(100, 6).is_allowed());
+    assert!(fast_lim.check_n_at_ns(102, 2).is_allowed());
+    assert!(!fast_lim.check_n_at_ns(102, 5).is_allowed());
+    assert!(fast_lim.check_n_at_ns(120, 3).is_allowed());
+    assert!(fast_lim.check_n_at_ns(50, 2).is_allowed());
+    let fast_two_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(10, 2, 1).unwrap();
+    let fast_two_lim: TokenBucketLimiter = TokenBucketLimiter::new(fast_two_cfg);
+    assert!(fast_two_lim.check_at_ns(0).is_allowed());
+    let fast_conc_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(100_000, 1, 1).unwrap();
+    let fast_conc_lim: Arc<TokenBucketLimiter> = Arc::new(TokenBucketLimiter::new(fast_conc_cfg));
+    let bar_fast: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut fast_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<TokenBucketLimiter> = Arc::clone(&fast_conc_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar_fast);
+        fast_handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..4_000usize {
+                let _: RateLimitDecision = lim.check_at_ns(0);
+            }
+        }));
+    }
+    for handle in fast_handles {
+        handle.join().unwrap();
+    }
 }

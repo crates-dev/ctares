@@ -38,5 +38,11 @@ use std::arch::x86_64::{
     _mm_shuffle_epi32, _mm_storeu_si128,
 };
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-use std::ptr::{read_unaligned, write_unaligned};
-use std::{cell::UnsafeCell, env::var, hint::black_box, ptr::copy_nonoverlapping};
+use std::ptr::write_unaligned;
+use std::{
+    cell::UnsafeCell,
+    env::var,
+    hint::black_box,
+    mem::MaybeUninit,
+    ptr::{copy_nonoverlapping, read_unaligned},
+};

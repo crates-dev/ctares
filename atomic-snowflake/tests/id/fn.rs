@@ -127,6 +127,50 @@ fn test_error_display_and_snowflake_edge_codecs() {
     assert_eq!(SnowflakeId::from_u64(5).to_base62(), "5");
     let two_digit: String = SnowflakeId::from_u64(100).to_base62();
     assert_eq!(SnowflakeId::from_base62(&two_digit).unwrap().as_u64(), 100);
+    let mid_b62: String = SnowflakeId::from_u64(10_000).to_base62();
+    assert_eq!(SnowflakeId::from_base62(&mid_b62).unwrap().as_u64(), 10_000);
+    let five_digit_val: u64 = 15_000_000;
+    let five_b62: String = SnowflakeId::from_u64(five_digit_val).to_base62();
+    assert_eq!(five_b62.len(), 5);
+    assert_eq!(
+        SnowflakeId::from_base62(&five_b62).unwrap().as_u64(),
+        five_digit_val
+    );
+    let six_digit_val: u64 = 1_000_000_000;
+    let six_b62: String = SnowflakeId::from_u64(six_digit_val).to_base62();
+    assert_eq!(six_b62.len(), 6);
+    assert_eq!(
+        SnowflakeId::from_base62(&six_b62).unwrap().as_u64(),
+        six_digit_val
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("abc$ef").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    let eight_digit_val: u64 = 3_521_614_606_213;
+    let eight_b62: String = SnowflakeId::from_u64(eight_digit_val).to_base62();
+    assert_eq!(eight_b62.len(), 8);
+    assert_eq!(
+        SnowflakeId::from_base62(&eight_b62).unwrap().as_u64(),
+        eight_digit_val
+    );
+    assert_eq!(SnowflakeId::from_base62("5").unwrap().as_u64(), 5);
+    assert_eq!(
+        Ulid::parse("00000000000000000000000OIL").unwrap().as_u128(),
+        33
+    );
+    assert_eq!(
+        Ulid::parse("00000000000000000000000oil").unwrap().as_u128(),
+        33
+    );
+    assert_eq!(
+        Ulid::parse("0000000000000000000000000U").unwrap_err(),
+        IdError::InvalidUlidCharacter
+    );
+    assert_eq!(
+        Ulid::parse("0000000000000000000000000u").unwrap_err(),
+        IdError::InvalidUlidCharacter
+    );
     let max_b62: String = SnowflakeId::from_u64(u64::MAX).to_base62();
     assert_eq!(max_b62.len(), 11);
     assert_eq!(
@@ -169,6 +213,12 @@ fn test_error_display_and_snowflake_edge_codecs() {
     let near_max_ts: u64 = 5_000 + ((1u64 << 41) - 1) - 10;
     let hi_id: SnowflakeId = generator.next_id_at(near_max_ts);
     assert_eq!(hi_id.timestamp_ms(5_000), near_max_ts);
+    let mut hi_prev: SnowflakeId = hi_id;
+    for _ in 0..4_096usize {
+        let hi_next: SnowflakeId = generator.next_id_at(near_max_ts);
+        assert!(hi_next > hi_prev);
+        hi_prev = hi_next;
+    }
     let slow_gen: Arc<SnowflakeGenerator> = Arc::new(SnowflakeGenerator::new(19).unwrap());
     let sf_ts: Arc<AtomicU64> = Arc::new(AtomicU64::new(DEFAULT_SNOWFLAKE_EPOCH_MS + 10_000));
     let bar_sf: Arc<Barrier> = Arc::new(Barrier::new(8));

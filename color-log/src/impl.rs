@@ -33,6 +33,28 @@ impl Default for FileLogger {
 
 /// Inherent implementation of [`FileLogger`].
 impl FileLogger {
+    /// Non-generic core constructor for `FileLogger`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The path slice for storing log files.
+    /// - `usize` - The maximum file size limit in bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - A new FileLogger instance with specified configuration.
+    fn new_str(path: &str, limit_file_size: usize) -> Self {
+        Self {
+            path: path.to_owned(),
+            limit_file_size,
+            trace_dir: TRACE_DIR.to_owned(),
+            debug_dir: DEBUG_DIR.to_owned(),
+            info_dir: INFO_DIR.to_owned(),
+            warn_dir: WARN_DIR.to_owned(),
+            error_dir: ERROR_DIR.to_owned(),
+        }
+    }
+
     /// Creates new FileLogger configuration with specified parameters.
     ///
     /// # Arguments
@@ -44,16 +66,11 @@ impl FileLogger {
     ///
     /// - `Self` - A new FileLogger instance with specified configuration.
     #[inline(always)]
-    pub fn new<P: AsRef<str>>(path: P, limit_file_size: usize) -> Self {
-        Self {
-            path: path.as_ref().to_owned(),
-            limit_file_size,
-            trace_dir: TRACE_DIR.to_owned(),
-            debug_dir: DEBUG_DIR.to_owned(),
-            info_dir: INFO_DIR.to_owned(),
-            warn_dir: WARN_DIR.to_owned(),
-            error_dir: ERROR_DIR.to_owned(),
-        }
+    pub fn new<P>(path: P, limit_file_size: usize) -> Self
+    where
+        P: AsRef<str>,
+    {
+        Self::new_str(path.as_ref(), limit_file_size)
     }
 
     /// Checks if logging is enabled.
@@ -76,20 +93,26 @@ impl FileLogger {
         !self.is_enable()
     }
 
-    /// Writes enabled log data synchronously to the specified directory.
+    /// Writes log data synchronously to the specified directory when logging is enabled.
     ///
     /// # Arguments
     ///
     /// - `T` - The data to be logged, which will be converted to string slice.
     /// - `L` - The log formatting function.
     /// - `&str` - The subdirectory for log file.
-    #[cold]
-    #[inline(never)]
-    fn write_sync_enabled<T, L>(&self, data: T, func: L, dir: &str)
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to self for method chaining.
+    #[inline(always)]
+    fn write_sync<T, L>(&self, data: T, func: L, dir: &str) -> &Self
     where
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
+        if self.is_disable() {
+            return self;
+        }
         let out: String = func(data);
         write_log_bytes(
             dir,
@@ -97,6 +120,23 @@ impl FileLogger {
             self.get_limit_file_size(),
             out.as_bytes(),
         );
+        self
+    }
+
+    /// Dispatches pre-formatted log bytes to a blocking writer task asynchronously.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The subdirectory for log file.
+    /// - `String` - Pre-formatted log text to write.
+    async fn write_async_owned(&self, dir: &str, out: String) {
+        let dir_owned: String = dir.to_owned();
+        let base_owned: String = self.get_path().clone();
+        let limit_file_size: usize = self.get_limit_file_size();
+        let _: Result<(), JoinError> = spawn_blocking(move || {
+            write_log_bytes(&dir_owned, &base_owned, limit_file_size, out.as_bytes());
+        })
+        .await;
     }
 
     /// Writes log data asynchronously to specified directory.
@@ -119,13 +159,7 @@ impl FileLogger {
             return self;
         }
         let out: String = func(data);
-        let dir_owned: String = dir.to_owned();
-        let base_owned: String = self.get_path().clone();
-        let limit_file_size: usize = self.get_limit_file_size();
-        let _: Result<(), JoinError> = spawn_blocking(move || {
-            write_log_bytes(&dir_owned, &base_owned, limit_file_size, out.as_bytes());
-        })
-        .await;
+        self.write_async_owned(dir, out).await;
         self
     }
 
@@ -145,11 +179,7 @@ impl FileLogger {
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        if self.is_disable() {
-            return self;
-        }
-        self.write_sync_enabled(data, func, self.get_trace_dir());
-        self
+        self.write_sync(data, func, self.get_trace_dir())
     }
 
     /// Logs trace message asynchronously.
@@ -186,11 +216,7 @@ impl FileLogger {
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        if self.is_disable() {
-            return self;
-        }
-        self.write_sync_enabled(data, func, self.get_debug_dir());
-        self
+        self.write_sync(data, func, self.get_debug_dir())
     }
 
     /// Logs debug message asynchronously.
@@ -227,11 +253,7 @@ impl FileLogger {
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        if self.is_disable() {
-            return self;
-        }
-        self.write_sync_enabled(data, func, self.get_info_dir());
-        self
+        self.write_sync(data, func, self.get_info_dir())
     }
 
     /// Logs info message asynchronously.
@@ -268,11 +290,7 @@ impl FileLogger {
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        if self.is_disable() {
-            return self;
-        }
-        self.write_sync_enabled(data, func, self.get_warn_dir());
-        self
+        self.write_sync(data, func, self.get_warn_dir())
     }
 
     /// Logs warn message asynchronously.
@@ -309,11 +327,7 @@ impl FileLogger {
         T: AsRef<str>,
         L: FileLoggerFuncTrait<T>,
     {
-        if self.is_disable() {
-            return self;
-        }
-        self.write_sync_enabled(data, func, self.get_error_dir());
-        self
+        self.write_sync(data, func, self.get_error_dir())
     }
 
     /// Logs error message asynchronously.

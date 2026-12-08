@@ -13,6 +13,10 @@ pub(crate) const SHA256_INIT_STATE: [u32; 8] = [
     0x1f83_d9ab,
     0x5be0_cd19,
 ];
+/// Lowercase hexadecimal ASCII alphabet for NEON `vqtbl1q_u8` lookups.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HEX_LOWER_ALPHABET: &[u8; 16] = b"0123456789abcdef";
+
 /// Lowercase hexadecimal ASCII character pairs indexed by byte value (`0x00..=0xff`).
 pub(crate) const HEX_LOWER_PAIRS: [[u8; 2]; 256] = {
     let hex: &[u8; 16] = b"0123456789abcdef";

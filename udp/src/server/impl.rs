@@ -261,13 +261,17 @@ impl Server {
                 if loop_shutdown_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let recv_res: io::Result<(usize, SocketAddr)> = tokio::select! {
-                    biased;
-                    res = async {
-                        let guard: RwLockReadGuard<'_, UdpSocket> = socket.get_read_lock().await;
-                        guard.recv_from(&mut buf).await
-                    } => res,
-                    _ = &mut shutdown_fut => break,
+                let recv_res: io::Result<(usize, SocketAddr)> = {
+                    let guard: RwLockReadGuard<'_, UdpSocket> = socket.get_read_lock().await;
+                    if let Ok(pair) = guard.try_recv_from(&mut buf) {
+                        Ok(pair)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            res = guard.recv_from(&mut buf) => res,
+                            _ = &mut shutdown_fut => break,
+                        }
+                    }
                 };
                 match recv_res {
                     Ok((data_len, client_addr)) => {

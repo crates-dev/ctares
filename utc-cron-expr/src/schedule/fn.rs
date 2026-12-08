@@ -1,26 +1,20 @@
 use super::*;
 
-/// Parses a 1-to-3-digit unsigned ASCII integer starting at `*pos` and advances `*pos`.
+/// Parses a 1-to-3-digit unsigned ASCII integer whose first digit `d0` (`0..=9`) is already decoded at `*pos`.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Field byte slice.
-/// - `&mut usize` - Cursor advanced past the parsed digits.
+/// - `&mut usize` - Cursor initially at the first digit, advanced past the parsed digits.
+/// - `u8` - Pre-decoded first decimal digit (`0..=9`).
 ///
 /// # Returns
 ///
-/// - `Option<u8>` - Parsed `u8` value or `None` if empty, non-digit, `> 3` digits, or `> 255`.
+/// - `Option<u8>` - Parsed `u8` value or `None` if `> 3` digits or `> 255`.
 #[inline(always)]
-fn parse_u8_cursor(bytes: &[u8], pos: &mut usize) -> Option<u8> {
+fn parse_u8_from_first(bytes: &[u8], pos: &mut usize, d0: u8) -> Option<u8> {
     let len: usize = bytes.len();
     let p: usize = *pos;
-    if p >= len {
-        return None;
-    }
-    let d0: u8 = unsafe { *bytes.get_unchecked(p) }.wrapping_sub(CRON_ZERO_BYTE);
-    if d0 > 9 {
-        return None;
-    }
     let p1: usize = p + 1;
     if p1 >= len {
         *pos = p1;
@@ -53,61 +47,64 @@ fn parse_u8_cursor(bytes: &[u8], pos: &mut usize) -> Option<u8> {
     Some(val as u8)
 }
 
-/// Parses a 3-letter month or weekday mnemonic at `*pos` and advances `*pos` by 3 on match.
+/// Parses a 1-to-3-digit unsigned ASCII integer starting at `*pos` and advances `*pos`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Field byte slice.
+/// - `&mut usize` - Cursor advanced past the parsed digits.
+///
+/// # Returns
+///
+/// - `Option<u8>` - Parsed `u8` value or `None` if empty, non-digit, `> 3` digits, or `> 255`.
+#[inline(always)]
+fn parse_u8_cursor(bytes: &[u8], pos: &mut usize) -> Option<u8> {
+    let p: usize = *pos;
+    if p >= bytes.len() {
+        return None;
+    }
+    let d0: u8 = unsafe { *bytes.get_unchecked(p) }.wrapping_sub(CRON_ZERO_BYTE);
+    if d0 > 9 {
+        return None;
+    }
+    parse_u8_from_first(bytes, pos, d0)
+}
+
+/// Parses a 3-letter month or weekday mnemonic at `*pos` via a perfect hash table and advances `*pos` by 3.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Field byte slice.
 /// - `&mut usize` - Cursor positioned at the start of the 3-letter name.
+/// - `u8` - Field mode (`CRON_MODE_MONTHS` or `CRON_MODE_WEEKDAYS`).
 ///
 /// # Returns
 ///
 /// - `Option<u8>` - Numeric month (`1..=12`) or weekday (`0..=6`) value if matched.
 #[inline(always)]
-fn parse_name_cursor<const ALLOW_MONTHS: bool, const ALLOW_WEEKDAYS: bool>(
-    bytes: &[u8],
-    pos: &mut usize,
-) -> Option<u8> {
+fn parse_name_cursor(bytes: &[u8], pos: &mut usize, mode: u8) -> Option<u8> {
     let p: usize = *pos;
     if p + 3 > bytes.len() {
         return None;
     }
-    let b0: u8 = unsafe { *bytes.get_unchecked(p) } | CRON_LOWER_MASK;
-    let b1: u8 = unsafe { *bytes.get_unchecked(p + 1) } | CRON_LOWER_MASK;
-    let b2: u8 = unsafe { *bytes.get_unchecked(p + 2) } | CRON_LOWER_MASK;
-    let lo_code: u32 = u32::from(b0) | (u32::from(b1) << 8);
-    let code: u32 = lo_code | (u32::from(b2) << 16);
-    if ALLOW_MONTHS {
-        let m: u8 = match code {
-            MONTH_JAN => 1,
-            MONTH_FEB => 2,
-            MONTH_MAR => 3,
-            MONTH_APR => 4,
-            MONTH_MAY => 5,
-            MONTH_JUN => 6,
-            MONTH_JUL => 7,
-            MONTH_AUG => 8,
-            MONTH_SEP => 9,
-            MONTH_OCT => 10,
-            MONTH_NOV => 11,
-            MONTH_DEC => 12,
-            _ => return None,
-        };
+    let b0: u32 = u32::from(unsafe { *bytes.get_unchecked(p) } | CRON_LOWER_MASK);
+    let b1: u32 = u32::from(unsafe { *bytes.get_unchecked(p + 1) } | CRON_LOWER_MASK);
+    let b2: u32 = u32::from(unsafe { *bytes.get_unchecked(p + 2) } | CRON_LOWER_MASK);
+    let code: u32 = (b0 | (b1 << 8)) | (b2 << 16);
+    if mode == CRON_MODE_MONTHS {
+        let idx: usize = ((code.wrapping_mul(MONTH_HASH_MUL) >> MONTH_HASH_SHIFT) & 15) as usize;
+        if unsafe { *MONTH_HASH_CODES.get_unchecked(idx) } != code {
+            return None;
+        }
         *pos = p + 3;
-        return Some(m);
+        return Some(unsafe { *MONTH_HASH_VALS.get_unchecked(idx) });
     }
-    let d: u8 = match code {
-        WDAY_SUN => 0,
-        WDAY_MON => 1,
-        WDAY_TUE => 2,
-        WDAY_WED => 3,
-        WDAY_THU => 4,
-        WDAY_FRI => 5,
-        WDAY_SAT => 6,
-        _ => return None,
-    };
+    let idx: usize = ((code.wrapping_mul(WDAY_HASH_MUL) >> WDAY_HASH_SHIFT) & 7) as usize;
+    if unsafe { *WDAY_HASH_CODES.get_unchecked(idx) } != code {
+        return None;
+    }
     *pos = p + 3;
-    Some(d)
+    Some(unsafe { *WDAY_HASH_VALS.get_unchecked(idx) })
 }
 
 /// Parses one numeric or named field endpoint directly from bytes at `*pos`.
@@ -116,33 +113,39 @@ fn parse_name_cursor<const ALLOW_MONTHS: bool, const ALLOW_WEEKDAYS: bool>(
 ///
 /// - `&[u8]` - Field byte slice.
 /// - `&mut usize` - Cursor advanced past the endpoint token.
+/// - `u8` - Inclusive minimum allowed value.
+/// - `u8` - Inclusive maximum allowed value.
+/// - `u8` - Parsing mode (`CRON_MODE_NUMERIC`, `CRON_MODE_MONTHS`, or `CRON_MODE_WEEKDAYS`).
+/// - `bool` - Whether Sunday value `7` should remain `7` (for range upper bounds) rather than normalize to `0`.
 ///
 /// # Returns
 ///
 /// - `Result<u8, CronError>` - Validated endpoint value or error.
 #[inline(always)]
-fn parse_endpoint_cursor<const MIN: u8, const MAX: u8, const MODE: u8, const KEEP7: bool>(
+fn parse_endpoint_cursor(
     bytes: &[u8],
     pos: &mut usize,
+    min: u8,
+    max: u8,
+    mode: u8,
+    keep7: bool,
 ) -> Result<u8, CronError> {
     let p: usize = *pos;
     if p >= bytes.len() {
         return Err(CronError::InvalidFieldSyntax);
     }
-    let first: u8 = unsafe { *bytes.get_unchecked(p) };
-    let val: u8 = if first.wrapping_sub(CRON_ZERO_BYTE) <= 9 {
-        parse_u8_cursor(bytes, pos).ok_or(CronError::InvalidFieldSyntax)?
-    } else if MODE == CRON_MODE_MONTHS {
-        parse_name_cursor::<true, false>(bytes, pos).ok_or(CronError::InvalidFieldSyntax)?
-    } else if MODE == CRON_MODE_WEEKDAYS {
-        parse_name_cursor::<false, true>(bytes, pos).ok_or(CronError::InvalidFieldSyntax)?
+    let d0: u8 = unsafe { *bytes.get_unchecked(p) }.wrapping_sub(CRON_ZERO_BYTE);
+    let val: u8 = if d0 <= 9 {
+        parse_u8_from_first(bytes, pos, d0).ok_or(CronError::InvalidFieldSyntax)?
+    } else if mode != CRON_MODE_NUMERIC {
+        parse_name_cursor(bytes, pos, mode).ok_or(CronError::InvalidFieldSyntax)?
     } else {
         return Err(CronError::InvalidFieldSyntax);
     };
-    if MODE == CRON_MODE_WEEKDAYS && val == 7 {
-        return Ok(if KEEP7 { 7 } else { 0 });
+    if mode == CRON_MODE_WEEKDAYS && val == 7 {
+        return Ok(if keep7 { 7 } else { 0 });
     }
-    if val < MIN || val > MAX {
+    if val < min || val > max {
         return Err(CronError::ValueOutOfRange);
     }
     Ok(val)
@@ -153,19 +156,25 @@ fn parse_endpoint_cursor<const MIN: u8, const MAX: u8, const MODE: u8, const KEE
 /// # Arguments
 ///
 /// - `&[u8]` - Field byte slice.
+/// - `u8` - Inclusive minimum allowed value.
+/// - `u8` - Inclusive maximum allowed value.
+/// - `u8` - Parsing mode (`CRON_MODE_NUMERIC`, `CRON_MODE_MONTHS`, or `CRON_MODE_WEEKDAYS`).
 ///
 /// # Returns
 ///
 /// - `Result<(u64, bool), CronError>` - `(bitmask, is_wildcard_unrestricted)` or parse error.
 #[inline(always)]
-pub(crate) fn parse_cron_field_bytes<const MIN: u8, const MAX: u8, const MODE: u8>(
+pub(crate) fn parse_cron_field_bytes(
     bytes: &[u8],
+    min: u8,
+    max: u8,
+    mode: u8,
 ) -> Result<(u64, bool), CronError> {
     let len: usize = bytes.len();
     let b0: u8 = unsafe { *bytes.get_unchecked(0) };
     if len == 1 && (b0 == CRON_STAR_BYTE || b0 == CRON_QUESTION_BYTE) {
-        let span: u32 = u32::from(MAX - MIN) + 1;
-        let full_mask: u64 = ((1u64 << span) - 1) << MIN;
+        let span: u32 = u32::from(max - min) + 1;
+        let full_mask: u64 = ((1u64 << span) - 1) << min;
         return Ok((full_mask, true));
     }
     let mut mask: u64 = 0;
@@ -175,12 +184,12 @@ pub(crate) fn parse_cron_field_bytes<const MIN: u8, const MAX: u8, const MODE: u
         let (start, mut end, is_wild, had_dash): (u8, u8, bool, bool) =
             if cur_b == CRON_STAR_BYTE || cur_b == CRON_QUESTION_BYTE {
                 pos += 1;
-                (MIN, MAX, true, false)
+                (min, max, true, false)
             } else {
-                let lo: u8 = parse_endpoint_cursor::<MIN, MAX, MODE, false>(bytes, &mut pos)?;
+                let lo: u8 = parse_endpoint_cursor(bytes, &mut pos, min, max, mode, false)?;
                 if pos < len && unsafe { *bytes.get_unchecked(pos) } == CRON_DASH_BYTE {
                     pos += 1;
-                    let hi: u8 = parse_endpoint_cursor::<MIN, MAX, MODE, true>(bytes, &mut pos)?;
+                    let hi: u8 = parse_endpoint_cursor(bytes, &mut pos, min, max, mode, true)?;
                     if lo > hi {
                         return Err(CronError::ValueOutOfRange);
                     }
@@ -199,25 +208,25 @@ pub(crate) fn parse_cron_field_bytes<const MIN: u8, const MAX: u8, const MODE: u
                 return Err(CronError::InvalidStep);
             }
             if !is_wild && !had_dash {
-                end = MAX;
+                end = max;
             }
             s
         } else {
+            if pos < len && unsafe { *bytes.get_unchecked(pos) } != CRON_COMMA_BYTE {
+                return Err(CronError::InvalidFieldSyntax);
+            }
             1
         };
-        if pos < len && unsafe { *bytes.get_unchecked(pos) } != CRON_COMMA_BYTE {
-            return Err(CronError::InvalidFieldSyntax);
-        }
-        if step == 1 && (MODE != CRON_MODE_WEEKDAYS || end < 7) {
+        if step == 1 && (mode != CRON_MODE_WEEKDAYS || end < 7) {
             let span: u32 = u32::from(end - start) + 1;
             mask |= ((1u64 << span) - 1) << start;
-        } else if MIN == 0 && MAX == 59 && start == 0 && end == 59 {
+        } else if min == 0 && max == 59 && start == 0 && end == 59 {
             mask |= if (step as usize) < 60 {
                 unsafe { *STEP_MASKS_60.get_unchecked(step as usize) }
             } else {
                 1u64
             };
-        } else if MIN == 0 && MAX == 23 && start == 0 && end == 23 {
+        } else if min == 0 && max == 23 && start == 0 && end == 23 {
             mask |= if (step as usize) < 24 {
                 unsafe { *STEP_MASKS_24.get_unchecked(step as usize) }
             } else {
@@ -228,7 +237,7 @@ pub(crate) fn parse_cron_field_bytes<const MIN: u8, const MAX: u8, const MODE: u
             let limit: u16 = u16::from(end);
             let step_u16: u16 = u16::from(step);
             while cur <= limit {
-                let bit: u8 = if MODE == CRON_MODE_WEEKDAYS && cur == 7 {
+                let bit: u8 = if mode == CRON_MODE_WEEKDAYS && cur == 7 {
                     0
                 } else {
                     cur as u8
@@ -255,26 +264,21 @@ pub(crate) fn parse_cron_field_bytes<const MIN: u8, const MAX: u8, const MODE: u
 /// - `u64` - Day-of-month bitmask (`1..=31`).
 /// - `u64` - Day-of-week bitmask (`0..=6`).
 /// - `bool` - Whether day-of-month is explicitly restricted.
-/// - `bool` - Whether day-of-week is explicitly restricted.
 /// - `u8` - Weekday of day `1` of the month (`0..=6`).
 /// - `u8` - Number of days in the month (`28..=31`).
 ///
 /// # Returns
 ///
-/// - `u64` - Bitmask with bit `d` set iff day `d` in `1..=dim` matches POSIX day rules.
+/// - `u64` - Bitmask with bit `d` set iff day `d` in `1..=dim` matches POSIX day rules when weekday is restricted.
 #[inline(always)]
-pub(crate) fn month_day_mask(
+pub(crate) fn month_day_mask_weekday(
     days: u64,
     weekdays: u64,
     day_restricted: bool,
-    weekday_restricted: bool,
     first_weekday: u8,
     dim: u8,
 ) -> u64 {
     let valid_days: u64 = ((1u64 << dim) - 1) << 1;
-    if !weekday_restricted {
-        return days & valid_days;
-    }
     let w7: u64 = weekdays & 0x7F;
     let r14: u64 = w7 | (w7 << 7);
     let r28: u64 = r14 | (r14 << 14);
@@ -346,4 +350,40 @@ pub(crate) fn next_set_bit(mask: u64, min_val: u8) -> Option<u8> {
         return None;
     }
     Some(min_val + shifted.trailing_zeros() as u8)
+}
+
+/// Computes a 32-bit space-position bitmask for an ASCII-only byte slice of length `16..=32` using NEON.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed byte slice of length `16..=32`.
+///
+/// # Returns
+///
+/// - `Option<u32>` - Bitmask with bit `i` set iff `bytes[i] == b' '`, or `None` if any byte is `< 0x20` or `>= 0x80`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn space_mask_neon_16_32(bytes: &[u8]) -> Option<u32> {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let v0: uint8x16_t = vld1q_u8(ptr);
+        let v1: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+        let sp: uint8x16_t = vdupq_n_u8(CRON_SPACE_BYTE);
+        let shifted0: uint8x16_t = vsubq_u8(v0, sp);
+        let shifted1: uint8x16_t = vsubq_u8(v1, sp);
+        if vmaxvq_u8(vmaxq_u8(shifted0, shifted1)) >= 0x60 {
+            return None;
+        }
+        let weights: uint8x16_t = vld1q_u8(NEON_BIT_WEIGHTS.as_ptr());
+        let m0: uint8x16_t = vandq_u8(vceqzq_u8(shifted0), weights);
+        let m1: uint8x16_t = vandq_u8(vceqzq_u8(shifted1), weights);
+        let p0: uint8x16_t = vpaddq_u8(m0, m1);
+        let p1: uint8x16_t = vpaddq_u8(p0, p0);
+        let p2: uint8x16_t = vpaddq_u8(p1, p1);
+        let packed: u32 = vgetq_lane_u32(vreinterpretq_u32_u8(p2), 0);
+        let lo: u32 = packed & 0xFFFF;
+        let hi: u32 = (packed >> 16) >> (32 - len);
+        Some(lo | (hi << 16))
+    }
 }

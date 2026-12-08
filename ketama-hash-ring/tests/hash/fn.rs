@@ -34,6 +34,10 @@ fn test_consistent_hash_ring_weighted_and_replicas() {
     assert_eq!(replicas.len(), 3);
     let unique: HashSet<&&str> = replicas.iter().copied().collect();
     assert_eq!(unique.len(), 3);
+    for i in 0..32u32 {
+        let rep: Vec<&&str> = ring.get_replicas(&i.to_le_bytes(), 3);
+        assert_eq!(rep.len(), 3);
+    }
     let removed: Option<&str> = ring.remove_node("node-b");
     assert_eq!(removed, Some("10.0.0.2"));
     assert_eq!(ring.len(), 2);
@@ -107,9 +111,11 @@ fn test_consistent_hash_ring_edge_and_large_bucket_paths() {
     assert_eq!(ring.remove_node("only"), Some("v1-reweighted"));
     assert!(ring.is_empty());
     let mut tiny: ConsistentHashRing<usize> = ConsistentHashRing::new(1);
+    assert!(tiny.get_replicas(b"empty", 3).is_empty());
     tiny.add_node("n0", 0);
     tiny.add_node("n1", 1);
     tiny.add_node("n2", 2);
+    assert!(tiny.get_replicas(b"zero", 0).is_empty());
     for i in 0..64u32 {
         let key: [u8; 4] = i.to_le_bytes();
         assert!(tiny.get(&key).is_some());
@@ -118,17 +124,25 @@ fn test_consistent_hash_ring_edge_and_large_bucket_paths() {
         let two: Vec<&usize> = tiny.get_replicas(&key, 2);
         assert_eq!(two.len(), 2);
     }
-    let mut big_bucket: ConsistentHashRing<usize> = ConsistentHashRing::new(20_000);
+    let mut small_dup: ConsistentHashRing<usize> = ConsistentHashRing::new(16);
+    small_dup.add_node("s0", 0);
+    small_dup.add_node("s1", 1);
+    small_dup.add_node("s2", 2);
+    for i in 0..32u32 {
+        let key: [u8; 4] = i.to_le_bytes();
+        assert_eq!(small_dup.get_replicas(&key, 3).len(), 3);
+    }
+    let mut big_bucket: ConsistentHashRing<usize> = ConsistentHashRing::new(120_000);
     big_bucket.add_node("dense", 7);
     let mut max_point: u64 = 0;
-    for v in 0..20_000u64 {
+    for v in 0..120_000u64 {
         let h: u64 = hash_bytes_seeded(b"dense", v + 1);
         if h > max_point {
             max_point = h;
         }
     }
     let mut wrapped: bool = false;
-    for i in 0..200_000u32 {
+    for i in 0..500_000u32 {
         let key: [u8; 4] = i.to_le_bytes();
         let h: u64 = hash_bytes(&key);
         if i < 512 {
@@ -141,6 +155,15 @@ fn test_consistent_hash_ring_edge_and_large_bucket_paths() {
         }
     }
     assert!(wrapped);
+    let mut mid_ring: ConsistentHashRing<usize> = ConsistentHashRing::new(2);
+    for i in 0..100usize {
+        mid_ring.add_node(format!("mid-{i}"), i);
+    }
+    for i in 0..16u32 {
+        let key: [u8; 4] = i.to_le_bytes();
+        assert_eq!(mid_ring.get_replicas(&key, 100).len(), 100);
+        assert_eq!(mid_ring.get_replicas(&key, 5).len(), 5);
+    }
     let mut many_single: ConsistentHashRing<usize> = ConsistentHashRing::new(1);
     for i in 0..260usize {
         many_single.add_node(format!("node-{i}"), i);

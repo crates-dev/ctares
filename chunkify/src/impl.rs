@@ -194,6 +194,44 @@ impl ChunkUploadState {
 
 /// Implementation of chunk strategy methods.
 impl<'a> ChunkStrategy<'a> {
+    /// Non-generic core constructor for `ChunkStrategy`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Starting chunk index (0-based).
+    /// - `&'a str` - Directory path for chunk storage.
+    /// - `&'a str` - Unique file identifier.
+    /// - `&'a str` - Original filename.
+    /// - `usize` - Total chunks count.
+    /// - `Box<dyn ChunkNaming<'a>>` - Boxed chunk naming function.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<ChunkStrategy<'a>, ChunkStrategyError>` - Result containing strategy or error.
+    fn from_boxed(
+        start_chunk_index: usize,
+        upload_dir: &'a str,
+        file_id: &'a str,
+        file_name: &'a str,
+        total_chunks: usize,
+        file_name_func: Box<dyn ChunkNaming<'a>>,
+    ) -> Result<ChunkStrategy<'a>, ChunkStrategyError> {
+        if start_chunk_index >= total_chunks {
+            return Err(ChunkStrategyError::IndexOutOfBounds(
+                start_chunk_index,
+                total_chunks,
+            ));
+        }
+        Ok(Self {
+            upload_dir,
+            start_chunk_index,
+            file_id,
+            file_name,
+            total_chunks,
+            file_name_func,
+        })
+    }
+
     /// Creates a new chunk strategy instance.
     ///
     /// # Arguments
@@ -208,6 +246,7 @@ impl<'a> ChunkStrategy<'a> {
     /// # Returns
     ///
     /// - `Result<ChunkStrategy<'a>, ChunkStrategyError>` - Result containing strategy or error
+    #[inline(always)]
     pub fn new<F>(
         start_chunk_index: usize,
         upload_dir: &'a str,
@@ -219,20 +258,14 @@ impl<'a> ChunkStrategy<'a> {
     where
         F: ChunkNaming<'a> + 'static,
     {
-        if start_chunk_index >= total_chunks {
-            return Err(ChunkStrategyError::IndexOutOfBounds(
-                start_chunk_index,
-                total_chunks,
-            ));
-        }
-        Ok(Self {
-            upload_dir,
+        Self::from_boxed(
             start_chunk_index,
+            upload_dir,
             file_id,
             file_name,
             total_chunks,
-            file_name_func: Box::new(file_name_func),
-        })
+            Box::new(file_name_func),
+        )
     }
 
     /// Gets the generated relative filename for a chunk.
@@ -375,7 +408,65 @@ impl<'a> ChunkStrategy<'a> {
         Ok(file)
     }
 
-    /// Merges all uploaded chunks into the final file, renaming and appending the first chunk on Unix when sequential.
+    /// Writes `data` to `output_file` and truncates trailing bytes when overwriting a larger existing file.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut File` - Open writable output file positioned at offset 0.
+    /// - `&[u8]` - Complete output payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), Error>` - Write and optional truncation result.
+    #[inline(always)]
+    fn write_and_trim_output(output_file: &mut File, data: &[u8]) -> Result<(), Error> {
+        output_file.write_all(data)?;
+        let target_len: u64 = data.len() as u64;
+        if output_file
+            .metadata()
+            .map(|meta: Metadata| meta.len())
+            .unwrap_or(0)
+            > target_len
+        {
+            return output_file.set_len(target_len);
+        }
+        Ok(())
+    }
+
+    /// Removes chunk files for indices `from_idx..total_chunks`, returning `ReadChunk` on the first failure.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Upload directory path.
+    /// - `&'a str` - Unique file identifier.
+    /// - `usize` - First chunk index to remove.
+    /// - `usize` - Exclusive upper chunk index bound.
+    /// - `&mut PathBuf` - Reusable scratch path buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ChunkStrategyError>` - `Ok(())` when all chunk files were removed, or `ReadChunk` error.
+    #[inline(always)]
+    fn remove_chunk_range(
+        &self,
+        upload_dir: &str,
+        file_id: &'a str,
+        from_idx: usize,
+        total_chunks: usize,
+        chunk_path: &mut PathBuf,
+    ) -> Result<(), ChunkStrategyError> {
+        for idx in from_idx..total_chunks {
+            chunk_path.clear();
+            chunk_path.push(upload_dir);
+            chunk_path.push(self.get_chunk_json_path(file_id, idx));
+            if let Err(error) = remove_file(&chunk_path) {
+                return Err(Self::map_read_chunk_err(chunk_path, error));
+            }
+        }
+        Ok(())
+    }
+
+    /// Merges all uploaded chunks into the final file, reusing existing inodes on overwrite or renaming on Unix when sequential.
     ///
     /// # Arguments
     ///
@@ -402,20 +493,42 @@ impl<'a> ChunkStrategy<'a> {
             if cfg!(unix)
                 && let Some(mut first_file) = first_chunk_file
             {
-                chunk_path.push(upload_dir);
-                chunk_path.push(self.get_chunk_json_path(file_id, start_idx));
-                let first_path: PathBuf = chunk_path.clone();
-                for idx in (start_idx + 1)..total_chunks {
-                    chunk_path.clear();
-                    chunk_path.push(upload_dir);
-                    chunk_path.push(self.get_chunk_json_path(file_id, idx));
-                    if let Err(error) = remove_file(&chunk_path) {
+                match OpenOptions::new().write(true).open(&final_path) {
+                    Ok(mut output_file) => {
+                        drop(first_file);
+                        if let Err(err) = self.remove_chunk_range(
+                            upload_dir,
+                            file_id,
+                            start_idx,
+                            total_chunks,
+                            &mut chunk_path,
+                        ) {
+                            Self::recycle_seq_cache(seq_cache);
+                            return Err(err);
+                        }
+                        let write_res: Result<(), Error> =
+                            Self::write_and_trim_output(&mut output_file, &seq_cache);
                         Self::recycle_seq_cache(seq_cache);
-                        return Err(Self::map_read_chunk_err(&chunk_path, error));
+                        return write_res.map_err(Self::map_write_output_err);
                     }
-                }
-                match rename(&first_path, &final_path) {
-                    Ok(()) => {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        chunk_path.push(upload_dir);
+                        chunk_path.push(self.get_chunk_json_path(file_id, start_idx));
+                        let first_path: PathBuf = chunk_path.clone();
+                        if let Err(err) = self.remove_chunk_range(
+                            upload_dir,
+                            file_id,
+                            start_idx + 1,
+                            total_chunks,
+                            &mut chunk_path,
+                        ) {
+                            Self::recycle_seq_cache(seq_cache);
+                            return Err(err);
+                        }
+                        if let Err(err) = rename(&first_path, &final_path) {
+                            Self::recycle_seq_cache(seq_cache);
+                            return Err(Self::map_read_chunk_err(&first_path, err));
+                        }
                         let tail: &[u8] = &seq_cache[first_chunk_len..];
                         let write_res: Result<(), Error> = if tail.is_empty() {
                             Ok(())
@@ -425,34 +538,24 @@ impl<'a> ChunkStrategy<'a> {
                         Self::recycle_seq_cache(seq_cache);
                         return write_res.map_err(Self::map_write_output_err);
                     }
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        Self::recycle_seq_cache(seq_cache);
-                        return Err(Self::map_read_chunk_err(&first_path, error));
-                    }
-                    Err(_) => {
+                    Err(error) => {
                         drop(first_file);
-                        let mut output_file: File =
-                            File::create(&final_path).map_err(Self::map_create_output_err)?;
-                        if let Err(error) = remove_file(&first_path) {
-                            Self::recycle_seq_cache(seq_cache);
-                            return Err(Self::map_read_chunk_err(&first_path, error));
-                        }
-                        let write_res: Result<(), Error> = output_file.write_all(&seq_cache);
                         Self::recycle_seq_cache(seq_cache);
-                        return write_res.map_err(Self::map_write_output_err);
+                        return Err(Self::map_create_output_err(error));
                     }
                 }
             }
             let mut output_file: File =
                 File::create(&final_path).map_err(Self::map_create_output_err)?;
-            for idx in start_idx..total_chunks {
-                chunk_path.clear();
-                chunk_path.push(upload_dir);
-                chunk_path.push(self.get_chunk_json_path(file_id, idx));
-                if let Err(error) = remove_file(&chunk_path) {
-                    Self::recycle_seq_cache(seq_cache);
-                    return Err(Self::map_read_chunk_err(&chunk_path, error));
-                }
+            if let Err(err) = self.remove_chunk_range(
+                upload_dir,
+                file_id,
+                start_idx,
+                total_chunks,
+                &mut chunk_path,
+            ) {
+                Self::recycle_seq_cache(seq_cache);
+                return Err(err);
             }
             let write_res: Result<(), Error> = output_file.write_all(&seq_cache);
             Self::recycle_seq_cache(seq_cache);

@@ -34,16 +34,22 @@ impl CountingBloomFilter {
     /// - `Self` - Empty counting Bloom filter.
     pub fn with_slots(slot_count: usize, hash_count: u32) -> Self {
         let slots: usize = slot_count.max(2);
-        let byte_len: usize = slots.div_ceil(2);
+        let word_len: usize = slots.div_ceil(8);
         let slot_mask: usize = if slots.is_power_of_two() {
             slots - 1
         } else {
             0
         };
+        let block_count: usize = if slots >= 128 && (slots & 127) == 0 {
+            slots >> 7
+        } else {
+            0
+        };
         Self {
-            nibbles: vec![0u8; byte_len],
+            nibbles: vec![0u32; word_len],
             slot_count: slots,
             slot_mask,
+            block_count,
             hash_count: hash_count.clamp(1, 16),
         }
     }
@@ -60,9 +66,9 @@ impl CountingBloomFilter {
     #[inline(always)]
     fn get_counter(&self, slot: usize) -> u8 {
         let Self { nibbles, .. } = self;
-        let byte: u8 = unsafe { *nibbles.get_unchecked(slot >> 1) };
-        let shift: u32 = ((slot & 1) as u32) << 2;
-        (byte >> shift) & MAX_NIBBLE
+        let word: u32 = unsafe { *nibbles.get_unchecked(slot >> 3) };
+        let shift: u32 = ((slot & 7) as u32) << 2;
+        ((word >> shift) & u32::from(MAX_NIBBLE)) as u8
     }
 
     /// Writes a 4-bit counter `val` (`0..=15`) into `slot`.
@@ -74,9 +80,10 @@ impl CountingBloomFilter {
     #[inline(always)]
     fn set_counter(&mut self, slot: usize, val: u8) {
         let Self { nibbles, .. } = self;
-        let shift: u32 = ((slot & 1) as u32) << 2;
-        let byte: &mut u8 = unsafe { nibbles.get_unchecked_mut(slot >> 1) };
-        *byte = (*byte & !(MAX_NIBBLE << shift)) | ((val & MAX_NIBBLE) << shift);
+        let shift: u32 = ((slot & 7) as u32) << 2;
+        let word: &mut u32 = unsafe { nibbles.get_unchecked_mut(slot >> 3) };
+        let mask: u32 = u32::from(MAX_NIBBLE) << shift;
+        *word = (*word & !mask) | (u32::from(val & MAX_NIBBLE) << shift);
     }
 
     /// Maps a 64-bit probe word onto `0..slot_count`.
@@ -102,14 +109,215 @@ impl CountingBloomFilter {
         }
     }
 
+    /// Computes NEON per-lane nibble shift counts and active-lane masks for a 128-nibble block.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Secondary 64-bit hash word.
+    /// - `u32` - Active probe count (`1..=16`).
+    ///
+    /// # Returns
+    ///
+    /// - `([int32x4_t; 4], [uint32x4_t; 4])` - Shift vectors (`0,4,..,28`) and active-lane masks.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn build_nibble_lanes_neon(h2: u64, hash_count: u32) -> ([int32x4_t; 4], [uint32x4_t; 4]) {
+        unsafe {
+            let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+            let vrot: uint32x4_t = vdupq_n_u32(((h2 >> 32) as u32) & 15);
+            let v15: uint32x4_t = vdupq_n_u32(15);
+            let vk: uint32x4_t = vdupq_n_u32(hash_count);
+            let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+            let idx_ptr: *const u32 = LANE_INDICES.as_ptr();
+            let s0: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                vmulq_u32(vh, vld1q_u32(salt_ptr)),
+            )));
+            let s1: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                vmulq_u32(vh, vld1q_u32(salt_ptr.add(4))),
+            )));
+            let s2: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                vmulq_u32(vh, vld1q_u32(salt_ptr.add(8))),
+            )));
+            let s3: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                vmulq_u32(vh, vld1q_u32(salt_ptr.add(12))),
+            )));
+            let a0: uint32x4_t = vcltq_u32(vandq_u32(vsubq_u32(vld1q_u32(idx_ptr), vrot), v15), vk);
+            let a1: uint32x4_t = vcltq_u32(
+                vandq_u32(vsubq_u32(vld1q_u32(idx_ptr.add(4)), vrot), v15),
+                vk,
+            );
+            let a2: uint32x4_t = vcltq_u32(
+                vandq_u32(vsubq_u32(vld1q_u32(idx_ptr.add(8)), vrot), v15),
+                vk,
+            );
+            let a3: uint32x4_t = vcltq_u32(
+                vandq_u32(vsubq_u32(vld1q_u32(idx_ptr.add(12)), vrot), v15),
+                vk,
+            );
+            ([s0, s1, s2, s3], [a0, a1, a2, a3])
+        }
+    }
+
     /// Inserts `item`, saturating any counter that reaches `15` to prevent overflow wrap.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Element bytes to insert.
-    #[inline]
+    #[inline(always)]
     pub fn insert(&mut self, item: &[u8]) {
         let (h1, h2): (u64, u64) = hash_pair(item);
+        let Self {
+            nibbles,
+            block_count,
+            hash_count,
+            ..
+        } = self;
+        let k: u32 = *hash_count;
+        if *block_count != 0 && k <= 8 {
+            let half_count: usize = *block_count << 1;
+            let half_idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            let base: usize = half_idx << 3;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                unsafe {
+                    let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+                    let rot: usize = ((h2 >> 32) as usize) & 7;
+                    let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+                    let nib_ptr: *const u32 = ACTIVE_NIBBLE_8
+                        .get_unchecked((k - 1) as usize)
+                        .get_unchecked(rot)
+                        .as_ptr();
+                    let one_ptr: *const u32 = ACTIVE_ONE_8
+                        .get_unchecked((k - 1) as usize)
+                        .get_unchecked(rot)
+                        .as_ptr();
+                    let s0: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                        vmulq_u32(vh, vld1q_u32(salt_ptr)),
+                    )));
+                    let s1: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                        vmulq_u32(vh, vld1q_u32(salt_ptr.add(4))),
+                    )));
+                    let ptr: *mut u32 = nibbles.as_mut_ptr().add(base);
+                    let b0: uint32x4_t = vld1q_u32(ptr);
+                    let b1: uint32x4_t = vld1q_u32(ptr.add(4));
+                    let m0: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr), s0);
+                    let m1: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr.add(4)), s1);
+                    let inc0: uint32x4_t = vbicq_u32(
+                        vshlq_u32(vld1q_u32(one_ptr), s0),
+                        vceqq_u32(vandq_u32(b0, m0), m0),
+                    );
+                    let inc1: uint32x4_t = vbicq_u32(
+                        vshlq_u32(vld1q_u32(one_ptr.add(4)), s1),
+                        vceqq_u32(vandq_u32(b1, m1), m1),
+                    );
+                    vst1q_u32(ptr, vaddq_u32(b0, inc0));
+                    vst1q_u32(ptr.add(4), vaddq_u32(b1, inc1));
+                }
+                return;
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let h_lo: u32 = h2 as u32;
+                let rot: usize = ((h2 >> 32) as usize) & 7;
+                let mut step: usize = 0;
+                while step < k as usize {
+                    let lane: usize = (rot + step) & 7;
+                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                    let word: &mut u32 = unsafe { nibbles.get_unchecked_mut(base + lane) };
+                    let cur: u32 = (*word >> shift) & u32::from(MAX_NIBBLE);
+                    if cur < u32::from(MAX_NIBBLE) {
+                        *word += 1u32 << shift;
+                    }
+                    step += 1;
+                }
+                return;
+            }
+        }
+        self.insert_slow(h1, h2);
+    }
+
+    /// Cold insert fallback for wide (`k > 8`) blocked filters and unblocked small filters.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Primary 64-bit hash.
+    /// - `u64` - Secondary 64-bit hash.
+    #[cold]
+    #[inline(never)]
+    fn insert_slow(&mut self, h1: u64, h2: u64) {
+        let Self {
+            nibbles,
+            block_count,
+            hash_count,
+            ..
+        } = self;
+        if *block_count != 0 {
+            let k: u32 = *hash_count;
+            let block_idx: usize =
+                (((h1 as u128).wrapping_mul(*block_count as u128)) >> 64) as usize;
+            let base: usize = block_idx << 4;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                unsafe {
+                    let (shifts, active): ([int32x4_t; 4], [uint32x4_t; 4]) =
+                        Self::build_nibble_lanes_neon(h2, k);
+                    let v15: uint32x4_t = vdupq_n_u32(u32::from(MAX_NIBBLE));
+                    let vone: uint32x4_t = vdupq_n_u32(1);
+                    let ptr: *mut u32 = nibbles.as_mut_ptr().add(base);
+                    let b0: uint32x4_t = vld1q_u32(ptr);
+                    let b1: uint32x4_t = vld1q_u32(ptr.add(4));
+                    let b2: uint32x4_t = vld1q_u32(ptr.add(8));
+                    let b3: uint32x4_t = vld1q_u32(ptr.add(12));
+                    let m0: uint32x4_t = vshlq_u32(v15, shifts[0]);
+                    let m1: uint32x4_t = vshlq_u32(v15, shifts[1]);
+                    let m2: uint32x4_t = vshlq_u32(v15, shifts[2]);
+                    let m3: uint32x4_t = vshlq_u32(v15, shifts[3]);
+                    let c0: uint32x4_t =
+                        vandq_u32(active[0], vmvnq_u32(vceqq_u32(vandq_u32(b0, m0), m0)));
+                    let c1: uint32x4_t =
+                        vandq_u32(active[1], vmvnq_u32(vceqq_u32(vandq_u32(b1, m1), m1)));
+                    let c2: uint32x4_t =
+                        vandq_u32(active[2], vmvnq_u32(vceqq_u32(vandq_u32(b2, m2), m2)));
+                    let c3: uint32x4_t =
+                        vandq_u32(active[3], vmvnq_u32(vceqq_u32(vandq_u32(b3, m3), m3)));
+                    vst1q_u32(
+                        ptr,
+                        vaddq_u32(b0, vandq_u32(vshlq_u32(vone, shifts[0]), c0)),
+                    );
+                    vst1q_u32(
+                        ptr.add(4),
+                        vaddq_u32(b1, vandq_u32(vshlq_u32(vone, shifts[1]), c1)),
+                    );
+                    vst1q_u32(
+                        ptr.add(8),
+                        vaddq_u32(b2, vandq_u32(vshlq_u32(vone, shifts[2]), c2)),
+                    );
+                    vst1q_u32(
+                        ptr.add(12),
+                        vaddq_u32(b3, vandq_u32(vshlq_u32(vone, shifts[3]), c3)),
+                    );
+                }
+                return;
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let h_lo: u32 = h2 as u32;
+                let rot: usize = ((h2 >> 32) as usize) & 15;
+                let k: usize = *hash_count as usize;
+                let mut step: usize = 0;
+                while step < k {
+                    let lane: usize = (rot + step) & 15;
+                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                    let word: &mut u32 = unsafe { nibbles.get_unchecked_mut(base + lane) };
+                    let cur: u32 = (*word >> shift) & u32::from(MAX_NIBBLE);
+                    if cur < u32::from(MAX_NIBBLE) {
+                        *word += 1u32 << shift;
+                    }
+                    step += 1;
+                }
+                return;
+            }
+        }
         let k: u32 = self.hash_count();
         let step: u64 = h2 | 1;
         let mut probe: u64 = h1;
@@ -134,9 +342,199 @@ impl CountingBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `true` if the item appeared present and counters were decremented.
-    #[inline]
+    #[inline(always)]
     pub fn remove(&mut self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
+        let Self {
+            nibbles,
+            block_count,
+            hash_count,
+            ..
+        } = self;
+        let k: u32 = *hash_count;
+        if *block_count != 0 && k <= 8 {
+            let half_count: usize = *block_count << 1;
+            let half_idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            let base: usize = half_idx << 3;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                unsafe {
+                    let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+                    let rot: usize = ((h2 >> 32) as usize) & 7;
+                    let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+                    let nib_ptr: *const u32 = ACTIVE_NIBBLE_8
+                        .get_unchecked((k - 1) as usize)
+                        .get_unchecked(rot)
+                        .as_ptr();
+                    let one_ptr: *const u32 = ACTIVE_ONE_8
+                        .get_unchecked((k - 1) as usize)
+                        .get_unchecked(rot)
+                        .as_ptr();
+                    let s0: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                        vmulq_u32(vh, vld1q_u32(salt_ptr)),
+                    )));
+                    let s1: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                        vmulq_u32(vh, vld1q_u32(salt_ptr.add(4))),
+                    )));
+                    let ptr: *mut u32 = nibbles.as_mut_ptr().add(base);
+                    let b0: uint32x4_t = vld1q_u32(ptr);
+                    let b1: uint32x4_t = vld1q_u32(ptr.add(4));
+                    let m0: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr), s0);
+                    let m1: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr.add(4)), s1);
+                    let z0: uint32x4_t = vbicq_u32(m0, vtstq_u32(b0, m0));
+                    let z1: uint32x4_t = vbicq_u32(m1, vtstq_u32(b1, m1));
+                    if vmaxvq_u32(vorrq_u32(z0, z1)) != 0 {
+                        return false;
+                    }
+                    let dec0: uint32x4_t = vbicq_u32(
+                        vshlq_u32(vld1q_u32(one_ptr), s0),
+                        vceqq_u32(vandq_u32(b0, m0), m0),
+                    );
+                    let dec1: uint32x4_t = vbicq_u32(
+                        vshlq_u32(vld1q_u32(one_ptr.add(4)), s1),
+                        vceqq_u32(vandq_u32(b1, m1), m1),
+                    );
+                    vst1q_u32(ptr, vsubq_u32(b0, dec0));
+                    vst1q_u32(ptr.add(4), vsubq_u32(b1, dec1));
+                    return true;
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let h_lo: u32 = h2 as u32;
+                let rot: usize = ((h2 >> 32) as usize) & 7;
+                let mut step: usize = 0;
+                while step < k as usize {
+                    let lane: usize = (rot + step) & 7;
+                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                    let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
+                    if ((word >> shift) & u32::from(MAX_NIBBLE)) == 0 {
+                        return false;
+                    }
+                    step += 1;
+                }
+                let mut dec: usize = 0;
+                while dec < k as usize {
+                    let lane: usize = (rot + dec) & 7;
+                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                    let word: &mut u32 = unsafe { nibbles.get_unchecked_mut(base + lane) };
+                    let cur: u32 = (*word >> shift) & u32::from(MAX_NIBBLE);
+                    if cur < u32::from(MAX_NIBBLE) {
+                        *word -= 1u32 << shift;
+                    }
+                    dec += 1;
+                }
+                return true;
+            }
+        }
+        self.remove_slow(h1, h2)
+    }
+
+    /// Cold remove fallback for wide (`k > 8`) blocked filters and unblocked small filters.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Primary 64-bit hash.
+    /// - `u64` - Secondary 64-bit hash.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if the item appeared present and counters were decremented.
+    #[cold]
+    #[inline(never)]
+    fn remove_slow(&mut self, h1: u64, h2: u64) -> bool {
+        let Self {
+            nibbles,
+            block_count,
+            hash_count,
+            ..
+        } = self;
+        if *block_count != 0 {
+            let k: u32 = *hash_count;
+            let block_idx: usize =
+                (((h1 as u128).wrapping_mul(*block_count as u128)) >> 64) as usize;
+            let base: usize = block_idx << 4;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                unsafe {
+                    let (shifts, active): ([int32x4_t; 4], [uint32x4_t; 4]) =
+                        Self::build_nibble_lanes_neon(h2, k);
+                    let v15: uint32x4_t = vdupq_n_u32(u32::from(MAX_NIBBLE));
+                    let vzero: uint32x4_t = vdupq_n_u32(0);
+                    let vone: uint32x4_t = vdupq_n_u32(1);
+                    let ptr: *mut u32 = nibbles.as_mut_ptr().add(base);
+                    let b0: uint32x4_t = vld1q_u32(ptr);
+                    let b1: uint32x4_t = vld1q_u32(ptr.add(4));
+                    let b2: uint32x4_t = vld1q_u32(ptr.add(8));
+                    let b3: uint32x4_t = vld1q_u32(ptr.add(12));
+                    let m0: uint32x4_t = vshlq_u32(v15, shifts[0]);
+                    let m1: uint32x4_t = vshlq_u32(v15, shifts[1]);
+                    let m2: uint32x4_t = vshlq_u32(v15, shifts[2]);
+                    let m3: uint32x4_t = vshlq_u32(v15, shifts[3]);
+                    let v0: uint32x4_t = vandq_u32(b0, m0);
+                    let v1: uint32x4_t = vandq_u32(b1, m1);
+                    let v2: uint32x4_t = vandq_u32(b2, m2);
+                    let v3: uint32x4_t = vandq_u32(b3, m3);
+                    let z0: uint32x4_t = vandq_u32(active[0], vceqq_u32(v0, vzero));
+                    let z1: uint32x4_t = vandq_u32(active[1], vceqq_u32(v1, vzero));
+                    let z2: uint32x4_t = vandq_u32(active[2], vceqq_u32(v2, vzero));
+                    let z3: uint32x4_t = vandq_u32(active[3], vceqq_u32(v3, vzero));
+                    let any_zero: uint32x4_t = vorrq_u32(vorrq_u32(z0, z1), vorrq_u32(z2, z3));
+                    if vmaxvq_u32(any_zero) != 0 {
+                        return false;
+                    }
+                    let c0: uint32x4_t = vandq_u32(active[0], vmvnq_u32(vceqq_u32(v0, m0)));
+                    let c1: uint32x4_t = vandq_u32(active[1], vmvnq_u32(vceqq_u32(v1, m1)));
+                    let c2: uint32x4_t = vandq_u32(active[2], vmvnq_u32(vceqq_u32(v2, m2)));
+                    let c3: uint32x4_t = vandq_u32(active[3], vmvnq_u32(vceqq_u32(v3, m3)));
+                    vst1q_u32(
+                        ptr,
+                        vsubq_u32(b0, vandq_u32(vshlq_u32(vone, shifts[0]), c0)),
+                    );
+                    vst1q_u32(
+                        ptr.add(4),
+                        vsubq_u32(b1, vandq_u32(vshlq_u32(vone, shifts[1]), c1)),
+                    );
+                    vst1q_u32(
+                        ptr.add(8),
+                        vsubq_u32(b2, vandq_u32(vshlq_u32(vone, shifts[2]), c2)),
+                    );
+                    vst1q_u32(
+                        ptr.add(12),
+                        vsubq_u32(b3, vandq_u32(vshlq_u32(vone, shifts[3]), c3)),
+                    );
+                    return true;
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let h_lo: u32 = h2 as u32;
+                let rot: usize = ((h2 >> 32) as usize) & 15;
+                let k: usize = *hash_count as usize;
+                let mut step: usize = 0;
+                while step < k {
+                    let lane: usize = (rot + step) & 15;
+                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                    let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
+                    if ((word >> shift) & u32::from(MAX_NIBBLE)) == 0 {
+                        return false;
+                    }
+                    step += 1;
+                }
+                let mut dec: usize = 0;
+                while dec < k {
+                    let lane: usize = (rot + dec) & 15;
+                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                    let word: &mut u32 = unsafe { nibbles.get_unchecked_mut(base + lane) };
+                    let cur: u32 = (*word >> shift) & u32::from(MAX_NIBBLE);
+                    if cur < u32::from(MAX_NIBBLE) {
+                        *word -= 1u32 << shift;
+                    }
+                    dec += 1;
+                }
+                return true;
+            }
+        }
         let k: usize = self.hash_count() as usize;
         let step: u64 = h2 | 1;
         let mut cached_slots: [usize; 16] = [0usize; 16];
@@ -172,15 +570,144 @@ impl CountingBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `false` if definitely absent, `true` if probably present.
-    #[inline]
+    #[inline(always)]
     pub fn contains(&self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
         let Self {
             nibbles,
+            block_count,
+            hash_count,
+            ..
+        } = self;
+        let k: u32 = *hash_count;
+        if *block_count != 0 && k <= 8 {
+            let half_count: usize = *block_count << 1;
+            let half_idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            let base: usize = half_idx << 3;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                unsafe {
+                    let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+                    let rot: usize = ((h2 >> 32) as usize) & 7;
+                    let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+                    let nib_ptr: *const u32 = ACTIVE_NIBBLE_8
+                        .get_unchecked((k - 1) as usize)
+                        .get_unchecked(rot)
+                        .as_ptr();
+                    let s0: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                        vmulq_u32(vh, vld1q_u32(salt_ptr)),
+                    )));
+                    let s1: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                        vmulq_u32(vh, vld1q_u32(salt_ptr.add(4))),
+                    )));
+                    let ptr: *const u32 = nibbles.as_ptr().add(base);
+                    let m0: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr), s0);
+                    let m1: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr.add(4)), s1);
+                    let z0: uint32x4_t = vbicq_u32(m0, vtstq_u32(vld1q_u32(ptr), m0));
+                    let z1: uint32x4_t = vbicq_u32(m1, vtstq_u32(vld1q_u32(ptr.add(4)), m1));
+                    return vmaxvq_u32(vorrq_u32(z0, z1)) == 0;
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let h_lo: u32 = h2 as u32;
+                let rot: usize = ((h2 >> 32) as usize) & 7;
+                let mut step: usize = 0;
+                while step < k as usize {
+                    let lane: usize = (rot + step) & 7;
+                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                    let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
+                    if ((word >> shift) & u32::from(MAX_NIBBLE)) == 0 {
+                        return false;
+                    }
+                    step += 1;
+                }
+                return true;
+            }
+        }
+        self.contains_slow(h1, h2)
+    }
+
+    /// Cold membership fallback for wide (`k > 8`) blocked filters and unblocked small filters.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Primary 64-bit hash.
+    /// - `u64` - Secondary 64-bit hash.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `false` if definitely absent, `true` if probably present.
+    #[cold]
+    #[inline(never)]
+    fn contains_slow(&self, h1: u64, h2: u64) -> bool {
+        let Self {
+            nibbles,
             slot_count,
             slot_mask,
+            block_count,
             hash_count,
         } = self;
+        if *block_count != 0 {
+            let k: u32 = *hash_count;
+            let block_idx: usize =
+                (((h1 as u128).wrapping_mul(*block_count as u128)) >> 64) as usize;
+            let base: usize = block_idx << 4;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                unsafe {
+                    let (shifts, active): ([int32x4_t; 4], [uint32x4_t; 4]) =
+                        Self::build_nibble_lanes_neon(h2, k);
+                    let v15: uint32x4_t = vdupq_n_u32(u32::from(MAX_NIBBLE));
+                    let vzero: uint32x4_t = vdupq_n_u32(0);
+                    let ptr: *const u32 = nibbles.as_ptr().add(base);
+                    let z0: uint32x4_t = vandq_u32(
+                        active[0],
+                        vceqq_u32(vandq_u32(vld1q_u32(ptr), vshlq_u32(v15, shifts[0])), vzero),
+                    );
+                    let z1: uint32x4_t = vandq_u32(
+                        active[1],
+                        vceqq_u32(
+                            vandq_u32(vld1q_u32(ptr.add(4)), vshlq_u32(v15, shifts[1])),
+                            vzero,
+                        ),
+                    );
+                    let z2: uint32x4_t = vandq_u32(
+                        active[2],
+                        vceqq_u32(
+                            vandq_u32(vld1q_u32(ptr.add(8)), vshlq_u32(v15, shifts[2])),
+                            vzero,
+                        ),
+                    );
+                    let z3: uint32x4_t = vandq_u32(
+                        active[3],
+                        vceqq_u32(
+                            vandq_u32(vld1q_u32(ptr.add(12)), vshlq_u32(v15, shifts[3])),
+                            vzero,
+                        ),
+                    );
+                    let any_zero: uint32x4_t = vorrq_u32(vorrq_u32(z0, z1), vorrq_u32(z2, z3));
+                    return vmaxvq_u32(any_zero) == 0;
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let h_lo: u32 = h2 as u32;
+                let rot: usize = ((h2 >> 32) as usize) & 15;
+                let k: usize = *hash_count as usize;
+                let mut step: usize = 0;
+                while step < k {
+                    let lane: usize = (rot + step) & 15;
+                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                    let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
+                    if ((word >> shift) & u32::from(MAX_NIBBLE)) == 0 {
+                        return false;
+                    }
+                    step += 1;
+                }
+                return true;
+            }
+        }
         let k: u32 = *hash_count;
         let step: u64 = h2 | 1;
         let mut probe: u64 = h1;
@@ -188,9 +715,9 @@ impl CountingBloomFilter {
             let mask: usize = *slot_mask;
             for _ in 0..k {
                 let idx: usize = (probe as usize) & mask;
-                let byte: u8 = unsafe { *nibbles.get_unchecked(idx >> 1) };
-                let shift: u32 = ((idx & 1) as u32) << 2;
-                if ((byte >> shift) & MAX_NIBBLE) == 0 {
+                let word: u32 = unsafe { *nibbles.get_unchecked(idx >> 3) };
+                let shift: u32 = ((idx & 7) as u32) << 2;
+                if ((word >> shift) & u32::from(MAX_NIBBLE)) == 0 {
                     return false;
                 }
                 probe = probe.wrapping_add(step);
@@ -200,9 +727,9 @@ impl CountingBloomFilter {
         let slots: u128 = *slot_count as u128;
         for _ in 0..k {
             let idx: usize = (((probe as u128).wrapping_mul(slots)) >> 64) as usize;
-            let byte: u8 = unsafe { *nibbles.get_unchecked(idx >> 1) };
-            let shift: u32 = ((idx & 1) as u32) << 2;
-            if ((byte >> shift) & MAX_NIBBLE) == 0 {
+            let word: u32 = unsafe { *nibbles.get_unchecked(idx >> 3) };
+            let shift: u32 = ((idx & 7) as u32) << 2;
+            if ((word >> shift) & u32::from(MAX_NIBBLE)) == 0 {
                 return false;
             }
             probe = probe.wrapping_add(step);

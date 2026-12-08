@@ -42,3 +42,15 @@ pub(crate) const FIELD_NAME_PREFIX: &str = "field_";
 
 /// ASCII digit zero byte used for stack integer formatting.
 pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// Boolean true literal for fast CustomDebug formatting.
+pub(crate) const BOOL_TRUE_LIT: &str = "true";
+
+/// Boolean false literal for fast CustomDebug formatting.
+pub(crate) const BOOL_FALSE_LIT: &str = "false";
+
+/// Option::Some opening literal for fast CustomDebug formatting.
+pub(crate) const SOME_OPEN_LIT: &str = "Some(";
+
+/// Option::None literal for fast CustomDebug formatting.
+pub(crate) const NONE_LIT: &str = "None";

@@ -5,7 +5,7 @@ fn test_tcp_request_roundtrip_small_and_large_payloads() {
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port: usize = listener.local_addr().unwrap().port() as usize;
     let server: JoinHandle<()> = spawn(move || {
-        for _ in 0..4 {
+        for idx in 0..5usize {
             let (mut stream, _): (TcpStream, _) = listener.accept().unwrap();
             let mut req: Vec<u8> = Vec::new();
             let mut buf: [u8; 2048] = [0u8; 2048];
@@ -20,7 +20,11 @@ fn test_tcp_request_roundtrip_small_and_large_payloads() {
                 }
             }
             let payload_len: usize = req.len().saturating_sub(4);
-            let reply: String = format!("len={payload_len};ok-extra-chunk-data");
+            let reply: String = if idx == 4 {
+                format!("len={payload_len};{}", "z".repeat(80))
+            } else {
+                format!("len={payload_len};ok-extra-chunk-data")
+            };
             let _: Result<(), _> = stream.write_all(reply.as_bytes());
             let _: Result<(), _> = stream.shutdown(Shutdown::Write);
         }
@@ -56,6 +60,15 @@ fn test_tcp_request_roundtrip_small_and_large_payloads() {
         .build();
     let zero_resp: BoxResponseTrait = zero_buf_req.send(b"zero").unwrap();
     assert!(zero_resp.binary().is_empty());
+    let mut big_reply_req: BoxRequestTrait = RequestBuilder::new()
+        .host("127.0.0.1")
+        .port(port)
+        .buffer(256)
+        .build();
+    let big_resp: BoxResponseTrait = big_reply_req.send(b"big").unwrap();
+    let expected_big: String = format!("len=3;{}", "z".repeat(80));
+    assert_eq!(big_resp.text(), expected_big);
+    assert_eq!(big_resp.binary(), expected_big.as_bytes().to_vec());
     server.join().unwrap();
 }
 
@@ -70,6 +83,11 @@ fn test_tcp_request_edge_cases_and_errors() {
         let _: Result<(), _> = stream_partial_timeout.write_all(b"part");
         sleep(Duration::from_millis(80));
         drop(stream_partial_timeout);
+        let (mut stream_split, _): (TcpStream, _) = listener.accept().unwrap();
+        let _: Result<(), _> = stream_split.write_all(b"hi");
+        sleep(Duration::from_millis(15));
+        let _: Result<(), _> = stream_split.write_all(b"-there");
+        let _: Result<(), _> = stream_split.shutdown(Shutdown::Write);
         let (stream_zero_timeout, _): (TcpStream, _) = listener.accept().unwrap();
         drop(stream_zero_timeout);
         let (stream_drop_large, _): (TcpStream, _) = listener.accept().unwrap();
@@ -87,10 +105,18 @@ fn test_tcp_request_edge_cases_and_errors() {
         .host("127.0.0.1")
         .port(port)
         .timeout(30)
-        .buffer(64)
+        .buffer(4)
         .build();
     let partial_resp: BoxResponseTrait = timeout_req.send(b"slow").unwrap();
     assert_eq!(partial_resp.text(), "part");
+    let mut split_req: BoxRequestTrait = RequestBuilder::new()
+        .host("127.0.0.1")
+        .port(port)
+        .timeout(500)
+        .buffer(64)
+        .build();
+    let split_resp: BoxResponseTrait = split_req.send(b"split").unwrap();
+    assert_eq!(split_resp.text(), "hi-there");
     let mut bad_timeout_req: BoxRequestTrait = RequestBuilder::new()
         .host("127.0.0.1")
         .port(port)

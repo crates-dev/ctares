@@ -13,6 +13,7 @@ impl Default for UdpRequest {
             config: Config::default(),
             socket: None,
             resolved_addr: None,
+            scratch: Vec::new(),
         }
     }
 }
@@ -35,38 +36,41 @@ impl Clone for UdpRequest {
             config: config.clone(),
             socket: None,
             resolved_addr: *resolved_addr,
+            scratch: Vec::new(),
         }
     }
 }
 
 /// Implementation of `UdpRequest`.
 impl UdpRequest {
-    /// Reads the response from the UDP socket using a reusable thread-local scratch buffer.
+    /// Reads the response from the UDP socket using a reusable instance scratch buffer.
     ///
     /// # Arguments
     ///
     /// - `&UdpSocket` - The UDP socket to read the response from.
     /// - `usize` - Configured maximum buffer size.
+    /// - `&mut Vec<u8>` - Reusable read scratch buffer.
     ///
     /// # Returns
     ///
-    /// - `(Vec<u8>, bool)` - Response bytes and whether `recv` succeeded cleanly.
+    /// - `(InlineResponse, bool)` - Response payload and whether `recv` succeeded cleanly.
     #[inline]
-    fn read_response_bytes(socket: &UdpSocket, cfg_buffer_size: usize) -> (Vec<u8>, bool) {
+    fn read_response_bytes(
+        socket: &UdpSocket,
+        cfg_buffer_size: usize,
+        scratch: &mut Vec<u8>,
+    ) -> (InlineResponse, bool) {
         if cfg_buffer_size == 0 {
-            return (Vec::new(), true);
+            return (<InlineResponse as ResponseTrait>::from(&[]), true);
         }
         let read_len: usize = cfg_buffer_size.min(UDP_MAX_DATAGRAM_SIZE);
-        UDP_READ_SCRATCH.with(|cell: &UnsafeCell<Vec<u8>>| {
-            let scratch: &mut Vec<u8> = unsafe { &mut *cell.get() };
-            if scratch.len() < read_len {
-                scratch.resize(read_len, 0u8);
-            }
-            match socket.recv(&mut scratch[..read_len]) {
-                Ok(n) => (scratch[..n].to_vec(), true),
-                Err(_) => (Vec::new(), false),
-            }
-        })
+        if scratch.len() < read_len {
+            scratch.resize(read_len, 0u8);
+        }
+        match socket.recv(&mut scratch[..read_len]) {
+            Ok(n) => (<InlineResponse as ResponseTrait>::from(&scratch[..n]), true),
+            Err(_) => (<InlineResponse as ResponseTrait>::from(&[]), false),
+        }
     }
 
     /// Creates and configures a UDP socket for the connection.
@@ -124,6 +128,7 @@ impl RequestTrait for UdpRequest {
             config,
             socket: socket_slot,
             resolved_addr,
+            scratch,
         } = self;
         let cfg_buffer_size: usize = config.buffer_size;
         let socket: &UdpSocket = match socket_slot.as_ref() {
@@ -137,11 +142,11 @@ impl RequestTrait for UdpRequest {
             *socket_slot = None;
             return Err(RequestError::SendResponseError(err.to_string()));
         }
-        let (response_bytes, recv_ok): (Vec<u8>, bool) =
-            Self::read_response_bytes(socket, cfg_buffer_size);
+        let (response, recv_ok): (InlineResponse, bool) =
+            Self::read_response_bytes(socket, cfg_buffer_size, scratch);
         if !recv_ok {
             *socket_slot = None;
         }
-        Ok(Box::new(response_bytes))
+        Ok(Box::new(response))
     }
 }

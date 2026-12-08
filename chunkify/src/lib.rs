@@ -17,7 +17,7 @@ use {r#static::*, r#type::*};
 use std::{
     cell::{self, RefCell, UnsafeCell},
     error, fmt,
-    fs::{File, create_dir_all, remove_file, rename},
+    fs::{File, Metadata, OpenOptions, create_dir_all, remove_file, rename},
     hash::BuildHasherDefault,
     io::{Error, ErrorKind, Read, Write},
     mem,

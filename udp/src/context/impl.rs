@@ -374,20 +374,16 @@ impl Context {
         self
     }
 
-    /// Sends a response to the client.
+    /// Sends raw response bytes to the client without generic monomorphization duplication.
     ///
     /// # Arguments
     ///
-    /// - `T` - The response data.
+    /// - `Vec<u8>` - Owned response payload bytes.
     ///
     /// # Returns
     ///
     /// - `Result<(), ResponseError>` - Result of the send operation.
-    pub async fn send<T>(&self, data: T) -> Result<(), ResponseError>
-    where
-        T: Into<Vec<u8>>,
-    {
-        let payload: Vec<u8> = data.into();
+    async fn send_bytes(&self, payload: Vec<u8>) -> Result<(), ResponseError> {
         let (socket_lock, addr): (ArcRwLockUdpSocket, SocketAddr) = {
             let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             let (Some(sock_ref), Some(addr)) = (ctx.socket.as_ref(), ctx.client_addr) else {
@@ -406,5 +402,22 @@ impl Context {
             .await
             .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;
         Ok(())
+    }
+
+    /// Sends a response to the client.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - The response data.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - Result of the send operation.
+    #[inline(always)]
+    pub async fn send<T>(&self, data: T) -> Result<(), ResponseError>
+    where
+        T: Into<Vec<u8>>,
+    {
+        self.send_bytes(data.into()).await
     }
 }

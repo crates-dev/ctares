@@ -7,12 +7,6 @@ pub(crate) const IPV6_GROUP_COUNT: usize = 8;
 /// Maximum group count preceding an embedded 32-bit IPv4 suffix.
 pub(crate) const IPV6_MAX_EMBEDDED_V4_GROUPS: usize = 6;
 
-/// Sentinel index indicating no `::` zero-compression marker has been observed.
-pub(crate) const IPV6_NO_COMPRESS: usize = 9;
-
-/// Maximum hexadecimal digits permitted in a single 16-bit IPv6 group.
-pub(crate) const IPV6_MAX_GROUP_DIGITS: usize = 4;
-
 /// Maximum valid nibble value in `IPV6_HEX_LUT`.
 pub(crate) const IPV6_MAX_HEX_VALUE: u8 = 15;
 
@@ -30,6 +24,39 @@ pub(crate) const IPV6_ASCII_ZERO: u8 = b'0';
 
 /// Maximum ASCII digit value (`0..=9`).
 pub(crate) const IPV6_MAX_DECIMAL_DIGIT: u8 = 9;
+
+/// SWAR broadcast mask clearing bit 7 of each byte.
+pub(crate) const SWAR_LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+
+/// SWAR broadcast mask keeping bit 7 of each byte.
+pub(crate) const SWAR_HI1: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast constant `0x80 - b'0'` (`0x50`) for lower-bound `'0'..=':'` check.
+pub(crate) const SWAR_ADD_DIG_LO: u64 = 0x5050_5050_5050_5050;
+
+/// SWAR broadcast constant `0x7F - b':'` (`0x45`) for upper-bound `'0'..=':'` check.
+pub(crate) const SWAR_ADD_DIG_HI: u64 = 0x4545_4545_4545_4545;
+
+/// SWAR broadcast ASCII case-fold mask (`0x20`).
+pub(crate) const SWAR_LOWER: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR broadcast constant `0x80 - b'a'` (`0x1F`) for lower-bound `'a'..='f'` check.
+pub(crate) const SWAR_ADD_HEX_LO: u64 = 0x1F1F_1F1F_1F1F_1F1F;
+
+/// SWAR broadcast constant `0x7F - b'f'` (`0x19`) for upper-bound `'a'..='f'` check.
+pub(crate) const SWAR_ADD_HEX_HI: u64 = 0x1919_1919_1919_1919;
+
+/// SWAR broadcast colon byte (`0x3A`).
+pub(crate) const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
+
+/// SWAR broadcast `0x01` per byte.
+pub(crate) const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast `0x0F` per byte for nibble extraction.
+pub(crate) const SWAR_NIBBLE_MASK: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+
+/// SWAR multiplier packing 8 per-byte bit-0 flags into the top byte (`bits 56..64`).
+pub(crate) const SWAR_PACK_BITS_MAGIC: u64 = 0x0102_0408_1020_4080;
 
 /// 256-entry lookup table mapping ASCII bytes to hex nibble values (`0..=15`) or `0xFF` when invalid.
 pub(crate) const IPV6_HEX_LUT: [u8; 256] = {

@@ -491,23 +491,92 @@ impl TokenBucketCell {
         cost: u64,
     ) -> RateLimitDecision {
         let capacity: u64 = config.get_capacity();
-        let token_bits: u32 = config.get_token_bits();
-        let token_mask: u64 = config.get_token_mask();
-        let step_mask: u64 = config.get_step_mask();
-        let step_half: u64 = config.get_step_half();
-        let step_ns: u64 = config.get_step_ns();
-        let step_tokens: u64 = config.get_step_tokens();
+        if config.get_step_ns() == 1
+            && config.get_step_tokens() == 1
+            && cost != 0
+            && cost <= capacity
+        {
+            let token_bits: u32 = config.get_token_bits();
+            let token_mask: u64 = config.get_token_mask();
+            let cur_step_shifted: u64 = now_ns << token_bits;
+            let full_remaining: u64 = capacity - cost;
+            let full_next: u64 = cur_step_shifted | full_remaining;
+            let current: u64 = atomic.load(Ordering::Relaxed);
+            let step_delta: i64 = cur_step_shifted.wrapping_sub(current & !token_mask) as i64;
+            if step_delta >= 0 {
+                let forward_diff: u64 = (step_delta as u64) >> token_bits;
+                let stored_tokens: u64 = current & token_mask;
+                let is_full: bool = forward_diff >= capacity - stored_tokens;
+                let partial_avail: u64 = stored_tokens + forward_diff;
+                if is_full || partial_avail >= cost {
+                    let (remaining, next_packed): (u64, u64) = if is_full {
+                        (full_remaining, full_next)
+                    } else {
+                        let rem: u64 = partial_avail - cost;
+                        (rem, cur_step_shifted | rem)
+                    };
+                    if atomic
+                        .compare_exchange_weak(
+                            current,
+                            next_packed,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        return RateLimitDecision::new(
+                            true,
+                            remaining,
+                            capacity - remaining,
+                            0,
+                            capacity,
+                        );
+                    }
+                }
+            }
+        }
+        Self::check_n_atomic_slow(atomic, *config, now_ns, cost)
+    }
+
+    /// Cold general token-bucket transition handling custom step rates, contention, rewinds, and rejections.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `TokenBucketConfig` - Token-bucket configuration passed by value to avoid aliasing on the fast path.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of tokens to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[cold]
+    #[inline(never)]
+    fn check_n_atomic_slow(
+        atomic: &AtomicU64,
+        config: TokenBucketConfig,
+        now_ns: u64,
+        cost: u64,
+    ) -> RateLimitDecision {
+        let config_ref: &TokenBucketConfig = &config;
+        let capacity: u64 = config_ref.get_capacity();
+        let token_bits: u32 = config_ref.get_token_bits();
+        let token_mask: u64 = config_ref.get_token_mask();
+        let step_mask: u64 = config_ref.get_step_mask();
+        let step_half: u64 = config_ref.get_step_half();
+        let step_ns: u64 = config_ref.get_step_ns();
+        let step_tokens: u64 = config_ref.get_step_tokens();
         let (cur_step_low, base_rem_ns): (u64, u64) = if step_ns == 1 {
             (now_ns & step_mask, 1)
         } else {
-            let cur_step_full: u64 = config.div_step_ns(now_ns);
+            let cur_step_full: u64 = config_ref.div_step_ns(now_ns);
             (
                 cur_step_full & step_mask,
                 step_ns - (now_ns - cur_step_full.wrapping_mul(step_ns)),
             )
         };
         if cost == 0 || cost > capacity {
-            return Self::check_n_atomic_edge(atomic, config, cur_step_low, base_rem_ns, cost);
+            return Self::check_n_atomic_edge(atomic, config_ref, cur_step_low, base_rem_ns, cost);
         }
         let cur_step_shifted: u64 = cur_step_low << token_bits;
         let mut decision: RateLimitDecision =
@@ -520,7 +589,7 @@ impl TokenBucketCell {
                 if forward_diff >= step_half {
                     decision = Self::check_n_atomic_rewind(
                         atomic,
-                        config,
+                        config_ref,
                         cur_step_low,
                         base_rem_ns,
                         cost,
@@ -529,19 +598,25 @@ impl TokenBucketCell {
                 }
                 let available: u64 = if step_tokens == 1 {
                     (stored_tokens + forward_diff).min(capacity)
-                } else if forward_diff >= config.get_max_refill_steps() {
+                } else if forward_diff >= config_ref.get_max_refill_steps() {
                     capacity
                 } else {
                     (stored_tokens + forward_diff.wrapping_mul(step_tokens)).min(capacity)
                 };
                 if available < cost {
-                    decision =
-                        Self::denied_decision(config, 0, base_rem_ns, available, cost, capacity);
+                    decision = Self::denied_decision(
+                        config_ref,
+                        0,
+                        base_rem_ns,
+                        available,
+                        cost,
+                        capacity,
+                    );
                     return None;
                 }
                 let remaining: u64 = available - cost;
                 let reset_after_ns: u64 =
-                    Self::time_until_tokens_at(config, 0, base_rem_ns, remaining, capacity);
+                    Self::time_until_tokens_at(config_ref, 0, base_rem_ns, remaining, capacity);
                 decision = RateLimitDecision::new(true, remaining, reset_after_ns, 0, capacity);
                 Some(cur_step_shifted | remaining)
             });

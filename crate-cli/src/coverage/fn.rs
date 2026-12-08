@@ -133,46 +133,46 @@ pub fn should_apply_dev_profile_overrides(options: &CoverageOptions) -> bool {
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Normalized workspace-relative POSIX path if tracked, or `None`.
+/// - `Option<(String, PathBuf)>` - Normalized workspace-relative POSIX path and resolved path if tracked, or `None`.
 fn classify_tracked_source(
     file_path: &Path,
     repo_root: &Path,
     excludes: &[String],
-) -> Option<String> {
+) -> Option<(String, PathBuf)> {
     let resolved: PathBuf =
         fs::canonicalize(file_path).unwrap_or_else(|_: io::Error| file_path.to_path_buf());
     let rel_path: &Path = resolved.strip_prefix(repo_root).ok()?;
     let rel_str: String = rel_path.to_string_lossy().replace('\\', "/");
-    if !rel_str.ends_with(EXT_RS_SUFFIX) {
-        return None;
-    }
-    let slash_prefixed: String = format!("/{rel_str}");
-    if slash_prefixed.contains(PATH_SEG_TESTS)
+    if !rel_str.ends_with(EXT_RS_SUFFIX)
+        || rel_str.starts_with(PATH_PREFIX_TESTS)
+        || rel_str.contains(PATH_SEG_TESTS)
         || rel_str.ends_with(PATH_SUFFIX_TESTS_RS)
-        || rel_str.starts_with(COV_TARGET_SUBDIR)
+        || rel_str.starts_with(PATH_PREFIX_TARGET)
+        || rel_str.contains(PATH_SEG_TARGET)
     {
         return None;
     }
     for ex in excludes {
         let trimmed: &str = ex.trim_end_matches('/');
-        if rel_str == trimmed || rel_str.starts_with(&format!("{trimmed}/")) {
+        if let Some(rest) = rel_str.strip_prefix(trimmed)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
             return None;
         }
     }
-    Some(rel_str)
+    Some((rel_str, resolved))
 }
 
-/// Computes per-line execution counts from `llvm-cov` segment tuples.
+/// Accumulates per-line execution counts from `llvm-cov` segment tuples into `line_counts`.
 ///
 /// # Arguments
 ///
 /// - `&[serde_json::Value]` - Raw segment array from an `llvm-cov` JSON file entry.
-///
-/// # Returns
-///
-/// - `HashMap<usize, usize>` - Map from executable 1-based line number to max execution count.
-fn compute_segment_line_counts(segments: &[serde_json::Value]) -> HashMap<usize, usize> {
-    let mut line_counts: HashMap<usize, usize> = HashMap::new();
+/// - `&mut HashMap<usize, usize>` - Destination map from executable 1-based line number to max execution count.
+fn accumulate_segment_line_counts(
+    segments: &[serde_json::Value],
+    line_counts: &mut HashMap<usize, usize>,
+) {
     let len: usize = segments.len();
     let mut idx: usize = 0;
     while idx < len {
@@ -225,7 +225,6 @@ fn compute_segment_line_counts(segments: &[serde_json::Value]) -> HashMap<usize,
         }
         idx += 1;
     }
-    line_counts
 }
 
 /// Formats an optional threshold label for summary logging.
@@ -257,31 +256,68 @@ fn map_serde_err(err: serde_json::Error) -> CoverageError {
     CoverageError::ReportParseFailed(err.to_string())
 }
 
-/// Retrieves or initializes the per-file coverage accumulator entry for `rel_name`.
+/// Resolves a raw filename from LLVM export into a cached accumulator slot index.
 ///
 /// # Arguments
 ///
-/// - `&mut HashMap<String, MergedFileAccum>` - Map of tracked files to accumulators.
-/// - `String` - Normalized workspace-relative source path.
-/// - `PathBuf` - Resolved filesystem path for incremental diff matching.
+/// - `&'a str` - Raw filename string from the LLVM JSON payload.
+/// - `&Path` - Canonical workspace root directory.
+/// - `&[String]` - Excluded package or directory prefixes.
+/// - `&mut HashMap<&'a str, Option<usize>>` - Per-run cache mapping raw filenames to slot indices.
+/// - `&mut HashMap<String, usize>` - Map from normalized workspace-relative path to slot index.
+/// - `&mut Vec<MergedFileAccum>` - Dense list of per-file coverage accumulators.
 ///
 /// # Returns
 ///
-/// - `&mut MergedFileAccum` - Mutable reference to the file's accumulator.
-fn get_or_insert_accum(
-    merged_files: &mut HashMap<String, MergedFileAccum>,
-    rel_name: String,
-    resolved_file: PathBuf,
-) -> &mut MergedFileAccum {
-    merged_files
-        .entry(rel_name)
-        .or_insert_with(|| MergedFileAccum {
-            resolved_file,
-            lines: HashMap::new(),
-            branches: HashMap::new(),
-            regions: HashMap::new(),
-            functions: HashMap::new(),
-        })
+/// - `Option<usize>` - Accumulator slot index when the file is tracked, otherwise `None`.
+fn resolve_file_slot<'a>(
+    raw_filename: &'a str,
+    repo_root: &Path,
+    excludes: &[String],
+    raw_path_cache: &mut HashMap<&'a str, Option<usize>>,
+    rel_to_slot: &mut HashMap<String, usize>,
+    merged_files: &mut Vec<MergedFileAccum>,
+) -> Option<usize> {
+    if let Some(&cached) = raw_path_cache.get(raw_filename) {
+        return cached;
+    }
+    let slot: Option<usize> = classify_tracked_source(Path::new(raw_filename), repo_root, excludes)
+        .map(|(rel_name, resolved_file): (String, PathBuf)| {
+            if let Some(&existing) = rel_to_slot.get(&rel_name) {
+                existing
+            } else {
+                let idx: usize = merged_files.len();
+                rel_to_slot.insert(rel_name.clone(), idx);
+                merged_files.push(MergedFileAccum {
+                    rel_name,
+                    resolved_file,
+                    lines: HashMap::new(),
+                    branches: HashMap::new(),
+                    regions: HashMap::new(),
+                    functions: HashMap::new(),
+                });
+                idx
+            }
+        });
+    raw_path_cache.insert(raw_filename, slot);
+    slot
+}
+
+/// Checks whether a sorted line slice contains at least one line within `[start, end]`.
+///
+/// # Arguments
+///
+/// - `&[usize]` - Ascending sorted changed 1-based line numbers.
+/// - `usize` - Inclusive range start line.
+/// - `usize` - Inclusive range end line.
+///
+/// # Returns
+///
+/// - `bool` - `true` if any changed line lies inside `[start, end]`.
+#[inline]
+fn range_intersects_sorted(sorted_lines: &[usize], start: usize, end: usize) -> bool {
+    let idx: usize = sorted_lines.partition_point(|&ln: &usize| ln < start);
+    idx < sorted_lines.len() && sorted_lines[idx] <= end
 }
 
 /// Evaluates one metric against an optional threshold and records any gate failure.
@@ -337,27 +373,26 @@ pub fn evaluate_llvm_cov_export(
     options: &CoverageOptions,
 ) -> Result<CoverageReport, CoverageError> {
     let parsed: LlvmExportRoot = serde_json::from_str(raw_json).map_err(map_serde_err)?;
-    let mut merged_files: HashMap<String, MergedFileAccum> = HashMap::new();
+    let mut raw_path_cache: HashMap<&str, Option<usize>> = HashMap::new();
+    let mut rel_to_slot: HashMap<String, usize> = HashMap::new();
+    let mut merged_files: Vec<MergedFileAccum> = Vec::new();
     let mut inst_covered: usize = 0;
     let mut inst_total: usize = 0;
+    let excludes: &[String] = options.get_excludes();
     for data_entry in &parsed.data {
         for f_entry in &data_entry.files {
-            let fpath: PathBuf = PathBuf::from(&f_entry.filename);
-            let Some(rel_name) = classify_tracked_source(&fpath, repo_root, options.get_excludes())
-            else {
+            let Some(slot_idx) = resolve_file_slot(
+                &f_entry.filename,
+                repo_root,
+                excludes,
+                &mut raw_path_cache,
+                &mut rel_to_slot,
+                &mut merged_files,
+            ) else {
                 continue;
             };
-            let resolved_file: PathBuf =
-                fs::canonicalize(&fpath).unwrap_or_else(|_: io::Error| repo_root.join(&rel_name));
-            let seg_lines: HashMap<usize, usize> = compute_segment_line_counts(&f_entry.segments);
-            let entry: &mut MergedFileAccum =
-                get_or_insert_accum(&mut merged_files, rel_name, resolved_file);
-            for (ln, cnt) in seg_lines {
-                let slot: &mut usize = entry.lines.entry(ln).or_insert(0);
-                if cnt > *slot {
-                    *slot = cnt;
-                }
-            }
+            let entry: &mut MergedFileAccum = &mut merged_files[slot_idx];
+            accumulate_segment_line_counts(&f_entry.segments, &mut entry.lines);
             for br_val in &f_entry.branches {
                 if let Some(arr) = br_val.as_array()
                     && arr.len() >= 6
@@ -380,14 +415,16 @@ pub fn evaluate_llvm_cov_export(
             let Some(primary_name) = func_entry.filenames.first() else {
                 continue;
             };
-            let primary_path: PathBuf = PathBuf::from(primary_name);
-            let Some(primary_rel) =
-                classify_tracked_source(&primary_path, repo_root, options.get_excludes())
-            else {
+            let Some(primary_slot) = resolve_file_slot(
+                primary_name,
+                repo_root,
+                excludes,
+                &mut raw_path_cache,
+                &mut rel_to_slot,
+                &mut merged_files,
+            ) else {
                 continue;
             };
-            let resolved_primary: PathBuf = fs::canonicalize(&primary_path)
-                .unwrap_or_else(|_: io::Error| repo_root.join(&primary_rel));
             inst_total += 1;
             if func_entry.count > 0 {
                 inst_covered += 1;
@@ -408,14 +445,16 @@ pub fn evaluate_llvm_cov_export(
                 let Some(reg_fname) = func_entry.filenames.get(file_id) else {
                     continue;
                 };
-                let reg_path: PathBuf = PathBuf::from(reg_fname);
-                let Some(reg_rel) =
-                    classify_tracked_source(&reg_path, repo_root, options.get_excludes())
-                else {
+                let Some(reg_slot) = resolve_file_slot(
+                    reg_fname,
+                    repo_root,
+                    excludes,
+                    &mut raw_path_cache,
+                    &mut rel_to_slot,
+                    &mut merged_files,
+                ) else {
                     continue;
                 };
-                let resolved_reg: PathBuf = fs::canonicalize(&reg_path)
-                    .unwrap_or_else(|_: io::Error| repo_root.join(&reg_rel));
                 let l_start: usize = arr[0].as_u64().unwrap_or(0) as usize;
                 let c_start: usize = arr[1].as_u64().unwrap_or(0) as usize;
                 let l_end: usize = arr[2].as_u64().unwrap_or(0) as usize;
@@ -425,17 +464,16 @@ pub fn evaluate_llvm_cov_export(
                 if file_id == 0 && fn_span.is_none() {
                     fn_span = Some(coords);
                 }
-                let reg_entry: &mut MergedFileAccum =
-                    get_or_insert_accum(&mut merged_files, reg_rel, resolved_reg);
-                let r_slot: &mut usize = reg_entry.regions.entry(coords).or_insert(0);
+                let r_slot: &mut usize = merged_files[reg_slot].regions.entry(coords).or_insert(0);
                 if reg_cnt > *r_slot {
                     *r_slot = reg_cnt;
                 }
             }
             if let Some(span_key) = fn_span {
-                let fn_entry: &mut MergedFileAccum =
-                    get_or_insert_accum(&mut merged_files, primary_rel, resolved_primary);
-                let f_slot: &mut usize = fn_entry.functions.entry(span_key).or_insert(0);
+                let f_slot: &mut usize = merged_files[primary_slot]
+                    .functions
+                    .entry(span_key)
+                    .or_insert(0);
                 if func_entry.count > *f_slot {
                     *f_slot = func_entry.count;
                 }
@@ -459,16 +497,14 @@ pub fn evaluate_llvm_cov_export(
     let mut inc_functions_covered: usize = 0;
     let mut inc_functions_total: usize = 0;
     let mut files: Vec<FileCoverageStat> = Vec::with_capacity(merged_files.len());
-    for (
+    for MergedFileAccum {
         rel_name,
-        MergedFileAccum {
-            resolved_file,
-            lines: line_map,
-            branches: folded_branches,
-            regions: folded_regions,
-            functions: folded_functions,
-        },
-    ) in merged_files
+        resolved_file,
+        lines: line_map,
+        branches: folded_branches,
+        regions: folded_regions,
+        functions: folded_functions,
+    } in merged_files
     {
         let f_lc: usize = line_map.len();
         let f_lcov: usize = line_map.values().filter(|&&cnt: &&usize| cnt > 0).count();
@@ -514,6 +550,8 @@ pub fn evaluate_llvm_cov_export(
             .collect();
         missed_branches.sort_unstable();
         if let Some(diff_set) = changed_lines.get(&resolved_file) {
+            let mut sorted_diff: Vec<usize> = diff_set.iter().copied().collect();
+            sorted_diff.sort_unstable();
             for (&ln, &cnt) in &line_map {
                 if diff_set.contains(&ln) {
                     inc_lines_total += 1;
@@ -534,8 +572,7 @@ pub fn evaluate_llvm_cov_export(
                 }
             }
             for (&(ls, _, le, _), &cnt) in &folded_regions {
-                let touched: bool = diff_set.iter().any(|&ln: &usize| ln >= ls && ln <= le);
-                if touched {
+                if range_intersects_sorted(&sorted_diff, ls, le) {
                     inc_regions_total += 1;
                     if cnt > 0 {
                         inc_regions_covered += 1;
@@ -543,8 +580,7 @@ pub fn evaluate_llvm_cov_export(
                 }
             }
             for (&(ls, _, le, _), &cnt) in &folded_functions {
-                let touched: bool = diff_set.iter().any(|&ln: &usize| ln >= ls && ln <= le);
-                if touched {
+                if range_intersects_sorted(&sorted_diff, ls, le) {
                     inc_functions_total += 1;
                     if cnt > 0 {
                         inc_functions_covered += 1;
@@ -793,6 +829,33 @@ fn has_explicit_target_selector(cargo_args: &[String]) -> bool {
     })
 }
 
+/// Extracts the value of a passthrough `--flag <VAL>` or `--flag=<VAL>` from `cargo_args`.
+///
+/// # Arguments
+///
+/// - `&[String]` - Extra `cargo llvm-cov` flags supplied by the caller.
+/// - `&str` - Flag name to locate.
+///
+/// # Returns
+///
+/// - `Option<String>` - Extracted flag value if present.
+fn extract_cargo_flag_value(cargo_args: &[String], flag: &str) -> Option<String> {
+    let mut idx: usize = 0;
+    while idx < cargo_args.len() {
+        let arg: &str = cargo_args[idx].as_str();
+        if arg == flag {
+            return cargo_args.get(idx + 1).cloned();
+        }
+        if let Some(rest) = arg.strip_prefix(flag)
+            && let Some(inline_val) = rest.strip_prefix('=')
+        {
+            return Some(inline_val.to_owned());
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// Checks whether custom `cargo_args` already contain a specific flag (exact or `--flag=...`).
 ///
 /// # Arguments
@@ -804,9 +867,12 @@ fn has_explicit_target_selector(cargo_args: &[String]) -> bool {
 ///
 /// - `bool` - `true` when `flag` is already present.
 fn has_flag(cargo_args: &[String], flag: &str) -> bool {
-    cargo_args
-        .iter()
-        .any(|arg: &String| arg == flag || arg.starts_with(&format!("{flag}=")))
+    cargo_args.iter().any(|arg: &String| {
+        arg == flag
+            || arg
+                .strip_prefix(flag)
+                .is_some_and(|rest: &str| rest.starts_with('='))
+    })
 }
 
 /// Builds the full argument vector passed to `cargo` to execute `cargo llvm-cov --json`.
@@ -950,20 +1016,27 @@ pub async fn execute_coverage(options: &CoverageOptions) -> Result<CoverageRepor
     let raw_json: String = if let Some(input_path) = options.try_get_input_json() {
         fs::read_to_string(input_path)?
     } else {
-        let (raw_json_path, remove_raw_after): (PathBuf, bool) =
-            match options.try_get_raw_json_out() {
-                Some(custom) => (custom.clone(), false),
-                None => {
-                    let seq: usize = COVERAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                    (
-                        temp_dir().join(format!(
-                            "crate-cov-{}-{seq}-{COV_RAW_JSON_FILE}",
-                            process::id()
-                        )),
-                        true,
-                    )
+        let (raw_json_path, remove_raw_after): (PathBuf, bool) = match options
+            .try_get_raw_json_out()
+        {
+            Some(custom) => (custom.clone(), false),
+            None => {
+                match extract_cargo_flag_value(options.get_cargo_args(), LLVM_COV_FLAG_OUTPUT_PATH)
+                {
+                    Some(passthrough_out) => (PathBuf::from(passthrough_out), false),
+                    None => {
+                        let seq: usize = COVERAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                        (
+                            temp_dir().join(format!(
+                                "crate-cov-{}-{seq}-{COV_RAW_JSON_FILE}",
+                                process::id()
+                            )),
+                            true,
+                        )
+                    }
                 }
-            };
+            }
+        };
         let parent: &Path = raw_json_path.parent().unwrap_or(Path::new(""));
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;

@@ -1,54 +1,5 @@
 use super::*;
 
-/// Branchless Granlund-Montgomery remainder implementation for [`FastDivU64`].
-impl FastDivU64 {
-    /// Precomputes exact unsigned reciprocal parameters for `divisor >= 2`.
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Prime divisor (`>= 3`).
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Precomputed exact divider.
-    #[inline(always)]
-    pub(crate) const fn new(divisor: u64) -> Self {
-        let l: u32 = 64 - (divisor - 1).leading_zeros();
-        let sh1: u32 = 1;
-        let sh2: u32 = l - 1;
-        let num: u128 = (1u128 << 64) * ((1u128 << l) - (divisor as u128));
-        let mul: u64 = ((num / (divisor as u128)) as u64) + 1;
-        Self {
-            divisor,
-            mul,
-            sh1,
-            sh2,
-        }
-    }
-
-    /// Computes exact `n % divisor` without hardware integer division.
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Unsigned dividend.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Exact remainder `n % divisor`.
-    #[inline(always)]
-    pub(crate) fn rem(&self, n: u64) -> usize {
-        let Self {
-            divisor,
-            mul,
-            sh1,
-            sh2,
-        } = *self;
-        let t1: u64 = (((mul as u128).wrapping_mul(n as u128)) >> 64) as u64;
-        let q: u64 = (((n.wrapping_sub(t1)) >> sh1).wrapping_add(t1)) >> sh2;
-        n.wrapping_sub(q.wrapping_mul(divisor)) as usize
-    }
-}
-
 /// Construction and O(1) lookup operations for [`MaglevHash`].
 impl<N> MaglevHash<N> {
     /// Builds a Maglev lookup table with [`DEFAULT_MAGLEV_TABLE_SIZE`] slots.
@@ -76,12 +27,10 @@ impl<N> MaglevHash<N> {
     /// - `Self` - Populated Maglev consistent hash table.
     pub fn with_table_size(nodes: Vec<(String, N)>, min_table_size: usize) -> Self {
         let m: usize = next_prime(min_table_size);
-        let fast_div: FastDivU64 = FastDivU64::new(m as u64);
         let lookup: MaglevTable = Self::populate(&nodes, m);
         let values: Vec<N> = nodes.into_iter().map(|(_, v): (String, N)| v).collect();
         Self {
             table_size: m,
-            fast_div,
             values,
             lookup,
         }
@@ -131,27 +80,29 @@ impl<N> MaglevHash<N> {
     #[inline(always)]
     pub fn get(&self, key: &[u8]) -> Option<&N> {
         let Self {
-            fast_div,
+            table_size,
             values,
             lookup,
-            ..
         } = self;
         let idx: usize = match lookup {
             MaglevTable::Empty => return None,
             MaglevTable::U8(table) => {
-                let slot: usize = fast_div.rem(hash_bytes(key));
+                let slot: usize =
+                    (((hash_bytes(key) as u128).wrapping_mul(*table_size as u128)) >> 64) as usize;
                 unsafe { usize::from(*table.get_unchecked(slot)) }
             }
             MaglevTable::U16(table) => {
-                let slot: usize = fast_div.rem(hash_bytes(key));
+                let slot: usize =
+                    (((hash_bytes(key) as u128).wrapping_mul(*table_size as u128)) >> 64) as usize;
                 unsafe { usize::from(*table.get_unchecked(slot)) }
             }
             MaglevTable::U32(table) => {
-                let slot: usize = fast_div.rem(hash_bytes(key));
+                let slot: usize =
+                    (((hash_bytes(key) as u128).wrapping_mul(*table_size as u128)) >> 64) as usize;
                 unsafe { *table.get_unchecked(slot) as usize }
             }
         };
-        values.get(idx)
+        Some(unsafe { values.get_unchecked(idx) })
     }
 
     /// Advances `cursor` by `skip` modulo `m` using guaranteed branchless arithmetic.

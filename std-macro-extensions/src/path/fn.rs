@@ -23,7 +23,7 @@ macro_rules! join_paths {
                 {
                     base_end -= 1;
                 }
-                let b0: &[u8] = &base_bytes[..base_end];
+                let base_trimmed: &str = &base_str[..base_end];
                 let s1_str: &str = ::std::convert::AsRef::<str>::as_ref(sub1_ref);
                 let s1_bytes: &[u8] = s1_str.as_bytes();
                 let mut s1_start: usize = 0usize;
@@ -32,63 +32,35 @@ macro_rules! join_paths {
                 {
                     s1_start += 1;
                 }
-                let b1: &[u8] = &s1_bytes[s1_start..];
-                let max_len: usize = b0.len() + b1.len() + 2;
-                if max_len <= 128 {
-                    let mut stack: [u8; 128] = [0u8; 128];
-                    let mut n: usize = 0usize;
-                    for (dst, &src) in stack[..b0.len()].iter_mut().zip(b0.iter()) {
-                        *dst = if src == b'\\' { b'/' } else { src };
-                    }
-                    n += b0.len();
-                    #[cfg(target_os = "windows")]
-                    if n > 0
-                        && stack[n - 1] == b':'
-                        && let ::std::result::Result::Ok(drive) = ::std::str::from_utf8(&stack[..n])
-                        && ::std::path::Path::new(drive).is_dir()
-                    {
-                        stack[n] = b'/';
-                        n += 1;
-                    }
-                    if n > 0 && stack[n - 1] != b'/' {
-                        stack[n] = b'/';
-                        n += 1;
-                    }
-                    for (dst, &src) in stack[n..(n + b1.len())].iter_mut().zip(b1.iter()) {
-                        *dst = if src == b'\\' { b'/' } else { src };
-                    }
-                    n += b1.len();
-                    ::std::str::from_utf8(&stack[..n])
-                        .unwrap_or_default()
-                        .to_owned()
-                } else {
-                    let mut joined: ::std::string::String =
-                        ::std::string::String::with_capacity(max_len);
-                    let mut rest: &str = &base_str[..base_end];
-                    while let ::std::option::Option::Some(pos) = rest.find('\\') {
-                        joined.push_str(&rest[..pos]);
-                        joined.push('/');
-                        rest = &rest[pos + 1..];
-                    }
-                    joined.push_str(rest);
-                    #[cfg(target_os = "windows")]
-                    if joined.as_bytes().last().copied() == ::std::option::Option::Some(b':')
-                        && ::std::path::Path::new(&joined).is_dir()
-                    {
-                        joined.push('/');
-                    }
-                    if !joined.is_empty() && joined.as_bytes()[joined.len() - 1] != b'/' {
-                        joined.push('/');
-                    }
-                    let mut rest1: &str = &s1_str[s1_start..];
-                    while let ::std::option::Option::Some(pos) = rest1.find('\\') {
-                        joined.push_str(&rest1[..pos]);
-                        joined.push('/');
-                        rest1 = &rest1[pos + 1..];
-                    }
-                    joined.push_str(rest1);
-                    joined
+                let s1_clean: &str = &s1_str[s1_start..];
+                let total_len: usize =
+                    base_trimmed.len() + usize::from(!base_trimmed.is_empty()) + s1_clean.len();
+                let mut joined: ::std::string::String =
+                    ::std::string::String::with_capacity(total_len);
+                let mut rest: &str = base_trimmed;
+                while let ::std::option::Option::Some(pos) = rest.find('\\') {
+                    joined.push_str(&rest[..pos]);
+                    joined.push('/');
+                    rest = &rest[pos + 1..];
                 }
+                joined.push_str(rest);
+                #[cfg(target_os = "windows")]
+                if joined.as_bytes().last().copied() == ::std::option::Option::Some(b':')
+                    && ::std::path::Path::new(&joined).is_dir()
+                {
+                    joined.push('/');
+                }
+                if !joined.is_empty() && joined.as_bytes()[joined.len() - 1] != b'/' {
+                    joined.push('/');
+                }
+                let mut seg_rest: &str = s1_clean;
+                while let ::std::option::Option::Some(pos) = seg_rest.find('\\') {
+                    joined.push_str(&seg_rest[..pos]);
+                    joined.push('/');
+                    seg_rest = &seg_rest[pos + 1..];
+                }
+                joined.push_str(seg_rest);
+                joined
             }
         }
     }};
@@ -103,7 +75,7 @@ macro_rules! join_paths {
                 {
                     base_end -= 1;
                 }
-                let b0: &[u8] = &base_bytes[..base_end];
+                let base_trimmed: &str = &base_str[..base_end];
                 let s1_str: &str = ::std::convert::AsRef::<str>::as_ref(sub1_ref);
                 let s1_bytes: &[u8] = s1_str.as_bytes();
                 let mut s1_start: usize = 0usize;
@@ -112,7 +84,7 @@ macro_rules! join_paths {
                 {
                     s1_start += 1;
                 }
-                let b1: &[u8] = &s1_bytes[s1_start..];
+                let s1_clean: &str = &s1_str[s1_start..];
                 let s2_str: &str = ::std::convert::AsRef::<str>::as_ref(sub2_ref);
                 let s2_bytes: &[u8] = s2_str.as_bytes();
                 let mut s2_start: usize = 0usize;
@@ -121,67 +93,36 @@ macro_rules! join_paths {
                 {
                     s2_start += 1;
                 }
-                let b2: &[u8] = &s2_bytes[s2_start..];
-                let max_len: usize = b0.len() + b1.len() + b2.len() + 3;
-                if max_len <= 128 {
-                    let mut stack: [u8; 128] = [0u8; 128];
-                    let mut n: usize = 0usize;
-                    for (dst, &src) in stack[..b0.len()].iter_mut().zip(b0.iter()) {
-                        *dst = if src == b'\\' { b'/' } else { src };
-                    }
-                    n += b0.len();
-                    #[cfg(target_os = "windows")]
-                    if n > 0
-                        && stack[n - 1] == b':'
-                        && let ::std::result::Result::Ok(drive) = ::std::str::from_utf8(&stack[..n])
-                        && ::std::path::Path::new(drive).is_dir()
-                    {
-                        stack[n] = b'/';
-                        n += 1;
-                    }
-                    for seg in [b1, b2] {
-                        if n > 0 && stack[n - 1] != b'/' {
-                            stack[n] = b'/';
-                            n += 1;
-                        }
-                        for (dst, &src) in stack[n..(n + seg.len())].iter_mut().zip(seg.iter()) {
-                            *dst = if src == b'\\' { b'/' } else { src };
-                        }
-                        n += seg.len();
-                    }
-                    ::std::str::from_utf8(&stack[..n])
-                        .unwrap_or_default()
-                        .to_owned()
-                } else {
-                    let mut joined: ::std::string::String =
-                        ::std::string::String::with_capacity(max_len);
-                    let mut rest: &str = &base_str[..base_end];
-                    while let ::std::option::Option::Some(pos) = rest.find('\\') {
-                        joined.push_str(&rest[..pos]);
-                        joined.push('/');
-                        rest = &rest[pos + 1..];
-                    }
-                    joined.push_str(rest);
-                    #[cfg(target_os = "windows")]
-                    if joined.as_bytes().last().copied() == ::std::option::Option::Some(b':')
-                        && ::std::path::Path::new(&joined).is_dir()
-                    {
-                        joined.push('/');
-                    }
-                    for clean_sub_path in [&s1_str[s1_start..], &s2_str[s2_start..]] {
-                        if !joined.is_empty() && joined.as_bytes()[joined.len() - 1] != b'/' {
-                            joined.push('/');
-                        }
-                        let mut seg_rest: &str = clean_sub_path;
-                        while let ::std::option::Option::Some(pos) = seg_rest.find('\\') {
-                            joined.push_str(&seg_rest[..pos]);
-                            joined.push('/');
-                            seg_rest = &seg_rest[pos + 1..];
-                        }
-                        joined.push_str(seg_rest);
-                    }
-                    joined
+                let s2_clean: &str = &s2_str[s2_start..];
+                let total_len: usize = base_trimmed.len() + s1_clean.len() + s2_clean.len() + 2;
+                let mut joined: ::std::string::String =
+                    ::std::string::String::with_capacity(total_len);
+                let mut rest: &str = base_trimmed;
+                while let ::std::option::Option::Some(pos) = rest.find('\\') {
+                    joined.push_str(&rest[..pos]);
+                    joined.push('/');
+                    rest = &rest[pos + 1..];
                 }
+                joined.push_str(rest);
+                #[cfg(target_os = "windows")]
+                if joined.as_bytes().last().copied() == ::std::option::Option::Some(b':')
+                    && ::std::path::Path::new(&joined).is_dir()
+                {
+                    joined.push('/');
+                }
+                for clean_sub_path in [s1_clean, s2_clean] {
+                    if !joined.is_empty() && joined.as_bytes()[joined.len() - 1] != b'/' {
+                        joined.push('/');
+                    }
+                    let mut seg_rest: &str = clean_sub_path;
+                    while let ::std::option::Option::Some(pos) = seg_rest.find('\\') {
+                        joined.push_str(&seg_rest[..pos]);
+                        joined.push('/');
+                        seg_rest = &seg_rest[pos + 1..];
+                    }
+                    joined.push_str(seg_rest);
+                }
+                joined
             }
         }
     }};
@@ -196,7 +137,7 @@ macro_rules! join_paths {
                 {
                     base_end -= 1;
                 }
-                let b0: &[u8] = &base_bytes[..base_end];
+                let base_trimmed: &str = &base_str[..base_end];
                 let s1_str: &str = ::std::convert::AsRef::<str>::as_ref(sub1_ref);
                 let s1_bytes: &[u8] = s1_str.as_bytes();
                 let mut s1_start: usize = 0usize;
@@ -205,7 +146,7 @@ macro_rules! join_paths {
                 {
                     s1_start += 1;
                 }
-                let b1: &[u8] = &s1_bytes[s1_start..];
+                let s1_clean: &str = &s1_str[s1_start..];
                 let s2_str: &str = ::std::convert::AsRef::<str>::as_ref(sub2_ref);
                 let s2_bytes: &[u8] = s2_str.as_bytes();
                 let mut s2_start: usize = 0usize;
@@ -214,7 +155,7 @@ macro_rules! join_paths {
                 {
                     s2_start += 1;
                 }
-                let b2: &[u8] = &s2_bytes[s2_start..];
+                let s2_clean: &str = &s2_str[s2_start..];
                 let s3_str: &str = ::std::convert::AsRef::<str>::as_ref(sub3_ref);
                 let s3_bytes: &[u8] = s3_str.as_bytes();
                 let mut s3_start: usize = 0usize;
@@ -223,69 +164,37 @@ macro_rules! join_paths {
                 {
                     s3_start += 1;
                 }
-                let b3: &[u8] = &s3_bytes[s3_start..];
-                let max_len: usize = b0.len() + b1.len() + b2.len() + b3.len() + 4;
-                if max_len <= 128 {
-                    let mut stack: [u8; 128] = [0u8; 128];
-                    let mut n: usize = 0usize;
-                    for (dst, &src) in stack[..b0.len()].iter_mut().zip(b0.iter()) {
-                        *dst = if src == b'\\' { b'/' } else { src };
-                    }
-                    n += b0.len();
-                    #[cfg(target_os = "windows")]
-                    if n > 0
-                        && stack[n - 1] == b':'
-                        && let ::std::result::Result::Ok(drive) = ::std::str::from_utf8(&stack[..n])
-                        && ::std::path::Path::new(drive).is_dir()
-                    {
-                        stack[n] = b'/';
-                        n += 1;
-                    }
-                    for seg in [b1, b2, b3] {
-                        if n > 0 && stack[n - 1] != b'/' {
-                            stack[n] = b'/';
-                            n += 1;
-                        }
-                        for (dst, &src) in stack[n..(n + seg.len())].iter_mut().zip(seg.iter()) {
-                            *dst = if src == b'\\' { b'/' } else { src };
-                        }
-                        n += seg.len();
-                    }
-                    ::std::str::from_utf8(&stack[..n])
-                        .unwrap_or_default()
-                        .to_owned()
-                } else {
-                    let mut joined: ::std::string::String =
-                        ::std::string::String::with_capacity(max_len);
-                    let mut rest: &str = &base_str[..base_end];
-                    while let ::std::option::Option::Some(pos) = rest.find('\\') {
-                        joined.push_str(&rest[..pos]);
-                        joined.push('/');
-                        rest = &rest[pos + 1..];
-                    }
-                    joined.push_str(rest);
-                    #[cfg(target_os = "windows")]
-                    if joined.as_bytes().last().copied() == ::std::option::Option::Some(b':')
-                        && ::std::path::Path::new(&joined).is_dir()
-                    {
-                        joined.push('/');
-                    }
-                    for clean_sub_path in
-                        [&s1_str[s1_start..], &s2_str[s2_start..], &s3_str[s3_start..]]
-                    {
-                        if !joined.is_empty() && joined.as_bytes()[joined.len() - 1] != b'/' {
-                            joined.push('/');
-                        }
-                        let mut seg_rest: &str = clean_sub_path;
-                        while let ::std::option::Option::Some(pos) = seg_rest.find('\\') {
-                            joined.push_str(&seg_rest[..pos]);
-                            joined.push('/');
-                            seg_rest = &seg_rest[pos + 1..];
-                        }
-                        joined.push_str(seg_rest);
-                    }
-                    joined
+                let s3_clean: &str = &s3_str[s3_start..];
+                let total_len: usize =
+                    base_trimmed.len() + s1_clean.len() + s2_clean.len() + s3_clean.len() + 3;
+                let mut joined: ::std::string::String =
+                    ::std::string::String::with_capacity(total_len);
+                let mut rest: &str = base_trimmed;
+                while let ::std::option::Option::Some(pos) = rest.find('\\') {
+                    joined.push_str(&rest[..pos]);
+                    joined.push('/');
+                    rest = &rest[pos + 1..];
                 }
+                joined.push_str(rest);
+                #[cfg(target_os = "windows")]
+                if joined.as_bytes().last().copied() == ::std::option::Option::Some(b':')
+                    && ::std::path::Path::new(&joined).is_dir()
+                {
+                    joined.push('/');
+                }
+                for clean_sub_path in [s1_clean, s2_clean, s3_clean] {
+                    if !joined.is_empty() && joined.as_bytes()[joined.len() - 1] != b'/' {
+                        joined.push('/');
+                    }
+                    let mut seg_rest: &str = clean_sub_path;
+                    while let ::std::option::Option::Some(pos) = seg_rest.find('\\') {
+                        joined.push_str(&seg_rest[..pos]);
+                        joined.push('/');
+                        seg_rest = &seg_rest[pos + 1..];
+                    }
+                    joined.push_str(seg_rest);
+                }
+                joined
             }
         }
     }};

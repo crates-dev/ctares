@@ -378,24 +378,78 @@ impl GcraCell {
         cost: u64,
     ) -> RateLimitDecision {
         let burst_offset_u128: u128 = config.get_burst_offset_ns();
-        if burst_offset_u128 > u64::MAX as u128 {
-            return Self::check_n_atomic_u128(tat_atomic, config, now_ns, cost);
-        }
         let burst: u64 = config.get_burst();
+        if burst_offset_u128 <= u64::MAX as u128 && cost != 0 && cost <= burst {
+            let burst_offset: u64 = burst_offset_u128 as u64;
+            let increment: u64 = cost.wrapping_mul(config.get_emission_interval_ns());
+            let max_used_before: u64 = burst_offset - increment;
+            let idle_tat: u64 = now_ns.saturating_add(increment);
+            let current: u64 = tat_atomic.load(Ordering::Relaxed);
+            let is_idle: bool = current <= now_ns;
+            let used_before: u64 = current.wrapping_sub(now_ns);
+            if is_idle || used_before <= max_used_before {
+                let (new_used, next_tat): (u64, u64) = if is_idle {
+                    (increment, idle_tat)
+                } else {
+                    let used: u64 = used_before + increment;
+                    (used, now_ns.saturating_add(used))
+                };
+                if tat_atomic
+                    .compare_exchange_weak(current, next_tat, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    let remaining: u64 = if is_idle {
+                        burst - cost
+                    } else {
+                        config.div_interval(burst_offset - new_used)
+                    };
+                    return RateLimitDecision::new(true, remaining, new_used, 0, burst);
+                }
+            }
+        }
+        Self::check_n_atomic_slow(tat_atomic, *config, now_ns, cost)
+    }
+
+    /// Cold general GCRA check handling contention retry, rejection, edge costs, and `u128` horizons.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic TAT storage.
+    /// - `GcraConfig` - GCRA configuration passed by value to avoid aliasing on the fast path.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Request cost in quota units.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[cold]
+    #[inline(never)]
+    fn check_n_atomic_slow(
+        tat_atomic: &AtomicU64,
+        config: GcraConfig,
+        now_ns: u64,
+        cost: u64,
+    ) -> RateLimitDecision {
+        let config_ref: &GcraConfig = &config;
+        let burst_offset_u128: u128 = config_ref.get_burst_offset_ns();
+        if burst_offset_u128 > u64::MAX as u128 {
+            return Self::check_n_atomic_u128(tat_atomic, config_ref, now_ns, cost);
+        }
+        let burst: u64 = config_ref.get_burst();
         let burst_offset: u64 = burst_offset_u128 as u64;
         if cost == 0 {
             let tat: u64 = tat_atomic.load(Ordering::Relaxed);
             let used_ns: u64 = tat.saturating_sub(now_ns);
-            let remaining: u64 = config.div_interval(burst_offset.saturating_sub(used_ns));
+            let remaining: u64 = config_ref.div_interval(burst_offset.saturating_sub(used_ns));
             return RateLimitDecision::new(true, remaining, used_ns, 0, burst);
         }
         if cost > burst {
             let tat: u64 = tat_atomic.load(Ordering::Relaxed);
             let used_ns: u64 = tat.saturating_sub(now_ns);
-            let remaining: u64 = config.div_interval(burst_offset.saturating_sub(used_ns));
+            let remaining: u64 = config_ref.div_interval(burst_offset.saturating_sub(used_ns));
             return RateLimitDecision::new(false, remaining, used_ns, u64::MAX, burst);
         }
-        let increment: u64 = cost.wrapping_mul(config.get_emission_interval_ns());
+        let increment: u64 = cost.wrapping_mul(config_ref.get_emission_interval_ns());
         let max_used_before: u64 = burst_offset - increment;
         let idle_tat: u64 = now_ns.saturating_add(increment);
         match tat_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
@@ -414,12 +468,13 @@ impl GcraCell {
                 } else {
                     (prev - now_ns) + increment
                 };
-                let remaining: u64 = config.div_interval(burst_offset - new_used);
+                let remaining: u64 = config_ref.div_interval(burst_offset - new_used);
                 RateLimitDecision::new(true, remaining, new_used, 0, burst)
             }
             Err(current) => {
                 let used_before: u64 = current - now_ns;
-                let remaining: u64 = config.div_interval(burst_offset.saturating_sub(used_before));
+                let remaining: u64 =
+                    config_ref.div_interval(burst_offset.saturating_sub(used_before));
                 let retry_ns: u64 = used_before - max_used_before;
                 RateLimitDecision::new(false, remaining, used_before, retry_ns, burst)
             }

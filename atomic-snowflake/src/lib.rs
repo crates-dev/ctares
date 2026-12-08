@@ -15,9 +15,14 @@ pub(crate) use ulid::PaddedAtomicU64;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, uint8x16x2_t, vandq_u8, vdupq_n_u8, vgetq_lane_u16, vgetq_lane_u32, vgetq_lane_u64,
-    vld1q_u8, vld1q_u8_x2, vqtbl1q_u8, vqtbl2q_u8, vreinterpretq_u16_u8, vreinterpretq_u32_u8,
-    vreinterpretq_u64_u8, vshrq_n_u8, vst1q_u8, vzipq_u8,
+    uint8x16_t, uint8x16x2_t, uint8x16x4_t, uint16x8_t, uint32x4_t, uint64x2_t, vaddw_high_u8,
+    vaddw_high_u16, vaddw_high_u32, vaddw_u8, vaddw_u16, vaddw_u32, vandq_u8, vbslq_u8, vcgeq_u8,
+    vdupq_n_u8, vget_low_u8, vget_low_u16, vget_low_u32, vgetq_lane_u8, vgetq_lane_u16,
+    vgetq_lane_u32, vgetq_lane_u64, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vminvq_u8, vqtbl1q_u8,
+    vqtbl2q_u8, vqtbl4q_u8, vreinterpretq_u16_u8, vreinterpretq_u32_u8, vreinterpretq_u64_u8,
+    vshll_high_n_u8, vshll_high_n_u16, vshll_high_n_u32, vshll_n_u8, vshll_n_u16, vshll_n_u32,
+    vshrq_n_u8, vst1q_u8, vsubq_u8, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32, vuzp2q_u8, vuzp2q_u16,
+    vuzp2q_u32, vzipq_u8,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
@@ -28,6 +33,7 @@ use std::time::Instant;
 use std::{
     error::Error,
     fmt,
+    mem::transmute,
     ptr::copy_nonoverlapping,
     str::{FromStr, from_utf8_unchecked},
     sync::{

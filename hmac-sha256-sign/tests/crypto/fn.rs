@@ -95,8 +95,20 @@ fn test_sha256_streaming_all_block_boundaries_and_hex_errors() {
     exact_block_hasher.update(&block64);
     let combined128: [u8; 128] = [0x5a; 128];
     assert_eq!(exact_block_hasher.finalize(), sha256(&combined128));
+    assert_eq!(hex_encode(b""), "");
     assert_eq!(hex_decode(""), Some(Vec::new()));
     assert_eq!(hex_decode("DEADBEEF"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+    let full_digest_hex: String = hex_encode(&sha256(b"abc"));
+    assert_eq!(
+        hex_decode(&full_digest_hex).as_deref(),
+        Some(sha256(b"abc").as_slice())
+    );
+    let mut bad_hex_64: String = full_digest_hex.clone();
+    bad_hex_64.replace_range(10..11, "g");
+    assert_eq!(hex_decode(&bad_hex_64), None);
+    let mut bad_hex_64_lo: String = full_digest_hex;
+    bad_hex_64_lo.replace_range(11..12, "!");
+    assert_eq!(hex_decode(&bad_hex_64_lo), None);
     assert_eq!(hex_decode("abc"), None);
     assert_eq!(hex_decode("zz"), None);
     assert_eq!(hex_decode("0g"), None);

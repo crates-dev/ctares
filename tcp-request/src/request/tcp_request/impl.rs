@@ -12,6 +12,7 @@ impl Default for TcpRequest {
         Self {
             config: Config::default(),
             resolved_addr: None,
+            scratch: Vec::new(),
         }
     }
 }
@@ -34,8 +35,6 @@ impl TcpRequest {
         let res: io::Result<()> = if total_len <= TCP_WRITE_STACK_BUF_SIZE {
             let mut stack_buf: MaybeUninit<[u8; TCP_WRITE_STACK_BUF_SIZE]> = MaybeUninit::uninit();
             let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
-            // SAFETY: `total_len <= TCP_WRITE_STACK_BUF_SIZE`, both sources are non-overlapping
-            // with `stack_buf`, and only the initialized prefix `..total_len` is borrowed.
             let filled: &[u8] = unsafe {
                 ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
                 ptr::copy_nonoverlapping(
@@ -47,6 +46,7 @@ impl TcpRequest {
             };
             stream.write_all(filled)
         } else {
+            let _: io::Result<()> = stream.set_nodelay(true);
             stream
                 .write_all(data)
                 .and_then(|(): ()| stream.write_all(SPLIT_REQUEST_BYTES))
@@ -74,7 +74,7 @@ impl TcpRequest {
         self.read_response(stream)
     }
 
-    /// Reads response from the TCP connection using a reusable thread-local scratch buffer.
+    /// Reads response from the TCP connection using the request's reusable scratch buffer.
     ///
     /// # Arguments
     ///
@@ -85,31 +85,40 @@ impl TcpRequest {
     /// - `Result<BoxResponseTrait, RequestError>` - The response or error.
     #[inline]
     fn read_response(&mut self, stream: &mut TcpStream) -> Result<BoxResponseTrait, RequestError> {
-        let cfg_buffer_size: usize = self.get_config().buffer_size;
+        let Self {
+            config, scratch, ..
+        } = self;
+        let cfg_buffer_size: usize = config.buffer_size;
         if cfg_buffer_size == 0 {
-            return Ok(Box::new(Vec::<u8>::new()));
+            return Ok(Box::new(<InlineResponse as ResponseTrait>::from(&[])));
         }
         let chunk_size: usize = cfg_buffer_size.min(TCP_READ_CHUNK_CAP);
-        let response_bytes: Vec<u8> = TCP_READ_SCRATCH.with(|cell: &UnsafeCell<Vec<u8>>| {
-            let scratch: &mut Vec<u8> = unsafe { &mut *cell.get() };
-            if scratch.len() < chunk_size {
-                scratch.resize(chunk_size, 0u8);
-            }
-            let buf: &mut [u8] = &mut scratch[..chunk_size];
-            let first_n: usize = match stream.read(buf) {
-                Ok(0) | Err(_) => return Vec::new(),
-                Ok(n) => n,
-            };
-            let mut out: Vec<u8> = buf[..first_n].to_vec();
-            while let Ok(n) = stream.read(buf) {
-                if n == 0 {
-                    break;
+        if scratch.len() < chunk_size {
+            scratch.resize(chunk_size, 0u8);
+        }
+        let buf: &mut [u8] = &mut scratch[..chunk_size];
+        let mut filled: usize = match stream.read(buf) {
+            Ok(0) | Err(_) => return Ok(Box::new(<InlineResponse as ResponseTrait>::from(&[]))),
+            Ok(n) => n,
+        };
+        while filled < chunk_size {
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) | Err(_) => {
+                    return Ok(Box::new(<InlineResponse as ResponseTrait>::from(
+                        &buf[..filled],
+                    )));
                 }
-                out.extend_from_slice(&buf[..n]);
+                Ok(n) => filled += n,
             }
-            out
-        });
-        Ok(Box::new(response_bytes))
+        }
+        let mut out: Vec<u8> = buf.to_vec();
+        while let Ok(n) = stream.read(buf) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok(Box::new(InlineResponse::from_vec(out)))
     }
 
     /// Establishes a TCP connection to the configured host and port.
@@ -122,6 +131,7 @@ impl TcpRequest {
         let Self {
             config,
             resolved_addr,
+            ..
         } = self;
         let tcp_stream: TcpStream = if let Some(addr) = *resolved_addr {
             TcpStream::connect(addr)?

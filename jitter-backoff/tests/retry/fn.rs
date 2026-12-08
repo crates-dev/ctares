@@ -321,3 +321,63 @@ fn test_parse_retry_after_edge_cases_and_slow_dates() {
         None
     );
 }
+
+#[test]
+fn test_general_multipliers_overflow_and_execute_sync_all_branches() {
+    let flat: RetryPolicy = RetryPolicy::new(3, 50, 500)
+        .with_jitter(JitterMode::None)
+        .with_multiplier_tenths(10);
+    let mut flat_s: RetrySchedule = flat.start_with_seed(1);
+    assert_eq!(flat_s.next_delay(), Some(Duration::from_millis(50)));
+    assert_eq!(flat_s.next_delay(), Some(Duration::from_millis(50)));
+    let mult13: RetryPolicy = RetryPolicy::new(4, 100, 180)
+        .with_jitter(JitterMode::None)
+        .with_multiplier_tenths(13);
+    assert_eq!(mult13.raw_delay_ms(0), 100);
+    assert_eq!(mult13.raw_delay_ms(1), 130);
+    assert_eq!(mult13.raw_delay_ms(2), 169);
+    assert_eq!(mult13.raw_delay_ms(3), 180);
+    let mut mult13_s: RetrySchedule = mult13.start_with_seed(2);
+    assert_eq!(mult13_s.next_delay(), Some(Duration::from_millis(100)));
+    assert_eq!(mult13_s.next_delay(), Some(Duration::from_millis(130)));
+    assert_eq!(mult13_s.next_delay(), Some(Duration::from_millis(169)));
+    assert_eq!(mult13_s.next_delay(), Some(Duration::from_millis(180)));
+    let mult15_cap: RetryPolicy = RetryPolicy::new(6, 100, 180)
+        .with_jitter(JitterMode::None)
+        .with_multiplier_tenths(15);
+    assert_eq!(mult15_cap.raw_delay_ms(3), 180);
+    let huge_mult: RetryPolicy = RetryPolicy::new(3, u64::MAX / 2, u64::MAX)
+        .with_jitter(JitterMode::None)
+        .with_multiplier_tenths(25);
+    assert_eq!(huge_mult.raw_delay_ms(1), u64::MAX);
+    let mut huge_mult_s: RetrySchedule = huge_mult.start_with_seed(3);
+    assert_eq!(
+        huge_mult_s.next_delay(),
+        Some(Duration::from_millis(u64::MAX / 2))
+    );
+    assert_eq!(
+        huge_mult_s.next_delay(),
+        Some(Duration::from_millis(u64::MAX))
+    );
+    let huge_dec: RetryPolicy =
+        RetryPolicy::new(2, 100, u64::MAX).with_jitter(JitterMode::Decorrelated);
+    let mut huge_dec_s: RetrySchedule = huge_dec.start_with_seed(4);
+    let d_huge: Duration = huge_dec_s.next_delay().unwrap();
+    assert!(d_huge >= Duration::from_millis(100));
+    fn run_case(policy: RetryPolicy, outcomes: &[Result<u32, u8>]) -> Result<u32, u8> {
+        let mut idx: usize = 0;
+        policy.execute_sync(
+            || {
+                let res: Result<u32, u8> = outcomes[idx];
+                idx += 1;
+                res
+            },
+            |code: &u8| *code == 1,
+        )
+    }
+    let zero_p: RetryPolicy = RetryPolicy::new(2, 0, 0).with_jitter(JitterMode::None);
+    assert_eq!(run_case(zero_p, &[Err(1), Ok(7)]), Ok(7));
+    assert_eq!(run_case(zero_p, &[Err(2)]), Err(2));
+    let one_ms_p: RetryPolicy = RetryPolicy::new(1, 1, 1).with_jitter(JitterMode::None);
+    assert_eq!(run_case(one_ms_p, &[Err(1), Err(1)]), Err(1));
+}
