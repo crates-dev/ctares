@@ -88,14 +88,8 @@ fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64) {
         let now_inst: Instant = Instant::now();
         if let Some(origin) = cache.clock_origin {
             let elapsed_ns: u64 = now_inst.duration_since(origin).as_nanos() as u64;
-            if elapsed_ns < CLOCK_RESYNC_NS {
-                let unix_ns: u64 = cache.anchor_unix_ns.saturating_add(elapsed_ns);
-                let sec: u64 = unix_ns / NANOS_PER_SEC;
-                if sec != cache.anchor_sec {
-                    cache.anchor_sec = sec;
-                    populate_formatted_buffers(cache, sec);
-                }
-                return (sec, unix_ns - sec * NANOS_PER_SEC);
+            if elapsed_ns < cache.resync_ns {
+                return (cache.anchor_sec, cache.anchor_subsec_ns + elapsed_ns);
             }
         }
         let base_ns: u64 = SystemTime::now()
@@ -105,7 +99,7 @@ fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64) {
         let sec: u64 = base_ns / NANOS_PER_SEC;
         let subsec_ns: u64 = base_ns - sec * NANOS_PER_SEC;
         cache.clock_origin = Some(now_inst);
-        cache.anchor_unix_ns = base_ns;
+        cache.resync_ns = CLOCK_RESYNC_NS.min(NANOS_PER_SEC - subsec_ns);
         cache.anchor_sec = sec;
         cache.anchor_subsec_ns = subsec_ns;
         populate_formatted_buffers(cache, sec);

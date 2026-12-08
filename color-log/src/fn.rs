@@ -357,20 +357,22 @@ fn cached_utc_day() -> u64 {
 /// - `bool` - `true` iff `\n` appears in `bytes`.
 #[inline(always)]
 fn contains_newline_fast(bytes: &[u8]) -> bool {
-    let len: usize = bytes.len();
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if len >= 16 {
-        let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: `len >= 16` guarantees all 16-byte loads within `0..len` are in bounds.
-        unsafe {
-            let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
-            let mut acc: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(len - 16)), nl);
-            let mut off: usize = 0;
-            while off + 16 < len {
-                acc = vorrq_u8(acc, vceqq_u8(vld1q_u8(ptr.add(off)), nl));
-                off += 16;
+    {
+        let len: usize = bytes.len();
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: `len >= 16` guarantees all 16-byte loads within `0..len` are in bounds.
+            unsafe {
+                let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
+                let mut acc: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(len - 16)), nl);
+                let mut off: usize = 0;
+                while off + 16 < len {
+                    acc = vorrq_u8(acc, vceqq_u8(vld1q_u8(ptr.add(off)), nl));
+                    off += 16;
+                }
+                return vmaxvq_u8(acc) != 0;
             }
-            return vmaxvq_u8(acc) != 0;
         }
     }
     bytes.contains(&BR_BYTE)

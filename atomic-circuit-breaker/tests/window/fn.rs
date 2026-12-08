@@ -66,6 +66,9 @@ fn test_window_power_of_two_stale_cycle_and_stale_generation() {
     cb.record_failure_at_ns(512);
     cb.record_failure_at_ns(0);
     assert_eq!(cb.snapshot_at_ns(512).get_window_failures(), 1);
+    cb.record_success_at_ns(512);
+    cb.record_success_at_ns(0);
+    assert_eq!(cb.snapshot_at_ns(512).get_window_successes(), 1);
     let gen_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
     gen_cb.record_failure_at_ns(0);
     for cycle in 0..171u64 {

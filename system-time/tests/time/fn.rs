@@ -132,8 +132,13 @@ fn test_cold_thread_cache_paths() {
     let h1: thread::JoinHandle<()> = thread::spawn(|| {
         let ms1: u64 = millis();
         let ms2: u64 = millis();
+        thread::sleep(Duration::from_millis(2));
+        let ms3: u64 = millis();
+        let ms4: u64 = millis();
         assert!(ms1 < 1_000);
         assert!(ms2 < 1_000);
+        assert!(ms3 < 1_000);
+        assert!(ms4 < 1_000);
     });
     let h2: thread::JoinHandle<()> = thread::spawn(|| {
         let y: u64 = year();

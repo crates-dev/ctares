@@ -99,9 +99,11 @@ impl ServerHook for ConnectErrTriggerHandler {
         let dead_addr: SocketAddr = dead.local_addr().unwrap();
         drop(dead);
         let sock: ArcRwLockUdpSocket = ctx.get_socket().await;
-        let guard: RwLockReadGuard<'_, UdpSocket> = sock.get_read_lock().await;
+        let guard: RwLockWriteGuard<'_, UdpSocket> = sock.get_write_lock().await;
         let _: Result<(), io::Error> = guard.connect(dead_addr).await;
         let _: Result<usize, io::Error> = guard.send(b"x").await;
+        sleep(Duration::from_millis(20)).await;
+        drop(guard);
         if let Some(notify) = RECV_ERR_DONE.get() {
             notify.notify_one();
         }

@@ -16,7 +16,7 @@ thread_local! {
             #[cfg(not(target_arch = "aarch64"))]
             clock_origin: None,
             #[cfg(not(target_arch = "aarch64"))]
-            anchor_unix_ns: 0,
+            resync_ns: 0,
             anchor_sec: 0,
             anchor_subsec_ns: 0,
             ymd: (0, 0, 0),

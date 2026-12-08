@@ -303,9 +303,8 @@ impl CountingBloomFilter {
             {
                 let h_lo: u32 = h2 as u32;
                 let rot: usize = ((h2 >> 32) as usize) & 15;
-                let k: usize = *hash_count as usize;
                 let mut step: usize = 0;
-                while step < k {
+                while step < k as usize {
                     let lane: usize = (rot + step) & 15;
                     let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
                     let word: &mut u32 = unsafe { nibbles.get_unchecked_mut(base + lane) };
@@ -510,9 +509,8 @@ impl CountingBloomFilter {
             {
                 let h_lo: u32 = h2 as u32;
                 let rot: usize = ((h2 >> 32) as usize) & 15;
-                let k: usize = *hash_count as usize;
                 let mut step: usize = 0;
-                while step < k {
+                while step < k as usize {
                     let lane: usize = (rot + step) & 15;
                     let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
                     let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
@@ -522,7 +520,7 @@ impl CountingBloomFilter {
                     step += 1;
                 }
                 let mut dec: usize = 0;
-                while dec < k {
+                while dec < k as usize {
                     let lane: usize = (rot + dec) & 15;
                     let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
                     let word: &mut u32 = unsafe { nibbles.get_unchecked_mut(base + lane) };
@@ -694,9 +692,8 @@ impl CountingBloomFilter {
             {
                 let h_lo: u32 = h2 as u32;
                 let rot: usize = ((h2 >> 32) as usize) & 15;
-                let k: usize = *hash_count as usize;
                 let mut step: usize = 0;
-                while step < k {
+                while step < k as usize {
                     let lane: usize = (rot + step) & 15;
                     let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
                     let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };

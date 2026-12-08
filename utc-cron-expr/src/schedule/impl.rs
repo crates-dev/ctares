@@ -32,6 +32,36 @@ impl CronSchedule {
         Some(unsafe { bytes.get_unchecked(start..p) })
     }
 
+    /// Splits trimmed cron expression bytes into 5 or 6 fields using scalar whitespace scanning.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Trimmed cron expression bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<([&[u8]; 6], bool), CronError>` - Fixed 6-slot field array and 6-field flag.
+    #[inline(always)]
+    fn split_fields_scalar(bytes: &[u8]) -> Result<([&[u8]; 6], bool), CronError> {
+        let len: usize = bytes.len();
+        let mut pos: usize = 0;
+        let p0: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        let p1: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        let p2: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        let p3: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        let p4: &[u8] = Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+        if pos == len {
+            Ok(([p0, p1, p2, p3, p4, &[]], false))
+        } else {
+            let p5: &[u8] =
+                Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
+            if pos != len {
+                return Err(CronError::InvalidFieldCount);
+            }
+            Ok(([p0, p1, p2, p3, p4, p5], true))
+        }
+    }
+
     /// Parses five standard cron fields (`min hr dom mon dow`) into a [`CronSchedule`].
     ///
     /// # Arguments
@@ -167,86 +197,63 @@ impl CronSchedule {
                 _ => Err(CronError::InvalidFieldCount),
             };
         }
-        let len: usize = bytes.len();
         #[cfg(target_arch = "aarch64")]
-        let split_res: Option<([&[u8]; 6], bool)> = if (16..=32).contains(&len)
-            && let Some(ws) = space_mask_neon_16_32(bytes)
-            && (ws & (ws >> 1)) == 0
-        {
-            let spaces: u32 = ws.count_ones();
-            if spaces == 4 {
-                let s0: usize = ws.trailing_zeros() as usize;
-                let m1: u32 = ws & (ws - 1);
-                let s1: usize = m1.trailing_zeros() as usize;
-                let m2: u32 = m1 & (m1 - 1);
-                let s2: usize = m2.trailing_zeros() as usize;
-                let m3: u32 = m2 & (m2 - 1);
-                let s3: usize = m3.trailing_zeros() as usize;
-                Some((
-                    [
-                        unsafe { bytes.get_unchecked(..s0) },
-                        unsafe { bytes.get_unchecked(s0 + 1..s1) },
-                        unsafe { bytes.get_unchecked(s1 + 1..s2) },
-                        unsafe { bytes.get_unchecked(s2 + 1..s3) },
-                        unsafe { bytes.get_unchecked(s3 + 1..len) },
-                        &[],
-                    ],
-                    false,
-                ))
-            } else if spaces == 5 {
-                let s0: usize = ws.trailing_zeros() as usize;
-                let m1: u32 = ws & (ws - 1);
-                let s1: usize = m1.trailing_zeros() as usize;
-                let m2: u32 = m1 & (m1 - 1);
-                let s2: usize = m2.trailing_zeros() as usize;
-                let m3: u32 = m2 & (m2 - 1);
-                let s3: usize = m3.trailing_zeros() as usize;
-                let m4: u32 = m3 & (m3 - 1);
-                let s4: usize = m4.trailing_zeros() as usize;
-                Some((
-                    [
-                        unsafe { bytes.get_unchecked(..s0) },
-                        unsafe { bytes.get_unchecked(s0 + 1..s1) },
-                        unsafe { bytes.get_unchecked(s1 + 1..s2) },
-                        unsafe { bytes.get_unchecked(s2 + 1..s3) },
-                        unsafe { bytes.get_unchecked(s3 + 1..s4) },
-                        unsafe { bytes.get_unchecked(s4 + 1..len) },
-                    ],
-                    true,
-                ))
-            } else {
-                return Err(CronError::InvalidFieldCount);
-            }
-        } else {
-            None
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let split_res: Option<([&[u8]; 6], bool)> = None;
-        let (fields, is_six): ([&[u8]; 6], bool) = if let Some(parts) = split_res {
-            parts
-        } else {
-            let mut pos: usize = 0;
-            let p0: &[u8] =
-                Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-            let p1: &[u8] =
-                Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-            let p2: &[u8] =
-                Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-            let p3: &[u8] =
-                Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-            let p4: &[u8] =
-                Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-            if pos == len {
-                ([p0, p1, p2, p3, p4, &[]], false)
-            } else {
-                let p5: &[u8] =
-                    Self::next_field(bytes, &mut pos).ok_or(CronError::InvalidFieldCount)?;
-                if pos != len {
+        let (fields, is_six): ([&[u8]; 6], bool) = {
+            let len: usize = bytes.len();
+            if (16..=32).contains(&len)
+                && let Some(ws) = space_mask_neon_16_32(bytes)
+                && (ws & (ws >> 1)) == 0
+            {
+                let spaces: u32 = ws.count_ones();
+                if spaces == 4 {
+                    let s0: usize = ws.trailing_zeros() as usize;
+                    let m1: u32 = ws & (ws - 1);
+                    let s1: usize = m1.trailing_zeros() as usize;
+                    let m2: u32 = m1 & (m1 - 1);
+                    let s2: usize = m2.trailing_zeros() as usize;
+                    let m3: u32 = m2 & (m2 - 1);
+                    let s3: usize = m3.trailing_zeros() as usize;
+                    (
+                        [
+                            unsafe { bytes.get_unchecked(..s0) },
+                            unsafe { bytes.get_unchecked(s0 + 1..s1) },
+                            unsafe { bytes.get_unchecked(s1 + 1..s2) },
+                            unsafe { bytes.get_unchecked(s2 + 1..s3) },
+                            unsafe { bytes.get_unchecked(s3 + 1..len) },
+                            &[],
+                        ],
+                        false,
+                    )
+                } else if spaces == 5 {
+                    let s0: usize = ws.trailing_zeros() as usize;
+                    let m1: u32 = ws & (ws - 1);
+                    let s1: usize = m1.trailing_zeros() as usize;
+                    let m2: u32 = m1 & (m1 - 1);
+                    let s2: usize = m2.trailing_zeros() as usize;
+                    let m3: u32 = m2 & (m2 - 1);
+                    let s3: usize = m3.trailing_zeros() as usize;
+                    let m4: u32 = m3 & (m3 - 1);
+                    let s4: usize = m4.trailing_zeros() as usize;
+                    (
+                        [
+                            unsafe { bytes.get_unchecked(..s0) },
+                            unsafe { bytes.get_unchecked(s0 + 1..s1) },
+                            unsafe { bytes.get_unchecked(s1 + 1..s2) },
+                            unsafe { bytes.get_unchecked(s2 + 1..s3) },
+                            unsafe { bytes.get_unchecked(s3 + 1..s4) },
+                            unsafe { bytes.get_unchecked(s4 + 1..len) },
+                        ],
+                        true,
+                    )
+                } else {
                     return Err(CronError::InvalidFieldCount);
                 }
-                ([p0, p1, p2, p3, p4, p5], true)
+            } else {
+                Self::split_fields_scalar(bytes)?
             }
         };
+        #[cfg(not(target_arch = "aarch64"))]
+        let (fields, is_six): ([&[u8]; 6], bool) = Self::split_fields_scalar(bytes)?;
         if is_six {
             Self::parse_six_fields(
                 fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],

@@ -149,6 +149,17 @@ fn test_counting_bloom_edge_cases() {
     assert!(wide_cbf.contains(b"wide"));
     assert!(wide_cbf.remove(b"wide"));
     assert!(!wide_cbf.contains(b"wide"));
+    for _ in 0..16u8 {
+        wide_cbf.insert(b"wide-sat");
+    }
+    assert!(wide_cbf.remove(b"wide-sat"));
+    assert!(wide_cbf.contains(b"wide-sat"));
+    let mut narrow_cbf: CountingBloomFilter = CountingBloomFilter::with_slots(128, 4);
+    for _ in 0..16u8 {
+        narrow_cbf.insert(b"narrow-sat");
+    }
+    assert!(narrow_cbf.remove(b"narrow-sat"));
+    assert!(narrow_cbf.contains(b"narrow-sat"));
     let mut wide_bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(1, 16);
     assert!(!wide_bf.contains(b"wide-bf"));
     assert!(wide_bf.insert(b"wide-bf"));

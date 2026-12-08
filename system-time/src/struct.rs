@@ -14,9 +14,9 @@ pub(crate) struct TimeFormatCache {
     /// Monotonic instant anchor for non-`aarch64` targets.
     #[cfg(not(target_arch = "aarch64"))]
     pub(crate) clock_origin: Option<Instant>,
-    /// Wall-clock Unix epoch nanoseconds captured at calibration anchor.
+    /// Nanosecond budget (`<= 1ms` and within `anchor_sec`) before re-anchoring.
     #[cfg(not(target_arch = "aarch64"))]
-    pub(crate) anchor_unix_ns: u64,
+    pub(crate) resync_ns: u64,
     /// Whole Unix seconds at calibration anchor.
     pub(crate) anchor_sec: u64,
     /// Sub-second nanoseconds (`0..999_999_999`) at calibration anchor.

@@ -263,14 +263,15 @@ impl Server {
                 }
                 let recv_res: io::Result<(usize, SocketAddr)> = {
                     let guard: RwLockReadGuard<'_, UdpSocket> = socket.get_read_lock().await;
-                    if let Ok(pair) = guard.try_recv_from(&mut buf) {
-                        Ok(pair)
-                    } else {
-                        tokio::select! {
-                            biased;
-                            res = guard.recv_from(&mut buf) => res,
-                            _ = &mut shutdown_fut => break,
+                    match guard.try_recv_from(&mut buf) {
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            tokio::select! {
+                                biased;
+                                res = guard.recv_from(&mut buf) => res,
+                                _ = &mut shutdown_fut => break,
+                            }
                         }
+                        res => res,
                     }
                 };
                 match recv_res {
