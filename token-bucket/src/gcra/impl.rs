@@ -380,31 +380,57 @@ impl GcraCell {
         let burst_offset_u128: u128 = config.get_burst_offset_ns();
         let burst: u64 = config.get_burst();
         if burst_offset_u128 <= u64::MAX as u128 && cost != 0 && cost <= burst {
-            let burst_offset: u64 = burst_offset_u128 as u64;
-            let increment: u64 = cost.wrapping_mul(config.get_emission_interval_ns());
-            let max_used_before: u64 = burst_offset - increment;
-            let idle_tat: u64 = now_ns.saturating_add(increment);
             let current: u64 = tat_atomic.load(Ordering::Relaxed);
-            let is_idle: bool = current <= now_ns;
-            let used_before: u64 = current.wrapping_sub(now_ns);
-            if is_idle || used_before <= max_used_before {
-                let (new_used, next_tat): (u64, u64) = if is_idle {
-                    (increment, idle_tat)
+            return Self::check_arrival_from_snapshot(tat_atomic, config, now_ns, cost, current);
+        }
+        Self::check_n_atomic_slow(tat_atomic, *config, now_ns, cost)
+    }
+
+    /// Checks a valid burst with a 64-bit offset, recomputing debt on conflicting arrival updates.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Live rate limiter state.
+    /// - `&GcraConfig` - Validated limiter configuration.
+    /// - `u64` - Monotonic request timestamp in nanoseconds.
+    /// - `u64` - Request cost in units.
+    /// - `u64` - Observed state to validate before committing a debit.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission and timing using the live state after a conflict.
+    #[inline(always)]
+    fn check_arrival_from_snapshot(
+        tat_atomic: &AtomicU64,
+        config: &GcraConfig,
+        now_ns: u64,
+        cost: u64,
+        current: u64,
+    ) -> RateLimitDecision {
+        let burst: u64 = config.get_burst();
+        let burst_offset: u64 = config.get_burst_offset_ns() as u64;
+        let increment: u64 = cost.wrapping_mul(config.get_emission_interval_ns());
+        let max_used_before: u64 = burst_offset - increment;
+        let idle_tat: u64 = now_ns.saturating_add(increment);
+        let is_idle: bool = current <= now_ns;
+        let used_before: u64 = current.wrapping_sub(now_ns);
+        if is_idle || used_before <= max_used_before {
+            let (new_used, next_tat): (u64, u64) = if is_idle {
+                (increment, idle_tat)
+            } else {
+                let used: u64 = used_before + increment;
+                (used, now_ns.saturating_add(used))
+            };
+            if tat_atomic
+                .compare_exchange_weak(current, next_tat, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                let remaining: u64 = if is_idle {
+                    burst - cost
                 } else {
-                    let used: u64 = used_before + increment;
-                    (used, now_ns.saturating_add(used))
+                    config.div_interval(burst_offset - new_used)
                 };
-                if tat_atomic
-                    .compare_exchange_weak(current, next_tat, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    let remaining: u64 = if is_idle {
-                        burst - cost
-                    } else {
-                        config.div_interval(burst_offset - new_used)
-                    };
-                    return RateLimitDecision::new(true, remaining, new_used, 0, burst);
-                }
+                return RateLimitDecision::new(true, remaining, new_used, 0, burst);
             }
         }
         Self::check_n_atomic_slow(tat_atomic, *config, now_ns, cost)
