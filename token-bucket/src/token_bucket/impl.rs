@@ -496,42 +496,68 @@ impl TokenBucketCell {
             && cost != 0
             && cost <= capacity
         {
-            let token_bits: u32 = config.get_token_bits();
-            let token_mask: u64 = config.get_token_mask();
-            let cur_step_shifted: u64 = now_ns << token_bits;
-            let full_remaining: u64 = capacity - cost;
-            let full_next: u64 = cur_step_shifted | full_remaining;
             let current: u64 = atomic.load(Ordering::Relaxed);
-            let step_delta: i64 = cur_step_shifted.wrapping_sub(current & !token_mask) as i64;
-            if step_delta >= 0 {
-                let forward_diff: u64 = (step_delta as u64) >> token_bits;
-                let stored_tokens: u64 = current & token_mask;
-                let is_full: bool = forward_diff >= capacity - stored_tokens;
-                let partial_avail: u64 = stored_tokens + forward_diff;
-                if is_full || partial_avail >= cost {
-                    let (remaining, next_packed): (u64, u64) = if is_full {
-                        (full_remaining, full_next)
-                    } else {
-                        let rem: u64 = partial_avail - cost;
-                        (rem, cur_step_shifted | rem)
-                    };
-                    if atomic
-                        .compare_exchange_weak(
-                            current,
-                            next_packed,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        )
-                        .is_ok()
-                    {
-                        return RateLimitDecision::new(
-                            true,
-                            remaining,
-                            capacity - remaining,
-                            0,
-                            capacity,
-                        );
-                    }
+            return Self::check_unit_step_from_snapshot(atomic, config, now_ns, cost, current);
+        }
+        Self::check_n_atomic_slow(atomic, *config, now_ns, cost)
+    }
+
+    /// Attempts a unit-step debit and recalculates from live state if the observed balance changed.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Live packed bucket state.
+    /// - `&TokenBucketConfig` - Configuration replenishing one token per nanosecond.
+    /// - `u64` - Monotonic request timestamp in nanoseconds.
+    /// - `u64` - Positive cost not exceeding the capacity.
+    /// - `u64` - Packed state observed before attempting the debit.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission based on a committed debit or a fresh balance check.
+    #[inline(always)]
+    fn check_unit_step_from_snapshot(
+        atomic: &AtomicU64,
+        config: &TokenBucketConfig,
+        now_ns: u64,
+        cost: u64,
+        current: u64,
+    ) -> RateLimitDecision {
+        let capacity: u64 = config.get_capacity();
+        let token_bits: u32 = config.get_token_bits();
+        let token_mask: u64 = config.get_token_mask();
+        let cur_step_shifted: u64 = now_ns << token_bits;
+        let full_remaining: u64 = capacity - cost;
+        let full_next: u64 = cur_step_shifted | full_remaining;
+        let step_delta: i64 = cur_step_shifted.wrapping_sub(current & !token_mask) as i64;
+        if step_delta >= 0 {
+            let forward_diff: u64 = (step_delta as u64) >> token_bits;
+            let stored_tokens: u64 = current & token_mask;
+            let is_full: bool = forward_diff >= capacity - stored_tokens;
+            let partial_avail: u64 = stored_tokens + forward_diff;
+            if is_full || partial_avail >= cost {
+                let (remaining, next_packed): (u64, u64) = if is_full {
+                    (full_remaining, full_next)
+                } else {
+                    let rem: u64 = partial_avail - cost;
+                    (rem, cur_step_shifted | rem)
+                };
+                if atomic
+                    .compare_exchange_weak(
+                        current,
+                        next_packed,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return RateLimitDecision::new(
+                        true,
+                        remaining,
+                        capacity - remaining,
+                        0,
+                        capacity,
+                    );
                 }
             }
         }
@@ -1072,3 +1098,7 @@ impl TokenBucketLimiter {
         self.get_cell().reset_at_ns(self.get_config(), now_ns);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/observed_step/mod.rs"]
+mod tests;

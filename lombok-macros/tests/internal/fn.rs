@@ -8,7 +8,7 @@ fn expand_lombok_data_rejects_enum() {
             A,
         }
     };
-    let _: proc_macro2::TokenStream = expand_lombok_data(&input, true, true, true);
+    let _: TokenStream = expand_lombok_data(&input, true, true, true);
 }
 
 #[test]
@@ -19,7 +19,7 @@ fn expand_custom_debug_rejects_union() {
             a: u8,
         }
     };
-    let _: proc_macro2::TokenStream = expand_custom_debug(&input);
+    let _: TokenStream = expand_custom_debug(&input);
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn expand_new_constructor_rejects_enum() {
             A,
         }
     };
-    let _: proc_macro2::TokenStream = expand_new_constructor(&input, Visibility::Public);
+    let _: TokenStream = expand_new_constructor(&input, Visibility::Public);
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn expand_lombok_data_handles_unusual_option_and_result_paths() {
             e: custom::Result<u32>,
         }
     };
-    let named_out: proc_macro2::TokenStream = expand_lombok_data(&input, true, false, false);
+    let named_out: TokenStream = expand_lombok_data(&input, true, false, false);
     assert!(!named_out.is_empty());
     let tuple_input: DeriveInput = parse_quote! {
         struct TupleEdgePaths<'a>(
@@ -188,12 +188,78 @@ fn expand_lombok_data_handles_unusual_option_and_result_paths() {
             #[get(type(deref))] custom::Result<u32>,
         );
     };
-    let tuple_out: proc_macro2::TokenStream = expand_lombok_data(&tuple_input, true, false, false);
+    let tuple_out: TokenStream = expand_lombok_data(&tuple_input, true, false, false);
     assert!(!tuple_out.is_empty());
 }
 
 #[test]
+fn expand_lombok_data_explicit_public_visibility_grammar_matches_default() {
+    let visibility: Ident = Ident::new("pub", Span::call_site());
+    let default_input: DeriveInput = parse_quote! { struct S { a: String } };
+    let cases: [(TokenStream, bool, bool, bool); 5] = [
+        (
+            quote! { struct S { #[get(#visibility)] a: String } },
+            true,
+            false,
+            false,
+        ),
+        (
+            quote! { struct S { #[get(#visibility [x])] a: String } },
+            true,
+            false,
+            false,
+        ),
+        (
+            quote! { struct S { #[get((#visibility))] a: String } },
+            true,
+            false,
+            false,
+        ),
+        (
+            quote! { struct S { #[get_mut(#visibility)] a: String } },
+            false,
+            true,
+            false,
+        ),
+        (
+            quote! { struct S { #[set(#visibility)] a: String } },
+            false,
+            false,
+            true,
+        ),
+    ];
+    for (case, need_getter, need_getter_mut, need_setter) in cases {
+        let input: DeriveInput = parse2(case).expect("accessor visibility fixture parses");
+        assert!(input.attrs.is_empty());
+        let actual: TokenStream =
+            expand_lombok_data(&input, need_getter, need_getter_mut, need_setter);
+        let expected: TokenStream =
+            expand_lombok_data(&default_input, need_getter, need_getter_mut, need_setter);
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+}
+
+#[test]
+fn expand_new_constructor_explicit_public_visibility_grammar_matches_default() {
+    let visibility: Ident = Ident::new("pub", Span::call_site());
+    let default_input: DeriveInput = parse_quote! { struct S { a: u8 } };
+    let cases: [TokenStream; 3] = [
+        quote! { #[new(#visibility)] struct S { a: u8 } },
+        quote! { #[new(other, #visibility)] struct S { a: u8 } },
+        quote! { #[new(#visibility[crate])] struct S { a: u8 } },
+    ];
+    for case in cases {
+        let input: DeriveInput = parse2(case).expect("constructor visibility fixture parses");
+        assert_eq!(parse_new_visibility(&input), Visibility::Public);
+        let actual: TokenStream = expand_new_constructor(&input, Visibility::Public);
+        let expected: TokenStream = expand_new_constructor(&default_input, Visibility::Public);
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+}
+
+#[test]
 fn expand_lombok_data_covers_bare_attrs_cross_mode_and_type_normalization() {
+    let visibility: Ident = Ident::new("pub", Span::call_site());
     let bare_input: DeriveInput = parse_quote! {
         struct BareAndCross {
             #[get]
@@ -202,9 +268,9 @@ fn expand_lombok_data_covers_bare_attrs_cross_mode_and_type_normalization() {
             #[get_mut]
             #[set]
             #[set]
-            #[get(pub)]
-            #[get_mut(pub)]
-            #[set(pub)]
+            #[get(#visibility)]
+            #[get_mut(#visibility)]
+            #[set(#visibility)]
             #[doc(hidden)]
             a: String,
         }
@@ -254,7 +320,7 @@ fn expand_lombok_data_covers_bare_attrs_cross_mode_and_type_normalization() {
 
 #[test]
 fn item_header_covers_all_valid_shapes() {
-    let cases: [proc_macro2::TokenStream; 7] = [
+    let cases: [TokenStream; 7] = [
         quote! { #[doc = "a"] pub(crate) struct S<T> where T: Copy { x: T } },
         quote! { pub struct Plain { x: u8 } },
         quote! { pub enum E { A } },
@@ -271,13 +337,16 @@ fn item_header_covers_all_valid_shapes() {
 
 #[test]
 fn parse_new_visibility_covers_all_variants() {
-    let pub_bare: DeriveInput = parse_quote! { #[new(pub)] struct A; };
+    let visibility: Ident = Ident::new("pub", Span::call_site());
+    let pub_bare: DeriveInput =
+        parse2(quote! { #[new(#visibility)] struct A; }).expect("bare visibility fixture parses");
     assert_eq!(parse_new_visibility(&pub_bare), Visibility::Public);
     let pub_crate: DeriveInput = parse_quote! { #[new(pub(crate))] struct B; };
     assert_eq!(parse_new_visibility(&pub_crate), Visibility::PublicCrate);
     let pub_super: DeriveInput = parse_quote! { #[new(pub(super))] struct C; };
     assert_eq!(parse_new_visibility(&pub_super), Visibility::PublicSuper);
-    let pub_bracket: DeriveInput = parse_quote! { #[new(pub[x])] struct D; };
+    let pub_bracket: DeriveInput = parse2(quote! { #[new(#visibility[x])] struct D; })
+        .expect("bracket visibility fixture parses");
     assert_eq!(parse_new_visibility(&pub_bracket), Visibility::Public);
     let crate_kw: DeriveInput = parse_quote! { #[new(crate)] struct E; };
     assert_eq!(parse_new_visibility(&crate_kw), Visibility::PublicCrate);

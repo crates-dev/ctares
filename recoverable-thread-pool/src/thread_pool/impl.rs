@@ -590,3 +590,7 @@ impl ThreadPool {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/worker_slot_close/mod.rs"]
+mod tests;
