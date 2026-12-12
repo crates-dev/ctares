@@ -369,21 +369,48 @@ impl FixedWindowCell {
         let limit: u64 = config.get_limit();
         let window_ns: u64 = config.get_window_ns();
         if cost != 0 && cost <= limit && now_ns < window_ns {
-            let max_used_before: u64 = limit - cost;
             let current: u64 = atomic.load(Ordering::Relaxed);
-            if current <= max_used_before
-                && atomic
-                    .compare_exchange_weak(
-                        current,
-                        current + cost,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                let rem_ns: u64 = window_ns - now_ns;
-                return RateLimitDecision::new(true, max_used_before - current, rem_ns, 0, limit);
-            }
+            return Self::check_first_window_from_snapshot(atomic, config, now_ns, cost, current);
+        }
+        Self::check_n_atomic_slow(atomic, *config, now_ns, cost)
+    }
+
+    /// Attempts a valid first-window debit, falling back if another writer changed the count.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Live rate limiter state.
+    /// - `&FixedWindowConfig` - Validated limiter configuration.
+    /// - `u64` - Monotonic request timestamp in nanoseconds.
+    /// - `u64` - Request cost in units.
+    /// - `u64` - Observed state to validate before committing a debit.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission and timing using the live state after a conflict.
+    #[inline(always)]
+    fn check_first_window_from_snapshot(
+        atomic: &AtomicU64,
+        config: &FixedWindowConfig,
+        now_ns: u64,
+        cost: u64,
+        current: u64,
+    ) -> RateLimitDecision {
+        let limit: u64 = config.get_limit();
+        let window_ns: u64 = config.get_window_ns();
+        let max_used_before: u64 = limit - cost;
+        if current <= max_used_before
+            && atomic
+                .compare_exchange_weak(
+                    current,
+                    current + cost,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            let rem_ns: u64 = window_ns - now_ns;
+            return RateLimitDecision::new(true, max_used_before - current, rem_ns, 0, limit);
         }
         Self::check_n_atomic_slow(atomic, *config, now_ns, cost)
     }
@@ -408,13 +435,37 @@ impl FixedWindowCell {
         now_ns: u64,
         cost: u64,
     ) -> RateLimitDecision {
+        let current: u64 = atomic.load(Ordering::Relaxed);
+        Self::check_window_from_snapshot(atomic, config, now_ns, cost, current)
+    }
+
+    /// Checks a packed window, recalculating from live state after a conflicting direct debit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Live rate limiter state.
+    /// - `FixedWindowConfig` - Validated limiter configuration.
+    /// - `u64` - Monotonic request timestamp in nanoseconds.
+    /// - `u64` - Request cost in units.
+    /// - `u64` - Observed state to validate before committing a debit.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission and timing using the live state after a conflict.
+    #[inline(always)]
+    fn check_window_from_snapshot(
+        atomic: &AtomicU64,
+        config: FixedWindowConfig,
+        now_ns: u64,
+        cost: u64,
+        current: u64,
+    ) -> RateLimitDecision {
         let config_ref: &FixedWindowConfig = &config;
         let limit: u64 = config_ref.get_limit();
         let count_bits: u32 = config_ref.get_count_bits();
         let count_mask: u64 = config_ref.get_count_mask();
         let window_ns: u64 = config_ref.get_window_ns();
         if cost != 0 && cost <= limit {
-            let current: u64 = atomic.load(Ordering::Relaxed);
             let stored_win: u64 = current >> count_bits;
             if stored_win <= config_ref.get_max_direct_win() {
                 let offset: u64 = now_ns.wrapping_sub(stored_win.wrapping_mul(window_ns));
@@ -456,9 +507,8 @@ impl FixedWindowCell {
         let cur_win_low: u64 = cur_win_full & window_mask;
         let base_rem_ns: u64 = window_ns - (now_ns - cur_win_full.wrapping_mul(window_ns));
         if cost == 0 {
-            let state: u64 = atomic.load(Ordering::Relaxed);
             let (ahead_diff, used): (u64, u64) =
-                Self::resolve_window_at(config_ref, state, cur_win_low);
+                Self::resolve_window_at(config_ref, current, cur_win_low);
             let reset_after_ns: u64 = if ahead_diff == 0 {
                 base_rem_ns
             } else {
@@ -473,9 +523,8 @@ impl FixedWindowCell {
             );
         }
         if cost > limit {
-            let state: u64 = atomic.load(Ordering::Relaxed);
             let (ahead_diff, used): (u64, u64) =
-                Self::resolve_window_at(config_ref, state, cur_win_low);
+                Self::resolve_window_at(config_ref, current, cur_win_low);
             let reset_after_ns: u64 = if ahead_diff == 0 {
                 base_rem_ns
             } else {
@@ -769,3 +818,7 @@ impl FixedWindowLimiter {
         self.get_cell().reset();
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/observed_window/mod.rs"]
+mod tests;
