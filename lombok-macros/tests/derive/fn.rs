@@ -60,7 +60,6 @@ fn data_custom_debug_and_display_header_parsing() {
 fn individual_derives_visibilities_and_attr_parsing() {
     #[derive(Getter)]
     struct OnlyGetter {
-        #[get(pub)]
         #[get(pub(crate))]
         #[doc = "documented"]
         #[rustfmt::skip]
@@ -77,9 +76,7 @@ fn individual_derives_visibilities_and_attr_parsing() {
         f: String,
         #[get(pub(in crate))]
         g: String,
-        #[get(pub[x])]
         h: String,
-        #[get((pub))]
         i: String,
         #[get(unknown_flag, type(reference))]
         j: String,
@@ -128,7 +125,6 @@ fn individual_derives_visibilities_and_attr_parsing() {
     assert_eq!(og.get_o(), "15");
     #[derive(GetterMut)]
     struct OnlyGetterMut {
-        #[get_mut(pub)]
         #[get_mut(pub(crate))]
         #[get_mut(type(ignored))]
         x: String,
@@ -174,7 +170,6 @@ fn individual_derives_visibilities_and_attr_parsing() {
     impl CustomSetTrait<u32> for WrapU32 {}
     #[derive(Setter)]
     struct OnlySetter {
-        #[set(pub)]
         #[set(pub(crate))]
         a: String,
         b: String,
@@ -218,7 +213,6 @@ fn new_visibility_variants_and_unit_structs() {
     let unit: UnitAll = UnitAll::new();
     assert_eq!(format!("{unit:?}"), "UnitAll");
     #[derive(New)]
-    #[new(pub)]
     struct NPub {
         a: u8,
     }
@@ -248,7 +242,7 @@ fn new_visibility_variants_and_unit_structs() {
         a: u8,
     }
     #[derive(New)]
-    #[new(other, pub)]
+    #[new(other)]
     struct NOtherPub {
         #[new(other)]
         #[doc = "doc"]
@@ -260,7 +254,6 @@ fn new_visibility_variants_and_unit_structs() {
         a: u8,
     }
     #[derive(New)]
-    #[new(pub[crate])]
     struct NPubBracket {
         a: u8,
     }
@@ -396,7 +389,6 @@ fn getter_return_modes_option_result_smart_ptrs_and_long_names() {
     }
     #[derive(Clone, Data)]
     struct NamedModes {
-        #[get(pub)]
         opt_ref: Option<u32>,
         #[get(type(clone))]
         opt_clone: Option<u32>,
@@ -404,7 +396,6 @@ fn getter_return_modes_option_result_smart_ptrs_and_long_names() {
         opt_copy: Option<u32>,
         #[get(type(deref))]
         opt_deref: Option<u32>,
-        #[get(pub)]
         res_ref: Result<String, u32>,
         #[get(type(clone))]
         res_clone: Result<String, u32>,
@@ -422,7 +413,6 @@ fn getter_return_modes_option_result_smart_ptrs_and_long_names() {
         self_deref: SelfDeref,
         #[get(type(deref))]
         single_res: one_arg_result::Result<u32>,
-        #[get(pub)]
         aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:
             Option<u8>,
     }
@@ -467,11 +457,11 @@ fn getter_return_modes_option_result_smart_ptrs_and_long_names() {
     assert_eq!(*nm.try_get_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(), Some(11));
     #[derive(Clone, Data)]
     struct TupleModes(
-        #[get(pub)] Option<u32>,
+        Option<u32>,
         #[get(type(clone))] Option<u32>,
         #[get(type(copy))] Option<u32>,
         #[get(type(deref))] Option<u32>,
-        #[get(pub)] Result<String, u32>,
+        Result<String, u32>,
         #[get(type(clone))] Result<String, u32>,
         #[get(type(copy))] Result<u32, u32>,
         #[get(type(deref))] Result<String, u32>,

@@ -31,3 +31,10 @@ use {
     recoverable_spawn::*,
     tokio::runtime::{Builder, Runtime},
 };
+
+#[cfg(test)]
+use std::{
+    sync::mpsc::{Sender, channel},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};

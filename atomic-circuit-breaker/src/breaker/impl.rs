@@ -903,3 +903,7 @@ impl CircuitBreaker {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/probe_generation/mod.rs"]
+mod tests;

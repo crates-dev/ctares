@@ -707,3 +707,7 @@ impl ServerControlHook {
         (self.get_shutdown_hook())().await;
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/read_impl/mod.rs"]
+mod tests;
