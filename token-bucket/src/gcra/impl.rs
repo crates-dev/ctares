@@ -773,3 +773,7 @@ impl GcraLimiter {
         self.get_cell().reset();
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/gcra_slow/mod.rs"]
+mod tests;
