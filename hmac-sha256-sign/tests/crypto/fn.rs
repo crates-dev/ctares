@@ -237,4 +237,21 @@ fn test_signed_token_edge_cases_and_totp_clamping() {
     assert_eq!(code9, hotp_sha256(secret, 1, 9));
     let code_zero_period: u32 = totp_sha256(secret, 10, 0, 6);
     assert!(verify_totp_sha256(secret, code_zero_period, 10, 0, 6, 0));
+    assert!(verify_totp_sha256(
+        secret,
+        code_zero_period,
+        10,
+        0,
+        6,
+        u64::MAX
+    ));
+    assert_eq!(base64url_decode("YR"), None);
+    assert_eq!(base64url_decode("YWJ"), None);
+    let valid_tok: String = codec.sign(b"payload", 999);
+    let mut non_canon_bytes: Vec<u8> = valid_tok.into_bytes();
+    let last_idx: usize = non_canon_bytes.len() - 1;
+    let last_ch: u8 = non_canon_bytes[last_idx];
+    non_canon_bytes[last_idx] = if last_ch == b'A' { b'B' } else { last_ch ^ 1 };
+    let non_canon_tok: String = String::from_utf8(non_canon_bytes).unwrap();
+    assert_eq!(codec.verify(&non_canon_tok, 0), None);
 }

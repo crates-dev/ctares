@@ -83,8 +83,9 @@ pub fn verify_totp_sha256(
     let modulo: u32 = TOTP_MODULOS[(clamped_digits - 6) as usize];
     let key: HmacSha256Key = HmacSha256Key::new(secret);
     let center: u64 = unix_secs / period_secs.max(1);
-    let start: u64 = center.saturating_sub(skew_steps);
-    let end: u64 = center.saturating_add(skew_steps);
+    let capped_skew: u64 = skew_steps.min(MAX_TOTP_SKEW_STEPS);
+    let start: u64 = center.saturating_sub(capped_skew);
+    let end: u64 = center.saturating_add(capped_skew);
     let mut matched: u32 = 0;
     for step in start..=end {
         let expected: u32 = hotp_sha256_with_key(&key, step, modulo);

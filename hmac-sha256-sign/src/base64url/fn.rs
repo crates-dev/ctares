@@ -207,7 +207,7 @@ pub(crate) fn base64url_decode_32(mut bytes: &[u8]) -> Option<[u8; SHA256_DIGEST
     let c: u8 = B64URL_DECODE[bytes[42] as usize];
     bad |= a | b;
     bad |= c;
-    if (bad & 0x80) != 0 {
+    if ((bad & 0x80) | (c & 0x03)) != 0 {
         return None;
     }
     out[30] = (a << 2) | (b >> 4);
@@ -400,6 +400,7 @@ pub fn base64url_decode_bytes(mut bytes: &[u8]) -> Option<Vec<u8>> {
         let a: u8 = B64URL_DECODE[tail[0] as usize];
         let b: u8 = B64URL_DECODE[tail[1] as usize];
         bad |= a | b;
+        bad |= u8::from((b & 0x0f) != 0) << 7;
         unsafe {
             *dst = (a << 2) | (b >> 4);
         }
@@ -409,6 +410,7 @@ pub fn base64url_decode_bytes(mut bytes: &[u8]) -> Option<Vec<u8>> {
         let c: u8 = B64URL_DECODE[tail[2] as usize];
         bad |= a | b;
         bad |= c;
+        bad |= u8::from((c & 0x03) != 0) << 7;
         unsafe {
             *dst = (a << 2) | (b >> 4);
             *dst.add(1) = (b << 4) | (c >> 2);

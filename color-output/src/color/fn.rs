@@ -365,15 +365,36 @@ pub(crate) fn rgb_to_256_color_index(r: u8, g: u8, b: u8) -> u32 {
     16 + 36 * r_index + 6 * g_index + b_index
 }
 
+/// Executes `writer` with the thread-local stdout scratch buffer, flushes it to stdout,
+/// and shrinks oversized scratch allocations back to a bounded baseline.
+///
+/// # Arguments
+///
+/// - `F` - Closure populating the cleared scratch buffer before flushing to stdout.
+#[inline(always)]
+pub(crate) fn with_output_scratch<F>(writer: F)
+where
+    F: FnOnce(&mut String),
+{
+    OUTPUT_SCRATCH.with(|cell: &UnsafeCell<String>| {
+        let buf: &mut String = unsafe { &mut *cell.get() };
+        buf.clear();
+        writer(buf);
+        write_stdout_bytes(buf.as_bytes());
+        if buf.capacity() > MAX_SCRATCH_CAPACITY {
+            buf.clear();
+            buf.shrink_to(256);
+        }
+    });
+}
+
 /// Executes the output operation with the given formatting.
 ///
 /// # Arguments
 ///
 /// - `ColorOutput` - The output configuration
 pub fn output(output: ColorOutput) {
-    OUTPUT_SCRATCH.with(|cell: &UnsafeCell<String>| {
-        let buf: &mut String = unsafe { &mut *cell.get() };
-        buf.clear();
+    with_output_scratch(|buf: &mut String| {
         write_styled_segment(
             buf,
             output.text,
@@ -382,11 +403,6 @@ pub fn output(output: ColorOutput) {
             output.bold,
             output.endl,
         );
-        write_stdout_bytes(buf.as_bytes());
-        if buf.capacity() > MAX_SCRATCH_CAPACITY {
-            buf.clear();
-            buf.shrink_to(256);
-        }
     });
 }
 
@@ -400,9 +416,7 @@ pub fn output(output: ColorOutput) {
 ///
 /// - `()` - No return value
 pub fn output_list(output_list: &Vec<ColorOutput>) {
-    OUTPUT_SCRATCH.with(|cell: &UnsafeCell<String>| {
-        let buf: &mut String = unsafe { &mut *cell.get() };
-        buf.clear();
+    with_output_scratch(|buf: &mut String| {
         for item in output_list {
             write_styled_segment(
                 buf,
@@ -412,11 +426,6 @@ pub fn output_list(output_list: &Vec<ColorOutput>) {
                 item.bold,
                 item.endl,
             );
-        }
-        write_stdout_bytes(buf.as_bytes());
-        if buf.capacity() > MAX_SCRATCH_CAPACITY {
-            buf.clear();
-            buf.shrink_to(256);
         }
     });
 }

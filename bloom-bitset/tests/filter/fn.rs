@@ -164,6 +164,8 @@ fn test_counting_bloom_edge_cases() {
     assert!(!wide_bf.contains(b"wide-bf"));
     assert!(wide_bf.insert(b"wide-bf"));
     assert!(wide_bf.contains(b"wide-bf"));
+    let nan_bf: BlockedBloomFilter = BlockedBloomFilter::with_rate(64, f64::NAN);
+    assert!(nan_bf.bit_len() >= 512);
 }
 
 #[test]

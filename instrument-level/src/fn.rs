@@ -39,18 +39,23 @@ fn extract_simple_param_idents(params: TokenStream) -> Option<Vec<Ident>> {
         }
         pos += 2;
         let mut angle_depth: usize = 0;
+        let mut prev_dash: bool = false;
         while pos < len {
+            let mut is_dash: bool = false;
             if let TokenTree::Punct(p) = &tokens[pos] {
                 let ch: char = p.as_char();
-                if ch == '<' {
+                if ch == '-' {
+                    is_dash = true;
+                } else if ch == '<' {
                     angle_depth += 1;
-                } else if ch == '>' {
+                } else if ch == '>' && !prev_dash {
                     angle_depth = angle_depth.saturating_sub(1);
                 } else if ch == COMMA_CHAR && angle_depth == 0 {
                     pos += 1;
                     break;
                 }
             }
+            prev_dash = is_dash;
             pos += 1;
         }
     }
@@ -103,7 +108,9 @@ fn try_build_fast_sync(
             TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
                 body = Some((idx, group.stream()));
             }
-            TokenTree::Group(group) if expect_params => {
+            TokenTree::Group(group)
+                if expect_params && group.delimiter() == Delimiter::Parenthesis =>
+            {
                 params_stream = Some(group.stream());
                 expect_params = false;
             }

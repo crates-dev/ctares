@@ -1083,11 +1083,41 @@ pub(crate) fn contains_byte_fast(bytes: &[u8], needle: u8) -> bool {
     }
 }
 
+/// Encodes 3-byte chunks of `input` as Base64URL directly at `dst` using the scalar pair table.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw input bytes.
+/// - `*mut u8` - Destination pointer with sufficient capacity.
+///
+/// # Returns
+///
+/// - `(&[u8], *mut u8)` - Remaining trailing bytes (`0..3`) and advanced destination pointer.
+#[inline(always)]
+unsafe fn b64url_encode_scalar_chunks(input: &[u8], mut dst: *mut u8) -> (&[u8], *mut u8) {
+    let (chunks, rem_tail): (&[[u8; 3]], &[u8]) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n: usize =
+            ((chunk[0] as usize) << 16) | ((chunk[1] as usize) << 8) | (chunk[2] as usize);
+        let p0: [u8; 2] = B64URL_PAIRS[n >> 12];
+        let p1: [u8; 2] = B64URL_PAIRS[n & 0xfff];
+        // SAFETY: Caller guarantees sufficient capacity at `dst`.
+        unsafe {
+            *dst = p0[0];
+            *dst.add(1) = p0[1];
+            *dst.add(2) = p1[0];
+            *dst.add(3) = p1[1];
+            dst = dst.add(4);
+        }
+    }
+    (rem_tail, dst)
+}
+
 /// Encodes `input` as unpadded Base64URL directly at `dst` using NEON when available.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Raw input bytes (at least 48 bytes on aarch64 for JWT JSON payloads).
+/// - `&[u8]` - Raw input bytes of any length.
 /// - `*mut u8` - Destination pointer with capacity for `JwtTlsScratch::b64url_encoded_len(input.len())` bytes.
 #[inline(always)]
 pub(crate) unsafe fn b64url_encode_raw(input: &[u8], mut dst: *mut u8) {
@@ -1095,76 +1125,75 @@ pub(crate) unsafe fn b64url_encode_raw(input: &[u8], mut dst: *mut u8) {
     let rem: &[u8] = {
         let len: usize = input.len();
         let aligned: usize = len - (len % 3);
-        let dst_base: *mut u8 = dst;
-        let src_base: *const u8 = input.as_ptr();
-        // SAFETY: Caller guarantees `input.len() >= 48`, sufficient capacity at `dst`, and NEON is baseline on aarch64.
-        unsafe {
-            let tbl_ptr: *const u8 = B64URL_ENCODE_TABLE.as_ptr();
-            let tbl: uint8x16x4_t = uint8x16x4_t(
-                vld1q_u8(tbl_ptr),
-                vld1q_u8(tbl_ptr.add(16)),
-                vld1q_u8(tbl_ptr.add(32)),
-                vld1q_u8(tbl_ptr.add(48)),
-            );
-            let mask_3f: uint8x16_t = vdupq_n_u8(0x3f);
-            let mut src_off: usize = 0;
-            while src_off + 48 <= aligned {
-                let raw: uint8x16x3_t = vld3q_u8(src_base.add(src_off));
-                let i0: uint8x16_t = vshrq_n_u8(raw.0, 2);
-                let i1: uint8x16_t = vandq_u8(vsliq_n_u8(vshrq_n_u8(raw.1, 4), raw.0, 4), mask_3f);
-                let i2: uint8x16_t = vandq_u8(vsliq_n_u8(vshrq_n_u8(raw.2, 6), raw.1, 2), mask_3f);
-                let i3: uint8x16_t = vandq_u8(raw.2, mask_3f);
-                vst4q_u8(
-                    dst,
-                    uint8x16x4_t(
-                        vqtbl4q_u8(tbl, i0),
-                        vqtbl4q_u8(tbl, i1),
-                        vqtbl4q_u8(tbl, i2),
-                        vqtbl4q_u8(tbl, i3),
-                    ),
+        if aligned >= 48 {
+            let dst_base: *mut u8 = dst;
+            let src_base: *const u8 = input.as_ptr();
+            // SAFETY: `aligned >= 48`, caller guarantees sufficient capacity at `dst`, and NEON is baseline on aarch64.
+            unsafe {
+                let tbl_ptr: *const u8 = B64URL_ENCODE_TABLE.as_ptr();
+                let tbl: uint8x16x4_t = uint8x16x4_t(
+                    vld1q_u8(tbl_ptr),
+                    vld1q_u8(tbl_ptr.add(16)),
+                    vld1q_u8(tbl_ptr.add(32)),
+                    vld1q_u8(tbl_ptr.add(48)),
                 );
-                src_off += 48;
-                dst = dst.add(64);
+                let mask_3f: uint8x16_t = vdupq_n_u8(0x3f);
+                let mut src_off: usize = 0;
+                while src_off + 48 <= aligned {
+                    let raw: uint8x16x3_t = vld3q_u8(src_base.add(src_off));
+                    let i0: uint8x16_t = vshrq_n_u8(raw.0, 2);
+                    let i1: uint8x16_t =
+                        vandq_u8(vsliq_n_u8(vshrq_n_u8(raw.1, 4), raw.0, 4), mask_3f);
+                    let i2: uint8x16_t =
+                        vandq_u8(vsliq_n_u8(vshrq_n_u8(raw.2, 6), raw.1, 2), mask_3f);
+                    let i3: uint8x16_t = vandq_u8(raw.2, mask_3f);
+                    vst4q_u8(
+                        dst,
+                        uint8x16x4_t(
+                            vqtbl4q_u8(tbl, i0),
+                            vqtbl4q_u8(tbl, i1),
+                            vqtbl4q_u8(tbl, i2),
+                            vqtbl4q_u8(tbl, i3),
+                        ),
+                    );
+                    src_off += 48;
+                    dst = dst.add(64);
+                }
+                if src_off < aligned {
+                    let tail_src: usize = aligned - 48;
+                    let tail_dst: usize = (tail_src / 3) * 4;
+                    let raw: uint8x16x3_t = vld3q_u8(src_base.add(tail_src));
+                    let i0: uint8x16_t = vshrq_n_u8(raw.0, 2);
+                    let i1: uint8x16_t =
+                        vandq_u8(vsliq_n_u8(vshrq_n_u8(raw.1, 4), raw.0, 4), mask_3f);
+                    let i2: uint8x16_t =
+                        vandq_u8(vsliq_n_u8(vshrq_n_u8(raw.2, 6), raw.1, 2), mask_3f);
+                    let i3: uint8x16_t = vandq_u8(raw.2, mask_3f);
+                    vst4q_u8(
+                        dst_base.add(tail_dst),
+                        uint8x16x4_t(
+                            vqtbl4q_u8(tbl, i0),
+                            vqtbl4q_u8(tbl, i1),
+                            vqtbl4q_u8(tbl, i2),
+                            vqtbl4q_u8(tbl, i3),
+                        ),
+                    );
+                    dst = dst_base.add((aligned / 3) * 4);
+                }
             }
-            if src_off < aligned {
-                let tail_src: usize = aligned - 48;
-                let tail_dst: usize = (tail_src / 3) * 4;
-                let raw: uint8x16x3_t = vld3q_u8(src_base.add(tail_src));
-                let i0: uint8x16_t = vshrq_n_u8(raw.0, 2);
-                let i1: uint8x16_t = vandq_u8(vsliq_n_u8(vshrq_n_u8(raw.1, 4), raw.0, 4), mask_3f);
-                let i2: uint8x16_t = vandq_u8(vsliq_n_u8(vshrq_n_u8(raw.2, 6), raw.1, 2), mask_3f);
-                let i3: uint8x16_t = vandq_u8(raw.2, mask_3f);
-                vst4q_u8(
-                    dst_base.add(tail_dst),
-                    uint8x16x4_t(
-                        vqtbl4q_u8(tbl, i0),
-                        vqtbl4q_u8(tbl, i1),
-                        vqtbl4q_u8(tbl, i2),
-                        vqtbl4q_u8(tbl, i3),
-                    ),
-                );
-                dst = dst_base.add((aligned / 3) * 4);
-            }
+            &input[aligned..]
+        } else {
+            let (rem_tail, next_dst): (&[u8], *mut u8) =
+                unsafe { b64url_encode_scalar_chunks(input, dst) };
+            dst = next_dst;
+            rem_tail
         }
-        &input[aligned..]
     };
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     let rem: &[u8] = {
-        let (chunks, rem_tail): (&[[u8; 3]], &[u8]) = input.as_chunks::<3>();
-        for chunk in chunks {
-            let n: usize =
-                ((chunk[0] as usize) << 16) | ((chunk[1] as usize) << 8) | (chunk[2] as usize);
-            let p0: [u8; 2] = B64URL_PAIRS[n >> 12];
-            let p1: [u8; 2] = B64URL_PAIRS[n & 0xfff];
-            // SAFETY: Caller guarantees sufficient capacity at `dst`.
-            unsafe {
-                *dst = p0[0];
-                *dst.add(1) = p0[1];
-                *dst.add(2) = p1[0];
-                *dst.add(3) = p1[1];
-                dst = dst.add(4);
-            }
-        }
+        let (rem_tail, next_dst): (&[u8], *mut u8) =
+            unsafe { b64url_encode_scalar_chunks(input, dst) };
+        dst = next_dst;
         rem_tail
     };
     if rem.len() == 1 {
@@ -1715,3 +1744,7 @@ pub(crate) fn extract_extra_claim_fast<'a>(
     }
     Some((sub?, iss?, exp, saw_aud, target_val))
 }
+
+#[cfg(test)]
+#[path = "../tests/b64_short/mod.rs"]
+mod tests;

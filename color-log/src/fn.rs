@@ -466,7 +466,7 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
     if let Ok(mut file) = open_append_file(&path, &path[..dir_len]) {
         let _: Result<(), Error> = Write::write_all(&mut file, out);
         if cache.len() >= MAX_CACHED_LOG_FILES {
-            let _: CachedLogFile = cache.remove(0);
+            let _: Option<CachedLogFile> = cache.pop();
         }
         let new_idx: usize = cache.len();
         cache.push(CachedLogFile {
