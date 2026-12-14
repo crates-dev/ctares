@@ -1,0 +1,12 @@
+[package]
+name = "raw-ptr-cast"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency, zero-cost raw pointer, memory address, inline pinned storage, stack buffer, and Vec spare-capacity writer conversions for high-performance Rust systems."
+keywords = ["pointer", "raw-pointer", "cast", "inline-storage", "zero-cost"]
+repository.workspace = true
+categories = ["memory-management", "rust-patterns", "no-std"]
+exclude.workspace = true

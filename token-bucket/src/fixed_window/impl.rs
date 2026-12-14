@@ -368,11 +368,81 @@ impl FixedWindowCell {
     ) -> RateLimitDecision {
         let limit: u64 = config.get_limit();
         let window_ns: u64 = config.get_window_ns();
-        if cost != 0 && cost <= limit && now_ns < window_ns {
+        if cost != 0 && cost <= limit {
             let current: u64 = atomic.load(Ordering::Relaxed);
-            return Self::check_first_window_from_snapshot(atomic, config, now_ns, cost, current);
+            if now_ns < window_ns {
+                return Self::check_first_window_from_snapshot(
+                    atomic, config, now_ns, cost, current,
+                );
+            }
+            if let Some(decision) = Self::try_direct_window(atomic, config, now_ns, cost, current) {
+                return decision;
+            }
         }
         Self::check_n_atomic_slow(atomic, *config, now_ns, cost)
+    }
+
+    /// Attempts a zero-division debit when `now_ns` falls within the currently stored direct window.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Live rate limiter state.
+    /// - `&FixedWindowConfig` - Validated limiter configuration.
+    /// - `u64` - Monotonic request timestamp in nanoseconds.
+    /// - `u64` - Positive request cost not exceeding `limit`.
+    /// - `u64` - Observed packed state word.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RateLimitDecision>` - Resolved decision on same-window hit, or `None` on rollover/conflict.
+    #[inline(always)]
+    fn try_direct_window(
+        atomic: &AtomicU64,
+        config: &FixedWindowConfig,
+        now_ns: u64,
+        cost: u64,
+        current: u64,
+    ) -> Option<RateLimitDecision> {
+        let limit: u64 = config.get_limit();
+        let count_bits: u32 = config.get_count_bits();
+        let count_mask: u64 = config.get_count_mask();
+        let window_ns: u64 = config.get_window_ns();
+        let stored_win: u64 = current >> count_bits;
+        if stored_win <= config.get_max_direct_win() {
+            let offset: u64 = now_ns.wrapping_sub(stored_win.wrapping_mul(window_ns));
+            if offset < window_ns {
+                let used: u64 = current & count_mask;
+                let max_used_before: u64 = limit - cost;
+                let rem_ns: u64 = window_ns - offset;
+                if used > max_used_before {
+                    return Some(RateLimitDecision::new(
+                        false,
+                        limit.saturating_sub(used),
+                        rem_ns,
+                        rem_ns,
+                        limit,
+                    ));
+                }
+                if atomic
+                    .compare_exchange_weak(
+                        current,
+                        current + cost,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return Some(RateLimitDecision::new(
+                        true,
+                        max_used_before - used,
+                        rem_ns,
+                        0,
+                        limit,
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// Attempts a valid first-window debit, falling back if another writer changed the count.
@@ -462,46 +532,16 @@ impl FixedWindowCell {
     ) -> RateLimitDecision {
         let config_ref: &FixedWindowConfig = &config;
         let limit: u64 = config_ref.get_limit();
+        let window_ns: u64 = config_ref.get_window_ns();
+        if cost != 0
+            && cost <= limit
+            && let Some(decision) =
+                Self::try_direct_window(atomic, config_ref, now_ns, cost, current)
+        {
+            return decision;
+        }
         let count_bits: u32 = config_ref.get_count_bits();
         let count_mask: u64 = config_ref.get_count_mask();
-        let window_ns: u64 = config_ref.get_window_ns();
-        if cost != 0 && cost <= limit {
-            let stored_win: u64 = current >> count_bits;
-            if stored_win <= config_ref.get_max_direct_win() {
-                let offset: u64 = now_ns.wrapping_sub(stored_win.wrapping_mul(window_ns));
-                if offset < window_ns {
-                    let used: u64 = current & count_mask;
-                    let max_used_before: u64 = limit - cost;
-                    let rem_ns: u64 = window_ns - offset;
-                    if used > max_used_before {
-                        return RateLimitDecision::new(
-                            false,
-                            limit.saturating_sub(used),
-                            rem_ns,
-                            rem_ns,
-                            limit,
-                        );
-                    }
-                    if atomic
-                        .compare_exchange_weak(
-                            current,
-                            current + cost,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        )
-                        .is_ok()
-                    {
-                        return RateLimitDecision::new(
-                            true,
-                            max_used_before - used,
-                            rem_ns,
-                            0,
-                            limit,
-                        );
-                    }
-                }
-            }
-        }
         let window_mask: u64 = config_ref.get_window_mask();
         let cur_win_full: u64 = config_ref.div_window(now_ns);
         let cur_win_low: u64 = cur_win_full & window_mask;

@@ -880,6 +880,17 @@ fn test_subject_expiry_and_custom_claims_paths() {
         .unwrap();
     assert_eq!(validated_custom.get_custom(), &custom_claims);
     assert_eq!(validated_custom.get_sub(), "cust_u");
+    let big_custom_claims: TestCustomClaims = TestCustomClaims {
+        tenant: "x".repeat(20_000),
+        level: 9,
+    };
+    let big_custom_tok: JwtToken = jwt_service
+        .generate_token_with_claims("big_u", big_custom_claims.clone())
+        .unwrap();
+    let validated_big: CustomExtraJwtClaims<TestCustomClaims> = jwt_service
+        .validate_token_with_claims::<TestCustomClaims, _>(big_custom_tok.get_token())
+        .unwrap();
+    assert_eq!(validated_big.get_custom(), &big_custom_claims);
     assert!(
         jwt_service
             .generate_token_with_claims("u", FailingSerializeClaims)

@@ -298,6 +298,10 @@ fn test_glob_specialized_wild_segments_and_swar_paths() {
     assert!(p_near_miss_5.is_match("x/a/y/b1suf"));
     let p_near_miss_6: GlobPattern = GlobPattern::compile("**/a*/*suf").unwrap();
     assert!(p_near_miss_6.is_match("x/a1/2suf"));
+    assert_eq!(
+        GlobPattern::compile("abc[").unwrap_err(),
+        GlobError::UnclosedClass
+    );
     let p_near_miss_7: GlobPattern = GlobPattern::compile("**/a**/?suf").unwrap();
     assert!(p_near_miss_7.is_match("x/a/y/zsuf"));
     let p_near_miss_8: GlobPattern = GlobPattern::compile("pre**/?suf").unwrap();

@@ -45,9 +45,7 @@ pub fn __println_text(color: ColorType, bg_color: ColorType, text: &str) {
     write_two_digits(&mut time_buf, 18, second);
     time_buf[20] = CLOSE_BRACKET_BYTE;
     let time_tag: &str = unsafe { from_utf8_unchecked(&time_buf) };
-    OUTPUT_SCRATCH.with(|cell: &UnsafeCell<String>| {
-        let output_buf: &mut String = unsafe { &mut *cell.get() };
-        output_buf.clear();
+    with_output_scratch(|output_buf: &mut String| {
         write_styled_segment(output_buf, time_tag, &color, &bg_color, true, false);
         let time_seg_len: usize = output_buf.len();
         output_buf.push_str(DEFAULT_BOLD_PREFIX);
@@ -62,11 +60,6 @@ pub fn __println_text(color: ColorType, bg_color: ColorType, text: &str) {
             output_buf.push_str(line);
             output_buf.push_str(SGR_RESET);
             output_buf.push(LINE_FEED);
-        }
-        write_stdout_bytes(output_buf.as_bytes());
-        if output_buf.capacity() > MAX_SCRATCH_CAPACITY {
-            output_buf.clear();
-            output_buf.shrink_to(256);
         }
     });
 }

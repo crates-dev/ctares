@@ -371,25 +371,25 @@ impl SlidingWindow {
     pub(crate) fn record_success(&self, generation: u32, now_ns: u64) {
         let tid: u64 = Self::current_thread_token();
         let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
+        let epoch: u64 = self.epoch_of(now_ns);
+        let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
+        let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
         let lane: usize = ((now_ns >> 2) as usize) & OWNER_ILP_MASK;
         let atomic: &AtomicU64 = unsafe {
             self.get_owner_successes()
-                .get_unchecked(0)
+                .get_unchecked(slot)
                 .get_unchecked(lane)
         };
         let prev: u64 = atomic.load(Ordering::Relaxed);
-        let cur_shifted_tag: u64 = (generation as u64) << 54;
-        if (owner == tid)
-            & (now_ns < self.get_bucket_ns())
-            & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX)
-        {
+        let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
+        if (owner == tid) & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX) {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
             return;
         }
-        self.record_success_general(generation, now_ns, tid, owner);
+        self.record_success_general(generation, now_ns, tid, owner, slot, cycle);
     }
 
-    /// Cold path handling multi-epoch owner updates, initial ownership claim, and concurrent writers.
+    /// Cold path handling multi-epoch owner rollovers, initial ownership claim, and concurrent writers.
     ///
     /// # Arguments
     ///
@@ -397,9 +397,19 @@ impl SlidingWindow {
     /// - `u64` - Current monotonic timestamp in nanoseconds.
     /// - `u64` - Calling thread token.
     /// - `u64` - Previously observed owner thread token.
+    /// - `usize` - Precomputed ring slot index (`0..16`).
+    /// - `u64` - Precomputed 28-bit ring wrap cycle.
     #[cold]
     #[inline(never)]
-    fn record_success_general(&self, generation: u32, now_ns: u64, tid: u64, owner: u64) {
+    fn record_success_general(
+        &self,
+        generation: u32,
+        now_ns: u64,
+        tid: u64,
+        owner: u64,
+        slot: usize,
+        cycle: u64,
+    ) {
         let actual_owner: u64 = if owner == 0 {
             let _: Result<u64, u64> =
                 self.get_owner_tid()
@@ -408,9 +418,6 @@ impl SlidingWindow {
         } else {
             owner
         };
-        let epoch: u64 = self.epoch_of(now_ns);
-        let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
-        let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
         if actual_owner == tid {
             let lane: usize = ((now_ns >> 2) as usize) & OWNER_ILP_MASK;
             Self::increment_owner_counter(

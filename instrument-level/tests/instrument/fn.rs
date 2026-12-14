@@ -47,6 +47,19 @@ fn debug_fast(mut x: Result<&i32, i32>, _: u8) -> (i32, u8) {
     (x.unwrap_or(&val).to_owned(), 1)
 }
 
+#[instrument_debug]
+fn traced_fn_ptr_param(cb: Result<fn(i32) -> i32, i32>, delta: i32) -> i32 {
+    cb.map(|f: fn(i32) -> i32| f(delta)).unwrap_or(delta)
+}
+
+#[instrument_trace]
+fn traced_bracket_generic<#[cfg(not(target_os = "none"))] T>(x: T) -> usize
+where
+    T: AsRef<[u8]> + Debug,
+{
+    x.as_ref().len()
+}
+
 #[instrument_info]
 fn info_fast_pattern((a, b): (i32, i32)) -> i32 {
     a + b
@@ -85,6 +98,8 @@ fn test_all_instrument_levels() {
     let len: usize = error_skip_all("hello");
     assert_eq!(len, 5);
     assert_eq!(debug_fast(Ok(&9), 1), (9, 1));
+    assert_eq!(traced_fn_ptr_param(Ok(|v: i32| v + 1), 4), 5);
+    assert_eq!(traced_bracket_generic("abcd"), 4);
     assert_eq!(info_fast_pattern((2, 3)), 5);
     assert_eq!(error_fast_val(4), 12);
     assert_eq!(SampleReceiver(7).warn_self(1), 8);

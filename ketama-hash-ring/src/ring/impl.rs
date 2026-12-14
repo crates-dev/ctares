@@ -197,8 +197,45 @@ impl<N> ConsistentHashRing<N> {
         let pos: usize = node_meta.iter().position(|m: &RingNodeMeta| m.id == id)?;
         let _: RingNodeMeta = node_meta.swap_remove(pos);
         let removed: N = values.swap_remove(pos);
-        self.rebuild_ring();
+        let moved_from: u32 = node_meta.len() as u32;
+        self.compact_after_swap_remove(pos as u32, moved_from);
         Some(removed)
+    }
+
+    /// Compacts sorted ring arrays in-place after `swap_remove(removed_idx)` without rehashing or resorting.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Removed node index that now holds the formerly last node (if `removed_idx < moved_from`).
+    /// - `u32` - Former index of the last node prior to `swap_remove`.
+    fn compact_after_swap_remove(&mut self, removed_idx: u32, moved_from: u32) {
+        let Self {
+            ring_hashes,
+            ring_nodes,
+            ..
+        } = self;
+        let old_len: usize = ring_hashes.len();
+        let mut write: usize = 0;
+        let mut read: usize = 0;
+        while read < old_len {
+            let node: u32 = unsafe { *ring_nodes.get_unchecked(read) };
+            if node != removed_idx {
+                let remapped: u32 = if node == moved_from {
+                    removed_idx
+                } else {
+                    node
+                };
+                unsafe {
+                    *ring_hashes.get_unchecked_mut(write) = *ring_hashes.get_unchecked(read);
+                    *ring_nodes.get_unchecked_mut(write) = remapped;
+                }
+                write += 1;
+            }
+            read += 1;
+        }
+        ring_hashes.truncate(write);
+        ring_nodes.truncate(write);
+        self.rebuild_radix_index();
     }
 
     /// Resolves the primary physical node responsible for `key`.

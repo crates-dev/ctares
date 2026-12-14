@@ -36,16 +36,9 @@ impl<'a> Task<'a> {
     ///
     /// - `&mut Self` - The task instance after execution.
     pub fn run_all(&mut self) -> &mut Self {
-        OUTPUT_SCRATCH.with(|cell: &UnsafeCell<String>| {
-            let output_str: &mut String = unsafe { &mut *cell.get() };
-            output_str.clear();
+        with_output_scratch(|output_str: &mut String| {
             for text in self.get_text_list().iter() {
                 text.write_display_str(output_str);
-            }
-            write_stdout_bytes(output_str.as_bytes());
-            if output_str.capacity() > MAX_SCRATCH_CAPACITY {
-                output_str.clear();
-                output_str.shrink_to(256);
             }
         });
         self.get_mut_text_list().clear();

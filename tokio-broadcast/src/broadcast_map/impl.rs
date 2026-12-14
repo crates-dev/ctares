@@ -75,11 +75,7 @@ where
     /// - `Self` - Empty table with pre-allocated `ctrl` and `slots`.
     fn with_capacity(cap: usize) -> Self {
         let mut slots: Vec<Option<BroadcastSlot<T>>> = Vec::with_capacity(cap);
-        let mut idx: usize = 0;
-        while idx < cap {
-            slots.push(None);
-            idx += 1;
-        }
+        slots.resize_with(cap, || None);
         Self {
             ctrl: vec![SLOT_EMPTY; cap],
             slots,
@@ -190,11 +186,7 @@ where
         } = self;
         let mut new_ctrl: Vec<u8> = vec![SLOT_EMPTY; new_cap];
         let mut new_slots: Vec<Option<BroadcastSlot<T>>> = Vec::with_capacity(new_cap);
-        let mut init_idx: usize = 0;
-        while init_idx < new_cap {
-            new_slots.push(None);
-            init_idx += 1;
-        }
+        new_slots.resize_with(new_cap, || None);
         let old_slots: Vec<Option<BroadcastSlot<T>>> = mem::replace(slots, new_slots);
         for slot in old_slots.into_iter().flatten() {
             Self::place_unique(&mut new_ctrl, slots, slot);
@@ -412,7 +404,11 @@ where
     #[inline]
     pub(super) fn remove_by_hash(&mut self, hash: u64, key: &str) -> Option<Broadcast<T>> {
         if let Self::Many(table) = self {
-            return table.remove_by_hash(hash, key);
+            let removed: Option<Broadcast<T>> = table.remove_by_hash(hash, key);
+            if table.len == 0 {
+                *self = Self::Empty;
+            }
+            return removed;
         }
         if let Self::One(slot) = mem::replace(self, Self::Empty) {
             if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key.as_bytes()) {

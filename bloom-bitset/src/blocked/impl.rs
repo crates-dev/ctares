@@ -14,7 +14,11 @@ impl BlockedBloomFilter {
     /// - `Self` - Sized cache-line-blocked Bloom filter.
     pub fn with_rate(expected_items: usize, false_positive_rate: f64) -> Self {
         let items: f64 = (expected_items.max(1)) as f64;
-        let fpr: f64 = false_positive_rate.clamp(1e-9, 0.5);
+        let fpr: f64 = if false_positive_rate.is_nan() {
+            0.01
+        } else {
+            false_positive_rate.clamp(1e-9, 0.5)
+        };
         let ln2_sq: f64 = LN_2 * LN_2;
         let bits: f64 = (-items * fpr.ln() / ln2_sq).ceil();
         let block_count: usize =

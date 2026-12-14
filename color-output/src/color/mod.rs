@@ -11,7 +11,7 @@ pub use {r#enum::*, r#fn::*, r#struct::*, r#trait::*};
 pub(crate) use {
     r#const::*,
     r#fn::{
-        write_stdout_bytes, write_styled_segment, write_styled_segment_owned, write_u8_to_bytes,
+        with_output_scratch, write_styled_segment, write_styled_segment_owned, write_u8_to_bytes,
     },
     r#static::*,
 };

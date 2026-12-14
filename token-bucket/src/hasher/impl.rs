@@ -276,7 +276,11 @@ impl Hasher for FastHasher {
     /// - `u8` - Byte value to hash.
     #[inline(always)]
     fn write_u8(&mut self, value: u8) {
-        self.set_state(self.get_state() ^ ((value as u64) << 56));
+        self.set_state(
+            self.get_state()
+                .wrapping_add((value as u64).wrapping_mul(MIX_PRIME_A))
+                .rotate_left(MIX_ROTATE_BITS),
+        );
     }
 
     /// Mixes a `u16` directly into the hash state.

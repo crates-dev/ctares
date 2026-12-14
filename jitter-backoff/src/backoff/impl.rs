@@ -181,10 +181,12 @@ impl RetryPolicy {
     /// - `RetrySchedule` - Active retry schedule.
     #[inline(always)]
     pub fn start(&self) -> RetrySchedule {
-        let seed: u64 = SystemTime::now()
+        let now_nanos: u64 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
+        let stack_addr: u64 = (&now_nanos as *const u64) as usize as u64;
+        let seed: u64 = splitmix_rand(now_nanos ^ stack_addr.rotate_left(17));
         self.start_with_seed(seed)
     }
 

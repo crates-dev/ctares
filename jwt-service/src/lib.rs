@@ -50,7 +50,7 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     hint::black_box,
-    mem::MaybeUninit,
+    mem::{MaybeUninit, take},
     ptr::{copy_nonoverlapping, read_unaligned, write_unaligned},
     slice,
     str::{from_utf8, from_utf8_unchecked},

@@ -1,3 +1,5 @@
+use super::*;
+
 /// Tests whether an odd integer `n >= 3` is prime.
 ///
 /// # Arguments
@@ -34,7 +36,7 @@ pub(crate) fn is_prime(n: usize) -> bool {
 ///
 /// - `usize` - Prime lookup table size `>= min_size.max(3)`.
 pub(crate) fn next_prime(min_size: usize) -> usize {
-    let mut candidate: usize = min_size.max(3);
+    let mut candidate: usize = min_size.clamp(3, MAX_MAGLEV_TABLE_SIZE);
     if candidate.is_multiple_of(2) {
         candidate += 1;
     }

@@ -75,15 +75,20 @@ async fn expand_pattern(
         let full_parent: PathBuf = base_path.join(parent);
         if full_parent.is_dir() {
             let mut entries: ReadDir = read_dir(&full_parent).await?;
+            let mut dir_paths: Vec<PathBuf> = Vec::new();
             while let Some(entry) = entries.next_entry().await? {
                 let path: PathBuf = entry.path();
                 if path.is_dir() {
-                    let cargo_toml: PathBuf = path.join(CARGO_TOML);
-                    if cargo_toml.exists() {
-                        let package: Package =
-                            read_package_manifest(&cargo_toml, workspace_version).await?;
-                        packages.push(package);
-                    }
+                    dir_paths.push(path);
+                }
+            }
+            dir_paths.sort();
+            for path in dir_paths {
+                let cargo_toml: PathBuf = path.join(CARGO_TOML);
+                if cargo_toml.exists() {
+                    let package: Package =
+                        read_package_manifest(&cargo_toml, workspace_version).await?;
+                    packages.push(package);
                 }
             }
         }
@@ -508,7 +513,7 @@ async fn publish_package_with_retry(package: &Package, max_retries: u32) -> Publ
                 attempt += 1;
                 last_error = stderr;
                 if attempt <= max_retries {
-                    sleep(Duration::from_secs(2_u64.pow(attempt))).await;
+                    sleep(Duration::from_secs(2_u64.saturating_pow(attempt))).await;
                     continue;
                 }
                 break;

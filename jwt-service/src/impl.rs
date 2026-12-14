@@ -978,28 +978,20 @@ impl JwtTlsScratch {
         self.encode_standard_hs256_slow(sub, iss, exp, now, key)
     }
 
-    /// Encodes arbitrary serializable claims into `json_buf` and signs with HS256.
+    /// Restores a temporarily detached scratch `Vec<u8>` buffer back into `slot`,
+    /// shrinking oversized buffers to avoid retaining unbounded thread-local memory.
     ///
     /// # Arguments
     ///
-    /// - `&T` - Borrowed claims struct implementing `Serialize`.
-    /// - `&EncodingKey` - HMAC encoding key.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<String, String>` - Encoded JWT string.
-    pub(crate) fn encode_serializable_hs256<T>(
-        &mut self,
-        claims: &T,
-        key: &EncodingKey,
-    ) -> Result<String, String>
-    where
-        T: Serialize,
-    {
-        let buf: &mut Vec<u8> = self.get_mut_json_buf();
-        buf.clear();
-        serde_json::to_writer(buf, claims).map_err(|error: serde_json::Error| error.to_string())?;
-        Ok(self.finalize_hs256_token(key))
+    /// - `&mut Vec<u8>` - Destination scratch slot.
+    /// - `Vec<u8>` - Buffer returned after user-code serialization/deserialization.
+    #[inline(always)]
+    fn restore_scratch_buf(slot: &mut Vec<u8>, mut buf: Vec<u8>) {
+        if buf.capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
+            buf.clear();
+            buf.shrink_to(INITIAL_SCRATCH_CAPACITY);
+        }
+        *slot = buf;
     }
 
     /// Encodes `BorrowedExtraClaims` into `json_buf` and signs with HS256.
@@ -1906,24 +1898,41 @@ impl JwtService {
         let expiration_seconds: u64 = self.get_config().get_expiration_seconds();
         let iss_str: &str = self.get_config().get_issuer().as_str();
         let key: &EncodingKey = self.get_encoding_key();
-        let token: String = JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
-            // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
-            let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-            let now: usize = scratch.cached_unix_sec() as usize;
-            let borrowed: BorrowedCustomClaims<'_, U> = BorrowedCustomClaims {
-                custom: claims,
-                sub: sub_str,
-                iss: iss_str,
-                exp: now + expiration_seconds as usize,
-                iat: now,
-            };
-            if key.family() == AlgorithmFamily::Hmac {
-                scratch.encode_serializable_hs256(&borrowed, key)
-            } else {
-                encode(&Header::new(Algorithm::HS256), &borrowed, key)
-                    .map_err(|error: errors::Error| error.to_string())
-            }
-        })?;
+        let (now, mut json_buf): (usize, Vec<u8>) =
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: Borrow ends before calling user `Serialize` to prevent re-entrant aliasing.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let ts: usize = scratch.cached_unix_sec() as usize;
+                let buf: Vec<u8> = if key.family() == AlgorithmFamily::Hmac {
+                    take(scratch.get_mut_json_buf())
+                } else {
+                    Vec::new()
+                };
+                (ts, buf)
+            });
+        let borrowed: BorrowedCustomClaims<'_, U> = BorrowedCustomClaims {
+            custom: claims,
+            sub: sub_str,
+            iss: iss_str,
+            exp: now.saturating_add(expiration_seconds as usize),
+            iat: now,
+        };
+        let token: String = if key.family() == AlgorithmFamily::Hmac {
+            json_buf.clear();
+            let serialized: Result<(), String> = serde_json::to_writer(&mut json_buf, &borrowed)
+                .map_err(|error: serde_json::Error| error.to_string());
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: Re-borrowing after user `Serialize` completed; no user code runs here.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let out: Result<String, String> =
+                    serialized.map(|()| scratch.finalize_hs256_slice(&json_buf, key));
+                JwtTlsScratch::restore_scratch_buf(scratch.get_mut_json_buf(), json_buf);
+                out
+            })?
+        } else {
+            encode(&Header::new(Algorithm::HS256), &borrowed, key)
+                .map_err(|error: errors::Error| error.to_string())?
+        };
         Ok(JwtToken {
             token,
             token_type: clone_short_str(BEARER),
@@ -2003,23 +2012,26 @@ impl JwtService {
     {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
-        let fast_result: Option<Result<CustomExtraJwtClaims<U>, JwtValidationError>> =
+        let prepared: Result<Option<(u64, Vec<u8>)>, JwtValidationError> =
             JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
-                // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
+                // SAFETY: Borrow ends before calling user `Deserialize` to prevent re-entrant aliasing.
                 let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                let now: u64 =
-                    match Self::prepare_custom_claims_fast(scratch, token_str, key, validation) {
-                        Ok(Some(ts)) => ts,
-                        Ok(None) => return None,
-                        Err(err) => return Some(Err(err)),
-                    };
-                let parsed: CustomExtraJwtClaims<U> =
-                    match serde_json::from_slice(scratch.get_payload_buf().as_slice()) {
-                        Ok(claims) => claims,
-                        Err(_) => return None,
-                    };
-                scratch.trim_payload_buf();
-                match JwtTlsScratch::validate_standard_claims(
+                match Self::prepare_custom_claims_fast(scratch, token_str, key, validation) {
+                    Ok(Some(ts)) => Ok(Some((ts, take(scratch.get_mut_payload_buf())))),
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            });
+        if let Some((now, payload_buf)) = prepared? {
+            let parsed_res: Result<CustomExtraJwtClaims<U>, serde_json::Error> =
+                serde_json::from_slice(payload_buf.as_slice());
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: Re-borrowing after user `Deserialize` completed; no user code runs here.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                JwtTlsScratch::restore_scratch_buf(scratch.get_mut_payload_buf(), payload_buf);
+            });
+            if let Ok(parsed) = parsed_res {
+                return match JwtTlsScratch::validate_standard_claims(
                     validation,
                     now,
                     parsed.get_exp(),
@@ -2027,12 +2039,10 @@ impl JwtService {
                     parsed.get_sub().as_str(),
                     parsed.get_iss().as_str(),
                 ) {
-                    Ok(()) => Some(Ok(parsed)),
-                    Err(err) => Some(Err(err)),
-                }
-            });
-        if let Some(outcome) = fast_result {
-            return outcome;
+                    Ok(()) => Ok(parsed),
+                    Err(err) => Err(err),
+                };
+            }
         }
         let token_data: TokenData<CustomExtraJwtClaims<U>> =
             decode::<CustomExtraJwtClaims<U>>(token_str, key, validation)?;

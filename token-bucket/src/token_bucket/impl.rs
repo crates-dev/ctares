@@ -491,11 +491,7 @@ impl TokenBucketCell {
         cost: u64,
     ) -> RateLimitDecision {
         let capacity: u64 = config.get_capacity();
-        if config.get_step_ns() == 1
-            && config.get_step_tokens() == 1
-            && cost != 0
-            && cost <= capacity
-        {
+        if config.get_step_tokens() == 1 && cost != 0 && cost <= capacity {
             let current: u64 = atomic.load(Ordering::Relaxed);
             return Self::check_unit_step_from_snapshot(atomic, config, now_ns, cost, current);
         }
@@ -526,7 +522,14 @@ impl TokenBucketCell {
         let capacity: u64 = config.get_capacity();
         let token_bits: u32 = config.get_token_bits();
         let token_mask: u64 = config.get_token_mask();
-        let cur_step_shifted: u64 = now_ns << token_bits;
+        let step_ns: u64 = config.get_step_ns();
+        let (cur_step_full, base_rem_ns): (u64, u64) = if step_ns == 1 {
+            (now_ns, 1)
+        } else {
+            let q: u64 = config.div_step_ns(now_ns);
+            (q, step_ns - (now_ns - q.wrapping_mul(step_ns)))
+        };
+        let cur_step_shifted: u64 = cur_step_full << token_bits;
         let full_remaining: u64 = capacity - cost;
         let full_next: u64 = cur_step_shifted | full_remaining;
         let step_delta: i64 = cur_step_shifted.wrapping_sub(current & !token_mask) as i64;
@@ -551,14 +554,22 @@ impl TokenBucketCell {
                     )
                     .is_ok()
                 {
-                    return RateLimitDecision::new(
-                        true,
-                        remaining,
-                        capacity - remaining,
-                        0,
-                        capacity,
-                    );
+                    let reset_after_ns: u64 = base_rem_ns
+                        .saturating_add((capacity - remaining - 1).saturating_mul(step_ns));
+                    return RateLimitDecision::new(true, remaining, reset_after_ns, 0, capacity);
                 }
+            } else {
+                let reset_after_ns: u64 = base_rem_ns
+                    .saturating_add((capacity - partial_avail - 1).saturating_mul(step_ns));
+                let retry_after_ns: u64 =
+                    base_rem_ns.saturating_add((cost - partial_avail - 1).saturating_mul(step_ns));
+                return RateLimitDecision::new(
+                    false,
+                    partial_avail,
+                    reset_after_ns,
+                    retry_after_ns,
+                    capacity,
+                );
             }
         }
         Self::check_n_atomic_slow(atomic, *config, now_ns, cost)
