@@ -1,3 +1,4 @@
+mod coverage_gaps;
 mod currency;
 mod error;
 mod form;

@@ -1,5 +1,5 @@
 [workspace.package]
-version = "11.4.1"
+version = "11.4.2"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
@@ -60,11 +60,11 @@ members = [
 ]
 
 [workspace.dependencies]
-system-time = { path = "system-time", version = "11.4.1" }
-color-output = { path = "color-output", version = "11.4.1" }
-lombok-macros = { path = "lombok-macros", version = "11.4.1" }
-stripe-pay-core = { path = "stripe-pay-core", version = "11.4.1" }
-recoverable-spawn = { path = "recoverable-spawn", version = "11.4.1" }
+system-time = { path = "system-time", version = "11.4.2" }
+color-output = { path = "color-output", version = "11.4.2" }
+lombok-macros = { path = "lombok-macros", version = "11.4.2" }
+stripe-pay-core = { path = "stripe-pay-core", version = "11.4.2" }
+recoverable-spawn = { path = "recoverable-spawn", version = "11.4.2" }
 
 syn = "3.0.9"
 log = "0.4.34"
@@ -88,25 +88,52 @@ jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
 tidy = { version = "2.1.0", default-features = false, features = ["js"] }
 
 [profile.dev]
-incremental = false
-opt-level = 3
-lto = true
-panic = "unwind"
+lto = false
 debug = false
+opt-level = 0
+panic = "unwind"
 codegen-units = 1
 strip = "debuginfo"
+incremental = false
+debug-assertions = true
 
 [profile.release]
-incremental = false
-opt-level = 3
 lto = true
-panic = "unwind"
 debug = false
+opt-level = 3
+panic = "unwind"
 codegen-units = 1
 strip = "debuginfo"
+incremental = false
+debug-assertions = false
+
+[profile.coverage]
+lto = false
+debug = false
+opt-level = 0
+strip = "none"
+panic = "unwind"
+inherits = "dev"
+incremental = false
+codegen-units = 16
+debug-assertions = false
 
 [profile.test]
+lto = false
+debug = false
+opt-level = 0
+panic = "unwind"
+codegen-units = 1
+strip = "debuginfo"
 incremental = false
+debug-assertions = false
 
 [profile.bench]
+lto = true
+debug = false
+opt-level = 3
+panic = "unwind"
+codegen-units = 1
+strip = "debuginfo"
 incremental = false
+debug-assertions = false
