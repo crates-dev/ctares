@@ -116,7 +116,7 @@ panic = "unwind"
 inherits = "dev"
 incremental = false
 codegen-units = 16
-debug-assertions = false
+debug-assertions = true
 
 [profile.test]
 lto = false
