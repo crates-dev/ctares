@@ -17,6 +17,24 @@ fn stack_buf_push_extend_slice_and_drop() {
     assert_eq!(bytes.try_push(b'z'), Err(b'z'));
     bytes.clear();
     assert!(bytes.is_empty());
+    let uninit_all: &mut [MaybeUninit<u8>] = bytes.as_uninit_slice_mut();
+    uninit_all[0].write(b'x');
+    uninit_all[1].write(b'y');
+    unsafe {
+        bytes.set_len(2);
+    }
+    assert_eq!(bytes.as_slice(), b"xy");
+    let spare: &mut [MaybeUninit<u8>] = bytes.spare_capacity_mut();
+    assert_eq!(spare.len(), 6);
+    spare[0].write(b'z');
+    unsafe {
+        bytes.set_len(3);
+    }
+    assert_eq!(bytes.as_slice(), b"xyz");
+    bytes.truncate(10);
+    assert_eq!(bytes.len(), 3);
+    bytes.truncate(1);
+    assert_eq!(bytes.as_slice(), b"x");
     let drops: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
     struct DropToken(Arc<AtomicUsize>);
     impl Drop for DropToken {
@@ -25,11 +43,14 @@ fn stack_buf_push_extend_slice_and_drop() {
         }
     }
     {
-        let mut tokens: StackBuf<DropToken, 2> = StackBuf::new();
+        let mut tokens: StackBuf<DropToken, 3> = StackBuf::new();
+        assert!(tokens.try_push(DropToken(Arc::clone(&drops))).is_ok());
         assert!(tokens.try_push(DropToken(Arc::clone(&drops))).is_ok());
         assert!(tokens.try_push(DropToken(Arc::clone(&drops))).is_ok());
         assert!(tokens.try_push(DropToken(Arc::clone(&drops))).is_err());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+        tokens.truncate(1);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
-    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    assert_eq!(drops.load(Ordering::SeqCst), 4);
 }

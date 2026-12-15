@@ -117,6 +117,66 @@ impl<T, const N: usize> StackBuf<T, N> {
         unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<T>(), *len) }
     }
 
+    /// Returns the entire underlying uninitialized backing array as a mutable slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut [MaybeUninit<T>]` - Full backing storage slice of length `N`.
+    #[inline(always)]
+    pub fn as_uninit_slice_mut(&mut self) -> &mut [MaybeUninit<T>] {
+        let Self { buf, .. } = self;
+        buf.as_mut_slice()
+    }
+
+    /// Returns the remaining uninitialized tail slice starting at `self.len()`.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut [MaybeUninit<T>]` - Uninitialized spare capacity slice.
+    #[inline(always)]
+    pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
+        let Self { buf, len } = self;
+        &mut buf[*len..]
+    }
+
+    /// Sets the active initialized element count directly after manual writes.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - New initialized length (`<= N`).
+    ///
+    /// # Safety
+    ///
+    /// - `new_len <= N` and all elements in `0..new_len` must be initialized.
+    #[inline(always)]
+    pub unsafe fn set_len(&mut self, new_len: usize) {
+        debug_assert!(new_len <= N);
+        let Self { len, .. } = self;
+        *len = new_len;
+    }
+
+    /// Truncates the buffer to `new_len`, dropping any excess initialized elements.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Desired maximum length.
+    #[inline(always)]
+    pub fn truncate(&mut self, new_len: usize) {
+        let Self { buf, len } = self;
+        if new_len >= *len {
+            return;
+        }
+        let drop_count: usize = *len - new_len;
+        *len = new_len;
+        let ptr: *mut [T] = ptr::slice_from_raw_parts_mut(
+            unsafe { buf.as_mut_ptr().cast::<T>().add(new_len) },
+            drop_count,
+        );
+        unsafe {
+            ptr::drop_in_place(ptr);
+        }
+    }
+
     /// Drops all initialized elements and resets length to zero.
     #[inline(always)]
     pub fn clear(&mut self) {

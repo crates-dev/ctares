@@ -10,7 +10,7 @@ use std::{
     ffi::c_void,
     future::Future,
     hash::{Hash, Hasher},
-    mem,
+    mem::{self, MaybeUninit},
     pin::Pin,
     sync::{
         Arc,

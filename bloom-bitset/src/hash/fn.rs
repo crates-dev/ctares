@@ -42,7 +42,7 @@ pub(crate) fn mix64(x: u64) -> u64 {
 /// - `u64` - Little-endian 64-bit word.
 #[inline(always)]
 fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
-    unsafe { bytes.as_ptr().add(off).cast::<u64>().read_unaligned() }.to_le()
+    u64::from_le(unsafe { bytes.as_ptr().add(off).cast::<u64>().read_unaligned() })
 }
 
 /// Reads an unaligned 32-bit little-endian integer at byte offset `off`, zero-extended to `u64`.
@@ -57,7 +57,9 @@ fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
 /// - `u64` - Zero-extended 32-bit little-endian word.
 #[inline(always)]
 fn read_u32_le(bytes: &[u8], off: usize) -> u64 {
-    u64::from(unsafe { bytes.as_ptr().add(off).cast::<u32>().read_unaligned() }.to_le())
+    u64::from(u32::from_le(unsafe {
+        bytes.as_ptr().add(off).cast::<u32>().read_unaligned()
+    }))
 }
 
 /// Extracts two 64-bit mixing lanes `(a, b)` from an arbitrary byte slice.
