@@ -153,11 +153,19 @@ fn sign_raw_hs256_payload(payload_json: &str, secret: &[u8]) -> String {
     let signing_input: String = format!("{header_b64}.{payload_b64}");
     let sig_b64: String = sign(
         signing_input.as_bytes(),
-        &EncodingKey::from_secret(secret),
+        &EncodingKey::from_secret(secret).unwrap(),
         Algorithm::HS256,
     )
     .unwrap();
     format!("{signing_input}.{sig_b64}")
+}
+
+#[test]
+fn test_empty_secret_fallback_keys_reject_hs256_operations() {
+    let empty_cfg: JwtConfig = JwtConfig::new(String::new(), 3600, "test_issuer".to_string());
+    let empty_svc: JwtService = JwtService::from(empty_cfg);
+    assert!(empty_svc.generate_token("user_sub").is_err());
+    assert!(empty_svc.validate_token("a.b.c").is_err());
 }
 
 #[test]
@@ -221,7 +229,7 @@ fn sign_raw_hs256_b64(payload_b64: &str, secret: &[u8]) -> String {
     let signing_input: String = format!("{header_b64}.{payload_b64}");
     let sig_b64: String = sign(
         signing_input.as_bytes(),
-        &EncodingKey::from_secret(secret),
+        &EncodingKey::from_secret(secret).unwrap(),
         Algorithm::HS256,
     )
     .unwrap();
@@ -239,7 +247,7 @@ fn sign_custom_header_hs256(payload_json: &str, secret: &[u8]) -> String {
     let signing_input: String = format!("{header_b64}.{payload_b64}");
     let sig_b64: String = sign(
         signing_input.as_bytes(),
-        &EncodingKey::from_secret(secret),
+        &EncodingKey::from_secret(secret).unwrap(),
         Algorithm::HS256,
     )
     .unwrap();
@@ -411,8 +419,7 @@ fn test_payload_and_key_length_sweeps_for_simd_and_sha256_boundaries() {
     );
     assert!(!jwt_service.is_token_expired(tok_huge.get_token()).unwrap());
     let key_variants: Vec<String> = vec![
-        String::new(),
-        String::new(),
+        "a".to_string(),
         "a".to_string(),
         "b".to_string(),
         "abc".to_string(),
@@ -445,7 +452,7 @@ fn test_validation_matrix_and_key_fallbacks() {
     let rsa_enc_svc: JwtService = JwtService::new(
         cfg.clone(),
         EncodingKey::from_rsa_der(&[]),
-        DecodingKey::from_secret(b"test_secret_key"),
+        DecodingKey::from_secret(b"test_secret_key").unwrap(),
         Validation::new(Algorithm::HS256),
     );
     assert!(rsa_enc_svc.generate_token("u").is_err());
@@ -463,14 +470,14 @@ fn test_validation_matrix_and_key_fallbacks() {
     let valid_tok: JwtToken = base_svc.generate_token("user_sub").unwrap();
     let rsa_n_e_svc: JwtService = JwtService::new(
         cfg.clone(),
-        EncodingKey::from_secret(b"test_secret_key"),
+        EncodingKey::from_secret(b"test_secret_key").unwrap(),
         DecodingKey::from_rsa_components("AQAB", "AQAB").unwrap(),
         Validation::new(Algorithm::HS256),
     );
     assert!(rsa_n_e_svc.validate_token(valid_tok.get_token()).is_err());
     let rsa_der_dec_svc: JwtService = JwtService::new(
         cfg.clone(),
-        EncodingKey::from_secret(b"test_secret_key"),
+        EncodingKey::from_secret(b"test_secret_key").unwrap(),
         DecodingKey::from_rsa_der(&[0u8; 4]),
         Validation::new(Algorithm::HS256),
     );

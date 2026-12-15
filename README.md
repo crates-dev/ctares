@@ -27,7 +27,7 @@ flowchart TB
     CLI["Toolchain & Unified Formatter\ncrate-cli"]
     Macros["Macro Suite\nlombok-macros · instrument-level · clonelicious · future-fn · std-macro-extensions"]
     Runtime["Async, Resilience, Logging & Time\ntokio-broadcast · recoverable-spawn · recoverable-thread-pool · atomic-circuit-breaker · token-bucket · jitter-backoff · utc-cron-expr · color-log · color-output · system-time"]
-    Data["Codecs, IDs, Matching, Config, Auth & Payments\nbin-encode-decode · chunkify · compare_version · chinese-identification-card · atomic-snowflake · wildcard-glob · ketama-hash-ring · bloom-bitset · dotenv-typed · hmac-sha256-sign · jwt-service · stripe-pay-*"]
+    Data["Codecs, IDs, Matching, Config, Pointers, Auth & Payments\nbin-encode-decode · chunkify · compare_version · chinese-identification-card · atomic-snowflake · wildcard-glob · ketama-hash-ring · bloom-bitset · dotenv-typed · raw-ptr-cast · hmac-sha256-sign · jwt-service · stripe-pay-*"]
     Net["Networking & Transport\ncidr-radix · tcplane · tcp-request · udp · udp-request"]
 
     CLI --> Runtime
@@ -49,21 +49,10 @@ cargo install crate-cli
 crate fmt --check
 ```
 
-Or add any library crate to your project:
+Or add any library crate to your project (see each sub-package `README.md` in [Workspace Architecture](#workspace-architecture) for usage examples):
 
 ```sh
 cargo add lombok-macros atomic-circuit-breaker hmac-sha256-sign
-```
-
-```rust
-use atomic_circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
-
-fn main() {
-    let breaker = CircuitBreaker::new(CircuitBreakerConfig::new()).unwrap();
-    if breaker.allow() {
-        breaker.record_success();
-    }
-}
 ```
 
 Verify the full workspace locally:

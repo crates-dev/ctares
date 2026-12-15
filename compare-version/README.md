@@ -31,12 +31,11 @@ cargo add compare_version
 ## Usage
 
 ```rust
-use std::cmp::Ordering;
-use compare_version::CompareVersion;
+use compare_version::{CompareVersion, VersionLevel};
 
 let ord = CompareVersion::compare_version("1.2.3-alpha.1", "1.2.3-beta.2").unwrap();
 let ok = CompareVersion::matches_version_range("1.4.0", "^1.2.0").unwrap();
-assert_eq!(ord, Ordering::Less);
+assert_eq!(ord, VersionLevel::Less);
 assert!(ok);
 ```
 

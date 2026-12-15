@@ -39,7 +39,10 @@ ring.add_node("node-b", "10.0.0.2");
 let replicas = ring.get_replicas(b"user:42", 2);
 assert_eq!(replicas.len(), 2);
 
-let maglev = MaglevHash::with_table_size(vec![("node-a", 1usize), ("node-b", 2)], 65537);
+let maglev = MaglevHash::with_table_size(
+    vec![("node-a".to_string(), 1usize), ("node-b".to_string(), 2)],
+    65537,
+);
 assert!(maglev.get(b"user:42").is_some());
 assert!(jump_consistent_hash(42, 8) < 8);
 ```

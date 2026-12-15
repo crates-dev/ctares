@@ -35,7 +35,7 @@ use stripe_pay_client::ElementConfig;
 
 let config = ElementConfig::new("pi_3abc_secret_xyz".to_string())
     .with_locale("en-US".to_string());
-let options_json = config.build_options();
+let options_json = config.build_options().unwrap();
 assert!(options_json.contains("pi_3abc_secret_xyz"));
 ```
 
