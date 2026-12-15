@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://devhub.vip/pages/docs/img/logo.png" alt="hmac-sha256-sign logo" height="120">
+<img src="https://devhub.vip/pages/docs/img/crates.png" alt="hmac-sha256-sign logo" height="120">
 
 # hmac-sha256-sign
 

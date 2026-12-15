@@ -17,4 +17,31 @@ fn cast_helpers_roundtrip() {
         let read_back: u64 = read_unaligned_at::<u64>(raw.as_ptr(), 3);
         assert_eq!(read_back, 0xAABB_CCDD_EEFF_0011);
     }
+    let le_bytes: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    unsafe {
+        assert_eq!(
+            read_le_u32_unaligned(le_bytes.as_ptr(), 1),
+            u32::from_le_bytes([2, 3, 4, 5])
+        );
+        assert_eq!(
+            read_le_u64_unaligned(le_bytes.as_ptr(), 2),
+            u64::from_le_bytes([3, 4, 5, 6, 7, 8, 9, 10])
+        );
+    }
+    assert_eq!(ptr_byte_offset(le_bytes.as_ptr(), &le_bytes[5]), 5);
+    let mut uninit_arr: [MaybeUninit<u16>; 4] = [const { MaybeUninit::uninit() }; 4];
+    uninit_arr[0].write(10);
+    uninit_arr[1].write(20);
+    unsafe {
+        assert_eq!(uninit_slice_assume_init(&uninit_arr, 2), &[10, 20]);
+        let mut_view: &mut [u16] = uninit_slice_assume_init_mut(&mut uninit_arr, 2);
+        mut_view[1] = 30;
+        assert_eq!(uninit_slice_assume_init(&uninit_arr, 2), &[10, 30]);
+    }
+    let mut init_bytes: [u8; 4] = [1, 2, 3, 4];
+    unsafe {
+        let as_uninit: &mut [MaybeUninit<u8>] = slice_as_uninit_mut(&mut init_bytes);
+        as_uninit[2].write(99);
+    }
+    assert_eq!(init_bytes, [1, 2, 99, 4]);
 }

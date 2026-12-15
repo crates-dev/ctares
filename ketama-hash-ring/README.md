@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://devhub.vip/pages/docs/img/logo.png" alt="ketama-hash-ring logo" height="120">
+<img src="https://devhub.vip/pages/docs/img/crates.png" alt="ketama-hash-ring logo" height="120">
 
 # ketama-hash-ring
 

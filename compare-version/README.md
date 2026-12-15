@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://devhub.vip/pages/docs/img/logo.png" alt="compare_version logo" height="120">
+<img src="https://devhub.vip/pages/docs/img/crates.png" alt="compare_version logo" height="120">
 
 # compare_version
 

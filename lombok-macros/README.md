@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://devhub.vip/pages/docs/img/logo.png" alt="lombok-macros logo" height="120">
+<img src="https://devhub.vip/pages/docs/img/crates.png" alt="lombok-macros logo" height="120">
 
 # lombok-macros
 
