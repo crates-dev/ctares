@@ -36,10 +36,10 @@ use future_fn::future_fn;
 
 async fn demo() {
     let prefix = Arc::new(String::from("hello"));
-    let greet = future_fn!(prefix, |name: &str| {
+    let greet = future_fn!(prefix, |name: String| {
         format!("{prefix}, {name}")
     });
-    assert_eq!(greet("ctares").await, "hello, ctares");
+    assert_eq!(greet(String::from("ctares")).await, "hello, ctares");
 }
 ```
 

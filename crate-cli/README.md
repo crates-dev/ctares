@@ -48,7 +48,7 @@ crate coverage \
   --base-ref origin/master \
   --show-missed
 crate coverage -p compare_version --region-threshold 100 --function-threshold 100 --cargo-arg=--locked -- --nocapture
-crate bump minor
+crate bump --minor
 crate sync
 crate publish
 ```

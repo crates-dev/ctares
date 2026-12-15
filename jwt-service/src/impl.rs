@@ -219,8 +219,10 @@ impl From<JwtConfig> for JwtService {
     ///
     /// - `Self` - The initialized JWT service.
     fn from(config: JwtConfig) -> Self {
-        let encoding_key: EncodingKey = EncodingKey::from_secret(config.get_secret().as_bytes());
-        let decoding_key: DecodingKey = DecodingKey::from_secret(config.get_secret().as_bytes());
+        let encoding_key: EncodingKey = EncodingKey::from_secret(config.get_secret().as_bytes())
+            .unwrap_or_else(|_: errors::Error| EncodingKey::from_ed_der(&[]));
+        let decoding_key: DecodingKey = DecodingKey::from_secret(config.get_secret().as_bytes())
+            .unwrap_or_else(|_: errors::Error| DecodingKey::from_ed_der(&[]));
         let mut validation: Validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[config.get_issuer()]);
         Self::new(config, encoding_key, decoding_key, validation)
