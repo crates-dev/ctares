@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://devhub.vip/pages/docs/img/logo.png" alt="jwt-service logo" height="120">
+<img src="https://devhub.vip/pages/docs/img/crates.png" alt="jwt-service logo" height="120">
 
 # jwt-service
 

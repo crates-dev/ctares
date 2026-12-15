@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://devhub.vip/pages/docs/img/logo.png" alt="token-bucket logo" height="120">
+<img src="https://devhub.vip/pages/docs/img/crates.png" alt="token-bucket logo" height="120">
 
 # token-bucket
 
