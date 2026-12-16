@@ -11,7 +11,7 @@ use super::*;
 ///
 /// - `Option<bool>` - `Some(saw_newline)` when no blank line occurred, or `None` to fall back to `tidy`.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn skip_fast_json_ws(bytes: &[u8], pos: &mut usize) -> Option<bool> {
+pub(crate) fn skip_fast_json_ws(bytes: &[u8], pos: &mut usize) -> Option<bool> {
     let len: usize = bytes.len();
     let mut i: usize = *pos;
     let mut newlines: usize = 0;
@@ -54,7 +54,7 @@ fn skip_fast_json_ws(bytes: &[u8], pos: &mut usize) -> Option<bool> {
 ///
 /// - `Option<(u32, u32)>` - Inclusive-start/exclusive-end byte range of the quoted string.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn parse_fast_json_string(bytes: &[u8], pos: &mut usize) -> Option<(u32, u32)> {
+pub(crate) fn parse_fast_json_string(bytes: &[u8], pos: &mut usize) -> Option<(u32, u32)> {
     let len: usize = bytes.len();
     let start: usize = *pos;
     if bytes.get(start) != Some(&JSON_BYTE_QUOTE) {
@@ -86,7 +86,7 @@ fn parse_fast_json_string(bytes: &[u8], pos: &mut usize) -> Option<(u32, u32)> {
 ///
 /// - `Option<(u32, u32)>` - Byte range of the scalar token or `None` to fall back to `tidy`.
 #[inline]
-fn parse_fast_json_scalar(bytes: &[u8], pos: &mut usize) -> Option<(u32, u32)> {
+pub(crate) fn parse_fast_json_scalar(bytes: &[u8], pos: &mut usize) -> Option<(u32, u32)> {
     let len: usize = bytes.len();
     let start: usize = *pos;
     match bytes[start] {
@@ -166,7 +166,7 @@ fn parse_fast_json_scalar(bytes: &[u8], pos: &mut usize) -> Option<(u32, u32)> {
 /// # Returns
 ///
 /// - `Option<(u16, u32, bool)>` - `(node_idx, flat_len, force_break)` or `None` to fall back to `tidy`.
-fn parse_fast_json_value(
+pub(crate) fn parse_fast_json_value(
     bytes: &[u8],
     pos: &mut usize,
     depth: usize,
@@ -334,7 +334,7 @@ fn parse_fast_json_value(
 /// - `usize` - Effective maximum print width (`width - 1` when followed by a same-line comma).
 /// - `&FastJsonArena` - Stack-allocated flat AST arena.
 /// - `&mut String` - Destination formatted buffer.
-fn write_fast_json_node(
+pub(crate) fn write_fast_json_node(
     input: &str,
     node_idx: u16,
     indent: usize,
@@ -469,52 +469,4 @@ pub(crate) fn try_format_json_fast(input: &str) -> Option<String> {
     );
     out.push(TEXT_LF);
     Some(out)
-}
-
-/// Formats JSON (`.json`, `tsconfig.json`, `.vscode/*.json`) matching VS Code Prettier 3.7.4 `json` parser (`tabWidth: 2`, `printWidth: 80`, `objectWrap: "preserve"`, allows comments, strips trailing commas).
-///
-/// # Arguments
-///
-/// - `&str` - Raw JSON source text.
-///
-/// # Returns
-///
-/// - `Result<String, io::Error>` - Formatted JSON text, or an invalid-data I/O error on syntax failure.
-#[inline]
-pub fn format_json(input: &str) -> Result<String, io::Error> {
-    if let Some(fast) = try_format_json_fast(input) {
-        return Ok(fast);
-    }
-    tidy::json::format(input, &VSCODE_JSON_OPTIONS)
-        .map_err(|_: tidy::Error| io::Error::new(ErrorKind::InvalidData, ERROR_JSON_PARSE_FAILED))
-}
-
-/// Formats JSON manifests (`package.json`, `package-lock.json`, `composer.json`) matching VS Code Prettier 3.7.4 `json-stringify` parser.
-///
-/// # Arguments
-///
-/// - `&str` - Raw JSON manifest text.
-///
-/// # Returns
-///
-/// - `Result<String, io::Error>` - Expanded JSON text, or an invalid-data I/O error on syntax failure.
-#[inline]
-pub fn format_json_stringify(input: &str) -> Result<String, io::Error> {
-    tidy::json::format(input, &VSCODE_JSON_STRINGIFY_OPTIONS)
-        .map_err(|_: tidy::Error| io::Error::new(ErrorKind::InvalidData, ERROR_JSON_PARSE_FAILED))
-}
-
-/// Formats JSONC (`.jsonc`, `.cjson`) matching VS Code Prettier 3.7.4 `jsonc` parser (preserving comments and `trailingComma: "all"`).
-///
-/// # Arguments
-///
-/// - `&str` - Raw JSONC source text.
-///
-/// # Returns
-///
-/// - `String` - Formatted JSONC text, or unchanged input if syntax errors occur.
-#[inline]
-pub fn format_jsonc(input: &str) -> String {
-    tidy::json::format(input, &VSCODE_JSONC_OPTIONS)
-        .unwrap_or_else(|_: tidy::Error| input.to_string())
 }

@@ -31,10 +31,10 @@ cargo add utc-cron-expr
 ## Usage
 
 ```rust
-use utc_cron_expr::{CronSchedule, UtcDateTime, days_from_civil};
+use utc_cron_expr::{CronSchedule, UtcDateTime};
 
 let schedule = CronSchedule::parse("0 9 * * MON-FRI").unwrap();
-let start = days_from_civil(2025, 1, 1) * 86_400;
+let start = UtcDateTime::days_from_civil(2025, 1, 1) * 86_400;
 let next = schedule.next_after(start).unwrap();
 let formatted = format!("{}", UtcDateTime::from_unix_secs(next));
 assert!(!formatted.is_empty());

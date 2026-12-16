@@ -127,7 +127,7 @@ fn test_coverage_options_default_does_not_gate_any_metric() {
 
 #[test]
 fn test_parse_coverage_args_passthrough_and_thresholds() {
-    let parsed: Args = parse_args_from([
+    let parsed: Args = Args::parse_args_from([
         "crate",
         "cov",
         "--manifest-path",
@@ -228,30 +228,49 @@ fn test_parse_coverage_args_passthrough_and_thresholds() {
 
 #[test]
 fn test_parse_show_missed_explicit_numeric_and_bare() {
-    let bare_end: Args = parse_args_from(["crate", "coverage", "--show-missed"]);
+    let bare_end: Args = Args::parse_args_from(["crate", "coverage", "--show-missed"]);
     assert_eq!(
         bare_end.get_coverage().try_get_show_missed(),
         Some(DEFAULT_SHOW_MISSED_FILES)
     );
-    let spaced: Args = parse_args_from(["crate", "coverage", "--show-missed", "12", "--locked"]);
+    let spaced: Args =
+        Args::parse_args_from(["crate", "coverage", "--show-missed", "12", "--locked"]);
     assert_eq!(spaced.get_coverage().try_get_show_missed(), Some(12));
     assert_eq!(
         spaced.get_coverage().get_cargo_args(),
         &vec!["--locked".to_owned()]
     );
-    let inline: Args = parse_args_from(["crate", "coverage", "--show-missed=7"]);
+    let inline: Args = Args::parse_args_from(["crate", "coverage", "--show-missed=7"]);
     assert_eq!(inline.get_coverage().try_get_show_missed(), Some(7));
 }
 
 #[test]
 fn test_check_metric_threshold_optional_and_exact_100() {
-    assert_eq!(check_metric_threshold(0, 0, 100.0), (100.0, true));
-    assert!(!check_metric_threshold(9999, 10000, 100.0).1);
-    assert_eq!(check_metric_threshold(10000, 10000, 100.0), (100.0, true));
-    assert_eq!(check_metric_threshold(95, 100, 95.0), (95.0, true));
-    assert_eq!(check_optional_threshold(0, 100, None), (0.0, true));
-    assert_eq!(check_optional_threshold(50, 100, Some(50.0)), (50.0, true));
-    assert_eq!(check_optional_threshold(49, 100, Some(50.0)), (49.0, false));
+    assert_eq!(
+        CoverageRunner::check_metric_threshold(0, 0, 100.0),
+        (100.0, true)
+    );
+    assert!(!CoverageRunner::check_metric_threshold(9999, 10000, 100.0).1);
+    assert_eq!(
+        CoverageRunner::check_metric_threshold(10000, 10000, 100.0),
+        (100.0, true)
+    );
+    assert_eq!(
+        CoverageRunner::check_metric_threshold(95, 100, 95.0),
+        (95.0, true)
+    );
+    assert_eq!(
+        CoverageRunner::check_optional_threshold(0, 100, None),
+        (0.0, true)
+    );
+    assert_eq!(
+        CoverageRunner::check_optional_threshold(50, 100, Some(50.0)),
+        (50.0, true)
+    );
+    assert_eq!(
+        CoverageRunner::check_optional_threshold(49, 100, Some(50.0)),
+        (49.0, false)
+    );
 }
 
 #[tokio::test]
@@ -274,7 +293,8 @@ diff --git a/src/lib.rs b/src/lib.rs
 +line25
 @@ -30,2 +31,0 @@
 ";
-    let parsed: HashMap<PathBuf, HashSet<usize>> = parse_unified_diff_lines(&root, diff);
+    let parsed: HashMap<PathBuf, HashSet<usize>> =
+        CoverageRunner::parse_unified_diff_lines(&root, diff);
     let lines: &HashSet<usize> = parsed.get(&canon_lib).unwrap();
     assert!(lines.contains(&10));
     assert!(lines.contains(&11));
@@ -315,7 +335,8 @@ async fn test_evaluate_llvm_cov_export_ungated_and_selective_gates() {
     let mut opts_ungated: CoverageOptions = CoverageOptions::default();
     opts_ungated.set_excludes(vec!["ignored".to_owned()]);
     let rep: CoverageReport =
-        evaluate_llvm_cov_export(&canon_root, &raw_json, &changed, &opts_ungated).unwrap();
+        CoverageRunner::evaluate_llvm_cov_export(&canon_root, &raw_json, &changed, &opts_ungated)
+            .unwrap();
     assert!(rep.get_passed());
     assert!(rep.get_failed_gates().is_empty());
     assert_eq!(rep.get_files().len(), 1);
@@ -340,12 +361,18 @@ async fn test_evaluate_llvm_cov_export_ungated_and_selective_gates() {
     let mut opts_line_ok: CoverageOptions = opts_ungated.clone();
     opts_line_ok.set_line_threshold(Some(60.0));
     let rep_ok: CoverageReport =
-        evaluate_llvm_cov_export(&canon_root, &raw_json, &changed, &opts_line_ok).unwrap();
+        CoverageRunner::evaluate_llvm_cov_export(&canon_root, &raw_json, &changed, &opts_line_ok)
+            .unwrap();
     assert!(rep_ok.get_passed());
     let mut opts_branch_fail: CoverageOptions = opts_ungated.clone();
     opts_branch_fail.set_branch_threshold(Some(100.0));
-    let err: CoverageError =
-        evaluate_llvm_cov_export(&canon_root, &raw_json, &changed, &opts_branch_fail).unwrap_err();
+    let err: CoverageError = CoverageRunner::evaluate_llvm_cov_export(
+        &canon_root,
+        &raw_json,
+        &changed,
+        &opts_branch_fail,
+    )
+    .unwrap_err();
     match err {
         CoverageError::ThresholdNotMet(failed_rep) => {
             assert!(!failed_rep.get_passed());
@@ -363,8 +390,13 @@ async fn test_evaluate_llvm_cov_export_ungated_and_selective_gates() {
     opts_multi_fail.set_inc_branch_threshold(Some(100.0));
     opts_multi_fail.set_inc_region_threshold(Some(100.0));
     opts_multi_fail.set_inc_function_threshold(Some(100.0));
-    let multi_err: CoverageError =
-        evaluate_llvm_cov_export(&canon_root, &raw_json, &changed, &opts_multi_fail).unwrap_err();
+    let multi_err: CoverageError = CoverageRunner::evaluate_llvm_cov_export(
+        &canon_root,
+        &raw_json,
+        &changed,
+        &opts_multi_fail,
+    )
+    .unwrap_err();
     match multi_err {
         CoverageError::ThresholdNotMet(failed_rep) => {
             assert_eq!(failed_rep.get_failed_gates().len(), 8);
@@ -381,7 +413,7 @@ async fn test_build_cargo_llvm_cov_args_modes_and_passthrough() {
     let raw_out: PathBuf = root.join("raw.json");
     let opts_plain: CoverageOptions = CoverageOptions::default();
     let args_plain: Vec<String> =
-        build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &opts_plain);
+        CoverageRunner::build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &opts_plain);
     assert_eq!(args_plain[0], "llvm-cov");
     assert!(!args_plain.contains(&"+nightly".to_owned()));
     assert!(!args_plain.contains(&"--branch".to_owned()));
@@ -396,7 +428,7 @@ async fn test_build_cargo_llvm_cov_args_modes_and_passthrough() {
     opts_branch.set_test_args(vec!["--nocapture".to_owned()]);
     opts_branch.set_keep_profraw(true);
     let args_branch: Vec<String> =
-        build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &opts_branch);
+        CoverageRunner::build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &opts_branch);
     assert_eq!(args_branch[0], "+nightly");
     assert_eq!(args_branch[1], "llvm-cov");
     assert!(args_branch.contains(&"--branch".to_owned()));
@@ -408,10 +440,14 @@ async fn test_build_cargo_llvm_cov_args_modes_and_passthrough() {
     assert!(args_branch.contains(&"--locked".to_owned()));
     let sep_pos: usize = args_branch.iter().position(|a: &String| a == "--").unwrap();
     assert_eq!(args_branch[sep_pos + 1], "--nocapture");
-    assert!(should_apply_dev_profile_overrides(&opts_branch));
+    assert!(CoverageRunner::should_apply_dev_profile_overrides(
+        &opts_branch
+    ));
     let mut opts_rel: CoverageOptions = CoverageOptions::default();
     opts_rel.set_cargo_args(vec!["--release".to_owned()]);
-    assert!(!should_apply_dev_profile_overrides(&opts_rel));
+    assert!(!CoverageRunner::should_apply_dev_profile_overrides(
+        &opts_rel
+    ));
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
 
@@ -462,7 +498,7 @@ async fn test_execute_coverage_with_input_json_and_json_out() {
     opts.set_branch_threshold(Some(100.0));
     opts.set_region_threshold(Some(100.0));
     opts.set_function_threshold(Some(100.0));
-    let report: CoverageReport = execute_coverage(&opts).await.unwrap();
+    let report: CoverageReport = CoverageRunner::execute_coverage(&opts).await.unwrap();
     assert!(report.get_passed());
     assert!(json_out.exists());
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
@@ -504,7 +540,7 @@ async fn test_execute_coverage_invokes_cargo_llvm_cov_and_handles_missing_tool()
     opts.set_branch_threshold(Some(100.0));
     opts.set_cargo_args(vec!["--locked".to_owned()]);
     opts.set_test_args(vec!["--nocapture".to_owned()]);
-    let report: CoverageReport = execute_coverage(&opts).await.unwrap();
+    let report: CoverageReport = CoverageRunner::execute_coverage(&opts).await.unwrap();
     assert!(report.get_passed());
     let recorded: String = read_to_string(&args_log).await.unwrap();
     assert!(recorded.contains("+nightly"));
@@ -524,7 +560,7 @@ async fn test_execute_coverage_invokes_cargo_llvm_cov_and_handles_missing_tool()
     .unwrap();
     set_permissions(&stub_missing, Permissions::from_mode(0o755)).unwrap();
     opts.set_cargo_bin(stub_missing.to_string_lossy().into_owned());
-    let err: CoverageError = execute_coverage(&opts).await.unwrap_err();
+    let err: CoverageError = CoverageRunner::execute_coverage(&opts).await.unwrap_err();
     assert!(matches!(err, CoverageError::MissingCoverageTool(_)));
     assert!(format!("{err}").contains("cargo-llvm-cov"));
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
@@ -544,14 +580,18 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
     let canon_root: PathBuf = canonicalize(&root).unwrap();
     let bad_diff: &str = "@@ -1 +2 @@\n+++ b/src/a.rs\n@@ -1 @@\n@@ -1 +bad @@\n@@ -1 +5,bad @@\n";
     let parsed_diff: HashMap<PathBuf, HashSet<usize>> =
-        parse_unified_diff_lines(&canon_root, bad_diff);
+        CoverageRunner::parse_unified_diff_lines(&canon_root, bad_diff);
     assert!(parsed_diff.is_empty());
     let mut prof_opts: CoverageOptions = CoverageOptions::default();
     prof_opts.set_cargo_args(vec!["--profile".to_owned(), "dev".to_owned()]);
-    assert!(!should_apply_dev_profile_overrides(&prof_opts));
+    assert!(!CoverageRunner::should_apply_dev_profile_overrides(
+        &prof_opts
+    ));
     prof_opts.set_cargo_args(vec!["--profile=custom".to_owned()]);
-    assert!(!should_apply_dev_profile_overrides(&prof_opts));
-    let invalid_eval: CoverageError = evaluate_llvm_cov_export(
+    assert!(!CoverageRunner::should_apply_dev_profile_overrides(
+        &prof_opts
+    ));
+    let invalid_eval: CoverageError = CoverageRunner::evaluate_llvm_cov_export(
         &canon_root,
         "not json",
         &HashMap::new(),
@@ -707,11 +747,13 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
     eval_opts.set_show_missed(Some(1));
     eval_opts.set_line_threshold(Some(100.0));
     let fail_err: CoverageError =
-        evaluate_llvm_cov_export(&canon_root, &complex_json, &changed, &eval_opts).unwrap_err();
+        CoverageRunner::evaluate_llvm_cov_export(&canon_root, &complex_json, &changed, &eval_opts)
+            .unwrap_err();
     assert!(fail_err.to_string().contains("coverage gate failed"));
     eval_opts.set_show_missed(Some(0));
     let _: CoverageError =
-        evaluate_llvm_cov_export(&canon_root, &complex_json, &changed, &eval_opts).unwrap_err();
+        CoverageRunner::evaluate_llvm_cov_export(&canon_root, &complex_json, &changed, &eval_opts)
+            .unwrap_err();
     let ex_pkg_dir: PathBuf = root.join("real_ex");
     create_dir_all(&ex_pkg_dir).await.unwrap();
     write(
@@ -750,7 +792,7 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
         "literal-pkg".to_owned(),
     ]);
     let args_empty_tc: Vec<String> =
-        build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &args_opts);
+        CoverageRunner::build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &args_opts);
     assert_eq!(args_empty_tc[0], "llvm-cov");
     assert!(args_empty_tc.contains(&"real-excluded-name".to_owned()));
     assert!(args_empty_tc.contains(&"literal-pkg".to_owned()));
@@ -769,7 +811,7 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
         "--workspace".to_owned(),
     ]);
     let built_explicit: Vec<String> =
-        build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &args_explicit);
+        CoverageRunner::build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &args_explicit);
     assert_eq!(built_explicit[0], "+stable");
     let mut args_short_p: CoverageOptions = CoverageOptions::default();
     args_short_p.set_cargo_args(vec![
@@ -778,12 +820,12 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
         "--all-features".to_owned(),
     ]);
     let built_short_p: Vec<String> =
-        build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &args_short_p);
+        CoverageRunner::build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &args_short_p);
     assert!(!built_short_p.contains(&"--workspace".to_owned()));
     let mut args_long_pkg: CoverageOptions = CoverageOptions::default();
     args_long_pkg.set_cargo_args(vec!["--package=bar".to_owned()]);
     let built_long_pkg: Vec<String> =
-        build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &args_long_pkg);
+        CoverageRunner::build_cargo_llvm_cov_args(&manifest, &root, &raw_out, &args_long_pkg);
     assert!(!built_long_pkg.contains(&"--workspace".to_owned()));
     #[cfg(unix)]
     {
@@ -829,14 +871,18 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
         exec_opts.set_git_bin(fake_git_ok.to_string_lossy().into_owned());
         exec_opts.set_raw_json_out(Some(raw_out.clone()));
         exec_opts.set_cargo_args(vec!["--release".to_owned()]);
-        let ok_rep: CoverageReport = execute_coverage(&exec_opts).await.unwrap();
+        let ok_rep: CoverageReport = CoverageRunner::execute_coverage(&exec_opts).await.unwrap();
         assert_eq!(ok_rep.get_inc_lines().get_total(), 1);
         assert!(raw_out.exists());
         exec_opts.set_cargo_bin(fake_stdout_err.to_string_lossy().into_owned());
-        let stdout_err: CoverageError = execute_coverage(&exec_opts).await.unwrap_err();
+        let stdout_err: CoverageError = CoverageRunner::execute_coverage(&exec_opts)
+            .await
+            .unwrap_err();
         assert!(matches!(stdout_err, CoverageError::CargoCoverageFailed(_)));
         exec_opts.set_raw_json_out(None);
-        let _: CoverageError = execute_coverage(&exec_opts).await.unwrap_err();
+        let _: CoverageError = CoverageRunner::execute_coverage(&exec_opts)
+            .await
+            .unwrap_err();
         let fake_generic_err: PathBuf = root.join("cargo_generic_err.sh");
         write(
             &fake_generic_err,
@@ -847,37 +893,49 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
         set_permissions(&fake_generic_err, Permissions::from_mode(0o755)).unwrap();
         exec_opts.set_cargo_bin(fake_generic_err.to_string_lossy().into_owned());
         assert!(matches!(
-            execute_coverage(&exec_opts).await.unwrap_err(),
+            CoverageRunner::execute_coverage(&exec_opts)
+                .await
+                .unwrap_err(),
             CoverageError::CargoCoverageFailed(_)
         ));
         exec_opts.set_cargo_bin(fake_ok.to_string_lossy().into_owned());
         exec_opts.set_git_bin(fake_git_fail.to_string_lossy().into_owned());
         exec_opts.set_inc_line_threshold(Some(100.0));
-        let git_fail_err: CoverageError = execute_coverage(&exec_opts).await.unwrap_err();
+        let git_fail_err: CoverageError = CoverageRunner::execute_coverage(&exec_opts)
+            .await
+            .unwrap_err();
         assert!(matches!(git_fail_err, CoverageError::GitDiffFailed(_)));
         exec_opts.set_inc_line_threshold(None);
         exec_opts.set_inc_branch_threshold(Some(100.0));
         assert!(matches!(
-            execute_coverage(&exec_opts).await.unwrap_err(),
+            CoverageRunner::execute_coverage(&exec_opts)
+                .await
+                .unwrap_err(),
             CoverageError::GitDiffFailed(_)
         ));
         exec_opts.set_inc_branch_threshold(None);
         exec_opts.set_inc_region_threshold(Some(100.0));
         assert!(matches!(
-            execute_coverage(&exec_opts).await.unwrap_err(),
+            CoverageRunner::execute_coverage(&exec_opts)
+                .await
+                .unwrap_err(),
             CoverageError::GitDiffFailed(_)
         ));
         exec_opts.set_inc_region_threshold(None);
         exec_opts.set_inc_function_threshold(Some(100.0));
         assert!(matches!(
-            execute_coverage(&exec_opts).await.unwrap_err(),
+            CoverageRunner::execute_coverage(&exec_opts)
+                .await
+                .unwrap_err(),
             CoverageError::GitDiffFailed(_)
         ));
         exec_opts.set_git_bin(root.join("no_such_git").to_string_lossy().into_owned());
-        let git_io_err: CoverageError = execute_coverage(&exec_opts).await.unwrap_err();
+        let git_io_err: CoverageError = CoverageRunner::execute_coverage(&exec_opts)
+            .await
+            .unwrap_err();
         assert!(matches!(git_io_err, CoverageError::Io(_)));
         exec_opts.set_inc_function_threshold(None);
-        let _: CoverageReport = execute_coverage(&exec_opts).await.unwrap();
+        let _: CoverageReport = CoverageRunner::execute_coverage(&exec_opts).await.unwrap();
     }
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
@@ -951,7 +1009,8 @@ async fn test_evaluate_tracks_target_prefixed_crate_and_excludes_nested_target_d
     opts.set_excludes(vec!["ignored".to_owned()]);
     opts.set_line_threshold(Some(100.0));
     let report: CoverageReport =
-        evaluate_llvm_cov_export(&canon_root, &raw_json, &HashMap::new(), &opts).unwrap();
+        CoverageRunner::evaluate_llvm_cov_export(&canon_root, &raw_json, &HashMap::new(), &opts)
+            .unwrap();
     assert!(report.get_passed());
     assert_eq!(report.get_files().len(), 2);
     assert_eq!(report.get_files()[0].get_path(), "ignored-extra/src/lib.rs");
@@ -994,7 +1053,9 @@ async fn test_execute_coverage_passthrough_output_path_reads_and_preserves_file(
         "--output-path".to_owned(),
         out_spaced.to_string_lossy().into_owned(),
     ]);
-    let rep_spaced: CoverageReport = execute_coverage(&opts_spaced).await.unwrap();
+    let rep_spaced: CoverageReport = CoverageRunner::execute_coverage(&opts_spaced)
+        .await
+        .unwrap();
     assert!(rep_spaced.get_passed());
     assert!(out_spaced.exists());
     let out_inline: PathBuf = root.join("out_inline/custom.json");
@@ -1003,7 +1064,9 @@ async fn test_execute_coverage_passthrough_output_path_reads_and_preserves_file(
     opts_inline.set_cargo_bin(stub.to_string_lossy().into_owned());
     opts_inline.set_line_threshold(Some(100.0));
     opts_inline.set_cargo_args(vec![format!("--output-path={}", out_inline.display())]);
-    let rep_inline: CoverageReport = execute_coverage(&opts_inline).await.unwrap();
+    let rep_inline: CoverageReport = CoverageRunner::execute_coverage(&opts_inline)
+        .await
+        .unwrap();
     assert!(rep_inline.get_passed());
     assert!(out_inline.exists());
     let _: Result<(), io::Error> = remove_dir_all(&root).await;

@@ -108,19 +108,20 @@ async fn test_more_log_first() {
         write_data
     })
     .await;
-    log.trace("disabled", common_log)
-        .debug("disabled", common_log)
-        .info("disabled", common_log)
-        .warn("disabled", common_log)
-        .error("disabled", common_log);
-    log.async_trace("disabled", common_log).await;
-    log.async_debug("disabled", common_log).await;
-    log.async_info("disabled", common_log).await;
-    log.async_warn("disabled", common_log).await;
-    log.async_error("disabled", common_log).await;
-    let long_single: String = common_log("0123456789abcdef0123456789abcdef");
+    log.trace("disabled", FileLogger::common_log)
+        .debug("disabled", FileLogger::common_log)
+        .info("disabled", FileLogger::common_log)
+        .warn("disabled", FileLogger::common_log)
+        .error("disabled", FileLogger::common_log);
+    log.async_trace("disabled", FileLogger::common_log).await;
+    log.async_debug("disabled", FileLogger::common_log).await;
+    log.async_info("disabled", FileLogger::common_log).await;
+    log.async_warn("disabled", FileLogger::common_log).await;
+    log.async_error("disabled", FileLogger::common_log).await;
+    let long_single: String = FileLogger::common_log("0123456789abcdef0123456789abcdef");
     assert!(long_single.ends_with("0123456789abcdef0123456789abcdef\n"));
-    let long_multi: String = common_log("0123456789abcdef0123456789abcdef\nsecond_line_here");
+    let long_multi: String =
+        FileLogger::common_log("0123456789abcdef0123456789abcdef\nsecond_line_here");
     assert_eq!(long_multi.lines().count(), 2);
 }
 
@@ -128,16 +129,21 @@ async fn test_more_log_first() {
 async fn test_more_log_second() {
     for _ in 0..10 {
         let log: FileLogger = FileLogger::new("./logs", 512_000);
-        log.trace("trace data!\n", common_log);
-        log.async_trace("async trace data!\n", common_log).await;
-        log.debug("debug data!\n", common_log);
-        log.async_debug("async debug data!\n", common_log).await;
-        log.info("info data!\n", common_log);
-        log.async_info("async info data!\n", common_log).await;
-        log.warn("warn data!\n", common_log);
-        log.async_warn("async warn data!\n", common_log).await;
-        log.error("error data!\n", common_log);
-        log.async_error("async error data!\n", common_log).await;
+        log.trace("trace data!\n", FileLogger::common_log);
+        log.async_trace("async trace data!\n", FileLogger::common_log)
+            .await;
+        log.debug("debug data!\n", FileLogger::common_log);
+        log.async_debug("async debug data!\n", FileLogger::common_log)
+            .await;
+        log.info("info data!\n", FileLogger::common_log);
+        log.async_info("async info data!\n", FileLogger::common_log)
+            .await;
+        log.warn("warn data!\n", FileLogger::common_log);
+        log.async_warn("async warn data!\n", FileLogger::common_log)
+            .await;
+        log.error("error data!\n", FileLogger::common_log);
+        log.async_error("async error data!\n", FileLogger::common_log)
+            .await;
     }
 }
 
@@ -154,18 +160,20 @@ async fn test_set_log_level_dirs() {
     assert_eq!(log.get_info_dir(), "custom_info");
     assert_eq!(log.get_warn_dir(), "custom_warn");
     assert_eq!(log.get_error_dir(), "custom_error");
-    log.trace("test trace message", common_log);
-    log.debug("test debug message", common_log);
-    log.info("test info message", common_log);
-    log.warn("test warn message", common_log);
-    log.error("test error message", common_log);
-    log.async_trace("async test trace message", common_log)
+    log.trace("test trace message", FileLogger::common_log);
+    log.debug("test debug message", FileLogger::common_log);
+    log.info("test info message", FileLogger::common_log);
+    log.warn("test warn message", FileLogger::common_log);
+    log.error("test error message", FileLogger::common_log);
+    log.async_trace("async test trace message", FileLogger::common_log)
         .await;
-    log.async_debug("async test debug message", common_log)
+    log.async_debug("async test debug message", FileLogger::common_log)
         .await;
-    log.async_info("async test info message", common_log).await;
-    log.async_warn("async test warn message", common_log).await;
-    log.async_error("async test error message", common_log)
+    log.async_info("async test info message", FileLogger::common_log)
+        .await;
+    log.async_warn("async test warn message", FileLogger::common_log)
+        .await;
+    log.async_error("async test error message", FileLogger::common_log)
         .await;
 }
 
@@ -203,20 +211,20 @@ async fn test_log_level_dirs_with_special_characters() {
         .set_info_dir("info.logs")
         .set_warn_dir("warn/logs")
         .set_error_dir("error_logs");
-    log.trace("special trace message", common_log);
-    log.async_trace("async special trace message", common_log)
+    log.trace("special trace message", FileLogger::common_log);
+    log.async_trace("async special trace message", FileLogger::common_log)
         .await;
-    log.debug("special debug message", common_log);
-    log.async_debug("async special debug message", common_log)
+    log.debug("special debug message", FileLogger::common_log);
+    log.async_debug("async special debug message", FileLogger::common_log)
         .await;
-    log.info("special info message", common_log);
-    log.async_info("async special info message", common_log)
+    log.info("special info message", FileLogger::common_log);
+    log.async_info("async special info message", FileLogger::common_log)
         .await;
-    log.warn("special warn message", common_log);
-    log.async_warn("async special warn message", common_log)
+    log.warn("special warn message", FileLogger::common_log);
+    log.async_warn("async special warn message", FileLogger::common_log)
         .await;
-    log.error("special error message", common_log);
-    log.async_error("async special error message", common_log)
+    log.error("special error message", FileLogger::common_log);
+    log.async_error("async special error message", FileLogger::common_log)
         .await;
 }
 
@@ -233,11 +241,11 @@ async fn test_log_level_dirs_edge_cases() {
     assert_eq!(log.get_info_dir(), "");
     assert_eq!(log.get_warn_dir(), "");
     assert_eq!(log.get_error_dir(), "");
-    log.trace("empty dir trace", common_log);
-    log.debug("empty dir debug", common_log);
-    log.info("empty dir info", common_log);
-    log.warn("empty dir warn", common_log);
-    log.error("empty dir error", common_log);
+    log.trace("empty dir trace", FileLogger::common_log);
+    log.debug("empty dir debug", FileLogger::common_log);
+    log.info("empty dir info", FileLogger::common_log);
+    log.warn("empty dir warn", FileLogger::common_log);
+    log.error("empty dir error", FileLogger::common_log);
     log.set_trace_dir("valid_trace")
         .set_debug_dir("valid_debug")
         .set_info_dir("valid_info")
@@ -250,11 +258,11 @@ async fn test_log_level_dirs_edge_cases() {
 
 #[test]
 fn test_common_log_formatting_and_rotation() {
-    assert_eq!(common_log(""), "");
-    let one_line: String = common_log("single");
+    assert_eq!(FileLogger::common_log(""), "");
+    let one_line: String = FileLogger::common_log("single");
     assert_eq!(one_line.len(), 27);
     assert!(one_line.ends_with(" single\n"));
-    let multi: String = common_log("first\nsecond\nthird");
+    let multi: String = FileLogger::common_log("first\nsecond\nthird");
     let lines: Vec<&str> = multi.lines().collect();
     assert_eq!(lines.len(), 3);
     assert!(lines[0].ends_with(" first"));
@@ -266,8 +274,11 @@ fn test_common_log_formatting_and_rotation() {
     let _: io::Result<()> = remove_dir_all(&base_dir);
     let base_str: String = base_dir.to_string_lossy().into_owned();
     let logger: FileLogger = FileLogger::new(&base_str, 16);
-    logger.info("first payload exceeding sixteen bytes", common_log);
-    logger.info("second payload triggers rotation", common_log);
+    logger.info(
+        "first payload exceeding sixteen bytes",
+        FileLogger::common_log,
+    );
+    logger.info("second payload triggers rotation", FileLogger::common_log);
     let info_dir: PathBuf = base_dir.join(INFO_DIR);
     let date_dir: PathBuf = read_dir(&info_dir).unwrap().next().unwrap().unwrap().path();
     let file_count: usize = read_dir(&date_dir).unwrap().count();
@@ -277,15 +288,15 @@ fn test_common_log_formatting_and_rotation() {
 
 #[test]
 fn test_color_log_edge_paths_and_cache_eviction() {
-    let cr_line: String = common_log("carriage\r");
+    let cr_line: String = FileLogger::common_log("carriage\r");
     assert!(cr_line.ends_with(" carriage\n"));
-    let handled: String = log_handler("handled_msg");
+    let handled: String = FileLogger::log_handler("handled_msg");
     assert!(handled.ends_with(" handled_msg\n"));
     let root: PathBuf = temp_dir().join(format!("color_log_cov_full_{}", process::id()));
     let _: io::Result<()> = remove_dir_all(&root);
     let root_str: String = root.to_string_lossy().into_owned();
     let probe: FileLogger = FileLogger::new(&root_str, 16);
-    probe.info("seed_to_discover_utc_date_dir", common_log);
+    probe.info("seed_to_discover_utc_date_dir", FileLogger::common_log);
     let probe_info: PathBuf = root.join(INFO_DIR);
     let date_entry: PathBuf = read_dir(&probe_info)
         .unwrap()
@@ -300,8 +311,8 @@ fn test_color_log_edge_paths_and_cache_eviction() {
         .into_owned();
     let mut slash_logger: FileLogger = FileLogger::new(&root_str, 8);
     slash_logger.set_info_dir("/slash_dir");
-    slash_logger.info("exceeding eight bytes first", common_log);
-    slash_logger.info("exceeding eight bytes second", common_log);
+    slash_logger.info("exceeding eight bytes first", FileLogger::common_log);
+    slash_logger.info("exceeding eight bytes second", FileLogger::common_log);
     let weird_dir: PathBuf = root.join("weird_scan").join(&date_name);
     create_dir_all(&weird_dir).unwrap();
     write(weird_dir.join("nodot"), b"x").unwrap();
@@ -320,36 +331,36 @@ fn test_color_log_edge_paths_and_cache_eviction() {
     .unwrap();
     let mut weird_logger: FileLogger = FileLogger::new(&root_str, 8);
     weird_logger.set_info_dir("weird_scan");
-    weird_logger.info("triggers_cold_rotate_to_11", common_log);
+    weird_logger.info("triggers_cold_rotate_to_11", FileLogger::common_log);
     let rotated_11_exists: bool = weird_dir.join(format!("{date_name}.11.log")).exists();
     let blocked_init_dir: PathBuf = root.join("blocked_init").join(&date_name);
     create_dir_all(blocked_init_dir.join(format!("{date_name}.1.log"))).unwrap();
     let mut blocked_init_logger: FileLogger = FileLogger::new(&root_str, 4096);
     blocked_init_logger.set_info_dir("blocked_init");
-    blocked_init_logger.info("open_fails_eisdir", common_log);
+    blocked_init_logger.info("open_fails_eisdir", FileLogger::common_log);
     let fallback_ok_dir: PathBuf = root.join("rot_fallback_ok").join(&date_name);
     create_dir_all(&fallback_ok_dir).unwrap();
     let mut fallback_ok_logger: FileLogger = FileLogger::new(&root_str, 8);
     fallback_ok_logger.set_info_dir("rot_fallback_ok");
-    fallback_ok_logger.info("first_exceeds_limit_bytes", common_log);
+    fallback_ok_logger.info("first_exceeds_limit_bytes", FileLogger::common_log);
     create_dir_all(fallback_ok_dir.join(format!("{date_name}.2.log"))).unwrap();
     write(fallback_ok_dir.join(format!("{date_name}.3.log")), b"").unwrap();
-    fallback_ok_logger.info("falls_back_to_3", common_log);
+    fallback_ok_logger.info("falls_back_to_3", FileLogger::common_log);
     let fallback_3_exists: bool = fallback_ok_dir.join(format!("{date_name}.3.log")).exists();
     let fallback_fail_dir: PathBuf = root.join("rot_fallback_fail").join(&date_name);
     create_dir_all(&fallback_fail_dir).unwrap();
     let mut fallback_fail_logger: FileLogger = FileLogger::new(&root_str, 65_536);
     fallback_fail_logger.set_info_dir("rot_fallback_fail");
     let big_first: String = "x".repeat(66_000);
-    fallback_fail_logger.info(&big_first, common_log);
+    fallback_fail_logger.info(&big_first, FileLogger::common_log);
     create_dir_all(fallback_fail_dir.join(format!("{date_name}.2.log"))).unwrap();
-    fallback_fail_logger.info("fallback_also_fails_evict", common_log);
+    fallback_fail_logger.info("fallback_also_fails_evict", FileLogger::common_log);
     let mut evict_idx: usize = 0;
     while evict_idx < 66 {
         let mut evict_logger: FileLogger = FileLogger::new(&root_str, 1024);
         let dir_name: String = format!("evict_{evict_idx}");
         evict_logger.set_info_dir(&dir_name);
-        evict_logger.info("ok", common_log);
+        evict_logger.info("ok", FileLogger::common_log);
         evict_idx += 1;
     }
     let _: io::Result<()> = remove_dir_all(&root);

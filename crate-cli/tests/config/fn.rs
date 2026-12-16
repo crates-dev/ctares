@@ -55,15 +55,15 @@ fn test_args_clone() {
 
 #[test]
 fn test_parse_args_from_all_commands_flags_and_edge_cases() {
-    let help_short: Args = parse_args_from(["crate", "-h"]);
+    let help_short: Args = Args::parse_args_from(["crate", "-h"]);
     assert_eq!(help_short.get_command(), CommandType::Help);
-    let help_long: Args = parse_args_from(["crate", "--help"]);
+    let help_long: Args = Args::parse_args_from(["crate", "--help"]);
     assert_eq!(help_long.get_command(), CommandType::Help);
-    let ver_short: Args = parse_args_from(["crate", "-v"]);
+    let ver_short: Args = Args::parse_args_from(["crate", "-v"]);
     assert_eq!(ver_short.get_command(), CommandType::Version);
-    let ver_long: Args = parse_args_from(["crate", "--version"]);
+    let ver_long: Args = Args::parse_args_from(["crate", "--version"]);
     assert_eq!(ver_long.get_command(), CommandType::Version);
-    let fmt_args: Args = parse_args_from([
+    let fmt_args: Args = Args::parse_args_from([
         "crate",
         "fmt",
         "--check",
@@ -89,21 +89,22 @@ fn test_parse_args_from_all_commands_flags_and_edge_cases() {
         ("--rc", BumpVersionType::Rc),
     ];
     for (flag, expected) in bump_flags {
-        let parsed: Args = parse_args_from(["crate", "bump", flag]);
+        let parsed: Args = Args::parse_args_from(["crate", "bump", flag]);
         assert_eq!(parsed.get_command(), CommandType::Bump);
         assert_eq!(parsed.try_get_bump_type(), &Some(expected));
     }
-    let pub_args: Args = parse_args_from(["crate", "publish", "--max-retries", "3"]);
+    let pub_args: Args = Args::parse_args_from(["crate", "publish", "--max-retries", "3"]);
     assert_eq!(pub_args.get_command(), CommandType::Publish);
     assert_eq!(pub_args.get_max_retries(), 3);
-    let pub_bad_retries: Args = parse_args_from(["crate", "publish", "--max-retries=notanumber"]);
+    let pub_bad_retries: Args =
+        Args::parse_args_from(["crate", "publish", "--max-retries=notanumber"]);
     assert_eq!(pub_bad_retries.get_max_retries(), 8);
-    let sync_args: Args = parse_args_from(["crate", "sync", "--manifest-path"]);
+    let sync_args: Args = Args::parse_args_from(["crate", "sync", "--manifest-path"]);
     assert_eq!(sync_args.get_command(), CommandType::Sync);
     assert!(sync_args.try_get_manifest_path().is_none());
-    let unknown_default: Args = parse_args_from(["crate", "not-a-command"]);
+    let unknown_default: Args = Args::parse_args_from(["crate", "not-a-command"]);
     assert_eq!(unknown_default.get_command(), CommandType::Help);
-    let cov_invalid_nums: Args = parse_args_from([
+    let cov_invalid_nums: Args = Args::parse_args_from([
         "crate",
         "coverage",
         "--line-threshold=bad",

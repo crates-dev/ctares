@@ -24,7 +24,7 @@ impl log::Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let now_time: String = color_output::time();
+        let now_time: String = color_output::SystemClock::time();
         let level: log::Level = record.level();
         let args: &Arguments<'_> = record.args();
         let file: Option<&str> = record.file();

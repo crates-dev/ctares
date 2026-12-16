@@ -145,23 +145,3 @@ pub(crate) fn hash_pair(bytes: &[u8]) -> (u64, u64) {
     let hi: u64 = (r >> 64) as u64;
     (lo ^ hi, hi ^ lo.rotate_left(32))
 }
-
-/// Computes two independent 64-bit digests for any [`Hash`] key.
-///
-/// # Arguments
-///
-/// - `&K` - Key reference implementing [`Hash`].
-///
-/// # Returns
-///
-/// - `(u64, u64)` - Two independent 64-bit hashes.
-#[inline(always)]
-pub fn hash_key_pair<K>(key: &K) -> (u64, u64)
-where
-    K: Hash + ?Sized,
-{
-    let mut hasher: DefaultHasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    let raw: u64 = hasher.finish();
-    (mix64(raw), mix64(raw ^ SECOND_SEED))
-}

@@ -20,7 +20,7 @@
 
 ## Overview
 
-`system-time` provides fast, zero-dependency wall-clock formatting (`time`, `date`, `gmt`, `time_millis`) and Unix timestamp helpers with cached per-second formatting shared across logging and CLI crates in [`ctares`](../README.md).
+`system-time` provides fast, zero-dependency wall-clock formatting (`SystemClock::time`, `SystemClock::date`, `SystemClock::gmt`, `SystemClock::time_millis`) and Unix timestamp helpers with cached per-second formatting shared across logging and CLI crates in [`ctares`](../README.md).
 
 ## Installation
 
@@ -31,10 +31,12 @@ cargo add system-time
 ## Usage
 
 ```rust
-let now = system_time::time();
-let today = system_time::date();
-let http_date = system_time::gmt();
-let epoch_secs = system_time::timestamp();
+use system_time::SystemClock;
+
+let now = SystemClock::time();
+let today = SystemClock::date();
+let http_date = SystemClock::gmt();
+let epoch_secs = SystemClock::timestamp();
 assert!(!now.is_empty() && !today.is_empty() && !http_date.is_empty() && epoch_secs > 0);
 ```
 

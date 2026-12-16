@@ -20,7 +20,7 @@
 
 ## Overview
 
-`ketama-hash-ring` implements zero-dependency Jump Consistent Hash (`jump_consistent_hash`), weighted Ketama virtual-node rings (`ConsistentHashRing`), and compact Google Maglev O(1) lookup tables (`MaglevHash`).
+`ketama-hash-ring` implements zero-dependency Jump Consistent Hash (`KetamaHasher::jump_consistent_hash`), weighted Ketama virtual-node rings (`ConsistentHashRing`), and compact Google Maglev O(1) lookup tables (`MaglevHash`).
 
 ## Installation
 
@@ -31,7 +31,7 @@ cargo add ketama-hash-ring
 ## Usage
 
 ```rust
-use ketama_hash_ring::{ConsistentHashRing, MaglevHash, jump_consistent_hash};
+use ketama_hash_ring::{ConsistentHashRing, KetamaHasher, MaglevHash};
 
 let mut ring = ConsistentHashRing::new(64);
 ring.add_node("node-a", "10.0.0.1");
@@ -44,7 +44,7 @@ let maglev = MaglevHash::with_table_size(
     65537,
 );
 assert!(maglev.get(b"user:42").is_some());
-assert!(jump_consistent_hash(42, 8) < 8);
+assert!(KetamaHasher::jump_consistent_hash(42, 8) < 8);
 ```
 
 ## Verification

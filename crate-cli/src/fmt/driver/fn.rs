@@ -10,7 +10,7 @@ use super::*;
 ///
 /// - `FileFormatKind` - Matched formatting strategy or `FileFormatKind::Unsupported`.
 #[inline]
-fn detect_format_kind_name(name: &str) -> FileFormatKind {
+pub(crate) fn detect_format_kind_name(name: &str) -> FileFormatKind {
     match name.as_bytes().first().copied().unwrap_or(0) {
         FMT_BYTE_DOT => {
             if FMT_NAME_YAML.contains(&name) {
@@ -158,23 +158,6 @@ fn detect_format_kind_name(name: &str) -> FileFormatKind {
     }
 }
 
-/// Resolves the unified formatting strategy for `path` based on filename and extension matching VS Code `settings.json`.
-///
-/// # Arguments
-///
-/// - `&Path` - File path to classify.
-///
-/// # Returns
-///
-/// - `FileFormatKind` - Matched formatting strategy or `FileFormatKind::Unsupported`.
-#[inline]
-pub fn detect_format_kind(path: &Path) -> FileFormatKind {
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return FileFormatKind::Unsupported;
-    };
-    detect_format_kind_name(name)
-}
-
 /// Formats text content in memory using a pre-classified `FileFormatKind`.
 ///
 /// # Arguments
@@ -187,22 +170,23 @@ pub fn detect_format_kind(path: &Path) -> FileFormatKind {
 ///
 /// - `String` - Formatted text content.
 #[inline]
-fn format_text_by_kind(kind: FileFormatKind, path: &Path, input: &str) -> String {
+pub(crate) fn format_text_by_kind(kind: FileFormatKind, path: &Path, input: &str) -> String {
     match kind {
-        FileFormatKind::Markdown => format_markdown(input),
+        FileFormatKind::Markdown => MarkdownFormatter::format_markdown(input),
         FileFormatKind::Yaml => format_yaml_with_path(input, path),
-        FileFormatKind::Json => format_json(input).unwrap_or_else(|_: io::Error| input.to_string()),
-        FileFormatKind::JsonStringify => {
-            format_json_stringify(input).unwrap_or_else(|_: io::Error| input.to_string())
+        FileFormatKind::Json => {
+            JsonFormatter::format_json(input).unwrap_or_else(|_: io::Error| input.to_string())
         }
-        FileFormatKind::Jsonc => format_jsonc(input),
-        FileFormatKind::Toml => format_toml(input),
+        FileFormatKind::JsonStringify => JsonFormatter::format_json_stringify(input)
+            .unwrap_or_else(|_: io::Error| input.to_string()),
+        FileFormatKind::Jsonc => JsonFormatter::format_jsonc(input),
+        FileFormatKind::Toml => TomlFormatter::format_toml(input),
         FileFormatKind::JavaScript => format_javascript_with_path(input, path),
         FileFormatKind::TypeScript => format_typescript_with_path(input, path),
         FileFormatKind::TypeScriptReact => format_tsx_with_path(input, path),
-        FileFormatKind::Css => format_css(input),
-        FileFormatKind::Scss => format_scss(input),
-        FileFormatKind::Less => format_less(input),
+        FileFormatKind::Css => WebFormatter::format_css(input),
+        FileFormatKind::Scss => WebFormatter::format_scss(input),
+        FileFormatKind::Less => WebFormatter::format_less(input),
         FileFormatKind::Html => format_html_with_path(input, path),
         FileFormatKind::Vue => format_vue_with_path(input, path),
         FileFormatKind::PlainText
@@ -210,28 +194,6 @@ fn format_text_by_kind(kind: FileFormatKind, path: &Path, input: &str) -> String
         | FileFormatKind::Rust
         | FileFormatKind::Unsupported => input.to_string(),
     }
-}
-
-/// Formats text content in memory according to the file type inferred from `path` matching VS Code save behavior.
-///
-/// # Arguments
-///
-/// - `&Path` - File path used to determine the target formatter.
-/// - `&str` - Raw UTF-8 file content.
-///
-/// # Returns
-///
-/// - `String` - Formatted text content (or unchanged input when no-op, unsupported, or syntactically invalid).
-#[inline]
-pub fn format_text_by_path(path: &Path, input: &str) -> String {
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return input.to_string();
-    };
-    let kind: FileFormatKind = detect_format_kind_name(name);
-    if kind == FileFormatKind::Yaml && !FMT_NAME_YAML.contains(&name) {
-        return format_yaml(input);
-    }
-    format_text_by_kind(kind, path, input)
 }
 
 /// Formats a single file on disk (or checks it in `--check` mode) and returns its display path if changed.
@@ -245,7 +207,7 @@ pub fn format_text_by_path(path: &Path, input: &str) -> String {
 /// # Returns
 ///
 /// - `Result<Option<String>, io::Error>` - Changed display path if formatting differed, `None` if unchanged or unreadable as UTF-8, or write error.
-fn format_single_text_file(
+pub(crate) fn format_single_text_file(
     file_path: &Path,
     kind: FileFormatKind,
     check: bool,
@@ -264,137 +226,6 @@ fn format_single_text_file(
     Ok(None)
 }
 
-/// Recursively discovers and formats all supported non-Rust text files under `root` (or a single file).
-///
-/// Uses a work-stealing thread pool when scanning multiple files while preserving deterministic sorted output order.
-///
-/// # Arguments
-///
-/// - `&Path` - Root workspace directory or individual file path.
-/// - `bool` - When `true`, verifies formatting without modifying disk and returns an error if changes are needed.
-///
-/// # Returns
-///
-/// - `Result<UnifiedFmtReport, io::Error>` - Structured report of scanned and formatted files.
-pub fn format_workspace_text_files(
-    root: &Path,
-    check: bool,
-) -> Result<UnifiedFmtReport, io::Error> {
-    let ignore_rules: Vec<PrettierIgnoreRule> = if root.is_dir() {
-        load_prettier_ignore(root)
-    } else {
-        Vec::new()
-    };
-    let has_negated_rules: bool = ignore_rules
-        .iter()
-        .any(|rule: &PrettierIgnoreRule| rule.get_negated());
-    let mut files: Vec<(PathBuf, FileFormatKind)> = Vec::new();
-    collect_text_files(root, root, &ignore_rules, has_negated_rules, &mut files)?;
-    files.sort_by(|a: &(PathBuf, FileFormatKind), b: &(PathBuf, FileFormatKind)| a.0.cmp(&b.0));
-    let total_files: usize = files.len();
-    let worker_count: usize = if total_files < FMT_PARALLEL_THRESHOLD {
-        1
-    } else {
-        let scaled: usize = (total_files / FMT_FILES_PER_WORKER).max(1);
-        available_parallelism()
-            .map(|n: NonZeroUsize| n.get())
-            .unwrap_or(1)
-            .min(scaled)
-            .min(total_files)
-    };
-    let mut changed_files: Vec<String> = Vec::new();
-    if worker_count <= 1 {
-        for (file_path, kind) in &files {
-            if let Some(changed) = format_single_text_file(file_path, *kind, check)? {
-                changed_files.push(changed);
-            }
-        }
-    } else {
-        let next_idx: AtomicUsize = AtomicUsize::new(0);
-        let worker_results: Vec<Vec<IndexedFmtOutcome>> = scope(|s: &Scope<'_, '_>| {
-            let mut handles: Vec<ScopedJoinHandle<'_, Vec<IndexedFmtOutcome>>> =
-                Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let files_ref: &[(PathBuf, FileFormatKind)] = &files;
-                let next_ref: &AtomicUsize = &next_idx;
-                handles.push(s.spawn(move || {
-                    let mut local: Vec<IndexedFmtOutcome> = Vec::new();
-                    loop {
-                        let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= files_ref.len() {
-                            break;
-                        }
-                        let (ref path, kind): (PathBuf, FileFormatKind) = files_ref[idx];
-                        match format_single_text_file(path, kind, check) {
-                            Ok(Some(changed)) => local.push((idx, Ok(changed))),
-                            Ok(None) => {}
-                            Err(err) => local.push((idx, Err(err))),
-                        }
-                    }
-                    local
-                }));
-            }
-            let mut collected: Vec<Vec<IndexedFmtOutcome>> = Vec::with_capacity(worker_count);
-            for handle in handles {
-                collected.push(handle.join().unwrap_or_default());
-            }
-            collected
-        });
-        let mut merged: Vec<IndexedFmtOutcome> = Vec::new();
-        for part in worker_results {
-            merged.extend(part);
-        }
-        merged.sort_by_key(|(idx, _): &IndexedFmtOutcome| *idx);
-        for (_, res) in merged {
-            changed_files.push(res?);
-        }
-    }
-    let formatted_count: usize = changed_files.len();
-    let report: UnifiedFmtReport =
-        UnifiedFmtReport::new(total_files, formatted_count, check, changed_files);
-    if check && report.get_files_formatted() > 0 {
-        return Err(io::Error::other(format!(
-            "{ERROR_TEXT_FMT_CHECK_FAILED}: {}",
-            report.get_changed_files().join(", ")
-        )));
-    }
-    Ok(report)
-}
-
-/// Executes the unified text and Rust formatting pipeline (all text files, derive sorting, and `cargo fmt`) without clippy-fix.
-///
-/// Designed as the shared first pass called by both `crate fmt` and framework CLIs such as `euv fmt` and `hyperlane fmt`.
-///
-/// # Arguments
-///
-/// - `&Path` - Workspace root directory or Cargo.toml manifest path.
-/// - `bool` - When `true`, checks formatting without writing files.
-///
-/// # Returns
-///
-/// - `Result<UnifiedFmtReport, io::Error>` - Unified text formatting report or error.
-pub async fn execute_unified_fmt(root: &Path, check: bool) -> Result<UnifiedFmtReport, io::Error> {
-    let (workspace_root, manifest_path): (PathBuf, PathBuf) = if root.is_file() {
-        let parent: PathBuf = root
-            .parent()
-            .filter(|p: &&Path| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .to_path_buf();
-        (parent, root.to_path_buf())
-    } else {
-        (root.to_path_buf(), root.join(CARGO_TOML))
-    };
-    let report: UnifiedFmtReport = format_workspace_text_files(&workspace_root, check)?;
-    if manifest_path.exists() {
-        let manifest_str: String = manifest_path.display().to_string();
-        if !check {
-            format_derive_attributes(&manifest_str).await?;
-        }
-        run_cargo_fmt(Some(&manifest_str), check).await?;
-    }
-    Ok(report)
-}
-
 /// Returns `true` when `kind` has an active non-Rust formatter in VS Code and should be scanned and formatted.
 ///
 /// # Arguments
@@ -405,7 +236,7 @@ pub async fn execute_unified_fmt(root: &Path, check: bool) -> Result<UnifiedFmtR
 ///
 /// - `bool` - Whether the file is actively formatted by `format_workspace_text_files`.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn is_active_text_format(kind: FileFormatKind) -> bool {
+pub(crate) fn is_active_text_format(kind: FileFormatKind) -> bool {
     !matches!(
         kind,
         FileFormatKind::Rust
@@ -428,7 +259,7 @@ fn is_active_text_format(kind: FileFormatKind) -> bool {
 /// # Returns
 ///
 /// - `Result<(), io::Error>` - Traversal status.
-fn collect_text_files(
+pub(crate) fn collect_text_files(
     root: &Path,
     path: &Path,
     ignore_rules: &[PrettierIgnoreRule],
@@ -436,7 +267,7 @@ fn collect_text_files(
     out: &mut Vec<(PathBuf, FileFormatKind)>,
 ) -> Result<(), io::Error> {
     if path.is_file() {
-        let kind: FileFormatKind = detect_format_kind(path);
+        let kind: FileFormatKind = WorkspaceFormatter::detect_format_kind(path);
         if is_active_text_format(kind) {
             out.push((path.to_path_buf(), kind));
         }
@@ -461,7 +292,7 @@ fn collect_text_files(
 /// # Returns
 ///
 /// - `Result<(), io::Error>` - Traversal status.
-fn collect_text_files_in_dir(
+pub(crate) fn collect_text_files_in_dir(
     root: &Path,
     dir: &Path,
     ignore_rules: &[PrettierIgnoreRule],
@@ -518,14 +349,14 @@ fn collect_text_files_in_dir(
 /// # Returns
 ///
 /// - `Vec<PrettierIgnoreRule>` - Ordered list of parsed ignore rules.
-fn load_prettier_ignore(root: &Path) -> Vec<PrettierIgnoreRule> {
+pub(crate) fn load_prettier_ignore(root: &Path) -> Vec<PrettierIgnoreRule> {
     let ignore_path: PathBuf = root.join(FMT_PRETTIER_IGNORE_FILE);
     let content: String = match fs::read_to_string(&ignore_path) {
         Ok(text) => text,
         Err(_) => return Vec::new(),
     };
     let mut rules: Vec<PrettierIgnoreRule> = Vec::new();
-    for raw_line in normalize_line_endings(&content).split(TEXT_LF) {
+    for raw_line in TextFormatter::normalize_line_endings(&content).split(TEXT_LF) {
         let trimmed: &str = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -567,7 +398,7 @@ fn load_prettier_ignore(root: &Path) -> Vec<PrettierIgnoreRule> {
 ///
 /// - `Cow<'a, str>` - Forward-slash relative path.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn to_relative_posix<'a>(root: &Path, child: &'a Path) -> Cow<'a, str> {
+pub(crate) fn to_relative_posix<'a>(root: &Path, child: &'a Path) -> Cow<'a, str> {
     let rel: &'a Path = child.strip_prefix(root).unwrap_or(child);
     let lossy: Cow<'a, str> = rel.to_string_lossy();
     if lossy.contains('\\') {
@@ -589,7 +420,7 @@ fn to_relative_posix<'a>(root: &Path, child: &'a Path) -> Cow<'a, str> {
 /// # Returns
 ///
 /// - `bool` - `true` when the path should be skipped.
-fn is_prettier_ignored(
+pub(crate) fn is_prettier_ignored(
     rel_path: &str,
     is_dir: bool,
     rules: &[PrettierIgnoreRule],
@@ -625,7 +456,7 @@ fn is_prettier_ignored(
 /// # Returns
 ///
 /// - `bool` - Whether the rule matches.
-fn rule_matches_path(rule: &PrettierIgnoreRule, rel_path: &str, is_dir: bool) -> bool {
+pub(crate) fn rule_matches_path(rule: &PrettierIgnoreRule, rel_path: &str, is_dir: bool) -> bool {
     let pattern: &str = rule.get_pattern();
     let anchored: bool = rule.get_anchored();
     if rule.get_negated() {
@@ -660,7 +491,7 @@ fn rule_matches_path(rule: &PrettierIgnoreRule, rel_path: &str, is_dir: bool) ->
 ///
 /// - `bool` - Whether the glob matches.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn match_pattern_against(pattern: &str, anchored: bool, rel_path: &str) -> bool {
+pub(crate) fn match_pattern_against(pattern: &str, anchored: bool, rel_path: &str) -> bool {
     if anchored {
         return glob_match_path(pattern.as_bytes(), rel_path.as_bytes());
     }
@@ -680,7 +511,7 @@ fn match_pattern_against(pattern: &str, anchored: bool, rel_path: &str) -> bool 
 /// # Returns
 ///
 /// - `bool` - Whether `pat` matches `text`.
-fn glob_match_dp(pat: &[u8], text: &[u8], prev: &mut [bool], curr: &mut [bool]) -> bool {
+pub(crate) fn glob_match_dp(pat: &[u8], text: &[u8], prev: &mut [bool], curr: &mut [bool]) -> bool {
     let plen: usize = pat.len();
     let tlen: usize = text.len();
     prev[0] = true;
@@ -757,7 +588,7 @@ fn glob_match_dp(pat: &[u8], text: &[u8], prev: &mut [bool], curr: &mut [bool]) 
 /// # Returns
 ///
 /// - `bool` - `true` when the entire candidate matches the pattern.
-fn glob_match_path(pat: &[u8], text: &[u8]) -> bool {
+pub(crate) fn glob_match_path(pat: &[u8], text: &[u8]) -> bool {
     if !pat.contains(&FMT_GLOB_STAR) && !pat.contains(&FMT_GLOB_QUESTION) {
         return pat == text;
     }
@@ -783,7 +614,7 @@ fn glob_match_path(pat: &[u8], text: &[u8]) -> bool {
 ///
 /// - `cmp::Ordering` - Lexicographical ordering of their lowercased forms.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn cmp_trait_lowercase(a: &str, b: &str) -> cmp::Ordering {
+pub(crate) fn cmp_trait_lowercase(a: &str, b: &str) -> cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         let ab: &[u8] = a.as_bytes();
         let bb: &[u8] = b.as_bytes();
@@ -811,7 +642,7 @@ fn cmp_trait_lowercase(a: &str, b: &str) -> cmp::Ordering {
 ///
 /// - `Option<(usize, usize)>` - Half-open byte range `(start, end)` of the non-empty trait list.
 #[inline]
-fn find_derive_content_span(line: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_derive_content_span(line: &str) -> Option<(usize, usize)> {
     let bytes: &[u8] = line.as_bytes();
     let len: usize = bytes.len();
     let mut search_from: usize = 0;
@@ -838,7 +669,7 @@ fn find_derive_content_span(line: &str) -> Option<(usize, usize)> {
 /// # Returns
 ///
 /// - `Option<String>` - Sorted line if derive found and changed, None otherwise
-fn sort_derive_in_line(line: &str) -> Option<String> {
+pub(crate) fn sort_derive_in_line(line: &str) -> Option<String> {
     let (content_start, content_end): (usize, usize) = find_derive_content_span(line)?;
     let derive_content: &str = &line[content_start..content_end];
     let mut traits: Vec<&str> = Vec::with_capacity(8);
@@ -907,7 +738,7 @@ fn sort_derive_in_line(line: &str) -> Option<String> {
 /// # Returns
 ///
 /// - `Result<bool, io::Error>` - True if file was modified, false otherwise
-fn format_derive_in_file_sync(file_path: &Path) -> Result<bool, io::Error> {
+pub(crate) fn format_derive_in_file_sync(file_path: &Path) -> Result<bool, io::Error> {
     let content: String = fs::read_to_string(file_path)?;
     if !content.contains(DERIVE_PREFIX) {
         return Ok(false);
@@ -964,7 +795,7 @@ fn format_derive_in_file_sync(file_path: &Path) -> Result<bool, io::Error> {
 /// # Returns
 ///
 /// - `Result<Vec<PathBuf>, io::Error>` - List of Rust file paths
-fn find_rust_files_sync(manifest_path: &Path) -> Result<Vec<PathBuf>, io::Error> {
+pub(crate) fn find_rust_files_sync(manifest_path: &Path) -> Result<Vec<PathBuf>, io::Error> {
     let mut files: Vec<PathBuf> = Vec::new();
     let workspace_root: &Path = manifest_path.parent().unwrap_or(Path::new("."));
     let src_dir: PathBuf = workspace_root.join("src");
@@ -1000,7 +831,10 @@ fn find_rust_files_sync(manifest_path: &Path) -> Result<Vec<PathBuf>, io::Error>
 /// # Returns
 ///
 /// - `Result<(), io::Error>` - Success or error
-fn find_rust_files_in_dir_sync(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), io::Error> {
+pub(crate) fn find_rust_files_in_dir_sync(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), io::Error> {
     for entry_res in fs::read_dir(dir)? {
         let entry: DirEntry = entry_res?;
         let file_type: FileType = entry.file_type()?;
@@ -1025,7 +859,7 @@ fn find_rust_files_in_dir_sync(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(
 /// # Returns
 ///
 /// - `Result<(), io::Error>` - Success or error
-async fn format_derive_attributes(manifest_path: &str) -> Result<(), io::Error> {
+pub(crate) async fn format_derive_attributes(manifest_path: &str) -> Result<(), io::Error> {
     let path: &Path = Path::new(manifest_path);
     let files: Vec<PathBuf> = find_rust_files_sync(path)?;
     let total_files: usize = files.len();
@@ -1097,7 +931,7 @@ async fn format_derive_attributes(manifest_path: &str) -> Result<(), io::Error> 
 /// # Arguments
 ///
 /// - `&Output` - Captured child process output.
-fn log_command_output(output: &Output) {
+pub(crate) fn log_command_output(output: &Output) {
     let stdout: String = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr: String = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !stdout.is_empty() {
@@ -1130,7 +964,10 @@ fn log_command_output(output: &Output) {
 /// # Returns
 ///
 /// - `Result<(), io::Error>` - Success or error if `cargo fmt` fails.
-async fn run_cargo_fmt(manifest_path: Option<&str>, check: bool) -> Result<(), io::Error> {
+pub(crate) async fn run_cargo_fmt(
+    manifest_path: Option<&str>,
+    check: bool,
+) -> Result<(), io::Error> {
     let mut cmd: Command = Command::new(CARGO);
     cmd.arg(CARGO_FMT);
     if check {
@@ -1153,7 +990,7 @@ async fn run_cargo_fmt(manifest_path: Option<&str>, check: bool) -> Result<(), i
 /// # Returns
 ///
 /// - `bool` - True if cargo-clippy is available
-fn is_cargo_clippy_installed() -> bool {
+pub(crate) fn is_cargo_clippy_installed() -> bool {
     which(CARGO_CLIPPY).is_ok()
 }
 
@@ -1162,7 +999,7 @@ fn is_cargo_clippy_installed() -> bool {
 /// # Returns
 ///
 /// - `Result<(), io::Error>` - Success or error
-async fn install_cargo_clippy() -> Result<(), io::Error> {
+pub(crate) async fn install_cargo_clippy() -> Result<(), io::Error> {
     log::warn!("cargo-clippy not found, installing...");
     let output: Output = Command::new(RUSTUP)
         .arg(RUSTUP_COMPONENT)
@@ -1188,7 +1025,7 @@ async fn install_cargo_clippy() -> Result<(), io::Error> {
 /// # Returns
 ///
 /// - `Result<(), io::Error>` - Success or error
-async fn execute_clippy_fix(args: &Args) -> Result<(), io::Error> {
+pub(crate) async fn execute_clippy_fix(args: &Args) -> Result<(), io::Error> {
     if !is_cargo_clippy_installed() {
         install_cargo_clippy().await?;
     }
@@ -1207,69 +1044,5 @@ async fn execute_clippy_fix(args: &Args) -> Result<(), io::Error> {
     if !output.status.success() {
         return Err(io::Error::other(ERROR_CLIPPY_FIX_FAILED));
     }
-    Ok(())
-}
-
-/// Execute fmt command across all workspace text files and Rust sources.
-///
-/// # Arguments
-///
-/// - `&Args` - The parsed arguments
-///
-/// # Returns
-///
-/// - `Result<(), io::Error>` - Success or error
-pub async fn execute_fmt(args: &Args) -> Result<(), io::Error> {
-    let manifest_path: String = args
-        .manifest_path
-        .clone()
-        .unwrap_or_else(|| CARGO_TOML.to_string());
-    let manifest: &Path = Path::new(&manifest_path);
-    let workspace_root: &Path = manifest
-        .parent()
-        .filter(|p: &&Path| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let report: UnifiedFmtReport = format_workspace_text_files(workspace_root, args.check)?;
-    if report.get_files_formatted() > 0 {
-        log::info!(
-            "Formatted {} text files (scanned {})",
-            report.get_files_formatted(),
-            report.get_files_scanned()
-        );
-    }
-    if !args.check {
-        format_derive_attributes(&manifest_path).await?;
-    }
-    run_cargo_fmt(args.manifest_path.as_deref(), args.check).await?;
-    if !args.check {
-        execute_clippy_fix(args).await?;
-    }
-    Ok(())
-}
-
-/// Format code or supported text files at a specific path.
-///
-/// # Arguments
-///
-/// - `&Path` - Path to file or directory to format
-///
-/// # Returns
-///
-/// - `Result<(), io::Error>` - Success or error
-pub async fn format_path(path: &Path) -> Result<(), io::Error> {
-    let kind: FileFormatKind = detect_format_kind(path);
-    if path.is_file() && kind != FileFormatKind::Rust {
-        if is_active_text_format(kind) {
-            let _: UnifiedFmtReport = format_workspace_text_files(path, false)?;
-        }
-        return Ok(());
-    }
-    if path.is_dir() {
-        let _: UnifiedFmtReport = format_workspace_text_files(path, false)?;
-    }
-    let mut cmd: Command = Command::new(CARGO);
-    cmd.arg(CARGO_FMT).arg("--").arg(path);
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let _: ExitStatus = cmd.status().await?;
     Ok(())
 }

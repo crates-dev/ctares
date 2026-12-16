@@ -141,7 +141,10 @@ pub(crate) unsafe fn hmac_finish_outer_regs_aarch64(
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
 #[inline]
-unsafe fn hmac_sha256_oneshot_aarch64(key: &[u8], message: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
+pub(crate) unsafe fn hmac_sha256_oneshot_aarch64(
+    key: &[u8],
+    message: &[u8],
+) -> [u8; SHA256_DIGEST_LEN] {
     // SAFETY: Caller guarantees ARMv8 `sha2` support.
     unsafe {
         let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
@@ -189,38 +192,5 @@ pub(crate) unsafe fn hmac_sha256_sign_aarch64(
         let out_abcd: uint32x4_t = vld1q_u32(outer_state.as_ptr());
         let out_efgh: uint32x4_t = vld1q_u32(outer_state.as_ptr().add(4));
         hmac_finish_outer_regs_aarch64(out_abcd, out_efgh, done_abcd, done_efgh, k_ptr)
-    }
-}
-
-/// Computes a one-shot RFC 2104 / RFC 4231 HMAC-SHA256 tag.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Secret key bytes.
-/// - `&[u8]` - Message bytes.
-///
-/// # Returns
-///
-/// - `[u8; SHA256_DIGEST_LEN]` - 32-byte HMAC-SHA256 authentication tag.
-#[inline]
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
-    #[cfg(target_arch = "aarch64")]
-    #[cfg(target_endian = "little")]
-    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
-    {
-        // SAFETY: ARMv8 `sha2` is guaranteed on this target.
-        unsafe { hmac_sha256_oneshot_aarch64(key, message) }
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
-    {
-        #[cfg(target_arch = "aarch64")]
-        #[cfg(target_endian = "little")]
-        #[cfg(not(debug_assertions))]
-        if has_aarch64_sha2() {
-            // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
-            return unsafe { hmac_sha256_oneshot_aarch64(key, message) };
-        }
-        HmacSha256Key::new(key).sign(message)
     }
 }

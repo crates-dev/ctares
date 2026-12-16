@@ -149,7 +149,7 @@ impl Server {
     {
         self.write_sync()
             .get_mut_hook()
-            .push(server_hook_factory::<H>());
+            .push(HookFactory::server_hook_factory::<H>());
         self.1.fetch_add(1, Ordering::Release);
         self
     }
@@ -165,7 +165,7 @@ impl Server {
     {
         self.write_sync()
             .get_mut_task_panic()
-            .push(server_hook_factory::<H>());
+            .push(HookFactory::server_hook_factory::<H>());
         self.1.fetch_add(1, Ordering::Release);
         self
     }

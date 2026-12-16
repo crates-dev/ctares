@@ -81,14 +81,14 @@ version = "0.1.0"
 edition = "2024"
 "#;
     write(&member_manifest, member_content).await.unwrap();
-    let report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert_eq!(report.get_workspace_version(), "0.1.0");
     assert_eq!(report.get_versioned_entries().len(), 0);
     assert_eq!(report.get_renamed_entries().len(), 0);
     assert!(!report.get_file_changed());
-    let second_report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let second_report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert!(!second_report.get_file_changed());
@@ -120,7 +120,7 @@ version = "0.1.5"
 edition = "2024"
 "#;
     write(&member_manifest, member_content).await.unwrap();
-    let report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert_eq!(report.get_workspace_version(), "0.2.0");
@@ -128,7 +128,7 @@ edition = "2024"
     let updated: String = read_to_string(&workspace_manifest).await.unwrap();
     assert!(updated.contains(r#"beta = { path = "beta", version = "0.2.0" }"#));
     assert!(!updated.contains(r#"version = "0.1.5""#));
-    let second_report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let second_report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert!(!second_report.get_file_changed());
@@ -160,7 +160,7 @@ version = "0.3.0"
 edition = "2024"
 "#;
     write(&member_manifest, member_content).await.unwrap();
-    let report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert_eq!(report.get_renamed_entries().len(), 1);
@@ -205,7 +205,7 @@ two = { path = "two", version = "0.0.0" }
 three = { path = "three", version = "0.0.0" }
 "#;
     write(&workspace_manifest, workspace_content).await.unwrap();
-    let report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert_eq!(report.get_workspace_version(), "9.9.9");
@@ -236,7 +236,7 @@ version = "1.0.0"
 "#;
     write(&workspace_manifest, workspace_content).await.unwrap();
     let result: Result<SyncReport, SyncError> =
-        execute_sync(workspace_manifest.to_str().unwrap()).await;
+        SyncRunner::execute_sync(workspace_manifest.to_str().unwrap()).await;
     assert!(result.is_err());
     match result.unwrap_err() {
         SyncError::MemberManifestMissing(_) => {}
@@ -271,7 +271,7 @@ inheritor = { path = "inheritor", version = "0.1.0" }
 "#;
     write(&workspace_manifest, workspace_content).await.unwrap();
     let result: Result<SyncReport, SyncError> =
-        execute_sync(workspace_manifest.to_str().unwrap()).await;
+        SyncRunner::execute_sync(workspace_manifest.to_str().unwrap()).await;
     assert!(result.is_err());
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
@@ -300,7 +300,7 @@ alpha = { path = "alpha", version = "0.0.0" }
 beta = { path = "beta", version = "0.0.0" }
 "#;
     write(&workspace_manifest, workspace_content).await.unwrap();
-    let report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert!(report.get_file_changed());
@@ -336,7 +336,7 @@ members = ["solo"]
 version = "0.1.0"
 "#;
     write(&workspace_manifest, workspace_content).await.unwrap();
-    let report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert!(!report.get_file_changed());
@@ -391,7 +391,7 @@ edition = "2024"
     )
     .await
     .unwrap();
-    let report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert!(report.get_file_changed());
@@ -429,7 +429,7 @@ edition = "2024"
     )
     .await
     .unwrap();
-    let report: SyncReport = execute_sync(workspace_manifest.to_str().unwrap())
+    let report: SyncReport = SyncRunner::execute_sync(workspace_manifest.to_str().unwrap())
         .await
         .unwrap();
     assert_eq!(report.get_workspace_version(), "2.0.0");
@@ -448,7 +448,9 @@ async fn test_execute_sync_error_and_edge_branches() {
     let bad_root: PathBuf = tmp_dir.join("bad.toml");
     write(&bad_root, "[workspace\nbroken").await.unwrap();
     assert!(matches!(
-        execute_sync(bad_root.to_str().unwrap()).await.unwrap_err(),
+        SyncRunner::execute_sync(bad_root.to_str().unwrap())
+            .await
+            .unwrap_err(),
         SyncError::ManifestParseError
     ));
     let no_members: PathBuf = tmp_dir.join("no_members.toml");
@@ -456,7 +458,7 @@ async fn test_execute_sync_error_and_edge_branches() {
         .await
         .unwrap();
     assert!(matches!(
-        execute_sync(no_members.to_str().unwrap())
+        SyncRunner::execute_sync(no_members.to_str().unwrap())
             .await
             .unwrap_err(),
         SyncError::WorkspaceMembersMissing(_)
@@ -468,7 +470,9 @@ async fn test_execute_sync_error_and_edge_branches() {
     )
     .await
     .unwrap();
-    let empty_rep: SyncReport = execute_sync(empty_members.to_str().unwrap()).await.unwrap();
+    let empty_rep: SyncReport = SyncRunner::execute_sync(empty_members.to_str().unwrap())
+        .await
+        .unwrap();
     assert!(!empty_rep.get_file_changed());
     let ws_cases: PathBuf = tmp_dir.join("ws_cases");
     create_dir_all(ws_cases.join("m1")).await.unwrap();
@@ -482,7 +486,7 @@ async fn test_execute_sync_error_and_edge_branches() {
         .await
         .unwrap();
     assert!(matches!(
-        execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
+        SyncRunner::execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
             .await
             .unwrap_err(),
         SyncError::ManifestParseError
@@ -494,7 +498,7 @@ async fn test_execute_sync_error_and_edge_branches() {
     .await
     .unwrap();
     assert!(matches!(
-        execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
+        SyncRunner::execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
             .await
             .unwrap_err(),
         SyncError::MemberNameMissing(_)
@@ -503,7 +507,7 @@ async fn test_execute_sync_error_and_edge_branches() {
         .await
         .unwrap();
     assert!(matches!(
-        execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
+        SyncRunner::execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
             .await
             .unwrap_err(),
         SyncError::MemberNameMissing(_)
@@ -514,9 +518,10 @@ async fn test_execute_sync_error_and_edge_branches() {
     )
     .await
     .unwrap();
-    let inserted_rep: SyncReport = execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
-        .await
-        .unwrap();
+    let inserted_rep: SyncReport =
+        SyncRunner::execute_sync(ws_cases.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
     assert!(inserted_rep.get_file_changed());
     let after_insert: String = read_to_string(ws_cases.join("Cargo.toml")).await.unwrap();
     assert!(after_insert.contains("version = \"1.2.3\""));
@@ -534,9 +539,10 @@ async fn test_execute_sync_error_and_edge_branches() {
     )
     .await
     .unwrap();
-    let table_rep: SyncReport = execute_sync(ws_table_ver.join("Cargo.toml").to_str().unwrap())
-        .await
-        .unwrap();
+    let table_rep: SyncReport =
+        SyncRunner::execute_sync(ws_table_ver.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
     assert!(table_rep.get_file_changed());
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }

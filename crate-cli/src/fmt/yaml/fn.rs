@@ -10,7 +10,7 @@ use super::*;
 ///
 /// - `bool` - Whether `key` is a simple plain YAML key.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn is_fast_yaml_key(key: &[u8]) -> bool {
+pub(crate) fn is_fast_yaml_key(key: &[u8]) -> bool {
     if key.is_empty() {
         return false;
     }
@@ -36,7 +36,7 @@ fn is_fast_yaml_key(key: &[u8]) -> bool {
 ///
 /// - `bool` - Whether Prettier leaves this plain scalar completely unchanged.
 #[inline]
-fn is_fast_yaml_plain_scalar(val: &[u8]) -> bool {
+pub(crate) fn is_fast_yaml_plain_scalar(val: &[u8]) -> bool {
     let len: usize = val.len();
     if len == 0 {
         return false;
@@ -83,7 +83,7 @@ fn is_fast_yaml_plain_scalar(val: &[u8]) -> bool {
 ///
 /// - `bool` - `true` if `val` was a clean double-quoted string emitted as `'...'`.
 #[inline]
-fn write_fast_yaml_dquoted(val: &str, out: &mut String) -> bool {
+pub(crate) fn write_fast_yaml_dquoted(val: &str, out: &mut String) -> bool {
     let bytes: &[u8] = val.as_bytes();
     if bytes.len() < 2 || bytes[bytes.len() - 1] != YAML_BYTE_DQUOTE {
         return false;
@@ -111,7 +111,7 @@ fn write_fast_yaml_dquoted(val: &str, out: &mut String) -> bool {
 ///
 /// - `bool` - `true` when emitted cleanly, `false` to fall back to `tidy::yaml::format`.
 #[inline]
-fn write_fast_yaml_value(val: &str, out: &mut String) -> bool {
+pub(crate) fn write_fast_yaml_value(val: &str, out: &mut String) -> bool {
     let bytes: &[u8] = val.as_bytes();
     match bytes[0] {
         YAML_BYTE_DQUOTE => write_fast_yaml_dquoted(val, out),
@@ -380,24 +380,6 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
     Some(out)
 }
 
-/// Formats YAML / YML content matching VS Code `esbenp.prettier-vscode` (Prettier 3.7.4: `tabWidth: 2`, `singleQuote: true`, `printWidth: 80`, `bracketSpacing: true`, `proseWrap: "preserve"`, LF).
-///
-/// # Arguments
-///
-/// - `&str` - Raw YAML or YML document text.
-///
-/// # Returns
-///
-/// - `String` - Formatted YAML text, or unchanged input if syntax errors occur.
-#[inline]
-pub fn format_yaml(input: &str) -> String {
-    if let Some(fast) = try_format_yaml_fast(input) {
-        return fast;
-    }
-    let opts: &'static Options = vscode_tidy_options_ref();
-    tidy::yaml::format(input, &opts.yaml).unwrap_or_else(|_: tidy::Error| input.to_string())
-}
-
 /// Formats YAML content with an explicit file path so `.prettierrc` files are formatted as JSON when valid JSON or YAML otherwise.
 ///
 /// # Arguments
@@ -415,7 +397,7 @@ pub(crate) fn format_yaml_with_path(input: &str, path: &Path) -> String {
         .and_then(OsStr::to_str)
         .is_some_and(|name: &str| FMT_NAME_YAML.contains(&name));
     if !needs_rc_path {
-        return format_yaml(input);
+        return YamlFormatter::format_yaml(input);
     }
     let opts: &'static Options = vscode_tidy_options_ref();
     let mut yaml_opts: tidy::yaml::Options = opts.yaml.clone();

@@ -6,7 +6,7 @@ use super::*;
 ///
 /// - `u64` - Monotonic hardware counter value.
 #[cfg(target_arch = "aarch64")]
-#[cfg_attr(not(debug_assertions), inline(always))]
+#[inline]
 fn read_hw_counter() -> u64 {
     let ticks: u64;
     unsafe {
@@ -70,8 +70,8 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
 /// # Returns
 ///
 /// - `(u64, u64)` - Whole Unix seconds and sub-second nanoseconds (`0..999_999_999`).
-#[cfg_attr(not(debug_assertions), inline(always))]
-fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64) {
+#[inline]
+pub(crate) fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64) {
     #[cfg(target_arch = "aarch64")]
     {
         let ticks: u64 = read_hw_counter();
@@ -116,8 +116,8 @@ fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64) {
 /// # Returns
 ///
 /// - `u64` - Whole Unix seconds since `UNIX_EPOCH`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-fn cached_unix_sec(cache: &mut TimeFormatCache) -> u64 {
+#[inline]
+pub(crate) fn cached_unix_sec(cache: &mut TimeFormatCache) -> u64 {
     #[cfg(target_arch = "aarch64")]
     {
         let ticks: u64 = read_hw_counter();
@@ -139,7 +139,7 @@ fn cached_unix_sec(cache: &mut TimeFormatCache) -> u64 {
 /// - `&mut [u8]` - The destination ASCII byte buffer.
 /// - `usize` - The starting write index.
 /// - `u64` - The value in `0..=99` to format.
-#[cfg_attr(not(debug_assertions), inline(always))]
+#[inline]
 fn write_two_digits(buf: &mut [u8], pos: usize, value: u64) {
     let idx: usize = (value as usize) * 2;
     buf[pos] = DIGIT_PAIRS[idx];
@@ -152,8 +152,8 @@ fn write_two_digits(buf: &mut [u8], pos: usize, value: u64) {
 ///
 /// - `*mut u8` - Destination pointer with at least 3 writable bytes.
 /// - `u64` - The value in `0..=999` to format.
-#[cfg_attr(not(debug_assertions), inline(always))]
-unsafe fn write_three_digits_ptr(dst: *mut u8, value: u64) {
+#[inline]
+pub(crate) unsafe fn write_three_digits_ptr(dst: *mut u8, value: u64) {
     let hundreds: u64 = (value * 41) >> 12;
     let rem: usize = ((value - hundreds * 100) as usize) * 2;
     unsafe {
@@ -170,7 +170,7 @@ unsafe fn write_three_digits_ptr(dst: *mut u8, value: u64) {
 /// - `&mut [u8]` - The destination ASCII byte buffer.
 /// - `usize` - The starting write index.
 /// - `u64` - The value in `0..=9999` to format.
-#[cfg_attr(not(debug_assertions), inline(always))]
+#[inline]
 fn write_four_digits(buf: &mut [u8], pos: usize, value: u64) {
     write_two_digits(buf, pos, value / 100);
     write_two_digits(buf, pos + 2, value % 100);
@@ -187,7 +187,7 @@ fn write_four_digits(buf: &mut [u8], pos: usize, value: u64) {
 /// - `u64` - The hour (`0..=23`).
 /// - `u64` - The minute (`0..=59`).
 /// - `u64` - The second (`0..=59`).
-#[cfg_attr(not(debug_assertions), inline(always))]
+#[inline]
 fn write_datetime_prefix(
     buf: &mut [u8],
     year: u64,
@@ -220,8 +220,8 @@ fn write_datetime_prefix(
 /// # Returns
 ///
 /// - `String` - Newly allocated string.
-#[cfg_attr(not(debug_assertions), inline(always))]
-unsafe fn alloc_ascii_string(src: *const u8, len: usize) -> String {
+#[inline]
+pub(crate) unsafe fn alloc_ascii_string(src: *const u8, len: usize) -> String {
     let mut vec: Vec<u8> = Vec::with_capacity(len);
     unsafe {
         copy_nonoverlapping(src, vec.as_mut_ptr(), len);
@@ -240,11 +240,11 @@ unsafe fn alloc_ascii_string(src: *const u8, len: usize) -> String {
 #[inline(never)]
 fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
     let days_since_epoch: u64 = total_seconds / SECONDS_PER_DAY;
-    let (year, month, day): (u64, u64, u64) = compute_date(days_since_epoch);
+    let (year, month, day): (u64, u64, u64) = SystemClock::compute_date(days_since_epoch);
     cache.ymd = (year, month, day);
     let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
     let remaining_seconds: u64 = total_seconds - days_since_epoch * SECONDS_PER_DAY;
-    let timezone_offset: u64 = from_env_var().value();
+    let timezone_offset: u64 = Lang::from_env_var().value();
     let local_hour: u64 =
         ((remaining_seconds + timezone_offset) / SECONDS_PER_HOUR) % HOURS_PER_DAY;
     let utc_hour: u64 = remaining_seconds / SECONDS_PER_HOUR;
@@ -288,339 +288,11 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
 /// # Returns
 ///
 /// - `(u64, u64, u64)` - Tuple containing year, month, and day.
-#[cfg_attr(not(debug_assertions), inline(always))]
-fn now_cached_ymd() -> (u64, u64, u64) {
+#[inline]
+pub(crate) fn now_cached_ymd() -> (u64, u64, u64) {
     TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
         let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
         let _: u64 = cached_unix_sec(cache);
         cache.ymd
     })
-}
-
-/// Gets the time zone offset from the system environment variable.
-///
-/// # Returns
-///
-/// - `Lang` - The corresponding `Lang` value based on the `LANG` environment variable.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn from_env_var() -> Lang {
-    *CACHED_LANG.get_or_init(|| {
-        env::var_os(LANG_ENV_VAR)
-            .and_then(|value: OsString| Lang::from_bytes(value.as_encoded_bytes()))
-            .unwrap_or_default()
-    })
-}
-
-/// Determines if a year is a leap year.
-///
-/// # Arguments
-///
-/// - `u64` - The year to check.
-///
-/// # Returns
-///
-/// - `bool` - Whether the year is a leap year.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn is_leap_year(year: u64) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
-}
-
-/// Gets the current time, including the date and time.
-///
-/// # Returns
-///
-/// - `String` - The formatted time as `YYYY-MM-DD HH:MM:SS`
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn time() -> String {
-    TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        let _: u64 = cached_unix_sec(cache);
-        unsafe { alloc_ascii_string(cache.datetime_buf.as_ptr(), DATETIME_BUF_LEN) }
-    })
-}
-
-/// Gets the current day, without the time.
-///
-/// # Returns
-///
-/// - `String` - The formatted date as `YYYY-MM-DD`
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn date() -> String {
-    TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        let _: u64 = cached_unix_sec(cache);
-        unsafe { alloc_ascii_string(cache.date_buf.as_ptr(), DATE_BUF_LEN) }
-    })
-}
-
-/// Computes the year, month, and day from days since Unix epoch (1970-01-01).
-///
-/// # Arguments
-///
-/// - `u64` - Number of days since Unix epoch.
-///
-/// # Returns
-///
-/// - `(u64, u64, u64)` - Tuple containing year, month and day.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn compute_date(days_since_epoch: u64) -> (u64, u64, u64) {
-    let z: u64 = days_since_epoch.saturating_add(HINNANT_EPOCH_OFFSET);
-    let era: u64 = z / DAYS_PER_ERA;
-    let doe: u32 = (z - era * DAYS_PER_ERA) as u32;
-    let n1: u32 = 4 * doe + 3;
-    let century: u32 = n1 / DAYS_PER_ERA_U32;
-    let day_of_century: u32 = (n1 - century * DAYS_PER_ERA_U32) >> 2;
-    let n2: u32 = 4 * day_of_century + 3;
-    let year_of_century: u32 = ((EAF_YEAR_OF_CENTURY_MUL * (n2 as u64)) >> 32) as u32;
-    let doy: u32 = day_of_century - ((DAYS_PER_4_YEARS_PLUS_1 * year_of_century) >> 2);
-    let n3: u32 = EAF_MONTH_MUL * doy + EAF_MONTH_BIAS;
-    let raw_month: u32 = n3 >> 16;
-    let day: u64 = ((n3 & 0xFFFF) / EAF_MONTH_MUL + 1) as u64;
-    let is_jan_feb: u32 = u32::from(raw_month >= 13);
-    let month: u64 = (raw_month - 12 * is_jan_feb) as u64;
-    let year: u64 = era * YEARS_PER_ERA
-        + (century as u64) * YEARS_PER_CENTURY
-        + (year_of_century as u64)
-        + (is_jan_feb as u64);
-    (year, month, day)
-}
-
-/// Gets the current date and time in GMT format.
-///
-/// # Returns
-///
-/// - `String` - The current date and time in GMT format.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn gmt() -> String {
-    TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        let _: u64 = cached_unix_sec(cache);
-        unsafe { alloc_ascii_string(cache.gmt_buf.as_ptr(), GMT_BUF_LEN) }
-    })
-}
-
-/// Gets the current year.
-///
-/// # Returns
-///
-/// - `u64` - The current year
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn year() -> u64 {
-    now_cached_ymd().0
-}
-
-/// Gets the current month.
-///
-/// # Returns
-///
-/// - `u64` - The current month (1-12)
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn month() -> u64 {
-    now_cached_ymd().1
-}
-
-/// Gets the current day.
-///
-/// # Returns
-///
-/// - `u64` - The current day of the month
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn day() -> u64 {
-    now_cached_ymd().2
-}
-
-/// Gets the current hour.
-///
-/// # Returns
-///
-/// - `u64` - The current hour (0-23)
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn hour() -> u64 {
-    let remaining_seconds: u64 = TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        cached_unix_sec(cache)
-    }) % SECONDS_PER_DAY;
-    let timezone_offset: u64 = from_env_var().value();
-    ((remaining_seconds + timezone_offset) / SECONDS_PER_HOUR) % HOURS_PER_DAY
-}
-
-/// Gets the current minute.
-///
-/// # Returns
-///
-/// - `u64` - The current minute (0-59)
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn minute() -> u64 {
-    let secs: u64 = TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        cached_unix_sec(cache)
-    });
-    (secs % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE
-}
-
-/// Gets the current second.
-///
-/// # Returns
-///
-/// - `u64` - The current second (0-59)
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn second() -> u64 {
-    let secs: u64 = TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        cached_unix_sec(cache)
-    });
-    secs % SECONDS_PER_MINUTE
-}
-
-/// Gets the current sub-second milliseconds.
-///
-/// # Returns
-///
-/// - `u64` - Milliseconds in current second (`0..=999`)
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn millis() -> u64 {
-    TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        cached_sec_and_subsec_ns(cache).1 / NANOS_PER_MILLI
-    })
-}
-
-/// Gets the current sub-second microseconds.
-///
-/// # Returns
-///
-/// - `u64` - Microseconds in current second (`0..=999_999`)
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn micros() -> u64 {
-    TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        cached_sec_and_subsec_ns(cache).1 / NANOS_PER_MICRO
-    })
-}
-
-/// Calculates the current year, month, day, hour, minute, second, millisecond and microsecond.
-///
-/// # Returns
-///
-/// - `(u64, u64, u64, u64, u64, u64, u64, u64)` - Calendar and sub-second components.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn calculate_time() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
-    TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        let (total_seconds, nanoseconds): (u64, u64) = cached_sec_and_subsec_ns(cache);
-        let milliseconds: u64 = nanoseconds / NANOS_PER_MILLI;
-        let microseconds: u64 = nanoseconds / NANOS_PER_MICRO;
-        let (year, month, day): (u64, u64, u64) = cache.ymd;
-        let remaining_seconds: u64 = total_seconds % SECONDS_PER_DAY;
-        let timezone_offset: u64 = from_env_var().value();
-        let hour: u64 = ((remaining_seconds + timezone_offset) / SECONDS_PER_HOUR) % HOURS_PER_DAY;
-        let minute: u64 = (remaining_seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
-        let second: u64 = remaining_seconds % SECONDS_PER_MINUTE;
-        (
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            milliseconds,
-            microseconds,
-        )
-    })
-}
-
-/// Gets the current time with milliseconds, including the date and time.
-///
-/// # Returns
-///
-/// - `String` - The formatted time as `YYYY-MM-DD HH:MM:SS.sss`
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn time_millis() -> String {
-    TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-        let millisecond: u64 = subsec_ns / NANOS_PER_MILLI;
-        let mut vec: Vec<u8> = Vec::with_capacity(23);
-        let dst: *mut u8 = vec.as_mut_ptr();
-        unsafe {
-            copy_nonoverlapping(cache.datetime_buf.as_ptr(), dst, DATETIME_BUF_LEN);
-            *dst.add(19) = TIME_DOT;
-            write_three_digits_ptr(dst.add(20), millisecond);
-            vec.set_len(23);
-            String::from_utf8_unchecked(vec)
-        }
-    })
-}
-
-/// Gets the current time with microseconds, including the date and time.
-///
-/// # Returns
-///
-/// - `String` - The formatted time as `YYYY-MM-DD HH:MM:SS.ssssss`
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn time_micros() -> String {
-    TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-        let microseconds: u64 = subsec_ns / NANOS_PER_MICRO;
-        let millis_part: u64 = microseconds / 1_000;
-        let micros_rem: u64 = microseconds - millis_part * 1_000;
-        let mut vec: Vec<u8> = Vec::with_capacity(26);
-        let dst: *mut u8 = vec.as_mut_ptr();
-        unsafe {
-            copy_nonoverlapping(cache.datetime_buf.as_ptr(), dst, DATETIME_BUF_LEN);
-            *dst.add(19) = TIME_DOT;
-            write_three_digits_ptr(dst.add(20), millis_part);
-            write_three_digits_ptr(dst.add(23), micros_rem);
-            vec.set_len(26);
-            String::from_utf8_unchecked(vec)
-        }
-    })
-}
-
-/// Gets the current timestamp in seconds since Unix epoch.
-///
-/// # Returns
-///
-/// - `u64` - The current timestamp in seconds
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn timestamp() -> u64 {
-    let timezone_offset: u64 = from_env_var().value();
-    let secs: u64 = TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-        let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-        cached_unix_sec(cache)
-    });
-    secs.saturating_add(timezone_offset)
-}
-
-/// Gets the current timestamp in milliseconds since Unix epoch.
-///
-/// # Returns
-///
-/// - `u64` - The current timestamp in milliseconds
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn timestamp_millis() -> u64 {
-    let timezone_offset: u64 = from_env_var().value();
-    let (secs, subsec_ns): (u64, u64) =
-        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            cached_sec_and_subsec_ns(cache)
-        });
-    secs.saturating_add(timezone_offset) * 1_000 + (subsec_ns / NANOS_PER_MILLI)
-}
-
-/// Gets the current timestamp in microseconds since Unix epoch.
-///
-/// # Returns
-///
-/// - `u64` - The current timestamp in microseconds
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub fn timestamp_micros() -> u64 {
-    let timezone_offset: u64 = from_env_var().value();
-    let (secs, subsec_ns): (u64, u64) =
-        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            cached_sec_and_subsec_ns(cache)
-        });
-    secs.saturating_add(timezone_offset) * 1_000_000 + (subsec_ns / NANOS_PER_MICRO)
 }

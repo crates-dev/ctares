@@ -30,3 +30,7 @@ pub struct PublishResult {
     #[get(type(copy))]
     pub(crate) retries: u32,
 }
+
+/// Namespace for dependency-ordered crates.io publishing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PublishRunner;

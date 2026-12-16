@@ -1,0 +1,244 @@
+use super::*;
+
+/// Static methods for [`WorkspaceFormatter`].
+impl WorkspaceFormatter {
+    /// Resolves the unified formatting strategy for `path` based on filename and extension matching VS Code `settings.json`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - File path to classify.
+    ///
+    /// # Returns
+    ///
+    /// - `FileFormatKind` - Matched formatting strategy or `FileFormatKind::Unsupported`.
+    #[inline]
+    pub fn detect_format_kind(path: &Path) -> FileFormatKind {
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            return FileFormatKind::Unsupported;
+        };
+        detect_format_kind_name(name)
+    }
+
+    /// Formats text content in memory according to the file type inferred from `path` matching VS Code save behavior.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - File path used to determine the target formatter.
+    /// - `&str` - Raw UTF-8 file content.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Formatted text content (or unchanged input when no-op, unsupported, or syntactically invalid).
+    #[inline]
+    pub fn format_text_by_path(path: &Path, input: &str) -> String {
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            return input.to_string();
+        };
+        let kind: FileFormatKind = detect_format_kind_name(name);
+        if kind == FileFormatKind::Yaml && !FMT_NAME_YAML.contains(&name) {
+            return YamlFormatter::format_yaml(input);
+        }
+        format_text_by_kind(kind, path, input)
+    }
+
+    /// Recursively discovers and formats all supported non-Rust text files under `root` (or a single file).
+    ///
+    /// Uses a work-stealing thread pool when scanning multiple files while preserving deterministic sorted output order.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Root workspace directory or individual file path.
+    /// - `bool` - When `true`, verifies formatting without modifying disk and returns an error if changes are needed.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<UnifiedFmtReport, io::Error>` - Structured report of scanned and formatted files.
+    pub fn format_workspace_text_files(
+        root: &Path,
+        check: bool,
+    ) -> Result<UnifiedFmtReport, io::Error> {
+        let ignore_rules: Vec<PrettierIgnoreRule> = if root.is_dir() {
+            load_prettier_ignore(root)
+        } else {
+            Vec::new()
+        };
+        let has_negated_rules: bool = ignore_rules
+            .iter()
+            .any(|rule: &PrettierIgnoreRule| rule.get_negated());
+        let mut files: Vec<(PathBuf, FileFormatKind)> = Vec::new();
+        collect_text_files(root, root, &ignore_rules, has_negated_rules, &mut files)?;
+        files.sort_by(|a: &(PathBuf, FileFormatKind), b: &(PathBuf, FileFormatKind)| a.0.cmp(&b.0));
+        let total_files: usize = files.len();
+        let worker_count: usize = if total_files < FMT_PARALLEL_THRESHOLD {
+            1
+        } else {
+            let scaled: usize = (total_files / FMT_FILES_PER_WORKER).max(1);
+            available_parallelism()
+                .map(|n: NonZeroUsize| n.get())
+                .unwrap_or(1)
+                .min(scaled)
+                .min(total_files)
+        };
+        let mut changed_files: Vec<String> = Vec::new();
+        if worker_count <= 1 {
+            for (file_path, kind) in &files {
+                if let Some(changed) = format_single_text_file(file_path, *kind, check)? {
+                    changed_files.push(changed);
+                }
+            }
+        } else {
+            let next_idx: AtomicUsize = AtomicUsize::new(0);
+            let worker_results: Vec<Vec<IndexedFmtOutcome>> = scope(|s: &Scope<'_, '_>| {
+                let mut handles: Vec<ScopedJoinHandle<'_, Vec<IndexedFmtOutcome>>> =
+                    Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let files_ref: &[(PathBuf, FileFormatKind)] = &files;
+                    let next_ref: &AtomicUsize = &next_idx;
+                    handles.push(s.spawn(move || {
+                        let mut local: Vec<IndexedFmtOutcome> = Vec::new();
+                        loop {
+                            let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= files_ref.len() {
+                                break;
+                            }
+                            let (ref path, kind): (PathBuf, FileFormatKind) = files_ref[idx];
+                            match format_single_text_file(path, kind, check) {
+                                Ok(Some(changed)) => local.push((idx, Ok(changed))),
+                                Ok(None) => {}
+                                Err(err) => local.push((idx, Err(err))),
+                            }
+                        }
+                        local
+                    }));
+                }
+                let mut collected: Vec<Vec<IndexedFmtOutcome>> = Vec::with_capacity(worker_count);
+                for handle in handles {
+                    collected.push(handle.join().unwrap_or_default());
+                }
+                collected
+            });
+            let mut merged: Vec<IndexedFmtOutcome> = Vec::new();
+            for part in worker_results {
+                merged.extend(part);
+            }
+            merged.sort_by_key(|(idx, _): &IndexedFmtOutcome| *idx);
+            for (_, res) in merged {
+                changed_files.push(res?);
+            }
+        }
+        let formatted_count: usize = changed_files.len();
+        let report: UnifiedFmtReport =
+            UnifiedFmtReport::new(total_files, formatted_count, check, changed_files);
+        if check && report.get_files_formatted() > 0 {
+            return Err(io::Error::other(format!(
+                "{ERROR_TEXT_FMT_CHECK_FAILED}: {}",
+                report.get_changed_files().join(", ")
+            )));
+        }
+        Ok(report)
+    }
+
+    /// Executes the unified text and Rust formatting pipeline (all text files, derive sorting, and `cargo fmt`) without clippy-fix.
+    ///
+    /// Designed as the shared first pass called by both `crate fmt` and framework CLIs such as `euv fmt` and `hyperlane fmt`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Workspace root directory or Cargo.toml manifest path.
+    /// - `bool` - When `true`, checks formatting without writing files.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<UnifiedFmtReport, io::Error>` - Unified text formatting report or error.
+    pub async fn execute_unified_fmt(
+        root: &Path,
+        check: bool,
+    ) -> Result<UnifiedFmtReport, io::Error> {
+        let (workspace_root, manifest_path): (PathBuf, PathBuf) = if root.is_file() {
+            let parent: PathBuf = root
+                .parent()
+                .filter(|p: &&Path| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_path_buf();
+            (parent, root.to_path_buf())
+        } else {
+            (root.to_path_buf(), root.join(CARGO_TOML))
+        };
+        let report: UnifiedFmtReport =
+            WorkspaceFormatter::format_workspace_text_files(&workspace_root, check)?;
+        if manifest_path.exists() {
+            let manifest_str: String = manifest_path.display().to_string();
+            if !check {
+                format_derive_attributes(&manifest_str).await?;
+            }
+            run_cargo_fmt(Some(&manifest_str), check).await?;
+        }
+        Ok(report)
+    }
+
+    /// Execute fmt command across all workspace text files and Rust sources.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Args` - The parsed arguments
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), io::Error>` - Success or error
+    pub async fn execute_fmt(args: &Args) -> Result<(), io::Error> {
+        let manifest_path: String = args
+            .manifest_path
+            .clone()
+            .unwrap_or_else(|| CARGO_TOML.to_string());
+        let manifest: &Path = Path::new(&manifest_path);
+        let workspace_root: &Path = manifest
+            .parent()
+            .filter(|p: &&Path| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let report: UnifiedFmtReport =
+            WorkspaceFormatter::format_workspace_text_files(workspace_root, args.check)?;
+        if report.get_files_formatted() > 0 {
+            log::info!(
+                "Formatted {} text files (scanned {})",
+                report.get_files_formatted(),
+                report.get_files_scanned()
+            );
+        }
+        if !args.check {
+            format_derive_attributes(&manifest_path).await?;
+        }
+        run_cargo_fmt(args.manifest_path.as_deref(), args.check).await?;
+        if !args.check {
+            execute_clippy_fix(args).await?;
+        }
+        Ok(())
+    }
+
+    /// Format code or supported text files at a specific path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Path to file or directory to format
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), io::Error>` - Success or error
+    pub async fn format_path(path: &Path) -> Result<(), io::Error> {
+        let kind: FileFormatKind = WorkspaceFormatter::detect_format_kind(path);
+        if path.is_file() && kind != FileFormatKind::Rust {
+            if is_active_text_format(kind) {
+                let _: UnifiedFmtReport =
+                    WorkspaceFormatter::format_workspace_text_files(path, false)?;
+            }
+            return Ok(());
+        }
+        if path.is_dir() {
+            let _: UnifiedFmtReport = WorkspaceFormatter::format_workspace_text_files(path, false)?;
+        }
+        let mut cmd: Command = Command::new(CARGO);
+        cmd.arg(CARGO_FMT).arg("--").arg(path);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let _: ExitStatus = cmd.status().await?;
+        Ok(())
+    }
+}

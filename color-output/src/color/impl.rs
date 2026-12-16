@@ -38,6 +38,92 @@ impl Color {
             },
         }
     }
+
+    /// Generates color code for foreground colors in 256 colors.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - RGB color code in hexadecimal format (0x000000 to 0xFFFFFF)
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Color code for the foreground color
+    #[inline(always)]
+    pub fn color256_fg_color(code: u32) -> String {
+        if code > MAX_HEX_COLOR {
+            return String::new();
+        }
+        let red: u8 = ((code >> 16) & 0xFF) as u8;
+        let green: u8 = ((code >> 8) & 0xFF) as u8;
+        let blue: u8 = (code & 0xFF) as u8;
+        let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
+        let len: usize = COLOR256_STR_LEN[color_index] as usize;
+        let mut out: Vec<u8> = Vec::with_capacity(8);
+        unsafe {
+            write_unaligned(out.as_mut_ptr().cast::<u64>(), COLOR256_FG_U64[color_index]);
+            out.set_len(len);
+            String::from_utf8_unchecked(out)
+        }
+    }
+
+    /// Generates color code for background colors in 256 colors.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - RGB color code in hexadecimal format (0x000000 to 0xFFFFFF)
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Color code for the background color
+    #[inline(always)]
+    pub fn color256_bg_color(code: u32) -> String {
+        if code > MAX_HEX_COLOR {
+            return String::new();
+        }
+        let red: u8 = ((code >> 16) & 0xFF) as u8;
+        let green: u8 = ((code >> 8) & 0xFF) as u8;
+        let blue: u8 = (code & 0xFF) as u8;
+        let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
+        let len: usize = COLOR256_STR_LEN[color_index] as usize;
+        let mut out: Vec<u8> = Vec::with_capacity(8);
+        unsafe {
+            write_unaligned(out.as_mut_ptr().cast::<u64>(), COLOR256_BG_U64[color_index]);
+            out.set_len(len);
+            String::from_utf8_unchecked(out)
+        }
+    }
+
+    /// Generates color code for true color foreground colors.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Red component (0-255)
+    /// - `u8` - Green component (0-255)
+    /// - `u8` - Blue component (0-255)
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Color code for the true color foreground
+    #[inline(always)]
+    pub fn rgb_fg_color(r: u8, g: u8, b: u8) -> String {
+        format_rgb_sgr(RGB_FG_PREFIX.as_bytes(), r, g, b)
+    }
+
+    /// Generates color code for true color background colors.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Red component (0-255)
+    /// - `u8` - Green component (0-255)
+    /// - `u8` - Blue component (0-255)
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Color code for the true color background
+    #[inline(always)]
+    pub fn rgb_bg_color(r: u8, g: u8, b: u8) -> String {
+        format_rgb_sgr(RGB_BG_PREFIX.as_bytes(), r, g, b)
+    }
 }
 
 /// Implements [`ColorDisplay`] for [`Color`].
@@ -139,12 +225,12 @@ impl ColorDisplay for ColorType {
     fn get_str(&self, display_type: DisplayType) -> String {
         match self {
             ColorType::Color256(fg) => match display_type {
-                DisplayType::Text => color256_fg_color(*fg),
-                DisplayType::Background => color256_bg_color(*fg),
+                DisplayType::Text => Color::color256_fg_color(*fg),
+                DisplayType::Background => Color::color256_bg_color(*fg),
             },
             ColorType::Rgb(r, g, b) => match display_type {
-                DisplayType::Text => rgb_fg_color(*r, *g, *b),
-                DisplayType::Background => rgb_bg_color(*r, *g, *b),
+                DisplayType::Text => Color::rgb_fg_color(*r, *g, *b),
+                DisplayType::Background => Color::rgb_bg_color(*r, *g, *b),
             },
             ColorType::Use(color) => color.get_str(display_type),
         }
@@ -427,7 +513,16 @@ impl<'a> ColorOutput<'a> {
     /// - `()` - No return value
     #[inline(always)]
     pub fn output(self) {
-        output(self);
+        let Self {
+            text,
+            color,
+            bg_color,
+            bold,
+            endl,
+        } = self;
+        with_output_scratch(|buf: &mut String| {
+            write_styled_segment(buf, text, &color, &bg_color, bold, endl);
+        });
     }
 }
 
@@ -567,7 +662,7 @@ impl<'a> ColorOutputBuilder<'a> {
     /// - `()` - No return value.
     #[inline(always)]
     pub fn output(&self) {
-        output(*self.get_output());
+        ColorOutput::output(*self.get_output());
     }
 }
 
@@ -630,7 +725,27 @@ impl<'a> ColorOutputList<'a> {
     /// - `()` : Nothing is returned.
     #[inline(always)]
     pub fn output(self) {
-        output_list(&self.0);
+        Self::output_list(&self.0);
+    }
+
+    /// Executes a sequence of output operations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[ColorOutput<'_>]` - Slice of output configurations to execute.
+    pub fn output_list(output_list: &[ColorOutput<'_>]) {
+        with_output_scratch(|buf: &mut String| {
+            for item in output_list {
+                write_styled_segment(
+                    buf,
+                    item.text,
+                    &item.color,
+                    &item.bg_color,
+                    item.bold,
+                    item.endl,
+                );
+            }
+        });
     }
 }
 
@@ -718,7 +833,7 @@ impl<'a> ColorOutputListBuilder<'a> {
     ///
     /// - `&mut Self` - A mutable reference to the current instance, allowing for method chaining.
     pub fn run(&mut self) -> &mut Self {
-        output_list(self.get_output_list());
+        ColorOutputList::output_list(self.get_output_list());
         self.clear();
         self
     }

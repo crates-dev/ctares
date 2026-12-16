@@ -372,11 +372,12 @@ impl CronSchedule {
             d
         };
         if *months == ALL_MONTHS_MASK && !*day_restricted {
-            let dow: u8 = weekday_from_days(days);
+            let dow: u8 = UtcDateTime::weekday_from_days(days);
             return (*weekdays & (1u64 << dow)) != 0;
         }
-        let (_, month, day): (i32, u8, u8) = civil_from_days(days);
-        (*months & (1u64 << month)) != 0 && self.day_matches(day, weekday_from_days(days))
+        let (_, month, day): (i32, u8, u8) = UtcDateTime::civil_from_days(days);
+        (*months & (1u64 << month)) != 0
+            && self.day_matches(day, UtcDateTime::weekday_from_days(days))
     }
 
     /// Computes the next Unix timestamp strictly greater than `after_unix_secs` matching this schedule.
@@ -418,7 +419,7 @@ impl CronSchedule {
         let first_hr: u8 = hours.trailing_zeros() as u8;
         if *months == ALL_MONTHS_MASK && !*day_restricted {
             let w7: u64 = *weekdays;
-            let dow: u8 = weekday_from_days(start_days);
+            let dow: u8 = UtcDateTime::weekday_from_days(start_days);
             if (w7 & (1u64 << dow)) != 0 {
                 let hour: u8 = (sod / 3600) as u8;
                 let rem: u32 = sod - (hour as u32) * 3600;
@@ -444,11 +445,11 @@ impl CronSchedule {
         let first_hms_secs: i64 =
             i64::from(first_hr) * 3600 + i64::from(first_min) * 60 + i64::from(first_sec);
         let first_month: u8 = months.trailing_zeros() as u8;
-        let (mut year, mut month, day): (i32, u8, u8) = civil_from_days(start_days);
+        let (mut year, mut month, day): (i32, u8, u8) = UtcDateTime::civil_from_days(start_days);
         let max_year: i32 = year.saturating_add(MAX_SEARCH_YEARS);
         if !*weekday_restricted {
             if (*months & (1u64 << month)) != 0 {
-                let dim: u8 = days_in_month(year, month);
+                let dim: u8 = UtcDateTime::days_in_month(year, month);
                 let valid_days: u64 = *days & (((1u64 << dim) - 1) << 1);
                 if let Some(matched_day) = next_set_bit(valid_days, day) {
                     if matched_day == day {
@@ -486,12 +487,13 @@ impl CronSchedule {
                 }
             }
             while year <= max_year {
-                let dim: u8 = days_in_month(year, month);
+                let dim: u8 = UtcDateTime::days_in_month(year, month);
                 let valid_days: u64 = *days & (((1u64 << dim) - 1) << 1);
                 if valid_days != 0 {
                     let matched_day: u8 = valid_days.trailing_zeros() as u8;
                     return Some(
-                        days_from_civil(year, month, matched_day) * 86_400 + first_hms_secs,
+                        UtcDateTime::days_from_civil(year, month, matched_day) * 86_400
+                            + first_hms_secs,
                     );
                 }
                 match next_set_bit(*months, month + 1) {
@@ -506,8 +508,8 @@ impl CronSchedule {
         }
         if (*months & (1u64 << month)) != 0 {
             let month_start_days: i64 = start_days - i64::from(day - 1);
-            let dim: u8 = days_in_month(year, month);
-            let first_dow: u8 = weekday_from_days(month_start_days);
+            let dim: u8 = UtcDateTime::days_in_month(year, month);
+            let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
             let valid_days: u64 =
                 month_day_mask_weekday(*days, *weekdays, *day_restricted, first_dow, dim);
             if let Some(matched_day) = next_set_bit(valid_days, day) {
@@ -545,9 +547,9 @@ impl CronSchedule {
                 month = first_month;
             }
         }
-        let next_month_start: i64 = days_from_civil(year, month, 1);
-        let dim: u8 = days_in_month(year, month);
-        let first_dow: u8 = weekday_from_days(next_month_start);
+        let next_month_start: i64 = UtcDateTime::days_from_civil(year, month, 1);
+        let dim: u8 = UtcDateTime::days_in_month(year, month);
+        let first_dow: u8 = UtcDateTime::weekday_from_days(next_month_start);
         let valid_days: u64 =
             month_day_mask_weekday(*days, *weekdays, *day_restricted, first_dow, dim);
         let matched_day: u8 = valid_days.trailing_zeros() as u8;

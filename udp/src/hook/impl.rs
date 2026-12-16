@@ -1,5 +1,26 @@
 use super::*;
 
+/// Factory methods for creating UDP server hook handlers.
+impl HookFactory {
+    /// Creates a new `ServerHookHandler` from a trait object.
+    ///
+    /// # Returns
+    ///
+    /// - `ServerHookHandler` - A new `ServerHookHandler` instance.
+    #[inline(always)]
+    pub fn server_hook_factory<R>() -> ServerHookHandler
+    where
+        R: ServerHook,
+    {
+        Arc::new(move |ctx: &Context| -> SendableAsyncTask<()> {
+            let ctx: Context = ctx.clone();
+            Box::pin(async move {
+                R::new(&ctx).await.handle(&ctx).await;
+            })
+        })
+    }
+}
+
 /// Provides a default implementation for `ServerControlHook`.
 impl Default for ServerControlHook {
     /// Creates a default `ServerControlHook` with no-op hooks.

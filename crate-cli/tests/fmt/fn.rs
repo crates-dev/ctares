@@ -9,7 +9,7 @@ async fn test_format_path_integration() {
     write(&test_file, "fn main() {\n    println!(\"hello\");\n}\n")
         .await
         .unwrap();
-    let result: Result<(), io::Error> = format_path(&tmp_dir).await;
+    let result: Result<(), io::Error> = WorkspaceFormatter::format_path(&tmp_dir).await;
     assert!(result.is_ok());
     let _: Result<(), Error> = remove_dir_all(&tmp_dir).await;
 }
@@ -18,42 +18,48 @@ async fn test_format_path_integration() {
 fn test_markdown_table_headings_lists_match_prettier() {
     let input: &str = "#  Title  \r\n\r\n\r\n## Sub\n* item 1\n* item 2\n  * nested\n1. first\n2. second\n\n| Name | Description | Align |\n|---|---:|---|\n| a | 中文测试 | x |\n| longer | ok | y |\n";
     let expected: &str = "# Title\n\n## Sub\n\n- item 1\n- item 2\n  - nested\n\n1. first\n2. second\n\n| Name   | Description | Align |\n| ------ | ----------: | ----- |\n| a      |    中文测试 | x     |\n| longer |          ok | y     |\n";
-    let formatted: String = format_markdown(input);
+    let formatted: String = MarkdownFormatter::format_markdown(input);
     assert_eq!(formatted, expected);
-    assert_eq!(format_markdown(&formatted), formatted);
+    assert_eq!(MarkdownFormatter::format_markdown(&formatted), formatted);
 }
 
 #[test]
 fn test_markdown_table_all_alignments_and_escaped_pipes() {
     let input: &str = "| Left | Center | Right | None |\n|:---|:---:|---:|---|\n| 1 | 2 | 3 | 4 |\n| long text | `a \\| b` | 100 | 中文 |\n";
     let expected: &str = "| Left      |  Center  | Right | None |\n| :-------- | :------: | ----: | ---- |\n| 1         |    2     |     3 | 4    |\n| long text | `a \\| b` |   100 | 中文 |\n";
-    let formatted: String = format_markdown(input);
+    let formatted: String = MarkdownFormatter::format_markdown(input);
     assert_eq!(formatted, expected);
-    assert_eq!(format_markdown(&formatted), formatted);
+    assert_eq!(MarkdownFormatter::format_markdown(&formatted), formatted);
 }
 
 #[test]
 fn test_markdown_frontmatter_and_embedded_code_blocks() {
     let input: &str = "---\ntitle: \"Hello\"\ntags: [\"a\", \"b\"]\n---\n\n# Demo\n\n```json\n{\"a\":1,\"b\":[1,2]}\n```\n\n```yaml\nname: \"test\"\nsteps:\n- run: echo hi\n```\n\n```rust\nfn main() {   println!(\"hi\"); }\n```\n";
     let expected: &str = "---\ntitle: 'Hello'\ntags: ['a', 'b']\n---\n\n# Demo\n\n```json\n{ \"a\": 1, \"b\": [1, 2] }\n```\n\n```yaml\nname: 'test'\nsteps:\n  - run: echo hi\n```\n\n```rust\nfn main() {   println!(\"hi\"); }\n```\n";
-    let formatted: String = format_markdown(input);
+    let formatted: String = MarkdownFormatter::format_markdown(input);
     assert_eq!(formatted, expected);
-    assert_eq!(format_markdown(&formatted), formatted);
+    assert_eq!(MarkdownFormatter::format_markdown(&formatted), formatted);
 }
 
 #[test]
 fn test_markdown_lists_alerts_breaks_html_and_nested_code() {
     let input: &str = "* a\n  * b\n    + c\n1) one\n2) two\n\n- [ ] todo\n- [x] done\n\n> [!WARNING]\n> First line.\n>\n> Second line.\n\n***\n\n<center>\n\n## euv\n\n</center>\n";
     let expected: &str = "- a\n  - b\n    - c\n\n1. one\n2. two\n\n- [ ] todo\n- [x] done\n\n> [!WARNING]\n> First line.\n>\n> Second line.\n\n---\n\n<center>\n\n## euv\n\n</center>\n";
-    let formatted: String = format_markdown(input);
+    let formatted: String = MarkdownFormatter::format_markdown(input);
     assert_eq!(formatted, expected);
-    assert_eq!(format_markdown(&formatted), formatted);
+    assert_eq!(MarkdownFormatter::format_markdown(&formatted), formatted);
     let nested_in: &str = "- item\n\n  ```json\n  {\"k\":1}\n  ```\n";
     let nested_expected: &str = "- item\n\n  ```json\n  { \"k\": 1 }\n  ```\n";
-    assert_eq!(format_markdown(nested_in), nested_expected);
+    assert_eq!(
+        MarkdownFormatter::format_markdown(nested_in),
+        nested_expected
+    );
     let emphasis_in: &str = "*Italic tagline* with **bold** and `*code*` and a*b*c.\n";
     let emphasis_expected: &str = "_Italic tagline_ with **bold** and `*code*` and a*b*c.\n";
-    assert_eq!(format_markdown(emphasis_in), emphasis_expected);
+    assert_eq!(
+        MarkdownFormatter::format_markdown(emphasis_in),
+        emphasis_expected
+    );
 }
 
 #[test]
@@ -96,9 +102,12 @@ fn test_markdown_ordered_list_nesting_loose_lists_and_governance_paths() {
     );
     let governance_paths: [&str; 4] = ["AGENTS.md", "Agent.md", "SKILL.md", "README.md"];
     for rel in governance_paths {
-        let formatted: String = format_text_by_path(Path::new(rel), nested_in);
+        let formatted: String = WorkspaceFormatter::format_text_by_path(Path::new(rel), nested_in);
         assert_eq!(formatted, nested_expected);
-        assert_eq!(format_text_by_path(Path::new(rel), &formatted), formatted);
+        assert_eq!(
+            WorkspaceFormatter::format_text_by_path(Path::new(rel), &formatted),
+            formatted
+        );
     }
     let two_space_in: &str = concat!(
         "1. Outer item:\n",
@@ -114,13 +123,16 @@ fn test_markdown_ordered_list_nesting_loose_lists_and_governance_paths() {
         "echo hi\n",
         "```\n",
     );
-    let two_space_out: String = format_markdown(two_space_in);
+    let two_space_out: String = MarkdownFormatter::format_markdown(two_space_in);
     assert_eq!(two_space_out, two_space_expected);
-    assert_eq!(format_markdown(&two_space_out), two_space_out);
+    assert_eq!(
+        MarkdownFormatter::format_markdown(&two_space_out),
+        two_space_out
+    );
     let loose_in: &str = "- first paragraph\n\n- second paragraph\n\n- third paragraph\n";
-    let loose_out: String = format_markdown(loose_in);
+    let loose_out: String = MarkdownFormatter::format_markdown(loose_in);
     assert_eq!(loose_out, loose_in);
-    assert_eq!(format_markdown(&loose_out), loose_out);
+    assert_eq!(MarkdownFormatter::format_markdown(&loose_out), loose_out);
 }
 
 #[test]
@@ -149,9 +161,9 @@ fn test_markdown_setext_emoji_table_breaks_comments_emphasis_titles_and_empty_fe
         "comment\n",
         "-->\n",
     );
-    let out: String = format_markdown(setext_and_emphasis_in);
+    let out: String = MarkdownFormatter::format_markdown(setext_and_emphasis_in);
     assert_eq!(out, setext_and_emphasis_expected);
-    assert_eq!(format_markdown(&out), out);
+    assert_eq!(MarkdownFormatter::format_markdown(&out), out);
     let emoji_table_in: &str = concat!(
         "| Name | Status | Star |\n",
         "|:---|:---:|---:|\n",
@@ -164,9 +176,9 @@ fn test_markdown_setext_emoji_table_breaks_comments_emphasis_titles_and_empty_fe
         "| 中文  |   ✅   |   ⭐ |\n",
         "| alpha |   ⚠️   |   ok |\n",
     );
-    let emoji_out: String = format_markdown(emoji_table_in);
+    let emoji_out: String = MarkdownFormatter::format_markdown(emoji_table_in);
     assert_eq!(emoji_out, emoji_table_expected);
-    assert_eq!(format_markdown(&emoji_out), emoji_out);
+    assert_eq!(MarkdownFormatter::format_markdown(&emoji_out), emoji_out);
     let titles_in: &str = concat!(
         "Link [a](https://example.com \"Double\"), ",
         "[b](https://example.com (Paren)), ",
@@ -187,14 +199,17 @@ fn test_markdown_setext_emoji_table_breaks_comments_emphasis_titles_and_empty_fe
         "![img](https://example.com/a.png 'Img')\n\n",
         "[ref]: https://example.com 'Ref'\n",
     );
-    let titles_out: String = format_markdown(titles_in);
+    let titles_out: String = MarkdownFormatter::format_markdown(titles_in);
     assert_eq!(titles_out, titles_expected);
-    assert_eq!(format_markdown(&titles_out), titles_out);
+    assert_eq!(MarkdownFormatter::format_markdown(&titles_out), titles_out);
     let empty_fence_in: &str = "```\n```\n\n> ```\n> ```\n";
     let empty_fence_expected: &str = "```\n\n```\n\n> ```\n>\n> ```\n";
-    let empty_fence_out: String = format_markdown(empty_fence_in);
+    let empty_fence_out: String = MarkdownFormatter::format_markdown(empty_fence_in);
     assert_eq!(empty_fence_out, empty_fence_expected);
-    assert_eq!(format_markdown(&empty_fence_out), empty_fence_out);
+    assert_eq!(
+        MarkdownFormatter::format_markdown(&empty_fence_out),
+        empty_fence_out
+    );
 }
 
 #[test]
@@ -281,42 +296,43 @@ fn test_markdown_frontmatter_wrap_and_embedded_fence_allowlist() {
         "fn main(){println!(\"raw\");}\n",
         "```\n",
     );
-    let formatted: String = format_markdown(input);
+    let formatted: String = MarkdownFormatter::format_markdown(input);
     assert_eq!(formatted, expected);
-    assert_eq!(format_markdown(&formatted), formatted);
+    assert_eq!(MarkdownFormatter::format_markdown(&formatted), formatted);
 }
 
 #[test]
 fn test_yaml_workflow_and_compose_match_prettier() {
     let workflow_in: &str = "name: Rust\n\non:\n  push:\n    branches: [\"master\"]\n  pull_request:\n    branches:\n    - master\n\njobs:\n  build:\n    runs-on: \"ubuntu-latest\"\n    steps:\n    - name: Checkout\n      uses: actions/checkout@v4\n      with:\n        fetch-depth: 0\n    - name: Run\n      run: |\n        echo \"hello\"\n        echo 'world'\n";
     let workflow_expected: &str = "name: Rust\n\non:\n  push:\n    branches: ['master']\n  pull_request:\n    branches:\n      - master\n\njobs:\n  build:\n    runs-on: 'ubuntu-latest'\n    steps:\n      - name: Checkout\n        uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n      - name: Run\n        run: |\n          echo \"hello\"\n          echo 'world'\n";
-    let workflow_out: String = format_yaml(workflow_in);
+    let workflow_out: String = YamlFormatter::format_yaml(workflow_in);
     assert_eq!(workflow_out, workflow_expected);
-    assert_eq!(format_yaml(&workflow_out), workflow_out);
+    assert_eq!(YamlFormatter::format_yaml(&workflow_out), workflow_out);
     let compose_in: &str = "services:\n  app:\n    image: \"postgres:16\"\n    ports:\n      - \"5432:5432\"\n    environment:\n      KEY: \"val\"\n      HAS_QUOTE: \"it's\"\n      ESCAPED: \"a\\nb\"\n";
     let compose_expected: &str = "services:\n  app:\n    image: 'postgres:16'\n    ports:\n      - '5432:5432'\n    environment:\n      KEY: 'val'\n      HAS_QUOTE: \"it's\"\n      ESCAPED: \"a\\nb\"\n";
-    let compose_out: String = format_text_by_path(Path::new("docker-compose.yml"), compose_in);
+    let compose_out: String =
+        WorkspaceFormatter::format_text_by_path(Path::new("docker-compose.yml"), compose_in);
     assert_eq!(compose_out, compose_expected);
-    assert_eq!(format_yaml(&compose_out), compose_out);
+    assert_eq!(YamlFormatter::format_yaml(&compose_out), compose_out);
 }
 
 #[test]
 fn test_yaml_quoted_keys_nested_seq_and_block_scalar() {
     let keys_in: &str = "\"quoted-key\": \"val\"\nplain: \"hello\"\nwith_apos: \"don't\"\nwith_esc: \"line1\\nline2\"\nsingle_existing: 'keep'\nflow_map: {a: \"1\", b: \"2\"}\nflow_arr: [\"a\", \"b\", \"c\"]\n";
     let keys_expected: &str = "'quoted-key': 'val'\nplain: 'hello'\nwith_apos: \"don't\"\nwith_esc: \"line1\\nline2\"\nsingle_existing: 'keep'\nflow_map: { a: '1', b: '2' }\nflow_arr: ['a', 'b', 'c']\n";
-    assert_eq!(format_yaml(keys_in), keys_expected);
+    assert_eq!(YamlFormatter::format_yaml(keys_in), keys_expected);
     let nested_in: &str = "matrix:\n  include:\n  - os: ubuntu-latest\n    name: \"linux\"\n    env:\n      FOO: \"bar\"\n  - os: macos-latest\n    name: \"mac\"\n";
     let nested_expected: &str = "matrix:\n  include:\n    - os: ubuntu-latest\n      name: 'linux'\n      env:\n        FOO: 'bar'\n    - os: macos-latest\n      name: 'mac'\n";
-    assert_eq!(format_yaml(nested_in), nested_expected);
+    assert_eq!(YamlFormatter::format_yaml(nested_in), nested_expected);
     let scalar_in: &str = "steps:\n- name: Script\n  run: |-\n      set -e\n      if true; then\n        echo \"hi\"\n      fi\n";
     let scalar_expected: &str = "steps:\n  - name: Script\n    run: |-\n      set -e\n      if true; then\n        echo \"hi\"\n      fi\n";
-    assert_eq!(format_yaml(scalar_in), scalar_expected);
+    assert_eq!(YamlFormatter::format_yaml(scalar_in), scalar_expected);
 }
 
 #[test]
 fn test_yaml_preserves_github_actions_expressions() {
     let input: &str = "jobs:\n  test:\n    if: ${{ github.ref_name == 'master' && contains(github.event.head_commit.message, \"skip\") }}\n    steps:\n      - name: Echo\n        env:\n          TAG: ${{ needs.setup.outputs.tag }}\n        run: echo \"ok\"\n";
-    let formatted: String = format_yaml(input);
+    let formatted: String = YamlFormatter::format_yaml(input);
     assert_eq!(formatted, input);
 }
 
@@ -336,47 +352,48 @@ fn test_yaml_single_quote_wrapping_prettierrc_and_invalid_fallback() {
         "  [alpha-item, beta-item, gamma-item, delta-item, epsilon-item, zeta-item]\n",
         "flow_collapse: ['x', 'y']\n",
     );
-    let wrap_out: String = format_yaml(wrap_in);
+    let wrap_out: String = YamlFormatter::format_yaml(wrap_in);
     assert_eq!(wrap_out, wrap_expected);
-    assert_eq!(format_yaml(&wrap_out), wrap_out);
+    assert_eq!(YamlFormatter::format_yaml(&wrap_out), wrap_out);
     let prettierrc_json_in: &str = "{\"semi\":true,\"singleQuote\":true}\n";
     let prettierrc_json_out: String =
-        format_text_by_path(Path::new(".prettierrc"), prettierrc_json_in);
+        WorkspaceFormatter::format_text_by_path(Path::new(".prettierrc"), prettierrc_json_in);
     assert_eq!(
         prettierrc_json_out,
         "{ \"semi\": true, \"singleQuote\": true }\n"
     );
     assert_eq!(
-        format_text_by_path(Path::new(".prettierrc"), &prettierrc_json_out),
+        WorkspaceFormatter::format_text_by_path(Path::new(".prettierrc"), &prettierrc_json_out),
         prettierrc_json_out
     );
     let prettierrc_yaml_in: &str = "semi: true\nsingleQuote: true\ntabWidth: 2\n";
     let prettierrc_yaml_out: String =
-        format_text_by_path(Path::new(".prettierrc"), prettierrc_yaml_in);
+        WorkspaceFormatter::format_text_by_path(Path::new(".prettierrc"), prettierrc_yaml_in);
     assert_eq!(prettierrc_yaml_out, prettierrc_yaml_in);
     let invalid_yaml: &str = "a: [1, 2\nb: : :\n";
-    assert_eq!(format_yaml(invalid_yaml), invalid_yaml);
+    assert_eq!(YamlFormatter::format_yaml(invalid_yaml), invalid_yaml);
 }
 
 #[test]
 fn test_json_and_jsonc_match_prettier() {
     let input: &str = "{\"a\":1,\"b\":[1,2,3],\"c\":{\"nested\":\"val\",\"arr\":[\"long-item-one\",\"long-item-two\",\"long-item-three\",\"long-item-four\"]}}\n";
     let expected: &str = "{\n  \"a\": 1,\n  \"b\": [1, 2, 3],\n  \"c\": {\n    \"nested\": \"val\",\n    \"arr\": [\n      \"long-item-one\",\n      \"long-item-two\",\n      \"long-item-three\",\n      \"long-item-four\"\n    ]\n  }\n}\n";
-    let formatted: String = format_json(input).unwrap();
+    let formatted: String = JsonFormatter::format_json(input).unwrap();
     assert_eq!(formatted, expected);
-    assert_eq!(format_json(&formatted).unwrap(), formatted);
+    assert_eq!(JsonFormatter::format_json(&formatted).unwrap(), formatted);
     let jsonc_in: &str = "{\n    // comment\n    \"a\": 1,\n    \"b\": [1, 2],\n}\n";
     let jsonc_expected: &str = "{\n  // comment\n  \"a\": 1,\n  \"b\": [1, 2],\n}\n";
-    assert_eq!(format_jsonc(jsonc_in), jsonc_expected);
+    assert_eq!(JsonFormatter::format_jsonc(jsonc_in), jsonc_expected);
 }
 
 #[test]
 fn test_json_object_wrap_stringify_tsconfig_jsonc_and_invalid_fallback() {
     let stripe_in: &str = "{\n  \"single\": { \"a\": 1 },\n  \"multi\": {\n    \"enabled\": true\n  },\n  \"arr\": [1, 2, 3]\n}\n";
-    let stripe_out: String = format_text_by_path(Path::new("stripe_event.json"), stripe_in);
+    let stripe_out: String =
+        WorkspaceFormatter::format_text_by_path(Path::new("stripe_event.json"), stripe_in);
     assert_eq!(stripe_out, stripe_in);
     assert_eq!(
-        format_text_by_path(Path::new("stripe_event.json"), &stripe_out),
+        WorkspaceFormatter::format_text_by_path(Path::new("stripe_event.json"), &stripe_out),
         stripe_out
     );
     let pkg_in: &str =
@@ -384,46 +401,54 @@ fn test_json_object_wrap_stringify_tsconfig_jsonc_and_invalid_fallback() {
     let pkg_expected: &str = "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"foo\": \"^1.0.0\"\n  }\n}\n";
     let manifest_names: [&str; 3] = ["package.json", "package-lock.json", "composer.json"];
     for name in manifest_names {
-        let pkg_out: String = format_text_by_path(Path::new(name), pkg_in);
+        let pkg_out: String = WorkspaceFormatter::format_text_by_path(Path::new(name), pkg_in);
         assert_eq!(pkg_out, pkg_expected);
-        assert_eq!(format_text_by_path(Path::new(name), &pkg_out), pkg_out);
+        assert_eq!(
+            WorkspaceFormatter::format_text_by_path(Path::new(name), &pkg_out),
+            pkg_out
+        );
     }
-    assert_eq!(format_json_stringify(pkg_in).unwrap(), pkg_expected);
+    assert_eq!(
+        JsonFormatter::format_json_stringify(pkg_in).unwrap(),
+        pkg_expected
+    );
     let tsconfig_in: &str = "{\n  // comment in tsconfig\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"strict\": true,\n  },\n}\n";
     let tsconfig_expected: &str = "{\n  // comment in tsconfig\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"strict\": true\n  }\n}\n";
-    let tsconfig_out: String = format_text_by_path(Path::new("tsconfig.json"), tsconfig_in);
+    let tsconfig_out: String =
+        WorkspaceFormatter::format_text_by_path(Path::new("tsconfig.json"), tsconfig_in);
     assert_eq!(tsconfig_out, tsconfig_expected);
     assert_eq!(
-        format_text_by_path(Path::new("tsconfig.json"), &tsconfig_out),
+        WorkspaceFormatter::format_text_by_path(Path::new("tsconfig.json"), &tsconfig_out),
         tsconfig_out
     );
     let vscode_in: &str = "{\n  // vscode setting\n  \"editor.tabSize\": 2,\n}\n";
     let vscode_expected: &str = "{\n  // vscode setting\n  \"editor.tabSize\": 2\n}\n";
-    let vscode_out: String = format_text_by_path(Path::new(".vscode/settings.json"), vscode_in);
+    let vscode_out: String =
+        WorkspaceFormatter::format_text_by_path(Path::new(".vscode/settings.json"), vscode_in);
     assert_eq!(vscode_out, vscode_expected);
     let jsonc_in: &str = "{\n  // keep trailing comma\n  \"a\": 1,\n  \"b\": [1, 2,],\n}\n";
     let jsonc_expected: &str = "{\n  // keep trailing comma\n  \"a\": 1,\n  \"b\": [1, 2],\n}\n";
     assert_eq!(
-        format_text_by_path(Path::new("config.jsonc"), jsonc_in),
+        WorkspaceFormatter::format_text_by_path(Path::new("config.jsonc"), jsonc_in),
         jsonc_expected
     );
     let cjson_in: &str = "{\n  // cjson\n  \"flag\": true,\n}\n";
     assert_eq!(
-        format_text_by_path(Path::new("custom.cjson"), cjson_in),
+        WorkspaceFormatter::format_text_by_path(Path::new("custom.cjson"), cjson_in),
         cjson_in
     );
     let invalid_json: &str = "{ invalid json }\n";
-    assert!(format_json(invalid_json).is_err());
-    assert!(format_json_stringify(invalid_json).is_err());
+    assert!(JsonFormatter::format_json(invalid_json).is_err());
+    assert!(JsonFormatter::format_json_stringify(invalid_json).is_err());
     assert_eq!(
-        format_text_by_path(Path::new("broken.json"), invalid_json),
+        WorkspaceFormatter::format_text_by_path(Path::new("broken.json"), invalid_json),
         invalid_json
     );
     assert_eq!(
-        format_text_by_path(Path::new("package.json"), invalid_json),
+        WorkspaceFormatter::format_text_by_path(Path::new("package.json"), invalid_json),
         invalid_json
     );
-    assert_eq!(format_jsonc(invalid_json), invalid_json);
+    assert_eq!(JsonFormatter::format_jsonc(invalid_json), invalid_json);
 }
 
 #[test]
@@ -485,11 +510,12 @@ fn test_toml_taplo_formatting_and_invalid_fallback() {
         "name = \"demo\"\n",
         "path = \"src/main.rs\"\n",
     );
-    let toml_out: String = format_text_by_path(Path::new("Cargo.toml"), toml_in);
+    let toml_out: String =
+        WorkspaceFormatter::format_text_by_path(Path::new("Cargo.toml"), toml_in);
     assert_eq!(toml_out, toml_expected);
-    assert_eq!(format_toml(&toml_out), toml_out);
+    assert_eq!(TomlFormatter::format_toml(&toml_out), toml_out);
     let invalid_toml: &str = "[broken\nkey = ===\n";
-    assert_eq!(format_toml(invalid_toml), invalid_toml);
+    assert_eq!(TomlFormatter::format_toml(invalid_toml), invalid_toml);
 }
 
 #[test]
@@ -515,76 +541,76 @@ fn test_web_js_ts_tsx_css_scss_less_html_vue_match_prettier() {
         "  return ['hello', name];\n",
         "};\n",
     );
-    let js_out: String = format_javascript(js_in);
+    let js_out: String = WebFormatter::format_javascript(js_in);
     assert_eq!(js_out, js_expected);
-    assert_eq!(format_javascript(&js_out), js_out);
+    assert_eq!(WebFormatter::format_javascript(&js_out), js_out);
     let mjs_in: &str =
         "import { readFileSync } from \"node:fs\"\nexport const data = { a: 1, b: \"two\" }\n";
     let mjs_expected: &str =
         "import { readFileSync } from 'node:fs';\nexport const data = { a: 1, b: 'two' };\n";
     assert_eq!(
-        format_text_by_path(Path::new("sample.mjs"), mjs_in),
+        WorkspaceFormatter::format_text_by_path(Path::new("sample.mjs"), mjs_in),
         mjs_expected
     );
     let cjs_in: &str = "const x = \"commonjs\"\nmodule.exports = { x, items: [1, 2, 3] }\n";
     let cjs_expected: &str = "const x = 'commonjs';\nmodule.exports = { x, items: [1, 2, 3] };\n";
     assert_eq!(
-        format_text_by_path(Path::new("sample.cjs"), cjs_in),
+        WorkspaceFormatter::format_text_by_path(Path::new("sample.cjs"), cjs_in),
         cjs_expected
     );
     let wxs_in: &str = "var name = \"demo\"\nmodule.exports = { name: name }\n";
     let wxs_expected: &str = "var name = 'demo';\nmodule.exports = { name: name };\n";
     assert_eq!(
-        format_text_by_path(Path::new("sample.wxs"), wxs_in),
+        WorkspaceFormatter::format_text_by_path(Path::new("sample.wxs"), wxs_in),
         wxs_expected
     );
     let ts_in: &str = "export const greet = (name: string,): string => \"Hello, \" + name\n";
     let ts_expected: &str = "export const greet = (name: string): string => 'Hello, ' + name;\n";
-    let ts_out: String = format_typescript(ts_in);
+    let ts_out: String = WebFormatter::format_typescript(ts_in);
     assert_eq!(ts_out, ts_expected);
-    assert_eq!(format_typescript(&ts_out), ts_out);
+    assert_eq!(WebFormatter::format_typescript(&ts_out), ts_out);
     let mts_in: &str =
         "export type Mode = \"fast\" | \"safe\"\nexport const mode: Mode = \"fast\"\n";
     let mts_expected: &str =
         "export type Mode = 'fast' | 'safe';\nexport const mode: Mode = 'fast';\n";
     assert_eq!(
-        format_text_by_path(Path::new("sample.mts"), mts_in),
+        WorkspaceFormatter::format_text_by_path(Path::new("sample.mts"), mts_in),
         mts_expected
     );
     let cts_in: &str = "const port: number = 8080\nexport = { port }\n";
     let cts_expected: &str = "const port: number = 8080;\nexport = { port };\n";
     assert_eq!(
-        format_text_by_path(Path::new("sample.cts"), cts_in),
+        WorkspaceFormatter::format_text_by_path(Path::new("sample.cts"), cts_in),
         cts_expected
     );
     let tsx_in: &str = "export function Card({ title }: { title: string }) {\n  const label = \"card\"\n  return <div className='card' data-label={label}>{title}</div>\n}\n";
     let tsx_expected: &str = "export function Card({ title }: { title: string }) {\n  const label = 'card';\n  return (\n    <div className=\"card\" data-label={label}>\n      {title}\n    </div>\n  );\n}\n";
-    let tsx_out: String = format_tsx(tsx_in);
+    let tsx_out: String = WebFormatter::format_tsx(tsx_in);
     assert_eq!(tsx_out, tsx_expected);
-    assert_eq!(format_tsx(&tsx_out), tsx_out);
+    assert_eq!(WebFormatter::format_tsx(&tsx_out), tsx_out);
     let invalid_js: &str = "const x = (((\n";
-    assert_eq!(format_javascript(invalid_js), invalid_js);
+    assert_eq!(WebFormatter::format_javascript(invalid_js), invalid_js);
     let css_in: &str = "body{margin:0;font-family:\"Inter\",sans-serif;color:#333}\n";
     let css_expected: &str =
         "body {\n  margin: 0;\n  font-family: 'Inter', sans-serif;\n  color: #333;\n}\n";
-    let css_out: String = format_css(css_in);
+    let css_out: String = WebFormatter::format_css(css_in);
     assert_eq!(css_out, css_expected);
-    assert_eq!(format_css(&css_out), css_out);
+    assert_eq!(WebFormatter::format_css(&css_out), css_out);
     assert_eq!(
-        format_text_by_path(Path::new("style.wxss"), css_in),
+        WorkspaceFormatter::format_text_by_path(Path::new("style.wxss"), css_in),
         css_expected
     );
     let scss_in: &str = "$primary: #0070f3;\n.btn { color: $primary; &:hover { opacity: 0.8; } }\n";
     let scss_expected: &str =
         "$primary: #0070f3;\n.btn {\n  color: $primary;\n  &:hover {\n    opacity: 0.8;\n  }\n}\n";
-    let scss_out: String = format_scss(scss_in);
+    let scss_out: String = WebFormatter::format_scss(scss_in);
     assert_eq!(scss_out, scss_expected);
-    assert_eq!(format_scss(&scss_out), scss_out);
+    assert_eq!(WebFormatter::format_scss(&scss_out), scss_out);
     let less_in: &str = "@base: #f938ab;\n.box { border-color: @base; }\n";
     let less_expected: &str = "@base: #f938ab;\n.box {\n  border-color: @base;\n}\n";
-    let less_out: String = format_less(less_in);
+    let less_out: String = WebFormatter::format_less(less_in);
     assert_eq!(less_out, less_expected);
-    assert_eq!(format_less(&less_out), less_out);
+    assert_eq!(WebFormatter::format_less(&less_out), less_out);
     let html_in: &str = "<!DOCTYPE html><html><head><style>body{font-family:\"Inter\";color:#333}</style></head><body><h1>Hi</h1><script>const msg = \"hello\"</script></body></html>\n";
     let html_expected: &str = concat!(
         "<!doctype html>\n",
@@ -605,15 +631,15 @@ fn test_web_js_ts_tsx_css_scss_less_html_vue_match_prettier() {
         "  </body>\n",
         "</html>\n",
     );
-    let html_out: String = format_html(html_in);
+    let html_out: String = WebFormatter::format_html(html_in);
     assert_eq!(html_out, html_expected);
-    assert_eq!(format_html(&html_out), html_out);
+    assert_eq!(WebFormatter::format_html(&html_out), html_out);
     assert_eq!(
-        format_text_by_path(Path::new("index.htm"), html_in),
+        WorkspaceFormatter::format_text_by_path(Path::new("index.htm"), html_in),
         html_expected
     );
     let invalid_html: &str = "<img src=\"a.png\"></img>\n";
-    assert_eq!(format_html(invalid_html), invalid_html);
+    assert_eq!(WebFormatter::format_html(invalid_html), invalid_html);
     let vue_in: &str = "<template><div class=\"app\"><span>{{ msg }}</span></div></template>\n<script setup lang=\"ts\">\nconst msg: string = \"hello\"\n</script>\n<style scoped>\n.app{font-family:\"Inter\";color:#111}\n</style>\n";
     let vue_expected: &str = concat!(
         "<template>\n",
@@ -631,9 +657,9 @@ fn test_web_js_ts_tsx_css_scss_less_html_vue_match_prettier() {
         "}\n",
         "</style>\n",
     );
-    let vue_out: String = format_vue(vue_in);
+    let vue_out: String = WebFormatter::format_vue(vue_in);
     assert_eq!(vue_out, vue_expected);
-    assert_eq!(format_vue(&vue_out), vue_out);
+    assert_eq!(WebFormatter::format_vue(&vue_out), vue_out);
 }
 
 #[tokio::test]
@@ -683,17 +709,22 @@ async fn test_vscode_noop_text_files_preserved_verbatim() {
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
     create_dir_all(&root).await.unwrap();
     for (rel, content) in cases {
-        assert_eq!(format_text_by_path(Path::new(rel), content), content);
+        assert_eq!(
+            WorkspaceFormatter::format_text_by_path(Path::new(rel), content),
+            content
+        );
         let full: PathBuf = root.join(rel);
         if let Some(parent) = full.parent() {
             create_dir_all(parent).await.unwrap();
         }
         write(&full, content).await.unwrap();
     }
-    let write_report: UnifiedFmtReport = format_workspace_text_files(&root, false).unwrap();
+    let write_report: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&root, false).unwrap();
     assert_eq!(write_report.get_files_scanned(), 0);
     assert_eq!(write_report.get_files_formatted(), 0);
-    let check_report: UnifiedFmtReport = format_workspace_text_files(&root, true).unwrap();
+    let check_report: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&root, true).unwrap();
     assert_eq!(check_report.get_files_scanned(), 0);
     assert_eq!(check_report.get_files_formatted(), 0);
     for (rel, content) in cases {
@@ -707,15 +738,18 @@ async fn test_vscode_noop_text_files_preserved_verbatim() {
 fn test_backward_compat_plain_text_and_detect_format_kind() {
     let makefile_in: &str = "build:  \r\n\tcargo build   \r\n\r\n";
     assert_eq!(
-        format_plain_text(makefile_in, true),
+        TextFormatter::format_plain_text(makefile_in, true),
         "build:\n\tcargo build\n"
     );
     let sh_in: &str = "#!/usr/bin/env bash\r\n\techo hi   \r\n\r\n";
     assert_eq!(
-        format_plain_text(sh_in, false),
+        TextFormatter::format_plain_text(sh_in, false),
         "#!/usr/bin/env bash\n  echo hi\n"
     );
-    assert_eq!(normalize_line_endings("a\r\nb\rc\n"), "a\nb\nc\n");
+    assert_eq!(
+        TextFormatter::normalize_line_endings("a\r\nb\rc\n"),
+        "a\nb\nc\n"
+    );
     let cases: [(&str, FileFormatKind); 53] = [
         ("src/lib.rs", FileFormatKind::Rust),
         ("README.md", FileFormatKind::Markdown),
@@ -772,10 +806,13 @@ fn test_backward_compat_plain_text_and_detect_format_kind() {
         ("Cargo.lock", FileFormatKind::Unsupported),
     ];
     for (path, expected_kind) in cases {
-        assert_eq!(detect_format_kind(Path::new(path)), expected_kind);
+        assert_eq!(
+            WorkspaceFormatter::detect_format_kind(Path::new(path)),
+            expected_kind
+        );
     }
     assert_eq!(
-        detect_format_kind(Path::new("logo.png")),
+        WorkspaceFormatter::detect_format_kind(Path::new("logo.png")),
         FileFormatKind::Unsupported
     );
 }
@@ -814,12 +851,15 @@ async fn test_workspace_fmt_check_prettierignore_and_double_pass_idempotency() {
     write(&target_ignored_path, "#   Untouched\n")
         .await
         .unwrap();
-    let check_err: Result<UnifiedFmtReport, io::Error> = format_workspace_text_files(&root, true);
+    let check_err: Result<UnifiedFmtReport, io::Error> =
+        WorkspaceFormatter::format_workspace_text_files(&root, true);
     assert!(check_err.is_err());
-    let pass1: UnifiedFmtReport = format_workspace_text_files(&root, false).unwrap();
+    let pass1: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&root, false).unwrap();
     assert_eq!(pass1.get_files_scanned(), 3);
     assert_eq!(pass1.get_files_formatted(), 3);
-    let pass2: UnifiedFmtReport = format_workspace_text_files(&root, false).unwrap();
+    let pass2: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&root, false).unwrap();
     assert_eq!(pass2.get_files_scanned(), 3);
     assert_eq!(pass2.get_files_formatted(), 0);
     assert_eq!(read_to_string(&md_path).await.unwrap(), "# Hello\n\n- a\n");
@@ -847,7 +887,8 @@ async fn test_workspace_fmt_check_prettierignore_and_double_pass_idempotency() {
         read_to_string(&target_ignored_path).await.unwrap(),
         "#   Untouched\n"
     );
-    let check_ok: UnifiedFmtReport = format_workspace_text_files(&root, true).unwrap();
+    let check_ok: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&root, true).unwrap();
     assert_eq!(check_ok.get_files_formatted(), 0);
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
@@ -864,7 +905,8 @@ async fn test_workspace_walker_symlink_loop_safety() {
     write(&external, "#   External Untouched\n").await.unwrap();
     symlink(&root, root.join("nested/loop_back")).unwrap();
     symlink(&external, root.join("linked.md")).unwrap();
-    let report: UnifiedFmtReport = format_workspace_text_files(&root, false).unwrap();
+    let report: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&root, false).unwrap();
     assert_eq!(report.get_files_scanned(), 1);
     assert_eq!(report.get_files_formatted(), 1);
     assert_eq!(read_to_string(&real_md).await.unwrap(), "# Real\n");
@@ -892,9 +934,9 @@ fn test_markdown_indented_code_blocks_do_not_corrupt_or_trigger_false_fence() {
         "    still code\n\n",
         "After **_bold italic_** and [a](https://x.com 'title').\n",
     );
-    let formatted: String = format_markdown(input);
+    let formatted: String = MarkdownFormatter::format_markdown(input);
     assert_eq!(formatted, expected);
-    assert_eq!(format_markdown(&formatted), formatted);
+    assert_eq!(MarkdownFormatter::format_markdown(&formatted), formatted);
 }
 
 #[tokio::test]
@@ -960,7 +1002,8 @@ async fn test_prettierignore_globstar_negation_pruning_and_single_file_format_pa
     }
     let docs_md: PathBuf = root.join("docs/a.md");
     write(&docs_md, "#  Ignored Md\n").await.unwrap();
-    let report: UnifiedFmtReport = format_workspace_text_files(&root, false).unwrap();
+    let report: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&root, false).unwrap();
     assert_eq!(report.get_files_scanned(), formatted_files.len());
     assert_eq!(report.get_files_formatted(), formatted_files.len());
     for rel in ignored_files {
@@ -973,44 +1016,53 @@ async fn test_prettierignore_globstar_negation_pruning_and_single_file_format_pa
     let py_file: PathBuf = root.join("script.py");
     let py_raw: &str = "x=1+2\n";
     write(&py_file, py_raw).await.unwrap();
-    assert!(format_path(&py_file).await.is_ok());
+    assert!(WorkspaceFormatter::format_path(&py_file).await.is_ok());
     assert_eq!(read_to_string(&py_file).await.unwrap(), py_raw);
     let single_md: PathBuf = root.join("single.md");
     write(&single_md, "#   Title\n").await.unwrap();
-    assert!(format_path(&single_md).await.is_ok());
+    assert!(WorkspaceFormatter::format_path(&single_md).await.is_ok());
     assert_eq!(read_to_string(&single_md).await.unwrap(), "# Title\n");
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
 
 #[test]
 fn test_fmt_text_web_options_full_coverage() {
-    assert_eq!(normalize_line_endings("plain\nline\n"), "plain\nline\n");
-    assert_eq!(normalize_line_endings("a\r\nb\rc\r\r\n"), "a\nb\nc\n\n");
-    assert_eq!(normalize_line_endings("a\r"), "a\n");
-    assert_eq!(format_plain_text("", false), "");
-    assert_eq!(format_plain_text("   \t \r\n\r\n", false), "");
-    assert_eq!(format_plain_text("a\nb\n", false), "a\nb\n");
-    assert_eq!(format_plain_text("a\r", false), "a\n");
     assert_eq!(
-        format_plain_text("\t\titem\rline2\r\n", false),
+        TextFormatter::normalize_line_endings("plain\nline\n"),
+        "plain\nline\n"
+    );
+    assert_eq!(
+        TextFormatter::normalize_line_endings("a\r\nb\rc\r\r\n"),
+        "a\nb\nc\n\n"
+    );
+    assert_eq!(TextFormatter::normalize_line_endings("a\r"), "a\n");
+    assert_eq!(TextFormatter::format_plain_text("", false), "");
+    assert_eq!(
+        TextFormatter::format_plain_text("   \t \r\n\r\n", false),
+        ""
+    );
+    assert_eq!(TextFormatter::format_plain_text("a\nb\n", false), "a\nb\n");
+    assert_eq!(TextFormatter::format_plain_text("a\r", false), "a\n");
+    assert_eq!(
+        TextFormatter::format_plain_text("\t\titem\rline2\r\n", false),
         "    item\nline2\n"
     );
     assert_eq!(
-        format_plain_text(
+        TextFormatter::format_plain_text(
             "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\tx",
             false
         )
         .len(),
         68
     );
-    assert_eq!(char_display_width('a'), 1);
-    assert_eq!(char_display_width('\x07'), 0);
-    assert_eq!(char_display_width('\u{0085}'), 0);
+    assert_eq!(TextFormatter::char_display_width('a'), 1);
+    assert_eq!(TextFormatter::char_display_width('\x07'), 0);
+    assert_eq!(TextFormatter::char_display_width('\u{0085}'), 0);
     let zero_chars: [char; 7] = [
         '\u{0301}', '\u{1AB0}', '\u{1DC0}', '\u{20D0}', '\u{FE0F}', '\u{FE20}', '\u{200D}',
     ];
     for ch in zero_chars {
-        assert_eq!(char_display_width(ch), 0);
+        assert_eq!(TextFormatter::char_display_width(ch), 0);
     }
     let wide_chars: [char; 13] = [
         '\u{1100}',
@@ -1028,21 +1080,21 @@ fn test_fmt_text_web_options_full_coverage() {
         '\u{30000}',
     ];
     for ch in wide_chars {
-        assert_eq!(char_display_width(ch), 2);
+        assert_eq!(TextFormatter::char_display_width(ch), 2);
     }
-    assert_eq!(char_display_width('\u{00E9}'), 1);
-    assert_eq!(str_display_width("abc\x01"), 3);
-    assert_eq!(str_display_width("a\u{00E9}\u{3042}\x01"), 4);
+    assert_eq!(TextFormatter::char_display_width('\u{00E9}'), 1);
+    assert_eq!(TextFormatter::str_display_width("abc\x01"), 3);
+    assert_eq!(TextFormatter::str_display_width("a\u{00E9}\u{3042}\x01"), 4);
     let invalid_ts: &str = "export const x: = (((\n";
-    assert_eq!(format_typescript(invalid_ts), invalid_ts);
+    assert_eq!(WebFormatter::format_typescript(invalid_ts), invalid_ts);
     let invalid_tsx: &str = "export const X = () => <div\n";
-    assert_eq!(format_tsx(invalid_tsx), invalid_tsx);
+    assert_eq!(WebFormatter::format_tsx(invalid_tsx), invalid_tsx);
     let invalid_vue: &str = "<template><img src=\"a\"></img></template>\n";
-    assert_eq!(format_vue(invalid_vue), invalid_vue);
+    assert_eq!(WebFormatter::format_vue(invalid_vue), invalid_vue);
     let invalid_css: &str = "body { color: ;;; {{{ }\n";
-    assert_eq!(format_css(invalid_css), invalid_css);
+    assert_eq!(WebFormatter::format_css(invalid_css), invalid_css);
     let css_with_fm: &str = "---\na: \"1\"\n---\nbody{color:\"red\"}\n";
-    let css_fm_out: String = format_css(css_with_fm);
+    let css_fm_out: String = WebFormatter::format_css(css_with_fm);
     assert!(css_fm_out.contains("a: '1'"));
     let html_embedded: &str = concat!(
         "---\n",
@@ -1060,16 +1112,16 @@ fn test_fmt_text_web_options_full_coverage() {
         "  <style>.one{color:\"red\"}</style>\n",
         "</div>\n",
     );
-    let html_emb_out: String = format_html(html_embedded);
+    let html_emb_out: String = WebFormatter::format_html(html_embedded);
     assert!(html_emb_out.contains("title: 'demo'"));
     let html_toml_fm: &str = "+++\ntitle = \"x\"\n+++\n<div><style>/* hi */</style></div>\n";
-    let _: String = format_html(html_toml_fm);
+    let _: String = WebFormatter::format_html(html_toml_fm);
     let md_json5: &str = "```json5\n{a: 'b',}\n```\n";
-    let md_json5_out: String = format_markdown(md_json5);
+    let md_json5_out: String = MarkdownFormatter::format_markdown(md_json5);
     assert!(md_json5_out.contains("```json5"));
     let md_nested_html_fm: &str =
         "- item\n\n  ```html\n  ---\n  k: \"v\"\n  ---\n  <p>hi</p>\n  ```\n";
-    let md_nested_out: String = format_markdown(md_nested_html_fm);
+    let md_nested_out: String = MarkdownFormatter::format_markdown(md_nested_html_fm);
     assert!(md_nested_out.contains("k: 'v'"));
 }
 
@@ -1084,7 +1136,7 @@ fn test_fmt_toml_fast_and_fallback_full_coverage() {
         "a = 1\nb = 2",
     ];
     for case in toml_fast_cases {
-        let out: String = format_toml(case);
+        let out: String = TomlFormatter::format_toml(case);
         assert!(!out.is_empty());
     }
     let toml_fallback_cases: [&str; 42] = [
@@ -1132,7 +1184,7 @@ fn test_fmt_toml_fast_and_fallback_full_coverage() {
         "k = [1 2]\n",
     ];
     for case in toml_fallback_cases {
-        let _: String = format_toml(case);
+        let _: String = TomlFormatter::format_toml(case);
     }
     let toml_inline_fallback_cases: [&str; 12] = [
         "k = {\n",
@@ -1149,7 +1201,7 @@ fn test_fmt_toml_fast_and_fallback_full_coverage() {
         "k = [\"a\" = 1]\n",
     ];
     for case in toml_inline_fallback_cases {
-        let _: String = format_toml(case);
+        let _: String = TomlFormatter::format_toml(case);
     }
     let toml_branch_cases: [&str; 5] = [
         "[]\n",
@@ -1159,7 +1211,7 @@ fn test_fmt_toml_fast_and_fallback_full_coverage() {
         "k = { a",
     ];
     for case in toml_branch_cases {
-        let _: String = format_toml(case);
+        let _: String = TomlFormatter::format_toml(case);
     }
 }
 
@@ -1174,7 +1226,7 @@ fn test_fmt_yaml_fast_and_fallback_full_coverage() {
         "k: foo:bar baz\n",
     ];
     for case in yaml_fast_cases {
-        let out: String = format_yaml(case);
+        let out: String = YamlFormatter::format_yaml(case);
         assert!(!out.is_empty());
     }
     let mut deep_map: String = String::new();
@@ -1239,7 +1291,7 @@ fn test_fmt_yaml_fast_and_fallback_full_coverage() {
         "a:\n  -\n".to_owned(),
     ];
     for case in &yaml_fallback_cases {
-        let _: String = format_yaml(case);
+        let _: String = YamlFormatter::format_yaml(case);
     }
     let mut deep_seq15: String = String::new();
     for depth in 0..16 {
@@ -1276,17 +1328,20 @@ fn test_fmt_yaml_fast_and_fallback_full_coverage() {
         deep_seq15,
         deep_seq_map14,
     ];
-    let _: String = format_yaml(&deep_seq_map);
+    let _: String = YamlFormatter::format_yaml(&deep_seq_map);
     for case in &yaml_more_cases {
-        let _: String = format_yaml(case);
+        let _: String = YamlFormatter::format_yaml(case);
     }
     let rc_json: &str = "{\"singleQuote\": true}\n";
-    assert!(format_text_by_path(Path::new(".prettierrc"), rc_json).contains("singleQuote"));
+    assert!(
+        WorkspaceFormatter::format_text_by_path(Path::new(".prettierrc"), rc_json)
+            .contains("singleQuote")
+    );
     assert_eq!(
-        format_text_by_path(Path::new(".prettierrc"), "a: [[\n"),
+        WorkspaceFormatter::format_text_by_path(Path::new(".prettierrc"), "a: [[\n"),
         "a: [[\n"
     );
-    assert_eq!(format_yaml("a: [[\n"), "a: [[\n");
+    assert_eq!(YamlFormatter::format_yaml("a: [[\n"), "a: [[\n");
 }
 
 #[test]
@@ -1302,14 +1357,14 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
         "{\"a\": 1, \"b\": \"two\"}",
     ];
     for case in json_fast_cases {
-        let out: String = format_json(case).unwrap();
+        let out: String = JsonFormatter::format_json(case).unwrap();
         assert!(!out.is_empty());
     }
     let mut big_str: String = String::with_capacity(66_000);
     big_str.push_str("{\"k\":\"");
     big_str.push_str(&"a".repeat(65_600));
     big_str.push_str("\"}");
-    assert!(format_json(&big_str).is_ok());
+    assert!(JsonFormatter::format_json(&big_str).is_ok());
     let mut many_entries: String = String::from("{");
     for idx in 0..66 {
         if idx > 0 {
@@ -1318,7 +1373,7 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
         many_entries.push_str(&format!("\"k{idx}\":1"));
     }
     many_entries.push('}');
-    assert!(format_json(&many_entries).is_ok());
+    assert!(JsonFormatter::format_json(&many_entries).is_ok());
     let mut two_half_objs: String = String::from("{\"a\":{");
     for idx in 0..33 {
         if idx > 0 {
@@ -1334,7 +1389,7 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
         two_half_objs.push_str(&format!("\"b{idx}\":1"));
     }
     two_half_objs.push_str("}}");
-    assert!(format_json(&two_half_objs).is_ok());
+    assert!(JsonFormatter::format_json(&two_half_objs).is_ok());
     let mut many_nodes: String = String::from("{\"a\":{");
     for idx in 0..31 {
         if idx > 0 {
@@ -1350,7 +1405,7 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
         many_nodes.push_str(&format!("\"m{idx}\":[]"));
     }
     many_nodes.push_str("}}");
-    assert!(format_json(&many_nodes).is_ok());
+    assert!(JsonFormatter::format_json(&many_nodes).is_ok());
     let mut many_items: String = String::from("[");
     for idx in 0..66 {
         if idx > 0 {
@@ -1359,12 +1414,12 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
         many_items.push_str(&idx.to_string());
     }
     many_items.push(']');
-    assert!(format_json(&many_items).is_ok());
+    assert!(JsonFormatter::format_json(&many_items).is_ok());
     let deep_obj: &str =
         "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":1}}}}}}}}}";
-    assert!(format_json(deep_obj).is_ok());
+    assert!(JsonFormatter::format_json(deep_obj).is_ok());
     let deep_arr: &str = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":[1]}}}}}}}}";
-    assert!(format_json(deep_arr).is_ok());
+    assert!(JsonFormatter::format_json(deep_arr).is_ok());
     let json_fallback_cases: [&str; 38] = [
         "",
         "   ",
@@ -1406,7 +1461,7 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
         "{\n  \"a\": 1\n}",
     ];
     for case in json_fallback_cases {
-        let _: Result<String, io::Error> = format_json(case);
+        let _: Result<String, io::Error> = JsonFormatter::format_json(case);
     }
     let mut flat_64: String = String::from("{");
     for idx in 0..64 {
@@ -1416,18 +1471,18 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
         flat_64.push_str(&format!("\"k{idx}\":{idx}"));
     }
     flat_64.push('}');
-    assert!(format_json(&flat_64).is_ok());
+    assert!(JsonFormatter::format_json(&flat_64).is_ok());
     for case in ["{\"a\":1}\r", "-", "0"] {
-        let _: Result<String, io::Error> = format_json(case);
+        let _: Result<String, io::Error> = JsonFormatter::format_json(case);
     }
-    assert!(format_json_stringify("{invalid").is_err());
-    assert_eq!(format_jsonc("{invalid"), "{invalid");
+    assert!(JsonFormatter::format_json_stringify("{invalid").is_err());
+    assert_eq!(JsonFormatter::format_jsonc("{invalid"), "{invalid");
     assert_eq!(
-        format_text_by_path(Path::new("bad.json"), "{invalid"),
+        WorkspaceFormatter::format_text_by_path(Path::new("bad.json"), "{invalid"),
         "{invalid"
     );
     assert_eq!(
-        format_text_by_path(Path::new("package.json"), "{invalid"),
+        WorkspaceFormatter::format_text_by_path(Path::new("package.json"), "{invalid"),
         "{invalid"
     );
 }
@@ -1462,17 +1517,40 @@ async fn test_fmt_driver_detect_ignore_and_parallel_full_coverage() {
         ("a.conf", FileFormatKind::PlainText),
     ];
     for (name, expected) in extra_kinds {
-        assert_eq!(detect_format_kind(Path::new(name)), expected);
+        assert_eq!(
+            WorkspaceFormatter::detect_format_kind(Path::new(name)),
+            expected
+        );
     }
-    assert_eq!(format_text_by_path(Path::new(""), "raw"), "raw");
-    assert_eq!(format_text_by_path(Path::new("/"), "raw"), "raw");
-    assert!(
-        format_text_by_path(Path::new("a.tsx"), "export const X = () => <div />\n").contains("div")
+    assert_eq!(
+        WorkspaceFormatter::format_text_by_path(Path::new(""), "raw"),
+        "raw"
     );
-    assert!(format_text_by_path(Path::new("a.scss"), ".a{color:\"red\"}\n").contains("red"));
-    assert!(format_text_by_path(Path::new("a.less"), ".a{color:\"red\"}\n").contains("red"));
+    assert_eq!(
+        WorkspaceFormatter::format_text_by_path(Path::new("/"), "raw"),
+        "raw"
+    );
     assert!(
-        format_text_by_path(Path::new("a.vue"), "<template><div /></template>\n").contains("div")
+        WorkspaceFormatter::format_text_by_path(
+            Path::new("a.tsx"),
+            "export const X = () => <div />\n"
+        )
+        .contains("div")
+    );
+    assert!(
+        WorkspaceFormatter::format_text_by_path(Path::new("a.scss"), ".a{color:\"red\"}\n")
+            .contains("red")
+    );
+    assert!(
+        WorkspaceFormatter::format_text_by_path(Path::new("a.less"), ".a{color:\"red\"}\n")
+            .contains("red")
+    );
+    assert!(
+        WorkspaceFormatter::format_text_by_path(
+            Path::new("a.vue"),
+            "<template><div /></template>\n"
+        )
+        .contains("div")
     );
     let root: PathBuf = temp_dir().join(format!("crate_cli_fmt_drv_{}", process::id()));
     let _: io::Result<()> = remove_dir_all(&root).await;
@@ -1523,7 +1601,7 @@ async fn test_fmt_driver_detect_ignore_and_parallel_full_coverage() {
             .output();
     }
     let plain_rep: UnifiedFmtReport =
-        format_workspace_text_files(&root.join("plain_ignore"), false).unwrap();
+        WorkspaceFormatter::format_workspace_text_files(&root.join("plain_ignore"), false).unwrap();
     assert!(plain_rep.get_files_formatted() >= 1);
     let anc_dir: PathBuf = root.join("ancestor_ignore");
     create_dir_all(anc_dir.join("foo")).await.unwrap();
@@ -1533,15 +1611,17 @@ async fn test_fmt_driver_detect_ignore_and_parallel_full_coverage() {
     write(anc_dir.join("foo/bar.js"), "const z = \"1\"\n")
         .await
         .unwrap();
-    let anc_rep: UnifiedFmtReport = format_workspace_text_files(&anc_dir, false).unwrap();
+    let anc_rep: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&anc_dir, false).unwrap();
     assert_eq!(anc_rep.get_files_scanned(), 0);
     let missing_rep: UnifiedFmtReport =
-        format_workspace_text_files(&root.join("nonexistent_entry"), false).unwrap();
+        WorkspaceFormatter::format_workspace_text_files(&root.join("nonexistent_entry"), false)
+            .unwrap();
     assert_eq!(missing_rep.get_files_scanned(), 0);
     let single_unsupported: PathBuf = root.join("plain.py");
     write(&single_unsupported, "x=1\n").await.unwrap();
     let single_unsup_rep: UnifiedFmtReport =
-        format_workspace_text_files(&single_unsupported, false).unwrap();
+        WorkspaceFormatter::format_workspace_text_files(&single_unsupported, false).unwrap();
     assert_eq!(single_unsup_rep.get_files_scanned(), 0);
     let par_dir: PathBuf = root.join("parallel_text");
     create_dir_all(&par_dir).await.unwrap();
@@ -1559,7 +1639,7 @@ async fn test_fmt_driver_detect_ignore_and_parallel_full_coverage() {
     {
         let ro_path: PathBuf = par_dir.join("f00.md");
         set_permissions(&ro_path, Permissions::from_mode(0o444)).unwrap();
-        assert!(format_workspace_text_files(&par_dir, false).is_err());
+        assert!(WorkspaceFormatter::format_workspace_text_files(&par_dir, false).is_err());
         set_permissions(&ro_path, Permissions::from_mode(0o644)).unwrap();
         for idx in 0..24 {
             let content: &str = if idx % 2 == 0 {
@@ -1572,7 +1652,8 @@ async fn test_fmt_driver_detect_ignore_and_parallel_full_coverage() {
                 .unwrap();
         }
     }
-    let par_rep: UnifiedFmtReport = format_workspace_text_files(&par_dir, false).unwrap();
+    let par_rep: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&par_dir, false).unwrap();
     assert_eq!(par_rep.get_files_scanned(), 24);
     assert_eq!(par_rep.get_files_formatted(), 12);
     let _: io::Result<()> = remove_dir_all(&root).await;
@@ -1613,12 +1694,12 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         long_cell = long_cell,
         exact_32 = exact_32
     );
-    let fast_out: String = format_markdown(&fast_md);
+    let fast_out: String = MarkdownFormatter::format_markdown(&fast_md);
     assert!(fast_out.contains("# Heading 1"));
     assert!(fast_out.contains("| :---"));
     assert!(fast_out.contains("1. ol1\n2. ol2\n"));
     let crlf_table: &str = "| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\n\r\n```txt\r\nhi\r\n```\r\n";
-    let _: String = format_markdown(crlf_table);
+    let _: String = MarkdownFormatter::format_markdown(crlf_table);
     let mut wide_row: String = String::from("|");
     let mut wide_delim: String = String::from("|");
     for idx in 0..17 {
@@ -1674,7 +1755,7 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         "2. bad_start\n".to_owned(),
     ];
     for case in &md_fast_bailouts {
-        let _: String = format_markdown(case);
+        let _: String = MarkdownFormatter::format_markdown(case);
     }
     let md_more_bailouts: [&str; 14] = [
         "1. a\n3. skip\n",
@@ -1693,7 +1774,7 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         "2. badstart\n",
     ];
     for case in md_more_bailouts {
-        let _: String = format_markdown(case);
+        let _: String = MarkdownFormatter::format_markdown(case);
     }
     let md_embedded_all: &str = concat!(
         "```superlongunknownlanguage123\nraw\n```\n\n",
@@ -1720,7 +1801,7 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         "  ```vue\n  <template><div /></template>\n  <style>.a{color:\"red\"}</style>\n  ```\n\n",
         "  ````md\n  ```txt\n  inner\n  ```\n  ````\n",
     );
-    let emb_out: String = format_markdown(md_embedded_all);
+    let emb_out: String = MarkdownFormatter::format_markdown(md_embedded_all);
     assert!(emb_out.contains("```vue"));
     let deep_md_embed: &str = concat!(
         "```````markdown\n",
@@ -1735,7 +1816,7 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         "``````\n",
         "```````\n",
     );
-    let _: String = format_markdown(deep_md_embed);
+    let _: String = MarkdownFormatter::format_markdown(deep_md_embed);
     let triple_em_cases: [&str; 12] = [
         "---\ntitle: ***keep***\n---\n\n***bold*** and ___under___",
         "+++\ntitle = \"***keep***\"\n+++\n\n***bold***\r\n",
@@ -1751,7 +1832,7 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         "***a***\r\n",
     ];
     for case in triple_em_cases {
-        let _: String = format_markdown(case);
+        let _: String = MarkdownFormatter::format_markdown(case);
     }
     let quirks_cases: [&str; 12] = [
         "---\na: \"1\"\n---\n\n[a](https://x.com \"t\")\n",
@@ -1768,7 +1849,7 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         "~~~\n~~~\n\n[a](https://x.com \"keep 'single'\")\n",
     ];
     for case in quirks_cases {
-        let _: String = format_markdown(case);
+        let _: String = MarkdownFormatter::format_markdown(case);
     }
     let extra_triple_cases: [&str; 22] = [
         "```txt\n    ```\n```\n\n***after***\n",
@@ -1795,7 +1876,7 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         "***x*** [a](https://x.com \"t\"",
     ];
     for case in extra_triple_cases {
-        let _: String = format_markdown(case);
+        let _: String = MarkdownFormatter::format_markdown(case);
     }
     let extra_triple_more: [&str; 9] = [
         "***x*** <a",
@@ -1809,7 +1890,7 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         "***x*** [a](bad(unbal",
     ];
     for case in extra_triple_more {
-        let _: String = format_markdown(case);
+        let _: String = MarkdownFormatter::format_markdown(case);
     }
     let extra_quirks_cases: [&str; 19] = [
         "[a](https://x.com \"t\")\n\n```txt\n    ```\nbody\n```\n",
@@ -1833,6 +1914,6 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
         "<!--\n***\n[\"\\\n[\"a\"]:\n[\"a\"]:\thttps://x.com\t\"t\"\n[\"a\"]: https://x.com   \n\"q\" x](\thttps://x.com\t\"t\"\t)\n\"q\" x](https://x.com   \n[p1]: https://x.com \"it's \\\"q\\\" (p\"\n[p2]: https://x.com \"it's \\\"q\\\" p)\"\n-->\n",
     ];
     for case in extra_quirks_cases {
-        let _: String = format_markdown(case);
+        let _: String = MarkdownFormatter::format_markdown(case);
     }
 }

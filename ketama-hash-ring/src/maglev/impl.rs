@@ -87,18 +87,21 @@ impl<N> MaglevHash<N> {
         let idx: usize = match lookup {
             MaglevTable::Empty => return None,
             MaglevTable::U8(table) => {
-                let slot: usize =
-                    (((hash_bytes(key) as u128).wrapping_mul(*table_size as u128)) >> 64) as usize;
+                let slot: usize = (((KetamaHasher::hash_bytes(key) as u128)
+                    .wrapping_mul(*table_size as u128))
+                    >> 64) as usize;
                 unsafe { usize::from(*table.get_unchecked(slot)) }
             }
             MaglevTable::U16(table) => {
-                let slot: usize =
-                    (((hash_bytes(key) as u128).wrapping_mul(*table_size as u128)) >> 64) as usize;
+                let slot: usize = (((KetamaHasher::hash_bytes(key) as u128)
+                    .wrapping_mul(*table_size as u128))
+                    >> 64) as usize;
                 unsafe { usize::from(*table.get_unchecked(slot)) }
             }
             MaglevTable::U32(table) => {
-                let slot: usize =
-                    (((hash_bytes(key) as u128).wrapping_mul(*table_size as u128)) >> 64) as usize;
+                let slot: usize = (((KetamaHasher::hash_bytes(key) as u128)
+                    .wrapping_mul(*table_size as u128))
+                    >> 64) as usize;
                 unsafe { *table.get_unchecked(slot) as usize }
             }
         };
@@ -227,9 +230,11 @@ impl<N> MaglevHash<N> {
         let mut strides: Vec<[u32; 4]> = Vec::with_capacity(n);
         for (name, _) in nodes {
             let bytes: &[u8] = name.as_bytes();
-            let offset: u32 = ((hash_bytes_seeded(bytes, MAGLEV_SEED_OFFSET) as usize) % m) as u32;
-            let s1: u32 =
-                ((hash_bytes_seeded(bytes, MAGLEV_SEED_SKIP) as usize) % (m - 1) + 1) as u32;
+            let offset: u32 =
+                ((KetamaHasher::hash_bytes_seeded(bytes, MAGLEV_SEED_OFFSET) as usize) % m) as u32;
+            let s1: u32 = ((KetamaHasher::hash_bytes_seeded(bytes, MAGLEV_SEED_SKIP) as usize)
+                % (m - 1)
+                + 1) as u32;
             let s2: u32 = Self::step_mod_u32(s1, s1, m_u32);
             let s3: u32 = Self::step_mod_u32(s2, s1, m_u32);
             let s4: u32 = Self::step_mod_u32(s3, s1, m_u32);

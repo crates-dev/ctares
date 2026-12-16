@@ -481,7 +481,8 @@ impl ThreadPool {
         E: ErrorHandlerFunction,
     {
         self.submit_guarded(move || {
-            let _: Result<(), Box<dyn Any + Send>> = recoverable_spawn_catch(job, handle_error);
+            let _: Result<(), Box<dyn Any + Send>> =
+                RecoverableSpawn::recoverable_spawn_catch(job, handle_error);
         })
     }
 
@@ -510,7 +511,7 @@ impl ThreadPool {
     {
         self.submit_guarded(move || {
             let _: Result<(), Box<dyn Any + Send>> =
-                recoverable_spawn_catch_finally(job, handle_error, finally);
+                RecoverableSpawn::recoverable_spawn_catch_finally(job, handle_error, finally);
         })
     }
 
@@ -529,7 +530,7 @@ impl ThreadPool {
         F: AsyncRecoverableFunction,
     {
         self.submit_guarded(move || {
-            block_on_worker_runtime(async_run_function(job));
+            block_on_worker_runtime(AsyncRecoverableSpawn::async_run_function(job));
         })
     }
 
@@ -554,7 +555,10 @@ impl ThreadPool {
         E: AsyncErrorHandlerFunction,
     {
         self.submit_guarded(move || {
-            block_on_worker_runtime(async_recoverable_spawn_catch(job, handle_error));
+            block_on_worker_runtime(AsyncRecoverableSpawn::async_recoverable_spawn_catch(
+                job,
+                handle_error,
+            ));
         })
     }
 
@@ -582,11 +586,13 @@ impl ThreadPool {
         L: AsyncRecoverableFunction,
     {
         self.submit_guarded(move || {
-            block_on_worker_runtime(async_recoverable_spawn_catch_finally(
-                job,
-                handle_error,
-                finally,
-            ));
+            block_on_worker_runtime(
+                AsyncRecoverableSpawn::async_recoverable_spawn_catch_finally(
+                    job,
+                    handle_error,
+                    finally,
+                ),
+            );
         })
     }
 }

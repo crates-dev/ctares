@@ -57,10 +57,10 @@ Omitted metric thresholds are not gated by default; pass any combination of `--l
 
 ```rust
 use std::path::Path;
-use crate_cli::{format_text_by_path, format_workspace_text_files};
+use crate_cli::WorkspaceFormatter;
 
-let formatted = format_text_by_path(Path::new("data.json"), "{\"a\":1,\"b\":[2,3]}\n");
-let report = format_workspace_text_files(Path::new("."), true).unwrap();
+let formatted = WorkspaceFormatter::format_text_by_path(Path::new("data.json"), "{\"a\":1,\"b\":[2,3]}\n");
+let report = WorkspaceFormatter::format_workspace_text_files(Path::new("."), true).unwrap();
 assert!(report.get_files_scanned() >= 1);
 assert!(!formatted.is_empty());
 ```

@@ -258,7 +258,7 @@ impl<N> ConsistentHashRing<N> {
         if ring_hashes.is_empty() {
             return None;
         }
-        let slot: usize = self.locate_slot(hash_bytes(key));
+        let slot: usize = self.locate_slot(KetamaHasher::hash_bytes(key));
         let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
         Some(unsafe { values.get_unchecked(node_idx) })
     }
@@ -287,7 +287,7 @@ impl<N> ConsistentHashRing<N> {
         if wanted == 0 {
             return Vec::new();
         }
-        let mut slot: usize = self.locate_slot(hash_bytes(key));
+        let mut slot: usize = self.locate_slot(KetamaHasher::hash_bytes(key));
         let mut out: Vec<&N> = Vec::with_capacity(wanted);
         let dst: *mut &N = out.as_mut_ptr();
         let first_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
@@ -383,7 +383,10 @@ impl<N> ConsistentHashRing<N> {
         let id_bytes: &[u8] = node_meta[node_idx].id.as_bytes();
         let mut new_points: Vec<u64> = Vec::with_capacity(vcount);
         for v in 0..vcount {
-            new_points.push(hash_bytes_seeded(id_bytes, (v as u64).wrapping_add(1)));
+            new_points.push(KetamaHasher::hash_bytes_seeded(
+                id_bytes,
+                (v as u64).wrapping_add(1),
+            ));
         }
         new_points.sort_unstable();
         let old_len: usize = ring_hashes.len();
@@ -445,7 +448,8 @@ impl<N> ConsistentHashRing<N> {
             let id_bytes: &[u8] = meta.id.as_bytes();
             let node_u32: u32 = node_idx as u32;
             for v in 0..vcount {
-                let point: u64 = hash_bytes_seeded(id_bytes, (v as u64).wrapping_add(1));
+                let point: u64 =
+                    KetamaHasher::hash_bytes_seeded(id_bytes, (v as u64).wrapping_add(1));
                 pairs.push((point, node_u32));
             }
         }

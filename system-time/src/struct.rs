@@ -1,5 +1,9 @@
 use super::*;
 
+/// Namespace for cached wall-clock formatting and Unix timestamp helpers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SystemClock;
+
 /// Per-thread cache of formatted date, datetime, GMT buffers, and 1ms-calibrated clock anchor.
 pub(crate) struct TimeFormatCache {
     /// Hardware tick counter captured at last wall-clock calibration (`aarch64`).

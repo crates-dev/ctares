@@ -7,7 +7,7 @@ use super::*;
 /// - `&mut String` - Destination Markdown buffer.
 /// - `usize` - Number of dashes to append.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn push_dashes(out: &mut String, count: usize) {
+pub(crate) fn push_dashes(out: &mut String, count: usize) {
     let mut remaining: usize = count;
     while remaining >= MD_DASHES_CHUNK.len() {
         out.push_str(MD_DASHES_CHUNK);
@@ -28,7 +28,7 @@ fn push_dashes(out: &mut String, count: usize) {
 ///
 /// - `bool` - Whether Prettier leaves this text completely unmodified.
 #[inline]
-fn is_fast_md_plain_text(text: &str) -> bool {
+pub(crate) fn is_fast_md_plain_text(text: &str) -> bool {
     let bytes: &[u8] = text.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -80,7 +80,7 @@ fn is_fast_md_plain_text(text: &str) -> bool {
 ///
 /// - `Option<usize>` - Column count on success, or `None` if malformed or unsupported.
 #[inline]
-fn parse_fast_md_table_row<'a>(
+pub(crate) fn parse_fast_md_table_row<'a>(
     line: &'a str,
     cells: &mut [&'a str; MD_FAST_TABLE_MAX_COLS],
 ) -> Option<usize> {
@@ -122,7 +122,7 @@ fn parse_fast_md_table_row<'a>(
 ///
 /// - `bool` - `true` when the row is a valid GFM alignment delimiter row.
 #[inline]
-fn parse_fast_md_table_delim(
+pub(crate) fn parse_fast_md_table_delim(
     line: &str,
     expected_cols: usize,
     aligns: &mut [FastMdTableAlign; MD_FAST_TABLE_MAX_COLS],
@@ -179,7 +179,7 @@ fn parse_fast_md_table_delim(
 /// - `&[FastMdTableAlign]` - Column alignments.
 /// - `&mut String` - Destination formatted buffer.
 #[inline]
-fn write_fast_md_table_row(
+pub(crate) fn write_fast_md_table_row(
     cells: &[&str],
     widths: &[usize],
     aligns: &[FastMdTableAlign],
@@ -222,7 +222,7 @@ fn write_fast_md_table_row(
 /// # Returns
 ///
 /// - `Option<String>` - Formatted Markdown on fast-path hit, or `None` to fall back to `tidy::markdown`.
-fn try_format_markdown_fast(input: &str) -> Option<String> {
+pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
     let bytes: &[u8] = input.as_bytes();
     let total_len: usize = bytes.len();
     if total_len == 0 {
@@ -536,22 +536,6 @@ fn try_format_markdown_fast(input: &str) -> Option<String> {
     Some(out)
 }
 
-/// Formats Markdown (`.md` / `.markdown` / `.mdx`) matching VS Code `esbenp.prettier-vscode` (Prettier 3.7.4: `tabWidth: 2`, `singleQuote: true`, `semi: true`, `printWidth: 80`, `proseWrap: "preserve"`, `embeddedLanguageFormatting: "auto"`, LF).
-///
-/// # Arguments
-///
-/// - `&str` - Raw Markdown source text.
-///
-/// # Returns
-///
-/// - `String` - Formatted Markdown document matching Prettier 3.7.4.
-pub fn format_markdown(input: &str) -> String {
-    if let Some(fast) = try_format_markdown_fast(input) {
-        return fast;
-    }
-    format_markdown_inner(input, PRETTIER_PRINT_WIDTH, 0)
-}
-
 /// Formats Markdown at a specific line width and embedded recursion depth.
 ///
 /// # Arguments
@@ -563,7 +547,7 @@ pub fn format_markdown(input: &str) -> String {
 /// # Returns
 ///
 /// - `String` - Formatted Markdown text with Prettier 3.7.4 parity post-processing.
-fn format_markdown_inner(input: &str, width: usize, depth: usize) -> String {
+pub(crate) fn format_markdown_inner(input: &str, width: usize, depth: usize) -> String {
     let base_opts: &'static Options = vscode_tidy_options_ref();
     let prepared: Cow<'_, str> = normalize_markdown_triple_emphasis_prepass(input);
     let formatted: String = if width == PRETTIER_PRINT_WIDTH {
@@ -591,7 +575,7 @@ fn format_markdown_inner(input: &str, width: usize, depth: usize) -> String {
 ///
 /// - `Option<&'a str>` - Lowercased language slice if short enough to match a Prettier language.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn lowercase_embed_lang<'a>(lang: &str, buf: &'a mut [u8; 16]) -> Option<&'a str> {
+pub(crate) fn lowercase_embed_lang<'a>(lang: &str, buf: &'a mut [u8; 16]) -> Option<&'a str> {
     let bytes: &[u8] = lang.as_bytes();
     let len: usize = bytes.len();
     if len > buf.len() {
@@ -614,7 +598,7 @@ fn lowercase_embed_lang<'a>(lang: &str, buf: &'a mut [u8; 16]) -> Option<&'a str
 ///
 /// - `Options` - Width-adjusted multi-language options preserving VS Code Prettier parity.
 #[cold]
-fn build_embedded_sub_options(base_opts: &Options, width: usize) -> Options {
+pub(crate) fn build_embedded_sub_options(base_opts: &Options, width: usize) -> Options {
     let mut sub_opts: Options = base_opts.clone();
     sub_opts.share(&Shared {
         width: Some(width),
@@ -638,7 +622,11 @@ fn build_embedded_sub_options(base_opts: &Options, width: usize) -> Options {
 /// # Returns
 ///
 /// - `Option<String>` - Formatted embedded code if supported and valid, or `None` to preserve verbatim.
-fn format_markdown_embedded(code: Code<'_>, base_opts: &Options, depth: usize) -> Option<String> {
+pub(crate) fn format_markdown_embedded(
+    code: Code<'_>,
+    base_opts: &Options,
+    depth: usize,
+) -> Option<String> {
     let mut lang_buf: [u8; 16] = [0u8; 16];
     let lang: &str = lowercase_embed_lang(code.lang, &mut lang_buf)?;
     let default_width: bool = code.width == PRETTIER_PRINT_WIDTH;
@@ -655,7 +643,7 @@ fn format_markdown_embedded(code: Code<'_>, base_opts: &Options, depth: usize) -
         }
         MD_EMBED_JSON => {
             if default_width {
-                format_json(code.text).ok()
+                JsonFormatter::format_json(code.text).ok()
             } else {
                 let mut json_opts: tidy::json::Options = VSCODE_JSON_OPTIONS.clone();
                 json_opts.width = code.width;
@@ -828,7 +816,7 @@ fn format_markdown_embedded(code: Code<'_>, base_opts: &Options, depth: usize) -
 ///
 /// - `bool` - `true` if a triple-star or triple-underscore run appears anywhere.
 #[inline]
-fn has_triple_emphasis_marker(input: &str) -> bool {
+pub(crate) fn has_triple_emphasis_marker(input: &str) -> bool {
     let bytes: &[u8] = input.as_bytes();
     let len: usize = bytes.len();
     let mut i: usize = 0;
@@ -853,7 +841,7 @@ fn has_triple_emphasis_marker(input: &str) -> bool {
 /// # Returns
 ///
 /// - `Cow<'_, str>` - Borrowed input when unchanged, or pre-normalized Markdown ready for `tidy::markdown`.
-fn normalize_markdown_triple_emphasis_prepass(input: &str) -> Cow<'_, str> {
+pub(crate) fn normalize_markdown_triple_emphasis_prepass(input: &str) -> Cow<'_, str> {
     if !has_triple_emphasis_marker(input) {
         return Cow::Borrowed(input);
     }
@@ -994,7 +982,7 @@ fn normalize_markdown_triple_emphasis_prepass(input: &str) -> Cow<'_, str> {
 ///
 /// - `bool` - Whether the line is a `*` or `_` thematic break.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn is_thematic_break_line(stripped: &str) -> bool {
+pub(crate) fn is_thematic_break_line(stripped: &str) -> bool {
     let mut marker: u8 = 0;
     let mut count: usize = 0;
     for &b in stripped.as_bytes() {
@@ -1023,7 +1011,7 @@ fn is_thematic_break_line(stripped: &str) -> bool {
 /// # Returns
 ///
 /// - `Cow<'_, str>` - Borrowed line when unchanged, or rewritten line.
-fn rewrite_triple_emphasis_line(line: &str) -> Cow<'_, str> {
+pub(crate) fn rewrite_triple_emphasis_line(line: &str) -> Cow<'_, str> {
     if !line.contains(MD_TRIPLE_STAR) && !line.contains(MD_TRIPLE_UNDER) {
         return Cow::Borrowed(line);
     }
@@ -1135,7 +1123,7 @@ fn rewrite_triple_emphasis_line(line: &str) -> Cow<'_, str> {
 /// # Returns
 ///
 /// - `Option<usize>` - Byte index right after the closing `)` if well-formed.
-fn scan_inline_link_tail(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn scan_inline_link_tail(bytes: &[u8], start: usize) -> Option<usize> {
     let len: usize = bytes.len();
     let mut i: usize = start;
     while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
@@ -1190,7 +1178,7 @@ fn scan_inline_link_tail(bytes: &[u8], start: usize) -> Option<usize> {
 /// # Returns
 ///
 /// - `Option<usize>` - Byte index right after `>` when `<...>` is an autolink or tag.
-fn scan_autolink_or_tag(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn scan_autolink_or_tag(bytes: &[u8], start: usize) -> Option<usize> {
     let len: usize = bytes.len();
     if start + 2 >= len {
         return None;
@@ -1223,7 +1211,7 @@ fn scan_autolink_or_tag(bytes: &[u8], start: usize) -> Option<usize> {
 /// # Returns
 ///
 /// - `Option<usize>` - Byte index of the matching closing 3-byte delimiter.
-fn find_closing_triple_emphasis(line: &str, start: usize, delim: u8) -> Option<usize> {
+pub(crate) fn find_closing_triple_emphasis(line: &str, start: usize, delim: u8) -> Option<usize> {
     let bytes: &[u8] = line.as_bytes();
     let len: usize = bytes.len();
     let mut i: usize = start;
@@ -1265,7 +1253,7 @@ fn find_closing_triple_emphasis(line: &str, start: usize, delim: u8) -> Option<u
 ///
 /// - `bool` - `true` if two adjacent lines both contain `marker`.
 #[inline]
-fn has_adjacent_marker_lines(input: &str, marker: &str) -> bool {
+pub(crate) fn has_adjacent_marker_lines(input: &str, marker: &str) -> bool {
     let mut pos: usize = 0;
     while let Some(rel) = input[pos..].find(marker) {
         let after_marker: usize = pos + rel + marker.len();
@@ -1300,7 +1288,7 @@ fn has_adjacent_marker_lines(input: &str, marker: &str) -> bool {
 /// # Returns
 ///
 /// - `String` - Prettier 3.7.4 aligned Markdown output.
-fn normalize_markdown_prettier_quirks(input: String) -> String {
+pub(crate) fn normalize_markdown_prettier_quirks(input: String) -> String {
     let may_have_link_title: bool =
         input.contains('"') && (input.contains("](") || input.contains("]:"));
     let may_have_empty_fence: bool = has_adjacent_marker_lines(&input, MD_FENCE_BACKTICK)
@@ -1460,7 +1448,7 @@ fn normalize_markdown_prettier_quirks(input: String) -> String {
 ///
 /// - `(usize, usize, usize, &str)` - Blockquote depth, byte offset right after the last `>`, remaining column indentation (tab stop = 4), and content slice.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn strip_blockquote_and_measure_indent(line: &str) -> (usize, usize, usize, &str) {
+pub(crate) fn strip_blockquote_and_measure_indent(line: &str) -> (usize, usize, usize, &str) {
     let bytes: &[u8] = line.as_bytes();
     let len: usize = bytes.len();
     let mut idx: usize = 0;
@@ -1504,7 +1492,7 @@ fn strip_blockquote_and_measure_indent(line: &str) -> (usize, usize, usize, &str
 ///
 /// - `Option<(usize, &str)>` - Marker content column width and remaining text on the line when `stripped` starts a list item.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn parse_list_marker(stripped: &str) -> Option<(usize, &str)> {
+pub(crate) fn parse_list_marker(stripped: &str) -> Option<(usize, &str)> {
     let bytes: &[u8] = stripped.as_bytes();
     let len: usize = bytes.len();
     let marker_len: usize =
@@ -1558,7 +1546,7 @@ fn parse_list_marker(stripped: &str) -> Option<(usize, &str)> {
 ///
 /// - `bool` - Whether the line terminates any paragraph and permits a following indented code block.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn is_atx_heading_or_dash_break(stripped: &str) -> bool {
+pub(crate) fn is_atx_heading_or_dash_break(stripped: &str) -> bool {
     let bytes: &[u8] = stripped.as_bytes();
     if bytes[0] == MD_BYTE_HASH {
         let hashes: usize = bytes
@@ -1596,7 +1584,7 @@ fn is_atx_heading_or_dash_break(stripped: &str) -> bool {
 ///
 /// - `Option<(char, usize)>` - Fence character and delimiter length if an opening fence starts here.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn parse_opening_fence(stripped: &str) -> Option<(char, usize)> {
+pub(crate) fn parse_opening_fence(stripped: &str) -> Option<(char, usize)> {
     let bytes: &[u8] = stripped.as_bytes();
     let first: u8 = *bytes.first()?;
     if first != MD_BYTE_BACKTICK && first != MD_BYTE_TILDE {
@@ -1624,7 +1612,7 @@ fn parse_opening_fence(stripped: &str) -> Option<(char, usize)> {
 ///
 /// - `bool` - Whether this line closes the active fenced code block.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn is_closing_fence(stripped: &str, fence_ch: char, fence_len: usize) -> bool {
+pub(crate) fn is_closing_fence(stripped: &str, fence_ch: char, fence_len: usize) -> bool {
     let trimmed: &[u8] = stripped.trim_end_matches([TEXT_SPACE, TEXT_TAB]).as_bytes();
     let target: u8 = fence_ch as u8;
     let count: usize = trimmed.iter().take_while(|&&b: &&u8| b == target).count();
@@ -1641,7 +1629,7 @@ fn is_closing_fence(stripped: &str, fence_ch: char, fence_len: usize) -> bool {
 /// # Returns
 ///
 /// - `Cow<'a, str>` - Borrowed line when unchanged, or normalized line with single-quoted definition title.
-fn normalize_link_def_title<'a>(line: &'a str, trimmed: &str) -> Cow<'a, str> {
+pub(crate) fn normalize_link_def_title<'a>(line: &'a str, trimmed: &str) -> Cow<'a, str> {
     if !trimmed.starts_with('[') || trimmed.starts_with("[^") {
         return Cow::Borrowed(line);
     }
@@ -1707,7 +1695,7 @@ fn normalize_link_def_title<'a>(line: &'a str, trimmed: &str) -> Cow<'a, str> {
 /// # Returns
 ///
 /// - `Cow<'_, str>` - Borrowed line when unchanged, or normalized Markdown line.
-fn normalize_inline_prettier_line(line: &str) -> Cow<'_, str> {
+pub(crate) fn normalize_inline_prettier_line(line: &str) -> Cow<'_, str> {
     if !line.contains("](") {
         return Cow::Borrowed(line);
     }
@@ -1780,7 +1768,7 @@ fn normalize_inline_prettier_line(line: &str) -> Cow<'_, str> {
 /// # Returns
 ///
 /// - `usize` - Byte offset immediately after the closing backtick run (or opening run if unclosed).
-fn scan_inline_code_span(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn scan_inline_code_span(bytes: &[u8], start: usize) -> usize {
     let len: usize = bytes.len();
     let ticks: usize = bytes[start..]
         .iter()
@@ -1814,7 +1802,10 @@ fn scan_inline_code_span(bytes: &[u8], start: usize) -> usize {
 /// # Returns
 ///
 /// - `Option<(String, usize)>` - Rewritten `](...)` slice and byte index after closing `)`, if rewritten.
-fn try_rewrite_inline_link_title(line: &str, bracket_idx: usize) -> Option<(String, usize)> {
+pub(crate) fn try_rewrite_inline_link_title(
+    line: &str,
+    bracket_idx: usize,
+) -> Option<(String, usize)> {
     let bytes: &[u8] = line.as_bytes();
     let len: usize = bytes.len();
     let mut i: usize = bracket_idx + 2;
@@ -1859,7 +1850,7 @@ fn try_rewrite_inline_link_title(line: &str, bracket_idx: usize) -> Option<(Stri
 /// # Returns
 ///
 /// - `Option<usize>` - Byte offset immediately after the link destination.
-fn scan_link_destination(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn scan_link_destination(bytes: &[u8], start: usize) -> Option<usize> {
     let len: usize = bytes.len();
     if start >= len {
         return None;
@@ -1918,7 +1909,7 @@ fn scan_link_destination(bytes: &[u8], start: usize) -> Option<usize> {
 /// # Returns
 ///
 /// - `Option<usize>` - Byte offset of matching closing `"`.
-fn scan_double_quoted_title(bytes: &[u8], open_quote: usize) -> Option<usize> {
+pub(crate) fn scan_double_quoted_title(bytes: &[u8], open_quote: usize) -> Option<usize> {
     let len: usize = bytes.len();
     let mut i: usize = open_quote + 1;
     while i < len {
@@ -1945,7 +1936,7 @@ fn scan_double_quoted_title(bytes: &[u8], open_quote: usize) -> Option<usize> {
 /// # Returns
 ///
 /// - `Option<(char, String, char)>` - Opening delimiter, normalized title content, and closing delimiter, or `None` to keep double quotes.
-fn convert_double_title_to_prettier(inner: &str) -> Option<(char, String, char)> {
+pub(crate) fn convert_double_title_to_prettier(inner: &str) -> Option<(char, String, char)> {
     let has_single: bool = inner.contains('\'');
     let has_escaped_double: bool = inner.contains('"');
     let (open_ch, close_ch): (char, char) = if !has_single {

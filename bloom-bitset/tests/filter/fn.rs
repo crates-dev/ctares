@@ -87,9 +87,9 @@ fn test_hash_lengths_and_key_pair() {
         assert!(inserted);
         assert!(bf.contains(sample));
     }
-    let pair_a: (u64, u64) = hash_key_pair(&"hello");
-    let pair_b: (u64, u64) = hash_key_pair(&"hello");
-    let pair_c: (u64, u64) = hash_key_pair(&42u64);
+    let pair_a: (u64, u64) = BloomHasher::hash_key_pair(&"hello");
+    let pair_b: (u64, u64) = BloomHasher::hash_key_pair(&"hello");
+    let pair_c: (u64, u64) = BloomHasher::hash_key_pair(&42u64);
     assert_eq!(pair_a, pair_b);
     assert_ne!(pair_a, pair_c);
 }

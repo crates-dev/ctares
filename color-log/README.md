@@ -31,11 +31,11 @@ cargo add color-log
 ## Usage
 
 ```rust
-use color_log::{FileLogger, common_log};
+use color_log::FileLogger;
 
 let logger = FileLogger::new("./logs", 64 * 1024 * 1024);
-logger.info("service started", common_log);
-logger.error("upstream timeout", common_log);
+logger.info("service started", FileLogger::common_log);
+logger.error("upstream timeout", FileLogger::common_log);
 ```
 
 ## Verification

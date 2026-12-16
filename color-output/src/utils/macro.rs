@@ -19,7 +19,7 @@ macro_rules! output_macro {
 #[macro_export]
 macro_rules! println_success {
     ($($arg:tt)*) => {
-        $crate::__println_text(ColorType::Use(Color::White), ColorType::Use(Color::Green), &format!($($arg)*));
+        $crate::ColorPrinter::println_text(ColorType::Use(Color::White), ColorType::Use(Color::Green), &format!($($arg)*));
     };
 }
 
@@ -32,7 +32,7 @@ macro_rules! println_success {
 #[macro_export]
 macro_rules! println_warning {
     ($($arg:tt)*) => {
-        $crate::__println_text(ColorType::Use(Color::White), ColorType::Use(Color::Yellow), &format!($($arg)*));
+        $crate::ColorPrinter::println_text(ColorType::Use(Color::White), ColorType::Use(Color::Yellow), &format!($($arg)*));
     };
 }
 
@@ -45,6 +45,6 @@ macro_rules! println_warning {
 #[macro_export]
 macro_rules! println_error {
     ($($arg:tt)*) => {
-        $crate::__println_text(ColorType::Use(Color::White), ColorType::Use(Color::Red), &format!($($arg)*));
+        $crate::ColorPrinter::println_text(ColorType::Use(Color::White), ColorType::Use(Color::Red), &format!($($arg)*));
     };
 }

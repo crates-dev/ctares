@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn test_cron_five_field_and_aliases() {
     let every5: CronSchedule = CronSchedule::parse("*/5 * * * *").unwrap();
-    let t0: i64 = days_from_civil(2026, 6, 15) * 86_400 + 10 * 3600 + 2 * 60 + 30;
+    let t0: i64 = UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 10 * 3600 + 2 * 60 + 30;
     let next: i64 = every5.next_after(t0).unwrap();
     let dt: UtcDateTime = UtcDateTime::from_unix_secs(next);
     assert_eq!(dt.get_year(), 2026);
@@ -25,7 +25,7 @@ fn test_cron_five_field_and_aliases() {
 #[test]
 fn test_cron_six_field_leap_day_and_names() {
     let leap: CronSchedule = CronSchedule::parse("30 15 8 29 FEB *").unwrap();
-    let start: i64 = days_from_civil(2025, 1, 1) * 86_400;
+    let start: i64 = UtcDateTime::days_from_civil(2025, 1, 1) * 86_400;
     let hit: i64 = leap.next_after(start).unwrap();
     let dt: UtcDateTime = UtcDateTime::from_unix_secs(hit);
     assert_eq!(dt.get_year(), 2028);
@@ -35,7 +35,7 @@ fn test_cron_six_field_leap_day_and_names() {
     assert_eq!(dt.get_minute(), 15);
     assert_eq!(dt.get_second(), 30);
     let mon_fri: CronSchedule = CronSchedule::parse("0 9 * * MON-FRI").unwrap();
-    let sat: i64 = days_from_civil(2026, 6, 13) * 86_400 + 12 * 3600;
+    let sat: i64 = UtcDateTime::days_from_civil(2026, 6, 13) * 86_400 + 12 * 3600;
     let next_wd: UtcDateTime = UtcDateTime::from_unix_secs(mon_fri.next_after(sat).unwrap());
     assert_eq!(next_wd.get_day(), 15);
     assert_eq!(next_wd.get_weekday(), 1);
@@ -55,35 +55,39 @@ fn test_cron_six_field_leap_day_and_names() {
 
 #[test]
 fn test_cron_calendar_display_and_errors() {
-    assert!(is_leap_year(2000));
-    assert!(!is_leap_year(1900));
-    assert!(is_leap_year(2024));
-    assert!(!is_leap_year(2025));
-    assert_eq!(days_in_month(2024, 2), 29);
-    assert_eq!(days_in_month(2025, 2), 28);
-    assert_eq!(days_in_month(2025, 1), 31);
-    assert_eq!(days_in_month(2025, 0), 30);
-    assert_eq!(days_in_month(2025, 13), 30);
-    let leap_mar: i64 = days_from_civil(2024, 3, 1);
-    assert_eq!(civil_from_days(leap_mar), (2024, 3, 1));
-    assert_eq!(days_from_civil(2024, 0, 1), days_from_civil(2023, 12, 1));
-    let neg_days: i64 = days_from_civil(-1, 1, 1);
-    assert_eq!(civil_from_days(neg_days), (-1, 1, 1));
-    let very_neg: (i32, u8, u8) = civil_from_days(-800_000);
+    assert!(UtcDateTime::is_leap_year(2000));
+    assert!(!UtcDateTime::is_leap_year(1900));
+    assert!(UtcDateTime::is_leap_year(2024));
+    assert!(!UtcDateTime::is_leap_year(2025));
+    assert_eq!(UtcDateTime::days_in_month(2024, 2), 29);
+    assert_eq!(UtcDateTime::days_in_month(2025, 2), 28);
+    assert_eq!(UtcDateTime::days_in_month(2025, 1), 31);
+    assert_eq!(UtcDateTime::days_in_month(2025, 0), 30);
+    assert_eq!(UtcDateTime::days_in_month(2025, 13), 30);
+    let leap_mar: i64 = UtcDateTime::days_from_civil(2024, 3, 1);
+    assert_eq!(UtcDateTime::civil_from_days(leap_mar), (2024, 3, 1));
     assert_eq!(
-        days_from_civil(very_neg.0, very_neg.1, very_neg.2),
+        UtcDateTime::days_from_civil(2024, 0, 1),
+        UtcDateTime::days_from_civil(2023, 12, 1)
+    );
+    let neg_days: i64 = UtcDateTime::days_from_civil(-1, 1, 1);
+    assert_eq!(UtcDateTime::civil_from_days(neg_days), (-1, 1, 1));
+    let very_neg: (i32, u8, u8) = UtcDateTime::civil_from_days(-800_000);
+    assert_eq!(
+        UtcDateTime::days_from_civil(very_neg.0, very_neg.1, very_neg.2),
         -800_000
     );
     let dt_std: UtcDateTime =
-        UtcDateTime::from_unix_secs(days_from_civil(2026, 6, 15) * 86_400 + 3661);
+        UtcDateTime::from_unix_secs(UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 3661);
     assert_eq!(
         dt_std.to_unix_secs(),
-        days_from_civil(2026, 6, 15) * 86_400 + 3661
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 3661
     );
     assert_eq!(format!("{dt_std}"), "2026-06-15T01:01:01Z");
     let dt_neg: UtcDateTime = UtcDateTime::from_unix_secs(neg_days * 86_400);
     assert!(format!("{dt_neg}").starts_with("-001-01-01T"));
-    let dt_far: UtcDateTime = UtcDateTime::from_unix_secs(days_from_civil(10000, 1, 1) * 86_400);
+    let dt_far: UtcDateTime =
+        UtcDateTime::from_unix_secs(UtcDateTime::days_from_civil(10000, 1, 1) * 86_400);
     assert_eq!(format!("{dt_far}"), "10000-01-01T00:00:00Z");
     assert!(!format!("{}", CronError::InvalidFieldCount).is_empty());
     assert!(!format!("{}", CronError::InvalidFieldSyntax).is_empty());
@@ -212,7 +216,7 @@ fn test_cron_parser_all_syntax_and_edges() {
 fn test_cron_matching_and_next_after_branches() {
     let six_or: CronSchedule = CronSchedule::parse("30 15 8 15 6 1").unwrap();
     let exact: UtcDateTime = UtcDateTime::from_unix_secs(
-        days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600 + 15 * 60 + 30,
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600 + 15 * 60 + 30,
     );
     assert!(six_or.matches_datetime(exact));
     assert!(six_or.matches_unix_secs(exact.to_unix_secs()));
@@ -226,25 +230,25 @@ fn test_cron_matching_and_next_after_branches() {
     assert!(!six_or.matches_datetime(bad_hr));
     assert!(!six_or.matches_unix_secs(bad_hr.to_unix_secs()));
     let bad_mon: UtcDateTime = UtcDateTime::from_unix_secs(
-        days_from_civil(2026, 7, 15) * 86_400 + 8 * 3600 + 15 * 60 + 30,
+        UtcDateTime::days_from_civil(2026, 7, 15) * 86_400 + 8 * 3600 + 15 * 60 + 30,
     );
     assert!(!six_or.matches_datetime(bad_mon));
     assert!(!six_or.matches_unix_secs(bad_mon.to_unix_secs()));
     let dom_only_hit: UtcDateTime = UtcDateTime::from_unix_secs(
-        days_from_civil(2025, 6, 15) * 86_400 + 8 * 3600 + 15 * 60 + 30,
+        UtcDateTime::days_from_civil(2025, 6, 15) * 86_400 + 8 * 3600 + 15 * 60 + 30,
     );
     assert!(six_or.matches_datetime(dom_only_hit));
     let dow_only_hit: UtcDateTime = UtcDateTime::from_unix_secs(
-        days_from_civil(2026, 6, 22) * 86_400 + 8 * 3600 + 15 * 60 + 30,
+        UtcDateTime::days_from_civil(2026, 6, 22) * 86_400 + 8 * 3600 + 15 * 60 + 30,
     );
     assert!(six_or.matches_datetime(dow_only_hit));
     let neither_day: UtcDateTime = UtcDateTime::from_unix_secs(
-        days_from_civil(2026, 6, 16) * 86_400 + 8 * 3600 + 15 * 60 + 30,
+        UtcDateTime::days_from_civil(2026, 6, 16) * 86_400 + 8 * 3600 + 15 * 60 + 30,
     );
     assert!(!six_or.matches_datetime(neither_day));
     assert!(!six_or.matches_unix_secs(neither_day.to_unix_secs()));
     let dom_only_sched: CronSchedule = CronSchedule::parse("0 0 15 * *").unwrap();
-    let pre_1970: i64 = days_from_civil(1969, 12, 15) * 86_400;
+    let pre_1970: i64 = UtcDateTime::days_from_civil(1969, 12, 15) * 86_400;
     assert!(dom_only_sched.matches_unix_secs(pre_1970));
     assert!(!dom_only_sched.matches_unix_secs(pre_1970 + 1));
     assert!(!dom_only_sched.matches_unix_secs(pre_1970 + 60));
@@ -253,15 +257,15 @@ fn test_cron_matching_and_next_after_branches() {
     assert!(!dom_only_sched.matches_datetime(UtcDateTime::from_unix_secs(pre_1970 + 86_400)));
     let dow_only_sched: CronSchedule = CronSchedule::parse("0 0 * * 1").unwrap();
     assert!(dow_only_sched.matches_datetime(UtcDateTime::from_unix_secs(
-        days_from_civil(2026, 6, 15) * 86_400
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400
     )));
-    assert!(!dow_only_sched.matches_unix_secs(days_from_civil(2026, 6, 16) * 86_400));
-    assert!(dow_only_sched.matches_unix_secs(days_from_civil(2026, 6, 15) * 86_400));
+    assert!(!dow_only_sched.matches_unix_secs(UtcDateTime::days_from_civil(2026, 6, 16) * 86_400));
+    assert!(dow_only_sched.matches_unix_secs(UtcDateTime::days_from_civil(2026, 6, 15) * 86_400));
     assert!(dow_only_sched.next_after(i64::MAX).is_none());
     let neg_next: i64 = dom_only_sched.next_after(pre_1970 - 3600).unwrap();
     assert_eq!(neg_next, pre_1970);
     let hms_sched: CronSchedule = CronSchedule::parse("30 15,20 8,10 * * *").unwrap();
-    let day_base: i64 = days_from_civil(2026, 6, 15) * 86_400;
+    let day_base: i64 = UtcDateTime::days_from_civil(2026, 6, 15) * 86_400;
     assert_eq!(
         hms_sched.next_after(day_base + 7 * 3600).unwrap(),
         day_base + 8 * 3600 + 15 * 60 + 30
@@ -291,79 +295,79 @@ fn test_cron_matching_and_next_after_branches() {
     let month_dow_sched: CronSchedule = CronSchedule::parse("0 9 * JAN MON-FRI").unwrap();
     assert!(
         month_dow_sched
-            .next_after(days_from_civil(2026, 2, 1) * 86_400)
+            .next_after(UtcDateTime::days_from_civil(2026, 2, 1) * 86_400)
             .is_some()
     );
     let month_dom_dow: CronSchedule = CronSchedule::parse("0 9 15 JAN MON").unwrap();
     assert!(
         month_dom_dow
-            .next_after(days_from_civil(2026, 1, 1) * 86_400)
+            .next_after(UtcDateTime::days_from_civil(2026, 1, 1) * 86_400)
             .is_some()
     );
     let same_day_sched: CronSchedule = CronSchedule::parse("0 12 15,20 * *").unwrap();
     assert_eq!(
         same_day_sched
-            .next_after(days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600)
+            .next_after(UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600)
             .unwrap(),
-        days_from_civil(2026, 6, 15) * 86_400 + 12 * 3600
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 12 * 3600
     );
     assert_eq!(
         same_day_sched
-            .next_after(days_from_civil(2026, 6, 15) * 86_400 + 14 * 3600)
+            .next_after(UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 14 * 3600)
             .unwrap(),
-        days_from_civil(2026, 6, 20) * 86_400 + 12 * 3600
+        UtcDateTime::days_from_civil(2026, 6, 20) * 86_400 + 12 * 3600
     );
     assert_eq!(
         same_day_sched
-            .next_after(days_from_civil(2026, 12, 20) * 86_400 + 14 * 3600)
+            .next_after(UtcDateTime::days_from_civil(2026, 12, 20) * 86_400 + 14 * 3600)
             .unwrap(),
-        days_from_civil(2027, 1, 15) * 86_400 + 12 * 3600
+        UtcDateTime::days_from_civil(2027, 1, 15) * 86_400 + 12 * 3600
     );
     let impossible: CronSchedule = CronSchedule::parse("0 0 31 FEB *").unwrap();
     assert!(impossible.next_after(day_base).is_none());
     let feb_or_apr: CronSchedule = CronSchedule::parse("0 0 30 FEB,APR *").unwrap();
     assert_eq!(
         feb_or_apr
-            .next_after(days_from_civil(2026, 1, 15) * 86_400)
+            .next_after(UtcDateTime::days_from_civil(2026, 1, 15) * 86_400)
             .unwrap(),
-        days_from_civil(2026, 4, 30) * 86_400
+        UtcDateTime::days_from_civil(2026, 4, 30) * 86_400
     );
     let later_dom: CronSchedule = CronSchedule::parse("0 12 20 * *").unwrap();
     assert_eq!(
         later_dom
-            .next_after(days_from_civil(2026, 6, 15) * 86_400)
+            .next_after(UtcDateTime::days_from_civil(2026, 6, 15) * 86_400)
             .unwrap(),
-        days_from_civil(2026, 6, 20) * 86_400 + 12 * 3600
+        UtcDateTime::days_from_civil(2026, 6, 20) * 86_400 + 12 * 3600
     );
     assert_eq!(
         later_dom
-            .next_after(days_from_civil(2026, 6, 25) * 86_400)
+            .next_after(UtcDateTime::days_from_civil(2026, 6, 25) * 86_400)
             .unwrap(),
-        days_from_civil(2026, 7, 20) * 86_400 + 12 * 3600
+        UtcDateTime::days_from_civil(2026, 7, 20) * 86_400 + 12 * 3600
     );
     let wd_months: CronSchedule = CronSchedule::parse("0 9 15 JAN,MAR MON").unwrap();
     assert_eq!(
         wd_months
-            .next_after(days_from_civil(2026, 1, 5) * 86_400 + 8 * 3600)
+            .next_after(UtcDateTime::days_from_civil(2026, 1, 5) * 86_400 + 8 * 3600)
             .unwrap(),
-        days_from_civil(2026, 1, 5) * 86_400 + 9 * 3600
+        UtcDateTime::days_from_civil(2026, 1, 5) * 86_400 + 9 * 3600
     );
     assert_eq!(
         wd_months
-            .next_after(days_from_civil(2026, 1, 5) * 86_400 + 10 * 3600)
+            .next_after(UtcDateTime::days_from_civil(2026, 1, 5) * 86_400 + 10 * 3600)
             .unwrap(),
-        days_from_civil(2026, 1, 12) * 86_400 + 9 * 3600
+        UtcDateTime::days_from_civil(2026, 1, 12) * 86_400 + 9 * 3600
     );
     assert_eq!(
         wd_months
-            .next_after(days_from_civil(2026, 1, 26) * 86_400 + 10 * 3600)
+            .next_after(UtcDateTime::days_from_civil(2026, 1, 26) * 86_400 + 10 * 3600)
             .unwrap(),
-        days_from_civil(2026, 3, 2) * 86_400 + 9 * 3600
+        UtcDateTime::days_from_civil(2026, 3, 2) * 86_400 + 9 * 3600
     );
     assert_eq!(
         wd_months
-            .next_after(days_from_civil(2026, 1, 30) * 86_400)
+            .next_after(UtcDateTime::days_from_civil(2026, 1, 30) * 86_400)
             .unwrap(),
-        days_from_civil(2026, 3, 2) * 86_400 + 9 * 3600
+        UtcDateTime::days_from_civil(2026, 3, 2) * 86_400 + 9 * 3600
     );
 }

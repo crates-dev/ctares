@@ -197,7 +197,7 @@ impl Server {
         self.write()
             .await
             .get_mut_hook()
-            .push(server_hook_factory::<H>());
+            .push(HandlerFactory::server_hook_factory::<H>());
         self.1.fetch_add(1, Ordering::Release);
         self
     }
@@ -214,7 +214,7 @@ impl Server {
         self.write()
             .await
             .get_mut_task_panic()
-            .push(server_hook_factory::<H>());
+            .push(HandlerFactory::server_hook_factory::<H>());
         self.1.fetch_add(1, Ordering::Release);
         self
     }
@@ -231,7 +231,7 @@ impl Server {
         self.write()
             .await
             .get_mut_read_error()
-            .push(server_hook_factory::<H>());
+            .push(HandlerFactory::server_hook_factory::<H>());
         self.1.fetch_add(1, Ordering::Release);
         self
     }

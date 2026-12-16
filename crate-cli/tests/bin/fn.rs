@@ -54,28 +54,28 @@ fn test_logger_all_levels_and_disabled() {
 
 #[tokio::test]
 async fn test_help_version_and_execute_cli_direct() {
-    print_help();
-    print_version();
-    let _: Args = parse_args();
-    let help_args: Args = parse_args_from(["crate", "--help"]);
-    assert_eq!(execute_cli(&help_args).await, 0);
-    let ver_args: Args = parse_args_from(["crate", "--version"]);
-    assert_eq!(execute_cli(&ver_args).await, 0);
+    HelpPrinter::print_help();
+    VersionPrinter::print_version();
+    let _: Args = Args::parse_args();
+    let help_args: Args = Args::parse_args_from(["crate", "--help"]);
+    assert_eq!(CliRunner::execute_cli(&help_args).await, 0);
+    let ver_args: Args = Args::parse_args_from(["crate", "--version"]);
+    assert_eq!(CliRunner::execute_cli(&ver_args).await, 0);
     let root: PathBuf = make_bin_temp_dir("direct").await;
     let missing: String = root
         .join("missing/Cargo.toml")
         .to_string_lossy()
         .into_owned();
-    let bump_err: Args = parse_args_from(["crate", "bump", "--manifest-path", &missing]);
-    assert_eq!(execute_cli(&bump_err).await, 1);
-    let sync_err: Args = parse_args_from(["crate", "sync", "--manifest-path", &missing]);
-    assert_eq!(execute_cli(&sync_err).await, 1);
-    let pub_err: Args = parse_args_from(["crate", "publish", "--manifest-path", &missing]);
-    assert_eq!(execute_cli(&pub_err).await, 1);
-    let cov_err: Args = parse_args_from(["crate", "coverage", "--manifest-path", &missing]);
-    assert_eq!(execute_cli(&cov_err).await, 1);
-    let fmt_err: Args = parse_args_from(["crate", "fmt", "--manifest-path", &missing]);
-    assert_eq!(execute_cli(&fmt_err).await, 1);
+    let bump_err: Args = Args::parse_args_from(["crate", "bump", "--manifest-path", &missing]);
+    assert_eq!(CliRunner::execute_cli(&bump_err).await, 1);
+    let sync_err: Args = Args::parse_args_from(["crate", "sync", "--manifest-path", &missing]);
+    assert_eq!(CliRunner::execute_cli(&sync_err).await, 1);
+    let pub_err: Args = Args::parse_args_from(["crate", "publish", "--manifest-path", &missing]);
+    assert_eq!(CliRunner::execute_cli(&pub_err).await, 1);
+    let cov_err: Args = Args::parse_args_from(["crate", "coverage", "--manifest-path", &missing]);
+    assert_eq!(CliRunner::execute_cli(&cov_err).await, 1);
+    let fmt_err: Args = Args::parse_args_from(["crate", "fmt", "--manifest-path", &missing]);
+    assert_eq!(CliRunner::execute_cli(&fmt_err).await, 1);
     let pkg_manifest: PathBuf = root.join("Cargo.toml");
     write(
         &pkg_manifest,
@@ -92,14 +92,14 @@ async fn test_help_version_and_execute_cli_direct() {
     .unwrap();
     let manifest_str: String = pkg_manifest.to_string_lossy().into_owned();
     let bump_ok: Args =
-        parse_args_from(["crate", "bump", "--patch", "--manifest-path", &manifest_str]);
-    assert_eq!(execute_cli(&bump_ok).await, 0);
-    let sync_ok: Args = parse_args_from(["crate", "sync", "--manifest-path", &manifest_str]);
-    assert_eq!(execute_cli(&sync_ok).await, 0);
+        Args::parse_args_from(["crate", "bump", "--patch", "--manifest-path", &manifest_str]);
+    assert_eq!(CliRunner::execute_cli(&bump_ok).await, 0);
+    let sync_ok: Args = Args::parse_args_from(["crate", "sync", "--manifest-path", &manifest_str]);
+    assert_eq!(CliRunner::execute_cli(&sync_ok).await, 0);
     let input_json: PathBuf = root.join("in.json");
     write(&input_json, "{\"data\":[]}").await.unwrap();
     let input_str: String = input_json.to_string_lossy().into_owned();
-    let cov_ok: Args = parse_args_from([
+    let cov_ok: Args = Args::parse_args_from([
         "crate",
         "coverage",
         "--manifest-path",
@@ -107,7 +107,7 @@ async fn test_help_version_and_execute_cli_direct() {
         "--input-json",
         &input_str,
     ]);
-    assert_eq!(execute_cli(&cov_ok).await, 0);
+    assert_eq!(CliRunner::execute_cli(&cov_ok).await, 0);
     let _: io::Result<()> = remove_dir_all(&root).await;
 }
 
@@ -483,18 +483,27 @@ async fn test_execute_unified_fmt_and_format_path_with_fake_cargo() {
     if let Ok(ws_dir_str) = var("CRATE_CLI_UNIFIED_FMT_CHILD") {
         let ws_dir: PathBuf = PathBuf::from(ws_dir_str);
         let manifest: PathBuf = ws_dir.join("Cargo.toml");
-        let rep_file: UnifiedFmtReport = execute_unified_fmt(&manifest, false).await.unwrap();
+        let rep_file: UnifiedFmtReport = WorkspaceFormatter::execute_unified_fmt(&manifest, false)
+            .await
+            .unwrap();
         assert_eq!(rep_file.get_files_scanned(), 3);
-        let rep_dir: UnifiedFmtReport = execute_unified_fmt(&ws_dir, true).await.unwrap();
+        let rep_dir: UnifiedFmtReport = WorkspaceFormatter::execute_unified_fmt(&ws_dir, true)
+            .await
+            .unwrap();
         assert_eq!(rep_dir.get_files_formatted(), 0);
         let no_cargo: PathBuf = ws_dir.join("no_cargo_sub");
-        let rep_no_cargo: UnifiedFmtReport = execute_unified_fmt(&no_cargo, false).await.unwrap();
+        let rep_no_cargo: UnifiedFmtReport =
+            WorkspaceFormatter::execute_unified_fmt(&no_cargo, false)
+                .await
+                .unwrap();
         assert_eq!(rep_no_cargo.get_files_scanned(), 1);
-        format_path(&ws_dir).await.unwrap();
-        format_path(&ws_dir.join("src/lib.rs")).await.unwrap();
+        WorkspaceFormatter::format_path(&ws_dir).await.unwrap();
+        WorkspaceFormatter::format_path(&ws_dir.join("src/lib.rs"))
+            .await
+            .unwrap();
         let bad_par: PathBuf = ws_dir.join("bad_par");
         let err_res: Result<UnifiedFmtReport, io::Error> =
-            execute_unified_fmt(&bad_par.join("Cargo.toml"), false).await;
+            WorkspaceFormatter::execute_unified_fmt(&bad_par.join("Cargo.toml"), false).await;
         assert!(err_res.is_err());
         return;
     }
@@ -563,9 +572,10 @@ async fn test_publish_rate_limit_and_backoff_paused_clock() {
     if let Ok(ws_dir_str) = var("CRATE_CLI_PUBLISH_CHILD") {
         Logger::init(LevelFilter::Info);
         let manifest: PathBuf = PathBuf::from(ws_dir_str).join("Cargo.toml");
-        let results: Vec<PublishResult> = execute_publish(manifest.to_str().unwrap(), 1)
-            .await
-            .unwrap();
+        let results: Vec<PublishResult> =
+            PublishRunner::execute_publish(manifest.to_str().unwrap(), 1)
+                .await
+                .unwrap();
         assert_eq!(results.len(), 3);
         assert_eq!(results[0].get_package_name(), "rl_ok");
         assert!(results[0].get_success());
