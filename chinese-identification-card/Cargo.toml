@@ -9,3 +9,4 @@ description = "A Rust library for validating Chinese identification card numbers
 keywords = ["china", "id", "identification", "card", "validation"]
 repository.workspace = true
 categories = ["authentication", "data-structures", "development-tools"]
+exclude.workspace = true

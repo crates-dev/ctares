@@ -15,3 +15,4 @@ keywords = [
 ]
 repository.workspace = true
 categories = ["encoding"]
+exclude.workspace = true
