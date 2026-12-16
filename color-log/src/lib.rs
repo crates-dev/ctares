@@ -18,9 +18,9 @@ mod r#static;
 mod r#struct;
 mod r#trait;
 
-pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*};
+pub use {r#const::*, r#struct::*, r#trait::*};
 
-use r#static::*;
+use {r#fn::*, r#static::*};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{uint8x16_t, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};

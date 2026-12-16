@@ -10,7 +10,7 @@ use super::*;
 ///
 /// - `&[u8]` - Trimmed UTF-8 byte slice.
 #[inline(always)]
-fn trim_fast(value: &str) -> &[u8] {
+pub(crate) fn trim_fast(value: &str) -> &[u8] {
     let bytes: &[u8] = value.as_bytes();
     let len: usize = bytes.len();
     if len == 0 {
@@ -34,7 +34,7 @@ fn trim_fast(value: &str) -> &[u8] {
 ///
 /// - `Option<u64>` - Parsed value or `None` on non-digit or overflow.
 #[inline(always)]
-fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
     let len: usize = bytes.len();
     if len <= 19 {
         let mut acc: u64 = 0;
@@ -100,59 +100,6 @@ fn parse_small_u64_ascii(bytes: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
-/// Parses an RFC 9110 `Retry-After` header value (`delay-seconds` or IMF-fixdate HTTP-date).
-///
-/// # Arguments
-///
-/// - `&str` - Raw `Retry-After` header value.
-/// - `u64` - Current Unix timestamp in seconds (used when value is an HTTP-date).
-///
-/// # Returns
-///
-/// - `Option<Duration>` - Parsed delay duration, or `None` if syntactically invalid.
-#[inline(always)]
-pub fn parse_retry_after_at(value: &str, now_unix_secs: u64) -> Option<Duration> {
-    let bytes: &[u8] = trim_fast(value);
-    if bytes.is_empty() {
-        return None;
-    }
-    if bytes[0].wrapping_sub(b'0') <= 9 {
-        let secs: u64 = parse_u64_ascii(bytes)?;
-        return Some(Duration::from_secs(secs));
-    }
-    let target_secs: u64 = parse_imf_fixdate_bytes(bytes)?;
-    Some(Duration::from_secs(
-        target_secs.saturating_sub(now_unix_secs),
-    ))
-}
-
-/// Parses an RFC 9110 `Retry-After` header value relative to the current system clock.
-///
-/// # Arguments
-///
-/// - `&str` - Raw `Retry-After` header value.
-///
-/// # Returns
-///
-/// - `Option<Duration>` - Parsed delay duration, or `None` if invalid.
-#[inline(always)]
-pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    let bytes: &[u8] = trim_fast(value);
-    if bytes.is_empty() {
-        return None;
-    }
-    if bytes[0].wrapping_sub(b'0') <= 9 {
-        let secs: u64 = parse_u64_ascii(bytes)?;
-        return Some(Duration::from_secs(secs));
-    }
-    let target_secs: u64 = parse_imf_fixdate_bytes(bytes)?;
-    let now_secs: u64 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    Some(Duration::from_secs(target_secs.saturating_sub(now_secs)))
-}
-
 /// Parses a trimmed IMF-fixdate byte slice using a branchless 29-byte fast path with slow fallback.
 ///
 /// # Arguments
@@ -163,7 +110,7 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
 ///
 /// - `Option<u64>` - Unix epoch seconds or `None` on malformed input.
 #[inline(always)]
-fn parse_imf_fixdate_bytes(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn parse_imf_fixdate_bytes(bytes: &[u8]) -> Option<u64> {
     if let Ok(b) = <&[u8; 29]>::try_from(bytes) {
         let sep_err: u8 = (b[3] ^ b',')
             | (b[4] ^ b' ')

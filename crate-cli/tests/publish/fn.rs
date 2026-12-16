@@ -128,7 +128,9 @@ async fn test_resolve_publish_order_follows_members_order() {
         create_test_package(&temp_dir, name, "").await;
     }
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let packages: Vec<Package> = resolve_publish_order(&manifest_path).await.unwrap();
+    let packages: Vec<Package> = PublishRunner::resolve_publish_order(&manifest_path)
+        .await
+        .unwrap();
     assert_eq!(package_names(&packages), vec!["zed", "alpha", "mid"]);
     let _ = fs::remove_dir_all(&temp_dir).await;
 }
@@ -146,7 +148,9 @@ async fn test_resolve_publish_order_appends_root_package_last() {
     .unwrap();
     create_test_package(&temp_dir, "sub", "").await;
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let packages: Vec<Package> = resolve_publish_order(&manifest_path).await.unwrap();
+    let packages: Vec<Package> = PublishRunner::resolve_publish_order(&manifest_path)
+        .await
+        .unwrap();
     assert_eq!(package_names(&packages), vec!["sub", "rootpkg"]);
     let _ = fs::remove_dir_all(&temp_dir).await;
 }
@@ -165,7 +169,9 @@ async fn test_resolve_publish_order_without_root_package() {
     create_test_package(&temp_dir, "one", "").await;
     create_test_package(&temp_dir, "two", "").await;
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let packages: Vec<Package> = resolve_publish_order(&manifest_path).await.unwrap();
+    let packages: Vec<Package> = PublishRunner::resolve_publish_order(&manifest_path)
+        .await
+        .unwrap();
     assert_eq!(package_names(&packages), vec!["one", "two"]);
     let _ = fs::remove_dir_all(&temp_dir).await;
 }
@@ -189,7 +195,8 @@ async fn test_resolve_publish_order_rejects_dependent_before_dependency() {
     .await;
     create_test_package(&temp_dir, "b", "").await;
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let result: Result<Vec<Package>, PublishError> = resolve_publish_order(&manifest_path).await;
+    let result: Result<Vec<Package>, PublishError> =
+        PublishRunner::resolve_publish_order(&manifest_path).await;
     match result {
         Err(PublishError::InvalidPublishOrder(message)) => {
             assert!(message.contains("a depends on b"));
@@ -219,58 +226,62 @@ async fn test_resolve_publish_order_accepts_dependency_before_dependent() {
     .await;
     create_test_package(&temp_dir, "b", "").await;
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let packages: Vec<Package> = resolve_publish_order(&manifest_path).await.unwrap();
+    let packages: Vec<Package> = PublishRunner::resolve_publish_order(&manifest_path)
+        .await
+        .unwrap();
     assert_eq!(package_names(&packages), vec!["b", "a"]);
     let _ = fs::remove_dir_all(&temp_dir).await;
 }
 
 #[test]
 fn test_is_already_published() {
-    assert!(is_already_published(
+    assert!(PublishRunner::is_already_published(
         "error: crate version `21.6.3` is already published"
     ));
-    assert!(is_already_published(
+    assert!(PublishRunner::is_already_published(
         "error: the remote server responded with an error (status 403 Forbidden): this crate version has already been uploaded"
     ));
-    assert!(is_already_published(
+    assert!(PublishRunner::is_already_published(
         "error: crate euv-core@0.26.3 already exists on crates.io index"
     ));
-    assert!(!is_already_published(
+    assert!(!PublishRunner::is_already_published(
         "error: failed to verify project tarball"
     ));
-    assert!(!is_already_published(""));
+    assert!(!PublishRunner::is_already_published(""));
 }
 
 #[test]
 fn test_is_already_published_matches_live_cargo_message() {
     let default_registry: &str = "error: failed to publish stripe-pay-core v10.2.2 to registry at https://github.com/rust-lang/crates.io-index\n\nCaused by:\n  crate stripe-pay-core@10.2.2 already exists on crates.io\n";
-    assert!(is_already_published(default_registry));
+    assert!(PublishRunner::is_already_published(default_registry));
     let renamed_registry: &str = "error: failed to publish bin-encode-decode v10.2.2 to registry at sparse+https://index.crates.io/\n\nCaused by:\n  crate bin-encode-decode@10.2.2 already exists on registry `crates-io`\n";
-    assert!(is_already_published(renamed_registry));
-    assert!(!is_already_published(
+    assert!(PublishRunner::is_already_published(renamed_registry));
+    assert!(!PublishRunner::is_already_published(
         "error: crates cannot be published to crates.io with dependencies sourced from other registries"
     ));
-    assert!(!is_already_published(
+    assert!(!PublishRunner::is_already_published(
         "error: failed to publish foo v1.0.0 (HTTP 403, banned)"
     ));
 }
 
 #[test]
 fn test_is_rate_limited() {
-    assert!(is_rate_limited(
+    assert!(PublishRunner::is_rate_limited(
         "error: failed to publish stripe-pay-core v10.2.2 to registry at https://crates.io\n\nCaused by:\n  the remote server responded with an error (status 429 Too Many Requests): You have published too many new crates in a short period of time. Please try again after Tue, 29 Sep 2026 04:55:57 GMT and see https://crates.io/docs/rate-limits for more details.\n"
     ));
-    assert!(is_rate_limited(
+    assert!(PublishRunner::is_rate_limited(
         "error: (status 429 Too Many Requests): try later"
     ));
-    assert!(!is_rate_limited("error: failed to verify project tarball"));
-    assert!(!is_rate_limited(""));
+    assert!(!PublishRunner::is_rate_limited(
+        "error: failed to verify project tarball"
+    ));
+    assert!(!PublishRunner::is_rate_limited(""));
 }
 
 #[test]
 fn test_parse_rate_limit_wait_secs_reads_registry_deadline() {
     let stderr: &str = "error: failed to publish stripe-pay-core v10.2.2 to registry at https://crates.io\n\nCaused by:\n  the remote server responded with an error (status 429 Too Many Requests): You have published too many new crates in a short period of time. Please try again after Tue, 29 Sep 2026 04:55:57 GMT and see https://crates.io/docs/rate-limits for more details.\n";
-    let wait: u64 = parse_rate_limit_wait_secs(stderr).unwrap();
+    let wait: u64 = PublishRunner::parse_rate_limit_wait_secs(stderr).unwrap();
     assert!(wait <= 11 * 60);
     assert!(wait >= 30);
 }
@@ -278,7 +289,7 @@ fn test_parse_rate_limit_wait_secs_reads_registry_deadline() {
 #[test]
 fn test_parse_rate_limit_wait_secs_resolves_the_parsed_deadline() {
     let stderr: &str = "Please try again after Tue, 29 Sep 2026 04:55:57 GMT";
-    let wait: u64 = parse_rate_limit_wait_secs(stderr).unwrap();
+    let wait: u64 = PublishRunner::parse_rate_limit_wait_secs(stderr).unwrap();
     let ceiling: u64 = 5 * 3600 + 30;
     assert!(
         wait <= ceiling,
@@ -289,15 +300,17 @@ fn test_parse_rate_limit_wait_secs_resolves_the_parsed_deadline() {
 #[test]
 fn test_parse_rate_limit_wait_secs_clamps_a_far_future_deadline() {
     let stderr: &str = "Please try again after Fri, 01 Jan 2027 00:00:00 GMT";
-    let wait: u64 = parse_rate_limit_wait_secs(stderr).unwrap();
+    let wait: u64 = PublishRunner::parse_rate_limit_wait_secs(stderr).unwrap();
     let ceiling: u64 = 5 * 3600 + 30;
     assert!(wait <= ceiling, "wait {wait}s was not clamped");
 }
 
 #[test]
 fn test_parse_rate_limit_wait_secs_keeps_a_near_deadline_short() {
-    let past: u64 =
-        parse_rate_limit_wait_secs("Please try again after Tue, 29 Sep 2020 04:55:57 GMT").unwrap();
+    let past: u64 = PublishRunner::parse_rate_limit_wait_secs(
+        "Please try again after Tue, 29 Sep 2020 04:55:57 GMT",
+    )
+    .unwrap();
     assert_eq!(
         past, 30,
         "an elapsed deadline must cost only the skew allowance"
@@ -306,15 +319,22 @@ fn test_parse_rate_limit_wait_secs_keeps_a_near_deadline_short() {
 
 #[test]
 fn test_parse_rate_limit_wait_secs_absent_deadline() {
-    assert!(parse_rate_limit_wait_secs("error: status 429 Too Many Requests").is_none());
-    assert!(parse_rate_limit_wait_secs("").is_none());
-    assert!(parse_rate_limit_wait_secs("Please try again after not-a-timestamp GMT").is_none());
+    assert!(
+        PublishRunner::parse_rate_limit_wait_secs("error: status 429 Too Many Requests").is_none()
+    );
+    assert!(PublishRunner::parse_rate_limit_wait_secs("").is_none());
+    assert!(
+        PublishRunner::parse_rate_limit_wait_secs("Please try again after not-a-timestamp GMT")
+            .is_none()
+    );
 }
 
 #[test]
 fn test_parse_rate_limit_wait_secs_honours_a_parsed_deadline() {
-    let readable: u64 =
-        parse_rate_limit_wait_secs("Please try again after Tue, 29 Sep 2026 04:55:57 GMT").unwrap();
+    let readable: u64 = PublishRunner::parse_rate_limit_wait_secs(
+        "Please try again after Tue, 29 Sep 2026 04:55:57 GMT",
+    )
+    .unwrap();
     assert!(readable <= 11 * 60);
 }
 
@@ -337,7 +357,9 @@ async fn test_resolve_publish_order_positions_root_before_dependents() {
     )
     .await;
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let packages: Vec<Package> = resolve_publish_order(&manifest_path).await.unwrap();
+    let packages: Vec<Package> = PublishRunner::resolve_publish_order(&manifest_path)
+        .await
+        .unwrap();
     assert_eq!(package_names(&packages), vec!["core", "facade", "ui"]);
     let _ = fs::remove_dir_all(&temp_dir).await;
 }
@@ -361,7 +383,8 @@ async fn test_resolve_publish_order_root_position_conflict_errors() {
     )
     .await;
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let result: Result<Vec<Package>, PublishError> = resolve_publish_order(&manifest_path).await;
+    let result: Result<Vec<Package>, PublishError> =
+        PublishRunner::resolve_publish_order(&manifest_path).await;
     match result {
         Err(PublishError::InvalidPublishOrder(message)) => {
             assert!(message.contains("facade"));
@@ -392,7 +415,9 @@ async fn test_resolve_publish_order_resolves_workspace_inherited_version() {
     .await
     .unwrap();
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let packages: Vec<Package> = resolve_publish_order(&manifest_path).await.unwrap();
+    let packages: Vec<Package> = PublishRunner::resolve_publish_order(&manifest_path)
+        .await
+        .unwrap();
     assert_eq!(packages.len(), 1);
     assert_eq!(packages[0].get_version(), "9.9.9");
     let _ = fs::remove_dir_all(&temp_dir).await;
@@ -419,7 +444,9 @@ async fn test_resolve_publish_order_reads_publish_flag() {
     .unwrap();
     create_test_package(&temp_dir, "shipme", "").await;
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let packages: Vec<Package> = resolve_publish_order(&manifest_path).await.unwrap();
+    let packages: Vec<Package> = PublishRunner::resolve_publish_order(&manifest_path)
+        .await
+        .unwrap();
     assert_eq!(packages[0].get_name(), "skipme");
     assert!(!packages[0].get_publish());
     assert_eq!(packages[1].get_name(), "shipme");
@@ -446,7 +473,9 @@ async fn test_resolve_publish_order_ignores_path_only_dev_dependencies() {
     )
     .await;
     let manifest_path: String = temp_dir.join("Cargo.toml").to_string_lossy().to_string();
-    let packages: Vec<Package> = resolve_publish_order(&manifest_path).await.unwrap();
+    let packages: Vec<Package> = PublishRunner::resolve_publish_order(&manifest_path)
+        .await
+        .unwrap();
     assert_eq!(package_names(&packages), vec!["core", "macros", "facade"]);
     let _ = fs::remove_dir_all(&temp_dir).await;
 }
@@ -457,17 +486,22 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
     assert!(err_sync.to_string().contains("workspace sync failed"));
     let err_ord: PublishError = PublishError::InvalidPublishOrder("bad order".to_owned());
     assert!(err_ord.to_string().contains("bad order"));
-    let feb_wait: u64 =
-        parse_rate_limit_wait_secs("Please try again after Mon, 02, Feb 2020 01:02:03 GMT")
-            .unwrap();
+    let feb_wait: u64 = PublishRunner::parse_rate_limit_wait_secs(
+        "Please try again after Mon, 02, Feb 2020 01:02:03 GMT",
+    )
+    .unwrap();
     assert_eq!(feb_wait, 30);
     assert!(
-        parse_rate_limit_wait_secs("Please try again after Mon, xx Feb 2020 01:02:03 GMT")
-            .is_none()
+        PublishRunner::parse_rate_limit_wait_secs(
+            "Please try again after Mon, xx Feb 2020 01:02:03 GMT"
+        )
+        .is_none()
     );
     assert!(
-        parse_rate_limit_wait_secs("Please try again after Mon, 02 Foo 2020 01:02:03 GMT")
-            .is_none()
+        PublishRunner::parse_rate_limit_wait_secs(
+            "Please try again after Mon, 02 Foo 2020 01:02:03 GMT"
+        )
+        .is_none()
     );
     let root: PathBuf = temp_dir().join(format!("crate_cli_pub_edges_{}", process::id()));
     let _: io::Result<()> = fs::remove_dir_all(&root).await;
@@ -475,7 +509,7 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
     let bad_root: PathBuf = root.join("bad.toml");
     fs::write(&bad_root, "[workspace\nbroken").await.unwrap();
     assert!(matches!(
-        resolve_publish_order(bad_root.to_str().unwrap())
+        PublishRunner::resolve_publish_order(bad_root.to_str().unwrap())
             .await
             .unwrap_err(),
         PublishError::ManifestParseError
@@ -488,9 +522,10 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
     )
     .await
     .unwrap();
-    let solo_pkgs: Vec<Package> = resolve_publish_order(no_ws.join("Cargo.toml").to_str().unwrap())
-        .await
-        .unwrap();
+    let solo_pkgs: Vec<Package> =
+        PublishRunner::resolve_publish_order(no_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
     assert_eq!(package_names(&solo_pkgs), vec!["solo"]);
     let ws_no_members: PathBuf = root.join("ws_no_members");
     fs::create_dir_all(&ws_no_members).await.unwrap();
@@ -498,7 +533,7 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
         .await
         .unwrap();
     assert!(
-        resolve_publish_order(ws_no_members.join("Cargo.toml").to_str().unwrap())
+        PublishRunner::resolve_publish_order(ws_no_members.join("Cargo.toml").to_str().unwrap())
             .await
             .unwrap()
             .is_empty()
@@ -526,7 +561,7 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
     .await
     .unwrap();
     let glob_pkgs: Vec<Package> =
-        resolve_publish_order(glob_ws.join("Cargo.toml").to_str().unwrap())
+        PublishRunner::resolve_publish_order(glob_ws.join("Cargo.toml").to_str().unwrap())
             .await
             .unwrap();
     assert_eq!(glob_pkgs.len(), 1);
@@ -543,7 +578,7 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
         .await
         .unwrap();
     assert!(matches!(
-        resolve_publish_order(bad_member_ws.join("Cargo.toml").to_str().unwrap())
+        PublishRunner::resolve_publish_order(bad_member_ws.join("Cargo.toml").to_str().unwrap())
             .await
             .unwrap_err(),
         PublishError::ManifestParseError
@@ -555,7 +590,7 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
     .await
     .unwrap();
     assert!(matches!(
-        resolve_publish_order(bad_member_ws.join("Cargo.toml").to_str().unwrap())
+        PublishRunner::resolve_publish_order(bad_member_ws.join("Cargo.toml").to_str().unwrap())
             .await
             .unwrap_err(),
         PublishError::ManifestParseError
@@ -567,7 +602,7 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
     .await
     .unwrap();
     assert!(matches!(
-        resolve_publish_order(bad_member_ws.join("Cargo.toml").to_str().unwrap())
+        PublishRunner::resolve_publish_order(bad_member_ws.join("Cargo.toml").to_str().unwrap())
             .await
             .unwrap_err(),
         PublishError::ManifestParseError
@@ -587,7 +622,7 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
     )
     .await;
     let ordered_root: Vec<Package> =
-        resolve_publish_order(root_no_dep_ws.join("Cargo.toml").to_str().unwrap())
+        PublishRunner::resolve_publish_order(root_no_dep_ws.join("Cargo.toml").to_str().unwrap())
             .await
             .unwrap();
     assert_eq!(package_names(&ordered_root), vec!["rpkg", "child"]);

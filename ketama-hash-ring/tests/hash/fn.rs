@@ -2,13 +2,13 @@ use super::*;
 
 #[test]
 fn test_jump_consistent_hash_distribution_and_monotonicity() {
-    assert_eq!(jump_consistent_hash(12345, 0), 0);
-    assert_eq!(jump_consistent_hash(12345, 1), 0);
+    assert_eq!(KetamaHasher::jump_consistent_hash(12345, 0), 0);
+    assert_eq!(KetamaHasher::jump_consistent_hash(12345, 1), 0);
     let mut moved: usize = 0;
     let total: u64 = 10_000;
     for k in 0..total {
-        let b10: u32 = jump_consistent_hash(k, 10);
-        let b11: u32 = jump_consistent_hash(k, 11);
+        let b10: u32 = KetamaHasher::jump_consistent_hash(k, 10);
+        let b11: u32 = KetamaHasher::jump_consistent_hash(k, 11);
         assert!(b10 < 10);
         assert!(b11 < 11);
         if b10 != b11 {
@@ -72,16 +72,16 @@ fn test_maglev_table_balance_and_minimal_disruption() {
 
 #[test]
 fn test_hash_bytes_all_length_classes_and_hash_key() {
-    let h0: u64 = hash_bytes(b"");
-    let h1: u64 = hash_bytes(b"a");
-    let h3: u64 = hash_bytes(b"abc");
-    let h4: u64 = hash_bytes(b"abcd");
-    let h8: u64 = hash_bytes(b"abcdefgh");
-    let h16: u64 = hash_bytes(b"0123456789abcdef");
-    let h24: u64 = hash_bytes(b"0123456789abcdef01234567");
-    let h32: u64 = hash_bytes(b"0123456789abcdef0123456789abcdef");
-    let h48: u64 = hash_bytes(b"0123456789abcdef0123456789abcdef0123456789abcdef");
-    let h80: u64 = hash_bytes(&[b'x'; 80]);
+    let h0: u64 = KetamaHasher::hash_bytes(b"");
+    let h1: u64 = KetamaHasher::hash_bytes(b"a");
+    let h3: u64 = KetamaHasher::hash_bytes(b"abc");
+    let h4: u64 = KetamaHasher::hash_bytes(b"abcd");
+    let h8: u64 = KetamaHasher::hash_bytes(b"abcdefgh");
+    let h16: u64 = KetamaHasher::hash_bytes(b"0123456789abcdef");
+    let h24: u64 = KetamaHasher::hash_bytes(b"0123456789abcdef01234567");
+    let h32: u64 = KetamaHasher::hash_bytes(b"0123456789abcdef0123456789abcdef");
+    let h48: u64 = KetamaHasher::hash_bytes(b"0123456789abcdef0123456789abcdef0123456789abcdef");
+    let h80: u64 = KetamaHasher::hash_bytes(&[b'x'; 80]);
     assert_ne!(h0, h1);
     assert_ne!(h1, h3);
     assert_ne!(h3, h4);
@@ -91,8 +91,11 @@ fn test_hash_bytes_all_length_classes_and_hash_key() {
     assert_ne!(h24, h32);
     assert_ne!(h32, h48);
     assert_ne!(h48, h80);
-    assert_eq!(hash_key("consistent-key"), hash_key("consistent-key"));
-    assert_ne!(hash_key(&1u64), hash_key(&2u64));
+    assert_eq!(
+        KetamaHasher::hash_key("consistent-key"),
+        KetamaHasher::hash_key("consistent-key")
+    );
+    assert_ne!(KetamaHasher::hash_key(&1u64), KetamaHasher::hash_key(&2u64));
 }
 
 #[test]
@@ -136,7 +139,7 @@ fn test_consistent_hash_ring_edge_and_large_bucket_paths() {
     big_bucket.add_node("dense", 7);
     let mut max_point: u64 = 0;
     for v in 0..120_000u64 {
-        let h: u64 = hash_bytes_seeded(b"dense", v + 1);
+        let h: u64 = KetamaHasher::hash_bytes_seeded(b"dense", v + 1);
         if h > max_point {
             max_point = h;
         }
@@ -144,7 +147,7 @@ fn test_consistent_hash_ring_edge_and_large_bucket_paths() {
     let mut wrapped: bool = false;
     for i in 0..500_000u32 {
         let key: [u8; 4] = i.to_le_bytes();
-        let h: u64 = hash_bytes(&key);
+        let h: u64 = KetamaHasher::hash_bytes(&key);
         if i < 512 {
             assert_eq!(big_bucket.get(&key), Some(&7));
         }

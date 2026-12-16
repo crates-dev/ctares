@@ -125,7 +125,7 @@ impl SignedTokenCodec {
         if now_unix_secs > exp_secs {
             return None;
         }
-        base64url_decode(payload_b64)
+        Base64Url::decode(payload_b64)
     }
 
     /// Verifies a signed UTF-8 string payload at `now_unix_secs`.

@@ -223,60 +223,6 @@ pub(crate) fn write_styled_segment_owned(
     }
 }
 
-/// Generates color code for foreground colors in 256 colors.
-///
-/// # Arguments
-///
-/// - `u32` - RGB color code in hexadecimal format (0x000000 to 0xFFFFFF)
-///
-/// # Returns
-///
-/// - `String` - Color code for the foreground color
-#[inline(always)]
-pub fn color256_fg_color(code: u32) -> String {
-    if code > MAX_HEX_COLOR {
-        return String::new();
-    }
-    let red: u8 = ((code >> 16) & 0xFF) as u8;
-    let green: u8 = ((code >> 8) & 0xFF) as u8;
-    let blue: u8 = (code & 0xFF) as u8;
-    let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
-    let len: usize = COLOR256_STR_LEN[color_index] as usize;
-    let mut out: Vec<u8> = Vec::with_capacity(8);
-    unsafe {
-        write_unaligned(out.as_mut_ptr().cast::<u64>(), COLOR256_FG_U64[color_index]);
-        out.set_len(len);
-        String::from_utf8_unchecked(out)
-    }
-}
-
-/// Generates color code for background colors in 256 colors.
-///
-/// # Arguments
-///
-/// - `u32` - RGB color code in hexadecimal format (0x000000 to 0xFFFFFF)
-///
-/// # Returns
-///
-/// - `String` - Color code for the background color
-#[inline(always)]
-pub fn color256_bg_color(code: u32) -> String {
-    if code > MAX_HEX_COLOR {
-        return String::new();
-    }
-    let red: u8 = ((code >> 16) & 0xFF) as u8;
-    let green: u8 = ((code >> 8) & 0xFF) as u8;
-    let blue: u8 = (code & 0xFF) as u8;
-    let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
-    let len: usize = COLOR256_STR_LEN[color_index] as usize;
-    let mut out: Vec<u8> = Vec::with_capacity(8);
-    unsafe {
-        write_unaligned(out.as_mut_ptr().cast::<u64>(), COLOR256_BG_U64[color_index]);
-        out.set_len(len);
-        String::from_utf8_unchecked(out)
-    }
-}
-
 /// Formats an RGB SGR sequence (`"38;2;R;G;B"` or `"48;2;R;G;B"`) via direct branchless LUT stores.
 ///
 /// # Arguments
@@ -290,7 +236,7 @@ pub fn color256_bg_color(code: u32) -> String {
 ///
 /// - `String` - Formatted RGB SGR parameter string.
 #[inline(always)]
-fn format_rgb_sgr(prefix: &[u8], r: u8, g: u8, b: u8) -> String {
+pub(crate) fn format_rgb_sgr(prefix: &[u8], r: u8, g: u8, b: u8) -> String {
     let rl: usize = U8_DEC_LEN[r as usize] as usize;
     let gl: usize = U8_DEC_LEN[g as usize] as usize;
     let bl: usize = U8_DEC_LEN[b as usize] as usize;
@@ -309,38 +255,6 @@ fn format_rgb_sgr(prefix: &[u8], r: u8, g: u8, b: u8) -> String {
         out.set_len(total_len);
         String::from_utf8_unchecked(out)
     }
-}
-
-/// Generates color code for true color foreground colors.
-///
-/// # Arguments
-///
-/// - `u8` - Red component (0-255)
-/// - `u8` - Green component (0-255)
-/// - `u8` - Blue component (0-255)
-///
-/// # Returns
-///
-/// - `String` - Color code for the true color foreground
-#[inline(always)]
-pub fn rgb_fg_color(r: u8, g: u8, b: u8) -> String {
-    format_rgb_sgr(RGB_FG_PREFIX.as_bytes(), r, g, b)
-}
-
-/// Generates color code for true color background colors.
-///
-/// # Arguments
-///
-/// - `u8` - Red component (0-255)
-/// - `u8` - Green component (0-255)
-/// - `u8` - Blue component (0-255)
-///
-/// # Returns
-///
-/// - `String` - Color code for the true color background
-#[inline(always)]
-pub fn rgb_bg_color(r: u8, g: u8, b: u8) -> String {
-    format_rgb_sgr(RGB_BG_PREFIX.as_bytes(), r, g, b)
 }
 
 /// Converts RGB values to 256-color palette index with high precision.
@@ -384,48 +298,6 @@ where
         if buf.capacity() > MAX_SCRATCH_CAPACITY {
             buf.clear();
             buf.shrink_to(256);
-        }
-    });
-}
-
-/// Executes the output operation with the given formatting.
-///
-/// # Arguments
-///
-/// - `ColorOutput` - The output configuration
-pub fn output(output: ColorOutput) {
-    with_output_scratch(|buf: &mut String| {
-        write_styled_segment(
-            buf,
-            output.text,
-            &output.color,
-            &output.bg_color,
-            output.bold,
-            output.endl,
-        );
-    });
-}
-
-/// Executes a sequence of output operations.
-///
-/// # Arguments
-///
-/// - `&Vec<ColorOutput>` - Collection of output configurations to execute
-///
-/// # Returns
-///
-/// - `()` - No return value
-pub fn output_list(output_list: &Vec<ColorOutput>) {
-    with_output_scratch(|buf: &mut String| {
-        for item in output_list {
-            write_styled_segment(
-                buf,
-                item.text,
-                &item.color,
-                &item.bg_color,
-                item.bold,
-                item.endl,
-            );
         }
     });
 }

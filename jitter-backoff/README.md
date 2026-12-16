@@ -31,7 +31,7 @@ cargo add jitter-backoff
 ## Usage
 
 ```rust
-use jitter_backoff::{JitterMode, RetryBudget, RetryPolicy, parse_retry_after};
+use jitter_backoff::{JitterMode, RetryAfterHeader, RetryBudget, RetryPolicy};
 
 let policy = RetryPolicy::new(5, 100, 30_000).with_jitter(JitterMode::Full);
 let mut state = policy.start_with_seed(42);
@@ -40,7 +40,7 @@ let _delay = state.next_delay();
 let budget = RetryBudget::new(20, 100);
 budget.deposit();
 assert!(budget.try_withdraw());
-assert!(parse_retry_after("120").is_some());
+assert!(RetryAfterHeader::parse_retry_after("120").is_some());
 ```
 
 ## Verification

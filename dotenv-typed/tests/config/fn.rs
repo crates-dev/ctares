@@ -24,16 +24,16 @@ fn test_dotenv_parsing_quotes_and_interpolation() {
 
 #[test]
 fn test_dotenv_syntax_errors() {
-    assert!(parse_dotenv("NO_EQUALS_SIGN").is_err());
-    assert!(parse_dotenv("123BAD=val").is_err());
-    assert!(parse_dotenv("KEY=\"unclosed").is_err());
-    assert!(parse_dotenv("KEY='unclosed").is_err());
-    assert!(parse_dotenv("KEY=\"trailing\\").is_err());
-    assert!(parse_dotenv("export   ").is_err());
-    assert!(parse_dotenv("FOO BAR=baz").is_err());
-    assert!(parse_dotenv("FOO BAR").is_err());
-    assert!(parse_dotenv("FOO   ").is_err());
-    assert!(parse_dotenv("123NOEQ").is_err());
+    assert!(DotenvParser::parse_dotenv("NO_EQUALS_SIGN").is_err());
+    assert!(DotenvParser::parse_dotenv("123BAD=val").is_err());
+    assert!(DotenvParser::parse_dotenv("KEY=\"unclosed").is_err());
+    assert!(DotenvParser::parse_dotenv("KEY='unclosed").is_err());
+    assert!(DotenvParser::parse_dotenv("KEY=\"trailing\\").is_err());
+    assert!(DotenvParser::parse_dotenv("export   ").is_err());
+    assert!(DotenvParser::parse_dotenv("FOO BAR=baz").is_err());
+    assert!(DotenvParser::parse_dotenv("FOO BAR").is_err());
+    assert!(DotenvParser::parse_dotenv("FOO   ").is_err());
+    assert!(DotenvParser::parse_dotenv("123NOEQ").is_err());
 }
 
 #[test]
@@ -204,12 +204,12 @@ fn test_dotenv_comprehensive_coverage() {
     let io_err: EnvError = from_file.merge_dotenv_file(&temp_path).unwrap_err();
     let missing_err: EnvError = from_file.require("ABSENT").unwrap_err();
     let parse_err: EnvError = from_file.parse_or::<u32>("N_BAD", 0).unwrap_err();
-    let syntax_err: EnvError = parse_dotenv("NO_EQ").unwrap_err();
+    let syntax_err: EnvError = DotenvParser::parse_dotenv("NO_EQ").unwrap_err();
     assert!(format!("{io_err}").starts_with("failed to read .env file: "));
     assert!(format!("{missing_err}").contains("ABSENT"));
     assert!(format!("{parse_err}").contains("N_BAD"));
     assert!(format!("{syntax_err}").contains("line 1"));
-    let parsed_map: BTreeMap<String, String> = parse_dotenv("A=1\nB=$A\n").unwrap();
+    let parsed_map: BTreeMap<String, String> = DotenvParser::parse_dotenv("A=1\nB=$A\n").unwrap();
     assert_eq!(parsed_map.get("B").map(String::as_str), Some("1"));
     let mut big_doc: String = String::new();
     let mut k: usize = 0;
@@ -337,6 +337,6 @@ fn test_dotenv_comprehensive_coverage() {
     heap_ref_doc.push_str("HV_MISSING=${DOES_NOT_EXIST_IN_HEAP}\n");
     let heap_ref_cfg: EnvConfig = EnvConfig::from_dotenv_str(&heap_ref_doc).unwrap();
     assert_eq!(heap_ref_cfg.get("HV_MISSING"), Some(""));
-    assert!(parse_dotenv("UNCLOSED_8=\"1234567812345678").is_err());
-    assert!(parse_dotenv("UNCLOSED_10=\"1234567890").is_err());
+    assert!(DotenvParser::parse_dotenv("UNCLOSED_8=\"1234567812345678").is_err());
+    assert!(DotenvParser::parse_dotenv("UNCLOSED_10=\"1234567890").is_err());
 }

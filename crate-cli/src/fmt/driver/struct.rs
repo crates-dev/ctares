@@ -40,3 +40,7 @@ pub(crate) struct PrettierIgnoreRule {
     #[get(pub(crate), type(copy))]
     pub(crate) anchored: bool,
 }
+
+/// Namespace for unified workspace text and Rust formatting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WorkspaceFormatter;

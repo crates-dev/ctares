@@ -1,5 +1,9 @@
 use super::*;
 
+/// Namespace for UDP server hook factory constructors.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HookFactory;
+
 /// Default server hook.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DefaultServerHook;

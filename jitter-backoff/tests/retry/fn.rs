@@ -50,14 +50,17 @@ fn test_execute_sync_and_budget() {
 #[test]
 fn test_parse_retry_after_seconds_and_http_date() {
     assert_eq!(
-        parse_retry_after_at("120", 1_000),
+        RetryAfterHeader::parse_retry_after_at("120", 1_000),
         Some(Duration::from_secs(120))
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_700),
+        RetryAfterHeader::parse_retry_after_at("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_700),
         Some(Duration::from_secs(77))
     );
-    assert_eq!(parse_retry_after_at("not-a-date", 1_000), None);
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("not-a-date", 1_000),
+        None
+    );
 }
 
 #[test]
@@ -194,81 +197,90 @@ fn test_retry_budget_full_deposit_and_concurrent_contention() {
 
 #[test]
 fn test_parse_retry_after_edge_cases_and_slow_dates() {
-    assert_eq!(parse_retry_after_at("", 1_000), None);
-    assert_eq!(parse_retry_after_at("   ", 1_000), None);
+    assert_eq!(RetryAfterHeader::parse_retry_after_at("", 1_000), None);
+    assert_eq!(RetryAfterHeader::parse_retry_after_at("   ", 1_000), None);
     assert_eq!(
-        parse_retry_after_at(" 120", 1_000),
+        RetryAfterHeader::parse_retry_after_at(" 120", 1_000),
         Some(Duration::from_secs(120))
     );
     assert_eq!(
-        parse_retry_after_at("120 ", 1_000),
+        RetryAfterHeader::parse_retry_after_at("120 ", 1_000),
         Some(Duration::from_secs(120))
     );
     assert_eq!(
-        parse_retry_after_at("\u{00a0}120", 1_000),
+        RetryAfterHeader::parse_retry_after_at("\u{00a0}120", 1_000),
         Some(Duration::from_secs(120))
     );
     assert_eq!(
-        parse_retry_after_at("120\u{00a0}", 1_000),
+        RetryAfterHeader::parse_retry_after_at("120\u{00a0}", 1_000),
         Some(Duration::from_secs(120))
     );
-    assert_eq!(parse_retry_after_at("12a", 1_000), None);
+    assert_eq!(RetryAfterHeader::parse_retry_after_at("12a", 1_000), None);
     assert_eq!(
-        parse_retry_after_at("18446744073709551615", 1_000),
+        RetryAfterHeader::parse_retry_after_at("18446744073709551615", 1_000),
         Some(Duration::from_secs(u64::MAX))
     );
-    assert_eq!(parse_retry_after_at("1000000000000000000a", 1_000), None);
-    assert_eq!(parse_retry_after_at("99999999999999999999", 1_000), None);
-    assert_eq!(parse_retry_after(""), None);
-    assert_eq!(parse_retry_after("42"), Some(Duration::from_secs(42)));
     assert_eq!(
-        parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
+        RetryAfterHeader::parse_retry_after_at("1000000000000000000a", 1_000),
+        None
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("99999999999999999999", 1_000),
+        None
+    );
+    assert_eq!(RetryAfterHeader::parse_retry_after(""), None);
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after("42"),
+        Some(Duration::from_secs(42))
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
         Some(Duration::from_secs(0))
     );
-    assert!(parse_retry_after("Thu, 01 Jan 2099 00:00:00 GMT").is_some());
-    assert_eq!(parse_retry_after("invalid"), None);
+    assert!(RetryAfterHeader::parse_retry_after("Thu, 01 Jan 2099 00:00:00 GMT").is_some());
+    assert_eq!(RetryAfterHeader::parse_retry_after("invalid"), None);
     assert_eq!(
-        parse_retry_after_at("Sun; 06 Nov 1994 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun; 06 Nov 1994 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at(",un, 06 Nov 1994 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at(",un, 06 Nov 1994 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("S,n, 06 Nov 1994 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("S,n, 06 Nov 1994 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Su,, 06 Nov 1994 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Su,, 06 Nov 1994 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 06 Foo 1994 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 06 Foo 1994 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 0a Nov 1994 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 0a Nov 1994 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 32 Nov 1994 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 32 Nov 1994 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 06 Nov 1969 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 06 Nov 1969 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 06 Nov 1994 24:00:00 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 06 Nov 1994 24:00:00 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 06 Nov 1994 08:60:00 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 06 Nov 1994 08:60:00 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 06 Nov 1994 08:49:61 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 06 Nov 1994 08:49:61 GMT", 0),
         None
     );
     let months: [&str; 12] = [
@@ -276,48 +288,54 @@ fn test_parse_retry_after_edge_cases_and_slow_dates() {
     ];
     for month in months {
         let date: String = format!("Sun, 6 {month} 2026 8:49:37 GMT");
-        assert!(parse_retry_after_at(&date, 0).is_some());
+        assert!(RetryAfterHeader::parse_retry_after_at(&date, 0).is_some());
     }
-    assert_eq!(parse_retry_after_at("Sun, 6 Foo 2026 8:49:37 GMT", 0), None);
-    assert_eq!(parse_retry_after_at("Sun, 6 Jan 2026 :49:37 GMT", 0), None);
     assert_eq!(
-        parse_retry_after_at("Sun, 6 Jan 20260 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Foo 2026 8:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 6a Jan 2026 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Jan 2026 :49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 6 Jan 2026 08:49:37 GMT extra", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Jan 20260 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 6 Jan 2026 08:49:37 UTC", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 6a Jan 2026 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 6 Jan 2026 08:49:37:00 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Jan 2026 08:49:37 GMT extra", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 0 Jan 2026 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Jan 2026 08:49:37 UTC", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 6 Jan 1969 08:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Jan 2026 08:49:37:00 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 6 Jan 2026 24:49:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 0 Jan 2026 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 6 Jan 2026 08:60:37 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Jan 1969 08:49:37 GMT", 0),
         None
     );
     assert_eq!(
-        parse_retry_after_at("Sun, 6 Jan 2026 08:49:61 GMT", 0),
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Jan 2026 24:49:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Jan 2026 08:60:37 GMT", 0),
+        None
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("Sun, 6 Jan 2026 08:49:61 GMT", 0),
         None
     );
 }

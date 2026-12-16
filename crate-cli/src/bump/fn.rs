@@ -9,7 +9,7 @@ use super::*;
 /// # Returns
 ///
 /// - `Option<Version>` - Parsed version if successful, None otherwise
-fn parse_version(version_str: &str) -> Option<Version> {
+pub(crate) fn parse_version(version_str: &str) -> Option<Version> {
     let (version_part, prerelease): (&str, Option<String>) = match version_str.split_once('-') {
         Some((base, pre)) => {
             let first_pre: &str = pre.split('-').next().unwrap_or(pre);
@@ -41,7 +41,7 @@ fn parse_version(version_str: &str) -> Option<Version> {
 /// # Returns
 ///
 /// - `(&str, u64)` - Tuple of (pre_release_type, number)
-fn parse_prerelease(prerelease: &str) -> (&str, u64) {
+pub(crate) fn parse_prerelease(prerelease: &str) -> (&str, u64) {
     let mut parts: Split<'_, char> = prerelease.split('.');
     let pre_type: &str = parts.next().unwrap_or(prerelease);
     let number: u64 = parts.next().and_then(|s: &str| s.parse().ok()).unwrap_or(0);
@@ -58,7 +58,7 @@ fn parse_prerelease(prerelease: &str) -> (&str, u64) {
 /// # Returns
 ///
 /// - `String` - The new pre-release identifier
-fn get_next_prerelease(current: Option<&String>, target_type: &str) -> String {
+pub(crate) fn get_next_prerelease(current: Option<&String>, target_type: &str) -> String {
     match current {
         Some(pre) => {
             let (pre_type, number): (&str, u64) = parse_prerelease(pre);
@@ -80,7 +80,7 @@ fn get_next_prerelease(current: Option<&String>, target_type: &str) -> String {
 /// # Returns
 ///
 /// - `String` - Version string (e.g. 0.1.0 or 0.1.0-alpha)
-fn version_to_string(version: &Version) -> String {
+pub(crate) fn version_to_string(version: &Version) -> String {
     let base: String = format!("{}.{}.{}", version.major, version.minor, version.patch);
     match &version.prerelease {
         Some(pre) => format!("{base}-{pre}"),
@@ -98,7 +98,7 @@ fn version_to_string(version: &Version) -> String {
 /// # Returns
 ///
 /// - `Version` - The new version after bumping
-fn bump_version(version: &Version, bump_type: &BumpVersionType) -> Version {
+pub(crate) fn bump_version(version: &Version, bump_type: &BumpVersionType) -> Version {
     match bump_type {
         BumpVersionType::Patch => Version {
             major: version.major,
@@ -166,7 +166,7 @@ fn bump_version(version: &Version, bump_type: &BumpVersionType) -> Version {
 /// # Returns
 ///
 /// - `Option<String>` - New version string, or None if parsing fails
-fn bump_version_str(version_str: &str, bump_type: &BumpVersionType) -> Option<String> {
+pub(crate) fn bump_version_str(version_str: &str, bump_type: &BumpVersionType) -> Option<String> {
     let version: Version = parse_version(version_str)?;
     Some(version_to_string(&bump_version(&version, bump_type)))
 }
@@ -185,7 +185,7 @@ fn bump_version_str(version_str: &str, bump_type: &BumpVersionType) -> Option<St
 /// # Returns
 ///
 /// - `Vec<PathBuf>` - Resolved member directories
-fn expand_member_entry(root_dir: &Path, entry: &str) -> Vec<PathBuf> {
+pub(crate) fn expand_member_entry(root_dir: &Path, entry: &str) -> Vec<PathBuf> {
     match entry.strip_suffix("/*") {
         Some(prefix) => {
             let mut dirs: Vec<PathBuf> = Vec::new();
@@ -220,7 +220,7 @@ fn expand_member_entry(root_dir: &Path, entry: &str) -> Vec<PathBuf> {
 /// # Returns
 ///
 /// - `bool` - True if at least one entry was rewritten
-fn realign_dep_versions(
+pub(crate) fn realign_dep_versions(
     deps: &mut dyn TableLike,
     base_dir: &Path,
     bumped: &HashMap<PathBuf, String>,
@@ -264,7 +264,10 @@ fn realign_dep_versions(
 /// # Returns
 ///
 /// - `Result<DocumentMut, Box<dyn Error>>` - Parsed document or formatted parse error.
-fn parse_manifest_doc(path: &Path, content: &str) -> Result<DocumentMut, Box<dyn Error>> {
+pub(crate) fn parse_manifest_doc(
+    path: &Path,
+    content: &str,
+) -> Result<DocumentMut, Box<dyn Error>> {
     content
         .parse()
         .map_err(|e: TomlError| format!("failed to parse {}: {}", path.display(), e).into())
@@ -283,7 +286,7 @@ fn parse_manifest_doc(path: &Path, content: &str) -> Result<DocumentMut, Box<dyn
 /// # Returns
 ///
 /// - `Result<(), Box<dyn Error>>` - Success or error
-async fn realign_member_manifest(
+pub(crate) async fn realign_member_manifest(
     member_dir: &Path,
     member_manifest_path: &Path,
     bumped: &HashMap<PathBuf, String>,
@@ -355,7 +358,7 @@ async fn realign_member_manifest(
 /// # Returns
 ///
 /// - `Result<String, Box<dyn Error>>` - Summary string
-async fn bump_workspace_members(
+pub(crate) async fn bump_workspace_members(
     root_path: &Path,
     doc: &mut DocumentMut,
     bump_type: &BumpVersionType,
@@ -435,80 +438,4 @@ async fn bump_workspace_members(
         realign_member_manifest(dir, &dir.join(CARGO_TOML), &bumped).await?;
     }
     Ok(format!("{} workspace members", bumped.len()))
-}
-
-/// Read and update version in Cargo.toml
-///
-/// Three repository architectures are supported:
-///
-/// - Shared-version monorepo (`[workspace.package].version` present): the
-///   workspace root version is bumped; run `sync` to propagate it.
-/// - Virtual workspace (no root `[package]`, members carry independent
-///   versions): every member's own version is bumped and local path
-///   dependency versions are realigned in one pass.
-/// - Non-monorepo single crate (plain `[package].version`): the crate
-///   version is bumped.
-///
-/// The edit is applied on a `toml_edit::DocumentMut`, so comments, key
-/// order and inline-table formatting outside the version value are
-/// preserved byte-for-byte.
-///
-/// # Arguments
-///
-/// - `&str` - Path to Cargo.toml file
-/// - `&BumpVersionType` - Type of version bump to apply
-///
-/// # Returns
-///
-/// - `Result<String, Box<dyn Error>>` - The new version string, a
-///   workspace bump summary, or an error
-pub async fn execute_bump(
-    manifest_path: &str,
-    bump_type: &BumpVersionType,
-) -> Result<String, Box<dyn Error>> {
-    let path: &Path = Path::new(manifest_path);
-    let content: String = read_to_string(path).await?;
-    let mut doc: DocumentMut = parse_manifest_doc(path, &content)?;
-    let has_workspace_version: bool = doc
-        .get(TOML_WORKSPACE)
-        .and_then(|workspace: &Item| workspace.get(TOML_PACKAGE))
-        .and_then(|package: &Item| package.get(TOML_VERSION))
-        .is_some();
-    let has_root_package: bool = doc.get(TOML_PACKAGE).is_some();
-    let has_members: bool = doc
-        .get(TOML_WORKSPACE)
-        .and_then(|workspace: &Item| workspace.get(TOML_MEMBERS))
-        .and_then(|members_item: &Item| members_item.as_array())
-        .is_some_and(|members: &Array| !members.is_empty());
-    if !has_workspace_version && !has_root_package && has_members {
-        return bump_workspace_members(path, &mut doc, bump_type).await;
-    }
-    let version_slot: &mut Item = if let Some(slot) = doc
-        .get_mut(TOML_WORKSPACE)
-        .and_then(|workspace: &mut Item| workspace.as_table_like_mut())
-        .and_then(|workspace: &mut dyn TableLike| workspace.get_mut(TOML_PACKAGE))
-        .and_then(|package: &mut Item| package.as_table_like_mut())
-        .and_then(|package: &mut dyn TableLike| package.get_mut(TOML_VERSION))
-    {
-        slot
-    } else if has_root_package {
-        doc.get_mut(TOML_PACKAGE)
-            .and_then(|package: &mut Item| package.as_table_like_mut())
-            .and_then(|package: &mut dyn TableLike| package.get_mut(TOML_VERSION))
-            .ok_or_else(|| -> Box<dyn Error> { ERROR_PACKAGE_VERSION_MISSING.into() })?
-    } else {
-        return Err(ERROR_NO_VERSION_SLOT.into());
-    };
-    let version_str: String = version_slot
-        .as_str()
-        .ok_or_else(|| -> Box<dyn Error> { ERROR_VERSION_NOT_STRING.into() })?
-        .to_string();
-    let version: Version = parse_version(&version_str).ok_or_else(|| -> Box<dyn Error> {
-        format!("failed to parse version: {}", version_str).into()
-    })?;
-    let bumped: Version = bump_version(&version, bump_type);
-    let version_string: String = version_to_string(&bumped);
-    set_item_string_preserving_decor(version_slot, &version_string);
-    write(path, doc.to_string()).await?;
-    Ok(version_string)
 }

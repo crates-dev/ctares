@@ -15,3 +15,7 @@ pub(crate) struct FastJsonArena {
     /// Number of valid items in `items`.
     pub(crate) item_len: usize,
 }
+
+/// Namespace for Prettier-aligned JSON and JSONC formatting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct JsonFormatter;

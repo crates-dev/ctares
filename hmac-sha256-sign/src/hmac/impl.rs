@@ -61,7 +61,7 @@ impl HmacSha256Key {
             }
             let mut block: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
             if key.len() > SHA256_BLOCK_LEN {
-                let digest: [u8; SHA256_DIGEST_LEN] = sha256(key);
+                let digest: [u8; SHA256_DIGEST_LEN] = Sha256::digest(key);
                 block[..SHA256_DIGEST_LEN].copy_from_slice(&digest);
             } else {
                 block[..key.len()].copy_from_slice(key);
@@ -208,6 +208,39 @@ impl HmacSha256Key {
     #[inline]
     pub fn verify(&self, message: &[u8], expected_tag: &[u8]) -> bool {
         let computed: [u8; SHA256_DIGEST_LEN] = self.sign(message);
-        constant_time_eq(&computed, expected_tag)
+        Sha256::constant_time_eq(&computed, expected_tag)
+    }
+
+    /// Computes a one-shot RFC 2104 / RFC 4231 HMAC-SHA256 tag.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Secret key bytes.
+    /// - `&[u8]` - Message bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; SHA256_DIGEST_LEN]` - 32-byte HMAC-SHA256 authentication tag.
+    #[inline]
+    pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+            unsafe { hmac_sha256_oneshot_aarch64(key, message) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
+                return unsafe { hmac_sha256_oneshot_aarch64(key, message) };
+            }
+            Self::new(key).sign(message)
+        }
     }
 }

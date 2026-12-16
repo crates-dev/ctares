@@ -104,29 +104,32 @@ async fn test_config_errors_response_handler_and_utils() {
     let mut out: Vec<u8> = Vec::new();
     let _: usize = client_mut.read_to_end(&mut out).await.unwrap();
     assert_eq!(out, b"xyz");
-    let fn_handler: HandlerFunc = handler_fn(|ctx: Context| async move {
+    let fn_handler: HandlerFunc = HandlerFactory::handler_fn(|ctx: Context| async move {
         let _: &Context = ctx.set_data("ran", true).await;
     });
     let fn_ctx: Context = Context::new();
     fn_handler(fn_ctx.clone()).await;
     assert!(fn_ctx.get_data_value::<bool, _>("ran").await);
-    let default_factory: ServerHookHandler = server_hook_factory::<DefaultHook>();
+    let default_factory: ServerHookHandler = HandlerFactory::server_hook_factory::<DefaultHook>();
     default_factory(fn_ctx).await;
     let default_ctrl: ServerControlHook = ServerControlHook::default();
     default_ctrl.wait().await;
     default_ctrl.shutdown().await;
     let mut all_zeros: Vec<u8> = vec![0u8; 20];
-    assert!(remove_trailing_zeros(&mut all_zeros).is_empty());
+    assert!(ListUtils::remove_trailing_zeros(&mut all_zeros).is_empty());
     let mut mixed: Vec<u8> = vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0];
     assert_eq!(
-        remove_trailing_zeros(&mut mixed),
+        ListUtils::remove_trailing_zeros(&mut mixed),
         vec![9, 8, 7, 6, 5, 4, 3, 2, 1]
     );
     let mut short_mixed: Vec<u8> = vec![9, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert_eq!(remove_trailing_zeros(&mut short_mixed), vec![9, 8]);
+    assert_eq!(
+        ListUtils::remove_trailing_zeros(&mut short_mixed),
+        vec![9, 8]
+    );
     let mut empty_vec: Vec<u8> = Vec::new();
-    assert!(remove_trailing_zeros(&mut empty_vec).is_empty());
-    assert!(get_thread_count() >= 1);
+    assert!(ListUtils::remove_trailing_zeros(&mut empty_vec).is_empty());
+    assert!(ThreadUtils::get_thread_count() >= 1);
 }
 
 #[tokio::test]

@@ -197,16 +197,16 @@ async fn test_context_socket_response_panic_errors_and_utils() {
     default_control.wait().await;
     default_control.shutdown().await;
     let mut all_zeros: Vec<u8> = vec![0u8; 20];
-    assert!(remove_trailing_zeros(&mut all_zeros).is_empty());
+    assert!(ListUtils::remove_trailing_zeros(&mut all_zeros).is_empty());
     let mut chunk_break: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0, 0, 0];
     assert_eq!(
-        remove_trailing_zeros(&mut chunk_break),
+        ListUtils::remove_trailing_zeros(&mut chunk_break),
         vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
     );
     let mut mixed: Vec<u8> = vec![1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert_eq!(remove_trailing_zeros(&mut mixed), vec![1, 2]);
+    assert_eq!(ListUtils::remove_trailing_zeros(&mut mixed), vec![1, 2]);
     let mut empty_vec: Vec<u8> = Vec::new();
-    assert!(remove_trailing_zeros(&mut empty_vec).is_empty());
+    assert!(ListUtils::remove_trailing_zeros(&mut empty_vec).is_empty());
 }
 
 #[tokio::test]

@@ -6,22 +6,22 @@ fn raw_addr_ref_mut_arc_and_free_functions() {
     let addr_ref: RawAddr = RawAddr::from_ref(&value);
     assert!(!addr_ref.is_null());
     assert!(addr_ref.is_aligned_for::<u64>());
-    assert_eq!(addr_ref.as_usize(), addr_from_ref(&value));
+    assert_eq!(addr_ref.as_usize(), RawAddr::addr_from_ref(&value));
     let from_usize: RawAddr = RawAddr::from(addr_ref.as_usize());
     let back_usize: usize = usize::from(from_usize);
     assert_eq!(back_usize, addr_ref.as_usize());
     let read_val: &u64 = unsafe { addr_ref.as_ref::<u64>() };
     assert_eq!(*read_val, 123);
-    let cloned_val: u64 = unsafe { clone_from_addr::<u64>(addr_ref.as_usize()) };
+    let cloned_val: u64 = unsafe { RawAddr::clone_from_addr::<u64>(addr_ref.as_usize()) };
     assert_eq!(cloned_val, 123);
-    let try_ref: Option<&u64> = unsafe { try_ref_from_addr::<u64>(addr_ref.as_usize()) };
+    let try_ref: Option<&u64> = unsafe { RawAddr::try_ref_from_addr::<u64>(addr_ref.as_usize()) };
     assert_eq!(try_ref.copied(), Some(123));
-    let addr_mut: usize = addr_from_mut(&mut value);
+    let addr_mut: usize = RawAddr::addr_from_mut(&mut value);
     assert_eq!(addr_mut, RawAddr::from_mut(&mut value).as_usize());
-    let mut_ref: &mut u64 = unsafe { mut_from_addr::<u64>(addr_mut) };
+    let mut_ref: &mut u64 = unsafe { RawAddr::mut_from_addr::<u64>(addr_mut) };
     *mut_ref = 456;
     assert_eq!(value, 456);
-    let try_mut: Option<&mut u64> = unsafe { try_mut_from_addr::<u64>(addr_mut) };
+    let try_mut: Option<&mut u64> = unsafe { RawAddr::try_mut_from_addr::<u64>(addr_mut) };
     if let Some(slot) = try_mut {
         *slot = 789;
     }
@@ -33,7 +33,7 @@ fn raw_addr_ref_mut_arc_and_free_functions() {
     let raw_mut: *mut u64 = ptr_addr.as_mut_ptr::<u64>();
     assert_eq!(raw_const as usize, raw_mut as usize);
     let shared: Arc<u64> = Arc::new(99);
-    let arc_addr: usize = addr_from_arc(&shared);
+    let arc_addr: usize = RawAddr::addr_from_arc(&shared);
     assert_eq!(arc_addr, RawAddr::from_arc(&shared).as_usize());
     assert_ne!(arc_addr, 0);
 }
@@ -55,13 +55,14 @@ fn raw_addr_null_and_misaligned_checks() {
 #[test]
 fn lifetime_extension_helpers() {
     let mut value: u64 = 10;
-    let shared: &u64 = unsafe { extend_lifetime(&value) };
+    let shared: &u64 = unsafe { RawAddr::extend_lifetime(&value) };
     assert_eq!(*shared, 10);
-    let via_ref_mut: &mut u64 = unsafe { extend_lifetime_mut_from_ref(&value) };
+    let via_ref_mut: &mut u64 = unsafe { RawAddr::extend_lifetime_mut_from_ref(&value) };
     *via_ref_mut = 20;
-    let exclusive: &mut u64 = unsafe { extend_lifetime_mut(&mut value) };
+    let exclusive: &mut u64 = unsafe { RawAddr::extend_lifetime_mut(&mut value) };
     *exclusive = 30;
     assert_eq!(value, 30);
-    let via_free_ref: &u64 = unsafe { ref_from_addr::<u64>(addr_from_ref(&value)) };
+    let via_free_ref: &u64 =
+        unsafe { RawAddr::ref_from_addr::<u64>(RawAddr::addr_from_ref(&value)) };
     assert_eq!(*via_free_ref, 30);
 }

@@ -17,21 +17,23 @@ impl Worker {
         receiver: Arc<Mutex<Receiver<Box<dyn RecoverableFunction>>>>,
     ) -> Option<Worker> {
         spawn(move || {
-            let _: Result<(), Box<dyn Any + Send>> = recoverable_spawn(move || {
-                loop {
-                    let job_res: Result<Box<dyn RecoverableFunction>, RecvError> =
-                        match receiver.lock() {
-                            Ok(receiver_lock) => receiver_lock.recv(),
-                            Err(poisoned) => poisoned.into_inner().recv(),
-                        };
-                    match job_res {
-                        Ok(job) => {
-                            let _: Result<(), Box<dyn Any + Send>> = run_function(job);
+            let _: Result<(), Box<dyn Any + Send>> =
+                RecoverableSpawn::recoverable_spawn(move || {
+                    loop {
+                        let job_res: Result<Box<dyn RecoverableFunction>, RecvError> =
+                            match receiver.lock() {
+                                Ok(receiver_lock) => receiver_lock.recv(),
+                                Err(poisoned) => poisoned.into_inner().recv(),
+                            };
+                        match job_res {
+                            Ok(job) => {
+                                let _: Result<(), Box<dyn Any + Send>> =
+                                    RecoverableSpawn::run_function(job);
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
-                }
-            });
+                });
         });
         Some(Worker { id })
     }
@@ -48,7 +50,7 @@ impl Worker {
     /// - `Worker` - The spawned worker handle.
     pub(crate) fn spawn_pooled(id: usize, queue: Arc<SharedQueue>) -> Worker {
         spawn(move || {
-            let _: Result<(), Box<dyn Any + Send>> = recoverable_spawn(|| {});
+            let _: Result<(), Box<dyn Any + Send>> = RecoverableSpawn::recoverable_spawn(|| {});
             let mut local_batch: Vec<InlineTask> = Vec::with_capacity(INITIAL_QUEUE_CAP);
             while queue.drain_batch(id, &mut local_batch) {
                 for task in local_batch.drain(..) {

@@ -133,7 +133,7 @@ fn fill_cached_date(day_num: u64, date_buf: &mut [u8; 10]) {
             *date_buf = cache.date_buf;
             return;
         }
-        let (year, month, day): (u64, u64, u64) = compute_date(day_num);
+        let (year, month, day): (u64, u64, u64) = SystemClock::compute_date(day_num);
         let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
         write_four_digits(&mut cache.date_buf, 0, clamped_year);
         cache.date_buf[4] = DATE_DASH;
@@ -388,7 +388,7 @@ fn contains_newline_fast(bytes: &[u8]) -> bool {
 #[inline(never)]
 fn refresh_ts_cache(cache: &mut LogTimeCache, local_seconds: u64) {
     let (year, month, day, hour, minute, second, _, _): (u64, u64, u64, u64, u64, u64, u64, u64) =
-        calculate_time();
+        SystemClock::calculate_time();
     let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
     write_four_digits(&mut cache.ts_buf, 0, clamped_year);
     cache.ts_buf[4] = DATE_DASH;
@@ -494,7 +494,7 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
 /// - `String` - Formatted timestamped line ending with `\n`.
 #[inline(always)]
 fn format_single_line_fast(trimmed: &[u8]) -> String {
-    let local_seconds: u64 = timestamp();
+    let local_seconds: u64 = SystemClock::timestamp();
     LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
         // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
         let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
@@ -523,7 +523,7 @@ fn format_single_line_fast(trimmed: &[u8]) -> String {
 /// - `&mut [u8; 20]` - Destination 20-byte ASCII timestamp prefix buffer.
 #[inline(always)]
 fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) {
-    let local_seconds: u64 = timestamp();
+    let local_seconds: u64 = SystemClock::timestamp();
     LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
         // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
         let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
@@ -544,7 +544,7 @@ fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) {
 ///
 /// - `String` - The formatted log string with timestamps.
 #[inline(always)]
-fn common_log_str(input: &str) -> String {
+pub(crate) fn common_log_str(input: &str) -> String {
     let input_bytes: &[u8] = input.as_bytes();
     if input_bytes.is_empty() {
         return String::new();
@@ -572,38 +572,4 @@ fn common_log_str(input: &str) -> String {
         log_string.push(BR_CHAR);
     }
     log_string
-}
-
-/// Formats log data with timestamp for each line.
-///
-/// # Arguments
-///
-/// - `T` - The data to be logged, which will be converted to string slice.
-///
-/// # Returns
-///
-/// - `String` - The formatted log string with timestamps.
-#[inline(always)]
-pub fn common_log<T>(data: T) -> String
-where
-    T: AsRef<str>,
-{
-    common_log_str(data.as_ref())
-}
-
-/// Handles log data formatting by delegating to common_log.
-///
-/// # Arguments
-///
-/// - `T` - The data to be logged, which will be converted to string slice.
-///
-/// # Returns
-///
-/// - `String` - The formatted log string.
-#[inline(always)]
-pub fn log_handler<T>(log_data: T) -> String
-where
-    T: AsRef<str>,
-{
-    common_log(log_data)
 }

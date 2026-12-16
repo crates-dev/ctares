@@ -1,0 +1,246 @@
+use super::*;
+
+/// Zero-cost raw pointer casting and unaligned memory access methods for [`RawCast`].
+impl RawCast {
+    /// Reads a `Copy` target struct `U` from the memory representation of `&T`.
+    ///
+    /// Useful for FFI union/storage reinterpretation such as `sockaddr_storage` to
+    /// `sockaddr_in` or `sockaddr_in6`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&T` - Source struct reference whose leading bytes contain a valid `U`.
+    ///
+    /// # Returns
+    ///
+    /// - `U` - The copied target struct.
+    ///
+    /// # Safety
+    ///
+    /// - `size_of::<U>() <= size_of::<T>()` and the bytes of `value` must form a valid `U`.
+    #[inline(always)]
+    pub unsafe fn read_cast<T, U>(value: &T) -> U
+    where
+        U: Copy,
+    {
+        debug_assert!(mem::size_of::<U>() <= mem::size_of::<T>());
+        let ptr: *const U = (value as *const T).cast::<U>();
+        unsafe { ptr::read_unaligned(ptr) }
+    }
+
+    /// Casts a shared struct reference into a `*const c_void` for FFI calls.
+    ///
+    /// # Arguments
+    ///
+    /// - `&T` - The source struct reference.
+    ///
+    /// # Returns
+    ///
+    /// - `*const c_void` - The erased const FFI pointer.
+    #[inline(always)]
+    pub const fn as_c_void_ptr<T>(value: &T) -> *const c_void {
+        (value as *const T).cast::<c_void>()
+    }
+
+    /// Casts a mutable struct reference into a `*mut c_void` for FFI calls.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut T` - The source mutable struct reference.
+    ///
+    /// # Returns
+    ///
+    /// - `*mut c_void` - The erased mutable FFI pointer.
+    #[inline(always)]
+    pub const fn as_c_void_mut_ptr<T>(value: &mut T) -> *mut c_void {
+        (value as *mut T).cast::<c_void>()
+    }
+
+    /// Casts a shared reference `&T` into a typed raw const pointer `*const U`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&T` - The source reference.
+    ///
+    /// # Returns
+    ///
+    /// - `*const U` - The retyped raw const pointer.
+    #[inline(always)]
+    pub const fn cast_const_ptr<T, U>(value: &T) -> *const U {
+        (value as *const T).cast::<U>()
+    }
+
+    /// Casts a mutable reference `&mut T` into a typed raw mutable pointer `*mut U`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut T` - The source mutable reference.
+    ///
+    /// # Returns
+    ///
+    /// - `*mut U` - The retyped raw mutable pointer.
+    #[inline(always)]
+    pub const fn cast_mut_ptr<T, U>(value: &mut T) -> *mut U {
+        (value as *mut T).cast::<U>()
+    }
+
+    /// Reads an unaligned `Copy` value of type `T` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to the byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `T` - The value read without alignment requirements.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for reading `size_of::<T>()` bytes.
+    #[inline(always)]
+    pub unsafe fn read_unaligned_at<T>(base: *const u8, offset: usize) -> T
+    where
+        T: Copy,
+    {
+        unsafe { ptr::read_unaligned(base.add(offset).cast::<T>()) }
+    }
+
+    /// Writes an unaligned `Copy` value of type `T` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Base pointer to the writable byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    /// - `T` - The value to write.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for writing `size_of::<T>()` bytes.
+    #[inline(always)]
+    pub unsafe fn write_unaligned_at<T>(base: *mut u8, offset: usize, value: T)
+    where
+        T: Copy,
+    {
+        unsafe {
+            ptr::write_unaligned(base.add(offset).cast::<T>(), value);
+        }
+    }
+
+    /// Reads an unaligned little-endian `u32` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to the byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - The decoded little-endian integer.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for reading 4 bytes.
+    #[inline(always)]
+    pub unsafe fn read_le_u32_unaligned(base: *const u8, offset: usize) -> u32 {
+        u32::from_le(unsafe { Self::read_unaligned_at::<u32>(base, offset) })
+    }
+
+    /// Reads an unaligned little-endian `u64` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to the byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - The decoded little-endian integer.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for reading 8 bytes.
+    #[inline(always)]
+    pub unsafe fn read_le_u64_unaligned(base: *const u8, offset: usize) -> u64 {
+        u64::from_le(unsafe { Self::read_unaligned_at::<u64>(base, offset) })
+    }
+
+    /// Computes the byte offset between `base` and `target` within the same allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const T` - Base pointer at the start of the region.
+    /// - `*const T` - Target pointer at or after `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Byte difference `target - base`.
+    #[inline(always)]
+    pub fn ptr_byte_offset<T>(base: *const T, target: *const T) -> usize {
+        (target as usize).wrapping_sub(base as usize)
+    }
+
+    /// Views the leading `len` initialized elements of a `MaybeUninit<T>` slice as `&[T]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[MaybeUninit<T>]` - Slice whose first `len` elements are initialized.
+    /// - `usize` - Number of initialized leading elements.
+    ///
+    /// # Returns
+    ///
+    /// - `&[T]` - Shared view over the initialized prefix.
+    ///
+    /// # Safety
+    ///
+    /// - `len <= slice.len()` and every element in `slice[..len]` must be initialized.
+    #[inline(always)]
+    pub unsafe fn uninit_slice_assume_init<T>(slice: &[MaybeUninit<T>], len: usize) -> &[T] {
+        debug_assert!(len <= slice.len());
+        unsafe { slice::from_raw_parts(slice.as_ptr().cast::<T>(), len) }
+    }
+
+    /// Views the leading `len` initialized elements of a `MaybeUninit<T>` slice as `&mut [T]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [MaybeUninit<T>]` - Mutable slice whose first `len` elements are initialized.
+    /// - `usize` - Number of initialized leading elements.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut [T]` - Mutable view over the initialized prefix.
+    ///
+    /// # Safety
+    ///
+    /// - `len <= slice.len()` and every element in `slice[..len]` must be initialized.
+    #[inline(always)]
+    pub unsafe fn uninit_slice_assume_init_mut<T>(
+        slice: &mut [MaybeUninit<T>],
+        len: usize,
+    ) -> &mut [T] {
+        debug_assert!(len <= slice.len());
+        unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<T>(), len) }
+    }
+
+    /// Reinterprets a mutable initialized slice `&mut [T]` as `&mut [MaybeUninit<T>]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [T]` - Source mutable initialized slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut [MaybeUninit<T>]` - Mutable `MaybeUninit` view of identical length.
+    ///
+    /// # Safety
+    ///
+    /// - Callers must not write uninitialized bytes into the returned slice if the original
+    ///   slice will subsequently be read as initialized `T`.
+    #[inline(always)]
+    pub unsafe fn slice_as_uninit_mut<T>(slice: &mut [T]) -> &mut [MaybeUninit<T>] {
+        unsafe {
+            slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<MaybeUninit<T>>(), slice.len())
+        }
+    }
+}

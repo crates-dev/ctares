@@ -31,13 +31,13 @@ cargo add recoverable-spawn
 ## Usage
 
 ```rust
-use recoverable_spawn::{async_run_function, recoverable_spawn_catch, run_function};
+use recoverable_spawn::{AsyncRecoverableSpawn, RecoverableSpawn};
 
-let _ = run_function(|| {
+let _ = RecoverableSpawn::run_function(|| {
     let _ = 1 + 1;
 });
 
-let _ = recoverable_spawn_catch(
+let _ = RecoverableSpawn::recoverable_spawn_catch(
     || panic!("boom"),
     |err: &str| {
         assert!(err.contains("boom"));
@@ -45,7 +45,7 @@ let _ = recoverable_spawn_catch(
 );
 
 async fn run_async() {
-    let _ = async_run_function(|| async {
+    let _ = AsyncRecoverableSpawn::async_run_function(|| async {
         let _ = 2 + 2;
     })
     .await;

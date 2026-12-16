@@ -222,3 +222,7 @@ pub(crate) struct MergedFileAccum {
     /// Maximum entry execution count keyed by deduplicated function span.
     pub(crate) functions: HashMap<CoverageSpanKey, usize>,
 }
+
+/// Namespace for LLVM coverage execution and threshold evaluation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CoverageRunner;

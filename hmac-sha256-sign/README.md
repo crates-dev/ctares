@@ -31,11 +31,11 @@ cargo add hmac-sha256-sign
 ## Usage
 
 ```rust
-use hmac_sha256_sign::{HmacSha256Key, SignedTokenCodec, constant_time_eq};
+use hmac_sha256_sign::{HmacSha256Key, Sha256, SignedTokenCodec};
 
 let key = HmacSha256Key::new(b"secret-key");
 let tag = key.sign(b"payload");
-assert!(constant_time_eq(&tag, &key.sign(b"payload")));
+assert!(Sha256::constant_time_eq(&tag, &key.sign(b"payload")));
 
 let codec = SignedTokenCodec::new(b"secret-key");
 let token = codec.sign(b"user:42", 2_000_000_000);

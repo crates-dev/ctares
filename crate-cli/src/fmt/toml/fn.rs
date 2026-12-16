@@ -10,7 +10,7 @@ use super::*;
 ///
 /// - `bool` - Whether `b` is allowed in an unquoted TOML bare key.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn is_toml_bare_key_byte(b: u8) -> bool {
+pub(crate) fn is_toml_bare_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == TOML_BYTE_UNDER || b == TOML_BYTE_DASH
 }
 
@@ -21,7 +21,7 @@ fn is_toml_bare_key_byte(b: u8) -> bool {
 /// - `&[u8]` - Single TOML line bytes.
 /// - `&mut usize` - Current byte offset.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn skip_toml_spaces(line: &[u8], pos: &mut usize) {
+pub(crate) fn skip_toml_spaces(line: &[u8], pos: &mut usize) {
     let len: usize = line.len();
     let mut i: usize = *pos;
     while i < len && line[i] == TOML_BYTE_SPACE {
@@ -40,7 +40,7 @@ fn skip_toml_spaces(line: &[u8], pos: &mut usize) {
 ///
 /// - `bool` - `true` when the header can be emitted verbatim with Taplo parity.
 #[inline]
-fn is_simple_toml_table_header(line: &[u8]) -> bool {
+pub(crate) fn is_simple_toml_table_header(line: &[u8]) -> bool {
     let len: usize = line.len();
     let (inner_start, inner_end): (usize, usize) = if len >= 5 && line[1] == TOML_BYTE_LBRACKET {
         if line[len - 1] != TOML_BYTE_RBRACKET || line[len - 2] != TOML_BYTE_RBRACKET {
@@ -81,7 +81,7 @@ fn is_simple_toml_table_header(line: &[u8]) -> bool {
 ///
 /// - `bool` - `true` when a valid primitive was emitted, `false` to fall back to `tidy`.
 #[inline]
-fn write_toml_fast_primitive(
+pub(crate) fn write_toml_fast_primitive(
     line_str: &str,
     line: &[u8],
     pos: &mut usize,
@@ -196,7 +196,12 @@ fn write_toml_fast_primitive(
 ///
 /// - `bool` - `true` when a valid compact array was emitted, `false` to fall back to `tidy`.
 #[inline]
-fn write_toml_fast_array(line_str: &str, line: &[u8], pos: &mut usize, out: &mut String) -> bool {
+pub(crate) fn write_toml_fast_array(
+    line_str: &str,
+    line: &[u8],
+    pos: &mut usize,
+    out: &mut String,
+) -> bool {
     let len: usize = line.len();
     *pos += 1;
     skip_toml_spaces(line, pos);
@@ -250,7 +255,7 @@ fn write_toml_fast_array(line_str: &str, line: &[u8], pos: &mut usize, out: &mut
 ///
 /// - `bool` - `true` when formatted cleanly, `false` to fall back to `tidy`.
 #[inline]
-fn write_toml_fast_value(
+pub(crate) fn write_toml_fast_value(
     line_str: &str,
     line: &[u8],
     pos: &mut usize,
@@ -327,7 +332,7 @@ fn write_toml_fast_value(
 /// # Returns
 ///
 /// - `Option<String>` - Formatted TOML on fast-path hit, or `None` to fall back to `tidy::toml::format`.
-fn try_format_toml_fast(input: &str) -> Option<String> {
+pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
     let bytes: &[u8] = input.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -419,22 +424,4 @@ fn try_format_toml_fast(input: &str) -> Option<String> {
         out.push(TEXT_LF);
     }
     Some(out)
-}
-
-/// Formats TOML files matching VS Code `tamasfe.even-better-toml` (Taplo 0.7.0 defaults with 4-space indentation).
-///
-/// # Arguments
-///
-/// - `&str` - Raw TOML source text.
-///
-/// # Returns
-///
-/// - `String` - Formatted TOML text, or unchanged input if syntax errors occur.
-#[inline]
-pub fn format_toml(input: &str) -> String {
-    if let Some(fast) = try_format_toml_fast(input) {
-        return fast;
-    }
-    let opts: &'static Options = vscode_tidy_options_ref();
-    tidy::toml::format(input, &opts.toml).unwrap_or_else(|_: tidy::Error| input.to_string())
 }

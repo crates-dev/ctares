@@ -15,3 +15,7 @@ pub struct SyncReport {
     #[get(type(copy))]
     pub(crate) file_changed: bool,
 }
+
+/// Namespace for Cargo workspace dependency synchronization.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SyncRunner;

@@ -47,7 +47,7 @@ edition = "2024"
 "#;
     write(&manifest_path, content).await.unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.1.1");
     let updated_content: String = read_to_string(&manifest_path).await.unwrap();
@@ -68,7 +68,7 @@ edition = "2024"
 "#;
     write(&manifest_path, content).await.unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Minor).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Minor).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.2.0");
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
@@ -87,7 +87,7 @@ edition = "2024"
 "#;
     write(&manifest_path, content).await.unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Major).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Major).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "1.0.0");
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
@@ -106,7 +106,7 @@ edition = "2024"
 "#;
     write(&manifest_path, content).await.unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Alpha).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Alpha).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.1.0-alpha");
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
@@ -125,7 +125,7 @@ edition = "2024"
 "#;
     write(&manifest_path, content).await.unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Beta).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Beta).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.1.0-beta.1");
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
@@ -144,7 +144,7 @@ edition = "2024"
 "#;
     write(&manifest_path, content).await.unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Rc).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Rc).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.1.0-rc.1");
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
@@ -163,7 +163,7 @@ edition = "2024"
 "#;
     write(&manifest_path, content).await.unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Release).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Release).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "0.1.0");
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
@@ -181,7 +181,7 @@ edition = "2024"
 "#;
     write(&manifest_path, content).await.unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
     assert!(result.is_err());
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
@@ -226,7 +226,7 @@ opt-level = 3
 "#;
     write(&manifest_path, content).await.unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "21.5.3");
     let updated: String = read_to_string(&manifest_path).await.unwrap();
@@ -273,7 +273,7 @@ edition = "2024"
         .await
         .unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Minor).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Minor).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "2 workspace members");
     let root_updated: String = read_to_string(&manifest_path).await.unwrap();
@@ -342,7 +342,7 @@ members = ["crates/*"]
             .await
             .unwrap();
     }
-    let result: Result<String, Box<dyn error::Error>> = execute_bump(
+    let result: Result<String, Box<dyn error::Error>> = BumpRunner::execute_bump(
         tmp_dir.join("Cargo.toml").to_str().unwrap(),
         &BumpVersionType::Patch,
     )
@@ -383,7 +383,7 @@ edition.workspace = true
         .await
         .unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "21.7.1");
     let core_after: String = read_to_string(tmp_dir.join("core/Cargo.toml"))
@@ -418,7 +418,7 @@ edition = "2024"
     write(tmp_dir.join("b/Cargo.toml"), b_content)
         .await
         .unwrap();
-    let result: Result<String, Box<dyn error::Error>> = execute_bump(
+    let result: Result<String, Box<dyn error::Error>> = BumpRunner::execute_bump(
         tmp_dir.join("Cargo.toml").to_str().unwrap(),
         &BumpVersionType::Patch,
     )
@@ -442,7 +442,7 @@ async fn test_execute_bump_empty_workspace_without_package_errors() {
         .await
         .unwrap();
     let result: Result<String, Box<dyn error::Error>> =
-        execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
+        BumpRunner::execute_bump(manifest_path.to_str().unwrap(), &BumpVersionType::Patch).await;
     assert!(result.is_err());
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
@@ -464,7 +464,7 @@ async fn test_execute_bump_virtual_workspace_prerelease_members() {
     )
     .await
     .unwrap();
-    let result: Result<String, Box<dyn error::Error>> = execute_bump(
+    let result: Result<String, Box<dyn error::Error>> = BumpRunner::execute_bump(
         tmp_dir.join("Cargo.toml").to_str().unwrap(),
         &BumpVersionType::Alpha,
     )
@@ -484,7 +484,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
     let bad_toml: PathBuf = tmp_dir.join("bad.toml");
     write(&bad_toml, "[package\nname =").await.unwrap();
     assert!(
-        execute_bump(bad_toml.to_str().unwrap(), &BumpVersionType::Patch)
+        BumpRunner::execute_bump(bad_toml.to_str().unwrap(), &BumpVersionType::Patch)
             .await
             .is_err()
     );
@@ -493,7 +493,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
         .await
         .unwrap();
     assert!(
-        execute_bump(non_str_ver.to_str().unwrap(), &BumpVersionType::Patch)
+        BumpRunner::execute_bump(non_str_ver.to_str().unwrap(), &BumpVersionType::Patch)
             .await
             .is_err()
     );
@@ -505,7 +505,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
     .await
     .unwrap();
     assert!(
-        execute_bump(four_part_ver.to_str().unwrap(), &BumpVersionType::Patch)
+        BumpRunner::execute_bump(four_part_ver.to_str().unwrap(), &BumpVersionType::Patch)
             .await
             .is_err()
     );
@@ -517,7 +517,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
     .await
     .unwrap();
     assert_eq!(
-        execute_bump(pre_only.to_str().unwrap(), &BumpVersionType::Alpha)
+        BumpRunner::execute_bump(pre_only.to_str().unwrap(), &BumpVersionType::Alpha)
             .await
             .unwrap(),
         "0.1.0-alpha.1"
@@ -531,7 +531,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
     .await
     .unwrap();
     assert!(
-        execute_bump(
+        BumpRunner::execute_bump(
             ws_missing.join("Cargo.toml").to_str().unwrap(),
             &BumpVersionType::Patch
         )
@@ -550,7 +550,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
         .await
         .unwrap();
     assert!(
-        execute_bump(
+        BumpRunner::execute_bump(
             ws_bad_member.join("Cargo.toml").to_str().unwrap(),
             &BumpVersionType::Patch
         )
@@ -564,7 +564,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
     .await
     .unwrap();
     assert!(
-        execute_bump(
+        BumpRunner::execute_bump(
             ws_bad_member.join("Cargo.toml").to_str().unwrap(),
             &BumpVersionType::Patch
         )
@@ -578,7 +578,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
     .await
     .unwrap();
     assert!(
-        execute_bump(
+        BumpRunner::execute_bump(
             ws_bad_member.join("Cargo.toml").to_str().unwrap(),
             &BumpVersionType::Patch
         )
@@ -592,7 +592,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
     .await
     .unwrap();
     assert_eq!(
-        execute_bump(
+        BumpRunner::execute_bump(
             ws_bad_member.join("Cargo.toml").to_str().unwrap(),
             &BumpVersionType::Patch
         )
@@ -625,7 +625,7 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
     )
     .await
     .unwrap();
-    let res: String = execute_bump(
+    let res: String = BumpRunner::execute_bump(
         ws_realign.join("Cargo.toml").to_str().unwrap(),
         &BumpVersionType::Patch,
     )

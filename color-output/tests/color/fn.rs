@@ -30,7 +30,7 @@ fn test_bg_color_get_str() {
 
 #[test]
 fn test_output_struct_function() {
-    output(
+    ColorOutput::output(
         ColorOutputBuilder::new()
             .text("test_output_struct")
             .color(ColorType::Use(Color::Default))
@@ -60,7 +60,7 @@ fn test_output_struct_output_method() {
 
 #[test]
 fn test_output_builder_new_from() {
-    output(
+    ColorOutput::output(
         ColorOutputBuilder::new()
             .text("test_output_builder")
             .color(ColorType::Color256(0xffffff))
@@ -69,7 +69,7 @@ fn test_output_builder_new_from() {
             .endl(true)
             .build(),
     );
-    output(
+    ColorOutput::output(
         ColorOutputBuilder::new_from(ColorOutput::default())
             .text("test_output_builder")
             .color(ColorType::Color256(0xffffff))
@@ -181,13 +181,13 @@ fn test_luminance_lut_and_formatting_regressions() {
         let actual: f64 = ColorContrast::calculate_luminance(val, val, val);
         assert!((actual - expected).abs() < 1e-12);
     }
-    assert_eq!(color256_fg_color(0x000000), "38;5;16");
-    assert_eq!(color256_bg_color(0xFFFFFF), "48;5;231");
-    assert_eq!(color256_fg_color(0x808080), "38;5;243");
-    assert_eq!(color256_fg_color(0x01000000), "");
-    assert_eq!(color256_bg_color(0x01000000), "");
-    assert_eq!(rgb_fg_color(1, 20, 255), "38;2;1;20;255");
-    assert_eq!(rgb_bg_color(0, 128, 255), "48;2;0;128;255");
+    assert_eq!(Color::color256_fg_color(0x000000), "38;5;16");
+    assert_eq!(Color::color256_bg_color(0xFFFFFF), "48;5;231");
+    assert_eq!(Color::color256_fg_color(0x808080), "38;5;243");
+    assert_eq!(Color::color256_fg_color(0x01000000), "");
+    assert_eq!(Color::color256_bg_color(0x01000000), "");
+    assert_eq!(Color::rgb_fg_color(1, 20, 255), "38;2;1;20;255");
+    assert_eq!(Color::rgb_bg_color(0, 128, 255), "48;2;0;128;255");
     assert_eq!(format!("{}", ColorType::Rgb(12, 34, 56)), "38;2;12;34;56");
     assert_eq!(format!("{}", ColorType::Color256(0x000000)), "38;5;16");
     assert_eq!(format!("{}", ColorType::Color256(0x01000000)), "");
@@ -240,12 +240,15 @@ fn test_color_all_variants_and_contrast_paths() {
         assert!(ColorContrast::calculate_luminance(rgb_tuple.0, rgb_tuple.1, rgb_tuple.2) >= 0.0);
     }
     let c256: ColorType = ColorType::Color256(0x112233);
-    assert_eq!(c256.get_str(DisplayType::Text), color256_fg_color(0x112233));
+    assert_eq!(
+        c256.get_str(DisplayType::Text),
+        Color::color256_fg_color(0x112233)
+    );
     assert_eq!(
         c256.get_str(DisplayType::Background),
-        color256_bg_color(0x112233)
+        Color::color256_bg_color(0x112233)
     );
-    let c256_eq_rg: String = color256_fg_color(0x222244);
+    let c256_eq_rg: String = Color::color256_fg_color(0x222244);
     assert!(c256_eq_rg.starts_with("38;5;"));
     let rgb_ty: ColorType = ColorType::Rgb(12, 34, 56);
     assert_eq!(rgb_ty.get_str(DisplayType::Text), "38;2;12;34;56");
@@ -282,7 +285,7 @@ fn test_color_all_variants_and_contrast_paths() {
         .endl(true);
     builder.output();
     let long_text: String = "a".repeat(9000);
-    output(
+    ColorOutput::output(
         ColorOutputBuilder::new()
             .text(&long_text)
             .color(ColorType::Use(Color::Green))

@@ -26,7 +26,7 @@ impl ArcRwLockUdpSocket {
     /// - `ArcRwLockUdpSocket` - New wrapper instance.
     pub fn from_socket(socket: UdpSocket) -> Self {
         Self {
-            socket: arc_rwlock(socket),
+            socket: LockUtils::arc_rwlock(socket),
         }
     }
 

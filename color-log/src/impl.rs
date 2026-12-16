@@ -347,4 +347,38 @@ impl FileLogger {
     {
         self.write_async(data, func, self.get_error_dir()).await
     }
+
+    /// Formats log data with timestamp for each line.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - The data to be logged, which will be converted to string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - The formatted log string with timestamps.
+    #[inline(always)]
+    pub fn common_log<T>(data: T) -> String
+    where
+        T: AsRef<str>,
+    {
+        common_log_str(data.as_ref())
+    }
+
+    /// Handles log data formatting by delegating to `FileLogger::common_log`.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - The data to be logged, which will be converted to string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - The formatted log string.
+    #[inline(always)]
+    pub fn log_handler<T>(log_data: T) -> String
+    where
+        T: AsRef<str>,
+    {
+        Self::common_log(log_data)
+    }
 }
