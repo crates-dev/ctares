@@ -9,3 +9,4 @@ description = "A Rust library for comparing semantic versioning strings and chec
 keywords = ["version", "comparison", "semver", "rust"]
 repository.workspace = true
 categories = ["algorithms", "development-tools", "rust-patterns"]
+exclude.workspace = true
