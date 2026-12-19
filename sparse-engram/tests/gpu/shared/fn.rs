@@ -22,9 +22,9 @@ fn shared_singleton_is_stable_and_matches_cpu_parity() {
     let router: TextSparseRouter = eager_text_router();
     let queries: [&str; 3] = ["rust sparse engram", "vulkan metal gpu", "深色主题"];
     let (expected_rows, _): (Vec<Vec<SparseSearchHit>>, ComputeBackend) =
-        router.query_batch(&queries, 2, 2);
+        router.query_batch_with_accelerator(&queries, 2, 2, None);
     let (shared_rows, shared_backend): (Vec<Vec<SparseSearchHit>>, ComputeBackend) =
-        WgpuSdrAccelerator::query_text_batch_shared(&router, &queries, 2, 2);
+        router.query_batch(&queries, 2, 2);
     assert_eq!(shared_rows, expected_rows);
     assert!(matches!(
         shared_backend,
@@ -33,21 +33,21 @@ fn shared_singleton_is_stable_and_matches_cpu_parity() {
 }
 
 #[test]
-fn query_text_batch_runs_on_gpu_and_falls_back_when_disabled() {
+fn router_query_batch_runs_on_gpu_and_falls_back_when_disabled() {
     let router: TextSparseRouter = eager_text_router();
     let queries: [&str; 2] = ["rust sparse engram", "vulkan metal gpu"];
     let (expected_rows, _): (Vec<Vec<SparseSearchHit>>, ComputeBackend) =
-        router.query_batch(&queries, 2, 2);
+        router.query_batch_with_accelerator(&queries, 2, 2, None);
     let mut cfg: WgpuAcceleratorConfig = WgpuAcceleratorConfig::new();
     let _: &mut WgpuAcceleratorConfig = cfg.set_allow_fallback_adapter(true);
     let acc: WgpuSdrAccelerator = WgpuSdrAccelerator::with_config(cfg);
     let (gpu_rows, gpu_backend): (Vec<Vec<SparseSearchHit>>, ComputeBackend) =
-        acc.query_text_batch(&router, &queries, 2, 2);
+        router.query_batch_with_accelerator(&queries, 2, 2, Some(&acc));
     assert_eq!(gpu_backend, ComputeBackend::Gpu);
     assert_eq!(gpu_rows, expected_rows);
     let disabled: WgpuSdrAccelerator = WgpuSdrAccelerator::disabled();
     let (fallback_rows, fallback_backend): (Vec<Vec<SparseSearchHit>>, ComputeBackend) =
-        disabled.query_text_batch(&router, &queries, 2, 2);
+        router.query_batch_with_accelerator(&queries, 2, 2, Some(&disabled));
     assert_ne!(fallback_backend, ComputeBackend::Gpu);
     assert_eq!(fallback_rows, expected_rows);
 }

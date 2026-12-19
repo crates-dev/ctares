@@ -95,7 +95,7 @@ impl GpuDeviceInfo {
     }
 }
 
-/// Scratch buffer allocation and transactional lazy growth helpers for [`GpuScratch`].
+/// Scratch buffer allocation, transactional lazy growth, and bind-group caching for [`GpuScratch`].
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 /// Inherent implementation of [`GpuScratch`].
 impl GpuScratch {
@@ -151,10 +151,11 @@ impl GpuScratch {
             hits_buffer,
             hits_staging,
             hits_capacity_records: INITIAL_HITS_CAPACITY,
+            cached_bind_group: None,
         }
     }
 
-    /// Transactionally ensures `query_bits_buffer` has at least `required_bytes`, preserving prior buffers on error.
+    /// Transactionally ensures `query_bits_buffer` has at least `required_bytes`, invalidating cached bind groups on growth.
     ///
     /// # Arguments
     ///
@@ -176,11 +177,12 @@ impl GpuScratch {
             })?;
             *self.get_mut_query_bits_buffer() = next_buffer;
             *self.get_mut_query_bits_capacity_bytes() = target;
+            *self.get_mut_cached_bind_group() = None;
         }
         Some(())
     }
 
-    /// Transactionally ensures `query_offsets_buffer` has at least `required_bytes`, preserving prior buffers on error.
+    /// Transactionally ensures `query_offsets_buffer` has at least `required_bytes`, invalidating cached bind groups on growth.
     ///
     /// # Arguments
     ///
@@ -206,11 +208,12 @@ impl GpuScratch {
             })?;
             *self.get_mut_query_offsets_buffer() = next_buffer;
             *self.get_mut_query_offsets_capacity_bytes() = target;
+            *self.get_mut_cached_bind_group() = None;
         }
         Some(())
     }
 
-    /// Transactionally ensures `hits_buffer` and `hits_staging` hold `required_records`, preserving prior buffers on error.
+    /// Transactionally ensures `hits_buffer` and `hits_staging` hold `required_records`, invalidating cached bind groups on growth.
     ///
     /// # Arguments
     ///
@@ -234,8 +237,83 @@ impl GpuScratch {
             *self.get_mut_hits_buffer() = next_hits;
             *self.get_mut_hits_staging() = next_staging;
             *self.get_mut_hits_capacity_records() = target_records;
+            *self.get_mut_cached_bind_group() = None;
         }
         Some(())
+    }
+
+    /// Returns a cached compute [`BindGroup`] for `(instance_id, revision)` or creates and caches one on miss.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Device` - Logical `wgpu` device.
+    /// - `&BindGroupLayout` - Compute bind-group layout for group `0`.
+    /// - `&Buffer` - Resident bit-plane storage buffer.
+    /// - `u64` - Source index unique instance identifier.
+    /// - `u64` - Source index mutation revision.
+    ///
+    /// # Returns
+    ///
+    /// - `&BindGroup` - Borrowed compute bind group bound to all six shader slots.
+    pub(crate) fn get_or_create_bind_group(
+        &mut self,
+        device: &Device,
+        layout: &BindGroupLayout,
+        bit_planes_buffer: &Buffer,
+        instance_id: u64,
+        revision: u64,
+    ) -> &BindGroup {
+        let Self {
+            params_buffer,
+            hit_count_buffer,
+            query_bits_buffer,
+            query_offsets_buffer,
+            hits_buffer,
+            cached_bind_group,
+            ..
+        }: &mut Self = self;
+        let cache_hit: bool = matches!(
+            cached_bind_group.as_ref(),
+            Some((id, rev, _)) if (*id == instance_id) & (*rev == revision)
+        );
+        if !cache_hit {
+            *cached_bind_group = None;
+        }
+        let (_, _, bind_group): &mut (u64, u64, BindGroup) =
+            cached_bind_group.get_or_insert_with(|| {
+                let group: BindGroup = device.create_bind_group(&BindGroupDescriptor {
+                    label: Some(LABEL_BIND_GROUP),
+                    layout,
+                    entries: &[
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: params_buffer.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: bit_planes_buffer.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: query_bits_buffer.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: query_offsets_buffer.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 4,
+                            resource: hit_count_buffer.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 5,
+                            resource: hits_buffer.as_entire_binding(),
+                        },
+                    ],
+                });
+                (instance_id, revision, group)
+            });
+        bind_group
     }
 
     /// Creates a `STORAGE | COPY_DST` buffer of `byte_len` bytes with the given debug `label`.
@@ -393,9 +471,9 @@ impl GpuContext {
         let val_scope: ErrorScopeGuard = device.push_error_scope(ErrorFilter::Validation);
         let int_scope: ErrorScopeGuard = device.push_error_scope(ErrorFilter::Internal);
         let outcome: Option<T> = work();
-        let int_err: Option<Error> = block_on(int_scope.pop());
-        let val_err: Option<Error> = block_on(val_scope.pop());
-        let oom_err: Option<Error> = block_on(oom_scope.pop());
+        let int_err: Option<wgpu::Error> = block_on(int_scope.pop());
+        let val_err: Option<wgpu::Error> = block_on(val_scope.pop());
+        let oom_err: Option<wgpu::Error> = block_on(oom_scope.pop());
         let no_error: bool = int_err.is_none() & val_err.is_none() & oom_err.is_none();
         no_error.then_some(())?;
         outcome
@@ -449,7 +527,7 @@ impl GpuContext {
         device.set_device_lost_callback(move |_reason: DeviceLostReason, _message: String| {
             lost_for_callback.store(true, Ordering::Release);
         });
-        device.on_uncaptured_error(Arc::new(|_err: Error| {}));
+        device.on_uncaptured_error(Arc::new(|_err: wgpu::Error| {}));
         Some((device, queue, device_lost))
     }
 
@@ -514,7 +592,7 @@ impl Default for WgpuSdrAccelerator {
     }
 }
 
-/// Portable constructors, process-wide lazy singleton, and high-level text batch helpers for [`WgpuSdrAccelerator`].
+/// Portable constructors and process-wide lazy singleton for [`WgpuSdrAccelerator`].
 impl WgpuSdrAccelerator {
     /// Creates a new [`WgpuSdrAccelerator`] with default configuration and zero eager GPU initialization.
     ///
@@ -546,51 +624,6 @@ impl WgpuSdrAccelerator {
     #[must_use]
     pub fn shared() -> &'static Self {
         SHARED_ACCELERATOR.get_or_init(Self::new)
-    }
-
-    /// Evaluates a batch of text queries against `router`, accelerating with this GPU instance when eligible.
-    ///
-    /// # Arguments
-    ///
-    /// - `&TextSparseRouter` - Target sparse text router to search.
-    /// - `&[&str]` - Ordered slice of query strings.
-    /// - `u16` - Inclusive minimum active-bit overlap required (`0` is clamped to `1`).
-    /// - `usize` - Maximum number of top-ranked hits per query.
-    ///
-    /// # Returns
-    ///
-    /// - `(Vec<Vec<SparseSearchHit>>, ComputeBackend)` - Per-query hit lists and the executed backend.
-    #[must_use]
-    pub fn query_text_batch(
-        &self,
-        router: &TextSparseRouter,
-        queries: &[&str],
-        min_overlap: u16,
-        top_k: usize,
-    ) -> (Vec<Vec<SparseSearchHit>>, ComputeBackend) {
-        router.query_batch_with_accelerator(queries, min_overlap, top_k, Some(self))
-    }
-
-    /// Evaluates a batch of text queries against `router` using the process-wide shared [`WgpuSdrAccelerator`].
-    ///
-    /// # Arguments
-    ///
-    /// - `&TextSparseRouter` - Target sparse text router to search.
-    /// - `&[&str]` - Ordered slice of query strings.
-    /// - `u16` - Inclusive minimum active-bit overlap required (`0` is clamped to `1`).
-    /// - `usize` - Maximum number of top-ranked hits per query.
-    ///
-    /// # Returns
-    ///
-    /// - `(Vec<Vec<SparseSearchHit>>, ComputeBackend)` - Per-query hit lists and the executed backend.
-    #[must_use]
-    pub fn query_text_batch_shared(
-        router: &TextSparseRouter,
-        queries: &[&str],
-        min_overlap: u16,
-        top_k: usize,
-    ) -> (Vec<Vec<SparseSearchHit>>, ComputeBackend) {
-        Self::shared().query_text_batch(router, queries, min_overlap, top_k)
     }
 }
 
@@ -744,7 +777,7 @@ impl WgpuSdrAccelerator {
             .filter(|ctx: &&GpuContext| !ctx.is_lost())
     }
 
-    /// Returns a GPU-resident bit-plane snapshot matching `index`, uploading once when absent, stale, or aliased.
+    /// Returns a GPU-resident bit-plane snapshot matching `index`'s unique `(instance_id, revision)` in `O(1)`.
     ///
     /// # Arguments
     ///
@@ -759,23 +792,15 @@ impl WgpuSdrAccelerator {
         ctx: &GpuContext,
         index: &InvertedBitIndex,
     ) -> Option<Arc<ResidentBitPlanes>> {
-        let index_ptr: usize = from_ref(index) as usize;
+        let instance_id: u64 = index.get_instance_id();
         let revision: u64 = index.get_revision();
-        let width: u16 = index.get_width();
-        let item_count: usize = index.get_item_count();
-        let estimated_ram_bytes: usize = index.estimated_ram_bytes();
         let cached: Option<Arc<ResidentBitPlanes>> = self.get_resident().read().ok().and_then(
             |guard: RwLockReadGuard<'_, Option<Arc<ResidentBitPlanes>>>| {
                 guard.as_ref().map(Arc::clone)
             },
         );
         if let Some(existing) = cached
-            && existing.get_index_ptr() == index_ptr
-            && existing.get_revision() == revision
-            && existing.get_width() == width
-            && existing.get_item_count() == item_count
-            && existing.get_estimated_ram_bytes() == estimated_ram_bytes
-            && Self::verify_cache_probes(index, existing.get_probes())
+            && ((existing.get_instance_id() == instance_id) & (existing.get_revision() == revision))
         {
             return Some(existing);
         }
@@ -786,7 +811,6 @@ impl WgpuSdrAccelerator {
         if byte_len > max_allowed {
             return None;
         }
-        let probes: Vec<CacheProbe> = Self::build_cache_probes(index, &matrix)?;
         let buffer: Option<Buffer> = if byte_len == 0 {
             None
         } else {
@@ -796,15 +820,12 @@ impl WgpuSdrAccelerator {
         };
         ctx.check_healthy()?;
         let next: Arc<ResidentBitPlanes> = Arc::new(ResidentBitPlanes {
-            index_ptr,
+            instance_id,
             revision,
-            width,
-            item_count,
-            estimated_ram_bytes,
+            width: index.get_width(),
             item_capacity: matrix.get_item_capacity(),
             words_per_plane: matrix.get_words_per_plane(),
             byte_len,
-            probes,
             buffer,
         });
         let mut guard: RwLockWriteGuard<'_, Option<Arc<ResidentBitPlanes>>> =
@@ -813,7 +834,7 @@ impl WgpuSdrAccelerator {
         Some(next)
     }
 
-    /// Allocates and populates a read-only GPU storage buffer for `words` inside guarded `wgpu` error scopes.
+    /// Allocates and populates a read-only GPU storage buffer for `words` in a single mapped write pass.
     ///
     /// # Arguments
     ///
@@ -844,7 +865,7 @@ impl WgpuSdrAccelerator {
                         .iter_mut()
                         .zip(word_chunk.iter())
                     {
-                        dst.copy_from_slice(&word.to_le_bytes());
+                        *dst = word.to_le_bytes();
                     }
                     mapped
                         .slice(byte_offset..byte_offset + chunk_bytes)
@@ -857,251 +878,34 @@ impl WgpuSdrAccelerator {
         })
     }
 
-    /// Builds deterministic content probes from `matrix` and `index` to detect cross-index and ABA aliasing.
+    /// Computes the effective bit-plane byte cap as the minimum of configured cap and device storage limits.
     ///
     /// # Arguments
     ///
-    /// - `&InvertedBitIndex` - Source inverted index being cached.
-    /// - `&BitPlaneMatrix` - Transposed bit-plane matrix built from `index`.
+    /// - `&GpuContext` - Active GPU context with negotiated hardware limits.
     ///
     /// # Returns
     ///
-    /// - `Option<Vec<CacheProbe>>` - Compact list of probe queries and expected hit digests.
-    fn build_cache_probes(
-        index: &InvertedBitIndex,
-        matrix: &BitPlaneMatrix,
-    ) -> Option<Vec<CacheProbe>> {
-        if matrix.is_empty() {
-            return Some(Vec::new());
-        }
-        let width: u16 = matrix.get_width();
-        let sample_docs: Vec<usize> = Self::sample_doc_ids(matrix);
-        let mut probes: Vec<CacheProbe> = Vec::with_capacity(sample_docs.len() + 1);
-        for doc_id in sample_docs {
-            let bits: Vec<u16> = Self::sample_doc_bits(matrix, doc_id);
-            let query: Sdr = Sdr::from_bits(width, bits).ok()?;
-            let min_overlap: u32 = query.len() as u32;
-            let hits: Vec<BitOverlap> = index.query_overlaps_min(&query, min_overlap);
-            let digest: u64 = Self::hash_overlaps(&hits);
-            probes.push(CacheProbe {
-                query,
-                min_overlap,
-                digest,
-            });
-        }
-        let empty_bits: Vec<u16> = Self::sample_empty_bits(matrix);
-        if !empty_bits.is_empty() {
-            let query: Sdr = Sdr::from_bits(width, empty_bits).ok()?;
-            let hits: Vec<BitOverlap> = index.query_overlaps_min(&query, 1);
-            let digest: u64 = Self::hash_overlaps(&hits);
-            probes.push(CacheProbe {
-                query,
-                min_overlap: 1,
-                digest,
-            });
-        }
-        Some(probes)
-    }
-
-    /// Verifies that every cached content probe still produces its exact upload-time hit digest on `index`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&InvertedBitIndex` - Candidate inverted index to validate against cached probes.
-    /// - `&[CacheProbe]` - Probes recorded when the resident bit-plane buffer was uploaded.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` iff every probe matches identically.
-    fn verify_cache_probes(index: &InvertedBitIndex, probes: &[CacheProbe]) -> bool {
-        for probe in probes {
-            let hits: Vec<BitOverlap> =
-                index.query_overlaps_min(probe.get_query(), probe.get_min_overlap());
-            if Self::hash_overlaps(&hits) != probe.get_digest() {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Selects up to three distinct non-empty document identifiers (first, middle, last) from `matrix`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&BitPlaneMatrix` - Source non-empty transposed bit-plane matrix.
-    ///
-    /// # Returns
-    ///
-    /// - `Vec<usize>` - Deduplicated sample document identifiers present in `matrix`.
-    fn sample_doc_ids(matrix: &BitPlaneMatrix) -> Vec<usize> {
-        let item_capacity: usize = matrix.get_item_capacity();
-        let wpp: usize = matrix.get_words_per_plane();
-        let words: &[u32] = matrix.get_words().as_slice();
-        let width: usize = usize::from(matrix.get_width());
-        let mut occupied: Vec<u32> = vec![0; wpp];
-        for bit_idx in 0..width {
-            let row: &[u32] = &words[bit_idx * wpp..(bit_idx + 1) * wpp];
-            for (dst, &src) in occupied.iter_mut().zip(row.iter()) {
-                *dst |= src;
-            }
-        }
-        let last_doc: usize = item_capacity.saturating_sub(1);
-        let mut docs: Vec<usize> = [0_usize, item_capacity / 2, last_doc]
-            .into_iter()
-            .filter_map(|start: usize| Self::find_doc_from(&occupied, start))
-            .collect();
-        docs.sort_unstable();
-        docs.dedup();
-        docs
-    }
-
-    /// Finds the lowest occupied document identifier at or above `start_doc` in `occupied`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u32]` - Bitwise OR of all bit-plane rows (`words_per_plane` words).
-    /// - `usize` - Inclusive starting document identifier.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<usize>` - First occupied document identifier `>= start_doc`, if any.
-    fn find_doc_from(occupied: &[u32], start_doc: usize) -> Option<usize> {
-        let start_word: usize = start_doc / WORD_BITS;
-        let start_lane: u32 = (start_doc % WORD_BITS) as u32;
-        occupied.iter().enumerate().skip(start_word).find_map(
-            |(word_idx, &word_val): (usize, &u32)| {
-                let shift: u32 = if word_idx == start_word {
-                    start_lane
-                } else {
-                    0
-                };
-                let masked: u32 = word_val & (!0_u32 << shift);
-                (masked != 0).then(|| word_idx * WORD_BITS + masked.trailing_zeros() as usize)
-            },
-        )
-    }
-
-    /// Extracts up to `PROBE_BITS_PER_DOC` spread active bit indices for `doc_id` from `matrix`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&BitPlaneMatrix` - Source transposed bit-plane matrix.
-    /// - `usize` - Document identifier whose active bit indices are sampled.
-    ///
-    /// # Returns
-    ///
-    /// - `Vec<u16>` - Sorted unique active bit indices for `doc_id`.
-    fn sample_doc_bits(matrix: &BitPlaneMatrix, doc_id: usize) -> Vec<u16> {
-        let wpp: usize = matrix.get_words_per_plane();
-        let word_idx: usize = doc_id / WORD_BITS;
-        let bit_mask: u32 = 1_u32 << ((doc_id % WORD_BITS) as u32);
-        let width: usize = usize::from(matrix.get_width());
-        let words: &[u32] = matrix.get_words().as_slice();
-        let mut all_bits: Vec<u16> = Vec::new();
-        for bit_idx in 0..width {
-            if (words[bit_idx * wpp + word_idx] & bit_mask) != 0 {
-                all_bits.push(bit_idx as u16);
-            }
-        }
-        if all_bits.len() <= PROBE_BITS_PER_DOC {
-            return all_bits;
-        }
-        let mut sampled: Vec<u16> = Vec::with_capacity(PROBE_BITS_PER_DOC);
-        let last: usize = all_bits.len() - 1;
-        for slot in 0..PROBE_BITS_PER_DOC {
-            let idx: usize = slot * last / (PROBE_BITS_PER_DOC - 1);
-            sampled.push(all_bits[idx]);
-        }
-        sampled
-    }
-
-    /// Selects up to `PROBE_EMPTY_BITS_MAX` bit indices whose entire bit-plane row is zero in `matrix`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&BitPlaneMatrix` - Source transposed bit-plane matrix.
-    ///
-    /// # Returns
-    ///
-    /// - `Vec<u16>` - Sorted unique empty bit indices, if any exist.
-    fn sample_empty_bits(matrix: &BitPlaneMatrix) -> Vec<u16> {
-        let wpp: usize = matrix.get_words_per_plane();
-        let width: usize = usize::from(matrix.get_width());
-        let words: &[u32] = matrix.get_words().as_slice();
-        let mut empty_bits: Vec<u16> = Vec::with_capacity(PROBE_EMPTY_BITS_MAX);
-        for bit_idx in 0..width {
-            let row: &[u32] = &words[bit_idx * wpp..(bit_idx + 1) * wpp];
-            if row.iter().all(|word: &u32| *word == 0) {
-                empty_bits.push(bit_idx as u16);
-                if empty_bits.len() == PROBE_EMPTY_BITS_MAX {
-                    break;
-                }
-            }
-        }
-        empty_bits
-    }
-
-    /// Computes a deterministic 64-bit FNV-1a digest over a sorted overlap hit slice.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[BitOverlap]` - Deterministically ordered overlap hits returned by `query_overlaps_min`.
-    ///
-    /// # Returns
-    ///
-    /// - `u64` - 64-bit FNV-1a hash digest.
-    fn hash_overlaps(hits: &[BitOverlap]) -> u64 {
-        let mut hash: u64 = FNV1A_OFFSET_BASIS;
-        for byte in (hits.len() as u64).to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV1A_PRIME);
-        }
-        for hit in hits {
-            for byte in hit.get_id().to_le_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(FNV1A_PRIME);
-            }
-            for byte in hit.get_overlap().to_le_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(FNV1A_PRIME);
-            }
-        }
-        hash
-    }
-
-    /// Computes the effective bit-plane storage buffer byte ceiling across config and device limits.
-    ///
-    /// # Arguments
-    ///
-    /// - `&GpuContext` - Initialized GPU compute context.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Maximum allowed storage buffer size in bytes.
+    /// - `usize` - Maximum permitted bit-plane storage buffer size in bytes.
     fn effective_max_bit_plane_bytes(&self, ctx: &GpuContext) -> usize {
-        let info: &GpuDeviceInfo = ctx.get_info();
-        let binding_limit: usize = info
-            .get_max_storage_buffer_binding_size()
-            .min(usize::MAX as u64) as usize;
-        let buffer_limit: usize = info.get_max_buffer_size().min(usize::MAX as u64) as usize;
-        self.get_config()
-            .get_max_bit_plane_bytes()
-            .min(binding_limit)
-            .min(buffer_limit)
+        let binding_limit: u64 = ctx.get_info().get_max_storage_buffer_binding_size();
+        let buffer_limit: u64 = ctx.get_info().get_max_buffer_size();
+        let device_cap: usize = binding_limit.min(buffer_limit).min(usize::MAX as u64) as usize;
+        self.get_config().get_max_bit_plane_bytes().min(device_cap)
     }
 
-    /// Executes the WGSL bit-plane overlap kernel on `resident` for `queries` and decodes exact sorted hit rows.
+    /// Dispatches the workgroup-compacted bit-plane overlap kernel and reads back exact hits via hybrid bounded staging copy.
     ///
     /// # Arguments
     ///
     /// - `&GpuContext` - Initialized GPU compute context.
-    /// - `&ResidentBitPlanes` - Synchronized GPU-resident bit-plane matrix.
-    /// - `&[&Sdr]` - Batch of query SDRs.
+    /// - `&ResidentBitPlanes` - Synchronized resident bit-plane matrix.
+    /// - `&[&Sdr]` - Non-empty slice of query SDRs.
     /// - `usize` - Normalized inclusive minimum overlap threshold (`>= 1`).
     ///
     /// # Returns
     ///
-    /// - `Option<Vec<Vec<BitOverlap>>>` - Sorted per-query hits, or `None` on overflow, limit violation, or GPU error.
+    /// - `Option<Vec<Vec<BitOverlap>>>` - Canonically sorted hits per query, or `None` on overflow/limit/GPU error.
     fn dispatch_batch(
         &self,
         ctx: &GpuContext,
@@ -1154,59 +958,39 @@ impl WgpuSdrAccelerator {
             min_ov_u32,
             max_hits_u32,
         );
+        let copy_hits_inline: bool = hits_copy_bytes <= INLINE_STAGING_COPY_BYTES;
         let mut scratch: MutexGuard<'_, GpuScratch> = ctx.get_scratch().lock().ok()?;
         let device: &Device = ctx.get_device();
         let queue: &Queue = ctx.get_queue();
         scratch.ensure_query_bits(device, query_bits_len)?;
         scratch.ensure_query_offsets(device, query_offsets_len)?;
         scratch.ensure_hits(device, hits_alloc_records, hits_copy_bytes)?;
+        let res_instance_id: u64 = resident.get_instance_id();
+        let res_revision: u64 = resident.get_revision();
         GpuContext::run_guarded(device, || {
             queue.write_buffer(scratch.get_params_buffer(), 0, &params_bytes);
             queue.write_buffer(scratch.get_hit_count_buffer(), 0, &ZERO_HIT_META_BYTES);
             queue.write_buffer(scratch.get_query_bits_buffer(), 0, &query_bits_bytes);
             queue.write_buffer(scratch.get_query_offsets_buffer(), 0, &query_offsets_bytes);
-            let bind_group: BindGroup = device.create_bind_group(&BindGroupDescriptor {
-                label: Some(LABEL_BIND_GROUP),
-                layout: ctx.get_bind_group_layout(),
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: scratch.get_params_buffer().as_entire_binding(),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: bit_planes_buffer.as_entire_binding(),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: scratch.get_query_bits_buffer().as_entire_binding(),
-                    },
-                    BindGroupEntry {
-                        binding: 3,
-                        resource: scratch.get_query_offsets_buffer().as_entire_binding(),
-                    },
-                    BindGroupEntry {
-                        binding: 4,
-                        resource: scratch.get_hit_count_buffer().as_entire_binding(),
-                    },
-                    BindGroupEntry {
-                        binding: 5,
-                        resource: scratch.get_hits_buffer().as_entire_binding(),
-                    },
-                ],
-            });
             let mut encoder: CommandEncoder =
                 device.create_command_encoder(&CommandEncoderDescriptor {
                     label: Some(LABEL_COMMAND_ENCODER),
                 });
             {
+                let bind_group: &BindGroup = scratch.get_or_create_bind_group(
+                    device,
+                    ctx.get_bind_group_layout(),
+                    bit_planes_buffer,
+                    res_instance_id,
+                    res_revision,
+                );
                 let mut pass: ComputePass<'_> =
                     encoder.begin_compute_pass(&ComputePassDescriptor {
                         label: Some(LABEL_COMPUTE_PASS),
                         timestamp_writes: None,
                     });
                 pass.set_pipeline(ctx.get_pipeline());
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, bind_group, &[]);
                 pass.dispatch_workgroups(wg_x, query_count_u32, 1);
             }
             encoder.copy_buffer_to_buffer(
@@ -1216,13 +1000,15 @@ impl WgpuSdrAccelerator {
                 0,
                 HIT_META_BUFFER_BYTES,
             );
-            encoder.copy_buffer_to_buffer(
-                scratch.get_hits_buffer(),
-                0,
-                scratch.get_hits_staging(),
-                0,
-                hits_copy_bytes,
-            );
+            if copy_hits_inline {
+                encoder.copy_buffer_to_buffer(
+                    scratch.get_hits_buffer(),
+                    0,
+                    scratch.get_hits_staging(),
+                    0,
+                    hits_copy_bytes,
+                );
+            }
             let _: Option<SubmissionIndex> = queue.submit(Some(encoder.finish()));
             Some(())
         })?;
@@ -1240,6 +1026,23 @@ impl WgpuSdrAccelerator {
         let mut rows: Vec<Vec<BitOverlap>> = vec![Vec::new(); queries.len()];
         if hit_count > 0 {
             let read_bytes: u64 = (hit_count.checked_mul(HIT_RECORD_BYTES)?) as u64;
+            if !copy_hits_inline {
+                GpuContext::run_guarded(device, || {
+                    let mut copy_encoder: CommandEncoder =
+                        device.create_command_encoder(&CommandEncoderDescriptor {
+                            label: Some(LABEL_COPY_ENCODER),
+                        });
+                    copy_encoder.copy_buffer_to_buffer(
+                        scratch.get_hits_buffer(),
+                        0,
+                        scratch.get_hits_staging(),
+                        0,
+                        read_bytes,
+                    );
+                    let _: Option<SubmissionIndex> = queue.submit(Some(copy_encoder.finish()));
+                    Some(())
+                })?;
+            }
             let hit_bytes: Vec<u8> =
                 Self::read_staging_buffer(device, scratch.get_hits_staging(), read_bytes)?;
             Self::decode_hits(&hit_bytes, &mut rows)?;
@@ -1430,16 +1233,16 @@ impl SdrAccelerator for WgpuSdrAccelerator {
         self.get_or_init_context().is_some()
     }
 
-    /// Returns `true` when the cached GPU bit-plane buffer matches `revision`, without initializing `wgpu`.
+    /// Returns `true` when the cached GPU bit-plane buffer matches `index`'s exact `(instance_id, revision)` without initializing `wgpu`.
     ///
     /// # Arguments
     ///
-    /// - `u64` - Current [`InvertedBitIndex::get_revision`] mutation counter.
+    /// - `&InvertedBitIndex` - Target inverted index to check residency for.
     ///
     /// # Returns
     ///
-    /// - `bool` - Whether the index corpus is already resident on the GPU at `revision`.
-    fn is_resident(&self, revision: u64) -> bool {
+    /// - `bool` - Whether `index` is resident on the GPU at its current revision.
+    fn is_resident(&self, index: &InvertedBitIndex) -> bool {
         if !self.get_config().get_enabled() {
             return false;
         }
@@ -1448,14 +1251,16 @@ impl SdrAccelerator for WgpuSdrAccelerator {
         {
             return false;
         }
+        let instance_id: u64 = index.get_instance_id();
+        let revision: u64 = index.get_revision();
         self.get_resident()
             .read()
             .ok()
             .and_then(
                 |guard: RwLockReadGuard<'_, Option<Arc<ResidentBitPlanes>>>| {
-                    guard
-                        .as_ref()
-                        .map(|res: &Arc<ResidentBitPlanes>| res.get_revision() == revision)
+                    guard.as_ref().map(|res: &Arc<ResidentBitPlanes>| {
+                        (res.get_instance_id() == instance_id) & (res.get_revision() == revision)
+                    })
                 },
             )
             .unwrap_or(false)
@@ -1465,7 +1270,7 @@ impl SdrAccelerator for WgpuSdrAccelerator {
     ///
     /// # Arguments
     ///
-    /// - `&InvertedBitIndex` - Target inverted index whose transposed bit-planes are cached by revision.
+    /// - `&InvertedBitIndex` - Target inverted index whose transposed bit-planes are cached by `(instance_id, revision)`.
     /// - `&[&Sdr]` - Batch of query sparse representations.
     /// - `usize` - Inclusive minimum shared active-bit overlap threshold (`0` is normalized to `1`).
     ///
@@ -1604,12 +1409,12 @@ impl SdrAccelerator for WgpuSdrAccelerator {
     ///
     /// # Arguments
     ///
-    /// - `u64` - Index mutation revision ignored by the CPU-fallback shim.
+    /// - `&InvertedBitIndex` - Target inverted index ignored by the CPU-fallback shim.
     ///
     /// # Returns
     ///
     /// - `bool` - Always `false`.
-    fn is_resident(&self, _revision: u64) -> bool {
+    fn is_resident(&self, _index: &InvertedBitIndex) -> bool {
         false
     }
 

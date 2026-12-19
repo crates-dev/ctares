@@ -8,7 +8,7 @@
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/sparse-engram)](https://crates.io/crates/sparse-engram)
 [![Docs.rs](https://img.shields.io/docsrs/sparse-engram?style=flat-square)](https://docs.rs/sparse-engram)
-[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflows/rust.yml)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/crates-dev/ctares/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/crates-dev/ctares/actions/workflow/status/crates-dev/ctares/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
@@ -20,9 +20,9 @@
 
 ## Overview
 
-`sparse-engram` is a deterministic, CPU-first sparse memory and learning library implementing the Predictive Sparse Engram Cortex (PSEC) in exact integer and basis-point fixed-point arithmetic. It combines stateless sparse block-code encoding (with Unicode-aware text, compound-ID, and overlapping CJK/Kana bigram tokenization), active dendritic predictive coding, neuromodulated three-factor plasticity, complementary hippocampal episodic and neocortical semantic memory, NREM/REM sleep consolidation (preserving `EpisodePayload::Text` notes across `sleep()`), explicit forgetting (`forget_episode`, `forget_fact`), closed-world zero-fabrication retrieval with strict abstention (`GroundedQuery`, `EngramBrain::ask_grounded`, `EngramBrain::check_claim`, and `GroundPolicy::inferred`), bounded TSV/JSONL batch exchange (`import_str`, `export_string`, reader/writer, and file helpers), and a canonical, bit-exact `.eng` v1 binary snapshot codec with IEEE CRC32 integrity checks. It is not a language model or AGI, never generates unconstrained prose, abstains when evidence is missing, negated, or conflicting, and cannot recall facts beyond what it has observed.
+`sparse-engram` is a deterministic, CPU-first sparse memory and learning library implementing the Predictive Sparse Engram Cortex (PSEC) in exact integer and basis-point fixed-point arithmetic. It combines stateless sparse block-code encoding (with Unicode-aware text, compound-ID, and overlapping CJK/Kana bigram tokenization), active dendritic predictive coding, neuromodulated three-factor plasticity, complementary hippocampal episodic and neocortical semantic memory, NREM/REM sleep consolidation (preserving `EpisodePayload::Text` notes across `sleep()`), explicit forgetting (`forget_episode`, `forget_fact`, `forget_entry`, `update_entry`), closed-world zero-fabrication retrieval with strict abstention (`GroundedQuery`, `EngramBrain::ask_grounded`, `EngramBrain::check_claim`, and `GroundPolicy::inferred`), bounded TSV/JSONL batch exchange (`import_str`, `export_string`, reader/writer, and file helpers), and canonical IEEE CRC32-verified binary persistence (`.eng` snapshots plus `SERT`/`GMEN`/`SEAL` turnkey facade snapshots). It is not a language model or AGI, never generates unconstrained prose, abstains when evidence is missing, negated, or conflicting, and cannot recall facts beyond what it has observed.
 
-The library has zero runtime third-party dependencies (`std` only, plus the compile-time procedural macro crate `lombok-macros`), zero `unsafe` code, and `Send + Sync` public engine types. For large batch overlap and episodic retrieval workloads, it provides empirical three-tier dispatch (`DispatchPolicy`, `ComputeBackend`), a bounded transposed `BitPlaneMatrix` layout, and a pluggable `SdrAccelerator` trait via `InvertedBitIndex::query_overlaps_batch`, `Hippocampus::recall_batch`, and `EngramBrain::recall_sdr_batch`, automatically falling back to multi-threaded (`std::thread::scope`) or single-threaded CPU execution when no GPU accelerator is installed, available, or resident (and single-threaded CPU on `wasm32-unknown-unknown`). It supports desktop, mobile, and `wasm32-unknown-unknown` targets via portable in-memory APIs (filesystem helpers use `std::fs` and return `Unsupported` on `wasm32-unknown-unknown`); because it relies on `std`, it does not target bare-metal `#![no_std]` environments.
+The default feature set has zero runtime third-party dependencies (`std` only, plus the compile-time procedural macro crate `lombok-macros`), zero `unsafe` code, and `Send + Sync` public engine types. For large batch overlap and episodic retrieval workloads, it provides empirical three-tier dispatch (`DispatchPolicy`, `ComputeBackend`), top-k pushdown (`InvertedBitIndex::query_top_k_min`, `query_top_k_batch_with_backend`), a bounded transposed `BitPlaneMatrix` layout, and an optional `gpu` feature (`WgpuSdrAccelerator::shared()`) that automatically wires into `TextSparseRouter::query_batch` and falls back to multi-threaded (`std::thread::scope`) or single-threaded CPU execution when no GPU accelerator is available or resident (and single-threaded CPU on `wasm32-unknown-unknown`). It supports desktop, mobile, and `wasm32-unknown-unknown` targets via portable in-memory APIs (filesystem helpers use `std::fs` and return `Unsupported` on `wasm32-unknown-unknown`); because it relies on `std`, it does not target bare-metal `#![no_std]` environments.
 
 ## Installation
 
@@ -30,21 +30,40 @@ The library has zero runtime third-party dependencies (`std` only, plus the comp
 cargo add sparse-engram
 ```
 
+Enable optional `wgpu` batch GPU acceleration:
+
+```sh
+cargo add sparse-engram --features gpu
+```
+
+## Turnkey Facades
+
+- **`TextSparseRouter`**: O(1) slot-mapped inverted-bit SDR router with free-list slot recycling, `compact()`, custom geometry (`with_config`), batch indexing/removal (`upsert_batch`, `remove_batch`), metadata tag and predicate filtering (`upsert_with_tags`, `set_tags`, `get_tags`, `query_with_tags`, `query_filtered`), auto-GPU batch dispatch (`query_batch`), and CRC32-verified `SERT` binary persistence (`to_bytes`, `from_bytes`).
+- **`GroundedMemory`**: Turnkey associative memory wrapping `EngramBrain` with `with_config`, structured triple extraction, contradiction detection, keyed lifecycle (`observe_entry`, `update_entry`, `forget_entry`, `observe_fact`, `forget_fact`), category-filtered and batch recall (`recall_text_with_category`, `recall_text_batch`), batch grounded queries (`ask_grounded_batch`), TSV/JSONL exchange, and CRC32-verified `GMEN` persistence (`to_bytes`, `from_bytes`) preserving custom categories and logical keys.
+- **`AliasRouter`**: Token-indexed synonym and bilingual query router supporting `add_alias`, `remove_alias`, `register`, `remove`, `match_query`, `match_batch`, and CRC32-verified `SEAL` binary persistence.
+
 ## Usage
 
 ### Turnkey Facades
 
 ```rust
 use sparse_engram::{
-    AliasRouter, DataFormat, GroundedMemory, GroundedMemoryResult, GroundedVerdictKind,
-    SparseSearchHit, TextSparseRouter,
+    AliasRouter, DataFormat, EngramError, GroundedMemory, GroundedMemoryResult,
+    GroundedVerdictKind, MemoryRecallHit, SparseSearchHit, TextSparseRouter,
 };
 
-fn main() {
+fn main() -> Result<(), EngramError> {
     let mut router: TextSparseRouter = TextSparseRouter::new();
-    router.upsert("doc.rust", "rust deterministic sparse engram memory");
-    let hits: Vec<SparseSearchHit> = router.query("sparse engram", 1, 3);
+    router.upsert_with_tags(
+        "doc.rust",
+        "rust deterministic sparse engram memory",
+        &["core", "prod"],
+    );
+    let hits: Vec<SparseSearchHit> =
+        router.query_with_tags("sparse engram", &["core", "prod"], 1, 3);
     assert_eq!(hits[0].get_id(), "doc.rust");
+    let router_bytes: Vec<u8> = router.to_bytes();
+    assert!(TextSparseRouter::from_bytes(&router_bytes).is_ok());
 
     let mut aliases: AliasRouter = AliasRouter::with_aliases(&[("night", "dark theme")]);
     aliases.register("cmd.dark", "Dark Theme", "appearance toggle");
@@ -52,16 +71,19 @@ fn main() {
 
     let mut memory: GroundedMemory = GroundedMemory::new();
     assert_eq!(memory.observe_entry("db", "infra", "port = 5432"), None);
-    assert!(memory.observe_entry("db", "infra", "port = 3306").is_some());
+    assert_eq!(memory.update_entry("db", "infra", "port = 6432"), None);
     assert_eq!(memory.observe_fact("france", "has_capital", "paris"), None);
-    let verdict: GroundedMemoryResult = memory.ask_grounded("france has_capital ?");
+    let verdict: GroundedMemoryResult = memory.ask_grounded("port is ?");
     assert_eq!(verdict.get_verdict(), GroundedVerdictKind::Grounded);
-    assert_eq!(verdict.get_answer(), "paris");
+    assert_eq!(verdict.get_answer(), "6432");
 
-    let bytes: Vec<u8> = memory.to_bytes();
-    let restored: Option<GroundedMemory> = GroundedMemory::from_bytes(&bytes);
-    assert!(restored.is_some());
-    assert!(memory.export_exchange_string(DataFormat::Jsonl).is_some());
+    let bytes: Vec<u8> = memory.to_bytes()?;
+    let restored: GroundedMemory = GroundedMemory::from_bytes(&bytes)?;
+    let infra_hits: Vec<MemoryRecallHit> =
+        restored.recall_text_with_category("port 6432", "infra", 3);
+    assert!(!infra_hits.is_empty());
+    assert!(restored.export_exchange_string(DataFormat::Jsonl).is_some());
+    Ok(())
 }
 ```
 
@@ -109,6 +131,21 @@ fn main() -> Result<(), EngramError> {
     assert_eq!(reloaded.to_bytes()?, bytes);
     Ok(())
 }
+```
+
+## Examples & Benchmarks
+
+Run the bundled examples:
+
+```sh
+cargo run -p sparse-engram --example sparse_router
+cargo run -p sparse-engram --example turnkey_memory
+```
+
+Run the stdlib-harness throughput benchmark:
+
+```sh
+cargo bench -p sparse-engram --bench sparse_engram_bench
 ```
 
 ## Verification

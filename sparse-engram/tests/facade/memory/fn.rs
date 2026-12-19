@@ -1,5 +1,31 @@
 use super::*;
 
+fn mem_crc32_pair(first: &[u8], second: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in first.iter().chain(second.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8_u8 {
+            let mask: u32 = 0_u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn frame_mem_envelope(payload: &[u8]) -> Vec<u8> {
+    let mut header: [u8; 16] = [0; 16];
+    header[..4].copy_from_slice(&MEMORY_SNAPSHOT_MAGIC);
+    header[4..6].copy_from_slice(&FACADE_SNAPSHOT_VERSION.to_le_bytes());
+    let len_u32: u32 = payload.len() as u32;
+    header[8..12].copy_from_slice(&len_u32.to_le_bytes());
+    let crc: u32 = mem_crc32_pair(&header[..12], payload);
+    header[12..16].copy_from_slice(&crc.to_le_bytes());
+    let mut out: Vec<u8> = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(payload);
+    out
+}
+
 #[test]
 fn grounded_memory_dto_accessors_defaults_and_verdict_kinds() {
     assert_eq!(GroundedVerdictKind::default(), GroundedVerdictKind::Unknown);
@@ -166,6 +192,70 @@ fn grounded_memory_triple_extraction_conflict_detection_and_verdicts() {
 }
 
 #[test]
+fn grounded_memory_with_config_forget_update_category_and_batch() {
+    let mut invalid_cfg: BrainConfig = BrainConfig::default();
+    let _: &mut BrainConfig = invalid_cfg.set_sdr(SdrConfig::new(0, 0, 0));
+    assert!(GroundedMemory::with_config(invalid_cfg).is_err());
+    let mut mem: GroundedMemory = GroundedMemory::with_config(BrainConfig::compact()).unwrap();
+    assert!(!mem.forget_entry("   "));
+    assert!(!mem.forget_entry("missing_key"));
+    assert!(!mem.forget_fact(" ", "is", "x"));
+    assert!(!mem.forget_fact("missing", "is", "x"));
+    assert_eq!(mem.update_entry("db", "infra", "   "), None);
+    assert_eq!(mem.update_entry("", "notes", "unkeyed ops note"), None);
+    assert_eq!(mem.observe_entry("db", "infra", "port = 5432"), None);
+    assert_eq!(
+        mem.observe_entry("deploy", "ops", "deploy blue green cluster"),
+        None
+    );
+    assert_eq!(mem.observe_fact("france", "has_capital", "paris"), None);
+    assert_eq!(mem.ask_grounded("port is ?").get_answer(), "5432");
+    assert_eq!(mem.update_entry("db", "infra", "port = 3306"), None);
+    assert_eq!(mem.ask_grounded("port is ?").get_answer(), "3306");
+    let batch_asked: Vec<GroundedMemoryResult> =
+        mem.ask_grounded_batch(&["port is ?", "france has_capital ?", "unknown is ?"]);
+    assert_eq!(batch_asked.len(), 3);
+    assert_eq!(batch_asked[0].get_verdict(), GroundedVerdictKind::Grounded);
+    assert_eq!(batch_asked[0].get_answer(), "3306");
+    assert_eq!(batch_asked[1].get_answer(), "paris");
+    assert_eq!(batch_asked[2].get_verdict(), GroundedVerdictKind::Unknown);
+    assert!(mem.recall_text_with_category("deploy", "ops", 0).is_empty());
+    assert!(mem.recall_text_with_category("   ", "ops", 3).is_empty());
+    let unfiltered: Vec<MemoryRecallHit> =
+        mem.recall_text_with_category("deploy blue green", "   ", 3);
+    assert!(!unfiltered.is_empty());
+    let ops_only: Vec<MemoryRecallHit> =
+        mem.recall_text_with_category("deploy blue green", "ops", 3);
+    assert_eq!(ops_only.len(), 1);
+    assert_eq!(ops_only[0].get_tag(), "ops");
+    let wrong_cat: Vec<MemoryRecallHit> =
+        mem.recall_text_with_category("deploy blue green", "infra", 3);
+    assert!(wrong_cat.is_empty());
+    assert!(mem.recall_text_batch(&[], 3).is_empty());
+    assert_eq!(mem.recall_text_batch(&["deploy"], 0), vec![Vec::new()]);
+    let batch_recalled: Vec<Vec<MemoryRecallHit>> =
+        mem.recall_text_batch(&["deploy blue green", "   ", "port 3306"], 3);
+    assert_eq!(batch_recalled.len(), 3);
+    assert!(!batch_recalled[0].is_empty());
+    assert_eq!(batch_recalled[0][0].get_tag(), "ops");
+    assert!(batch_recalled[1].is_empty());
+    assert!(!batch_recalled[2].is_empty());
+    assert!(mem.forget_entry("db"));
+    assert_eq!(
+        mem.ask_grounded("port is ?").get_verdict(),
+        GroundedVerdictKind::Unknown
+    );
+    assert!(mem.forget_entry("deploy blue green cluster"));
+    assert!(!mem.forget_entry("deploy"));
+    assert!(mem.forget_fact("france", "has_capital", "paris"));
+    assert!(!mem.forget_fact("france", "has_capital", "paris"));
+    assert_eq!(
+        mem.ask_grounded("france has_capital ?").get_verdict(),
+        GroundedVerdictKind::Unknown
+    );
+}
+
+#[test]
 fn grounded_memory_recall_consolidate_snapshot_and_exchange_roundtrip() {
     let mut mem: GroundedMemory = GroundedMemory::new();
     assert!(mem.recall_text("anything", 0).is_empty());
@@ -248,19 +338,39 @@ fn grounded_memory_recall_consolidate_snapshot_and_exchange_roundtrip() {
     }));
     let hyp_verdict: GroundedMemoryResult = rem_mem.ask_grounded("hx_0 rel_c ?");
     assert_eq!(hyp_verdict.get_verdict(), GroundedVerdictKind::Uncertain);
-    let bytes: Vec<u8> = mem.to_bytes();
-    assert!(!bytes.is_empty());
-    assert!(GroundedMemory::from_bytes(&[]).is_none());
-    assert!(GroundedMemory::from_bytes(&[1, 2, 3, 4]).is_none());
-    let restored_opt: Option<GroundedMemory> = GroundedMemory::from_bytes(&bytes);
-    assert!(restored_opt.is_some());
-    let restored: GroundedMemory = restored_opt.unwrap_or_default();
+    let bytes: Vec<u8> = mem.to_bytes().unwrap();
+    assert!(bytes.starts_with(&MEMORY_SNAPSHOT_MAGIC));
+    assert!(GroundedMemory::from_bytes(&[]).is_err());
+    assert!(GroundedMemory::from_bytes(&[1, 2, 3, 4]).is_err());
+    let mut restored: GroundedMemory = GroundedMemory::from_bytes(&bytes).unwrap();
+    assert_eq!(restored.to_bytes().unwrap(), bytes);
     let restored_verdict: GroundedMemoryResult = restored.ask_grounded("japan has_capital ?");
     assert_eq!(
         restored_verdict.get_verdict(),
         GroundedVerdictKind::Grounded
     );
     assert_eq!(restored_verdict.get_answer(), "tokyo");
+    let restored_ops: Vec<MemoryRecallHit> = restored.recall_text("deploy blue green", 3);
+    assert_eq!(restored_ops[0].get_tag(), "ops");
+    assert!(restored.forget_entry("note"));
+    let mut tiny_mem: GroundedMemory = GroundedMemory::new();
+    let _: Option<String> = tiny_mem.observe_entry("k1", "custom_cat", "alpha beta");
+    let tiny_bytes: Vec<u8> = tiny_mem.to_bytes().unwrap();
+    let tiny_payload: &[u8] = &tiny_bytes[16..];
+    for cut in 0..tiny_payload.len() {
+        let cut_env: Vec<u8> = frame_mem_envelope(&tiny_payload[..cut]);
+        assert!(GroundedMemory::from_bytes(&cut_env).is_err());
+    }
+    let bad_inner_brain: Vec<u8> = frame_mem_envelope(&[4, b'B', b'A', b'D', b'!']);
+    assert!(GroundedMemory::from_bytes(&bad_inner_brain).is_err());
+    let mut trailing_payload: Vec<u8> = tiny_payload.to_vec();
+    trailing_payload.push(0x99);
+    let trailing_env: Vec<u8> = frame_mem_envelope(&trailing_payload);
+    assert_eq!(
+        GroundedMemory::from_bytes(&trailing_env).err(),
+        Some(EngramError::TrailingBytes(1))
+    );
+    assert!(GroundedMemory::from_bytes(&tiny_bytes[..10]).is_err());
     mem.clear();
     assert!(mem.is_empty());
     assert_eq!(mem.len(), 0);

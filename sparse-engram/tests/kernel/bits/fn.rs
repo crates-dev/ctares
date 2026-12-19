@@ -258,3 +258,156 @@ fn index_tracks_revision_logical_equality_and_heap_dense_scratch() {
         vec![BitOverlap::new(10_000, 130)]
     );
 }
+
+#[test]
+fn inverted_index_instance_id_overflow_degrees_top_k_and_sparse_scratch() {
+    let empty_default: InvertedBitIndex = InvertedBitIndex::default();
+    let idx_a: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    let idx_clone: InvertedBitIndex = idx_a.clone();
+    assert_eq!(empty_default.get_width(), 0);
+    assert_eq!(idx_a, idx_clone);
+    assert_ne!(idx_a.get_instance_id(), idx_clone.get_instance_id());
+    assert_ne!(empty_default.get_instance_id(), idx_a.get_instance_id());
+    let mut ovf: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    let b0: Sdr = Sdr::from_bits(64, vec![0, 1]).unwrap();
+    let b2: Sdr = Sdr::from_bits(64, vec![2, 3]).unwrap();
+    let b02: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 3]).unwrap();
+    let high_id: u32 = 2_000_000;
+    ovf.insert(high_id, &b0);
+    assert_eq!(ovf.get_item_count(), 1);
+    ovf.insert(high_id, &b2);
+    assert_eq!(ovf.get_item_count(), 1);
+    assert!(ovf.estimated_ram_bytes() > 0);
+    ovf.remove(high_id, &b0);
+    assert_eq!(ovf.get_item_count(), 1);
+    ovf.remove(high_id, &b2);
+    assert_eq!(ovf.get_item_count(), 0);
+    ovf.insert(high_id, &b02);
+    assert_eq!(ovf.query_top_k_min(&b02, 1, 0), Vec::new());
+    assert_eq!(
+        ovf.query_top_k_min(&b02, 2, 1),
+        vec![BitOverlap::new(high_id, 4)]
+    );
+    ovf.clear();
+    assert_eq!(ovf.get_item_count(), 0);
+    let mut top_idx: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    let pat_lo: Sdr = Sdr::from_bits(64, vec![0, 1]).unwrap();
+    let pat_mid: Sdr = Sdr::from_bits(64, vec![0, 1, 2]).unwrap();
+    let pat_hi: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 3]).unwrap();
+    for id in 0..80_u32 {
+        top_idx.insert(id, &pat_lo);
+    }
+    for id in 80..95_u32 {
+        top_idx.insert(id, &pat_mid);
+    }
+    for id in 95..100_u32 {
+        top_idx.insert(id, &pat_hi);
+    }
+    let full_hits: Vec<BitOverlap> = top_idx.query_overlaps_min(&pat_hi, 2);
+    assert_eq!(full_hits.len(), 100);
+    let top_7: Vec<BitOverlap> = top_idx.query_top_k_min(&pat_hi, 2, 7);
+    assert_eq!(top_7, full_hits[..7].to_vec());
+    let top_all: Vec<BitOverlap> = top_idx.query_top_k_min(&pat_hi, 2, 200);
+    assert_eq!(top_all, full_hits);
+    let small_hits: Vec<BitOverlap> = top_idx.query_top_k_min(&pat_hi, 3, 4);
+    assert_eq!(
+        small_hits,
+        top_idx.query_overlaps_min(&pat_hi, 3)[..4].to_vec()
+    );
+    let mut scratch_idx: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    let sparse_q: Sdr = Sdr::from_bits(64, vec![10, 11, 12, 13]).unwrap();
+    let dense_q: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 3]).unwrap();
+    for id in 0..5_000_u32 {
+        scratch_idx.insert(id, &dense_q);
+    }
+    scratch_idx.insert(17_000, &dense_q);
+    for id in 19_000..19_800_u32 {
+        scratch_idx.insert(id, &sparse_q);
+    }
+    let cpu_1t: DispatchPolicy = {
+        let mut p: DispatchPolicy = DispatchPolicy::cpu_only();
+        let _: &mut DispatchPolicy = p.set_max_cpu_threads(1);
+        p
+    };
+    let (batch_res, _): (Vec<Vec<BitOverlap>>, ComputeBackend) = scratch_idx
+        .query_top_k_batch_with_backend(&[&sparse_q, &dense_q, &sparse_q], 2, 5, &cpu_1t, None);
+    assert_eq!(batch_res[0].len(), 5);
+    assert_eq!(batch_res[0][0], BitOverlap::new(19_000, 4));
+    assert_eq!(batch_res[1].len(), 5);
+    assert_eq!(batch_res[1][0], BitOverlap::new(0, 4));
+    assert_eq!(batch_res[2], batch_res[0]);
+    assert_eq!(
+        scratch_idx
+            .query_top_k_batch_with_backend(&[&sparse_q], 2, 0, &cpu_1t, None)
+            .0,
+        vec![Vec::new()]
+    );
+    let mut wide_top: InvertedBitIndex = InvertedBitIndex::with_width(300);
+    let w_a: Sdr = Sdr::from_bits(300, (0..260_u16).collect()).unwrap();
+    let w_b: Sdr = Sdr::from_bits(300, (0..200_u16).collect()).unwrap();
+    for id in 0..4_u32 {
+        wide_top.insert(id, &w_b);
+    }
+    wide_top.insert(5, &w_a);
+    assert_eq!(
+        wide_top.query_top_k_min(&w_a, 100, 2),
+        vec![BitOverlap::new(5, 260), BitOverlap::new(0, 200)]
+    );
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 8, 8);
+    let mut eps: Vec<Episode> = Vec::with_capacity(22);
+    for id in 0..17_u32 {
+        let mut ep: Episode = Episode::default();
+        let _: &mut Episode = ep
+            .set_id(id)
+            .set_timestamp(u64::from(id) + 1)
+            .set_pattern(pat_hi.clone())
+            .set_salience_bps(5_000)
+            .set_consolidated(true);
+        eps.push(ep);
+    }
+    let mut ep_dense_zero: Episode = Episode::default();
+    let _: &mut Episode = ep_dense_zero
+        .set_id(17)
+        .set_timestamp(18)
+        .set_pattern(Sdr::empty(64))
+        .set_salience_bps(5_000)
+        .set_consolidated(true);
+    eps.push(ep_dense_zero);
+    let mut ep_dense_tail: Episode = Episode::default();
+    let _: &mut Episode = ep_dense_tail
+        .set_id(18)
+        .set_timestamp(19)
+        .set_pattern(pat_hi.clone())
+        .set_salience_bps(5_000)
+        .set_consolidated(true);
+    eps.push(ep_dense_tail);
+    let mut ep_dense_oob: Episode = Episode::default();
+    let _: &mut Episode = ep_dense_oob
+        .set_id(19)
+        .set_timestamp(20)
+        .set_pattern(Sdr::empty(64))
+        .set_salience_bps(5_000)
+        .set_consolidated(true);
+    eps.push(ep_dense_oob);
+    let mut ep_ovf: Episode = Episode::default();
+    let _: &mut Episode = ep_ovf
+        .set_id(2_000_000)
+        .set_timestamp(21)
+        .set_pattern(pat_hi)
+        .set_salience_bps(5_000)
+        .set_consolidated(true);
+    eps.push(ep_ovf);
+    let mut ep_ovf_empty: Episode = Episode::default();
+    let _: &mut Episode = ep_ovf_empty
+        .set_id(2_000_001)
+        .set_timestamp(22)
+        .set_pattern(Sdr::empty(64))
+        .set_salience_bps(5_000)
+        .set_consolidated(true);
+    eps.push(ep_ovf_empty);
+    let h_state: HippocampusState = HippocampusState::new(2_000_002, eps);
+    let mut hippo: Hippocampus =
+        Hippocampus::from_state(sdr_cfg, HippocampusConfig::default(), h_state).unwrap();
+    assert_eq!(hippo.prune_consolidated(true), 22);
+    assert_eq!(hippo.stats().get_episode_count(), 0);
+}

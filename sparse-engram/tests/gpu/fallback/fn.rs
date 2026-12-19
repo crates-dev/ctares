@@ -48,7 +48,7 @@ fn disabled_accelerator_always_falls_back_to_cpu() {
     let acc: WgpuSdrAccelerator = WgpuSdrAccelerator::disabled();
     assert!(!acc.is_available());
     assert!(!acc.sync_index(&index));
-    assert!(!acc.is_resident(index.get_revision()));
+    assert!(!acc.is_resident(&index));
     let queries: Vec<&Sdr> = corpus.iter().take(8).collect();
     assert_eq!(acc.query_batch(&index, &queries, 2), None);
     assert_eq!(acc.stats().get_fallbacks(), 1);
@@ -74,7 +74,7 @@ fn tiny_bit_plane_limit_triggers_exact_cpu_fallback() {
     let _: &mut WgpuAcceleratorConfig = cfg.set_max_bit_plane_bytes(64);
     let acc: WgpuSdrAccelerator = WgpuSdrAccelerator::with_config(cfg);
     assert!(!acc.sync_index(&index));
-    assert!(!acc.is_resident(index.get_revision()));
+    assert!(!acc.is_resident(&index));
     let queries: Vec<&Sdr> = corpus.iter().take(4).collect();
     assert_eq!(acc.query_batch(&index, &queries, 2), None);
     assert!(acc.stats().get_fallbacks() >= 1);
@@ -143,13 +143,13 @@ fn shutdown_marks_device_unavailable_and_triggers_cpu_fallback() {
     assert!(acc.sync_index(&index));
     assert_eq!(acc.status(), GpuStatus::Ready);
     assert!(acc.device_info().is_some());
-    assert!(acc.is_resident(index.get_revision()));
+    assert!(acc.is_resident(&index));
     acc.shutdown();
     assert_eq!(acc.status(), GpuStatus::Unavailable);
     assert_eq!(acc.device_info(), None);
     assert!(!acc.is_available());
     assert!(!acc.warm_up());
-    assert!(!acc.is_resident(index.get_revision()));
+    assert!(!acc.is_resident(&index));
     assert!(!acc.sync_index(&index));
     let queries: [&Sdr; 1] = [&sdr];
     assert_eq!(acc.query_batch(&index, &queries, 1), None);

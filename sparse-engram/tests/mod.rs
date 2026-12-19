@@ -5,6 +5,8 @@ mod e2e;
 mod encoder;
 mod exchange;
 mod facade;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod ground;
 mod kernel;
 mod memory;
@@ -18,6 +20,11 @@ use std::{
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
+};
+#[cfg(feature = "gpu")]
+use std::{
+    ptr,
+    thread::{self, Scope, ScopedJoinHandle},
 };
 
 use sparse_engram::*;

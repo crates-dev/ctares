@@ -1,6 +1,39 @@
 use super::*;
 
-/// Compares two [`InvertedBitIndex`] instances by logical width and posting lists, ignoring mutation revision.
+/// Creates an empty zero-width [`InvertedBitIndex`] with a fresh unique instance identity.
+impl Default for InvertedBitIndex {
+    /// Returns an empty zero-width [`InvertedBitIndex`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty index with a fresh monotonic `instance_id`.
+    #[inline(always)]
+    fn default() -> Self {
+        Self::with_width(0)
+    }
+}
+
+/// Clones the logical postings and degree tables while assigning a fresh unique `instance_id`.
+impl Clone for InvertedBitIndex {
+    /// Produces an independent copy with a newly allocated `instance_id` to prevent GPU cache aliasing.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Cloned index with distinct `instance_id`.
+    fn clone(&self) -> Self {
+        Self {
+            instance_id: NEXT_INDEX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            width: self.get_width(),
+            postings: self.get_postings().clone(),
+            revision: self.get_revision(),
+            item_count: self.get_item_count(),
+            dense_degrees: self.get_dense_degrees().clone(),
+            overflow_degrees: self.get_overflow_degrees().clone(),
+        }
+    }
+}
+
+/// Compares two [`InvertedBitIndex`] instances by logical width and posting lists, ignoring mutation revision and instance ID.
 impl PartialEq for InvertedBitIndex {
     /// Returns `true` when both indexes share the same width and identical posting lists.
     ///
@@ -10,7 +43,7 @@ impl PartialEq for InvertedBitIndex {
     ///
     /// # Returns
     ///
-    /// - `bool` - Whether logical index contents match regardless of `revision`.
+    /// - `bool` - Whether logical index contents match regardless of `revision` or `instance_id`.
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         (self.get_width(), self.get_postings()) == (other.get_width(), other.get_postings())
@@ -28,22 +61,14 @@ impl InvertedBitIndex {
     #[must_use]
     pub fn with_width(width: u16) -> Self {
         Self {
+            instance_id: NEXT_INDEX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             width,
             postings: vec![Vec::new(); usize::from(width)],
             revision: 0,
-            item_degrees: BTreeMap::new(),
+            item_count: 0,
+            dense_degrees: Vec::new(),
+            overflow_degrees: HashMap::new(),
         }
-    }
-
-    /// Returns the exact count of distinct non-empty record identifiers currently indexed.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Number of distinct record identifiers present in at least one posting list.
-    #[inline(always)]
-    #[must_use]
-    pub fn get_item_count(&self) -> usize {
-        self.get_item_degrees().len()
     }
 
     /// Inserts a record identifier into the posting list of every active bit in `sdr`.
@@ -79,8 +104,7 @@ impl InvertedBitIndex {
             }
         }
         if added > 0 {
-            let entry: &mut u16 = self.get_mut_item_degrees().entry(id).or_insert(0);
-            *entry = entry.saturating_add(added);
+            self.add_item_degree(id, added);
             let next_rev: u64 = self.get_revision().wrapping_add(1);
             *self.get_mut_revision() = next_rev;
         }
@@ -106,17 +130,7 @@ impl InvertedBitIndex {
             }
         }
         if removed > 0 {
-            let degrees: &mut BTreeMap<u32, u16> = self.get_mut_item_degrees();
-            let remaining: u16 = degrees
-                .get(&id)
-                .copied()
-                .unwrap_or(0)
-                .saturating_sub(removed);
-            if remaining == 0 {
-                let _: Option<u16> = degrees.remove(&id);
-            } else {
-                let _: Option<u16> = degrees.insert(id, remaining);
-            }
+            self.sub_item_degree(id, removed);
             let next_rev: u64 = self.get_revision().wrapping_add(1);
             *self.get_mut_revision() = next_rev;
         }
@@ -135,9 +149,8 @@ impl InvertedBitIndex {
             list.retain(|id: &u32| id_list.binary_search(id).is_err());
             removed_any |= list.len() != before;
         }
-        let degrees: &mut BTreeMap<u32, u16> = self.get_mut_item_degrees();
         for id in id_list {
-            let _: Option<u16> = degrees.remove(&id);
+            self.clear_item_degree(id);
         }
         if removed_any {
             let next_rev: u64 = self.get_revision().wrapping_add(1);
@@ -147,11 +160,13 @@ impl InvertedBitIndex {
 
     /// Removes all indexed record identifiers while preserving the configured width.
     pub fn clear(&mut self) {
-        let was_non_empty: bool = !self.get_item_degrees().is_empty();
+        let was_non_empty: bool = self.get_item_count() > 0;
         for list in self.get_mut_postings().iter_mut() {
             list.clear();
         }
-        self.get_mut_item_degrees().clear();
+        self.get_mut_dense_degrees().clear();
+        self.get_mut_overflow_degrees().clear();
+        *self.get_mut_item_count() = 0;
         if was_non_empty {
             let next_rev: u64 = self.get_revision().wrapping_add(1);
             *self.get_mut_revision() = next_rev;
@@ -173,7 +188,7 @@ impl InvertedBitIndex {
         self.query_overlaps_min(query, 1)
     }
 
-    /// Computes overlaps of at least `min_overlap` against `query`, sorted by descending overlap then ascending ID.
+    /// Computes overlaps meeting `min_overlap` against `query`, sorted by descending overlap then ascending ID.
     ///
     /// # Arguments
     ///
@@ -183,25 +198,48 @@ impl InvertedBitIndex {
     /// # Returns
     ///
     /// - `Vec<BitOverlap>` - Matching identifiers and overlap counts in deterministic order.
+    #[inline(always)]
     #[must_use]
     pub fn query_overlaps_min(&self, query: &Sdr, min_overlap: u32) -> Vec<BitOverlap> {
         let (_, hits): (u32, Vec<BitOverlap>) =
-            self.query_inner(query, min_overlap.max(1), false, None);
+            self.query_inner(query, min_overlap.max(1), false, None, None);
         hits
     }
 
-    /// Executes a batch of overlap queries using `policy` and optional `accelerator`, with automatic CPU fallback.
+    /// Computes up to `top_k` highest-overlap hits meeting `min_overlap` using early bucket-descending pruning.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Sdr` - Query sparse representation.
+    /// - `u32` - Inclusive minimum overlap required (`0` is treated as `1`).
+    /// - `usize` - Maximum number of top-ranked hits to return.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<BitOverlap>` - Up to `top_k` hits sorted by `(overlap desc, id asc)`.
+    #[inline(always)]
+    #[must_use]
+    pub fn query_top_k_min(&self, query: &Sdr, min_overlap: u32, top_k: usize) -> Vec<BitOverlap> {
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let (_, hits): (u32, Vec<BitOverlap>) =
+            self.query_inner(query, min_overlap.max(1), false, Some(top_k), None);
+        hits
+    }
+
+    /// Computes overlaps for a batch of `queries` across single-thread CPU, multi-thread CPU, or optional GPU accelerator.
     ///
     /// # Arguments
     ///
     /// - `&[&Sdr]` - Batch of query sparse representations.
-    /// - `usize` - Inclusive minimum overlap required (`0` is treated as `1`).
+    /// - `usize` - Inclusive minimum overlap required (`0` is normalized to `1`).
     /// - `&DispatchPolicy` - Threshold policy governing CPU 1T, CPU MT, and GPU dispatch.
-    /// - `Option<&dyn SdrAccelerator>` - Optional GPU accelerator backend; falls back to CPU when `None`, unavailable, or returning `None`/mismatched length.
+    /// - `Option<&dyn SdrAccelerator>` - Optional GPU accelerator backend; `None` executes on CPU.
     ///
     /// # Returns
     ///
-    /// - `Vec<Vec<BitOverlap>>` - Per-query hits sorted deterministically by `(overlap desc, id asc)`.
+    /// - `Vec<Vec<BitOverlap>>` - Per-query overlap hits sorted deterministically by `(overlap desc, id asc)`.
     #[inline(always)]
     #[must_use]
     pub fn query_overlaps_batch(
@@ -215,18 +253,19 @@ impl InvertedBitIndex {
             .0
     }
 
-    /// Executes a batch of overlap queries using `policy` and optional `accelerator`, also reporting the backend actually used.
+    /// Computes overlaps for a batch of `queries` and reports which [`ComputeBackend`] actually executed the work.
     ///
     /// # Arguments
     ///
     /// - `&[&Sdr]` - Batch of query sparse representations.
-    /// - `usize` - Inclusive minimum overlap required (`0` is treated as `1`).
+    /// - `usize` - Inclusive minimum overlap required (`0` is normalized to `1`).
     /// - `&DispatchPolicy` - Threshold policy governing CPU 1T, CPU MT, and GPU dispatch.
-    /// - `Option<&dyn SdrAccelerator>` - Optional GPU accelerator backend; falls back to CPU automatically when unsupported or failing.
+    /// - `Option<&dyn SdrAccelerator>` - Optional GPU accelerator backend; `None` executes on CPU.
     ///
     /// # Returns
     ///
-    /// - `(Vec<Vec<BitOverlap>>, ComputeBackend)` - Sorted per-query hit lists paired with the executed [`ComputeBackend`].
+    /// - `(Vec<Vec<BitOverlap>>, ComputeBackend)` - Deterministically sorted hits per query and the executed backend.
+    #[inline(always)]
     #[must_use]
     pub fn query_overlaps_batch_with_backend(
         &self,
@@ -235,14 +274,67 @@ impl InvertedBitIndex {
         policy: &DispatchPolicy,
         accelerator: Option<&dyn SdrAccelerator>,
     ) -> (Vec<Vec<BitOverlap>>, ComputeBackend) {
+        self.query_batch_core(queries, min_overlap, None, policy, accelerator)
+    }
+
+    /// Computes up to `top_k` overlaps per query and reports which [`ComputeBackend`] executed the batch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Sdr]` - Batch of query sparse representations.
+    /// - `usize` - Inclusive minimum overlap required (`0` is normalized to `1`).
+    /// - `usize` - Maximum number of top-ranked hits retained per query.
+    /// - `&DispatchPolicy` - Threshold policy governing CPU 1T, CPU MT, and GPU dispatch.
+    /// - `Option<&dyn SdrAccelerator>` - Optional GPU accelerator backend; `None` executes on CPU.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<Vec<BitOverlap>>, ComputeBackend)` - Top-`k` hits per query paired with the executed backend.
+    #[inline(always)]
+    #[must_use]
+    pub fn query_top_k_batch_with_backend(
+        &self,
+        queries: &[&Sdr],
+        min_overlap: usize,
+        top_k: usize,
+        policy: &DispatchPolicy,
+        accelerator: Option<&dyn SdrAccelerator>,
+    ) -> (Vec<Vec<BitOverlap>>, ComputeBackend) {
+        self.query_batch_core(queries, min_overlap, Some(top_k), policy, accelerator)
+    }
+
+    /// Shared three-tier batch query engine supporting both unbounded and top-`k` bounded retrieval.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Sdr]` - Batch of query sparse representations.
+    /// - `usize` - Inclusive minimum overlap required (`0` is normalized to `1`).
+    /// - `Option<usize>` - Optional per-query top-`k` cap.
+    /// - `&DispatchPolicy` - Threshold policy governing CPU 1T, CPU MT, and GPU dispatch.
+    /// - `Option<&dyn SdrAccelerator>` - Optional GPU accelerator backend.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<Vec<BitOverlap>>, ComputeBackend)` - Sorted per-query hit lists paired with the executed backend.
+    fn query_batch_core(
+        &self,
+        queries: &[&Sdr],
+        min_overlap: usize,
+        top_k: Option<usize>,
+        policy: &DispatchPolicy,
+        accelerator: Option<&dyn SdrAccelerator>,
+    ) -> (Vec<Vec<BitOverlap>>, ComputeBackend) {
         if queries.is_empty() {
             return (Vec::new(), ComputeBackend::CpuSingle);
+        }
+        if top_k == Some(0) {
+            return (vec![Vec::new(); queries.len()], ComputeBackend::CpuSingle);
         }
         let effective_min: usize = min_overlap.max(1);
         let corpus_len: usize = self.get_item_count();
         let cpu_backend: ComputeBackend = if let Some(acc) = accelerator {
             let gpu_available: bool = acc.is_available();
-            let resident: bool = gpu_available && acc.is_resident(self.get_revision());
+            let resident: bool = gpu_available && acc.is_resident(self);
             let selected: ComputeBackend = policy.select_batch_backend(
                 corpus_len,
                 queries.len(),
@@ -253,7 +345,7 @@ impl InvertedBitIndex {
             if selected == ComputeBackend::Gpu {
                 if let Some(mut rows) = acc.query_batch(self, queries, effective_min)
                     && rows.len() == queries.len()
-                    && self.validate_and_sort_gpu_rows(&mut rows, queries, effective_min)
+                    && self.validate_and_sort_gpu_rows(&mut rows, queries, effective_min, top_k)
                 {
                     return (rows, ComputeBackend::Gpu);
                 }
@@ -265,22 +357,23 @@ impl InvertedBitIndex {
             policy.select_cpu_batch_backend(corpus_len, queries.len())
         };
         if cpu_backend == ComputeBackend::CpuMulti {
-            policy.run_cpu_multi(self, queries, effective_min)
+            policy.run_cpu_multi(self, queries, effective_min, top_k)
         } else {
             (
-                DispatchPolicy::run_cpu_single(self, queries, effective_min),
+                DispatchPolicy::run_cpu_single(self, queries, effective_min, top_k),
                 ComputeBackend::CpuSingle,
             )
         }
     }
 
-    /// Validates and canonically sorts accelerator batch rows, returning `false` on any malformed row.
+    /// Validates accelerator batch rows in a single `O(N)` pass, sorting only if a row is not already canonical.
     ///
     /// # Arguments
     ///
     /// - `&mut [Vec<BitOverlap>]` - Candidate per-query overlap rows returned by an accelerator.
     /// - `&[&Sdr]` - Corresponding query sparse representations (`queries.len() == rows.len()`).
     /// - `usize` - Normalized inclusive minimum overlap threshold (`>= 1`).
+    /// - `Option<usize>` - Optional per-query top-`k` cap applied after canonical validation.
     ///
     /// # Returns
     ///
@@ -290,50 +383,69 @@ impl InvertedBitIndex {
         rows: &mut [Vec<BitOverlap>],
         queries: &[&Sdr],
         effective_min: usize,
+        top_k: Option<usize>,
     ) -> bool {
         let width: u16 = self.get_width();
+        let mut seen: HashSet<u32> = HashSet::new();
         for (row, query) in rows.iter_mut().zip(queries.iter()) {
             if !row.is_empty() && query.get_width() != width {
                 return false;
             }
             let max_ov: usize = query.len();
-            row.sort_unstable_by_key(|hit: &BitOverlap| (hit.get_id(), Reverse(hit.get_overlap())));
-            let mut prev_id: Option<u32> = None;
+            seen.clear();
+            let mut already_sorted: bool = true;
+            let mut prev_key: Option<(Reverse<u32>, u32)> = None;
             for hit in row.iter() {
                 let id: u32 = hit.get_id();
-                let ov: usize = hit.get_overlap() as usize;
-                if prev_id == Some(id) || !(effective_min..=max_ov).contains(&ov) {
+                let ov_u32: u32 = hit.get_overlap();
+                let ov: usize = ov_u32 as usize;
+                if !(effective_min..=max_ov).contains(&ov) || !seen.insert(id) {
                     return false;
                 }
-                prev_id = Some(id);
+                let key: (Reverse<u32>, u32) = (Reverse(ov_u32), id);
+                if let Some(prev) = prev_key
+                    && prev > key
+                {
+                    already_sorted = false;
+                }
+                prev_key = Some(key);
             }
-            row.sort_unstable_by_key(|hit: &BitOverlap| (Reverse(hit.get_overlap()), hit.get_id()));
+            if !already_sorted {
+                row.sort_unstable_by_key(|hit: &BitOverlap| {
+                    (Reverse(hit.get_overlap()), hit.get_id())
+                });
+            }
+            if let Some(limit) = top_k {
+                row.truncate(limit);
+            }
         }
         true
     }
 
-    /// Computes overlaps meeting `min_overlap` while reusing caller-owned dense heap `scratch` capacity.
+    /// Computes overlaps meeting `min_overlap` while reusing caller-owned sparse-reset [`DenseScratch`] capacity.
     ///
     /// # Arguments
     ///
     /// - `&Sdr` - Query sparse representation.
     /// - `usize` - Inclusive minimum overlap required (`0` is treated as `1`).
-    /// - `&mut Vec<u8>` - Reusable dense counter buffer retained across batch queries.
+    /// - `Option<usize>` - Optional top-`k` cap.
+    /// - `&mut DenseScratch` - Reusable dense counter and touched-slot reset buffers.
     ///
     /// # Returns
     ///
     /// - `Vec<BitOverlap>` - Matching identifiers and overlap counts sorted by `(overlap desc, id asc)`.
     #[inline(always)]
     #[must_use]
-    pub(crate) fn query_overlaps_min_with_scratch(
+    pub(crate) fn query_top_k_min_with_scratch(
         &self,
         query: &Sdr,
         min_overlap: usize,
-        scratch: &mut Vec<u8>,
+        top_k: Option<usize>,
+        scratch: &mut DenseScratch,
     ) -> Vec<BitOverlap> {
         let clamped: u32 = min_overlap.clamp(1, MAX_QUERY_THRESHOLD) as u32;
         let (_, hits): (u32, Vec<BitOverlap>) =
-            self.query_inner(query, clamped, false, Some(scratch));
+            self.query_inner(query, clamped, false, top_k, Some(scratch));
         hits
     }
 
@@ -354,7 +466,8 @@ impl InvertedBitIndex {
         min_overlap: usize,
     ) -> (usize, Vec<BitOverlap>) {
         let clamped: u32 = min_overlap.clamp(1, MAX_QUERY_THRESHOLD) as u32;
-        let (max_ov, hits): (u32, Vec<BitOverlap>) = self.query_inner(query, clamped, true, None);
+        let (max_ov, hits): (u32, Vec<BitOverlap>) =
+            self.query_inner(query, clamped, true, None, None);
         (max_ov as usize, hits)
     }
 
@@ -371,7 +484,102 @@ impl InvertedBitIndex {
             .iter()
             .map(|list: &Vec<u32>| list.capacity() * size_of::<u32>())
             .sum();
-        size_of::<Self>() + outer + inner
+        let dense_bytes: usize = self.get_dense_degrees().capacity() * size_of::<u16>();
+        let overflow_bytes: usize =
+            self.get_overflow_degrees().capacity() * (size_of::<u32>() + size_of::<u16>());
+        size_of::<Self>() + outer + inner + dense_bytes + overflow_bytes
+    }
+
+    /// Increments the active posting-list degree for `id` in `O(1)` dense storage or sparse overflow map.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Record identifier receiving additional postings.
+    /// - `u16` - Positive number of active bits inserted for `id`.
+    fn add_item_degree(&mut self, id: u32, delta: u16) {
+        let Self {
+            item_count,
+            dense_degrees,
+            overflow_degrees,
+            ..
+        }: &mut Self = self;
+        if id <= DENSE_COUNT_HEAP_MAX_ID {
+            let slot: usize = id as usize;
+            if slot >= dense_degrees.len() {
+                dense_degrees.resize(slot + 1, 0);
+            }
+            let prev: u16 = dense_degrees[slot];
+            if prev == 0 {
+                *item_count += 1;
+            }
+            dense_degrees[slot] = prev.saturating_add(delta);
+        } else {
+            let entry: &mut u16 = overflow_degrees.entry(id).or_insert(0);
+            if *entry == 0 {
+                *item_count += 1;
+            }
+            *entry = entry.saturating_add(delta);
+        }
+    }
+
+    /// Decrements the active posting-list degree for `id`, updating `item_count` when it drops to zero.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Record identifier losing postings.
+    /// - `u16` - Positive number of active bits removed for `id`.
+    fn sub_item_degree(&mut self, id: u32, delta: u16) {
+        let Self {
+            item_count,
+            dense_degrees,
+            overflow_degrees,
+            ..
+        }: &mut Self = self;
+        if id <= DENSE_COUNT_HEAP_MAX_ID {
+            let slot: usize = id as usize;
+            let remaining: u16 = dense_degrees[slot].saturating_sub(delta);
+            dense_degrees[slot] = remaining;
+            if remaining == 0 {
+                *item_count -= 1;
+            }
+        } else {
+            let remaining: u16 = overflow_degrees
+                .get(&id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(delta);
+            if remaining == 0 {
+                let _: Option<u16> = overflow_degrees.remove(&id);
+                *item_count -= 1;
+            } else {
+                let _: Option<u16> = overflow_degrees.insert(id, remaining);
+            }
+        }
+    }
+
+    /// Clears any tracked degree for `id` during bulk purge operations, decrementing `item_count` if live.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Record identifier purged from all posting lists.
+    fn clear_item_degree(&mut self, id: u32) {
+        let Self {
+            item_count,
+            dense_degrees,
+            overflow_degrees,
+            ..
+        }: &mut Self = self;
+        if id <= DENSE_COUNT_HEAP_MAX_ID {
+            let slot: usize = id as usize;
+            if let Some(cell) = dense_degrees.get_mut(slot)
+                && *cell > 0
+            {
+                *cell = 0;
+                *item_count -= 1;
+            }
+        } else if overflow_degrees.remove(&id).is_some() {
+            *item_count -= 1;
+        }
     }
 
     /// Shared overlap accumulation backend returning `(max_overlap, sorted_hits)`.
@@ -381,7 +589,8 @@ impl InvertedBitIndex {
     /// - `&Sdr` - Query sparse representation.
     /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
     /// - `bool` - When `true`, still computes the true global maximum overlap even if below `threshold`.
-    /// - `Option<&mut Vec<u8>>` - Optional reusable heap `u8` counter buffer for IDs above `STACK_COUNT_U8_CAP`.
+    /// - `Option<usize>` - Optional top-`k` hit cap.
+    /// - `Option<&mut DenseScratch>` - Optional reusable heap `u8` counter and touched-slot buffers.
     ///
     /// # Returns
     ///
@@ -391,7 +600,8 @@ impl InvertedBitIndex {
         query: &Sdr,
         threshold: u32,
         need_max: bool,
-        scratch: Option<&mut Vec<u8>>,
+        top_k: Option<usize>,
+        scratch: Option<&mut DenseScratch>,
     ) -> (u32, Vec<BitOverlap>) {
         let query_bits: &[u16] = query.get_bits().as_slice();
         if query.get_width() != self.get_width()
@@ -423,6 +633,7 @@ impl InvertedBitIndex {
                 query_bits,
                 &mut stack_buf[..total_postings],
                 threshold,
+                top_k,
             );
         }
         let dense_len: usize = (max_id as usize).saturating_add(1);
@@ -436,6 +647,7 @@ impl InvertedBitIndex {
                     query_bits,
                     &mut counts[..dense_len],
                     threshold,
+                    top_k,
                 );
             }
             if dense_len <= STACK_COUNT_U8_CAP {
@@ -445,25 +657,26 @@ impl InvertedBitIndex {
                     query_bits,
                     &mut counts[..dense_len],
                     threshold,
+                    top_k,
                 );
             }
             if let Some(buf) = scratch {
-                buf.clear();
-                buf.resize(dense_len, 0);
-                return Self::collect_dense_u8(postings, query_bits, buf.as_mut_slice(), threshold);
+                return Self::collect_dense_u8_scratch(
+                    postings, query_bits, dense_len, buf, threshold, top_k,
+                );
             }
             let mut counts: Vec<u8> = vec![0; dense_len];
-            return Self::collect_dense_u8(postings, query_bits, &mut counts, threshold);
+            return Self::collect_dense_u8(postings, query_bits, &mut counts, threshold, top_k);
         }
         if query_bits.len() > usize::from(u8::MAX) && max_id <= DENSE_COUNT_MAX_ID && ratio_ok {
             let mut counts: Vec<u16> = vec![0; dense_len];
-            return Self::collect_dense_u16(postings, query_bits, &mut counts, threshold);
+            return Self::collect_dense_u16(postings, query_bits, &mut counts, threshold, top_k);
         }
         let mut sort_buf: Vec<u32> = vec![0; total_postings];
-        Self::collect_sorted_overlaps(postings, query_bits, &mut sort_buf, threshold)
+        Self::collect_sorted_overlaps(postings, query_bits, &mut sort_buf, threshold, top_k)
     }
 
-    /// Accumulates overlaps into a zeroed `u8` slice and returns hits sorted via `O(R + W)` counting sort.
+    /// Accumulates overlaps into a zeroed `u8` slice and returns hits sorted via `O(R + W)` counting or top-`k` pruning.
     ///
     /// # Arguments
     ///
@@ -471,6 +684,7 @@ impl InvertedBitIndex {
     /// - `&[u16]` - Unique sorted query bit indices (`len <= 255`).
     /// - `&mut [u8]` - Zero-initialized counter slice covering `0..=max_id`.
     /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
+    /// - `Option<usize>` - Optional top-`k` hit cap.
     ///
     /// # Returns
     ///
@@ -480,6 +694,7 @@ impl InvertedBitIndex {
         query_bits: &[u16],
         counts: &mut [u8],
         threshold: u32,
+        top_k: Option<usize>,
     ) -> (u32, Vec<BitOverlap>) {
         let threshold_u8: u8 = u8::try_from(threshold).unwrap_or(0);
         let mut max_count: u8 = 0;
@@ -495,6 +710,90 @@ impl InvertedBitIndex {
                 }
             }
         }
+        Self::finalize_dense_u8(counts, out, max_count, threshold, threshold_u8, top_k)
+    }
+
+    /// Accumulates overlaps into a reusable [`DenseScratch`] and restores touched slots to zero in `O(touched)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Vec<u32>]` - Posting lists indexed by active bit.
+    /// - `&[u16]` - Unique sorted query bit indices (`len <= 255`).
+    /// - `usize` - Active dense counter length `max_id + 1`.
+    /// - `&mut DenseScratch` - Zero-restored reusable counter and touched-slot reset buffers.
+    /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
+    /// - `Option<usize>` - Optional top-`k` hit cap.
+    ///
+    /// # Returns
+    ///
+    /// - `(u32, Vec<BitOverlap>)` - Global maximum overlap and sorted hits `>= threshold`.
+    fn collect_dense_u8_scratch(
+        postings: &[Vec<u32>],
+        query_bits: &[u16],
+        dense_len: usize,
+        scratch: &mut DenseScratch,
+        threshold: u32,
+        top_k: Option<usize>,
+    ) -> (u32, Vec<BitOverlap>) {
+        if scratch.counts.len() < dense_len {
+            scratch.counts.resize(dense_len, 0);
+        }
+        let counts: &mut [u8] = &mut scratch.counts[..dense_len];
+        let touched: &mut Vec<u32> = &mut scratch.touched;
+        touched.clear();
+        let threshold_u8: u8 = u8::try_from(threshold).unwrap_or(0);
+        let mut max_count: u8 = 0;
+        let mut out: Vec<BitOverlap> = Vec::new();
+        for &bit in query_bits {
+            for &id in &postings[usize::from(bit)] {
+                let slot: usize = id as usize;
+                let prev: u8 = counts[slot];
+                if prev == 0 {
+                    touched.push(id);
+                }
+                let next: u8 = prev + 1;
+                counts[slot] = next;
+                max_count = max_count.max(next);
+                if next == threshold_u8 {
+                    out.push(BitOverlap::new(id, threshold));
+                }
+            }
+        }
+        let result: (u32, Vec<BitOverlap>) =
+            Self::finalize_dense_u8(counts, out, max_count, threshold, threshold_u8, top_k);
+        if touched.len().saturating_mul(4) < dense_len {
+            for id in touched.drain(..) {
+                counts[id as usize] = 0;
+            }
+        } else {
+            counts.fill(0);
+            touched.clear();
+        }
+        result
+    }
+
+    /// Finalizes `u8` dense overlap counts using small-set sort, bucket-descending top-`k` cutoff, or `O(R + W)` counting sort.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Accumulated overlap counts indexed by record identifier.
+    /// - `Vec<BitOverlap>` - Candidate identifiers that crossed `threshold_u8`.
+    /// - `u8` - Maximum observed count across all identifiers.
+    /// - `u32` - Inclusive minimum overlap threshold.
+    /// - `u8` - Byte-narrowed `threshold`.
+    /// - `Option<usize>` - Optional top-`k` hit cap.
+    ///
+    /// # Returns
+    ///
+    /// - `(u32, Vec<BitOverlap>)` - Global maximum overlap and deterministically sorted hits.
+    fn finalize_dense_u8(
+        counts: &[u8],
+        mut out: Vec<BitOverlap>,
+        max_count: u8,
+        threshold: u32,
+        threshold_u8: u8,
+        top_k: Option<usize>,
+    ) -> (u32, Vec<BitOverlap>) {
         let max_u32: u32 = u32::from(max_count);
         if out.is_empty() {
             return (max_u32, out);
@@ -505,6 +804,9 @@ impl InvertedBitIndex {
                 *hit = BitOverlap::new(id, u32::from(counts[id as usize]));
             }
             out.sort_unstable_by_key(|hit: &BitOverlap| (Reverse(hit.get_overlap()), hit.get_id()));
+            if let Some(limit) = top_k {
+                out.truncate(limit);
+            }
             return (max_u32, out);
         }
         let lo: usize = threshold as usize;
@@ -512,6 +814,33 @@ impl InvertedBitIndex {
         let mut hist: [u32; U8_BUCKET_LEN] = [0; U8_BUCKET_LEN];
         for hit in &out {
             hist[usize::from(counts[hit.get_id() as usize])] += 1;
+        }
+        if let Some(limit) = top_k
+            && limit < out.len()
+        {
+            let mut kept: usize = 0;
+            let mut cut_ov: usize = lo;
+            for bucket in (lo..=hi).rev() {
+                kept += hist[bucket] as usize;
+                if kept >= limit {
+                    cut_ov = bucket;
+                    break;
+                }
+            }
+            let cut_u8: u8 = cut_ov as u8;
+            let mut pruned: Vec<BitOverlap> = Vec::with_capacity(kept);
+            for hit in out {
+                let id: u32 = hit.get_id();
+                let count: u8 = counts[id as usize];
+                if count >= cut_u8 {
+                    pruned.push(BitOverlap::new(id, u32::from(count)));
+                }
+            }
+            pruned.sort_unstable_by_key(|hit: &BitOverlap| {
+                (Reverse(hit.get_overlap()), hit.get_id())
+            });
+            pruned.truncate(limit);
+            return (max_u32, pruned);
         }
         let mut offsets: [u32; U8_BUCKET_LEN] = [0; U8_BUCKET_LEN];
         let mut cursor: u32 = 0;
@@ -538,6 +867,7 @@ impl InvertedBitIndex {
     /// - `&[u16]` - Unique sorted query bit indices.
     /// - `&mut [u16]` - Zero-initialized counter slice covering `0..=max_id`.
     /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
+    /// - `Option<usize>` - Optional top-`k` hit cap.
     ///
     /// # Returns
     ///
@@ -547,6 +877,7 @@ impl InvertedBitIndex {
         query_bits: &[u16],
         counts: &mut [u16],
         threshold: u32,
+        top_k: Option<usize>,
     ) -> (u32, Vec<BitOverlap>) {
         let mut max_count: u16 = 0;
         for &bit in query_bits {
@@ -570,7 +901,7 @@ impl InvertedBitIndex {
         }
         (
             max_u32,
-            Self::bucket_sort_overlaps(hits, threshold, max_u32),
+            Self::finalize_id_sorted_overlaps(hits, threshold, max_u32, top_k),
         )
     }
 
@@ -582,6 +913,7 @@ impl InvertedBitIndex {
     /// - `&[u16]` - Unique sorted query bit indices.
     /// - `&mut [u32]` - Scratch buffer sized to the exact total posting count.
     /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
+    /// - `Option<usize>` - Optional top-`k` hit cap.
     ///
     /// # Returns
     ///
@@ -591,6 +923,7 @@ impl InvertedBitIndex {
         query_bits: &[u16],
         scratch: &mut [u32],
         threshold: u32,
+        top_k: Option<usize>,
     ) -> (u32, Vec<BitOverlap>) {
         let mut cursor: usize = 0;
         for &bit in query_bits {
@@ -622,27 +955,32 @@ impl InvertedBitIndex {
         }
         (
             max_overlap,
-            Self::bucket_sort_overlaps(hits, threshold, max_overlap),
+            Self::finalize_id_sorted_overlaps(hits, threshold, max_overlap, top_k),
         )
     }
 
-    /// Stably orders ID-ascending overlap hits by descending overlap in `O(R + W)` time.
+    /// Stably orders ID-ascending overlap hits by descending overlap in `O(R + W)` and applies an optional `top_k` cap.
     ///
     /// # Arguments
     ///
     /// - `Vec<BitOverlap>` - Overlap entries already sorted strictly ascending by `id`.
     /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
     /// - `u32` - Maximum overlap present across `hits`.
+    /// - `Option<usize>` - Optional top-`k` hit cap.
     ///
     /// # Returns
     ///
-    /// - `Vec<BitOverlap>` - Entries sorted by `(overlap desc, id asc)`.
-    fn bucket_sort_overlaps(
-        hits: Vec<BitOverlap>,
+    /// - `Vec<BitOverlap>` - Entries sorted by `(overlap desc, id asc)`, truncated to `top_k` when specified.
+    pub(crate) fn finalize_id_sorted_overlaps(
+        mut hits: Vec<BitOverlap>,
         threshold: u32,
         max_overlap: u32,
+        top_k: Option<usize>,
     ) -> Vec<BitOverlap> {
         if hits.len() <= 1 || max_overlap <= threshold {
+            if let Some(limit) = top_k {
+                hits.truncate(limit);
+            }
             return hits;
         }
         let lo: usize = threshold as usize;
@@ -672,6 +1010,9 @@ impl InvertedBitIndex {
             let bucket: usize = (hit.get_overlap() as usize) - lo;
             out[hist[bucket]] = hit;
             hist[bucket] += 1;
+        }
+        if let Some(limit) = top_k {
+            out.truncate(limit);
         }
         out
     }

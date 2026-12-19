@@ -751,3 +751,56 @@ fn brain_coverage_edges_classify_query_relation_and_intersection() {
         brain.get_hippocampus().recall(&q_tiny, None, 2, 0)
     );
 }
+
+#[test]
+fn brain_batch_text_recall_classify_ask_and_galloping_intersection() {
+    let mut brain: EngramBrain = EngramBrain::new();
+    for idx in 0..45_u32 {
+        let note: String = if idx == 2 || idx == 38 {
+            format!("common_token alpha_rare note_{idx}")
+        } else if idx < 6 {
+            format!("common_token early_only note_{idx}")
+        } else if idx >= 42 {
+            format!("common_token late_only note_{idx}")
+        } else {
+            format!("common_token filler_term note_{idx}")
+        };
+        let _: ObservationReport = brain.observe_text(&note).unwrap();
+    }
+    let _: ObservationReport = brain
+        .observe_labelled_text("rust sparse memory engine", "systems")
+        .unwrap();
+    let _: ObservationReport = brain
+        .observe_labelled_text("chocolate cake bakery recipe", "cooking")
+        .unwrap();
+    assert!(brain.recall_text_batch(&[], 3).is_empty());
+    assert_eq!(
+        brain.recall_text_batch(&["alpha_rare"], 0),
+        vec![Vec::new()]
+    );
+    let q_list: [&str; 2] = ["alpha_rare note_38", "early_only note_2"];
+    let batch_recall: Vec<Vec<QueryAnswer>> = brain.recall_text_batch(&q_list, 3);
+    assert_eq!(batch_recall.len(), 2);
+    assert_eq!(batch_recall[0], brain.recall_text(q_list[0], 3));
+    assert_eq!(batch_recall[1], brain.recall_text(q_list[1], 3));
+    assert!(brain.classify_text_batch(&[], 2).is_empty());
+    assert_eq!(
+        brain.classify_text_batch(&["rust sparse"], 0),
+        vec![Vec::new()]
+    );
+    let cls_inputs: [&str; 2] = ["rust sparse memory", "chocolate cake recipe"];
+    let cls_batch: Vec<Vec<ClassificationResult>> = brain.classify_text_batch(&cls_inputs, 2);
+    assert_eq!(cls_batch[0], brain.classify_text(cls_inputs[0], 2));
+    assert_eq!(cls_batch[1], brain.classify_text(cls_inputs[1], 2));
+    let ask_res: Vec<Vec<QueryAnswer>> = brain.ask_batch(&q_list, 2);
+    assert_eq!(ask_res[0], brain.ask(q_list[0], 2));
+    assert_eq!(ask_res[1], brain.ask(q_list[1], 2));
+    let verdict_hit: GroundVerdict = brain.ask_grounded("common_token alpha_rare note_38");
+    assert!(verdict_hit.is_grounded());
+    let verdict_ambig: GroundVerdict = brain.ask_grounded("common_token alpha_rare");
+    assert!(verdict_ambig.is_abstained());
+    let verdict_miss: GroundVerdict = brain.ask_grounded("early_only filler_term");
+    assert!(verdict_miss.is_abstained());
+    let verdict_exhaust: GroundVerdict = brain.ask_grounded("early_only late_only");
+    assert!(verdict_exhaust.is_abstained());
+}

@@ -205,25 +205,96 @@ pub(crate) fn map_ground_verdict(verdict: GroundVerdict) -> GroundedMemoryResult
     )
 }
 
-/// Checks whether `haystack_lower` matches an alias `trigger_lower` using token boundaries for single ASCII words.
+/// Returns `true` when `trigger_lower` consists exclusively of ASCII word characters (`[a-z0-9_]`).
 ///
 /// # Arguments
 ///
-/// - `&str` - Lowercased query or descriptor string.
 /// - `&str` - Lowercased non-empty alias trigger string.
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when `trigger_lower` matches `haystack_lower`.
-pub(crate) fn matches_alias_trigger(haystack_lower: &str, trigger_lower: &str) -> bool {
-    let is_single_ascii_token: bool = trigger_lower
+/// - `bool` - `true` when the trigger can be indexed in the O(1) word-token table.
+pub(crate) fn is_single_ascii_alias_trigger(trigger_lower: &str) -> bool {
+    trigger_lower
         .bytes()
-        .all(|byte: u8| byte.is_ascii_alphanumeric() || byte == b'_');
-    if is_single_ascii_token {
-        haystack_lower
-            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-            .any(|token: &str| token == trigger_lower)
-    } else {
-        haystack_lower.contains(trigger_lower)
+        .all(|byte: u8| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Frames `payload` inside a canonical 16-byte IEEE CRC32-protected facade snapshot envelope.
+///
+/// # Arguments
+///
+/// - `[u8; 4]` - Four-byte ASCII magic header tag identifying the facade snapshot kind.
+/// - `&[u8]` - Canonical encoded payload bytes.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Complete framed snapshot buffer (`header || payload`).
+pub(crate) fn encode_facade_envelope(magic: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut header: [u8; FACADE_HEADER_LEN] = [0; FACADE_HEADER_LEN];
+    header[..4].copy_from_slice(&magic);
+    header[4..6].copy_from_slice(&FACADE_SNAPSHOT_VERSION.to_le_bytes());
+    header[6..8].copy_from_slice(&FACADE_SNAPSHOT_FLAGS.to_le_bytes());
+    let payload_len_u32: u32 = payload.len() as u32;
+    header[8..12].copy_from_slice(&payload_len_u32.to_le_bytes());
+    let checksum: u32 = Crc32::checksum_pair(&header[..FACADE_CRC_OFFSET], payload);
+    header[FACADE_CRC_OFFSET..FACADE_HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
+    let mut out: Vec<u8> = Vec::with_capacity(FACADE_HEADER_LEN.saturating_add(payload.len()));
+    out.extend_from_slice(&header);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Validates a 16-byte facade snapshot header and IEEE CRC32 checksum, returning the borrowed payload slice.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw snapshot buffer starting with the 16-byte header.
+/// - `[u8; 4]` - Expected four-byte ASCII magic header tag.
+///
+/// # Returns
+///
+/// - `Result<&'a [u8], EngramError>` - Verified payload slice or a structured validation/CRC error.
+pub(crate) fn decode_facade_envelope<'a>(
+    bytes: &'a [u8],
+    expected_magic: [u8; 4],
+) -> Result<&'a [u8], EngramError> {
+    if bytes.len() < FACADE_HEADER_LEN {
+        return Err(EngramError::UnexpectedEof);
     }
+    if bytes[..4] != expected_magic {
+        return Err(EngramError::InvalidMagic);
+    }
+    let version: u16 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != FACADE_SNAPSHOT_VERSION {
+        return Err(EngramError::UnsupportedVersion(version));
+    }
+    let flags: u16 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    if flags != FACADE_SNAPSHOT_FLAGS {
+        return Err(EngramError::UnsupportedFlags(flags));
+    }
+    let payload_len: usize =
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(EngramError::PayloadTooLarge(payload_len));
+    }
+    let expected_total: usize = FACADE_HEADER_LEN.saturating_add(payload_len);
+    if bytes.len() < expected_total {
+        return Err(EngramError::UnexpectedEof);
+    }
+    if bytes.len() > expected_total {
+        return Err(EngramError::TrailingBytes(
+            bytes.len().saturating_sub(expected_total),
+        ));
+    }
+    let expected_crc: u32 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let payload: &'a [u8] = &bytes[FACADE_HEADER_LEN..];
+    let actual_crc: u32 = Crc32::checksum_pair(&bytes[..FACADE_CRC_OFFSET], payload);
+    if actual_crc != expected_crc {
+        return Err(EngramError::ChecksumMismatch {
+            expected: expected_crc,
+            actual: actual_crc,
+        });
+    }
+    Ok(payload)
 }

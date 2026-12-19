@@ -516,3 +516,113 @@ fn dispatch_guards_cpu_only_max_and_untrusted_accelerator_rows() {
         hippo.recall_batch(&[&p_full], None, 4, 0, &zero_gpu, Some(&over_gpu));
     assert_eq!(over_hits, expected_recall);
 }
+
+#[test]
+fn swar_bit_plane_kernel_and_auto_batch_parity() {
+    let empty_idx: InvertedBitIndex = InvertedBitIndex::with_width(128);
+    let empty_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&empty_idx).unwrap();
+    let q_empty_check: Sdr = Sdr::from_bits(128, vec![0, 1, 2]).unwrap();
+    assert!(
+        empty_mat
+            .query_overlaps_swar(&q_empty_check, 1, None)
+            .is_empty()
+    );
+    let mut odd_idx: InvertedBitIndex = InvertedBitIndex::with_width(128);
+    let doc_odd: Sdr = Sdr::from_bits(128, (0..70_u16).collect()).unwrap();
+    let doc_short: Sdr = Sdr::from_bits(128, vec![0, 1, 2, 3, 4]).unwrap();
+    odd_idx.insert(0, &doc_short);
+    odd_idx.insert(15, &doc_odd);
+    let odd_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&odd_idx).unwrap();
+    assert_eq!(odd_mat.get_words_per_plane(), 1);
+    assert!(
+        odd_mat
+            .query_overlaps_swar(&doc_short, 1, Some(0))
+            .is_empty()
+    );
+    let wrong_w: Sdr = Sdr::from_bits(64, vec![0, 1]).unwrap();
+    assert!(odd_mat.query_overlaps_swar(&wrong_w, 1, None).is_empty());
+    assert!(odd_mat.query_overlaps_swar(&doc_short, 10, None).is_empty());
+    assert_eq!(
+        odd_mat.query_overlaps_swar(&doc_short, 2, None),
+        odd_idx.query_overlaps_min(&doc_short, 2)
+    );
+    assert_eq!(
+        odd_mat.query_overlaps_swar(&doc_odd, 3, Some(1)),
+        odd_idx.query_top_k_min(&doc_odd, 3, 1)
+    );
+    let mut multi_word_idx: InvertedBitIndex = InvertedBitIndex::with_width(128);
+    for id in [0_u32, 31, 32, 63, 64, 95, 130] {
+        multi_word_idx.insert(id, &doc_odd);
+    }
+    multi_word_idx.insert(1, &doc_short);
+    let multi_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&multi_word_idx).unwrap();
+    assert_eq!(
+        multi_mat.query_overlaps_swar(&doc_short, 2, Some(3)),
+        multi_word_idx.query_top_k_min(&doc_short, 2, 3)
+    );
+    assert_eq!(
+        multi_mat.query_overlaps_swar(&doc_odd, 5, Some(4)),
+        multi_word_idx.query_top_k_min(&doc_odd, 5, 4)
+    );
+    let mut batch_idx: InvertedBitIndex = InvertedBitIndex::with_width(256);
+    let mut rng: SeededRng = SeededRng::new(777);
+    let mut docs: Vec<Sdr> = Vec::with_capacity(280);
+    for id in 0..280_u32 {
+        let sdr: Sdr = Sdr::random_block_code(256, 8, &mut rng).unwrap();
+        batch_idx.insert(id, &sdr);
+        docs.push(sdr);
+    }
+    let query_refs: Vec<&Sdr> = docs.iter().take(64).collect();
+    let expected: Vec<Vec<BitOverlap>> = query_refs
+        .iter()
+        .map(|q: &&Sdr| batch_idx.query_top_k_min(q, 2, 4))
+        .collect();
+    let mut single_pol: DispatchPolicy = DispatchPolicy::cpu_only();
+    let _: &mut DispatchPolicy = single_pol.set_max_cpu_threads(1);
+    let (swar_1t, be_1t): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        batch_idx.query_top_k_batch_with_backend(&query_refs, 2, 4, &single_pol, None);
+    assert_eq!(be_1t, ComputeBackend::CpuSingle);
+    assert_eq!(swar_1t, expected);
+    let mut multi_pol: DispatchPolicy = DispatchPolicy::cpu_only();
+    let _: &mut DispatchPolicy = multi_pol
+        .set_batch_cpu_mt_work(1)
+        .set_batch_cpu_mt_min_queries(1);
+    let (swar_mt, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        batch_idx.query_top_k_batch_with_backend(&query_refs, 2, 4, &multi_pol, None);
+    assert_eq!(swar_mt, expected);
+    let (one_q, one_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        batch_idx.query_top_k_batch_with_backend(&[&docs[0]], 2, 4, &multi_pol, None);
+    assert_eq!(one_be, ComputeBackend::CpuSingle);
+    assert_eq!(one_q[0], expected[0]);
+    let mut huge_sparse: InvertedBitIndex = InvertedBitIndex::with_width(2048);
+    let mut rng2: SeededRng = SeededRng::new(888);
+    let mut q_big: Vec<Sdr> = Vec::with_capacity(64);
+    for id in 0..260_u32 {
+        let sdr: Sdr = Sdr::random_block_code(2048, 64, &mut rng2).unwrap();
+        let doc_id: u32 = if id == 259 { 200_000 } else { id };
+        huge_sparse.insert(doc_id, &sdr);
+        if q_big.len() < 64 {
+            q_big.push(sdr);
+        }
+    }
+    let q_big_refs: Vec<&Sdr> = q_big.iter().collect();
+    let (fallback_swar, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        huge_sparse.query_top_k_batch_with_backend(&q_big_refs, 2, 3, &single_pol, None);
+    assert_eq!(
+        fallback_swar[0],
+        huge_sparse.query_top_k_min(&q_big[0], 2, 3)
+    );
+    let mut zero_gpu: DispatchPolicy = DispatchPolicy::new();
+    let _: &mut DispatchPolicy = zero_gpu
+        .set_batch_gpu_min_overlap(1)
+        .set_batch_gpu_resident_work(1)
+        .set_batch_gpu_cold_min_queries(1);
+    let sorted_mock: MockAccelerator = MockAccelerator::with_rows(
+        batch_idx.get_revision(),
+        vec![batch_idx.query_overlaps_min(&docs[0], 2)],
+    );
+    let (gpu_top, gpu_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        batch_idx.query_top_k_batch_with_backend(&[&docs[0]], 2, 3, &zero_gpu, Some(&sorted_mock));
+    assert_eq!(gpu_be, ComputeBackend::Gpu);
+    assert_eq!(gpu_top[0], batch_idx.query_top_k_min(&docs[0], 2, 3));
+}

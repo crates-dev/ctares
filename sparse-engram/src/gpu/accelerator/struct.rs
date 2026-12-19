@@ -39,11 +39,11 @@ pub struct WgpuAcceleratorStats {
     pub(crate) resident_bytes: usize,
 }
 
-/// Reusable per-device scratch and staging buffers avoiding repeated GPU allocations across batches.
+/// Reusable per-device scratch, staging buffers, and cached compute bind group avoiding per-batch GPU allocations.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[derive(Debug, Getter, GetterMut)]
 pub(crate) struct GpuScratch {
-    /// Uniform buffer holding [`QueryParams`] for the active dispatch.
+    /// Uniform buffer holding `QueryParams` for the active dispatch.
     pub(crate) params_buffer: Buffer,
     /// Storage buffer holding the GPU atomic hit counter.
     pub(crate) hit_count_buffer: Buffer,
@@ -66,6 +66,10 @@ pub(crate) struct GpuScratch {
     /// Allocated record capacity of `hits_buffer` and `hits_staging`.
     #[get(type(copy))]
     pub(crate) hits_capacity_records: usize,
+    /// Cached compute bind group keyed by `(resident_instance_id, resident_revision)` and invalidated on buffer growth.
+    #[get(skip)]
+    #[get_mut(pub(crate))]
+    pub(crate) cached_bind_group: Option<(u64, u64, BindGroup)>,
 }
 
 /// Lazily initialized `wgpu` device, compute pipeline, limits, and reusable scratch buffers.
@@ -91,39 +95,19 @@ pub(crate) struct GpuContext {
     pub(crate) scratch: Mutex<GpuScratch>,
 }
 
-/// Lightweight deterministic content probe verified on resident cache hits to prevent cross-index and ABA aliasing.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-#[derive(Clone, Debug, Eq, Getter, PartialEq)]
-pub(crate) struct CacheProbe {
-    /// Sampled query SDR evaluated against the candidate index on cache hit.
-    pub(crate) query: Sdr,
-    /// Inclusive minimum overlap threshold used when evaluating `query`.
-    #[get(type(copy))]
-    pub(crate) min_overlap: u32,
-    /// Deterministic 64-bit FNV-1a digest of the expected `(id, overlap)` hit list.
-    #[get(type(copy))]
-    pub(crate) digest: u64,
-}
-
-/// GPU-resident transposed bit-plane matrix cached against an [`InvertedBitIndex`] snapshot.
+/// GPU-resident transposed bit-plane matrix keyed by unique `(instance_id, revision)` with zero ABA aliasing.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[derive(Debug, Getter)]
 pub(crate) struct ResidentBitPlanes {
-    /// Address identity of the source [`InvertedBitIndex`] reference at upload time.
+    /// Process-unique monotonic instance identity of the source [`InvertedBitIndex`].
     #[get(type(copy))]
-    pub(crate) index_ptr: usize,
+    pub(crate) instance_id: u64,
     /// Mutation revision of the source [`InvertedBitIndex`].
     #[get(type(copy))]
     pub(crate) revision: u64,
     /// Fixed SDR width of the indexed corpus.
     #[get(type(copy))]
     pub(crate) width: u16,
-    /// Distinct indexed item count captured alongside the revision check.
-    #[get(type(copy))]
-    pub(crate) item_count: usize,
-    /// Estimated RAM footprint of the source index captured at upload time.
-    #[get(type(copy))]
-    pub(crate) estimated_ram_bytes: usize,
     /// Record-ID slot capacity covered per bit-plane (`0` when empty).
     #[get(type(copy))]
     pub(crate) item_capacity: usize,
@@ -133,8 +117,6 @@ pub(crate) struct ResidentBitPlanes {
     /// Resident GPU storage buffer size in bytes (`0` when empty).
     #[get(type(copy))]
     pub(crate) byte_len: usize,
-    /// Deterministic content probes verified on every cache hit to eliminate ABA aliasing.
-    pub(crate) probes: Vec<CacheProbe>,
     /// Uploaded read-only GPU storage buffer, or `None` when the index is empty.
     #[get(skip)]
     pub(crate) buffer: Option<Buffer>,
@@ -150,7 +132,7 @@ pub struct WgpuSdrAccelerator {
     /// One-time lazy `wgpu` context initialized on first availability check or GPU dispatch.
     #[get(pub(crate))]
     pub(crate) context: OnceLock<Option<GpuContext>>,
-    /// Revision-keyed resident transposed bit-plane matrix uploaded to GPU memory.
+    /// Identity- and revision-keyed resident transposed bit-plane matrix uploaded to GPU memory.
     #[get(pub(crate))]
     pub(crate) resident: RwLock<Option<Arc<ResidentBitPlanes>>>,
     /// Atomic counter of completed GPU batch dispatches.

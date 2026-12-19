@@ -12,7 +12,7 @@ impl Default for TextSparseRouter {
     }
 }
 
-/// Indexing and single/batch sparse overlap retrieval methods for [`TextSparseRouter`].
+/// Indexing, slot recycling, tag filtering, batch dispatch, and persistence methods for [`TextSparseRouter`].
 impl TextSparseRouter {
     /// Creates an empty [`TextSparseRouter`] using compact SDR geometry (`1024 / 32 / 32`).
     ///
@@ -27,12 +27,63 @@ impl TextSparseRouter {
         Self {
             encoder,
             index,
-            id_to_slot: BTreeMap::new(),
-            slot_to_id: BTreeMap::new(),
-            slot_sdrs: BTreeMap::new(),
-            next_slot: 0,
+            id_to_slot: HashMap::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            slot_tags: HashMap::new(),
             dispatch_policy: DispatchPolicy::new(),
         }
+    }
+
+    /// Creates an empty [`TextSparseRouter`] with validated custom [`SdrConfig`] and [`EncoderConfig`].
+    ///
+    /// # Arguments
+    ///
+    /// - `SdrConfig` - Target SDR width, target active bits, and block geometry.
+    /// - `EncoderConfig` - Deterministic hashing and n-gram feature parameters.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, EngramError>` - Configured router or [`EngramError::InvalidConfig`] on invalid geometry.
+    pub fn with_config(
+        sdr_config: SdrConfig,
+        encoder_config: EncoderConfig,
+    ) -> Result<Self, EngramError> {
+        let mut probe: BrainConfig = BrainConfig::default();
+        let _: &mut BrainConfig = probe.set_sdr(sdr_config).set_encoder(encoder_config);
+        let _: &mut CortexConfig = probe.get_mut_cortex().set_cells_per_column(1);
+        probe.validate()?;
+        let encoder: SdrEncoder = SdrEncoder::new(sdr_config, encoder_config);
+        let index: InvertedBitIndex = InvertedBitIndex::with_width(sdr_config.get_width());
+        Ok(Self {
+            encoder,
+            index,
+            id_to_slot: HashMap::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            slot_tags: HashMap::new(),
+            dispatch_policy: DispatchPolicy::new(),
+        })
+    }
+
+    /// Returns the active [`SdrConfig`] geometry used by this router.
+    ///
+    /// # Returns
+    ///
+    /// - `SdrConfig` - Active SDR geometry parameters.
+    #[must_use]
+    pub fn get_sdr_config(&self) -> SdrConfig {
+        *self.get_encoder().get_sdr_config()
+    }
+
+    /// Returns the active [`EncoderConfig`] parameters used by this router.
+    ///
+    /// # Returns
+    ///
+    /// - `EncoderConfig` - Active deterministic encoder settings.
+    #[must_use]
+    pub fn get_encoder_config(&self) -> EncoderConfig {
+        *self.get_encoder().get_config()
     }
 
     /// Inserts or replaces the sparse SDR representation associated with `id`.
@@ -47,25 +98,102 @@ impl TextSparseRouter {
             return;
         }
         let sdr: Sdr = self.get_encoder().encode_text(text);
-        if let Some(&existing_slot) = self.get_id_to_slot().get(trimmed_id) {
-            let _: Option<()> = self
-                .get_mut_slot_sdrs()
-                .remove(&existing_slot)
-                .map(|prev: Sdr| self.get_mut_index().remove(existing_slot, &prev));
-            self.get_mut_index().insert(existing_slot, &sdr);
-            let _: Option<Sdr> = self.get_mut_slot_sdrs().insert(existing_slot, sdr);
-            return;
-        }
-        let slot: u32 = self.get_next_slot();
-        let _: &mut Self = self.set_next_slot(slot.saturating_add(1));
-        let owned_id: String = trimmed_id.to_string();
-        let _: Option<u32> = self.get_mut_id_to_slot().insert(owned_id.clone(), slot);
-        let _: Option<String> = self.get_mut_slot_to_id().insert(slot, owned_id);
-        self.get_mut_index().insert(slot, &sdr);
-        let _: Option<Sdr> = self.get_mut_slot_sdrs().insert(slot, sdr);
+        self.upsert_sdr(trimmed_id, sdr);
     }
 
-    /// Removes `id` and its posting-list entries from the router.
+    /// Inserts or replaces the sparse SDR representation and metadata tags associated with `id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Stable external document identifier.
+    /// - `&str` - Document text encoded into a sparse distributed representation.
+    /// - `&[&str]` - Metadata tags attached to `id` for filtered retrieval.
+    pub fn upsert_with_tags(&mut self, id: &str, text: &str, tags: &[&str]) {
+        self.upsert(id, text);
+        let _: bool = self.set_tags(id, tags);
+    }
+
+    /// Inserts or replaces a batch of `(id, text)` entries while reusing encoder scratch buffers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&str, &str)]` - Ordered slice of `(external_id, text)` pairs to index.
+    pub fn upsert_batch(&mut self, entries: &[(&str, &str)]) {
+        let encoder: SdrEncoder = self.get_encoder();
+        let mut acc: TextFeatureAcc = encoder.new_text_acc();
+        for &(id, text) in entries {
+            let trimmed_id: &str = id.trim();
+            if trimmed_id.is_empty() {
+                continue;
+            }
+            let sdr: Sdr = encoder.encode_text_with_acc(text, &mut acc);
+            self.upsert_sdr(trimmed_id, sdr);
+        }
+    }
+
+    /// Replaces the metadata tags attached to an existing document identifier.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Existing external document identifier.
+    /// - `&[&str]` - New set of non-empty metadata tags (empty slice clears all tags).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `id` exists and its tags were updated.
+    pub fn set_tags(&mut self, id: &str, tags: &[&str]) -> bool {
+        let trimmed_id: &str = id.trim();
+        let Some(&slot) = self.get_id_to_slot().get(trimmed_id) else {
+            return false;
+        };
+        let normalized: BTreeSet<String> = tags
+            .iter()
+            .map(|tag: &&str| tag.trim())
+            .filter(|tag: &&str| !tag.is_empty())
+            .map(str::to_string)
+            .collect();
+        if normalized.is_empty() {
+            let _: Option<BTreeSet<String>> = self.get_mut_slot_tags().remove(&slot);
+        } else {
+            let _: Option<BTreeSet<String>> = self.get_mut_slot_tags().insert(slot, normalized);
+        }
+        true
+    }
+
+    /// Returns the sorted metadata tags currently attached to `id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - External document identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<String>` - Sorted tag list, or empty when `id` is missing or untagged.
+    #[must_use]
+    pub fn get_tags(&self, id: &str) -> Vec<String> {
+        let trimmed_id: &str = id.trim();
+        self.get_id_to_slot()
+            .get(trimmed_id)
+            .and_then(|slot: &u32| self.get_slot_tags().get(slot))
+            .map(|tags: &BTreeSet<String>| tags.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` when `id` is currently indexed in this router.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - External document identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `id` exists.
+    #[must_use]
+    pub fn contains(&self, id: &str) -> bool {
+        self.get_id_to_slot().contains_key(id.trim())
+    }
+
+    /// Removes `id` and its posting-list entries from the router, recycling its slot onto the free-list.
     ///
     /// # Arguments
     ///
@@ -79,21 +207,106 @@ impl TextSparseRouter {
         let Some(slot) = self.get_mut_id_to_slot().remove(trimmed_id) else {
             return false;
         };
-        let _: Option<String> = self.get_mut_slot_to_id().remove(&slot);
-        let _: Option<()> = self
-            .get_mut_slot_sdrs()
-            .remove(&slot)
-            .map(|prev: Sdr| self.get_mut_index().remove(slot, &prev));
+        let _: Option<BTreeSet<String>> = self.get_mut_slot_tags().remove(&slot);
+        let prev_opt: Option<(String, Sdr)> = self.get_mut_slots()[slot as usize].take();
+        let _: Option<()> = prev_opt.map(|(_, prev_sdr): (String, Sdr)| {
+            self.get_mut_index().remove(slot, &prev_sdr);
+        });
+        self.get_mut_free_slots().push(slot);
         true
+    }
+
+    /// Removes a batch of document identifiers in a single posting-list pass and recycles their slots.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - External document identifiers to remove.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of distinct existing identifiers actually removed.
+    pub fn remove_batch(&mut self, ids: &[&str]) -> usize {
+        let mut removed_slots: BTreeSet<u32> = BTreeSet::new();
+        for &id in ids {
+            let trimmed_id: &str = id.trim();
+            if let Some(slot) = self.get_mut_id_to_slot().remove(trimmed_id) {
+                let _: Option<BTreeSet<String>> = self.get_mut_slot_tags().remove(&slot);
+                let _: Option<(String, Sdr)> = self.get_mut_slots()[slot as usize].take();
+                self.get_mut_free_slots().push(slot);
+                let _: bool = removed_slots.insert(slot);
+            }
+        }
+        if !removed_slots.is_empty() {
+            self.get_mut_index().remove_batch(&removed_slots);
+        }
+        removed_slots.len()
+    }
+
+    /// Reclaims all vacated free-list holes by densely renumbering live slots `0..len()`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of free-list holes reclaimed during compaction.
+    pub fn compact(&mut self) -> usize {
+        let reclaimed: usize = self.get_free_slots().len();
+        if reclaimed == 0 {
+            return 0;
+        }
+        let width: u16 = self.get_sdr_config().get_width();
+        let live_count: usize = self.len();
+        let old_slots: Vec<Option<(String, Sdr)>> = take(self.get_mut_slots());
+        let old_tags: HashMap<u32, BTreeSet<String>> = take(self.get_mut_slot_tags());
+        let mut new_index: InvertedBitIndex = InvertedBitIndex::with_width(width);
+        let mut new_id_to_slot: HashMap<String, u32> = HashMap::with_capacity(live_count);
+        let mut new_slots: Vec<Option<(String, Sdr)>> = Vec::with_capacity(live_count);
+        let mut new_tags: HashMap<u32, BTreeSet<String>> = HashMap::with_capacity(old_tags.len());
+        for (old_idx, entry_opt) in old_slots.into_iter().enumerate() {
+            let old_slot: u32 = old_idx as u32;
+            if let Some((id, sdr)) = entry_opt {
+                let new_slot: u32 = new_slots.len() as u32;
+                new_index.insert(new_slot, &sdr);
+                let _: Option<u32> = new_id_to_slot.insert(id.clone(), new_slot);
+                new_slots.push(Some((id, sdr)));
+                if let Some(tags) = old_tags.get(&old_slot) {
+                    let _: Option<BTreeSet<String>> = new_tags.insert(new_slot, tags.clone());
+                }
+            }
+        }
+        *self.get_mut_index() = new_index;
+        *self.get_mut_id_to_slot() = new_id_to_slot;
+        *self.get_mut_slots() = new_slots;
+        *self.get_mut_slot_tags() = new_tags;
+        self.get_mut_free_slots().clear();
+        reclaimed
+    }
+
+    /// Returns the total slot table length (live documents plus recycled free-list holes).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Backing slot vector length.
+    #[must_use]
+    pub fn slot_capacity(&self) -> usize {
+        self.get_slots().len()
+    }
+
+    /// Returns the number of vacated slots currently awaiting recycling or compaction.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of free-list slots.
+    #[must_use]
+    pub fn free_slot_count(&self) -> usize {
+        self.get_free_slots().len()
     }
 
     /// Removes every indexed document and resets internal slot mappings.
     pub fn clear(&mut self) {
         self.get_mut_index().clear();
         self.get_mut_id_to_slot().clear();
-        self.get_mut_slot_to_id().clear();
-        self.get_mut_slot_sdrs().clear();
-        let _: &mut Self = self.set_next_slot(0);
+        self.get_mut_slots().clear();
+        self.get_mut_free_slots().clear();
+        self.get_mut_slot_tags().clear();
     }
 
     /// Returns the number of indexed external identifiers currently tracked.
@@ -116,7 +329,7 @@ impl TextSparseRouter {
         self.get_id_to_slot().is_empty()
     }
 
-    /// Evaluates a single text query against the inverted bit index.
+    /// Evaluates a single text query against the inverted bit index with top-k pushdown.
     ///
     /// # Arguments
     ///
@@ -138,13 +351,74 @@ impl TextSparseRouter {
             return Vec::new();
         }
         let effective_min: u32 = u32::from(min_overlap.max(FACADE_MIN_OVERLAP_FLOOR));
-        let overlaps: Vec<BitOverlap> = self
-            .get_index()
-            .query_overlaps_min(&query_sdr, effective_min);
+        let overlaps: Vec<BitOverlap> =
+            self.get_index()
+                .query_top_k_min(&query_sdr, effective_min, top_k);
         self.map_overlaps_to_hits(&overlaps, query_bits, top_k)
     }
 
-    /// Evaluates a batch of text queries on CPU using the configured [`DispatchPolicy`].
+    /// Evaluates a single text query restricted to documents carrying every tag in `required_tags`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Natural-language or CJK/English query text.
+    /// - `&[&str]` - Required metadata tags (empty or blank slice performs an unfiltered query).
+    /// - `u16` - Inclusive minimum active-bit overlap required (`0` is clamped to `1`).
+    /// - `usize` - Maximum number of top-ranked matching hits to return.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<SparseSearchHit>` - Ranked matches satisfying all required tags.
+    #[must_use]
+    pub fn query_with_tags(
+        &self,
+        query_text: &str,
+        required_tags: &[&str],
+        min_overlap: u16,
+        top_k: usize,
+    ) -> Vec<SparseSearchHit> {
+        let normalized: Vec<&str> = required_tags
+            .iter()
+            .map(|tag: &&str| tag.trim())
+            .filter(|tag: &&str| !tag.is_empty())
+            .collect();
+        if normalized.is_empty() {
+            return self.query(query_text, min_overlap, top_k);
+        }
+        self.query_filtered_slots(query_text, min_overlap, top_k, |slot: u32, _: &str| {
+            self.slot_has_all_tags(slot, &normalized)
+        })
+    }
+
+    /// Evaluates a single text query restricted to document identifiers accepted by `predicate`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Natural-language or CJK/English query text.
+    /// - `u16` - Inclusive minimum active-bit overlap required (`0` is clamped to `1`).
+    /// - `usize` - Maximum number of top-ranked matching hits to return.
+    /// - `F` - Filter predicate invoked with each candidate external document identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<SparseSearchHit>` - Ranked matches accepted by `predicate`.
+    #[must_use]
+    pub fn query_filtered<F>(
+        &self,
+        query_text: &str,
+        min_overlap: u16,
+        top_k: usize,
+        predicate: F,
+    ) -> Vec<SparseSearchHit>
+    where
+        F: Fn(&str) -> bool,
+    {
+        self.query_filtered_slots(query_text, min_overlap, top_k, |_: u32, id: &str| {
+            predicate(id)
+        })
+    }
+
+    /// Evaluates a batch of text queries using the configured [`DispatchPolicy`] and default accelerator (auto-GPU when enabled).
     ///
     /// # Arguments
     ///
@@ -162,7 +436,7 @@ impl TextSparseRouter {
         min_overlap: u16,
         top_k: usize,
     ) -> (Vec<Vec<SparseSearchHit>>, ComputeBackend) {
-        self.query_batch_with_accelerator(queries, min_overlap, top_k, None)
+        self.query_batch_with_accelerator(queries, min_overlap, top_k, default_accelerator())
     }
 
     /// Evaluates a batch of text queries using an optional [`SdrAccelerator`] with automatic CPU fallback.
@@ -192,16 +466,18 @@ impl TextSparseRouter {
             return (vec![Vec::new(); queries.len()], ComputeBackend::CpuSingle);
         }
         let encoder: SdrEncoder = self.get_encoder();
+        let mut acc: TextFeatureAcc = encoder.new_text_acc();
         let encoded: Vec<Sdr> = queries
             .iter()
-            .map(|query: &&str| encoder.encode_text(query))
+            .map(|query: &&str| encoder.encode_text_with_acc(query, &mut acc))
             .collect();
         let query_refs: Vec<&Sdr> = encoded.iter().collect();
         let effective_min: usize = usize::from(min_overlap.max(FACADE_MIN_OVERLAP_FLOOR));
         let (rows, backend): (Vec<Vec<BitOverlap>>, ComputeBackend) =
-            self.get_index().query_overlaps_batch_with_backend(
+            self.get_index().query_top_k_batch_with_backend(
                 &query_refs,
                 effective_min,
+                top_k,
                 self.get_dispatch_policy(),
                 accelerator,
             );
@@ -220,7 +496,224 @@ impl TextSparseRouter {
         (mapped_rows, backend)
     }
 
-    /// Maps sorted [`BitOverlap`] entries back to external string IDs and basis-point scores.
+    /// Serializes this router, its encoder configuration, SDR bits, and metadata tags into canonical CRC32-verified bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<u8>` - Canonical deterministic binary snapshot starting with `SERT`.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut entries: Vec<(&str, u32, &Sdr)> = Vec::with_capacity(self.len());
+        for (slot_idx, slot_opt) in self.get_slots().iter().enumerate() {
+            if let Some((id, sdr)) = slot_opt {
+                entries.push((id.as_str(), slot_idx as u32, sdr));
+            }
+        }
+        entries.sort_unstable_by(|left: &(&str, u32, &Sdr), right: &(&str, u32, &Sdr)| {
+            left.0.cmp(right.0)
+        });
+        let sdr_cfg: SdrConfig = self.get_sdr_config();
+        let enc_cfg: EncoderConfig = self.get_encoder_config();
+        let mut writer: CodecWriter = CodecWriter::with_capacity(entries.len().saturating_mul(64));
+        writer.write_u16_varint(sdr_cfg.get_width());
+        writer.write_u16_varint(sdr_cfg.get_target_active());
+        writer.write_u16_varint(sdr_cfg.get_block_size());
+        writer.write_u64_le(enc_cfg.get_seed());
+        writer.write_bool(enc_cfg.get_use_bigrams());
+        writer.write_bool(enc_cfg.get_use_char_ngrams());
+        writer.write_u8(enc_cfg.get_char_ngram_len());
+        writer.write_bool(enc_cfg.get_multiscale_scalar());
+        writer.write_i64_zigzag(enc_cfg.get_default_scalar_resolution_milli());
+        writer.write_usize_varint(entries.len());
+        let slot_tags: &HashMap<u32, BTreeSet<String>> = self.get_slot_tags();
+        for (id, slot, sdr) in entries {
+            writer.write_str(id);
+            writer.write_delta_u16(sdr.get_bits());
+            if let Some(tags) = slot_tags.get(&slot) {
+                writer.write_usize_varint(tags.len());
+                for tag in tags {
+                    writer.write_str(tag);
+                }
+            } else {
+                writer.write_usize_varint(0);
+            }
+        }
+        let payload: Vec<u8> = writer.into_bytes();
+        encode_facade_envelope(ROUTER_SNAPSHOT_MAGIC, &payload)
+    }
+
+    /// Restores a [`TextSparseRouter`] from canonical `SERT` snapshot bytes with detailed [`EngramError`] diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw snapshot byte slice produced by [`TextSparseRouter::to_bytes`].
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, EngramError>` - Restored router or a validation/CRC/corruption error.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, EngramError> {
+        let payload: &[u8] = decode_facade_envelope(bytes, ROUTER_SNAPSHOT_MAGIC)?;
+        let mut reader: CodecReader<'_> = CodecReader::from_slice(payload);
+        let width: u16 = reader.read_u16_varint()?;
+        let target_active: u16 = reader.read_u16_varint()?;
+        let block_size: u16 = reader.read_u16_varint()?;
+        let sdr_cfg: SdrConfig = SdrConfig::new(width, target_active, block_size);
+        let mut enc_cfg: EncoderConfig = EncoderConfig::default();
+        let _: &mut EncoderConfig = enc_cfg
+            .set_seed(reader.read_u64_le()?)
+            .set_use_bigrams(reader.read_bool()?)
+            .set_use_char_ngrams(reader.read_bool()?)
+            .set_char_ngram_len(reader.read_u8()?)
+            .set_multiscale_scalar(reader.read_bool()?)
+            .set_default_scalar_resolution_milli(reader.read_i64_zigzag()?);
+        let mut router: Self = Self::with_config(sdr_cfg, enc_cfg)?;
+        let entry_count: usize = reader.read_usize_varint(FACADE_MAX_ENTRY_COUNT)?;
+        for _ in 0..entry_count {
+            let raw_id: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
+            let trimmed_id: &str = raw_id.trim();
+            if trimmed_id.is_empty() {
+                return Err(EngramError::CorruptData(
+                    FACADE_ERR_EMPTY_ROUTER_ID.to_string(),
+                ));
+            }
+            if router.get_id_to_slot().contains_key(trimmed_id) {
+                return Err(EngramError::CorruptData(
+                    FACADE_ERR_DUP_ROUTER_ID.to_string(),
+                ));
+            }
+            let bits: Vec<u16> = reader.read_delta_u16(usize::from(width), u32::from(width))?;
+            let sdr: Sdr = Sdr::from_sorted_unchecked(width, bits);
+            let tag_count: usize = reader.read_usize_varint(FACADE_MAX_ENTRY_COUNT)?;
+            let mut tags: BTreeSet<String> = BTreeSet::new();
+            for _ in 0..tag_count {
+                let tag: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
+                let trimmed_tag: &str = tag.trim();
+                if !trimmed_tag.is_empty() {
+                    let _: bool = tags.insert(trimmed_tag.to_string());
+                }
+            }
+            let slot: u32 = router.get_slots().len() as u32;
+            router.get_mut_index().insert(slot, &sdr);
+            let owned_id: String = trimmed_id.to_string();
+            let _: Option<u32> = router.get_mut_id_to_slot().insert(owned_id.clone(), slot);
+            router.get_mut_slots().push(Some((owned_id, sdr)));
+            if !tags.is_empty() {
+                let _: Option<BTreeSet<String>> = router.get_mut_slot_tags().insert(slot, tags);
+            }
+        }
+        reader.finish()?;
+        Ok(router)
+    }
+
+    /// Inserts or updates a pre-encoded [`Sdr`] for a non-empty trimmed identifier.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Trimmed non-empty external document identifier.
+    /// - `Sdr` - Pre-encoded sparse distributed representation.
+    fn upsert_sdr(&mut self, trimmed_id: &str, sdr: Sdr) {
+        if let Some(&existing_slot) = self.get_id_to_slot().get(trimmed_id) {
+            let prev_opt: Option<(String, Sdr)> =
+                self.get_mut_slots()[existing_slot as usize].take();
+            let _: Option<()> = prev_opt.map(|(_, prev_sdr): (String, Sdr)| {
+                self.get_mut_index().remove(existing_slot, &prev_sdr);
+            });
+            self.get_mut_index().insert(existing_slot, &sdr);
+            self.get_mut_slots()[existing_slot as usize] = Some((trimmed_id.to_string(), sdr));
+            return;
+        }
+        let owned_id: String = trimmed_id.to_string();
+        let slot: u32 = if let Some(recycled) = self.get_mut_free_slots().pop() {
+            self.get_mut_index().insert(recycled, &sdr);
+            self.get_mut_slots()[recycled as usize] = Some((owned_id.clone(), sdr));
+            recycled
+        } else {
+            let next_slot: u32 = self.get_slots().len() as u32;
+            self.get_mut_index().insert(next_slot, &sdr);
+            self.get_mut_slots().push(Some((owned_id.clone(), sdr)));
+            next_slot
+        };
+        let _: Option<u32> = self.get_mut_id_to_slot().insert(owned_id, slot);
+    }
+
+    /// Returns `true` when `slot` carries every tag listed in `required_tags`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Live slot index.
+    /// - `&[&str]` - Non-empty normalized required tags.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when all required tags are present on `slot`.
+    fn slot_has_all_tags(&self, slot: u32, required_tags: &[&str]) -> bool {
+        self.get_slot_tags()
+            .get(&slot)
+            .is_some_and(|tags: &BTreeSet<String>| {
+                required_tags
+                    .iter()
+                    .all(|required: &&str| tags.contains(*required))
+            })
+    }
+
+    /// Evaluates a filtered query against all overlap candidates until `top_k` accepted hits are collected.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Natural-language or CJK/English query text.
+    /// - `u16` - Inclusive minimum active-bit overlap required (`0` is clamped to `1`).
+    /// - `usize` - Maximum number of matching hits to emit.
+    /// - `F` - Slot and external identifier acceptance predicate.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<SparseSearchHit>` - Ranked filtered hits truncated to `top_k`.
+    fn query_filtered_slots<F>(
+        &self,
+        query_text: &str,
+        min_overlap: u16,
+        top_k: usize,
+        predicate: F,
+    ) -> Vec<SparseSearchHit>
+    where
+        F: Fn(u32, &str) -> bool,
+    {
+        let skip: bool = (top_k == 0) | self.is_empty() | query_text.trim().is_empty();
+        if skip {
+            return Vec::new();
+        }
+        let query_sdr: Sdr = self.get_encoder().encode_text(query_text);
+        let query_bits: usize = query_sdr.get_bits().len();
+        if query_bits == 0 {
+            return Vec::new();
+        }
+        let effective_min: u32 = u32::from(min_overlap.max(FACADE_MIN_OVERLAP_FLOOR));
+        let overlaps: Vec<BitOverlap> = self
+            .get_index()
+            .query_overlaps_min(&query_sdr, effective_min);
+        let slots: &[Option<(String, Sdr)>] = self.get_slots();
+        let mut hits: Vec<SparseSearchHit> = Vec::with_capacity(top_k.min(overlaps.len()));
+        for item in overlaps {
+            let slot: u32 = item.get_id();
+            let _: Option<()> = slots
+                .get(slot as usize)
+                .and_then(|entry: &Option<(String, Sdr)>| entry.as_ref())
+                .map(|(id, _): &(String, Sdr)| {
+                    if predicate(slot, id.as_str()) {
+                        let raw_overlap: u32 = item.get_overlap();
+                        let overlap_u16: u16 = raw_overlap.min(u32::from(u16::MAX)) as u16;
+                        let score_bps: u16 = compute_overlap_score_bps(raw_overlap, query_bits);
+                        hits.push(SparseSearchHit::new(id.clone(), overlap_u16, score_bps));
+                    }
+                });
+            if hits.len() == top_k {
+                break;
+            }
+        }
+        hits
+    }
+
+    /// Maps sorted [`BitOverlap`] entries back to external string IDs and basis-point scores via O(1) slot lookup.
     ///
     /// # Arguments
     ///
@@ -237,13 +730,15 @@ impl TextSparseRouter {
         query_bits: usize,
         top_k: usize,
     ) -> Vec<SparseSearchHit> {
+        let slots: &[Option<(String, Sdr)>] = self.get_slots();
         overlaps
             .iter()
             .take(top_k)
             .filter_map(|item: &BitOverlap| {
-                self.get_slot_to_id()
-                    .get(&item.get_id())
-                    .map(|id: &String| {
+                slots
+                    .get(item.get_id() as usize)
+                    .and_then(|entry: &Option<(String, Sdr)>| entry.as_ref())
+                    .map(|(id, _): &(String, Sdr)| {
                         let raw_overlap: u32 = item.get_overlap();
                         let overlap_u16: u16 = raw_overlap.min(u32::from(u16::MAX)) as u16;
                         let score_bps: u16 = compute_overlap_score_bps(raw_overlap, query_bits);
@@ -266,7 +761,7 @@ impl Default for GroundedMemory {
     }
 }
 
-/// Associative memory observation, strict grounding, consolidation, snapshot, and exchange methods for [`GroundedMemory`].
+/// Associative memory observation, forgetting, updating, strict grounding, batch recall, consolidation, snapshot, and exchange methods for [`GroundedMemory`].
 impl GroundedMemory {
     /// Creates an empty [`GroundedMemory`] backed by a balanced default [`EngramBrain`].
     ///
@@ -278,7 +773,26 @@ impl GroundedMemory {
         Self {
             brain: EngramBrain::new(),
             text_metadata: BTreeMap::new(),
+            key_entries: BTreeMap::new(),
         }
+    }
+
+    /// Creates an empty [`GroundedMemory`] configured with a validated [`BrainConfig`].
+    ///
+    /// # Arguments
+    ///
+    /// - `BrainConfig` - Top-level engine configuration preset or custom settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, EngramError>` - Configured memory instance or [`EngramError::InvalidConfig`].
+    pub fn with_config(config: BrainConfig) -> Result<Self, EngramError> {
+        let brain: EngramBrain = EngramBrain::with_config(config)?;
+        Ok(Self {
+            brain,
+            text_metadata: BTreeMap::new(),
+            key_entries: BTreeMap::new(),
+        })
     }
 
     /// Returns the total number of distinct semantic facts and non-triple episodes stored.
@@ -311,10 +825,11 @@ impl GroundedMemory {
         self.len() == 0
     }
 
-    /// Resets the underlying [`EngramBrain`] and clears all cached text metadata.
+    /// Resets the underlying [`EngramBrain`] and clears all cached text metadata and key mappings.
     pub fn clear(&mut self) {
         let _: &mut Self = self.set_brain(EngramBrain::new());
         self.get_mut_text_metadata().clear();
+        self.get_mut_key_entries().clear();
     }
 
     /// Observes a keyed text entry, auto-extracting structured triples and reporting any contradiction.
@@ -369,7 +884,89 @@ impl GroundedMemory {
         let _: Option<(u64, String)> = self
             .get_mut_text_metadata()
             .insert(trimmed_content.to_string(), (episode_id, effective_tag));
+        if !trimmed_key.is_empty() {
+            let _: Option<String> = self
+                .get_mut_key_entries()
+                .insert(trimmed_key.to_string(), trimmed_content.to_string());
+        }
         conflict
+    }
+
+    /// Replaces any prior entry stored under `key` and observes the updated `content` under `category`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Logical key identifying the entry to replace.
+    /// - `&str` - Category tag associated with the updated memory entry.
+    /// - `&str` - Replacement natural-language or structured content.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<String>` - Conflict description if another distinct grounded fact still contradicts the updated entry.
+    pub fn update_entry(&mut self, key: &str, category: &str, content: &str) -> Option<String> {
+        let trimmed_content: &str = content.trim();
+        if trimmed_content.is_empty() {
+            return None;
+        }
+        let trimmed_key: &str = key.trim();
+        if !trimmed_key.is_empty() {
+            let _: bool = self.forget_entry(trimmed_key);
+        }
+        self.observe_entry(trimmed_key, category, trimmed_content)
+    }
+
+    /// Forgets a stored memory entry by logical key or exact content text, removing its episodes, extracted triple, and metadata.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Logical key previously supplied to [`GroundedMemory::observe_entry`], or exact stored entry text.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one episode, semantic fact, or metadata record was removed.
+    pub fn forget_entry(&mut self, key_or_content: &str) -> bool {
+        let trimmed: &str = key_or_content.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let target_content: String = self
+            .get_mut_key_entries()
+            .remove(trimmed)
+            .unwrap_or_else(|| trimmed.to_string());
+        let matching_episodes: Vec<u32> = {
+            let lexicon: &Lexicon = self.get_brain().get_lexicon();
+            self.get_brain()
+                .get_hippocampus()
+                .get_episodes()
+                .values()
+                .filter_map(|episode: &Episode| match episode.get_payload() {
+                    EpisodePayload::Text(lex_id)
+                        if lexicon.resolve(lex_id) == Some(target_content.as_str()) =>
+                    {
+                        Some(episode.get_id())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut removed_any: bool = false;
+        for ep_id in matching_episodes {
+            removed_any |= self.get_mut_brain().forget_episode(ep_id);
+        }
+        if let Some((subject, relation, object)) = extract_structured_triple(&target_content) {
+            removed_any |= self
+                .get_mut_brain()
+                .forget_fact(&subject, &relation, &object);
+            let triple_text: String = format!("{subject} {relation} {object}");
+            removed_any |= self.get_mut_text_metadata().remove(&triple_text).is_some();
+        }
+        removed_any |= self
+            .get_mut_text_metadata()
+            .remove(&target_content)
+            .is_some();
+        self.get_mut_key_entries()
+            .retain(|_: &String, val: &mut String| val != &target_content);
+        removed_any
     }
 
     /// Observes an explicit `(subject, relation, object)` semantic triple with strict conflict checking.
@@ -404,6 +1001,33 @@ impl GroundedMemory {
             .get_mut_text_metadata()
             .insert(formatted, (episode_id, FACADE_TAG_FACT.to_string()));
         conflict
+    }
+
+    /// Removes an explicit `(subject, relation, object)` semantic triple from neocortical and hippocampal memory.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Subject symbol.
+    /// - `&str` - Relation symbol.
+    /// - `&str` - Object symbol.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the fact existed and was removed.
+    pub fn forget_fact(&mut self, subject: &str, relation: &str, object: &str) -> bool {
+        let s_norm: String = normalize_symbol_text(subject);
+        let r_norm: String = normalize_symbol_text(relation);
+        let o_norm: String = normalize_symbol_text(object);
+        let any_empty: bool = s_norm.is_empty() | r_norm.is_empty() | o_norm.is_empty();
+        if any_empty {
+            return false;
+        }
+        let removed: bool = self.get_mut_brain().forget_fact(&s_norm, &r_norm, &o_norm);
+        if removed {
+            let formatted: String = format!("{s_norm} {r_norm} {o_norm}");
+            let _: Option<(u64, String)> = self.get_mut_text_metadata().remove(&formatted);
+        }
+        removed
     }
 
     /// Checks whether `(subject, relation, object)` contradicts existing strict grounded knowledge.
@@ -484,6 +1108,24 @@ impl GroundedMemory {
         map_ground_verdict(verdict)
     }
 
+    /// Runs a batch of strict closed-world grounded queries against the stored knowledge base.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Ordered slice of wildcard triple, claim, or natural-language queries.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<GroundedMemoryResult>` - Per-query grounded results in input order.
+    #[must_use]
+    pub fn ask_grounded_batch(&self, queries: &[&str]) -> Vec<GroundedMemoryResult> {
+        let strict: GroundedQuery = GroundedQuery::strict();
+        queries
+            .iter()
+            .map(|query: &&str| map_ground_verdict(strict.answer(self.get_brain(), query)))
+            .collect()
+    }
+
     /// Recalls top-ranked episodic and semantic matches for `query`.
     ///
     /// # Arguments
@@ -500,23 +1142,72 @@ impl GroundedMemory {
             return Vec::new();
         }
         let answers: Vec<QueryAnswer> = self.get_brain().recall_text(query, top_k);
-        answers
+        self.map_query_answers_to_hits(answers)
+    }
+
+    /// Recalls top-ranked matches for `query` restricted to entries tagged with `category`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - CJK or English recall cue.
+    /// - `&str` - Required category tag (empty or blank falls back to unfiltered recall).
+    /// - `usize` - Maximum number of matching hits to return.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<MemoryRecallHit>` - Ranked recall hits matching `category`.
+    #[must_use]
+    pub fn recall_text_with_category(
+        &self,
+        query: &str,
+        category: &str,
+        top_k: usize,
+    ) -> Vec<MemoryRecallHit> {
+        let trimmed_category: &str = category.trim();
+        if trimmed_category.is_empty() {
+            return self.recall_text(query, top_k);
+        }
+        let skip: bool = (top_k == 0) | query.trim().is_empty();
+        if skip {
+            return Vec::new();
+        }
+        let scan_limit: usize = self.len().max(top_k);
+        let answers: Vec<QueryAnswer> = self.get_brain().recall_text(query, scan_limit);
+        let mut hits: Vec<MemoryRecallHit> = self.map_query_answers_to_hits(answers);
+        hits.retain(|hit: &MemoryRecallHit| hit.get_tag() == trimmed_category);
+        hits.truncate(top_k);
+        hits
+    }
+
+    /// Recalls top-ranked episodic and semantic matches for a batch of text queries.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Ordered slice of CJK or English recall cues.
+    /// - `usize` - Maximum number of hits per query.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Vec<MemoryRecallHit>>` - Per-query ranked recall hit lists in input order.
+    #[must_use]
+    pub fn recall_text_batch(&self, queries: &[&str], top_k: usize) -> Vec<Vec<MemoryRecallHit>> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        if top_k == 0 {
+            return vec![Vec::new(); queries.len()];
+        }
+        let batch_answers: Vec<Vec<QueryAnswer>> =
+            self.get_brain().recall_text_batch(queries, top_k);
+        batch_answers
             .into_iter()
-            .enumerate()
-            .map(|(idx, answer): (usize, QueryAnswer)| {
-                let text: String = answer.get_text().clone();
-                let (episode_id, tag): (u64, &str) = self
-                    .get_text_metadata()
-                    .get(&text)
-                    .map_or((idx as u64, FACADE_TAG_EPISODE), |entry: &(u64, String)| {
-                        (entry.0, entry.1.as_str())
-                    });
-                MemoryRecallHit::new(
-                    episode_id,
-                    text,
-                    answer.get_confidence_bps(),
-                    tag.to_string(),
-                )
+            .zip(queries.iter())
+            .map(|(answers, query): (Vec<QueryAnswer>, &&str)| {
+                if query.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    self.map_query_answers_to_hits(answers)
+                }
             })
             .collect()
     }
@@ -536,34 +1227,71 @@ impl GroundedMemory {
         consolidated
     }
 
-    /// Serializes the underlying [`EngramBrain`] into canonical checksum-verified `.eng` bytes.
+    /// Serializes the underlying [`EngramBrain`] together with custom category and key metadata into a checksum-verified `GMEN` envelope.
     ///
     /// # Returns
     ///
-    /// - `Vec<u8>` - Canonical `.eng` binary payload (empty only if encoding fails).
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.get_brain().to_bytes().unwrap_or_default()
+    /// - `Result<Vec<u8>, EngramError>` - Canonical `GMEN` binary payload or an encoding error.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, EngramError> {
+        self.get_brain().to_bytes().map(|raw_brain: Vec<u8>| {
+            let mut writer: CodecWriter =
+                CodecWriter::with_capacity(raw_brain.len().saturating_add(128));
+            writer.write_len_bytes(&raw_brain);
+            let metadata: &BTreeMap<String, (u64, String)> = self.get_text_metadata();
+            writer.write_usize_varint(metadata.len());
+            for (text, (episode_id, tag)) in metadata {
+                writer.write_str(text);
+                writer.write_u64_varint(*episode_id);
+                writer.write_str(tag);
+            }
+            let keys: &BTreeMap<String, String> = self.get_key_entries();
+            writer.write_usize_varint(keys.len());
+            for (key, content) in keys {
+                writer.write_str(key);
+                writer.write_str(content);
+            }
+            let payload: Vec<u8> = writer.into_bytes();
+            encode_facade_envelope(MEMORY_SNAPSHOT_MAGIC, &payload)
+        })
     }
 
-    /// Restores a [`GroundedMemory`] from canonical `.eng` bytes, rejecting corrupt payloads.
+    /// Restores a [`GroundedMemory`] from a canonical checksum-verified `GMEN` envelope, preserving custom categories and logical keys.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Raw `.eng` binary bytes.
+    /// - `&[u8]` - Raw `GMEN` binary bytes produced by [`GroundedMemory::to_bytes`].
     ///
     /// # Returns
     ///
-    /// - `Option<Self>` - Restored memory instance, or `None` when validation or CRC fails.
-    #[must_use]
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let brain: EngramBrain = EngramBrain::from_bytes(bytes).ok()?;
+    /// - `Result<Self, EngramError>` - Restored memory instance or a validation/CRC/corruption error.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, EngramError> {
+        let payload: &[u8] = decode_facade_envelope(bytes, MEMORY_SNAPSHOT_MAGIC)?;
+        let mut reader: CodecReader<'_> = CodecReader::from_slice(payload);
+        let raw_brain: &[u8] = reader.read_len_bytes(MAX_PAYLOAD_LEN)?;
+        let brain: EngramBrain = EngramBrain::from_bytes(raw_brain)?;
+        let meta_count: usize = reader.read_usize_varint(FACADE_MAX_ENTRY_COUNT)?;
+        let mut text_metadata: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        for _ in 0..meta_count {
+            let text: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
+            let episode_id: u64 = reader.read_u64_varint()?;
+            let tag: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
+            let _: Option<(u64, String)> = text_metadata.insert(text, (episode_id, tag));
+        }
+        let key_count: usize = reader.read_usize_varint(FACADE_MAX_ENTRY_COUNT)?;
+        let mut key_entries: BTreeMap<String, String> = BTreeMap::new();
+        for _ in 0..key_count {
+            let key: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
+            let content: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
+            let _: Option<String> = key_entries.insert(key, content);
+        }
+        reader.finish()?;
         let mut restored: Self = Self {
             brain,
-            text_metadata: BTreeMap::new(),
+            text_metadata,
+            key_entries,
         };
         restored.rebuild_metadata_from_brain();
-        Some(restored)
+        Ok(restored)
     }
 
     /// Extracts all stored semantic facts and text/symbol episodes into redactable [`MemoryExchangeRecord`] items.
@@ -730,6 +1458,37 @@ impl GroundedMemory {
         imported
     }
 
+    /// Annotates low-level [`QueryAnswer`] items with episode identifiers and category tags.
+    ///
+    /// # Arguments
+    ///
+    /// - `Vec<QueryAnswer>` - Ranked recall results from [`EngramBrain`].
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<MemoryRecallHit>` - Annotated high-level recall hits.
+    fn map_query_answers_to_hits(&self, answers: Vec<QueryAnswer>) -> Vec<MemoryRecallHit> {
+        answers
+            .into_iter()
+            .enumerate()
+            .map(|(idx, answer): (usize, QueryAnswer)| {
+                let text: String = answer.get_text().clone();
+                let (episode_id, tag): (u64, &str) = self
+                    .get_text_metadata()
+                    .get(&text)
+                    .map_or((idx as u64, FACADE_TAG_EPISODE), |entry: &(u64, String)| {
+                        (entry.0, entry.1.as_str())
+                    });
+                MemoryRecallHit::new(
+                    episode_id,
+                    text,
+                    answer.get_confidence_bps(),
+                    tag.to_string(),
+                )
+            })
+            .collect()
+    }
+
     /// Rebuilds missing `text_metadata` entries from live brain episodes and facts without discarding caller tags.
     fn rebuild_metadata_from_brain(&mut self) {
         let mut entries_to_ensure: Vec<(String, u64, String)> = Vec::new();
@@ -803,7 +1562,7 @@ impl Default for AliasRouter {
     }
 }
 
-/// Generic synonym/bilingual registration, query expansion, and fuzzy sparse matching for [`AliasRouter`].
+/// Generic synonym/bilingual registration, token-indexed query expansion, batch matching, and persistence for [`AliasRouter`].
 impl AliasRouter {
     /// Creates an empty [`AliasRouter`] with no alias rules.
     ///
@@ -815,6 +1574,8 @@ impl AliasRouter {
         Self {
             router: TextSparseRouter::new(),
             aliases: Vec::new(),
+            token_aliases: HashMap::new(),
+            phrase_aliases: Vec::new(),
         }
     }
 
@@ -836,7 +1597,7 @@ impl AliasRouter {
         router
     }
 
-    /// Appends a `(trigger, expansion)` alias rule to this router.
+    /// Appends a `(trigger, expansion)` alias rule to this router and updates its token index.
     ///
     /// # Arguments
     ///
@@ -848,10 +1609,52 @@ impl AliasRouter {
         if trimmed_trigger.is_empty() || trimmed_expansion.is_empty() {
             return;
         }
-        self.get_mut_aliases().push((
-            trimmed_trigger.to_lowercase(),
-            trimmed_expansion.to_string(),
-        ));
+        let lower_trigger: String = trimmed_trigger.to_lowercase();
+        let idx: usize = self.get_aliases().len();
+        if is_single_ascii_alias_trigger(&lower_trigger) {
+            self.get_mut_token_aliases()
+                .entry(lower_trigger.clone())
+                .or_default()
+                .push(idx);
+        } else {
+            self.get_mut_phrase_aliases().push(idx);
+        }
+        self.get_mut_aliases()
+            .push((lower_trigger, trimmed_expansion.to_string()));
+    }
+
+    /// Removes all alias rules matching `trigger` (case-insensitively) and rebuilds the token index.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Trigger term or phrase to remove.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one alias rule was removed.
+    pub fn remove_alias(&mut self, trigger: &str) -> bool {
+        let normalized: String = trigger.trim().to_lowercase();
+        if normalized.is_empty() {
+            return false;
+        }
+        let before: usize = self.get_aliases().len();
+        self.get_mut_aliases()
+            .retain(|(existing, _): &(String, String)| existing != &normalized);
+        let removed: bool = self.get_aliases().len() != before;
+        if removed {
+            self.rebuild_alias_index();
+        }
+        removed
+    }
+
+    /// Returns the number of configured alias rules.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total active alias rule count.
+    #[must_use]
+    pub fn alias_count(&self) -> usize {
+        self.get_aliases().len()
     }
 
     /// Registers or updates an indexed entry after expanding `label` and `keywords` with configured aliases.
@@ -865,6 +1668,19 @@ impl AliasRouter {
         let combined: String = format!("{label} {keywords}");
         let expanded: String = self.expand_query(&combined);
         self.get_mut_router().upsert(id, &expanded);
+    }
+
+    /// Removes a previously registered item by identifier.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - External item identifier to remove.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `id` existed and was removed.
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.get_mut_router().remove(id)
     }
 
     /// Expands `query` by appending matching alias expansions without duplicating identical expansions.
@@ -882,11 +1698,34 @@ impl AliasRouter {
         if trimmed.is_empty() {
             return String::new();
         }
+        if self.get_aliases().is_empty() {
+            return trimmed.to_string();
+        }
         let lower: String = trimmed.to_lowercase();
+        let mut matched: BTreeSet<usize> = BTreeSet::new();
+        if !self.get_token_aliases().is_empty() {
+            for token in lower.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
+                let _: Option<()> =
+                    self.get_token_aliases()
+                        .get(token)
+                        .map(|indices: &Vec<usize>| {
+                            for &idx in indices {
+                                let _: bool = matched.insert(idx);
+                            }
+                        });
+            }
+        }
+        let aliases: &[(String, String)] = self.get_aliases();
+        for &idx in self.get_phrase_aliases() {
+            if lower.contains(aliases[idx].0.as_str()) {
+                let _: bool = matched.insert(idx);
+            }
+        }
         let mut expanded: String = trimmed.to_string();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for (trigger, expansion) in self.get_aliases() {
-            if matches_alias_trigger(&lower, trigger) && seen.insert(expansion.as_str()) {
+        for idx in matched {
+            let expansion: &str = aliases[idx].1.as_str();
+            if seen.insert(expansion) {
                 expanded.push(' ');
                 expanded.push_str(expansion);
             }
@@ -909,6 +1748,88 @@ impl AliasRouter {
         let expanded: String = self.expand_query(query);
         self.get_router()
             .query(&expanded, FACADE_MIN_OVERLAP_FLOOR, top_k)
+    }
+
+    /// Matches a batch of queries after applying alias expansion and batch dispatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Ordered slice of user query strings.
+    /// - `usize` - Maximum number of top-ranked matches per query.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<Vec<SparseSearchHit>>, ComputeBackend)` - Per-query ranked hit lists and executed backend.
+    #[must_use]
+    pub fn match_batch(
+        &self,
+        queries: &[&str],
+        top_k: usize,
+    ) -> (Vec<Vec<SparseSearchHit>>, ComputeBackend) {
+        let expanded: Vec<String> = queries
+            .iter()
+            .map(|query: &&str| self.expand_query(query))
+            .collect();
+        let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
+        self.get_router()
+            .query_batch(&refs, FACADE_MIN_OVERLAP_FLOOR, top_k)
+    }
+
+    /// Serializes this alias router and its configured alias rules into canonical CRC32-verified `SEAL` bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<u8>` - Canonical deterministic binary snapshot starting with `SEAL`.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let router_bytes: Vec<u8> = self.get_router().to_bytes();
+        let mut writer: CodecWriter =
+            CodecWriter::with_capacity(router_bytes.len().saturating_add(64));
+        writer.write_len_bytes(&router_bytes);
+        let aliases: &[(String, String)] = self.get_aliases();
+        writer.write_usize_varint(aliases.len());
+        for (trigger, expansion) in aliases {
+            writer.write_str(trigger);
+            writer.write_str(expansion);
+        }
+        let payload: Vec<u8> = writer.into_bytes();
+        encode_facade_envelope(ALIAS_SNAPSHOT_MAGIC, &payload)
+    }
+
+    /// Restores an [`AliasRouter`] from canonical `SEAL` snapshot bytes with detailed [`EngramError`] diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw snapshot byte slice produced by [`AliasRouter::to_bytes`].
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, EngramError>` - Restored alias router or a validation/CRC/corruption error.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, EngramError> {
+        let payload: &[u8] = decode_facade_envelope(bytes, ALIAS_SNAPSHOT_MAGIC)?;
+        let mut reader: CodecReader<'_> = CodecReader::from_slice(payload);
+        let router_bytes: &[u8] = reader.read_len_bytes(MAX_PAYLOAD_LEN)?;
+        let router: TextSparseRouter = TextSparseRouter::from_bytes(router_bytes)?;
+        let alias_count: usize = reader.read_usize_varint(FACADE_MAX_ENTRY_COUNT)?;
+        let mut aliases: Vec<(String, String)> = Vec::with_capacity(alias_count.min(1024));
+        for _ in 0..alias_count {
+            let trigger: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
+            let expansion: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
+            let invalid: bool = trigger.trim().is_empty() | expansion.trim().is_empty();
+            if invalid {
+                return Err(EngramError::CorruptData(FACADE_ERR_EMPTY_ALIAS.to_string()));
+            }
+            aliases.push((trigger.trim().to_lowercase(), expansion.trim().to_string()));
+        }
+        reader.finish()?;
+        let mut restored: Self = Self {
+            router,
+            aliases,
+            token_aliases: HashMap::new(),
+            phrase_aliases: Vec::new(),
+        };
+        restored.rebuild_alias_index();
+        Ok(restored)
     }
 
     /// Returns the number of registered entries in this router.
@@ -934,5 +1855,20 @@ impl AliasRouter {
     /// Clears all registered entries while preserving configured alias rules.
     pub fn clear(&mut self) {
         self.get_mut_router().clear();
+    }
+
+    /// Rebuilds `token_aliases` and `phrase_aliases` from the canonical `aliases` rule list.
+    fn rebuild_alias_index(&mut self) {
+        let mut token_aliases: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut phrase_aliases: Vec<usize> = Vec::new();
+        for (idx, (trigger, _)) in self.get_aliases().iter().enumerate() {
+            if is_single_ascii_alias_trigger(trigger) {
+                token_aliases.entry(trigger.clone()).or_default().push(idx);
+            } else {
+                phrase_aliases.push(idx);
+            }
+        }
+        *self.get_mut_token_aliases() = token_aliases;
+        *self.get_mut_phrase_aliases() = phrase_aliases;
     }
 }

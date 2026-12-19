@@ -372,7 +372,8 @@ impl Neocortex {
         let query_len: u64 = query.len() as u64;
         let overlaps: Vec<BitOverlap> = self.get_index().query_overlaps(query);
         let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
-        let mut best_by_label: BTreeMap<u32, ConceptMatch> = BTreeMap::new();
+        let mut best_by_label: HashMap<u32, ConceptMatch> = HashMap::new();
+        let mut score_buf: Vec<u16> = Vec::new();
         let mut kth_best: u16 = 0;
         for hit in overlaps {
             let overlap: u32 = hit.get_overlap();
@@ -407,7 +408,7 @@ impl Neocortex {
                         cand
                     });
                 if improved && best_by_label.len() >= top_k && score_bps > kth_best {
-                    kth_best = Self::kth_label_score(&best_by_label, top_k);
+                    kth_best = Self::kth_label_score(&best_by_label, top_k, &mut score_buf);
                 }
             }
         }
@@ -455,6 +456,7 @@ impl Neocortex {
         let overlaps: Vec<BitOverlap> = self.get_index().query_overlaps_min(query, min_overlap);
         let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
         let mut matches: Vec<ConceptMatch> = Vec::new();
+        let mut top_scores: BinaryHeap<Reverse<u16>> = BinaryHeap::with_capacity(top_k);
         let mut kth_best: u16 = 0;
         for hit in overlaps {
             let overlap: u32 = hit.get_overlap();
@@ -470,8 +472,21 @@ impl Neocortex {
                     assembly.get_level(),
                     score_bps,
                 ));
-                if matches.len() >= top_k && score_bps > kth_best {
-                    kth_best = Self::kth_match_score(&matches, top_k);
+                if top_scores.len() < top_k {
+                    top_scores.push(Reverse(score_bps));
+                    if top_scores.len() == top_k {
+                        kth_best = top_scores
+                            .peek()
+                            .copied()
+                            .map_or(0, |Reverse(score): Reverse<u16>| score);
+                    }
+                } else if score_bps > kth_best {
+                    let _: Option<Reverse<u16>> = top_scores.pop();
+                    top_scores.push(Reverse(score_bps));
+                    kth_best = top_scores
+                        .peek()
+                        .copied()
+                        .map_or(0, |Reverse(score): Reverse<u16>| score);
                 }
             }
         }
@@ -753,7 +768,28 @@ impl Neocortex {
     ///
     /// - `HierarchyReport` - Counts of merged L0 assemblies and newly created abstractions.
     pub fn merge_and_abstract(&mut self, sleep: &SleepConfig) -> HierarchyReport {
-        let merged: u32 = self.merge_same_label_l0(sleep.get_merge_similarity_bps());
+        self.merge_and_abstract_with_policy(sleep, &DispatchPolicy::new(), default_accelerator())
+    }
+
+    /// Merges redundant same-label L0 concepts using `policy` pairwise dispatch and builds L1/L2 abstractions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&SleepConfig` - Sleep parameters supplying `merge_similarity_bps`, `l1_vigilance_bps`, and `l2_vigilance_bps`.
+    /// - `&DispatchPolicy` - Threshold policy governing pairwise CPU 1T, CPU MT, and GPU neighbor discovery.
+    /// - `Option<&dyn SdrAccelerator>` - Optional GPU accelerator backend for large pairwise batches.
+    ///
+    /// # Returns
+    ///
+    /// - `HierarchyReport` - Counts of merged L0 assemblies and newly created abstractions.
+    pub fn merge_and_abstract_with_policy(
+        &mut self,
+        sleep: &SleepConfig,
+        policy: &DispatchPolicy,
+        accelerator: Option<&dyn SdrAccelerator>,
+    ) -> HierarchyReport {
+        let merged: u32 =
+            self.merge_same_label_l0(sleep.get_merge_similarity_bps(), policy, accelerator);
         let l1_created: u32 = self.abstract_level(0, sleep.get_l1_vigilance_bps());
         let l2_created: u32 = self.abstract_level(1, sleep.get_l2_vigilance_bps());
         HierarchyReport::new(merged, l1_created.saturating_add(l2_created))
@@ -1134,41 +1170,20 @@ impl Neocortex {
             .min(u64::from(BPS_SCALE)) as u16
     }
 
-    /// Returns the `k`-th highest score among entries in `map` (`map.len() >= k >= 1`).
+    /// Returns the `k`-th highest score among entries in `map` (`map.len() >= k >= 1`) reusing `scores`.
     ///
     /// # Arguments
     ///
-    /// - `&BTreeMap<u32, ConceptMatch>` - Per-label best matches.
+    /// - `&HashMap<u32, ConceptMatch>` - Per-label best matches.
     /// - `usize` - One-based rank `k`.
+    /// - `&mut Vec<u16>` - Reusable scratch buffer avoiding per-improvement allocations.
     ///
     /// # Returns
     ///
     /// - `u16` - Score at rank `k`.
-    fn kth_label_score(map: &BTreeMap<u32, ConceptMatch>, k: usize) -> u16 {
-        let mut scores: Vec<u16> = map
-            .values()
-            .map(|m: &ConceptMatch| m.get_score_bps())
-            .collect();
-        let (_, nth, _): (&mut [u16], &mut u16, &mut [u16]) =
-            scores.select_nth_unstable_by_key(k - 1, |score: &u16| Reverse(*score));
-        *nth
-    }
-
-    /// Returns the `k`-th highest score among entries in `matches` (`matches.len() >= k >= 1`).
-    ///
-    /// # Arguments
-    ///
-    /// - `&[ConceptMatch]` - Candidate matches.
-    /// - `usize` - One-based rank `k`.
-    ///
-    /// # Returns
-    ///
-    /// - `u16` - Score at rank `k`.
-    fn kth_match_score(matches: &[ConceptMatch], k: usize) -> u16 {
-        let mut scores: Vec<u16> = matches
-            .iter()
-            .map(|m: &ConceptMatch| m.get_score_bps())
-            .collect();
+    fn kth_label_score(map: &HashMap<u32, ConceptMatch>, k: usize, scores: &mut Vec<u16>) -> u16 {
+        scores.clear();
+        scores.extend(map.values().map(|m: &ConceptMatch| m.get_score_bps()));
         let (_, nth, _): (&mut [u16], &mut u16, &mut [u16]) =
             scores.select_nth_unstable_by_key(k - 1, |score: &u16| Reverse(*score));
         *nth
@@ -1817,10 +1832,23 @@ impl Neocortex {
     ///
     /// - `u16` - Minimum prototype similarity in basis points to merge two same-label L0 assemblies.
     ///
+    /// Greedily merges redundant same-label level-0 concepts in descending similarity order.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Minimum prototype similarity in basis points (`0` merges all concepts sharing a label).
+    /// - `&DispatchPolicy` - Threshold policy governing pairwise neighbor discovery.
+    /// - `Option<&dyn SdrAccelerator>` - Optional GPU accelerator backend for large pairwise batches.
+    ///
     /// # Returns
     ///
     /// - `u32` - Total number of merges performed.
-    fn merge_same_label_l0(&mut self, merge_similarity_bps: u16) -> u32 {
+    fn merge_same_label_l0(
+        &mut self,
+        merge_similarity_bps: u16,
+        policy: &DispatchPolicy,
+        accelerator: Option<&dyn SdrAccelerator>,
+    ) -> u32 {
         let labels: Vec<u32> = self
             .get_label_l0_index()
             .iter()
@@ -1838,16 +1866,32 @@ impl Neocortex {
                 }
                 continue;
             }
-            let mut versions: BTreeMap<u32, u32> =
-                ids.iter().map(|&id: &u32| (id, 0_u32)).collect();
+            let mut versions: HashMap<u32, u32> = ids.iter().map(|&id: &u32| (id, 0_u32)).collect();
             let mut heap: BinaryHeap<MergeHeapEntry> = BinaryHeap::new();
-            for &id in &ids {
-                self.push_merge_neighbors(
-                    id,
-                    label,
-                    merge_similarity_bps,
-                    true,
-                    &versions,
+            let gpu_available: bool = accelerator.is_some_and(SdrAccelerator::is_available);
+            let resident: bool = gpu_available
+                && accelerator
+                    .is_some_and(|acc: &dyn SdrAccelerator| acc.is_resident(self.get_index()));
+            let pairwise_backend: ComputeBackend =
+                policy.select_pairwise_backend(ids.len(), gpu_available, resident);
+            if pairwise_backend == ComputeBackend::CpuSingle {
+                for &id in &ids {
+                    self.push_merge_neighbors(
+                        id,
+                        label,
+                        merge_similarity_bps,
+                        true,
+                        &versions,
+                        &mut heap,
+                    );
+                }
+            } else {
+                self.seed_merge_neighbors_batch(
+                    &ids,
+                    (label, merge_similarity_bps),
+                    pairwise_backend,
+                    policy,
+                    accelerator,
                     &mut heap,
                 );
             }
@@ -1876,6 +1920,80 @@ impl Neocortex {
         merged
     }
 
+    /// Seeds initial same-label L0 merge candidates via a batched pairwise overlap query dispatched on `backend`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32]` - Ascending L0 concept identifiers sharing `target.0`.
+    /// - `(u32, u16)` - Pair of `(label, min_sim)` specifying the shared label and positive similarity threshold.
+    /// - `ComputeBackend` - Pairwise backend selected by [`DispatchPolicy::select_pairwise_backend`].
+    /// - `&DispatchPolicy` - Base dispatch policy.
+    /// - `Option<&dyn SdrAccelerator>` - Optional GPU accelerator backend.
+    /// - `&mut BinaryHeap<MergeHeapEntry>` - Destination max-heap of candidate merge pairs.
+    fn seed_merge_neighbors_batch(
+        &self,
+        ids: &[u32],
+        target: (u32, u16),
+        backend: ComputeBackend,
+        policy: &DispatchPolicy,
+        accelerator: Option<&dyn SdrAccelerator>,
+        heap: &mut BinaryHeap<MergeHeapEntry>,
+    ) {
+        let (label, min_sim): (u32, u16) = target;
+        let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
+        let mut valid_ids: Vec<u32> = Vec::with_capacity(ids.len());
+        let mut protos: Vec<&Sdr> = Vec::with_capacity(ids.len());
+        let mut batch_min_ov: usize = usize::MAX;
+        for &id in ids {
+            let proto: &Sdr = concepts[&id].get_prototype();
+            if !proto.is_empty() {
+                let ov: usize = ((u64::from(min_sim) * (proto.len() as u64))
+                    .div_ceil(u64::from(BPS_SCALE))) as usize;
+                batch_min_ov = batch_min_ov.min(ov);
+                valid_ids.push(id);
+                protos.push(proto);
+            }
+        }
+        if protos.is_empty() {
+            return;
+        }
+        let mut batch_policy: DispatchPolicy = *policy;
+        let batch_acc: Option<&dyn SdrAccelerator> = if backend == ComputeBackend::Gpu {
+            let _: &mut DispatchPolicy = batch_policy
+                .set_batch_gpu_resident_work(1)
+                .set_batch_gpu_cold_min_queries(1)
+                .set_batch_gpu_min_overlap(1);
+            accelerator
+        } else {
+            let _: &mut DispatchPolicy = batch_policy
+                .set_batch_cpu_mt_work(1)
+                .set_batch_cpu_mt_min_queries(1);
+            None
+        };
+        let rows: Vec<Vec<BitOverlap>> =
+            self.get_index()
+                .query_overlaps_batch(&protos, batch_min_ov, &batch_policy, batch_acc);
+        for (node_id, overlaps) in valid_ids.into_iter().zip(rows) {
+            let proto_len: usize = concepts[&node_id].get_prototype().len();
+            for hit in overlaps {
+                let other_id: u32 = hit.get_id();
+                if other_id <= node_id {
+                    continue;
+                }
+                let other: &ConceptAssembly = &concepts[&other_id];
+                if other.get_level() != 0 || other.try_get_label_id() != Some(label) {
+                    continue;
+                }
+                let denom: u64 = proto_len.max(other.get_prototype().len()) as u64;
+                let sim: u16 =
+                    ((u64::from(hit.get_overlap()) * u64::from(BPS_SCALE)) / denom) as u16;
+                if sim >= min_sim {
+                    heap.push((sim, Reverse(node_id), Reverse(other_id), 0, 0));
+                }
+            }
+        }
+    }
+
     /// Queries `self.index` for same-label L0 neighbors of `node_id` meeting `min_sim` and pushes heap entries.
     ///
     /// # Arguments
@@ -1884,7 +2002,7 @@ impl Neocortex {
     /// - `u32` - Shared supervised label identifier.
     /// - `u16` - Strictly positive minimum prototype similarity in basis points.
     /// - `bool` - When `true`, inserts only pairs with `other_id > node_id`.
-    /// - `&BTreeMap<u32, u32>` - Current per-concept merge version map.
+    /// - `&HashMap<u32, u32>` - Current per-concept merge version map.
     /// - `&mut BinaryHeap<MergeHeapEntry>` - Destination max-heap of candidate pairs.
     fn push_merge_neighbors(
         &self,
@@ -1892,7 +2010,7 @@ impl Neocortex {
         label: u32,
         min_sim: u16,
         only_greater: bool,
-        versions: &BTreeMap<u32, u32>,
+        versions: &HashMap<u32, u32>,
         heap: &mut BinaryHeap<MergeHeapEntry>,
     ) {
         let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
