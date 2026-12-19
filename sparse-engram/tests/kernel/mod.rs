@@ -1,5 +1,6 @@
 mod bits;
 mod config;
+mod dispatch;
 mod error;
 mod modulator;
 mod rng;

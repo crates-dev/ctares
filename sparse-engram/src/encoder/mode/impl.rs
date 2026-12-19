@@ -9,7 +9,7 @@ impl EncodingMode {
     /// - `u8` - Canonical wire tag in `0..=3`.
     #[inline(always)]
     #[must_use]
-    pub fn to_tag(&self) -> u8 {
+    pub(crate) const fn to_tag(self) -> u8 {
         match self {
             Self::Symbol => MODE_TAG_SYMBOL,
             Self::Text => MODE_TAG_TEXT,
@@ -26,9 +26,9 @@ impl EncodingMode {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<Self>` - Matching mode or [`EngramError::CorruptData`].
+    /// - `Result<Self, EngramError>` - Matching mode or [`EngramError::CorruptData`].
     #[inline(always)]
-    pub fn from_tag(tag: u8) -> EngramResult<Self> {
+    pub(crate) fn from_tag(tag: u8) -> Result<Self, EngramError> {
         match tag {
             MODE_TAG_SYMBOL => Ok(Self::Symbol),
             MODE_TAG_TEXT => Ok(Self::Text),

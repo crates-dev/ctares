@@ -1,7 +1,7 @@
 use super::*;
 
 /// Deterministic thresholds and epistemic filters governing grounded retrieval and abstention.
-#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct GroundPolicy {
     /// Minimum winning confidence in basis points (`0..=10_000`) required to ground an answer.
     #[get(type(copy))]
@@ -27,4 +27,10 @@ pub struct GroundPolicy {
     /// Maximum number of competing or rejected citations returned on an abstention verdict.
     #[get(type(copy))]
     pub(crate) max_alternatives: usize,
+    /// Minimum fraction of unique query content terms (`0..=10_000` bps) that must match a candidate.
+    #[get(type(copy))]
+    pub(crate) min_content_overlap_bps: u16,
+    /// Whether `check_claim` abstains with `AmbiguousConflict` when a competing sibling `(s, r, o')` exists.
+    #[get(type(copy))]
+    pub(crate) reject_conflicting_claims: bool,
 }

@@ -50,4 +50,18 @@ fn options_and_reports_defaults_and_accessors() {
     assert_eq!(full_export.get_symbols(), 3);
     assert_eq!(full_export.get_scalars(), 4);
     assert_eq!(full_export.get_total_records(), 10);
+    let import_set: BTreeSet<ImportOptions> =
+        BTreeSet::from([ImportOptions::default(), import_opts]);
+    assert_eq!(import_set.len(), 2);
+    let export_set: BTreeSet<ExportOptions> =
+        BTreeSet::from([ExportOptions::default(), export_opts]);
+    assert_eq!(export_set.len(), 2);
+    let rec_a: ExchangeRecord = ExchangeRecord::Text {
+        text: "alpha".to_string(),
+    };
+    let rec_b: ExchangeRecord = ExchangeRecord::Symbol {
+        symbol: "beta".to_string(),
+    };
+    let rec_set: BTreeSet<ExchangeRecord> = BTreeSet::from([rec_b, rec_a]);
+    assert_eq!(rec_set.len(), 2);
 }

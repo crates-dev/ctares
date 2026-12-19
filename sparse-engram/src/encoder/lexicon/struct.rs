@@ -19,8 +19,8 @@ pub struct Lexicon {
     /// Contiguous entry list indexed directly by `id as usize`.
     #[get_mut(pub(crate))]
     pub(crate) entries: Vec<LexiconEntry>,
-    /// Deterministic reverse lookup map from `(mode, text)` to `id`.
+    /// Deterministic open-addressing probe table mapping hashed `(mode, text)` keys to entry IDs.
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
-    pub(crate) index: BTreeMap<(EncodingMode, String), u32>,
+    pub(crate) table: Vec<u32>,
 }

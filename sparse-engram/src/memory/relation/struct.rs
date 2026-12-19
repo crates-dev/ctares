@@ -19,11 +19,12 @@ pub struct SemanticFact {
     #[get(type(copy))]
     pub(crate) support: u32,
     /// Epistemic status of the fact.
+    #[get(type(copy))]
     pub(crate) status: FactStatus,
 }
 
 /// Input specification for recording or upgrading a [`SemanticFact`] and its sparse bundle entry.
-#[derive(Clone, Data, Debug, Default, Eq, New, PartialEq)]
+#[derive(Clone, Data, Debug, Default, Eq, Hash, New, PartialEq)]
 pub struct FactInput {
     /// Subject symbol identifier.
     #[get(type(copy))]
@@ -35,13 +36,16 @@ pub struct FactInput {
     #[get(type(copy))]
     pub(crate) object: u32,
     /// Optional subject SDR used to populate the relation's sparse block-code bundle.
+    #[get(skip)]
     pub(crate) subject_sdr: Option<Sdr>,
     /// Optional object SDR used to populate the relation's sparse block-code bundle.
+    #[get(skip)]
     pub(crate) object_sdr: Option<Sdr>,
     /// Confidence score in basis points (clamped to `0..=10_000`).
     #[get(type(copy))]
     pub(crate) confidence_bps: u16,
     /// Epistemic status attached to this assertion.
+    #[get(type(copy))]
     pub(crate) status: FactStatus,
 }
 
@@ -66,7 +70,8 @@ pub struct LearnedRule {
 }
 
 /// Direct or inferred relational match returned by [`Neocortex::query_facts`] or analogies.
-#[derive(Clone, Debug, Default, Eq, Getter, New, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, Getter, Hash, New, PartialEq)]
+#[new(pub(crate))]
 pub struct RelationMatch {
     /// Subject symbol identifier.
     #[get(type(copy))]
@@ -81,6 +86,7 @@ pub struct RelationMatch {
     #[get(type(copy))]
     pub(crate) confidence_bps: u16,
     /// Epistemic status of the matched fact or derivation.
+    #[get(type(copy))]
     pub(crate) status: FactStatus,
     /// Hop count (`1` for direct facts, `>= 2` for inferred paths).
     #[get(type(copy))]
@@ -90,7 +96,7 @@ pub struct RelationMatch {
 }
 
 /// Parameters controlling REM Horn-rule induction and hypothesis emission.
-#[derive(Clone, Copy, Data, Debug, Default, Eq, New, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Default, Eq, Hash, New, PartialEq)]
 pub struct RuleInductionParams {
     /// Minimum triangle support count required to induce a rule.
     #[get(type(copy))]
@@ -107,7 +113,8 @@ pub struct RuleInductionParams {
 }
 
 /// Summary returned by [`Neocortex::induce_rules_and_hypotheses`].
-#[derive(Clone, Copy, Debug, Default, Eq, Getter, New, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Getter, Hash, New, PartialEq)]
+#[new(pub(crate))]
 pub struct InferenceReport {
     /// Number of newly induced Horn rules added during the pass.
     #[get(type(copy))]
@@ -121,14 +128,22 @@ pub struct InferenceReport {
 }
 
 /// In-memory sparse block-code superposition accumulator rebuilt from canonical semantic facts.
-#[derive(Clone, Debug, Default, Eq, Getter, GetterMut, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, Getter, GetterMut)]
 pub struct SparseBundle {
     /// Signed per-bit superposition counts of length equal to the SDR width.
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     pub(crate) counts: Vec<i16>,
     /// Number of currently superposed bound SDR entries.
-    #[get(type(copy))]
+    #[get(pub(crate), type(copy))]
     #[get_mut(pub(crate))]
     pub(crate) entry_count: u32,
+    /// Block size associated with `block_pos_sums` (`0` when uncached).
+    #[get(pub(crate), type(copy))]
+    #[get_mut(pub(crate))]
+    pub(crate) block_size: u16,
+    /// Derived per-block sum of positive entries in `counts`.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) block_pos_sums: Vec<i32>,
 }

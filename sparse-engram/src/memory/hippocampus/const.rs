@@ -1,6 +1,12 @@
 /// Approximate per-entry overhead in bytes for `BTreeMap` storage accounting.
 pub(crate) const BTREE_ENTRY_OVERHEAD: usize = 24;
 
+/// Maximum lazy-heap size multiplier relative to live episodes before compaction.
+pub(crate) const HEAP_COMPACT_FACTOR: usize = 4;
+
+/// Minimum live-episode floor used when computing lazy-heap compaction thresholds.
+pub(crate) const HEAP_COMPACT_MIN: usize = 64;
+
 /// Maximum age penalty in basis points subtracted from episode retention.
 pub(crate) const AGE_PENALTY_CAP: u64 = 5_000;
 

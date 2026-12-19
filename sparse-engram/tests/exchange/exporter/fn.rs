@@ -20,7 +20,7 @@ fn export_writer_canonical_order_filters_and_hypotheses() {
     }
     let _: ObservationReport = brain.observe_triple("hx_0", "rel_a", "hy_0").unwrap();
     let _: ObservationReport = brain.observe_triple("hy_0", "rel_b", "hz_0").unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(99);
+    let mut rng: SeededRng = SeededRng::new(99);
     let raw: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let _: ObservationReport = brain.observe_sdr(raw).unwrap();
     let _: ObservationReport = brain
@@ -45,7 +45,7 @@ fn export_writer_canonical_order_filters_and_hypotheses() {
                 .lookup_with_mode("hz_0", EncodingMode::Symbol)?;
             brain.get_neocortex().get_fact(s, r, o)
         })
-        .is_some_and(|f: &SemanticFact| *f.get_status() == FactStatus::Hypothesis);
+        .is_some_and(|f: &SemanticFact| f.get_status() == FactStatus::Hypothesis);
     assert!(hyp_exists);
     let mut no_hyp_buf: Vec<u8> = Vec::new();
     let no_hyp_report: ExportReport =
@@ -309,7 +309,7 @@ fn import_str_and_export_string_round_trip_and_reject_invalid_jsonl() {
     let mut jsonl_opts: ImportOptions = ImportOptions::default();
     jsonl_opts.set_format(DataFormat::Jsonl);
     let mut target: EngramBrain = EngramBrain::default();
-    let bad: EngramResult<ImportReport> = DataImporter::import_str(
+    let bad: Result<ImportReport, EngramError> = DataImporter::import_str(
         &mut target,
         "{\"kind\":\"text\",\"text\":123}\n",
         jsonl_opts,
@@ -339,4 +339,13 @@ fn export_writer_skips_episode_scan_when_all_episode_flags_disabled() {
         String::from_utf8(out).unwrap(),
         "triple\tearth\torbits\tsun\n"
     );
+    let triples_only_str: String = DataExporter::export_string(&brain, opts).unwrap();
+    assert_eq!(triples_only_str, "triple\tearth\torbits\tsun\n");
+    let no_triples_opts: ExportOptions =
+        ExportOptions::new(DataFormat::Jsonl, false, false, true, false, false);
+    let no_triples_str: String = DataExporter::export_string(&brain, no_triples_opts).unwrap();
+    let mut no_triples_buf: Vec<u8> = Vec::new();
+    let _: ExportReport =
+        DataExporter::export_writer(&brain, &mut no_triples_buf, no_triples_opts).unwrap();
+    assert_eq!(no_triples_str.as_bytes(), no_triples_buf.as_slice());
 }

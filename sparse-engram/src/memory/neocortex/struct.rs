@@ -1,7 +1,7 @@
 use super::*;
 
 /// Slow hierarchical semantic memory combining ART-gated concepts, relational facts, Horn rules, and SBC bundles.
-#[derive(Clone, Debug, Default, Eq, Getter, GetterMut, PartialEq)]
+#[derive(Clone, Debug, Getter, GetterMut)]
 pub struct Neocortex {
     /// Fixed SDR and sparse block-code geometry enforced across concepts and bundles.
     #[get_mut(skip)]
@@ -21,11 +21,31 @@ pub struct Neocortex {
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     pub(crate) index: InvertedBitIndex,
+    /// Derived lazy min-heap tracking weakest concepts for `O(log C)` eviction at capacity.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) evict_heap: BinaryHeap<EvictConceptEntry>,
+    /// Derived per-label index of live level-0 concept identifiers.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) label_l0_index: LabelConceptMap,
     /// Canonical semantic facts keyed by `(subject, relation, object)`.
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     pub(crate) facts: BTreeMap<FactTriple, SemanticFact>,
-    /// Set of fact triples currently accumulated into `bundles` to prevent double counting.
+    /// Derived persisted index storing `(object, relation, subject)` for reverse lookups.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) facts_by_obj: BTreeSet<FactTriple>,
+    /// Derived persisted index storing `(relation, subject, object)` for relation-scoped scans.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) facts_by_rel: BTreeSet<FactTriple>,
+    /// Derived persisted index storing `(subject, object, relation)` for pair lookups and REM induction.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) facts_by_sub_obj: BTreeSet<FactTriple>,
+    /// Set of non-hypothesis fact triples currently accumulated into `bundles` to prevent double counting.
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     pub(crate) bundled_facts: BTreeSet<FactTriple>,
@@ -38,29 +58,11 @@ pub struct Neocortex {
     #[get_mut(pub(crate))]
     pub(crate) rules: BTreeMap<RuleKey, LearnedRule>,
     /// Relation identifiers traversed as taxonomy inheritance edges during queries.
+    #[get(pub(crate))]
     #[get_mut(pub(crate))]
     pub(crate) inheritance_relations: BTreeSet<u32>,
     /// Relation identifiers traversed transitively during queries.
+    #[get(pub(crate))]
     #[get_mut(pub(crate))]
     pub(crate) transitive_relations: BTreeSet<u32>,
-}
-
-/// Temporary deterministic adjacency index built once per multi-hop relational query.
-#[derive(Clone, Debug, Default, Getter)]
-pub(crate) struct QueryIndex {
-    /// Outgoing facts grouped by subject identifier.
-    #[get(pub(crate))]
-    pub(crate) by_sub: NodeFactIndex,
-    /// Incoming facts grouped by object identifier.
-    #[get(pub(crate))]
-    pub(crate) by_obj: NodeFactIndex,
-    /// Outgoing neighbors grouped by `(subject, relation)`.
-    #[get(pub(crate))]
-    pub(crate) by_sub_rel: PairRelIndex,
-    /// Incoming neighbors grouped by `(object, relation)`.
-    #[get(pub(crate))]
-    pub(crate) by_obj_rel: PairRelIndex,
-    /// All canonical facts grouped by relation identifier.
-    #[get(pub(crate))]
-    pub(crate) by_rel: NodeFactIndex,
 }

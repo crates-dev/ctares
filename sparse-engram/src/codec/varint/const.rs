@@ -54,6 +54,3 @@ pub(crate) const ERR_NON_CANONICAL: &str = "non-canonical overlong varint";
 
 /// Error message when a delta-varint `u16` value is not strictly less than `limit`.
 pub(crate) const ERR_VALUE_RANGE: &str = "delta-varint value exceeds upper limit";
-
-/// Error message when a `u32` delta-varint list is not strictly ascending.
-pub(crate) const ERR_DELTA_ORDER: &str = "delta-varint list is not strictly ascending";

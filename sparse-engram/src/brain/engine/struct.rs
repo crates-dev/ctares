@@ -1,7 +1,7 @@
 use super::*;
 
 /// Unified Predictive Sparse Engram Cortex (PSEC) cognitive engine.
-#[derive(Clone, Data, Debug, Eq, PartialEq)]
+#[derive(Clone, Data, Debug, Eq)]
 pub struct EngramBrain {
     /// Validated configuration snapshot governing all subsystems.
     #[get_mut(skip)]
@@ -71,4 +71,19 @@ pub struct EngramBrain {
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
     pub(crate) lexicon_sdrs: Vec<Sdr>,
+    /// Derived inverted token-hash index mapping hashed lowercase tokens to sorted live text episode IDs.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) text_token_index: BTreeMap<u64, Vec<u32>>,
+    /// Count of live `EpisodePayload::Text` episodes and their text lexicon IDs (derived from `hippocampus`).
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) text_episode_lex: BTreeMap<u32, u32>,
+    /// Second-most-recent temporal pattern SDR (transient; used as CA1 context in `predict`).
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) prev_prev_cue: Option<Sdr>,
 }

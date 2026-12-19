@@ -1,5 +1,5 @@
 /// Single typed observation record exchanged in TSV or JSONL batches.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ExchangeRecord {
     /// Relational triple recorded in neocortical semantic memory.
     Triple {

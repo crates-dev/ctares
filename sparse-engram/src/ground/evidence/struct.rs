@@ -1,7 +1,7 @@
 use super::*;
 
 /// Single piece of stored or derived evidence attached to a [`GroundVerdict`].
-#[derive(Clone, Debug, Eq, Getter, New, PartialEq)]
+#[derive(Clone, Debug, Eq, Getter, Hash, New, PartialEq)]
 pub struct Citation {
     /// Answer text or stored note body represented by this citation.
     pub(crate) text: String,

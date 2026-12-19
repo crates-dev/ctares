@@ -1,3 +1,15 @@
+/// Byte offset of the 2-byte little-endian format version inside the `.eng` header.
+pub(crate) const HEADER_VERSION_OFFSET: usize = 4;
+
+/// Byte offset of the 2-byte little-endian feature flags inside the `.eng` header.
+pub(crate) const HEADER_FLAGS_OFFSET: usize = 6;
+
+/// Byte offset of the 4-byte little-endian payload length inside the `.eng` header.
+pub(crate) const HEADER_LEN_OFFSET: usize = 8;
+
+/// Number of section boundary offsets (`config`, `state`, `lexicon`, `hip`, `neo`, `cortex`, `end`).
+pub(crate) const SECTION_BOUNDARY_COUNT: usize = 7;
+
 /// Episode flag bit indicating an optional context SDR is present.
 pub(crate) const EP_HAS_CTX: u8 = 0x01;
 

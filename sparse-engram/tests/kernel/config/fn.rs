@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn config_defaults_and_presets_match_specification() {
     let default_cfg: BrainConfig = BrainConfig::default();
+    assert_eq!(BrainConfig::new(), default_cfg);
     let compact_cfg: BrainConfig = BrainConfig::compact();
     let rich_cfg: BrainConfig = BrainConfig::rich();
     assert!(default_cfg.validate().is_ok());
@@ -33,7 +34,7 @@ fn config_defaults_and_presets_match_specification() {
     assert_eq!(ctx.get_connected_threshold(), 128);
     assert_eq!(ctx.get_permanence_increment(), 36);
     assert_eq!(ctx.get_permanence_decrement(), 14);
-    assert_eq!(ctx.get_predicted_decrement(), 2);
+    assert_eq!(ctx.get_predicted_decrement(), 1);
     assert_eq!(ctx.get_prune_threshold(), 12);
     assert_eq!(ctx.get_max_synapses_per_segment(), 16);
     assert_eq!(ctx.get_activation_threshold(), 10);
@@ -74,7 +75,7 @@ fn config_defaults_and_presets_match_specification() {
     assert_eq!(sleep.get_prune_threshold(), 12);
     assert!(sleep.get_prune_consolidated_episodes());
     assert!(sleep.get_rem_enabled());
-    assert_eq!(sleep.get_rule_min_support(), 2);
+    assert_eq!(sleep.get_rule_min_support(), 3);
     assert_eq!(sleep.get_rule_min_precision_bps(), 6_000);
     assert_eq!(sleep.get_max_new_hypotheses(), 64);
     assert_eq!(sleep.get_min_hypothesis_bps(), 2_500);

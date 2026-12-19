@@ -142,6 +142,17 @@ impl Default for BrainConfig {
 
 /// Named presets and invariant validation for [`BrainConfig`].
 impl BrainConfig {
+    /// Creates a new configuration initialized with the balanced default preset.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default [`BrainConfig`] instance.
+    #[inline(always)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Returns the compact preset (`1024 / 32 / 32`, `4` cells per column).
     #[inline(always)]
     #[must_use]
@@ -181,8 +192,8 @@ impl BrainConfig {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` when valid, or `Err(EngramError::InvalidConfig(_))`.
-    pub fn validate(&self) -> EngramResult<()> {
+    /// - `Result<(), EngramError>` - `Ok(())` when valid, or `Err(EngramError::InvalidConfig(_))`.
+    pub fn validate(&self) -> Result<(), EngramError> {
         let sdr: &SdrConfig = self.get_sdr();
         let cortex: &CortexConfig = self.get_cortex();
         let encoder: &EncoderConfig = self.get_encoder();
@@ -269,9 +280,9 @@ impl BrainConfig {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` if `condition` holds.
+    /// - `Result<(), EngramError>` - `Ok(())` if `condition` holds.
     #[inline(always)]
-    fn require(condition: bool, message: &str) -> EngramResult<()> {
+    fn require(condition: bool, message: &str) -> Result<(), EngramError> {
         if condition {
             Ok(())
         } else {
@@ -287,9 +298,9 @@ impl BrainConfig {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` when `value <= BPS_SCALE`.
+    /// - `Result<(), EngramError>` - `Ok(())` when `value <= BPS_SCALE`.
     #[inline(always)]
-    fn require_bps(value: u16) -> EngramResult<()> {
+    fn require_bps(value: u16) -> Result<(), EngramError> {
         Self::require(value <= BPS_SCALE, ERR_BPS_RANGE)
     }
 }

@@ -1,9 +1,10 @@
 use super::*;
 
 /// Result of a closed-world grounded query or claim check.
-#[derive(Clone, Data, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Getter, Hash, PartialEq)]
 pub struct GroundVerdict {
-    /// Grounded answer text when `is_grounded()` is `true` (read via `try_get_answer()`).
+    /// Grounded answer text when `is_grounded()` is `true` (read via `get_answer()`).
+    #[get(skip)]
     pub(crate) answer: Option<String>,
     /// Winning confidence in basis points (`0` when abstained).
     #[get(type(copy))]

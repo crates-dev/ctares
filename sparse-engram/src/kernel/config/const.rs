@@ -11,7 +11,7 @@ pub(crate) const MAX_CORTEX_SEGMENTS: u32 = 1_048_576;
 pub(crate) const DEFAULT_MAX_TRACES: u32 = 256;
 
 /// Default minimum synaptic support to induce a rule.
-pub(crate) const DEFAULT_RULE_SUPPORT: u32 = 2;
+pub(crate) const DEFAULT_RULE_SUPPORT: u32 = 3;
 
 /// Compact preset SDR width `N`.
 pub(crate) const COMPACT_SDR_WIDTH: u16 = 1_024;
@@ -110,7 +110,7 @@ pub(crate) const DEFAULT_MIN_HYP_BPS: u16 = 2_500;
 pub(crate) const DEFAULT_MIN_TRACE_BPS: u16 = 200;
 
 /// Default predicted-inactive synapse decrement.
-pub(crate) const DEFAULT_PRED_DECREMENT: u8 = 2;
+pub(crate) const DEFAULT_PRED_DECREMENT: u8 = 1;
 
 /// Default NREM replay batch size.
 pub(crate) const DEFAULT_REPLAY_BATCH: u32 = 512;

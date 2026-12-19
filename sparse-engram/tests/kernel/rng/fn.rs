@@ -2,9 +2,9 @@ use super::*;
 
 #[test]
 fn seeded_rng_is_deterministic_and_exposes_state() {
-    let mut first: SeededRng = SeededRng::from_seed(DEFAULT_SEED);
+    let mut first: SeededRng = SeededRng::new(DEFAULT_SEED);
     let mut second: SeededRng = SeededRng::new(DEFAULT_SEED);
-    let mut other: SeededRng = SeededRng::from_seed(DEFAULT_SEED + 1);
+    let mut other: SeededRng = SeededRng::new(DEFAULT_SEED + 1);
     let v1: u64 = first.next_u64();
     let v2: u64 = second.next_u64();
     let v3: u64 = other.next_u64();
@@ -20,10 +20,11 @@ fn seeded_rng_is_deterministic_and_exposes_state() {
 
 #[test]
 fn seeded_rng_matches_splitmix64_zero_seed_and_range_bounds() {
-    let mut rng: SeededRng = SeededRng::from_seed(0);
+    let mut rng: SeededRng = SeededRng::new(0);
     let first_zero: u64 = rng.next_u64();
     assert_eq!(first_zero, 0xE220_A839_7B1D_CDAF);
-    assert_eq!(SeededRng::mix64(0), 0);
+    const MIXED_ZERO: u64 = SeededRng::mix64(0);
+    assert_eq!(MIXED_ZERO, 0);
     assert_eq!(
         SeededRng::mix64(0x9E37_79B9_7F4A_7C15),
         0xE220_A839_7B1D_CDAF
@@ -52,9 +53,9 @@ fn seeded_rng_hashes_bytes_and_strings_deterministically() {
 #[test]
 fn seeded_rng_default_and_next_range_rejection_sampling() {
     let default_rng: SeededRng = SeededRng::default();
-    let seeded_rng: SeededRng = SeededRng::from_seed(DEFAULT_SEED);
+    let seeded_rng: SeededRng = SeededRng::new(DEFAULT_SEED);
     assert_eq!(default_rng, seeded_rng);
-    let mut rng: SeededRng = SeededRng::from_seed(1);
+    let mut rng: SeededRng = SeededRng::new(1);
     let bound: u64 = (1_u64 << 63) + 1;
     for _ in 0..64 {
         let value: u64 = rng.next_range(bound);

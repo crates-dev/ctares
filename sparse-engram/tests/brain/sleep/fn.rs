@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn sleep_consolidates_compresses_and_induces_synthetic_rem_rules() {
     let mut brain: EngramBrain = EngramBrain::default();
-    let mut rng: SeededRng = SeededRng::from_seed(2_026);
+    let mut rng: SeededRng = SeededRng::new(2_026);
     let mut protos: Vec<Sdr> = Vec::new();
     for c_idx in 0..10_usize {
         let proto: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
@@ -78,7 +78,7 @@ fn sleep_consolidates_compresses_and_induces_synthetic_rem_rules() {
             brain.get_neocortex().get_fact(sx, rc, sz)
         });
     assert!(hyp_fact.is_some());
-    assert_eq!(*hyp_fact.unwrap().get_status(), FactStatus::Hypothesis);
+    assert_eq!(hyp_fact.unwrap().get_status(), FactStatus::Hypothesis);
     let hyp_qa: Vec<QueryAnswer> = brain.query_relation(Some("hx_0"), Some("rel_c"), None, 3);
     assert_eq!(hyp_qa[0].get_text(), "hz_0");
     assert!(hyp_qa[0].get_is_hypothesis());
@@ -341,11 +341,9 @@ fn sleep_skips_unresolvable_class_id_and_prefers_valid_label_id() {
     assert_eq!(empty_brain.get_neocortex().stats().get_concept_count(), 0);
     assert!(empty_brain.classify_sdr(&pat, 3).is_empty());
     let empty_asked: Vec<QueryAnswer> = empty_brain.ask("hello", 3);
-    assert!(
-        empty_asked
-            .iter()
-            .all(|ans: &QueryAnswer| ans.get_source() != AnswerSource::Concept)
-    );
+    assert!(empty_asked.iter().all(|ans: &QueryAnswer| {
+        ans.get_source() == AnswerSource::Concept && ans.get_text() == "?"
+    }));
     let empty_verdict: GroundVerdict = GroundedQuery::strict().answer(&empty_brain, "hello");
     assert!(!empty_verdict.is_grounded());
     assert!(empty_brain.to_bytes().is_ok());
@@ -391,4 +389,28 @@ fn sleep_skips_unresolvable_class_id_and_prefers_valid_label_id() {
         Some(AbstainReason::OnlyUnverifiedOrHypothesis)
     );
     assert!(labelled_brain.to_bytes().is_ok());
+    let mut text_snap: BrainSnapshot = EngramCodec::decode(&raw).unwrap();
+    let text_lex: Lexicon = Lexicon::from_entries(vec![LexiconEntry::new(
+        0,
+        "stale consolidated note".to_string(),
+        EncodingMode::Text,
+    )])
+    .unwrap();
+    let mut consol_text_ep: Episode = Episode::default();
+    consol_text_ep
+        .set_id(0)
+        .set_pattern(base.get_encoder().encode_text("stale consolidated note"))
+        .set_payload(EpisodePayload::Text(0))
+        .set_consolidated(true);
+    text_snap.set_lexicon(text_lex);
+    text_snap
+        .get_mut_hippocampus()
+        .set_next_id(1)
+        .set_episodes(vec![consol_text_ep]);
+    let mut text_brain: EngramBrain =
+        EngramBrain::from_bytes(&EngramCodec::encode(&text_snap).unwrap()).unwrap();
+    assert!(!text_brain.recall_text("stale consolidated", 3).is_empty());
+    let prune_rep: SleepReport = text_brain.sleep(SleepConfig::default()).unwrap();
+    assert_eq!(prune_rep.get_episodes_pruned(), 1);
+    assert!(text_brain.recall_text("stale consolidated", 3).is_empty());
 }

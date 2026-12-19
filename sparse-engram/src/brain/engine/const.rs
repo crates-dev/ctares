@@ -36,11 +36,23 @@ pub(crate) const PRED_EPISODIC_BASE: i32 = 3_500;
 /// Minimum cue similarity in basis points for CA1 episodic sequence recall.
 pub(crate) const PRED_EPISODIC_MIN_SIM_BPS: u16 = 5_000;
 
-/// Weight in basis points given to cortical prediction when both signals are present.
-pub(crate) const PRED_CORTEX_WEIGHT: u32 = 7_500;
+/// Divisor scaling the secondary prediction boost above the stronger cortical/episodic signal.
+pub(crate) const PRED_BLEND_DIV: u32 = 4;
 
-/// Weight in basis points given to episodic prediction when both signals are present.
-pub(crate) const PRED_EPISODIC_WEIGHT: u32 = 2_500;
+/// Maximum episode-ID span accumulated in a stack `u32` buffer during union text-index scoring.
+pub(crate) const TEXT_INDEX_STACK_SPAN: usize = 4_096;
+
+/// Maximum episode-ID span accumulated in a dense heap `Vec<u32>` before falling back to `BTreeMap`.
+pub(crate) const TEXT_INDEX_DENSE_MAX_SPAN: usize = 16_384;
+
+/// English preposition permitting `(R, E)` -> `(E, R)` reversal when immediately preceding `E`.
+pub(crate) const QUERY_PREP_OF: &str = "of";
+
+/// Approximate per-entry overhead in bytes for `text_token_index` `BTreeMap` accounting.
+pub(crate) const TEXT_INDEX_ENTRY_OVERHEAD: usize = 24;
+
+/// Minimum candidate limit requested from `find_text_episodes_by_tokens` during `recall_text`.
+pub(crate) const RECALL_TOKEN_MIN_LIMIT: usize = 16;
 
 /// Minimum containment in basis points for decoding a lexicon entry from predicted columns.
 pub(crate) const PRED_MIN_CONTAINMENT_BPS: u16 = 3_000;
@@ -49,13 +61,13 @@ pub(crate) const PRED_MIN_CONTAINMENT_BPS: u16 = 3_000;
 pub(crate) const CLASSIFY_RECALL_LIMIT: usize = 64;
 
 /// Minimum similarity in basis points for hippocampal candidates during classification.
-pub(crate) const CLASSIFY_MIN_RECALL_BPS: u16 = 500;
+pub(crate) const CLASSIFY_MIN_RECALL_BPS: u16 = 2_500;
 
 /// Extra confidence in basis points per supporting neighbor vote beyond the first.
-pub(crate) const CLASSIFY_SUPPORT_BONUS: u32 = 150;
+pub(crate) const CLASSIFY_SUPPORT_BONUS: u32 = 50;
 
 /// Minimum similarity in basis points required for vector-algebra analogy candidates.
-pub(crate) const ANALOGY_MIN_VECTOR_BPS: u16 = 2_500;
+pub(crate) const ANALOGY_MIN_VECTOR_BPS: u16 = 5_000;
 
 /// Minimum score in basis points required for neocortical concept matches in `ask`.
 pub(crate) const CONCEPT_MATCH_MIN_BPS: u16 = 2_000;

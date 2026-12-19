@@ -175,11 +175,11 @@ fn importer_rejects_malformed_tsv_and_respects_skip_invalid() {
     ];
     let strict: ImportOptions = ImportOptions::default();
     for line in bad_lines {
-        let res: EngramResult<(Vec<ExchangeRecord>, usize)> =
+        let res: Result<(Vec<ExchangeRecord>, usize), EngramError> =
             DataImporter::read_records(Cursor::new(line.as_bytes()), strict);
         assert!(matches!(res, Err(EngramError::CorruptData(_))), "{line}");
     }
-    let trailing_bs: EngramResult<(Vec<ExchangeRecord>, usize)> =
+    let trailing_bs: Result<(Vec<ExchangeRecord>, usize), EngramError> =
         DataImporter::read_records(Cursor::new("text\ttrailing\\".as_bytes()), strict);
     assert!(matches!(trailing_bs, Err(EngramError::CorruptData(_))));
     let mut combined: String = String::from("symbol\tkeep_first\n");
@@ -258,7 +258,7 @@ fn importer_rejects_malformed_jsonl_and_respects_skip_invalid() {
     strict.set_format(DataFormat::Jsonl);
     let mut combined: String = String::from("{\"kind\":\"symbol\",\"symbol\":\"ok\"}\n");
     for line in bad_lines.into_iter().chain(more_bad) {
-        let res: EngramResult<(Vec<ExchangeRecord>, usize)> =
+        let res: Result<(Vec<ExchangeRecord>, usize), EngramError> =
             DataImporter::read_records(Cursor::new(line.as_bytes()), strict);
         assert!(matches!(res, Err(EngramError::CorruptData(_))), "{line}");
         combined.push_str(line);
@@ -304,7 +304,7 @@ fn importer_enforces_line_length_utf8_and_record_limits() {
     bounded_lenient
         .set_max_line_bytes(32)
         .set_skip_invalid(true);
-    let oversized: EngramResult<(Vec<ExchangeRecord>, usize)> =
+    let oversized: Result<(Vec<ExchangeRecord>, usize), EngramError> =
         DataImporter::read_records(&mut stream, bounded_lenient);
     assert_eq!(oversized, Err(EngramError::PayloadTooLarge(33)));
     assert_eq!(stream.served, 33);
@@ -382,13 +382,13 @@ fn importer_enforces_rfc8259_whitespace_for_jsonl_blank_lines() {
     let mut combined: String = String::new();
     for line in non_rfc_ws {
         let with_nl: String = format!("{line}\n");
-        let res_no_nl: EngramResult<(Vec<ExchangeRecord>, usize)> =
+        let res_no_nl: Result<(Vec<ExchangeRecord>, usize), EngramError> =
             DataImporter::read_records(Cursor::new(line.as_bytes()), strict);
         assert!(
             matches!(res_no_nl, Err(EngramError::CorruptData(_))),
             "{line:?}"
         );
-        let res_nl: EngramResult<(Vec<ExchangeRecord>, usize)> =
+        let res_nl: Result<(Vec<ExchangeRecord>, usize), EngramError> =
             DataImporter::read_records(Cursor::new(with_nl.as_bytes()), strict);
         assert!(
             matches!(res_nl, Err(EngramError::CorruptData(_))),
@@ -419,4 +419,88 @@ fn importer_enforces_rfc8259_whitespace_for_jsonl_blank_lines() {
             symbol: "ok".to_string(),
         }]
     );
+}
+
+#[test]
+fn import_str_and_zero_copy_parsers_cover_edge_cases() {
+    let mut brain: EngramBrain = EngramBrain::default();
+    let empty_report: ImportReport =
+        DataImporter::import_str(&mut brain, "", ImportOptions::default()).unwrap();
+    assert_eq!(empty_report, ImportReport::default());
+    let mut zero_line: ImportOptions = ImportOptions::default();
+    zero_line.set_max_line_bytes(0);
+    assert!(matches!(
+        DataImporter::import_str(&mut brain, "", zero_line),
+        Err(EngramError::InvalidConfig(_))
+    ));
+    let mut exact_opts: ImportOptions = ImportOptions::default();
+    exact_opts.set_max_line_bytes(10);
+    let ok_exact: ImportReport =
+        DataImporter::import_str(&mut brain, "symbol\tabc", exact_opts).unwrap();
+    assert_eq!(ok_exact.get_symbols(), 1);
+    assert_eq!(
+        DataImporter::import_str(&mut brain, "symbol\tabc\n", exact_opts),
+        Err(EngramError::PayloadTooLarge(11))
+    );
+    let mut short_opts: ImportOptions = ImportOptions::default();
+    short_opts.set_max_line_bytes(32);
+    let long_line: String = "a".repeat(100);
+    assert_eq!(
+        DataImporter::import_str(&mut brain, &long_line, short_opts),
+        Err(EngramError::PayloadTooLarge(33))
+    );
+    let tsv_mixed: &str =
+        "# header\r\n\r\ntriple\ta\\t\\nb\tr\to\r\nlabelled\tcls\tplain\r\nsymbol\tend";
+    let mut tsv_brain: EngramBrain = EngramBrain::default();
+    let tsv_rep: ImportReport =
+        DataImporter::import_str(&mut tsv_brain, tsv_mixed, ImportOptions::default()).unwrap();
+    assert_eq!(tsv_rep, ImportReport::new(1, 0, 1, 1, 0, 2, 3));
+    let tsv_bad: [&str; 3] = ["triple\ta", "labelled\tlbl\t ", "scalar\t \t1"];
+    for line in tsv_bad {
+        let res: Result<(Vec<ExchangeRecord>, usize), EngramError> =
+            DataImporter::read_records(Cursor::new(line.as_bytes()), ImportOptions::default());
+        assert!(matches!(res, Err(EngramError::CorruptData(_))), "{line}");
+    }
+    let mut json_opts: ImportOptions = ImportOptions::default();
+    json_opts.set_format(DataFormat::Jsonl);
+    let escaped_key_utf8: &str = concat!(
+        "{\"\\u006bind\":\"symbol\",\"symbol\":\"ok\"}\n",
+        "{\"kind\":\"text\",\"text\":\"\u{4E2D}\u{6587}\"}\r\n",
+        "{\"kind\":\"labelled\",\"label\":\"cat\",\"text\":\"meow\"}"
+    );
+    let (json_recs, json_skip): (Vec<ExchangeRecord>, usize) =
+        DataImporter::read_records(Cursor::new(escaped_key_utf8.as_bytes()), json_opts).unwrap();
+    assert_eq!(json_skip, 0);
+    assert_eq!(json_recs.len(), 3);
+    let mut json_brain: EngramBrain = EngramBrain::default();
+    let json_rep: ImportReport =
+        DataImporter::import_str(&mut json_brain, escaped_key_utf8, json_opts).unwrap();
+    assert_eq!(json_rep, ImportReport::new(0, 1, 1, 1, 0, 0, 3));
+    let json_bad: [&str; 14] = [
+        "{\"kind\":\"scalar\",\"channel\":\"c\",\"value_milli\":1,\"value_milli\":2}",
+        "{\"kind\":\"text\",\"text\":\"ok\",\"symbol\":\"extra\"}",
+        "{\"kind\":\"triple\",\"relation\":\"r\",\"object\":\"o\"}",
+        "{\"kind\":\"triple\",\"subject\":\"s\",\"object\":\"o\"}",
+        "{\"kind\":\"text\"}",
+        "{\"kind\":\"labelled\",\"text\":\"t\"}",
+        "{\"kind\":\"labelled\",\"label\":\"l\"}",
+        "{\"kind\":\"symbol\"}",
+        "{\"kind\":\"scalar\",\"value_milli\":1}",
+        "{\"kind\":\"scalar\",\"channel\":\"c\"}",
+        "{\"kind\":\"text\",\"text\":\"\\t \"}",
+        "{\"kind\":\"text\",\"text\":123}",
+        "{\"kind\":\"scalar\",\"channel\":\"c\",\"value_milli\":null}",
+        "{\"kind\":\"text\",\"text\":\"\\",
+    ];
+    for line in json_bad {
+        let res: Result<(Vec<ExchangeRecord>, usize), EngramError> =
+            DataImporter::read_records(Cursor::new(line.as_bytes()), json_opts);
+        assert!(matches!(res, Err(EngramError::CorruptData(_))), "{line}");
+    }
+    let mut json_lenient: ImportOptions = json_opts;
+    json_lenient.set_skip_invalid(true);
+    let mut lenient_brain: EngramBrain = EngramBrain::default();
+    let lenient_rep: ImportReport =
+        DataImporter::import_str(&mut lenient_brain, "bad\n   \t\r\n", json_lenient).unwrap();
+    assert_eq!(lenient_rep, ImportReport::new(0, 0, 0, 0, 0, 2, 0));
 }

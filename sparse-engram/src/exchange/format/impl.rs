@@ -10,8 +10,8 @@ impl DataFormat {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<Self>` - Matching format or [`EngramError::InvalidConfig`].
-    pub fn from_name(name: &str) -> EngramResult<Self> {
+    /// - `Result<Self, EngramError>` - Matching format or [`EngramError::InvalidConfig`].
+    pub fn from_name(name: &str) -> Result<Self, EngramError> {
         if name.eq_ignore_ascii_case(FORMAT_TSV) {
             return Ok(Self::Tsv);
         }
@@ -29,8 +29,8 @@ impl DataFormat {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<Self>` - Matching format or [`EngramError::InvalidConfig`].
-    pub fn from_path<P>(path: P) -> EngramResult<Self>
+    /// - `Result<Self, EngramError>` - Matching format or [`EngramError::InvalidConfig`].
+    pub fn from_path<P>(path: P) -> Result<Self, EngramError>
     where
         P: AsRef<Path>,
     {
@@ -48,10 +48,45 @@ impl DataFormat {
     ///
     /// - `&'static str` - Either `"tsv"` or `"jsonl"`.
     #[must_use]
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Tsv => FORMAT_TSV,
             Self::Jsonl => FORMAT_JSONL,
         }
+    }
+}
+
+/// Formats a [`DataFormat`] using its canonical lowercase identifier.
+impl Display for DataFormat {
+    /// Writes `"tsv"` or `"jsonl"` to the supplied formatter.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Target output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Parses a [`DataFormat`] from its ASCII case-insensitive name via [`FromStr`].
+impl FromStr for DataFormat {
+    type Err = EngramError;
+
+    /// Parses `"tsv"` or `"jsonl"` (ASCII case-insensitive) into a [`DataFormat`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate format name.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, Self::Err>` - Matching format or [`EngramError::InvalidConfig`].
+    #[inline(always)]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_name(s)
     }
 }

@@ -12,12 +12,12 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<usize>` - Number of records written before flushing.
+    /// - `Result<usize, EngramError>` - Number of records written before flushing.
     pub fn write_records<W>(
         mut writer: W,
         records: &[ExchangeRecord],
         format: DataFormat,
-    ) -> EngramResult<usize>
+    ) -> Result<usize, EngramError>
     where
         W: Write,
     {
@@ -40,12 +40,12 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<ExportReport>` - Per-kind record counts emitted before flushing.
+    /// - `Result<ExportReport, EngramError>` - Per-kind record counts emitted before flushing.
     pub fn export_writer<W>(
         brain: &EngramBrain,
         mut writer: W,
         options: ExportOptions,
-    ) -> EngramResult<ExportReport>
+    ) -> Result<ExportReport, EngramError>
     where
         W: Write,
     {
@@ -56,11 +56,11 @@ impl DataExporter {
         let mut symbols: usize = 0;
         let mut scalars: usize = 0;
         if options.get_include_triples() {
-            let neo_state: NeocortexState = brain.get_neocortex().to_state();
+            let facts: &BTreeMap<(u32, u32, u32), SemanticFact> = brain.get_neocortex().get_facts();
             let include_hypotheses: bool = options.get_include_hypotheses();
-            let mut resolved_triples: Vec<(&str, &str, &str)> = Vec::new();
-            for fact in neo_state.get_facts() {
-                if *fact.get_status() == FactStatus::Hypothesis && !include_hypotheses {
+            let mut resolved_triples: Vec<(&str, &str, &str)> = Vec::with_capacity(facts.len());
+            for fact in facts.values() {
+                if fact.get_status() == FactStatus::Hypothesis && !include_hypotheses {
                     continue;
                 }
                 let subject: &str = Self::resolve_symbol(lexicon, fact.get_subject())?;
@@ -74,20 +74,17 @@ impl DataExporter {
                 triples += 1;
             }
         }
-        let need_episodes: bool = options.get_include_texts()
-            || options.get_include_symbols()
-            || options.get_include_scalars();
-        if need_episodes {
+        if Self::needs_episodes(options) {
             let hippocampus: &Hippocampus = brain.get_hippocampus();
             for episode in hippocampus.get_episodes().values() {
                 match episode.get_payload() {
                     EpisodePayload::Text(id) if options.get_include_texts() => {
-                        let text: &str = Self::resolve_symbol(lexicon, *id)?;
+                        let text: &str = Self::resolve_symbol(lexicon, id)?;
                         Self::write_text(&mut writer, format, text)?;
                         texts += 1;
                     }
                     EpisodePayload::Symbol(id) if options.get_include_symbols() => {
-                        let symbol: &str = Self::resolve_symbol(lexicon, *id)?;
+                        let symbol: &str = Self::resolve_symbol(lexicon, id)?;
                         Self::write_symbol(&mut writer, format, symbol)?;
                         symbols += 1;
                     }
@@ -95,8 +92,8 @@ impl DataExporter {
                         channel,
                         value_milli,
                     } if options.get_include_scalars() => {
-                        let name: &str = Self::resolve_symbol(lexicon, *channel)?;
-                        Self::write_scalar(&mut writer, format, name, *value_milli)?;
+                        let name: &str = Self::resolve_symbol(lexicon, channel)?;
+                        Self::write_scalar(&mut writer, format, name, value_milli)?;
                         scalars += 1;
                     }
                     _ => {}
@@ -124,12 +121,12 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<ExportReport>` - Per-kind record counts written to disk.
+    /// - `Result<ExportReport, EngramError>` - Per-kind record counts written to disk.
     pub fn export_file<P>(
         brain: &EngramBrain,
         path: P,
         options: ExportOptions,
-    ) -> EngramResult<ExportReport>
+    ) -> Result<ExportReport, EngramError>
     where
         P: AsRef<Path>,
     {
@@ -147,11 +144,46 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<String>` - Serialized TSV or JSONL payload.
-    pub fn export_string(brain: &EngramBrain, options: ExportOptions) -> EngramResult<String> {
-        let mut buf: Vec<u8> = Vec::new();
+    /// - `Result<String, EngramError>` - Serialized TSV or JSONL payload.
+    pub fn export_string(
+        brain: &EngramBrain,
+        options: ExportOptions,
+    ) -> Result<String, EngramError> {
+        let triple_hint: usize = if options.get_include_triples() {
+            brain.get_neocortex().get_facts().len()
+        } else {
+            0
+        };
+        let episode_hint: usize = if Self::needs_episodes(options) {
+            brain.get_hippocampus().get_episodes().len()
+        } else {
+            0
+        };
+        let bytes_per_record: usize = match options.get_format() {
+            DataFormat::Tsv => EST_TSV_RECORD_BYTES,
+            DataFormat::Jsonl => EST_JSONL_RECORD_BYTES,
+        };
+        let capacity: usize = triple_hint
+            .saturating_add(episode_hint)
+            .saturating_mul(bytes_per_record);
+        let mut buf: Vec<u8> = Vec::with_capacity(capacity);
         let _: ExportReport = Self::export_writer(brain, &mut buf, options)?;
         String::from_utf8(buf).ok().ok_or(EngramError::InvalidUtf8)
+    }
+
+    /// Returns whether any hippocampal episode payload kind is enabled in `options`.
+    ///
+    /// # Arguments
+    ///
+    /// - `ExportOptions` - Payload-filtering configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when texts, symbols, or scalars are enabled.
+    fn needs_episodes(options: ExportOptions) -> bool {
+        options.get_include_texts()
+            || options.get_include_symbols()
+            || options.get_include_scalars()
     }
 
     /// Resolves a lexicon identifier into its stored string slice.
@@ -163,8 +195,8 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<&str>` - Resolved string slice or [`EngramError::UnknownSymbol`].
-    fn resolve_symbol(lexicon: &Lexicon, id: u32) -> EngramResult<&str> {
+    /// - `Result<&str, EngramError>` - Resolved string slice or [`EngramError::UnknownSymbol`].
+    fn resolve_symbol(lexicon: &Lexicon, id: u32) -> Result<&str, EngramError> {
         lexicon.resolve(id).ok_or(EngramError::UnknownSymbol(id))
     }
 
@@ -178,12 +210,12 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - Unit result or write error.
+    /// - `Result<(), EngramError>` - Unit result or write error.
     fn write_record<W>(
         writer: &mut W,
         record: &ExchangeRecord,
         format: DataFormat,
-    ) -> EngramResult<()>
+    ) -> Result<(), EngramError>
     where
         W: Write,
     {
@@ -217,14 +249,14 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - Unit result or write error.
+    /// - `Result<(), EngramError>` - Unit result or write error.
     fn write_triple<W>(
         writer: &mut W,
         format: DataFormat,
         subject: &str,
         relation: &str,
         object: &str,
-    ) -> EngramResult<()>
+    ) -> Result<(), EngramError>
     where
         W: Write,
     {
@@ -261,8 +293,8 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - Unit result or write error.
-    fn write_text<W>(writer: &mut W, format: DataFormat, text: &str) -> EngramResult<()>
+    /// - `Result<(), EngramError>` - Unit result or write error.
+    fn write_text<W>(writer: &mut W, format: DataFormat, text: &str) -> Result<(), EngramError>
     where
         W: Write,
     {
@@ -292,13 +324,13 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - Unit result or write error.
+    /// - `Result<(), EngramError>` - Unit result or write error.
     fn write_labelled<W>(
         writer: &mut W,
         format: DataFormat,
         label: &str,
         text: &str,
-    ) -> EngramResult<()>
+    ) -> Result<(), EngramError>
     where
         W: Write,
     {
@@ -331,8 +363,8 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - Unit result or write error.
-    fn write_symbol<W>(writer: &mut W, format: DataFormat, symbol: &str) -> EngramResult<()>
+    /// - `Result<(), EngramError>` - Unit result or write error.
+    fn write_symbol<W>(writer: &mut W, format: DataFormat, symbol: &str) -> Result<(), EngramError>
     where
         W: Write,
     {
@@ -362,13 +394,13 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - Unit result or write error.
+    /// - `Result<(), EngramError>` - Unit result or write error.
     fn write_scalar<W>(
         writer: &mut W,
         format: DataFormat,
         channel: &str,
         value_milli: i64,
-    ) -> EngramResult<()>
+    ) -> Result<(), EngramError>
     where
         W: Write,
     {
@@ -398,8 +430,8 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - Unit result or write error.
-    fn write_tsv_field<W>(writer: &mut W, value: &str) -> EngramResult<()>
+    /// - `Result<(), EngramError>` - Unit result or write error.
+    fn write_tsv_field<W>(writer: &mut W, value: &str) -> Result<(), EngramError>
     where
         W: Write,
     {
@@ -430,8 +462,8 @@ impl DataExporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - Unit result or write error.
-    fn write_json_string<W>(writer: &mut W, value: &str) -> EngramResult<()>
+    /// - `Result<(), EngramError>` - Unit result or write error.
+    fn write_json_string<W>(writer: &mut W, value: &str) -> Result<(), EngramError>
     where
         W: Write,
     {

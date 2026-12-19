@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn facade_end_to_end_lifecycle_sleep_and_persistence() {
     let mut brain: EngramBrain = EngramBrain::compact();
-    let mut rng: SeededRng = SeededRng::from_seed(2026);
+    let mut rng: SeededRng = SeededRng::new(2026);
     let width: u16 = brain.get_config().get_sdr().get_width();
     let block_size: u16 = brain.get_config().get_sdr().get_block_size();
     let proto_a: Sdr = Sdr::random_block_code(width, block_size, &mut rng).unwrap();
@@ -108,16 +108,13 @@ fn facade_import_ground_sleep_export_round_trip() {
     assert_eq!(imp.get_triples(), 15);
     assert_eq!(imp.get_skipped_lines(), 1);
     let strict: GroundedQuery = GroundedQuery::strict();
-    let inferred: GroundedQuery = GroundedQuery::with_policy(GroundPolicy::with_inferred());
+    let inferred: GroundedQuery = GroundedQuery::new(GroundPolicy::inferred());
     assert_eq!(
-        strict
-            .answer(&brain, "dog is_a ?")
-            .try_get_answer()
-            .as_deref(),
+        strict.answer(&brain, "dog is_a ?").get_answer(),
         Some("mammal")
     );
     assert_eq!(
-        strict.answer(&brain, "fox").try_get_answer().as_deref(),
+        strict.answer(&brain, "fox").get_answer(),
         Some("The quick brown fox visited the cedar cabin.")
     );
     assert_eq!(
@@ -127,10 +124,7 @@ fn facade_import_ground_sleep_export_round_trip() {
         Some(AbstainReason::OnlyUnverifiedOrHypothesis)
     );
     assert_eq!(
-        inferred
-            .answer(&brain, "dog has_trait ?")
-            .try_get_answer()
-            .as_deref(),
+        inferred.answer(&brain, "dog has_trait ?").get_answer(),
         Some("warm_blooded")
     );
     assert!(
@@ -168,7 +162,7 @@ fn facade_import_ground_sleep_export_round_trip() {
     assert_eq!(exp_first.get_symbols(), 0);
     assert_eq!(exp_first.get_scalars(), 0);
     assert_eq!(
-        strict.answer(&brain, "fox").try_get_answer().as_deref(),
+        strict.answer(&brain, "fox").get_answer(),
         Some("The quick brown fox visited the cedar cabin.")
     );
     let jsonl_text: String = String::from_utf8(jsonl_first.clone()).unwrap();
@@ -201,7 +195,7 @@ fn facade_import_ground_sleep_export_round_trip() {
 }
 
 #[test]
-fn facade_forget_episode_and_fact_survive_sleep_and_round_trip() -> EngramResult<()> {
+fn facade_forget_episode_and_fact_survive_sleep_and_round_trip() -> Result<(), EngramError> {
     let mut brain: EngramBrain = EngramBrain::default();
     let ephemeral: ObservationReport = brain.observe_text("ephemeral secret note")?;
     let ephemeral_id: u32 = ephemeral
@@ -213,10 +207,7 @@ fn facade_forget_episode_and_fact_survive_sleep_and_round_trip() -> EngramResult
     let _: SleepReport = brain.sleep(SleepConfig::default())?;
     let strict: GroundedQuery = GroundedQuery::strict();
     assert_eq!(
-        strict
-            .answer(&brain, "ephemeral")
-            .try_get_answer()
-            .as_deref(),
+        strict.answer(&brain, "ephemeral").get_answer(),
         Some("ephemeral secret note")
     );
     assert!(brain.forget_episode(ephemeral_id));
@@ -228,17 +219,11 @@ fn facade_forget_episode_and_fact_survive_sleep_and_round_trip() -> EngramResult
         Some(AbstainReason::NoMatchingEvidence)
     );
     assert_eq!(
-        strict
-            .answer(&brain, "retained")
-            .try_get_answer()
-            .as_deref(),
+        strict.answer(&brain, "retained").get_answer(),
         Some("retained public note")
     );
     assert_eq!(
-        strict
-            .answer(&brain, "jupiter has_moon ?")
-            .try_get_answer()
-            .as_deref(),
+        strict.answer(&brain, "jupiter has_moon ?").get_answer(),
         Some("europa")
     );
     assert_eq!(
@@ -257,10 +242,7 @@ fn facade_forget_episode_and_fact_survive_sleep_and_round_trip() -> EngramResult
         Some(AbstainReason::NoMatchingEvidence)
     );
     assert_eq!(
-        strict
-            .answer(&reloaded, "jupiter has_moon ?")
-            .try_get_answer()
-            .as_deref(),
+        strict.answer(&reloaded, "jupiter has_moon ?").get_answer(),
         Some("europa")
     );
     let dumped: String = DataExporter::export_string(&reloaded, ExportOptions::default())?;

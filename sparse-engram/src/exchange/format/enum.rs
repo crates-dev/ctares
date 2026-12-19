@@ -1,5 +1,5 @@
 /// Supported line-oriented wire formats for batch import and export.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DataFormat {
     /// Tab-separated values with strict backslash escaping (default).
     #[default]

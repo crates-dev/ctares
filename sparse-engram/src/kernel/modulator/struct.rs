@@ -1,7 +1,7 @@
 use super::*;
 
 /// Neuromodulatory tone representing novelty (ACh), surprise (NE), and reward prediction error (DA).
-#[derive(Clone, Copy, Data, Debug, Eq, New, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, New, PartialEq)]
 pub struct NeuromodulatorState {
     /// Acetylcholine level in basis points (`0..=10_000`), tracking novelty.
     #[get(type(copy))]

@@ -7,7 +7,7 @@ fn codec_empty_snapshot_is_tiny_and_bit_exact() {
     assert!(bytes.len() <= 256);
     let header: CodecHeader = EngramCodec::read_header(&bytes).unwrap();
     assert_eq!(header.get_version(), ENGRAM_VERSION);
-    assert_eq!(header.get_flags(), ENGRAM_FLAGS);
+    assert_eq!(header.get_flags(), 0_u16);
     assert_eq!(
         header.get_payload_len() as usize,
         bytes.len() - ENGRAM_HEADER_LEN
@@ -32,14 +32,14 @@ fn codec_empty_snapshot_is_tiny_and_bit_exact() {
 fn codec_rich_snapshot_round_trip_motif_pool_and_every_single_bit_flip() {
     let config: BrainConfig = BrainConfig::compact();
     let width: u16 = config.get_sdr().get_width();
-    let mut lexicon: Lexicon = Lexicon::empty();
+    let mut lexicon: Lexicon = Lexicon::new();
     let paris: u32 = lexicon.intern("paris", EncodingMode::Symbol);
     let capital_of: u32 = lexicon.intern("capital_of", EncodingMode::Symbol);
     let france: u32 = lexicon.intern("france", EncodingMode::Symbol);
     let temp: u32 = lexicon.intern("temp", EncodingMode::ScalarChannel);
     let note: u32 = lexicon.intern("sunny day", EncodingMode::Text);
     let city_lbl: u32 = lexicon.intern("city", EncodingMode::Category);
-    let mut rng: SeededRng = SeededRng::from_seed(99);
+    let mut rng: SeededRng = SeededRng::new(99);
     let p0: Sdr = Sdr::random_block_code(width, 32, &mut rng).unwrap();
     let p1: Sdr = Sdr::random_block_code(width, 32, &mut rng).unwrap();
     let p2: Sdr = Sdr::random_block_code(width, 32, &mut rng).unwrap();
@@ -334,7 +334,7 @@ fn codec_motif_pool_deduplicates_and_kg_stays_under_budget_and_rejects_bad_motif
     let distinct_bytes: Vec<u8> = EngramCodec::encode(&distinct).unwrap();
     assert!(pooled_bytes.len() * 2 < distinct_bytes.len());
     let mut kg: BrainSnapshot = BrainSnapshot::default();
-    let mut lex: Lexicon = Lexicon::empty();
+    let mut lex: Lexicon = Lexicon::new();
     let rel: u32 = lex.intern("rel", EncodingMode::Symbol);
     let mut facts: Vec<SemanticFact> = Vec::new();
     for idx in 0..100u32 {
@@ -356,7 +356,7 @@ fn codec_motif_pool_deduplicates_and_kg_stays_under_budget_and_rejects_bad_motif
         .position(|w: &[u8]| w == b"ab")
         .unwrap();
     utf8_bytes[pos] = 0xFF;
-    let new_crc: u32 = Crc32::checksum_pair(&utf8_bytes[..12], &utf8_bytes[16..]);
+    let new_crc: u32 = TestCrc::checksum_pair(&utf8_bytes[..12], &utf8_bytes[16..]);
     utf8_bytes[12..16].copy_from_slice(&new_crc.to_le_bytes());
     assert_eq!(
         EngramCodec::decode(&utf8_bytes),
@@ -376,7 +376,7 @@ fn codec_motif_pool_deduplicates_and_kg_stays_under_budget_and_rejects_bad_motif
     let mut motif_bytes: Vec<u8> = EngramCodec::encode(&one_seg).unwrap();
     let tail_idx: usize = motif_bytes.len() - 8;
     motif_bytes[tail_idx] = 9;
-    let motif_crc: u32 = Crc32::checksum_pair(&motif_bytes[..12], &motif_bytes[16..]);
+    let motif_crc: u32 = TestCrc::checksum_pair(&motif_bytes[..12], &motif_bytes[16..]);
     motif_bytes[12..16].copy_from_slice(&motif_crc.to_le_bytes());
     assert_eq!(
         EngramCodec::decode(&motif_bytes),
@@ -385,12 +385,12 @@ fn codec_motif_pool_deduplicates_and_kg_stays_under_budget_and_rejects_bad_motif
 }
 
 fn frame_test_payload(payload: &[u8]) -> Vec<u8> {
-    let mut out: CodecWriter = CodecWriter::with_capacity(ENGRAM_HEADER_LEN + payload.len());
+    let mut out: TestWriter = TestWriter::with_capacity(ENGRAM_HEADER_LEN + payload.len());
     out.write_bytes(&ENGRAM_MAGIC);
     out.write_u16_le(ENGRAM_VERSION);
-    out.write_u16_le(ENGRAM_FLAGS);
+    out.write_u16_le(0_u16);
     out.write_u32_le(payload.len() as u32);
-    let crc: u32 = Crc32::checksum_pair(&out.get_buffer()[..12], payload);
+    let crc: u32 = TestCrc::checksum_pair(&out.get_buffer()[..12], payload);
     out.write_u32_le(crc);
     out.write_bytes(payload);
     out.into_bytes()
@@ -422,7 +422,7 @@ fn codec_rejects_oversized_section_counts_and_accepts_minimal_records() {
         (ctx_off, vec![0; 11], 3, 17),
     ];
     for (offset, prefix, count, trailing_zeros) in truncated_cases {
-        let mut w: CodecWriter = CodecWriter::empty();
+        let mut w: TestWriter = TestWriter::empty();
         w.write_bytes(&base_payload[..offset]);
         w.write_bytes(&prefix);
         w.write_usize_varint(count);
@@ -484,7 +484,7 @@ fn codec_rejects_motif_amplification_bomb_cortex_caps_and_reward_baseline() {
         + tight_bd.get_lexicon_bytes()
         + tight_bd.get_hippocampus_bytes()
         + tight_bd.get_neocortex_bytes()) as usize;
-    let mut huge_motif: CodecWriter = CodecWriter::empty();
+    let mut huge_motif: TestWriter = TestWriter::empty();
     huge_motif.write_bytes(&tight_payload[..tight_ctx_off]);
     huge_motif.write_u32_varint(1);
     huge_motif.write_u64_varint(0);
@@ -517,7 +517,7 @@ fn codec_rejects_motif_amplification_bomb_cortex_caps_and_reward_baseline() {
         + bomb_bd.get_lexicon_bytes()
         + bomb_bd.get_hippocampus_bytes()
         + bomb_bd.get_neocortex_bytes()) as usize;
-    let mut bomb: CodecWriter = CodecWriter::empty();
+    let mut bomb: TestWriter = TestWriter::empty();
     bomb.write_bytes(&bomb_payload[..bomb_ctx_off]);
     bomb.write_u32_varint(65);
     bomb.write_u64_varint(0);
@@ -566,7 +566,7 @@ fn codec_rejects_motif_amplification_bomb_cortex_caps_and_reward_baseline() {
         + cap_bd.get_lexicon_bytes()
         + cap_bd.get_hippocampus_bytes()
         + cap_bd.get_neocortex_bytes()) as usize;
-    let mut sum_over: CodecWriter = CodecWriter::empty();
+    let mut sum_over: TestWriter = TestWriter::empty();
     sum_over.write_bytes(&cap_payload[..cap_ctx_off]);
     sum_over.write_u32_varint(5);
     sum_over.write_u64_varint(0);
@@ -596,7 +596,7 @@ fn codec_rejects_motif_amplification_bomb_cortex_caps_and_reward_baseline() {
         EngramCodec::decode(&frame_test_payload(sum_over.get_buffer())),
         Err(EngramError::CorruptData(_))
     ));
-    let mut cell_over: CodecWriter = CodecWriter::empty();
+    let mut cell_over: TestWriter = TestWriter::empty();
     cell_over.write_bytes(&cap_payload[..cap_ctx_off]);
     cell_over.write_u32_varint(3);
     cell_over.write_u64_varint(0);
@@ -617,7 +617,7 @@ fn codec_rejects_motif_amplification_bomb_cortex_caps_and_reward_baseline() {
         EngramCodec::decode(&frame_test_payload(cell_over.get_buffer())),
         Err(EngramError::CorruptData(_))
     ));
-    let mut apical_oob: CodecWriter = CodecWriter::empty();
+    let mut apical_oob: TestWriter = TestWriter::empty();
     apical_oob.write_bytes(&cap_payload[..cap_ctx_off]);
     apical_oob.write_u32_varint(1);
     apical_oob.write_u64_varint(0);
@@ -648,7 +648,7 @@ fn codec_rejects_motif_amplification_bomb_cortex_caps_and_reward_baseline() {
         + one_bd.get_lexicon_bytes()
         + one_bd.get_hippocampus_bytes()
         + one_bd.get_neocortex_bytes()) as usize;
-    let mut too_many_motifs: CodecWriter = CodecWriter::empty();
+    let mut too_many_motifs: TestWriter = TestWriter::empty();
     too_many_motifs.write_bytes(&one_payload[..one_ctx_off]);
     too_many_motifs.write_u32_varint(0);
     too_many_motifs.write_u64_varint(0);
@@ -684,7 +684,7 @@ fn codec_rejects_motif_amplification_bomb_cortex_caps_and_reward_baseline() {
             encoded_prefix_with_config(BrainConfig::default());
         let cfg_len: usize = base_b.get_config_bytes() as usize;
         let state_end: usize = cfg_len + (base_b.get_state_bytes() as usize);
-        let mut w: CodecWriter = CodecWriter::empty();
+        let mut w: TestWriter = TestWriter::empty();
         w.write_bytes(&base_p[..cfg_len]);
         w.write_u64_varint(0);
         w.write_u64_le(0x454E_4752_414D_0001);
@@ -727,7 +727,7 @@ fn codec_rejects_dangling_concept_label_and_unreferenced_motifs() {
         + base_b.get_lexicon_bytes()
         + base_b.get_hippocampus_bytes()) as usize;
     let ctx_off: usize = neo_off + (base_b.get_neocortex_bytes() as usize);
-    let mut bad_lbl_w: CodecWriter = CodecWriter::empty();
+    let mut bad_lbl_w: TestWriter = TestWriter::empty();
     bad_lbl_w.write_bytes(&base_p[..neo_off]);
     bad_lbl_w.write_u32_varint(1);
     bad_lbl_w.write_usize_varint(1);
@@ -747,7 +747,7 @@ fn codec_rejects_dangling_concept_label_and_unreferenced_motifs() {
         EngramCodec::decode(&frame_test_payload(bad_lbl_w.get_buffer())),
         Err(EngramError::UnknownSymbol(999))
     );
-    let mut unused_one: CodecWriter = CodecWriter::empty();
+    let mut unused_one: TestWriter = TestWriter::empty();
     unused_one.write_bytes(&base_p[..ctx_off]);
     unused_one.write_bytes(&[0_u8; 10]);
     unused_one.write_usize_varint(1);
@@ -759,7 +759,7 @@ fn codec_rejects_dangling_concept_label_and_unreferenced_motifs() {
         EngramCodec::decode(&unused_framed),
         Err(EngramError::CorruptData(_))
     ));
-    let mut unused_second: CodecWriter = CodecWriter::empty();
+    let mut unused_second: TestWriter = TestWriter::empty();
     unused_second.write_bytes(&base_p[..ctx_off]);
     unused_second.write_u32_varint(1);
     unused_second.write_u64_varint(0);
@@ -779,7 +779,7 @@ fn codec_rejects_dangling_concept_label_and_unreferenced_motifs() {
         EngramCodec::decode(&frame_test_payload(unused_second.get_buffer())),
         Err(EngramError::CorruptData(_))
     ));
-    let mut used_both: CodecWriter = CodecWriter::empty();
+    let mut used_both: TestWriter = TestWriter::empty();
     used_both.write_bytes(&base_p[..ctx_off]);
     used_both.write_u32_varint(2);
     used_both.write_u64_varint(0);
@@ -823,7 +823,7 @@ fn codec_rejects_bad_modulator_oversized_payload_and_roundtrips_multiple_rules()
             Err(EngramError::CorruptData(ref msg)) if msg.contains("neuromodulator")
         ));
     }
-    let mut lexicon: Lexicon = Lexicon::empty();
+    let mut lexicon: Lexicon = Lexicon::new();
     let r0: u32 = lexicon.intern("r0", EncodingMode::Symbol);
     let r1: u32 = lexicon.intern("r1", EncodingMode::Symbol);
     let r2: u32 = lexicon.intern("r2", EncodingMode::Symbol);
@@ -838,7 +838,7 @@ fn codec_rejects_bad_modulator_oversized_payload_and_roundtrips_multiple_rules()
     let encoded: Vec<u8> = EngramCodec::encode(&multi_snap).unwrap();
     let decoded: BrainSnapshot = EngramCodec::decode(&encoded).unwrap();
     assert_eq!(decoded, multi_snap);
-    let mut huge_lex: Lexicon = Lexicon::empty();
+    let mut huge_lex: Lexicon = Lexicon::new();
     let _: u32 = huge_lex.intern(&"a".repeat(MAX_PAYLOAD_LEN + 1), EncodingMode::Text);
     let mut huge_snap: BrainSnapshot = BrainSnapshot::default();
     huge_snap.set_lexicon(huge_lex);
@@ -848,7 +848,7 @@ fn codec_rejects_bad_modulator_oversized_payload_and_roundtrips_multiple_rules()
     ));
 }
 
-fn write_test_episode(w: &mut CodecWriter, delta: u32, flags: u8, reward: i64) {
+fn write_test_episode(w: &mut TestWriter, delta: u32, flags: u8, reward: i64) {
     w.write_u32_varint(delta);
     w.write_u64_varint(0);
     w.write_u8(flags);
@@ -859,7 +859,7 @@ fn write_test_episode(w: &mut CodecWriter, delta: u32, flags: u8, reward: i64) {
     w.write_u8(0);
 }
 
-fn write_test_concept(w: &mut CodecWriter, delta: u32, flags: u8) {
+fn write_test_concept(w: &mut TestWriter, delta: u32, flags: u8) {
     w.write_u32_varint(delta);
     w.write_u8(0);
     w.write_u8(flags);
@@ -870,7 +870,7 @@ fn write_test_concept(w: &mut CodecWriter, delta: u32, flags: u8) {
 }
 
 fn write_test_segment(
-    w: &mut CodecWriter,
+    w: &mut TestWriter,
     id: u32,
     cell_delta: u16,
     motif_id: u32,
@@ -903,7 +903,7 @@ fn codec_rejects_malformed_hippocampus_neocortex_and_cortex_streams() {
     ];
     let hip_needles: [&str; 4] = ["must increase", "overflow", "reward_sum_bps", "payload tag"];
     for (needle, eps) in hip_needles.into_iter().zip(hip_cases) {
-        let mut w: CodecWriter = CodecWriter::empty();
+        let mut w: TestWriter = TestWriter::empty();
         w.write_bytes(&base_p[..hip_off]);
         w.write_u32_varint(10);
         w.write_usize_varint(eps.len());
@@ -923,7 +923,7 @@ fn codec_rejects_malformed_hippocampus_neocortex_and_cortex_streams() {
         ("flags", &[(0, 0x04)]),
     ];
     for (needle, cons) in con_cases {
-        let mut w: CodecWriter = CodecWriter::empty();
+        let mut w: TestWriter = TestWriter::empty();
         w.write_bytes(&base_p[..neo_off]);
         w.write_u32_varint(10);
         w.write_usize_varint(cons.len());
@@ -940,7 +940,7 @@ fn codec_rejects_malformed_hippocampus_neocortex_and_cortex_streams() {
         [&[(u32::MAX, 0, 0), (1, 0, 0)], &[(0, 1, 2), (0, 1, 2)]];
     let fact_needles: [&str; 2] = ["overflow", "must increase"];
     for (needle, facts) in fact_needles.into_iter().zip(fact_cases) {
-        let mut w: CodecWriter = CodecWriter::empty();
+        let mut w: TestWriter = TestWriter::empty();
         w.write_bytes(&base_p[..neo_off]);
         w.write_u32_varint(0);
         w.write_usize_varint(0);
@@ -963,7 +963,7 @@ fn codec_rejects_malformed_hippocampus_neocortex_and_cortex_streams() {
         [&[(u32::MAX, 0, 0), (1, 0, 0)], &[(0, 1, 2), (0, 1, 2)]];
     let rule_needles: [&str; 2] = ["overflow", "must increase"];
     for (needle, rules) in rule_needles.into_iter().zip(rule_cases) {
-        let mut w: CodecWriter = CodecWriter::empty();
+        let mut w: TestWriter = TestWriter::empty();
         w.write_bytes(&base_p[..neo_off]);
         w.write_u32_varint(0);
         w.write_usize_varint(0);
@@ -982,7 +982,7 @@ fn codec_rejects_malformed_hippocampus_neocortex_and_cortex_streams() {
             Err(EngramError::CorruptData(ref msg)) if msg.contains(needle)
         ));
     }
-    let mut empty_motif: CodecWriter = CodecWriter::empty();
+    let mut empty_motif: TestWriter = TestWriter::empty();
     empty_motif.write_bytes(&base_p[..ctx_off]);
     empty_motif.write_u32_varint(10);
     empty_motif.write_u64_varint(0);
@@ -994,7 +994,7 @@ fn codec_rejects_malformed_hippocampus_neocortex_and_cortex_streams() {
         EngramCodec::decode(&frame_test_payload(empty_motif.get_buffer())),
         Err(EngramError::CorruptData(ref msg)) if msg.contains("no synapses")
     ));
-    let mut dup_motif: CodecWriter = CodecWriter::empty();
+    let mut dup_motif: TestWriter = TestWriter::empty();
     dup_motif.write_bytes(&base_p[..ctx_off]);
     dup_motif.write_u32_varint(10);
     dup_motif.write_u64_varint(0);
@@ -1007,7 +1007,7 @@ fn codec_rejects_malformed_hippocampus_neocortex_and_cortex_streams() {
         EngramCodec::decode(&frame_test_payload(dup_motif.get_buffer())),
         Err(EngramError::CorruptData(ref msg)) if msg.contains("must increase")
     ));
-    let mut cell_oor: CodecWriter = CodecWriter::empty();
+    let mut cell_oor: TestWriter = TestWriter::empty();
     cell_oor.write_bytes(&base_p[..ctx_off]);
     cell_oor.write_u32_varint(10);
     cell_oor.write_u64_varint(0);
@@ -1046,7 +1046,7 @@ fn codec_rejects_malformed_hippocampus_neocortex_and_cortex_streams() {
     {
         let needle: &str = seg_needles[idx];
         let motif: &[u16] = seg_motifs[idx];
-        let mut w: CodecWriter = CodecWriter::empty();
+        let mut w: TestWriter = TestWriter::empty();
         w.write_bytes(&base_p[..ctx_off]);
         w.write_u32_varint(10);
         w.write_u64_varint(0);
@@ -1063,4 +1063,303 @@ fn codec_rejects_malformed_hippocampus_neocortex_and_cortex_streams() {
             Err(EngramError::CorruptData(ref msg)) if msg.contains(needle)
         ));
     }
+}
+
+#[test]
+fn codec_motif_pool_orders_shared_prefixes_and_compartments_canonically() {
+    let mut cfg: BrainConfig = BrainConfig::default();
+    cfg.set_sdr(SdrConfig::new(64, 8, 8));
+    let mut snapshot: BrainSnapshot = BrainSnapshot::default();
+    snapshot.set_config(cfg);
+    let distal: Vec<DendriticSegment> = vec![
+        DendriticSegment::new(
+            1,
+            0,
+            SegmentKind::Distal,
+            1,
+            vec![
+                Synapse::new(1, 140),
+                Synapse::new(2, 140),
+                Synapse::new(3, 140),
+            ],
+        ),
+        DendriticSegment::new(
+            2,
+            1,
+            SegmentKind::Distal,
+            -2,
+            vec![Synapse::new(1, 140), Synapse::new(2, 140)],
+        ),
+        DendriticSegment::new(
+            3,
+            2,
+            SegmentKind::Distal,
+            0,
+            vec![Synapse::new(1, 140), Synapse::new(3, 140)],
+        ),
+        DendriticSegment::new(
+            4,
+            3,
+            SegmentKind::Distal,
+            3,
+            vec![Synapse::new(0, 140), Synapse::new(5, 140)],
+        ),
+        DendriticSegment::new(
+            5,
+            4,
+            SegmentKind::Distal,
+            -1,
+            vec![Synapse::new(1, 100), Synapse::new(2, 200)],
+        ),
+    ];
+    let apical: Vec<DendriticSegment> = vec![
+        DendriticSegment::new(
+            6,
+            0,
+            SegmentKind::Apical,
+            0,
+            vec![Synapse::new(1, 150), Synapse::new(2, 150)],
+        ),
+        DendriticSegment::new(
+            7,
+            5,
+            SegmentKind::Apical,
+            2,
+            vec![Synapse::new(0, 120), Synapse::new(5, 180)],
+        ),
+    ];
+    snapshot
+        .get_mut_cortex()
+        .set_next_segment_id(8)
+        .set_distal_segments(distal)
+        .set_apical_segments(apical);
+    let encoded: Vec<u8> = EngramCodec::encode(&snapshot).unwrap();
+    let breakdown: CodecBreakdown = EngramCodec::inspect(&encoded).unwrap();
+    assert_eq!(breakdown.get_total_bytes() as usize, encoded.len());
+    let decoded: BrainSnapshot = EngramCodec::decode(&encoded).unwrap();
+    assert_eq!(decoded, snapshot);
+    assert_eq!(EngramCodec::encode(&decoded).unwrap(), encoded);
+    let cortex_offset: usize = (breakdown.get_header_bytes()
+        + breakdown.get_config_bytes()
+        + breakdown.get_state_bytes()
+        + breakdown.get_lexicon_bytes()
+        + breakdown.get_hippocampus_bytes()
+        + breakdown.get_neocortex_bytes()) as usize;
+    let mut reader: TestReader<'_> = TestReader::from_slice(&encoded[cortex_offset..]);
+    assert_eq!(reader.read_u32_varint(), Ok(8));
+    assert_eq!(reader.read_u64_varint(), Ok(0));
+    assert_eq!(reader.read_u64_le(), Ok(0));
+    assert_eq!(reader.read_usize_varint(16), Ok(4));
+    assert_eq!(reader.read_delta_u16(16, 1_024), Ok(vec![0, 5]));
+    assert_eq!(reader.read_delta_u16(16, 1_024), Ok(vec![1, 2]));
+    assert_eq!(reader.read_delta_u16(16, 1_024), Ok(vec![1, 2, 3]));
+    assert_eq!(reader.read_delta_u16(16, 1_024), Ok(vec![1, 3]));
+}
+
+#[test]
+fn codec_brain_roundtrip_and_inspect_match_after_sleep() {
+    let mut cfg: BrainConfig = BrainConfig::default();
+    cfg.set_sdr(SdrConfig::new(64, 8, 8));
+    cfg.get_mut_cortex()
+        .set_cells_per_column(2)
+        .set_activation_threshold(2)
+        .set_min_threshold(1)
+        .set_initial_permanence(125)
+        .set_connected_threshold(128)
+        .set_permanence_increment(20)
+        .set_permanence_decrement(20)
+        .set_predicted_decrement(20)
+        .set_prune_threshold(120);
+    let mut brain: EngramBrain = EngramBrain::with_config(cfg).unwrap();
+    for _ in 0..3 {
+        let _: ObservationReport = brain.observe_symbol("alpha").unwrap();
+        let _: ObservationReport = brain.observe_symbol("beta").unwrap();
+        brain.reset_sequence();
+    }
+    for _ in 0..2 {
+        let _: ObservationReport = brain.observe_symbol("alpha").unwrap();
+        let _: ObservationReport = brain.observe_symbol("gamma").unwrap();
+        brain.reset_sequence();
+    }
+    let _: ObservationReport = brain.observe_text("deterministic codec note").unwrap();
+    let _: ObservationReport = brain.observe_triple("alpha", "links", "beta").unwrap();
+    let _: SleepReport = brain.sleep(SleepConfig::default()).unwrap();
+    let bytes: Vec<u8> = brain.to_bytes().unwrap();
+    let breakdown: CodecBreakdown = EngramCodec::inspect(&bytes).unwrap();
+    let stats: BrainStats = brain.inspect().unwrap();
+    assert_eq!(*stats.get_codec(), breakdown);
+    assert_eq!(breakdown.get_total_bytes() as usize, bytes.len());
+    let restored: EngramBrain = EngramBrain::from_bytes(&bytes).unwrap();
+    assert_eq!(restored.to_bytes().unwrap(), bytes);
+    assert_eq!(restored.get_config(), brain.get_config());
+    assert_eq!(restored.get_lexicon(), brain.get_lexicon());
+    assert_eq!(restored.get_modulator(), brain.get_modulator());
+    assert_eq!(
+        restored.get_cortex().to_state(),
+        brain.get_cortex().to_state()
+    );
+    assert_eq!(
+        restored.get_hippocampus().to_state(),
+        brain.get_hippocampus().to_state()
+    );
+    assert_eq!(
+        restored.get_neocortex().to_state(),
+        brain.get_neocortex().to_state()
+    );
+    let decoded_snap: BrainSnapshot = EngramCodec::decode(&bytes).unwrap();
+    assert_eq!(EngramCodec::encode(&decoded_snap).unwrap(), bytes);
+}
+
+#[test]
+fn codec_public_constants_crc32_and_malformed_varint_and_tag_errors() {
+    assert_eq!(ENGRAM_MAGIC, *b"ENGR");
+    assert_eq!(ENGRAM_VERSION, 1);
+    assert_eq!(ENGRAM_HEADER_LEN, 16);
+    assert_eq!(MAX_PAYLOAD_LEN, 64 * 1024 * 1024);
+    assert_eq!(TestCrc::checksum_pair(b"1234", b"56789"), 0xCBF4_3926);
+    let empty: Vec<u8> = EngramCodec::encode(&BrainSnapshot::default()).unwrap();
+    let header: CodecHeader = EngramCodec::read_header(&empty).unwrap();
+    assert_eq!(
+        header.get_crc32(),
+        TestCrc::checksum_pair(&empty[..12], &empty[16..])
+    );
+    let (base_p, base_b): (Vec<u8>, CodecBreakdown) =
+        encoded_prefix_with_config(BrainConfig::default());
+    let mut bad_u16_ov: Vec<u8> = base_p[..8].to_vec();
+    bad_u16_ov.extend_from_slice(&[0xFF, 0xFF, 0x04]);
+    assert!(matches!(
+        EngramCodec::decode(&frame_test_payload(&bad_u16_ov)),
+        Err(EngramError::CorruptData(_))
+    ));
+    let mut overlong: Vec<u8> = base_p[..8].to_vec();
+    overlong.extend_from_slice(&[0x80, 0x00]);
+    assert!(matches!(
+        EngramCodec::decode(&frame_test_payload(&overlong)),
+        Err(EngramError::CorruptData(_))
+    ));
+    let mut u64_ov_val: Vec<u8> = base_p[..8].to_vec();
+    u64_ov_val.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02]);
+    assert!(matches!(
+        EngramCodec::decode(&frame_test_payload(&u64_ov_val)),
+        Err(EngramError::CorruptData(_))
+    ));
+    let mut u64_ov_cont: Vec<u8> = base_p[..8].to_vec();
+    u64_ov_cont.extend_from_slice(&[0xFF; 10]);
+    assert!(matches!(
+        EngramCodec::decode(&frame_test_payload(&u64_ov_cont)),
+        Err(EngramError::CorruptData(_))
+    ));
+    let mut trunc_varint: Vec<u8> = base_p[..8].to_vec();
+    trunc_varint.extend_from_slice(&[0x80, 0x80]);
+    assert_eq!(
+        EngramCodec::decode(&frame_test_payload(&trunc_varint)),
+        Err(EngramError::UnexpectedEof)
+    );
+    let mut bad_bool: Vec<u8> = base_p[..16].to_vec();
+    let cfg_len: usize = base_b.get_config_bytes() as usize;
+    bad_bool.clear();
+    let mut w_bool: TestWriter = TestWriter::empty();
+    w_bool.write_bytes(&base_p[..cfg_len]);
+    let bad_bool_idx: usize = w_bool.get_buffer().len();
+    w_bool.write_u64_varint(0);
+    w_bool.write_u64_le(0);
+    w_bool.write_i16_zigzag(0);
+    w_bool.write_u16_varint(0);
+    w_bool.write_u16_varint(0);
+    w_bool.write_i16_zigzag(0);
+    w_bool.write_u8(2);
+    assert!(bad_bool_idx > 0);
+    assert!(matches!(
+        EngramCodec::decode(&frame_test_payload(w_bool.get_buffer())),
+        Err(EngramError::CorruptData(_))
+    ));
+    let lex_off: usize = (base_b.get_config_bytes() + base_b.get_state_bytes()) as usize;
+    let mut bad_mode: TestWriter = TestWriter::empty();
+    bad_mode.write_bytes(&base_p[..lex_off]);
+    bad_mode.write_usize_varint(1);
+    bad_mode.write_u8(4);
+    bad_mode.write_u8(0);
+    assert!(matches!(
+        EngramCodec::decode(&frame_test_payload(bad_mode.get_buffer())),
+        Err(EngramError::CorruptData(_))
+    ));
+    let neo_off: usize =
+        lex_off + (base_b.get_lexicon_bytes() as usize) + (base_b.get_hippocampus_bytes() as usize);
+    let mut bad_status: TestWriter = TestWriter::empty();
+    bad_status.write_bytes(&base_p[..neo_off]);
+    bad_status.write_u32_varint(0);
+    bad_status.write_usize_varint(0);
+    bad_status.write_usize_varint(1);
+    bad_status.write_u32_varint(0);
+    bad_status.write_u32_varint(0);
+    bad_status.write_u32_varint(0);
+    bad_status.write_u16_varint(5_000);
+    bad_status.write_u32_varint(1);
+    bad_status.write_u8(3);
+    bad_status.write_bytes(&[0_u8; 8]);
+    assert!(matches!(
+        EngramCodec::decode(&frame_test_payload(bad_status.get_buffer())),
+        Err(EngramError::CorruptData(_))
+    ));
+    let mut bad_u32_ov: TestWriter = TestWriter::empty();
+    bad_u32_ov.write_bytes(&base_p[..neo_off]);
+    bad_u32_ov.write_u64_varint(u64::from(u32::MAX) + 1);
+    assert!(matches!(
+        EngramCodec::decode(&frame_test_payload(bad_u32_ov.get_buffer())),
+        Err(EngramError::CorruptData(_))
+    ));
+    let hip_off: usize = lex_off + (base_b.get_lexicon_bytes() as usize);
+    let delta_cases: [&[u8]; 4] = [
+        &[2, 5, 0],
+        &[100, 0, 0],
+        &[2, 1, 0xFF, 0xFF, 0x03],
+        &[1, 0x80, 0x10],
+    ];
+    for payload_bits in delta_cases {
+        let mut w_ep: TestWriter = TestWriter::empty();
+        w_ep.write_bytes(&base_p[..hip_off]);
+        w_ep.write_u32_varint(1);
+        w_ep.write_usize_varint(1);
+        w_ep.write_u32_varint(0);
+        w_ep.write_u64_varint(1);
+        w_ep.write_u8(0);
+        w_ep.write_u16_varint(5_000);
+        w_ep.write_i64_zigzag(0);
+        w_ep.write_u32_varint(0);
+        w_ep.write_u32_varint(0);
+        w_ep.write_bytes(payload_bits);
+        w_ep.write_bytes(&[0_u8; 16]);
+        assert!(EngramCodec::decode(&frame_test_payload(w_ep.get_buffer())).is_err());
+    }
+    let mut padded_payload: Vec<u8> = base_p.clone();
+    padded_payload.push(0);
+    assert_eq!(
+        EngramCodec::decode(&frame_test_payload(&padded_payload)),
+        Err(EngramError::TrailingBytes(1))
+    );
+    let mut huge_len_w: TestWriter = TestWriter::empty();
+    huge_len_w.write_bytes(&base_p[..lex_off]);
+    huge_len_w.write_usize_varint(MAX_PAYLOAD_LEN + 1);
+    assert!(matches!(
+        EngramCodec::decode(&frame_test_payload(huge_len_w.get_buffer())),
+        Err(EngramError::CorruptData(_))
+    ));
+    let mut huge_i64_snap: BrainSnapshot = BrainSnapshot::default();
+    huge_i64_snap.set_step_count(u64::MAX);
+    huge_i64_snap.set_rng_state(0x0102_0304_0506_0708);
+    huge_i64_snap.set_reward_baseline_bps(-10_000);
+    let mut lex: Lexicon = Lexicon::new();
+    let ch: u32 = lex.intern("temp", EncodingMode::ScalarChannel);
+    let mut ep: Episode = Episode::default();
+    ep.set_id(0)
+        .set_timestamp(1)
+        .set_pattern(Sdr::empty(huge_i64_snap.get_config().get_sdr().get_width()))
+        .set_payload(EpisodePayload::Scalar {
+            channel: ch,
+            value_milli: i64::MIN,
+        });
+    huge_i64_snap.set_lexicon(lex);
+    huge_i64_snap.set_hippocampus(HippocampusState::new(1, vec![ep]));
+    let big_bytes: Vec<u8> = EngramCodec::encode(&huge_i64_snap).unwrap();
+    assert_eq!(EngramCodec::decode(&big_bytes).unwrap(), huge_i64_snap);
 }

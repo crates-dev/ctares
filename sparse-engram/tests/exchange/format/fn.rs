@@ -45,4 +45,22 @@ fn data_format_default_and_conversions() {
         DataFormat::from_path("batch.txt"),
         Err(EngramError::InvalidConfig(_))
     ));
+    const TSV_NAME: &str = DataFormat::Tsv.as_str();
+    const JSONL_NAME: &str = DataFormat::Jsonl.as_str();
+    assert_eq!(TSV_NAME, "tsv");
+    assert_eq!(JSONL_NAME, "jsonl");
+    assert_eq!(format!("{}", DataFormat::Tsv), "tsv");
+    assert_eq!(format!("{}", DataFormat::Jsonl), "jsonl");
+    assert!(DataFormat::Tsv < DataFormat::Jsonl);
+    let formats: BTreeSet<DataFormat> = BTreeSet::from([DataFormat::Jsonl, DataFormat::Tsv]);
+    assert_eq!(
+        formats.into_iter().collect::<Vec<DataFormat>>(),
+        vec![DataFormat::Tsv, DataFormat::Jsonl]
+    );
+    assert_eq!("tsv".parse::<DataFormat>(), Ok(DataFormat::Tsv));
+    assert_eq!("JSONL".parse::<DataFormat>(), Ok(DataFormat::Jsonl));
+    assert!(matches!(
+        "csv".parse::<DataFormat>(),
+        Err(EngramError::InvalidConfig(_))
+    ));
 }

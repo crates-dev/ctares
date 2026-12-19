@@ -9,7 +9,7 @@ impl EpisodePayload {
     /// - `u8` - Variant tag (`0` raw, `1` symbol, `2` text, `3` triple, `4` scalar, `5` labelled).
     #[inline(always)]
     #[must_use]
-    pub fn to_tag(&self) -> u8 {
+    pub(crate) const fn to_tag(self) -> u8 {
         match self {
             Self::Raw => TAG_RAW,
             Self::Symbol(_) => PAYLOAD_TAG_SYMBOL,

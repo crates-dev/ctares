@@ -1,5 +1,5 @@
 /// Explicit reason explaining why [`GroundedQuery`](crate::GroundedQuery) abstained.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum AbstainReason {
     /// The query or required claim field was empty or contained only whitespace.
     EmptyQuery,
@@ -23,6 +23,8 @@ pub enum AbstainReason {
     OnlyUnverifiedOrHypothesis,
     /// Eligible candidates existed, but none shared a required normalized query token.
     NoTokenOverlap,
+    /// Eligible candidates matched query terms, but all carried opposite negation polarity.
+    NegationMismatch,
     /// The supplied [`GroundPolicy`](crate::GroundPolicy) failed invariant validation.
     InvalidPolicy,
 }

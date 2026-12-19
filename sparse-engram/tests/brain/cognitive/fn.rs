@@ -137,7 +137,7 @@ fn brain_supports_relational_qa_multihop_analogy_and_ask() {
 #[test]
 fn brain_supports_apical_context_and_one_shot_classification() {
     let mut brain: EngramBrain = EngramBrain::default();
-    let mut rng: SeededRng = SeededRng::from_seed(91);
+    let mut rng: SeededRng = SeededRng::new(91);
     let mut protos: Vec<Sdr> = Vec::new();
     for idx in 0..10_usize {
         let proto: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
@@ -330,7 +330,10 @@ fn brain_analogy_covers_limits_exclusions_missing_bundle_and_vector_algebra() {
     let _: ObservationReport = brain.observe_triple("c", "rel", "b").unwrap();
     let _: ObservationReport = brain.observe_triple("c", "rel", "d").unwrap();
     let _: ObservationReport = brain.observe_triple("c", "rel", "e").unwrap();
-    let _: ObservationReport = brain.observe_triple("a", "empty_rel", "").unwrap();
+    assert_eq!(
+        brain.observe_triple("a", "empty_rel", "").unwrap(),
+        ObservationReport::default()
+    );
     let _: ObservationReport = brain.observe_scalar("d", 500).unwrap();
     let _: ObservationReport = brain.observe_text("e note").unwrap();
     for idx in 0..32_usize {
@@ -344,13 +347,64 @@ fn brain_analogy_covers_limits_exclusions_missing_bundle_and_vector_algebra() {
     let many: Vec<AnalogyResult> = brain.analogy("a", "b", "c", 10);
     assert!(many.iter().all(|r: &AnalogyResult| r.get_answer() != "b"));
     assert!(many.len() >= 2);
-    let _: Vec<AnalogyResult> = brain.analogy("a", "", "c", 3);
-    let vec_hits: Vec<AnalogyResult> = brain.analogy("sym_0", "sym_1", "sym_2", 10);
+    let mut snap: BrainSnapshot = EngramCodec::decode(&brain.to_bytes().unwrap()).unwrap();
+    let mut lex_entries: Vec<LexiconEntry> = snap.get_lexicon().get_entries().clone();
+    let a_id: u32 = snap
+        .get_lexicon()
+        .lookup_with_mode("a", EncodingMode::Symbol)
+        .unwrap();
+    let hyp_rel_id: u32 = lex_entries.len() as u32;
+    lex_entries.push(LexiconEntry::new(
+        hyp_rel_id,
+        "hyp_rel".to_string(),
+        EncodingMode::Symbol,
+    ));
+    let hyp_obj_id: u32 = lex_entries.len() as u32;
+    lex_entries.push(LexiconEntry::new(
+        hyp_obj_id,
+        "hyp_obj".to_string(),
+        EncodingMode::Symbol,
+    ));
+    snap.set_lexicon(Lexicon::from_entries(lex_entries).unwrap());
+    let mut facts: Vec<SemanticFact> = snap.get_neocortex().get_facts().clone();
+    facts.push(SemanticFact::new(
+        a_id,
+        hyp_rel_id,
+        hyp_obj_id,
+        5_000,
+        1,
+        FactStatus::Hypothesis,
+    ));
+    snap.get_mut_neocortex().set_facts(facts);
+    let mut restored: EngramBrain =
+        EngramBrain::from_bytes(&EngramCodec::encode(&snap).unwrap()).unwrap();
+    let _: Vec<AnalogyResult> = restored.analogy("a", "hyp_obj", "c", 3);
+    let a_sdr: Sdr = restored.get_encoder().encode_symbol("sym_0");
+    let b_sdr: Sdr = restored.get_encoder().encode_symbol("sym_1");
+    let c_sdr: Sdr = restored.get_encoder().encode_symbol("sym_2");
+    let target: Sdr = c_sdr.bind(&b_sdr.unbind(&a_sdr, 8), 8);
+    let mut planted: String = String::new();
+    for idx in 0..4_096_usize {
+        let cand: String = format!("vec_hit_{idx}");
+        if restored
+            .get_encoder()
+            .encode_symbol(&cand)
+            .similarity_bps(&target)
+            >= 5_000
+        {
+            planted = cand;
+            break;
+        }
+    }
+    assert!(!planted.is_empty());
+    let _: ObservationReport = restored.observe_symbol(&planted).unwrap();
+    let vec_hits: Vec<AnalogyResult> = restored.analogy("sym_0", "sym_1", "sym_2", 10);
     assert!(
         vec_hits
             .iter()
-            .any(|r: &AnalogyResult| r.get_via_vector_algebra())
+            .any(|r: &AnalogyResult| r.get_via_vector_algebra() && r.get_answer() == &planted)
     );
+    let _: Vec<AnalogyResult> = restored.analogy("a", "b", "c", 10);
 }
 
 #[test]
@@ -434,4 +488,266 @@ fn brain_classify_and_ask_cover_guards_and_dangling_snapshot_labels() {
     assert_eq!(cls[0].get_label(), "dup");
     let asked: Vec<QueryAnswer> = restored.ask("dup", 5);
     assert!(asked.iter().any(|a: &QueryAnswer| a.get_text() == "dup"));
+}
+
+#[test]
+fn brain_ask_guards_negation_order_unknowns_and_fuses_text_recall() {
+    let mut brain: EngramBrain = EngramBrain::default();
+    assert!(brain.recall_text("anything", 0).is_empty());
+    assert!(brain.recall_text("anything", 3).is_empty());
+    let _: ObservationReport = brain.observe_triple("alice", "manages", "bob").unwrap();
+    let _: ObservationReport = brain
+        .observe_triple("france", "has_capital", "paris")
+        .unwrap();
+    let _: ObservationReport = brain
+        .observe_triple("germany", "has_capital", "berlin")
+        .unwrap();
+    assert!(brain.ask_grounded("alice manages ?").is_grounded());
+    assert!(brain.check_claim("alice", "manages", "bob").is_grounded());
+    assert!(!brain.check_claim("bob", "manages", "alice").is_grounded());
+    let neg_ans: Vec<QueryAnswer> = brain.ask("alice not manages bob", 5);
+    assert!(
+        neg_ans
+            .iter()
+            .all(|a: &QueryAnswer| a.get_source() != AnswerSource::SemanticFact)
+    );
+    let unk_ans: Vec<QueryAnswer> = brain.ask("zorglon manages bob", 5);
+    assert!(
+        unk_ans
+            .iter()
+            .all(|a: &QueryAnswer| a.get_source() != AnswerSource::SemanticFact)
+    );
+    let false_claim: Vec<QueryAnswer> = brain.ask("france has_capital berlin", 5);
+    assert!(
+        false_claim
+            .iter()
+            .all(|a: &QueryAnswer| a.get_text() != "paris")
+    );
+    let rev_claim: Vec<QueryAnswer> = brain.ask("bob manages alice", 5);
+    assert!(
+        rev_claim
+            .iter()
+            .all(|a: &QueryAnswer| a.get_source() != AnswerSource::SemanticFact)
+    );
+    let rev_partial: Vec<QueryAnswer> = brain.ask("bob manages", 5);
+    assert!(
+        rev_partial
+            .iter()
+            .all(|a: &QueryAnswer| a.get_text() != "alice")
+    );
+    let true_claim: Vec<QueryAnswer> = brain.ask("alice manages bob", 5);
+    assert!(true_claim.iter().any(|a: &QueryAnswer| {
+        a.get_text() == "alice manages bob" && a.get_source() == AnswerSource::SemanticFact
+    }));
+    let rel_between: Vec<QueryAnswer> = brain.ask("what is the relation between alice and bob", 5);
+    assert!(
+        rel_between
+            .iter()
+            .any(|a: &QueryAnswer| a.get_text() == "manages")
+    );
+    let rev_between: Vec<QueryAnswer> = brain.ask("bob alice", 5);
+    assert!(
+        rev_between
+            .iter()
+            .all(|a: &QueryAnswer| a.get_text() != "manages")
+    );
+    let mut filler: String = String::new();
+    for idx in 0..80_usize {
+        filler.push_str(&format!(" fillerword{idx}"));
+    }
+    let long_doc: String = format!("prefix{filler} err-9941 suffix");
+    let _: ObservationReport = brain.observe_text(&long_doc).unwrap();
+    for idx in 0..20_usize {
+        let _: ObservationReport = brain
+            .observe_text(&format!("cluster node_{idx} status ok"))
+            .unwrap();
+    }
+    assert!(brain.recall_text("the and of", 5).is_empty());
+    assert!(brain.recall_text("totally_absent_xyz", 5).is_empty());
+    let buried: Vec<QueryAnswer> = brain.recall_text("err-9941", 3);
+    assert!(!buried.is_empty());
+    assert!(buried[0].get_text().contains("err-9941"));
+    let capped: Vec<QueryAnswer> = brain.recall_text("cluster absent_hint", 2);
+    assert_eq!(capped.len(), 2);
+    let exact: Vec<QueryAnswer> = brain.recall_text("cluster node_0 status ok", 2);
+    assert_eq!(exact[0].get_confidence_bps(), BPS_SCALE);
+    let partial_boost: Vec<QueryAnswer> = brain.recall_text("cluster node_0", 2);
+    assert_eq!(partial_boost[0].get_confidence_bps(), BPS_SCALE);
+    let mut ctx_brain: EngramBrain = EngramBrain::default();
+    let _: ObservationReport = ctx_brain.observe_symbol("p_a").unwrap();
+    let _: ObservationReport = ctx_brain.observe_symbol("p_b").unwrap();
+    let _: ObservationReport = ctx_brain.observe_symbol("p_c").unwrap();
+    ctx_brain.reset_sequence();
+    let _: ObservationReport = ctx_brain.observe_symbol("p_x").unwrap();
+    let _: ObservationReport = ctx_brain.observe_symbol("p_b").unwrap();
+    let _: ObservationReport = ctx_brain.observe_symbol("p_y").unwrap();
+    ctx_brain.reset_sequence();
+    let _: ObservationReport = ctx_brain.step_symbol("p_a", false).unwrap();
+    let _: ObservationReport = ctx_brain.step_symbol("p_b", false).unwrap();
+    let ctx_preds: Vec<Prediction> = ctx_brain.predict(3);
+    assert_eq!(ctx_preds[0].get_text(), "p_c");
+    assert!(
+        ctx_preds[0].get_confidence_bps()
+            >= ctx_preds[0]
+                .get_cortex_bps()
+                .max(ctx_preds[0].get_episodic_bps())
+    );
+    let mut cls_brain: EngramBrain = EngramBrain::default();
+    let _: ObservationReport = cls_brain
+        .observe_labelled_text("alpha beta gamma delta", "cls_a")
+        .unwrap();
+    let _: ObservationReport = cls_brain
+        .observe_labelled_text("alpha beta epsilon zeta", "cls_a")
+        .unwrap();
+    let _: ObservationReport = cls_brain
+        .observe_labelled_text("omega sigma theta kappa", "cls_b")
+        .unwrap();
+    let cls_hit: Vec<ClassificationResult> = cls_brain.classify_text("alpha beta gamma delta", 1);
+    assert_eq!(cls_hit[0].get_label(), "cls_a");
+    assert!(cls_hit[0].get_confidence_bps() >= 7_000);
+    assert!(cls_brain.classify_text("zzzz_unseen_qv", 3).is_empty());
+    let mut b5_brain: EngramBrain = EngramBrain::default();
+    let _: ObservationReport = b5_brain.observe_triple("alice", "role", "admin").unwrap();
+    let _: ObservationReport = b5_brain
+        .observe_triple("france", "capital", "paris")
+        .unwrap();
+    let _: ObservationReport = b5_brain.observe_triple("alice", "角色", "管理员").unwrap();
+    let _: ObservationReport = b5_brain.observe_triple("张三", "角色", "工程师").unwrap();
+    let poss: Vec<QueryAnswer> = b5_brain.ask("What is Alice's role?", 3);
+    assert!(poss.iter().any(|a: &QueryAnswer| a.get_text() == "admin"));
+    let cap_of: Vec<QueryAnswer> = b5_brain.ask("What is the capital of France?", 3);
+    assert!(cap_of.iter().any(|a: &QueryAnswer| a.get_text() == "paris"));
+    let zh_mix: Vec<QueryAnswer> = b5_brain.ask("Alice 的角色是什么", 3);
+    assert!(
+        zh_mix
+            .iter()
+            .any(|a: &QueryAnswer| a.get_text() == "管理员")
+    );
+    let zh_full: Vec<QueryAnswer> = b5_brain.ask("张三的角色是什么", 3);
+    assert!(
+        zh_full
+            .iter()
+            .any(|a: &QueryAnswer| a.get_text() == "工程师")
+    );
+    assert!(
+        b5_brain
+            .ask("王五的角色是什么", 3)
+            .iter()
+            .all(|a: &QueryAnswer| a.get_source() != AnswerSource::SemanticFact)
+    );
+    assert!(
+        b5_brain
+            .ask("王 的角色是什么", 3)
+            .iter()
+            .all(|a: &QueryAnswer| a.get_source() != AnswerSource::SemanticFact)
+    );
+    assert!(b5_brain.ask("It's ---", 3).is_empty());
+    let mut idf_brain: EngramBrain = EngramBrain::default();
+    for idx in 0..60_usize {
+        let _: ObservationReport = idf_brain
+            .observe_text(&format!("report server item_{idx}"))
+            .unwrap();
+    }
+    let _: ObservationReport = idf_brain
+        .observe_text("incident zephyr_01 foo--bar a-team no-op Café's Alice中文")
+        .unwrap();
+    let _: ObservationReport = idf_brain.observe_text("the and of").unwrap();
+    let idf_hits: Vec<QueryAnswer> = idf_brain.recall_text("report server zephyr_01", 3);
+    assert!(idf_hits[0].get_text().contains("zephyr_01"));
+    assert!(!idf_brain.recall_text("café", 2).is_empty());
+    assert!(!idf_brain.recall_text("foo", 2).is_empty());
+    assert!(!idf_brain.recall_text("alice", 2).is_empty());
+    assert!(!idf_brain.recall_text("中文", 2).is_empty());
+    let idf_reloaded: EngramBrain =
+        EngramBrain::from_bytes(&idf_brain.to_bytes().unwrap()).unwrap();
+    assert!(
+        idf_reloaded.recall_text("report server zephyr_01", 1)[0]
+            .get_text()
+            .contains("zephyr_01")
+    );
+    for (hi_id, tag) in [(5_000_u32, "mid_span"), (20_000_u32, "wide_span")] {
+        let base: EngramBrain = EngramBrain::compact();
+        let mut snap: BrainSnapshot = EngramCodec::decode(&base.to_bytes().unwrap()).unwrap();
+        let lex: Lexicon = Lexicon::from_entries(vec![
+            LexiconEntry::new(0, format!("{tag} shared_tok"), EncodingMode::Text),
+            LexiconEntry::new(1, format!("{tag} shared_tok rare_tok"), EncodingMode::Text),
+        ])
+        .unwrap();
+        let mut ep0: Episode = Episode::default();
+        ep0.set_id(0)
+            .set_pattern(base.get_encoder().encode_text(&format!("{tag} shared_tok")))
+            .set_payload(EpisodePayload::Text(0));
+        let mut ep1: Episode = Episode::default();
+        ep1.set_id(hi_id)
+            .set_pattern(
+                base.get_encoder()
+                    .encode_text(&format!("{tag} shared_tok rare_tok")),
+            )
+            .set_payload(EpisodePayload::Text(1));
+        snap.set_lexicon(lex);
+        snap.get_mut_hippocampus()
+            .set_next_id(hi_id + 1)
+            .set_episodes(vec![ep0, ep1]);
+        let span_brain: EngramBrain =
+            EngramBrain::from_bytes(&EngramCodec::encode(&snap).unwrap()).unwrap();
+        let hits: Vec<QueryAnswer> = span_brain.recall_text("shared_tok rare_tok", 2);
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].get_text().contains("rare_tok"));
+    }
+}
+
+#[test]
+fn brain_coverage_edges_classify_query_relation_and_intersection() {
+    let mut cfg: BrainConfig = BrainConfig::default();
+    cfg.set_sdr(SdrConfig::new(64, 8, 8));
+    let mut brain: EngramBrain = EngramBrain::with_config(cfg).unwrap();
+    let _: ObservationReport = brain.observe_triple("猫", "likes", "fish").unwrap();
+    assert!(
+        brain
+            .query_relation(Some("no_such_subj"), None, None, 1)
+            .is_empty()
+    );
+    assert!(
+        brain
+            .query_relation(None, None, Some("no_such_obj"), 1)
+            .is_empty()
+    );
+    assert!(!brain.ask("猫 likes", 4).is_empty());
+    let _: ObservationReport = brain.observe_text("red apple").unwrap();
+    let _: ObservationReport = brain.observe_text("blue banana").unwrap();
+    assert!(brain.ask_grounded("red banana").is_abstained());
+    assert!(brain.ask_grounded("如何多少").is_abstained());
+    assert!(brain.ask_grounded("' hello").is_abstained());
+    assert!(
+        brain
+            .ask_grounded("srv-1 srv-1 v1.2.3 _-_ _._")
+            .is_abstained()
+    );
+    let p_a: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 32, 40, 48, 56]).unwrap();
+    let p_b: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 33, 41, 49, 57]).unwrap();
+    let q_tiny: Sdr = Sdr::from_bits(64, vec![0]).unwrap();
+    let _: ObservationReport = brain.observe_labelled_sdr(p_a.clone(), "cls_a").unwrap();
+    let _: ObservationReport = brain.observe_labelled_sdr(p_b, "cls_b").unwrap();
+    let _: ObservationReport = brain.observe_sdr(p_a.clone()).unwrap();
+    let ranked: Vec<ClassificationResult> = brain.classify_sdr(&p_a, 2);
+    assert_eq!(ranked.len(), 2);
+    assert!(brain.classify_sdr(&q_tiny, 2).is_empty());
+    let cpu_policy: DispatchPolicy = DispatchPolicy::cpu_only();
+    let batch_1t: Vec<Vec<EpisodeMatch>> =
+        brain.recall_sdr_batch(&[&p_a, &q_tiny], None, 2, 0, &cpu_policy, None);
+    let mut mt_policy: DispatchPolicy = DispatchPolicy::new();
+    let _: &mut DispatchPolicy = mt_policy
+        .set_batch_cpu_mt_work(1)
+        .set_batch_cpu_mt_min_queries(2);
+    let batch_mt: Vec<Vec<EpisodeMatch>> =
+        brain.recall_sdr_batch(&[&p_a, &q_tiny], None, 2, 0, &mt_policy, None);
+    assert_eq!(batch_1t, batch_mt);
+    assert_eq!(
+        batch_1t[0],
+        brain.get_hippocampus().recall(&p_a, None, 2, 0)
+    );
+    assert_eq!(
+        batch_1t[1],
+        brain.get_hippocampus().recall(&q_tiny, None, 2, 0)
+    );
 }

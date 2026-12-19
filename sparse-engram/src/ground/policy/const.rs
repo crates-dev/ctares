@@ -21,5 +21,11 @@ pub(crate) const ERR_MIN_CONFIDENCE_RANGE: &str = "min_confidence_bps must not e
 /// Validation error emitted when `min_margin_bps` exceeds `BPS_SCALE`.
 pub(crate) const ERR_MIN_MARGIN_RANGE: &str = "min_margin_bps must not exceed 10_000";
 
+/// Default minimum content-term coverage in basis points required by strict grounding (`100%`).
+pub(crate) const DEFAULT_MIN_CONTENT_OVERLAP_BPS: u16 = BPS_SCALE;
+
+/// Validation error emitted when `min_content_overlap_bps` exceeds `BPS_SCALE`.
+pub(crate) const ERR_MIN_OVERLAP_RANGE: &str = "min_content_overlap_bps must not exceed 10_000";
+
 /// Validation error emitted when `max_citations` is zero.
 pub(crate) const ERR_MAX_CITATIONS_ZERO: &str = "max_citations must be at least 1";

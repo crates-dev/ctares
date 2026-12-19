@@ -1,7 +1,7 @@
 use super::*;
 
 /// Sparse distributed representation and block-code geometry parameters.
-#[derive(Clone, Copy, Data, Debug, Eq, New, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, New, PartialEq)]
 pub struct SdrConfig {
     /// Total SDR width `N`.
     #[get(type(copy))]
@@ -15,7 +15,7 @@ pub struct SdrConfig {
 }
 
 /// Stateless deterministic sparse encoder parameters.
-#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, PartialEq)]
 pub struct EncoderConfig {
     /// Deterministic base seed for token and symbol hashing.
     #[get(type(copy))]
@@ -38,7 +38,7 @@ pub struct EncoderConfig {
 }
 
 /// Active dendritic predictive coding cortical parameters.
-#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, PartialEq)]
 pub struct CortexConfig {
     /// Number of cells per cortical minicolumn.
     #[get(type(copy))]
@@ -82,7 +82,7 @@ pub struct CortexConfig {
 }
 
 /// Fast one-shot hippocampal episodic memory parameters.
-#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, PartialEq)]
 pub struct HippocampusConfig {
     /// Maximum number of episodes retained before eviction.
     #[get(type(copy))]
@@ -105,7 +105,7 @@ pub struct HippocampusConfig {
 }
 
 /// Slow hierarchical neocortical semantic memory parameters.
-#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, PartialEq)]
 pub struct NeocortexConfig {
     /// ART vigilance threshold in basis points for supervised concept absorption.
     #[get(type(copy))]
@@ -128,7 +128,7 @@ pub struct NeocortexConfig {
 }
 
 /// Neuromodulator and three-factor eligibility trace parameters.
-#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, PartialEq)]
 pub struct NeuromodConfig {
     /// Initial acetylcholine level in basis points.
     #[get(type(copy))]
@@ -157,7 +157,7 @@ pub struct NeuromodConfig {
 }
 
 /// Offline NREM and REM sleep consolidation parameters.
-#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, PartialEq)]
 pub struct SleepConfig {
     /// Number of NREM replay cycles to execute.
     #[get(type(copy))]
@@ -204,7 +204,7 @@ pub struct SleepConfig {
 }
 
 /// Top-level configuration aggregate for an Engram brain instance.
-#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, PartialEq)]
 pub struct BrainConfig {
     /// Root deterministic 64-bit seed.
     #[get(type(copy))]

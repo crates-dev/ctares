@@ -1,5 +1,44 @@
 use super::*;
 
+/// Owned conversion helper for [`BorrowedRecord`].
+impl BorrowedRecord<'_> {
+    /// Converts this borrowed record into an owned [`ExchangeRecord`], reusing owned buffers.
+    ///
+    /// # Returns
+    ///
+    /// - `ExchangeRecord` - Owned record carrying identical field values.
+    fn into_owned(self) -> ExchangeRecord {
+        match self {
+            Self::Triple {
+                subject,
+                relation,
+                object,
+            } => ExchangeRecord::Triple {
+                subject: subject.into_owned(),
+                relation: relation.into_owned(),
+                object: object.into_owned(),
+            },
+            Self::Text { text } => ExchangeRecord::Text {
+                text: text.into_owned(),
+            },
+            Self::Labelled { label, text } => ExchangeRecord::Labelled {
+                label: label.into_owned(),
+                text: text.into_owned(),
+            },
+            Self::Symbol { symbol } => ExchangeRecord::Symbol {
+                symbol: symbol.into_owned(),
+            },
+            Self::Scalar {
+                channel,
+                value_milli,
+            } => ExchangeRecord::Scalar {
+                channel: channel.into_owned(),
+                value_milli,
+            },
+        }
+    }
+}
+
 /// Bounded parsing and brain ingestion methods on [`DataImporter`].
 impl DataImporter {
     /// Parses all valid records from `reader` under the bounds configured in `options`.
@@ -11,19 +50,20 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<(Vec<ExchangeRecord>, usize)>` - Parsed records and skipped-line count.
+    /// - `Result<(Vec<ExchangeRecord>, usize), EngramError>` - Parsed records and skipped-line count.
     pub fn read_records<R>(
         reader: R,
         options: ImportOptions,
-    ) -> EngramResult<(Vec<ExchangeRecord>, usize)>
+    ) -> Result<(Vec<ExchangeRecord>, usize), EngramError>
     where
         R: BufRead,
     {
         let mut records: Vec<ExchangeRecord> = Vec::new();
-        let skipped: usize = Self::for_each_record(reader, options, |record: ExchangeRecord| {
-            records.push(record);
-            Ok(())
-        })?;
+        let skipped: usize =
+            Self::for_each_record_reader(reader, options, |record: BorrowedRecord<'_>| {
+                records.push(record.into_owned());
+                Ok(())
+            })?;
         Ok((records, skipped))
     }
 
@@ -37,66 +77,21 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<ImportReport>` - Per-kind ingestion counts and skipped-line count.
+    /// - `Result<ImportReport, EngramError>` - Per-kind ingestion counts and skipped-line count.
     pub fn import_reader<R>(
         brain: &mut EngramBrain,
         reader: R,
         options: ImportOptions,
-    ) -> EngramResult<ImportReport>
+    ) -> Result<ImportReport, EngramError>
     where
         R: BufRead,
     {
-        let mut triples: usize = 0;
-        let mut texts: usize = 0;
-        let mut labelled: usize = 0;
-        let mut symbols: usize = 0;
-        let mut scalars: usize = 0;
+        let mut report: ImportReport = ImportReport::default();
         let skipped_lines: usize =
-            Self::for_each_record(reader, options, |record: ExchangeRecord| match record {
-                ExchangeRecord::Triple {
-                    subject,
-                    relation,
-                    object,
-                } => {
-                    let _: ObservationReport =
-                        brain.observe_triple(&subject, &relation, &object)?;
-                    triples += 1;
-                    Ok(())
-                }
-                ExchangeRecord::Text { text } => {
-                    let _: ObservationReport = brain.observe_text(&text)?;
-                    texts += 1;
-                    Ok(())
-                }
-                ExchangeRecord::Labelled { label, text } => {
-                    let _: ObservationReport = brain.observe_labelled_text(&text, &label)?;
-                    labelled += 1;
-                    Ok(())
-                }
-                ExchangeRecord::Symbol { symbol } => {
-                    let _: ObservationReport = brain.observe_symbol(&symbol)?;
-                    symbols += 1;
-                    Ok(())
-                }
-                ExchangeRecord::Scalar {
-                    channel,
-                    value_milli,
-                } => {
-                    let _: ObservationReport = brain.observe_scalar(&channel, value_milli)?;
-                    scalars += 1;
-                    Ok(())
-                }
+            Self::for_each_record_reader(reader, options, |record: BorrowedRecord<'_>| {
+                Self::ingest_record(brain, &mut report, record)
             })?;
-        let total_records: usize = triples + texts + labelled + symbols + scalars;
-        Ok(ImportReport::new(
-            triples,
-            texts,
-            labelled,
-            symbols,
-            scalars,
-            skipped_lines,
-            total_records,
-        ))
+        Ok(Self::finalize_report(report, skipped_lines))
     }
 
     /// Opens `path` with a buffered reader and imports its records into `brain`.
@@ -109,12 +104,12 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<ImportReport>` - Per-kind ingestion counts and skipped-line count.
+    /// - `Result<ImportReport, EngramError>` - Per-kind ingestion counts and skipped-line count.
     pub fn import_file<P>(
         brain: &mut EngramBrain,
         path: P,
         options: ImportOptions,
-    ) -> EngramResult<ImportReport>
+    ) -> Result<ImportReport, EngramError>
     where
         P: AsRef<Path>,
     {
@@ -133,13 +128,119 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<ImportReport>` - Per-kind ingestion counts and skipped-line count.
+    /// - `Result<ImportReport, EngramError>` - Per-kind ingestion counts and skipped-line count.
     pub fn import_str(
         brain: &mut EngramBrain,
         input: &str,
         options: ImportOptions,
-    ) -> EngramResult<ImportReport> {
-        Self::import_reader(brain, Cursor::new(input.as_bytes()), options)
+    ) -> Result<ImportReport, EngramError> {
+        let max_line_bytes: usize = Self::validate_max_line_bytes(options)?;
+        let mut report: ImportReport = ImportReport::default();
+        let mut skipped_lines: usize = 0;
+        let mut accepted_records: usize = 0;
+        for raw in input.split_inclusive(CHAR_LF) {
+            if raw.len() > max_line_bytes {
+                return Err(EngramError::PayloadTooLarge(
+                    max_line_bytes.saturating_add(1),
+                ));
+            }
+            let without_lf: &str = raw.strip_suffix(CHAR_LF).unwrap_or(raw);
+            let line: &str = without_lf.strip_suffix(CHAR_CR).unwrap_or(without_lf);
+            Self::process_line(
+                line,
+                options,
+                &mut skipped_lines,
+                &mut accepted_records,
+                &mut |record: BorrowedRecord<'_>| Self::ingest_record(brain, &mut report, record),
+            )?;
+        }
+        Ok(Self::finalize_report(report, skipped_lines))
+    }
+
+    /// Validates that `options.max_line_bytes` is at least one byte.
+    ///
+    /// # Arguments
+    ///
+    /// - `ImportOptions` - Import configuration to validate.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<usize, EngramError>` - Validated maximum line byte length or [`EngramError::InvalidConfig`].
+    fn validate_max_line_bytes(options: ImportOptions) -> Result<usize, EngramError> {
+        let max_line_bytes: usize = options.get_max_line_bytes();
+        if max_line_bytes == 0 {
+            return Err(EngramError::InvalidConfig(ERR_ZERO_LINE_BYTES.to_string()));
+        }
+        Ok(max_line_bytes)
+    }
+
+    /// Applies skipped and total record counts to a populated [`ImportReport`].
+    ///
+    /// # Arguments
+    ///
+    /// - `ImportReport` - Report containing per-kind ingested counts.
+    /// - `usize` - Number of skipped blank, comment, or invalid lines.
+    ///
+    /// # Returns
+    ///
+    /// - `ImportReport` - Completed report with `skipped_lines` and `total_records` populated.
+    fn finalize_report(mut report: ImportReport, skipped_lines: usize) -> ImportReport {
+        let total: usize = report.get_triples()
+            + report.get_texts()
+            + report.get_labelled()
+            + report.get_symbols()
+            + report.get_scalars();
+        report.set_skipped_lines(skipped_lines);
+        report.set_total_records(total);
+        report
+    }
+
+    /// Ingests a single borrowed record directly into `brain` and increments its counter in `report`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut EngramBrain` - Target brain updated in place.
+    /// - `&mut ImportReport` - Running per-kind ingestion counts.
+    /// - `BorrowedRecord<'_>` - Borrowed record to observe.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), EngramError>` - Unit result or brain observation error.
+    fn ingest_record(
+        brain: &mut EngramBrain,
+        report: &mut ImportReport,
+        record: BorrowedRecord<'_>,
+    ) -> Result<(), EngramError> {
+        match record {
+            BorrowedRecord::Triple {
+                subject,
+                relation,
+                object,
+            } => {
+                let _: ObservationReport = brain.observe_triple(&subject, &relation, &object)?;
+                *report.get_mut_triples() += 1;
+            }
+            BorrowedRecord::Text { text } => {
+                let _: ObservationReport = brain.observe_text(&text)?;
+                *report.get_mut_texts() += 1;
+            }
+            BorrowedRecord::Labelled { label, text } => {
+                let _: ObservationReport = brain.observe_labelled_text(&text, &label)?;
+                *report.get_mut_labelled() += 1;
+            }
+            BorrowedRecord::Symbol { symbol } => {
+                let _: ObservationReport = brain.observe_symbol(&symbol)?;
+                *report.get_mut_symbols() += 1;
+            }
+            BorrowedRecord::Scalar {
+                channel,
+                value_milli,
+            } => {
+                let _: ObservationReport = brain.observe_scalar(&channel, value_milli)?;
+                *report.get_mut_scalars() += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Reads bounded lines from `reader`, parses each data line, and invokes `on_record`.
@@ -148,28 +249,22 @@ impl DataImporter {
     ///
     /// - `R` - Buffered input stream.
     /// - `ImportOptions` - Format, line/record bounds, and error-handling settings.
-    /// - `F` - Fallible callback receiving each accepted record.
+    /// - `F` - Fallible callback receiving each accepted borrowed record.
     ///
     /// # Returns
     ///
-    /// - `EngramResult<usize>` - Total number of skipped lines.
-    fn for_each_record<R, F>(
+    /// - `Result<usize, EngramError>` - Total number of skipped lines.
+    fn for_each_record_reader<R, F>(
         mut reader: R,
         options: ImportOptions,
         mut on_record: F,
-    ) -> EngramResult<usize>
+    ) -> Result<usize, EngramError>
     where
         R: BufRead,
-        F: FnMut(ExchangeRecord) -> EngramResult<()>,
+        F: for<'a> FnMut(BorrowedRecord<'a>) -> Result<(), EngramError>,
     {
-        let max_line_bytes: usize = options.get_max_line_bytes();
-        if max_line_bytes == 0 {
-            return Err(EngramError::InvalidConfig(ERR_ZERO_LINE_BYTES.to_string()));
-        }
+        let max_line_bytes: usize = Self::validate_max_line_bytes(options)?;
         let read_limit: u64 = (max_line_bytes as u64).saturating_add(1);
-        let max_records: usize = options.get_max_records();
-        let skip_invalid: bool = options.get_skip_invalid();
-        let format: DataFormat = options.get_format();
         let mut buf: Vec<u8> = Vec::new();
         let mut skipped_lines: usize = 0;
         let mut accepted_records: usize = 0;
@@ -195,38 +290,70 @@ impl DataImporter {
                 Ok(text) => text,
                 Err(_) => return Err(EngramError::InvalidUtf8),
             };
-            let is_ignorable: bool = match format {
-                DataFormat::Tsv => {
-                    line.trim().is_empty() || line.trim_start().starts_with(CHAR_HASH)
-                }
-                DataFormat::Jsonl => line.bytes().all(Self::is_json_ws),
-            };
-            if is_ignorable {
-                skipped_lines += 1;
-                continue;
-            }
-            let parsed: EngramResult<ExchangeRecord> = match format {
-                DataFormat::Tsv => Self::parse_tsv_line(line),
-                DataFormat::Jsonl => Self::parse_jsonl_line(line),
-            };
-            let record: ExchangeRecord = match parsed {
-                Ok(item) => item,
-                Err(_) if skip_invalid => {
-                    skipped_lines += 1;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if accepted_records >= max_records {
-                return Err(EngramError::CorruptData(ERR_MAX_RECORDS.to_string()));
-            }
-            on_record(record)?;
-            accepted_records += 1;
+            Self::process_line(
+                line,
+                options,
+                &mut skipped_lines,
+                &mut accepted_records,
+                &mut on_record,
+            )?;
         }
         Ok(skipped_lines)
     }
 
-    /// Parses a single non-empty, non-comment TSV line into an [`ExchangeRecord`].
+    /// Parses one line stripped of `\r\n`, updates skip/accept counters, and invokes `on_record`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Single UTF-8 line stripped of trailing `\r\n`.
+    /// - `ImportOptions` - Format, record bound, and error-handling settings.
+    /// - `&mut usize` - Running skipped-line counter.
+    /// - `&mut usize` - Running accepted-record counter.
+    /// - `&mut F` - Fallible callback receiving the accepted borrowed record.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), EngramError>` - Unit result or parse/limit/callback error.
+    fn process_line<'a, F>(
+        line: &'a str,
+        options: ImportOptions,
+        skipped_lines: &mut usize,
+        accepted_records: &mut usize,
+        on_record: &mut F,
+    ) -> Result<(), EngramError>
+    where
+        F: FnMut(BorrowedRecord<'a>) -> Result<(), EngramError>,
+    {
+        let format: DataFormat = options.get_format();
+        let is_ignorable: bool = match format {
+            DataFormat::Tsv => line.trim().is_empty() || line.trim_start().starts_with(CHAR_HASH),
+            DataFormat::Jsonl => line.bytes().all(Self::is_json_ws),
+        };
+        if is_ignorable {
+            *skipped_lines += 1;
+            return Ok(());
+        }
+        let parsed: Result<BorrowedRecord<'a>, EngramError> = match format {
+            DataFormat::Tsv => Self::parse_tsv_line(line),
+            DataFormat::Jsonl => Self::parse_jsonl_line(line),
+        };
+        let record: BorrowedRecord<'a> = match parsed {
+            Ok(item) => item,
+            Err(_) if options.get_skip_invalid() => {
+                *skipped_lines += 1;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if *accepted_records >= options.get_max_records() {
+            return Err(EngramError::CorruptData(ERR_MAX_RECORDS.to_string()));
+        }
+        on_record(record)?;
+        *accepted_records += 1;
+        Ok(())
+    }
+
+    /// Parses a single non-empty, non-comment TSV line into a [`BorrowedRecord`].
     ///
     /// # Arguments
     ///
@@ -234,61 +361,91 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<ExchangeRecord>` - Parsed record or [`EngramError::CorruptData`].
-    fn parse_tsv_line(line: &str) -> EngramResult<ExchangeRecord> {
-        let cols: Vec<&str> = line.split(CHAR_TAB).collect();
-        let kind: &str = cols[0];
+    /// - `Result<BorrowedRecord<'_>, EngramError>` - Parsed record or [`EngramError::CorruptData`].
+    fn parse_tsv_line(line: &str) -> Result<BorrowedRecord<'_>, EngramError> {
+        let (kind, rest): (&str, &str) = Self::split_tsv_col(line)?;
         match kind {
             KIND_TRIPLE => {
-                if cols.len() != COLS_TRIPLE {
-                    return Err(EngramError::CorruptData(ERR_TSV_COLUMNS.to_string()));
-                }
-                let subject: String = Self::validate_non_empty(Self::unescape_tsv(cols[1])?)?;
-                let relation: String = Self::validate_non_empty(Self::unescape_tsv(cols[2])?)?;
-                let object: String = Self::validate_non_empty(Self::unescape_tsv(cols[3])?)?;
-                Ok(ExchangeRecord::Triple {
-                    subject,
-                    relation,
-                    object,
+                let (raw_subject, tail): (&str, &str) = Self::split_tsv_col(rest)?;
+                let (raw_relation, tail_object): (&str, &str) = Self::split_tsv_col(tail)?;
+                let raw_object: &str = Self::last_tsv_col(tail_object)?;
+                Ok(BorrowedRecord::Triple {
+                    subject: Self::parse_tsv_field(raw_subject)?,
+                    relation: Self::parse_tsv_field(raw_relation)?,
+                    object: Self::parse_tsv_field(raw_object)?,
                 })
             }
-            KIND_TEXT => {
-                if cols.len() != COLS_TEXT {
-                    return Err(EngramError::CorruptData(ERR_TSV_COLUMNS.to_string()));
-                }
-                let text: String = Self::validate_non_empty(Self::unescape_tsv(cols[1])?)?;
-                Ok(ExchangeRecord::Text { text })
-            }
+            KIND_TEXT => Ok(BorrowedRecord::Text {
+                text: Self::parse_tsv_field(Self::last_tsv_col(rest)?)?,
+            }),
             KIND_LABELLED => {
-                if cols.len() != COLS_LABELLED {
-                    return Err(EngramError::CorruptData(ERR_TSV_COLUMNS.to_string()));
-                }
-                let label: String = Self::validate_non_empty(Self::unescape_tsv(cols[1])?)?;
-                let text: String = Self::validate_non_empty(Self::unescape_tsv(cols[2])?)?;
-                Ok(ExchangeRecord::Labelled { label, text })
+                let (raw_label, tail_text): (&str, &str) = Self::split_tsv_col(rest)?;
+                let raw_text: &str = Self::last_tsv_col(tail_text)?;
+                Ok(BorrowedRecord::Labelled {
+                    label: Self::parse_tsv_field(raw_label)?,
+                    text: Self::parse_tsv_field(raw_text)?,
+                })
             }
-            KIND_SYMBOL => {
-                if cols.len() != COLS_SYMBOL {
-                    return Err(EngramError::CorruptData(ERR_TSV_COLUMNS.to_string()));
-                }
-                let symbol: String = Self::validate_non_empty(Self::unescape_tsv(cols[1])?)?;
-                Ok(ExchangeRecord::Symbol { symbol })
-            }
+            KIND_SYMBOL => Ok(BorrowedRecord::Symbol {
+                symbol: Self::parse_tsv_field(Self::last_tsv_col(rest)?)?,
+            }),
             KIND_SCALAR => {
-                if cols.len() != COLS_SCALAR {
-                    return Err(EngramError::CorruptData(ERR_TSV_COLUMNS.to_string()));
-                }
-                let channel: String = Self::validate_non_empty(Self::unescape_tsv(cols[1])?)?;
-                let value_milli: i64 = cols[2].parse::<i64>().map_err(|_: ParseIntError| {
+                let (raw_channel, tail_value): (&str, &str) = Self::split_tsv_col(rest)?;
+                let raw_value: &str = Self::last_tsv_col(tail_value)?;
+                let channel: Cow<'_, str> = Self::parse_tsv_field(raw_channel)?;
+                let value_milli: i64 = raw_value.parse::<i64>().map_err(|_: ParseIntError| {
                     EngramError::CorruptData(ERR_TSV_SCALAR.to_string())
                 })?;
-                Ok(ExchangeRecord::Scalar {
+                Ok(BorrowedRecord::Scalar {
                     channel,
                     value_milli,
                 })
             }
             _ => Err(EngramError::CorruptData(ERR_UNKNOWN_KIND.to_string())),
         }
+    }
+
+    /// Splits a TSV remainder at its next tab separator, failing on missing columns.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Remaining unparsed TSV slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(&str, &str), EngramError>` - Leading column and trailing remainder.
+    fn split_tsv_col(rest: &str) -> Result<(&str, &str), EngramError> {
+        rest.split_once(CHAR_TAB)
+            .ok_or_else(|| EngramError::CorruptData(ERR_TSV_COLUMNS.to_string()))
+    }
+
+    /// Verifies that the final TSV column contains no extra tab separator.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate final TSV column slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<&str, EngramError>` - Original column slice or [`EngramError::CorruptData`].
+    fn last_tsv_col(col: &str) -> Result<&str, EngramError> {
+        if col.as_bytes().contains(&BYTE_TAB) {
+            return Err(EngramError::CorruptData(ERR_TSV_COLUMNS.to_string()));
+        }
+        Ok(col)
+    }
+
+    /// Unescapes a raw TSV field and ensures it is not empty or whitespace-only.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw tab-delimited TSV field slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Cow<'_, str>, EngramError>` - Validated field or [`EngramError::CorruptData`].
+    fn parse_tsv_field(raw: &str) -> Result<Cow<'_, str>, EngramError> {
+        Self::validate_non_empty(Self::unescape_tsv(raw)?)
     }
 
     /// Unescapes a single raw TSV field supporting only `\\`, `\t`, `\n`, and `\r`.
@@ -299,28 +456,41 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<String>` - Unescaped field or [`EngramError::CorruptData`].
-    fn unescape_tsv(raw: &str) -> EngramResult<String> {
-        let mut out: String = String::new();
-        let mut chars: Chars<'_> = raw.chars();
-        while let Some(ch) = chars.next() {
-            if ch != CHAR_BACKSLASH {
-                out.push(ch);
-                continue;
-            }
-            let escaped: char = match chars.next() {
-                Some(CHAR_BACKSLASH) => CHAR_BACKSLASH,
-                Some(CHAR_T) => CHAR_TAB,
-                Some(CHAR_N) => CHAR_LF,
-                Some(CHAR_R) => CHAR_CR,
+    /// - `Result<Cow<'_, str>, EngramError>` - Borrowed slice when unescaped, or owned decoded string.
+    fn unescape_tsv(raw: &str) -> Result<Cow<'_, str>, EngramError> {
+        let bytes: &[u8] = raw.as_bytes();
+        let Some(first) = bytes.iter().position(|byte: &u8| *byte == BYTE_BACKSLASH) else {
+            return Ok(Cow::Borrowed(raw));
+        };
+        let mut out: String = String::with_capacity(raw.len());
+        out.push_str(&raw[..first]);
+        let mut idx: usize = first;
+        loop {
+            idx += 1;
+            let escaped: char = match bytes.get(idx).copied() {
+                Some(BYTE_BACKSLASH) => CHAR_BACKSLASH,
+                Some(BYTE_LOWER_T) => CHAR_TAB,
+                Some(BYTE_LOWER_N) => CHAR_LF,
+                Some(BYTE_LOWER_R) => CHAR_CR,
                 _ => return Err(EngramError::CorruptData(ERR_TSV_ESCAPE.to_string())),
             };
+            idx += 1;
             out.push(escaped);
+            let chunk_start: usize = idx;
+            if let Some(rel) = bytes[chunk_start..]
+                .iter()
+                .position(|byte: &u8| *byte == BYTE_BACKSLASH)
+            {
+                idx = chunk_start + rel;
+                out.push_str(&raw[chunk_start..idx]);
+            } else {
+                out.push_str(&raw[chunk_start..]);
+                return Ok(Cow::Owned(out));
+            }
         }
-        Ok(out)
     }
 
-    /// Parses a single non-empty JSONL line as a flat RFC-8259 object into an [`ExchangeRecord`].
+    /// Parses a single non-empty JSONL line as a flat RFC-8259 object into a [`BorrowedRecord`].
     ///
     /// # Arguments
     ///
@@ -328,36 +498,24 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<ExchangeRecord>` - Parsed record or [`EngramError::CorruptData`].
-    fn parse_jsonl_line(line: &str) -> EngramResult<ExchangeRecord> {
+    /// - `Result<BorrowedRecord<'_>, EngramError>` - Parsed record or [`EngramError::CorruptData`].
+    fn parse_jsonl_line(line: &str) -> Result<BorrowedRecord<'_>, EngramError> {
         let bytes: &[u8] = line.as_bytes();
         let mut pos: usize = 0;
         Self::skip_json_ws(bytes, &mut pos);
         Self::expect_byte(bytes, &mut pos, BYTE_LBRACE, ERR_JSON_OBJECT)?;
         Self::skip_json_ws(bytes, &mut pos);
-        let mut fields: BTreeMap<String, JsonValue> = BTreeMap::new();
+        let mut fields: JsonFields<'_> = JsonFields::default();
         if bytes.get(pos).copied() == Some(BYTE_RBRACE) {
             pos += 1;
         } else {
             loop {
-                if bytes.get(pos).copied() != Some(BYTE_QUOTE) {
-                    return Err(EngramError::CorruptData(ERR_JSON_SYNTAX.to_string()));
-                }
-                let key: String = Self::parse_json_string(line, &mut pos)?;
+                Self::expect_byte(bytes, &mut pos, BYTE_QUOTE, ERR_JSON_SYNTAX)?;
+                let key: Cow<'_, str> = Self::parse_json_string(line, &mut pos)?;
                 Self::skip_json_ws(bytes, &mut pos);
                 Self::expect_byte(bytes, &mut pos, BYTE_COLON, ERR_JSON_SYNTAX)?;
                 Self::skip_json_ws(bytes, &mut pos);
-                let value: JsonValue = match bytes.get(pos).copied() {
-                    Some(BYTE_QUOTE) => JsonValue::Str(Self::parse_json_string(line, &mut pos)?),
-                    Some(BYTE_MINUS) => JsonValue::Int(Self::parse_json_int(line, &mut pos)?),
-                    Some(byte) if byte.is_ascii_digit() => {
-                        JsonValue::Int(Self::parse_json_int(line, &mut pos)?)
-                    }
-                    _ => return Err(EngramError::CorruptData(ERR_JSON_VALUE.to_string())),
-                };
-                if fields.insert(key, value).is_some() {
-                    return Err(EngramError::CorruptData(ERR_JSON_DUPLICATE_KEY.to_string()));
-                }
+                Self::parse_json_field(&mut fields, key.as_ref(), line, &mut pos)?;
                 Self::skip_json_ws(bytes, &mut pos);
                 match bytes.get(pos).copied() {
                     Some(BYTE_COMMA) => {
@@ -376,124 +534,165 @@ impl DataImporter {
         if pos != bytes.len() {
             return Err(EngramError::CorruptData(ERR_JSON_TRAILING.to_string()));
         }
-        Self::extract_json_record(&mut fields)
+        Self::extract_json_record(fields)
     }
 
-    /// Converts a parsed flat JSON object map into a strictly validated [`ExchangeRecord`].
+    /// Parses the value for a single JSON object key into the matching slot of `fields`.
     ///
     /// # Arguments
     ///
-    /// - `&mut BTreeMap<String, JsonValue>` - Parsed object key-value map consumed in place.
+    /// - `&mut JsonFields<'a>` - Destination stack struct of known record fields.
+    /// - `&str` - Decoded JSON object key name.
+    /// - `&'a str` - Full UTF-8 source line.
+    /// - `&mut usize` - Cursor positioned at the start of the JSON value; updated past it.
     ///
     /// # Returns
     ///
-    /// - `EngramResult<ExchangeRecord>` - Validated record or [`EngramError::CorruptData`].
-    fn extract_json_record(
-        fields: &mut BTreeMap<String, JsonValue>,
-    ) -> EngramResult<ExchangeRecord> {
-        let kind: String = Self::take_json_str(fields, KEY_KIND)?;
-        let record: ExchangeRecord = match kind.as_str() {
-            KIND_TRIPLE => {
-                let subject: String =
-                    Self::validate_non_empty(Self::take_json_str(fields, KEY_SUBJECT)?)?;
-                let relation: String =
-                    Self::validate_non_empty(Self::take_json_str(fields, KEY_RELATION)?)?;
-                let object: String =
-                    Self::validate_non_empty(Self::take_json_str(fields, KEY_OBJECT)?)?;
-                ExchangeRecord::Triple {
-                    subject,
-                    relation,
-                    object,
-                }
+    /// - `Result<(), EngramError>` - Unit result or [`EngramError::CorruptData`].
+    fn parse_json_field<'a>(
+        fields: &mut JsonFields<'a>,
+        key: &str,
+        line: &'a str,
+        pos: &mut usize,
+    ) -> Result<(), EngramError> {
+        if key == KEY_VALUE_MILLI {
+            if fields.value_milli.is_some() {
+                return Err(EngramError::CorruptData(ERR_JSON_DUPLICATE_KEY.to_string()));
             }
-            KIND_TEXT => {
-                let text: String =
-                    Self::validate_non_empty(Self::take_json_str(fields, KEY_TEXT)?)?;
-                ExchangeRecord::Text { text }
-            }
-            KIND_LABELLED => {
-                let label: String =
-                    Self::validate_non_empty(Self::take_json_str(fields, KEY_LABEL)?)?;
-                let text: String =
-                    Self::validate_non_empty(Self::take_json_str(fields, KEY_TEXT)?)?;
-                ExchangeRecord::Labelled { label, text }
-            }
-            KIND_SYMBOL => {
-                let symbol: String =
-                    Self::validate_non_empty(Self::take_json_str(fields, KEY_SYMBOL)?)?;
-                ExchangeRecord::Symbol { symbol }
-            }
-            KIND_SCALAR => {
-                let channel: String =
-                    Self::validate_non_empty(Self::take_json_str(fields, KEY_CHANNEL)?)?;
-                let value_milli: i64 = Self::take_json_int(fields, KEY_VALUE_MILLI)?;
-                ExchangeRecord::Scalar {
-                    channel,
-                    value_milli,
-                }
-            }
+            fields.value_milli = Some(Self::parse_json_int(line, pos)?);
+            fields.count += 1;
+            return Ok(());
+        }
+        let slot: &mut Option<Cow<'a, str>> = match key {
+            KEY_KIND => &mut fields.kind,
+            KEY_SUBJECT => &mut fields.subject,
+            KEY_RELATION => &mut fields.relation,
+            KEY_OBJECT => &mut fields.object,
+            KEY_TEXT => &mut fields.text,
+            KEY_LABEL => &mut fields.label,
+            KEY_SYMBOL => &mut fields.symbol,
+            KEY_CHANNEL => &mut fields.channel,
+            _ => return Err(EngramError::CorruptData(ERR_JSON_EXTRA_KEY.to_string())),
+        };
+        if slot.is_some() {
+            return Err(EngramError::CorruptData(ERR_JSON_DUPLICATE_KEY.to_string()));
+        }
+        Self::expect_byte(line.as_bytes(), pos, BYTE_QUOTE, ERR_JSON_FIELD)?;
+        *slot = Some(Self::parse_json_string(line, pos)?);
+        fields.count += 1;
+        Ok(())
+    }
+
+    /// Converts parsed [`JsonFields`] into a strictly validated [`BorrowedRecord`].
+    ///
+    /// # Arguments
+    ///
+    /// - `JsonFields<'a>` - Parsed flat JSON object fields.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<BorrowedRecord<'a>, EngramError>` - Validated record or [`EngramError::CorruptData`].
+    fn extract_json_record<'a>(fields: JsonFields<'a>) -> Result<BorrowedRecord<'a>, EngramError> {
+        let kind: Cow<'a, str> = Self::require_json_field(fields.kind)?;
+        let (record, expected): (BorrowedRecord<'a>, usize) = match kind.as_ref() {
+            KIND_TRIPLE => (
+                BorrowedRecord::Triple {
+                    subject: Self::require_json_text(fields.subject)?,
+                    relation: Self::require_json_text(fields.relation)?,
+                    object: Self::require_json_text(fields.object)?,
+                },
+                COLS_TRIPLE,
+            ),
+            KIND_TEXT => (
+                BorrowedRecord::Text {
+                    text: Self::require_json_text(fields.text)?,
+                },
+                COLS_TEXT,
+            ),
+            KIND_LABELLED => (
+                BorrowedRecord::Labelled {
+                    label: Self::require_json_text(fields.label)?,
+                    text: Self::require_json_text(fields.text)?,
+                },
+                COLS_LABELLED,
+            ),
+            KIND_SYMBOL => (
+                BorrowedRecord::Symbol {
+                    symbol: Self::require_json_text(fields.symbol)?,
+                },
+                COLS_SYMBOL,
+            ),
+            KIND_SCALAR => (
+                BorrowedRecord::Scalar {
+                    channel: Self::require_json_text(fields.channel)?,
+                    value_milli: Self::require_json_field(fields.value_milli)?,
+                },
+                COLS_SCALAR,
+            ),
             _ => return Err(EngramError::CorruptData(ERR_UNKNOWN_KIND.to_string())),
         };
-        if !fields.is_empty() {
+        if fields.count != expected {
             return Err(EngramError::CorruptData(ERR_JSON_EXTRA_KEY.to_string()));
         }
         Ok(record)
     }
 
-    /// Removes and returns a required string field from a parsed JSON object map.
+    /// Unwraps a required JSON field slot or returns [`ERR_JSON_FIELD`].
     ///
     /// # Arguments
     ///
-    /// - `&mut BTreeMap<String, JsonValue>` - Parsed object key-value map.
-    /// - `&str` - Required field key.
+    /// - `Option<T>` - Candidate parsed field slot.
     ///
     /// # Returns
     ///
-    /// - `EngramResult<String>` - Extracted string value or [`EngramError::CorruptData`].
-    fn take_json_str(fields: &mut BTreeMap<String, JsonValue>, key: &str) -> EngramResult<String> {
-        match fields.remove(key) {
-            Some(JsonValue::Str(value)) => Ok(value),
-            _ => Err(EngramError::CorruptData(ERR_JSON_FIELD.to_string())),
-        }
+    /// - `Result<T, EngramError>` - Present field value or [`EngramError::CorruptData`].
+    fn require_json_field<T>(value: Option<T>) -> Result<T, EngramError> {
+        value.ok_or_else(|| EngramError::CorruptData(ERR_JSON_FIELD.to_string()))
     }
 
-    /// Removes and returns a required `i64` field from a parsed JSON object map.
+    /// Unwraps a required JSON string slot and ensures it is not empty or whitespace-only.
     ///
     /// # Arguments
     ///
-    /// - `&mut BTreeMap<String, JsonValue>` - Parsed object key-value map.
-    /// - `&str` - Required field key.
+    /// - `Option<Cow<'_, str>>` - Candidate parsed string slot.
     ///
     /// # Returns
     ///
-    /// - `EngramResult<i64>` - Extracted integer value or [`EngramError::CorruptData`].
-    fn take_json_int(fields: &mut BTreeMap<String, JsonValue>, key: &str) -> EngramResult<i64> {
-        match fields.remove(key) {
-            Some(JsonValue::Int(value)) => Ok(value),
-            _ => Err(EngramError::CorruptData(ERR_JSON_FIELD.to_string())),
-        }
+    /// - `Result<Cow<'_, str>, EngramError>` - Validated field value or [`EngramError::CorruptData`].
+    fn require_json_text(value: Option<Cow<'_, str>>) -> Result<Cow<'_, str>, EngramError> {
+        Self::validate_non_empty(Self::require_json_field(value)?)
     }
 
-    /// Parses a double-quoted RFC-8259 JSON string including UTF-16 surrogate pairs.
+    /// Parses the body of an RFC-8259 JSON string including UTF-16 surrogate pairs.
     ///
     /// # Arguments
     ///
-    /// - `&str` - Full UTF-8 source line.
-    /// - `&mut usize` - Cursor positioned at the opening double quote; updated past closing quote.
+    /// - `&'a str` - Full UTF-8 source line.
+    /// - `&mut usize` - Cursor immediately after the opening quote; updated past the closing quote.
     ///
     /// # Returns
     ///
-    /// - `EngramResult<String>` - Decoded UTF-8 string or [`EngramError::CorruptData`].
-    fn parse_json_string(line: &str, pos: &mut usize) -> EngramResult<String> {
+    /// - `Result<Cow<'a, str>, EngramError>` - Borrowed slice when unescaped, or owned decoded string.
+    fn parse_json_string<'a>(line: &'a str, pos: &mut usize) -> Result<Cow<'a, str>, EngramError> {
         let bytes: &[u8] = line.as_bytes();
-        Self::expect_byte(bytes, pos, BYTE_QUOTE, ERR_JSON_SYNTAX)?;
-        let mut out: String = String::new();
-        while let Some(byte) = bytes.get(*pos).copied() {
+        let start: usize = *pos;
+        let mut out: Option<String> = None;
+        let mut chunk_start: usize = start;
+        while let Some(&byte) = bytes.get(*pos) {
             if byte == BYTE_QUOTE {
+                let end: usize = *pos;
                 *pos += 1;
-                return Ok(out);
+                return match out {
+                    Some(mut owned) => {
+                        owned.push_str(&line[chunk_start..end]);
+                        Ok(Cow::Owned(owned))
+                    }
+                    None => Ok(Cow::Borrowed(&line[start..end])),
+                };
             }
             if byte == BYTE_BACKSLASH {
+                let owned: &mut String = out.get_or_insert_with(String::new);
+                owned.push_str(&line[chunk_start..*pos]);
                 *pos += 1;
                 let esc: u8 = Self::next_byte(bytes, pos, ERR_JSON_UNCLOSED)?;
                 let decoded: char = match esc {
@@ -508,23 +707,14 @@ impl DataImporter {
                     BYTE_LOWER_U => Self::parse_json_unicode(bytes, pos)?,
                     _ => return Err(EngramError::CorruptData(ERR_JSON_ESCAPE.to_string())),
                 };
-                out.push(decoded);
+                owned.push(decoded);
+                chunk_start = *pos;
                 continue;
             }
             if byte <= CTRL_MAX {
                 return Err(EngramError::CorruptData(ERR_JSON_CONTROL.to_string()));
             }
-            if byte <= ASCII_MAX {
-                out.push(char::from(byte));
-                *pos += 1;
-                continue;
-            }
-            let ch: char = line
-                .get(*pos..)
-                .and_then(|rest: &str| rest.chars().next())
-                .ok_or(EngramError::InvalidUtf8)?;
-            out.push(ch);
-            *pos += ch.len_utf8();
+            *pos += 1;
         }
         Err(EngramError::CorruptData(ERR_JSON_UNCLOSED.to_string()))
     }
@@ -538,8 +728,8 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<char>` - Decoded Unicode scalar value or [`EngramError::CorruptData`].
-    fn parse_json_unicode(bytes: &[u8], pos: &mut usize) -> EngramResult<char> {
+    /// - `Result<char, EngramError>` - Decoded Unicode scalar value or [`EngramError::CorruptData`].
+    fn parse_json_unicode(bytes: &[u8], pos: &mut usize) -> Result<char, EngramError> {
         let unit: u16 = Self::parse_hex_u16(bytes, pos)?;
         if (HIGH_SURROGATE_MIN..=HIGH_SURROGATE_MAX).contains(&unit) {
             Self::expect_byte(bytes, pos, BYTE_BACKSLASH, ERR_JSON_UNICODE)?;
@@ -568,8 +758,8 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<u16>` - Parsed 16-bit code unit or [`EngramError::CorruptData`].
-    fn parse_hex_u16(bytes: &[u8], pos: &mut usize) -> EngramResult<u16> {
+    /// - `Result<u16, EngramError>` - Parsed 16-bit code unit or [`EngramError::CorruptData`].
+    fn parse_hex_u16(bytes: &[u8], pos: &mut usize) -> Result<u16, EngramError> {
         let mut value: u16 = 0;
         for _ in 0..HEX_ESCAPE_DIGITS {
             let byte: u8 = Self::next_byte(bytes, pos, ERR_JSON_UNICODE)?;
@@ -596,8 +786,8 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<i64>` - Parsed signed 64-bit integer or [`EngramError::CorruptData`].
-    fn parse_json_int(line: &str, pos: &mut usize) -> EngramResult<i64> {
+    /// - `Result<i64, EngramError>` - Parsed signed 64-bit integer or [`EngramError::CorruptData`].
+    fn parse_json_int(line: &str, pos: &mut usize) -> Result<i64, EngramError> {
         let bytes: &[u8] = line.as_bytes();
         let start: usize = *pos;
         if bytes.get(*pos).copied() == Some(BYTE_MINUS) {
@@ -669,8 +859,13 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - Unit result or [`EngramError::CorruptData`].
-    fn expect_byte(bytes: &[u8], pos: &mut usize, expected: u8, message: &str) -> EngramResult<()> {
+    /// - `Result<(), EngramError>` - Unit result or [`EngramError::CorruptData`].
+    fn expect_byte(
+        bytes: &[u8],
+        pos: &mut usize,
+        expected: u8,
+        message: &str,
+    ) -> Result<(), EngramError> {
         if bytes.get(*pos).copied() == Some(expected) {
             *pos += 1;
             Ok(())
@@ -689,8 +884,8 @@ impl DataImporter {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<u8>` - Consumed byte or [`EngramError::CorruptData`].
-    fn next_byte(bytes: &[u8], pos: &mut usize, message: &str) -> EngramResult<u8> {
+    /// - `Result<u8, EngramError>` - Consumed byte or [`EngramError::CorruptData`].
+    fn next_byte(bytes: &[u8], pos: &mut usize, message: &str) -> Result<u8, EngramError> {
         let byte: u8 = bytes
             .get(*pos)
             .copied()
@@ -703,12 +898,12 @@ impl DataImporter {
     ///
     /// # Arguments
     ///
-    /// - `String` - Candidate field value.
+    /// - `Cow<'_, str>` - Candidate field value.
     ///
     /// # Returns
     ///
-    /// - `EngramResult<String>` - Original unmodified string or [`EngramError::CorruptData`].
-    fn validate_non_empty(value: String) -> EngramResult<String> {
+    /// - `Result<Cow<'_, str>, EngramError>` - Original unmodified value or [`EngramError::CorruptData`].
+    fn validate_non_empty(value: Cow<'_, str>) -> Result<Cow<'_, str>, EngramError> {
         if value.trim().is_empty() {
             return Err(EngramError::CorruptData(ERR_EMPTY_FIELD.to_string()));
         }

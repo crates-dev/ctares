@@ -24,7 +24,7 @@ fn cortex_disambiguates_third_order_sequences_with_sparse_firing() {
         DEFAULT_SEED,
     )
     .unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(7);
+    let mut rng: SeededRng = SeededRng::new(7);
     let a: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let b: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let c: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
@@ -90,7 +90,7 @@ fn cortex_supports_branching_and_apical_context_biasing() {
         DEFAULT_SEED,
     )
     .unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(42);
+    let mut rng: SeededRng = SeededRng::new(42);
     let cue: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let opt_b: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let opt_c: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
@@ -137,7 +137,7 @@ fn cortex_locks_onto_continuous_periodic_stream_and_flags_anomalies() {
         DEFAULT_SEED,
     )
     .unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(314);
+    let mut rng: SeededRng = SeededRng::new(314);
     let mut cycle: Vec<Sdr> = Vec::new();
     for _ in 0..8_usize {
         cycle.push(Sdr::random_block_code(2_048, 64, &mut rng).unwrap());
@@ -170,7 +170,7 @@ fn cortex_disambiguates_six_overlapping_sequences_with_shared_middle() {
         DEFAULT_SEED,
     )
     .unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(2026);
+    let mut rng: SeededRng = SeededRng::new(2026);
     let m1: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let m2: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let mut starts: Vec<Sdr> = Vec::new();
@@ -318,4 +318,102 @@ fn cortex_selects_best_matching_distal_and_apical_segments_and_refresh_edges() {
     active_only.set_prev_active_cells(vec![1]);
     let active_ctx: Cortex = Cortex::from_state(sdr_cfg, c_cfg, m_cfg, active_only).unwrap();
     assert!(active_ctx.get_last_predicted_columns().is_empty());
+}
+
+#[test]
+fn cortex_apical_scratch_reuse_and_connected_guard_paths() {
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 8, 8);
+    let m_cfg: NeuromodConfig = NeuromodConfig::default();
+    let modulator: NeuromodulatorState = NeuromodulatorState::default();
+    let mut c_cfg: CortexConfig = CortexConfig::default();
+    c_cfg.set_cells_per_column(1);
+    c_cfg.set_min_threshold(1);
+    c_cfg.set_activation_threshold(4);
+    c_cfg.set_max_synapses_per_segment(10);
+    c_cfg.set_connected_threshold(100);
+    c_cfg.set_apical_bonus_cap(2);
+    let mut state: CortexState = CortexState::default();
+    state.set_next_segment_id(7);
+    state.set_distal_segments(vec![
+        DendriticSegment::new(
+            1,
+            0,
+            SegmentKind::Distal,
+            0,
+            vec![
+                Synapse::new(10, 200),
+                Synapse::new(11, 200),
+                Synapse::new(12, 200),
+            ],
+        ),
+        DendriticSegment::new(
+            2,
+            1,
+            SegmentKind::Distal,
+            0,
+            vec![Synapse::new(10, 200), Synapse::new(11, 200)],
+        ),
+        DendriticSegment::new(3, 2, SegmentKind::Distal, 0, vec![Synapse::new(10, 200)]),
+    ]);
+    state.set_apical_segments(vec![
+        DendriticSegment::new(
+            4,
+            0,
+            SegmentKind::Apical,
+            0,
+            vec![
+                Synapse::new(20, 200),
+                Synapse::new(21, 200),
+                Synapse::new(22, 200),
+                Synapse::new(23, 200),
+            ],
+        ),
+        DendriticSegment::new(
+            5,
+            0,
+            SegmentKind::Apical,
+            0,
+            vec![
+                Synapse::new(20, 200),
+                Synapse::new(21, 200),
+                Synapse::new(22, 200),
+                Synapse::new(23, 200),
+                Synapse::new(24, 200),
+                Synapse::new(25, 200),
+                Synapse::new(26, 200),
+                Synapse::new(27, 200),
+            ],
+        ),
+        DendriticSegment::new(
+            6,
+            0,
+            SegmentKind::Apical,
+            0,
+            vec![Synapse::new(20, 200), Synapse::new(21, 50)],
+        ),
+    ]);
+    let mut cortex: Cortex = Cortex::from_state(sdr_cfg, c_cfg, m_cfg, state).unwrap();
+    let cue: Sdr = Sdr::from_bits(64, vec![10, 11, 12]).unwrap();
+    let empty_ap: Sdr = Sdr::empty(64);
+    let strong_ap: Sdr = Sdr::from_bits(64, vec![20, 21, 22, 23, 24, 25, 26, 27]).unwrap();
+    let weak_ap: Sdr = Sdr::from_bits(64, vec![20, 21, 22, 23]).unwrap();
+    let out_empty: CortexStepOutput = cortex
+        .step(&cue, Some(&empty_ap), modulator, false)
+        .unwrap();
+    assert!(out_empty.get_predictive_sdr().is_empty());
+    let out_strong: CortexStepOutput = cortex
+        .step(&cue, Some(&strong_ap), modulator, false)
+        .unwrap();
+    assert_eq!(out_strong.get_predictive_sdr().get_bits(), &vec![0]);
+    let out_weak: CortexStepOutput = cortex.step(&cue, Some(&weak_ap), modulator, false).unwrap();
+    assert_eq!(out_weak.get_predictive_sdr().get_bits(), &vec![0]);
+    assert!(
+        out_strong.get_predicted_columns()[0].get_score_bps()
+            > out_weak.get_predicted_columns()[0].get_score_bps()
+    );
+    let out_none: CortexStepOutput = cortex.step(&cue, None, modulator, false).unwrap();
+    assert!(out_none.get_predictive_sdr().is_empty());
+    cortex.reset_sequence();
+    let out_again: CortexStepOutput = cortex.step(&cue, Some(&weak_ap), modulator, false).unwrap();
+    assert_eq!(out_again.get_predictive_sdr().get_bits(), &vec![0]);
 }

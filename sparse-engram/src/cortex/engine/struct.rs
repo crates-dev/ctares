@@ -12,7 +12,7 @@ pub(crate) struct SlotIndex {
 }
 
 /// Active dendritic predictive coding temporal memory engine.
-#[derive(Clone, Data, Debug, Eq)]
+#[derive(Clone, Data, Debug)]
 pub struct Cortex {
     /// SDR geometry configuration shared with the host engine.
     #[get_mut(skip)]
@@ -134,4 +134,39 @@ pub struct Cortex {
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
     pub(crate) scratch_pot_touched: Vec<u32>,
+    /// Cached per-slot total synapse permanence sum (`0` for freed slots), aligned with `segments`.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) perm_sums: Vec<u32>,
+    /// Lazy min-heap of `(perm_sum, segment_id, slot)` entries for `O(log S)` global segment eviction.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) weakest_heap: BinaryHeap<Reverse<(u32, u32, u32)>>,
+    /// Lazily allocated per-cell maximum connected apical overlap scratch buffer (all zeros outside depolarization).
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) scratch_apical_counts: Vec<u16>,
+    /// Reusable list of cells touched in `scratch_apical_counts` (empty outside depolarization).
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) scratch_apical_touched: Vec<u16>,
+    /// Reusable double-buffer for active cell IDs swapped with `prev_active_cells` each step.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) scratch_active_cells: Vec<u16>,
+    /// Reusable double-buffer for winner cell IDs swapped with `prev_winner_cells` each step.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) scratch_winner_cells: Vec<u16>,
+    /// Reusable `(column, score_bps)` hit buffer during predictive column aggregation.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) scratch_col_hits: Vec<(u16, u16)>,
 }

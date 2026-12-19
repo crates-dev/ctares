@@ -1,7 +1,5 @@
-use super::*;
-
 /// Unified error type returned by fallible Engram operations.
-#[derive(Clone, Debug, DisplayDebug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum EngramError {
     /// Configuration failed invariant validation.
     InvalidConfig(String),

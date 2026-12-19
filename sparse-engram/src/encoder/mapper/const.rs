@@ -7,6 +7,24 @@ pub(crate) const CHAR_END: char = '$';
 /// Underscore character preserved inside tokens.
 pub(crate) const TOKEN_US: char = '_';
 
+/// Hyphen character preserved inside compound identifiers during grounding and text encoding.
+pub(crate) const CHAR_HYPHEN: char = '-';
+
+/// Dot character preserved inside compound identifiers such as versions and IP addresses.
+pub(crate) const CHAR_DOT: char = '.';
+
+/// Apostrophe character preserved inside English contractions.
+pub(crate) const CHAR_APOSTROPHE: char = '\'';
+
+/// Trailing possessive suffix stripped from non-negation lowercase tokens.
+pub(crate) const POSSESSIVE_SUFFIX: &str = "'s";
+
+/// Seed used when streaming FNV-1a-64 hashes for inverted text episode indexing.
+pub(crate) const INDEX_HASH_SEED: u64 = 0;
+
+/// Lowest Unicode scalar value belonging to [`CJK_CHAR_RANGES`].
+pub(crate) const MIN_CJK_CODE: u32 = 0x3040;
+
 /// Empty namespace used when encoding standalone [`EncodingMode::Category`] entries.
 pub(crate) const EMPTY_NS: &str = "";
 
@@ -19,14 +37,14 @@ pub(crate) const SALT_SCALAR: u64 = 0x5343_414C_4152_0006;
 /// Domain-separation salt for atomic symbol and unigram token hashing.
 pub(crate) const SALT_SYMBOL: u64 = 0x5359_4D42_4F4C_0001;
 
+/// Domain-separation salt for negation-scoped token hashing.
+pub(crate) const SALT_NEG_TOKEN: u64 = 0x4E45_4754_4F4B_0007;
+
 /// ASCII unit separator placed between category namespace and value.
 pub(crate) const CATEGORY_SEP: &str = "\x1f";
 
 /// Medium-tier scale multiplier for multiscale scalar encoding.
 pub(crate) const TIER_MED_MUL: i128 = 4;
-
-/// Voting weight assigned to each word bigram feature.
-pub(crate) const WEIGHT_BIGRAM: u32 = 2;
 
 /// Domain-separation salt for category `(namespace, value)` hashing.
 pub(crate) const SALT_CATEGORY: u64 = 0x4341_5445_474F_0002;
@@ -59,7 +77,16 @@ pub(crate) const TIER_COARSE_MUL: i128 = 16;
 /// Voting weight assigned to each character n-gram feature.
 pub(crate) const WEIGHT_CHAR_NGRAM: u32 = 1;
 
-/// Voting weight assigned to tokens with 4 or more characters.
+/// Voting weight assigned to each deduplicated ordered adjacent bigram.
+pub(crate) const WEIGHT_BIGRAM: u32 = 1;
+
+/// Voting weight assigned to split sub-parts of compound identifiers.
+pub(crate) const WEIGHT_COMPOUND_PART: u32 = 1;
+
+/// Voting weight assigned to auxiliary CJK unigrams emitted alongside bigrams.
+pub(crate) const WEIGHT_CJK_UNIGRAM: u32 = 2;
+
+/// Voting weight assigned to tokens with 4 or more characters, CJK bigrams, or numeric/ID tokens.
 pub(crate) const WEIGHT_LONG_TOKEN: u32 = 4;
 
 /// Voting weight assigned to tokens with exactly 3 characters.
@@ -71,8 +98,17 @@ pub(crate) const WEIGHT_SHORT_TOKEN: u32 = 1;
 /// Minimum character length receiving the highest unigram vote weight.
 pub(crate) const LONG_TOKEN_MIN_LEN: usize = 4;
 
-/// Block stride reserving `k % 4 == 0` blocks for character n-grams.
-pub(crate) const CHAR_BLOCK_STRIDE: u16 = 4;
+/// Block stride reserving `k % 4 == 0` for character n-grams and `k % 4 == 1` for ordered bigrams.
+pub(crate) const FEATURE_BLOCK_STRIDE: u16 = 4;
+
+/// Block remainder modulo [`FEATURE_BLOCK_STRIDE`] reserved for ordered adjacent word bigrams.
+pub(crate) const BIGRAM_BLOCK_REM: u16 = 1;
+
+/// Number of subsequent content tokens scoped under a preceding negation marker.
+pub(crate) const NEG_SCOPE_TOKENS: u8 = 4;
+
+/// Maximum block size handled with a stack-allocated vote buffer during encoding.
+pub(crate) const STACK_VOTE_BLOCK: usize = 256;
 
 /// Minimum block count required to split scalar encoding into 3 tiers.
 pub(crate) const MIN_MULTISCALE_BLOCKS: u16 = 4;
@@ -82,3 +118,208 @@ pub(crate) const BLOCK_SALT_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Fixed byte length of a `(block_idx: u16, bucket: i128)` scalar hash buffer.
 pub(crate) const SCALAR_KEY_BYTES: usize = 18;
+
+/// Sorted lowercase English and Chinese stopwords and question words (excludes `"go"` and negations).
+pub(crate) const STOPWORDS: [&str; 164] = [
+    "a",
+    "about",
+    "after",
+    "all",
+    "also",
+    "am",
+    "an",
+    "and",
+    "any",
+    "are",
+    "as",
+    "at",
+    "be",
+    "because",
+    "been",
+    "before",
+    "being",
+    "between",
+    "both",
+    "but",
+    "by",
+    "can",
+    "could",
+    "did",
+    "do",
+    "does",
+    "doing",
+    "down",
+    "during",
+    "each",
+    "for",
+    "from",
+    "further",
+    "had",
+    "has",
+    "have",
+    "having",
+    "he",
+    "her",
+    "here",
+    "hers",
+    "herself",
+    "him",
+    "himself",
+    "his",
+    "how",
+    "i",
+    "if",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "itself",
+    "just",
+    "me",
+    "might",
+    "more",
+    "most",
+    "must",
+    "my",
+    "myself",
+    "now",
+    "of",
+    "off",
+    "on",
+    "once",
+    "only",
+    "or",
+    "other",
+    "our",
+    "ours",
+    "ourselves",
+    "out",
+    "over",
+    "own",
+    "same",
+    "shall",
+    "she",
+    "should",
+    "so",
+    "some",
+    "such",
+    "than",
+    "that",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "themselves",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "to",
+    "too",
+    "under",
+    "until",
+    "up",
+    "very",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "why",
+    "will",
+    "with",
+    "would",
+    "you",
+    "your",
+    "yours",
+    "yourself",
+    "yourselves",
+    "与",
+    "为什么",
+    "为何",
+    "么",
+    "也",
+    "了",
+    "什",
+    "什么",
+    "几",
+    "及",
+    "吗",
+    "吧",
+    "呀",
+    "呢",
+    "和",
+    "哪",
+    "哪个",
+    "哪儿",
+    "哪里",
+    "啊",
+    "在",
+    "多少",
+    "如何",
+    "就",
+    "怎",
+    "怎么",
+    "或",
+    "把",
+    "是",
+    "有",
+    "的",
+    "着",
+    "而",
+    "被",
+    "请",
+    "请问",
+    "谁",
+    "这",
+    "这个",
+    "那",
+    "那个",
+    "都",
+];
+
+/// Sorted lowercase English negation words and contractions matched on word boundaries.
+pub(crate) const EN_NEGATION_WORDS: [&str; 30] = [
+    "ain't",
+    "aren't",
+    "can't",
+    "cannot",
+    "couldn't",
+    "didn't",
+    "doesn't",
+    "don't",
+    "hadn't",
+    "hasn't",
+    "haven't",
+    "isn't",
+    "mustn't",
+    "needn't",
+    "neither",
+    "never",
+    "no",
+    "nobody",
+    "none",
+    "nor",
+    "not",
+    "nothing",
+    "nowhere",
+    "shan't",
+    "shouldn't",
+    "wasn't",
+    "weren't",
+    "without",
+    "won't",
+    "wouldn't",
+];
+
+/// Sorted Chinese negation characters covering single- and multi-character negation markers.
+pub(crate) const ZH_NEGATION_CHARS: [char; 7] = ['不', '别', '无', '未', '没', '禁', '非'];

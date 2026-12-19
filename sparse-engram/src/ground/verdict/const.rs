@@ -16,6 +16,9 @@ pub(crate) const CODE_ONLY_UNVERIFIED: &str = "only_unverified_or_hypothesis";
 /// Stable code for [`AbstainReason::NoTokenOverlap`](crate::AbstainReason::NoTokenOverlap).
 pub(crate) const CODE_NO_TOKEN_OVERLAP: &str = "no_token_overlap";
 
+/// Stable code for [`AbstainReason::NegationMismatch`](crate::AbstainReason::NegationMismatch).
+pub(crate) const CODE_NEGATION_MISMATCH: &str = "negation_mismatch";
+
 /// Stable code for [`AbstainReason::InvalidPolicy`](crate::AbstainReason::InvalidPolicy).
 pub(crate) const CODE_INVALID_POLICY: &str = "invalid_policy";
 
@@ -30,6 +33,9 @@ pub(crate) const MSG_ONLY_UNVERIFIED: &str = "only unverified or hypothesis evid
 
 /// Display message when candidates failed the required normalized token-overlap check.
 pub(crate) const MSG_NO_TOKEN_OVERLAP: &str = "candidates lacked required query token overlap";
+
+/// Display message when all matching candidates had opposite negation polarity.
+pub(crate) const MSG_NEGATION_MISMATCH: &str = "candidate evidence has opposite negation polarity";
 
 /// Display message when the active grounding policy failed validation.
 pub(crate) const MSG_INVALID_POLICY: &str = "grounding policy is invalid";

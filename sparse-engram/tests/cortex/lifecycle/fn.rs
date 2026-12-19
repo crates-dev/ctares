@@ -8,7 +8,7 @@ fn cortex_rejects_invalid_config_and_mismatched_sdr_width() {
     let mut overflow_sdr: SdrConfig = SdrConfig::new(4_096, 64, 64);
     let mut overflow_cortex: CortexConfig = CortexConfig::default();
     overflow_cortex.set_cells_per_column(16);
-    let overflow_res: EngramResult<Cortex> =
+    let overflow_res: Result<Cortex, EngramError> =
         Cortex::with_config(overflow_sdr, overflow_cortex, valid_neuromod, DEFAULT_SEED);
     assert!(matches!(overflow_res, Err(EngramError::InvalidConfig(_))));
     overflow_sdr.set_width(2_048);
@@ -16,12 +16,12 @@ fn cortex_rejects_invalid_config_and_mismatched_sdr_width() {
     let mut bad_thr: CortexConfig = CortexConfig::default();
     bad_thr.set_min_threshold(20);
     bad_thr.set_activation_threshold(10);
-    let bad_thr_res: EngramResult<Cortex> =
+    let bad_thr_res: Result<Cortex, EngramError> =
         Cortex::with_config(valid_sdr, bad_thr, valid_neuromod, DEFAULT_SEED);
     assert!(matches!(bad_thr_res, Err(EngramError::InvalidConfig(_))));
     let mut bad_mod: NeuromodConfig = NeuromodConfig::default();
     bad_mod.set_trace_decay_bps(10_001);
-    let bad_mod_res: EngramResult<Cortex> =
+    let bad_mod_res: Result<Cortex, EngramError> =
         Cortex::with_config(valid_sdr, valid_cortex, bad_mod, DEFAULT_SEED);
     assert!(matches!(bad_mod_res, Err(EngramError::InvalidConfig(_))));
     let mut cortex: Cortex =
@@ -36,7 +36,8 @@ fn cortex_rejects_invalid_config_and_mismatched_sdr_width() {
     assert!(stats.get_estimated_ram_bytes() > 0);
     let wrong: Sdr = Sdr::empty(1_024);
     let modulator: NeuromodulatorState = NeuromodulatorState::default();
-    let step_err: EngramResult<CortexStepOutput> = cortex.step(&wrong, None, modulator, true);
+    let step_err: Result<CortexStepOutput, EngramError> =
+        cortex.step(&wrong, None, modulator, true);
     assert_eq!(
         step_err,
         Err(EngramError::DimensionMismatch {
@@ -45,7 +46,7 @@ fn cortex_rejects_invalid_config_and_mismatched_sdr_width() {
         })
     );
     let empty_ok: Sdr = Sdr::empty(2_048);
-    let apical_err: EngramResult<CortexStepOutput> =
+    let apical_err: Result<CortexStepOutput, EngramError> =
         cortex.step(&empty_ok, Some(&wrong), modulator, true);
     assert_eq!(
         apical_err,
@@ -54,18 +55,6 @@ fn cortex_rejects_invalid_config_and_mismatched_sdr_width() {
             actual: 1_024,
         })
     );
-}
-
-#[test]
-fn segment_kind_tags_round_trip_and_reject_unknown() {
-    assert_eq!(SegmentKind::Distal.to_tag(), 0);
-    assert_eq!(SegmentKind::Apical.to_tag(), 1);
-    assert_eq!(SegmentKind::from_tag(0), Ok(SegmentKind::Distal));
-    assert_eq!(SegmentKind::from_tag(1), Ok(SegmentKind::Apical));
-    assert!(matches!(
-        SegmentKind::from_tag(2),
-        Err(EngramError::CorruptData(_))
-    ));
 }
 
 #[test]
@@ -78,7 +67,7 @@ fn cortex_learn_false_preserves_structure_and_reset_clears_state() {
         DEFAULT_SEED,
     )
     .unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(11);
+    let mut rng: SeededRng = SeededRng::new(11);
     let a: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let b: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let modulator: NeuromodulatorState = NeuromodulatorState::default();
@@ -116,7 +105,7 @@ fn cortex_respects_global_max_segments_budget() {
     c_cfg.set_max_segments(40);
     let mut cortex: Cortex =
         Cortex::with_config(sdr_cfg, c_cfg, NeuromodConfig::default(), DEFAULT_SEED).unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(99);
+    let mut rng: SeededRng = SeededRng::new(99);
     let modulator: NeuromodulatorState = NeuromodulatorState::default();
     for _ in 0..8_usize {
         let pat: Sdr = Sdr::random_block_code(1_024, 32, &mut rng).unwrap();
@@ -227,4 +216,193 @@ fn cortex_slot_reuse_per_cell_eviction_and_segment_id_exhaustion() {
     assert_eq!(blocked.get_segments_grown(), 0);
     assert_eq!(exhausted.stats().get_distal_segments(), 0);
     assert_eq!(exhausted.stats().get_apical_segments(), 0);
+    let mut cap1_cfg: CortexConfig = c_cfg;
+    cap1_cfg.set_max_segments(1);
+    cap1_cfg.set_max_segments_per_cell(1);
+    let mut full_ex_state: CortexState = CortexState::default();
+    full_ex_state.set_next_segment_id(u32::MAX);
+    full_ex_state.set_distal_segments(vec![DendriticSegment::new(
+        u32::MAX - 1,
+        1,
+        SegmentKind::Distal,
+        0,
+        vec![Synapse::new(10, 100)],
+    )]);
+    let mut full_ex: Cortex = Cortex::from_state(sdr_cfg, cap1_cfg, m_cfg, full_ex_state).unwrap();
+    let _: CortexStepOutput = full_ex.step(&col_0, None, modulator, true).unwrap();
+    let keep: CortexStepOutput = full_ex.step(&col_1, None, modulator, true).unwrap();
+    assert_eq!(keep.get_segments_grown(), 0);
+    assert_eq!(full_ex.stats().get_distal_segments(), 1);
+}
+
+#[test]
+fn cortex_default_matches_explicit_default_configs() {
+    let default_ctx: Cortex = Cortex::default();
+    let explicit_ctx: Cortex = Cortex::with_config(
+        SdrConfig::default(),
+        CortexConfig::default(),
+        NeuromodConfig::default(),
+        DEFAULT_SEED,
+    )
+    .unwrap();
+    assert_eq!(default_ctx, explicit_ctx);
+    assert_eq!(default_ctx.stats().get_num_columns(), DEFAULT_SDR_WIDTH);
+    assert_eq!(default_ctx.stats().get_total_cells(), 16_384);
+}
+
+#[test]
+fn cortex_global_eviction_tie_breaks_skips_stale_and_compacts_heap() {
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 8, 8);
+    let mut c_cfg: CortexConfig = CortexConfig::default();
+    c_cfg.set_cells_per_column(1);
+    c_cfg.set_min_threshold(1);
+    c_cfg.set_activation_threshold(1);
+    c_cfg.set_max_synapses_per_segment(4);
+    c_cfg.set_max_segments_per_cell(4);
+    c_cfg.set_max_segments(2);
+    c_cfg.set_initial_permanence(100);
+    c_cfg.set_permanence_increment(40);
+    c_cfg.set_permanence_decrement(0);
+    c_cfg.set_predicted_decrement(0);
+    c_cfg.set_connected_threshold(90);
+    let m_cfg: NeuromodConfig = NeuromodConfig::default();
+    let modulator: NeuromodulatorState = NeuromodulatorState::default();
+    let mut tie_state: CortexState = CortexState::default();
+    tie_state.set_next_segment_id(3);
+    tie_state.set_distal_segments(vec![
+        DendriticSegment::new(
+            1,
+            0,
+            SegmentKind::Distal,
+            0,
+            vec![Synapse::new(10, 100), Synapse::new(11, 100)],
+        ),
+        DendriticSegment::new(
+            2,
+            1,
+            SegmentKind::Distal,
+            0,
+            vec![Synapse::new(12, 100), Synapse::new(13, 100)],
+        ),
+    ]);
+    let mut tie_ctx: Cortex = Cortex::from_state(sdr_cfg, c_cfg, m_cfg, tie_state).unwrap();
+    let col_20: Sdr = Sdr::from_bits(64, vec![20]).unwrap();
+    let col_2: Sdr = Sdr::from_bits(64, vec![2]).unwrap();
+    let _: CortexStepOutput = tie_ctx.step(&col_20, None, modulator, false).unwrap();
+    let _: CortexStepOutput = tie_ctx.step(&col_2, None, modulator, true).unwrap();
+    let tie_ids: Vec<u32> = tie_ctx
+        .to_state()
+        .get_distal_segments()
+        .iter()
+        .map(|seg: &DendriticSegment| seg.get_id())
+        .collect();
+    assert_eq!(tie_ids, vec![2, 3]);
+    let mut stale_state: CortexState = CortexState::default();
+    stale_state.set_next_segment_id(4);
+    stale_state.set_distal_segments(vec![
+        DendriticSegment::new(1, 0, SegmentKind::Distal, 0, vec![Synapse::new(10, 50)]),
+        DendriticSegment::new(2, 1, SegmentKind::Distal, 0, vec![Synapse::new(11, 60)]),
+    ]);
+    let mut stale_ctx: Cortex = Cortex::from_state(sdr_cfg, c_cfg, m_cfg, stale_state).unwrap();
+    let col_10: Sdr = Sdr::from_bits(64, vec![10]).unwrap();
+    let col_0: Sdr = Sdr::from_bits(64, vec![0]).unwrap();
+    let col_3: Sdr = Sdr::from_bits(64, vec![3]).unwrap();
+    let _: CortexStepOutput = stale_ctx.step(&col_10, None, modulator, false).unwrap();
+    let _: CortexStepOutput = stale_ctx.step(&col_0, None, modulator, true).unwrap();
+    let _: CortexStepOutput = stale_ctx.step(&col_20, None, modulator, false).unwrap();
+    let _: CortexStepOutput = stale_ctx.step(&col_3, None, modulator, true).unwrap();
+    let stale_ids: Vec<u32> = stale_ctx
+        .to_state()
+        .get_distal_segments()
+        .iter()
+        .map(|seg: &DendriticSegment| seg.get_id())
+        .collect();
+    assert_eq!(stale_ids, vec![1, 4]);
+    let mut aba_state: CortexState = CortexState::default();
+    aba_state.set_next_segment_id(4);
+    c_cfg.set_max_segments(3);
+    aba_state.set_distal_segments(vec![
+        DendriticSegment::new(1, 0, SegmentKind::Distal, 0, vec![Synapse::new(10, 20)]),
+        DendriticSegment::new(2, 1, SegmentKind::Distal, 0, vec![Synapse::new(11, 25)]),
+        DendriticSegment::new(3, 2, SegmentKind::Distal, 0, vec![Synapse::new(12, 200)]),
+    ]);
+    let mut aba_ctx: Cortex = Cortex::from_state(sdr_cfg, c_cfg, m_cfg, aba_state).unwrap();
+    let _: CortexPruneReport = aba_ctx.homeostatic_prune(255, 0, 255, 30);
+    let col_4: Sdr = Sdr::from_bits(64, vec![4]).unwrap();
+    let col_5: Sdr = Sdr::from_bits(64, vec![5]).unwrap();
+    let _: CortexStepOutput = aba_ctx.step(&col_20, None, modulator, false).unwrap();
+    let _: CortexStepOutput = aba_ctx.step(&col_4, None, modulator, true).unwrap();
+    let _: CortexStepOutput = aba_ctx.step(&col_20, None, modulator, false).unwrap();
+    let _: CortexStepOutput = aba_ctx.step(&col_5, None, modulator, true).unwrap();
+    let _: CortexStepOutput = aba_ctx.step(&col_20, None, modulator, false).unwrap();
+    let _: CortexStepOutput = aba_ctx.step(&col_3, None, modulator, true).unwrap();
+    let aba_ids: Vec<u32> = aba_ctx
+        .to_state()
+        .get_distal_segments()
+        .iter()
+        .map(|seg: &DendriticSegment| seg.get_id())
+        .collect();
+    assert_eq!(aba_ids.len(), 3);
+    assert!(aba_ids.contains(&3));
+    let mut compact_cfg: CortexConfig = CortexConfig::default();
+    compact_cfg.set_cells_per_column(1);
+    compact_cfg.set_min_threshold(1);
+    compact_cfg.set_activation_threshold(1);
+    compact_cfg.set_max_synapses_per_segment(1);
+    compact_cfg.set_max_segments_per_cell(4);
+    compact_cfg.set_max_segments(16);
+    compact_cfg.set_connected_threshold(50);
+    compact_cfg.set_permanence_increment(4);
+    compact_cfg.set_permanence_decrement(0);
+    compact_cfg.set_predicted_decrement(2);
+    let mut compact_state: CortexState = CortexState::default();
+    compact_state.set_next_segment_id(4);
+    compact_state.set_distal_segments(vec![
+        DendriticSegment::new(1, 1, SegmentKind::Distal, 0, vec![Synapse::new(15, 20)]),
+        DendriticSegment::new(2, 2, SegmentKind::Distal, 0, vec![Synapse::new(16, 20)]),
+        DendriticSegment::new(3, 0, SegmentKind::Distal, 0, vec![Synapse::new(10, 100)]),
+    ]);
+    let mut compact_ctx: Cortex =
+        Cortex::from_state(sdr_cfg, compact_cfg, m_cfg, compact_state).unwrap();
+    let _: CortexPruneReport = compact_ctx.homeostatic_prune(255, 0, 255, 30);
+    for _ in 0..100_usize {
+        let _: CortexStepOutput = compact_ctx.step(&col_10, None, modulator, false).unwrap();
+        let _: CortexStepOutput = compact_ctx.step(&col_0, None, modulator, true).unwrap();
+        let _: CortexStepOutput = compact_ctx.step(&col_10, None, modulator, false).unwrap();
+        let _: CortexStepOutput = compact_ctx.step(&col_3, None, modulator, true).unwrap();
+        let _: CortexStepOutput = compact_ctx.step(&col_10, None, modulator, false).unwrap();
+        let _: CortexStepOutput = compact_ctx.step(&col_3, None, modulator, true).unwrap();
+    }
+    assert!(compact_ctx.stats().get_distal_segments() <= 16);
+    let mut no_trace: Cortex = compact_ctx.clone();
+    no_trace.clear_traces();
+    let reloaded: Cortex =
+        Cortex::from_state(sdr_cfg, compact_cfg, m_cfg, no_trace.to_state()).unwrap();
+    assert_eq!(no_trace, reloaded);
+}
+
+#[test]
+fn cortex_eviction_clears_nonempty_prev_active_and_matching_segments() {
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 8, 8);
+    let mut cfg: CortexConfig = CortexConfig::default();
+    cfg.set_cells_per_column(2)
+        .set_max_segments(1)
+        .set_max_segments_per_cell(1)
+        .set_activation_threshold(1)
+        .set_min_threshold(1)
+        .set_initial_permanence(140)
+        .set_connected_threshold(128);
+    let mut cortex: Cortex =
+        Cortex::with_config(sdr_cfg, cfg, NeuromodConfig::default(), DEFAULT_SEED).unwrap();
+    let nm: NeuromodulatorState = NeuromodulatorState::default();
+    let a: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 32, 40, 48, 56]).unwrap();
+    let b: Sdr = Sdr::from_bits(64, vec![1, 9, 17, 25, 33, 41, 49, 57]).unwrap();
+    let c: Sdr = Sdr::from_bits(64, vec![2, 10, 18, 26, 34, 42, 50, 58]).unwrap();
+    let _: CortexStepOutput = cortex.step(&a, None, nm, true).unwrap();
+    let _: CortexStepOutput = cortex.step(&b, None, nm, true).unwrap();
+    cortex.reset_sequence();
+    let pred: CortexStepOutput = cortex.step(&a, None, nm, true).unwrap();
+    assert!(!pred.get_predicted_columns().is_empty());
+    let _: CortexStepOutput = cortex.step(&c, None, nm, true).unwrap();
+    assert_eq!(cortex.stats().get_distal_segments(), 1);
 }

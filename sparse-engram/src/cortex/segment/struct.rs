@@ -1,7 +1,7 @@
 use super::*;
 
 /// Sparse dendritic segment owned by a single cortical cell.
-#[derive(Clone, Data, Debug, Default, Eq, New, PartialEq)]
+#[derive(Clone, Data, Debug, Default, Eq, Hash, New, PartialEq)]
 pub struct DendriticSegment {
     /// Unique monotonic segment identifier within the cortex.
     #[get(type(copy))]

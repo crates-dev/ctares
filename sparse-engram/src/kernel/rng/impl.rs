@@ -5,23 +5,12 @@ impl Default for SeededRng {
     /// Creates a generator initialized with [`DEFAULT_SEED`].
     #[inline(always)]
     fn default() -> Self {
-        Self::from_seed(DEFAULT_SEED)
+        Self::new(DEFAULT_SEED)
     }
 }
 
 /// Deterministic sampling and hashing methods for [`SeededRng`].
 impl SeededRng {
-    /// Creates a generator from an explicit 64-bit seed.
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Initial 64-bit SplitMix64 state.
-    #[inline(always)]
-    #[must_use]
-    pub fn from_seed(seed: u64) -> Self {
-        Self::new(seed)
-    }
-
     /// Applies the SplitMix64 Stafford variant 13 bit-mixing finalizer.
     ///
     /// # Arguments
@@ -33,10 +22,71 @@ impl SeededRng {
     /// - `u64` - Avalanched 64-bit output integer.
     #[inline(always)]
     #[must_use]
-    pub fn mix64(value: u64) -> u64 {
+    pub const fn mix64(value: u64) -> u64 {
         let step_a: u64 = (value ^ (value >> HASH_SHIFT_A)).wrapping_mul(SPLITMIX_MUL_A);
         let step_b: u64 = (step_a ^ (step_a >> HASH_SHIFT_B)).wrapping_mul(SPLITMIX_MUL_B);
         step_b ^ (step_b >> HASH_SHIFT_C)
+    }
+
+    /// Returns the unseeded FNV-1a-64 streaming offset basis (equivalent to seed `0`).
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Initial streaming hash state.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn hash_init() -> u64 {
+        FNV_OFFSET_BASIS
+    }
+
+    /// Returns a domain-separated FNV-1a-64 streaming state initialized with `seed`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Domain-separation seed.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Initial seeded streaming hash state.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn hash_init_seeded(seed: u64) -> u64 {
+        FNV_OFFSET_BASIS ^ Self::mix64(seed)
+    }
+
+    /// Absorbs `bytes` into an in-progress FNV-1a-64 streaming hash state.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Running FNV-1a-64 state.
+    /// - `&[u8]` - Input byte slice to absorb.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Updated streaming hash state.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn hash_update(mut state: u64, bytes: &[u8]) -> u64 {
+        for &byte in bytes {
+            state ^= u64::from(byte);
+            state = state.wrapping_mul(FNV_PRIME);
+        }
+        state
+    }
+
+    /// Finalizes a streaming FNV-1a-64 state with the SplitMix64 mixing function.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Accumulated FNV-1a-64 state.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Deterministic 64-bit hash digest.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn hash_finish(state: u64) -> u64 {
+        Self::mix64(state)
     }
 
     /// Hashes a byte slice with a seeded FNV-1a-64 pass followed by SplitMix64 mixing.
@@ -52,12 +102,8 @@ impl SeededRng {
     #[inline(always)]
     #[must_use]
     pub fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
-        let mut hash: u64 = FNV_OFFSET_BASIS ^ Self::mix64(seed);
-        for &byte in bytes {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-        Self::mix64(hash)
+        let initial: u64 = Self::hash_init_seeded(seed);
+        Self::hash_finish(Self::hash_update(initial, bytes))
     }
 
     /// Hashes a UTF-8 string slice with a seeded FNV-1a-64 pass followed by SplitMix64 mixing.

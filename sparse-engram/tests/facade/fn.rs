@@ -5,7 +5,7 @@ fn facade_reexports_all_six_crates_without_collisions() {
     let config: BrainConfig = BrainConfig::default();
     assert!(config.validate().is_ok());
     let encoder: SdrEncoder = SdrEncoder::new(*config.get_sdr(), *config.get_encoder());
-    let mut lexicon: Lexicon = Lexicon::empty();
+    let mut lexicon: Lexicon = Lexicon::new();
     let sym_id: u32 = lexicon.intern("alpha", EncodingMode::Symbol);
     let entry: &LexiconEntry = lexicon.get(sym_id).unwrap();
     let sdr: Sdr = encoder.encode_entry(entry);
@@ -34,7 +34,6 @@ fn facade_reexports_all_six_crates_without_collisions() {
     let neo: Neocortex =
         Neocortex::with_config(*config.get_sdr(), *config.get_neocortex()).unwrap();
     assert_eq!(neo.stats().get_fact_count(), 0);
-    assert_eq!(Crc32::checksum(b"123456789"), 0xCBF4_3926);
     let empty_bytes: Vec<u8> = EngramCodec::encode(&BrainSnapshot::default()).unwrap();
     let header: CodecHeader = EngramCodec::read_header(&empty_bytes).unwrap();
     assert_eq!(header.get_version(), ENGRAM_VERSION);
@@ -49,7 +48,7 @@ fn facade_reexports_all_six_crates_without_collisions() {
 fn facade_reexports_ground_and_exchange_without_collisions() {
     let policy: GroundPolicy = GroundPolicy::strict();
     assert!(policy.validate().is_ok());
-    let engine: GroundedQuery = GroundedQuery::with_policy(policy);
+    let engine: GroundedQuery = GroundedQuery::new(policy);
     let cite: Citation = Citation::new(
         "paris".to_string(),
         AnswerSource::SemanticFact,

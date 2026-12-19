@@ -1,7 +1,7 @@
 use super::*;
 
 /// Fast one-shot episodic memory store backed by an inverted bit index and temporal links.
-#[derive(Clone, Debug, Default, Eq, Getter, GetterMut, PartialEq)]
+#[derive(Clone, Debug, Getter, GetterMut)]
 pub struct Hippocampus {
     /// Fixed SDR geometry enforced on all stored episodes and recall queries.
     #[get_mut(skip)]
@@ -25,4 +25,16 @@ pub struct Hippocampus {
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     pub(crate) index: InvertedBitIndex,
+    /// Derived lazy min-heap of episodes whose age is strictly below `AGE_PENALTY_CAP`.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) young_heap: BinaryHeap<YoungEvictEntry>,
+    /// Derived lazy min-heap of episodes whose age has saturated at `AGE_PENALTY_CAP`.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) aged_heap: BinaryHeap<AgedEvictEntry>,
+    /// Derived min-heap of young episodes ordered by timestamp for lazy promotion to `aged_heap`.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) age_queue: BinaryHeap<AgeQueueEntry>,
 }

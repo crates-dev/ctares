@@ -70,7 +70,7 @@ fn sdr_similarity_and_set_operations() {
 
 #[test]
 fn sdr_random_block_code_and_sbc_bind_unbind_permute() {
-    let mut rng: SeededRng = SeededRng::from_seed(123);
+    let mut rng: SeededRng = SeededRng::new(123);
     assert!(Sdr::random_block_code(0, 8, &mut rng).is_err());
     assert!(Sdr::random_block_code(64, 0, &mut rng).is_err());
     assert!(Sdr::random_block_code(65, 8, &mut rng).is_err());
@@ -142,8 +142,8 @@ fn sdr_bundle_blocks_thin_subsample_and_corrupt() {
     );
     assert_eq!(thinned.get_bits().as_slice(), &[2, 8]);
     assert!(Sdr::thin_top_w(16, &[(1, 5)], 0).is_empty());
-    let mut rng_a: SeededRng = SeededRng::from_seed(7);
-    let mut rng_b: SeededRng = SeededRng::from_seed(7);
+    let mut rng_a: SeededRng = SeededRng::new(7);
+    let mut rng_b: SeededRng = SeededRng::new(7);
     let base: Sdr = Sdr::random_block_code(256, 16, &mut rng_a).unwrap();
     let _: Sdr = Sdr::random_block_code(256, 16, &mut rng_b).unwrap();
     let sub: Sdr = base.subsample(6, &mut rng_a);
@@ -243,7 +243,7 @@ fn sdr_covers_combine_bundle_thin_subsample_and_multi_bit_corrupt_edges() {
     assert!(Sdr::thin_top_w(0, &[(0, 1)], 1).is_empty());
     assert!(Sdr::thin_top_w(16, &[], 2).is_empty());
     assert!(Sdr::thin_top_w(16, &[(20, 5), (1, 0)], 2).is_empty());
-    let mut rng: SeededRng = SeededRng::from_seed(31);
+    let mut rng: SeededRng = SeededRng::new(31);
     assert!(Sdr::empty(16).subsample(3, &mut rng).is_empty());
     assert_eq!(sample.corrupt_blocks(0, 4, &mut rng), sample);
     assert!(Sdr::empty(16).corrupt_blocks(1, 4, &mut rng).is_empty());
@@ -256,4 +256,52 @@ fn sdr_covers_combine_bundle_thin_subsample_and_multi_bit_corrupt_edges() {
     assert!(corrupted.contains(9));
     assert!(corrupted.contains(10));
     assert!(corrupted.contains(11));
+}
+
+#[test]
+fn sdr_covers_non_pow2_combine_and_bundle_fallbacks() {
+    let a: Sdr = Sdr::from_bits(12, vec![1, 10]).unwrap();
+    let b: Sdr = Sdr::from_bits(12, vec![4, 11]).unwrap();
+    let bound: Sdr = a.bind(&b, 6);
+    assert_eq!(bound.get_bits().as_slice(), &[5, 9]);
+    assert_eq!(bound.unbind(&b, 6), a);
+    assert_eq!(bound.unbind(&a, 6), b);
+    let partial: Sdr = Sdr::from_bits(16, vec![2, 14]).unwrap();
+    let bundled_sparse: Sdr = Sdr::bundle_blocks(16, 4, &[(&partial, 3)]);
+    assert_eq!(bundled_sparse.get_bits().as_slice(), &[2, 14]);
+    let wide_a: Sdr = Sdr::from_bits(4_160, vec![3, 130, 4_100]).unwrap();
+    let wide_b: Sdr = Sdr::from_bits(4_160, vec![3, 131, 4_100]).unwrap();
+    let wide_bundled: Sdr = Sdr::bundle_blocks(4_160, 64, &[(&wide_a, 1), (&wide_b, 2)]);
+    assert_eq!(wide_bundled.get_bits().as_slice(), &[3, 131, 4_100]);
+    let big_bundled: Sdr = Sdr::bundle_blocks(16, 4, &[(&partial, u32::MAX), (&partial, u32::MAX)]);
+    assert_eq!(big_bundled.get_bits().as_slice(), &[2, 14]);
+    let no_trunc: Sdr = Sdr::thin_top_w(16, &[(3, 2), (1, 5)], 5);
+    assert_eq!(no_trunc.get_bits().as_slice(), &[1, 3]);
+}
+
+#[test]
+fn sdr_const_len_and_large_width_bundle_blocks_edges() {
+    const fn sdr_len_info(sdr: &Sdr) -> (usize, bool) {
+        (sdr.len(), sdr.is_empty())
+    }
+    let empty: Sdr = Sdr::empty(4_104);
+    assert_eq!(sdr_len_info(&empty), (0, true));
+    let low: Sdr = Sdr::from_bits(4_104, vec![0]).unwrap();
+    let high: Sdr = Sdr::from_bits(4_104, vec![1]).unwrap();
+    let mid: Sdr = Sdr::from_bits(4_104, vec![2]).unwrap();
+    let wrong: Sdr = Sdr::from_bits(64, vec![0]).unwrap();
+    let zero_w: Sdr = Sdr::from_bits(4_104, vec![3]).unwrap();
+    let bundled: Sdr = Sdr::bundle_blocks(
+        4_104,
+        8,
+        &[
+            (&zero_w, 0),
+            (&wrong, 100),
+            (&low, 1),
+            (&high, 5),
+            (&mid, 2),
+        ],
+    );
+    assert_eq!(sdr_len_info(&bundled), (1, false));
+    assert_eq!(bundled.get_bits().as_slice(), &[1]);
 }

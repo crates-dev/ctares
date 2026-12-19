@@ -4,6 +4,8 @@ mod snapshot;
 mod spec;
 mod varint;
 
-pub use {checksum::*, serializer::*, snapshot::*, spec::*, varint::*};
+pub use {serializer::*, snapshot::*, spec::*};
+
+pub(crate) use {checksum::*, varint::*};
 
 use super::*;

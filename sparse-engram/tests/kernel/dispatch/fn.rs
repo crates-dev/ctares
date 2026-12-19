@@ -1,0 +1,518 @@
+use super::*;
+
+#[test]
+fn compute_backend_formatting_and_ordering() {
+    assert_eq!(ComputeBackend::default(), ComputeBackend::CpuSingle);
+    assert_eq!(ComputeBackend::CpuSingle.as_str(), "cpu_single");
+    assert_eq!(ComputeBackend::CpuMulti.as_str(), "cpu_multi");
+    assert_eq!(ComputeBackend::Gpu.as_str(), "gpu");
+    assert_eq!(format!("{}", ComputeBackend::CpuSingle), "cpu_single");
+    assert_eq!(format!("{}", ComputeBackend::CpuMulti), "cpu_multi");
+    assert_eq!(format!("{}", ComputeBackend::Gpu), "gpu");
+    let mut set: BTreeSet<ComputeBackend> = BTreeSet::new();
+    assert!(set.insert(ComputeBackend::Gpu));
+    assert!(set.insert(ComputeBackend::CpuSingle));
+    assert!(set.insert(ComputeBackend::CpuMulti));
+    assert_eq!(set.len(), 3);
+    assert!(ComputeBackend::CpuSingle < ComputeBackend::CpuMulti);
+    assert!(ComputeBackend::CpuMulti < ComputeBackend::Gpu);
+}
+
+#[test]
+fn dispatch_policy_defaults_cpu_only_and_selection_branches() {
+    let policy: DispatchPolicy = DispatchPolicy::new();
+    assert_eq!(policy, DispatchPolicy::default());
+    assert_eq!(policy.get_batch_cpu_mt_work(), 400_000);
+    assert_eq!(policy.get_batch_cpu_mt_min_queries(), 4);
+    assert_eq!(policy.get_batch_gpu_resident_work(), 1_000_000);
+    assert_eq!(policy.get_batch_gpu_cold_min_queries(), 256);
+    assert_eq!(policy.get_batch_gpu_min_overlap(), 2);
+    assert_eq!(policy.get_pairwise_cpu_mt_min_items(), 1_000);
+    assert_eq!(policy.get_pairwise_gpu_min_items(), 5_000);
+    assert_eq!(policy.get_cortex_gpu_single_min_segments(), 524_288);
+    assert_eq!(policy.get_cortex_cpu_mt_batch_work(), 250_000);
+    assert_eq!(policy.get_cortex_gpu_batch_work(), 524_288);
+    assert_eq!(policy.get_cortex_gpu_batch_min_queries(), 16);
+    assert_eq!(policy.get_max_cpu_threads(), 0);
+    let cpu: DispatchPolicy = DispatchPolicy::cpu_only();
+    assert_eq!(cpu.get_batch_cpu_mt_work(), 400_000);
+    assert_eq!(cpu.get_batch_gpu_resident_work(), usize::MAX);
+    assert_eq!(cpu.get_batch_gpu_cold_min_queries(), usize::MAX);
+    assert_eq!(cpu.get_batch_gpu_min_overlap(), usize::MAX);
+    assert_eq!(cpu.get_pairwise_gpu_min_items(), usize::MAX);
+    assert_eq!(cpu.get_cortex_gpu_single_min_segments(), usize::MAX);
+    assert_eq!(cpu.get_cortex_gpu_batch_work(), usize::MAX);
+    assert_eq!(cpu.get_cortex_gpu_batch_min_queries(), usize::MAX);
+    assert_eq!(
+        cpu.select_batch_backend(1_000_000, 16, 4, true, true),
+        ComputeBackend::CpuMulti
+    );
+    let mut single: DispatchPolicy = DispatchPolicy::new();
+    let _: &mut DispatchPolicy = single.set_max_cpu_threads(1);
+    assert_eq!(
+        single.select_cpu_batch_backend(1_000_000, 16),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        policy.select_cpu_batch_backend(99_999, 4),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        policy.select_cpu_batch_backend(200_000, 3),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        policy.select_cpu_batch_backend(100_000, 4),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_cpu_batch_backend(usize::MAX, 4),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_batch_backend(1_000_000, 4, 2, false, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_batch_backend(1_000_000, 4, 1, true, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_batch_backend(249_999, 4, 2, true, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_batch_backend(250_000, 4, 2, true, true),
+        ComputeBackend::Gpu
+    );
+    assert_eq!(
+        policy.select_batch_backend(10_000, 255, 2, true, false),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_batch_backend(10_000, 256, 2, true, false),
+        ComputeBackend::Gpu
+    );
+    assert_eq!(
+        policy.select_batch_backend(usize::MAX, 2, 2, true, true),
+        ComputeBackend::Gpu
+    );
+    assert_eq!(
+        policy.select_pairwise_backend(999, false, false),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        policy.select_pairwise_backend(1_000, false, false),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        single.select_pairwise_backend(1_000, false, false),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        policy.select_pairwise_backend(5_000, true, false),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_pairwise_backend(4_999, true, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_pairwise_backend(5_000, true, true),
+        ComputeBackend::Gpu
+    );
+    assert_eq!(
+        policy.select_cortex_backend(524_288, 0, false, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        policy.select_cortex_backend(524_288, 1, true, false),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        policy.select_cortex_backend(524_287, 1, true, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        policy.select_cortex_backend(524_288, 1, true, true),
+        ComputeBackend::Gpu
+    );
+    assert_eq!(
+        policy.select_cortex_backend(10_000, 4, false, false),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        single.select_cortex_backend(100_000, 4, false, false),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        policy.select_cortex_backend(100_000, 16, false, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_cortex_backend(100_000, 16, true, false),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_cortex_backend(100_000, 15, true, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_cortex_backend(32_767, 16, true, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        policy.select_cortex_backend(32_768, 16, true, true),
+        ComputeBackend::Gpu
+    );
+    assert_eq!(
+        policy.select_cortex_backend(usize::MAX, 16, true, true),
+        ComputeBackend::Gpu
+    );
+}
+
+#[test]
+fn bit_plane_matrix_packs_words_and_guards_size() {
+    let default_mat: BitPlaneMatrix = BitPlaneMatrix::default();
+    assert!(default_mat.is_empty());
+    assert_eq!(default_mat.plane(0), None);
+    let mut index: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    let empty_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&index).unwrap();
+    assert!(empty_mat.is_empty());
+    assert_eq!(empty_mat.get_width(), 64);
+    assert_eq!(empty_mat.get_item_capacity(), 0);
+    assert_eq!(empty_mat.get_words_per_plane(), 0);
+    assert_eq!(empty_mat.get_revision(), 0);
+    assert_eq!(empty_mat.plane(0), Some(&[][..]));
+    assert_eq!(empty_mat.plane(64), None);
+    index.insert(0, &Sdr::from_bits(64, vec![0, 2]).unwrap());
+    index.insert(31, &Sdr::from_bits(64, vec![0]).unwrap());
+    index.insert(32, &Sdr::from_bits(64, vec![0, 5]).unwrap());
+    index.insert(63, &Sdr::from_bits(64, vec![5]).unwrap());
+    let mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&index).unwrap();
+    assert!(!mat.is_empty());
+    assert_eq!(mat.get_width(), 64);
+    assert_eq!(mat.get_item_capacity(), 64);
+    assert_eq!(mat.get_words_per_plane(), 2);
+    assert_eq!(mat.get_revision(), 4);
+    assert_eq!(mat.get_words().len(), 128);
+    assert_eq!(
+        mat.plane(0),
+        Some(&[(1_u32 << 0) | (1_u32 << 31), 1_u32][..])
+    );
+    assert_eq!(mat.plane(1), Some(&[0_u32, 0_u32][..]));
+    assert_eq!(mat.plane(2), Some(&[1_u32, 0_u32][..]));
+    assert_eq!(
+        mat.plane(5),
+        Some(&[0_u32, (1_u32 << 0) | (1_u32 << 31)][..])
+    );
+    assert_eq!(mat.plane(64), None);
+    let mut huge: InvertedBitIndex = InvertedBitIndex::with_width(2);
+    huge.insert(u32::MAX - 1, &Sdr::from_bits(2, vec![0]).unwrap());
+    assert!(matches!(
+        BitPlaneMatrix::from_index(&huge),
+        Err(EngramError::PayloadTooLarge(_))
+    ));
+}
+
+#[test]
+fn query_overlaps_batch_dispatches_and_falls_back_deterministically() {
+    let mut index: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    let p_a: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 3]).unwrap();
+    let p_b: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 4]).unwrap();
+    let p_c: Sdr = Sdr::from_bits(64, vec![0, 1, 5, 6]).unwrap();
+    let p_d: Sdr = Sdr::from_bits(64, vec![0, 7, 8, 9]).unwrap();
+    index.insert(10, &p_a);
+    index.insert(5, &p_b);
+    index.insert(20, &p_c);
+    index.insert(30, &p_d);
+    let queries: Vec<&Sdr> = vec![&p_a, &p_b, &p_c, &p_d];
+    let expected: Vec<Vec<BitOverlap>> = queries
+        .iter()
+        .map(|q: &&Sdr| index.query_overlaps_min(q, 2))
+        .collect();
+    let default_policy: DispatchPolicy = DispatchPolicy::new();
+    let (single_rows, single_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &default_policy, None);
+    assert_eq!(single_be, ComputeBackend::CpuSingle);
+    assert_eq!(single_rows, expected);
+    let (empty_rows, empty_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&[], 0, &default_policy, None);
+    assert!(empty_rows.is_empty());
+    assert_eq!(empty_be, ComputeBackend::CpuSingle);
+    let min_zero: Vec<Vec<BitOverlap>> =
+        index.query_overlaps_batch(&[&p_a], 0, &default_policy, None);
+    assert_eq!(min_zero, vec![index.query_overlaps_min(&p_a, 1)]);
+    let mut mt_policy: DispatchPolicy = DispatchPolicy::new();
+    let _: &mut DispatchPolicy = mt_policy
+        .set_batch_cpu_mt_work(1)
+        .set_batch_cpu_mt_min_queries(1);
+    let (one_q_rows, one_q_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&[&p_a], 2, &mt_policy, None);
+    assert_eq!(one_q_be, ComputeBackend::CpuSingle);
+    assert_eq!(one_q_rows, vec![expected[0].clone()]);
+    let (mt_rows, mt_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &mt_policy, None);
+    assert_eq!(mt_be, ComputeBackend::CpuMulti);
+    assert_eq!(mt_rows, expected);
+    let _: &mut DispatchPolicy = mt_policy.set_max_cpu_threads(2);
+    let (mt_cap_rows, mt_cap_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &mt_policy, None);
+    assert_eq!(mt_cap_be, ComputeBackend::CpuMulti);
+    assert_eq!(mt_cap_rows, expected);
+    let _: &mut DispatchPolicy = mt_policy.set_max_cpu_threads(1);
+    let (forced_1t_rows, forced_1t_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &mt_policy, None);
+    assert_eq!(forced_1t_be, ComputeBackend::CpuSingle);
+    assert_eq!(forced_1t_rows, expected);
+    let mut gpu_policy: DispatchPolicy = DispatchPolicy::new();
+    let _: &mut DispatchPolicy = gpu_policy
+        .set_batch_gpu_resident_work(1)
+        .set_batch_gpu_cold_min_queries(256)
+        .set_batch_gpu_min_overlap(2);
+    let rev: u64 = index.get_revision();
+    let unavail: MockAccelerator = MockAccelerator::new(false, Some(rev), MockMode::Unsorted);
+    let (unavail_rows, unavail_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&unavail));
+    assert_eq!(unavail_be, ComputeBackend::CpuSingle);
+    assert_eq!(unavail_rows, expected);
+    assert_eq!(unavail.resident_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(unavail.query_calls.load(Ordering::Relaxed), 0);
+    let cold: MockAccelerator = MockAccelerator::new(true, Some(rev + 9), MockMode::Unsorted);
+    let (cold_small_rows, cold_small_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&cold));
+    assert_eq!(cold_small_be, ComputeBackend::CpuSingle);
+    assert_eq!(cold_small_rows, expected);
+    assert_eq!(cold.resident_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(cold.query_calls.load(Ordering::Relaxed), 0);
+    let cold_256: Vec<&Sdr> = (0..256_usize).map(|idx: usize| queries[idx % 4]).collect();
+    let (cold_big_rows, cold_big_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&cold_256, 2, &gpu_policy, Some(&cold));
+    assert_eq!(cold_big_be, ComputeBackend::Gpu);
+    assert_eq!(cold_big_rows.len(), 256);
+    assert_eq!(cold_big_rows[0], expected[0]);
+    assert_eq!(cold.query_calls.load(Ordering::Relaxed), 1);
+    let resident: MockAccelerator = MockAccelerator::new(true, Some(rev), MockMode::Unsorted);
+    let (ov1_rows, ov1_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 1, &gpu_policy, Some(&resident));
+    assert_eq!(ov1_be, ComputeBackend::CpuSingle);
+    assert_eq!(ov1_rows[0], index.query_overlaps_min(&p_a, 1));
+    let (gpu_rows, gpu_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&resident));
+    assert_eq!(gpu_be, ComputeBackend::Gpu);
+    assert_eq!(gpu_rows, expected);
+    let none_acc: MockAccelerator = MockAccelerator::new(true, Some(rev), MockMode::FallbackNone);
+    let (fb_1t_rows, fb_1t_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&none_acc));
+    assert_eq!(fb_1t_be, ComputeBackend::CpuSingle);
+    assert_eq!(fb_1t_rows, expected);
+    let _: &mut DispatchPolicy = gpu_policy
+        .set_batch_cpu_mt_work(1)
+        .set_batch_cpu_mt_min_queries(2);
+    let (fb_mt_rows, fb_mt_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&none_acc));
+    assert_eq!(fb_mt_be, ComputeBackend::CpuMulti);
+    assert_eq!(fb_mt_rows, expected);
+    let wrong_acc: MockAccelerator = MockAccelerator::new(true, Some(rev), MockMode::WrongLen);
+    let (wl_rows, wl_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&wrong_acc));
+    assert_eq!(wl_be, ComputeBackend::CpuMulti);
+    assert_eq!(wl_rows, expected);
+}
+
+#[test]
+fn hippocampus_recall_batch_matches_single_recall_and_handles_guards() {
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 8, 8);
+    let hip_cfg: HippocampusConfig = HippocampusConfig::default();
+    let mut hippo: Hippocampus = Hippocampus::with_config(sdr_cfg, hip_cfg).unwrap();
+    let ep_a: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 3]).unwrap();
+    let ep_b: Sdr = Sdr::from_bits(64, vec![0, 10, 11, 12]).unwrap();
+    let ctx_a: Sdr = Sdr::from_bits(64, vec![20, 21, 22, 23]).unwrap();
+    let bad_ctx: Sdr = Sdr::from_bits(32, vec![1, 2]).unwrap();
+    let _: RecordOutcome = hippo
+        .record(EpisodeDraft::new(
+            1,
+            ep_a.clone(),
+            Some(ctx_a.clone()),
+            EpisodePayload::Labelled {
+                label: Some(1),
+                class_id: 1,
+            },
+            None,
+            5_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = hippo
+        .record(EpisodeDraft::new(
+            2,
+            ep_b.clone(),
+            None,
+            EpisodePayload::Labelled {
+                label: Some(2),
+                class_id: 2,
+            },
+            None,
+            5_000,
+        ))
+        .unwrap();
+    let cue_short: Sdr = Sdr::from_bits(64, vec![0]).unwrap();
+    let cue_long: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 3]).unwrap();
+    let cue_empty: Sdr = Sdr::empty(64);
+    let cue_wrong: Sdr = Sdr::from_bits(32, vec![0]).unwrap();
+    let policy: DispatchPolicy = DispatchPolicy::new();
+    assert!(
+        hippo
+            .recall_batch(&[], None, 5, 0, &policy, None)
+            .is_empty()
+    );
+    assert_eq!(
+        hippo.recall_batch(&[&cue_long], None, 0, 0, &policy, None),
+        vec![Vec::new()]
+    );
+    assert_eq!(
+        hippo.recall_batch(&[&cue_long], None, 5, 10_001, &policy, None),
+        vec![Vec::new()]
+    );
+    assert_eq!(
+        hippo.recall_batch(&[&cue_long], Some(&bad_ctx), 5, 0, &policy, None),
+        vec![Vec::new()]
+    );
+    assert_eq!(
+        hippo.recall_batch(&[&cue_empty, &cue_wrong], None, 5, 0, &policy, None),
+        vec![Vec::new(), Vec::new()]
+    );
+    let mixed_cues: Vec<&Sdr> = vec![&cue_empty, &cue_short, &cue_wrong, &cue_long];
+    let mut mt_gpu: DispatchPolicy = DispatchPolicy::new();
+    let _: &mut DispatchPolicy = mt_gpu
+        .set_batch_cpu_mt_work(1)
+        .set_batch_cpu_mt_min_queries(2)
+        .set_batch_gpu_resident_work(1);
+    let acc: MockAccelerator = MockAccelerator::new(true, Some(2), MockMode::FallbackNone);
+    for ctx in [None, Some(&ctx_a)] {
+        let batch: Vec<Vec<EpisodeMatch>> =
+            hippo.recall_batch(&mixed_cues, ctx, 5, 0, &mt_gpu, Some(&acc));
+        let expected: Vec<Vec<EpisodeMatch>> = mixed_cues
+            .iter()
+            .map(|cue: &&Sdr| hippo.recall(cue, ctx, 5, 0))
+            .collect();
+        assert_eq!(batch, expected);
+    }
+    let long_hits: Vec<Vec<EpisodeMatch>> =
+        hippo.recall_batch(&[&cue_short, &cue_long], None, 5, 0, &policy, None);
+    assert_eq!(long_hits[0].len(), 2);
+    assert_eq!(long_hits[1].len(), 1);
+    assert_eq!(long_hits[1][0].get_episode_id(), 0);
+}
+
+#[test]
+fn dispatch_guards_cpu_only_max_and_untrusted_accelerator_rows() {
+    let cpu: DispatchPolicy = DispatchPolicy::cpu_only();
+    assert_eq!(
+        cpu.select_batch_backend(usize::MAX, usize::MAX, usize::MAX, true, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        cpu.select_batch_backend(usize::MAX, usize::MAX, usize::MAX, true, false),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        cpu.select_pairwise_backend(usize::MAX, true, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        cpu.select_cortex_backend(usize::MAX, 1, true, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        cpu.select_cortex_backend(usize::MAX, usize::MAX, true, true),
+        ComputeBackend::CpuMulti
+    );
+    let mut cold_disabled: DispatchPolicy = DispatchPolicy::new();
+    let _: &mut DispatchPolicy = cold_disabled
+        .set_batch_gpu_min_overlap(1)
+        .set_batch_gpu_resident_work(1)
+        .set_batch_gpu_cold_min_queries(usize::MAX);
+    assert_eq!(
+        cold_disabled.select_batch_backend(10, usize::MAX, 2, true, false),
+        ComputeBackend::CpuMulti
+    );
+    let mut index: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    let p_short: Sdr = Sdr::from_bits(64, vec![0, 1]).unwrap();
+    let p_full: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 3]).unwrap();
+    let p_wrong: Sdr = Sdr::from_bits(32, vec![0, 1]).unwrap();
+    index.insert(0, &p_short);
+    index.insert(1, &p_full);
+    let rev: u64 = index.get_revision();
+    let mut zero_gpu: DispatchPolicy = DispatchPolicy::new();
+    let _: &mut DispatchPolicy = zero_gpu
+        .set_batch_gpu_min_overlap(0)
+        .set_batch_gpu_resident_work(0)
+        .set_batch_gpu_cold_min_queries(0);
+    let probe: MockAccelerator = MockAccelerator::new(true, Some(rev), MockMode::Unsorted);
+    let (empty_rows, empty_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&[], 0, &zero_gpu, Some(&probe));
+    assert!(empty_rows.is_empty());
+    assert_eq!(empty_be, ComputeBackend::CpuSingle);
+    assert_eq!(probe.query_calls.load(Ordering::Relaxed), 0);
+    let (norm_rows, norm_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&[&p_full], 0, &zero_gpu, Some(&probe));
+    assert_eq!(norm_be, ComputeBackend::Gpu);
+    assert_eq!(probe.last_min_overlap.load(Ordering::Relaxed), 1);
+    assert_eq!(norm_rows[0], index.query_overlaps_min(&p_full, 1));
+    let expected_full: Vec<Vec<BitOverlap>> = vec![index.query_overlaps_min(&p_full, 2)];
+    let bad_cases: [Vec<BitOverlap>; 4] = [
+        vec![BitOverlap::new(1, 1)],
+        vec![BitOverlap::new(1, 5)],
+        vec![BitOverlap::new(1, 4), BitOverlap::new(1, 4)],
+        vec![BitOverlap::new(1, 4), BitOverlap::new(1, 3)],
+    ];
+    for bad_row in bad_cases {
+        let bad: MockAccelerator = MockAccelerator::with_rows(rev, vec![bad_row]);
+        let (rows, be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+            index.query_overlaps_batch_with_backend(&[&p_full], 2, &zero_gpu, Some(&bad));
+        assert_eq!(be, ComputeBackend::CpuSingle);
+        assert_eq!(rows, expected_full);
+    }
+    let wrong_ok: MockAccelerator = MockAccelerator::with_rows(rev, vec![Vec::new()]);
+    let (wok_rows, wok_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&[&p_wrong], 1, &zero_gpu, Some(&wrong_ok));
+    assert_eq!(wok_be, ComputeBackend::Gpu);
+    assert_eq!(wok_rows, vec![Vec::new()]);
+    let wrong_bad: MockAccelerator =
+        MockAccelerator::with_rows(rev, vec![vec![BitOverlap::new(0, 1)]]);
+    let (wbad_rows, wbad_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_overlaps_batch_with_backend(&[&p_wrong], 1, &zero_gpu, Some(&wrong_bad));
+    assert_eq!(wbad_be, ComputeBackend::CpuSingle);
+    assert_eq!(wbad_rows, vec![Vec::new()]);
+    let mut hippo: Hippocampus =
+        Hippocampus::with_config(SdrConfig::new(64, 8, 8), HippocampusConfig::default()).unwrap();
+    let _: RecordOutcome = hippo
+        .record(EpisodeDraft::new(
+            1,
+            p_short.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            5_000,
+        ))
+        .unwrap();
+    let expected_recall: Vec<Vec<EpisodeMatch>> = vec![hippo.recall(&p_full, None, 4, 0)];
+    let ok_gpu: MockAccelerator = MockAccelerator::new(true, Some(1), MockMode::Unsorted);
+    let ok_hits: Vec<Vec<EpisodeMatch>> =
+        hippo.recall_batch(&[&p_full], None, 4, 0, &zero_gpu, Some(&ok_gpu));
+    assert_eq!(ok_hits, expected_recall);
+    let short_ok_hits: Vec<Vec<EpisodeMatch>> =
+        hippo.recall_batch(&[&p_short], None, 4, 0, &zero_gpu, Some(&ok_gpu));
+    assert_eq!(short_ok_hits, vec![hippo.recall(&p_short, None, 4, 0)]);
+    assert_eq!(short_ok_hits[0][0].get_episode_id(), 0);
+    let stale_gpu: MockAccelerator =
+        MockAccelerator::with_rows(1, vec![vec![BitOverlap::new(999_999, 3)]]);
+    let stale_hits: Vec<Vec<EpisodeMatch>> =
+        hippo.recall_batch(&[&p_full], None, 4, 0, &zero_gpu, Some(&stale_gpu));
+    assert_eq!(stale_hits, expected_recall);
+    let over_gpu: MockAccelerator =
+        MockAccelerator::with_rows(1, vec![vec![BitOverlap::new(0, 4)]]);
+    let over_hits: Vec<Vec<EpisodeMatch>> =
+        hippo.recall_batch(&[&p_full], None, 4, 0, &zero_gpu, Some(&over_gpu));
+    assert_eq!(over_hits, expected_recall);
+}

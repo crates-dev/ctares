@@ -6,7 +6,7 @@ fn cortex_state_round_trip_matches_mid_sequence_deterministically() {
     let c_cfg: CortexConfig = CortexConfig::default();
     let m_cfg: NeuromodConfig = NeuromodConfig::default();
     let mut cortex: Cortex = Cortex::with_config(sdr_cfg, c_cfg, m_cfg, 77).unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(77);
+    let mut rng: SeededRng = SeededRng::new(77);
     let a: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let b: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
     let c: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();

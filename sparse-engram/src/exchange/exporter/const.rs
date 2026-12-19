@@ -90,3 +90,9 @@ pub(crate) const JSON_PREFIX_TRIPLE: &[u8] = b"{\"kind\":\"triple\",\"subject\":
 
 /// JSON object opening bytes for a labelled record.
 pub(crate) const JSON_PREFIX_LABELLED: &[u8] = b"{\"kind\":\"labelled\",\"label\":";
+
+/// Estimated serialized byte length per TSV record for output buffer pre-sizing.
+pub(crate) const EST_TSV_RECORD_BYTES: usize = 32;
+
+/// Estimated serialized byte length per JSONL record for output buffer pre-sizing.
+pub(crate) const EST_JSONL_RECORD_BYTES: usize = 80;

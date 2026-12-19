@@ -10,7 +10,7 @@ mod kernel;
 mod memory;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     error::Error,
     fs::{self, File},

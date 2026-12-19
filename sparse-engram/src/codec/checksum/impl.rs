@@ -2,21 +2,6 @@ use super::*;
 
 /// IEEE 802.3 CRC32 checksum routines.
 impl Crc32 {
-    /// Computes the IEEE 802.3 CRC32 checksum of a single byte slice.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - Input byte slice.
-    ///
-    /// # Returns
-    ///
-    /// - `u32` - Finalized IEEE 802.3 CRC32 checksum.
-    #[inline(always)]
-    #[must_use]
-    pub fn checksum(data: &[u8]) -> u32 {
-        Self::update(CRC32_INIT, data) ^ CRC32_FINAL
-    }
-
     /// Computes the IEEE 802.3 CRC32 checksum of `first` concatenated with `second`.
     ///
     /// # Arguments
@@ -29,7 +14,7 @@ impl Crc32 {
     /// - `u32` - Finalized IEEE 802.3 CRC32 checksum of both slices in sequence.
     #[inline(always)]
     #[must_use]
-    pub fn checksum_pair(first: &[u8], second: &[u8]) -> u32 {
+    pub(crate) fn checksum_pair(first: &[u8], second: &[u8]) -> u32 {
         let mid: u32 = Self::update(CRC32_INIT, first);
         Self::update(mid, second) ^ CRC32_FINAL
     }

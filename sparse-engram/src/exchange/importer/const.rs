@@ -25,18 +25,6 @@ pub(crate) const CHAR_TAB: char = '\t';
 /// Leading TSV comment prefix character.
 pub(crate) const CHAR_HASH: char = '#';
 
-/// Escaped lowercase `n` indicator in TSV.
-pub(crate) const CHAR_N: char = 'n';
-
-/// Escaped lowercase `r` indicator in TSV.
-pub(crate) const CHAR_R: char = 'r';
-
-/// Escaped lowercase `t` indicator in TSV.
-pub(crate) const CHAR_T: char = 't';
-
-/// Highest single-byte ASCII value (`0x7F`).
-pub(crate) const ASCII_MAX: u8 = 0x7F;
-
 /// ASCII colon byte (`0x3A`).
 pub(crate) const BYTE_COLON: u8 = b':';
 
@@ -225,9 +213,6 @@ pub(crate) const ERR_JSON_CONTROL: &str = "unescaped control character in JSON s
 
 /// Error message returned when a JSON integer token is malformed or overflows `i64`.
 pub(crate) const ERR_JSON_INT: &str = "invalid JSON i64 integer";
-
-/// Error message returned when a JSON value is neither a string nor an integer.
-pub(crate) const ERR_JSON_VALUE: &str = "unsupported JSON value type; expected string or i64";
 
 /// Error message returned when a JSON object is missing a required field or has the wrong type.
 pub(crate) const ERR_JSON_FIELD: &str = "missing or mistyped JSON record field";

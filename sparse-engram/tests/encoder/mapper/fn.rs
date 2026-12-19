@@ -150,7 +150,11 @@ fn encoder_classifies_cjk_and_kana_chars() {
         '猫',
     ];
     for ch in positives {
-        assert!(SdrEncoder::is_cjk_char(ch));
+        let pair: String = format!("x{ch}");
+        assert_eq!(
+            SdrEncoder::tokenize(&pair),
+            vec!["x".to_string(), ch.to_string()]
+        );
     }
     let negatives: [char; 14] = [
         'a',
@@ -169,7 +173,11 @@ fn encoder_classifies_cjk_and_kana_chars() {
         '\u{2A6E0}',
     ];
     for ch in negatives {
-        assert!(!SdrEncoder::is_cjk_char(ch));
+        let pair: String = format!("x{ch}");
+        assert_ne!(
+            SdrEncoder::tokenize(&pair),
+            vec!["x".to_string(), ch.to_string()]
+        );
     }
 }
 
@@ -254,4 +262,111 @@ fn encoder_covers_geometry_and_feature_toggle_branches() {
     no_char_cfg.set_use_bigrams(false);
     let no_char: SdrEncoder = SdrEncoder::new(SdrConfig::default(), no_char_cfg);
     assert_eq!(no_char.encode_text("alpha beta").len(), 32);
+}
+
+#[test]
+fn encoder_dedups_tokens_separates_order_negation_and_compounds() {
+    let encoder: SdrEncoder = SdrEncoder::new(SdrConfig::default(), EncoderConfig::default());
+    let dedup_a: Sdr = encoder.encode_text("server server server redis");
+    let dedup_b: Sdr = encoder.encode_text("server redis");
+    let redis_only: Sdr = encoder.encode_text("redis");
+    assert_eq!(dedup_a, dedup_b);
+    assert!(dedup_a.overlap(&redis_only) >= 4);
+    let stop_only: Sdr = encoder.encode_text("the is and");
+    assert_eq!(stop_only.len(), 32);
+    let neg_only: Sdr = encoder.encode_text("not");
+    assert_eq!(neg_only.len(), 32);
+    let zh_neg_only: Sdr = encoder.encode_text("不是");
+    assert_eq!(zh_neg_only.len(), 32);
+    let zh_neg_one: Sdr = encoder.encode_text("不猫");
+    assert_eq!(zh_neg_one.len(), 32);
+    assert!(encoder.encode_text("猫").overlap(&zh_neg_one) < 10);
+    let fwd: Sdr = encoder.encode_text("Alice manages Bob");
+    let rev: Sdr = encoder.encode_text("Bob manages Alice");
+    assert!(fwd.overlap(&rev) <= 26);
+    let pos_en: Sdr = encoder.encode_text("Alice is admin");
+    let neg_en: Sdr = encoder.encode_text("Alice isn't admin");
+    assert!(pos_en.overlap(&neg_en) <= 22);
+    let pos_zh: Sdr = encoder.encode_text("王五是管理员");
+    let neg_zh: Sdr = encoder.encode_text("王五不是管理员");
+    assert!(pos_zh.overlap(&neg_zh) <= 24);
+    let cat_one: Sdr = encoder.encode_text("猫");
+    let black_cat: Sdr = encoder.encode_text("黑猫");
+    let unrelated: Sdr = encoder.encode_text("数据库");
+    assert!(black_cat.overlap(&cat_one) > black_cat.overlap(&unrelated));
+    let id_a: Sdr = encoder.encode_text("srv-42 10.20.0.30");
+    let id_b: Sdr = encoder.encode_text("srv-43 10.20.0.31");
+    assert!(id_a.overlap(&id_b) < 20);
+    let port_80: Sdr = encoder.encode_text("80");
+    assert_eq!(port_80.len(), 32);
+    let punct_word: Sdr = encoder.encode_text("--- ... ''");
+    assert!(punct_word.is_empty());
+    let wide_block: SdrEncoder =
+        SdrEncoder::new(SdrConfig::new(512, 1, 512), EncoderConfig::default());
+    assert_eq!(wide_block.encode_text("alpha beta").len(), 1);
+    let non_pow2: SdrEncoder = SdrEncoder::new(SdrConfig::new(48, 8, 6), EncoderConfig::default());
+    assert_eq!(non_pow2.encode_symbol("Café").len(), 8);
+    assert_eq!(
+        non_pow2.encode_symbol("café"),
+        non_pow2.encode_symbol("Café")
+    );
+    assert_eq!(non_pow2.encode_category("NS", "É").len(), 8);
+    assert_eq!(non_pow2.encode_text("Café -- 什么是猫").len(), 8);
+    let bad_s: Sdr = Sdr::from_bits(16, vec![0, 1, 4, 8]).unwrap();
+    let ok_r: Sdr = Sdr::from_bits(16, vec![0, 5, 10, 15]).unwrap();
+    let small_enc: SdrEncoder = SdrEncoder::new(SdrConfig::new(16, 4, 4), EncoderConfig::default());
+    let expected: Sdr = bad_s
+        .bind(&ok_r.permute_blocks(1, 4), 4)
+        .bind(&ok_r.permute_blocks(2, 4), 4);
+    assert_eq!(small_enc.encode_triple(&bad_s, &ok_r, &ok_r), expected);
+    assert!(
+        small_enc
+            .encode_triple(&bad_s, &Sdr::empty(8), &ok_r)
+            .is_empty()
+    );
+}
+
+#[test]
+fn encoder_triple_fallback_and_cjk_stopword_and_negation_edges() {
+    let enc_zero_w: SdrEncoder = SdrEncoder::new(SdrConfig::new(0, 0, 0), EncoderConfig::default());
+    let empty0: Sdr = Sdr::empty(0);
+    assert!(
+        enc_zero_w
+            .encode_triple(&empty0, &empty0, &empty0)
+            .is_empty()
+    );
+    let enc_zero_b: SdrEncoder =
+        SdrEncoder::new(SdrConfig::new(16, 2, 0), EncoderConfig::default());
+    let e16: Sdr = Sdr::from_bits(16, vec![0, 8]).unwrap();
+    assert!(enc_zero_b.encode_triple(&e16, &e16, &e16).is_empty());
+    let enc_odd: SdrEncoder = SdrEncoder::new(SdrConfig::new(16, 2, 6), EncoderConfig::default());
+    assert!(enc_odd.encode_triple(&e16, &e16, &e16).is_empty());
+    let enc: SdrEncoder = SdrEncoder::new(SdrConfig::new(16, 2, 8), EncoderConfig::default());
+    let bad_w: Sdr = Sdr::from_bits(8, vec![0]).unwrap();
+    let short: Sdr = Sdr::from_bits(16, vec![0]).unwrap();
+    let packed_lo: Sdr = Sdr::from_bits(16, vec![0, 1]).unwrap();
+    let packed_hi: Sdr = Sdr::from_bits(16, vec![8, 9]).unwrap();
+    assert!(enc.encode_triple(&e16, &e16, &bad_w).is_empty());
+    let _: Sdr = enc.encode_triple(&short, &e16, &e16);
+    let _: Sdr = enc.encode_triple(&e16, &short, &e16);
+    let _: Sdr = enc.encode_triple(&e16, &e16, &short);
+    let _: Sdr = enc.encode_triple(&packed_lo, &e16, &e16);
+    let _: Sdr = enc.encode_triple(&packed_hi, &e16, &e16);
+    let _: Sdr = enc.encode_triple(&e16, &packed_lo, &e16);
+    let _: Sdr = enc.encode_triple(&e16, &packed_hi, &e16);
+    let _: Sdr = enc.encode_triple(&e16, &e16, &packed_lo);
+    let _: Sdr = enc.encode_triple(&e16, &e16, &packed_hi);
+    let mut cfg: EncoderConfig = EncoderConfig::default();
+    cfg.set_use_char_ngrams(false);
+    let enc_no_char: SdrEncoder = SdrEncoder::new(SdrConfig::default(), cfg);
+    assert!(!enc_no_char.encode_text("猫").is_empty());
+    assert!(!enc_no_char.encode_text("如何多少东西").is_empty());
+    let enc_default: SdrEncoder = SdrEncoder::new(SdrConfig::default(), EncoderConfig::default());
+    assert!(!enc_default.encode_text("不猫 不是管理员").is_empty());
+    assert!(!enc_default.encode_text("' hello").is_empty());
+    assert!(
+        !enc_default
+            .encode_text("srv-1 srv-1 v1.2.3 _-_ _._")
+            .is_empty()
+    );
 }

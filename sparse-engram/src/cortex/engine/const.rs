@@ -40,6 +40,12 @@ pub(crate) const SLOT_CONN_MASK: u32 = 1;
 /// Bit shift separating the dense segment slot index from the connected-synapse flag.
 pub(crate) const SLOT_INDEX_SHIFT: u32 = 1;
 
+/// Minimum effective live segment floor when sizing the lazy weakest-segment heap compaction threshold.
+pub(crate) const WEAKEST_HEAP_MIN_LIVE: usize = 64;
+
+/// Maximum lazy weakest-segment heap length multiplier relative to `live.max(WEAKEST_HEAP_MIN_LIVE)` before compaction.
+pub(crate) const WEAKEST_HEAP_COMPACT_FACTOR: usize = 4;
+
 /// Diagnostic when a segment has zero synapses.
 pub(crate) const ERR_EMPTY_SEG: &str = "dendritic segment has no synapses";
 

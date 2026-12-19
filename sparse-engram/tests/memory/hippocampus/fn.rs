@@ -43,7 +43,7 @@ fn hippocampus_one_shot_recall_exact_masked_and_corrupted() {
     let sdr_cfg: SdrConfig = SdrConfig::default();
     let cfg: HippocampusConfig = HippocampusConfig::default();
     let mut hippo: Hippocampus = Hippocampus::with_config(sdr_cfg, cfg).unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(42);
+    let mut rng: SeededRng = SeededRng::new(42);
     let mut patterns: Vec<Sdr> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
     for idx in 0..100_u32 {
@@ -98,7 +98,7 @@ fn hippocampus_reconsolidation_context_blend_and_overlap_guard() {
     let sdr_cfg: SdrConfig = SdrConfig::new(512, 16, 32);
     let mut hippo: Hippocampus =
         Hippocampus::with_config(sdr_cfg, HippocampusConfig::default()).unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(7);
+    let mut rng: SeededRng = SeededRng::new(7);
     let pat: Sdr = Sdr::random_block_code(512, 32, &mut rng).unwrap();
     let ctx_a: Sdr = Sdr::random_block_code(512, 32, &mut rng).unwrap();
     let ctx_b: Sdr = Sdr::random_block_code(512, 32, &mut rng).unwrap();
@@ -190,7 +190,7 @@ fn hippocampus_chains_eviction_replay_pruning_and_state_roundtrip() {
     let mut cfg: HippocampusConfig = HippocampusConfig::default();
     cfg.set_max_episodes(4);
     let mut hippo: Hippocampus = Hippocampus::with_config(sdr_cfg, cfg).unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(99);
+    let mut rng: SeededRng = SeededRng::new(99);
     let p0: Sdr = Sdr::random_block_code(256, 16, &mut rng).unwrap();
     let p1: Sdr = Sdr::random_block_code(256, 16, &mut rng).unwrap();
     let p2: Sdr = Sdr::random_block_code(256, 16, &mut rng).unwrap();
@@ -413,7 +413,7 @@ fn hippocampus_remove_unlinks_without_bridging_and_keeps_next_id() {
     let sdr_cfg: SdrConfig = SdrConfig::new(256, 16, 16);
     let cfg: HippocampusConfig = HippocampusConfig::default();
     let mut hippo: Hippocampus = Hippocampus::with_config(sdr_cfg, cfg).unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(314);
+    let mut rng: SeededRng = SeededRng::new(314);
     let p0: Sdr = Sdr::random_block_code(256, 16, &mut rng).unwrap();
     let p1: Sdr = Sdr::random_block_code(256, 16, &mut rng).unwrap();
     let p2: Sdr = Sdr::random_block_code(256, 16, &mut rng).unwrap();
@@ -517,7 +517,7 @@ fn hippocampus_remove_matching_triples_clears_matching_only() {
     let sdr_cfg: SdrConfig = SdrConfig::new(256, 16, 16);
     let cfg: HippocampusConfig = HippocampusConfig::default();
     let mut hippo: Hippocampus = Hippocampus::with_config(sdr_cfg, cfg).unwrap();
-    let mut rng: SeededRng = SeededRng::from_seed(271);
+    let mut rng: SeededRng = SeededRng::new(271);
     let p_a: Sdr = Sdr::random_block_code(256, 16, &mut rng).unwrap();
     let p_b: Sdr = Sdr::random_block_code(256, 16, &mut rng).unwrap();
     let p_other: Sdr = Sdr::random_block_code(256, 16, &mut rng).unwrap();
@@ -824,4 +824,549 @@ fn hippocampus_record_recall_and_reconsolidation_edges() {
     assert!(busy_prev.get_reconsolidated());
     assert_eq!(busy_prev.get_episode_id(), id_d);
     assert_eq!(hippo.get(id_d).unwrap().try_get_prev_episode(), None);
+}
+
+#[test]
+fn hippocampus_default_equality_context_recall_and_lazy_eviction() {
+    let mut def: Hippocampus = Hippocampus::default();
+    let mut rng: SeededRng = SeededRng::new(5151);
+    let pat: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
+    let ctx: Sdr = Sdr::random_block_code(2_048, 64, &mut rng).unwrap();
+    let id0: u32 = def
+        .record(EpisodeDraft::new(
+            1,
+            pat.clone(),
+            Some(ctx.clone()),
+            EpisodePayload::Labelled {
+                label: Some(1),
+                class_id: 1,
+            },
+            None,
+            5_000,
+        ))
+        .unwrap()
+        .get_episode_id();
+    assert_eq!(def.recall(&pat, None, 1, 5_000)[0].get_episode_id(), id0);
+    assert!(def.touch_recall(id0));
+    assert!(def.apply_reward(id0, 500));
+    assert!(def.mark_replayed(id0, true));
+    assert!(def.mark_replayed(id0, true));
+    let restored: Hippocampus = Hippocampus::from_state(
+        SdrConfig::default(),
+        HippocampusConfig::default(),
+        def.to_state(),
+    )
+    .unwrap();
+    assert_eq!(def, restored);
+    assert_ne!(def, Hippocampus::default());
+    assert!(def.recall(&pat, Some(&ctx), 1, BPS_SCALE + 1).is_empty());
+    assert_eq!(def.recall(&pat, Some(&ctx), 1, 8_000).len(), 1);
+    assert_eq!(def.recall(&pat, Some(&ctx), 1, 1_000).len(), 1);
+    let mut cfg: HippocampusConfig = HippocampusConfig::default();
+    cfg.set_max_episodes(3);
+    cfg.set_reconsolidate_similarity_bps(BPS_SCALE);
+    let sdr_cfg: SdrConfig = SdrConfig::new(256, 16, 16);
+    let mut hip: Hippocampus = Hippocampus::with_config(sdr_cfg, cfg).unwrap();
+    let mut pats: Vec<Sdr> = Vec::new();
+    for _ in 0..8_usize {
+        pats.push(Sdr::random_block_code(256, 16, &mut rng).unwrap());
+    }
+    let e0: u32 = hip
+        .record(EpisodeDraft::new(
+            1,
+            pats[0].clone(),
+            None,
+            EpisodePayload::Symbol(0),
+            None,
+            4_000,
+        ))
+        .unwrap()
+        .get_episode_id();
+    let e1: u32 = hip
+        .record(EpisodeDraft::new(
+            2,
+            pats[1].clone(),
+            None,
+            EpisodePayload::Symbol(1),
+            None,
+            4_000,
+        ))
+        .unwrap()
+        .get_episode_id();
+    let e2: u32 = hip
+        .record(EpisodeDraft::new(
+            10_000,
+            pats[2].clone(),
+            None,
+            EpisodePayload::Symbol(2),
+            None,
+            5_000,
+        ))
+        .unwrap()
+        .get_episode_id();
+    assert!(hip.touch_recall(e0));
+    let recon_aged: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            10_005,
+            pats[1].clone(),
+            None,
+            EpisodePayload::Symbol(1),
+            None,
+            4_000,
+        ))
+        .unwrap();
+    assert!(recon_aged.get_reconsolidated());
+    let e3: u32 = hip
+        .record(EpisodeDraft::new(
+            10_010,
+            pats[3].clone(),
+            None,
+            EpisodePayload::Symbol(3),
+            None,
+            1_000,
+        ))
+        .unwrap()
+        .get_episode_id();
+    assert!(hip.get(e0).is_none());
+    assert!(hip.get(e1).is_some());
+    assert!(hip.get(e2).is_some());
+    assert!(hip.get(e3).is_some());
+    let e4: u32 = hip
+        .record(EpisodeDraft::new(
+            0,
+            pats[4].clone(),
+            None,
+            EpisodePayload::Symbol(4),
+            None,
+            2_000,
+        ))
+        .unwrap()
+        .get_episode_id();
+    assert!(hip.get(e3).is_none());
+    assert!(hip.get(e4).is_some());
+    for _ in 0..300_u32 {
+        assert!(hip.touch_recall(e4));
+    }
+    let e5: u32 = hip
+        .record(EpisodeDraft::new(
+            20_000,
+            pats[5].clone(),
+            None,
+            EpisodePayload::Symbol(5),
+            None,
+            9_000,
+        ))
+        .unwrap()
+        .get_episode_id();
+    assert!(hip.get(e5).is_some());
+    let round: Hippocampus = Hippocampus::from_state(sdr_cfg, cfg, hip.to_state()).unwrap();
+    assert_eq!(hip, round);
+    let mut big: Hippocampus =
+        Hippocampus::with_config(sdr_cfg, HippocampusConfig::default()).unwrap();
+    let base: Sdr = Sdr::from_bits(256, (0..16_u16).map(|i: u16| i * 16).collect()).unwrap();
+    for idx in 0..6_u32 {
+        let _: RecordOutcome = big
+            .record(EpisodeDraft::new(
+                u64::from(idx),
+                base.clone(),
+                None,
+                EpisodePayload::Symbol(idx),
+                None,
+                5_000,
+            ))
+            .unwrap();
+    }
+    assert_eq!(big.recall(&base, None, 2, 0).len(), 2);
+}
+
+#[test]
+fn hippocampus_batch_prune_and_uneven_reconsolidation_novelty() {
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 8, 8);
+    let mut cfg: HippocampusConfig = HippocampusConfig::default();
+    cfg.set_reconsolidate_similarity_bps(9_200);
+    let mut hip: Hippocampus = Hippocampus::with_config(sdr_cfg, cfg).unwrap();
+    let empty_out: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            1,
+            Sdr::empty(64),
+            None,
+            EpisodePayload::Raw,
+            None,
+            5_000,
+        ))
+        .unwrap();
+    assert_eq!(empty_out.get_novelty_bps(), BPS_SCALE);
+    let long_pat: Sdr = Sdr::from_bits(
+        64,
+        vec![
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31,
+        ],
+    )
+    .unwrap();
+    let med_pat: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 40, 41, 42, 43, 44]).unwrap();
+    let low_pat: Sdr = Sdr::from_bits(64, vec![0, 1, 50, 51, 52, 53, 54, 55]).unwrap();
+    let query_pat: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 3, 56, 57, 58, 59]).unwrap();
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            2,
+            long_pat,
+            None,
+            EpisodePayload::Symbol(1),
+            None,
+            5_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            3,
+            med_pat,
+            None,
+            EpisodePayload::Symbol(2),
+            None,
+            5_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            4,
+            low_pat,
+            None,
+            EpisodePayload::Symbol(3),
+            None,
+            5_000,
+        ))
+        .unwrap();
+    let uneven_out: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            5,
+            query_pat,
+            None,
+            EpisodePayload::Symbol(4),
+            None,
+            5_000,
+        ))
+        .unwrap();
+    assert!(!uneven_out.get_reconsolidated());
+    assert_eq!(uneven_out.get_novelty_bps(), 6_250);
+    let sup_pat: Sdr = Sdr::from_bits(64, (0..16_u16).collect()).unwrap();
+    let sub_pat: Sdr = Sdr::from_bits(64, (0..8_u16).collect()).unwrap();
+    let mut sub_hip: Hippocampus = Hippocampus::with_config(sdr_cfg, cfg).unwrap();
+    let _: RecordOutcome = sub_hip
+        .record(EpisodeDraft::new(
+            1,
+            sup_pat,
+            None,
+            EpisodePayload::Symbol(1),
+            None,
+            5_000,
+        ))
+        .unwrap();
+    let sub_out: RecordOutcome = sub_hip
+        .record(EpisodeDraft::new(
+            2,
+            sub_pat,
+            None,
+            EpisodePayload::Symbol(1),
+            None,
+            5_000,
+        ))
+        .unwrap();
+    assert!(!sub_out.get_reconsolidated());
+    assert_eq!(sub_out.get_novelty_bps(), 5_000);
+    let mut batch_hip: Hippocampus = Hippocampus::with_config(sdr_cfg, cfg).unwrap();
+    let mut rng: SeededRng = SeededRng::new(7);
+    let mut prev: Option<u32> = None;
+    for idx in 0..20_u32 {
+        let pat: Sdr = Sdr::random_block_code(64, 8, &mut rng).unwrap();
+        let payload: EpisodePayload = if idx == 0 {
+            EpisodePayload::Text(10)
+        } else {
+            EpisodePayload::Symbol(idx)
+        };
+        let ep_id: u32 = batch_hip
+            .record(EpisodeDraft::new(
+                u64::from(idx),
+                pat,
+                None,
+                payload,
+                prev,
+                5_000,
+            ))
+            .unwrap()
+            .get_episode_id();
+        if idx < 18 {
+            assert!(batch_hip.mark_replayed(ep_id, true));
+        }
+        prev = Some(ep_id);
+    }
+    let pruned: u32 = batch_hip.prune_consolidated(true);
+    assert_eq!(pruned, 18);
+    assert_eq!(batch_hip.stats().get_episode_count(), 2);
+    let survivor: &Episode = batch_hip.get(18).unwrap();
+    assert_eq!(survivor.try_get_prev_episode(), None);
+    assert_eq!(survivor.try_get_next_episode(), Some(19));
+    assert!(Hippocampus::from_state(sdr_cfg, cfg, batch_hip.to_state()).is_ok());
+}
+
+#[test]
+fn hippocampus_draft_context_and_stale_lazy_heap_edges() {
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 4, 16);
+    let mut h_cfg: HippocampusConfig = HippocampusConfig::default();
+    h_cfg.set_max_episodes(2);
+    let mut hip: Hippocampus = Hippocampus::with_config(sdr_cfg, h_cfg).unwrap();
+    let p0: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24]).unwrap();
+    let p1: Sdr = Sdr::from_bits(64, vec![1, 9, 17, 25]).unwrap();
+    let p2: Sdr = Sdr::from_bits(64, vec![2, 10, 18, 26]).unwrap();
+    let p3: Sdr = Sdr::from_bits(64, vec![3, 11, 19, 27]).unwrap();
+    let ctx: Sdr = Sdr::from_bits(64, vec![4, 12, 20, 28]).unwrap();
+    let empty_draft: EpisodeDraft = EpisodeDraft::default();
+    assert!(empty_draft.get_context().is_none());
+    let mut d0: EpisodeDraft = EpisodeDraft::new(
+        10,
+        p0.clone(),
+        Some(ctx.clone()),
+        EpisodePayload::Raw,
+        None,
+        5_000,
+    );
+    assert_eq!(d0.get_context(), Some(&ctx));
+    let out0: RecordOutcome = hip.record(d0.clone()).unwrap();
+    d0.set_timestamp(5).set_salience_bps(4_000);
+    let _: RecordOutcome = hip.record(d0.clone()).unwrap();
+    d0.set_timestamp(10).set_salience_bps(9_000);
+    let _: RecordOutcome = hip.record(d0.clone()).unwrap();
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            11,
+            p1.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            8_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            12,
+            p2.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            8_500,
+        ))
+        .unwrap();
+    assert!(hip.remove(out0.get_episode_id()));
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            20,
+            p1.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            2_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            10_000,
+            p3.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            9_500,
+        ))
+        .unwrap();
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            10_000,
+            p1.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            9_900,
+        ))
+        .unwrap();
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            10_001,
+            p0.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            9_800,
+        ))
+        .unwrap();
+    let _: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            10_002,
+            p2.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            9_700,
+        ))
+        .unwrap();
+    assert_eq!(hip.stats().get_episode_count(), 2);
+    let mut aged_hip: Hippocampus = Hippocampus::with_config(sdr_cfg, h_cfg).unwrap();
+    let _: RecordOutcome = aged_hip
+        .record(EpisodeDraft::new(
+            1,
+            p0.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            1_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_hip
+        .record(EpisodeDraft::new(
+            1,
+            p1.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            5_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_hip
+        .record(EpisodeDraft::new(
+            6_000,
+            p2.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            8_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_hip
+        .record(EpisodeDraft::new(
+            1,
+            p1.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            9_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_hip
+        .record(EpisodeDraft::new(
+            6_001,
+            p3.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            8_500,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_hip
+        .record(EpisodeDraft::new(
+            6_002,
+            p1.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            9_500,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_hip
+        .record(EpisodeDraft::new(
+            6_003,
+            p0.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            8_800,
+        ))
+        .unwrap();
+    assert_eq!(aged_hip.stats().get_episode_count(), 2);
+    let mut aged_ts_hip: Hippocampus = Hippocampus::with_config(sdr_cfg, h_cfg).unwrap();
+    let _: RecordOutcome = aged_ts_hip
+        .record(EpisodeDraft::new(
+            1,
+            p0,
+            None,
+            EpisodePayload::Raw,
+            None,
+            1_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_ts_hip
+        .record(EpisodeDraft::new(
+            1,
+            p1.clone(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            9_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_ts_hip
+        .record(EpisodeDraft::new(
+            6_000,
+            p2,
+            None,
+            EpisodePayload::Raw,
+            None,
+            8_000,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_ts_hip
+        .record(EpisodeDraft::new(
+            6_001,
+            p1,
+            None,
+            EpisodePayload::Raw,
+            None,
+            9_500,
+        ))
+        .unwrap();
+    let _: RecordOutcome = aged_ts_hip
+        .record(EpisodeDraft::new(
+            6_002,
+            p3,
+            None,
+            EpisodePayload::Raw,
+            None,
+            8_500,
+        ))
+        .unwrap();
+    assert_eq!(aged_ts_hip.stats().get_episode_count(), 2);
+    let mut empty_batch: Hippocampus =
+        Hippocampus::with_config(SdrConfig::new(64, 8, 8), HippocampusConfig::default()).unwrap();
+    for idx in 0..18_u32 {
+        let ep_id: u32 = empty_batch
+            .record(EpisodeDraft::new(
+                u64::from(idx),
+                Sdr::empty(64),
+                None,
+                EpisodePayload::Symbol(idx),
+                None,
+                5_000,
+            ))
+            .unwrap()
+            .get_episode_id();
+        assert!(empty_batch.mark_replayed(ep_id, true));
+    }
+    assert_eq!(empty_batch.prune_consolidated(true), 18);
+    assert_eq!(empty_batch.stats().get_episode_count(), 0);
+    let mut ovf_hip: Hippocampus = Hippocampus::from_state(
+        SdrConfig::new(64, 8, 8),
+        HippocampusConfig::default(),
+        HippocampusState::new(u32::MAX, Vec::new()),
+    )
+    .unwrap();
+    let before: Hippocampus = ovf_hip.clone();
+    assert!(matches!(
+        ovf_hip.record(EpisodeDraft::new(
+            999_999,
+            Sdr::from_bits(64, vec![0, 1, 2, 3]).unwrap(),
+            None,
+            EpisodePayload::Raw,
+            None,
+            5_000,
+        )),
+        Err(EngramError::CorruptData(_))
+    ));
+    assert_eq!(ovf_hip, before);
 }

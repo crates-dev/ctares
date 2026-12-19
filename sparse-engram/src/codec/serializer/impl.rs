@@ -10,8 +10,8 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<CodecHeader>` - Validated header or format/length error.
-    pub fn read_header(bytes: &[u8]) -> EngramResult<CodecHeader> {
+    /// - `Result<CodecHeader, EngramError>` - Validated header or format/length error.
+    pub fn read_header(bytes: &[u8]) -> Result<CodecHeader, EngramError> {
         if bytes.len() < ENGRAM_HEADER_LEN {
             return Err(EngramError::UnexpectedEof);
         }
@@ -44,8 +44,8 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<Vec<u8>>` - Canonical binary `.eng` buffer or validation error.
-    pub fn encode(snapshot: &BrainSnapshot) -> EngramResult<Vec<u8>> {
+    /// - `Result<Vec<u8>, EngramError>` - Canonical binary `.eng` buffer or validation error.
+    pub fn encode(snapshot: &BrainSnapshot) -> Result<Vec<u8>, EngramError> {
         let config: &BrainConfig = snapshot.get_config();
         config.validate()?;
         let modulator: &NeuromodulatorState = snapshot.get_modulator();
@@ -69,71 +69,21 @@ impl EngramCodec {
             *config.get_neuromod(),
             snapshot.get_cortex().clone(),
         )?;
-        let hip_state: HippocampusState = hip_store.to_state();
-        let neo_state: NeocortexState = neo_store.to_state();
-        let cortex_state: CortexState = cortex_store.to_state();
-        let last_ep: Option<u32> = snapshot.get_last_episode_id();
-        Self::validate_cross_refs(
-            lexicon.len() as u32,
-            last_ep,
-            &hip_store,
-            &hip_state,
-            &neo_state,
-        )?;
-        let width: u16 = sdr_cfg.get_width();
-        let total_cells: u32 =
-            u32::from(width) * u32::from(config.get_cortex().get_cells_per_column());
-        let seg_count: usize = cortex_state
-            .get_distal_segments()
-            .len()
-            .saturating_add(cortex_state.get_apical_segments().len());
-        let est_cap: usize = EST_BASE_PAYLOAD_BYTES
-            .saturating_add(lexicon.len().saturating_mul(EST_LEXICON_ENTRY_BYTES))
-            .saturating_add(
-                hip_state
-                    .get_episodes()
-                    .len()
-                    .saturating_mul(EST_RECORD_BYTES),
-            )
-            .saturating_add(
-                neo_state
-                    .get_concepts()
-                    .len()
-                    .saturating_mul(EST_RECORD_BYTES),
-            )
-            .saturating_add(neo_state.get_facts().len().saturating_mul(EST_FACT_BYTES))
-            .saturating_add(seg_count.saturating_mul(EST_SEGMENT_BYTES))
-            .min(MAX_PAYLOAD_LEN);
-        let mut payload: CodecWriter = CodecWriter::with_capacity(est_cap);
-        Self::write_config(&mut payload, config);
-        payload.write_u64_varint(snapshot.get_step_count());
-        payload.write_u64_le(snapshot.get_rng_state());
-        payload.write_i16_zigzag(snapshot.get_reward_baseline_bps());
-        payload.write_u16_varint(modulator.get_ach_bps());
-        payload.write_u16_varint(modulator.get_ne_bps());
-        payload.write_i16_zigzag(modulator.get_da_bps());
-        payload.write_bool(last_ep.is_some());
-        if let Some(ep_id) = last_ep {
-            payload.write_u32_varint(ep_id);
-        }
-        Self::write_lexicon(&mut payload, &lexicon);
-        Self::write_hippocampus(&mut payload, &hip_state, width)?;
-        Self::write_neocortex(&mut payload, &neo_state, width)?;
-        Self::write_cortex(&mut payload, &cortex_state, total_cells)?;
-        let payload_bytes: Vec<u8> = payload.into_bytes();
-        if payload_bytes.len() > MAX_PAYLOAD_LEN {
-            return Err(EngramError::PayloadTooLarge(payload_bytes.len()));
-        }
-        let mut out: CodecWriter =
-            CodecWriter::with_capacity(ENGRAM_HEADER_LEN + payload_bytes.len());
-        out.write_bytes(&ENGRAM_MAGIC);
-        out.write_u16_le(ENGRAM_VERSION);
-        out.write_u16_le(ENGRAM_FLAGS);
-        out.write_u32_le(payload_bytes.len() as u32);
-        let crc: u32 = Crc32::checksum_pair(&out.get_buffer()[..HEADER_CRC_OFFSET], &payload_bytes);
-        out.write_u32_le(crc);
-        out.write_bytes(&payload_bytes);
-        Ok(out.into_bytes())
+        let last_ep: Option<u32> = snapshot.try_get_last_episode_id();
+        Self::validate_cross_refs(lexicon.len() as u32, last_ep, &hip_store, &neo_store)?;
+        let view: BrainEncodeView<'_> = BrainEncodeView {
+            config,
+            step_count: snapshot.get_step_count(),
+            rng_state: snapshot.get_rng_state(),
+            reward_baseline_bps: snapshot.get_reward_baseline_bps(),
+            modulator,
+            last_episode_id: last_ep,
+            lexicon: &lexicon,
+            hippocampus: &hip_store,
+            neocortex: &neo_store,
+            cortex: &cortex_store,
+        };
+        Self::encode_view(&view)
     }
 
     /// Validates header, CRC32, framing, and all structural invariants, returning a canonical snapshot.
@@ -144,9 +94,33 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<BrainSnapshot>` - Validated snapshot with rebuilt derived state, or error.
-    pub fn decode(bytes: &[u8]) -> EngramResult<BrainSnapshot> {
-        let (snapshot, _): (BrainSnapshot, CodecBreakdown) = Self::decode_with_breakdown(bytes)?;
+    /// - `Result<BrainSnapshot, EngramError>` - Validated snapshot with rebuilt derived state, or error.
+    pub fn decode(bytes: &[u8]) -> Result<BrainSnapshot, EngramError> {
+        let (parts, _): (DecodedBrainParts, CodecBreakdown) = Self::decode_core(bytes)?;
+        let DecodedBrainParts {
+            config,
+            step_count,
+            rng_state,
+            reward_baseline_bps,
+            modulator,
+            last_episode_id,
+            lexicon,
+            hippocampus,
+            neocortex,
+            cortex,
+        }: DecodedBrainParts = parts;
+        let mut snapshot: BrainSnapshot = BrainSnapshot::default();
+        snapshot
+            .set_config(config)
+            .set_step_count(step_count)
+            .set_rng_state(rng_state)
+            .set_reward_baseline_bps(reward_baseline_bps)
+            .set_modulator(modulator)
+            .set_last_episode_id(last_episode_id)
+            .set_lexicon(lexicon)
+            .set_hippocampus(hippocampus.to_state())
+            .set_neocortex(neocortex.to_state())
+            .set_cortex(cortex.to_state());
         Ok(snapshot)
     }
 
@@ -158,13 +132,40 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<CodecBreakdown>` - Exact byte breakdown summing to `bytes.len()`, or error.
-    pub fn inspect(bytes: &[u8]) -> EngramResult<CodecBreakdown> {
-        let (_, breakdown): (BrainSnapshot, CodecBreakdown) = Self::decode_with_breakdown(bytes)?;
+    /// - `Result<CodecBreakdown, EngramError>` - Exact byte breakdown summing to `bytes.len()`, or error.
+    pub fn inspect(bytes: &[u8]) -> Result<CodecBreakdown, EngramError> {
+        let (_, breakdown): (DecodedBrainParts, CodecBreakdown) = Self::decode_core(bytes)?;
         Ok(breakdown)
     }
 
-    /// Shared validated decoding routine producing both the snapshot and its section breakdown.
+    /// Encodes a live [`EngramBrain`] directly into canonical `.eng` bytes without snapshot round-trips.
+    ///
+    /// # Arguments
+    ///
+    /// - `&EngramBrain` - Live brain instance to serialize.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<u8>, EngramError>` - Canonical binary `.eng` buffer or size/validation error.
+    pub(crate) fn encode_brain(brain: &EngramBrain) -> Result<Vec<u8>, EngramError> {
+        Self::encode_view(&Self::brain_view(brain))
+    }
+
+    /// Computes the exact canonical `.eng` section breakdown of a live [`EngramBrain`] without allocating the payload or hashing CRC32.
+    ///
+    /// # Arguments
+    ///
+    /// - `&EngramBrain` - Live brain instance to measure.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<CodecBreakdown, EngramError>` - Exact per-section and total byte counts, or size/validation error.
+    pub(crate) fn measure_brain(brain: &EngramBrain) -> Result<CodecBreakdown, EngramError> {
+        let mut counter: CodecWriter = CodecWriter::counter();
+        Self::write_brain_sections(&mut counter, &Self::brain_view(brain))
+    }
+
+    /// Validates `.eng` bytes and returns already-constructed stores without converting back into `*State` snapshots.
     ///
     /// # Arguments
     ///
@@ -172,8 +173,186 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<(BrainSnapshot, CodecBreakdown)>` - Validated snapshot and breakdown.
-    fn decode_with_breakdown(bytes: &[u8]) -> EngramResult<(BrainSnapshot, CodecBreakdown)> {
+    /// - `Result<DecodedBrainParts, EngramError>` - Validated stores and metadata ready for [`EngramBrain`] assembly.
+    pub(crate) fn decode_to_brain_parts(bytes: &[u8]) -> Result<DecodedBrainParts, EngramError> {
+        let (parts, _): (DecodedBrainParts, CodecBreakdown) = Self::decode_core(bytes)?;
+        Ok(parts)
+    }
+
+    /// Builds a borrowed [`BrainEncodeView`] directly from a live [`EngramBrain`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a EngramBrain` - Source brain instance.
+    ///
+    /// # Returns
+    ///
+    /// - `BrainEncodeView<'a>` - Borrowed canonical view with `last_episode_id` filtered to resident episodes.
+    #[inline(always)]
+    fn brain_view<'a>(brain: &'a EngramBrain) -> BrainEncodeView<'a> {
+        let hippocampus: &'a Hippocampus = brain.get_hippocampus();
+        let last_episode_id: Option<u32> = brain
+            .try_get_last_episode_id()
+            .filter(|id: &u32| hippocampus.get(*id).is_some());
+        BrainEncodeView {
+            config: brain.get_config(),
+            step_count: brain.get_step_count(),
+            rng_state: brain.get_rng_state(),
+            reward_baseline_bps: brain.get_reward_baseline_bps(),
+            modulator: brain.get_modulator(),
+            last_episode_id,
+            lexicon: brain.get_lexicon(),
+            hippocampus,
+            neocortex: brain.get_neocortex(),
+            cortex: brain.get_cortex(),
+        }
+    }
+
+    /// Encodes a validated [`BrainEncodeView`] into one pre-sized buffer, patching header and CRC32 in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BrainEncodeView<'_>` - Borrowed validated brain state.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<u8>, EngramError>` - Complete canonical `.eng` buffer or error.
+    fn encode_view(view: &BrainEncodeView<'_>) -> Result<Vec<u8>, EngramError> {
+        let seg_count: usize = view
+            .cortex
+            .get_segments()
+            .len()
+            .saturating_sub(view.cortex.get_free_slots().len());
+        let est_cap: usize = EST_BASE_PAYLOAD_BYTES
+            .saturating_add(view.lexicon.len().saturating_mul(EST_LEXICON_ENTRY_BYTES))
+            .saturating_add(
+                view.hippocampus
+                    .get_episodes()
+                    .len()
+                    .saturating_mul(EST_RECORD_BYTES),
+            )
+            .saturating_add(
+                view.neocortex
+                    .get_concepts()
+                    .len()
+                    .saturating_mul(EST_RECORD_BYTES),
+            )
+            .saturating_add(
+                view.neocortex
+                    .get_facts()
+                    .len()
+                    .saturating_mul(EST_FACT_BYTES),
+            )
+            .saturating_add(seg_count.saturating_mul(EST_SEGMENT_BYTES))
+            .min(MAX_PAYLOAD_LEN);
+        let mut writer: CodecWriter = CodecWriter::with_capacity(ENGRAM_HEADER_LEN + est_cap);
+        let breakdown: CodecBreakdown = Self::write_brain_sections(&mut writer, view)?;
+        let payload_len: u32 = breakdown.get_total_bytes() - (ENGRAM_HEADER_LEN as u32);
+        let buffer: &mut [u8] = writer.get_mut_buffer().as_mut_slice();
+        buffer[..ENGRAM_MAGIC.len()].copy_from_slice(&ENGRAM_MAGIC);
+        buffer[HEADER_VERSION_OFFSET..HEADER_FLAGS_OFFSET]
+            .copy_from_slice(&ENGRAM_VERSION.to_le_bytes());
+        buffer[HEADER_FLAGS_OFFSET..HEADER_LEN_OFFSET].copy_from_slice(&ENGRAM_FLAGS.to_le_bytes());
+        buffer[HEADER_LEN_OFFSET..HEADER_CRC_OFFSET].copy_from_slice(&payload_len.to_le_bytes());
+        let crc: u32 =
+            Crc32::checksum_pair(&buffer[..HEADER_CRC_OFFSET], &buffer[ENGRAM_HEADER_LEN..]);
+        buffer[HEADER_CRC_OFFSET..ENGRAM_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+        Ok(writer.into_bytes())
+    }
+
+    /// Writes or counts the reserved header placeholder followed by all canonical `.eng` payload sections.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut CodecWriter` - Destination writer (buffer-backed or counting-only).
+    /// - `&BrainEncodeView<'_>` - Borrowed validated brain state.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<CodecBreakdown, EngramError>` - Exact per-section and total byte breakdown, or error.
+    fn write_brain_sections(
+        writer: &mut CodecWriter,
+        view: &BrainEncodeView<'_>,
+    ) -> Result<CodecBreakdown, EngramError> {
+        writer.write_bytes(&[0_u8; ENGRAM_HEADER_LEN]);
+        let config_start: usize = writer.len();
+        Self::write_config(writer, view.config);
+        let state_start: usize = writer.len();
+        writer.write_u64_varint(view.step_count);
+        writer.write_u64_le(view.rng_state);
+        writer.write_i16_zigzag(view.reward_baseline_bps);
+        writer.write_u16_varint(view.modulator.get_ach_bps());
+        writer.write_u16_varint(view.modulator.get_ne_bps());
+        writer.write_i16_zigzag(view.modulator.get_da_bps());
+        writer.write_bool(view.last_episode_id.is_some());
+        if let Some(ep_id) = view.last_episode_id {
+            writer.write_u32_varint(ep_id);
+        }
+        let lexicon_start: usize = writer.len();
+        Self::write_lexicon(writer, view.lexicon);
+        let hip_start: usize = writer.len();
+        Self::write_hippocampus(writer, view.hippocampus);
+        let neo_start: usize = writer.len();
+        Self::write_neocortex(writer, view.neocortex);
+        let cortex_start: usize = writer.len();
+        Self::write_cortex(writer, view.cortex)?;
+        let end_offset: usize = writer.len();
+        let payload_len: usize = end_offset - ENGRAM_HEADER_LEN;
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(EngramError::PayloadTooLarge(payload_len));
+        }
+        Ok(Self::build_breakdown(
+            [
+                config_start,
+                state_start,
+                lexicon_start,
+                hip_start,
+                neo_start,
+                cortex_start,
+                end_offset,
+            ],
+            end_offset,
+        ))
+    }
+
+    /// Populates a [`CodecBreakdown`] from consecutive section boundary offsets and total byte length.
+    ///
+    /// # Arguments
+    ///
+    /// - `[usize; SECTION_BOUNDARY_COUNT]` - Offsets `[config, state, lexicon, hip, neo, cortex, end]`.
+    /// - `usize` - Total encoded `.eng` byte length including the fixed header.
+    ///
+    /// # Returns
+    ///
+    /// - `CodecBreakdown` - Exact per-section and total byte counts.
+    #[inline(always)]
+    fn build_breakdown(
+        offsets: [usize; SECTION_BOUNDARY_COUNT],
+        total_bytes: usize,
+    ) -> CodecBreakdown {
+        let mut breakdown: CodecBreakdown = CodecBreakdown::default();
+        breakdown
+            .set_header_bytes(ENGRAM_HEADER_LEN as u32)
+            .set_config_bytes((offsets[1] - offsets[0]) as u32)
+            .set_state_bytes((offsets[2] - offsets[1]) as u32)
+            .set_lexicon_bytes((offsets[3] - offsets[2]) as u32)
+            .set_hippocampus_bytes((offsets[4] - offsets[3]) as u32)
+            .set_neocortex_bytes((offsets[5] - offsets[4]) as u32)
+            .set_cortex_bytes((offsets[6] - offsets[5]) as u32)
+            .set_total_bytes(total_bytes as u32);
+        breakdown
+    }
+
+    /// Shared validated decoding routine producing both constructed stores and section breakdown.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Complete `.eng` snapshot byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(DecodedBrainParts, CodecBreakdown), EngramError>` - Validated parts and breakdown.
+    fn decode_core(bytes: &[u8]) -> Result<(DecodedBrainParts, CodecBreakdown), EngramError> {
         let header: CodecHeader = Self::read_header(bytes)?;
         let expected_total: usize = ENGRAM_HEADER_LEN + (header.get_payload_len() as usize);
         if bytes.len() < expected_total {
@@ -232,39 +411,37 @@ impl EngramCodec {
             *config.get_neuromod(),
             raw_cortex,
         )?;
-        let hip_state: HippocampusState = hip_store.to_state();
-        let neo_state: NeocortexState = neo_store.to_state();
-        let cortex_state: CortexState = cortex_store.to_state();
         Self::validate_cross_refs(
             lexicon.len() as u32,
             last_episode_id,
             &hip_store,
-            &hip_state,
-            &neo_state,
+            &neo_store,
         )?;
-        let mut snapshot: BrainSnapshot = BrainSnapshot::default();
-        snapshot
-            .set_config(config)
-            .set_step_count(step_count)
-            .set_rng_state(rng_state)
-            .set_reward_baseline_bps(reward_baseline_bps)
-            .set_modulator(modulator)
-            .set_last_episode_id(last_episode_id)
-            .set_lexicon(lexicon)
-            .set_hippocampus(hip_state)
-            .set_neocortex(neo_state)
-            .set_cortex(cortex_state);
-        let mut breakdown: CodecBreakdown = CodecBreakdown::default();
-        breakdown
-            .set_header_bytes(ENGRAM_HEADER_LEN as u32)
-            .set_config_bytes((state_start - config_start) as u32)
-            .set_state_bytes((lexicon_start - state_start) as u32)
-            .set_lexicon_bytes((hip_start - lexicon_start) as u32)
-            .set_hippocampus_bytes((neo_start - hip_start) as u32)
-            .set_neocortex_bytes((cortex_start - neo_start) as u32)
-            .set_cortex_bytes((end_offset - cortex_start) as u32)
-            .set_total_bytes(expected_total as u32);
-        Ok((snapshot, breakdown))
+        let parts: DecodedBrainParts = DecodedBrainParts {
+            config,
+            step_count,
+            rng_state,
+            reward_baseline_bps,
+            modulator,
+            last_episode_id,
+            lexicon,
+            hippocampus: hip_store,
+            neocortex: neo_store,
+            cortex: cortex_store,
+        };
+        let breakdown: CodecBreakdown = Self::build_breakdown(
+            [
+                config_start,
+                state_start,
+                lexicon_start,
+                hip_start,
+                neo_start,
+                cortex_start,
+                end_offset,
+            ],
+            expected_total,
+        );
+        Ok((parts, breakdown))
     }
 
     /// Validates that neuromodulator levels lie within canonical basis-point bounds.
@@ -275,9 +452,9 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` when within range.
+    /// - `Result<(), EngramError>` - `Ok(())` when within range.
     #[inline(always)]
-    fn validate_modulator(modulator: &NeuromodulatorState) -> EngramResult<()> {
+    fn validate_modulator(modulator: &NeuromodulatorState) -> Result<(), EngramError> {
         let max_signed: i16 = BPS_SCALE as i16;
         let da: i16 = modulator.get_da_bps();
         if modulator.get_ach_bps() > BPS_SCALE
@@ -298,9 +475,9 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` when within `-10_000..=10_000`.
+    /// - `Result<(), EngramError>` - `Ok(())` when within `-10_000..=10_000`.
     #[inline(always)]
-    fn validate_reward_baseline(reward_baseline_bps: i16) -> EngramResult<()> {
+    fn validate_reward_baseline(reward_baseline_bps: i16) -> Result<(), EngramError> {
         let max_signed: i16 = BPS_SCALE as i16;
         if reward_baseline_bps < -max_signed || reward_baseline_bps > max_signed {
             return Err(EngramError::CorruptData(ERR_REWARD_BASE.to_string()));
@@ -317,9 +494,9 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` or [`EngramError::UnknownSymbol`].
+    /// - `Result<(), EngramError>` - `Ok(())` or [`EngramError::UnknownSymbol`].
     #[inline(always)]
-    fn check_symbol(id: u32, lex_len: u32) -> EngramResult<()> {
+    fn check_symbol(id: u32, lex_len: u32) -> Result<(), EngramError> {
         if id < lex_len {
             Ok(())
         } else {
@@ -334,26 +511,24 @@ impl EngramCodec {
     /// - `u32` - Exclusive lexicon identifier bound.
     /// - `Option<u32>` - Optional `last_episode_id`.
     /// - `&Hippocampus` - Validated hippocampus store.
-    /// - `&HippocampusState` - Canonical hippocampus state.
-    /// - `&NeocortexState` - Canonical neocortex state.
+    /// - `&Neocortex` - Validated neocortex store.
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` or missing-reference error.
+    /// - `Result<(), EngramError>` - `Ok(())` or missing-reference error.
     fn validate_cross_refs(
         lex_len: u32,
         last_episode_id: Option<u32>,
         hip_store: &Hippocampus,
-        hip_state: &HippocampusState,
-        neo_state: &NeocortexState,
-    ) -> EngramResult<()> {
+        neo_store: &Neocortex,
+    ) -> Result<(), EngramError> {
         if let Some(ep_id) = last_episode_id
             && hip_store.get(ep_id).is_none()
         {
             return Err(EngramError::UnknownEpisode(ep_id));
         }
-        for episode in hip_state.get_episodes() {
-            match *episode.get_payload() {
+        for episode in hip_store.get_episodes().values() {
+            match episode.get_payload() {
                 EpisodePayload::Raw => {}
                 EpisodePayload::Symbol(id) | EpisodePayload::Text(id) => {
                     Self::check_symbol(id, lex_len)?;
@@ -377,17 +552,17 @@ impl EngramCodec {
                 }
             }
         }
-        for concept in neo_state.get_concepts() {
+        for concept in neo_store.get_concepts().values() {
             if let Some(id) = concept.get_label_id() {
                 Self::check_symbol(id, lex_len)?;
             }
         }
-        for fact in neo_state.get_facts() {
+        for fact in neo_store.get_facts().values() {
             Self::check_symbol(fact.get_subject(), lex_len)?;
             Self::check_symbol(fact.get_relation(), lex_len)?;
             Self::check_symbol(fact.get_object(), lex_len)?;
         }
-        for rule in neo_state.get_rules() {
+        for rule in neo_store.get_rules().values() {
             Self::check_symbol(rule.get_first_rel(), lex_len)?;
             Self::check_symbol(rule.get_second_rel(), lex_len)?;
             Self::check_symbol(rule.get_inferred_rel(), lex_len)?;
@@ -462,8 +637,8 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<BrainConfig>` - Decoded configuration or error.
-    fn read_config(reader: &mut CodecReader<'_>) -> EngramResult<BrainConfig> {
+    /// - `Result<BrainConfig, EngramError>` - Decoded configuration or error.
+    fn read_config(reader: &mut CodecReader<'_>) -> Result<BrainConfig, EngramError> {
         let seed: u64 = reader.read_u64_le()?;
         let sdr: SdrConfig = SdrConfig::new(
             reader.read_u16_varint()?,
@@ -556,8 +731,8 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<Lexicon>` - Validated lexicon or error.
-    fn read_lexicon(reader: &mut CodecReader<'_>) -> EngramResult<Lexicon> {
+    /// - `Result<Lexicon, EngramError>` - Validated lexicon or error.
+    fn read_lexicon(reader: &mut CodecReader<'_>) -> Result<Lexicon, EngramError> {
         let count: usize = reader.read_usize_varint(MAX_PAYLOAD_LEN)?;
         if count > reader.remaining() / MIN_LEXICON_ENTRY_BYTES {
             return Err(EngramError::UnexpectedEof);
@@ -572,37 +747,27 @@ impl EngramCodec {
         Lexicon::from_entries(entries)
     }
 
-    /// Serializes canonical ascending [`HippocampusState`].
+    /// Serializes canonical ascending [`Hippocampus`] episodes directly from its ordered map.
     ///
     /// # Arguments
     ///
     /// - `&mut CodecWriter` - Destination writer.
-    /// - `&HippocampusState` - Canonical state sorted by ascending episode ID.
-    /// - `u16` - Configured SDR width.
-    ///
-    /// # Returns
-    ///
-    /// - `EngramResult<()>` - `Ok(())` or validation error.
-    fn write_hippocampus(
-        writer: &mut CodecWriter,
-        state: &HippocampusState,
-        width: u16,
-    ) -> EngramResult<()> {
-        let episodes: &Vec<Episode> = state.get_episodes();
-        let limit: u32 = u32::from(width);
-        writer.write_u32_varint(state.get_next_id());
+    /// - `&Hippocampus` - Validated hippocampus store keyed by ascending episode ID.
+    fn write_hippocampus(writer: &mut CodecWriter, store: &Hippocampus) {
+        let episodes: &BTreeMap<u32, Episode> = store.get_episodes();
+        writer.write_u32_varint(store.get_next_id());
         writer.write_usize_varint(episodes.len());
         let mut prev_id: u32 = 0;
-        for (idx, ep) in episodes.iter().enumerate() {
+        for (idx, ep) in episodes.values().enumerate() {
             let id: u32 = ep.get_id();
             let delta: u32 = if idx == 0 { id } else { id - prev_id };
             prev_id = id;
             writer.write_u32_varint(delta);
             writer.write_u64_varint(ep.get_timestamp());
-            let ctx: &Option<Sdr> = ep.try_get_context();
+            let ctx: Option<&Sdr> = ep.get_context();
             let prev_ep: Option<u32> = ep.get_prev_episode();
             let next_ep: Option<u32> = ep.get_next_episode();
-            let payload: EpisodePayload = *ep.get_payload();
+            let payload: EpisodePayload = ep.get_payload();
             let mut flags: u8 = payload.to_tag() << EP_TAG_SHIFT;
             if ctx.is_some() {
                 flags |= EP_HAS_CTX;
@@ -621,9 +786,9 @@ impl EngramCodec {
             writer.write_i64_zigzag(i64::from(ep.get_reward_sum_bps()));
             writer.write_u32_varint(ep.get_recall_count());
             writer.write_u32_varint(ep.get_replay_count());
-            writer.write_delta_u16(ep.get_pattern().get_bits(), limit)?;
+            writer.write_delta_u16(ep.get_pattern().get_bits());
             if let Some(ctx_sdr) = ctx {
-                writer.write_delta_u16(ctx_sdr.get_bits(), limit)?;
+                writer.write_delta_u16(ctx_sdr.get_bits());
             }
             if let Some(prev_val) = prev_ep {
                 writer.write_u32_varint(prev_val);
@@ -661,7 +826,6 @@ impl EngramCodec {
                 }
             }
         }
-        Ok(())
     }
 
     /// Deserializes raw [`HippocampusState`] preserving strict ID monotonicity.
@@ -673,11 +837,11 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<HippocampusState>` - Decoded state or error.
+    /// - `Result<HippocampusState, EngramError>` - Decoded state or error.
     fn read_hippocampus(
         reader: &mut CodecReader<'_>,
         width: u16,
-    ) -> EngramResult<HippocampusState> {
+    ) -> Result<HippocampusState, EngramError> {
         let next_id: u32 = reader.read_u32_varint()?;
         let count: usize = reader.read_usize_varint(MAX_PAYLOAD_LEN)?;
         if count > reader.remaining() / MIN_EPISODE_BYTES {
@@ -769,28 +933,18 @@ impl EngramCodec {
         Ok(HippocampusState::new(next_id, episodes))
     }
 
-    /// Serializes canonical [`NeocortexState`] (omitting rebuildable prototypes and child lists).
+    /// Serializes canonical [`Neocortex`] entries directly from ordered maps (omitting rebuildable state).
     ///
     /// # Arguments
     ///
     /// - `&mut CodecWriter` - Destination writer.
-    /// - `&NeocortexState` - Canonical sorted state.
-    /// - `u16` - Configured SDR width.
-    ///
-    /// # Returns
-    ///
-    /// - `EngramResult<()>` - `Ok(())` or validation error.
-    fn write_neocortex(
-        writer: &mut CodecWriter,
-        state: &NeocortexState,
-        width: u16,
-    ) -> EngramResult<()> {
-        let limit: u32 = u32::from(width);
-        let concepts: &Vec<ConceptAssembly> = state.get_concepts();
-        writer.write_u32_varint(state.get_next_concept_id());
+    /// - `&Neocortex` - Validated neocortex store.
+    fn write_neocortex(writer: &mut CodecWriter, store: &Neocortex) {
+        let concepts: &BTreeMap<u32, ConceptAssembly> = store.get_concepts();
+        writer.write_u32_varint(store.get_next_concept_id());
         writer.write_usize_varint(concepts.len());
         let mut prev_id: u32 = 0;
-        for (idx, concept) in concepts.iter().enumerate() {
+        for (idx, concept) in concepts.values().enumerate() {
             let id: u32 = concept.get_id();
             let delta: u32 = if idx == 0 { id } else { id - prev_id };
             prev_id = id;
@@ -815,17 +969,17 @@ impl EngramCodec {
             writer.write_u32_varint(concept.get_member_count());
             writer.write_u32_varint(concept.get_activation_count());
             writer.write_u16_varint(concept.get_strength_bps());
-            let support: &Vec<BitWeight> = concept.get_bit_support();
-            let bits: Vec<u16> = support.iter().map(BitWeight::get_bit).collect();
-            writer.write_delta_u16(&bits, limit)?;
+            let support: &[BitWeight] = concept.get_bit_support();
+            writer.write_delta_u16_by(support, BitWeight::get_bit);
+            writer.reserve(support.len());
             for entry in support {
                 writer.write_u8(entry.get_weight());
             }
         }
-        let facts: &Vec<SemanticFact> = state.get_facts();
+        let facts: &BTreeMap<FactTriple, SemanticFact> = store.get_facts();
         writer.write_usize_varint(facts.len());
         let mut prev_subject: u32 = 0;
-        for (idx, fact) in facts.iter().enumerate() {
+        for (idx, fact) in facts.values().enumerate() {
             let subject: u32 = fact.get_subject();
             let delta: u32 = if idx == 0 {
                 subject
@@ -840,10 +994,10 @@ impl EngramCodec {
             writer.write_u32_varint(fact.get_support());
             writer.write_u8(fact.get_status().to_tag());
         }
-        let rules: &Vec<LearnedRule> = state.get_rules();
+        let rules: &BTreeMap<RuleKey, LearnedRule> = store.get_rules();
         writer.write_usize_varint(rules.len());
         let mut prev_first: u32 = 0;
-        for (idx, rule) in rules.iter().enumerate() {
+        for (idx, rule) in rules.values().enumerate() {
             let first: u32 = rule.get_first_rel();
             let delta: u32 = if idx == 0 { first } else { first - prev_first };
             prev_first = first;
@@ -853,7 +1007,6 @@ impl EngramCodec {
             writer.write_u32_varint(rule.get_support());
             writer.write_u16_varint(rule.get_confidence_bps());
         }
-        Ok(())
     }
 
     /// Deserializes raw [`NeocortexState`] before `Neocortex::from_state` validation/rebuild.
@@ -865,8 +1018,11 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<NeocortexState>` - Decoded state or error.
-    fn read_neocortex(reader: &mut CodecReader<'_>, width: u16) -> EngramResult<NeocortexState> {
+    /// - `Result<NeocortexState, EngramError>` - Decoded state or error.
+    fn read_neocortex(
+        reader: &mut CodecReader<'_>,
+        width: u16,
+    ) -> Result<NeocortexState, EngramError> {
         let next_concept_id: u32 = reader.read_u32_varint()?;
         let concept_count: usize = reader.read_usize_varint(MAX_PAYLOAD_LEN)?;
         if concept_count > reader.remaining() / MIN_CONCEPT_BYTES {
@@ -1001,79 +1157,128 @@ impl EngramCodec {
         Ok(NeocortexState::new(next_concept_id, concepts, facts, rules))
     }
 
-    /// Serializes canonical [`CortexState`] with a lossless deduplicated presynaptic motif pool.
+    /// Serializes canonical [`Cortex`] state directly using a zero-`Vec` deduplicated presynaptic motif pool.
     ///
     /// # Arguments
     ///
     /// - `&mut CodecWriter` - Destination writer.
-    /// - `&CortexState` - Canonical state with segments sorted by `(cell, id)`.
-    /// - `u32` - Total addressable cortical cell count (`width * cells_per_column`).
+    /// - `&Cortex` - Validated cortical store (empty-synapse tombstone slots are skipped).
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` or validation error.
-    fn write_cortex(
-        writer: &mut CodecWriter,
-        state: &CortexState,
-        total_cells: u32,
-    ) -> EngramResult<()> {
-        writer.write_u32_varint(state.get_next_segment_id());
-        writer.write_u64_varint(state.get_step_count());
-        writer.write_u64_le(state.get_rng_state());
-        let distal: &Vec<DendriticSegment> = state.get_distal_segments();
-        let apical: &Vec<DendriticSegment> = state.get_apical_segments();
+    /// - `Result<(), EngramError>` - `Ok(())` or synapse-budget error.
+    fn write_cortex(writer: &mut CodecWriter, cortex: &Cortex) -> Result<(), EngramError> {
+        writer.write_u32_varint(cortex.get_next_segment_id());
+        writer.write_u64_varint(cortex.get_step_count());
+        writer.write_u64_le(cortex.get_rng().get_state());
+        let segments: &[DendriticSegment] = cortex.get_segments();
+        let live_count: usize = segments.len().saturating_sub(cortex.get_free_slots().len());
+        let mut distal_slots: Vec<u32> = Vec::with_capacity(live_count);
+        let mut apical_slots: Vec<u32> = Vec::new();
+        for (slot, seg) in segments.iter().enumerate() {
+            if seg.get_synapses().is_empty() {
+                continue;
+            }
+            match seg.get_kind() {
+                SegmentKind::Distal => distal_slots.push(slot as u32),
+                SegmentKind::Apical => apical_slots.push(slot as u32),
+            }
+        }
+        distal_slots.sort_unstable_by_key(|&slot: &u32| {
+            let seg: &DendriticSegment = &segments[slot as usize];
+            (seg.get_cell(), seg.get_id())
+        });
+        apical_slots.sort_unstable_by_key(|&slot: &u32| {
+            let seg: &DendriticSegment = &segments[slot as usize];
+            (seg.get_cell(), seg.get_id())
+        });
+        let total_segs: usize = distal_slots.len() + apical_slots.len();
         let mut total_synapses: usize = 0;
-        let mut unique_motifs: BTreeSet<Vec<u16>> = BTreeSet::new();
-        for seg in distal.iter().chain(apical.iter()) {
-            let motif: Vec<u16> = seg
-                .get_synapses()
-                .iter()
-                .map(Synapse::get_presynaptic)
-                .collect();
-            total_synapses = total_synapses.saturating_add(motif.len());
+        let mut motif_refs: Vec<(&[Synapse], usize)> = Vec::with_capacity(total_segs);
+        for (order_idx, &slot) in distal_slots.iter().chain(apical_slots.iter()).enumerate() {
+            let synapses: &[Synapse] = segments[slot as usize].get_synapses();
+            total_synapses = total_synapses.saturating_add(synapses.len());
             if total_synapses > MAX_DECODED_SYNAPSES {
                 return Err(EngramError::CorruptData(ERR_SYNAPSE_BUDGET.to_string()));
             }
-            unique_motifs.insert(motif);
+            motif_refs.push((synapses, order_idx));
         }
-        let mut motif_ids: BTreeMap<Vec<u16>, u32> = BTreeMap::new();
+        motif_refs.sort_unstable_by(
+            |&(left, _): &(&[Synapse], usize), &(right, _): &(&[Synapse], usize)| {
+                left.iter()
+                    .map(Synapse::get_presynaptic)
+                    .cmp(right.iter().map(Synapse::get_presynaptic))
+            },
+        );
+        let mut unique_motifs: Vec<&[Synapse]> = Vec::new();
+        let mut motif_ids: Vec<u32> = vec![0; total_segs];
+        for (synapses, order_idx) in motif_refs {
+            let is_new: bool = match unique_motifs.last() {
+                Some(prev) => !Self::same_motif(prev, synapses),
+                None => true,
+            };
+            if is_new {
+                unique_motifs.push(synapses);
+            }
+            motif_ids[order_idx] = (unique_motifs.len() - 1) as u32;
+        }
         writer.write_usize_varint(unique_motifs.len());
-        for (idx, motif) in unique_motifs.into_iter().enumerate() {
-            writer.write_delta_u16(&motif, total_cells)?;
-            motif_ids.insert(motif, idx as u32);
+        for motif in unique_motifs {
+            writer.write_delta_u16_by(motif, Synapse::get_presynaptic);
         }
-        Self::write_segment_list(writer, distal, &motif_ids);
-        Self::write_segment_list(writer, apical, &motif_ids);
-        writer.write_delta_u16(state.get_prev_active_cells(), total_cells)?;
-        writer.write_delta_u16(state.get_prev_winner_cells(), total_cells)?;
-        writer.write_delta_u16(state.get_prev_predictive_cells(), total_cells)?;
+        let split: usize = distal_slots.len();
+        Self::write_segment_list(writer, segments, &distal_slots, &motif_ids[..split]);
+        Self::write_segment_list(writer, segments, &apical_slots, &motif_ids[split..]);
+        writer.write_delta_u16(cortex.get_prev_active_cells());
+        writer.write_delta_u16(cortex.get_prev_winner_cells());
+        writer.write_delta_u16(cortex.get_prev_predictive_cells());
         Ok(())
     }
 
-    /// Serializes a segment list sorted by `(cell, id)` referencing `motif_ids`.
+    /// Returns `true` when two synapse slices share identical presynaptic index sequences.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Synapse]` - First sorted synapse slice.
+    /// - `&[Synapse]` - Second sorted synapse slice.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether both slices have matching length and presynaptic indices.
+    #[inline(always)]
+    fn same_motif(left: &[Synapse], right: &[Synapse]) -> bool {
+        left.len() == right.len()
+            && left
+                .iter()
+                .map(Synapse::get_presynaptic)
+                .eq(right.iter().map(Synapse::get_presynaptic))
+    }
+
+    /// Serializes live segment slots sorted by `(cell, id)` using precomputed `motif_ids`.
     ///
     /// # Arguments
     ///
     /// - `&mut CodecWriter` - Destination writer.
-    /// - `&[DendriticSegment]` - Sorted segment slice.
-    /// - `&BTreeMap<Vec<u16>, u32>` - Canonical motif-to-ID pool map.
+    /// - `&[DendriticSegment]` - Dense cortical segment storage.
+    /// - `&[u32]` - Live segment slot indices sorted by `(cell, id)`.
+    /// - `&[u32]` - Canonical motif pool identifier aligned one-to-one with `slots`.
     fn write_segment_list(
         writer: &mut CodecWriter,
         segments: &[DendriticSegment],
-        motif_ids: &BTreeMap<Vec<u16>, u32>,
+        slots: &[u32],
+        motif_ids: &[u32],
     ) {
-        writer.write_usize_varint(segments.len());
+        writer.write_usize_varint(slots.len());
         let mut prev_cell: u16 = 0;
-        for (idx, seg) in segments.iter().enumerate() {
+        for (idx, &slot) in slots.iter().enumerate() {
+            let seg: &DendriticSegment = &segments[slot as usize];
             let cell: u16 = seg.get_cell();
             let cell_delta: u16 = if idx == 0 { cell } else { cell - prev_cell };
             prev_cell = cell;
-            let synapses: &Vec<Synapse> = seg.get_synapses();
-            let motif: Vec<u16> = synapses.iter().map(Synapse::get_presynaptic).collect();
-            let motif_id: u32 = motif_ids[&motif];
+            let synapses: &[Synapse] = seg.get_synapses();
             writer.write_u32_varint(seg.get_id());
             writer.write_u16_varint(cell_delta);
-            writer.write_u32_varint(motif_id);
+            writer.write_u32_varint(motif_ids[idx]);
             writer.write_i8(seg.get_value_bias());
             let first_perm: u8 = synapses[0].get_permanence();
             let is_uniform: bool = synapses
@@ -1083,6 +1288,7 @@ impl EngramCodec {
                 writer.write_u8(PERM_UNIFORM);
                 writer.write_u8(first_perm);
             } else {
+                writer.reserve(1 + synapses.len());
                 writer.write_u8(PERM_RAW);
                 for syn in synapses {
                     writer.write_u8(syn.get_permanence());
@@ -1101,12 +1307,12 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<CortexState>` - Decoded state or error.
+    /// - `Result<CortexState, EngramError>` - Decoded state or error.
     fn read_cortex(
         reader: &mut CodecReader<'_>,
         width: u16,
         cortex_cfg: &CortexConfig,
-    ) -> EngramResult<CortexState> {
+    ) -> Result<CortexState, EngramError> {
         let total_cells: u32 = u32::from(width) * u32::from(cortex_cfg.get_cells_per_column());
         let max_cells: usize = total_cells as usize;
         let max_segments: usize = cortex_cfg.get_max_segments() as usize;
@@ -1190,7 +1396,7 @@ impl EngramCodec {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<Vec<DendriticSegment>>` - Decoded segments or error.
+    /// - `Result<Vec<DendriticSegment>, EngramError>` - Decoded segments or error.
     fn read_segment_list(
         reader: &mut CodecReader<'_>,
         kind: SegmentKind,
@@ -1199,7 +1405,7 @@ impl EngramCodec {
         cortex_cfg: &CortexConfig,
         width: u16,
         budget: &mut (usize, usize),
-    ) -> EngramResult<Vec<DendriticSegment>> {
+    ) -> Result<Vec<DendriticSegment>, EngramError> {
         let count: usize = reader.read_usize_varint(MAX_PAYLOAD_LEN)?;
         if count > reader.remaining() / MIN_SEGMENT_BYTES {
             return Err(EngramError::UnexpectedEof);

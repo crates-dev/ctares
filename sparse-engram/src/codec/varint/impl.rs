@@ -13,7 +13,7 @@ impl VarintCodec {
     /// - `u16` - Zigzag-encoded unsigned 16-bit integer.
     #[inline(always)]
     #[must_use]
-    pub fn encode_zigzag_i16(value: i16) -> u16 {
+    pub(crate) const fn encode_zigzag_i16(value: i16) -> u16 {
         ((value << 1) ^ (value >> ZIGZAG_SHIFT_16)) as u16
     }
 
@@ -28,7 +28,7 @@ impl VarintCodec {
     /// - `i16` - Original signed 16-bit integer.
     #[inline(always)]
     #[must_use]
-    pub fn decode_zigzag_i16(encoded: u16) -> i16 {
+    pub(crate) const fn decode_zigzag_i16(encoded: u16) -> i16 {
         ((encoded >> 1) as i16) ^ -((encoded & 1) as i16)
     }
 
@@ -43,7 +43,7 @@ impl VarintCodec {
     /// - `u64` - Zigzag-encoded unsigned 64-bit integer.
     #[inline(always)]
     #[must_use]
-    pub fn encode_zigzag_i64(value: i64) -> u64 {
+    pub(crate) const fn encode_zigzag_i64(value: i64) -> u64 {
         ((value << 1) ^ (value >> ZIGZAG_SHIFT_64)) as u64
     }
 
@@ -58,20 +58,28 @@ impl VarintCodec {
     /// - `i64` - Original signed 64-bit integer.
     #[inline(always)]
     #[must_use]
-    pub fn decode_zigzag_i64(encoded: u64) -> i64 {
+    pub(crate) const fn decode_zigzag_i64(encoded: u64) -> i64 {
         ((encoded >> 1) as i64) ^ -((encoded & 1) as i64)
+    }
+
+    /// Returns the exact canonical unsigned LEB128 byte length of `value`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Unsigned 64-bit integer.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Encoded byte length in `1..=10`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn u64_len(value: u64) -> usize {
+        (u64::BITS - (value | 1).leading_zeros()).div_ceil(SHIFT_STEP) as usize
     }
 }
 
 /// Canonical binary encoding methods for [`CodecWriter`].
 impl CodecWriter {
-    /// Creates a new empty writer with no preallocated capacity.
-    #[inline(always)]
-    #[must_use]
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
     /// Creates an empty writer with at least `capacity` bytes reserved.
     ///
     /// # Arguments
@@ -79,9 +87,11 @@ impl CodecWriter {
     /// - `usize` - Initial byte capacity.
     #[inline(always)]
     #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             buffer: Vec::with_capacity(capacity),
+            written: 0,
+            count_only: false,
         }
     }
 
@@ -92,19 +102,12 @@ impl CodecWriter {
     /// - `usize` - Encoded byte count.
     #[inline(always)]
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.get_buffer().len()
-    }
-
-    /// Returns `true` when zero bytes have been written.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - Whether the buffer is empty.
-    #[inline(always)]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.get_buffer().is_empty()
+    pub(crate) fn len(&self) -> usize {
+        if self.get_count_only() {
+            self.get_written()
+        } else {
+            self.get_buffer().len()
+        }
     }
 
     /// Consumes the writer and returns the owned encoded byte vector.
@@ -114,7 +117,7 @@ impl CodecWriter {
     /// - `Vec<u8>` - Complete encoded byte buffer.
     #[inline(always)]
     #[must_use]
-    pub fn into_bytes(mut self) -> Vec<u8> {
+    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
         out.append(self.get_mut_buffer());
         out
@@ -126,8 +129,12 @@ impl CodecWriter {
     ///
     /// - `u8` - Byte value to append.
     #[inline(always)]
-    pub fn write_u8(&mut self, value: u8) {
-        self.get_mut_buffer().push(value);
+    pub(crate) fn write_u8(&mut self, value: u8) {
+        if self.get_count_only() {
+            *self.get_mut_written() += 1;
+        } else {
+            self.get_mut_buffer().push(value);
+        }
     }
 
     /// Appends a boolean encoded as `0` (`false`) or `1` (`true`).
@@ -136,7 +143,7 @@ impl CodecWriter {
     ///
     /// - `bool` - Boolean value to append.
     #[inline(always)]
-    pub fn write_bool(&mut self, value: bool) {
+    pub(crate) fn write_bool(&mut self, value: bool) {
         self.write_u8(if value { BOOL_TRUE } else { BOOL_FALSE });
     }
 
@@ -146,28 +153,8 @@ impl CodecWriter {
     ///
     /// - `i8` - Signed byte to append.
     #[inline(always)]
-    pub fn write_i8(&mut self, value: i8) {
+    pub(crate) fn write_i8(&mut self, value: i8) {
         self.write_u8(value as u8);
-    }
-
-    /// Appends a fixed 2-byte little-endian `u16`.
-    ///
-    /// # Arguments
-    ///
-    /// - `u16` - Unsigned 16-bit integer.
-    #[inline(always)]
-    pub fn write_u16_le(&mut self, value: u16) {
-        self.write_bytes(&value.to_le_bytes());
-    }
-
-    /// Appends a fixed 4-byte little-endian `u32`.
-    ///
-    /// # Arguments
-    ///
-    /// - `u32` - Unsigned 32-bit integer.
-    #[inline(always)]
-    pub fn write_u32_le(&mut self, value: u32) {
-        self.write_bytes(&value.to_le_bytes());
     }
 
     /// Appends a fixed 8-byte little-endian `u64`.
@@ -176,7 +163,7 @@ impl CodecWriter {
     ///
     /// - `u64` - Unsigned 64-bit integer.
     #[inline(always)]
-    pub fn write_u64_le(&mut self, value: u64) {
+    pub(crate) fn write_u64_le(&mut self, value: u64) {
         self.write_bytes(&value.to_le_bytes());
     }
 
@@ -186,8 +173,12 @@ impl CodecWriter {
     ///
     /// - `&[u8]` - Bytes to append.
     #[inline(always)]
-    pub fn write_bytes(&mut self, bytes: &[u8]) {
-        self.get_mut_buffer().extend_from_slice(bytes);
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+        if self.get_count_only() {
+            *self.get_mut_written() += bytes.len();
+        } else {
+            self.get_mut_buffer().extend_from_slice(bytes);
+        }
     }
 
     /// Appends a canonical unsigned LEB128 `u64`.
@@ -195,8 +186,17 @@ impl CodecWriter {
     /// # Arguments
     ///
     /// - `u64` - Unsigned 64-bit integer.
-    pub fn write_u64_varint(&mut self, mut value: u64) {
+    #[inline]
+    pub(crate) fn write_u64_varint(&mut self, mut value: u64) {
+        if self.get_count_only() {
+            *self.get_mut_written() += VarintCodec::u64_len(value);
+            return;
+        }
         let buffer: &mut Vec<u8> = self.get_mut_buffer();
+        if value < u64::from(CONT_BIT) {
+            buffer.push(value as u8);
+            return;
+        }
         loop {
             let mut byte: u8 = (value as u8) & LOW_7_MASK;
             value >>= SHIFT_STEP;
@@ -216,7 +216,7 @@ impl CodecWriter {
     ///
     /// - `u32` - Unsigned 32-bit integer.
     #[inline(always)]
-    pub fn write_u32_varint(&mut self, value: u32) {
+    pub(crate) fn write_u32_varint(&mut self, value: u32) {
         self.write_u64_varint(u64::from(value));
     }
 
@@ -226,7 +226,7 @@ impl CodecWriter {
     ///
     /// - `u16` - Unsigned 16-bit integer.
     #[inline(always)]
-    pub fn write_u16_varint(&mut self, value: u16) {
+    pub(crate) fn write_u16_varint(&mut self, value: u16) {
         self.write_u64_varint(u64::from(value));
     }
 
@@ -236,7 +236,7 @@ impl CodecWriter {
     ///
     /// - `usize` - Unsigned platform-sized integer.
     #[inline(always)]
-    pub fn write_usize_varint(&mut self, value: usize) {
+    pub(crate) fn write_usize_varint(&mut self, value: usize) {
         self.write_u64_varint(value as u64);
     }
 
@@ -246,7 +246,7 @@ impl CodecWriter {
     ///
     /// - `i16` - Signed 16-bit integer.
     #[inline(always)]
-    pub fn write_i16_zigzag(&mut self, value: i16) {
+    pub(crate) fn write_i16_zigzag(&mut self, value: i16) {
         self.write_u16_varint(VarintCodec::encode_zigzag_i16(value));
     }
 
@@ -256,7 +256,7 @@ impl CodecWriter {
     ///
     /// - `i64` - Signed 64-bit integer.
     #[inline(always)]
-    pub fn write_i64_zigzag(&mut self, value: i64) {
+    pub(crate) fn write_i64_zigzag(&mut self, value: i64) {
         self.write_u64_varint(VarintCodec::encode_zigzag_i64(value));
     }
 
@@ -266,7 +266,8 @@ impl CodecWriter {
     ///
     /// - `&[u8]` - Byte payload to frame.
     #[inline(always)]
-    pub fn write_len_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn write_len_bytes(&mut self, bytes: &[u8]) {
+        self.reserve(VarintCodec::u64_len(bytes.len() as u64).saturating_add(bytes.len()));
         self.write_usize_varint(bytes.len());
         self.write_bytes(bytes);
     }
@@ -277,70 +278,62 @@ impl CodecWriter {
     ///
     /// - `&str` - UTF-8 string slice to frame.
     #[inline(always)]
-    pub fn write_str(&mut self, text: &str) {
+    pub(crate) fn write_str(&mut self, text: &str) {
         self.write_len_bytes(text.as_bytes());
     }
 
-    /// Writes a strictly ascending `u16` list with elements `< limit` as count plus delta-varints.
+    /// Writes a strictly ascending `u16` slice as count plus delta-varints.
     ///
     /// # Arguments
     ///
-    /// - `&[u16]` - Strictly ascending `u16` values.
-    /// - `u32` - Exclusive upper bound checked against every element.
-    ///
-    /// # Returns
-    ///
-    /// - `EngramResult<()>` - `Ok(())` or ordering/range error.
-    pub fn write_delta_u16(&mut self, values: &[u16], limit: u32) -> EngramResult<()> {
-        let mut previous: Option<u16> = None;
-        for &value in values {
-            if u32::from(value) >= limit {
-                return Err(EngramError::CorruptData(ERR_VALUE_RANGE.to_string()));
-            }
-            if let Some(prev) = previous
-                && value <= prev
-            {
-                return Err(EngramError::UnsortedOrDuplicateBits);
-            }
-            previous = Some(value);
+    /// - `&[u16]` - Strictly ascending `u16` values from a validated internal store.
+    #[inline(always)]
+    pub(crate) fn write_delta_u16(&mut self, values: &[u16]) {
+        self.write_delta_u16_by(values, |&value: &u16| value);
+    }
+
+    /// Creates a non-allocating writer that only counts encoded bytes.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn counter() -> Self {
+        Self {
+            buffer: Vec::new(),
+            written: 0,
+            count_only: true,
         }
-        self.write_usize_varint(values.len());
+    }
+
+    /// Reserves capacity for at least `additional` more bytes when writing to the backing buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Additional byte capacity to reserve.
+    #[inline(always)]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        if !self.get_count_only() {
+            self.get_mut_buffer().reserve(additional);
+        }
+    }
+
+    /// Writes a strictly ascending projected `u16` slice without temporary allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Input items ordered by strictly ascending projected `u16` value.
+    /// - `F` - Extractor mapping each slice item to its `u16` value.
+    pub(crate) fn write_delta_u16_by<T, F>(&mut self, items: &[T], get_value: F)
+    where
+        F: Fn(&T) -> u16,
+    {
+        self.reserve(VarintCodec::u64_len(items.len() as u64).saturating_add(items.len()));
+        self.write_usize_varint(items.len());
         let mut base: u16 = 0;
-        for (idx, &value) in values.iter().enumerate() {
+        for (idx, item) in items.iter().enumerate() {
+            let value: u16 = get_value(item);
             let delta: u16 = if idx == 0 { value } else { value - base };
             self.write_u16_varint(delta);
             base = value;
         }
-        Ok(())
-    }
-
-    /// Writes a strictly ascending `u32` list as count plus delta-varints.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u32]` - Strictly ascending `u32` values.
-    ///
-    /// # Returns
-    ///
-    /// - `EngramResult<()>` - `Ok(())` or ordering error.
-    pub fn write_delta_u32(&mut self, values: &[u32]) -> EngramResult<()> {
-        let mut previous: Option<u32> = None;
-        for &value in values {
-            if let Some(prev) = previous
-                && value <= prev
-            {
-                return Err(EngramError::CorruptData(ERR_DELTA_ORDER.to_string()));
-            }
-            previous = Some(value);
-        }
-        self.write_usize_varint(values.len());
-        let mut base: u32 = 0;
-        for (idx, &value) in values.iter().enumerate() {
-            let delta: u32 = if idx == 0 { value } else { value - base };
-            self.write_u32_varint(delta);
-            base = value;
-        }
-        Ok(())
     }
 }
 
@@ -353,8 +346,8 @@ impl<'a> CodecReader<'a> {
     /// - `&'a [u8]` - Borrowed input byte slice.
     #[inline(always)]
     #[must_use]
-    pub fn from_slice(data: &'a [u8]) -> Self {
-        Self::new(data)
+    pub(crate) const fn from_slice(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
     }
 
     /// Returns the number of unread bytes remaining.
@@ -364,28 +357,18 @@ impl<'a> CodecReader<'a> {
     /// - `usize` - Remaining unread byte count.
     #[inline(always)]
     #[must_use]
-    pub fn remaining(&self) -> usize {
-        self.get_data().len().saturating_sub(self.get_offset())
-    }
-
-    /// Returns `true` when no unread bytes remain.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - Whether the cursor reached EOF.
-    #[inline(always)]
-    #[must_use]
-    pub fn is_eof(&self) -> bool {
-        self.remaining() == 0
+    pub(crate) const fn remaining(&self) -> usize {
+        let Self { data, offset }: &Self = self;
+        data.len().saturating_sub(*offset)
     }
 
     /// Ensures the cursor has consumed the entire slice, returning `TrailingBytes` otherwise.
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` at EOF or [`EngramError::TrailingBytes`].
+    /// - `Result<(), EngramError>` - `Ok(())` at EOF or [`EngramError::TrailingBytes`].
     #[inline(always)]
-    pub fn finish(&self) -> EngramResult<()> {
+    pub(crate) fn finish(&self) -> Result<(), EngramError> {
         let rem: usize = self.remaining();
         if rem == 0 {
             Ok(())
@@ -402,8 +385,8 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<&'a [u8]>` - Borrowed slice or [`EngramError::UnexpectedEof`].
-    pub fn read_exact(&mut self, count: usize) -> EngramResult<&'a [u8]> {
+    /// - `Result<&'a [u8], EngramError>` - Borrowed slice or [`EngramError::UnexpectedEof`].
+    pub(crate) fn read_exact(&mut self, count: usize) -> Result<&'a [u8], EngramError> {
         let start: usize = self.get_offset();
         let data: &'a [u8] = self.get_data();
         let end: usize = start.checked_add(count).ok_or(EngramError::UnexpectedEof)?;
@@ -418,9 +401,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<u8>` - Decoded byte or [`EngramError::UnexpectedEof`].
+    /// - `Result<u8, EngramError>` - Decoded byte or [`EngramError::UnexpectedEof`].
     #[inline(always)]
-    pub fn read_u8(&mut self) -> EngramResult<u8> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, EngramError> {
         let slice: &'a [u8] = self.read_exact(1)?;
         Ok(slice[0])
     }
@@ -429,9 +412,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<bool>` - Decoded boolean or corruption/EOF error.
+    /// - `Result<bool, EngramError>` - Decoded boolean or corruption/EOF error.
     #[inline(always)]
-    pub fn read_bool(&mut self) -> EngramResult<bool> {
+    pub(crate) fn read_bool(&mut self) -> Result<bool, EngramError> {
         match self.read_u8()? {
             BOOL_FALSE => Ok(false),
             BOOL_TRUE => Ok(true),
@@ -443,9 +426,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<i8>` - Decoded signed byte or EOF error.
+    /// - `Result<i8, EngramError>` - Decoded signed byte or EOF error.
     #[inline(always)]
-    pub fn read_i8(&mut self) -> EngramResult<i8> {
+    pub(crate) fn read_i8(&mut self) -> Result<i8, EngramError> {
         Ok(self.read_u8()? as i8)
     }
 
@@ -453,9 +436,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<u16>` - Decoded integer or EOF error.
+    /// - `Result<u16, EngramError>` - Decoded integer or EOF error.
     #[inline(always)]
-    pub fn read_u16_le(&mut self) -> EngramResult<u16> {
+    pub(crate) fn read_u16_le(&mut self) -> Result<u16, EngramError> {
         let slice: &'a [u8] = self.read_exact(LEN_U16)?;
         Ok(u16::from_le_bytes([slice[0], slice[1]]))
     }
@@ -464,9 +447,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<u32>` - Decoded integer or EOF error.
+    /// - `Result<u32, EngramError>` - Decoded integer or EOF error.
     #[inline(always)]
-    pub fn read_u32_le(&mut self) -> EngramResult<u32> {
+    pub(crate) fn read_u32_le(&mut self) -> Result<u32, EngramError> {
         let slice: &'a [u8] = self.read_exact(LEN_U32)?;
         Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
     }
@@ -475,9 +458,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<u64>` - Decoded integer or EOF error.
+    /// - `Result<u64, EngramError>` - Decoded integer or EOF error.
     #[inline(always)]
-    pub fn read_u64_le(&mut self) -> EngramResult<u64> {
+    pub(crate) fn read_u64_le(&mut self) -> Result<u64, EngramError> {
         let slice: &'a [u8] = self.read_exact(LEN_U64)?;
         Ok(u64::from_le_bytes([
             slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -488,10 +471,15 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<u64>` - Decoded integer or EOF/corruption error.
-    pub fn read_u64_varint(&mut self) -> EngramResult<u64> {
-        let mut result: u64 = 0;
-        let mut shift: u32 = 0;
+    /// - `Result<u64, EngramError>` - Decoded integer or EOF/corruption error.
+    #[inline]
+    pub(crate) fn read_u64_varint(&mut self) -> Result<u64, EngramError> {
+        let first: u8 = self.read_u8()?;
+        if first < CONT_BIT {
+            return Ok(u64::from(first));
+        }
+        let mut result: u64 = u64::from(first & LOW_7_MASK);
+        let mut shift: u32 = SHIFT_STEP;
         loop {
             let byte: u8 = self.read_u8()?;
             let payload: u8 = byte & LOW_7_MASK;
@@ -499,7 +487,7 @@ impl<'a> CodecReader<'a> {
             if shift == MAX_SHIFT_U64 && (has_more || payload > LAST_U64_BYTE) {
                 return Err(EngramError::CorruptData(ERR_OVERFLOW.to_string()));
             }
-            if !has_more && shift > 0 && payload == 0 {
+            if !has_more && payload == 0 {
                 return Err(EngramError::CorruptData(ERR_NON_CANONICAL.to_string()));
             }
             result |= u64::from(payload) << shift;
@@ -514,9 +502,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<u32>` - Decoded integer or overflow/EOF error.
+    /// - `Result<u32, EngramError>` - Decoded integer or overflow/EOF error.
     #[inline(always)]
-    pub fn read_u32_varint(&mut self) -> EngramResult<u32> {
+    pub(crate) fn read_u32_varint(&mut self) -> Result<u32, EngramError> {
         let raw: u64 = self.read_u64_varint()?;
         u32::try_from(raw).map_err(|_| EngramError::CorruptData(ERR_OVERFLOW.to_string()))
     }
@@ -525,9 +513,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<u16>` - Decoded integer or overflow/EOF error.
+    /// - `Result<u16, EngramError>` - Decoded integer or overflow/EOF error.
     #[inline(always)]
-    pub fn read_u16_varint(&mut self) -> EngramResult<u16> {
+    pub(crate) fn read_u16_varint(&mut self) -> Result<u16, EngramError> {
         let raw: u64 = self.read_u64_varint()?;
         u16::try_from(raw).map_err(|_| EngramError::CorruptData(ERR_OVERFLOW.to_string()))
     }
@@ -540,9 +528,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<usize>` - Decoded bounded length or error.
+    /// - `Result<usize, EngramError>` - Decoded bounded length or error.
     #[inline(always)]
-    pub fn read_usize_varint(&mut self, max_len: usize) -> EngramResult<usize> {
+    pub(crate) fn read_usize_varint(&mut self, max_len: usize) -> Result<usize, EngramError> {
         let raw: u64 = self.read_u64_varint()?;
         let value: usize =
             usize::try_from(raw).map_err(|_| EngramError::CorruptData(ERR_OVERFLOW.to_string()))?;
@@ -556,9 +544,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<i16>` - Decoded signed 16-bit integer or error.
+    /// - `Result<i16, EngramError>` - Decoded signed 16-bit integer or error.
     #[inline(always)]
-    pub fn read_i16_zigzag(&mut self) -> EngramResult<i16> {
+    pub(crate) fn read_i16_zigzag(&mut self) -> Result<i16, EngramError> {
         Ok(VarintCodec::decode_zigzag_i16(self.read_u16_varint()?))
     }
 
@@ -566,9 +554,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<i64>` - Decoded signed 64-bit integer or error.
+    /// - `Result<i64, EngramError>` - Decoded signed 64-bit integer or error.
     #[inline(always)]
-    pub fn read_i64_zigzag(&mut self) -> EngramResult<i64> {
+    pub(crate) fn read_i64_zigzag(&mut self) -> Result<i64, EngramError> {
         Ok(VarintCodec::decode_zigzag_i64(self.read_u64_varint()?))
     }
 
@@ -580,9 +568,9 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<&'a [u8]>` - Borrowed payload slice or error.
+    /// - `Result<&'a [u8], EngramError>` - Borrowed payload slice or error.
     #[inline(always)]
-    pub fn read_len_bytes(&mut self, max_len: usize) -> EngramResult<&'a [u8]> {
+    pub(crate) fn read_len_bytes(&mut self, max_len: usize) -> Result<&'a [u8], EngramError> {
         let len: usize = self.read_usize_varint(max_len)?;
         self.read_exact(len)
     }
@@ -595,8 +583,8 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<String>` - Validated UTF-8 string or [`EngramError::InvalidUtf8`]/EOF/limit error.
-    pub fn read_str(&mut self, max_len: usize) -> EngramResult<String> {
+    /// - `Result<String, EngramError>` - Validated UTF-8 string or [`EngramError::InvalidUtf8`]/EOF/limit error.
+    pub(crate) fn read_str(&mut self, max_len: usize) -> Result<String, EngramError> {
         let bytes: &'a [u8] = self.read_len_bytes(max_len)?;
         let text: &str = from_utf8(bytes).map_err(|_| EngramError::InvalidUtf8)?;
         Ok(text.to_string())
@@ -611,8 +599,12 @@ impl<'a> CodecReader<'a> {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<Vec<u16>>` - Strictly ascending decoded `u16` values or error.
-    pub fn read_delta_u16(&mut self, max_len: usize, limit: u32) -> EngramResult<Vec<u16>> {
+    /// - `Result<Vec<u16>, EngramError>` - Strictly ascending decoded `u16` values or error.
+    pub(crate) fn read_delta_u16(
+        &mut self,
+        max_len: usize,
+        limit: u32,
+    ) -> Result<Vec<u16>, EngramError> {
         let count: usize = self.read_usize_varint(max_len)?;
         if count > self.remaining() {
             return Err(EngramError::UnexpectedEof);
@@ -633,39 +625,6 @@ impl<'a> CodecReader<'a> {
             }
             if u32::from(current) >= limit {
                 return Err(EngramError::CorruptData(ERR_VALUE_RANGE.to_string()));
-            }
-            out.push(current);
-        }
-        Ok(out)
-    }
-
-    /// Reads a strictly ascending delta-varint `u32` list bounded by `max_len`.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - Inclusive maximum element count.
-    ///
-    /// # Returns
-    ///
-    /// - `EngramResult<Vec<u32>>` - Strictly ascending decoded `u32` values or error.
-    pub fn read_delta_u32(&mut self, max_len: usize) -> EngramResult<Vec<u32>> {
-        let count: usize = self.read_usize_varint(max_len)?;
-        if count > self.remaining() {
-            return Err(EngramError::UnexpectedEof);
-        }
-        let mut out: Vec<u32> = Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY));
-        let mut current: u32 = 0;
-        for idx in 0..count {
-            let delta: u32 = self.read_u32_varint()?;
-            if idx == 0 {
-                current = delta;
-            } else {
-                if delta == 0 {
-                    return Err(EngramError::CorruptData(ERR_DELTA_ORDER.to_string()));
-                }
-                current = current
-                    .checked_add(delta)
-                    .ok_or_else(|| EngramError::CorruptData(ERR_DELTA.to_string()))?;
             }
             out.push(current);
         }

@@ -13,27 +13,12 @@ impl GroundedQuery {
         Self::new(GroundPolicy::strict())
     }
 
-    /// Creates a [`GroundedQuery`] configured with the supplied [`GroundPolicy`].
-    ///
-    /// # Arguments
-    ///
-    /// - `GroundPolicy` - Policy governing verification, thresholds, and truncation limits.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Grounded query evaluator using `policy`.
-    #[inline(always)]
-    #[must_use]
-    pub fn with_policy(policy: GroundPolicy) -> Self {
-        Self::new(policy)
-    }
-
-    /// Evaluates a single wildcard or free-form query against `brain` without generating unconstrained prose.
+    /// Evaluates a single wildcard, claim, or free-form query against `brain` without unconstrained prose.
     ///
     /// # Arguments
     ///
     /// - `&EngramBrain` - Brain instance supplying stored facts and live episodes.
-    /// - `&str` - Query string (three-token single-`?` wildcard triple or free-form text).
+    /// - `&str` - Query string (three-token single-`?` wildcard triple, `S R O` claim, or free-form text).
     ///
     /// # Returns
     ///
@@ -59,14 +44,41 @@ impl GroundedQuery {
             let object: Option<&str> = Self::wildcard_slot(parts[2]);
             return self.answer_relation(brain, subject, relation, object);
         }
-        let mut raw_citations: Vec<Citation> = brain
-            .ask(trimmed, QUERY_CANDIDATE_LIMIT)
+        let has_star: bool = parts.contains(&WILDCARD_STAR);
+        let profile: QueryProfile = Self::build_query_profile(trimmed);
+        if parts.len() == TRIPLE_TOKEN_COUNT && wildcards == 0 && !has_star && !profile.negated {
+            let s_clean: &str = parts[0].trim_end_matches(CHAR_QUESTION);
+            let o_clean: &str = parts[2].trim_end_matches(CHAR_QUESTION);
+            if !Self::is_question_or_empty(s_clean)
+                && !Self::is_question_or_empty(o_clean)
+                && Self::is_active_relation(brain, parts[1])
+            {
+                return self.check_claim(brain, s_clean, parts[1], o_clean);
+            }
+        }
+        if policy.get_require_lexicon_term_match() && profile.unique_set.is_empty() {
+            let reason: AbstainReason = if SdrEncoder::tokenize(trimmed).is_empty() {
+                AbstainReason::NoMatchingEvidence
+            } else {
+                AbstainReason::NoTokenOverlap
+            };
+            return GroundVerdict::abstained(reason, Vec::new(), Vec::new());
+        }
+        let (ask_answers, recall_matches): (Vec<QueryAnswer>, Vec<EpisodeMatch>) =
+            brain.ask_with_recall(trimmed, QUERY_CANDIDATE_LIMIT);
+        let mut raw_citations: Vec<Citation> = ask_answers
             .into_iter()
-            .chain(brain.recall_text(trimmed, QUERY_CANDIDATE_LIMIT))
+            .filter(|ans: &QueryAnswer| ans.get_source() != AnswerSource::Episode)
             .map(Self::from_query_answer)
             .collect();
+        for matched in recall_matches {
+            if let Some(citation) = Self::from_episode_match(brain, matched) {
+                raw_citations.push(citation);
+            }
+        }
         if policy.get_allow_lexical_fallback() {
-            let lexical: Vec<Citation> = Self::lexical_candidates(brain, trimmed, policy);
+            let require_all: bool = policy.get_min_content_overlap_bps() == BPS_SCALE;
+            let lexical: Vec<Citation> = Self::lexical_candidates(brain, &profile, require_all);
             raw_citations.extend(lexical);
         }
         let deduped: Vec<Citation> = Self::dedup_citations(raw_citations);
@@ -89,12 +101,20 @@ impl GroundedQuery {
             );
         }
         let eligible: Vec<Citation> = if policy.get_require_lexicon_term_match() {
-            let required: BTreeSet<String> = Self::required_overlap_tokens(trimmed);
-            let (matched, unmatched): (Vec<Citation>, Vec<Citation>) =
-                Self::filter_by_token_overlap(filtered, &required);
+            let (matched, neg_rejected, term_rejected): GroundingSplit =
+                Self::filter_by_grounding(filtered, &profile, policy);
             if matched.is_empty() {
+                if !neg_rejected.is_empty() {
+                    let alts: Vec<Citation> =
+                        Self::rank_alternatives(neg_rejected, policy.get_max_alternatives());
+                    return GroundVerdict::abstained(
+                        AbstainReason::NegationMismatch,
+                        Vec::new(),
+                        alts,
+                    );
+                }
                 let alts: Vec<Citation> =
-                    Self::rank_alternatives(unmatched, policy.get_max_alternatives());
+                    Self::rank_alternatives(term_rejected, policy.get_max_alternatives());
                 return GroundVerdict::abstained(AbstainReason::NoTokenOverlap, Vec::new(), alts);
             }
             matched
@@ -128,13 +148,38 @@ impl GroundedQuery {
         if policy.validate().is_err() {
             return GroundVerdict::abstained(AbstainReason::InvalidPolicy, Vec::new(), Vec::new());
         }
-        if subject.is_none() && relation.is_none() && object.is_none() {
+        let all_none: bool = subject.is_none() && relation.is_none() && object.is_none();
+        let any_blank: bool = [subject, relation, object]
+            .iter()
+            .any(|slot: &Option<&str>| slot.is_some_and(|raw: &str| raw.trim().is_empty()));
+        if all_none || any_blank {
             return GroundVerdict::abstained(AbstainReason::EmptyQuery, Vec::new(), Vec::new());
         }
-        let raw_citations: Vec<Citation> = brain
-            .query_relation(subject, relation, object, QUERY_CANDIDATE_LIMIT)
+        let lexicon: &Lexicon = brain.get_lexicon();
+        let Some(mask) = Self::resolve_symbol_mask(lexicon, subject, relation, object) else {
+            return GroundVerdict::abstained(
+                AbstainReason::NoMatchingEvidence,
+                Vec::new(),
+                Vec::new(),
+            );
+        };
+        let (s_id, r_id, o_id): SymbolMask = mask;
+        let max_query_hops: u8 = brain.get_config().get_neocortex().get_max_query_hops();
+        let direct_only: bool = !policy.get_allow_inferred() && !policy.get_allow_hypotheses();
+        let initial_hops: u8 = if direct_only {
+            DIRECT_QUERY_HOPS
+        } else {
+            max_query_hops
+        };
+        let neocortex: &Neocortex = brain.get_neocortex();
+        let mut matches: Vec<RelationMatch> = neocortex.query_facts(s_id, r_id, o_id, initial_hops);
+        if direct_only && matches.is_empty() && max_query_hops > DIRECT_QUERY_HOPS {
+            matches = neocortex.query_facts(s_id, r_id, o_id, max_query_hops);
+        }
+        let raw_citations: Vec<Citation> = matches
             .into_iter()
-            .map(Self::from_query_answer)
+            .take(QUERY_CANDIDATE_LIMIT)
+            .map(|matched: RelationMatch| Self::relation_match_to_citation(lexicon, mask, &matched))
             .collect();
         let deduped: Vec<Citation> = Self::dedup_citations(raw_citations);
         if deduped.is_empty() {
@@ -185,25 +230,39 @@ impl GroundedQuery {
         let s_norm: String = Self::normalize_text(subject);
         let r_norm: String = Self::normalize_text(relation);
         let o_norm: String = Self::normalize_text(object);
-        let has_empty: bool = s_norm.is_empty() || r_norm.is_empty() || o_norm.is_empty();
-        if has_empty {
+        if s_norm.is_empty() || r_norm.is_empty() || o_norm.is_empty() {
             return GroundVerdict::abstained(AbstainReason::EmptyQuery, Vec::new(), Vec::new());
         }
         let lexicon: &Lexicon = brain.get_lexicon();
-        let s_id: Option<u32> = lexicon.lookup_with_mode(&s_norm, EncodingMode::Symbol);
-        let r_id: Option<u32> = lexicon.lookup_with_mode(&r_norm, EncodingMode::Symbol);
-        let o_id: Option<u32> = lexicon.lookup_with_mode(&o_norm, EncodingMode::Symbol);
-        if let (Some(sid), Some(rid), Some(oid)) = (s_id, r_id, o_id)
-            && let Some(fact) = brain.get_neocortex().get_fact(sid, rid, oid)
-        {
-            let is_hypothesis: bool = *fact.get_status() == FactStatus::Hypothesis;
-            let confidence_bps: u16 = fact.get_confidence_bps();
+        let Some(sid) = lexicon.lookup_with_mode(&s_norm, EncodingMode::Symbol) else {
+            return GroundVerdict::abstained(
+                AbstainReason::NoMatchingEvidence,
+                Vec::new(),
+                Vec::new(),
+            );
+        };
+        let Some(rid) = lexicon.lookup_with_mode(&r_norm, EncodingMode::Symbol) else {
+            return GroundVerdict::abstained(
+                AbstainReason::NoMatchingEvidence,
+                Vec::new(),
+                Vec::new(),
+            );
+        };
+        let Some(oid) = lexicon.lookup_with_mode(&o_norm, EncodingMode::Symbol) else {
+            return GroundVerdict::abstained(
+                AbstainReason::NoMatchingEvidence,
+                Vec::new(),
+                Vec::new(),
+            );
+        };
+        let triple: (u32, u32, u32) = (sid, rid, oid);
+        if let Some(fact) = brain.get_neocortex().get_fact(sid, rid, oid) {
+            let is_hypothesis: bool = fact.get_status() == FactStatus::Hypothesis;
             let source: AnswerSource = if is_hypothesis {
                 AnswerSource::InferredFact
             } else {
                 AnswerSource::SemanticFact
             };
-            let verified: bool = !is_hypothesis;
             let claim_text: String = format!("{s_norm} {r_norm} {o_norm}");
             let prefix: &str = if is_hypothesis {
                 EXPL_HYPOTHESIS_FACT
@@ -212,38 +271,32 @@ impl GroundedQuery {
             };
             let explanation: String = format!("{prefix}: {s_norm} -[{r_norm}]-> {o_norm}");
             let citation: Citation = Citation::new(
-                claim_text.clone(),
+                claim_text,
                 source,
-                confidence_bps,
+                fact.get_confidence_bps(),
                 is_hypothesis,
-                verified,
+                !is_hypothesis,
                 explanation,
             );
-            if is_hypothesis && !policy.get_allow_hypotheses() {
-                let mut alts: Vec<Citation> = vec![citation];
-                alts.truncate(policy.get_max_alternatives());
-                return GroundVerdict::abstained(
-                    AbstainReason::OnlyUnverifiedOrHypothesis,
-                    Vec::new(),
-                    alts,
-                );
-            }
-            if confidence_bps < policy.get_min_confidence_bps() {
-                let mut alts: Vec<Citation> = vec![citation];
-                alts.truncate(policy.get_max_alternatives());
-                return GroundVerdict::abstained(
-                    AbstainReason::BelowConfidenceThreshold {
-                        best_bps: confidence_bps,
-                        required_bps: policy.get_min_confidence_bps(),
-                    },
-                    Vec::new(),
-                    alts,
-                );
-            }
-            return GroundVerdict::grounded(claim_text, confidence_bps, vec![citation]);
+            return Self::evaluate_claim_citation(brain, policy, triple, &[triple], citation);
         }
         if policy.get_allow_inferred() || policy.get_allow_hypotheses() {
-            return self.answer_relation(brain, Some(subject), Some(relation), Some(object));
+            let max_hops: u8 = brain.get_config().get_neocortex().get_max_query_hops();
+            let matches: Vec<RelationMatch> =
+                brain
+                    .get_neocortex()
+                    .query_facts(Some(sid), Some(rid), Some(oid), max_hops);
+            if let Some(matched) = matches.first() {
+                let mask: SymbolMask = (Some(sid), Some(rid), Some(oid));
+                let citation: Citation = Self::relation_match_to_citation(lexicon, mask, matched);
+                return Self::evaluate_claim_citation(
+                    brain,
+                    policy,
+                    triple,
+                    matched.get_path(),
+                    citation,
+                );
+            }
         }
         GroundVerdict::abstained(AbstainReason::NoMatchingEvidence, Vec::new(), Vec::new())
     }
@@ -264,6 +317,164 @@ impl GroundedQuery {
             .iter()
             .map(|query: &&str| self.answer(brain, query))
             .collect()
+    }
+
+    /// Applies policy provenance, confidence, and optional sibling conflict checks to a claim citation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&EngramBrain` - Brain instance queried for competing siblings.
+    /// - `&GroundPolicy` - Active grounding policy.
+    /// - `(u32, u32, u32)` - Resolved `(subject, relation, object)` lexicon identifiers.
+    /// - `&[(u32, u32, u32)]` - Derivation path supporting the winning claim.
+    /// - `Citation` - Winning claim citation to validate.
+    ///
+    /// # Returns
+    ///
+    /// - `GroundVerdict` - Grounded claim verdict or explicit abstention.
+    fn evaluate_claim_citation(
+        brain: &EngramBrain,
+        policy: &GroundPolicy,
+        triple: (u32, u32, u32),
+        winner_path: &[(u32, u32, u32)],
+        citation: Citation,
+    ) -> GroundVerdict {
+        if !Self::is_allowed(policy, &citation) {
+            let mut alts: Vec<Citation> = vec![citation];
+            alts.truncate(policy.get_max_alternatives());
+            return GroundVerdict::abstained(
+                AbstainReason::OnlyUnverifiedOrHypothesis,
+                Vec::new(),
+                alts,
+            );
+        }
+        let confidence_bps: u16 = citation.get_confidence_bps();
+        if confidence_bps < policy.get_min_confidence_bps() {
+            let mut alts: Vec<Citation> = vec![citation];
+            alts.truncate(policy.get_max_alternatives());
+            return GroundVerdict::abstained(
+                AbstainReason::BelowConfidenceThreshold {
+                    best_bps: confidence_bps,
+                    required_bps: policy.get_min_confidence_bps(),
+                },
+                Vec::new(),
+                alts,
+            );
+        }
+        if policy.get_reject_conflicting_claims()
+            && let Some(conflict) = Self::check_claim_conflict(
+                brain,
+                policy,
+                triple,
+                confidence_bps,
+                winner_path,
+                &citation,
+            )
+        {
+            return conflict;
+        }
+        let claim_text: String = citation.get_text().clone();
+        GroundVerdict::grounded(claim_text, confidence_bps, vec![citation])
+    }
+
+    /// Checks whether any allowed, non-chain-related sibling `(s, r, o')` conflicts with `triple`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&EngramBrain` - Brain instance supplying neocortical facts.
+    /// - `&GroundPolicy` - Active grounding policy supplying `min_margin_bps` and allowed sources.
+    /// - `(u32, u32, u32)` - Resolved `(subject, relation, object)` lexicon identifiers of the claim.
+    /// - `u16` - Winning claim confidence in basis points.
+    /// - `&[(u32, u32, u32)]` - Derivation edges supporting the winning claim.
+    /// - `&Citation` - Winning claim citation included among conflict alternatives.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<GroundVerdict>` - `Some(AbstainReason::AmbiguousConflict)` when a rival conflicts.
+    fn check_claim_conflict(
+        brain: &EngramBrain,
+        policy: &GroundPolicy,
+        triple: (u32, u32, u32),
+        winner_conf: u16,
+        winner_path: &[(u32, u32, u32)],
+        winner_cite: &Citation,
+    ) -> Option<GroundVerdict> {
+        let (sid, rid, oid): (u32, u32, u32) = triple;
+        let max_hops: u8 = if policy.get_allow_inferred() || policy.get_allow_hypotheses() {
+            brain.get_config().get_neocortex().get_max_query_hops()
+        } else {
+            DIRECT_QUERY_HOPS
+        };
+        let siblings: Vec<RelationMatch> =
+            brain
+                .get_neocortex()
+                .query_facts(Some(sid), Some(rid), None, max_hops);
+        let lexicon: &Lexicon = brain.get_lexicon();
+        let margin: u32 = u32::from(policy.get_min_margin_bps());
+        let win_u32: u32 = u32::from(winner_conf);
+        let mut best_rival: Option<u16> = None;
+        let mut rival_cites: Vec<Citation> = Vec::new();
+        for sibling in siblings {
+            let sib_o: u32 = sibling.get_object();
+            if sib_o == oid {
+                continue;
+            }
+            let sib_conf: u16 = sibling.get_confidence_bps();
+            if u32::from(sib_conf) + margin <= win_u32 {
+                continue;
+            }
+            let mask: SymbolMask = (Some(sid), Some(rid), Some(sib_o));
+            let sib_cite: Citation = Self::relation_match_to_citation(lexicon, mask, &sibling);
+            if !Self::is_allowed(policy, &sib_cite) {
+                continue;
+            }
+            if Self::is_chain_related(rid, oid, winner_path, sib_o, sibling.get_path()) {
+                continue;
+            }
+            best_rival = Some(best_rival.map_or(sib_conf, |cur: u16| cur.max(sib_conf)));
+            rival_cites.push(sib_cite);
+        }
+        let rival_conf: u16 = best_rival?;
+        rival_cites.push(winner_cite.clone());
+        let alts: Vec<Citation> =
+            Self::rank_alternatives(rival_cites, policy.get_max_alternatives());
+        Some(GroundVerdict::abstained(
+            AbstainReason::AmbiguousConflict {
+                top_bps: winner_conf.max(rival_conf),
+                runner_up_bps: winner_conf.min(rival_conf),
+            },
+            Vec::new(),
+            alts,
+        ))
+    }
+
+    /// Returns `true` when `winner_o` and `rival_o` lie along the same `rid` derivation chain.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Relation lexicon identifier.
+    /// - `u32` - Winning object lexicon identifier.
+    /// - `&[(u32, u32, u32)]` - Derivation path of the winning claim.
+    /// - `u32` - Sibling object lexicon identifier.
+    /// - `&[(u32, u32, u32)]` - Derivation path of the sibling claim.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether one object appears as an intermediate `rid` hop of the other.
+    fn is_chain_related(
+        rid: u32,
+        winner_o: u32,
+        winner_path: &[(u32, u32, u32)],
+        rival_o: u32,
+        rival_path: &[(u32, u32, u32)],
+    ) -> bool {
+        let rival_on_winner: bool = winner_path
+            .iter()
+            .any(|&(_, pr, po): &(u32, u32, u32)| pr == rid && po == rival_o);
+        let winner_on_rival: bool = rival_path
+            .iter()
+            .any(|&(_, pr, po): &(u32, u32, u32)| pr == rid && po == winner_o);
+        rival_on_winner || winner_on_rival
     }
 
     /// Normalizes a symbol or candidate label by trimming whitespace and lowercasing.
@@ -296,6 +507,166 @@ impl GroundedQuery {
         }
     }
 
+    /// Returns `true` when `token` is empty or a stopword/question word after lowercasing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate triple endpoint token stripped of trailing `?`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether `token` should not be treated as a concrete claim entity.
+    fn is_question_or_empty(token: &str) -> bool {
+        token.is_empty() || SdrEncoder::is_stopword(&token.to_lowercase())
+    }
+
+    /// Returns `true` when `relation` names a stored symbol appearing as the relation of at least one fact.
+    ///
+    /// # Arguments
+    ///
+    /// - `&EngramBrain` - Brain instance supplying lexicon and neocortical relation index.
+    /// - `&str` - Candidate relation token.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether at least one fact in `neocortex` uses `relation`.
+    fn is_active_relation(brain: &EngramBrain, relation: &str) -> bool {
+        let norm: String = Self::normalize_text(relation);
+        let Some(r_id) = brain
+            .get_lexicon()
+            .lookup_with_mode(&norm, EncodingMode::Symbol)
+        else {
+            return false;
+        };
+        brain
+            .get_neocortex()
+            .get_facts_by_rel()
+            .range((r_id, 0, 0)..=(r_id, u32::MAX, u32::MAX))
+            .next()
+            .is_some()
+    }
+
+    /// Resolves an optional `(subject, relation, object)` string mask into lexicon symbol identifiers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Lexicon` - Lexicon storing canonical symbol entries.
+    /// - `Option<&str>` - Optional subject filter.
+    /// - `Option<&str>` - Optional relation filter.
+    /// - `Option<&str>` - Optional object filter.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<SymbolMask>` - Resolved identifier mask, or `None` if any specified symbol is absent.
+    fn resolve_symbol_mask(
+        lexicon: &Lexicon,
+        subject: Option<&str>,
+        relation: Option<&str>,
+        object: Option<&str>,
+    ) -> Option<SymbolMask> {
+        let s_id: Option<u32> = Self::resolve_optional_symbol(lexicon, subject)?;
+        let r_id: Option<u32> = Self::resolve_optional_symbol(lexicon, relation)?;
+        let o_id: Option<u32> = Self::resolve_optional_symbol(lexicon, object)?;
+        Some((s_id, r_id, o_id))
+    }
+
+    /// Resolves a single optional symbol string into `Some(Some(id))`, `Some(None)`, or `None` if unknown.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Lexicon` - Lexicon storing canonical symbol entries.
+    /// - `Option<&str>` - Optional raw symbol string.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Option<u32>>` - Outer `None` indicates an unknown symbol; inner `None` indicates wildcard.
+    fn resolve_optional_symbol(lexicon: &Lexicon, raw: Option<&str>) -> Option<Option<u32>> {
+        match raw {
+            Some(text) => {
+                let norm: String = Self::normalize_text(text);
+                lexicon
+                    .lookup_with_mode(&norm, EncodingMode::Symbol)
+                    .map(Some)
+            }
+            None => Some(None),
+        }
+    }
+
+    /// Converts a [`RelationMatch`] into a [`Citation`] matching `EngramBrain::query_relation` formatting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Lexicon` - Lexicon storing canonical symbol entries.
+    /// - `SymbolMask` - Optional query mask selecting which slot(s) form the answer text.
+    /// - `&RelationMatch` - Neocortical relational match to format.
+    ///
+    /// # Returns
+    ///
+    /// - `Citation` - Formatted semantic or inferred citation with derivation path explanation.
+    fn relation_match_to_citation(
+        lexicon: &Lexicon,
+        mask: SymbolMask,
+        matched: &RelationMatch,
+    ) -> Citation {
+        let (s_mask, r_mask, o_mask): SymbolMask = mask;
+        let s_txt: &str = lexicon
+            .resolve(matched.get_subject())
+            .unwrap_or(WILDCARD_TOKEN);
+        let r_txt: &str = lexicon
+            .resolve(matched.get_relation())
+            .unwrap_or(WILDCARD_TOKEN);
+        let o_txt: &str = lexicon
+            .resolve(matched.get_object())
+            .unwrap_or(WILDCARD_TOKEN);
+        let text: String = match (s_mask.is_some(), r_mask.is_some(), o_mask.is_some()) {
+            (true, true, false) => o_txt.to_string(),
+            (false, true, true) => s_txt.to_string(),
+            (true, false, true) => r_txt.to_string(),
+            _ => format!("{s_txt} {r_txt} {o_txt}"),
+        };
+        let is_hypothesis: bool = matched.get_status() == FactStatus::Hypothesis;
+        let source: AnswerSource = if matched.get_hops() == DIRECT_QUERY_HOPS && !is_hypothesis {
+            AnswerSource::SemanticFact
+        } else {
+            AnswerSource::InferredFact
+        };
+        let verified: bool = source == AnswerSource::SemanticFact;
+        let explanation: String = Self::format_derivation_path(lexicon, matched.get_path());
+        Citation::new(
+            text,
+            source,
+            matched.get_confidence_bps(),
+            is_hypothesis,
+            verified,
+            explanation,
+        )
+    }
+
+    /// Formats a slice of `(subject, relation, object)` derivation edges using canonical arrow syntax.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Lexicon` - Lexicon storing canonical symbol entries.
+    /// - `&[(u32, u32, u32)]` - Ordered derivation edges.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Semicolon-separated `s -[r]-> o` derivation explanation.
+    fn format_derivation_path(lexicon: &Lexicon, path: &[(u32, u32, u32)]) -> String {
+        let mut out: String = String::new();
+        for (idx, &(s_id, r_id, o_id)) in path.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(EXPL_PATH_SEP);
+            }
+            out.push_str(lexicon.resolve(s_id).unwrap_or(WILDCARD_TOKEN));
+            out.push_str(EXPL_ARROW_LEFT);
+            out.push_str(lexicon.resolve(r_id).unwrap_or(WILDCARD_TOKEN));
+            out.push_str(EXPL_ARROW_RIGHT);
+            out.push_str(lexicon.resolve(o_id).unwrap_or(WILDCARD_TOKEN));
+        }
+        out
+    }
+
     /// Converts an underlying [`QueryAnswer`] into a [`Citation`] with computed verification status.
     ///
     /// # Arguments
@@ -304,12 +675,11 @@ impl GroundedQuery {
     ///
     /// # Returns
     ///
-    /// - `Citation` - Citation tagged with `verified = !is_hypothesis && (SemanticFact | Episode)`.
+    /// - `Citation` - Citation tagged with `verified = !is_hypothesis && source == SemanticFact`.
     fn from_query_answer(answer: QueryAnswer) -> Citation {
         let source: AnswerSource = answer.get_source();
         let is_hypothesis: bool = answer.get_is_hypothesis();
-        let verified: bool =
-            !is_hypothesis && matches!(source, AnswerSource::SemanticFact | AnswerSource::Episode);
+        let verified: bool = !is_hypothesis && source == AnswerSource::SemanticFact;
         Citation::new(
             answer.get_text().clone(),
             source,
@@ -320,66 +690,153 @@ impl GroundedQuery {
         )
     }
 
-    /// Scans live hippocampal text episodes for exact normalized token overlap.
+    /// Converts a hippocampal [`EpisodeMatch`] with non-zero SDR cue overlap into a [`Citation`].
+    ///
+    /// Labelled episodes are tagged as [`AnswerSource::Concept`] so strict grounding never leaks them.
+    /// Pure token-index matches (`cue_bps == 0`) are skipped and handled by [`Self::lexical_candidates`].
     ///
     /// # Arguments
     ///
-    /// - `&EngramBrain` - Brain instance whose live hippocampal text episodes are scanned.
+    /// - `&EngramBrain` - Brain instance supplying live episodes and lexicon entries.
+    /// - `EpisodeMatch` - Recall hit emitted by `EngramBrain::ask_with_recall`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Citation>` - Episodic or concept citation when `cue_bps > 0`.
+    fn from_episode_match(brain: &EngramBrain, matched: EpisodeMatch) -> Option<Citation> {
+        let cue_bps: u16 = matched.get_cue_bps();
+        if cue_bps == 0 {
+            return None;
+        }
+        let episode: &Episode = &brain.get_hippocampus().get_episodes()[&matched.get_episode_id()];
+        let lexicon: &Lexicon = brain.get_lexicon();
+        let (text, source): (String, AnswerSource) = match episode.get_payload() {
+            EpisodePayload::Raw => (LABEL_RAW_SDR.to_string(), AnswerSource::Episode),
+            EpisodePayload::Symbol(id) | EpisodePayload::Text(id) => (
+                lexicon.resolve(id).unwrap_or(WILDCARD_TOKEN).to_string(),
+                AnswerSource::Episode,
+            ),
+            EpisodePayload::Triple {
+                subject,
+                relation,
+                object,
+            } => (
+                format!(
+                    "{} {} {}",
+                    lexicon.resolve(subject).unwrap_or(WILDCARD_TOKEN),
+                    lexicon.resolve(relation).unwrap_or(WILDCARD_TOKEN),
+                    lexicon.resolve(object).unwrap_or(WILDCARD_TOKEN),
+                ),
+                AnswerSource::Episode,
+            ),
+            EpisodePayload::Scalar {
+                channel,
+                value_milli,
+            } => (
+                format!(
+                    "{}={value_milli}",
+                    lexicon.resolve(channel).unwrap_or(WILDCARD_TOKEN)
+                ),
+                AnswerSource::Episode,
+            ),
+            EpisodePayload::Labelled { label, class_id } => (
+                lexicon
+                    .resolve(label.unwrap_or(class_id))
+                    .unwrap_or(WILDCARD_TOKEN)
+                    .to_string(),
+                AnswerSource::Concept,
+            ),
+        };
+        let verified: bool = source == AnswerSource::Episode;
+        Some(Citation::new(
+            text,
+            source,
+            cue_bps,
+            false,
+            verified,
+            EXPL_EPISODE_RECALL.to_string(),
+        ))
+    }
+
+    /// Extracts ordered grounding terms, unique set, compound IDs, numeric tokens, and polarity.
+    ///
+    /// # Arguments
+    ///
     /// - `&str` - Trimmed free-form query string.
-    /// - `&GroundPolicy` - Active policy supplying the minimum overlap threshold.
+    ///
+    /// # Returns
+    ///
+    /// - `QueryProfile` - Precomputed grounding profile for `query`.
+    fn build_query_profile(query: &str) -> QueryProfile {
+        let terms: Vec<String> = SdrEncoder::extract_grounding_terms(query);
+        let unique_set: BTreeSet<String> = terms.iter().cloned().collect();
+        let compound_ids: Vec<String> = SdrEncoder::extract_compound_ids(query);
+        let numeric_terms: Vec<String> = unique_set
+            .iter()
+            .filter(|tok: &&String| SdrEncoder::is_numeric_or_id(tok))
+            .cloned()
+            .collect();
+        let negated: bool = SdrEncoder::text_has_negation(query);
+        QueryProfile {
+            terms,
+            unique_set,
+            compound_ids,
+            numeric_terms,
+            negated,
+        }
+    }
+
+    /// Queries the brain's inverted text token index and scores deduplicated notes by exact term overlap.
+    ///
+    /// # Arguments
+    ///
+    /// - `&EngramBrain` - Brain instance supplying the inverted text token index and lexicon.
+    /// - `&QueryProfile` - Precomputed grounding profile containing unique query terms.
+    /// - `bool` - When `true`, intersects all query-term posting lists; otherwise unions by IDF.
     ///
     /// # Returns
     ///
     /// - `Vec<Citation>` - Deterministic list of verified lexical-fallback citations.
     fn lexical_candidates(
         brain: &EngramBrain,
-        query: &str,
-        policy: &GroundPolicy,
+        profile: &QueryProfile,
+        require_all: bool,
     ) -> Vec<Citation> {
-        let q_set: BTreeSet<String> = SdrEncoder::tokenize(query).into_iter().collect();
-        let q_len: usize = q_set.len();
+        let q_len: usize = profile.unique_set.len();
         if q_len == 0 {
             return Vec::new();
         }
-        let mut notes: BTreeSet<String> = BTreeSet::new();
+        let query_tokens: Vec<String> = profile.unique_set.iter().cloned().collect();
+        let hits: Vec<(u32, u32, u16)> =
+            brain.find_text_episodes_by_tokens(&query_tokens, require_all, LEXICAL_CANDIDATE_LIMIT);
         let lexicon: &Lexicon = brain.get_lexicon();
-        let hippocampus: &Hippocampus = brain.get_hippocampus();
-        for ep in hippocampus.get_episodes().values() {
-            if let EpisodePayload::Text(text_id) = *ep.get_payload() {
-                let text: &str = lexicon.get_entries()[text_id as usize].get_text().as_str();
-                let _: bool = notes.insert(text.to_string());
+        let mut seen: BTreeSet<u32> = BTreeSet::new();
+        let mut citations: Vec<Citation> = Vec::with_capacity(hits.len());
+        for (_, text_id, _) in hits {
+            if !seen.insert(text_id) {
+                continue;
             }
-        }
-        let min_conf: usize = usize::from(policy.get_min_confidence_bps());
-        let mut citations: Vec<Citation> = Vec::new();
-        for note in notes {
-            let note_tokens: BTreeSet<String> = SdrEncoder::tokenize(&note).into_iter().collect();
-            let matched: usize = q_set.intersection(&note_tokens).count();
-            let recall_bps: usize = matched
-                .saturating_mul(LEXICAL_SCALE)
-                .checked_div(q_len)
-                .unwrap_or(0);
-            if matched > 0 && recall_bps >= min_conf {
-                let coverage: usize = matched
-                    .saturating_mul(LEXICAL_COVERAGE_WEIGHT)
-                    .checked_div(q_len)
-                    .unwrap_or(0);
-                let note_denom: usize = note_tokens.len().max(MIN_DENOMINATOR);
-                let precision: usize = matched
-                    .saturating_mul(LEXICAL_PRECISION_WEIGHT)
-                    .checked_div(note_denom)
-                    .unwrap_or(0);
-                let confidence_bps: u16 =
-                    coverage.saturating_add(precision).min(LEXICAL_MAX_BPS) as u16;
-                citations.push(Citation::new(
-                    note,
-                    AnswerSource::Episode,
-                    confidence_bps,
-                    false,
-                    true,
-                    EXPL_LEXICAL_MATCH.to_string(),
-                ));
+            let note: &str = lexicon.get_entries()[text_id as usize].get_text().as_str();
+            let note_terms: BTreeSet<String> = SdrEncoder::extract_grounding_terms(note)
+                .into_iter()
+                .collect();
+            let matched: usize = profile.unique_set.intersection(&note_terms).count();
+            if matched == 0 {
+                continue;
             }
+            let coverage: usize = matched.saturating_mul(LEXICAL_COVERAGE_WEIGHT) / q_len;
+            let note_denom: usize = note_terms.len().max(MIN_DENOMINATOR);
+            let precision: usize = matched.saturating_mul(LEXICAL_PRECISION_WEIGHT) / note_denom;
+            let confidence_bps: u16 =
+                coverage.saturating_add(precision).min(LEXICAL_MAX_BPS) as u16;
+            citations.push(Citation::new(
+                note.to_string(),
+                AnswerSource::Episode,
+                confidence_bps,
+                false,
+                true,
+                EXPL_LEXICAL_MATCH.to_string(),
+            ));
         }
         citations
     }
@@ -467,62 +924,247 @@ impl GroundedQuery {
         allowed_sources.contains(&citation.get_source())
     }
 
-    /// Extracts distinct normalized query tokens of at least three characters or containing CJK/Kana, falling back to all tokens.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - Trimmed free-form query string.
-    ///
-    /// # Returns
-    ///
-    /// - `BTreeSet<String>` - Required token set for overlap filtering.
-    fn required_overlap_tokens(query: &str) -> BTreeSet<String> {
-        let all_tokens: BTreeSet<String> = SdrEncoder::tokenize(query).into_iter().collect();
-        let significant: BTreeSet<String> = all_tokens
-            .iter()
-            .filter(|tok: &&String| {
-                tok.chars().count() >= MIN_OVERLAP_TOKEN_CHARS
-                    || tok.chars().any(SdrEncoder::is_cjk_char)
-            })
-            .cloned()
-            .collect();
-        if significant.is_empty() {
-            all_tokens
-        } else {
-            significant
-        }
-    }
-
-    /// Splits citations into those sharing at least one required token in text or explanation and those without.
+    /// Enforces compound-ID, numeric exactness, content coverage, relative order, and negation polarity.
     ///
     /// # Arguments
     ///
     /// - `Vec<Citation>` - Policy-eligible citations.
-    /// - `&BTreeSet<String>` - Required normalized query tokens.
+    /// - `&QueryProfile` - Precomputed query grounding profile with non-empty `unique_set`.
+    /// - `&GroundPolicy` - Active policy supplying `min_content_overlap_bps`.
     ///
     /// # Returns
     ///
-    /// - `(Vec<Citation>, Vec<Citation>)` - Pair of `(matched, unmatched)` citations.
-    fn filter_by_token_overlap(
+    /// - `GroundingSplit` - `(matched, negation_rejected, term_rejected)` citation lists.
+    fn filter_by_grounding(
         citations: Vec<Citation>,
-        required: &BTreeSet<String>,
-    ) -> (Vec<Citation>, Vec<Citation>) {
+        profile: &QueryProfile,
+        policy: &GroundPolicy,
+    ) -> GroundingSplit {
+        let q_len: usize = profile.unique_set.len();
+        let min_overlap: usize = usize::from(policy.get_min_content_overlap_bps());
+        let query_primary: Vec<&str> = Self::primary_order_tokens(&profile.terms);
         let mut matched: Vec<Citation> = Vec::new();
-        let mut unmatched: Vec<Citation> = Vec::new();
+        let mut neg_rejected: Vec<Citation> = Vec::new();
+        let mut term_rejected: Vec<Citation> = Vec::new();
         for citation in citations {
-            let text_tokens: Vec<String> = SdrEncoder::tokenize(citation.get_text());
-            let expl_tokens: Vec<String> = SdrEncoder::tokenize(citation.get_explanation());
-            let has_overlap: bool = text_tokens
+            let evidence: Cow<'_, str> = Self::candidate_evidence_text(&citation);
+            let cand_terms: Vec<String> = SdrEncoder::extract_grounding_terms(&evidence);
+            let cand_unique: BTreeSet<String> = cand_terms.iter().cloned().collect();
+            if !profile.compound_ids.is_empty() {
+                let cand_compounds: Vec<String> = SdrEncoder::extract_compound_ids(&evidence);
+                let has_all_compounds: bool = profile
+                    .compound_ids
+                    .iter()
+                    .all(|id: &String| cand_compounds.contains(id));
+                if !has_all_compounds {
+                    term_rejected.push(citation);
+                    continue;
+                }
+            }
+            let has_all_numeric: bool = profile
+                .numeric_terms
                 .iter()
-                .chain(expl_tokens.iter())
-                .any(|tok: &String| required.contains(tok));
-            if has_overlap {
-                matched.push(citation);
+                .all(|tok: &String| cand_unique.contains(tok));
+            if !has_all_numeric {
+                term_rejected.push(citation);
+                continue;
+            }
+            let overlap: usize = profile.unique_set.intersection(&cand_unique).count();
+            let cov_bps: usize = overlap.saturating_mul(LEXICAL_SCALE) / q_len;
+            if cov_bps < min_overlap {
+                term_rejected.push(citation);
+                continue;
+            }
+            if citation.get_source() == AnswerSource::Episode {
+                let cand_primary: Vec<&str> = Self::primary_order_tokens(&cand_terms);
+                if !Self::preserves_primary_order(&query_primary, &cand_primary, &cand_unique) {
+                    term_rejected.push(citation);
+                    continue;
+                }
+            }
+            if Self::evidence_has_scoped_negation(&evidence, &profile.unique_set) != profile.negated
+            {
+                neg_rejected.push(citation);
             } else {
-                unmatched.push(citation);
+                matched.push(citation);
             }
         }
-        (matched, unmatched)
+        (matched, neg_rejected, term_rejected)
+    }
+
+    /// Returns `true` when `evidence` contains a negation marker within 4 units before or 2 after a matched term.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate evidence text to inspect.
+    /// - `&BTreeSet<String>` - Deduplicated query grounding terms.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether a negation marker falls inside the local scope of any matched query term.
+    fn evidence_has_scoped_negation(evidence: &str, query_terms: &BTreeSet<String>) -> bool {
+        if !SdrEncoder::text_has_negation(evidence) {
+            return false;
+        }
+        let mut word: String = String::new();
+        let mut utf8_buf: [u8; 4] = [0; 4];
+        let mut state: (usize, Option<usize>, Option<usize>) = (0, None, None);
+        for ch in evidence.chars() {
+            if SdrEncoder::is_cjk_char(ch) {
+                if Self::flush_negation_word(&mut word, query_terms, &mut state) {
+                    return true;
+                }
+                let single: &str = ch.encode_utf8(&mut utf8_buf);
+                let is_neg: bool = SdrEncoder::text_has_negation(single);
+                let is_matched: bool = query_terms.contains(single);
+                if Self::record_negation_unit(is_neg, is_matched, &mut state) {
+                    return true;
+                }
+            } else if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '\'') {
+                word.push(ch);
+            } else if Self::flush_negation_word(&mut word, query_terms, &mut state) {
+                return true;
+            }
+        }
+        Self::flush_negation_word(&mut word, query_terms, &mut state)
+    }
+
+    /// Evaluates and clears a buffered non-CJK word run against the local negation window.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut String` - Buffered word run, cleared on return.
+    /// - `&BTreeSet<String>` - Deduplicated query grounding terms.
+    /// - `&mut (usize, Option<usize>, Option<usize>)` - Running `(unit_index, last_neg, last_match)`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether flushing this word closes a local negation-to-match window.
+    fn flush_negation_word(
+        word: &mut String,
+        query_terms: &BTreeSet<String>,
+        state: &mut (usize, Option<usize>, Option<usize>),
+    ) -> bool {
+        if !word.chars().any(char::is_alphanumeric) {
+            word.clear();
+            return false;
+        }
+        let is_neg: bool = SdrEncoder::text_has_negation(word);
+        let is_matched: bool = SdrEncoder::extract_grounding_terms(word)
+            .iter()
+            .any(|tok: &String| query_terms.contains(tok));
+        word.clear();
+        Self::record_negation_unit(is_neg, is_matched, state)
+    }
+
+    /// Advances the unit index and returns `true` when negation lies within `[-4, +2]` of a match.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether the current unit carries negation polarity.
+    /// - `bool` - Whether the current unit matches a query grounding term.
+    /// - `&mut (usize, Option<usize>, Option<usize>)` - Running `(unit_index, last_neg, last_match)`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether the updated negation and match positions fall within the local window.
+    fn record_negation_unit(
+        is_neg: bool,
+        is_matched: bool,
+        state: &mut (usize, Option<usize>, Option<usize>),
+    ) -> bool {
+        let idx: usize = state.0;
+        state.0 += 1;
+        if is_neg {
+            state.1 = Some(idx);
+            if state.2.is_some_and(|matched: usize| idx - matched <= 2) {
+                return true;
+            }
+        }
+        if is_matched {
+            state.2 = Some(idx);
+            if state.1.is_some_and(|neg: usize| idx - neg <= 4) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns candidate text plus structured triple slot terms (ignoring boilerplate prose explanations).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Citation` - Candidate citation to inspect.
+    ///
+    /// # Returns
+    ///
+    /// - `Cow<'_, str>` - Borrowed episode/concept text or owned text augmented with `s -[r]-> o` slots.
+    fn candidate_evidence_text(citation: &Citation) -> Cow<'_, str> {
+        match citation.get_source() {
+            AnswerSource::SemanticFact | AnswerSource::InferredFact => {
+                let mut combined: String = citation.get_text().clone();
+                let normalized: String = citation
+                    .get_explanation()
+                    .replace(EXPL_PATH_SEP, " ")
+                    .replace(EXPL_ARROW_LEFT, " ")
+                    .replace(EXPL_ARROW_RIGHT, " ");
+                combined.push(' ');
+                combined.push_str(&normalized);
+                Cow::Owned(combined)
+            }
+            _ => Cow::Borrowed(citation.get_text().as_str()),
+        }
+    }
+
+    /// Filters ordered grounding terms down to primary tokens by excluding multi-character CJK bigrams.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[String]` - Ordered grounding terms emitted by `SdrEncoder::extract_grounding_terms`.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<&str>` - Primary content tokens preserving source order.
+    fn primary_order_tokens(terms: &[String]) -> Vec<&str> {
+        terms
+            .iter()
+            .filter(|tok: &&String| {
+                !(tok.chars().count() > 1 && tok.chars().all(SdrEncoder::is_cjk_char))
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Verifies that matched primary query tokens appear in non-swapped subsequence order in the candidate.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Primary query content tokens in source order.
+    /// - `&[&str]` - Primary candidate content tokens in source order.
+    /// - `&BTreeSet<String>` - Deduplicated candidate grounding term set.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when all present primary query tokens preserve relative order.
+    fn preserves_primary_order(
+        query_primary: &[&str],
+        cand_primary: &[&str],
+        cand_terms: &BTreeSet<String>,
+    ) -> bool {
+        let mut cursor: usize = 0;
+        for &tok in query_primary {
+            if !cand_terms.contains(tok) {
+                continue;
+            }
+            let Some(offset) = cand_primary[cursor..]
+                .iter()
+                .position(|cand: &&str| *cand == tok)
+            else {
+                return false;
+            };
+            cursor += offset + 1;
+        }
+        true
     }
 
     /// Groups eligible citations by normalized answer text and applies confidence and margin thresholds.

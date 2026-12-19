@@ -1,5 +1,58 @@
 use super::*;
 
+/// Defaults [`Neocortex`] to validated default SDR and neocortical configurations.
+impl Default for Neocortex {
+    /// Creates an empty neocortex initialized with default validated configurations.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty neocortex ready to absorb concepts and store semantic facts.
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new_unchecked(SdrConfig::default(), NeocortexConfig::default())
+    }
+}
+
+/// Compares two [`Neocortex`] instances by canonical state, ignoring stale lazy-heap entries.
+impl PartialEq for Neocortex {
+    /// Returns `true` when canonical configuration, concepts, facts, bundles, rules, and roles match.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other neocortex instance to compare against.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether both stores contain identical canonical state.
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        (
+            self.get_sdr_config(),
+            self.get_config(),
+            self.get_next_concept_id(),
+            self.get_concepts(),
+            self.get_facts(),
+            self.get_bundles(),
+            self.get_rules(),
+            self.get_inheritance_relations(),
+            self.get_transitive_relations(),
+        ) == (
+            other.get_sdr_config(),
+            other.get_config(),
+            other.get_next_concept_id(),
+            other.get_concepts(),
+            other.get_facts(),
+            other.get_bundles(),
+            other.get_rules(),
+            other.get_inheritance_relations(),
+            other.get_transitive_relations(),
+        )
+    }
+}
+
+/// Marks [`Neocortex`] canonical equality as reflexive, symmetric, and transitive.
+impl Eq for Neocortex {}
+
 /// Construction, concept learning, hierarchy consolidation, relational queries, and REM rule induction for [`Neocortex`].
 impl Neocortex {
     /// Creates an empty neocortex after validating the SDR and neocortical configurations.
@@ -11,8 +64,11 @@ impl Neocortex {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<Self>` - Empty neocortex or [`EngramError::InvalidConfig`].
-    pub fn with_config(sdr_config: SdrConfig, config: NeocortexConfig) -> EngramResult<Self> {
+    /// - `Result<Self, EngramError>` - Empty neocortex or [`EngramError::InvalidConfig`].
+    pub fn with_config(
+        sdr_config: SdrConfig,
+        config: NeocortexConfig,
+    ) -> Result<Self, EngramError> {
         Self::validate_configs(&sdr_config, &config)?;
         Ok(Self::new_unchecked(sdr_config, config))
     }
@@ -23,6 +79,10 @@ impl Neocortex {
     ///
     /// - `SdrConfig` - Validated fixed SDR geometry.
     /// - `NeocortexConfig` - Validated vigilance, support-capacity, concept-capacity, halving, and hop settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty neocortex instance.
     #[inline]
     pub(crate) fn new_unchecked(sdr_config: SdrConfig, config: NeocortexConfig) -> Self {
         Self {
@@ -31,7 +91,12 @@ impl Neocortex {
             config,
             next_concept_id: 0,
             concepts: BTreeMap::new(),
+            evict_heap: BinaryHeap::new(),
+            label_l0_index: BTreeMap::new(),
             facts: BTreeMap::new(),
+            facts_by_obj: BTreeSet::new(),
+            facts_by_rel: BTreeSet::new(),
+            facts_by_sub_obj: BTreeSet::new(),
             bundled_facts: BTreeSet::new(),
             bundles: BTreeMap::new(),
             rules: BTreeMap::new(),
@@ -40,7 +105,7 @@ impl Neocortex {
         }
     }
 
-    /// Restores a neocortex from a canonical snapshot, validating invariants and rebuilding prototypes, children, and the concept index.
+    /// Restores a neocortex from a canonical snapshot, validating invariants and rebuilding derived indices.
     ///
     /// # Arguments
     ///
@@ -50,14 +115,15 @@ impl Neocortex {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<Self>` - Restored neocortex or a validation error.
+    /// - `Result<Self, EngramError>` - Restored neocortex or a validation error.
     pub fn from_state(
         sdr_config: SdrConfig,
         config: NeocortexConfig,
-        state: NeocortexState,
-    ) -> EngramResult<Self> {
+        mut state: NeocortexState,
+    ) -> Result<Self, EngramError> {
         Self::validate_configs(&sdr_config, &config)?;
-        if state.get_concepts().len() > config.get_max_concepts() as usize {
+        let raw_concepts: Vec<ConceptAssembly> = take(state.get_mut_concepts());
+        if raw_concepts.len() > config.get_max_concepts() as usize {
             return Err(EngramError::CorruptData(ERR_TOO_MANY_CONCEPTS.to_string()));
         }
         let max_support: usize = usize::from(config.get_max_support_bits());
@@ -65,17 +131,17 @@ impl Neocortex {
         let target: u16 = sdr_config.get_target_active();
         let next_concept_id: u32 = state.get_next_concept_id();
         let mut concepts: BTreeMap<u32, ConceptAssembly> = BTreeMap::new();
-        for raw in state.get_concepts() {
-            let id: u32 = raw.get_id();
+        for mut rebuilt in raw_concepts {
+            let id: u32 = rebuilt.get_id();
             if id >= next_concept_id {
                 return Err(EngramError::CorruptData(
                     ERR_NEXT_CONCEPT_ID_TOO_SMALL.to_string(),
                 ));
             }
-            if raw.get_level() > MAX_CONCEPT_LEVEL {
+            if rebuilt.get_level() > MAX_CONCEPT_LEVEL {
                 return Err(EngramError::CorruptData(ERR_INVALID_LEVEL.to_string()));
             }
-            if raw.get_strength_bps() > BPS_SCALE {
+            if rebuilt.get_strength_bps() > BPS_SCALE {
                 return Err(EngramError::CorruptData(
                     ERR_NEO_BPS_OUT_OF_RANGE.to_string(),
                 ));
@@ -83,24 +149,40 @@ impl Neocortex {
             if concepts.contains_key(&id) {
                 return Err(EngramError::CorruptData(ERR_DUPLICATE_CONCEPT.to_string()));
             }
-            if raw.get_bit_support().len() > max_support {
+            if rebuilt.get_bit_support().len() > max_support {
                 return Err(EngramError::CorruptData(
                     ERR_TOO_MANY_SUPPORT_BITS.to_string(),
                 ));
             }
-            Self::validate_support(raw.get_bit_support(), width)?;
-            let prototype: Sdr = Self::build_prototype(width, target, raw.get_bit_support());
-            let mut rebuilt: ConceptAssembly = raw.clone();
-            rebuilt.set_prototype(prototype).set_child_ids(Vec::new());
-            concepts.insert(id, rebuilt);
+            Self::validate_support(rebuilt.get_bit_support(), width)?;
+            let (prototype, proto_sum, total_sum): SupportMeta =
+                Self::build_prototype_meta(width, target, rebuilt.get_bit_support());
+            let _: &mut ConceptAssembly = rebuilt
+                .set_prototype(prototype)
+                .set_proto_weight_sum(proto_sum)
+                .set_total_weight_sum(total_sum)
+                .set_child_ids(Vec::new());
+            let _: Option<ConceptAssembly> = concepts.insert(id, rebuilt);
         }
         Self::rebuild_hierarchy_children(&mut concepts)?;
         let mut index: InvertedBitIndex = InvertedBitIndex::with_width(width);
+        let mut evict_heap: BinaryHeap<EvictConceptEntry> =
+            BinaryHeap::with_capacity(concepts.len());
+        let mut label_l0_index: LabelConceptMap = BTreeMap::new();
         for (&id, concept) in &concepts {
             index.insert(id, concept.get_prototype());
+            evict_heap.push(Reverse(Self::concept_evict_key(concept)));
+            if concept.get_level() == 0
+                && let Some(label) = concept.try_get_label_id()
+            {
+                let _: bool = label_l0_index.entry(label).or_default().insert(id);
+            }
         }
         let mut facts: BTreeMap<FactTriple, SemanticFact> = BTreeMap::new();
-        for &fact in state.get_facts() {
+        let mut facts_by_obj: BTreeSet<FactTriple> = BTreeSet::new();
+        let mut facts_by_rel: BTreeSet<FactTriple> = BTreeSet::new();
+        let mut facts_by_sub_obj: BTreeSet<FactTriple> = BTreeSet::new();
+        for fact in take(state.get_mut_facts()) {
             if fact.get_confidence_bps() > BPS_SCALE {
                 return Err(EngramError::CorruptData(
                     ERR_NEO_BPS_OUT_OF_RANGE.to_string(),
@@ -110,9 +192,12 @@ impl Neocortex {
             if facts.insert(key, fact).is_some() {
                 return Err(EngramError::CorruptData(ERR_DUPLICATE_FACT.to_string()));
             }
+            let _: bool = facts_by_obj.insert((key.2, key.1, key.0));
+            let _: bool = facts_by_rel.insert((key.1, key.0, key.2));
+            let _: bool = facts_by_sub_obj.insert((key.0, key.2, key.1));
         }
         let mut rules: BTreeMap<RuleKey, LearnedRule> = BTreeMap::new();
-        for &rule in state.get_rules() {
+        for rule in take(state.get_mut_rules()) {
             if rule.get_confidence_bps() > BPS_SCALE {
                 return Err(EngramError::CorruptData(
                     ERR_NEO_BPS_OUT_OF_RANGE.to_string(),
@@ -133,7 +218,12 @@ impl Neocortex {
             next_concept_id,
             concepts,
             index,
+            evict_heap,
+            label_l0_index,
             facts,
+            facts_by_obj,
+            facts_by_rel,
+            facts_by_sub_obj,
             bundled_facts: BTreeSet::new(),
             bundles: BTreeMap::new(),
             rules,
@@ -166,7 +256,7 @@ impl Neocortex {
         *self.get_mut_transitive_relations() = transitive.into_iter().collect();
     }
 
-    /// Clears and rebuilds all in-memory per-relation sparse block-code bundles from stored facts.
+    /// Clears and rebuilds all in-memory per-relation sparse block-code bundles from non-hypothesis facts.
     ///
     /// # Arguments
     ///
@@ -175,28 +265,45 @@ impl Neocortex {
     where
         F: Fn(u32) -> Option<Sdr>,
     {
-        self.get_mut_bundles().clear();
-        self.get_mut_bundled_facts().clear();
         let width: u16 = self.get_sdr_config().get_width();
         let block_size: u16 = self.get_sdr_config().get_block_size();
-        let keys: Vec<FactTriple> = self.get_facts().keys().copied().collect();
-        for key in keys {
-            let (subject, relation, object): FactTriple = key;
-            if let (Some(s_sdr), Some(o_sdr)) = (resolve_sdr(subject), resolve_sdr(object))
-                && s_sdr.get_width() == width
-                && o_sdr.get_width() == width
-                && !s_sdr.is_empty()
-                && !o_sdr.is_empty()
-            {
-                let bound: Sdr = s_sdr.bind(&o_sdr.permute_blocks(1, block_size), block_size);
-                if !bound.is_empty() {
-                    self.get_mut_bundles()
-                        .entry(relation)
-                        .or_insert_with(|| SparseBundle::with_width(width))
-                        .add(&bound);
-                    self.get_mut_bundled_facts().insert(key);
-                }
+        let (facts, bundled, bundles): FactStoreParts<'_> = self.get_mut_fact_store_parts();
+        bundles.clear();
+        bundled.clear();
+        for (&key, fact) in facts {
+            if fact.get_status() == FactStatus::Hypothesis {
+                continue;
             }
+            if let (Some(s_sdr), Some(o_sdr)) = (resolve_sdr(key.0), resolve_sdr(key.2)) {
+                Self::insert_bundle_pair(width, block_size, bundled, bundles, key, &s_sdr, &o_sdr);
+            }
+        }
+    }
+
+    /// Clears and rebuilds all in-memory sparse bundles directly from a borrowed SDR slice without cloning.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Sdr]` - Cached lexicon SDR slice indexed by symbol identifier.
+    pub(crate) fn rebuild_bundles_from_slice(&mut self, lexicon_sdrs: &[Sdr]) {
+        let width: u16 = self.get_sdr_config().get_width();
+        let block_size: u16 = self.get_sdr_config().get_block_size();
+        let (facts, bundled, bundles): FactStoreParts<'_> = self.get_mut_fact_store_parts();
+        bundles.clear();
+        bundled.clear();
+        for (&key, fact) in facts {
+            if fact.get_status() == FactStatus::Hypothesis {
+                continue;
+            }
+            Self::insert_bundle_pair(
+                width,
+                block_size,
+                bundled,
+                bundles,
+                key,
+                &lexicon_sdrs[key.0 as usize],
+                &lexicon_sdrs[key.2 as usize],
+            );
         }
     }
 
@@ -246,7 +353,7 @@ impl Neocortex {
         self.mint_l0_concept(pattern, label_hint)
     }
 
-    /// Classifies `query` against labelled L0 assemblies, deduplicating multimodal sub-prototypes by label.
+    /// Classifies `query` against labelled L0 assemblies above `CLASSIFY_MIN_CONCEPT_BPS`, deduplicating by label.
     ///
     /// # Arguments
     ///
@@ -262,26 +369,45 @@ impl Neocortex {
         if top_k == 0 || query.is_empty() || query.get_width() != width {
             return Vec::new();
         }
+        let query_len: u64 = query.len() as u64;
         let overlaps: Vec<BitOverlap> = self.get_index().query_overlaps(query);
         let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
         let mut best_by_label: BTreeMap<u32, ConceptMatch> = BTreeMap::new();
+        let mut kth_best: u16 = 0;
         for hit in overlaps {
+            let overlap: u32 = hit.get_overlap();
+            if best_by_label.len() >= top_k
+                && kth_best > Self::score_upper_bound(overlap, query_len)
+            {
+                break;
+            }
             let assembly: &ConceptAssembly = &concepts[&hit.get_id()];
             if assembly.get_level() == 0
                 && let Some(label_id) = assembly.try_get_label_id()
             {
-                let score_bps: u16 = Self::score_concept(assembly, query, hit.get_overlap());
+                let score_bps: u16 = Self::score_concept(assembly, query, overlap);
+                if score_bps < CLASSIFY_MIN_CONCEPT_BPS {
+                    continue;
+                }
                 let cand: ConceptMatch =
                     ConceptMatch::new(assembly.get_id(), Some(label_id), 0, score_bps);
-                let replace: bool = match best_by_label.get(&label_id) {
-                    None => true,
-                    Some(prev) => {
-                        (Reverse(score_bps), assembly.get_id())
+                let mut improved: bool = false;
+                let _: &mut ConceptMatch = best_by_label
+                    .entry(label_id)
+                    .and_modify(|prev: &mut ConceptMatch| {
+                        if (Reverse(score_bps), assembly.get_id())
                             < (Reverse(prev.get_score_bps()), prev.get_concept_id())
-                    }
-                };
-                if replace {
-                    best_by_label.insert(label_id, cand);
+                        {
+                            *prev = cand;
+                            improved = true;
+                        }
+                    })
+                    .or_insert_with(|| {
+                        improved = true;
+                        cand
+                    });
+                if improved && best_by_label.len() >= top_k && score_bps > kth_best {
+                    kth_best = Self::kth_label_score(&best_by_label, top_k);
                 }
             }
         }
@@ -319,12 +445,24 @@ impl Neocortex {
         if top_k == 0 || query.is_empty() || query.get_width() != width {
             return Vec::new();
         }
-        let overlaps: Vec<BitOverlap> = self.get_index().query_overlaps(query);
+        let query_len: u64 = query.len() as u64;
+        let min_overlap: u32 = if u64::from(min_score_bps) > SUPPORT_WEIGHT_BPS {
+            ((u64::from(min_score_bps) - SUPPORT_WEIGHT_BPS) * query_len).div_ceil(PROTO_WEIGHT_BPS)
+                as u32
+        } else {
+            1
+        };
+        let overlaps: Vec<BitOverlap> = self.get_index().query_overlaps_min(query, min_overlap);
         let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
         let mut matches: Vec<ConceptMatch> = Vec::new();
+        let mut kth_best: u16 = 0;
         for hit in overlaps {
+            let overlap: u32 = hit.get_overlap();
+            if matches.len() >= top_k && kth_best > Self::score_upper_bound(overlap, query_len) {
+                break;
+            }
             let assembly: &ConceptAssembly = &concepts[&hit.get_id()];
-            let score_bps: u16 = Self::score_concept(assembly, query, hit.get_overlap());
+            let score_bps: u16 = Self::score_concept(assembly, query, overlap);
             if score_bps >= min_score_bps {
                 matches.push(ConceptMatch::new(
                     assembly.get_id(),
@@ -332,6 +470,9 @@ impl Neocortex {
                     assembly.get_level(),
                     score_bps,
                 ));
+                if matches.len() >= top_k && score_bps > kth_best {
+                    kth_best = Self::kth_match_score(&matches, top_k);
+                }
             }
         }
         matches.sort_unstable_by_key(|m: &ConceptMatch| {
@@ -345,7 +486,7 @@ impl Neocortex {
         matches
     }
 
-    /// Inserts a new semantic fact or upgrades an existing triple without double-adding to its sparse bundle.
+    /// Inserts a new semantic fact or upgrades an existing triple; excludes hypotheses from sparse bundles.
     ///
     /// # Arguments
     ///
@@ -360,35 +501,37 @@ impl Neocortex {
         let object: u32 = input.get_object();
         let key: FactTriple = (subject, relation, object);
         let confidence_bps: u16 = input.get_confidence_bps().min(BPS_SCALE);
-        let status: FactStatus = *input.get_status();
-        let inserted: bool = if let Some(existing) = self.get_mut_facts().get_mut(&key) {
-            if status.priority_rank() > existing.get_status().priority_rank() {
-                existing.set_status(status);
-            }
-            let next_support: u32 = existing.get_support().saturating_add(1);
-            let next_conf: u16 = existing.get_confidence_bps().max(confidence_bps);
-            existing
-                .set_support(next_support)
-                .set_confidence_bps(next_conf);
-            false
-        } else {
-            let fact: SemanticFact =
-                SemanticFact::new(subject, relation, object, confidence_bps, 1, status);
-            self.get_mut_facts().insert(key, fact);
-            true
-        };
-        if !self.get_bundled_facts().contains(&key)
-            && let (Some(s_sdr), Some(o_sdr)) = (
-                input.try_get_subject_sdr().as_ref(),
-                input.try_get_object_sdr().as_ref(),
-            )
+        let status: FactStatus = input.get_status();
+        let (inserted, effective_status): (bool, FactStatus) =
+            if let Some(existing) = self.get_mut_facts().get_mut(&key) {
+                if status.priority_rank() > existing.get_status().priority_rank() {
+                    let _: &mut SemanticFact = existing.set_status(status);
+                }
+                let next_support: u32 = existing.get_support().saturating_add(1);
+                let next_conf: u16 = existing.get_confidence_bps().max(confidence_bps);
+                let _: &mut SemanticFact = existing
+                    .set_support(next_support)
+                    .set_confidence_bps(next_conf);
+                (false, existing.get_status())
+            } else {
+                let fact: SemanticFact =
+                    SemanticFact::new(subject, relation, object, confidence_bps, 1, status);
+                let _: Option<SemanticFact> = self.get_mut_facts().insert(key, fact);
+                (true, status)
+            };
+        if inserted {
+            self.insert_fact_indexes(key);
+        }
+        if effective_status != FactStatus::Hypothesis
+            && let (Some(s_sdr), Some(o_sdr)) = (input.get_subject_sdr(), input.get_object_sdr())
+            && !self.get_bundled_facts().contains(&key)
         {
             self.add_fact_to_bundle(key, s_sdr, o_sdr);
         }
         inserted
     }
 
-    /// Removes a semantic fact and subtracts its bound contribution from the relation sparse bundle when provided.
+    /// Removes a semantic fact, updates sparse bundles and indices, and prunes newly unsupported hypotheses.
     ///
     /// # Arguments
     ///
@@ -410,29 +553,34 @@ impl Neocortex {
         object_sdr: Option<&Sdr>,
     ) -> bool {
         let key: FactTriple = (subject, relation, object);
-        if self.get_mut_facts().remove(&key).is_none() {
+        let Some(removed) = self.get_mut_facts().remove(&key) else {
             return false;
-        }
+        };
+        self.remove_fact_indexes(key);
         if self.get_mut_bundled_facts().remove(&key)
             && let (Some(s_sdr), Some(o_sdr)) = (subject_sdr, object_sdr)
         {
             let width: u16 = self.get_sdr_config().get_width();
             let block_size: u16 = self.get_sdr_config().get_block_size();
-            if s_sdr.get_width() == width && o_sdr.get_width() == width {
-                let bound: Sdr = s_sdr.bind(&o_sdr.permute_blocks(1, block_size), block_size);
-                if !bound.is_empty() {
-                    let mut remove_bundle: bool = false;
-                    self.get_mut_bundles().entry(relation).and_modify(
-                        |bundle: &mut SparseBundle| {
-                            bundle.remove(&bound);
-                            remove_bundle = bundle.entry_count() == 0;
-                        },
-                    );
-                    if remove_bundle {
-                        let _: Option<SparseBundle> = self.get_mut_bundles().remove(&relation);
-                    }
+            if s_sdr.get_width() == width
+                && o_sdr.get_width() == width
+                && !s_sdr.is_empty()
+                && !o_sdr.is_empty()
+            {
+                let mut remove_bundle: bool = false;
+                self.get_mut_bundles()
+                    .entry(relation)
+                    .and_modify(|bundle: &mut SparseBundle| {
+                        let _: bool = bundle.remove_bound_pair(s_sdr, o_sdr, block_size);
+                        remove_bundle = bundle.entry_count() == 0;
+                    });
+                if remove_bundle {
+                    let _: Option<SparseBundle> = self.get_mut_bundles().remove(&relation);
                 }
             }
+        }
+        if removed.get_status() != FactStatus::Hypothesis && !self.get_rules().is_empty() {
+            self.prune_unsupported_hypotheses_for_premise(key);
         }
         true
     }
@@ -460,31 +608,16 @@ impl Neocortex {
         if max_hops == 0 {
             return Vec::new();
         }
-        let filter: QueryFilter = (subject, relation, object, max_hops);
         let mut results: MatchTable = MatchTable::new();
-        for fact in self.get_facts().values() {
-            if Self::matches_filter(fact, subject, relation, object) {
-                let triple: FactTriple =
-                    (fact.get_subject(), fact.get_relation(), fact.get_object());
-                Self::insert_match(
-                    &mut results,
-                    RelationMatch::new(
-                        triple.0,
-                        triple.1,
-                        triple.2,
-                        fact.get_confidence_bps(),
-                        *fact.get_status(),
-                        1,
-                        vec![triple],
-                    ),
-                );
-            }
-        }
-        if max_hops >= 2 {
-            let qindex: QueryIndex = self.build_query_index();
-            self.expand_inheritance(&qindex, filter, &mut results);
-            self.expand_transitive(&qindex, filter, &mut results);
-            self.expand_learned_rules(&qindex, filter, &mut results);
+        self.collect_direct_facts(subject, relation, object, &mut results);
+        let has_inference: bool = !self.get_inheritance_relations().is_empty()
+            || !self.get_transitive_relations().is_empty()
+            || !self.get_rules().is_empty();
+        if max_hops >= 2 && has_inference {
+            let filter: QueryFilter = (subject, relation, object, max_hops);
+            self.expand_inheritance(filter, &mut results);
+            self.expand_transitive(filter, &mut results);
+            self.expand_learned_rules(filter, &mut results);
         }
         let mut ordered: Vec<RelationMatch> = results.into_values().collect();
         ordered.sort_unstable_by_key(|m: &RelationMatch| {
@@ -510,7 +643,7 @@ impl Neocortex {
     ///
     /// # Returns
     ///
-    /// - `u16` - Bundle support score in basis points (`0..=10_000`).
+    /// - `u16` - Chance-normalized bundle support score in basis points (`0..=10_000`).
     #[must_use]
     pub fn score_bundle_object(&self, relation: u32, subject_sdr: &Sdr, object_sdr: &Sdr) -> u16 {
         let width: u16 = self.get_sdr_config().get_width();
@@ -555,7 +688,7 @@ impl Neocortex {
                 let conf: u16 = ((u32::from(ab.get_confidence_bps())
                     * u32::from(cd.get_confidence_bps()))
                     / u32::from(BPS_SCALE)) as u16;
-                let status: FactStatus = ab.get_status().combine_path(*cd.get_status());
+                let status: FactStatus = ab.get_status().combine_path(cd.get_status());
                 Self::insert_match(
                     &mut results,
                     RelationMatch::new(
@@ -581,7 +714,7 @@ impl Neocortex {
                 let conf: u16 = ((u32::from(ba.get_confidence_bps())
                     * u32::from(dc.get_confidence_bps()))
                     / u32::from(BPS_SCALE)) as u16;
-                let status: FactStatus = ba.get_status().combine_path(*dc.get_status());
+                let status: FactStatus = ba.get_status().combine_path(dc.get_status());
                 Self::insert_match(
                     &mut results,
                     RelationMatch::new(
@@ -626,12 +759,12 @@ impl Neocortex {
         HierarchyReport::new(merged, l1_created.saturating_add(l2_created))
     }
 
-    /// Induces two-hop Horn rules from observed/consolidated triangles, emits novel hypotheses, and prunes weak ones.
+    /// Recomputes two-hop Horn rules from surviving non-hypothesis facts, emits novel hypotheses, and prunes stale ones.
     ///
     /// # Arguments
     ///
     /// - `RuleInductionParams` - Support, precision, emission cap, and minimum hypothesis confidence thresholds.
-    /// - `F` - Deterministic resolver mapping symbol identifiers to optional SDRs for updating sparse bundles.
+    /// - `F` - Deterministic SDR resolver retained for API compatibility (hypotheses are excluded from bundles).
     ///
     /// # Returns
     ///
@@ -639,136 +772,40 @@ impl Neocortex {
     pub fn induce_rules_and_hypotheses<F>(
         &mut self,
         params: RuleInductionParams,
-        resolve_sdr: F,
+        _resolve_sdr: F,
     ) -> InferenceReport
     where
         F: Fn(u32) -> Option<Sdr>,
     {
-        let base_facts: Vec<SemanticFact> = self
-            .get_facts()
-            .values()
-            .copied()
-            .filter(|f: &SemanticFact| f.get_status() != &FactStatus::Hypothesis)
-            .collect();
-        let mut by_sub: NodeFactIndex = NodeFactIndex::new();
-        let mut by_sub_rel: PairRelIndex = PairRelIndex::new();
-        let mut by_rel: NodeFactIndex = NodeFactIndex::new();
-        for &fact in &base_facts {
-            by_sub.entry(fact.get_subject()).or_default().push(fact);
-            by_sub_rel
-                .entry((fact.get_subject(), fact.get_relation()))
-                .or_default()
-                .push((
-                    fact.get_object(),
-                    fact.get_confidence_bps(),
-                    *fact.get_status(),
-                ));
-            by_rel.entry(fact.get_relation()).or_default().push(fact);
-        }
-        let mut two_hop_pairs: RulePairMap = RulePairMap::new();
-        for &first in &base_facts {
-            let x: u32 = first.get_subject();
-            let r1: u32 = first.get_relation();
-            let y: u32 = first.get_object();
-            if x == y {
-                continue;
-            }
-            if let Some(next_facts) = by_sub.get(&y) {
-                for &second in next_facts {
-                    let r2: u32 = second.get_relation();
-                    let z: u32 = second.get_object();
-                    if y == z || x == z {
-                        continue;
-                    }
-                    two_hop_pairs.entry((r1, r2)).or_default().insert((x, z));
+        let (new_rules, derived): (BTreeMap<RuleKey, LearnedRule>, BTreeMap<FactTriple, u16>) =
+            self.compute_rules_and_derivations(params);
+        let rules_induced: u32 = new_rules
+            .keys()
+            .filter(|key: &&RuleKey| !self.get_rules().contains_key(*key))
+            .count() as u32;
+        *self.get_mut_rules() = new_rules;
+        let mut novel: Vec<(FactTriple, u16)> = Vec::new();
+        for (&triple, &conf) in &derived {
+            if let Some(existing) = self.get_mut_facts().get_mut(&triple) {
+                if existing.get_status() == FactStatus::Hypothesis {
+                    let _: &mut SemanticFact = existing.set_confidence_bps(conf);
                 }
+            } else {
+                novel.push((triple, conf));
             }
         }
-        let min_support: u32 = params.get_min_support();
-        let min_precision: u16 = params.get_min_precision_bps();
-        let mut rules_induced: u32 = 0;
-        for ((r1, r2), pairs) in &two_hop_pairs {
-            let total: u32 = pairs.len() as u32;
-            if total < min_support {
-                continue;
-            }
-            let mut r3_counts: BTreeMap<u32, u32> = BTreeMap::new();
-            for &(x, z) in pairs {
-                for &direct in &by_sub[&x] {
-                    if direct.get_object() == z {
-                        let entry: &mut u32 = r3_counts.entry(direct.get_relation()).or_insert(0);
-                        *entry = entry.saturating_add(1);
-                    }
-                }
-            }
-            for (r3, support) in r3_counts {
-                if support < min_support {
-                    continue;
-                }
-                let precision_bps: u16 =
-                    ((u64::from(support) * u64::from(BPS_SCALE)) / u64::from(total)) as u16;
-                if precision_bps < min_precision {
-                    continue;
-                }
-                let key: RuleKey = (*r1, *r2, r3);
-                let rule: LearnedRule = LearnedRule::new(*r1, *r2, r3, support, precision_bps);
-                if self.get_mut_rules().insert(key, rule).is_none() {
-                    rules_induced = rules_induced.saturating_add(1);
-                }
-            }
-        }
-        let min_hyp: u16 = params.get_min_hypothesis_bps();
-        let all_rules: Vec<LearnedRule> = self.get_rules().values().copied().collect();
-        let mut candidates: BTreeMap<FactTriple, u16> = BTreeMap::new();
-        for rule in all_rules {
-            let Some(first_list) = by_rel.get(&rule.get_first_rel()) else {
-                continue;
-            };
-            let rule_conf: u64 = u64::from(rule.get_confidence_bps());
-            for &first in first_list {
-                let x: u32 = first.get_subject();
-                let y: u32 = first.get_object();
-                if x == y {
-                    continue;
-                }
-                let Some(seconds) = by_sub_rel.get(&(y, rule.get_second_rel())) else {
-                    continue;
-                };
-                for &(z, c2, _) in seconds {
-                    if y == z || x == z {
-                        continue;
-                    }
-                    let triple: FactTriple = (x, rule.get_inferred_rel(), z);
-                    if self.get_facts().contains_key(&triple) {
-                        continue;
-                    }
-                    let conf: u16 =
-                        ((u64::from(first.get_confidence_bps()) * u64::from(c2) * rule_conf)
-                            / RULE_CONF_DIVISOR)
-                            .min(MAX_HYPOTHESIS_CONF_BPS) as u16;
-                    if conf < min_hyp {
-                        continue;
-                    }
-                    let entry: &mut u16 = candidates.entry(triple).or_insert(0);
-                    *entry = (*entry).max(conf);
-                }
-            }
-        }
-        let mut ranked: Vec<(FactTriple, u16)> = candidates.into_iter().collect();
-        ranked.sort_unstable_by_key(|&((x, r3, z), conf): &(FactTriple, u16)| {
+        novel.sort_unstable_by_key(|&((x, r3, z), conf): &(FactTriple, u16)| {
             (Reverse(conf), x, r3, z)
         });
-        ranked.truncate(params.get_max_new() as usize);
+        novel.truncate(params.get_max_new() as usize);
         let mut hypotheses_created: u32 = 0;
-        for ((x, r3, z), conf) in ranked {
-            let s_sdr: Option<Sdr> = resolve_sdr(x);
-            let o_sdr: Option<Sdr> = resolve_sdr(z);
+        for ((x, r3, z), conf) in novel {
             let _: bool = self.record_fact(FactInput::new(
                 x,
                 r3,
                 z,
-                s_sdr,
-                o_sdr,
+                None,
+                None,
                 conf,
                 FactStatus::Hypothesis,
             ));
@@ -776,35 +813,16 @@ impl Neocortex {
         }
         let to_prune: Vec<FactTriple> = self
             .get_facts()
-            .values()
-            .filter(|f: &&SemanticFact| {
-                f.get_status() == &FactStatus::Hypothesis && f.get_confidence_bps() < min_hyp
+            .iter()
+            .filter(|&(key, fact): &(&FactTriple, &SemanticFact)| {
+                fact.get_status() == FactStatus::Hypothesis && !derived.contains_key(key)
             })
-            .map(|f: &SemanticFact| (f.get_subject(), f.get_relation(), f.get_object()))
+            .map(|(&key, _): (&FactTriple, &SemanticFact)| key)
             .collect();
-        let width: u16 = self.get_sdr_config().get_width();
-        let block_size: u16 = self.get_sdr_config().get_block_size();
-        let mut hypotheses_pruned: u32 = 0;
+        let hypotheses_pruned: u32 = to_prune.len() as u32;
         for key in to_prune {
             let _: Option<SemanticFact> = self.get_mut_facts().remove(&key);
-            if self.get_mut_bundled_facts().remove(&key)
-                && let (Some(s_sdr), Some(o_sdr)) = (resolve_sdr(key.0), resolve_sdr(key.2))
-                && s_sdr.get_width() == width
-                && o_sdr.get_width() == width
-            {
-                let bound: Sdr = s_sdr.bind(&o_sdr.permute_blocks(1, block_size), block_size);
-                let mut remove_bundle: bool = false;
-                self.get_mut_bundles()
-                    .entry(key.1)
-                    .and_modify(|bundle: &mut SparseBundle| {
-                        bundle.remove(&bound);
-                        remove_bundle = bundle.get_entry_count() == 0;
-                    });
-                if remove_bundle {
-                    self.get_mut_bundles().remove(&key.1);
-                }
-            }
-            hypotheses_pruned = hypotheses_pruned.saturating_add(1);
+            self.remove_fact_indexes(key);
         }
         InferenceReport::new(rules_induced, hypotheses_created, hypotheses_pruned)
     }
@@ -905,7 +923,9 @@ impl Neocortex {
         let mut l0: u32 = 0;
         let mut l1: u32 = 0;
         let mut l2: u32 = 0;
-        let mut bytes: usize = size_of::<Self>() + self.get_index().estimated_ram_bytes();
+        let mut bytes: usize = size_of::<Self>()
+            + self.get_index().estimated_ram_bytes()
+            + self.get_evict_heap().capacity() * size_of::<EvictConceptEntry>();
         for concept in self.get_concepts().values() {
             match concept.get_level() {
                 0 => l0 = l0.saturating_add(1),
@@ -919,14 +939,22 @@ impl Neocortex {
                 + concept.get_bit_support().capacity() * size_of::<BitWeight>()
                 + concept.get_child_ids().capacity() * size_of::<u32>();
         }
+        for ids in self.get_label_l0_index().values() {
+            bytes += size_of::<u32>()
+                + size_of::<BTreeSet<u32>>()
+                + NEO_BTREE_OVERHEAD
+                + ids.len() * (size_of::<u32>() + NEO_BTREE_OVERHEAD);
+        }
         let mut hypothesis_count: u32 = 0;
         for fact in self.get_facts().values() {
-            if fact.get_status() == &FactStatus::Hypothesis {
+            if fact.get_status() == FactStatus::Hypothesis {
                 hypothesis_count = hypothesis_count.saturating_add(1);
             }
         }
-        bytes += self.get_facts().len()
-            * (size_of::<FactTriple>() + size_of::<SemanticFact>() + NEO_BTREE_OVERHEAD);
+        let fact_len: usize = self.get_facts().len();
+        bytes +=
+            fact_len * (size_of::<FactTriple>() + size_of::<SemanticFact>() + NEO_BTREE_OVERHEAD);
+        bytes += fact_len * 3 * (size_of::<FactTriple>() + NEO_BTREE_OVERHEAD);
         bytes += self.get_bundled_facts().len() * (size_of::<FactTriple>() + NEO_BTREE_OVERHEAD);
         for bundle in self.get_bundles().values() {
             bytes += size_of::<u32>() + bundle.estimated_ram_bytes() + NEO_BTREE_OVERHEAD;
@@ -936,17 +964,214 @@ impl Neocortex {
         bytes += (self.get_inheritance_relations().len() + self.get_transitive_relations().len())
             * (size_of::<u32>() + NEO_BTREE_OVERHEAD);
         let mut stats: NeocortexStats = NeocortexStats::default();
-        stats
+        let _: &mut NeocortexStats = stats
             .set_concept_count(self.get_concepts().len() as u32)
             .set_l0_count(l0)
             .set_l1_count(l1)
             .set_l2_count(l2)
-            .set_fact_count(self.get_facts().len() as u32)
+            .set_fact_count(fact_len as u32)
             .set_hypothesis_count(hypothesis_count)
             .set_rule_count(self.get_rules().len() as u32)
             .set_bundle_count(self.get_bundles().len() as u32)
             .set_estimated_ram_bytes(bytes);
         stats
+    }
+
+    /// Returns disjoint borrows of `concepts` and `evict_heap`.
+    ///
+    /// # Returns
+    ///
+    /// - `ConceptEvictParts<'_>` - Immutable concept table and mutable eviction heap.
+    #[inline(always)]
+    fn get_mut_concept_evict_parts(&mut self) -> ConceptEvictParts<'_> {
+        (&self.concepts, &mut self.evict_heap)
+    }
+
+    /// Returns disjoint mutable borrows of the three secondary fact indices.
+    ///
+    /// # Returns
+    ///
+    /// - `FactIndexParts<'_>` - Mutable `(facts_by_obj, facts_by_rel, facts_by_sub_obj)`.
+    #[inline(always)]
+    fn get_mut_fact_index_parts(&mut self) -> FactIndexParts<'_> {
+        (
+            &mut self.facts_by_obj,
+            &mut self.facts_by_rel,
+            &mut self.facts_by_sub_obj,
+        )
+    }
+
+    /// Returns disjoint borrows of canonical `facts` alongside mutable bundle state.
+    ///
+    /// # Returns
+    ///
+    /// - `FactStoreParts<'_>` - Immutable `facts` paired with mutable `bundled_facts` and `bundles`.
+    #[inline(always)]
+    fn get_mut_fact_store_parts(&mut self) -> FactStoreParts<'_> {
+        (&self.facts, &mut self.bundled_facts, &mut self.bundles)
+    }
+
+    /// Inserts `key` into all three secondary persisted fact indices.
+    ///
+    /// # Arguments
+    ///
+    /// - `FactTriple` - Canonical `(subject, relation, object)` triple.
+    #[inline(always)]
+    fn insert_fact_indexes(&mut self, key: FactTriple) {
+        let (by_obj, by_rel, by_sub_obj): FactIndexParts<'_> = self.get_mut_fact_index_parts();
+        let _: bool = by_obj.insert((key.2, key.1, key.0));
+        let _: bool = by_rel.insert((key.1, key.0, key.2));
+        let _: bool = by_sub_obj.insert((key.0, key.2, key.1));
+    }
+
+    /// Removes `key` from all three secondary persisted fact indices.
+    ///
+    /// # Arguments
+    ///
+    /// - `FactTriple` - Canonical `(subject, relation, object)` triple.
+    #[inline(always)]
+    fn remove_fact_indexes(&mut self, key: FactTriple) {
+        let (by_obj, by_rel, by_sub_obj): FactIndexParts<'_> = self.get_mut_fact_index_parts();
+        let _: bool = by_obj.remove(&(key.2, key.1, key.0));
+        let _: bool = by_rel.remove(&(key.1, key.0, key.2));
+        let _: bool = by_sub_obj.remove(&(key.0, key.2, key.1));
+    }
+
+    /// Registers a labelled level-0 concept identifier in `label_l0_index`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Supervised label identifier.
+    /// - `u32` - Level-0 concept identifier.
+    #[inline(always)]
+    fn insert_label_l0(&mut self, label: u32, id: u32) {
+        let _: bool = self
+            .get_mut_label_l0_index()
+            .entry(label)
+            .or_default()
+            .insert(id);
+    }
+
+    /// Removes a labelled level-0 concept identifier from `label_l0_index`, dropping empty buckets.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Supervised label identifier.
+    /// - `u32` - Level-0 concept identifier.
+    fn remove_label_l0(&mut self, label: u32, id: u32) {
+        let mut empty: bool = false;
+        self.get_mut_label_l0_index()
+            .entry(label)
+            .and_modify(|ids: &mut BTreeSet<u32>| {
+                let _: bool = ids.remove(&id);
+                empty = ids.is_empty();
+            });
+        if empty {
+            let _: Option<BTreeSet<u32>> = self.get_mut_label_l0_index().remove(&label);
+        }
+    }
+
+    /// Computes the eviction ordering key for a concept assembly.
+    ///
+    /// # Arguments
+    ///
+    /// - `&ConceptAssembly` - Concept assembly to rank.
+    ///
+    /// # Returns
+    ///
+    /// - `ConceptEvictKey` - Lower keys are evicted first (leaves before parents, weakest first).
+    #[inline(always)]
+    fn concept_evict_key(concept: &ConceptAssembly) -> ConceptEvictKey {
+        (
+            !concept.get_child_ids().is_empty(),
+            concept.get_strength_bps(),
+            concept.get_activation_count(),
+            concept.get_member_count(),
+            concept.get_id(),
+        )
+    }
+
+    /// Pushes an updated eviction entry for live concept `id` and compacts the heap when oversized.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Existing concept identifier in `self.concepts`.
+    fn push_evict_concept(&mut self, id: u32) {
+        let key: ConceptEvictKey = Self::concept_evict_key(&self.get_concepts()[&id]);
+        self.get_mut_evict_heap().push(Reverse(key));
+        self.maybe_compact_evict_heap();
+    }
+
+    /// Rebuilds `evict_heap` when stale entries exceed `4 * live.max(64)`.
+    fn maybe_compact_evict_heap(&mut self) {
+        let limit: usize = self
+            .get_concepts()
+            .len()
+            .max(CONCEPT_HEAP_MIN)
+            .saturating_mul(CONCEPT_HEAP_FACTOR);
+        if self.get_evict_heap().len() > limit {
+            let (concepts, heap): ConceptEvictParts<'_> = self.get_mut_concept_evict_parts();
+            heap.clear();
+            for concept in concepts.values() {
+                heap.push(Reverse(Self::concept_evict_key(concept)));
+            }
+        }
+    }
+
+    /// Computes the exact sound upper bound on [`Self::score_concept`] given `proto_overlap` and `query_len`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Active-bit overlap between `assembly.prototype` and `query`.
+    /// - `u64` - Non-zero active-bit count of `query`.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Upper bound score in basis points.
+    #[inline(always)]
+    fn score_upper_bound(proto_overlap: u32, query_len: u64) -> u16 {
+        (SUPPORT_WEIGHT_BPS + (PROTO_WEIGHT_BPS * u64::from(proto_overlap)) / query_len)
+            .min(u64::from(BPS_SCALE)) as u16
+    }
+
+    /// Returns the `k`-th highest score among entries in `map` (`map.len() >= k >= 1`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&BTreeMap<u32, ConceptMatch>` - Per-label best matches.
+    /// - `usize` - One-based rank `k`.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Score at rank `k`.
+    fn kth_label_score(map: &BTreeMap<u32, ConceptMatch>, k: usize) -> u16 {
+        let mut scores: Vec<u16> = map
+            .values()
+            .map(|m: &ConceptMatch| m.get_score_bps())
+            .collect();
+        let (_, nth, _): (&mut [u16], &mut u16, &mut [u16]) =
+            scores.select_nth_unstable_by_key(k - 1, |score: &u16| Reverse(*score));
+        *nth
+    }
+
+    /// Returns the `k`-th highest score among entries in `matches` (`matches.len() >= k >= 1`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[ConceptMatch]` - Candidate matches.
+    /// - `usize` - One-based rank `k`.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Score at rank `k`.
+    fn kth_match_score(matches: &[ConceptMatch], k: usize) -> u16 {
+        let mut scores: Vec<u16> = matches
+            .iter()
+            .map(|m: &ConceptMatch| m.get_score_bps())
+            .collect();
+        let (_, nth, _): (&mut [u16], &mut u16, &mut [u16]) =
+            scores.select_nth_unstable_by_key(k - 1, |score: &u16| Reverse(*score));
+        *nth
     }
 
     /// Validates SDR and neocortical configuration invariants.
@@ -958,8 +1183,8 @@ impl Neocortex {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` or [`EngramError::InvalidConfig`].
-    fn validate_configs(sdr: &SdrConfig, cfg: &NeocortexConfig) -> EngramResult<()> {
+    /// - `Result<(), EngramError>` - `Ok(())` or [`EngramError::InvalidConfig`].
+    fn validate_configs(sdr: &SdrConfig, cfg: &NeocortexConfig) -> Result<(), EngramError> {
         let width: u16 = sdr.get_width();
         let block_size: u16 = sdr.get_block_size();
         let target: u16 = sdr.get_target_active();
@@ -1005,8 +1230,8 @@ impl Neocortex {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` or validation error.
-    fn validate_support(support: &[BitWeight], width: u16) -> EngramResult<()> {
+    /// - `Result<(), EngramError>` - `Ok(())` or validation error.
+    fn validate_support(support: &[BitWeight], width: u16) -> Result<(), EngramError> {
         let mut previous: Option<u16> = None;
         for entry in support {
             let bit: u16 = entry.get_bit();
@@ -1036,10 +1261,10 @@ impl Neocortex {
     ///
     /// # Returns
     ///
-    /// - `EngramResult<()>` - `Ok(())` or validation error.
+    /// - `Result<(), EngramError>` - `Ok(())` or validation error.
     fn rebuild_hierarchy_children(
         concepts: &mut BTreeMap<u32, ConceptAssembly>,
-    ) -> EngramResult<()> {
+    ) -> Result<(), EngramError> {
         let mut links: Vec<(u32, u8, u32)> = Vec::new();
         for (&id, concept) in concepts.iter() {
             if let Some(parent_id) = concept.try_get_parent_id() {
@@ -1066,49 +1291,174 @@ impl Neocortex {
         Ok(())
     }
 
-    /// Builds the top-`target_active` prototype SDR from a weighted support list, breaking ties by lowest bit.
+    /// Builds the top-`target_active` prototype SDR alongside its top-`W` and total support weight sums.
     ///
     /// # Arguments
     ///
     /// - `u16` - Fixed SDR width `N`.
     /// - `u16` - Maximum active bit count `W`.
-    /// - `&[BitWeight]` - Weighted bit support entries.
+    /// - `&[BitWeight]` - Strictly sorted weighted bit support entries.
     ///
     /// # Returns
     ///
-    /// - `Sdr` - Canonical sorted prototype SDR.
-    fn build_prototype(width: u16, target_active: u16, support: &[BitWeight]) -> Sdr {
+    /// - `SupportMeta` - Canonical `(prototype, proto_weight_sum, total_weight_sum)`.
+    fn build_prototype_meta(width: u16, target_active: u16, support: &[BitWeight]) -> SupportMeta {
+        let total_sum: u32 = support
+            .iter()
+            .map(|bw: &BitWeight| u32::from(bw.get_weight()))
+            .sum();
+        let target: usize = usize::from(target_active);
+        if support.len() <= target {
+            let bits: Vec<u16> = support.iter().map(|bw: &BitWeight| bw.get_bit()).collect();
+            let proto: Sdr = Sdr::from_bits(width, bits).unwrap_or_else(|_| Sdr::empty(width));
+            return (proto, total_sum, total_sum);
+        }
         let mut ranked: Vec<BitWeight> = support.to_vec();
-        ranked.sort_unstable_by_key(|bw: &BitWeight| (Reverse(bw.get_weight()), bw.get_bit()));
-        ranked.truncate(usize::from(target_active));
+        let _: (&mut [BitWeight], &mut BitWeight, &mut [BitWeight]) = ranked
+            .select_nth_unstable_by_key(target, |bw: &BitWeight| {
+                (Reverse(bw.get_weight()), bw.get_bit())
+            });
+        ranked.truncate(target);
+        let proto_sum: u32 = ranked
+            .iter()
+            .map(|bw: &BitWeight| u32::from(bw.get_weight()))
+            .sum();
         let mut bits: Vec<u16> = ranked
             .into_iter()
             .map(|bw: BitWeight| bw.get_bit())
             .collect();
         bits.sort_unstable();
-        bits.dedup();
-        Sdr::from_bits(width, bits).unwrap_or_else(|_| Sdr::empty(width))
+        let proto: Sdr = Sdr::from_bits(width, bits).unwrap_or_else(|_| Sdr::empty(width));
+        (proto, proto_sum, total_sum)
     }
 
-    /// Halves all support weights when any reaches `halve_threshold`, drops zeros, trims to capacity, and sorts by bit.
+    /// Merges sorted `existing` support weights with sorted `pattern_bits` (`+1` each) without a `BTreeMap`.
     ///
     /// # Arguments
     ///
-    /// - `BTreeMap<u16, u16>` - Accumulated bit-to-weight map.
+    /// - `&[BitWeight]` - Existing strictly ascending weighted support list.
+    /// - `&[u16]` - Strictly ascending active bit indices to increment.
     /// - `u8` - Threshold triggering `w / 2` halving across all weights.
     /// - `u16` - Maximum number of retained support entries.
     ///
     /// # Returns
     ///
-    /// - `Vec<BitWeight>` - Normalized sorted support list.
-    fn normalize_support(
-        weights: BTreeMap<u16, u16>,
+    /// - `Vec<BitWeight>` - Normalized strictly ascending support list.
+    fn merge_support_pattern(
+        existing: &[BitWeight],
+        pattern_bits: &[u16],
         halve_threshold: u8,
         max_support_bits: u16,
     ) -> Vec<BitWeight> {
         let threshold: u16 = u16::from(halve_threshold);
-        let should_halve: bool = weights.values().any(|w: &u16| *w >= threshold);
-        let mut entries: Vec<BitWeight> = weights
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(existing.len() + pattern_bits.len());
+        let mut should_halve: bool = false;
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < existing.len() && j < pattern_bits.len() {
+            let eb: u16 = existing[i].get_bit();
+            let pb: u16 = pattern_bits[j];
+            let (bit, weight): (u16, u16) = if eb < pb {
+                let w: u16 = u16::from(existing[i].get_weight());
+                i += 1;
+                (eb, w)
+            } else if pb < eb {
+                j += 1;
+                (pb, 1)
+            } else {
+                let w: u16 = u16::from(existing[i].get_weight()).saturating_add(1);
+                i += 1;
+                j += 1;
+                (eb, w)
+            };
+            should_halve |= weight >= threshold;
+            merged.push((bit, weight));
+        }
+        for bw in &existing[i..] {
+            let w: u16 = u16::from(bw.get_weight());
+            should_halve |= w >= threshold;
+            merged.push((bw.get_bit(), w));
+        }
+        for &bit in &pattern_bits[j..] {
+            merged.push((bit, 1));
+        }
+        Self::finalize_support(merged, should_halve, max_support_bits)
+    }
+
+    /// Merges two strictly ascending weighted support slices without allocating a `BTreeMap`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[BitWeight]` - First strictly ascending support list.
+    /// - `&[BitWeight]` - Second strictly ascending support list.
+    /// - `u8` - Threshold triggering `w / 2` halving across all weights.
+    /// - `u16` - Maximum number of retained support entries.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<BitWeight>` - Normalized strictly ascending support list.
+    fn merge_support_pair(
+        left: &[BitWeight],
+        right: &[BitWeight],
+        halve_threshold: u8,
+        max_support_bits: u16,
+    ) -> Vec<BitWeight> {
+        let threshold: u16 = u16::from(halve_threshold);
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(left.len() + right.len());
+        let mut should_halve: bool = false;
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < left.len() && j < right.len() {
+            let lb: u16 = left[i].get_bit();
+            let rb: u16 = right[j].get_bit();
+            let (bit, weight): (u16, u16) = if lb < rb {
+                let w: u16 = u16::from(left[i].get_weight());
+                i += 1;
+                (lb, w)
+            } else if rb < lb {
+                let w: u16 = u16::from(right[j].get_weight());
+                j += 1;
+                (rb, w)
+            } else {
+                let w: u16 = u16::from(left[i].get_weight())
+                    .saturating_add(u16::from(right[j].get_weight()));
+                i += 1;
+                j += 1;
+                (lb, w)
+            };
+            should_halve |= weight >= threshold;
+            merged.push((bit, weight));
+        }
+        for bw in &left[i..] {
+            let w: u16 = u16::from(bw.get_weight());
+            should_halve |= w >= threshold;
+            merged.push((bw.get_bit(), w));
+        }
+        for bw in &right[j..] {
+            let w: u16 = u16::from(bw.get_weight());
+            should_halve |= w >= threshold;
+            merged.push((bw.get_bit(), w));
+        }
+        Self::finalize_support(merged, should_halve, max_support_bits)
+    }
+
+    /// Halves weights when triggered, drops zeros, trims to `max_support_bits`, and preserves bit order.
+    ///
+    /// # Arguments
+    ///
+    /// - `Vec<(u16, u16)>` - Strictly ascending `(bit, raw_weight)` entries.
+    /// - `bool` - Whether any entry reached `halve_threshold`.
+    /// - `u16` - Maximum number of retained support entries.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<BitWeight>` - Normalized strictly ascending support list.
+    fn finalize_support(
+        merged: Vec<(u16, u16)>,
+        should_halve: bool,
+        max_support_bits: u16,
+    ) -> Vec<BitWeight> {
+        let mut entries: Vec<BitWeight> = merged
             .into_iter()
             .filter_map(|(bit, raw): (u16, u16)| {
                 let clamped: u16 = raw.min(u16::from(u8::MAX));
@@ -1122,7 +1472,10 @@ impl Neocortex {
             .collect();
         let cap: usize = usize::from(max_support_bits);
         if entries.len() > cap {
-            entries.sort_unstable_by_key(|bw: &BitWeight| (Reverse(bw.get_weight()), bw.get_bit()));
+            let _: (&mut [BitWeight], &mut BitWeight, &mut [BitWeight]) = entries
+                .select_nth_unstable_by_key(cap, |bw: &BitWeight| {
+                    (Reverse(bw.get_weight()), bw.get_bit())
+                });
             entries.truncate(cap);
             entries.sort_unstable_by_key(|bw: &BitWeight| bw.get_bit());
         }
@@ -1148,8 +1501,8 @@ impl Neocortex {
     ///
     /// # Arguments
     ///
-    /// - `&ConceptAssembly` - Candidate assembly.
-    /// - `&Sdr` - Query sparse representation.
+    /// - `&ConceptAssembly` - Candidate assembly with cached prototype and total weight sums.
+    /// - `&Sdr` - Non-empty query sparse representation.
     /// - `u32` - Precomputed shared active-bit overlap between `assembly.prototype` and `query`.
     ///
     /// # Returns
@@ -1165,21 +1518,15 @@ impl Neocortex {
         while i < query_len && j < support.len() {
             let qb: u16 = query_bits[i];
             let sb: u16 = support[j].get_bit();
-            if qb == sb {
-                dot += u64::from(support[j].get_weight());
-                i += 1;
-                j += 1;
-            } else if qb < sb {
-                i += 1;
-            } else {
-                j += 1;
-            }
+            let eq: bool = qb == sb;
+            dot += u64::from(support[j].get_weight()) * u64::from(eq);
+            i += usize::from(qb <= sb);
+            j += usize::from(sb <= qb);
         }
         let raw_top_sum: u64 = if support.len() <= query_len {
-            support
-                .iter()
-                .map(|bw: &BitWeight| u64::from(bw.get_weight()))
-                .sum()
+            u64::from(assembly.get_total_weight_sum())
+        } else if query_len == assembly.get_prototype().len() {
+            u64::from(assembly.get_proto_weight_sum())
         } else {
             let mut hist: [usize; WEIGHT_HIST_LEN] = [0; WEIGHT_HIST_LEN];
             for bw in support {
@@ -1199,20 +1546,20 @@ impl Neocortex {
             }
             acc
         };
-        let top_sum: u64 = raw_top_sum.max(1);
-        let support_bps: u64 = ((dot * u64::from(BPS_SCALE)) / top_sum).min(u64::from(BPS_SCALE));
-        let proto_denom: u64 = (assembly.get_prototype().len().max(query_len) as u64).max(1);
+        let support_bps: u64 =
+            ((dot * u64::from(BPS_SCALE)) / raw_top_sum).min(u64::from(BPS_SCALE));
+        let proto_denom: u64 = assembly.get_prototype().len().max(query_len) as u64;
         let proto_bps: u64 = (u64::from(proto_overlap) * u64::from(BPS_SCALE)) / proto_denom;
         let combined: u64 = (support_bps * SUPPORT_WEIGHT_BPS + proto_bps * PROTO_WEIGHT_BPS)
             / u64::from(BPS_SCALE);
-        combined.min(u64::from(BPS_SCALE)) as u16
+        combined as u16
     }
 
     /// Finds the best matching L0 assembly meeting `vigilance_bps`, optionally restricted to a specific label.
     ///
     /// # Arguments
     ///
-    /// - `&Sdr` - Input sparse pattern.
+    /// - `&Sdr` - Non-empty input sparse pattern.
     /// - `Option<u32>` - Optional required `label_id`.
     /// - `u16` - Minimum prototype similarity in basis points.
     ///
@@ -1226,13 +1573,21 @@ impl Neocortex {
         vigilance_bps: u16,
     ) -> Option<u32> {
         let pattern_len: usize = pattern.len();
-        let min_overlap: u32 = ((u64::from(vigilance_bps) * (pattern_len as u64))
+        let pattern_denom: u64 = pattern_len as u64;
+        let min_overlap: u32 = ((u64::from(vigilance_bps) * pattern_denom)
             .div_ceil(u64::from(BPS_SCALE)))
         .max(1) as u32;
         let overlaps: Vec<BitOverlap> = self.get_index().query_overlaps_min(pattern, min_overlap);
         let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
         let mut best: Option<(u16, u32)> = None;
         for hit in overlaps {
+            let shared: u64 = u64::from(hit.get_overlap());
+            let upper_sim: u16 = ((shared * u64::from(BPS_SCALE)) / pattern_denom) as u16;
+            if let Some((best_sim, _)) = best
+                && best_sim > upper_sim
+            {
+                break;
+            }
             let assembly: &ConceptAssembly = &concepts[&hit.get_id()];
             if assembly.get_level() != 0 {
                 continue;
@@ -1242,8 +1597,8 @@ impl Neocortex {
             {
                 continue;
             }
-            let denom: u64 = (assembly.get_prototype().len().max(pattern_len) as u64).max(1);
-            let sim: u16 = ((u64::from(hit.get_overlap()) * u64::from(BPS_SCALE)) / denom) as u16;
+            let denom: u64 = assembly.get_prototype().len().max(pattern_len) as u64;
+            let sim: u16 = ((shared * u64::from(BPS_SCALE)) / denom) as u16;
             if sim < vigilance_bps {
                 continue;
             }
@@ -1260,7 +1615,37 @@ impl Neocortex {
         best.map(|(_, id): (u16, u32)| id)
     }
 
-    /// Absorbs `pattern` into an existing concept assembly, updating support, prototype, and index.
+    /// Finds the highest-overlap same-label L0 assembly (`overlap >= 1`) using `label_l0_index`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Sdr` - Non-empty input sparse pattern.
+    /// - `u32` - Required class label identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u32>` - Best overlapping same-label L0 concept identifier, if any.
+    fn find_best_label_l0_fallback(&self, pattern: &Sdr, label: u32) -> Option<u32> {
+        let ids: &BTreeSet<u32> = self.get_label_l0_index().get(&label)?;
+        let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
+        let mut best: Option<(u16, u32)> = None;
+        for &id in ids {
+            let sim: u16 = concepts[&id].get_prototype().similarity_bps(pattern);
+            if sim == 0 {
+                continue;
+            }
+            let replace: bool = match best {
+                None => true,
+                Some((best_sim, best_id)) => (Reverse(sim), id) < (Reverse(best_sim), best_id),
+            };
+            if replace {
+                best = Some((sim, id));
+            }
+        }
+        best.map(|(_, id): (u16, u32)| id)
+    }
+
+    /// Absorbs `pattern` into an existing concept assembly, updating support, sums, prototype, and indices.
     ///
     /// # Arguments
     ///
@@ -1272,44 +1657,56 @@ impl Neocortex {
         let target: u16 = self.get_sdr_config().get_target_active();
         let halve_threshold: u8 = self.get_config().get_weight_halve_threshold();
         let max_support: u16 = self.get_config().get_max_support_bits();
-        let mut new_proto: Sdr = self.get_concepts()[&id].get_prototype().clone();
-        self.get_mut_index().remove(id, &new_proto);
+        let mut proto_swap: Option<(Sdr, Sdr)> = None;
+        let mut gained_label: Option<u32> = None;
         self.get_mut_concepts()
             .entry(id)
             .and_modify(|concept: &mut ConceptAssembly| {
-                let mut weights: BTreeMap<u16, u16> = BTreeMap::new();
-                for bw in concept.get_bit_support() {
-                    weights.insert(bw.get_bit(), u16::from(bw.get_weight()));
+                let support: Vec<BitWeight> = Self::merge_support_pattern(
+                    concept.get_bit_support(),
+                    pattern.get_bits(),
+                    halve_threshold,
+                    max_support,
+                );
+                let (proto, proto_sum, total_sum): SupportMeta =
+                    Self::build_prototype_meta(width, target, &support);
+                if &proto != concept.get_prototype() {
+                    let old_proto: Sdr = take(concept.get_mut_prototype());
+                    proto_swap = Some((old_proto, proto.clone()));
+                    let _: &mut ConceptAssembly = concept.set_prototype(proto);
                 }
-                for &bit in pattern.get_bits() {
-                    let entry: &mut u16 = weights.entry(bit).or_insert(0);
-                    *entry = entry.saturating_add(1);
-                }
-                let support: Vec<BitWeight> =
-                    Self::normalize_support(weights, halve_threshold, max_support);
-                let proto: Sdr = Self::build_prototype(width, target, &support);
                 let next_members: u32 = concept.get_member_count().saturating_add(1);
                 let next_acts: u32 = concept.get_activation_count().saturating_add(1);
                 let next_strength: u16 = Self::compute_strength(next_members);
-                concept
+                let _: &mut ConceptAssembly = concept
                     .set_bit_support(support)
-                    .set_prototype(proto.clone())
+                    .set_proto_weight_sum(proto_sum)
+                    .set_total_weight_sum(total_sum)
                     .set_member_count(next_members)
                     .set_activation_count(next_acts)
                     .set_strength_bps(next_strength);
-                if concept.try_get_label_id().is_none() && label_hint.is_some() {
-                    concept.set_label_id(label_hint);
+                if concept.try_get_label_id().is_none()
+                    && let Some(lbl) = label_hint
+                {
+                    let _: &mut ConceptAssembly = concept.set_label_id(Some(lbl));
+                    gained_label = Some(lbl);
                 }
-                new_proto = proto;
             });
-        self.get_mut_index().insert(id, &new_proto);
+        if let Some((old_proto, new_proto)) = proto_swap {
+            self.get_mut_index().remove(id, &old_proto);
+            self.get_mut_index().insert(id, &new_proto);
+        }
+        if let Some(lbl) = gained_label {
+            self.insert_label_l0(lbl, id);
+        }
+        self.push_evict_concept(id);
     }
 
     /// Mints a new L0 concept assembly, enforcing `max_concepts` via same-label fallback or weakest-concept eviction.
     ///
     /// # Arguments
     ///
-    /// - `&Sdr` - Initial active pattern.
+    /// - `&Sdr` - Initial non-empty active pattern.
     /// - `Option<u32>` - Optional class label identifier.
     ///
     /// # Returns
@@ -1320,7 +1717,7 @@ impl Neocortex {
         let at_capacity: bool = self.get_concepts().len() >= max_concepts;
         if at_capacity
             && let Some(label) = label_id
-            && let Some(fallback_id) = self.find_best_l0(pattern, Some(label), 0)
+            && let Some(fallback_id) = self.find_best_label_l0_fallback(pattern, label)
         {
             self.absorb_into_concept(fallback_id, pattern, Some(label));
             return (fallback_id, false);
@@ -1335,25 +1732,28 @@ impl Neocortex {
         let target: u16 = self.get_sdr_config().get_target_active();
         let halve_threshold: u8 = self.get_config().get_weight_halve_threshold();
         let max_support: u16 = self.get_config().get_max_support_bits();
-        let mut weights: BTreeMap<u16, u16> = BTreeMap::new();
-        for &bit in pattern.get_bits() {
-            weights.insert(bit, 1);
-        }
         let support: Vec<BitWeight> =
-            Self::normalize_support(weights, halve_threshold, max_support);
-        let proto: Sdr = Self::build_prototype(width, target, &support);
+            Self::merge_support_pattern(&[], pattern.get_bits(), halve_threshold, max_support);
+        let (proto, proto_sum, total_sum): SupportMeta =
+            Self::build_prototype_meta(width, target, &support);
         let mut concept: ConceptAssembly = ConceptAssembly::default();
-        concept
+        let _: &mut ConceptAssembly = concept
             .set_id(id)
             .set_level(0)
             .set_label_id(label_id)
             .set_prototype(proto.clone())
+            .set_proto_weight_sum(proto_sum)
+            .set_total_weight_sum(total_sum)
             .set_bit_support(support)
             .set_member_count(1)
             .set_activation_count(1)
             .set_strength_bps(Self::compute_strength(1));
         self.get_mut_index().insert(id, &proto);
-        self.get_mut_concepts().insert(id, concept);
+        let _: Option<ConceptAssembly> = self.get_mut_concepts().insert(id, concept);
+        if let Some(label) = label_id {
+            self.insert_label_l0(label, id);
+        }
+        self.push_evict_concept(id);
         (id, true)
     }
 
@@ -1370,47 +1770,48 @@ impl Neocortex {
         Some(id)
     }
 
-    /// Evicts the weakest leaf-preferred concept assembly and cleans up parent/child and index references.
+    /// Evicts the weakest leaf-preferred concept assembly in amortized `O(log C)` via `evict_heap`.
     fn evict_weakest_concept(&mut self) {
-        let victim: u32 = self
-            .get_concepts()
-            .values()
-            .min_by_key(|c: &&ConceptAssembly| {
-                (
-                    !c.get_child_ids().is_empty(),
-                    c.get_strength_bps(),
-                    c.get_activation_count(),
-                    c.get_member_count(),
-                    c.get_id(),
-                )
-            })
-            .map_or(0, |c: &ConceptAssembly| c.get_id());
+        let (concepts, heap): ConceptEvictParts<'_> = self.get_mut_concept_evict_parts();
+        let victim: u32 = loop {
+            let Reverse(entry): EvictConceptEntry =
+                heap.pop().unwrap_or(Reverse((false, 0, 0, 0, 0)));
+            let id: u32 = entry.4;
+            if let Some(concept) = concepts.get(&id)
+                && Self::concept_evict_key(concept) == entry
+            {
+                break id;
+            }
+        };
         self.remove_concept_internal(victim);
     }
 
-    /// Removes an existing leaf concept assembly, updating the inverted index and its parent's `child_ids`.
+    /// Removes an existing concept assembly, updating indices, label buckets, parent links, and `evict_heap`.
     ///
     /// # Arguments
     ///
-    /// - `u32` - Leaf concept identifier to remove.
+    /// - `u32` - Concept identifier to remove.
     fn remove_concept_internal(&mut self, id: u32) {
-        let _: bool =
+        let removed: ConceptAssembly = self.get_mut_concepts().remove(&id).unwrap_or_default();
+        self.get_mut_index().remove(id, removed.get_prototype());
+        if removed.get_level() == 0
+            && let Some(label) = removed.try_get_label_id()
+        {
+            self.remove_label_l0(label, id);
+        }
+        if let Some(parent_id) = removed.try_get_parent_id() {
             self.get_mut_concepts()
-                .remove(&id)
-                .is_some_and(|removed: ConceptAssembly| {
-                    self.get_mut_index().remove(id, removed.get_prototype());
-                    if let Some(parent_id) = removed.try_get_parent_id() {
-                        self.get_mut_concepts().entry(parent_id).and_modify(
-                            |parent: &mut ConceptAssembly| {
-                                parent.get_mut_child_ids().retain(|cid: &u32| *cid != id);
-                            },
-                        );
-                    }
-                    true
+                .entry(parent_id)
+                .and_modify(|parent: &mut ConceptAssembly| {
+                    parent.get_mut_child_ids().retain(|cid: &u32| *cid != id);
                 });
+            self.push_evict_concept(parent_id);
+        } else {
+            self.maybe_compact_evict_heap();
+        }
     }
 
-    /// Repeatedly merges the highest-similarity same-label L0 pair meeting `merge_similarity_bps`.
+    /// Repeatedly merges the highest-similarity same-label L0 pair per label using an indexed lazy max-heap.
     ///
     /// # Arguments
     ///
@@ -1420,95 +1821,168 @@ impl Neocortex {
     ///
     /// - `u32` - Total number of merges performed.
     fn merge_same_label_l0(&mut self, merge_similarity_bps: u16) -> u32 {
+        let labels: Vec<u32> = self
+            .get_label_l0_index()
+            .iter()
+            .filter(|&(_, ids): &(&u32, &BTreeSet<u32>)| ids.len() >= 2)
+            .map(|(&label, _): (&u32, &BTreeSet<u32>)| label)
+            .collect();
         let mut merged: u32 = 0;
-        loop {
-            let mut by_label: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-            for concept in self.get_concepts().values() {
-                if concept.get_level() == 0
-                    && let Some(label) = concept.try_get_label_id()
+        for label in labels {
+            let ids: Vec<u32> = self.get_label_l0_index()[&label].iter().copied().collect();
+            if merge_similarity_bps == 0 {
+                let keep_id: u32 = ids[0];
+                for &drop_id in &ids[1..] {
+                    self.merge_concept_pair(keep_id, drop_id);
+                    merged = merged.saturating_add(1);
+                }
+                continue;
+            }
+            let mut versions: BTreeMap<u32, u32> =
+                ids.iter().map(|&id: &u32| (id, 0_u32)).collect();
+            let mut heap: BinaryHeap<MergeHeapEntry> = BinaryHeap::new();
+            for &id in &ids {
+                self.push_merge_neighbors(
+                    id,
+                    label,
+                    merge_similarity_bps,
+                    true,
+                    &versions,
+                    &mut heap,
+                );
+            }
+            while let Some((_, Reverse(keep_id), Reverse(drop_id), ver_a, ver_b)) = heap.pop() {
+                if !self.get_concepts().contains_key(&keep_id)
+                    || !self.get_concepts().contains_key(&drop_id)
+                    || versions[&keep_id] != ver_a
+                    || versions[&drop_id] != ver_b
                 {
-                    by_label.entry(label).or_default().push(concept.get_id());
+                    continue;
                 }
+                self.merge_concept_pair(keep_id, drop_id);
+                merged = merged.saturating_add(1);
+                let next_ver: u32 = ver_a.saturating_add(1);
+                let _: Option<u32> = versions.insert(keep_id, next_ver);
+                self.push_merge_neighbors(
+                    keep_id,
+                    label,
+                    merge_similarity_bps,
+                    false,
+                    &versions,
+                    &mut heap,
+                );
             }
-            let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
-            let mut best_pair: Option<(u16, u32, u32)> = None;
-            for ids in by_label.values() {
-                for i in 0..ids.len() {
-                    for j in (i + 1)..ids.len() {
-                        let a: u32 = ids[i];
-                        let b: u32 = ids[j];
-                        let sim: u16 = concepts[&a]
-                            .get_prototype()
-                            .similarity_bps(concepts[&b].get_prototype());
-                        if sim < merge_similarity_bps {
-                            continue;
-                        }
-                        let replace: bool = match best_pair {
-                            None => true,
-                            Some((bs, ba, bb)) => (Reverse(sim), a, b) < (Reverse(bs), ba, bb),
-                        };
-                        if replace {
-                            best_pair = Some((sim, a, b));
-                        }
-                    }
-                }
-            }
-            let Some((_, keep_id, drop_id)) = best_pair else {
-                break;
-            };
-            self.merge_concept_pair(keep_id, drop_id);
-            merged = merged.saturating_add(1);
         }
         merged
     }
 
-    /// Merges `drop_id` into `keep_id` and removes `drop_id` from storage and parent links.
+    /// Queries `self.index` for same-label L0 neighbors of `node_id` meeting `min_sim` and pushes heap entries.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Source L0 concept identifier.
+    /// - `u32` - Shared supervised label identifier.
+    /// - `u16` - Strictly positive minimum prototype similarity in basis points.
+    /// - `bool` - When `true`, inserts only pairs with `other_id > node_id`.
+    /// - `&BTreeMap<u32, u32>` - Current per-concept merge version map.
+    /// - `&mut BinaryHeap<MergeHeapEntry>` - Destination max-heap of candidate pairs.
+    fn push_merge_neighbors(
+        &self,
+        node_id: u32,
+        label: u32,
+        min_sim: u16,
+        only_greater: bool,
+        versions: &BTreeMap<u32, u32>,
+        heap: &mut BinaryHeap<MergeHeapEntry>,
+    ) {
+        let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
+        let proto: &Sdr = concepts[&node_id].get_prototype();
+        let proto_len: usize = proto.len();
+        if proto_len == 0 {
+            return;
+        }
+        let min_overlap: u32 =
+            ((u64::from(min_sim) * (proto_len as u64)).div_ceil(u64::from(BPS_SCALE))) as u32;
+        let overlaps: Vec<BitOverlap> = self.get_index().query_overlaps_min(proto, min_overlap);
+        for hit in overlaps {
+            let other_id: u32 = hit.get_id();
+            if other_id == node_id || (only_greater && other_id < node_id) {
+                continue;
+            }
+            let other: &ConceptAssembly = &concepts[&other_id];
+            if other.get_level() != 0 || other.try_get_label_id() != Some(label) {
+                continue;
+            }
+            let denom: u64 = proto_len.max(other.get_prototype().len()) as u64;
+            let sim: u16 = ((u64::from(hit.get_overlap()) * u64::from(BPS_SCALE)) / denom) as u16;
+            if sim < min_sim {
+                continue;
+            }
+            let (lo, hi): (u32, u32) = if node_id < other_id {
+                (node_id, other_id)
+            } else {
+                (other_id, node_id)
+            };
+            heap.push((sim, Reverse(lo), Reverse(hi), versions[&lo], versions[&hi]));
+        }
+    }
+
+    /// Merges `drop_id` into `keep_id` and removes `drop_id` from storage, indices, and parent links.
     ///
     /// # Arguments
     ///
     /// - `u32` - Surviving concept identifier.
     /// - `u32` - Concept identifier to fold into `keep_id` and delete.
     fn merge_concept_pair(&mut self, keep_id: u32, drop_id: u32) {
-        let dropped: ConceptAssembly = self.get_concepts()[&drop_id].clone();
-        let mut new_proto: Sdr = self.get_concepts()[&keep_id].get_prototype().clone();
+        let (dropped_support, dropped_members, dropped_acts): (Vec<BitWeight>, u32, u32) = {
+            let dropped: &ConceptAssembly = &self.get_concepts()[&drop_id];
+            (
+                dropped.get_bit_support().clone(),
+                dropped.get_member_count(),
+                dropped.get_activation_count(),
+            )
+        };
         let width: u16 = self.get_sdr_config().get_width();
         let target: u16 = self.get_sdr_config().get_target_active();
         let halve_threshold: u8 = self.get_config().get_weight_halve_threshold();
         let max_support: u16 = self.get_config().get_max_support_bits();
         self.remove_concept_internal(drop_id);
-        self.get_mut_index().remove(keep_id, &new_proto);
+        let mut proto_swap: Option<(Sdr, Sdr)> = None;
         self.get_mut_concepts()
             .entry(keep_id)
             .and_modify(|keep: &mut ConceptAssembly| {
-                let mut weights: BTreeMap<u16, u16> = BTreeMap::new();
-                for bw in keep.get_bit_support() {
-                    weights.insert(bw.get_bit(), u16::from(bw.get_weight()));
+                let support: Vec<BitWeight> = Self::merge_support_pair(
+                    keep.get_bit_support(),
+                    &dropped_support,
+                    halve_threshold,
+                    max_support,
+                );
+                let (proto, proto_sum, total_sum): SupportMeta =
+                    Self::build_prototype_meta(width, target, &support);
+                if &proto != keep.get_prototype() {
+                    let old_proto: Sdr = take(keep.get_mut_prototype());
+                    proto_swap = Some((old_proto, proto.clone()));
+                    let _: &mut ConceptAssembly = keep.set_prototype(proto);
                 }
-                for bw in dropped.get_bit_support() {
-                    let entry: &mut u16 = weights.entry(bw.get_bit()).or_insert(0);
-                    *entry = entry.saturating_add(u16::from(bw.get_weight()));
-                }
-                let support: Vec<BitWeight> =
-                    Self::normalize_support(weights, halve_threshold, max_support);
-                let proto: Sdr = Self::build_prototype(width, target, &support);
-                let next_members: u32 = keep
-                    .get_member_count()
-                    .saturating_add(dropped.get_member_count());
-                let next_acts: u32 = keep
-                    .get_activation_count()
-                    .saturating_add(dropped.get_activation_count());
+                let next_members: u32 = keep.get_member_count().saturating_add(dropped_members);
+                let next_acts: u32 = keep.get_activation_count().saturating_add(dropped_acts);
                 let next_strength: u16 = Self::compute_strength(next_members);
-                keep.set_bit_support(support)
-                    .set_prototype(proto.clone())
+                let _: &mut ConceptAssembly = keep
+                    .set_bit_support(support)
+                    .set_proto_weight_sum(proto_sum)
+                    .set_total_weight_sum(total_sum)
                     .set_member_count(next_members)
                     .set_activation_count(next_acts)
                     .set_strength_bps(next_strength);
-                new_proto = proto;
             });
-        self.get_mut_index().insert(keep_id, &new_proto);
+        if let Some((old_proto, new_proto)) = proto_swap {
+            self.get_mut_index().remove(keep_id, &old_proto);
+            self.get_mut_index().insert(keep_id, &new_proto);
+        }
+        self.push_evict_concept(keep_id);
     }
 
-    /// Attaches orphan concepts at `child_level` to existing parents at `child_level + 1` or clusters pairs into new parents.
+    /// Attaches orphan concepts at `child_level` to existing parents or clusters pairs using `self.index`.
     ///
     /// # Arguments
     ///
@@ -1520,59 +1994,43 @@ impl Neocortex {
     /// - `u32` - Number of newly created parent assemblies.
     fn abstract_level(&mut self, child_level: u8, vigilance_bps: u16) -> u32 {
         let parent_level: u8 = child_level + 1;
-        let orphans: Vec<u32> = self
-            .get_concepts()
-            .values()
-            .filter(|c: &&ConceptAssembly| {
-                c.get_level() == child_level && c.try_get_parent_id().is_none()
-            })
-            .map(|c: &ConceptAssembly| c.get_id())
-            .collect();
-        let mut unassigned: Vec<u32> = Vec::new();
-        for orphan_id in orphans {
-            let orphan_proto: Sdr = self.get_concepts()[&orphan_id].get_prototype().clone();
-            let best_parent: Option<u32> = self
-                .get_concepts()
-                .values()
-                .filter(|c: &&ConceptAssembly| c.get_level() == parent_level)
-                .filter_map(|p: &ConceptAssembly| {
-                    let sim: u16 = p.get_prototype().similarity_bps(&orphan_proto);
-                    if sim >= vigilance_bps {
-                        Some((sim, p.get_id()))
-                    } else {
-                        None
-                    }
-                })
-                .min_by_key(|&(sim, pid): &(u16, u32)| (Reverse(sim), pid))
-                .map(|(_, pid): (u16, u32)| pid);
-            if let Some(parent_id) = best_parent {
-                self.attach_child_to_parent(orphan_id, parent_id);
-            } else {
-                unassigned.push(orphan_id);
+        let mut orphans: Vec<u32> = Vec::new();
+        let mut has_parents: bool = false;
+        for concept in self.get_concepts().values() {
+            let level: u8 = concept.get_level();
+            if level == child_level && concept.try_get_parent_id().is_none() {
+                orphans.push(concept.get_id());
+            } else if level == parent_level {
+                has_parents = true;
             }
         }
+        let unassigned: Vec<u32> = if has_parents {
+            let mut remaining: Vec<u32> = Vec::new();
+            for orphan_id in orphans {
+                if let Some(parent_id) =
+                    self.find_best_parent(orphan_id, parent_level, vigilance_bps)
+                {
+                    self.attach_child_to_parent(orphan_id, parent_id);
+                } else {
+                    remaining.push(orphan_id);
+                }
+            }
+            remaining
+        } else {
+            orphans
+        };
         let max_concepts: usize = self.get_config().get_max_concepts() as usize;
-        let mut consumed: BTreeSet<u32> = BTreeSet::new();
+        let mut remaining_set: BTreeSet<u32> = unassigned.iter().copied().collect();
         let mut created: u32 = 0;
-        for i in 0..unassigned.len() {
+        for seed_id in unassigned {
             if self.get_concepts().len() >= max_concepts {
                 break;
             }
-            let seed_id: u32 = unassigned[i];
-            if consumed.contains(&seed_id) {
+            if !remaining_set.contains(&seed_id) {
                 continue;
             }
-            let seed_proto: Sdr = self.get_concepts()[&seed_id].get_prototype().clone();
-            let mut cluster: Vec<u32> = vec![seed_id];
-            for &other_id in &unassigned[(i + 1)..] {
-                if consumed.contains(&other_id) {
-                    continue;
-                }
-                let other: &ConceptAssembly = &self.get_concepts()[&other_id];
-                if seed_proto.similarity_bps(other.get_prototype()) >= vigilance_bps {
-                    cluster.push(other_id);
-                }
-            }
+            let cluster: Vec<u32> =
+                self.collect_seed_cluster(seed_id, vigilance_bps, &remaining_set);
             if cluster.len() < 2 {
                 continue;
             }
@@ -1581,25 +2039,132 @@ impl Neocortex {
             };
             self.create_parent_cluster(parent_id, parent_level, &cluster);
             for cid in cluster {
-                consumed.insert(cid);
+                let _: bool = remaining_set.remove(&cid);
             }
             created = created.saturating_add(1);
         }
         created
     }
 
-    /// Attaches an orphan concept to an existing higher-level parent and absorbs its prototype.
+    /// Finds the highest-similarity existing parent at `parent_level` for `orphan_id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Orphan concept identifier.
+    /// - `u8` - Target parent hierarchy level (`1` or `2`).
+    /// - `u16` - Minimum prototype similarity in basis points.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u32>` - Best matching parent identifier, breaking ties toward the lowest ID.
+    fn find_best_parent(
+        &self,
+        orphan_id: u32,
+        parent_level: u8,
+        vigilance_bps: u16,
+    ) -> Option<u32> {
+        let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
+        let orphan_proto: &Sdr = concepts[&orphan_id].get_prototype();
+        if vigilance_bps == 0 {
+            return concepts
+                .values()
+                .filter(|c: &&ConceptAssembly| c.get_level() == parent_level)
+                .map(|p: &ConceptAssembly| {
+                    (p.get_prototype().similarity_bps(orphan_proto), p.get_id())
+                })
+                .min_by_key(|&(sim, pid): &(u16, u32)| (Reverse(sim), pid))
+                .map(|(_, pid): (u16, u32)| pid);
+        }
+        let orphan_len: usize = orphan_proto.len();
+        let min_overlap: u32 = ((u64::from(vigilance_bps) * (orphan_len as u64))
+            .div_ceil(u64::from(BPS_SCALE)))
+        .max(1) as u32;
+        let overlaps: Vec<BitOverlap> = self
+            .get_index()
+            .query_overlaps_min(orphan_proto, min_overlap);
+        let mut best: Option<(u16, u32)> = None;
+        for hit in overlaps {
+            let pid: u32 = hit.get_id();
+            let parent: &ConceptAssembly = &concepts[&pid];
+            if parent.get_level() != parent_level {
+                continue;
+            }
+            let denom: u64 = orphan_len.max(parent.get_prototype().len()) as u64;
+            let sim: u16 = ((u64::from(hit.get_overlap()) * u64::from(BPS_SCALE)) / denom) as u16;
+            if sim < vigilance_bps {
+                continue;
+            }
+            let replace: bool = match best {
+                None => true,
+                Some((best_sim, best_id)) => (Reverse(sim), pid) < (Reverse(best_sim), best_id),
+            };
+            if replace {
+                best = Some((sim, pid));
+            }
+        }
+        best.map(|(_, pid): (u16, u32)| pid)
+    }
+
+    /// Collects the sorted unassigned seed cluster for `seed_id` meeting `vigilance_bps`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Ascending cluster seed concept identifier.
+    /// - `u16` - Minimum prototype similarity in basis points.
+    /// - `&BTreeSet<u32>` - Currently unassigned orphan identifiers.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<u32>` - Strictly ascending cluster members starting with `seed_id`.
+    fn collect_seed_cluster(
+        &self,
+        seed_id: u32,
+        vigilance_bps: u16,
+        remaining_set: &BTreeSet<u32>,
+    ) -> Vec<u32> {
+        let mut cluster: Vec<u32> = vec![seed_id];
+        if vigilance_bps == 0 {
+            cluster.extend(remaining_set.range((seed_id + 1)..).copied());
+            return cluster;
+        }
+        let concepts: &BTreeMap<u32, ConceptAssembly> = self.get_concepts();
+        let seed_proto: &Sdr = concepts[&seed_id].get_prototype();
+        let seed_len: usize = seed_proto.len();
+        let min_overlap: u32 = ((u64::from(vigilance_bps) * (seed_len as u64))
+            .div_ceil(u64::from(BPS_SCALE)))
+        .max(1) as u32;
+        let overlaps: Vec<BitOverlap> =
+            self.get_index().query_overlaps_min(seed_proto, min_overlap);
+        for hit in overlaps {
+            let other_id: u32 = hit.get_id();
+            if other_id <= seed_id || !remaining_set.contains(&other_id) {
+                continue;
+            }
+            let denom: u64 = seed_len.max(concepts[&other_id].get_prototype().len()) as u64;
+            let sim: u16 = ((u64::from(hit.get_overlap()) * u64::from(BPS_SCALE)) / denom) as u16;
+            if sim >= vigilance_bps {
+                cluster.push(other_id);
+            }
+        }
+        cluster.sort_unstable();
+        cluster
+    }
+
+    /// Attaches an orphan concept to an existing higher-level parent, clearing mixed labels, and absorbs its prototype.
     ///
     /// # Arguments
     ///
     /// - `u32` - Child concept identifier.
     /// - `u32` - Parent concept identifier.
     fn attach_child_to_parent(&mut self, child_id: u32, parent_id: u32) {
-        let child_proto: Sdr = self.get_concepts()[&child_id].get_prototype().clone();
+        let (child_proto, child_label): (Sdr, Option<u32>) = {
+            let child: &ConceptAssembly = &self.get_concepts()[&child_id];
+            (child.get_prototype().clone(), child.try_get_label_id())
+        };
         self.get_mut_concepts()
             .entry(child_id)
             .and_modify(|child: &mut ConceptAssembly| {
-                child.set_parent_id(Some(parent_id));
+                let _: &mut ConceptAssembly = child.set_parent_id(Some(parent_id));
             });
         self.get_mut_concepts()
             .entry(parent_id)
@@ -1607,23 +2172,27 @@ impl Neocortex {
                 let children: &mut Vec<u32> = parent.get_mut_child_ids();
                 let pos: usize = children.partition_point(|cid: &u32| *cid < child_id);
                 children.insert(pos, child_id);
+                if parent.try_get_label_id().is_some() && parent.try_get_label_id() != child_label {
+                    let _: &mut ConceptAssembly = parent.set_label_id(None);
+                }
             });
         self.absorb_into_concept(parent_id, &child_proto, None);
     }
 
-    /// Creates a new parent assembly at `parent_level` spanning the given child concept identifiers.
+    /// Creates a new parent assembly at `parent_level` spanning the sorted child concept identifiers.
     ///
     /// # Arguments
     ///
     /// - `u32` - Pre-allocated parent concept identifier.
     /// - `u8` - Hierarchy level of the new parent (`1` or `2`).
-    /// - `&[u32]` - Sorted child concept identifiers (`len >= 2`).
+    /// - `&[u32]` - Strictly ascending child concept identifiers (`len >= 2`).
     fn create_parent_cluster(&mut self, parent_id: u32, parent_level: u8, cluster: &[u32]) {
         let width: u16 = self.get_sdr_config().get_width();
         let target: u16 = self.get_sdr_config().get_target_active();
         let halve_threshold: u8 = self.get_config().get_weight_halve_threshold();
         let max_support: u16 = self.get_config().get_max_support_bits();
-        let mut weights: BTreeMap<u16, u16> = BTreeMap::new();
+        let threshold: u16 = u16::from(halve_threshold);
+        let mut raw_bits: Vec<u16> = Vec::new();
         let mut shared_label: Option<u32> = None;
         let mut uniform_label: bool = true;
         for (idx, &cid) in cluster.iter().enumerate() {
@@ -1634,49 +2203,88 @@ impl Neocortex {
             } else if shared_label != lbl {
                 uniform_label = false;
             }
-            for &bit in child.get_prototype().get_bits() {
-                let entry: &mut u16 = weights.entry(bit).or_insert(0);
-                *entry = entry.saturating_add(1);
-            }
+            raw_bits.extend_from_slice(child.get_prototype().get_bits());
         }
-        let support: Vec<BitWeight> =
-            Self::normalize_support(weights, halve_threshold, max_support);
-        let proto: Sdr = Self::build_prototype(width, target, &support);
-        let mut child_ids: Vec<u32> = cluster.to_vec();
-        child_ids.sort_unstable();
+        raw_bits.sort_unstable();
+        let mut merged: Vec<(u16, u16)> = Vec::new();
+        let mut should_halve: bool = false;
+        let mut idx: usize = 0;
+        while idx < raw_bits.len() {
+            let bit: u16 = raw_bits[idx];
+            let mut count: u16 = 1;
+            idx += 1;
+            while idx < raw_bits.len() && raw_bits[idx] == bit {
+                count = count.saturating_add(1);
+                idx += 1;
+            }
+            should_halve |= count >= threshold;
+            merged.push((bit, count));
+        }
+        let support: Vec<BitWeight> = Self::finalize_support(merged, should_halve, max_support);
+        let (proto, proto_sum, total_sum): SupportMeta =
+            Self::build_prototype_meta(width, target, &support);
+        let child_ids: Vec<u32> = cluster.to_vec();
         let members: u32 = child_ids.len() as u32;
         let mut parent: ConceptAssembly = ConceptAssembly::default();
-        parent
+        let _: &mut ConceptAssembly = parent
             .set_id(parent_id)
             .set_level(parent_level)
             .set_label_id(if uniform_label { shared_label } else { None })
             .set_prototype(proto.clone())
+            .set_proto_weight_sum(proto_sum)
+            .set_total_weight_sum(total_sum)
             .set_bit_support(support)
             .set_member_count(members)
             .set_child_ids(child_ids)
             .set_activation_count(members)
             .set_strength_bps(Self::compute_strength(members));
         self.get_mut_index().insert(parent_id, &proto);
-        self.get_mut_concepts().insert(parent_id, parent);
+        let _: Option<ConceptAssembly> = self.get_mut_concepts().insert(parent_id, parent);
         for &cid in cluster {
             self.get_mut_concepts()
                 .entry(cid)
                 .and_modify(|child: &mut ConceptAssembly| {
-                    child.set_parent_id(Some(parent_id));
+                    let _: &mut ConceptAssembly = child.set_parent_id(Some(parent_id));
                 });
         }
+        self.push_evict_concept(parent_id);
     }
 
-    /// Binds `s_sdr ⊗ π_1(o_sdr)` and adds it to the relation's sparse bundle when geometry matches.
+    /// Binds `s_sdr ⊗ π_1(o_sdr)` directly into the relation's sparse bundle when geometry matches.
     ///
     /// # Arguments
     ///
     /// - `FactTriple` - Canonical `(subject, relation, object)` key.
     /// - `&Sdr` - Subject SDR.
     /// - `&Sdr` - Object SDR.
+    #[inline(always)]
     fn add_fact_to_bundle(&mut self, key: FactTriple, s_sdr: &Sdr, o_sdr: &Sdr) {
         let width: u16 = self.get_sdr_config().get_width();
         let block_size: u16 = self.get_sdr_config().get_block_size();
+        let (_, bundled, bundles): FactStoreParts<'_> = self.get_mut_fact_store_parts();
+        Self::insert_bundle_pair(width, block_size, bundled, bundles, key, s_sdr, o_sdr);
+    }
+
+    /// Inserts `s_sdr ⊗ π_1(o_sdr)` into `bundles[key.1]` and marks `key` inside `bundled` when non-empty.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Expected SDR width `N`.
+    /// - `u16` - Non-zero block size `L`.
+    /// - `&mut BTreeSet<FactTriple>` - Set of bundled fact keys.
+    /// - `&mut BTreeMap<u32, SparseBundle>` - Per-relation sparse bundle map.
+    /// - `FactTriple` - Canonical `(subject, relation, object)` key.
+    /// - `&Sdr` - Subject SDR.
+    /// - `&Sdr` - Object SDR.
+    fn insert_bundle_pair(
+        width: u16,
+        block_size: u16,
+        bundled: &mut BTreeSet<FactTriple>,
+        bundles: &mut BTreeMap<u32, SparseBundle>,
+        key: FactTriple,
+        s_sdr: &Sdr,
+        o_sdr: &Sdr,
+    ) {
         if s_sdr.get_width() != width
             || o_sdr.get_width() != width
             || s_sdr.is_empty()
@@ -1684,76 +2292,275 @@ impl Neocortex {
         {
             return;
         }
-        let bound: Sdr = s_sdr.bind(&o_sdr.permute_blocks(1, block_size), block_size);
-        if !bound.is_empty() {
-            self.get_mut_bundles()
-                .entry(key.1)
-                .or_insert_with(|| SparseBundle::with_width(width))
-                .add(&bound);
-            self.get_mut_bundled_facts().insert(key);
+        let bundle: &mut SparseBundle = bundles
+            .entry(key.1)
+            .or_insert_with(|| SparseBundle::with_geometry(width, block_size));
+        if bundle.add_bound_pair(s_sdr, o_sdr, block_size) {
+            let _: bool = bundled.insert(key);
+        } else if bundle.entry_count() == 0 {
+            let _: Option<SparseBundle> = bundles.remove(&key.1);
         }
     }
 
-    /// Checks whether a semantic fact satisfies optional `(subject, relation, object)` filters.
+    /// Removes any hypothesis fact whose rule premise was `premise` and that lacks another base witness.
     ///
     /// # Arguments
     ///
-    /// - `&SemanticFact` - Fact to test.
+    /// - `FactTriple` - Removed non-hypothesis `(subject, relation, object)` triple.
+    fn prune_unsupported_hypotheses_for_premise(&mut self, premise: FactTriple) {
+        let (ps, pr, po): FactTriple = premise;
+        let mut candidates: BTreeSet<FactTriple> = BTreeSet::new();
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
+        let by_obj: &BTreeSet<FactTriple> = self.get_facts_by_obj();
+        for rule in self.get_rules().values() {
+            let r3: u32 = rule.get_inferred_rel();
+            if rule.get_first_rel() == pr {
+                for (&key, fact) in facts.range((ps, r3, 0)..=(ps, r3, u32::MAX)) {
+                    if fact.get_status() == FactStatus::Hypothesis {
+                        let _: bool = candidates.insert(key);
+                    }
+                }
+            }
+            if rule.get_second_rel() == pr {
+                for &(_, _, x) in by_obj.range((po, r3, 0)..=(po, r3, u32::MAX)) {
+                    let key: FactTriple = (x, r3, po);
+                    if facts[&key].get_status() == FactStatus::Hypothesis {
+                        let _: bool = candidates.insert(key);
+                    }
+                }
+            }
+        }
+        for cand in candidates {
+            if !self.has_base_rule_witness(cand.0, cand.1, cand.2) {
+                let _: Option<SemanticFact> = self.get_mut_facts().remove(&cand);
+                self.remove_fact_indexes(cand);
+            }
+        }
+    }
+
+    /// Returns `true` if any stored rule still derives `(x, r3, z)` from two non-hypothesis base facts.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Hypothesis subject identifier.
+    /// - `u32` - Hypothesis relation identifier.
+    /// - `u32` - Hypothesis object identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether a surviving non-hypothesis two-hop witness exists.
+    fn has_base_rule_witness(&self, x: u32, r3: u32, z: u32) -> bool {
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
+        for rule in self.get_rules().values() {
+            if rule.get_inferred_rel() != r3 {
+                continue;
+            }
+            let r1: u32 = rule.get_first_rel();
+            let r2: u32 = rule.get_second_rel();
+            for (&(_, _, y), first) in facts.range((x, r1, 0)..=(x, r1, u32::MAX)) {
+                if y == x || y == z || first.get_status() == FactStatus::Hypothesis {
+                    continue;
+                }
+                if facts.get(&(y, r2, z)).is_some_and(|second: &SemanticFact| {
+                    second.get_status() != FactStatus::Hypothesis
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Computes all qualifying two-hop Horn rules and all derivable `(triple, confidence)` pairs from base facts.
+    ///
+    /// # Arguments
+    ///
+    /// - `RuleInductionParams` - Support, precision, and minimum hypothesis confidence thresholds.
+    ///
+    /// # Returns
+    ///
+    /// - `(BTreeMap<RuleKey, LearnedRule>, BTreeMap<FactTriple, u16>)` - Surviving rules and derived hypothesis map.
+    fn compute_rules_and_derivations(
+        &self,
+        params: RuleInductionParams,
+    ) -> (BTreeMap<RuleKey, LearnedRule>, BTreeMap<FactTriple, u16>) {
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
+        let by_sub_obj: &BTreeSet<FactTriple> = self.get_facts_by_sub_obj();
+        let by_rel: &BTreeSet<FactTriple> = self.get_facts_by_rel();
+        let mut two_hop_pairs: RulePairMap = RulePairMap::new();
+        for (&(x, r1, y), first) in facts {
+            if x == y || first.get_status() == FactStatus::Hypothesis {
+                continue;
+            }
+            for (&(_, r2, z), second) in facts.range((y, 0, 0)..=(y, u32::MAX, u32::MAX)) {
+                if y == z || x == z || second.get_status() == FactStatus::Hypothesis {
+                    continue;
+                }
+                let _: bool = two_hop_pairs.entry((r1, r2)).or_default().insert((x, z));
+            }
+        }
+        let min_support: u32 = params.get_min_support();
+        let min_precision: u16 = params.get_min_precision_bps();
+        let mut new_rules: BTreeMap<RuleKey, LearnedRule> = BTreeMap::new();
+        for ((r1, r2), pairs) in &two_hop_pairs {
+            let total: u32 = pairs.len() as u32;
+            if total < min_support {
+                continue;
+            }
+            let mut r3_counts: BTreeMap<u32, u32> = BTreeMap::new();
+            for &(x, z) in pairs {
+                for &(_, _, r3) in by_sub_obj.range((x, z, 0)..=(x, z, u32::MAX)) {
+                    if facts[&(x, r3, z)].get_status() != FactStatus::Hypothesis {
+                        let entry: &mut u32 = r3_counts.entry(r3).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                }
+            }
+            for (r3, support) in r3_counts {
+                if support < min_support {
+                    continue;
+                }
+                let precision_bps: u16 =
+                    ((u64::from(support) * u64::from(BPS_SCALE)) / u64::from(total)) as u16;
+                if precision_bps < min_precision {
+                    continue;
+                }
+                let key: RuleKey = (*r1, *r2, r3);
+                let _: Option<LearnedRule> =
+                    new_rules.insert(key, LearnedRule::new(*r1, *r2, r3, support, precision_bps));
+            }
+        }
+        let min_hyp: u16 = params.get_min_hypothesis_bps();
+        let mut derived: BTreeMap<FactTriple, u16> = BTreeMap::new();
+        for rule in new_rules.values() {
+            let r1: u32 = rule.get_first_rel();
+            let r2: u32 = rule.get_second_rel();
+            let r3: u32 = rule.get_inferred_rel();
+            let rule_conf: u64 = u64::from(rule.get_confidence_bps());
+            for &(_, x, y) in by_rel.range((r1, 0, 0)..=(r1, u32::MAX, u32::MAX)) {
+                if x == y {
+                    continue;
+                }
+                let first: &SemanticFact = &facts[&(x, r1, y)];
+                if first.get_status() == FactStatus::Hypothesis {
+                    continue;
+                }
+                for (&(_, _, z), second) in facts.range((y, r2, 0)..=(y, r2, u32::MAX)) {
+                    if y == z || x == z || second.get_status() == FactStatus::Hypothesis {
+                        continue;
+                    }
+                    let conf: u16 = ((u64::from(first.get_confidence_bps())
+                        * u64::from(second.get_confidence_bps())
+                        * rule_conf)
+                        / RULE_CONF_DIVISOR)
+                        .min(MAX_HYPOTHESIS_CONF_BPS) as u16;
+                    if conf < min_hyp {
+                        continue;
+                    }
+                    let entry: &mut u16 = derived.entry((x, r3, z)).or_insert(0);
+                    *entry = (*entry).max(conf);
+                }
+            }
+        }
+        (new_rules, derived)
+    }
+
+    /// Inserts all direct stored facts matching `(subject, relation, object)` using persisted range indices.
+    ///
+    /// # Arguments
+    ///
     /// - `Option<u32>` - Optional subject filter.
     /// - `Option<u32>` - Optional relation filter.
     /// - `Option<u32>` - Optional object filter.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` if every `Some` filter matches the fact.
-    #[inline(always)]
-    fn matches_filter(
-        fact: &SemanticFact,
+    /// - `&mut MatchTable` - Destination result map.
+    fn collect_direct_facts(
+        &self,
         subject: Option<u32>,
         relation: Option<u32>,
         object: Option<u32>,
-    ) -> bool {
-        subject.is_none_or(|s: u32| fact.get_subject() == s)
-            && relation.is_none_or(|r: u32| fact.get_relation() == r)
-            && object.is_none_or(|o: u32| fact.get_object() == o)
+        results: &mut MatchTable,
+    ) {
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
+        match (subject, relation, object) {
+            (Some(s), Some(r), Some(o)) => {
+                if let Some(fact) = facts.get(&(s, r, o)) {
+                    Self::insert_direct_fact(results, *fact);
+                }
+            }
+            (Some(s), Some(r), None) => {
+                for fact in facts
+                    .range((s, r, 0)..=(s, r, u32::MAX))
+                    .map(|(_, f): (&FactTriple, &SemanticFact)| *f)
+                {
+                    Self::insert_direct_fact(results, fact);
+                }
+            }
+            (Some(s), None, Some(o)) => {
+                for &(_, _, r) in self
+                    .get_facts_by_sub_obj()
+                    .range((s, o, 0)..=(s, o, u32::MAX))
+                {
+                    Self::insert_direct_fact(results, facts[&(s, r, o)]);
+                }
+            }
+            (Some(s), None, None) => {
+                for fact in facts
+                    .range((s, 0, 0)..=(s, u32::MAX, u32::MAX))
+                    .map(|(_, f): (&FactTriple, &SemanticFact)| *f)
+                {
+                    Self::insert_direct_fact(results, fact);
+                }
+            }
+            (None, Some(r), Some(o)) => {
+                for &(_, _, s) in self.get_facts_by_obj().range((o, r, 0)..=(o, r, u32::MAX)) {
+                    Self::insert_direct_fact(results, facts[&(s, r, o)]);
+                }
+            }
+            (None, Some(r), None) => {
+                for &(_, s, o) in self
+                    .get_facts_by_rel()
+                    .range((r, 0, 0)..=(r, u32::MAX, u32::MAX))
+                {
+                    Self::insert_direct_fact(results, facts[&(s, r, o)]);
+                }
+            }
+            (None, None, Some(o)) => {
+                for &(_, r, s) in self
+                    .get_facts_by_obj()
+                    .range((o, 0, 0)..=(o, u32::MAX, u32::MAX))
+                {
+                    Self::insert_direct_fact(results, facts[&(s, r, o)]);
+                }
+            }
+            (None, None, None) => {
+                for &fact in facts.values() {
+                    Self::insert_direct_fact(results, fact);
+                }
+            }
+        }
     }
 
-    /// Builds deterministic adjacency indices over all stored semantic facts.
+    /// Inserts a single direct 1-hop [`SemanticFact`] into `results`.
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// - `QueryIndex` - Indexed view of stored facts.
-    fn build_query_index(&self) -> QueryIndex {
-        let mut by_sub: NodeFactIndex = NodeFactIndex::new();
-        let mut by_obj: NodeFactIndex = NodeFactIndex::new();
-        let mut by_sub_rel: PairRelIndex = PairRelIndex::new();
-        let mut by_obj_rel: PairRelIndex = PairRelIndex::new();
-        let mut by_rel: NodeFactIndex = NodeFactIndex::new();
-        for &fact in self.get_facts().values() {
-            let s: u32 = fact.get_subject();
-            let r: u32 = fact.get_relation();
-            let o: u32 = fact.get_object();
-            let conf: u16 = fact.get_confidence_bps();
-            let status: FactStatus = *fact.get_status();
-            by_sub.entry(s).or_default().push(fact);
-            by_obj.entry(o).or_default().push(fact);
-            by_sub_rel
-                .entry((s, r))
-                .or_default()
-                .push((o, conf, status));
-            by_obj_rel
-                .entry((o, r))
-                .or_default()
-                .push((s, conf, status));
-            by_rel.entry(r).or_default().push(fact);
-        }
-        QueryIndex {
-            by_sub,
-            by_obj,
-            by_sub_rel,
-            by_obj_rel,
-            by_rel,
-        }
+    /// - `&mut MatchTable` - Destination result map.
+    /// - `SemanticFact` - Direct stored fact.
+    #[inline(always)]
+    fn insert_direct_fact(results: &mut MatchTable, fact: SemanticFact) {
+        let triple: FactTriple = (fact.get_subject(), fact.get_relation(), fact.get_object());
+        Self::insert_match(
+            results,
+            RelationMatch::new(
+                triple.0,
+                triple.1,
+                triple.2,
+                fact.get_confidence_bps(),
+                fact.get_status(),
+                1,
+                vec![triple],
+            ),
+        );
     }
 
     /// Returns the deduplication comparison key for a relational match (smaller is better).
@@ -1791,11 +2598,11 @@ impl Neocortex {
             Some(existing) => Self::match_rank(&candidate) < Self::match_rank(existing),
         };
         if replace {
-            results.insert(key, candidate);
+            let _: Option<RelationMatch> = results.insert(key, candidate);
         }
     }
 
-    /// Scales two basis-point confidences together with one hop decay factor.
+    /// Scales two basis-point confidences together with an optional per-hop decay factor.
     ///
     /// # Arguments
     ///
@@ -1814,61 +2621,52 @@ impl Neocortex {
         } else {
             product
         };
-        scaled.min(u64::from(BPS_SCALE)) as u16
+        scaled as u16
     }
 
     /// Expands cycle-safe inheritance queries over `inheritance_relations` for any wildcard filter.
     ///
     /// # Arguments
     ///
-    /// - `&QueryIndex` - Prebuilt adjacency index.
     /// - `QueryFilter` - `(subject, relation, object, max_hops)` filter.
     /// - `&mut MatchTable` - Destination result map.
-    fn expand_inheritance(
-        &self,
-        qindex: &QueryIndex,
-        filter: QueryFilter,
-        results: &mut MatchTable,
-    ) {
+    fn expand_inheritance(&self, filter: QueryFilter, results: &mut MatchTable) {
         let inh_rels: &BTreeSet<u32> = self.get_inheritance_relations();
         if inh_rels.is_empty() {
             return;
         }
         let (subject, relation, object, max_hops): QueryFilter = filter;
         if let Some(start) = subject {
-            self.inherit_forward(qindex, start, relation, object, max_hops, results);
+            self.inherit_forward(start, relation, object, max_hops, results);
             return;
         }
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
         if let Some(target_obj) = object {
-            let Some(incoming) = qindex.get_by_obj().get(&target_obj) else {
-                return;
-            };
-            for &fact in incoming {
-                if relation.is_some_and(|r: u32| fact.get_relation() != r) {
-                    continue;
-                }
-                self.inherit_backward(qindex, fact, max_hops, results);
+            let range_end: (u32, u32, u32) = (target_obj, relation.unwrap_or(u32::MAX), u32::MAX);
+            let range_start: (u32, u32, u32) = (target_obj, relation.unwrap_or(0), 0);
+            for &(_, r, s) in self.get_facts_by_obj().range(range_start..=range_end) {
+                self.inherit_backward(facts[&(s, r, target_obj)], max_hops, results);
             }
             return;
         }
         let mut roots: BTreeSet<u32> = BTreeSet::new();
         for &rel in inh_rels {
-            if let Some(list) = qindex.get_by_rel().get(&rel) {
-                for &fact in list {
-                    roots.insert(fact.get_subject());
-                }
+            for &(_, s, _) in self
+                .get_facts_by_rel()
+                .range((rel, 0, 0)..=(rel, u32::MAX, u32::MAX))
+            {
+                let _: bool = roots.insert(s);
             }
         }
         for root in roots {
-            self.inherit_forward(qindex, root, relation, None, max_hops, results);
+            self.inherit_forward(root, relation, None, max_hops, results);
         }
     }
 
-    /// Runs cycle-safe forward BFS from `start` over inheritance edges and collects ancestor attributes.
+    /// Runs status-ranked, cycle-safe forward BFS from `start` over inheritance edges.
     ///
     /// # Arguments
     ///
-    /// - `&QueryIndex` - Prebuilt adjacency index.
     /// - `u32` - Starting descendant subject identifier.
     /// - `Option<u32>` - Optional target relation filter.
     /// - `Option<u32>` - Optional target object filter.
@@ -1876,7 +2674,6 @@ impl Neocortex {
     /// - `&mut MatchTable` - Destination result map.
     fn inherit_forward(
         &self,
-        qindex: &QueryIndex,
         start: u32,
         relation: Option<u32>,
         object: Option<u32>,
@@ -1884,21 +2681,18 @@ impl Neocortex {
         results: &mut MatchTable,
     ) {
         let inh_rels: &BTreeSet<u32> = self.get_inheritance_relations();
-        let max_anc_depth: u8 = max_hops.saturating_sub(1);
-        let mut visited: BTreeMap<u32, u16> = BTreeMap::new();
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
+        let max_anc_depth: u8 = max_hops - 1;
+        let mut visited: BTreeMap<u32, VisitRank> = BTreeMap::new();
         let mut queue: VecDeque<BfsState> = VecDeque::new();
-        visited.insert(start, BPS_SCALE);
+        let _: Option<VisitRank> =
+            visited.insert(start, (FactStatus::Consolidated.priority_rank(), BPS_SCALE));
         queue.push_back((start, 0, BPS_SCALE, FactStatus::Consolidated, Vec::new()));
         while let Some((node, depth, conf, status, path)) = queue.pop_front() {
-            if depth >= 1
-                && let Some(outgoing) = qindex.get_by_sub().get(&node)
-            {
-                for &fact in outgoing {
-                    let r: u32 = fact.get_relation();
-                    let o: u32 = fact.get_object();
-                    if relation.is_some_and(|req: u32| req != r) {
-                        continue;
-                    }
+            if depth >= 1 {
+                let start_key: FactTriple = (node, relation.unwrap_or(0), 0);
+                let end_key: FactTriple = (node, relation.unwrap_or(u32::MAX), u32::MAX);
+                for (&(_, r, o), fact) in facts.range(start_key..=end_key) {
                     if object.is_some_and(|req: u32| req != o) {
                         continue;
                     }
@@ -1907,7 +2701,7 @@ impl Neocortex {
                     }
                     let total_conf: u16 =
                         Self::step_confidence(conf, fact.get_confidence_bps(), true);
-                    let total_status: FactStatus = status.combine_path(*fact.get_status());
+                    let total_status: FactStatus = status.combine_path(fact.get_status());
                     let mut full_path: Vec<FactTriple> = path.clone();
                     full_path.push((node, r, o));
                     Self::insert_match(
@@ -1928,53 +2722,47 @@ impl Neocortex {
                 continue;
             }
             for &inh_rel in inh_rels {
-                let Some(parents) = qindex.get_by_sub_rel().get(&(node, inh_rel)) else {
-                    continue;
-                };
-                for &(parent, e_conf, e_status) in parents {
-                    let next_conf: u16 = Self::step_confidence(conf, e_conf, depth >= 1);
+                for (&(_, _, parent), edge) in
+                    facts.range((node, inh_rel, 0)..=(node, inh_rel, u32::MAX))
+                {
+                    let next_conf: u16 =
+                        Self::step_confidence(conf, edge.get_confidence_bps(), depth >= 1);
+                    let next_status: FactStatus = status.combine_path(edge.get_status());
+                    let next_rank: VisitRank = (next_status.priority_rank(), next_conf);
                     if visited
                         .get(&parent)
-                        .is_some_and(|prev: &u16| *prev >= next_conf)
+                        .is_some_and(|prev: &VisitRank| *prev >= next_rank)
                     {
                         continue;
                     }
-                    visited.insert(parent, next_conf);
+                    let _: Option<VisitRank> = visited.insert(parent, next_rank);
                     let mut next_path: Vec<FactTriple> = path.clone();
                     next_path.push((node, inh_rel, parent));
-                    queue.push_back((
-                        parent,
-                        depth + 1,
-                        next_conf,
-                        status.combine_path(e_status),
-                        next_path,
-                    ));
+                    queue.push_back((parent, depth + 1, next_conf, next_status, next_path));
                 }
             }
         }
     }
 
-    /// Runs cycle-safe reverse BFS from `fact.subject` over inheritance edges to find inheriting descendants.
+    /// Runs status-ranked, cycle-safe reverse BFS from `fact.subject` over inheritance edges.
     ///
     /// # Arguments
     ///
-    /// - `&QueryIndex` - Prebuilt adjacency index.
     /// - `SemanticFact` - Anchor fact `(ancestor, relation, object)`.
     /// - `u8` - Total maximum hop depth.
     /// - `&mut MatchTable` - Destination result map.
-    fn inherit_backward(
-        &self,
-        qindex: &QueryIndex,
-        fact: SemanticFact,
-        max_hops: u8,
-        results: &mut MatchTable,
-    ) {
+    fn inherit_backward(&self, fact: SemanticFact, max_hops: u8, results: &mut MatchTable) {
         let inh_rels: &BTreeSet<u32> = self.get_inheritance_relations();
-        let max_desc_depth: u8 = max_hops.saturating_sub(1);
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
+        let by_obj: &BTreeSet<FactTriple> = self.get_facts_by_obj();
+        let max_desc_depth: u8 = max_hops - 1;
         let anchor: u32 = fact.get_subject();
-        let mut visited: BTreeMap<u32, u16> = BTreeMap::new();
+        let mut visited: BTreeMap<u32, VisitRank> = BTreeMap::new();
         let mut queue: VecDeque<BfsState> = VecDeque::new();
-        visited.insert(anchor, BPS_SCALE);
+        let _: Option<VisitRank> = visited.insert(
+            anchor,
+            (FactStatus::Consolidated.priority_rank(), BPS_SCALE),
+        );
         queue.push_back((anchor, 0, BPS_SCALE, FactStatus::Consolidated, Vec::new()));
         while let Some((node, depth, conf, status, rev_path)) = queue.pop_front() {
             if depth >= 1 {
@@ -1983,7 +2771,7 @@ impl Neocortex {
                 if !(inh_rels.contains(&r) && o == node) {
                     let total_conf: u16 =
                         Self::step_confidence(conf, fact.get_confidence_bps(), true);
-                    let total_status: FactStatus = status.combine_path(*fact.get_status());
+                    let total_status: FactStatus = status.combine_path(fact.get_status());
                     let mut full_path: Vec<FactTriple> = rev_path.iter().copied().rev().collect();
                     full_path.push((anchor, r, o));
                     Self::insert_match(
@@ -2004,27 +2792,22 @@ impl Neocortex {
                 continue;
             }
             for &inh_rel in inh_rels {
-                let Some(children) = qindex.get_by_obj_rel().get(&(node, inh_rel)) else {
-                    continue;
-                };
-                for &(child, e_conf, e_status) in children {
-                    let next_conf: u16 = Self::step_confidence(conf, e_conf, depth >= 1);
+                for &(_, _, child) in by_obj.range((node, inh_rel, 0)..=(node, inh_rel, u32::MAX)) {
+                    let edge: &SemanticFact = &facts[&(child, inh_rel, node)];
+                    let next_conf: u16 =
+                        Self::step_confidence(conf, edge.get_confidence_bps(), depth >= 1);
+                    let next_status: FactStatus = status.combine_path(edge.get_status());
+                    let next_rank: VisitRank = (next_status.priority_rank(), next_conf);
                     if visited
                         .get(&child)
-                        .is_some_and(|prev: &u16| *prev >= next_conf)
+                        .is_some_and(|prev: &VisitRank| *prev >= next_rank)
                     {
                         continue;
                     }
-                    visited.insert(child, next_conf);
+                    let _: Option<VisitRank> = visited.insert(child, next_rank);
                     let mut next_path: Vec<FactTriple> = rev_path.clone();
                     next_path.push((child, inh_rel, node));
-                    queue.push_back((
-                        child,
-                        depth + 1,
-                        next_conf,
-                        status.combine_path(e_status),
-                        next_path,
-                    ));
+                    queue.push_back((child, depth + 1, next_conf, next_status, next_path));
                 }
             }
         }
@@ -2034,15 +2817,9 @@ impl Neocortex {
     ///
     /// # Arguments
     ///
-    /// - `&QueryIndex` - Prebuilt adjacency index.
     /// - `QueryFilter` - `(subject, relation, object, max_hops)` filter.
     /// - `&mut MatchTable` - Destination result map.
-    fn expand_transitive(
-        &self,
-        qindex: &QueryIndex,
-        filter: QueryFilter,
-        results: &mut MatchTable,
-    ) {
+    fn expand_transitive(&self, filter: QueryFilter, results: &mut MatchTable) {
         let trans_rels: &BTreeSet<u32> = self.get_transitive_relations();
         if trans_rels.is_empty() {
             return;
@@ -2055,42 +2832,46 @@ impl Neocortex {
         };
         for rel in active_rels {
             if let Some(start) = subject {
-                Self::transitive_forward(qindex, rel, start, object, max_hops, results);
+                self.transitive_forward(rel, start, object, max_hops, results);
             } else if let Some(target_obj) = object {
-                Self::transitive_backward(qindex, rel, target_obj, max_hops, results);
-            } else if let Some(list) = qindex.get_by_rel().get(&rel) {
-                let roots: BTreeSet<u32> = list
-                    .iter()
-                    .map(|f: &SemanticFact| f.get_subject())
-                    .collect();
+                self.transitive_backward(rel, target_obj, max_hops, results);
+            } else {
+                let mut roots: BTreeSet<u32> = BTreeSet::new();
+                for &(_, s, _) in self
+                    .get_facts_by_rel()
+                    .range((rel, 0, 0)..=(rel, u32::MAX, u32::MAX))
+                {
+                    let _: bool = roots.insert(s);
+                }
                 for root in roots {
-                    Self::transitive_forward(qindex, rel, root, None, max_hops, results);
+                    self.transitive_forward(rel, root, None, max_hops, results);
                 }
             }
         }
     }
 
-    /// Runs cycle-safe forward BFS along a single transitive relation `rel` starting from `start`.
+    /// Runs status-ranked, cycle-safe forward BFS along transitive relation `rel` starting from `start`.
     ///
     /// # Arguments
     ///
-    /// - `&QueryIndex` - Prebuilt adjacency index.
     /// - `u32` - Transitive relation identifier.
     /// - `u32` - Starting subject identifier.
     /// - `Option<u32>` - Optional target object filter.
     /// - `u8` - Maximum hop depth.
     /// - `&mut MatchTable` - Destination result map.
     fn transitive_forward(
-        qindex: &QueryIndex,
+        &self,
         rel: u32,
         start: u32,
         object: Option<u32>,
         max_hops: u8,
         results: &mut MatchTable,
     ) {
-        let mut visited: BTreeMap<u32, u16> = BTreeMap::new();
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
+        let mut visited: BTreeMap<u32, VisitRank> = BTreeMap::new();
         let mut queue: VecDeque<BfsState> = VecDeque::new();
-        visited.insert(start, BPS_SCALE);
+        let _: Option<VisitRank> =
+            visited.insert(start, (FactStatus::Consolidated.priority_rank(), BPS_SCALE));
         queue.push_back((start, 0, BPS_SCALE, FactStatus::Consolidated, Vec::new()));
         while let Some((node, depth, conf, status, path)) = queue.pop_front() {
             if depth >= 2 && object.is_none_or(|req: u32| req == node) {
@@ -2102,50 +2883,48 @@ impl Neocortex {
             if depth >= max_hops {
                 continue;
             }
-            let Some(nexts) = qindex.get_by_sub_rel().get(&(node, rel)) else {
-                continue;
-            };
-            for &(next_node, e_conf, e_status) in nexts {
-                let next_conf: u16 = Self::step_confidence(conf, e_conf, depth >= 1);
+            for (&(_, _, next_node), edge) in facts.range((node, rel, 0)..=(node, rel, u32::MAX)) {
+                let next_conf: u16 =
+                    Self::step_confidence(conf, edge.get_confidence_bps(), depth >= 1);
+                let next_status: FactStatus = status.combine_path(edge.get_status());
+                let next_rank: VisitRank = (next_status.priority_rank(), next_conf);
                 if visited
                     .get(&next_node)
-                    .is_some_and(|prev: &u16| *prev >= next_conf)
+                    .is_some_and(|prev: &VisitRank| *prev >= next_rank)
                 {
                     continue;
                 }
-                visited.insert(next_node, next_conf);
+                let _: Option<VisitRank> = visited.insert(next_node, next_rank);
                 let mut next_path: Vec<FactTriple> = path.clone();
                 next_path.push((node, rel, next_node));
-                queue.push_back((
-                    next_node,
-                    depth + 1,
-                    next_conf,
-                    status.combine_path(e_status),
-                    next_path,
-                ));
+                queue.push_back((next_node, depth + 1, next_conf, next_status, next_path));
             }
         }
     }
 
-    /// Runs cycle-safe reverse BFS along a single transitive relation `rel` ending at `target_obj`.
+    /// Runs status-ranked, cycle-safe reverse BFS along transitive relation `rel` ending at `target_obj`.
     ///
     /// # Arguments
     ///
-    /// - `&QueryIndex` - Prebuilt adjacency index.
     /// - `u32` - Transitive relation identifier.
     /// - `u32` - Target object identifier.
     /// - `u8` - Maximum hop depth.
     /// - `&mut MatchTable` - Destination result map.
     fn transitive_backward(
-        qindex: &QueryIndex,
+        &self,
         rel: u32,
         target_obj: u32,
         max_hops: u8,
         results: &mut MatchTable,
     ) {
-        let mut visited: BTreeMap<u32, u16> = BTreeMap::new();
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
+        let by_obj: &BTreeSet<FactTriple> = self.get_facts_by_obj();
+        let mut visited: BTreeMap<u32, VisitRank> = BTreeMap::new();
         let mut queue: VecDeque<BfsState> = VecDeque::new();
-        visited.insert(target_obj, BPS_SCALE);
+        let _: Option<VisitRank> = visited.insert(
+            target_obj,
+            (FactStatus::Consolidated.priority_rank(), BPS_SCALE),
+        );
         queue.push_back((
             target_obj,
             0,
@@ -2164,45 +2943,36 @@ impl Neocortex {
             if depth >= max_hops {
                 continue;
             }
-            let Some(prevs) = qindex.get_by_obj_rel().get(&(node, rel)) else {
-                continue;
-            };
-            for &(prev_node, e_conf, e_status) in prevs {
-                let next_conf: u16 = Self::step_confidence(conf, e_conf, depth >= 1);
+            for &(_, _, prev_node) in by_obj.range((node, rel, 0)..=(node, rel, u32::MAX)) {
+                let edge: &SemanticFact = &facts[&(prev_node, rel, node)];
+                let next_conf: u16 =
+                    Self::step_confidence(conf, edge.get_confidence_bps(), depth >= 1);
+                let next_status: FactStatus = status.combine_path(edge.get_status());
+                let next_rank: VisitRank = (next_status.priority_rank(), next_conf);
                 if visited
                     .get(&prev_node)
-                    .is_some_and(|prev: &u16| *prev >= next_conf)
+                    .is_some_and(|prev: &VisitRank| *prev >= next_rank)
                 {
                     continue;
                 }
-                visited.insert(prev_node, next_conf);
+                let _: Option<VisitRank> = visited.insert(prev_node, next_rank);
                 let mut next_path: Vec<FactTriple> = rev_path.clone();
                 next_path.push((prev_node, rel, node));
-                queue.push_back((
-                    prev_node,
-                    depth + 1,
-                    next_conf,
-                    status.combine_path(e_status),
-                    next_path,
-                ));
+                queue.push_back((prev_node, depth + 1, next_conf, next_status, next_path));
             }
         }
     }
 
-    /// Evaluates two-hop [`LearnedRule`] chains matching the wildcard query filter.
+    /// Evaluates two-hop [`LearnedRule`] chains over non-hypothesis base facts matching the query filter.
     ///
     /// # Arguments
     ///
-    /// - `&QueryIndex` - Prebuilt adjacency index.
     /// - `QueryFilter` - `(subject, relation, object, max_hops)` filter.
     /// - `&mut MatchTable` - Destination result map.
-    fn expand_learned_rules(
-        &self,
-        qindex: &QueryIndex,
-        filter: QueryFilter,
-        results: &mut MatchTable,
-    ) {
+    fn expand_learned_rules(&self, filter: QueryFilter, results: &mut MatchTable) {
         let (subject, relation, object, _): QueryFilter = filter;
+        let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
+        let by_rel: &BTreeSet<FactTriple> = self.get_facts_by_rel();
         for rule in self.get_rules().values() {
             let r1: u32 = rule.get_first_rel();
             let r2: u32 = rule.get_second_rel();
@@ -2211,26 +2981,28 @@ impl Neocortex {
                 continue;
             }
             let rule_conf: u64 = u64::from(rule.get_confidence_bps());
-            let Some(first_list) = qindex.get_by_rel().get(&r1) else {
-                continue;
-            };
-            for &first in first_list {
-                let x: u32 = first.get_subject();
-                let y: u32 = first.get_object();
-                if x == y || subject.is_some_and(|req: u32| req != x) {
+            let start_key: FactTriple = (r1, subject.unwrap_or(0), 0);
+            let end_key: FactTriple = (r1, subject.unwrap_or(u32::MAX), u32::MAX);
+            for &(_, x, y) in by_rel.range(start_key..=end_key) {
+                if x == y {
                     continue;
                 }
-                let Some(seconds) = qindex.get_by_sub_rel().get(&(y, r2)) else {
+                let first: &SemanticFact = &facts[&(x, r1, y)];
+                if first.get_status() == FactStatus::Hypothesis {
                     continue;
-                };
-                for &(z, c2, _) in seconds {
-                    if y == z || x == z || object.is_some_and(|req: u32| req != z) {
+                }
+                for (&(_, _, z), second) in facts.range((y, r2, 0)..=(y, r2, u32::MAX)) {
+                    if object.is_some_and(|req: u32| req != z) {
                         continue;
                     }
-                    let conf: u16 =
-                        ((u64::from(first.get_confidence_bps()) * u64::from(c2) * rule_conf)
-                            / RULE_CONF_DIVISOR)
-                            .min(MAX_HYPOTHESIS_CONF_BPS) as u16;
+                    if y == z || x == z || second.get_status() == FactStatus::Hypothesis {
+                        continue;
+                    }
+                    let conf: u16 = ((u64::from(first.get_confidence_bps())
+                        * u64::from(second.get_confidence_bps())
+                        * rule_conf)
+                        / RULE_CONF_DIVISOR)
+                        .min(MAX_HYPOTHESIS_CONF_BPS) as u16;
                     Self::insert_match(
                         results,
                         RelationMatch::new(

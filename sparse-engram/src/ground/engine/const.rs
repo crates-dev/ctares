@@ -3,17 +3,26 @@ use super::*;
 /// Maximum candidate rows fetched per underlying [`EngramBrain`] retrieval call.
 pub(crate) const QUERY_CANDIDATE_LIMIT: usize = 32;
 
+/// Maximum indexed text episodes inspected by the lexical fallback pass.
+pub(crate) const LEXICAL_CANDIDATE_LIMIT: usize = 64;
+
 /// Single-token wildcard marker indicating an open slot in a relational query.
 pub(crate) const WILDCARD_TOKEN: &str = "?";
+
+/// Alternate single-token wildcard marker excluded from three-token claim dispatch.
+pub(crate) const WILDCARD_STAR: &str = "*";
+
+/// Trailing question-mark character stripped from endpoint tokens before claim dispatch.
+pub(crate) const CHAR_QUESTION: char = '?';
+
+/// Direct single-hop query limit used before falling back to multi-hop diagnostics.
+pub(crate) const DIRECT_QUERY_HOPS: u8 = 1;
 
 /// Exact whitespace-separated token count for a wildcard triple query.
 pub(crate) const TRIPLE_TOKEN_COUNT: usize = 3;
 
 /// Exact wildcard count required to dispatch a three-token query to `answer_relation`.
 pub(crate) const SINGLE_WILDCARD_COUNT: usize = 1;
-
-/// Preferred minimum character length for tokens checked during overlap filtering.
-pub(crate) const MIN_OVERLAP_TOKEN_CHARS: usize = 3;
 
 /// Fixed-point basis-point scale widened to `usize` for lexical overlap arithmetic.
 pub(crate) const LEXICAL_SCALE: usize = BPS_SCALE as usize;
@@ -47,6 +56,15 @@ pub(crate) const PRIO_PREDICTION: u8 = 0;
 
 /// Provenance explanation attached to exact lexical note-fallback citations.
 pub(crate) const EXPL_LEXICAL_MATCH: &str = "lexical note token match";
+
+/// Separator between derivation edges inside structured fact explanations.
+pub(crate) const EXPL_PATH_SEP: &str = "; ";
+
+/// Opening edge delimiter preceding a relation name in a derivation explanation.
+pub(crate) const EXPL_ARROW_LEFT: &str = " -[";
+
+/// Closing edge delimiter following a relation name in a derivation explanation.
+pub(crate) const EXPL_ARROW_RIGHT: &str = "]-> ";
 
 /// Provenance prefix attached to directly observed or consolidated semantic claims.
 pub(crate) const EXPL_DIRECT_FACT: &str = "direct semantic fact";

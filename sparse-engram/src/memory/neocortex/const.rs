@@ -31,6 +31,15 @@ pub(crate) const NEO_BTREE_OVERHEAD: usize = 24;
 /// Number of histogram buckets covering all `u8` concept support weights (`0..=255`).
 pub(crate) const WEIGHT_HIST_LEN: usize = 256;
 
+/// Minimum concept match score in basis points required by [`Neocortex::classify`].
+pub(crate) const CLASSIFY_MIN_CONCEPT_BPS: u16 = 2_500;
+
+/// Maximum lazy concept-eviction heap size multiplier relative to live concepts before compaction.
+pub(crate) const CONCEPT_HEAP_FACTOR: usize = 4;
+
+/// Minimum live-concept floor used when computing lazy concept-eviction heap compaction thresholds.
+pub(crate) const CONCEPT_HEAP_MIN: usize = 64;
+
 /// Error message returned when a basis-point parameter exceeds `BPS_SCALE`.
 pub(crate) const ERR_NEO_BPS_OUT_OF_RANGE: &str = "basis-point value exceeds 10000";
 

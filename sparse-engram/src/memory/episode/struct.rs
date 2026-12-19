@@ -1,7 +1,7 @@
 use super::*;
 
 /// Stored hippocampal episodic memory trace with optional temporal links and statistics.
-#[derive(Clone, Data, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Data, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Episode {
     /// Unique monotonically assigned episode identifier.
     #[get(type(copy))]
@@ -12,8 +12,10 @@ pub struct Episode {
     /// Primary sparse distributed representation of the event.
     pub(crate) pattern: Sdr,
     /// Optional contextual SDR present at encoding time.
+    #[get(skip)]
     pub(crate) context: Option<Sdr>,
     /// Structured metadata payload describing the event.
+    #[get(type(copy))]
     pub(crate) payload: EpisodePayload,
     /// Optional immediately preceding episode identifier in a temporal chain.
     #[get(type(copy))]
@@ -39,7 +41,7 @@ pub struct Episode {
 }
 
 /// Input specification for recording a new or reconsolidated [`Episode`].
-#[derive(Clone, Data, Debug, Default, Eq, New, PartialEq)]
+#[derive(Clone, Data, Debug, Default, Eq, Hash, New, PartialEq)]
 pub struct EpisodeDraft {
     /// Logical step or timestamp of the observation.
     #[get(type(copy))]
@@ -47,8 +49,10 @@ pub struct EpisodeDraft {
     /// Primary sparse distributed representation to store.
     pub(crate) pattern: Sdr,
     /// Optional contextual SDR accompanying the observation.
+    #[get(skip)]
     pub(crate) context: Option<Sdr>,
     /// Structured payload attached to the episode.
+    #[get(type(copy))]
     pub(crate) payload: EpisodePayload,
     /// Optional predecessor episode identifier for CA1 temporal chaining.
     #[get(type(copy))]
@@ -60,6 +64,7 @@ pub struct EpisodeDraft {
 
 /// Ranked episodic recall hit returned by [`Hippocampus::recall`].
 #[derive(Clone, Copy, Debug, Default, Eq, Getter, Hash, New, Ord, PartialEq, PartialOrd)]
+#[new(pub(crate))]
 pub struct EpisodeMatch {
     /// Identifier of the matched episode.
     #[get(type(copy))]
@@ -77,6 +82,7 @@ pub struct EpisodeMatch {
 
 /// Summary returned after recording an episode draft into [`Hippocampus`].
 #[derive(Clone, Copy, Debug, Default, Eq, Getter, Hash, New, PartialEq)]
+#[new(pub(crate))]
 pub struct RecordOutcome {
     /// Identifier of the newly inserted or reconsolidated episode.
     #[get(type(copy))]
@@ -93,7 +99,7 @@ pub struct RecordOutcome {
 }
 
 /// Serializable canonical snapshot of [`Hippocampus`] state.
-#[derive(Clone, Data, Debug, Default, Eq, New, PartialEq)]
+#[derive(Clone, Data, Debug, Default, Eq, Hash, New, PartialEq)]
 pub struct HippocampusState {
     /// Next episode identifier to allocate on insertion.
     #[get(type(copy))]
@@ -103,7 +109,8 @@ pub struct HippocampusState {
 }
 
 /// Diagnostic counts and memory footprint summary for [`Hippocampus`].
-#[derive(Clone, Copy, Debug, Default, Eq, Getter, New, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Getter, Hash, New, PartialEq)]
+#[new(pub(crate))]
 pub struct HippocampusStats {
     /// Total retained episode count.
     #[get(type(copy))]

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn lexicon_intern_separates_modes_and_lookup_prefers_symbol() {
-    let mut lex: Lexicon = Lexicon::empty();
+    let mut lex: Lexicon = Lexicon::new();
     let base_ram: usize = lex.estimated_ram_bytes();
     assert!(lex.is_empty());
     assert_eq!(lex.len(), 0);
@@ -51,6 +51,46 @@ fn lexicon_from_entries_validates_contiguity_and_uniqueness() {
     ];
     assert!(matches!(
         Lexicon::from_entries(dup_entries),
+        Err(EngramError::CorruptData(_))
+    ));
+}
+
+#[test]
+fn lexicon_handles_empty_resize_collisions_and_canonical_equality() {
+    let empty_rebuilt: Lexicon = Lexicon::from_entries(Vec::new()).unwrap();
+    assert_eq!(empty_rebuilt, Lexicon::new());
+    let mut lex: Lexicon = Lexicon::new();
+    let modes: [EncodingMode; 4] = [
+        EncodingMode::Symbol,
+        EncodingMode::Text,
+        EncodingMode::Category,
+        EncodingMode::ScalarChannel,
+    ];
+    for idx in 0..256_u32 {
+        let key: String = format!("entry_{idx}");
+        let mode: EncodingMode = modes[(idx as usize) % modes.len()];
+        let id: u32 = lex.intern(&key, mode);
+        assert_eq!(id, idx);
+    }
+    assert_eq!(lex.len(), 256);
+    for idx in 0..256_u32 {
+        let key: String = format!("entry_{idx}");
+        let mode: EncodingMode = modes[(idx as usize) % modes.len()];
+        assert_eq!(lex.lookup_with_mode(&key, mode), Some(idx));
+        assert_eq!(lex.intern(&key, mode), idx);
+    }
+    assert_eq!(lex.lookup("absent_key_xyz"), None);
+    let rebuilt: Lexicon = Lexicon::from_entries(lex.get_entries().clone()).unwrap();
+    assert_eq!(rebuilt, lex);
+    let mut dup: Vec<LexiconEntry> = lex.get_entries().clone();
+    let next_id: u32 = dup.len() as u32;
+    dup.push(LexiconEntry::new(
+        next_id,
+        "entry_0".to_string(),
+        EncodingMode::Symbol,
+    ));
+    assert!(matches!(
+        Lexicon::from_entries(dup),
         Err(EngramError::CorruptData(_))
     ));
 }
