@@ -51,3 +51,21 @@ pub(crate) const BIT_PLANE_WORD_SHIFT: usize = 5;
 
 /// Bitmask selecting the lane index (`0..32`) within a packed `u32` bit-plane word.
 pub(crate) const BIT_PLANE_WORD_MASK: usize = BIT_PLANE_WORD_BITS - 1;
+
+/// Number of record-ID bits processed per 64-bit SWAR vertical-adder chunk.
+pub(crate) const SWAR_CHUNK_BITS: usize = 64;
+
+/// Maximum query bit length handled by the 6-register SWAR vertical adder (`2^6 - 1 = 63`).
+pub(crate) const SWAR_FAST_MAX_BITS: usize = 63;
+
+/// Number of vertical carry planes supporting arbitrary `u16`-width queries (`2^16`).
+pub(crate) const SWAR_WIDE_PLANES: usize = 16;
+
+/// Minimum batch query count to amortize building a transient [`BitPlaneMatrix`] for CPU SWAR evaluation.
+pub(crate) const SWAR_BATCH_MIN_QUERIES: usize = 64;
+
+/// Minimum indexed item count before CPU batch execution switches to 64-bit SWAR bit-plane evaluation.
+pub(crate) const SWAR_BATCH_MIN_CORPUS: usize = 256;
+
+/// Maximum transient [`BitPlaneMatrix`] byte footprint (`1 MiB`) allowed for automatic CPU SWAR batch evaluation.
+pub(crate) const SWAR_AUTO_MAX_BYTES: usize = 1_048_576;

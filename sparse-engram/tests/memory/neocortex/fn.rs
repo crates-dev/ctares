@@ -2312,3 +2312,211 @@ fn concept_assembly_eq_and_hash_ignore_derived_weight_caches() {
     assert!(set.insert(stored));
     assert!(!set.insert(manual));
 }
+
+fn push_concept_spec(
+    state: &mut NeocortexState,
+    id: u32,
+    level: u8,
+    label_id: Option<u32>,
+    sup: &[(u16, u8)],
+) {
+    let mut support: Vec<BitWeight> = sup
+        .iter()
+        .map(|&(b, w): &(u16, u8)| BitWeight::new(b, w))
+        .collect();
+    support.sort_unstable_by_key(BitWeight::get_bit);
+    let mut item: ConceptAssembly = ConceptAssembly::default();
+    let _: &mut ConceptAssembly = item
+        .set_id(id)
+        .set_level(level)
+        .set_label_id(label_id)
+        .set_bit_support(support)
+        .set_member_count(1)
+        .set_activation_count(1)
+        .set_strength_bps(5_000);
+    state.get_mut_concepts().push(item);
+}
+
+#[test]
+fn neocortex_top_k_heap_and_pairwise_batch_merge_parity() {
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 8, 8);
+    let mut n_cfg: NeocortexConfig = NeocortexConfig::default();
+    let _: &mut NeocortexConfig = n_cfg.set_supervised_vigilance_bps(9_500);
+    let mut neo: Neocortex = Neocortex::with_config(sdr_cfg, n_cfg).unwrap();
+    let base: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 32, 40, 48, 56]).unwrap();
+    let c1: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 32, 40, 48, 57]).unwrap();
+    let c2: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 32, 40, 49, 57]).unwrap();
+    let c3: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 32, 41, 49, 57]).unwrap();
+    let c4: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 33, 41, 49, 57]).unwrap();
+    let c5: Sdr = Sdr::from_bits(64, vec![1, 9, 17, 25, 33, 41, 49, 57]).unwrap();
+    let _: (u32, bool) = neo.absorb_labelled(&c4, 1);
+    let _: (u32, bool) = neo.absorb_labelled(&c3, 2);
+    let _: (u32, bool) = neo.absorb_labelled(&c2, 3);
+    let _: (u32, bool) = neo.absorb_labelled(&c1, 4);
+    let _: (u32, bool) = neo.absorb_labelled(&base, 5);
+    let _: (u32, bool) = neo.absorb_labelled(&c5, 6);
+    let top2_matches: Vec<ConceptMatch> = neo.match_concepts(&base, 2, 1_000);
+    assert_eq!(top2_matches.len(), 2);
+    assert_eq!(top2_matches[0].try_get_label_id(), Some(5));
+    assert_eq!(top2_matches[1].try_get_label_id(), Some(4));
+    let top2_cls: Vec<ConceptMatch> = neo.classify(&base, 2);
+    assert_eq!(top2_cls.len(), 2);
+    assert_eq!(top2_cls[0].try_get_label_id(), Some(5));
+    let mut heap_st: NeocortexState = NeocortexState::default();
+    push_concept_spec(
+        &mut heap_st,
+        0,
+        0,
+        Some(1),
+        &[
+            (0, 10),
+            (8, 10),
+            (16, 10),
+            (24, 10),
+            (1, 10),
+            (2, 10),
+            (3, 10),
+            (4, 10),
+            (5, 9),
+            (6, 9),
+            (7, 9),
+            (9, 9),
+        ],
+    );
+    push_concept_spec(
+        &mut heap_st,
+        1,
+        0,
+        Some(2),
+        &[
+            (0, 10),
+            (8, 10),
+            (16, 10),
+            (24, 10),
+            (1, 10),
+            (2, 10),
+            (3, 10),
+            (4, 10),
+            (5, 9),
+            (6, 9),
+            (7, 9),
+            (9, 9),
+        ],
+    );
+    push_concept_spec(
+        &mut heap_st,
+        2,
+        0,
+        Some(3),
+        &[
+            (0, 10),
+            (8, 10),
+            (16, 10),
+            (24, 10),
+            (1, 10),
+            (2, 10),
+            (3, 10),
+            (4, 10),
+            (32, 9),
+            (40, 9),
+            (48, 9),
+            (56, 9),
+        ],
+    );
+    heap_st.set_next_concept_id(3);
+    let heap_neo: Neocortex = Neocortex::from_state(sdr_cfg, n_cfg, heap_st).unwrap();
+    let heap_hits: Vec<ConceptMatch> = heap_neo.match_concepts(&base, 2, 1_000);
+    assert_eq!(heap_hits.len(), 2);
+    assert_eq!(heap_hits[0].get_concept_id(), 2);
+    let mut state: NeocortexState = NeocortexState::default();
+    push_concept_spec(
+        &mut state,
+        0,
+        0,
+        Some(10),
+        &[(0, 10), (8, 10), (16, 10), (24, 10)],
+    );
+    push_concept_spec(
+        &mut state,
+        1,
+        0,
+        Some(10),
+        &[(0, 10), (8, 10), (16, 10), (25, 10)],
+    );
+    push_concept_spec(&mut state, 2, 0, Some(10), &[(0, 10), (8, 10)]);
+    push_concept_spec(&mut state, 3, 0, Some(10), &[]);
+    push_concept_spec(
+        &mut state,
+        4,
+        0,
+        Some(20),
+        &[(0, 10), (8, 10), (16, 10), (24, 10)],
+    );
+    push_concept_spec(
+        &mut state,
+        5,
+        1,
+        Some(10),
+        &[(0, 10), (8, 10), (16, 10), (24, 10)],
+    );
+    push_concept_spec(
+        &mut state,
+        6,
+        0,
+        Some(10),
+        &[(0, 10), (8, 10), (17, 10), (26, 10)],
+    );
+    state.set_next_concept_id(7);
+    let mut neo_1t: Neocortex = Neocortex::from_state(sdr_cfg, n_cfg, state.clone()).unwrap();
+    let mut neo_mt: Neocortex = Neocortex::from_state(sdr_cfg, n_cfg, state.clone()).unwrap();
+    let mut neo_gpu: Neocortex = Neocortex::from_state(sdr_cfg, n_cfg, state).unwrap();
+    let mut sleep: SleepConfig = SleepConfig::default();
+    let _: &mut SleepConfig = sleep
+        .set_merge_similarity_bps(6_000)
+        .set_l1_vigilance_bps(9_900);
+    let pol_1t: DispatchPolicy = {
+        let mut p: DispatchPolicy = DispatchPolicy::cpu_only();
+        let _: &mut DispatchPolicy = p.set_max_cpu_threads(1);
+        p
+    };
+    let pol_mt: DispatchPolicy = {
+        let mut p: DispatchPolicy = DispatchPolicy::cpu_only();
+        let _: &mut DispatchPolicy = p.set_pairwise_cpu_mt_min_items(2);
+        p
+    };
+    let pol_gpu: DispatchPolicy = {
+        let mut p: DispatchPolicy = DispatchPolicy::new();
+        let _: &mut DispatchPolicy = p.set_pairwise_gpu_min_items(2);
+        p
+    };
+    let mock_acc: NeoMockAccelerator = NeoMockAccelerator;
+    let rep_1t: HierarchyReport = neo_1t.merge_and_abstract_with_policy(&sleep, &pol_1t, None);
+    let rep_mt: HierarchyReport = neo_mt.merge_and_abstract_with_policy(&sleep, &pol_mt, None);
+    let rep_gpu: HierarchyReport =
+        neo_gpu.merge_and_abstract_with_policy(&sleep, &pol_gpu, Some(&mock_acc));
+    assert_eq!(rep_1t.get_assemblies_merged(), 1);
+    assert_eq!(rep_mt, rep_1t);
+    assert_eq!(rep_gpu, rep_1t);
+    assert_eq!(neo_mt, neo_1t);
+    assert_eq!(neo_gpu, neo_1t);
+    let mut empty_st: NeocortexState = NeocortexState::default();
+    for id in [0_u32, 1] {
+        let mut item: ConceptAssembly = ConceptAssembly::default();
+        let _: &mut ConceptAssembly = item
+            .set_id(id)
+            .set_level(0)
+            .set_label_id(Some(99))
+            .set_member_count(1)
+            .set_activation_count(1)
+            .set_strength_bps(5_000);
+        empty_st.get_mut_concepts().push(item);
+    }
+    empty_st.set_next_concept_id(2);
+    let mut empty_neo: Neocortex = Neocortex::from_state(sdr_cfg, n_cfg, empty_st).unwrap();
+    assert_eq!(
+        empty_neo
+            .merge_and_abstract_with_policy(&sleep, &pol_mt, None)
+            .get_assemblies_merged(),
+        0
+    );
+}

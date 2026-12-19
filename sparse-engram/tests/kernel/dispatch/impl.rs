@@ -31,9 +31,9 @@ impl SdrAccelerator for MockAccelerator {
         self.available
     }
 
-    fn is_resident(&self, revision: u64) -> bool {
+    fn is_resident(&self, index: &InvertedBitIndex) -> bool {
         let _: u64 = self.resident_calls.fetch_add(1, Ordering::Relaxed);
-        self.resident_rev == Some(revision)
+        self.resident_rev == Some(index.get_revision())
     }
 
     fn query_batch(

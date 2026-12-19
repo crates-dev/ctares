@@ -81,10 +81,11 @@ fn status_formatting_ordering_and_defaults() {
 
 #[test]
 fn construction_is_strictly_lazy() {
+    let idx: InvertedBitIndex = InvertedBitIndex::with_width(64);
     let acc: WgpuSdrAccelerator = WgpuSdrAccelerator::new();
     assert_eq!(acc.status(), GpuStatus::Uninitialized);
     assert_eq!(acc.device_info(), None);
-    assert!(!acc.is_resident(0));
+    assert!(!acc.is_resident(&idx));
     assert_eq!(acc.status(), GpuStatus::Uninitialized);
     let stats: WgpuAcceleratorStats = acc.stats();
     assert_eq!(stats.get_dispatches(), 0);
@@ -95,7 +96,7 @@ fn construction_is_strictly_lazy() {
     let dis: WgpuSdrAccelerator = WgpuSdrAccelerator::disabled();
     assert_eq!(dis.status(), GpuStatus::Disabled);
     assert_eq!(dis.device_info(), None);
-    assert!(!dis.is_resident(0));
+    assert!(!dis.is_resident(&idx));
     assert!(!dis.warm_up());
     assert!(!dis.is_available());
     assert_eq!(dis.status(), GpuStatus::Disabled);

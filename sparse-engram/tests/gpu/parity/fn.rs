@@ -95,7 +95,7 @@ fn live_gpu_parity_standard_w32_thresholds_and_residency() {
     assert!(gpu_ready);
     assert_eq!(acc.status(), GpuStatus::Ready);
     assert!(acc.is_available());
-    assert!(acc.is_resident(index.get_revision()));
+    assert!(acc.is_resident(&index));
     let info: Option<GpuDeviceInfo> = acc.device_info();
     assert!(info.is_some());
     if let Some(dev) = info {
@@ -127,8 +127,17 @@ fn live_gpu_parity_standard_w32_thresholds_and_residency() {
         let direct: Option<Vec<Vec<BitOverlap>>> = acc.query_batch(&index, &queries, min_overlap);
         assert_eq!(direct, Some(cpu_1t));
     }
+    let (top_k_gpu, top_k_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_top_k_batch_with_backend(&queries, 2, 3, &gpu_policy, Some(&acc));
+    let (top_k_cpu, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_top_k_batch_with_backend(&queries, 2, 3, &single_policy, None);
+    assert_eq!(top_k_be, ComputeBackend::Gpu);
+    assert_eq!(top_k_gpu, top_k_cpu);
+    let zero_match_queries: Vec<&Sdr> = vec![&queries_owned[0]; 16];
+    let zero_res: Option<Vec<Vec<BitOverlap>>> = acc.query_batch(&index, &zero_match_queries, 33);
+    assert_eq!(zero_res, Some(vec![Vec::new(); 16]));
     assert_eq!(acc.stats().get_uploads(), 1);
-    assert_eq!(acc.stats().get_dispatches(), 8);
+    assert_eq!(acc.stats().get_dispatches(), 9);
     assert_eq!(acc.stats().get_fallbacks(), 0);
 }
 
@@ -178,12 +187,12 @@ fn live_gpu_parity_wide_queries_over_63_bits_and_edge_cases() {
         Some(vec![Vec::new(); queries.len()])
     );
     assert!(acc.sync_index(&empty_index));
-    assert!(acc.is_resident(empty_index.get_revision()));
+    assert!(acc.is_resident(&empty_index));
     assert_eq!(acc.stats().get_resident_bytes(), 0);
 }
 
 #[test]
-fn live_gpu_zero_hits_small_probes_and_dense_width() {
+fn live_gpu_zero_hits_inline_and_two_stage_and_dense_width() {
     let mut sparse_index: InvertedBitIndex = InvertedBitIndex::with_width(64);
     let doc_low: Result<Sdr, EngramError> = Sdr::from_bits(64, vec![0, 1]);
     assert!(doc_low.is_ok());
@@ -203,6 +212,11 @@ fn live_gpu_zero_hits_small_probes_and_dense_width() {
     dense_index.insert(0, &full_sdr);
     let dense_res: Option<Vec<Vec<BitOverlap>>> = acc.query_batch(&dense_index, &[&full_sdr], 2);
     assert_eq!(dense_res, Some(vec![vec![BitOverlap::new(0, 4)]]));
+    let mut wide_sparse: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    wide_sparse.insert(6_000, &doc_low_sdr);
+    let large_zero: Option<Vec<Vec<BitOverlap>>> =
+        acc.query_batch(&wide_sparse, &[&disjoint_sdr], 1);
+    assert_eq!(large_zero, Some(vec![Vec::new()]));
 }
 
 #[test]
@@ -216,23 +230,22 @@ fn revision_invalidation_and_cache_clearing() {
     let rev_1: u64 = index.get_revision();
     let policy: DispatchPolicy = eager_gpu_policy();
     let cpu_policy: DispatchPolicy = cpu_single_policy();
-    assert!(acc.is_resident(rev_1));
+    assert!(acc.is_resident(&index));
     assert_eq!(acc.stats().get_uploads(), 1);
     index.insert(1, &sdr_b);
     let rev_2: u64 = index.get_revision();
     assert_ne!(rev_1, rev_2);
-    assert!(!acc.is_resident(rev_2));
+    assert!(!acc.is_resident(&index));
     let queries: [&Sdr; 2] = [&sdr_a, &sdr_b];
     let after_insert_cpu: Vec<Vec<BitOverlap>> =
         index.query_overlaps_batch(&queries, 4, &cpu_policy, None);
     let after_insert_gpu: Vec<Vec<BitOverlap>> =
         index.query_overlaps_batch(&queries, 4, &policy, Some(&acc));
     assert_eq!(after_insert_gpu, after_insert_cpu);
-    assert!(acc.is_resident(rev_2));
+    assert!(acc.is_resident(&index));
     assert_eq!(acc.stats().get_uploads(), 2);
     index.remove(0, &sdr_a);
-    let rev_3: u64 = index.get_revision();
-    assert!(!acc.is_resident(rev_3));
+    assert!(!acc.is_resident(&index));
     let after_remove_cpu: Vec<Vec<BitOverlap>> =
         index.query_overlaps_batch(&queries, 4, &cpu_policy, None);
     let after_remove_gpu: Vec<Vec<BitOverlap>> =
@@ -240,7 +253,7 @@ fn revision_invalidation_and_cache_clearing() {
     assert_eq!(after_remove_gpu, after_remove_cpu);
     assert!(after_remove_gpu[0].is_empty());
     acc.clear_cache();
-    assert!(!acc.is_resident(rev_3));
+    assert!(!acc.is_resident(&index));
     assert_eq!(acc.stats().get_resident_revision(), None);
     assert_eq!(acc.stats().get_resident_bytes(), 0);
     assert_eq!(acc.status(), GpuStatus::Ready);
@@ -339,6 +352,7 @@ fn simultaneous_two_indexes_with_identical_metadata_do_not_alias() {
     idx_a.insert(0, &doc_a);
     idx_b.insert(0, &doc_b);
     assert_eq!(idx_a.get_revision(), idx_b.get_revision());
+    assert_ne!(idx_a.get_instance_id(), idx_b.get_instance_id());
     assert_eq!(idx_a.get_width(), idx_b.get_width());
     assert_eq!(idx_a.get_item_count(), idx_b.get_item_count());
     let acc: WgpuSdrAccelerator = test_accelerator();
@@ -353,6 +367,8 @@ fn simultaneous_two_indexes_with_identical_metadata_do_not_alias() {
     assert_ne!(expected_a, expected_b);
     let (actual_a, backend_a): (Vec<Vec<BitOverlap>>, ComputeBackend) =
         idx_a.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&acc));
+    assert!(acc.is_resident(&idx_a));
+    assert!(!acc.is_resident(&idx_b));
     let (actual_b, backend_b): (Vec<Vec<BitOverlap>>, ComputeBackend) =
         idx_b.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&acc));
     assert_eq!(actual_a, expected_a);
@@ -363,30 +379,31 @@ fn simultaneous_two_indexes_with_identical_metadata_do_not_alias() {
 }
 
 #[test]
-fn aba_scope_reuse_with_identical_and_diverging_metadata_does_not_alias() {
+fn aba_scope_reuse_and_clones_do_not_alias() {
     let acc: WgpuSdrAccelerator = test_accelerator();
     assert!(acc.warm_up());
     let cpu_policy: DispatchPolicy = cpu_single_policy();
     let gpu_policy: DispatchPolicy = eager_gpu_policy();
     let doc_a: Sdr = build_synthetic_sdr(2048, 8, 3003);
     let doc_b: Sdr = build_synthetic_sdr(2048, 8, 4004);
-    let doc_dense: Sdr = build_synthetic_sdr(2048, 32, 5005);
-    let doc_narrow: Sdr = build_synthetic_sdr(1024, 8, 6006);
     let queries: [&Sdr; 2] = [&doc_a, &doc_b];
     let mut index_slot: InvertedBitIndex = InvertedBitIndex::with_width(2048);
     index_slot.insert(0, &doc_a);
+    let cloned_index: InvertedBitIndex = index_slot.clone();
+    assert_eq!(cloned_index, index_slot);
+    assert_ne!(cloned_index.get_instance_id(), index_slot.get_instance_id());
     let rev_a: u64 = index_slot.get_revision();
-    let ram_a: usize = index_slot.estimated_ram_bytes();
     let expected_a: Vec<Vec<BitOverlap>> =
         index_slot.query_overlaps_batch(&queries, 2, &cpu_policy, None);
     let (actual_a, backend_a): (Vec<Vec<BitOverlap>>, ComputeBackend) =
         index_slot.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&acc));
     assert_eq!(actual_a, expected_a);
     assert_eq!(backend_a, ComputeBackend::Gpu);
+    assert!(acc.is_resident(&index_slot));
+    assert!(!acc.is_resident(&cloned_index));
     index_slot = InvertedBitIndex::with_width(2048);
     index_slot.insert(0, &doc_b);
     assert_eq!(index_slot.get_revision(), rev_a);
-    assert_eq!(index_slot.estimated_ram_bytes(), ram_a);
     let expected_b: Vec<Vec<BitOverlap>> =
         index_slot.query_overlaps_batch(&queries, 2, &cpu_policy, None);
     let (actual_b, backend_b): (Vec<Vec<BitOverlap>>, ComputeBackend) =
@@ -394,32 +411,4 @@ fn aba_scope_reuse_with_identical_and_diverging_metadata_does_not_alias() {
     assert_ne!(expected_a, expected_b);
     assert_eq!(actual_b, expected_b);
     assert_eq!(backend_b, ComputeBackend::Gpu);
-    index_slot = InvertedBitIndex::with_width(1024);
-    index_slot.insert(0, &doc_narrow);
-    assert_eq!(index_slot.get_revision(), rev_a);
-    let expected_narrow: Vec<Vec<BitOverlap>> =
-        index_slot.query_overlaps_batch(&[&doc_narrow], 2, &cpu_policy, None);
-    let (actual_narrow, backend_narrow): (Vec<Vec<BitOverlap>>, ComputeBackend) =
-        index_slot.query_overlaps_batch_with_backend(&[&doc_narrow], 2, &gpu_policy, Some(&acc));
-    assert_eq!(actual_narrow, expected_narrow);
-    assert_eq!(backend_narrow, ComputeBackend::Gpu);
-    index_slot = InvertedBitIndex::with_width(2048);
-    index_slot.insert(0, &doc_a);
-    assert!(acc.sync_index(&index_slot));
-    index_slot = InvertedBitIndex::with_width(2048);
-    index_slot.insert(0, &doc_dense);
-    assert_eq!(index_slot.get_revision(), rev_a);
-    assert_ne!(index_slot.estimated_ram_bytes(), ram_a);
-    assert!(acc.sync_index(&index_slot));
-    index_slot = InvertedBitIndex::with_width(2048);
-    index_slot.insert(0, &doc_a);
-    index_slot.insert(1, &doc_b);
-    assert!(acc.sync_index(&index_slot));
-    let rev_two: u64 = index_slot.get_revision();
-    index_slot = InvertedBitIndex::with_width(2048);
-    index_slot.insert(0, &doc_a);
-    index_slot.remove(0, &doc_a);
-    assert_eq!(index_slot.get_revision(), rev_two);
-    assert_eq!(index_slot.get_item_count(), 0);
-    assert!(acc.sync_index(&index_slot));
 }

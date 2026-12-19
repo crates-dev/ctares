@@ -172,8 +172,8 @@ impl EngramBrain {
             apical_sdr: None,
             lexicon_index,
             lexicon_sdrs,
-            text_token_index: BTreeMap::new(),
-            text_episode_lex: BTreeMap::new(),
+            text_token_index: HashMap::new(),
+            text_episode_lex: HashMap::new(),
             prev_prev_cue: None,
         };
         brain.sync_relation_roles();
@@ -884,6 +884,52 @@ impl EngramBrain {
         self.recall_text_with_matches(trimmed, &cue, top_k).0
     }
 
+    /// Encodes a batch of text queries with reused encoder scratch and runs batched episodic + token-index recall.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Ordered slice of text queries.
+    /// - `usize` - Maximum number of recall hits to return per query.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Vec<QueryAnswer>>` - Ranked recall answers per query in input order.
+    #[must_use]
+    pub fn recall_text_batch(&self, queries: &[&str], top_k: usize) -> Vec<Vec<QueryAnswer>> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        if top_k == 0 {
+            return vec![Vec::new(); queries.len()];
+        }
+        let encoder: &SdrEncoder = self.get_encoder();
+        let mut acc: TextFeatureAcc = encoder.new_text_acc();
+        let trimmed: Vec<&str> = queries.iter().map(|q: &&str| q.trim()).collect();
+        let cues: Vec<Sdr> = trimmed
+            .iter()
+            .map(|text: &&str| encoder.encode_text_with_acc(text, &mut acc))
+            .collect();
+        let cue_refs: Vec<&Sdr> = cues.iter().collect();
+        let min_bps: u16 = self.get_config().get_hippocampus().get_min_recall_bps();
+        let sdr_batches: Vec<Vec<EpisodeMatch>> = self.get_hippocampus().recall_batch(
+            &cue_refs,
+            None,
+            top_k,
+            min_bps,
+            &DispatchPolicy::new(),
+            default_accelerator(),
+        );
+        let mut token_hashes: Vec<u64> = Vec::new();
+        let mut out: Vec<Vec<QueryAnswer>> = Vec::with_capacity(queries.len());
+        for (text, sdr_hits) in trimmed.into_iter().zip(sdr_batches) {
+            out.push(
+                self.fuse_text_recall(text, sdr_hits, top_k, &mut token_hashes)
+                    .0,
+            );
+        }
+        out
+    }
+
     /// Classifies a feature SDR by combining consolidated neocortical assemblies and hippocampal k-NN.
     ///
     /// # Arguments
@@ -900,7 +946,7 @@ impl EngramBrain {
         if top_k == 0 || cue.is_empty() || cue.get_width() != width {
             return Vec::new();
         }
-        let mut merged: BTreeMap<&str, (u16, bool)> = BTreeMap::new();
+        let mut merged: HashMap<&str, (u16, bool)> = HashMap::new();
         let neo_limit: usize = top_k.saturating_mul(2).saturating_add(8);
         let neo_hits: Vec<ConceptMatch> = self.get_neocortex().classify(cue, neo_limit);
         let lex_entries: &[LexiconEntry] = self.get_lexicon().get_entries().as_slice();
@@ -918,7 +964,7 @@ impl EngramBrain {
             CLASSIFY_RECALL_LIMIT,
             CLASSIFY_MIN_RECALL_BPS,
         );
-        let mut votes: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
+        let mut votes: HashMap<u32, Vec<u16>> = HashMap::new();
         for (key_id, score_bps) in ep_hits {
             votes.entry(key_id).or_default().push(score_bps);
         }
@@ -975,6 +1021,38 @@ impl EngramBrain {
     pub fn classify_text(&self, text: &str, top_k: usize) -> Vec<ClassificationResult> {
         let cue: Sdr = self.get_encoder().encode_text(text.trim());
         self.classify_sdr(&cue, top_k)
+    }
+
+    /// Encodes a batch of texts using shared encoder scratch and returns ranked classes for each text.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Ordered slice of input texts to classify.
+    /// - `usize` - Maximum number of ranked classes to return per text.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Vec<ClassificationResult>>` - Ranked class predictions per input text in order.
+    #[must_use]
+    pub fn classify_text_batch(
+        &self,
+        texts: &[&str],
+        top_k: usize,
+    ) -> Vec<Vec<ClassificationResult>> {
+        if texts.is_empty() {
+            return Vec::new();
+        }
+        if top_k == 0 {
+            return vec![Vec::new(); texts.len()];
+        }
+        let encoder: &SdrEncoder = self.get_encoder();
+        let mut acc: TextFeatureAcc = encoder.new_text_acc();
+        let mut out: Vec<Vec<ClassificationResult>> = Vec::with_capacity(texts.len());
+        for text in texts {
+            let cue: Sdr = encoder.encode_text_with_acc(text.trim(), &mut acc);
+            out.push(self.classify_sdr(&cue, top_k));
+        }
+        out
     }
 
     /// Queries direct and multi-hop neocortical semantic facts matching an optional triple mask.
@@ -1260,6 +1338,24 @@ impl EngramBrain {
         self.ask_with_recall(query, top_k).0
     }
 
+    /// Answers a batch of natural-language or structured queries in input order.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Ordered slice of query strings.
+    /// - `usize` - Maximum number of ranked answers to return per query.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Vec<QueryAnswer>>` - Ranked deduplicated answers per query.
+    #[must_use]
+    pub fn ask_batch(&self, queries: &[&str], top_k: usize) -> Vec<Vec<QueryAnswer>> {
+        queries
+            .iter()
+            .map(|query: &&str| self.ask(query, top_k))
+            .collect()
+    }
+
     /// Evaluates `query` under [`GroundedQuery::strict`], abstaining when closed-world evidence is insufficient.
     ///
     /// # Arguments
@@ -1526,8 +1622,8 @@ impl EngramBrain {
             apical_sdr: None,
             lexicon_index: InvertedBitIndex::with_width(width),
             lexicon_sdrs: Vec::new(),
-            text_token_index: BTreeMap::new(),
-            text_episode_lex: BTreeMap::new(),
+            text_token_index: HashMap::new(),
+            text_episode_lex: HashMap::new(),
             prev_prev_cue: None,
         }
     }
@@ -1746,7 +1842,7 @@ impl EngramBrain {
         if hashes.is_empty() || total_docs == 0 {
             return Vec::new();
         }
-        let index: &BTreeMap<u64, Vec<u32>> = self.get_text_token_index();
+        let index: &HashMap<u64, Vec<u32>> = self.get_text_token_index();
         let mut lists: Vec<&[u32]> = Vec::with_capacity(hashes.len());
         let mut total_query_idf: u64 = 0;
         for &hash in hashes {
@@ -1763,12 +1859,12 @@ impl EngramBrain {
         if lists.is_empty() {
             return Vec::new();
         }
-        let text_lex: &BTreeMap<u32, u32> = self.get_text_episode_lex();
+        let text_lex: &HashMap<u32, u32> = self.get_text_episode_lex();
         if require_all {
             lists.sort_unstable_by_key(|list: &&[u32]| list.len());
             let mut candidates: Vec<u32> = lists[0].to_vec();
             for other in &lists[1..] {
-                candidates.retain(|id: &u32| other.binary_search(id).is_ok());
+                candidates = Self::intersect_sorted_u32(&candidates, other);
                 if candidates.is_empty() {
                     return Vec::new();
                 }
@@ -1799,7 +1895,7 @@ impl EngramBrain {
             let mut acc: Vec<u32> = vec![0; span as usize];
             Self::score_dense_text_hits(&lists, min_id, &mut acc, total_docs, total_query_idf)
         } else {
-            let mut acc: BTreeMap<u32, u64> = BTreeMap::new();
+            let mut acc: HashMap<u32, u64> = HashMap::new();
             for list in &lists {
                 let weight: u64 = Self::idf_weight(total_docs, list.len() as u64);
                 for &ep_id in *list {
@@ -1825,6 +1921,42 @@ impl EngramBrain {
             .into_iter()
             .map(|(ep_id, score): (u32, u16)| (ep_id, text_lex[&ep_id], score))
             .collect()
+    }
+
+    /// Intersects two strictly ascending `u32` posting slices using advancing exponential galloping.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32]` - Shorter sorted candidate list.
+    /// - `&[u32]` - Longer sorted posting list to gallop across.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<u32>` - Sorted intersection preserving ascending order.
+    fn intersect_sorted_u32(candidates: &[u32], other: &[u32]) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::with_capacity(candidates.len());
+        let mut pos: usize = 0;
+        let other_len: usize = other.len();
+        for &target in candidates {
+            if pos >= other_len {
+                break;
+            }
+            if other[pos] < target {
+                let mut step: usize = 1;
+                let mut lo: usize = pos;
+                while lo + step < other_len && other[lo + step] < target {
+                    lo += step;
+                    step <<= 1;
+                }
+                let hi: usize = (lo + step).min(other_len);
+                pos = lo + other[lo..hi].partition_point(|&val: &u32| val < target);
+            }
+            if pos < other_len && other[pos] == target {
+                out.push(target);
+                pos += 1;
+            }
+        }
+        out
     }
 
     /// Accumulates union IDF scores into a zero-initialized dense slice indexed by `ep_id - min_id`.
@@ -1911,7 +2043,7 @@ impl EngramBrain {
     ) {
         let text: &str = self.get_lexicon().resolve(text_id).unwrap_or(EMPTY_NS);
         SdrEncoder::extract_index_token_hashes_into(text, hashes);
-        let index: &mut BTreeMap<u64, Vec<u32>> = self.get_mut_text_token_index();
+        let index: &mut HashMap<u64, Vec<u32>> = self.get_mut_text_token_index();
         for &hash in hashes.iter() {
             index.entry(hash).or_default().push(episode_id);
         }
@@ -1928,7 +2060,7 @@ impl EngramBrain {
         let mut hashes: Vec<u64> = Vec::new();
         let text: &str = self.get_lexicon().resolve(text_id).unwrap_or(EMPTY_NS);
         SdrEncoder::extract_index_token_hashes_into(text, &mut hashes);
-        let index: &mut BTreeMap<u64, Vec<u32>> = self.get_mut_text_token_index();
+        let index: &mut HashMap<u64, Vec<u32>> = self.get_mut_text_token_index();
         for hash in hashes {
             let mut remove_key: bool = false;
             index.entry(hash).and_modify(|list: &mut Vec<u32>| {
@@ -2138,11 +2270,33 @@ impl EngramBrain {
         let min_bps: u16 = self.get_config().get_hippocampus().get_min_recall_bps();
         let sdr_hits: Vec<EpisodeMatch> = self.get_hippocampus().recall(cue, None, top_k, min_bps);
         let mut token_hashes: Vec<u64> = Vec::new();
-        SdrEncoder::extract_index_token_hashes_into(trimmed, &mut token_hashes);
+        self.fuse_text_recall(trimmed, sdr_hits, top_k, &mut token_hashes)
+    }
+
+    /// Merges hippocampal SDR recall hits with lexical token-index IDF hits using reusable `token_hashes`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Trimmed query text.
+    /// - `Vec<EpisodeMatch>` - Pre-computed hippocampal SDR hits for this query.
+    /// - `usize` - Maximum number of fused recall hits to return (`>= 1`).
+    /// - `&mut Vec<u64>` - Reusable token-hash scratch buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<QueryAnswer>, Vec<EpisodeMatch>)` - Formatted answers paired with raw merged [`EpisodeMatch`] hits.
+    fn fuse_text_recall(
+        &self,
+        trimmed: &str,
+        sdr_hits: Vec<EpisodeMatch>,
+        top_k: usize,
+        token_hashes: &mut Vec<u64>,
+    ) -> (Vec<QueryAnswer>, Vec<EpisodeMatch>) {
+        SdrEncoder::extract_index_token_hashes_into(trimmed, token_hashes);
         let token_limit: usize = top_k.max(RECALL_TOKEN_MIN_LIMIT);
         let token_hits: Vec<(u32, u32, u16)> =
-            self.find_text_episodes_by_hashes(&token_hashes, false, token_limit);
-        let mut merged: BTreeMap<u32, (u16, u16, u16)> = BTreeMap::new();
+            self.find_text_episodes_by_hashes(token_hashes, false, token_limit);
+        let mut merged: HashMap<u32, (u16, u16, u16)> = HashMap::new();
         for hit in sdr_hits {
             let _: Option<(u16, u16, u16)> = merged.insert(
                 hit.get_episode_id(),

@@ -9,16 +9,16 @@ pub trait SdrAccelerator: Send + Sync {
     /// - `bool` - Whether GPU dispatch is currently available.
     fn is_available(&self) -> bool;
 
-    /// Returns `true` when the accelerator holds a synchronized copy of `index` at `revision`.
+    /// Returns `true` when the accelerator holds a synchronized copy of the exact `index` instance at its current revision.
     ///
     /// # Arguments
     ///
-    /// - `u64` - Current [`InvertedBitIndex::get_revision`] mutation counter.
+    /// - `&InvertedBitIndex` - Target inverted index whose `(instance_id, revision)` residency is queried.
     ///
     /// # Returns
     ///
-    /// - `bool` - Whether the index corpus is already resident on the accelerator.
-    fn is_resident(&self, revision: u64) -> bool;
+    /// - `bool` - Whether `index` is already resident on the accelerator.
+    fn is_resident(&self, index: &InvertedBitIndex) -> bool;
 
     /// Computes exact per-query overlap hits meeting `min_overlap`, or returns `None` to trigger CPU fallback.
     ///

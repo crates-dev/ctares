@@ -1,8 +1,44 @@
+/// Four-byte ASCII magic prefix identifying serialized [`TextSparseRouter`](crate::TextSparseRouter) snapshots.
+pub const ROUTER_SNAPSHOT_MAGIC: [u8; 4] = *b"SERT";
+
+/// Four-byte ASCII magic prefix identifying serialized [`GroundedMemory`](crate::GroundedMemory) envelopes.
+pub const MEMORY_SNAPSHOT_MAGIC: [u8; 4] = *b"GMEN";
+
+/// Four-byte ASCII magic prefix identifying serialized [`AliasRouter`](crate::AliasRouter) snapshots.
+pub const ALIAS_SNAPSHOT_MAGIC: [u8; 4] = *b"SEAL";
+
+/// Current canonical binary snapshot format version for facade persistence envelopes.
+pub const FACADE_SNAPSHOT_VERSION: u16 = 1;
+
 /// Full-scale basis-point denominator (`100.00%`) as `u64`.
 pub(crate) const FACADE_BPS_FULL_U64: u64 = 10_000;
 
 /// Minimum non-zero active-bit overlap floor for sparse queries.
 pub(crate) const FACADE_MIN_OVERLAP_FLOOR: u16 = 1;
+
+/// Fixed byte length of facade snapshot headers (`magic + version + flags + len + crc32`).
+pub(crate) const FACADE_HEADER_LEN: usize = 16;
+
+/// Byte offset of the 4-byte little-endian IEEE CRC32 checksum inside facade headers.
+pub(crate) const FACADE_CRC_OFFSET: usize = 12;
+
+/// Reserved header flags value for canonical facade snapshots.
+pub(crate) const FACADE_SNAPSHOT_FLAGS: u16 = 0;
+
+/// Maximum permitted string byte length decoded from a facade snapshot field (`1 MiB`).
+pub(crate) const FACADE_MAX_STRING_LEN: usize = 1024 * 1024;
+
+/// Maximum permitted entry count decoded from a facade snapshot collection.
+pub(crate) const FACADE_MAX_ENTRY_COUNT: usize = 1_048_576;
+
+/// Corruption diagnostic emitted when a router snapshot contains an empty document ID.
+pub(crate) const FACADE_ERR_EMPTY_ROUTER_ID: &str = "router snapshot contains empty document id";
+
+/// Corruption diagnostic emitted when a router snapshot contains a duplicate document ID.
+pub(crate) const FACADE_ERR_DUP_ROUTER_ID: &str = "router snapshot contains duplicate document id";
+
+/// Corruption diagnostic emitted when an alias snapshot contains an empty trigger or expansion.
+pub(crate) const FACADE_ERR_EMPTY_ALIAS: &str = "alias snapshot contains empty rule field";
 
 /// Default canonical relation name assigned to auto-extracted key-value or copula statements.
 pub(crate) const FACADE_DEFAULT_TRIPLE_RELATION: &str = "is";

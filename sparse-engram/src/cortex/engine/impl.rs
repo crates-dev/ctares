@@ -648,6 +648,300 @@ impl Cortex {
         Ok(output)
     }
 
+    /// Advances the cortex sequentially across a slice of column-input SDRs, returning each step's report.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Sdr]` - Ordered sequence of active input column SDRs.
+    /// - `Option<&Sdr>` - Optional shared top-down apical feedback SDR.
+    /// - `NeuromodulatorState` - Neuromodulatory tone applied across all steps.
+    /// - `bool` - When `true`, enables online dendritic plasticity for every step.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<CortexStepOutput>, EngramError>` - Per-step outputs or first width mismatch error.
+    pub fn step_batch(
+        &mut self,
+        inputs: &[&Sdr],
+        apical: Option<&Sdr>,
+        modulator: NeuromodulatorState,
+        learn: bool,
+    ) -> Result<Vec<CortexStepOutput>, EngramError> {
+        let mut outputs: Vec<CortexStepOutput> = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            outputs.push(self.step(input, apical, modulator, learn)?);
+        }
+        Ok(outputs)
+    }
+
+    /// Evaluates read-only batched cortical forward depolarization across `active_cells_batch` using [`DispatchPolicy::select_cortex_backend`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u16]]` - Batch of active presynaptic cell slices to project forward through distal synapses.
+    /// - `Option<&Sdr>` - Optional shared top-down apical context SDR.
+    /// - `&DispatchPolicy` - Threshold policy governing single- vs multi-threaded CPU batch evaluation.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<Sdr>, ComputeBackend)` - Predicted column SDR for each batch entry paired with the executed CPU backend.
+    #[must_use]
+    pub fn predict_batch(
+        &self,
+        active_cells_batch: &[&[u16]],
+        apical: Option<&Sdr>,
+        policy: &DispatchPolicy,
+    ) -> (Vec<Sdr>, ComputeBackend) {
+        let width: u16 = self.get_sdr_config().get_width();
+        if active_cells_batch.is_empty() || self.get_distal_index().is_empty() {
+            return (
+                vec![Sdr::empty(width); active_cells_batch.len()],
+                ComputeBackend::CpuSingle,
+            );
+        }
+        let (apical_counts, max_apical_bonus): (Vec<u16>, u16) =
+            self.compute_apical_bonus_table(apical);
+        let selected: ComputeBackend = policy.select_cortex_backend(
+            self.get_seg_id_to_slot().len(),
+            active_cells_batch.len(),
+            false,
+            false,
+        );
+        if selected == ComputeBackend::CpuMulti {
+            self.predict_batch_multi(active_cells_batch, &apical_counts, max_apical_bonus, policy)
+        } else {
+            (
+                self.predict_batch_single(active_cells_batch, &apical_counts, max_apical_bonus),
+                ComputeBackend::CpuSingle,
+            )
+        }
+    }
+
+    /// Computes a read-only per-cell maximum connected apical overlap table and global maximum bonus.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<&Sdr>` - Optional apical context SDR.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<u16>, u16)` - Per-cell connected apical overlap table (empty when unused) and `max_apical_bonus`.
+    fn compute_apical_bonus_table(&self, apical: Option<&Sdr>) -> (Vec<u16>, u16) {
+        let apical_index: &SlotIndex = self.get_apical_index();
+        let Some(apical_sdr) = apical else {
+            return (Vec::new(), 0);
+        };
+        if apical_index.is_empty() || apical_sdr.get_width() != self.get_sdr_config().get_width() {
+            return (Vec::new(), 0);
+        }
+        let segments: &[DendriticSegment] = self.get_segments().as_slice();
+        let mut conn_counts: Vec<u16> = vec![0; segments.len()];
+        let mut conn_touched: Vec<u32> = Vec::new();
+        for &bit in apical_sdr.get_bits() {
+            for &entry in apical_index.get(bit) {
+                if (entry & SLOT_CONN_MASK) != 0 {
+                    let slot: u32 = entry >> SLOT_INDEX_SHIFT;
+                    let idx: usize = slot as usize;
+                    if conn_counts[idx] == 0 {
+                        conn_touched.push(slot);
+                    }
+                    conn_counts[idx] = conn_counts[idx].saturating_add(1);
+                }
+            }
+        }
+        if conn_touched.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let mut apical_counts: Vec<u16> = vec![0; usize::from(self.get_total_cells())];
+        let mut max_apical_ov: u16 = 0;
+        for slot in conn_touched {
+            let idx: usize = slot as usize;
+            let connected: u16 = conn_counts[idx];
+            let cell_idx: usize = usize::from(segments[idx].get_cell());
+            if connected > apical_counts[cell_idx] {
+                apical_counts[cell_idx] = connected;
+            }
+            max_apical_ov = max_apical_ov.max(connected);
+        }
+        let apical_cap: u16 = self.get_config().get_apical_bonus_cap();
+        let max_bonus: u16 = (max_apical_ov / APICAL_DIVISOR).min(apical_cap);
+        (apical_counts, max_bonus)
+    }
+
+    /// Evaluates batched cortical forward depolarization on a single thread reusing one scratch buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u16]]` - Batch of active presynaptic cell slices.
+    /// - `&[u16]` - Precomputed per-cell apical overlap table.
+    /// - `u16` - Precomputed maximum apical bonus.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Sdr>` - Predicted column SDR per batch entry.
+    fn predict_batch_single(
+        &self,
+        active_cells_batch: &[&[u16]],
+        apical_counts: &[u16],
+        max_apical_bonus: u16,
+    ) -> Vec<Sdr> {
+        let mut conn_counts: Vec<u16> = vec![0; self.get_segments().len()];
+        let mut conn_touched: Vec<u32> = Vec::new();
+        let mut out: Vec<Sdr> = Vec::with_capacity(active_cells_batch.len());
+        for &active_cells in active_cells_batch {
+            out.push(self.predict_columns_for_cells(
+                active_cells,
+                apical_counts,
+                max_apical_bonus,
+                &mut conn_counts,
+                &mut conn_touched,
+            ));
+        }
+        out
+    }
+
+    /// Evaluates batched cortical forward depolarization across scoped worker threads on native targets.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u16]]` - Batch of active presynaptic cell slices.
+    /// - `&[u16]` - Precomputed per-cell apical overlap table.
+    /// - `u16` - Precomputed maximum apical bonus.
+    /// - `&DispatchPolicy` - Policy supplying worker thread limits.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<Sdr>, ComputeBackend)` - Predicted column SDRs paired with the executed CPU backend.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn predict_batch_multi(
+        &self,
+        active_cells_batch: &[&[u16]],
+        apical_counts: &[u16],
+        max_apical_bonus: u16,
+        policy: &DispatchPolicy,
+    ) -> (Vec<Sdr>, ComputeBackend) {
+        let workers: usize = policy.resolve_cpu_workers(active_cells_batch.len());
+        let width: u16 = self.get_sdr_config().get_width();
+        let chunk_len: usize = active_cells_batch.len().div_ceil(workers);
+        let mut out: Vec<Sdr> = vec![Sdr::empty(width); active_cells_batch.len()];
+        let seg_len: usize = self.get_segments().len();
+        thread::scope(|scope: &Scope<'_, '_>| {
+            for (out_chunk, in_chunk) in out
+                .chunks_mut(chunk_len)
+                .zip(active_cells_batch.chunks(chunk_len))
+            {
+                let _: ScopedJoinHandle<'_, ()> = scope.spawn(move || {
+                    let mut conn_counts: Vec<u16> = vec![0; seg_len];
+                    let mut conn_touched: Vec<u32> = Vec::new();
+                    for (slot, &active_cells) in out_chunk.iter_mut().zip(in_chunk.iter()) {
+                        *slot = self.predict_columns_for_cells(
+                            active_cells,
+                            apical_counts,
+                            max_apical_bonus,
+                            &mut conn_counts,
+                            &mut conn_touched,
+                        );
+                    }
+                });
+            }
+        });
+        (out, ComputeBackend::CpuMulti)
+    }
+
+    /// Evaluates batched cortical forward depolarization single-threaded on `wasm32`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u16]]` - Batch of active presynaptic cell slices.
+    /// - `&[u16]` - Precomputed per-cell apical overlap table.
+    /// - `u16` - Precomputed maximum apical bonus.
+    /// - `&DispatchPolicy` - Unused thread policy on `wasm32`.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<Sdr>, ComputeBackend)` - Predicted column SDRs paired with [`ComputeBackend::CpuSingle`].
+    #[cfg(target_arch = "wasm32")]
+    fn predict_batch_multi(
+        &self,
+        active_cells_batch: &[&[u16]],
+        apical_counts: &[u16],
+        max_apical_bonus: u16,
+        _policy: &DispatchPolicy,
+    ) -> (Vec<Sdr>, ComputeBackend) {
+        (
+            self.predict_batch_single(active_cells_batch, apical_counts, max_apical_bonus),
+            ComputeBackend::CpuSingle,
+        )
+    }
+
+    /// Projects one active presynaptic cell slice to its predicted column SDR using caller-owned scratch buffers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u16]` - Active presynaptic cell identifiers.
+    /// - `&[u16]` - Precomputed per-cell connected apical overlap table.
+    /// - `u16` - Precomputed maximum apical bonus.
+    /// - `&mut [u16]` - Zeroed connected-synapse counter slice aligned to `self.segments`.
+    /// - `&mut Vec<u32>` - Reusable list of touched segment slots restored to zero before returning.
+    ///
+    /// # Returns
+    ///
+    /// - `Sdr` - Sorted predicted column SDR.
+    fn predict_columns_for_cells(
+        &self,
+        active_cells: &[u16],
+        apical_counts: &[u16],
+        max_apical_bonus: u16,
+        conn_counts: &mut [u16],
+        conn_touched: &mut Vec<u32>,
+    ) -> Sdr {
+        let width: u16 = self.get_sdr_config().get_width();
+        let total_cells: u16 = self.get_total_cells();
+        let distal_index: &SlotIndex = self.get_distal_index();
+        for &cell in active_cells {
+            if cell >= total_cells {
+                continue;
+            }
+            for &entry in distal_index.get(cell) {
+                if (entry & SLOT_CONN_MASK) != 0 {
+                    let slot: u32 = entry >> SLOT_INDEX_SHIFT;
+                    let idx: usize = slot as usize;
+                    if conn_counts[idx] == 0 {
+                        conn_touched.push(slot);
+                    }
+                    conn_counts[idx] = conn_counts[idx].saturating_add(1);
+                }
+            }
+        }
+        let act_thr: u16 = self.get_config().get_activation_threshold();
+        let apical_cap: u16 = self.get_config().get_apical_bonus_cap();
+        let min_conn_needed: u16 = act_thr.saturating_sub(max_apical_bonus);
+        let cells_per_col: u16 = self.get_config().get_cells_per_column();
+        let col_shift: Option<u32> = Self::column_shift(cells_per_col);
+        let segments: &[DendriticSegment] = self.get_segments().as_slice();
+        let mut cols: Vec<u16> = Vec::new();
+        for slot in conn_touched.drain(..) {
+            let idx: usize = slot as usize;
+            let connected: u16 = conn_counts[idx];
+            conn_counts[idx] = 0;
+            if connected < min_conn_needed {
+                continue;
+            }
+            let cell: u16 = segments[idx].get_cell();
+            let apical_bonus: u16 = if max_apical_bonus > 0 {
+                (apical_counts[usize::from(cell)] / APICAL_DIVISOR).min(apical_cap)
+            } else {
+                0
+            };
+            if connected.saturating_add(apical_bonus) >= act_thr {
+                cols.push(Self::cell_to_column(cell, cells_per_col, col_shift));
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        Sdr::from_sorted_unchecked(width, cols)
+    }
+
     /// Advances the cortex using pre-validated SDR widths and returns compact telemetry without cloning output vectors.
     ///
     /// # Arguments

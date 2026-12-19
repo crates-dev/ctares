@@ -16,7 +16,7 @@ pub struct SparseSearchHit {
 /// Cross-platform inverted-bit SDR router mapping string identifiers to sparse overlap scores.
 #[derive(Clone, Data, Debug)]
 pub struct TextSparseRouter {
-    /// Stateless deterministic SDR encoder configured with compact block-code geometry.
+    /// Stateless deterministic SDR encoder configured with compact or custom block-code geometry.
     #[get(pub(crate), type(copy))]
     #[get_mut(skip)]
     #[set(skip)]
@@ -26,26 +26,26 @@ pub struct TextSparseRouter {
     #[get_mut(pub(crate))]
     #[set(skip)]
     pub(crate) index: InvertedBitIndex,
-    /// Forward mapping from external string identifier to compact numeric slot.
+    /// Forward O(1) mapping from external string identifier to compact numeric slot.
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     #[set(skip)]
-    pub(crate) id_to_slot: BTreeMap<String, u32>,
-    /// Reverse mapping from compact numeric slot back to external string identifier.
+    pub(crate) id_to_slot: HashMap<String, u32>,
+    /// Dense slot table storing `(external_id, cached_sdr)` for live entries or `None` when recycled.
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     #[set(skip)]
-    pub(crate) slot_to_id: BTreeMap<u32, String>,
-    /// Cached encoded SDR per live slot for exact removal and in-place updates.
+    pub(crate) slots: Vec<Option<(String, Sdr)>>,
+    /// Free-list of vacated slot indices recycled by subsequent insertions.
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     #[set(skip)]
-    pub(crate) slot_sdrs: BTreeMap<u32, Sdr>,
-    /// Monotonically increasing slot allocator counter.
-    #[get(pub(crate), type(copy))]
-    #[get_mut(skip)]
-    #[set(pub(crate))]
-    pub(crate) next_slot: u32,
+    pub(crate) free_slots: Vec<u32>,
+    /// Sorted metadata tags associated with live slot indices for filtered queries.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(skip)]
+    pub(crate) slot_tags: HashMap<u32, BTreeSet<String>>,
     /// Threshold policy governing single-thread CPU, multi-thread CPU, and GPU batch dispatch.
     pub(crate) dispatch_policy: DispatchPolicy,
 }
@@ -112,6 +112,11 @@ pub struct GroundedMemory {
     #[get_mut(pub(crate))]
     #[set(skip)]
     pub(crate) text_metadata: BTreeMap<String, (u64, String)>,
+    /// Mapping from caller-supplied logical key to its latest observed content string.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(skip)]
+    pub(crate) key_entries: BTreeMap<String, String>,
 }
 
 /// Domain-agnostic synonym and bilingual query router backed by [`TextSparseRouter`].
@@ -125,4 +130,12 @@ pub struct AliasRouter {
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     pub(crate) aliases: Vec<(String, String)>,
+    /// O(1) token index mapping single ASCII word triggers to rule indices in `aliases`.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) token_aliases: HashMap<String, Vec<usize>>,
+    /// Rule indices in `aliases` whose triggers span multiple words or non-ASCII text.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) phrase_aliases: Vec<usize>,
 }

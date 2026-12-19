@@ -90,7 +90,9 @@ jobs:
       - name: install vulkan software driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - name: run tests
-        run: cargo test --workspace --all-features -- --nocapture
+        run: |
+          cargo test --workspace --all-features -- --nocapture
+          cargo test -p sparse-engram --no-default-features -- --nocapture
 
   coverage:
     needs: setup
@@ -161,7 +163,9 @@ jobs:
           toolchain: stable
           components: clippy
       - name: run clippy
-        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-features --all-targets -- -D warnings
+          cargo clippy -p sparse-engram --no-default-features --all-targets -- -D warnings
 
   build:
     needs: setup
@@ -177,7 +181,9 @@ jobs:
         with:
           toolchain: stable
       - name: build release
-        run: cargo check --release --workspace --all-features
+        run: |
+          cargo check --release --workspace --all-features
+          cargo check --release -p sparse-engram --no-default-features
 
   publish:
     permissions:
