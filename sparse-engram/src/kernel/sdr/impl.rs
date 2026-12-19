@@ -1,0 +1,748 @@
+use super::*;
+
+/// Construction, set algebra, similarity, and invertible sparse block-code operations for [`Sdr`].
+impl Sdr {
+    /// Creates an empty SDR with the specified width and no active bits.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Total SDR width `N`.
+    #[inline(always)]
+    #[must_use]
+    pub fn empty(width: u16) -> Self {
+        Self {
+            width,
+            bits: Vec::new(),
+        }
+    }
+
+    /// Creates an SDR from a vector already guaranteed strictly ascending, unique, and in bounds.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Total SDR width `N`.
+    /// - `Vec<u16>` - Strictly ascending active bit indices in `0..width`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed SDR without re-validating ordering.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn from_sorted_unchecked(width: u16, bits: Vec<u16>) -> Self {
+        Self { width, bits }
+    }
+
+    /// Creates an SDR from a vector that is already strictly ascending, unique, and in bounds.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Total SDR width `N`.
+    /// - `Vec<u16>` - Candidate active bit indices.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, EngramError>` - Validated SDR or range/ordering error.
+    pub fn from_bits(width: u16, bits: Vec<u16>) -> Result<Self, EngramError> {
+        let mut previous: Option<u16> = None;
+        for &bit in &bits {
+            if bit >= width {
+                return Err(EngramError::BitOutOfRange { bit, width });
+            }
+            if let Some(prev) = previous
+                && bit <= prev
+            {
+                return Err(EngramError::UnsortedOrDuplicateBits);
+            }
+            previous = Some(bit);
+        }
+        Ok(Self { width, bits })
+    }
+
+    /// Creates an SDR from arbitrary bit indices by validating bounds, sorting, and deduplicating.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Total SDR width `N`.
+    /// - `Vec<u16>` - Unsorted candidate active bit indices.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, EngramError>` - Canonicalized SDR or out-of-range error.
+    pub fn from_unsorted(width: u16, mut bits: Vec<u16>) -> Result<Self, EngramError> {
+        for &bit in &bits {
+            if bit >= width {
+                return Err(EngramError::BitOutOfRange { bit, width });
+            }
+        }
+        bits.sort_unstable();
+        bits.dedup();
+        Ok(Self { width, bits })
+    }
+
+    /// Samples a deterministic full sparse block code with one active bit per block.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Total SDR width `N` (must be `1..=MAX_SDR_WIDTH` and divisible by `block_size`).
+    /// - `u16` - Block size `L` (must be non-zero).
+    /// - `&mut SeededRng` - Deterministic pseudorandom generator.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, EngramError>` - Sampled sparse block code or configuration error.
+    pub fn random_block_code(
+        width: u16,
+        block_size: u16,
+        rng: &mut SeededRng,
+    ) -> Result<Self, EngramError> {
+        if width == 0
+            || block_size == 0
+            || width > MAX_SDR_WIDTH
+            || !width.is_multiple_of(block_size)
+        {
+            return Err(EngramError::InvalidConfig(
+                ERR_INVALID_BLOCK_GEOMETRY.to_string(),
+            ));
+        }
+        let num_blocks: u16 = width / block_size;
+        let mut bits: Vec<u16> = Vec::with_capacity(usize::from(num_blocks));
+        for block_idx in 0..num_blocks {
+            let offset: u16 = rng.next_range(u64::from(block_size)) as u16;
+            bits.push(block_idx * block_size + offset);
+        }
+        Ok(Self { width, bits })
+    }
+
+    /// Returns the number of active bits in this SDR.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Active bit count.
+    #[inline(always)]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        let Self { bits, .. }: &Self = self;
+        bits.len()
+    }
+
+    /// Returns `true` when this SDR contains zero active bits.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether the active bit list is empty.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Checks whether a specific bit index is active in this SDR.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Zero-based bit index to test.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if `bit` is present.
+    #[inline(always)]
+    #[must_use]
+    pub fn contains(&self, bit: u16) -> bool {
+        self.get_bits().binary_search(&bit).is_ok()
+    }
+
+    /// Counts shared active bits using a linear two-pointer merge; returns `0` on width mismatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other SDR to compare against.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Number of shared active bits.
+    #[must_use]
+    pub fn overlap(&self, other: &Self) -> u32 {
+        if self.get_width() != other.get_width() {
+            return 0;
+        }
+        let left: &[u16] = self.get_bits().as_slice();
+        let right: &[u16] = other.get_bits().as_slice();
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        let mut count: u32 = 0;
+        while i < left.len() && j < right.len() {
+            let a: u16 = left[i];
+            let b: u16 = right[j];
+            count += u32::from(a == b);
+            i += usize::from(a <= b);
+            j += usize::from(a >= b);
+        }
+        count
+    }
+
+    /// Computes symmetric similarity `overlap * 10_000 / max(1, max(|self|, |other|))`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other SDR to compare against.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Similarity score in basis points (`0..=10_000`).
+    #[inline(always)]
+    #[must_use]
+    pub fn similarity_bps(&self, other: &Self) -> u16 {
+        let shared: u64 = u64::from(self.overlap(other));
+        let denom: u64 = (self.len().max(other.len()) as u64).max(1);
+        ((shared * u64::from(BPS_SCALE)) / denom) as u16
+    }
+
+    /// Computes directional containment `overlap * 10_000 / max(1, |self|)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Candidate superset SDR.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Fraction of `self` contained in `other` in basis points (`0..=10_000`).
+    #[inline(always)]
+    #[must_use]
+    pub fn containment_bps(&self, other: &Self) -> u16 {
+        let shared: u64 = u64::from(self.overlap(other));
+        let denom: u64 = (self.len() as u64).max(1);
+        ((shared * u64::from(BPS_SCALE)) / denom) as u16
+    }
+
+    /// Computes Jaccard similarity `overlap * 10_000 / max(1, |self| + |other| - overlap)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other SDR to compare against.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Jaccard score in basis points (`0..=10_000`).
+    #[inline(always)]
+    #[must_use]
+    pub fn jaccard_bps(&self, other: &Self) -> u16 {
+        let shared: u64 = u64::from(self.overlap(other));
+        let total: u64 = (self.len() as u64) + (other.len() as u64);
+        let denom: u64 = total.saturating_sub(shared).max(1);
+        ((shared * u64::from(BPS_SCALE)) / denom) as u16
+    }
+
+    /// Returns the sorted set union of two equal-width SDRs, or empty on width mismatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other SDR to merge with.
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        let width: u16 = self.get_width();
+        if width != other.get_width() {
+            return Self::empty(width);
+        }
+        let left: &[u16] = self.get_bits().as_slice();
+        let right: &[u16] = other.get_bits().as_slice();
+        let mut bits: Vec<u16> = Vec::with_capacity(left.len() + right.len());
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < left.len() && j < right.len() {
+            let a: u16 = left[i];
+            let b: u16 = right[j];
+            if a == b {
+                bits.push(a);
+                i += 1;
+                j += 1;
+            } else if a < b {
+                bits.push(a);
+                i += 1;
+            } else {
+                bits.push(b);
+                j += 1;
+            }
+        }
+        bits.extend_from_slice(&left[i..]);
+        bits.extend_from_slice(&right[j..]);
+        Self { width, bits }
+    }
+
+    /// Returns the sorted set intersection of two equal-width SDRs, or empty on width mismatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other SDR to intersect with.
+    #[must_use]
+    pub fn intersection(&self, other: &Self) -> Self {
+        let width: u16 = self.get_width();
+        if width != other.get_width() {
+            return Self::empty(width);
+        }
+        let left: &[u16] = self.get_bits().as_slice();
+        let right: &[u16] = other.get_bits().as_slice();
+        let mut bits: Vec<u16> = Vec::with_capacity(left.len().min(right.len()));
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < left.len() && j < right.len() {
+            let a: u16 = left[i];
+            let b: u16 = right[j];
+            if a == b {
+                bits.push(a);
+                i += 1;
+                j += 1;
+            } else if a < b {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        Self { width, bits }
+    }
+
+    /// Returns active bits present in `self` and absent from `other`, or empty on width mismatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - SDR whose active bits are excluded.
+    #[must_use]
+    pub fn difference(&self, other: &Self) -> Self {
+        let width: u16 = self.get_width();
+        if width != other.get_width() {
+            return Self::empty(width);
+        }
+        let left: &[u16] = self.get_bits().as_slice();
+        let right: &[u16] = other.get_bits().as_slice();
+        let mut bits: Vec<u16> = Vec::with_capacity(left.len());
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < left.len() && j < right.len() {
+            let a: u16 = left[i];
+            let b: u16 = right[j];
+            if a == b {
+                i += 1;
+                j += 1;
+            } else if a < b {
+                bits.push(a);
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        bits.extend_from_slice(&left[i..]);
+        Self { width, bits }
+    }
+
+    /// Cyclically shifts each bit's block index by `shift` using Euclidean modulo.
+    ///
+    /// # Arguments
+    ///
+    /// - `i32` - Signed block shift distance.
+    /// - `u16` - Block size `L`; returns empty if `0` or not dividing `width`.
+    #[must_use]
+    pub fn permute_blocks(&self, shift: i32, block_size: u16) -> Self {
+        let width: u16 = self.get_width();
+        if block_size == 0 || width == 0 || !width.is_multiple_of(block_size) {
+            return Self::empty(width);
+        }
+        let num_blocks_u16: u16 = width / block_size;
+        let num_blocks: i64 = i64::from(num_blocks_u16);
+        let shift_blocks: u16 = i64::from(shift).rem_euclid(num_blocks) as u16;
+        if shift_blocks == 0 {
+            return self.clone();
+        }
+        let shift_bits: u16 = shift_blocks * block_size;
+        let split: u16 = width - shift_bits;
+        let src: &[u16] = self.get_bits().as_slice();
+        let pivot: usize = src.partition_point(|&bit: &u16| bit < split);
+        let mut bits: Vec<u16> = Vec::with_capacity(src.len());
+        for &bit in &src[pivot..] {
+            bits.push(bit - split);
+        }
+        for &bit in &src[..pivot] {
+            bits.push(bit + shift_bits);
+        }
+        Self { width, bits }
+    }
+
+    /// Performs invertible blockwise modular-addition SBC binding (`self ⊗ other`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Second operand SDR (must share `width`).
+    /// - `u16` - Block size `L`; returns empty if `0` or not dividing `width`.
+    #[inline(always)]
+    #[must_use]
+    pub fn bind(&self, other: &Self, block_size: u16) -> Self {
+        self.combine_blocks(other, block_size, true)
+    }
+
+    /// Performs exact inverse blockwise modular-subtraction SBC unbinding (`self ⊘ other`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Operand SDR to unbind (must share `width`).
+    /// - `u16` - Block size `L`; returns empty if `0` or not dividing `width`.
+    #[inline(always)]
+    #[must_use]
+    pub fn unbind(&self, other: &Self, block_size: u16) -> Self {
+        self.combine_blocks(other, block_size, false)
+    }
+
+    /// Combines same-block offsets via modular addition (`add = true`) or subtraction (`false`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Second operand SDR.
+    /// - `u16` - Block size `L`.
+    /// - `bool` - `true` for binding addition, `false` for unbinding subtraction.
+    fn combine_blocks(&self, other: &Self, block_size: u16, add: bool) -> Self {
+        let width: u16 = self.get_width();
+        if width != other.get_width()
+            || block_size == 0
+            || width == 0
+            || !width.is_multiple_of(block_size)
+        {
+            return Self::empty(width);
+        }
+        let left: &[u16] = self.get_bits().as_slice();
+        let right: &[u16] = other.get_bits().as_slice();
+        let is_pow2: bool = block_size.is_power_of_two();
+        let shift: u32 = block_size.trailing_zeros();
+        let mut bits: Vec<u16> = Vec::with_capacity(left.len().min(right.len()));
+        let mut sorted_unique: bool = true;
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < left.len() && j < right.len() {
+            let block_a: u16 = Self::block_of(left[i], block_size, is_pow2, shift);
+            let block_b: u16 = Self::block_of(right[j], block_size, is_pow2, shift);
+            if block_a < block_b {
+                i += 1;
+            } else if block_a > block_b {
+                j += 1;
+            } else {
+                let base: u16 = if is_pow2 {
+                    block_a << shift
+                } else {
+                    block_a * block_size
+                };
+                let block_end: u16 = base + block_size;
+                let mut i_end: usize = i + 1;
+                while i_end < left.len() && left[i_end] < block_end {
+                    i_end += 1;
+                }
+                let mut j_end: usize = j + 1;
+                while j_end < right.len() && right[j_end] < block_end {
+                    j_end += 1;
+                }
+                if i_end - i > 1 || j_end - j > 1 {
+                    sorted_unique = false;
+                }
+                for &bit_a in &left[i..i_end] {
+                    let off_a: u16 = bit_a - base;
+                    for &bit_b in &right[j..j_end] {
+                        let off_b: u16 = bit_b - base;
+                        let combined: u16 = if add {
+                            let sum: u32 = u32::from(off_a) + u32::from(off_b);
+                            let limit: u32 = u32::from(block_size);
+                            if sum >= limit {
+                                (sum - limit) as u16
+                            } else {
+                                sum as u16
+                            }
+                        } else if off_a >= off_b {
+                            off_a - off_b
+                        } else {
+                            block_size - off_b + off_a
+                        };
+                        bits.push(base + combined);
+                    }
+                }
+                i = i_end;
+                j = j_end;
+            }
+        }
+        if !sorted_unique {
+            bits.sort_unstable();
+            bits.dedup();
+        }
+        Self { width, bits }
+    }
+
+    /// Bundles weighted SDRs by per-block argmax, breaking ties toward the lowest offset.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Target SDR width `N`.
+    /// - `u16` - Block size `L`; returns empty if `0` or not dividing `width`.
+    /// - `&[(&Self, u32)]` - Slice of `(sdr, weight)` inputs; zero weights and wrong widths are ignored.
+    #[must_use]
+    pub fn bundle_blocks(width: u16, block_size: u16, weighted: &[(&Self, u32)]) -> Self {
+        if width == 0 || block_size == 0 || !width.is_multiple_of(block_size) || weighted.is_empty()
+        {
+            return Self::empty(width);
+        }
+        let mut total_bits: usize = 0;
+        let mut weight_sum: u64 = 0;
+        for &(sdr, weight) in weighted {
+            if weight > 0 && sdr.get_width() == width {
+                total_bits = total_bits.saturating_add(sdr.len());
+                weight_sum = weight_sum.saturating_add(u64::from(weight));
+            }
+        }
+        if total_bits == 0 {
+            return Self::empty(width);
+        }
+        if usize::from(width) <= BUNDLE_STACK_WIDTH && weight_sum <= u64::from(u32::MAX) {
+            return Self::bundle_blocks_stack(width, block_size, weighted);
+        }
+        let mut raw_votes: Vec<(u16, u32)> = Vec::with_capacity(total_bits);
+        for &(sdr, weight) in weighted {
+            if weight == 0 || sdr.get_width() != width {
+                continue;
+            }
+            for &bit in sdr.get_bits() {
+                raw_votes.push((bit, weight));
+            }
+        }
+        raw_votes.sort_unstable_by_key(|&(bit, _): &(u16, u32)| bit);
+        let mut bits: Vec<u16> = Vec::with_capacity(usize::from(width / block_size));
+        let mut current_block: Option<u16> = None;
+        let mut best_bit: u16 = 0;
+        let mut best_score: u64 = 0;
+        let mut idx: usize = 0;
+        while idx < raw_votes.len() {
+            let bit: u16 = raw_votes[idx].0;
+            let mut score: u64 = u64::from(raw_votes[idx].1);
+            idx += 1;
+            while idx < raw_votes.len() && raw_votes[idx].0 == bit {
+                score = score.saturating_add(u64::from(raw_votes[idx].1));
+                idx += 1;
+            }
+            let block: u16 = bit / block_size;
+            if current_block == Some(block) {
+                if score > best_score {
+                    best_bit = bit;
+                    best_score = score;
+                }
+            } else {
+                if current_block.is_some() {
+                    bits.push(best_bit);
+                }
+                current_block = Some(block);
+                best_bit = bit;
+                best_score = score;
+            }
+        }
+        bits.push(best_bit);
+        Self { width, bits }
+    }
+
+    /// Selects up to `target` highest-scoring in-bounds bits, summing duplicates and breaking ties lowest-first.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Target SDR width `N`.
+    /// - `&[(u16, u32)]` - Candidate `(bit, score)` pairs; out-of-range bits and zero scores are ignored.
+    /// - `usize` - Maximum number of active bits to keep.
+    #[must_use]
+    pub fn thin_top_w(width: u16, scores: &[(u16, u32)], target: usize) -> Self {
+        if width == 0 || target == 0 || scores.is_empty() {
+            return Self::empty(width);
+        }
+        let mut raw: Vec<(u16, u32)> = Vec::with_capacity(scores.len());
+        for &(bit, score) in scores {
+            if bit < width && score > 0 {
+                raw.push((bit, score));
+            }
+        }
+        if raw.is_empty() {
+            return Self::empty(width);
+        }
+        raw.sort_unstable_by_key(|&(bit, _): &(u16, u32)| bit);
+        let mut ranked: Vec<(u16, u64)> = Vec::with_capacity(raw.len());
+        let mut idx: usize = 0;
+        while idx < raw.len() {
+            let bit: u16 = raw[idx].0;
+            let mut sum: u64 = u64::from(raw[idx].1);
+            idx += 1;
+            while idx < raw.len() && raw[idx].0 == bit {
+                sum = sum.saturating_add(u64::from(raw[idx].1));
+                idx += 1;
+            }
+            ranked.push((bit, sum));
+        }
+        if ranked.len() > target {
+            ranked.select_nth_unstable_by_key(target, |&(bit, score): &(u16, u64)| {
+                (Reverse(score), bit)
+            });
+            ranked.truncate(target);
+        }
+        let mut bits: Vec<u16> = ranked.into_iter().map(|(bit, _): (u16, u64)| bit).collect();
+        bits.sort_unstable();
+        Self { width, bits }
+    }
+
+    /// Deterministically retains `min(target, self.len())` active bits without replacement.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Target number of retained active bits.
+    /// - `&mut SeededRng` - Deterministic pseudorandom generator.
+    #[must_use]
+    pub fn subsample(&self, target: usize, rng: &mut SeededRng) -> Self {
+        let width: u16 = self.get_width();
+        if target == 0 || self.is_empty() {
+            return Self::empty(width);
+        }
+        let mut bits: Vec<u16> = self.get_bits().clone();
+        if bits.len() <= target {
+            return Self { width, bits };
+        }
+        for idx in 0..target {
+            let remaining: u64 = (bits.len() - idx) as u64;
+            let swap_idx: usize = idx + (rng.next_range(remaining) as usize);
+            bits.swap(idx, swap_idx);
+        }
+        bits.truncate(target);
+        bits.sort_unstable();
+        Self { width, bits }
+    }
+
+    /// Replaces `min(count, active_blocks)` distinct active blocks with a different intra-block offset.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of distinct blocks to corrupt.
+    /// - `u16` - Block size `L`; returns an unchanged clone when `L < 2` or not dividing `width`.
+    /// - `&mut SeededRng` - Deterministic pseudorandom generator.
+    #[must_use]
+    pub fn corrupt_blocks(&self, count: usize, block_size: u16, rng: &mut SeededRng) -> Self {
+        let width: u16 = self.get_width();
+        if block_size < 2 || count == 0 || self.is_empty() || !width.is_multiple_of(block_size) {
+            return self.clone();
+        }
+        let src: &[u16] = self.get_bits().as_slice();
+        let all_single: bool = src
+            .windows(2)
+            .all(|pair: &[u16]| pair[0] / block_size != pair[1] / block_size);
+        if all_single {
+            let mut bits: Vec<u16> = src.to_vec();
+            let mut order: Vec<usize> = (0..bits.len()).collect();
+            let to_corrupt: usize = count.min(order.len());
+            for idx in 0..to_corrupt {
+                let remaining: u64 = (order.len() - idx) as u64;
+                let swap_idx: usize = idx + (rng.next_range(remaining) as usize);
+                order.swap(idx, swap_idx);
+            }
+            let span: u64 = u64::from(block_size - 1);
+            let modulus: u32 = u32::from(block_size);
+            for &pos in &order[..to_corrupt] {
+                let bit: u16 = bits[pos];
+                let base: u16 = (bit / block_size) * block_size;
+                let old_offset: u32 = u32::from(bit % block_size);
+                let step: u32 = 1 + (rng.next_range(span) as u32);
+                bits[pos] = base + ((old_offset + step) % modulus) as u16;
+            }
+            return Self { width, bits };
+        }
+        let mut grouped: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        for &bit in self.get_bits() {
+            grouped.entry(bit / block_size).or_default().push(bit);
+        }
+        let mut groups: Vec<(u16, Vec<u16>)> = grouped.into_iter().collect();
+        let to_corrupt: usize = count.min(groups.len());
+        for idx in 0..to_corrupt {
+            let remaining: u64 = (groups.len() - idx) as u64;
+            let swap_idx: usize = idx + (rng.next_range(remaining) as usize);
+            groups.swap(idx, swap_idx);
+        }
+        let span: u64 = u64::from(block_size - 1);
+        let modulus: u32 = u32::from(block_size);
+        for (block, entries) in &mut groups[..to_corrupt] {
+            let base: u16 = *block * block_size;
+            if entries.len() == 1 {
+                let old_offset: u32 = u32::from(entries[0] % block_size);
+                let step: u32 = 1 + (rng.next_range(span) as u32);
+                entries[0] = base + ((old_offset + step) % modulus) as u16;
+            } else {
+                let old_offsets: Vec<u16> =
+                    entries.iter().map(|bit: &u16| bit % block_size).collect();
+                let unused: Vec<u16> = (0..block_size)
+                    .filter(|off: &u16| !old_offsets.contains(off))
+                    .collect();
+                if !unused.is_empty() {
+                    let pick: usize = rng.next_range(unused.len() as u64) as usize;
+                    entries[0] = base + unused[pick];
+                }
+            }
+        }
+        let mut bits: Vec<u16> = groups
+            .into_iter()
+            .flat_map(|(_, entries): (u16, Vec<u16>)| entries)
+            .collect();
+        bits.sort_unstable();
+        bits.dedup();
+        Self { width, bits }
+    }
+
+    /// Computes the zero-based block index of `bit`, using a right shift when `block_size` is a power of two.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Bit index within the SDR width.
+    /// - `u16` - Non-zero block size `L`.
+    /// - `bool` - Whether `block_size` is a power of two.
+    /// - `u32` - Trailing zero count of `block_size`.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Zero-based block index.
+    #[inline(always)]
+    fn block_of(bit: u16, block_size: u16, is_pow2: bool, shift: u32) -> u16 {
+        if is_pow2 {
+            bit >> shift
+        } else {
+            bit / block_size
+        }
+    }
+
+    /// Bundles weighted SDRs into a stack-allocated `u32` vote buffer without sorting.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Target SDR width `N <= BUNDLE_STACK_WIDTH`.
+    /// - `u16` - Non-zero block size `L` dividing `width`.
+    /// - `&[(&Self, u32)]` - Input `(sdr, weight)` slice whose valid weights sum to `<= u32::MAX`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Per-block argmax SDR with ties broken toward the lowest offset.
+    fn bundle_blocks_stack(width: u16, block_size: u16, weighted: &[(&Self, u32)]) -> Self {
+        let mut votes: [u32; BUNDLE_STACK_WIDTH] = [0; BUNDLE_STACK_WIDTH];
+        let active: &mut [u32] = &mut votes[..usize::from(width)];
+        for &(sdr, weight) in weighted {
+            if weight > 0 && sdr.get_width() == width {
+                for &bit in sdr.get_bits() {
+                    active[usize::from(bit)] += weight;
+                }
+            }
+        }
+        let step: usize = usize::from(block_size);
+        let mut bits: Vec<u16> = Vec::with_capacity(usize::from(width / block_size));
+        for (block_idx, chunk) in active.chunks_exact(step).enumerate() {
+            let mut best_off: usize = 0;
+            let mut best_score: u32 = 0;
+            for (off, &score) in chunk.iter().enumerate() {
+                if score > best_score {
+                    best_score = score;
+                    best_off = off;
+                }
+            }
+            if best_score > 0 {
+                bits.push((block_idx * step + best_off) as u16);
+            }
+        }
+        Self { width, bits }
+    }
+}

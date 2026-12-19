@@ -1,0 +1,15 @@
+[package]
+name = "sparse-engram"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "A deterministic, CPU-only, brain-inspired sparse learning engine implementing the Predictive Sparse Engram Cortex with continual online learning, episodic recall, predictive coding, sleep consolidation, closed-world grounding, batch exchange, and compact binary snapshot persistence."
+keywords = ["memory", "sparse", "sdr", "cortex", "predictive"]
+repository.workspace = true
+categories = ["algorithms", "data-structures"]
+exclude.workspace = true
+
+[dependencies]
+lombok-macros = { workspace = true }
