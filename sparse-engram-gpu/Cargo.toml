@@ -1,0 +1,19 @@
+[package]
+name = "sparse-engram-gpu"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Cross-platform wgpu GPU compute accelerator for sparse-engram implementing SdrAccelerator with strictly lazy initialization and automatic CPU fallback."
+keywords = ["wgpu", "gpu", "sdr", "sparse-engram", "compute"]
+repository.workspace = true
+categories = ["algorithms", "hardware-support"]
+exclude.workspace = true
+
+[dependencies]
+lombok-macros = { workspace = true }
+sparse-engram = { workspace = true }
+
+wgpu = { workspace = true }
+pollster = { workspace = true }

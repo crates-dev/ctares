@@ -1,5 +1,5 @@
 [workspace.package]
-version = "12.1.0"
+version = "12.2.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
@@ -66,23 +66,27 @@ members = [
     "hmac-sha256-sign",
     "raw-ptr-cast",
     "sparse-engram",
+    "sparse-engram-gpu",
 ]
 
 [workspace.dependencies]
-system-time = { path = "system-time", version = "12.1.0" }
-color-output = { path = "color-output", version = "12.1.0" }
-lombok-macros = { path = "lombok-macros", version = "12.1.0" }
-stripe-pay-core = { path = "stripe-pay-core", version = "12.1.0" }
-recoverable-spawn = { path = "recoverable-spawn", version = "12.1.0" }
+system-time = { path = "system-time", version = "12.2.0" }
+color-output = { path = "color-output", version = "12.2.0" }
+lombok-macros = { path = "lombok-macros", version = "12.2.0" }
+sparse-engram = { path = "sparse-engram", version = "12.2.0" }
+stripe-pay-core = { path = "stripe-pay-core", version = "12.2.0" }
+recoverable-spawn = { path = "recoverable-spawn", version = "12.2.0" }
 
 log = "0.4.35"
 syn = "3.0.10"
 toml = "1.2.3"
 hmac = "0.13.0"
 sha2 = "0.11.3"
+wgpu = "31.0.1"
 which = "8.0.7"
 quote = "1.0.47"
 dashmap = "6.2.1"
+pollster = "1.0.3"
 tracing = "0.1.45"
 twox-hash = "2.1.5"
 once_cell = "1.21.4"
