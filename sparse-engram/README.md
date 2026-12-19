@@ -32,6 +32,41 @@ cargo add sparse-engram
 
 ## Usage
 
+### Turnkey Facades
+
+```rust
+use sparse_engram::{
+    AliasRouter, DataFormat, GroundedMemory, GroundedMemoryResult, GroundedVerdictKind,
+    SparseSearchHit, TextSparseRouter,
+};
+
+fn main() {
+    let mut router: TextSparseRouter = TextSparseRouter::new();
+    router.upsert("doc.rust", "rust deterministic sparse engram memory");
+    let hits: Vec<SparseSearchHit> = router.query("sparse engram", 1, 3);
+    assert_eq!(hits[0].get_id(), "doc.rust");
+
+    let mut aliases: AliasRouter = AliasRouter::with_aliases(&[("night", "dark theme")]);
+    aliases.register("cmd.dark", "Dark Theme", "appearance toggle");
+    assert_eq!(aliases.match_query("night", 1)[0].get_id(), "cmd.dark");
+
+    let mut memory: GroundedMemory = GroundedMemory::new();
+    assert_eq!(memory.observe_entry("db", "infra", "port = 5432"), None);
+    assert!(memory.observe_entry("db", "infra", "port = 3306").is_some());
+    assert_eq!(memory.observe_fact("france", "has_capital", "paris"), None);
+    let verdict: GroundedMemoryResult = memory.ask_grounded("france has_capital ?");
+    assert_eq!(verdict.get_verdict(), GroundedVerdictKind::Grounded);
+    assert_eq!(verdict.get_answer(), "paris");
+
+    let bytes: Vec<u8> = memory.to_bytes();
+    let restored: Option<GroundedMemory> = GroundedMemory::from_bytes(&bytes);
+    assert!(restored.is_some());
+    assert!(memory.export_exchange_string(DataFormat::Jsonl).is_some());
+}
+```
+
+### Low-Level Engine
+
 ```rust
 use sparse_engram::{
     DataExporter, DataImporter, EngramBrain, EngramError, ExportOptions, FeedbackReport,

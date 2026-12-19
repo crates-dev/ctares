@@ -10,11 +10,15 @@ mod codec;
 mod cortex;
 mod encoder;
 mod exchange;
+mod facade;
 mod ground;
 mod kernel;
 mod memory;
 
-pub use {brain::*, codec::*, cortex::*, encoder::*, exchange::*, ground::*, kernel::*, memory::*};
+pub use {
+    brain::*, codec::*, cortex::*, encoder::*, exchange::*, facade::*, ground::*, kernel::*,
+    memory::*,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, Scope, ScopedJoinHandle};
