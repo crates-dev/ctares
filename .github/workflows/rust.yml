@@ -87,6 +87,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+      - name: install vulkan software driver
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - name: run tests
         run: cargo test --workspace --all-features -- --nocapture
 
@@ -112,6 +114,8 @@ jobs:
           components: llvm-tools-preview, rustfmt
       - name: install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
+      - name: install vulkan software driver
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - name: build crate-cli
         run: cargo build --release -p crate-cli
       - name: run coverage gate
