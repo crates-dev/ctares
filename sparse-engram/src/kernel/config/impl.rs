@@ -9,6 +9,19 @@ impl Default for SdrConfig {
     }
 }
 
+/// Named geometry presets for [`SdrConfig`].
+impl SdrConfig {
+    /// Returns the compact SDR geometry preset (`1024 / 32 / 32`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compact [`SdrConfig`] instance.
+    #[must_use]
+    pub fn compact() -> Self {
+        Self::new(COMPACT_SDR_WIDTH, COMPACT_SDR_ACTIVE, COMPACT_BLOCK_SIZE)
+    }
+}
+
 /// Default settings for [`EncoderConfig`].
 impl Default for EncoderConfig {
     /// Returns the default encoder configuration.

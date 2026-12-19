@@ -40,6 +40,7 @@ pub struct WgpuAcceleratorStats {
 }
 
 /// Reusable per-device scratch and staging buffers avoiding repeated GPU allocations across batches.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[derive(Debug, Getter, GetterMut)]
 pub(crate) struct GpuScratch {
     /// Uniform buffer holding [`QueryParams`] for the active dispatch.
@@ -68,6 +69,7 @@ pub(crate) struct GpuScratch {
 }
 
 /// Lazily initialized `wgpu` device, compute pipeline, limits, and reusable scratch buffers.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[derive(Debug, Getter)]
 pub(crate) struct GpuContext {
     /// Active `wgpu` logical device.
@@ -90,6 +92,7 @@ pub(crate) struct GpuContext {
 }
 
 /// Lightweight deterministic content probe verified on resident cache hits to prevent cross-index and ABA aliasing.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[derive(Clone, Debug, Eq, Getter, PartialEq)]
 pub(crate) struct CacheProbe {
     /// Sampled query SDR evaluated against the candidate index on cache hit.
@@ -103,6 +106,7 @@ pub(crate) struct CacheProbe {
 }
 
 /// GPU-resident transposed bit-plane matrix cached against an [`InvertedBitIndex`] snapshot.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[derive(Debug, Getter)]
 pub(crate) struct ResidentBitPlanes {
     /// Address identity of the source [`InvertedBitIndex`] reference at upload time.
@@ -137,6 +141,7 @@ pub(crate) struct ResidentBitPlanes {
 }
 
 /// Cross-platform `wgpu` compute implementation of [`SdrAccelerator`] with lazy init and CPU fallback.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[derive(Debug, Getter)]
 pub struct WgpuSdrAccelerator {
     /// Immutable configuration controlling initialization, memory caps, and adapter selection.
@@ -154,6 +159,18 @@ pub struct WgpuSdrAccelerator {
     /// Atomic counter of uploaded bit-plane snapshots.
     #[get(pub(crate))]
     pub(crate) uploads: AtomicU64,
+    /// Atomic counter of `query_batch` fallbacks returning `None`.
+    #[get(pub(crate))]
+    pub(crate) fallbacks: AtomicU64,
+}
+
+/// Zero-dependency CPU-fallback implementation of [`SdrAccelerator`] on non-desktop targets.
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[derive(Debug, Getter)]
+pub struct WgpuSdrAccelerator {
+    /// Immutable configuration controlling initialization, memory caps, and adapter selection.
+    #[get(type(copy))]
+    pub(crate) config: WgpuAcceleratorConfig,
     /// Atomic counter of `query_batch` fallbacks returning `None`.
     #[get(pub(crate))]
     pub(crate) fallbacks: AtomicU64,

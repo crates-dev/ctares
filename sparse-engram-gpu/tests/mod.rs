@@ -1,9 +1,11 @@
 mod config;
 mod fallback;
 mod parity;
+mod shared;
 
 use std::{
     collections::{BTreeSet, HashSet},
+    ptr,
     thread::{self, Scope, ScopedJoinHandle},
 };
 

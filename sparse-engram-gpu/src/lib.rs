@@ -6,29 +6,39 @@
 
 mod accelerator;
 mod config;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod shader;
 
 pub use {accelerator::*, config::*};
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(crate) use shader::*;
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::{
     borrow::Cow,
     cmp::Reverse,
-    fmt::{self, Display, Formatter},
     mem::{size_of, size_of_val},
     ptr::from_ref,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::AtomicBool,
         mpsc::{Receiver, SendError, Sender, channel},
     },
 };
+use std::{
+    fmt::{self, Display, Formatter},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use {
-    lombok_macros::{Data, Getter, GetterMut},
+    lombok_macros::GetterMut,
     pollster::block_on,
-    sparse_engram::{BitOverlap, BitPlaneMatrix, InvertedBitIndex, Sdr, SdrAccelerator},
+    sparse_engram::BitPlaneMatrix,
     wgpu::{
         Adapter, AdapterInfo, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
         BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType, Buffer, BufferAsyncError,
@@ -39,5 +49,12 @@ use {
         MapMode, PipelineCompilationOptions, PipelineLayout, PipelineLayoutDescriptor, PollError,
         PollStatus, PollType, PowerPreference, Queue, RequestAdapterOptions, ShaderModule,
         ShaderModuleDescriptor, ShaderSource, ShaderStages, SubmissionIndex,
+    },
+};
+use {
+    lombok_macros::{Data, Getter},
+    sparse_engram::{
+        BitOverlap, ComputeBackend, InvertedBitIndex, Sdr, SdrAccelerator, SparseSearchHit,
+        TextSparseRouter,
     },
 };

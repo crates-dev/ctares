@@ -30,6 +30,26 @@ cargo add sparse-engram sparse-engram-gpu
 
 ## Usage
 
+### Turnkey Shared Singleton (Zero `#[cfg]`, Desktop GPU + Non-Desktop CPU Fallback)
+
+```rust
+use sparse_engram::{ComputeBackend, SparseSearchHit, TextSparseRouter};
+use sparse_engram_gpu::WgpuSdrAccelerator;
+
+fn main() {
+    let mut router: TextSparseRouter = TextSparseRouter::new();
+    router.upsert("doc.rust", "rust deterministic sparse engram memory");
+    router.upsert("doc.gpu", "vulkan metal webgpu compute shader");
+
+    let (rows, _backend): (Vec<Vec<SparseSearchHit>>, ComputeBackend) =
+        WgpuSdrAccelerator::query_text_batch_shared(&router, &["sparse engram", "metal gpu"], 2, 2);
+    assert_eq!(rows[0][0].get_id(), "doc.rust");
+    assert_eq!(rows[1][0].get_id(), "doc.gpu");
+}
+```
+
+### Low-Level `SdrAccelerator`
+
 ```rust
 use sparse_engram::{
     BitOverlap, ComputeBackend, DispatchPolicy, EngramBrain, EngramError, EpisodeMatch,

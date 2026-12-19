@@ -18,6 +18,8 @@ impl WgpuAcceleratorStats {
 }
 
 /// Non-panicking optional buffer accessor for [`ResidentBitPlanes`].
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+/// Inherent implementation of [`ResidentBitPlanes`].
 impl ResidentBitPlanes {
     /// Returns the resident GPU storage buffer, or `None` when the cached index is empty.
     ///
@@ -68,6 +70,8 @@ impl Display for GpuStatus {
 }
 
 /// Adapter metadata conversion helpers for [`GpuDeviceInfo`].
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+/// Inherent implementation of [`GpuDeviceInfo`].
 impl GpuDeviceInfo {
     /// Builds a [`GpuDeviceInfo`] snapshot from `wgpu` adapter metadata and negotiated device limits.
     ///
@@ -92,6 +96,8 @@ impl GpuDeviceInfo {
 }
 
 /// Scratch buffer allocation and transactional lazy growth helpers for [`GpuScratch`].
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+/// Inherent implementation of [`GpuScratch`].
 impl GpuScratch {
     /// Allocates minimal initial reusable scratch and readback staging buffers on `device`.
     ///
@@ -280,6 +286,8 @@ impl GpuScratch {
 }
 
 /// Initialization, error scoping, and pipeline construction for [`GpuContext`].
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+/// Inherent implementation of [`GpuContext`].
 impl GpuContext {
     /// Probes a compatible `wgpu` adapter, opens a compute device, and compiles the bit-plane pipeline.
     ///
@@ -506,19 +514,90 @@ impl Default for WgpuSdrAccelerator {
     }
 }
 
-/// Lifecycle, cache synchronization, diagnostics, and compute dispatch methods for [`WgpuSdrAccelerator`].
+/// Portable constructors, process-wide lazy singleton, and high-level text batch helpers for [`WgpuSdrAccelerator`].
 impl WgpuSdrAccelerator {
     /// Creates a new [`WgpuSdrAccelerator`] with default configuration and zero eager GPU initialization.
     ///
     /// # Returns
     ///
-    /// - `Self` - Lazily initialized accelerator in [`GpuStatus::Uninitialized`].
+    /// - `Self` - Lazily initialized accelerator.
     #[inline(always)]
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Creates a [`WgpuSdrAccelerator`] with GPU execution disabled so callers always take the CPU fallback path.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Disabled accelerator in [`GpuStatus::Disabled`].
+    #[inline(always)]
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self::with_config(WgpuAcceleratorConfig::disabled())
+    }
+
+    /// Returns the process-wide lazily initialized [`WgpuSdrAccelerator`] singleton.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Shared accelerator instance with zero eager GPU calls prior to first dispatch.
+    #[must_use]
+    pub fn shared() -> &'static Self {
+        SHARED_ACCELERATOR.get_or_init(Self::new)
+    }
+
+    /// Evaluates a batch of text queries against `router`, accelerating with this GPU instance when eligible.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TextSparseRouter` - Target sparse text router to search.
+    /// - `&[&str]` - Ordered slice of query strings.
+    /// - `u16` - Inclusive minimum active-bit overlap required (`0` is clamped to `1`).
+    /// - `usize` - Maximum number of top-ranked hits per query.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<Vec<SparseSearchHit>>, ComputeBackend)` - Per-query hit lists and the executed backend.
+    #[must_use]
+    pub fn query_text_batch(
+        &self,
+        router: &TextSparseRouter,
+        queries: &[&str],
+        min_overlap: u16,
+        top_k: usize,
+    ) -> (Vec<Vec<SparseSearchHit>>, ComputeBackend) {
+        router.query_batch_with_accelerator(queries, min_overlap, top_k, Some(self))
+    }
+
+    /// Evaluates a batch of text queries against `router` using the process-wide shared [`WgpuSdrAccelerator`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&TextSparseRouter` - Target sparse text router to search.
+    /// - `&[&str]` - Ordered slice of query strings.
+    /// - `u16` - Inclusive minimum active-bit overlap required (`0` is clamped to `1`).
+    /// - `usize` - Maximum number of top-ranked hits per query.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<Vec<SparseSearchHit>>, ComputeBackend)` - Per-query hit lists and the executed backend.
+    #[must_use]
+    pub fn query_text_batch_shared(
+        router: &TextSparseRouter,
+        queries: &[&str],
+        min_overlap: u16,
+        top_k: usize,
+    ) -> (Vec<Vec<SparseSearchHit>>, ComputeBackend) {
+        Self::shared().query_text_batch(router, queries, min_overlap, top_k)
+    }
+}
+
+/// Lifecycle, cache synchronization, diagnostics, and compute dispatch methods for [`WgpuSdrAccelerator`].
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+/// Inherent implementation of [`WgpuSdrAccelerator`].
+impl WgpuSdrAccelerator {
     /// Creates a new [`WgpuSdrAccelerator`] with the supplied `config` and zero eager GPU initialization.
     ///
     /// # Arguments
@@ -539,17 +618,6 @@ impl WgpuSdrAccelerator {
             uploads: AtomicU64::new(0),
             fallbacks: AtomicU64::new(0),
         }
-    }
-
-    /// Creates a [`WgpuSdrAccelerator`] with GPU execution disabled so callers always take the CPU fallback path.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Disabled accelerator in [`GpuStatus::Disabled`].
-    #[inline(always)]
-    #[must_use]
-    pub fn disabled() -> Self {
-        Self::with_config(WgpuAcceleratorConfig::disabled())
     }
 
     /// Returns the current lifecycle status without triggering lazy GPU initialization.
@@ -1350,6 +1418,8 @@ impl WgpuSdrAccelerator {
 }
 
 /// [`SdrAccelerator`] implementation backed by cross-platform `wgpu` compute shaders.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+/// Implements [`SdrAccelerator`] for [`WgpuSdrAccelerator`].
 impl SdrAccelerator for WgpuSdrAccelerator {
     /// Returns `true` when GPU execution is enabled and a compatible `wgpu` device can be initialized.
     ///
@@ -1422,5 +1492,145 @@ impl SdrAccelerator for WgpuSdrAccelerator {
             Some(rows) => Some(rows),
             None => self.record_fallback(),
         }
+    }
+}
+
+/// Zero-dependency CPU-fallback lifecycle methods for [`WgpuSdrAccelerator`] on non-desktop targets.
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+/// Inherent implementation of [`WgpuSdrAccelerator`].
+impl WgpuSdrAccelerator {
+    /// Creates a new [`WgpuSdrAccelerator`] with the supplied `config` using automatic CPU fallback.
+    ///
+    /// # Arguments
+    ///
+    /// - `WgpuAcceleratorConfig` - Configuration governing limits, adapter selection, and enablement.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Non-desktop accelerator configured with `config`.
+    #[must_use]
+    pub fn with_config(config: WgpuAcceleratorConfig) -> Self {
+        Self {
+            config,
+            fallbacks: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns the current lifecycle status (`Disabled` when disabled, otherwise `Unavailable`).
+    ///
+    /// # Returns
+    ///
+    /// - `GpuStatus` - Current non-desktop fallback status.
+    #[must_use]
+    pub fn status(&self) -> GpuStatus {
+        if !self.get_config().get_enabled() {
+            GpuStatus::Disabled
+        } else {
+            GpuStatus::Unavailable
+        }
+    }
+
+    /// Returns `None` on non-desktop targets where no `wgpu` compute device is initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<GpuDeviceInfo>` - Always `None`.
+    #[must_use]
+    pub fn device_info(&self) -> Option<GpuDeviceInfo> {
+        None
+    }
+
+    /// Returns a snapshot of fallback telemetry counters on non-desktop targets.
+    ///
+    /// # Returns
+    ///
+    /// - `WgpuAcceleratorStats` - Point-in-time fallback telemetry snapshot.
+    #[must_use]
+    pub fn stats(&self) -> WgpuAcceleratorStats {
+        WgpuAcceleratorStats {
+            dispatches: 0,
+            uploads: 0,
+            fallbacks: self.get_fallbacks().load(Ordering::Relaxed),
+            resident_revision: None,
+            resident_bytes: 0,
+        }
+    }
+
+    /// Returns `false` on non-desktop targets so callers seamlessly run on CPU.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Always `false`.
+    #[must_use]
+    pub fn warm_up(&self) -> bool {
+        false
+    }
+
+    /// Returns `false` on non-desktop targets without uploading GPU buffers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&InvertedBitIndex` - Target inverted index ignored by the CPU-fallback shim.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Always `false`.
+    #[must_use]
+    pub fn sync_index(&self, _index: &InvertedBitIndex) -> bool {
+        false
+    }
+
+    /// No-op cache eviction on non-desktop targets.
+    pub fn clear_cache(&self) {}
+
+    /// No-op shutdown on non-desktop targets.
+    pub fn shutdown(&self) {}
+}
+
+/// Zero-dependency CPU-fallback [`SdrAccelerator`] implementation for non-desktop targets.
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+/// Implements [`SdrAccelerator`] for [`WgpuSdrAccelerator`].
+impl SdrAccelerator for WgpuSdrAccelerator {
+    /// Returns `false` on non-desktop targets so batch dispatch selects CPU execution directly.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Always `false`.
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    /// Returns `false` on non-desktop targets where no GPU bit-planes are resident.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Index mutation revision ignored by the CPU-fallback shim.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Always `false`.
+    fn is_resident(&self, _revision: u64) -> bool {
+        false
+    }
+
+    /// Records a fallback and returns `None` so callers fall back cleanly to deterministic CPU execution.
+    ///
+    /// # Arguments
+    ///
+    /// - `&InvertedBitIndex` - Target inverted index ignored by the CPU-fallback shim.
+    /// - `&[&Sdr]` - Batch of query sparse representations ignored by the CPU-fallback shim.
+    /// - `usize` - Inclusive minimum overlap threshold ignored by the CPU-fallback shim.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Vec<Vec<BitOverlap>>>` - Always `None` to trigger CPU fallback.
+    fn query_batch(
+        &self,
+        _index: &InvertedBitIndex,
+        _queries: &[&Sdr],
+        _min_overlap: usize,
+    ) -> Option<Vec<Vec<BitOverlap>>> {
+        let _: u64 = self.get_fallbacks().fetch_add(1, Ordering::Relaxed);
+        None
     }
 }
