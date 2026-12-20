@@ -1,9 +1,6 @@
 mod r#const;
 
-use sparse_engram::{
-    AliasRouter, ComputeBackend, ComputeMode, EngramError, SparseSearchHit, TextSparseRouter,
-    TextSparseRouterConfig,
-};
+use sparse_engram::*;
 
 use r#const::*;
 
