@@ -5,22 +5,18 @@ readme.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "A deterministic, CPU-first brain-inspired sparse learning engine implementing the Predictive Sparse Engram Cortex with continual online learning, episodic recall, predictive coding, sleep consolidation, closed-world grounding, batch exchange, compact binary snapshot persistence, and opt-in wgpu GPU acceleration."
+description = "A deterministic, CPU-first brain-inspired sparse learning engine implementing the Predictive Sparse Engram Cortex with continual online learning, episodic recall, predictive coding, sleep consolidation, closed-world grounding, batch exchange, compact binary snapshot persistence, and ComputeMode-configurable wgpu GPU acceleration."
 keywords = ["memory", "sparse", "sdr", "cortex", "predictive"]
 repository.workspace = true
 categories = ["algorithms", "data-structures"]
 exclude.workspace = true
 
-[features]
-default = []
-gpu = ["dep:wgpu", "dep:pollster"]
-
 [dependencies]
 lombok-macros = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
-wgpu = { workspace = true, optional = true }
-pollster = { workspace = true, optional = true }
+wgpu = { workspace = true }
+pollster = { workspace = true }
 
 [[bench]]
 name = "sparse_engram_bench"

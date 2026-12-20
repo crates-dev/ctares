@@ -10,6 +10,16 @@ fn config_defaults_and_presets_match_specification() {
     assert!(compact_cfg.validate().is_ok());
     assert!(rich_cfg.validate().is_ok());
     assert_eq!(default_cfg.get_seed(), DEFAULT_SEED);
+    assert_eq!(default_cfg.get_compute_mode(), ComputeMode::Auto);
+    assert_eq!(compact_cfg.get_compute_mode(), ComputeMode::Auto);
+    assert_eq!(rich_cfg.get_compute_mode(), ComputeMode::Auto);
+    let cpu_cfg: BrainConfig = BrainConfig::with_compute_mode(ComputeMode::Cpu);
+    assert_eq!(cpu_cfg.get_compute_mode(), ComputeMode::Cpu);
+    assert!(cpu_cfg.validate().is_ok());
+    let single_cfg: BrainConfig = BrainConfig::with_compute_mode(ComputeMode::CpuSingle);
+    assert_eq!(single_cfg.get_compute_mode(), ComputeMode::CpuSingle);
+    let gpu_cfg: BrainConfig = BrainConfig::with_compute_mode(ComputeMode::Gpu);
+    assert_eq!(gpu_cfg.get_compute_mode(), ComputeMode::Gpu);
     assert_eq!(
         default_cfg.get_anomaly_threshold_bps(),
         ANOMALY_THRESHOLD_BPS

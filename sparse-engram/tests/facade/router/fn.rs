@@ -162,15 +162,32 @@ fn text_sparse_router_upsert_update_remove_clear_and_query_boundaries() {
 
 #[test]
 fn text_sparse_router_config_recycling_compaction_tags_and_batch_ops() {
-    let invalid_sdr: SdrConfig = SdrConfig::new(0, 0, 0);
-    assert!(TextSparseRouter::with_config(invalid_sdr, EncoderConfig::default()).is_err());
+    let default_cfg: TextSparseRouterConfig = TextSparseRouterConfig::new();
+    assert_eq!(default_cfg, TextSparseRouterConfig::default());
+    assert_eq!(default_cfg.get_sdr(), SdrConfig::compact());
+    assert_eq!(default_cfg.get_encoder(), EncoderConfig::default());
+    assert_eq!(default_cfg.get_dispatch_policy(), DispatchPolicy::new());
+    let cpu_cfg: TextSparseRouterConfig = TextSparseRouterConfig::with_mode(ComputeMode::Cpu);
+    assert_eq!(
+        cpu_cfg.get_dispatch_policy().get_compute_mode(),
+        ComputeMode::Cpu
+    );
+    let mut invalid_cfg: TextSparseRouterConfig = TextSparseRouterConfig::new();
+    let _: &mut TextSparseRouterConfig = invalid_cfg.set_sdr(SdrConfig::new(0, 0, 0));
+    assert!(TextSparseRouter::with_config(invalid_cfg).is_err());
     let custom_sdr: SdrConfig = SdrConfig::default();
     let mut custom_enc: EncoderConfig = EncoderConfig::default();
     let _: &mut EncoderConfig = custom_enc.set_seed(9_999);
-    let mut router: TextSparseRouter =
-        TextSparseRouter::with_config(custom_sdr, custom_enc).unwrap();
+    let mut custom_cfg: TextSparseRouterConfig =
+        TextSparseRouterConfig::with_mode(ComputeMode::CpuSingle);
+    let _: &mut TextSparseRouterConfig = custom_cfg.set_sdr(custom_sdr).set_encoder(custom_enc);
+    let mut router: TextSparseRouter = TextSparseRouter::with_config(custom_cfg).unwrap();
     assert_eq!(router.get_sdr_config(), custom_sdr);
     assert_eq!(router.get_encoder_config(), custom_enc);
+    assert_eq!(
+        router.get_dispatch_policy().get_compute_mode(),
+        ComputeMode::CpuSingle
+    );
     assert_eq!(router.compact(), 0);
     assert!(router.query_with_tags("rust", &["infra"], 1, 2).is_empty());
     router.upsert_batch(&[
@@ -418,4 +435,26 @@ fn text_sparse_router_batch_and_accelerator_dispatch() {
         );
     assert_eq!(backend_gpu, ComputeBackend::Gpu);
     assert_eq!(rows_gpu, rows_cpu);
+    for mode in [
+        ComputeMode::CpuSingle,
+        ComputeMode::Cpu,
+        ComputeMode::Auto,
+        ComputeMode::Gpu,
+    ] {
+        let mut mode_router: TextSparseRouter =
+            TextSparseRouter::with_config(TextSparseRouterConfig::with_mode(mode)).unwrap();
+        mode_router.upsert("d1", "rust sparse engram retrieval");
+        mode_router.upsert("d2", "vulkan metal gpu compute");
+        let (mode_rows, mode_backend): (Vec<Vec<SparseSearchHit>>, ComputeBackend) =
+            mode_router.query_batch(&["rust sparse engram", "!!!", "vulkan metal gpu"], 2, 2);
+        assert_eq!(mode_rows, rows_cpu);
+        if matches!(mode, ComputeMode::CpuSingle | ComputeMode::Cpu) {
+            assert_eq!(mode_backend, ComputeBackend::CpuSingle);
+        } else {
+            assert!(matches!(
+                mode_backend,
+                ComputeBackend::CpuSingle | ComputeBackend::CpuMulti | ComputeBackend::Gpu
+            ));
+        }
+    }
 }

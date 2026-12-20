@@ -1,8 +1,8 @@
 mod r#const;
 
 use sparse_engram::{
-    AliasRouter, ComputeBackend, EncoderConfig, EngramError, SdrConfig, SparseSearchHit,
-    TextSparseRouter,
+    AliasRouter, ComputeBackend, ComputeMode, EngramError, SparseSearchHit, TextSparseRouter,
+    TextSparseRouterConfig,
 };
 
 use r#const::*;
@@ -14,7 +14,7 @@ use r#const::*;
 /// - `Result<(), EngramError>` - `Ok(())` when every router and snapshot operation succeeds.
 fn main() -> Result<(), EngramError> {
     let mut router: TextSparseRouter =
-        TextSparseRouter::with_config(SdrConfig::compact(), EncoderConfig::default())?;
+        TextSparseRouter::with_config(TextSparseRouterConfig::with_mode(ComputeMode::Auto))?;
     router.upsert_with_tags(DOC_ID_RUST, DOC_TEXT_RUST, &[TAG_CORE, TAG_PROD]);
     router.upsert_with_tags(DOC_ID_GPU, DOC_TEXT_GPU, &[TAG_CORE]);
     router.upsert_with_tags(DOC_ID_CJK, DOC_TEXT_CJK, &[TAG_UI]);

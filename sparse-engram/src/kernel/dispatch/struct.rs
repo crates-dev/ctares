@@ -3,6 +3,9 @@ use super::*;
 /// Empirical crossover thresholds governing three-tier dispatch across CPU 1T, CPU MT, and GPU backends.
 #[derive(Clone, Copy, Data, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DispatchPolicy {
+    /// Execution mode governing whether single-thread CPU, multi-thread CPU, or GPU dispatch is permitted.
+    #[get(type(copy))]
+    pub(crate) compute_mode: ComputeMode,
     /// Minimum `corpus_len * query_count` work before dispatching batch overlap queries across CPU threads.
     #[get(type(copy))]
     pub(crate) batch_cpu_mt_work: usize,

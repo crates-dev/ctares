@@ -7,6 +7,18 @@ pub(crate) const BACKEND_CPU_MULTI: &str = "cpu_multi";
 /// Canonical lowercase name for [`ComputeBackend::Gpu`].
 pub(crate) const BACKEND_GPU: &str = "gpu";
 
+/// Canonical lowercase name for [`ComputeMode::Auto`].
+pub(crate) const MODE_AUTO: &str = "auto";
+
+/// Canonical lowercase name for [`ComputeMode::CpuSingle`].
+pub(crate) const MODE_CPU_SINGLE: &str = "cpu_single";
+
+/// Canonical lowercase name for [`ComputeMode::Cpu`].
+pub(crate) const MODE_CPU: &str = "cpu";
+
+/// Canonical lowercase name for [`ComputeMode::Gpu`].
+pub(crate) const MODE_GPU: &str = "gpu";
+
 /// Default minimum `corpus_len * query_count` work threshold for multi-threaded CPU batch overlap.
 pub(crate) const DEFAULT_BATCH_CPU_MT_WORK: usize = 400_000;
 
