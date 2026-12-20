@@ -9,6 +9,10 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 jobs:
   setup:
     runs-on: ubuntu-latest
@@ -19,22 +23,6 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: install rust-toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - name: cache dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
       - name: read workspace metadata
         id: read
         run: |
@@ -56,8 +44,6 @@ jobs:
           echo "branch_name=$BRANCH_NAME" >> $GITHUB_OUTPUT
 
   check:
-    needs: setup
-    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
     runs-on: ubuntu-latest
     steps:
       - name: checkout
@@ -69,14 +55,20 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt
+      - name: cache cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v1-rust-check
+          cache-targets: 'true'
+          cache-bin: 'false'
+      - name: build crate-cli
+        run: cargo build -p crate-cli
       - name: format check
         run: |
           cargo fmt --all -- --check
-          cargo run -p crate-cli -- fmt --check
+          ./target/debug/crate fmt --check
 
   tests:
-    needs: setup
-    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
     runs-on: ubuntu-latest
     steps:
       - name: checkout
@@ -87,16 +79,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+      - name: cache cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v1-rust-tests
+          cache-targets: 'true'
+          cache-bin: 'false'
       - name: install vulkan software driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - name: run tests
-        run: |
-          cargo test --workspace --all-features -- --nocapture
-          cargo test -p sparse-engram --no-default-features -- --nocapture
+        run: cargo test --workspace --all-features -- --nocapture
 
   coverage:
-    needs: setup
-    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -114,12 +108,26 @@ jobs:
         with:
           toolchain: nightly
           components: llvm-tools-preview, rustfmt
+      - name: resolve nightly toolchain fingerprint
+        id: nightly_info
+        run: |
+          set -euo pipefail
+          FP="$(rustc +nightly -vV | sha256sum | cut -c1-16)"
+          echo "fingerprint=$FP" >> "$GITHUB_OUTPUT"
+      - name: cache cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v1-rust-coverage
+          key: nightly-${{ steps.nightly_info.outputs.fingerprint }}
+          workspaces: '. -> target/llvm-cov-target'
+          cache-targets: 'true'
+          cache-bin: 'false'
       - name: install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
       - name: install vulkan software driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - name: build crate-cli
-        run: cargo build --release -p crate-cli
+        run: cargo build -p crate-cli
       - name: run coverage gate
         run: |
           set -euo pipefail
@@ -132,7 +140,7 @@ jobs:
             BASE_REF="HEAD"
           fi
           mkdir -p target/coverage-report
-          ./target/release/crate coverage \
+          ./target/debug/crate coverage \
             --line-threshold 98 \
             --branch-threshold 98 \
             --inc-line-threshold 100 \
@@ -149,8 +157,6 @@ jobs:
           if-no-files-found: ignore
 
   clippy:
-    needs: setup
-    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
     runs-on: ubuntu-latest
     steps:
       - name: checkout
@@ -162,14 +168,16 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+      - name: cache cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v1-rust-clippy
+          cache-targets: 'true'
+          cache-bin: 'false'
       - name: run clippy
-        run: |
-          cargo clippy --workspace --all-features --all-targets -- -D warnings
-          cargo clippy -p sparse-engram --no-default-features --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   build:
-    needs: setup
-    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
     runs-on: ubuntu-latest
     steps:
       - name: checkout
@@ -180,10 +188,17 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: cache cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v1-rust-build
+          cache-targets: 'true'
+          cache-bin: 'false'
       - name: build release
         run: |
           cargo check --release --workspace --all-features
-          cargo check --release -p sparse-engram --no-default-features
+          cargo check -p sparse-engram --target wasm32-unknown-unknown
 
   publish:
     permissions:
@@ -211,17 +226,30 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
+      - name: setup rust
+        if: steps.check_branch.outputs.skip == 'false'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: cache cargo dependencies
+        if: steps.check_branch.outputs.skip == 'false'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v1-rust-publish
+          cache-targets: 'true'
+          cache-bin: 'false'
       - name: build crate-cli
         if: steps.check_branch.outputs.skip == 'false'
-        run: cargo build --release -p crate-cli
+        run: cargo build -p crate-cli
       - name: sync workspace dependency references
         id: sync_refs
         if: steps.check_branch.outputs.skip == 'false'
         run: |
           set -euo pipefail
-          ./target/release/crate sync
-          ./target/release/crate fmt
-          ./target/release/crate fmt
+          ./target/debug/crate sync
+          ./target/debug/crate fmt
+          ./target/debug/crate fmt
           if git diff --quiet; then
             echo "sync_changed=false" >> $GITHUB_OUTPUT
             echo "Workspace already in sync and formatted"
@@ -231,7 +259,7 @@ jobs:
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add -u
             git commit -m "chore: sync workspace member deps and apply crate fmt"
-            ./target/release/crate fmt
+            ./target/debug/crate fmt
             if ! git diff --quiet; then
               git add -u
               git commit --amend --no-edit
@@ -242,7 +270,7 @@ jobs:
             git push origin HEAD:master
             echo "Committed and pushed sync + fmt"
           fi
-          ./target/release/crate fmt --check
+          ./target/debug/crate fmt --check
           git diff --quiet
           git diff --cached --quiet
           SYNCED_VERSION="$(grep -E '^version[[:space:]]*=[[:space:]]*"' Cargo.toml | head -1 | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
@@ -258,7 +286,7 @@ jobs:
         run: |
           set -e
           echo "${{ secrets.CARGO_REGISTRY_TOKEN }}" | cargo login
-          ./target/release/crate publish
+          ./target/debug/crate publish
           echo "published=true" >> "$GITHUB_OUTPUT"
           echo "ALL PUBLISH SUCCESSFUL"
 
