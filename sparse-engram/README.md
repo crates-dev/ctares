@@ -43,11 +43,7 @@ No Cargo feature flags are required — choose `ComputeMode::Auto`, `ComputeMode
 ### Turnkey Facades
 
 ```rust
-use sparse_engram::{
-    AliasRouter, BrainConfig, ComputeMode, DataFormat, EngramError, GroundedMemory,
-    GroundedMemoryResult, GroundedVerdictKind, MemoryRecallHit, SparseSearchHit, TextSparseRouter,
-    TextSparseRouterConfig,
-};
+use sparse_engram::*;
 
 fn main() -> Result<(), EngramError> {
     let mut router: TextSparseRouter =
@@ -91,11 +87,7 @@ fn main() -> Result<(), EngramError> {
 ### Low-Level Engine
 
 ```rust
-use sparse_engram::{
-    DataExporter, DataImporter, EngramBrain, EngramError, ExportOptions, FeedbackReport,
-    GroundPolicy, GroundVerdict, GroundedQuery, ImportOptions, ImportReport, ObservationReport,
-    Prediction, SleepConfig, SleepReport,
-};
+use sparse_engram::*;
 
 fn main() -> Result<(), EngramError> {
     let mut brain: EngramBrain = EngramBrain::new();

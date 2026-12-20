@@ -1,9 +1,6 @@
 mod r#const;
 
-use sparse_engram::{
-    BrainConfig, ComputeMode, DataFormat, EngramError, GroundedMemory, GroundedMemoryResult,
-    MemoryRecallHit,
-};
+use sparse_engram::*;
 
 use r#const::*;
 
