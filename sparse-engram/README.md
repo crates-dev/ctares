@@ -22,7 +22,7 @@
 
 `sparse-engram` is a deterministic, CPU-first sparse memory and learning library implementing the Predictive Sparse Engram Cortex (PSEC) in exact integer and basis-point fixed-point arithmetic. It combines stateless sparse block-code encoding (with Unicode-aware text, compound-ID, and overlapping CJK/Kana bigram tokenization), active dendritic predictive coding, neuromodulated three-factor plasticity, complementary hippocampal episodic and neocortical semantic memory, NREM/REM sleep consolidation (preserving `EpisodePayload::Text` notes across `sleep()`), explicit forgetting (`forget_episode`, `forget_fact`, `forget_entry`, `update_entry`), closed-world zero-fabrication retrieval with strict abstention (`GroundedQuery`, `EngramBrain::ask_grounded`, `EngramBrain::check_claim`, and `GroundPolicy::inferred`), bounded TSV/JSONL batch exchange (`import_str`, `export_string`, reader/writer, and file helpers), and canonical IEEE CRC32-verified binary persistence (`.eng` snapshots plus `SERT`/`GMEN`/`SEAL` turnkey facade snapshots). It is not a language model or AGI, never generates unconstrained prose, abstains when evidence is missing, negated, or conflicting, and cannot recall facts beyond what it has observed.
 
-The default feature set has zero runtime third-party dependencies (`std` only, plus the compile-time procedural macro crate `lombok-macros`), zero `unsafe` code, and `Send + Sync` public engine types. For large batch overlap and episodic retrieval workloads, it provides empirical three-tier dispatch (`DispatchPolicy`, `ComputeBackend`), top-k pushdown (`InvertedBitIndex::query_top_k_min`, `query_top_k_batch_with_backend`), a bounded transposed `BitPlaneMatrix` layout, and an optional `gpu` feature (`WgpuSdrAccelerator::shared()`) that automatically wires into `TextSparseRouter::query_batch` and falls back to multi-threaded (`std::thread::scope`) or single-threaded CPU execution when no GPU accelerator is available or resident (and single-threaded CPU on `wasm32-unknown-unknown`). It supports desktop, mobile, and `wasm32-unknown-unknown` targets via portable in-memory APIs (filesystem helpers use `std::fs` and return `Unsupported` on `wasm32-unknown-unknown`); because it relies on `std`, it does not target bare-metal `#![no_std]` environments.
+It has zero `unsafe` code, `Send + Sync` public engine types, and automatically includes `wgpu` batch GPU acceleration on desktop targets (`macos`, `windows`, `linux`) while keeping `wasm32-unknown-unknown`, `android`, and `ios` completely zero-`wgpu`. For large batch overlap and episodic retrieval workloads, startup configurations select execution policy via **`ComputeMode`** (`Auto`, `CpuSingle`, `Cpu`, `Gpu`) wired into `BrainConfig`, `TextSparseRouterConfig`, `DispatchPolicy`, and `WgpuAcceleratorConfig` — combining empirical three-tier dispatch (`DispatchPolicy`, `ComputeBackend`), top-k pushdown (`InvertedBitIndex::query_top_k_min`, `query_top_k_batch_with_backend`), a bounded transposed `BitPlaneMatrix` layout, and `WgpuSdrAccelerator::shared()` with deterministic fallback to multi-threaded (`std::thread::scope`) or single-threaded CPU execution when no GPU accelerator is available or resident (and single-threaded CPU on `wasm32-unknown-unknown`). It supports desktop, mobile, and `wasm32-unknown-unknown` targets via portable in-memory APIs (filesystem helpers use `std::fs` and return `Unsupported` on `wasm32-unknown-unknown`); because it relies on `std`, it does not target bare-metal `#![no_std]` environments.
 
 ## Installation
 
@@ -30,17 +30,13 @@ The default feature set has zero runtime third-party dependencies (`std` only, p
 cargo add sparse-engram
 ```
 
-Enable optional `wgpu` batch GPU acceleration:
-
-```sh
-cargo add sparse-engram --features gpu
-```
+No Cargo feature flags are required — choose `ComputeMode::Auto`, `ComputeMode::CpuSingle`, `ComputeMode::Cpu`, or `ComputeMode::Gpu` directly inside your startup configuration (`TextSparseRouterConfig`, `BrainConfig`, `DispatchPolicy`, or `WgpuAcceleratorConfig`).
 
 ## Turnkey Facades
 
-- **`TextSparseRouter`**: O(1) slot-mapped inverted-bit SDR router with free-list slot recycling, `compact()`, custom geometry (`with_config`), batch indexing/removal (`upsert_batch`, `remove_batch`), metadata tag and predicate filtering (`upsert_with_tags`, `set_tags`, `get_tags`, `query_with_tags`, `query_filtered`), auto-GPU batch dispatch (`query_batch`), and CRC32-verified `SERT` binary persistence (`to_bytes`, `from_bytes`).
-- **`GroundedMemory`**: Turnkey associative memory wrapping `EngramBrain` with `with_config`, structured triple extraction, contradiction detection, keyed lifecycle (`observe_entry`, `update_entry`, `forget_entry`, `observe_fact`, `forget_fact`), category-filtered and batch recall (`recall_text_with_category`, `recall_text_batch`), batch grounded queries (`ask_grounded_batch`), TSV/JSONL exchange, and CRC32-verified `GMEN` persistence (`to_bytes`, `from_bytes`) preserving custom categories and logical keys.
-- **`AliasRouter`**: Token-indexed synonym and bilingual query router supporting `add_alias`, `remove_alias`, `register`, `remove`, `match_query`, `match_batch`, and CRC32-verified `SEAL` binary persistence.
+- **`TextSparseRouter`**: O(1) slot-mapped inverted-bit SDR router with free-list slot recycling, `compact()`, startup config (`TextSparseRouterConfig` + `ComputeMode` via `with_config`), batch indexing/removal (`upsert_batch`, `remove_batch`), metadata tag and predicate filtering (`upsert_with_tags`, `set_tags`, `get_tags`, `query_with_tags`, `query_filtered`), `ComputeMode`-driven batch dispatch (`query_batch`), and CRC32-verified `SERT` binary persistence (`to_bytes`, `from_bytes`).
+- **`GroundedMemory`**: Turnkey associative memory wrapping `EngramBrain` with `BrainConfig` + `ComputeMode` (`with_config`), structured triple extraction, contradiction detection, keyed lifecycle (`observe_entry`, `update_entry`, `forget_entry`, `observe_fact`, `forget_fact`), category-filtered and batch recall (`recall_text_with_category`, `recall_text_batch`), batch grounded queries (`ask_grounded_batch`), TSV/JSONL exchange, and CRC32-verified `GMEN` persistence (`to_bytes`, `from_bytes`) preserving custom categories and logical keys.
+- **`AliasRouter`**: Token-indexed synonym and bilingual query router supporting `with_config`, `add_alias`, `remove_alias`, `register`, `remove`, `match_query`, `match_batch`, and CRC32-verified `SEAL` binary persistence.
 
 ## Usage
 
@@ -48,12 +44,14 @@ cargo add sparse-engram --features gpu
 
 ```rust
 use sparse_engram::{
-    AliasRouter, DataFormat, EngramError, GroundedMemory, GroundedMemoryResult,
-    GroundedVerdictKind, MemoryRecallHit, SparseSearchHit, TextSparseRouter,
+    AliasRouter, BrainConfig, ComputeMode, DataFormat, EngramError, GroundedMemory,
+    GroundedMemoryResult, GroundedVerdictKind, MemoryRecallHit, SparseSearchHit, TextSparseRouter,
+    TextSparseRouterConfig,
 };
 
 fn main() -> Result<(), EngramError> {
-    let mut router: TextSparseRouter = TextSparseRouter::new();
+    let mut router: TextSparseRouter =
+        TextSparseRouter::with_config(TextSparseRouterConfig::with_mode(ComputeMode::Auto))?;
     router.upsert_with_tags(
         "doc.rust",
         "rust deterministic sparse engram memory",
@@ -65,11 +63,14 @@ fn main() -> Result<(), EngramError> {
     let router_bytes: Vec<u8> = router.to_bytes();
     assert!(TextSparseRouter::from_bytes(&router_bytes).is_ok());
 
-    let mut aliases: AliasRouter = AliasRouter::with_aliases(&[("night", "dark theme")]);
+    let mut aliases: AliasRouter =
+        AliasRouter::with_config(TextSparseRouterConfig::with_mode(ComputeMode::Cpu))?;
+    aliases.add_alias("night", "dark theme");
     aliases.register("cmd.dark", "Dark Theme", "appearance toggle");
     assert_eq!(aliases.match_query("night", 1)[0].get_id(), "cmd.dark");
 
-    let mut memory: GroundedMemory = GroundedMemory::new();
+    let mut memory: GroundedMemory =
+        GroundedMemory::with_config(BrainConfig::with_compute_mode(ComputeMode::Auto))?;
     assert_eq!(memory.observe_entry("db", "infra", "port = 5432"), None);
     assert_eq!(memory.update_entry("db", "infra", "port = 6432"), None);
     assert_eq!(memory.observe_fact("france", "has_capital", "paris"), None);
@@ -152,8 +153,8 @@ cargo bench -p sparse-engram --bench sparse_engram_bench
 
 ```sh
 cargo run -p crate-cli -- fmt --check
-cargo clippy -p sparse-engram --all-features --all-targets -- -D warnings
-cargo test -p sparse-engram --all-features
+cargo clippy -p sparse-engram --all-targets -- -D warnings
+cargo test -p sparse-engram
 ```
 
 ## License

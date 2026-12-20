@@ -13,6 +13,20 @@ pub struct SparseSearchHit {
     pub(crate) score_bps: u16,
 }
 
+/// Startup configuration aggregate for [`TextSparseRouter`] and [`AliasRouter`].
+#[derive(Clone, Copy, Data, Debug, Eq, Hash, PartialEq)]
+pub struct TextSparseRouterConfig {
+    /// SDR and sparse block-code geometry used to encode documents and queries.
+    #[get(type(copy))]
+    pub(crate) sdr: SdrConfig,
+    /// Stateless deterministic encoder settings.
+    #[get(type(copy))]
+    pub(crate) encoder: EncoderConfig,
+    /// Three-tier execution policy and [`ComputeMode`] governing batch dispatch.
+    #[get(type(copy))]
+    pub(crate) dispatch_policy: DispatchPolicy,
+}
+
 /// Cross-platform inverted-bit SDR router mapping string identifiers to sparse overlap scores.
 #[derive(Clone, Data, Debug)]
 pub struct TextSparseRouter {

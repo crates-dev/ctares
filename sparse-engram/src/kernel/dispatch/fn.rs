@@ -1,25 +1,21 @@
 use super::*;
 
-/// Returns the default process-wide GPU accelerator when compiled with `feature = "gpu"`.
+/// Returns the default process-wide GPU accelerator when `mode` permits GPU execution, or `None` for CPU-only modes.
+///
+/// # Arguments
+///
+/// - `ComputeMode` - Execution mode configured for the calling engine or router.
 ///
 /// # Returns
 ///
-/// - `Option<&'static dyn SdrAccelerator>` - Shared [`WgpuSdrAccelerator`] when `gpu` is enabled, otherwise `None`.
-#[cfg(feature = "gpu")]
+/// - `Option<&'static dyn SdrAccelerator>` - Shared [`WgpuSdrAccelerator`] for [`ComputeMode::Auto`] and [`ComputeMode::Gpu`], otherwise `None`.
 #[inline(always)]
 #[must_use]
-pub(crate) fn default_accelerator() -> Option<&'static dyn SdrAccelerator> {
-    Some(WgpuSdrAccelerator::shared())
-}
-
-/// Returns `None` when compiled without the `gpu` feature so callers execute deterministically on CPU.
-///
-/// # Returns
-///
-/// - `Option<&'static dyn SdrAccelerator>` - Always `None` in CPU-only builds.
-#[cfg(not(feature = "gpu"))]
-#[inline(always)]
-#[must_use]
-pub(crate) fn default_accelerator() -> Option<&'static dyn SdrAccelerator> {
-    None
+pub(crate) fn default_accelerator_for_mode(
+    mode: ComputeMode,
+) -> Option<&'static dyn SdrAccelerator> {
+    match mode {
+        ComputeMode::CpuSingle | ComputeMode::Cpu => None,
+        ComputeMode::Auto | ComputeMode::Gpu => Some(WgpuSdrAccelerator::shared()),
+    }
 }

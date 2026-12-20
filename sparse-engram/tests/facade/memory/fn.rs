@@ -196,6 +196,21 @@ fn grounded_memory_with_config_forget_update_category_and_batch() {
     let mut invalid_cfg: BrainConfig = BrainConfig::default();
     let _: &mut BrainConfig = invalid_cfg.set_sdr(SdrConfig::new(0, 0, 0));
     assert!(GroundedMemory::with_config(invalid_cfg).is_err());
+    for mode in [
+        ComputeMode::CpuSingle,
+        ComputeMode::Cpu,
+        ComputeMode::Auto,
+        ComputeMode::Gpu,
+    ] {
+        let mut mode_cfg: BrainConfig = BrainConfig::compact();
+        let _: &mut BrainConfig = mode_cfg.set_compute_mode(mode);
+        let mut mode_mem: GroundedMemory = GroundedMemory::with_config(mode_cfg).unwrap();
+        let _: Option<String> = mode_mem.observe_entry("k", "ops", "deploy blue green cluster");
+        let mode_hits: Vec<Vec<MemoryRecallHit>> =
+            mode_mem.recall_text_batch(&["deploy blue green"], 2);
+        assert!(!mode_hits[0].is_empty());
+        let _: usize = mode_mem.consolidate();
+    }
     let mut mem: GroundedMemory = GroundedMemory::with_config(BrainConfig::compact()).unwrap();
     assert!(!mem.forget_entry("   "));
     assert!(!mem.forget_entry("missing_key"));

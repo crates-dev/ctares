@@ -332,7 +332,11 @@ impl InvertedBitIndex {
         }
         let effective_min: usize = min_overlap.max(1);
         let corpus_len: usize = self.get_item_count();
-        let cpu_backend: ComputeBackend = if let Some(acc) = accelerator {
+        let allow_gpu: bool = matches!(
+            policy.get_compute_mode(),
+            ComputeMode::Auto | ComputeMode::Gpu
+        );
+        let cpu_backend: ComputeBackend = if allow_gpu && let Some(acc) = accelerator {
             let gpu_available: bool = acc.is_available();
             let resident: bool = gpu_available && acc.is_resident(self);
             let selected: ComputeBackend = policy.select_batch_backend(

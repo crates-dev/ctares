@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn compute_backend_formatting_and_ordering() {
+fn compute_backend_and_mode_formatting_and_ordering() {
     assert_eq!(ComputeBackend::default(), ComputeBackend::CpuSingle);
     assert_eq!(ComputeBackend::CpuSingle.as_str(), "cpu_single");
     assert_eq!(ComputeBackend::CpuMulti.as_str(), "cpu_multi");
@@ -16,12 +16,31 @@ fn compute_backend_formatting_and_ordering() {
     assert_eq!(set.len(), 3);
     assert!(ComputeBackend::CpuSingle < ComputeBackend::CpuMulti);
     assert!(ComputeBackend::CpuMulti < ComputeBackend::Gpu);
+    assert_eq!(ComputeMode::default(), ComputeMode::Auto);
+    assert_eq!(ComputeMode::Auto.as_str(), "auto");
+    assert_eq!(ComputeMode::CpuSingle.as_str(), "cpu_single");
+    assert_eq!(ComputeMode::Cpu.as_str(), "cpu");
+    assert_eq!(ComputeMode::Gpu.as_str(), "gpu");
+    assert_eq!(format!("{}", ComputeMode::Auto), "auto");
+    assert_eq!(format!("{}", ComputeMode::CpuSingle), "cpu_single");
+    assert_eq!(format!("{}", ComputeMode::Cpu), "cpu");
+    assert_eq!(format!("{}", ComputeMode::Gpu), "gpu");
+    let mut modes: BTreeSet<ComputeMode> = BTreeSet::new();
+    assert!(modes.insert(ComputeMode::Gpu));
+    assert!(modes.insert(ComputeMode::Auto));
+    assert!(modes.insert(ComputeMode::Cpu));
+    assert!(modes.insert(ComputeMode::CpuSingle));
+    assert_eq!(modes.len(), 4);
+    assert!(ComputeMode::Auto < ComputeMode::CpuSingle);
+    assert!(ComputeMode::CpuSingle < ComputeMode::Cpu);
+    assert!(ComputeMode::Cpu < ComputeMode::Gpu);
 }
 
 #[test]
 fn dispatch_policy_defaults_cpu_only_and_selection_branches() {
     let policy: DispatchPolicy = DispatchPolicy::new();
     assert_eq!(policy, DispatchPolicy::default());
+    assert_eq!(policy.get_compute_mode(), ComputeMode::Auto);
     assert_eq!(policy.get_batch_cpu_mt_work(), 400_000);
     assert_eq!(policy.get_batch_cpu_mt_min_queries(), 4);
     assert_eq!(policy.get_batch_gpu_resident_work(), 1_000_000);
@@ -35,17 +54,92 @@ fn dispatch_policy_defaults_cpu_only_and_selection_branches() {
     assert_eq!(policy.get_cortex_gpu_batch_min_queries(), 16);
     assert_eq!(policy.get_max_cpu_threads(), 0);
     let cpu: DispatchPolicy = DispatchPolicy::cpu_only();
+    assert_eq!(cpu, DispatchPolicy::with_mode(ComputeMode::Cpu));
+    assert_eq!(cpu.get_compute_mode(), ComputeMode::Cpu);
     assert_eq!(cpu.get_batch_cpu_mt_work(), 400_000);
-    assert_eq!(cpu.get_batch_gpu_resident_work(), usize::MAX);
-    assert_eq!(cpu.get_batch_gpu_cold_min_queries(), usize::MAX);
-    assert_eq!(cpu.get_batch_gpu_min_overlap(), usize::MAX);
-    assert_eq!(cpu.get_pairwise_gpu_min_items(), usize::MAX);
-    assert_eq!(cpu.get_cortex_gpu_single_min_segments(), usize::MAX);
-    assert_eq!(cpu.get_cortex_gpu_batch_work(), usize::MAX);
-    assert_eq!(cpu.get_cortex_gpu_batch_min_queries(), usize::MAX);
     assert_eq!(
         cpu.select_batch_backend(1_000_000, 16, 4, true, true),
         ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        cpu.select_batch_backend(10, 1, 4, true, true),
+        ComputeBackend::CpuSingle
+    );
+    let single_mode: DispatchPolicy = DispatchPolicy::with_mode(ComputeMode::CpuSingle);
+    assert_eq!(single_mode.get_compute_mode(), ComputeMode::CpuSingle);
+    assert_eq!(
+        single_mode.select_cpu_batch_backend(1_000_000, 16),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        single_mode.select_batch_backend(1_000_000, 16, 4, true, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        single_mode.select_pairwise_backend(10_000, true, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        single_mode.select_cortex_backend(1_000_000, 32, true, true),
+        ComputeBackend::CpuSingle
+    );
+    let gpu_mode: DispatchPolicy = DispatchPolicy::with_mode(ComputeMode::Gpu);
+    assert_eq!(gpu_mode.get_compute_mode(), ComputeMode::Gpu);
+    assert_eq!(
+        gpu_mode.select_batch_backend(1, 1, 1, true, false),
+        ComputeBackend::Gpu
+    );
+    assert_eq!(
+        gpu_mode.select_batch_backend(0, 1, 1, true, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        gpu_mode.select_batch_backend(1, 0, 1, true, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        gpu_mode.select_batch_backend(100_000, 4, 2, false, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        gpu_mode.select_batch_backend(10, 1, 2, false, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        gpu_mode.select_pairwise_backend(1, true, false),
+        ComputeBackend::Gpu
+    );
+    assert_eq!(
+        gpu_mode.select_pairwise_backend(0, true, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        gpu_mode.select_pairwise_backend(1_000, false, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        gpu_mode.select_pairwise_backend(10, false, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        gpu_mode.select_cortex_backend(1, 1, true, false),
+        ComputeBackend::Gpu
+    );
+    assert_eq!(
+        gpu_mode.select_cortex_backend(0, 1, true, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        gpu_mode.select_cortex_backend(1, 0, true, true),
+        ComputeBackend::CpuSingle
+    );
+    assert_eq!(
+        gpu_mode.select_cortex_backend(100_000, 4, false, true),
+        ComputeBackend::CpuMulti
+    );
+    assert_eq!(
+        gpu_mode.select_cortex_backend(10, 1, false, true),
+        ComputeBackend::CpuSingle
     );
     let mut single: DispatchPolicy = DispatchPolicy::new();
     let _: &mut DispatchPolicy = single.set_max_cpu_threads(1);
@@ -318,6 +412,40 @@ fn query_overlaps_batch_dispatches_and_falls_back_deterministically() {
         index.query_overlaps_batch_with_backend(&queries, 2, &gpu_policy, Some(&wrong_acc));
     assert_eq!(wl_be, ComputeBackend::CpuMulti);
     assert_eq!(wl_rows, expected);
+    let cpu_probe: MockAccelerator = MockAccelerator::new(true, Some(rev), MockMode::Unsorted);
+    let (cpu_mode_rows, cpu_mode_be): (Vec<Vec<BitOverlap>>, ComputeBackend) = index
+        .query_overlaps_batch_with_backend(
+            &queries,
+            2,
+            &DispatchPolicy::with_mode(ComputeMode::Cpu),
+            Some(&cpu_probe),
+        );
+    assert_eq!(cpu_mode_be, ComputeBackend::CpuSingle);
+    assert_eq!(cpu_mode_rows, expected);
+    assert_eq!(cpu_probe.resident_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(cpu_probe.query_calls.load(Ordering::Relaxed), 0);
+    let (single_mode_rows, single_mode_be): (Vec<Vec<BitOverlap>>, ComputeBackend) = index
+        .query_overlaps_batch_with_backend(
+            &queries,
+            2,
+            &DispatchPolicy::with_mode(ComputeMode::CpuSingle),
+            Some(&cpu_probe),
+        );
+    assert_eq!(single_mode_be, ComputeBackend::CpuSingle);
+    assert_eq!(single_mode_rows, expected);
+    assert_eq!(cpu_probe.query_calls.load(Ordering::Relaxed), 0);
+    let gpu_mode_acc: MockAccelerator =
+        MockAccelerator::new(true, Some(rev + 9), MockMode::Unsorted);
+    let (gpu_mode_rows, gpu_mode_be): (Vec<Vec<BitOverlap>>, ComputeBackend) = index
+        .query_overlaps_batch_with_backend(
+            &queries,
+            1,
+            &DispatchPolicy::with_mode(ComputeMode::Gpu),
+            Some(&gpu_mode_acc),
+        );
+    assert_eq!(gpu_mode_be, ComputeBackend::Gpu);
+    assert_eq!(gpu_mode_rows[0], index.query_overlaps_min(&p_a, 1));
+    assert_eq!(gpu_mode_acc.query_calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]

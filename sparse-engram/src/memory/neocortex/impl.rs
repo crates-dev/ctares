@@ -768,7 +768,12 @@ impl Neocortex {
     ///
     /// - `HierarchyReport` - Counts of merged L0 assemblies and newly created abstractions.
     pub fn merge_and_abstract(&mut self, sleep: &SleepConfig) -> HierarchyReport {
-        self.merge_and_abstract_with_policy(sleep, &DispatchPolicy::new(), default_accelerator())
+        let policy: DispatchPolicy = DispatchPolicy::new();
+        self.merge_and_abstract_with_policy(
+            sleep,
+            &policy,
+            default_accelerator_for_mode(policy.get_compute_mode()),
+        )
     }
 
     /// Merges redundant same-label L0 concepts using `policy` pairwise dispatch and builds L1/L2 abstractions.

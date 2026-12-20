@@ -123,7 +123,13 @@ impl SleepEngine {
         brain.set_last_episode_id(None);
         brain.set_last_cue_sdr(None);
         brain.set_prev_prev_cue(None);
-        let hierarchy: HierarchyReport = brain.get_mut_neocortex().merge_and_abstract(&sleep);
+        let compute_mode: ComputeMode = brain.get_config().get_compute_mode();
+        let policy: DispatchPolicy = DispatchPolicy::with_mode(compute_mode);
+        let hierarchy: HierarchyReport = brain.get_mut_neocortex().merge_and_abstract_with_policy(
+            &sleep,
+            &policy,
+            default_accelerator_for_mode(compute_mode),
+        );
         let prune: CortexPruneReport = brain.get_mut_cortex().homeostatic_prune(
             sleep.get_downscale_threshold(),
             sleep.get_downscale_delta(),

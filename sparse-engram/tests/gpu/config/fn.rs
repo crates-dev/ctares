@@ -19,23 +19,34 @@ fn types_are_send_and_sync() {
 fn config_defaults_disabled_and_accessors() {
     let cfg: WgpuAcceleratorConfig = WgpuAcceleratorConfig::new();
     assert_eq!(cfg, WgpuAcceleratorConfig::default());
-    assert!(cfg.get_enabled());
+    assert_eq!(cfg.get_mode(), ComputeMode::Auto);
+    assert!(cfg.is_gpu_enabled());
     assert_eq!(cfg.get_max_bit_plane_bytes(), DEFAULT_MAX_BIT_PLANE_BYTES);
     assert_eq!(cfg.get_max_hits_per_batch(), DEFAULT_MAX_HITS_PER_BATCH);
     assert!(cfg.get_prefer_high_performance());
     assert!(!cfg.get_allow_fallback_adapter());
     let disabled: WgpuAcceleratorConfig = WgpuAcceleratorConfig::disabled();
-    assert!(!disabled.get_enabled());
+    assert_eq!(disabled.get_mode(), ComputeMode::Cpu);
+    assert!(!disabled.is_gpu_enabled());
     assert_eq!(
         disabled.get_max_bit_plane_bytes(),
         DEFAULT_MAX_BIT_PLANE_BYTES
     );
+    let cpu_single_cfg: WgpuAcceleratorConfig =
+        WgpuAcceleratorConfig::with_mode(ComputeMode::CpuSingle);
+    assert_eq!(cpu_single_cfg.get_mode(), ComputeMode::CpuSingle);
+    assert!(!cpu_single_cfg.is_gpu_enabled());
+    let gpu_cfg: WgpuAcceleratorConfig = WgpuAcceleratorConfig::with_mode(ComputeMode::Gpu);
+    assert_eq!(gpu_cfg.get_mode(), ComputeMode::Gpu);
+    assert!(gpu_cfg.is_gpu_enabled());
     let mut custom: WgpuAcceleratorConfig = WgpuAcceleratorConfig::new();
     let _: &mut WgpuAcceleratorConfig = custom
+        .set_mode(ComputeMode::Gpu)
         .set_max_bit_plane_bytes(1024)
         .set_max_hits_per_batch(64)
         .set_prefer_high_performance(false)
         .set_allow_fallback_adapter(true);
+    assert_eq!(custom.get_mode(), ComputeMode::Gpu);
     assert_eq!(custom.get_max_bit_plane_bytes(), 1024);
     assert_eq!(custom.get_max_hits_per_batch(), 64);
     assert!(!custom.get_prefer_high_performance());
@@ -43,8 +54,9 @@ fn config_defaults_disabled_and_accessors() {
     let mut set: HashSet<WgpuAcceleratorConfig> = HashSet::new();
     assert!(set.insert(cfg));
     assert!(set.insert(disabled));
+    assert!(set.insert(cpu_single_cfg));
     assert!(set.insert(custom));
-    assert_eq!(set.len(), 3);
+    assert_eq!(set.len(), 4);
 }
 
 #[test]
@@ -100,4 +112,11 @@ fn construction_is_strictly_lazy() {
     assert!(!dis.warm_up());
     assert!(!dis.is_available());
     assert_eq!(dis.status(), GpuStatus::Disabled);
+    let dis_single: WgpuSdrAccelerator =
+        WgpuSdrAccelerator::with_config(WgpuAcceleratorConfig::with_mode(ComputeMode::CpuSingle));
+    assert_eq!(dis_single.status(), GpuStatus::Disabled);
+    assert_eq!(dis_single.device_info(), None);
+    assert!(!dis_single.is_resident(&idx));
+    assert!(!dis_single.warm_up());
+    assert!(!dis_single.is_available());
 }

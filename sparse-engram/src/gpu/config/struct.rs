@@ -3,9 +3,9 @@ use super::*;
 /// Configuration controlling lazy GPU initialization, VRAM limits, and hit-buffer caps for [`WgpuSdrAccelerator`].
 #[derive(Clone, Copy, Data, Debug, Eq, Hash, PartialEq)]
 pub struct WgpuAcceleratorConfig {
-    /// Whether GPU initialization and dispatch are enabled (`false` forces deterministic CPU fallback).
+    /// Execution mode governing whether GPU initialization and dispatch are enabled (`Auto` or `Gpu`) or disabled (`CpuSingle` or `Cpu`).
     #[get(type(copy))]
-    pub(crate) enabled: bool,
+    pub(crate) mode: ComputeMode,
     /// Maximum resident bit-plane buffer size in bytes before falling back to CPU execution.
     #[get(type(copy))]
     pub(crate) max_bit_plane_bytes: usize,

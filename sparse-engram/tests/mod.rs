@@ -5,7 +5,6 @@ mod e2e;
 mod encoder;
 mod exchange;
 mod facade;
-#[cfg(feature = "gpu")]
 mod gpu;
 mod ground;
 mod kernel;
@@ -18,12 +17,8 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Cursor, Read},
     path::{Path, PathBuf},
-    process,
+    process, ptr,
     sync::atomic::{AtomicU64, Ordering},
-};
-#[cfg(feature = "gpu")]
-use std::{
-    ptr,
     thread::{self, Scope, ScopedJoinHandle},
 };
 

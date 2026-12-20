@@ -34,16 +34,52 @@ impl Display for ComputeBackend {
     }
 }
 
+/// Canonical naming helpers for [`ComputeMode`].
+impl ComputeMode {
+    /// Returns the canonical lowercase snake_case identifier for this execution mode.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static str` - One of `"auto"`, `"cpu_single"`, `"cpu"`, or `"gpu"`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => MODE_AUTO,
+            Self::CpuSingle => MODE_CPU_SINGLE,
+            Self::Cpu => MODE_CPU,
+            Self::Gpu => MODE_GPU,
+        }
+    }
+}
+
+/// Formats a [`ComputeMode`] using its canonical lowercase identifier.
+impl Display for ComputeMode {
+    /// Writes `"auto"`, `"cpu_single"`, `"cpu"`, or `"gpu"` to the supplied formatter.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Target output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Default empirical crossover thresholds calibrated on unified-memory CPU vs Metal GPU benchmarks.
 impl Default for DispatchPolicy {
     /// Returns the default empirical [`DispatchPolicy`].
     ///
     /// # Returns
     ///
-    /// - `Self` - Policy initialized with default single-thread, multi-thread, and GPU crossover thresholds.
+    /// - `Self` - Policy initialized with [`ComputeMode::Auto`] and default single-thread, multi-thread, and GPU crossover thresholds.
     #[inline(always)]
     fn default() -> Self {
         Self {
+            compute_mode: ComputeMode::Auto,
             batch_cpu_mt_work: DEFAULT_BATCH_CPU_MT_WORK,
             batch_cpu_mt_min_queries: DEFAULT_BATCH_CPU_MT_MIN_QUERIES,
             batch_gpu_resident_work: DEFAULT_BATCH_GPU_RESIDENT_WORK,
@@ -66,14 +102,31 @@ impl DispatchPolicy {
     ///
     /// # Returns
     ///
-    /// - `Self` - Default dispatch policy.
+    /// - `Self` - Default dispatch policy using [`ComputeMode::Auto`].
     #[inline(always)]
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a [`DispatchPolicy`] that disables GPU dispatch by raising all GPU thresholds to `usize::MAX`.
+    /// Creates a [`DispatchPolicy`] configured with the requested [`ComputeMode`] and default crossover thresholds.
+    ///
+    /// # Arguments
+    ///
+    /// - `ComputeMode` - Execution mode controlling CPU 1T, CPU MT, and GPU dispatch eligibility.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Dispatch policy using `mode`.
+    #[inline(always)]
+    #[must_use]
+    pub fn with_mode(mode: ComputeMode) -> Self {
+        let mut policy: Self = Self::default();
+        let _: &mut Self = policy.set_compute_mode(mode);
+        policy
+    }
+
+    /// Creates a [`DispatchPolicy`] restricted to CPU execution ([`ComputeMode::Cpu`]).
     ///
     /// # Returns
     ///
@@ -81,16 +134,7 @@ impl DispatchPolicy {
     #[inline(always)]
     #[must_use]
     pub fn cpu_only() -> Self {
-        let mut policy: Self = Self::default();
-        let _: &mut Self = policy
-            .set_batch_gpu_resident_work(usize::MAX)
-            .set_batch_gpu_cold_min_queries(usize::MAX)
-            .set_batch_gpu_min_overlap(usize::MAX)
-            .set_pairwise_gpu_min_items(usize::MAX)
-            .set_cortex_gpu_single_min_segments(usize::MAX)
-            .set_cortex_gpu_batch_work(usize::MAX)
-            .set_cortex_gpu_batch_min_queries(usize::MAX);
-        policy
+        Self::with_mode(ComputeMode::Cpu)
     }
 
     /// Selects between [`ComputeBackend::CpuSingle`] and [`ComputeBackend::CpuMulti`] for batch overlap queries.
@@ -110,6 +154,9 @@ impl DispatchPolicy {
         corpus_len: usize,
         query_count: usize,
     ) -> ComputeBackend {
+        if self.get_compute_mode() == ComputeMode::CpuSingle {
+            return ComputeBackend::CpuSingle;
+        }
         let work: usize = corpus_len.saturating_mul(query_count);
         if self.get_max_cpu_threads() != 1
             && work >= self.get_batch_cpu_mt_work()
@@ -144,16 +191,32 @@ impl DispatchPolicy {
         gpu_available: bool,
         resident: bool,
     ) -> ComputeBackend {
-        let work: usize = corpus_len.saturating_mul(query_count);
-        if gpu_available
-            && Self::meets_gpu_threshold(min_overlap, self.get_batch_gpu_min_overlap())
-            && Self::meets_gpu_threshold(work, self.get_batch_gpu_resident_work())
-            && (resident
-                || Self::meets_gpu_threshold(query_count, self.get_batch_gpu_cold_min_queries()))
-        {
-            ComputeBackend::Gpu
-        } else {
-            self.select_cpu_batch_backend(corpus_len, query_count)
+        match self.get_compute_mode() {
+            ComputeMode::CpuSingle => ComputeBackend::CpuSingle,
+            ComputeMode::Cpu => self.select_cpu_batch_backend(corpus_len, query_count),
+            ComputeMode::Gpu => {
+                if gpu_available && corpus_len > 0 && query_count > 0 {
+                    ComputeBackend::Gpu
+                } else {
+                    self.select_cpu_batch_backend(corpus_len, query_count)
+                }
+            }
+            ComputeMode::Auto => {
+                let work: usize = corpus_len.saturating_mul(query_count);
+                if gpu_available
+                    && Self::meets_gpu_threshold(min_overlap, self.get_batch_gpu_min_overlap())
+                    && Self::meets_gpu_threshold(work, self.get_batch_gpu_resident_work())
+                    && (resident
+                        || Self::meets_gpu_threshold(
+                            query_count,
+                            self.get_batch_gpu_cold_min_queries(),
+                        ))
+                {
+                    ComputeBackend::Gpu
+                } else {
+                    self.select_cpu_batch_backend(corpus_len, query_count)
+                }
+            }
         }
     }
 
@@ -176,17 +239,26 @@ impl DispatchPolicy {
         gpu_available: bool,
         resident: bool,
     ) -> ComputeBackend {
-        if gpu_available
-            && resident
-            && Self::meets_gpu_threshold(item_count, self.get_pairwise_gpu_min_items())
-        {
-            ComputeBackend::Gpu
-        } else if self.get_max_cpu_threads() != 1
-            && item_count >= self.get_pairwise_cpu_mt_min_items()
-        {
-            ComputeBackend::CpuMulti
-        } else {
-            ComputeBackend::CpuSingle
+        match self.get_compute_mode() {
+            ComputeMode::CpuSingle => ComputeBackend::CpuSingle,
+            ComputeMode::Cpu => self.select_cpu_pairwise_backend(item_count),
+            ComputeMode::Gpu => {
+                if gpu_available && item_count > 0 {
+                    ComputeBackend::Gpu
+                } else {
+                    self.select_cpu_pairwise_backend(item_count)
+                }
+            }
+            ComputeMode::Auto => {
+                if gpu_available
+                    && resident
+                    && Self::meets_gpu_threshold(item_count, self.get_pairwise_gpu_min_items())
+                {
+                    ComputeBackend::Gpu
+                } else {
+                    self.select_cpu_pairwise_backend(item_count)
+                }
+            }
         }
     }
 
@@ -211,32 +283,82 @@ impl DispatchPolicy {
         gpu_available: bool,
         resident: bool,
     ) -> ComputeBackend {
-        if batch_size <= 1 {
-            if gpu_available
-                && resident
-                && Self::meets_gpu_threshold(
-                    segment_count,
-                    self.get_cortex_gpu_single_min_segments(),
-                )
-            {
-                ComputeBackend::Gpu
-            } else {
-                ComputeBackend::CpuSingle
+        match self.get_compute_mode() {
+            ComputeMode::CpuSingle => ComputeBackend::CpuSingle,
+            ComputeMode::Cpu => self.select_cpu_cortex_backend(segment_count, batch_size),
+            ComputeMode::Gpu => {
+                if gpu_available && segment_count > 0 && batch_size > 0 {
+                    ComputeBackend::Gpu
+                } else {
+                    self.select_cpu_cortex_backend(segment_count, batch_size)
+                }
             }
+            ComputeMode::Auto => {
+                let use_gpu: bool = if batch_size <= 1 {
+                    gpu_available
+                        && resident
+                        && Self::meets_gpu_threshold(
+                            segment_count,
+                            self.get_cortex_gpu_single_min_segments(),
+                        )
+                } else {
+                    let work: usize = segment_count.saturating_mul(batch_size);
+                    gpu_available
+                        && resident
+                        && Self::meets_gpu_threshold(
+                            batch_size,
+                            self.get_cortex_gpu_batch_min_queries(),
+                        )
+                        && Self::meets_gpu_threshold(work, self.get_cortex_gpu_batch_work())
+                };
+                if use_gpu {
+                    ComputeBackend::Gpu
+                } else {
+                    self.select_cpu_cortex_backend(segment_count, batch_size)
+                }
+            }
+        }
+    }
+
+    /// Selects between [`ComputeBackend::CpuSingle`] and [`ComputeBackend::CpuMulti`] for pairwise comparisons.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of items compared pairwise.
+    ///
+    /// # Returns
+    ///
+    /// - `ComputeBackend` - Selected CPU execution backend.
+    #[inline(always)]
+    #[must_use]
+    fn select_cpu_pairwise_backend(&self, item_count: usize) -> ComputeBackend {
+        if self.get_max_cpu_threads() != 1 && item_count >= self.get_pairwise_cpu_mt_min_items() {
+            ComputeBackend::CpuMulti
         } else {
-            let work: usize = segment_count.saturating_mul(batch_size);
-            if gpu_available
-                && resident
-                && Self::meets_gpu_threshold(batch_size, self.get_cortex_gpu_batch_min_queries())
-                && Self::meets_gpu_threshold(work, self.get_cortex_gpu_batch_work())
-            {
-                ComputeBackend::Gpu
-            } else if self.get_max_cpu_threads() != 1 && work >= self.get_cortex_cpu_mt_batch_work()
-            {
-                ComputeBackend::CpuMulti
-            } else {
-                ComputeBackend::CpuSingle
-            }
+            ComputeBackend::CpuSingle
+        }
+    }
+
+    /// Selects between [`ComputeBackend::CpuSingle`] and [`ComputeBackend::CpuMulti`] for cortical counting.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of live dendritic segments.
+    /// - `usize` - Number of input steps evaluated in the batch.
+    ///
+    /// # Returns
+    ///
+    /// - `ComputeBackend` - Selected CPU execution backend.
+    #[inline(always)]
+    #[must_use]
+    fn select_cpu_cortex_backend(&self, segment_count: usize, batch_size: usize) -> ComputeBackend {
+        if batch_size > 1
+            && self.get_max_cpu_threads() != 1
+            && segment_count.saturating_mul(batch_size) >= self.get_cortex_cpu_mt_batch_work()
+        {
+            ComputeBackend::CpuMulti
+        } else {
+            ComputeBackend::CpuSingle
         }
     }
 

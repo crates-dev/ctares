@@ -1,5 +1,53 @@
 use super::*;
 
+/// Default compact startup configuration for [`TextSparseRouterConfig`].
+impl Default for TextSparseRouterConfig {
+    /// Returns the default [`TextSparseRouterConfig`] using compact SDR geometry (`1024 / 32 / 32`) and [`ComputeMode::Auto`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default router startup configuration.
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            sdr: SdrConfig::compact(),
+            encoder: EncoderConfig::default(),
+            dispatch_policy: DispatchPolicy::new(),
+        }
+    }
+}
+
+/// Constructors for [`TextSparseRouterConfig`].
+impl TextSparseRouterConfig {
+    /// Creates a [`TextSparseRouterConfig`] initialized with compact geometry and [`ComputeMode::Auto`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default router startup configuration.
+    #[inline(always)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`TextSparseRouterConfig`] configured with the requested [`ComputeMode`].
+    ///
+    /// # Arguments
+    ///
+    /// - `ComputeMode` - Execution mode controlling CPU 1T, CPU MT, and GPU batch dispatch.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Router startup configuration using `mode`.
+    #[inline(always)]
+    #[must_use]
+    pub fn with_mode(mode: ComputeMode) -> Self {
+        let mut config: Self = Self::default();
+        let _: &mut Self = config.set_dispatch_policy(DispatchPolicy::with_mode(mode));
+        config
+    }
+}
+
 /// Default construction for [`TextSparseRouter`].
 impl Default for TextSparseRouter {
     /// Creates an empty router with compact SDR geometry.
@@ -35,20 +83,18 @@ impl TextSparseRouter {
         }
     }
 
-    /// Creates an empty [`TextSparseRouter`] with validated custom [`SdrConfig`] and [`EncoderConfig`].
+    /// Creates an empty [`TextSparseRouter`] with a validated [`TextSparseRouterConfig`].
     ///
     /// # Arguments
     ///
-    /// - `SdrConfig` - Target SDR width, target active bits, and block geometry.
-    /// - `EncoderConfig` - Deterministic hashing and n-gram feature parameters.
+    /// - `TextSparseRouterConfig` - Startup geometry, encoder, and dispatch policy configuration.
     ///
     /// # Returns
     ///
     /// - `Result<Self, EngramError>` - Configured router or [`EngramError::InvalidConfig`] on invalid geometry.
-    pub fn with_config(
-        sdr_config: SdrConfig,
-        encoder_config: EncoderConfig,
-    ) -> Result<Self, EngramError> {
+    pub fn with_config(config: TextSparseRouterConfig) -> Result<Self, EngramError> {
+        let sdr_config: SdrConfig = config.get_sdr();
+        let encoder_config: EncoderConfig = config.get_encoder();
         let mut probe: BrainConfig = BrainConfig::default();
         let _: &mut BrainConfig = probe.set_sdr(sdr_config).set_encoder(encoder_config);
         let _: &mut CortexConfig = probe.get_mut_cortex().set_cells_per_column(1);
@@ -62,7 +108,7 @@ impl TextSparseRouter {
             slots: Vec::new(),
             free_slots: Vec::new(),
             slot_tags: HashMap::new(),
-            dispatch_policy: DispatchPolicy::new(),
+            dispatch_policy: config.get_dispatch_policy(),
         })
     }
 
@@ -418,7 +464,7 @@ impl TextSparseRouter {
         })
     }
 
-    /// Evaluates a batch of text queries using the configured [`DispatchPolicy`] and default accelerator (auto-GPU when enabled).
+    /// Evaluates a batch of text queries using the configured [`DispatchPolicy`] and [`ComputeMode`].
     ///
     /// # Arguments
     ///
@@ -436,7 +482,9 @@ impl TextSparseRouter {
         min_overlap: u16,
         top_k: usize,
     ) -> (Vec<Vec<SparseSearchHit>>, ComputeBackend) {
-        self.query_batch_with_accelerator(queries, min_overlap, top_k, default_accelerator())
+        let accelerator: Option<&dyn SdrAccelerator> =
+            default_accelerator_for_mode(self.get_dispatch_policy().get_compute_mode());
+        self.query_batch_with_accelerator(queries, min_overlap, top_k, accelerator)
     }
 
     /// Evaluates a batch of text queries using an optional [`SdrAccelerator`] with automatic CPU fallback.
@@ -566,7 +614,9 @@ impl TextSparseRouter {
             .set_char_ngram_len(reader.read_u8()?)
             .set_multiscale_scalar(reader.read_bool()?)
             .set_default_scalar_resolution_milli(reader.read_i64_zigzag()?);
-        let mut router: Self = Self::with_config(sdr_cfg, enc_cfg)?;
+        let mut router_cfg: TextSparseRouterConfig = TextSparseRouterConfig::default();
+        let _: &mut TextSparseRouterConfig = router_cfg.set_sdr(sdr_cfg).set_encoder(enc_cfg);
+        let mut router: Self = Self::with_config(router_cfg)?;
         let entry_count: usize = reader.read_usize_varint(FACADE_MAX_ENTRY_COUNT)?;
         for _ in 0..entry_count {
             let raw_id: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
@@ -1577,6 +1627,25 @@ impl AliasRouter {
             token_aliases: HashMap::new(),
             phrase_aliases: Vec::new(),
         }
+    }
+
+    /// Creates an empty [`AliasRouter`] configured with a validated [`TextSparseRouterConfig`].
+    ///
+    /// # Arguments
+    ///
+    /// - `TextSparseRouterConfig` - Startup geometry, encoder, and dispatch policy configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, EngramError>` - Configured alias router or [`EngramError::InvalidConfig`].
+    pub fn with_config(config: TextSparseRouterConfig) -> Result<Self, EngramError> {
+        let router: TextSparseRouter = TextSparseRouter::with_config(config)?;
+        Ok(Self {
+            router,
+            aliases: Vec::new(),
+            token_aliases: HashMap::new(),
+            phrase_aliases: Vec::new(),
+        })
     }
 
     /// Creates an [`AliasRouter`] pre-populated with `(trigger, expansion)` alias pairs.

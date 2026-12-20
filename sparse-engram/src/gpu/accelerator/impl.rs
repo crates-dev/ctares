@@ -660,7 +660,7 @@ impl WgpuSdrAccelerator {
     /// - `GpuStatus` - Current initialization and availability state.
     #[must_use]
     pub fn status(&self) -> GpuStatus {
-        if !self.get_config().get_enabled() {
+        if !self.get_config().is_gpu_enabled() {
             return GpuStatus::Disabled;
         }
         match self.get_context().get() {
@@ -677,7 +677,7 @@ impl WgpuSdrAccelerator {
     /// - `Option<GpuDeviceInfo>` - Cloned device info when [`Self::status`] is [`GpuStatus::Ready`], otherwise `None`.
     #[must_use]
     pub fn device_info(&self) -> Option<GpuDeviceInfo> {
-        if !self.get_config().get_enabled() {
+        if !self.get_config().is_gpu_enabled() {
             return None;
         }
         self.get_context()
@@ -768,7 +768,7 @@ impl WgpuSdrAccelerator {
     /// - `Option<&GpuContext>` - Shared GPU context if enabled, initialized, and healthy.
     fn get_or_init_context(&self) -> Option<&GpuContext> {
         let config: WgpuAcceleratorConfig = self.get_config();
-        if !config.get_enabled() {
+        if !config.is_gpu_enabled() {
             return None;
         }
         self.get_context()
@@ -1243,7 +1243,7 @@ impl SdrAccelerator for WgpuSdrAccelerator {
     ///
     /// - `bool` - Whether `index` is resident on the GPU at its current revision.
     fn is_resident(&self, index: &InvertedBitIndex) -> bool {
-        if !self.get_config().get_enabled() {
+        if !self.get_config().is_gpu_enabled() {
             return false;
         }
         if let Some(Some(ctx)) = self.get_context().get()
@@ -1328,7 +1328,7 @@ impl WgpuSdrAccelerator {
     /// - `GpuStatus` - Current non-desktop fallback status.
     #[must_use]
     pub fn status(&self) -> GpuStatus {
-        if !self.get_config().get_enabled() {
+        if !self.get_config().is_gpu_enabled() {
             GpuStatus::Disabled
         } else {
             GpuStatus::Unavailable

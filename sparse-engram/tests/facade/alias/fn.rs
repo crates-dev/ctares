@@ -47,6 +47,18 @@ fn push_alias_str(out: &mut Vec<u8>, text: &str) {
 
 #[test]
 fn alias_router_expansion_matching_and_lifecycle() {
+    let mut bad_cfg: TextSparseRouterConfig = TextSparseRouterConfig::new();
+    let _: &mut TextSparseRouterConfig = bad_cfg.set_sdr(SdrConfig::new(0, 0, 0));
+    assert!(AliasRouter::with_config(bad_cfg).is_err());
+    let mut cfg_router: AliasRouter =
+        AliasRouter::with_config(TextSparseRouterConfig::with_mode(ComputeMode::Cpu)).unwrap();
+    cfg_router.add_alias("night", "dark theme");
+    cfg_router.register("cmd.dark", "Dark Theme", "appearance");
+    assert_eq!(cfg_router.match_query("night", 1)[0].get_id(), "cmd.dark");
+    let (cfg_batch, cfg_backend): (Vec<Vec<SparseSearchHit>>, ComputeBackend) =
+        cfg_router.match_batch(&["night"], 1);
+    assert_eq!(cfg_backend, ComputeBackend::CpuSingle);
+    assert_eq!(cfg_batch[0][0].get_id(), "cmd.dark");
     let mut router: AliasRouter = AliasRouter::default();
     assert!(router.is_empty());
     assert_eq!(router.len(), 0);

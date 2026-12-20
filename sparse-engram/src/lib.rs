@@ -4,7 +4,7 @@
 //! block-code encoding, active dendritic predictive coding, complementary
 //! hippocampal/neocortical memory, sleep consolidation, closed-world grounded
 //! retrieval, TSV/JSONL exchange, compact binary `.eng` persistence, and
-//! opt-in `wgpu` GPU batch compute acceleration (`feature = "gpu"`).
+//! runtime-configurable `wgpu` GPU batch compute acceleration (`ComputeMode`).
 
 mod brain;
 mod codec;
@@ -12,21 +12,16 @@ mod cortex;
 mod encoder;
 mod exchange;
 mod facade;
-#[cfg(feature = "gpu")]
 mod gpu;
 mod ground;
 mod kernel;
 mod memory;
 
-#[cfg(feature = "gpu")]
-pub use gpu::*;
 pub use {
-    brain::*, codec::*, cortex::*, encoder::*, exchange::*, facade::*, ground::*, kernel::*,
-    memory::*,
+    brain::*, codec::*, cortex::*, encoder::*, exchange::*, facade::*, gpu::*, ground::*,
+    kernel::*, memory::*,
 };
 
-#[cfg(feature = "gpu")]
-use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, Scope, ScopedJoinHandle};
 use std::{
@@ -43,9 +38,11 @@ use std::{
     num::ParseIntError,
     path::Path,
     str::{self, FromStr, from_utf8},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-#[cfg(feature = "gpu")]
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::{
     mem::size_of_val,
@@ -57,7 +54,6 @@ use std::{
 };
 
 use lombok_macros::{Data, Getter, GetterMut, New};
-#[cfg(feature = "gpu")]
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use {
     pollster::block_on,

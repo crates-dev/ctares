@@ -1,7 +1,8 @@
 mod r#const;
 
 use sparse_engram::{
-    BrainConfig, DataFormat, EngramError, GroundedMemory, GroundedMemoryResult, MemoryRecallHit,
+    BrainConfig, ComputeMode, DataFormat, EngramError, GroundedMemory, GroundedMemoryResult,
+    MemoryRecallHit,
 };
 
 use r#const::*;
@@ -12,7 +13,9 @@ use r#const::*;
 ///
 /// - `Result<(), EngramError>` - `Ok(())` when every memory and snapshot operation succeeds.
 fn main() -> Result<(), EngramError> {
-    let mut memory: GroundedMemory = GroundedMemory::with_config(BrainConfig::compact())?;
+    let mut config: BrainConfig = BrainConfig::compact();
+    let _: &mut BrainConfig = config.set_compute_mode(ComputeMode::Auto);
+    let mut memory: GroundedMemory = GroundedMemory::with_config(config)?;
     let _: Option<String> = memory.observe_entry(KEY_DB_PORT, CAT_INFRA, ENTRY_PORT_INITIAL);
     let _: Option<String> = memory.observe_entry(KEY_DEPLOY_NOTE, CAT_OPS, ENTRY_DEPLOY_NOTE);
     let _: Option<String> = memory.observe_fact(FACT_SUBJECT, FACT_RELATION, FACT_OBJECT);

@@ -149,6 +149,7 @@ impl Default for BrainConfig {
             neocortex: NeocortexConfig::default(),
             neuromod: NeuromodConfig::default(),
             anomaly_threshold_bps: ANOMALY_THRESHOLD_BPS,
+            compute_mode: ComputeMode::Auto,
         }
     }
 }
@@ -164,6 +165,23 @@ impl BrainConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a default [`BrainConfig`] configured with the requested [`ComputeMode`].
+    ///
+    /// # Arguments
+    ///
+    /// - `ComputeMode` - Execution mode governing CPU/GPU backend dispatch.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default [`BrainConfig`] using `mode`.
+    #[inline(always)]
+    #[must_use]
+    pub fn with_compute_mode(mode: ComputeMode) -> Self {
+        let mut config: Self = Self::default();
+        let _: &mut Self = config.set_compute_mode(mode);
+        config
     }
 
     /// Returns the compact preset (`1024 / 32 / 32`, `4` cells per column).

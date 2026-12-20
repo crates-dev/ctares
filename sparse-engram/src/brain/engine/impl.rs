@@ -911,13 +911,15 @@ impl EngramBrain {
             .collect();
         let cue_refs: Vec<&Sdr> = cues.iter().collect();
         let min_bps: u16 = self.get_config().get_hippocampus().get_min_recall_bps();
+        let compute_mode: ComputeMode = self.get_config().get_compute_mode();
+        let policy: DispatchPolicy = DispatchPolicy::with_mode(compute_mode);
         let sdr_batches: Vec<Vec<EpisodeMatch>> = self.get_hippocampus().recall_batch(
             &cue_refs,
             None,
             top_k,
             min_bps,
-            &DispatchPolicy::new(),
-            default_accelerator(),
+            &policy,
+            default_accelerator_for_mode(compute_mode),
         );
         let mut token_hashes: Vec<u64> = Vec::new();
         let mut out: Vec<Vec<QueryAnswer>> = Vec::with_capacity(queries.len());

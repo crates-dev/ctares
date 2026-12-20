@@ -224,4 +224,7 @@ pub struct BrainConfig {
     /// Surprise threshold in basis points above which an observation is flagged anomalous.
     #[get(type(copy))]
     pub(crate) anomaly_threshold_bps: u16,
+    /// Execution mode governing CPU/GPU backend dispatch for batch recall and consolidation workloads.
+    #[get(type(copy))]
+    pub(crate) compute_mode: ComputeMode,
 }
