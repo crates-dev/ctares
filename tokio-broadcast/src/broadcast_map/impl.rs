@@ -723,13 +723,13 @@ where
         {
             active.store(prev + 1, Ordering::Relaxed);
             compiler_fence(Ordering::SeqCst);
-            return writer_flag.load(Ordering::Relaxed) == 0;
+            writer_flag.load(Ordering::Relaxed) == 0
         }
         #[cfg(target_os = "windows")]
         {
             active.store(prev + 1, Ordering::Relaxed);
             compiler_fence(Ordering::SeqCst);
-            return writer_flag.load(Ordering::Relaxed) == 0;
+            writer_flag.load(Ordering::Relaxed) == 0
         }
         #[cfg(not(target_os = "windows"))]
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
