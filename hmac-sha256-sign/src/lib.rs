@@ -27,11 +27,13 @@ use std::arch::is_x86_feature_detected;
     target_feature = "ssse3",
     not(debug_assertions)
 ))]
-use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
+use std::arch::x86_64::{
+    __m128i, _mm_loadu_si128, _mm_set_epi8, _mm_shuffle_epi8, _mm_storeu_si128,
+};
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 use std::arch::x86_64::{
     _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128,
-    _mm_set_epi8, _mm_set1_epi8, _mm_set1_epi32, _mm_shuffle_epi8, _mm_subs_epu8,
+    _mm_set1_epi8, _mm_set1_epi32, _mm_subs_epu8,
 };
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "sha", not(debug_assertions)))]
