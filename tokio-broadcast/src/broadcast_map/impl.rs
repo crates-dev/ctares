@@ -641,6 +641,132 @@ where
         }
     }
 
+    /// Registers Linux `MEMBARRIER_CMD_PRIVATE_EXPEDITED` once per process for zero-fence reads.
+    #[inline(always)]
+    pub(super) fn ensure_membarrier_registered() {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        MEMBARRIER_REGISTERED.call_once(|| {
+            unsafe extern "C" {
+                /// Invokes the raw Linux `syscall` entry point for process-wide membarrier registration.
+                ///
+                /// # Arguments
+                ///
+                /// - `isize` - Kernel syscall number.
+                /// - `...` - Variadic syscall arguments.
+                ///
+                /// # Returns
+                ///
+                /// - `isize` - Kernel return code.
+                fn syscall(num: isize, ...) -> isize;
+            }
+            let _: isize = unsafe {
+                syscall(
+                    SYS_MEMBARRIER,
+                    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+                    0i32,
+                )
+            };
+        });
+    }
+
+    /// Issues an asymmetric process-wide memory barrier on writer entry/drain on Linux and Windows.
+    #[inline(always)]
+    fn issue_asymmetric_writer_barrier() {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            unsafe extern "C" {
+                /// Invokes the raw Linux `syscall` entry point for expedited private membarrier.
+                ///
+                /// # Arguments
+                ///
+                /// - `isize` - Kernel syscall number.
+                /// - `...` - Variadic syscall arguments.
+                ///
+                /// # Returns
+                ///
+                /// - `isize` - Kernel return code.
+                fn syscall(num: isize, ...) -> isize;
+            }
+            let _: isize =
+                unsafe { syscall(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0i32) };
+        }
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                /// Flushes write buffers across all processor cores in the current process.
+                fn FlushProcessWriteBuffers();
+            }
+            unsafe {
+                FlushProcessWriteBuffers();
+            }
+        }
+    }
+
+    /// Marks an owned reader slot active and checks whether any writer is active or draining.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU32` - Caller's owned reader nesting counter.
+    /// - `u32` - Previously observed nesting depth.
+    /// - `&AtomicU32` - Shard writer flag.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when no writer is active or draining.
+    #[inline(always)]
+    fn enter_owned_reader(active: &AtomicU32, prev: u32, writer_flag: &AtomicU32) -> bool {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            active.store(prev + 1, Ordering::Relaxed);
+            compiler_fence(Ordering::SeqCst);
+            writer_flag.load(Ordering::Relaxed) == 0
+        }
+        #[cfg(target_os = "windows")]
+        {
+            active.store(prev + 1, Ordering::Relaxed);
+            compiler_fence(Ordering::SeqCst);
+            writer_flag.load(Ordering::Relaxed) == 0
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            active.store(prev + 1, Ordering::SeqCst);
+            writer_flag.load(Ordering::SeqCst) == 0
+        }
+    }
+
+    /// Releases an owned reader slot with asymmetric compiler-fence ordering on Linux/Windows or `Release` elsewhere.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU32` - Caller's owned reader nesting counter.
+    /// - `u32` - Previous nesting depth to restore.
+    #[inline(always)]
+    pub(super) fn exit_owned_reader(active: &AtomicU32, prev: u32) {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            compiler_fence(Ordering::Release);
+            active.store(prev, Ordering::Relaxed);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            compiler_fence(Ordering::Release);
+            active.store(prev, Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            active.store(prev, Ordering::Release);
+        }
+    }
+
     /// Acquires a shared read guard using the caller's owned `ReaderSlot` with zero RMW ops.
     ///
     /// # Arguments
@@ -668,8 +794,7 @@ where
         let ReaderSlot { owner_tid, active } = slot;
         if owner_tid.load(Ordering::Relaxed) == tid {
             let prev: u32 = active.load(Ordering::Relaxed);
-            active.store(prev + 1, Ordering::SeqCst);
-            if writer_flag.load(Ordering::SeqCst) == 0 {
+            if Self::enter_owned_reader(active, prev, writer_flag) {
                 return BroadcastReadGuard {
                     counter: active,
                     owned_prev: prev,
@@ -813,6 +938,7 @@ where
         {
             Self::backoff_spin(&mut spins);
         }
+        Self::issue_asymmetric_writer_barrier();
         for slot in reader_slots {
             let ReaderSlot { active, .. } = slot;
             let mut drain_spins: u32 = 0;
@@ -825,6 +951,7 @@ where
         while readers.load(Ordering::SeqCst) != 0 {
             Self::backoff_spin(&mut overflow_spins);
         }
+        Self::issue_asymmetric_writer_barrier();
         BroadcastWriteGuard { shard: self }
     }
 }
@@ -894,7 +1021,7 @@ where
         } = self;
         let prev: u32 = *owned_prev;
         if prev != GUARD_SHARED_OVERFLOW {
-            counter.store(prev, Ordering::Release);
+            BroadcastShard::<T>::exit_owned_reader(counter, prev);
         } else {
             Self::release_overflow(counter);
         }
@@ -955,13 +1082,14 @@ impl<T> BroadcastShardedMap<T>
 where
     T: BroadcastTrait,
 {
-    /// Creates a new empty 64-shard storage container with 32 cache-line-isolated reader slots.
+    /// Creates a new empty 64-shard storage container with 64 cache-line-isolated reader slots.
     ///
     /// # Returns
     ///
     /// - `Self` - Empty sharded map.
     #[inline(always)]
     pub(super) fn new() -> Self {
+        BroadcastShard::<T>::ensure_membarrier_registered();
         Self {
             total_len: AtomicUsize::new(0),
             reader_slots: Box::new(array::from_fn(|_: usize| ReaderSlot::new())),
@@ -989,7 +1117,7 @@ where
                 );
             }
             let tid: u64 = (raw & !7) | 1;
-            let slot_idx: usize = ((raw >> 14) as usize) & READER_SLOT_MASK;
+            let slot_idx: usize = (((raw >> 14) ^ (raw >> 20)) as usize) & READER_SLOT_MASK;
             (tid, unsafe { reader_slots.get_unchecked(slot_idx) })
         }
         #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
@@ -1589,6 +1717,9 @@ where
 
     /// Atomically removes `key` only if it currently exists and has zero active receivers.
     ///
+    /// Uses a lock-free empty-shard pre-check to reject empty shards without locking, then
+    /// confirms and removes under a single exclusive shard write lock.
+    ///
     /// # Arguments
     ///
     /// - `K` - Key convertible to `str`.
@@ -1603,6 +1734,32 @@ where
         let key_ref: &str = key.as_ref();
         let map: &BroadcastMapStorage<T> = self.get();
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        if shard.count.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        Self::unsubscribe_if_empty_cold(map, shard, hash, key_ref)
+    }
+
+    /// Cold exclusive-write confirmation path for `unsubscribe_if_empty`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastMapStorage<T>` - Owning sharded map storage.
+    /// - `&BroadcastShard<T>` - Target shard partition.
+    /// - `u64` - Precomputed 64-bit hash of `key_ref`.
+    /// - `&str` - Key string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the channel remained empty under the write lock and was removed.
+    #[cold]
+    #[inline(never)]
+    fn unsubscribe_if_empty_cold(
+        map: &BroadcastMapStorage<T>,
+        shard: &BroadcastShard<T>,
+        hash: u64,
+        key_ref: &str,
+    ) -> bool {
         let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
         let is_empty: bool = match guard.get_by_hash(hash, key_ref) {
             Some(sender) => sender.receiver_count() == 0,

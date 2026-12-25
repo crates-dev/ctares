@@ -68,7 +68,32 @@ impl Decode {
                             let d3: uint8x16_t = veorq_u8(vld1q_u8(a.add(48)), vld1q_u8(b.add(48)));
                             vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) == 0
                         };
-                    #[cfg(not(target_arch = "aarch64"))]
+                    #[cfg(target_arch = "x86_64")]
+                    let cache_hit: bool = cache.valid
+                        && unsafe {
+                            let a: *const u8 = cache.charset.as_ptr();
+                            let b: *const u8 = charset_bytes.as_ptr();
+                            let d0: __m128i = _mm_xor_si128(
+                                _mm_loadu_si128(a.cast::<__m128i>()),
+                                _mm_loadu_si128(b.cast::<__m128i>()),
+                            );
+                            let d1: __m128i = _mm_xor_si128(
+                                _mm_loadu_si128(a.add(16).cast::<__m128i>()),
+                                _mm_loadu_si128(b.add(16).cast::<__m128i>()),
+                            );
+                            let d2: __m128i = _mm_xor_si128(
+                                _mm_loadu_si128(a.add(32).cast::<__m128i>()),
+                                _mm_loadu_si128(b.add(32).cast::<__m128i>()),
+                            );
+                            let d3: __m128i = _mm_xor_si128(
+                                _mm_loadu_si128(a.add(48).cast::<__m128i>()),
+                                _mm_loadu_si128(b.add(48).cast::<__m128i>()),
+                            );
+                            let diff: __m128i =
+                                _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+                            _mm_movemask_epi8(_mm_cmpeq_epi8(diff, _mm_set1_epi8(0))) == 0xFFFF
+                        };
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                     let cache_hit: bool = cache.valid && cache.charset.as_slice() == charset_bytes;
                     if !cache_hit {
                         if !charset.is_ascii() {

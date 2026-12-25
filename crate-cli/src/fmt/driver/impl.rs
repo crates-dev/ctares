@@ -142,6 +142,26 @@ impl WorkspaceFormatter {
         Ok(report)
     }
 
+    /// Resolves the direct toolchain `rustfmt` executable when `found` is a `.cargo/bin` rustup proxy shim.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Candidate `rustfmt` binary path discovered on `PATH`.
+    /// - `&Path` - Workspace root directory checked for `rust-toolchain` overrides.
+    /// - `Option<&str>` - Optional `RUSTUP_TOOLCHAIN` override value.
+    ///
+    /// # Returns
+    ///
+    /// - `PathBuf` - Direct toolchain `rustfmt` path when resolvable, otherwise `found.to_path_buf()`.
+    pub fn resolve_rustfmt_binary(
+        found: &Path,
+        workspace_root: &Path,
+        toolchain_override: Option<&str>,
+    ) -> PathBuf {
+        resolve_direct_rustfmt(found, workspace_root, toolchain_override)
+            .unwrap_or_else(|| found.to_path_buf())
+    }
+
     /// Executes the unified text and Rust formatting pipeline (all text files, derive sorting, and `cargo fmt`) without clippy-fix.
     ///
     /// Designed as the shared first pass called by both `crate fmt` and framework CLIs such as `euv fmt` and `hyperlane fmt`.
@@ -168,15 +188,48 @@ impl WorkspaceFormatter {
         } else {
             (root.to_path_buf(), root.join(CARGO_TOML))
         };
+        if !check && manifest_path.exists() {
+            let manifest_str: String = manifest_path.display().to_string();
+            let (text_res, derive_res): (
+                Result<UnifiedFmtReport, io::Error>,
+                Result<(), io::Error>,
+            ) = scope(|s: &Scope<'_, '_>| {
+                let derive_handle: ScopedJoinHandle<'_, Result<(), io::Error>> =
+                    s.spawn(|| format_derive_attributes_sync(&manifest_str));
+                let text_out: Result<UnifiedFmtReport, io::Error> =
+                    WorkspaceFormatter::format_workspace_text_files(&workspace_root, false);
+                let derive_out: Result<(), io::Error> = derive_handle.join().unwrap_or(Ok(()));
+                (text_out, derive_out)
+            });
+            let report: UnifiedFmtReport = text_res?;
+            derive_res?;
+            run_cargo_fmt(Some(&manifest_str), false).await?;
+            return Ok(report);
+        }
+        if check && manifest_path.exists() {
+            let (text_res, rust_res): (
+                Result<UnifiedFmtReport, io::Error>,
+                Option<Result<(), io::Error>>,
+            ) = scope(|s: &Scope<'_, '_>| {
+                let rust_handle: ScopedJoinHandle<'_, Option<Result<(), io::Error>>> =
+                    s.spawn(|| run_parallel_rustfmt(&manifest_path, true));
+                let text_out: Result<UnifiedFmtReport, io::Error> =
+                    WorkspaceFormatter::format_workspace_text_files(&workspace_root, true);
+                let rust_out: Option<Result<(), io::Error>> = rust_handle.join().unwrap_or(None);
+                (text_out, rust_out)
+            });
+            let report: UnifiedFmtReport = text_res?;
+            match rust_res {
+                Some(res) => res?,
+                None => {
+                    let manifest_str: String = manifest_path.display().to_string();
+                    run_cargo_fmt(Some(&manifest_str), true).await?;
+                }
+            }
+            return Ok(report);
+        }
         let report: UnifiedFmtReport =
             WorkspaceFormatter::format_workspace_text_files(&workspace_root, check)?;
-        if manifest_path.exists() {
-            let manifest_str: String = manifest_path.display().to_string();
-            if !check {
-                format_derive_attributes(&manifest_str).await?;
-            }
-            run_cargo_fmt(Some(&manifest_str), check).await?;
-        }
         Ok(report)
     }
 
@@ -199,8 +252,36 @@ impl WorkspaceFormatter {
             .parent()
             .filter(|p: &&Path| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let report: UnifiedFmtReport =
-            WorkspaceFormatter::format_workspace_text_files(workspace_root, args.check)?;
+        if args.check {
+            let (text_res, rust_res): (
+                Result<UnifiedFmtReport, io::Error>,
+                Option<Result<(), io::Error>>,
+            ) = scope(|s: &Scope<'_, '_>| {
+                let rust_handle: ScopedJoinHandle<'_, Option<Result<(), io::Error>>> =
+                    s.spawn(|| run_parallel_rustfmt(manifest, true));
+                let text_out: Result<UnifiedFmtReport, io::Error> =
+                    WorkspaceFormatter::format_workspace_text_files(workspace_root, true);
+                let rust_out: Option<Result<(), io::Error>> = rust_handle.join().unwrap_or(None);
+                (text_out, rust_out)
+            });
+            let _: UnifiedFmtReport = text_res?;
+            match rust_res {
+                Some(res) => res?,
+                None => run_cargo_fmt(args.manifest_path.as_deref(), true).await?,
+            }
+            return Ok(());
+        }
+        let (text_res, derive_res): (Result<UnifiedFmtReport, io::Error>, Result<(), io::Error>) =
+            scope(|s: &Scope<'_, '_>| {
+                let derive_handle: ScopedJoinHandle<'_, Result<(), io::Error>> =
+                    s.spawn(|| format_derive_attributes_sync(&manifest_path));
+                let text_out: Result<UnifiedFmtReport, io::Error> =
+                    WorkspaceFormatter::format_workspace_text_files(workspace_root, false);
+                let derive_out: Result<(), io::Error> = derive_handle.join().unwrap_or(Ok(()));
+                (text_out, derive_out)
+            });
+        let report: UnifiedFmtReport = text_res?;
+        derive_res?;
         if report.get_files_formatted() > 0 {
             log::info!(
                 "Formatted {} text files (scanned {})",
@@ -208,13 +289,8 @@ impl WorkspaceFormatter {
                 report.get_files_scanned()
             );
         }
-        if !args.check {
-            format_derive_attributes(&manifest_path).await?;
-        }
-        run_cargo_fmt(args.manifest_path.as_deref(), args.check).await?;
-        if !args.check {
-            execute_clippy_fix(args).await?;
-        }
+        run_cargo_fmt(args.manifest_path.as_deref(), false).await?;
+        execute_clippy_fix(args).await?;
         Ok(())
     }
 

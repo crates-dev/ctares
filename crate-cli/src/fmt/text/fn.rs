@@ -44,6 +44,74 @@ pub(crate) fn push_spaces(out: &mut String, count: usize) {
     }
 }
 
+/// Scans `bytes[start..]` for the first byte terminating or disqualifying a plain ASCII JSON string (`"`, `\`, `< 0x20`, or `>= 0x7F`) using NEON/SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input byte buffer.
+/// - `usize` - Starting byte offset inside the string literal.
+///
+/// # Returns
+///
+/// - `usize` - Index of the first special or closing quote byte, or `bytes.len()` if none remains.
+#[inline(always)]
+pub(crate) fn find_json_string_special_simd(bytes: &[u8], start: usize) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut p: usize = start;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let v_quote: uint8x16_t = vdupq_n_u8(JSON_BYTE_QUOTE);
+        let v_bs: uint8x16_t = vdupq_n_u8(JSON_BYTE_BACKSLASH);
+        let v_space: uint8x16_t = vdupq_n_u8(JSON_BYTE_SPACE);
+        let v_del: uint8x16_t = vdupq_n_u8(JSON_BYTE_DEL);
+        while p + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(p));
+            let bad_range: uint8x16_t = vorrq_u8(vcltq_u8(chunk, v_space), vcgeq_u8(chunk, v_del));
+            let bad_esc: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs));
+            let any: uint8x16_t = vorrq_u8(bad_range, bad_esc);
+            let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(any),
+            )));
+            if mask != 0 {
+                return p + ((mask.trailing_zeros() as usize) >> 2);
+            }
+            p += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let v_quote: __m128i = _mm_set1_epi8(JSON_BYTE_QUOTE as i8);
+        let v_bs: __m128i = _mm_set1_epi8(JSON_BYTE_BACKSLASH as i8);
+        let v_space: __m128i = _mm_set1_epi8(JSON_BYTE_SPACE as i8);
+        let v_del: __m128i = _mm_set1_epi8(JSON_BYTE_DEL as i8);
+        while p + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(p).cast::<__m128i>());
+            let bad_ctrl_hi: __m128i = _mm_cmpgt_epi8(v_space, chunk);
+            let bad_del: __m128i = _mm_cmpeq_epi8(chunk, v_del);
+            let bad_esc: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_bs));
+            let mask: i32 =
+                _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(bad_ctrl_hi, bad_del), bad_esc));
+            if mask != 0 {
+                return p + (mask.trailing_zeros() as usize);
+            }
+            p += 16;
+        }
+    }
+    while p < len {
+        let b: u8 = unsafe { *ptr.add(p) };
+        if b == JSON_BYTE_QUOTE
+            || b == JSON_BYTE_BACKSLASH
+            || !(JSON_BYTE_SPACE..JSON_BYTE_DEL).contains(&b)
+        {
+            return p;
+        }
+        p += 1;
+    }
+    len
+}
+
 /// Scans `bytes[start..]` for the next occurrence of `needle` using 16-byte NEON/SSE2 SIMD and 8-byte SWAR.
 ///
 /// # Arguments

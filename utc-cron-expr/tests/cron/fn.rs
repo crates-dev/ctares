@@ -501,3 +501,76 @@ fn test_cron_next_n_after_stateful_cursor_exact_parity() {
         }
     }
 }
+
+#[test]
+fn test_cron_branchless_hms_carry_borrow_and_benchmark() {
+    let patterns: [&str; 8] = [
+        "*/5 * * * *",
+        "0 9 * * 1-5",
+        "59 23 * * *",
+        "0 0 * * *",
+        "30 15,20 8,10 * * *",
+        "59 59 23 * * *",
+        "0 0 0 * * 0",
+        "15 0 0 15 * *",
+    ];
+    let base: i64 = UtcDateTime::days_from_civil(2026, 6, 15) * 86_400;
+    let offsets: [i64; 10] = [
+        0,
+        1,
+        59,
+        60,
+        3599,
+        3600,
+        8 * 3600 + 15 * 60 + 29,
+        8 * 3600 + 15 * 60 + 30,
+        86_398,
+        86_399,
+    ];
+    for pat in patterns {
+        let sched: CronSchedule = CronSchedule::parse(pat).unwrap();
+        for &off in &offsets {
+            let ts: i64 = base + off;
+            let nxt: i64 = sched.next_after(ts).unwrap();
+            assert!(nxt > ts);
+            assert!(sched.matches_unix_secs(nxt));
+            assert!(!sched.matches_unix_secs(nxt - 1) || nxt - 1 == ts);
+            let prv: i64 = sched.prev_before(ts).unwrap();
+            assert!(prv < ts);
+            assert!(sched.matches_unix_secs(prv));
+            assert_eq!(
+                sched.prev_before(nxt).unwrap(),
+                if sched.matches_unix_secs(ts) { ts } else { prv }
+            );
+        }
+    }
+    let pre_1970: i64 = UtcDateTime::days_from_civil(1969, 12, 31) * 86_400 + 10;
+    let wd: CronSchedule = CronSchedule::parse("0 9 * * MON,FRI").unwrap();
+    let prev_wd: i64 = wd.prev_before(pre_1970).unwrap();
+    assert!(prev_wd < pre_1970);
+    assert!(wd.matches_unix_secs(prev_wd));
+    let six_mon: CronSchedule = CronSchedule::parse("30 0 9 * * MON").unwrap();
+    let tue_ts: i64 = UtcDateTime::days_from_civil(2026, 6, 16) * 86_400;
+    let nxt_mon: i64 = six_mon.next_after(tue_ts).unwrap();
+    assert!(nxt_mon > tue_ts && six_mon.matches_unix_secs(nxt_mon));
+    let daily: CronSchedule = CronSchedule::parse("*/15 8-18 * * 1-5").unwrap();
+    let iters: usize = 50_000;
+    let start_n: Instant = Instant::now();
+    let mut acc: i64 = 0;
+    let mut cur: i64 = base + 31_234;
+    for _ in 0..iters {
+        let nxt: i64 = daily.next_after(black_box(cur)).unwrap();
+        acc = acc.wrapping_add(nxt);
+        cur = nxt;
+    }
+    let next_ns: f64 = start_n.elapsed().as_nanos() as f64 / iters as f64;
+    let start_p: Instant = Instant::now();
+    for _ in 0..iters {
+        let prv: i64 = daily.prev_before(black_box(cur)).unwrap();
+        acc = acc.wrapping_add(prv);
+        cur = prv;
+    }
+    let prev_ns: f64 = start_p.elapsed().as_nanos() as f64 / iters as f64;
+    black_box(acc);
+    println!("[bench utc-cron-expr] next_after={next_ns:.2}ns/op prev_before={prev_ns:.2}ns/op");
+}

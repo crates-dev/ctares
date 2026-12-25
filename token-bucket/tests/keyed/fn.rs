@@ -340,7 +340,7 @@ fn test_keyed_contains_batch_evict_older_and_large_shard_eviction() {
     assert!(batch[2].is_allowed());
     assert!(lim.contains_key("alpha"));
     assert!(lim.contains_key("beta"));
-    let live_batch: Vec<RateLimitDecision> = lim.check_batch(&["gamma"]);
+    let live_batch: Vec<RateLimitDecision> = lim.check_batch(&["live_gamma"]);
     assert_eq!(live_batch.len(), 1);
     assert!(live_batch[0].is_allowed());
     let mut reused_out: Vec<RateLimitDecision> = Vec::new();
@@ -353,7 +353,7 @@ fn test_keyed_contains_batch_evict_older_and_large_shard_eviction() {
     for decision in &reused_out {
         assert!(decision.is_allowed());
     }
-    lim.check_batch_into(&["alpha", "delta"], &mut reused_out);
+    lim.check_batch_into(&["live_delta", "live_eps"], &mut reused_out);
     assert_eq!(reused_out.len(), 2);
     let empty_keys: [&str; 0] = [];
     lim.check_batch_at_ns_into(&empty_keys, 200, &mut reused_out);
@@ -592,4 +592,374 @@ fn test_keyed_low_capacity_uncontended_fallback_contention() {
     for h in handles {
         h.join().unwrap();
     }
+}
+
+#[test]
+fn test_keyed_batch_prefetch_all_policies_and_chunk_boundaries() {
+    let policies: [RateLimitPolicy; 3] = [
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(10, 100).unwrap()),
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(100, 1_000_000).unwrap()),
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(100, 10, 1_000).unwrap()),
+    ];
+    let owned_keys: Vec<String> = (0..136usize)
+        .map(|i: usize| format!("batch-pf-key-{i:04}"))
+        .collect();
+    let key_refs: Vec<&str> = owned_keys.iter().map(String::as_str).collect();
+    for policy in policies {
+        let lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(policy, 512).unwrap();
+        let mut out: Vec<RateLimitDecision> = Vec::new();
+        lim.check_batch_at_ns_into(&key_refs[..0], 1_000, &mut out);
+        assert!(out.is_empty());
+        lim.check_batch_at_ns_into(&key_refs, 1_000, &mut out);
+        assert_eq!(out.len(), key_refs.len());
+        assert!(out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+        lim.check_batch_at_ns_into(&key_refs, 2_000, &mut out);
+        assert_eq!(out.len(), key_refs.len());
+        assert!(out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+        lim.check_batch_at_ns_into(&key_refs, 2_000_000, &mut out);
+        assert_eq!(out.len(), key_refs.len());
+        assert!(out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+        let mixed_keys: Vec<String> = (0..72usize)
+            .map(|i: usize| format!("batch-pf-cold-{i:04}"))
+            .collect();
+        let mixed_refs: Vec<&str> = mixed_keys.iter().map(String::as_str).collect();
+        lim.check_batch_at_ns_into(&mixed_refs, 3_000, &mut out);
+        assert_eq!(out.len(), mixed_refs.len());
+    }
+    let big_lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 10_000).unwrap()),
+        4_096,
+    )
+    .unwrap();
+    let big_keys: Vec<String> = (0..2_100usize)
+        .map(|i: usize| format!("big-pf-{i:05}"))
+        .collect();
+    let big_refs: Vec<&str> = big_keys.iter().map(String::as_str).collect();
+    let mut big_out: Vec<RateLimitDecision> = Vec::new();
+    big_lim.check_batch_at_ns_into(&big_refs, 10_000, &mut big_out);
+    assert_eq!(big_out.len(), big_refs.len());
+    big_lim.check_batch_at_ns_into(&big_refs, 20_000, &mut big_out);
+    assert_eq!(big_out.len(), big_refs.len());
+    for hot_policy in [
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 100_000).unwrap()),
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(100_000, 10_000).unwrap()),
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(20, 1, 1).unwrap()),
+    ] {
+        let hot_lim: Arc<KeyedRateLimiter<String>> =
+            Arc::new(KeyedRateLimiter::new(hot_policy, 64).unwrap());
+        assert!(hot_lim.check_at_ns("batch-hot", 0).is_allowed());
+        let bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+        for _ in 0..4usize {
+            let l_ref: Arc<KeyedRateLimiter<String>> = Arc::clone(&hot_lim);
+            let b_ref: Arc<Barrier> = Arc::clone(&bar);
+            handles.push(thread::spawn(move || {
+                let hot_keys: [&str; 4] = ["batch-hot"; 4];
+                let mut local_out: Vec<RateLimitDecision> = Vec::with_capacity(4);
+                b_ref.wait();
+                for step in 1..=2_500u64 {
+                    l_ref.check_batch_at_ns_into(&hot_keys, step, &mut local_out);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+    let ov_lim: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::FixedWindow(
+                FixedWindowConfig::from_nanos(500_000, 10_000_000_000).unwrap(),
+            ),
+            64,
+        )
+        .unwrap(),
+    );
+    assert!(ov_lim.check_at_ns("ov-hot", 1_000).is_allowed());
+    let ov_bar: Arc<Barrier> = Arc::new(Barrier::new(72));
+    let mut ov_handles: Vec<JoinHandle<()>> = Vec::with_capacity(72);
+    for _ in 0..72usize {
+        let l_ref: Arc<KeyedRateLimiter<String>> = Arc::clone(&ov_lim);
+        let b_ref: Arc<Barrier> = Arc::clone(&ov_bar);
+        ov_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            for _ in 0..2_000u64 {
+                let _: RateLimitDecision = l_ref.check_at_ns("ov-hot", 1_000);
+            }
+        }));
+    }
+    for h in ov_handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn test_keyed_multi_way_lease_cache_and_quota_conservation() {
+    let fw_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(2_000, 10_000_000_000).unwrap();
+    let lim: Arc<KeyedRateLimiter<String>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(fw_cfg), 256).unwrap());
+    let hot_keys: [String; 8] = [
+        String::from("hot-tenant-alpha"),
+        String::from("hot-tenant-beta"),
+        String::from("hot-tenant-gamma"),
+        String::from("hot-tenant-delta"),
+        String::from("hot-tenant-epsilon"),
+        String::from("hot-tenant-zeta"),
+        String::from("hot-tenant-eta"),
+        String::from("hot-tenant-theta"),
+    ];
+    for key in &hot_keys {
+        assert!(lim.check_at_ns(key.as_str(), 100).is_allowed());
+    }
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let keys_arc: Arc<[String; 8]> = Arc::new(hot_keys);
+    let mut handles: Vec<JoinHandle<usize>> = Vec::with_capacity(8);
+    for t in 0..8usize {
+        let l_ref: Arc<KeyedRateLimiter<String>> = Arc::clone(&lim);
+        let k_ref: Arc<[String; 8]> = Arc::clone(&keys_arc);
+        let b_ref: Arc<Barrier> = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            b_ref.wait();
+            let mut allowed: usize = 0;
+            let mut step: usize = 0;
+            while step < 2_400 {
+                let key: &str = k_ref[(step + t) & 7].as_str();
+                if l_ref.check_at_ns(key, 200 + (step as u64)).is_allowed() {
+                    allowed += 1;
+                }
+                step += 1;
+            }
+            allowed
+        }));
+    }
+    let mut total_allowed: usize = 0;
+    for h in handles {
+        total_allowed += h.join().unwrap();
+    }
+    assert!(total_allowed <= 8 * 1_999);
+    assert!(total_allowed >= 8 * 1_500);
+    for key in keys_arc.iter() {
+        assert!(!lim.check_at_ns(key.as_str(), 10_000).is_allowed());
+    }
+    assert!(lim.remove("hot-tenant-alpha"));
+    assert!(lim.check_at_ns("hot-tenant-alpha", 10_000).is_allowed());
+}
+
+#[test]
+fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
+    let fw_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(2_000, 10_000_000_000).unwrap();
+    let ext_lim: Arc<KeyedRateLimiter<String>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(fw_cfg), 256).unwrap());
+    let ext_keys: Vec<String> = (0..16usize)
+        .map(|i: usize| format!("ext-hot-{i:02}"))
+        .collect();
+    for key in &ext_keys {
+        assert!(ext_lim.check_at_ns(key.as_str(), 100).is_allowed());
+    }
+    let ext_arc: Arc<Vec<String>> = Arc::new(ext_keys);
+    let ext_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut ext_handles: Vec<JoinHandle<usize>> = Vec::with_capacity(8);
+    for t in 0..8usize {
+        let l_ref: Arc<KeyedRateLimiter<String>> = Arc::clone(&ext_lim);
+        let k_ref: Arc<Vec<String>> = Arc::clone(&ext_arc);
+        let b_ref: Arc<Barrier> = Arc::clone(&ext_bar);
+        ext_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            let mut allowed: usize = 0;
+            let mut step: usize = 0;
+            while step < 4_800 {
+                let key: &str = k_ref[(step + t) & 15].as_str();
+                if l_ref.check_at_ns(key, 200 + (step as u64)).is_allowed() {
+                    allowed += 1;
+                }
+                step += 1;
+            }
+            allowed
+        }));
+    }
+    let mut ext_allowed: usize = 0;
+    for h in ext_handles {
+        ext_allowed += h.join().unwrap();
+    }
+    assert!(ext_allowed <= 16 * 1_999);
+    assert!(ext_allowed >= 16 * 1_200);
+    for key in ext_arc.iter() {
+        assert!(!ext_lim.check_at_ns(key.as_str(), 20_000).is_allowed());
+    }
+    let col_fw: FixedWindowConfig = FixedWindowConfig::from_nanos(4_000, 10_000_000_000).unwrap();
+    let col_lim: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(col_fw), 1_024).unwrap());
+    for k in 0..8u32 {
+        assert!(col_lim.check_at_ns(&CollidingKey(k), 100).is_allowed());
+    }
+    let col_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut col_handles: Vec<JoinHandle<usize>> = Vec::with_capacity(8);
+    for t in 0..8usize {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&col_lim);
+        let b_ref: Arc<Barrier> = Arc::clone(&col_bar);
+        col_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            let mut allowed: usize = 0;
+            let mut step: usize = 0;
+            while step < 2_000 {
+                let key: CollidingKey = CollidingKey(((step + t) & 7) as u32);
+                if l_ref.check_at_ns(&key, 200 + (step as u64)).is_allowed() {
+                    allowed += 1;
+                }
+                step += 1;
+            }
+            allowed
+        }));
+    }
+    let mut col_allowed: usize = 0;
+    for h in col_handles {
+        col_allowed += h.join().unwrap();
+    }
+    assert!(col_allowed <= 8 * 3_999);
+    assert!(col_allowed > 0);
+    let pad_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1_000, 100).unwrap();
+    let pad_lim: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(pad_cfg), 2_048).unwrap());
+    for k in 0..6u32 {
+        assert!(pad_lim.check_at_ns(&CollidingKey(k), 1_000).is_allowed());
+    }
+    let pad_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut pad_handles: Vec<JoinHandle<usize>> = Vec::with_capacity(8);
+    for t in 0..8usize {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&pad_lim);
+        let b_ref: Arc<Barrier> = Arc::clone(&pad_bar);
+        pad_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            let mut allowed: usize = 0;
+            let mut step: usize = 0;
+            while step < 1_000 {
+                let key: CollidingKey = CollidingKey(((step + t) % 6) as u32);
+                if l_ref
+                    .check_at_ns(&key, 2_000 + (step as u64) * 500)
+                    .is_allowed()
+                {
+                    allowed += 1;
+                }
+                step += 1;
+            }
+            allowed
+        }));
+    }
+    let mut pad_allowed: usize = 0;
+    for h in pad_handles {
+        pad_allowed += h.join().unwrap();
+    }
+    assert!(pad_allowed > 0);
+    assert!(pad_lim.peek_at_ns(&CollidingKey(0), 5_000_000).is_allowed());
+    for k in 6..40u32 {
+        let _: RateLimitDecision = pad_lim.check_at_ns(&CollidingKey(k), 6_000_000 + (k as u64));
+    }
+    let batch_keys: [CollidingKey; 4] = [
+        CollidingKey(36),
+        CollidingKey(37),
+        CollidingKey(38),
+        CollidingKey(39),
+    ];
+    let batch_refs: [&CollidingKey; 4] = [
+        &batch_keys[0],
+        &batch_keys[1],
+        &batch_keys[2],
+        &batch_keys[3],
+    ];
+    let batch_decs: Vec<RateLimitDecision> = pad_lim.check_batch_at_ns(&batch_refs, 8_000_000);
+    assert_eq!(batch_decs.len(), 4);
+    assert!(pad_lim.evict_older_than_ns(6_500_000) > 0);
+    assert!(pad_lim.evict_idle_at_ns(100_000_000) > 0);
+    for k in 100..150u32 {
+        let _: RateLimitDecision = pad_lim.check_at_ns(&CollidingKey(k), 200_000_000 + (k as u64));
+    }
+    assert!(pad_lim.remove(&CollidingKey(149)));
+    pad_lim.clear();
+    assert!(pad_lim.is_empty());
+    let big_shard_lim: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(pad_cfg), 8_192).unwrap());
+    for k in 0..70u32 {
+        assert!(
+            big_shard_lim
+                .check_at_ns(&CollidingKey(k), 1_000)
+                .is_allowed()
+        );
+    }
+    let big_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut big_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for t in 0..8usize {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&big_shard_lim);
+        let b_ref: Arc<Barrier> = Arc::clone(&big_bar);
+        big_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            for step in 0..400u64 {
+                let key: CollidingKey = CollidingKey(((step as usize + t) % 4) as u32);
+                let _: RateLimitDecision = l_ref.check_at_ns(&key, 2_000 + step * 500);
+            }
+        }));
+    }
+    for h in big_handles {
+        h.join().unwrap();
+    }
+    assert_eq!(big_shard_lim.len(), 70);
+    let force_pad_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(1_000, 1_000).unwrap();
+    let force_pad: Arc<KeyedRateLimiter<CollidingKey>> = Arc::new(
+        KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(force_pad_cfg), 8_192).unwrap(),
+    );
+    let _: RateLimitDecision = force_pad.check_at_ns(&CollidingKey(0), 1_000);
+    let fp_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut fp_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&force_pad);
+        let b_ref: Arc<Barrier> = Arc::clone(&fp_bar);
+        fp_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            let mut epoch: u64 = 1;
+            while epoch <= 200 {
+                let ts: u64 = epoch * 2_000;
+                let mut step: u64 = 0;
+                while step < 250 {
+                    let _: RateLimitDecision = l_ref.check_at_ns(&CollidingKey(0), ts);
+                    step += 1;
+                }
+                epoch += 1;
+            }
+        }));
+    }
+    for h in fp_handles {
+        h.join().unwrap();
+    }
+    for k in 1..128u32 {
+        let _: RateLimitDecision =
+            force_pad.check_at_ns(&CollidingKey(k), 500_000 + (k as u64) * 10);
+    }
+    assert_eq!(force_pad.len(), 128);
+    let ext_full_fw: FixedWindowConfig =
+        FixedWindowConfig::from_nanos(500_000, 10_000_000_000).unwrap();
+    let ext_full: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(ext_full_fw), 1_024).unwrap());
+    for k in 0..6u32 {
+        assert!(ext_full.check_at_ns(&CollidingKey(k), 1_000).is_allowed());
+    }
+    let ef_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut ef_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&ext_full);
+        let b_ref: Arc<Barrier> = Arc::clone(&ef_bar);
+        ef_handles.push(thread::spawn(move || {
+            for phase in 0..6u32 {
+                b_ref.wait();
+                let key: CollidingKey = CollidingKey(phase);
+                let mut step: usize = 0;
+                while step < 2_500 {
+                    let _: RateLimitDecision = l_ref.check_at_ns(&key, 1_000);
+                    step += 1;
+                }
+            }
+        }));
+    }
+    for h in ef_handles {
+        h.join().unwrap();
+    }
+    assert_eq!(ext_full.len(), 6);
 }

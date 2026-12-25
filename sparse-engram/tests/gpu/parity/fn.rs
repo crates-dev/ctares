@@ -76,6 +76,7 @@ fn test_accelerator() -> WgpuSdrAccelerator {
 
 #[test]
 fn live_gpu_parity_standard_w32_thresholds_and_residency() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(2048);
     let mut corpus: Vec<Sdr> = Vec::with_capacity(1000);
     for id in 0..1000_u32 {
@@ -143,6 +144,7 @@ fn live_gpu_parity_standard_w32_thresholds_and_residency() {
 
 #[test]
 fn live_gpu_parity_wide_queries_over_63_bits_and_edge_cases() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(2048);
     let sparse_ids: [u32; 9] = [0, 1, 31, 32, 33, 63, 64, 127, 999];
     let mut corpus: Vec<Sdr> = Vec::with_capacity(sparse_ids.len());
@@ -193,6 +195,7 @@ fn live_gpu_parity_wide_queries_over_63_bits_and_edge_cases() {
 
 #[test]
 fn live_gpu_zero_hits_inline_and_two_stage_and_dense_width() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut sparse_index: InvertedBitIndex = InvertedBitIndex::with_width(64);
     let doc_low: Result<Sdr, EngramError> = Sdr::from_bits(64, vec![0, 1]);
     assert!(doc_low.is_ok());
@@ -221,6 +224,7 @@ fn live_gpu_zero_hits_inline_and_two_stage_and_dense_width() {
 
 #[test]
 fn revision_invalidation_and_cache_clearing() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(1024);
     let sdr_a: Sdr = build_synthetic_sdr(1024, 32, 11);
     let sdr_b: Sdr = build_synthetic_sdr(1024, 32, 22);
@@ -261,6 +265,7 @@ fn revision_invalidation_and_cache_clearing() {
 
 #[test]
 fn hippocampus_and_engram_brain_batch_recall_parity() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut brain: EngramBrain = EngramBrain::new();
     let facts: [(&str, &str, &str); 8] = [
         ("paris", "capital_of", "france"),
@@ -312,6 +317,7 @@ fn hippocampus_and_engram_brain_batch_recall_parity() {
 
 #[test]
 fn concurrent_shared_accelerator_queries_are_exact() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(1024);
     let mut corpus: Vec<Sdr> = Vec::with_capacity(200);
     for id in 0..200_u32 {
@@ -345,6 +351,7 @@ fn concurrent_shared_accelerator_queries_are_exact() {
 
 #[test]
 fn simultaneous_two_indexes_with_identical_metadata_do_not_alias() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut idx_a: InvertedBitIndex = InvertedBitIndex::with_width(2048);
     let mut idx_b: InvertedBitIndex = InvertedBitIndex::with_width(2048);
     let doc_a: Sdr = build_synthetic_sdr(2048, 8, 1001);
@@ -380,6 +387,7 @@ fn simultaneous_two_indexes_with_identical_metadata_do_not_alias() {
 
 #[test]
 fn aba_scope_reuse_and_clones_do_not_alias() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let acc: WgpuSdrAccelerator = test_accelerator();
     assert!(acc.warm_up());
     let cpu_policy: DispatchPolicy = cpu_single_policy();
@@ -415,6 +423,7 @@ fn aba_scope_reuse_and_clones_do_not_alias() {
 
 #[test]
 fn multi_index_lru_residency_avoids_reupload_and_evicts_oldest() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let acc: WgpuSdrAccelerator = test_accelerator();
     assert!(acc.warm_up());
     let mut indexes: Vec<InvertedBitIndex> = Vec::with_capacity(5);

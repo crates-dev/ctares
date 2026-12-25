@@ -160,33 +160,39 @@ pub struct CoverageReport {
     pub(crate) files: Vec<FileCoverageStat>,
 }
 
-/// Top-level `cargo llvm-cov --json` document borrowing raw filename slices directly from input JSON.
-#[derive(Deserialize)]
-pub(crate) struct LlvmExportRoot<'a> {
-    /// Exported coverage data sets.
-    #[serde(borrow, default)]
-    pub(crate) data: Vec<LlvmExportData<'a>>,
+/// Streaming zero-DOM byte cursor scanning `cargo llvm-cov --json` payloads without intermediate row allocations.
+pub(crate) struct JsonCursor<'a> {
+    /// Raw UTF-8 JSON byte slice.
+    pub(crate) bytes: &'a [u8],
+    /// Current byte offset inside `bytes`.
+    pub(crate) pos: usize,
 }
 
-/// Single coverage data entry in `cargo llvm-cov --json` output.
-#[derive(Deserialize)]
-pub(crate) struct LlvmExportData<'a> {
-    /// Per-file coverage entries.
-    #[serde(borrow, default)]
-    pub(crate) files: Vec<LlvmFileEntry<'a>>,
-    /// Per-function instantiation coverage entries.
-    #[serde(borrow, default)]
-    pub(crate) functions: Vec<LlvmFunctionEntry<'a>>,
+/// Chunked `BufReader`-backed streaming JSON reader extracting `files[]` and `functions[]` objects with bounded memory.
+pub(crate) struct ChunkedJsonReader<R>
+where
+    R: Read,
+{
+    /// Underlying `64 KiB` buffered byte stream.
+    pub(crate) reader: BufReader<R>,
 }
 
-/// Boolean or integer flag parsed directly from LLVM JSON coverage tuples.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct LlvmFlag(pub(crate) bool);
+/// Reusable per-worker or streaming accumulator shared across `files[]` and `functions[]` span parsers.
+#[derive(Default)]
+pub(crate) struct StreamAccum {
+    /// Cache mapping raw LLVM filenames to tracked accumulator slot indices (`None` for excluded/external paths).
+    pub(crate) raw_path_cache: HashMap<String, Option<usize>>,
+    /// Map from normalized workspace-relative POSIX path to slot index in `merged_files`.
+    pub(crate) rel_to_slot: HashMap<String, usize>,
+    /// Dense per-file coverage accumulators.
+    pub(crate) merged_files: Vec<MergedFileAccum>,
+    /// Covered function instantiation count.
+    pub(crate) inst_covered: usize,
+    /// Total function instantiation count.
+    pub(crate) inst_total: usize,
+}
 
-/// Serde visitor decoding [`LlvmFlag`] without intermediate JSON DOM allocation.
-pub(crate) struct LlvmFlagVisitor;
-
-/// Compact zero-DOM segment row decoded from `llvm-cov --json` `files[].segments`.
+/// Compact stack-allocated segment row used for 1-element lookahead line-coverage streaming.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LlvmSegmentRow {
     /// 1-based line number of the segment start.
@@ -205,81 +211,22 @@ pub(crate) struct LlvmSegmentRow {
     pub(crate) tuple_len: u8,
 }
 
-/// Serde visitor decoding [`LlvmSegmentRow`] without intermediate JSON DOM allocation.
-pub(crate) struct LlvmSegmentRowVisitor;
-
-/// Compact zero-DOM branch row decoded from `llvm-cov --json` `files[].branches`.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct LlvmBranchRow {
-    /// Branch start line.
-    pub(crate) l_start: usize,
-    /// Branch start column.
-    pub(crate) c_start: usize,
-    /// Branch end line.
-    pub(crate) l_end: usize,
-    /// Branch end column.
-    pub(crate) c_end: usize,
-    /// True-branch execution count.
-    pub(crate) true_cnt: usize,
-    /// False-branch execution count.
-    pub(crate) false_cnt: usize,
-    /// Whether the tuple contained at least 6 valid entries.
-    pub(crate) valid: bool,
+/// Thread-local coverage accumulation batch produced by a parallel JSON parsing worker.
+#[derive(Default)]
+pub(crate) struct WorkerAccumResult {
+    /// Per-file coverage accumulators collected by this worker.
+    pub(crate) merged_files: Vec<MergedFileAccum>,
+    /// Covered function instantiation count observed by this worker.
+    pub(crate) inst_covered: usize,
+    /// Total function instantiation count observed by this worker.
+    pub(crate) inst_total: usize,
 }
 
-/// Serde visitor decoding [`LlvmBranchRow`] without intermediate JSON DOM allocation.
-pub(crate) struct LlvmBranchRowVisitor;
-
-/// Compact zero-DOM region row decoded from `llvm-cov --json` `functions[].regions`.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct LlvmRegionRow {
-    /// Region start line.
-    pub(crate) l_start: usize,
-    /// Region start column.
-    pub(crate) c_start: usize,
-    /// Region end line.
-    pub(crate) l_end: usize,
-    /// Region end column.
-    pub(crate) c_end: usize,
-    /// Region execution count.
-    pub(crate) count: usize,
-    /// File table index into `LlvmFunctionEntry.filenames`.
-    pub(crate) file_id: usize,
-    /// LLVM region kind discriminator (`0` = code region).
-    pub(crate) kind: u64,
-    /// Whether the tuple contained at least 8 valid entries.
-    pub(crate) valid: bool,
-}
-
-/// Serde visitor decoding [`LlvmRegionRow`] without intermediate JSON DOM allocation.
-pub(crate) struct LlvmRegionRowVisitor;
-
-/// Per-file coverage record in `cargo llvm-cov --json`.
-#[derive(Deserialize)]
-pub(crate) struct LlvmFileEntry<'a> {
-    /// Source file path recorded in debug/coverage mapping.
-    #[serde(borrow, default)]
-    pub(crate) filename: Cow<'a, str>,
-    /// Compact coverage segments `[line, col, count, has_count, is_entry, is_gap]`.
-    #[serde(default)]
-    pub(crate) segments: Vec<LlvmSegmentRow>,
-    /// Compact branch regions `[l_start, c_start, l_end, c_end, true_cnt, false_cnt, ...]`.
-    #[serde(default)]
-    pub(crate) branches: Vec<LlvmBranchRow>,
-}
-
-/// Per-function instantiation record in `cargo llvm-cov --json`.
-#[derive(Deserialize)]
-pub(crate) struct LlvmFunctionEntry<'a> {
-    /// Execution count of the function entry block.
-    #[serde(default)]
-    pub(crate) count: usize,
-    /// Filenames referenced by region `file_id` indices (`filenames[0]` is primary file).
-    #[serde(borrow, default)]
-    pub(crate) filenames: Vec<Cow<'a, str>>,
-    /// Compact function regions `[l_start, c_start, l_end, c_end, count, file_id, expanded_file_id, kind]`.
-    #[serde(default)]
-    pub(crate) regions: Vec<LlvmRegionRow>,
+/// Fast non-cryptographic `Hasher` specialized for `(usize, usize, usize, usize)` coverage coordinate keys.
+#[derive(Default)]
+pub(crate) struct SpanHasher {
+    /// Rolling 64-bit hash accumulator.
+    pub(crate) state: u64,
 }
 
 /// Merged per-file coverage accumulators across all LLVM export entries and instantiations.
@@ -291,11 +238,11 @@ pub(crate) struct MergedFileAccum {
     /// Dense 1-based line execution counts (`LINE_COUNT_UNSET` for non-executable lines).
     pub(crate) lines: Vec<u64>,
     /// Accumulated `(true_count, false_count)` totals keyed by branch coordinate span.
-    pub(crate) branches: HashMap<CoverageSpanKey, (usize, usize)>,
+    pub(crate) branches: SpanHashMap<(usize, usize)>,
     /// Maximum execution count keyed by code region coordinate span.
-    pub(crate) regions: HashMap<CoverageSpanKey, usize>,
+    pub(crate) regions: SpanHashMap<usize>,
     /// Maximum entry execution count keyed by deduplicated function span.
-    pub(crate) functions: HashMap<CoverageSpanKey, usize>,
+    pub(crate) functions: SpanHashMap<usize>,
 }
 
 /// Partial coverage totals and per-file statistics produced by summarizing a slice of [`MergedFileAccum`].

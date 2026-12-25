@@ -10,5 +10,5 @@ use std::{
         mpsc::{Receiver, SendError, Sender, channel},
     },
     thread::{JoinHandle, sleep, spawn, yield_now},
-    time::Duration,
+    time::{Duration, Instant},
 };

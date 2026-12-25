@@ -456,3 +456,55 @@ fn test_snowflake_batch_stack_base62_and_uuidv7_compact() {
         }
     }
 }
+
+#[test]
+fn test_ulid_and_uuidv7_simd_encode_exact_parity_and_benchmark() {
+    let mut state: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+    for bit in 0..128u32 {
+        let v: u128 = 1u128 << bit;
+        let ulid: Ulid = Ulid::from_u128(v);
+        assert_eq!(ulid.to_string().as_bytes(), &ulid.encode_stack());
+        assert_eq!(Ulid::parse(&ulid.to_string()).unwrap(), ulid);
+        let uuid: UuidV7 = UuidV7::from_u128(v);
+        assert_eq!(uuid.to_string().as_bytes(), &uuid.encode_stack());
+        assert_eq!(UuidV7::parse(&uuid.to_string()).unwrap(), uuid);
+    }
+    for extra in [0u128, u128::MAX] {
+        let ulid: Ulid = Ulid::from_u128(extra);
+        assert_eq!(ulid.to_string().as_bytes(), &ulid.encode_stack());
+        let uuid: UuidV7 = UuidV7::from_u128(extra);
+        assert_eq!(uuid.to_string().as_bytes(), &uuid.encode_stack());
+    }
+    for _ in 0..256usize {
+        state = state
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15_6c62_272e_07bb_0142)
+            .wrapping_add(0x517c_c1b7_2722_0a95);
+        let ulid: Ulid = Ulid::from_u128(state);
+        assert_eq!(ulid.to_string().as_bytes(), &ulid.encode_stack());
+        let uuid: UuidV7 = UuidV7::from_u128(state);
+        assert_eq!(uuid.to_string().as_bytes(), &uuid.encode_stack());
+    }
+    let sample_ulid: Ulid = Ulid::from_u128(0x018f_1234_5678_7abc_8def_0123_4567_89ab);
+    let sample_uuid: UuidV7 = UuidV7::from_u128(0x018f_1234_5678_7abc_8def_0123_4567_89ab);
+    let iters: usize = 500_000;
+    let mut buf: String = String::with_capacity(64);
+    let start_u: Instant = Instant::now();
+    let mut acc: usize = 0;
+    for i in 0..iters {
+        buf.clear();
+        let u: Ulid = Ulid::from_u128(black_box(sample_ulid.as_u128().wrapping_add(i as u128)));
+        Write::write_fmt(&mut buf, format_args!("{u}")).unwrap();
+        acc = acc.wrapping_add(buf.as_bytes()[0] as usize);
+    }
+    let ulid_ns: f64 = start_u.elapsed().as_nanos() as f64 / iters as f64;
+    let start_v: Instant = Instant::now();
+    for i in 0..iters {
+        buf.clear();
+        let v: UuidV7 = UuidV7::from_u128(black_box(sample_uuid.as_u128().wrapping_add(i as u128)));
+        Write::write_fmt(&mut buf, format_args!("{v}")).unwrap();
+        acc = acc.wrapping_add(buf.as_bytes()[0] as usize);
+    }
+    let uuid_ns: f64 = start_v.elapsed().as_nanos() as f64 / iters as f64;
+    black_box(acc);
+    println!("[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op");
+}

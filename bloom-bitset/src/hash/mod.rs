@@ -5,6 +5,10 @@ mod r#struct;
 
 pub use r#struct::*;
 
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(debug_assertions))]
+pub(crate) use r#fn::has_x86_avx2;
 pub(crate) use {
     r#const::*,
     r#fn::{hash_one, hash_pair, mix64},

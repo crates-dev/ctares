@@ -40,3 +40,15 @@ pub(crate) const BENCH_ALIAS_EXPANSION: &str = "sparse memory retrieval engine";
 
 /// Sample alias query cue evaluated in the alias batch benchmark.
 pub(crate) const BENCH_ALIAS_QUERY_PREFIX: &str = "lookup";
+
+/// Document count for the ultra-large uncorrelated SWAR matrix benchmark (`64K` docs).
+pub(crate) const BENCH_SWAR_LARGE_DOCS: u32 = 65_536;
+
+/// SDR width (bit-plane count) for the ultra-large uncorrelated SWAR benchmark.
+pub(crate) const BENCH_SWAR_LARGE_WIDTH: u16 = 2_048;
+
+/// Uncorrelated query count for the ultra-large SWAR matrix benchmark.
+pub(crate) const BENCH_SWAR_LARGE_QUERIES: usize = 512;
+
+/// Block size for the ultra-large uncorrelated SWAR matrix benchmark (`2048 / 64 = 32` active bits per SDR).
+pub(crate) const BENCH_SWAR_LARGE_ACTIVE: u16 = 64;

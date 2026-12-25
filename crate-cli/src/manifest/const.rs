@@ -33,3 +33,28 @@ pub(crate) const TOML_TARGET: &str = "target";
 
 /// `path` key of a local dependency entry in a Cargo manifest.
 pub(crate) const TOML_PATH: &str = "path";
+
+/// `edition` key in a Cargo package or workspace package table.
+pub(crate) const TOML_EDITION: &str = "edition";
+
+/// `build` script path key in a Cargo package table.
+pub(crate) const TOML_BUILD: &str = "build";
+
+/// `[lib]` target table key in a Cargo manifest.
+pub(crate) const TOML_LIB: &str = "lib";
+
+/// `[[bin]]` target array key in a Cargo manifest.
+pub(crate) const TOML_BIN: &str = "bin";
+
+/// `[[test]]` target array key in a Cargo manifest.
+pub(crate) const TOML_TEST: &str = "test";
+
+/// `[[bench]]` target array key in a Cargo manifest.
+pub(crate) const TOML_BENCH: &str = "bench";
+
+/// `[[example]]` target array key in a Cargo manifest.
+pub(crate) const TOML_EXAMPLE: &str = "example";
+
+/// Cargo manifest target array keys whose explicit `path` entries are formatted alongside auto-discovered files.
+pub(crate) const CARGO_ARRAY_TARGET_KEYS: &[&str] =
+    &[TOML_BIN, TOML_TEST, TOML_BENCH, TOML_EXAMPLE];

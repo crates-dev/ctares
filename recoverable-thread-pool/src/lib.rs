@@ -20,7 +20,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering, fence},
         mpsc::{Receiver, RecvError, SendError},
     },
     thread::{self, Thread, spawn},

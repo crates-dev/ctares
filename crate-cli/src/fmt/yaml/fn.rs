@@ -61,8 +61,8 @@ pub(crate) fn is_fast_yaml_plain_scalar(val: &[u8]) -> bool {
             || b == YAML_BYTE_LBRACKET
             || b == YAML_BYTE_RBRACKET
             || b == YAML_BYTE_COMMA
-            || b == b'%'
-            || b == b'`'
+            || b == YAML_BYTE_PERCENT
+            || b == YAML_BYTE_BACKTICK
         {
             return false;
         }
@@ -191,6 +191,58 @@ pub(crate) fn write_fast_yaml_value(val: &str, out: &mut String) -> bool {
     }
 }
 
+/// Scans `bytes` for any non-ASCII or syntax byte disqualifying the YAML fast path using NEON table lookup or unrolled LUT.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw YAML input bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` if any byte requires fallback to `tidy::yaml::format`.
+#[inline(always)]
+fn has_yaml_forbidden_byte(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut p: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        if len >= 16 {
+            let lut_ptr: *const u8 = YAML_FORBIDDEN_LUT.as_ptr();
+            let lut_lo: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(lut_ptr),
+                vld1q_u8(lut_ptr.add(16)),
+                vld1q_u8(lut_ptr.add(32)),
+                vld1q_u8(lut_ptr.add(48)),
+            );
+            let lut_hi: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(lut_ptr.add(64)),
+                vld1q_u8(lut_ptr.add(80)),
+                vld1q_u8(lut_ptr.add(96)),
+                vld1q_u8(lut_ptr.add(112)),
+            );
+            let v64: uint8x16_t = vdupq_n_u8(64);
+            while p + 16 <= len {
+                let v: uint8x16_t = vld1q_u8(ptr.add(p));
+                let hi_bit: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v));
+                let f_lo: uint8x16_t = vqtbl4q_u8(lut_lo, v);
+                let f_hi: uint8x16_t = vqtbl4q_u8(lut_hi, vsubq_u8(v, v64));
+                if vmaxvq_u8(vorrq_u8(hi_bit, vorrq_u8(f_lo, f_hi))) != 0 {
+                    return true;
+                }
+                p += 16;
+            }
+        }
+    }
+    while p < len {
+        if YAML_FORBIDDEN_LUT[unsafe { *ptr.add(p) } as usize] != 0 {
+            return true;
+        }
+        p += 1;
+    }
+    false
+}
+
 /// Attempts zero-CST Prettier 3.7.4 formatting for clean block ASCII YAML without comments, block scalars, anchors, escapes, or lines exceeding 80 columns.
 ///
 /// # Arguments
@@ -202,28 +254,8 @@ pub(crate) fn write_fast_yaml_value(val: &str, out: &mut String) -> bool {
 /// - `Option<String>` - Formatted YAML on fast-path hit, or `None` to fall back to `tidy::yaml::format`.
 pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
     let bytes: &[u8] = input.as_bytes();
-    if bytes.is_empty() {
+    if bytes.is_empty() || has_yaml_forbidden_byte(bytes) {
         return None;
-    }
-    for &b in bytes {
-        if b >= 0x80
-            || b == b'\r'
-            || b == b'\t'
-            || b == YAML_BYTE_HASH
-            || b == YAML_BYTE_SQUOTE
-            || b == YAML_BYTE_BACKSLASH
-            || b == YAML_BYTE_DOLLAR
-            || b == b'{'
-            || b == b'}'
-            || b == b'|'
-            || b == b'>'
-            || b == b'&'
-            || b == b'*'
-            || b == b'!'
-            || b == b'?'
-        {
-            return None;
-        }
     }
     let mut out: String = String::with_capacity(bytes.len() + 32);
     let mut scopes: [(usize, usize, bool); YAML_FAST_MAX_DEPTH] =
@@ -234,10 +266,7 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
     let mut line_start: usize = 0;
     let total_len: usize = bytes.len();
     while line_start < total_len {
-        let mut line_end: usize = line_start;
-        while line_end < total_len && bytes[line_end] != YAML_BYTE_LF {
-            line_end += 1;
-        }
+        let line_end: usize = find_byte_simd(bytes, line_start, YAML_BYTE_LF);
         let next_start: usize = if line_end < total_len {
             line_end + 1
         } else {

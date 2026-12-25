@@ -103,6 +103,9 @@ pub(crate) const ENV_DEV_STRIP: &str = "CARGO_PROFILE_DEV_STRIP";
 /// Environment variable overriding `dev` profile overflow checks.
 pub(crate) const ENV_DEV_OVERFLOW_CHECKS: &str = "CARGO_PROFILE_DEV_OVERFLOW_CHECKS";
 
+/// Environment variable overriding `dev` profile debug assertions.
+pub(crate) const ENV_DEV_DEBUG_ASSERTIONS: &str = "CARGO_PROFILE_DEV_DEBUG_ASSERTIONS";
+
 /// Environment variable overriding `test` profile optimization level.
 pub(crate) const ENV_TEST_OPT_LEVEL: &str = "CARGO_PROFILE_TEST_OPT_LEVEL";
 
@@ -118,6 +121,9 @@ pub(crate) const ENV_TEST_STRIP: &str = "CARGO_PROFILE_TEST_STRIP";
 /// Environment variable overriding `test` profile overflow checks.
 pub(crate) const ENV_TEST_OVERFLOW_CHECKS: &str = "CARGO_PROFILE_TEST_OVERFLOW_CHECKS";
 
+/// Environment variable overriding `test` profile debug assertions.
+pub(crate) const ENV_TEST_DEBUG_ASSERTIONS: &str = "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS";
+
 /// Zero literal string for environment configuration.
 pub(crate) const ENV_VAL_ZERO: &str = "0";
 
@@ -130,8 +136,11 @@ pub(crate) const ENV_VAL_OFF: &str = "off";
 /// `none` literal string for strip configuration.
 pub(crate) const ENV_VAL_NONE: &str = "none";
 
-/// `false` literal string for overflow-checks configuration.
+/// `false` literal string for boolean profile overrides.
 pub(crate) const ENV_VAL_FALSE: &str = "false";
+
+/// `true` literal string for boolean profile overrides.
+pub(crate) const ENV_VAL_TRUE: &str = "true";
 
 /// `-C` directory flag passed to `git`.
 pub(crate) const GIT_FLAG_DIR: &str = "-C";
@@ -193,14 +202,119 @@ pub(crate) const THRESHOLD_UNGATED_LABEL: &str = "ungated";
 /// Sentinel stored in dense per-line execution count vectors for non-executable lines.
 pub(crate) const LINE_COUNT_UNSET: u64 = u64::MAX;
 
-/// Serde error expectation message for LLVM boolean/integer flag values.
-pub(crate) const LLVM_FLAG_EXPECTING_MSG: &str = "a boolean or unsigned integer flag";
+/// JSON key for the top-level LLVM coverage `data` array.
+pub(crate) const COV_JSON_KEY_DATA: &str = "data";
 
-/// Serde error expectation message for LLVM coverage tuple rows.
-pub(crate) const LLVM_ROW_EXPECTING_MSG: &str = "a sequence or ignored string marker";
+/// JSON key for per-file entries inside each `data` item.
+pub(crate) const COV_JSON_KEY_FILES: &str = "files";
+
+/// JSON key for per-function instantiation entries inside each `data` item.
+pub(crate) const COV_JSON_KEY_FUNCTIONS: &str = "functions";
+
+/// JSON key for a file entry path.
+pub(crate) const COV_JSON_KEY_FILENAME: &str = "filename";
+
+/// JSON key for a file entry segment array.
+pub(crate) const COV_JSON_KEY_SEGMENTS: &str = "segments";
+
+/// JSON key for a file entry branch array.
+pub(crate) const COV_JSON_KEY_BRANCHES: &str = "branches";
+
+/// JSON key for a function entry execution count.
+pub(crate) const COV_JSON_KEY_COUNT: &str = "count";
+
+/// JSON key for a function entry filename table.
+pub(crate) const COV_JSON_KEY_FILENAMES: &str = "filenames";
+
+/// JSON key for a function entry region array.
+pub(crate) const COV_JSON_KEY_REGIONS: &str = "regions";
+
+/// Error message emitted when `llvm-cov --json` input contains invalid JSON syntax or types.
+pub(crate) const COV_JSON_ERR_SYNTAX: &str = "invalid llvm-cov JSON export payload";
 
 /// Minimum number of merged source files required to fan out coverage summarization across threads.
 pub(crate) const COV_PARALLEL_FILE_THRESHOLD: usize = 16;
 
 /// Target number of merged source files assigned per worker thread during coverage summarization.
 pub(crate) const COV_FILES_PER_WORKER: usize = 8;
+
+/// Chunk size in bytes (`64 KiB`) used by [`ChunkedJsonReader`] to stream `llvm-cov --json` exports with bounded memory.
+pub(crate) const COV_STREAM_BUF_BYTES: usize = 64 * 1024;
+
+/// Multiplicative mixing constant for fast non-cryptographic coverage span hashing.
+pub(crate) const SPAN_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+/// JSON object opening brace byte (`{`).
+pub(crate) const JSON_LBRACE: u8 = b'{';
+
+/// JSON object closing brace byte (`}`).
+pub(crate) const JSON_RBRACE: u8 = b'}';
+
+/// JSON array opening bracket byte (`[`).
+pub(crate) const JSON_LBRACKET: u8 = b'[';
+
+/// JSON array closing bracket byte (`]`).
+pub(crate) const JSON_RBRACKET: u8 = b']';
+
+/// JSON comma separator byte (`,`).
+pub(crate) const JSON_COMMA: u8 = b',';
+
+/// JSON colon key-value separator byte (`:`).
+pub(crate) const JSON_COLON: u8 = b':';
+
+/// JSON string double-quote byte (`"`).
+pub(crate) const JSON_QUOTE: u8 = b'"';
+
+/// JSON string backslash escape byte (`\`).
+pub(crate) const JSON_BACKSLASH: u8 = b'\\';
+
+/// JSON ASCII digit zero byte (`0`).
+pub(crate) const JSON_DIGIT_ZERO: u8 = b'0';
+
+/// JSON ASCII digit nine byte (`9`).
+pub(crate) const JSON_DIGIT_NINE: u8 = b'9';
+
+/// JSON boolean `true` leading byte (`t`).
+pub(crate) const JSON_CHAR_T: u8 = b't';
+
+/// JSON boolean `false` leading byte (`f`).
+pub(crate) const JSON_CHAR_F: u8 = b'f';
+
+/// JSON `null` leading byte (`n`).
+pub(crate) const JSON_CHAR_N: u8 = b'n';
+
+/// JSON minus sign byte (`-`).
+pub(crate) const JSON_CHAR_MINUS: u8 = b'-';
+
+/// JSON plus sign byte (`+`).
+pub(crate) const JSON_CHAR_PLUS: u8 = b'+';
+
+/// JSON decimal point byte (`.`).
+pub(crate) const JSON_CHAR_DOT: u8 = b'.';
+
+/// JSON lowercase exponent marker byte (`e`).
+pub(crate) const JSON_CHAR_E_LOWER: u8 = b'e';
+
+/// JSON uppercase exponent marker byte (`E`).
+pub(crate) const JSON_CHAR_E_UPPER: u8 = b'E';
+
+/// JSON ASCII space whitespace byte.
+pub(crate) const JSON_WS_SPACE: u8 = b' ';
+
+/// JSON ASCII tab whitespace byte.
+pub(crate) const JSON_WS_TAB: u8 = b'\t';
+
+/// JSON ASCII carriage-return whitespace byte.
+pub(crate) const JSON_WS_CR: u8 = b'\r';
+
+/// JSON ASCII line-feed whitespace byte.
+pub(crate) const JSON_WS_LF: u8 = b'\n';
+
+/// JSON literal token bytes for `true`.
+pub(crate) const JSON_LIT_TRUE: &[u8] = b"true";
+
+/// JSON literal token bytes for `false`.
+pub(crate) const JSON_LIT_FALSE: &[u8] = b"false";
+
+/// JSON literal token bytes for `null`.
+pub(crate) const JSON_LIT_NULL: &[u8] = b"null";

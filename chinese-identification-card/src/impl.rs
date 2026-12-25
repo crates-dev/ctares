@@ -117,7 +117,7 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `bool` - `true` when every byte is in `b'0'..=b'9'`.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     #[inline(always)]
     fn is_eight_ascii_digits(word: u64) -> bool {
         let non_ascii: u64 = word & 0x8080_8080_8080_8080;
@@ -158,6 +158,45 @@ impl ChineseIdCard {
         Some(unsafe { *CHECK_CODES.get_unchecked(rem) })
     }
 
+    /// Computes the GB 11643-1999 check byte for a 17-byte ID body using baseline x86_64 SSE2 and magic mod-11.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 17 bytes of candidate ASCII digits.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u8>` - Expected check byte (`b'0'..=b'9'` or `b'X'`), or `None` if any digit is invalid.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn check_byte_from_body_ptr(ptr: *const u8) -> Option<u8> {
+        let d16: u8 = unsafe { *ptr.add(16) }.wrapping_sub(ASCII_ZERO);
+        let (invalid_mask, sum16): (i32, u32) = unsafe {
+            let zero: __m128i = _mm_setzero_si128();
+            let raw: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+            let digits: __m128i = _mm_sub_epi8(raw, _mm_set1_epi8(ASCII_ZERO as i8));
+            let lt_zero: __m128i = _mm_cmpgt_epi8(zero, digits);
+            let gt_nine: __m128i = _mm_cmpgt_epi8(digits, _mm_set1_epi8(9));
+            let invalid: i32 = _mm_movemask_epi8(_mm_or_si128(lt_zero, gt_nine));
+            let weights: __m128i = _mm_loadu_si128(WEIGHTS.as_ptr().cast::<__m128i>());
+            let d_lo: __m128i = _mm_unpacklo_epi8(digits, zero);
+            let w_lo: __m128i = _mm_unpacklo_epi8(weights, zero);
+            let d_hi: __m128i = _mm_unpackhi_epi8(digits, zero);
+            let w_hi: __m128i = _mm_unpackhi_epi8(weights, zero);
+            let s4: __m128i = _mm_add_epi32(_mm_madd_epi16(d_lo, w_lo), _mm_madd_epi16(d_hi, w_hi));
+            let s2: __m128i = _mm_add_epi32(s4, _mm_srli_si128::<8>(s4));
+            let s1: __m128i = _mm_add_epi32(s2, _mm_srli_si128::<4>(s2));
+            (invalid, _mm_cvtsi128_si32(s1) as u32)
+        };
+        if invalid_mask != 0 || d16 > 9 {
+            return None;
+        }
+        let sum: u32 = sum16 + (u32::from(d16) << 1);
+        let q: u32 = (sum * 2979) >> 15;
+        let rem: usize = (sum - q * 11) as usize;
+        Some(unsafe { *CHECK_CODES.get_unchecked(rem) })
+    }
+
     /// Computes the GB 11643-1999 check byte for a 17-byte ID body using SWAR digit validation and magic mod-11.
     ///
     /// # Arguments
@@ -167,7 +206,7 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `Option<u8>` - Expected check byte (`b'0'..=b'9'` or `b'X'`), or `None` if any digit is invalid.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     #[inline(always)]
     unsafe fn check_byte_from_body_ptr(ptr: *const u8) -> Option<u8> {
         let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() };

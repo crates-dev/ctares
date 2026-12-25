@@ -89,27 +89,27 @@ pub(crate) struct BatchDispatchJob {
     pub(crate) chunk_len: usize,
 }
 
-/// Cache-line-isolated park flag for one persistent background CPU worker.
+/// Cache-line-isolated per-worker mailbox eliminating cross-worker data races and false sharing.
 #[cfg(not(target_arch = "wasm32"))]
 #[repr(align(128))]
-pub(crate) struct WorkerParkSlot {
+pub(crate) struct WorkerSlot {
+    /// Monotonic job epoch incremented with `SeqCst` only when this worker is assigned work.
+    pub(crate) epoch: AtomicU64,
     /// Whether this background worker is currently parked or entering `thread::park`.
     pub(crate) parked: AtomicBool,
+    /// Borrowed job descriptor exclusively readable by this worker once `epoch` advances.
+    pub(crate) job: UnsafeCell<BatchDispatchJob>,
 }
 
 /// Shared lock-free wakeup and completion state owned by [`CpuBatchWorkerPool`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct WorkerPoolShared {
-    /// Monotonic job epoch incremented with `SeqCst` once a new job is published.
-    pub(crate) epoch: AtomicU64,
     /// Number of background workers still executing the active job.
     pub(crate) remaining: AtomicUsize,
     /// Exclusive caller lock serializing concurrent batch submissions.
     pub(crate) dispatch_busy: AtomicBool,
-    /// Per-worker cache-line-isolated park flags paired with background worker threads.
-    pub(crate) park_slots: Box<[WorkerParkSlot]>,
-    /// Current active batch job descriptor written under `dispatch_busy` before incrementing `epoch`.
-    pub(crate) job: UnsafeCell<BatchDispatchJob>,
+    /// Per-worker cache-line-isolated mailboxes paired with background worker threads.
+    pub(crate) slots: Box<[WorkerSlot]>,
 }
 
 /// Persistent spin-then-park CPU worker pool eliminating per-batch OS thread creation overhead.

@@ -13,6 +13,9 @@ pub(crate) const CLIPPY: &str = "clippy";
 /// Standalone `cargo-clippy` executable probed on `PATH`.
 pub(crate) const CARGO_CLIPPY: &str = "cargo-clippy";
 
+/// Standalone `rustfmt` executable invoked in parallel across sharded `.rs` batches.
+pub(crate) const RUSTFMT: &str = "rustfmt";
+
 /// Rust toolchain manager executable spawned as a child process.
 pub(crate) const RUSTUP: &str = "rustup";
 

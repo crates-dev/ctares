@@ -60,17 +60,10 @@ pub(crate) fn parse_fast_json_string(bytes: &[u8], pos: &mut usize) -> Option<(u
     if bytes.get(start) != Some(&JSON_BYTE_QUOTE) {
         return None;
     }
-    let mut i: usize = start + 1;
-    while i < len {
-        let b: u8 = bytes[i];
-        if b == JSON_BYTE_QUOTE {
-            *pos = i + 1;
-            return Some((start as u32, (i + 1) as u32));
-        }
-        if b < JSON_BYTE_SPACE || b == JSON_BYTE_BACKSLASH || b >= JSON_BYTE_DEL {
-            return None;
-        }
-        i += 1;
+    let hit: usize = find_json_string_special_simd(bytes, start + 1);
+    if hit < len && bytes[hit] == JSON_BYTE_QUOTE {
+        *pos = hit + 1;
+        return Some((start as u32, (hit + 1) as u32));
     }
     None
 }

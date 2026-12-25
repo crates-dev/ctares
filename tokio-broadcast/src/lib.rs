@@ -15,6 +15,11 @@ pub use {broadcast::*, broadcast_map::*};
 use std::arch::asm;
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 use std::cell::Cell;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::compiler_fence;
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use std::sync::{Once, atomic::compiler_fence};
 use std::{
     array,
     cell::UnsafeCell,

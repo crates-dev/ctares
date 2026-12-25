@@ -381,3 +381,120 @@ fn test_prefetched_batch_filters_and_benchmark() {
     black_box(acc);
     println!("[bench bloom-bitset] blocked_batch={bf_ns:.2}ns/op counting_batch={cbf_ns:.2}ns/op");
 }
+
+#[test]
+fn blocked_bloom_contains_batch_into_and_hll_insert_batch_parity() {
+    let keys: Vec<String> = (0..128usize)
+        .map(|i: usize| format!("batch-elem-{i}"))
+        .collect();
+    let key_refs: Vec<&[u8]> = keys.iter().map(|s: &String| s.as_bytes()).collect();
+    let absent: Vec<String> = (1000..1128usize)
+        .map(|i: usize| format!("absent-elem-{i}"))
+        .collect();
+    let absent_refs: Vec<&[u8]> = absent.iter().map(|s: &String| s.as_bytes()).collect();
+    let mut bf: BlockedBloomFilter = BlockedBloomFilter::with_rate(2_000, 0.01);
+    let inserted: usize = bf.insert_batch(&key_refs);
+    assert_eq!(inserted, key_refs.len());
+    let mut out: Vec<bool> = vec![false; 3];
+    bf.contains_batch_into(&key_refs[..4], &mut out);
+    assert_eq!(out, vec![true; 4]);
+    bf.contains_batch_into(&key_refs, &mut out);
+    assert_eq!(out.len(), key_refs.len());
+    assert!(out.iter().all(|&b: &bool| b));
+    bf.contains_batch_into(&absent_refs, &mut out);
+    let fp: usize = out.iter().filter(|&&b: &&bool| b).count();
+    assert!(fp < 8);
+    let mut bf_wide: BlockedBloomFilter = BlockedBloomFilter::with_blocks(32, 12);
+    let _: usize = bf_wide.insert_batch(&key_refs);
+    bf_wide.contains_batch_into(&key_refs, &mut out);
+    assert_eq!(out.len(), key_refs.len());
+    assert!(out.iter().all(|&b: &bool| b));
+    let mut hll_scalar: HyperLogLog = HyperLogLog::new(10);
+    let mut hll_batch: HyperLogLog = HyperLogLog::new(10);
+    for &item in &key_refs {
+        hll_scalar.insert(item);
+    }
+    hll_batch.insert_batch(&key_refs[..4]);
+    hll_batch.insert_batch(&key_refs[4..]);
+    assert_eq!(hll_batch.as_registers(), hll_scalar.as_registers());
+    assert!((hll_batch.estimate() - hll_scalar.estimate()).abs() < 1e-9);
+    let mut hll_small: HyperLogLog = HyperLogLog::new(4);
+    hll_small.insert_batch(&key_refs);
+    assert!(hll_small.estimate() > 50.0);
+    let mut hll_a: HyperLogLog = HyperLogLog::new(6);
+    let mut hll_b: HyperLogLog = HyperLogLog::new(6);
+    hll_a.insert_batch(&key_refs[..64]);
+    hll_b.insert_batch(&key_refs[64..]);
+    assert!(hll_a.merge(&hll_b));
+    let mut hll_all: HyperLogLog = HyperLogLog::new(6);
+    hll_all.insert_batch(&key_refs);
+    assert_eq!(hll_a.as_registers(), hll_all.as_registers());
+    let mut cbf: CountingBloomFilter = CountingBloomFilter::with_rate(2_000, 0.01);
+    cbf.insert_batch(&key_refs);
+    cbf.contains_batch_into(&key_refs[..0], &mut out);
+    assert!(out.is_empty());
+    cbf.contains_batch_into(&key_refs[..4], &mut out);
+    assert_eq!(out, vec![true; 4]);
+    cbf.contains_batch_into(&key_refs, &mut out);
+    assert_eq!(out, vec![true; key_refs.len()]);
+    for blocks in [1usize, 2, 3, 4, 5, 7, 8, 9] {
+        let mut a: BlockedBloomFilter = BlockedBloomFilter::with_blocks(blocks, 6);
+        let mut b: BlockedBloomFilter = BlockedBloomFilter::with_blocks(blocks, 6);
+        let _: usize = a.insert_batch(&key_refs[..64]);
+        let _: usize = b.insert_batch(&key_refs[32..96]);
+        let ones_a: usize = a.count_ones();
+        let ones_b: usize = b.count_ones();
+        let mut u: BlockedBloomFilter = a.clone();
+        assert!(u.union_with(&b));
+        let mut inter: BlockedBloomFilter = a.clone();
+        assert!(inter.intersect_with(&b));
+        assert_eq!(u.count_ones() + inter.count_ones(), ones_a + ones_b);
+    }
+}
+
+#[test]
+fn blocked_bloom_4way_batch_sizes_and_aliasing_parity() {
+    let keys: Vec<String> = (0..70usize)
+        .map(|i: usize| format!("unroll-k-{i:04}"))
+        .collect();
+    let refs: Vec<&[u8]> = keys.iter().map(|s: &String| s.as_bytes()).collect();
+    for &n in &[0usize, 1, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 65] {
+        let mut bf_batch: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 6);
+        let mut bf_scalar: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 6);
+        let added_batch: usize = bf_batch.insert_batch(&refs[..n]);
+        let mut added_scalar: usize = 0;
+        for &k in &refs[..n] {
+            added_scalar += usize::from(bf_scalar.insert(k));
+        }
+        assert_eq!(added_batch, added_scalar);
+        assert_eq!(bf_batch.to_bytes(), bf_scalar.to_bytes());
+        let mut out: Vec<bool> = Vec::new();
+        bf_batch.contains_batch_into(&refs[..n], &mut out);
+        assert_eq!(out.len(), n);
+        assert!(out.iter().all(|&b: &bool| b));
+        let mut all_out: Vec<bool> = Vec::new();
+        bf_batch.contains_batch_into(&refs, &mut all_out);
+        for (idx, &k) in refs.iter().enumerate() {
+            assert_eq!(all_out[idx], bf_scalar.contains(k));
+        }
+    }
+    let dup_refs: Vec<&[u8]> = vec![
+        refs[0], refs[0], refs[1], refs[1], refs[2], refs[2], refs[3], refs[3], refs[0], refs[1],
+        refs[2], refs[3], refs[4], refs[4], refs[5], refs[5],
+    ];
+    let mut bf_dup: BlockedBloomFilter = BlockedBloomFilter::with_blocks(4, 5);
+    let mut bf_dup_ref: BlockedBloomFilter = BlockedBloomFilter::with_blocks(4, 5);
+    let added_dup: usize = bf_dup.insert_batch(&dup_refs);
+    let mut expected_dup: usize = 0;
+    for &k in &dup_refs {
+        expected_dup += usize::from(bf_dup_ref.insert(k));
+    }
+    assert_eq!(added_dup, expected_dup);
+    assert_eq!(bf_dup.to_bytes(), bf_dup_ref.to_bytes());
+    let mut bf_wide: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 12);
+    let added_wide: usize = bf_wide.insert_batch(&refs[..13]);
+    assert_eq!(added_wide, 13);
+    let mut wide_out: Vec<bool> = Vec::new();
+    bf_wide.contains_batch_into(&refs[..13], &mut wide_out);
+    assert_eq!(wide_out, vec![true; 13]);
+}

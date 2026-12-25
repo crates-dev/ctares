@@ -25,7 +25,10 @@ pub(crate) const BLOOM_SALT: [u32; 16] = [
 pub(crate) const LANE_INDICES: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "avx2")
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "avx2", not(debug_assertions))
+    )
 ))]
 pub(crate) const ACTIVE_ONE_8: [[[u32; 8]; 8]; 8] = {
     let mut table: [[[u32; 8]; 8]; 8] = [[[0u32; 8]; 8]; 8];
@@ -47,7 +50,10 @@ pub(crate) const ACTIVE_ONE_8: [[[u32; 8]; 8]; 8] = {
 };
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "avx2")
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "avx2", not(debug_assertions))
+    )
 ))]
 pub(crate) const ACTIVE_NIBBLE_8: [[[u32; 8]; 8]; 8] = {
     let mut table: [[[u32; 8]; 8]; 8] = [[[0u32; 8]; 8]; 8];

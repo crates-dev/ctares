@@ -19,7 +19,7 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     let mut idx: usize = 0;
     while idx < len {
         let b: u8 = bytes[idx];
-        if b == b'\\' {
+        if b == BYTE_BACKSLASH {
             if idx + 1 >= len {
                 return Err(GlobError::TrailingEscape);
             }
@@ -28,23 +28,23 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
             continue;
         }
         if in_class {
-            if b == b']' {
+            if b == BYTE_CLOSE_BRACKET {
                 in_class = false;
             }
             idx += 1;
             continue;
         }
-        if b == b'[' {
+        if b == BYTE_OPEN_BRACKET {
             in_class = true;
             idx += 1;
             continue;
         }
-        if b == b'{' {
+        if b == BYTE_OPEN_BRACE {
             if depth == 0 {
                 open_idx = idx;
             }
             depth += 1;
-        } else if b == b'}' {
+        } else if b == BYTE_CLOSE_BRACE {
             if depth == 0 {
                 return Err(GlobError::UnmatchedCloseBrace);
             }
@@ -74,7 +74,7 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     let mut pos: usize = start + 1;
     while pos < end {
         let b: u8 = bytes[pos];
-        if b == b'\\' {
+        if b == BYTE_BACKSLASH {
             let next_len: usize = pattern[pos + 1..end]
                 .chars()
                 .next()
@@ -83,19 +83,19 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
             continue;
         }
         if inner_class {
-            if b == b']' {
+            if b == BYTE_CLOSE_BRACKET {
                 inner_class = false;
             }
             pos += 1;
             continue;
         }
-        if b == b'[' {
+        if b == BYTE_OPEN_BRACKET {
             inner_class = true;
-        } else if b == b'{' {
+        } else if b == BYTE_OPEN_BRACE {
             nested_depth += 1;
-        } else if b == b'}' {
+        } else if b == BYTE_CLOSE_BRACE {
             nested_depth = nested_depth.saturating_sub(1);
-        } else if b == b',' && nested_depth == 0 {
+        } else if b == BYTE_COMMA && nested_depth == 0 {
             alternatives.push(&pattern[alt_start..pos]);
             alt_start = pos + 1;
         }
@@ -277,6 +277,23 @@ fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
             }
         }
     }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: AVX2 is guaranteed by `target_feature = "avx2"` and `i + 32 <= len` keeps every load in bounds.
+        unsafe {
+            let vneedle: __m256i = _mm256_set1_epi8(needle as i8);
+            while i + 32 <= len {
+                let mask: u32 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()),
+                    vneedle,
+                )) as u32;
+                if mask != 0 {
+                    return Some(i + (mask.trailing_zeros() as usize));
+                }
+                i += 32;
+            }
+        }
+    }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"` and `i + 16 <= len` keeps every load in bounds.
@@ -348,6 +365,27 @@ fn find_byte_or_slash(bytes: &[u8], needle: u8) -> Option<(usize, bool)> {
                     return Some((pos, *ptr.add(pos) == needle));
                 }
                 i += 16;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: AVX2 is guaranteed by `target_feature = "avx2"` and `i + 32 <= len` keeps every load in bounds.
+        unsafe {
+            let vneedle: __m256i = _mm256_set1_epi8(needle as i8);
+            let vslash: __m256i = _mm256_set1_epi8(PATH_SEP_BYTE as i8);
+            while i + 32 <= len {
+                let chunk: __m256i = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
+                let hit: __m256i = _mm256_or_si256(
+                    _mm256_cmpeq_epi8(chunk, vneedle),
+                    _mm256_cmpeq_epi8(chunk, vslash),
+                );
+                let mask: u32 = _mm256_movemask_epi8(hit) as u32;
+                if mask != 0 {
+                    let pos: usize = i + (mask.trailing_zeros() as usize);
+                    return Some((pos, *ptr.add(pos) == needle));
+                }
+                i += 32;
             }
         }
     }
@@ -448,6 +486,31 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                     hits &= hits - 1;
                 }
                 i += 16;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: AVX2 is guaranteed by `target_feature = "avx2"` and `i + 32 <= limit + 1` keeps both 32-byte loads in bounds.
+        unsafe {
+            let vfirst: __m256i = _mm256_set1_epi8(first as i8);
+            let vlast: __m256i = _mm256_set1_epi8(last as i8);
+            while i + 32 <= limit + 1 {
+                let c0: __m256i =
+                    _mm256_cmpeq_epi8(_mm256_loadu_si256(hptr.add(i).cast::<__m256i>()), vfirst);
+                let c1: __m256i = _mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(hptr.add(i + last_idx).cast::<__m256i>()),
+                    vlast,
+                );
+                let mut hits: u32 = _mm256_movemask_epi8(_mm256_and_si256(c0, c1)) as u32;
+                while hits != 0 {
+                    let off: usize = i + (hits.trailing_zeros() as usize);
+                    if haystack.get_unchecked(off..off + nlen) == needle {
+                        return Some(off);
+                    }
+                    hits &= hits - 1;
+                }
+                i += 32;
             }
         }
     }
@@ -632,7 +695,7 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
             }
             '*' => {
                 let mut is_double: bool = false;
-                while idx + 1 < len && bytes[idx + 1] == b'*' {
+                while idx + 1 < len && bytes[idx + 1] == BYTE_STAR {
                     is_double = true;
                     idx += 1;
                 }
@@ -646,7 +709,7 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
             }
             '[' => {
                 idx += 1;
-                let negated: bool = bytes[idx] == b'!' || bytes[idx] == b'^';
+                let negated: bool = bytes[idx] == BYTE_BANG || bytes[idx] == BYTE_CARET;
                 if negated {
                     idx += 1;
                 }
@@ -654,14 +717,17 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
                 let mut closed: bool = false;
                 let mut first_in_class: bool = true;
                 while idx < len {
-                    if bytes[idx] == b']' && !first_in_class {
+                    if bytes[idx] == BYTE_CLOSE_BRACKET && !first_in_class {
                         closed = true;
                         idx += 1;
                         break;
                     }
                     first_in_class = false;
                     let start_ch: char = read_class_char(pattern, bytes, &mut idx);
-                    if idx + 1 < len && bytes[idx] == b'-' && bytes[idx + 1] != b']' {
+                    if idx + 1 < len
+                        && bytes[idx] == BYTE_DASH
+                        && bytes[idx + 1] != BYTE_CLOSE_BRACKET
+                    {
                         idx += 1;
                         let end_ch: char = read_class_char(pattern, bytes, &mut idx);
                         if start_ch > end_ch {
@@ -753,6 +819,42 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
         };
     }
     Ok(build_tokens_branch(tokens, classes, path_aware))
+}
+
+/// Computes the minimum candidate byte length required for `branch` to match.
+///
+/// # Arguments
+///
+/// - `&CompiledBranch` - Compiled glob branch.
+///
+/// # Returns
+///
+/// - `usize` - Lower bound on matching byte length.
+pub(crate) fn branch_min_len(branch: &CompiledBranch) -> usize {
+    match branch {
+        CompiledBranch::Exact(s)
+        | CompiledBranch::Prefix(s)
+        | CompiledBranch::StarPrefix(s)
+        | CompiledBranch::Suffix(s)
+        | CompiledBranch::StarSuffix(s)
+        | CompiledBranch::Contains(s) => s.len(),
+        CompiledBranch::DoubleStarSlashStarSuffix(s) => s.len() + 1,
+        CompiledBranch::PrefixStarSuffix { prefix, suffix }
+        | CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix } => prefix.len() + suffix.len(),
+        CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix } => {
+            prefix.len() + suffix.len() + 1
+        }
+        CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { mid, suffix } => {
+            mid.len() + suffix.len() + 1
+        }
+        CompiledBranch::PrefixStarSlashMidStarSuffix {
+            prefix,
+            mid,
+            suffix,
+            ..
+        } => prefix.len() + mid.len() + suffix.len(),
+        CompiledBranch::Tokens { min_len, .. } => *min_len,
+    }
 }
 
 /// Extracts optional required first and last ASCII bytes for `GlobSet` bitmask prefiltering.
@@ -966,6 +1068,118 @@ fn match_class_char(cls: &CharClass, ch: char) -> bool {
     in_set != cls.negated
 }
 
+/// Collects up to 32 consecutive ASCII literal bytes starting at `tokens[start]`.
+///
+/// # Arguments
+///
+/// - `&[GlobToken]` - Compiled glob tokens.
+/// - `usize` - Starting token index.
+/// - `bool` - When `true`, stops before a `/` separator literal.
+/// - `&mut [u8; 32]` - Stack destination buffer for collected literal bytes.
+///
+/// # Returns
+///
+/// - `usize` - Number of consecutive ASCII literal bytes collected (`0..=32`).
+#[inline(always)]
+fn collect_ascii_anchor_run(
+    tokens: &[GlobToken],
+    start: usize,
+    stop_at_slash: bool,
+    buf: &mut [u8; 32],
+) -> usize {
+    let mut len: usize = 0;
+    let limit: usize = tokens.len().min(start + 32);
+    let mut idx: usize = start;
+    while idx < limit {
+        let GlobToken::Literal(ch) = (unsafe { *tokens.get_unchecked(idx) }) else {
+            break;
+        };
+        let code: u32 = ch as u32;
+        if code >= 128 || (stop_at_slash && code == u32::from(PATH_SEP_BYTE)) {
+            break;
+        }
+        buf[len] = code as u8;
+        len += 1;
+        idx += 1;
+    }
+    len
+}
+
+/// Finds the next candidate position matching the literal run immediately following a `**` token.
+///
+/// # Arguments
+///
+/// - `&[GlobToken]` - Compiled glob tokens.
+/// - `usize` - Index of the `GlobToken::DoubleStar` token.
+/// - `&[u8]` - Full candidate byte slice.
+/// - `usize` - Starting byte offset to search from.
+///
+/// # Returns
+///
+/// - `Option<(usize, usize)>` - `Some((hit_pos, run_len))` on match (`run_len == 0` if no ASCII literal follows), or `None` if impossible.
+#[inline(always)]
+fn find_dstar_anchor(
+    tokens: &[GlobToken],
+    dstar_idx: usize,
+    bytes: &[u8],
+    from: usize,
+) -> Option<(usize, usize)> {
+    let mut run: [u8; 32] = [0u8; 32];
+    let run_len: usize = collect_ascii_anchor_run(tokens, dstar_idx + 1, false, &mut run);
+    if run_len == 0 {
+        return Some((from, 0));
+    }
+    if run_len == 1 {
+        let off: usize = find_byte(&bytes[from..], run[0])?;
+        return Some((from + off, 1));
+    }
+    let hay: &[u8] = &bytes[from..];
+    if hay.len() < run_len {
+        return None;
+    }
+    let off: usize = find_bytes(hay, &run[..run_len])?;
+    Some((from + off, run_len))
+}
+
+/// Finds the next position within the current path segment matching the literal run following a `*` token.
+///
+/// # Arguments
+///
+/// - `&[GlobToken]` - Compiled glob tokens.
+/// - `usize` - Index of the `GlobToken::Star` token.
+/// - `&[u8]` - Full candidate byte slice.
+/// - `usize` - Starting byte offset to search from.
+///
+/// # Returns
+///
+/// - `Option<(usize, usize)>` - `Some((hit_pos, run_len))` on match (`run_len == 0` if no non-`/` ASCII literal follows), or `None` if no match precedes `/`.
+#[inline(always)]
+fn find_star_anchor(
+    tokens: &[GlobToken],
+    star_idx: usize,
+    bytes: &[u8],
+    from: usize,
+) -> Option<(usize, usize)> {
+    let mut run: [u8; 32] = [0u8; 32];
+    let run_len: usize = collect_ascii_anchor_run(tokens, star_idx + 1, true, &mut run);
+    if run_len == 0 {
+        return Some((from, 0));
+    }
+    if run_len == 1 {
+        let (off, true): (usize, bool) = find_byte_or_slash(&bytes[from..], run[0])? else {
+            return None;
+        };
+        return Some((from + off, 1));
+    }
+    let seg_end: usize = find_slash(&bytes[from..]).map_or(bytes.len(), |s: usize| from + s);
+    let seg: &[u8] = &bytes[from..seg_end];
+    if seg.len() < run_len {
+        return None;
+    }
+    let off: usize = find_bytes(seg, &run[..run_len])?;
+    Some((from + off, run_len))
+}
+
 /// Evaluates a token sequence against ASCII input bytes, delegating lazily to UTF-8 on any byte `>= 128`.
 ///
 /// # Arguments
@@ -1005,24 +1219,14 @@ fn match_tokens_ascii(
                     if ti + 1 == tlen {
                         return true;
                     }
-                    if let GlobToken::Literal(anchor) = unsafe { *tokens.get_unchecked(ti + 1) }
-                        && (anchor as u32) < 128
-                    {
-                        let Some(off) = find_byte(&bytes[bi..], anchor as u8) else {
-                            return false;
-                        };
-                        let hit: usize = bi + off;
-                        dstar_ti = Some(ti);
-                        dstar_bi = hit;
-                        star_ti = None;
-                        bi = hit + 1;
-                        ti += 2;
-                        continue;
-                    }
+                    let Some((hit, run_len)) = find_dstar_anchor(tokens, ti, bytes, bi) else {
+                        return false;
+                    };
                     dstar_ti = Some(ti);
-                    dstar_bi = bi;
+                    dstar_bi = hit;
                     star_ti = None;
-                    ti += 1;
+                    bi = hit + run_len;
+                    ti += 1 + run_len;
                     continue;
                 }
                 GlobToken::Star => {
@@ -1033,27 +1237,14 @@ fn match_tokens_ascii(
                         if dstar_ti.is_none() {
                             return false;
                         }
-                    } else if let GlobToken::Literal(anchor) =
-                        unsafe { *tokens.get_unchecked(ti + 1) }
-                        && (anchor as u32) < 128
-                        && anchor != PATH_SEP
-                    {
-                        if let Some((off, true)) = find_byte_or_slash(&bytes[bi..], anchor as u8) {
-                            let hit: usize = bi + off;
-                            star_ti = Some(ti);
-                            star_bi = hit;
-                            bi = hit + 1;
-                            ti += 2;
-                            continue;
-                        }
-                        if dstar_ti.is_none() {
-                            return false;
-                        }
-                    } else {
+                    } else if let Some((hit, run_len)) = find_star_anchor(tokens, ti, bytes, bi) {
                         star_ti = Some(ti);
-                        star_bi = bi;
-                        ti += 1;
+                        star_bi = hit;
+                        bi = hit + run_len;
+                        ti += 1 + run_len;
                         continue;
+                    } else if dstar_ti.is_none() {
+                        return false;
                     }
                 }
                 GlobToken::AnyChar if !path_aware || byte != PATH_SEP_BYTE => {
@@ -1084,42 +1275,21 @@ fn match_tokens_ascii(
             && unsafe { *bytes.get_unchecked(star_bi) } != PATH_SEP_BYTE
         {
             let next_start: usize = star_bi + 1;
-            if let GlobToken::Literal(anchor) = unsafe { *tokens.get_unchecked(s_ti + 1) }
-                && (anchor as u32) < 128
-                && anchor != PATH_SEP
-            {
-                if let Some((off, true)) = find_byte_or_slash(&bytes[next_start..], anchor as u8) {
-                    let hit: usize = next_start + off;
-                    star_bi = hit;
-                    bi = hit + 1;
-                    ti = s_ti + 2;
-                    continue;
-                }
-            } else {
-                star_bi = next_start;
-                bi = next_start;
-                ti = s_ti + 1;
+            if let Some((hit, run_len)) = find_star_anchor(tokens, s_ti, bytes, next_start) {
+                star_bi = hit;
+                bi = hit + run_len;
+                ti = s_ti + 1 + run_len;
                 continue;
             }
         }
         if let Some(ds_ti) = dstar_ti {
             let next_start: usize = dstar_bi + 1;
-            if let GlobToken::Literal(anchor) = unsafe { *tokens.get_unchecked(ds_ti + 1) }
-                && (anchor as u32) < 128
-            {
-                let Some(off) = find_byte(&bytes[next_start..], anchor as u8) else {
-                    return false;
-                };
-                let hit: usize = next_start + off;
-                dstar_bi = hit;
-                bi = hit + 1;
-                ti = ds_ti + 2;
-                star_ti = None;
-                continue;
-            }
-            dstar_bi = next_start;
-            bi = next_start;
-            ti = ds_ti + 1;
+            let Some((hit, run_len)) = find_dstar_anchor(tokens, ds_ti, bytes, next_start) else {
+                return false;
+            };
+            dstar_bi = hit;
+            bi = hit + run_len;
+            ti = ds_ti + 1 + run_len;
             star_ti = None;
             continue;
         }

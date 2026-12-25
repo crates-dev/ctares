@@ -38,6 +38,7 @@ fn software_enabled_config() -> WgpuAcceleratorConfig {
 
 #[test]
 fn disabled_accelerator_always_falls_back_to_cpu() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(2048);
     let mut corpus: Vec<Sdr> = Vec::with_capacity(64);
     for id in 0..64_u32 {
@@ -63,6 +64,7 @@ fn disabled_accelerator_always_falls_back_to_cpu() {
 
 #[test]
 fn tiny_bit_plane_limit_triggers_exact_cpu_fallback() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(2048);
     let mut corpus: Vec<Sdr> = Vec::with_capacity(32);
     for id in 0..32_u32 {
@@ -89,6 +91,7 @@ fn tiny_bit_plane_limit_triggers_exact_cpu_fallback() {
 
 #[test]
 fn tiny_hit_buffer_overflow_triggers_exact_cpu_fallback() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(2048);
     let mut corpus: Vec<Sdr> = Vec::with_capacity(32);
     for id in 0..32_u32 {
@@ -114,6 +117,7 @@ fn tiny_hit_buffer_overflow_triggers_exact_cpu_fallback() {
 
 #[test]
 fn zero_hit_cap_falls_back_cleanly() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(256);
     let sdr: Sdr = build_synthetic_sdr(256, 16, 42);
     index.insert(0, &sdr);
@@ -133,6 +137,7 @@ fn zero_hit_cap_falls_back_cleanly() {
 
 #[test]
 fn shutdown_marks_device_unavailable_and_triggers_cpu_fallback() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(256);
     let sdr: Sdr = build_synthetic_sdr(256, 16, 77);
     index.insert(0, &sdr);
@@ -165,6 +170,7 @@ fn shutdown_marks_device_unavailable_and_triggers_cpu_fallback() {
 
 #[test]
 fn default_hardware_only_config_executes_exact_results_on_any_host() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let mut index: InvertedBitIndex = InvertedBitIndex::with_width(256);
     let sdr: Sdr = build_synthetic_sdr(256, 16, 99);
     index.insert(0, &sdr);

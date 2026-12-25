@@ -281,7 +281,117 @@ pub(crate) fn collect_text_files(
     if !path.is_dir() {
         return Ok(());
     }
-    collect_text_files_in_dir(root, path, ignore_rules, has_negated_rules, out)
+    collect_text_files_root(root, path, ignore_rules, has_negated_rules, out)
+}
+
+/// Walks the root directory, fanning out top-level subdirectories across CPU cores via lock-free atomic work-stealing.
+///
+/// # Arguments
+///
+/// - `&Path` - Workspace root used to compute relative paths for `.prettierignore`.
+/// - `&Path` - Root directory to scan.
+/// - `&[PrettierIgnoreRule]` - Parsed `.prettierignore` rules from the workspace root.
+/// - `bool` - Whether any `.prettierignore` rule uses `!` negation.
+/// - `&mut Vec<(PathBuf, FileFormatKind)>` - Output accumulator.
+///
+/// # Returns
+///
+/// - `Result<(), io::Error>` - Traversal status.
+pub(crate) fn collect_text_files_root(
+    root: &Path,
+    dir: &Path,
+    ignore_rules: &[PrettierIgnoreRule],
+    has_negated_rules: bool,
+    out: &mut Vec<(PathBuf, FileFormatKind)>,
+) -> Result<(), io::Error> {
+    let has_ignore: bool = !ignore_rules.is_empty();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry_res in fs::read_dir(dir)? {
+        let entry: DirEntry = entry_res?;
+        let file_type: FileType = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            let name_os: OsString = entry.file_name();
+            let name: &str = name_os.to_str().unwrap_or_default();
+            if FMT_SKIP_DIRS.contains(&name) {
+                continue;
+            }
+            let child: PathBuf = entry.path();
+            if has_ignore {
+                let rel_posix: Cow<'_, str> = to_relative_posix(root, &child);
+                if is_prettier_ignored(&rel_posix, true, ignore_rules, has_negated_rules) {
+                    continue;
+                }
+            }
+            subdirs.push(child);
+        } else if file_type.is_file() {
+            let name_os: OsString = entry.file_name();
+            let name: &str = name_os.to_str().unwrap_or_default();
+            let kind: FileFormatKind = detect_format_kind_name(name);
+            if !is_active_text_format(kind) {
+                continue;
+            }
+            let child: PathBuf = entry.path();
+            if has_ignore {
+                let rel_posix: Cow<'_, str> = to_relative_posix(root, &child);
+                if is_prettier_ignored(&rel_posix, false, ignore_rules, has_negated_rules) {
+                    continue;
+                }
+            }
+            out.push((child, kind));
+        }
+    }
+    let worker_count: usize = if subdirs.len() < FMT_PARALLEL_THRESHOLD {
+        1
+    } else {
+        available_parallelism()
+            .map(|n: NonZeroUsize| n.get())
+            .unwrap_or(1)
+            .min(subdirs.len())
+    };
+    if worker_count <= 1 {
+        for sub in &subdirs {
+            collect_text_files_in_dir(root, sub, ignore_rules, has_negated_rules, out)?;
+        }
+        return Ok(());
+    }
+    let next_idx: AtomicUsize = AtomicUsize::new(0);
+    let results: Vec<DiscoveredFilesResult> = scope(|s: &Scope<'_, '_>| {
+        let mut handles: Vec<ScopedJoinHandle<'_, DiscoveredFilesResult>> =
+            Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let dirs_ref: &[PathBuf] = &subdirs;
+            let next_ref: &AtomicUsize = &next_idx;
+            handles.push(s.spawn(move || {
+                let mut local: Vec<(PathBuf, FileFormatKind)> = Vec::new();
+                loop {
+                    let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= dirs_ref.len() {
+                        break;
+                    }
+                    collect_text_files_in_dir(
+                        root,
+                        &dirs_ref[idx],
+                        ignore_rules,
+                        has_negated_rules,
+                        &mut local,
+                    )?;
+                }
+                Ok(local)
+            }));
+        }
+        let mut collected: Vec<DiscoveredFilesResult> = Vec::with_capacity(worker_count);
+        for handle in handles {
+            collected.push(handle.join().unwrap_or_else(|_| Ok(Vec::new())));
+        }
+        collected
+    });
+    for part in results {
+        out.extend(part?);
+    }
+    Ok(())
 }
 
 /// Recursively walks a known directory classifying filenames before allocating `PathBuf`s.
@@ -325,7 +435,7 @@ pub(crate) fn collect_text_files_in_dir(
                 }
             }
             collect_text_files_in_dir(root, &child, ignore_rules, has_negated_rules, out)?;
-        } else if file_type.is_file() {
+        } else {
             let name_os: OsString = entry.file_name();
             let name: &str = name_os.to_str().unwrap_or_default();
             let kind: FileFormatKind = detect_format_kind_name(name);
@@ -679,7 +789,7 @@ pub(crate) fn sort_derive_in_line(line: &str) -> Option<String> {
                 derive_content
                     .as_bytes()
                     .get(expected_pos..expected_pos + 2)
-                    == Some(b", ")
+                    == Some(FMT_DERIVE_SEP_BYTES)
                     && derive_content
                         .as_bytes()
                         .get(expected_pos + 2..expected_pos + seg_len)
@@ -784,11 +894,11 @@ pub(crate) fn format_derive_in_file_sync(
 ///
 /// - `Result<Vec<PathBuf>, io::Error>` - List of Rust file paths
 pub(crate) fn find_rust_files_sync(manifest_path: &Path) -> Result<Vec<PathBuf>, io::Error> {
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     let workspace_root: &Path = manifest_path.parent().unwrap_or(Path::new("."));
     let src_dir: PathBuf = workspace_root.join("src");
     if src_dir.exists() {
-        find_rust_files_in_dir_sync(&src_dir, &mut files)?;
+        dirs.push(src_dir);
     }
     let content: String = fs::read_to_string(manifest_path)?;
     if let Ok(doc) = from_str::<Value>(&content)
@@ -801,10 +911,53 @@ pub(crate) fn find_rust_files_sync(manifest_path: &Path) -> Result<Vec<PathBuf>,
             if let Some(pattern) = member.as_str() {
                 let member_src: PathBuf = workspace_root.join(pattern).join("src");
                 if member_src.exists() {
-                    find_rust_files_in_dir_sync(&member_src, &mut files)?;
+                    dirs.push(member_src);
                 }
             }
         }
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    let worker_count: usize = if dirs.len() < FMT_PARALLEL_THRESHOLD {
+        1
+    } else {
+        available_parallelism()
+            .map(|n: NonZeroUsize| n.get())
+            .unwrap_or(1)
+            .min(dirs.len())
+    };
+    if worker_count <= 1 {
+        for dir in &dirs {
+            find_rust_files_in_dir_sync(dir, &mut files)?;
+        }
+        return Ok(files);
+    }
+    let next_idx: AtomicUsize = AtomicUsize::new(0);
+    let results: Vec<Result<Vec<PathBuf>, io::Error>> = scope(|s: &Scope<'_, '_>| {
+        let mut handles: Vec<ScopedJoinHandle<'_, Result<Vec<PathBuf>, io::Error>>> =
+            Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let dirs_ref: &[PathBuf] = &dirs;
+            let next_ref: &AtomicUsize = &next_idx;
+            handles.push(s.spawn(move || {
+                let mut local: Vec<PathBuf> = Vec::new();
+                loop {
+                    let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= dirs_ref.len() {
+                        break;
+                    }
+                    find_rust_files_in_dir_sync(&dirs_ref[idx], &mut local)?;
+                }
+                Ok(local)
+            }));
+        }
+        let mut collected: Vec<Result<Vec<PathBuf>, io::Error>> = Vec::with_capacity(worker_count);
+        for handle in handles {
+            collected.push(handle.join().unwrap_or_else(|_| Ok(Vec::new())));
+        }
+        collected
+    });
+    for part in results {
+        files.extend(part?);
     }
     Ok(files)
 }
@@ -838,7 +991,7 @@ pub(crate) fn find_rust_files_in_dir_sync(
     Ok(())
 }
 
-/// Format derive attributes in all workspace files using bounded worker threads.
+/// Format derive attributes in all workspace files synchronously using bounded worker threads.
 ///
 /// # Arguments
 ///
@@ -847,7 +1000,7 @@ pub(crate) fn find_rust_files_in_dir_sync(
 /// # Returns
 ///
 /// - `Result<(), io::Error>` - Success or error
-pub(crate) async fn format_derive_attributes(manifest_path: &str) -> Result<(), io::Error> {
+pub(crate) fn format_derive_attributes_sync(manifest_path: &str) -> Result<(), io::Error> {
     let path: &Path = Path::new(manifest_path);
     let files: Vec<PathBuf> = find_rust_files_sync(path)?;
     let total_files: usize = files.len();
@@ -944,7 +1097,440 @@ pub(crate) fn log_command_output(output: &Output) {
     }
 }
 
-/// Runs `cargo fmt` with optional manifest path and `--check` flag.
+/// Recursively collects `.rs` files with byte sizes under `dir` while skipping ignored build directories.
+///
+/// # Arguments
+///
+/// - `&Path` - Directory to traverse.
+/// - `&mut HashSet<PathBuf>` - Deduplication set of collected file paths.
+/// - `&mut Vec<(u64, PathBuf)>` - Output list of `(byte_size, path)` entries.
+///
+/// # Returns
+///
+/// - `Result<(), io::Error>` - Success or filesystem error.
+fn collect_rust_files_sized_in_dir(
+    dir: &Path,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<(u64, PathBuf)>,
+) -> Result<(), io::Error> {
+    for entry_res in fs::read_dir(dir)? {
+        let entry: DirEntry = entry_res?;
+        let file_type: FileType = entry.file_type()?;
+        let name_os: OsString = entry.file_name();
+        let name: &str = name_os.to_str().unwrap_or_default();
+        if file_type.is_dir() {
+            if !FMT_SKIP_DIRS.contains(&name) {
+                collect_rust_files_sized_in_dir(&entry.path(), seen, out)?;
+            }
+        } else if name.ends_with(FMT_RUST_SUFFIX) {
+            push_single_rust_file(entry.path(), seen, out);
+        }
+    }
+    Ok(())
+}
+
+/// Appends a single existing `.rs` file with its byte size if not already recorded.
+///
+/// # Arguments
+///
+/// - `PathBuf` - Candidate Rust file path.
+/// - `&mut HashSet<PathBuf>` - Deduplication set.
+/// - `&mut Vec<(u64, PathBuf)>` - Output list of `(byte_size, path)` entries.
+fn push_single_rust_file(
+    path: PathBuf,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<(u64, PathBuf)>,
+) {
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.is_file()
+        && seen.insert(path.clone())
+    {
+        out.push((meta.len(), path));
+    }
+}
+
+/// Resolves the Rust edition string for a package manifest given an optional workspace default edition.
+///
+/// # Arguments
+///
+/// - `&Value` - Parsed package `Cargo.toml` value.
+/// - `Option<&str>` - Workspace `[workspace.package].edition`, if defined.
+///
+/// # Returns
+///
+/// - `String` - Resolved edition identifier (`"2024"`, `"2021"`, `"2015"`, etc.).
+fn resolve_package_edition(pkg_doc: &Value, ws_edition: Option<&str>) -> String {
+    match pkg_doc
+        .get(TOML_PACKAGE)
+        .and_then(|pkg: &Value| pkg.get(TOML_EDITION))
+    {
+        Some(Value::String(ed)) => ed.clone(),
+        Some(Value::Table(tbl))
+            if tbl.get(TOML_WORKSPACE).and_then(Value::as_bool) == Some(true) =>
+        {
+            ws_edition.unwrap_or(RUSTFMT_DEFAULT_EDITION).to_string()
+        }
+        _ => RUSTFMT_LEGACY_EDITION.to_string(),
+    }
+}
+
+/// Reads `default_toolchain` from rustup `settings.toml`, returning `None` if directory `[overrides]` are present.
+///
+/// # Arguments
+///
+/// - `&Path` - Path to rustup `settings.toml`.
+///
+/// # Returns
+///
+/// - `Option<String>` - Default toolchain identifier when unambiguous.
+fn read_default_rustup_toolchain(settings_path: &Path) -> Option<String> {
+    let content: String = fs::read_to_string(settings_path).ok()?;
+    let mut default_tc: Option<String> = None;
+    let mut in_overrides: bool = false;
+    for line in content.lines() {
+        let trimmed: &str = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_overrides = trimmed == RUSTUP_OVERRIDES_HEADER;
+            continue;
+        }
+        if in_overrides {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix(RUSTUP_DEFAULT_TOOLCHAIN_KEY)
+            && let Some(rhs) = rest.trim().strip_prefix('=')
+            && let Some(unquoted) = rhs
+                .trim()
+                .strip_prefix('"')
+                .and_then(|s: &str| s.strip_suffix('"'))
+            && !unquoted.is_empty()
+        {
+            default_tc = Some(unquoted.to_string());
+        }
+    }
+    default_tc
+}
+
+/// Resolves the underlying toolchain `rustfmt` executable when `found` is a `.cargo/bin` rustup proxy shim.
+///
+/// Falls back to `found` whenever `found` is not a rustup proxy, a directory toolchain override exists,
+/// or the direct toolchain binary cannot be confirmed on disk.
+///
+/// # Arguments
+///
+/// - `&Path` - Path returned by `which("rustfmt")`.
+/// - `&Path` - Workspace root directory checked for `rust-toolchain` overrides.
+/// - `Option<&str>` - Optional active `RUSTUP_TOOLCHAIN` override.
+///
+/// # Returns
+///
+/// - `Option<PathBuf>` - Direct toolchain `rustfmt` executable if resolved, otherwise `None`.
+pub(crate) fn resolve_direct_rustfmt(
+    found: &Path,
+    workspace_root: &Path,
+    toolchain_override: Option<&str>,
+) -> Option<PathBuf> {
+    let bin_dir: &Path = found.parent()?;
+    let cargo_dir: &Path = bin_dir.parent()?;
+    let home_dir: &Path = cargo_dir.parent()?;
+    let is_cargo_bin: bool = bin_dir.file_name() == Some(OsStr::new(RUSTUP_BIN_DIR))
+        && cargo_dir.file_name() == Some(OsStr::new(CARGO_DIR_NAME));
+    if !is_cargo_bin
+        || workspace_root.join(RUST_TOOLCHAIN_FILE).exists()
+        || workspace_root.join(RUST_TOOLCHAIN_TOML_FILE).exists()
+    {
+        return None;
+    }
+    let rustup_dir: PathBuf = home_dir.join(RUSTUP_DIR_NAME);
+    let toolchain: String = match toolchain_override {
+        Some(tc) if !tc.is_empty() => tc.to_string(),
+        _ => read_default_rustup_toolchain(&rustup_dir.join(RUSTUP_SETTINGS_FILE))?,
+    };
+    let file_name: &OsStr = found.file_name()?;
+    let candidate: PathBuf = rustup_dir
+        .join(RUSTUP_TOOLCHAINS_DIR)
+        .join(toolchain)
+        .join(RUSTUP_BIN_DIR)
+        .join(file_name);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Collects all Rust source files and resolved edition for a single package directory.
+///
+/// # Arguments
+///
+/// - `&Path` - Package directory containing `Cargo.toml`.
+/// - `Option<&str>` - Workspace `[workspace.package].edition`, if defined.
+///
+/// # Returns
+///
+/// - `Option<(String, Vec<(u64, PathBuf)>)>` - Resolved edition and `(byte_size, path)` entries.
+fn collect_package_rust_targets(
+    pkg_dir: &Path,
+    ws_edition: Option<&str>,
+) -> Option<(String, Vec<(u64, PathBuf)>)> {
+    let pkg_manifest: PathBuf = pkg_dir.join(CARGO_TOML);
+    let pkg_content: String = fs::read_to_string(&pkg_manifest).ok()?;
+    let pkg_doc: Value = from_str::<Value>(&pkg_content).ok()?;
+    let edition: String = resolve_package_edition(&pkg_doc, ws_edition);
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut bucket: Vec<(u64, PathBuf)> = Vec::new();
+    if let Some(build_rel) = pkg_doc
+        .get(TOML_PACKAGE)
+        .and_then(|pkg: &Value| pkg.get(TOML_BUILD))
+        .and_then(Value::as_str)
+    {
+        push_single_rust_file(pkg_dir.join(build_rel), &mut seen, &mut bucket);
+    } else {
+        push_single_rust_file(pkg_dir.join(CARGO_BUILD_RS), &mut seen, &mut bucket);
+    }
+    if let Some(lib_path) = pkg_doc
+        .get(TOML_LIB)
+        .and_then(|lib: &Value| lib.get(TOML_PATH))
+        .and_then(Value::as_str)
+    {
+        push_single_rust_file(pkg_dir.join(lib_path), &mut seen, &mut bucket);
+    }
+    for target_key in CARGO_ARRAY_TARGET_KEYS {
+        if let Some(targets) = pkg_doc.get(*target_key).and_then(Value::as_array) {
+            for target in targets {
+                if let Some(target_path) = target.get(TOML_PATH).and_then(Value::as_str) {
+                    push_single_rust_file(pkg_dir.join(target_path), &mut seen, &mut bucket);
+                }
+            }
+        }
+    }
+    for sub_dir in CARGO_TARGET_DIRS {
+        let dir_path: PathBuf = pkg_dir.join(sub_dir);
+        if dir_path.is_dir() {
+            collect_rust_files_sized_in_dir(&dir_path, &mut seen, &mut bucket).ok()?;
+        }
+    }
+    Some((edition, bucket))
+}
+
+/// Collects all Rust source files belonging to a Cargo workspace or single-package manifest, grouped by edition.
+///
+/// Returns `None` when the manifest is missing, unparseable, or uses glob workspace members so the caller
+/// transparently falls back to `cargo fmt`.
+///
+/// # Arguments
+///
+/// - `&Path` - Path to root `Cargo.toml`.
+///
+/// # Returns
+///
+/// - `Option<HashMap<String, Vec<(u64, PathBuf)>>>` - Edition-keyed lists of `(byte_size, path)` entries.
+pub(crate) fn collect_workspace_rust_targets(
+    manifest_path: &Path,
+) -> Option<HashMap<String, Vec<(u64, PathBuf)>>> {
+    let content: String = fs::read_to_string(manifest_path).ok()?;
+    let doc: Value = from_str::<Value>(&content).ok()?;
+    let workspace_root: &Path = manifest_path
+        .parent()
+        .filter(|p: &&Path| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let ws_edition: Option<&str> = doc
+        .get(TOML_WORKSPACE)
+        .and_then(|ws: &Value| ws.get(TOML_PACKAGE))
+        .and_then(|pkg: &Value| pkg.get(TOML_EDITION))
+        .and_then(Value::as_str);
+    let mut pkg_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(members) = doc
+        .get(TOML_WORKSPACE)
+        .and_then(|ws: &Value| ws.get(TOML_MEMBERS))
+        .and_then(Value::as_array)
+    {
+        for member in members {
+            let member_str: &str = member.as_str()?;
+            if member_str.contains('*') || member_str.contains('?') || member_str.contains('[') {
+                return None;
+            }
+            pkg_dirs.push(workspace_root.join(member_str));
+        }
+    }
+    if doc.get(TOML_PACKAGE).is_some() {
+        pkg_dirs.push(workspace_root.to_path_buf());
+    }
+    if pkg_dirs.is_empty() {
+        return None;
+    }
+    let worker_count: usize = if pkg_dirs.len() < FMT_PARALLEL_THRESHOLD {
+        1
+    } else {
+        available_parallelism()
+            .map(|n: NonZeroUsize| n.get())
+            .unwrap_or(1)
+            .min(pkg_dirs.len())
+    };
+    let mut by_edition: HashMap<String, Vec<(u64, PathBuf)>> = HashMap::new();
+    if worker_count <= 1 {
+        for pkg_dir in &pkg_dirs {
+            let (edition, files): (String, Vec<(u64, PathBuf)>) =
+                collect_package_rust_targets(pkg_dir, ws_edition)?;
+            by_edition.entry(edition).or_default().extend(files);
+        }
+        return Some(by_edition);
+    }
+    let next_idx: AtomicUsize = AtomicUsize::new(0);
+    let pkg_results: Vec<PackageRustTargetsBatch> = scope(|s: &Scope<'_, '_>| {
+        let mut handles: Vec<ScopedJoinHandle<'_, PackageRustTargetsBatch>> =
+            Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let dirs_ref: &[PathBuf] = &pkg_dirs;
+            let next_ref: &AtomicUsize = &next_idx;
+            handles.push(s.spawn(move || {
+                let mut local: Vec<PackageRustTargets> = Vec::new();
+                loop {
+                    let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= dirs_ref.len() {
+                        break;
+                    }
+                    let pair: PackageRustTargets =
+                        collect_package_rust_targets(&dirs_ref[idx], ws_edition)?;
+                    local.push(pair);
+                }
+                Some(local)
+            }));
+        }
+        let mut collected: Vec<PackageRustTargetsBatch> = Vec::with_capacity(worker_count);
+        for handle in handles {
+            collected.push(handle.join().ok().flatten());
+        }
+        collected
+    });
+    for part in pkg_results {
+        for (edition, files) in part? {
+            by_edition.entry(edition).or_default().extend(files);
+        }
+    }
+    Some(by_edition)
+}
+
+/// Executes `rustfmt` across LPT-balanced shards for all discovered edition buckets.
+///
+/// # Arguments
+///
+/// - `&Path` - Resolved `rustfmt` binary path to execute.
+/// - `HashMap<String, Vec<(u64, PathBuf)>>` - Edition-grouped `(byte_size, path)` entries.
+/// - `bool` - Whether to pass `--check`.
+///
+/// # Returns
+///
+/// - `Result<(), io::Error>` - Formatting outcome across all shards.
+fn run_rustfmt_shards(
+    rustfmt_bin: &Path,
+    by_edition: HashMap<String, Vec<(u64, PathBuf)>>,
+    check: bool,
+) -> Result<(), io::Error> {
+    let max_workers: usize = available_parallelism()
+        .map(|n: NonZeroUsize| n.get())
+        .unwrap_or(1);
+    let mut editions: Vec<(String, Vec<(u64, PathBuf)>)> = by_edition.into_iter().collect();
+    editions.sort_by(
+        |a: &(String, Vec<(u64, PathBuf)>), b: &(String, Vec<(u64, PathBuf)>)| a.0.cmp(&b.0),
+    );
+    for (edition, mut files) in editions {
+        if files.is_empty() {
+            continue;
+        }
+        files.sort_by(|a: &(u64, PathBuf), b: &(u64, PathBuf)| {
+            b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        });
+        let worker_count: usize = max_workers.min(files.len());
+        let mut shards: Vec<Vec<PathBuf>> = (0..worker_count).map(|_: usize| Vec::new()).collect();
+        let mut loads: Vec<u64> = vec![0; worker_count];
+        for (size, path) in files {
+            let mut best_idx: usize = 0;
+            let mut best_load: u64 = loads[0];
+            let mut idx: usize = 1;
+            while idx < worker_count {
+                if loads[idx] < best_load {
+                    best_load = loads[idx];
+                    best_idx = idx;
+                }
+                idx += 1;
+            }
+            loads[best_idx] = loads[best_idx].saturating_add(size.max(1));
+            shards[best_idx].push(path);
+        }
+        let ed_ref: &str = edition.as_str();
+        let results: Vec<Result<Output, io::Error>> = scope(|s: &Scope<'_, '_>| {
+            let mut handles: Vec<ScopedJoinHandle<'_, Result<Output, io::Error>>> =
+                Vec::with_capacity(worker_count);
+            for shard in &shards {
+                let shard_ref: &[PathBuf] = shard.as_slice();
+                handles.push(s.spawn(move || {
+                    let mut cmd: process::Command = process::Command::new(rustfmt_bin);
+                    cmd.arg(RUSTFMT_FLAG_EDITION)
+                        .arg(ed_ref)
+                        .arg(RUSTFMT_FLAG_CONFIG)
+                        .arg(RUSTFMT_CONFIG_SKIP_CHILDREN);
+                    if check {
+                        cmd.arg(CLI_FLAG_CHECK);
+                    }
+                    cmd.args(shard_ref)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    cmd.output()
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(ScopedJoinHandle::join)
+                .collect()
+        });
+        let mut any_failed: bool = false;
+        for out_res in results {
+            let output: Output = out_res?;
+            log_command_output(&output);
+            if !output.status.success() {
+                any_failed = true;
+            }
+        }
+        if any_failed {
+            return Err(io::Error::other(ERROR_FMT_FAILED));
+        }
+    }
+    Ok(())
+}
+
+/// Runs `rustfmt --edition <ed> --config skip_children=true` across LPT-balanced parallel shards.
+///
+/// Returns `None` when `rustfmt` is unavailable or workspace discovery falls back to `cargo fmt`.
+///
+/// # Arguments
+///
+/// - `&Path` - Path to root `Cargo.toml`.
+/// - `bool` - Whether to pass `--check`.
+///
+/// # Returns
+///
+/// - `Option<Result<(), io::Error>>` - Formatting outcome, or `None` to fall back to `cargo fmt`.
+pub(crate) fn run_parallel_rustfmt(
+    manifest_path: &Path,
+    check: bool,
+) -> Option<Result<(), io::Error>> {
+    let found: PathBuf = which(RUSTFMT).ok()?;
+    let workspace_root: &Path = manifest_path
+        .parent()
+        .filter(|p: &&Path| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let env_tc: Option<String> = var(ENV_RUSTUP_TOOLCHAIN).ok();
+    let rustfmt_bin: PathBuf =
+        WorkspaceFormatter::resolve_rustfmt_binary(&found, workspace_root, env_tc.as_deref());
+    let by_edition: HashMap<String, Vec<(u64, PathBuf)>> =
+        collect_workspace_rust_targets(manifest_path)?;
+    Some(run_rustfmt_shards(&rustfmt_bin, by_edition, check))
+}
+
+/// Runs `rustfmt` in parallel across sharded workspace files, falling back to `cargo fmt` when needed.
 ///
 /// # Arguments
 ///
@@ -953,11 +1539,15 @@ pub(crate) fn log_command_output(output: &Output) {
 ///
 /// # Returns
 ///
-/// - `Result<(), io::Error>` - Success or error if `cargo fmt` fails.
+/// - `Result<(), io::Error>` - Success or error if formatting fails.
 pub(crate) async fn run_cargo_fmt(
     manifest_path: Option<&str>,
     check: bool,
 ) -> Result<(), io::Error> {
+    let manifest: &Path = Path::new(manifest_path.unwrap_or(CARGO_TOML));
+    if let Some(parallel_res) = run_parallel_rustfmt(manifest, check) {
+        return parallel_res;
+    }
     let mut cmd: Command = Command::new(CARGO);
     cmd.arg(CARGO_FMT);
     if check {

@@ -160,6 +160,28 @@ impl Sha256 {
             }
             black_box(diff8) == 0
         }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (a_chunks, a_rem): (&[[u8; 16]], &[u8]) = a.as_chunks::<16>();
+            let (b_chunks, b_rem): (&[[u8; 16]], &[u8]) = b.as_chunks::<16>();
+            let mut acc: __m128i = unsafe { _mm_setzero_si128() };
+            for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+                // SAFETY: Both pointers reference valid 16-byte arrays and SSE2 is baseline on x86_64.
+                unsafe {
+                    let va: __m128i = _mm_loadu_si128(ac.as_ptr().cast::<__m128i>());
+                    let vb: __m128i = _mm_loadu_si128(bc.as_ptr().cast::<__m128i>());
+                    acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+                }
+            }
+            let eq_mask: i32 =
+                unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) };
+            let mut diff: u32 = (eq_mask ^ 0xFFFF) as u32;
+            for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+                diff |= u32::from(x ^ y);
+            }
+            black_box(diff) == 0
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         {
             let mut diff64: u64 = 0;

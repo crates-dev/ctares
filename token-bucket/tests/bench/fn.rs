@@ -130,7 +130,56 @@ fn test_token_bucket_throughput_benchmark() {
     let mt_elapsed_ns: f64 = start_mt.elapsed().as_nanos() as f64;
     let mt_mops: f64 = (threads * per_thread) as f64 * 1_000.0 / mt_elapsed_ns;
     assert_eq!(mt_total, threads * per_thread);
+    let hot4_keyed: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 10_000_000).unwrap()),
+            256,
+        )
+        .unwrap(),
+    );
+    let hot4_keys: Arc<[String; 4]> = Arc::new([
+        String::from("hot-api-0"),
+        String::from("hot-api-1"),
+        String::from("hot-api-2"),
+        String::from("hot-api-3"),
+    ]);
+    for k in hot4_keys.iter() {
+        let _: RateLimitDecision = hot4_keyed.check_at_ns(k.as_str(), 0);
+    }
+    let hot4_bar: Arc<Barrier> = Arc::new(Barrier::new(threads));
+    let start_hot4: Instant = Instant::now();
+    let mut hot4_handles: Vec<JoinHandle<usize>> = Vec::with_capacity(threads);
+    let mut ht: usize = 0;
+    while ht < threads {
+        let lim: Arc<KeyedRateLimiter<String>> = Arc::clone(&hot4_keyed);
+        let ks: Arc<[String; 4]> = Arc::clone(&hot4_keys);
+        let b: Arc<Barrier> = Arc::clone(&hot4_bar);
+        hot4_handles.push(thread::spawn(move || {
+            b.wait();
+            let mut ok: usize = 0;
+            let mut idx: usize = 0;
+            while idx < per_thread {
+                let k: &str = ks[(idx + ht) & 3].as_str();
+                if lim
+                    .check_at_ns(black_box(k), black_box(idx as u64))
+                    .is_allowed()
+                {
+                    ok += 1;
+                }
+                idx += 1;
+            }
+            ok
+        }));
+        ht += 1;
+    }
+    let mut hot4_total: usize = 0;
+    for h in hot4_handles {
+        hot4_total += h.join().unwrap();
+    }
+    let hot4_mops: f64 =
+        (threads * per_thread) as f64 * 1_000.0 / start_hot4.elapsed().as_nanos() as f64;
+    assert_eq!(hot4_total, threads * per_thread);
     println!(
-        "[bench token-bucket] gcra={gcra_ns:.2}ns/op fixed_window={fw_ns:.2}ns/op token_bucket={tb_ns:.2}ns/op keyed_64shard={keyed_ns:.2}ns/op keyed_batch={batch_ns:.2}ns/op keyed_8t={mt_mops:.1}Mops/s"
+        "[bench token-bucket] gcra={gcra_ns:.2}ns/op fixed_window={fw_ns:.2}ns/op token_bucket={tb_ns:.2}ns/op keyed_64shard={keyed_ns:.2}ns/op keyed_batch={batch_ns:.2}ns/op keyed_8t={mt_mops:.1}Mops/s keyed_8t_4hot={hot4_mops:.1}Mops/s"
     );
 }

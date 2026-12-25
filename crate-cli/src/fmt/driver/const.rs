@@ -142,7 +142,7 @@ pub(crate) const FMT_EXT_MAX_LEN: usize = 16;
 pub(crate) const FMT_PARALLEL_THRESHOLD: usize = 4;
 
 /// Target files per worker thread to balance thread spawn overhead against multi-core throughput.
-pub(crate) const FMT_FILES_PER_WORKER: usize = 10;
+pub(crate) const FMT_FILES_PER_WORKER: usize = 4;
 
 /// Leading dot byte for dotfile filename dispatch.
 pub(crate) const FMT_BYTE_DOT: u8 = b'.';
@@ -215,3 +215,60 @@ pub(crate) const FMT_BYTE_LF: u8 = b'\n';
 
 /// ASCII carriage return byte (`\r`) for trimming CRLF line endings.
 pub(crate) const FMT_BYTE_CR: u8 = b'\r';
+
+/// `--edition` flag passed directly to sharded `rustfmt` workers.
+pub(crate) const RUSTFMT_FLAG_EDITION: &str = "--edition";
+
+/// `--config` flag passed directly to sharded `rustfmt` workers.
+pub(crate) const RUSTFMT_FLAG_CONFIG: &str = "--config";
+
+/// `skip_children=true` config option letting each parallel `rustfmt` worker format disjoint `.rs` files.
+pub(crate) const RUSTFMT_CONFIG_SKIP_CHILDREN: &str = "skip_children=true";
+
+/// Default Rust edition used when `[package].edition = { workspace = true }` has no workspace edition.
+pub(crate) const RUSTFMT_DEFAULT_EDITION: &str = "2021";
+
+/// Legacy Rust edition used by Cargo when `[package].edition` is omitted.
+pub(crate) const RUSTFMT_LEGACY_EDITION: &str = "2015";
+
+/// Default Cargo build script filename.
+pub(crate) const CARGO_BUILD_RS: &str = "build.rs";
+
+/// Standard Cargo package source directories scanned for `.rs` files.
+pub(crate) const CARGO_TARGET_DIRS: &[&str] = &["src", "tests", "benches", "examples"];
+
+/// File suffix identifying Rust source files.
+pub(crate) const FMT_RUST_SUFFIX: &str = ".rs";
+
+/// Canonical comma-space byte separator inside `#[derive(...)]` lists.
+pub(crate) const FMT_DERIVE_SEP_BYTES: &[u8] = b", ";
+
+/// Environment variable overriding the active rustup toolchain.
+pub(crate) const ENV_RUSTUP_TOOLCHAIN: &str = "RUSTUP_TOOLCHAIN";
+
+/// Cargo home directory name used to detect rustup proxy shims under `.cargo/bin`.
+pub(crate) const CARGO_DIR_NAME: &str = ".cargo";
+
+/// Rustup home directory name sibling to `.cargo`.
+pub(crate) const RUSTUP_DIR_NAME: &str = ".rustup";
+
+/// Subdirectory name holding toolchain binaries.
+pub(crate) const RUSTUP_BIN_DIR: &str = "bin";
+
+/// Subdirectory name holding installed rustup toolchains.
+pub(crate) const RUSTUP_TOOLCHAINS_DIR: &str = "toolchains";
+
+/// Rustup configuration filename declaring `default_toolchain` and `[overrides]`.
+pub(crate) const RUSTUP_SETTINGS_FILE: &str = "settings.toml";
+
+/// Key name in rustup `settings.toml` specifying the default toolchain.
+pub(crate) const RUSTUP_DEFAULT_TOOLCHAIN_KEY: &str = "default_toolchain";
+
+/// Section header in rustup `settings.toml` listing per-directory toolchain overrides.
+pub(crate) const RUSTUP_OVERRIDES_HEADER: &str = "[overrides]";
+
+/// Legacy directory-level rustup toolchain pin filename.
+pub(crate) const RUST_TOOLCHAIN_FILE: &str = "rust-toolchain";
+
+/// TOML directory-level rustup toolchain pin filename.
+pub(crate) const RUST_TOOLCHAIN_TOML_FILE: &str = "rust-toolchain.toml";

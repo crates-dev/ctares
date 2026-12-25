@@ -194,3 +194,39 @@ pub(crate) unsafe fn hmac_sha256_sign_aarch64(
         hmac_finish_outer_regs_aarch64(out_abcd, out_efgh, done_abcd, done_efgh, k_ptr)
     }
 }
+
+/// Computes an HMAC-SHA256 tag from precomputed midstates in x86_64 Intel SHA-NI registers.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `&[u8]` - Message bytes.
+///
+/// # Returns
+///
+/// - `[u8; SHA256_DIGEST_LEN]` - 32-byte HMAC-SHA256 authentication tag.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+pub(crate) unsafe fn hmac_sha256_sign_x86_sha(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    message: &[u8],
+) -> [u8; SHA256_DIGEST_LEN] {
+    unsafe {
+        let inner_digest: [u8; SHA256_DIGEST_LEN] =
+            sha256_oneshot_x86_sha(*inner_state, SHA256_BLOCK_LEN as u64, message);
+        let mut outer_block: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+        outer_block[..SHA256_DIGEST_LEN].copy_from_slice(&inner_digest);
+        outer_block[SHA256_DIGEST_LEN..SHA256_BLOCK_LEN].copy_from_slice(&SHA256_OUTER_PAD_TAIL);
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let (st0, st1): (__m128i, __m128i) = sha256_load_state_x86_sha(outer_state);
+        let (out0, out1): (__m128i, __m128i) =
+            sha256_block_regs_x86_sha(st0, st1, outer_block.as_ptr(), k_ptr, shuf_mask);
+        let mut final_state: [u32; 8] = [0u32; 8];
+        sha256_store_state_x86_sha(out0, out1, &mut final_state);
+        sha256_state_to_bytes(&final_state)
+    }
+}

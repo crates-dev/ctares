@@ -1,346 +1,622 @@
 use super::*;
 
-/// Zero-DOM serde visitor decoding boolean or numeric LLVM segment flags.
-impl<'de> Visitor<'de> for LlvmFlagVisitor {
-    type Value = LlvmFlag;
-
-    /// Formats the expected value description for deserialization errors.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Formatter<'_>` - Destination formatter.
+/// Fast non-cryptographic `Hasher` implementation for [`SpanHasher`].
+impl Hasher for SpanHasher {
+    /// Returns the accumulated 64-bit hash value.
     ///
     /// # Returns
     ///
-    /// - `Result<(), Error>` - Formatting outcome.
-    fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
-        formatter.write_str(LLVM_FLAG_EXPECTING_MSG)
+    /// - `u64` - Finalized hash value.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = self;
+        *state
     }
 
-    /// Decodes a JSON boolean flag directly.
+    /// Mixes input byte chunks into the rolling hash state.
     ///
     /// # Arguments
     ///
-    /// - `bool` - Boolean JSON token.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, E>` - Wrapped flag value.
-    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Ok(LlvmFlag(value))
-    }
-
-    /// Decodes an unsigned integer flag (`0` = false, non-zero = true).
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Unsigned integer JSON token.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, E>` - Wrapped flag value.
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Ok(LlvmFlag(value != 0))
-    }
-}
-
-/// Deserializes [`LlvmFlag`] directly from a JSON boolean or integer without heap allocation.
-impl<'de> Deserialize<'de> for LlvmFlag {
-    /// Delegates flag decoding to [`LlvmFlagVisitor`].
-    ///
-    /// # Arguments
-    ///
-    /// - `D` - Serde deserializer.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self, D::Error>` - Decoded flag.
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(LlvmFlagVisitor)
-    }
-}
-
-/// Zero-DOM serde visitor decoding [`LlvmSegmentRow`] tuples.
-impl<'de> Visitor<'de> for LlvmSegmentRowVisitor {
-    type Value = LlvmSegmentRow;
-
-    /// Formats the expected value description for deserialization errors.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Formatter<'_>` - Destination formatter.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<(), Error>` - Formatting outcome.
-    fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
-        formatter.write_str(LLVM_ROW_EXPECTING_MSG)
-    }
-
-    /// Ignores non-sequence string placeholders inside malformed segment arrays.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - Ignored string value.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, E>` - Empty marker row (`tuple_len == 0`).
-    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Ok(LlvmSegmentRow::default())
-    }
-
-    /// Streams segment tuple fields directly into a compact [`LlvmSegmentRow`].
-    ///
-    /// # Arguments
-    ///
-    /// - `A` - JSON array element accessor.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, A::Error>` - Decoded segment row.
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let mut row: LlvmSegmentRow = LlvmSegmentRow::default();
-        let Some(line) = seq.next_element::<usize>()? else {
-            return Ok(row);
-        };
-        row.line = line;
-        row.tuple_len = 1;
-        let Some(col) = seq.next_element::<usize>()? else {
-            return Ok(row);
-        };
-        row.col = col;
-        row.tuple_len = 2;
-        let Some(count) = seq.next_element::<usize>()? else {
-            return Ok(row);
-        };
-        row.count = count;
-        row.tuple_len = 3;
-        let Some(has_count) = seq.next_element::<LlvmFlag>()? else {
-            return Ok(row);
-        };
-        row.has_count = has_count.0;
-        row.tuple_len = 4;
-        let Some(is_entry) = seq.next_element::<LlvmFlag>()? else {
-            return Ok(row);
-        };
-        row.is_entry = is_entry.0;
-        row.tuple_len = 5;
-        if let Some(is_gap) = seq.next_element::<LlvmFlag>()? {
-            row.is_gap = is_gap.0;
-            row.tuple_len = 6;
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
+    /// - `&[u8]` - Input key bytes.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        let mut h: u64 = *state;
+        for chunk in bytes.as_chunks::<8>().0 {
+            let word: u64 = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(SPAN_HASH_K);
         }
+        *state = h;
+    }
+}
+
+/// Zero-DOM streaming JSON byte cursor for `cargo llvm-cov --json` payloads.
+impl<'a> JsonCursor<'a> {
+    /// Creates a new JSON cursor positioned at the beginning of `bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a [u8]` - Raw JSON byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized cursor.
+    #[inline(always)]
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    /// Constructs a canonical JSON syntax error.
+    ///
+    /// # Returns
+    ///
+    /// - `CoverageError` - Wrapped parse error.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn syntax_err() -> CoverageError {
+        CoverageError::ReportParseFailed(COV_JSON_ERR_SYNTAX.to_owned())
+    }
+
+    /// Returns whether `byte` is a JSON ASCII whitespace character.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Candidate byte.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` for space, tab, CR, or LF.
+    #[inline(always)]
+    pub(crate) fn is_ws(byte: u8) -> bool {
+        byte == JSON_WS_SPACE || byte == JSON_WS_TAB || byte == JSON_WS_CR || byte == JSON_WS_LF
+    }
+
+    /// Returns whether `byte` can appear inside a JSON number token.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Candidate byte.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` for ASCII digits, signs, decimal point, or exponent markers.
+    #[inline(always)]
+    fn is_num_byte(byte: u8) -> bool {
+        byte.wrapping_sub(JSON_DIGIT_ZERO) < 10
+            || byte == JSON_CHAR_MINUS
+            || byte == JSON_CHAR_PLUS
+            || byte == JSON_CHAR_DOT
+            || byte == JSON_CHAR_E_LOWER
+            || byte == JSON_CHAR_E_UPPER
+    }
+
+    /// Advances past JSON ASCII whitespace characters.
+    #[inline(always)]
+    pub(crate) fn skip_ws(&mut self) {
+        let Self { bytes, pos } = self;
+        let len: usize = bytes.len();
+        while *pos < len && Self::is_ws(bytes[*pos]) {
+            *pos += 1;
+        }
+    }
+
+    /// Consumes `expected` if it is the current byte, returning `true` when matched.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Byte to match at the current cursor offset.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when matched and consumed.
+    #[inline(always)]
+    pub(crate) fn consume_if(&mut self, expected: u8) -> bool {
+        let Self { bytes, pos } = self;
+        if *pos < bytes.len() && bytes[*pos] == expected {
+            *pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Skips whitespace and requires the next byte to equal `expected`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Required delimiter byte.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` when matched, or `ReportParseFailed`.
+    #[inline(always)]
+    pub(crate) fn expect_byte(&mut self, expected: u8) -> Result<(), CoverageError> {
+        self.skip_ws();
+        if self.consume_if(expected) {
+            Ok(())
+        } else {
+            Err(Self::syntax_err())
+        }
+    }
+
+    /// Advances past a quoted JSON string literal, returning `(start_quote, end_quote, has_escape)`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(usize, usize, bool), CoverageError>` - Quote byte bounds and escape flag.
+    #[inline(always)]
+    fn scan_string_bounds(&mut self) -> Result<(usize, usize, bool), CoverageError> {
+        self.expect_byte(JSON_QUOTE)?;
+        let Self { bytes, pos } = self;
+        let start_quote: usize = *pos - 1;
+        let len: usize = bytes.len();
+        let mut escaped: bool = false;
+        while *pos < len {
+            let b: u8 = bytes[*pos];
+            if b == JSON_QUOTE {
+                let end_quote: usize = *pos;
+                *pos += 1;
+                return Ok((start_quote, end_quote, escaped));
+            }
+            if b == JSON_BACKSLASH {
+                escaped = true;
+                *pos += 2;
+            } else {
+                *pos += 1;
+            }
+        }
+        Err(Self::syntax_err())
+    }
+
+    /// Parses a JSON string, borrowing directly when unescaped and unescaping via `serde_json` otherwise.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Cow<'a, str>, CoverageError>` - Decoded string slice or owned unescaped string.
+    #[inline(always)]
+    pub(crate) fn parse_string(&mut self) -> Result<Cow<'a, str>, CoverageError> {
+        let (start_quote, end_quote, escaped): (usize, usize, bool) = self.scan_string_bounds()?;
+        let Self { bytes, .. } = self;
+        if !escaped {
+            let s: &'a str =
+                from_utf8(&bytes[start_quote + 1..end_quote]).map_err(|_| Self::syntax_err())?;
+            return Ok(Cow::Borrowed(s));
+        }
+        let owned: String =
+            serde_json::from_slice(&bytes[start_quote..=end_quote]).map_err(map_serde_err)?;
+        Ok(Cow::Owned(owned))
+    }
+
+    /// Parses a JSON array of strings into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<Cow<'a, str>>` - Destination vector appended with parsed strings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` on valid string array, or `ReportParseFailed`.
+    pub(crate) fn parse_string_array(
+        &mut self,
+        out: &mut Vec<Cow<'a, str>>,
+    ) -> Result<(), CoverageError> {
+        self.expect_byte(JSON_LBRACKET)?;
+        let mut first: bool = true;
+        loop {
+            self.skip_ws();
+            if self.consume_if(JSON_RBRACKET) {
+                return Ok(());
+            }
+            if !first {
+                self.expect_byte(JSON_COMMA)?;
+            }
+            first = false;
+            out.push(self.parse_string()?);
+        }
+    }
+
+    /// Returns the byte at the current cursor offset without advancing, or `None` at EOF.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u8>` - Current byte if within bounds.
+    #[inline(always)]
+    fn peek(&self) -> Option<u8> {
+        let Self { bytes, pos } = self;
+        bytes.get(*pos).copied()
+    }
+
+    /// Parses an unsigned base-10 integer directly from ASCII bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<u64, CoverageError>` - Parsed integer or `ReportParseFailed`.
+    #[inline(always)]
+    pub(crate) fn parse_u64(&mut self) -> Result<u64, CoverageError> {
+        self.skip_ws();
+        let first_digit: u8 = self
+            .peek()
+            .ok_or_else(Self::syntax_err)?
+            .wrapping_sub(JSON_DIGIT_ZERO);
+        if first_digit >= 10 {
+            return Err(Self::syntax_err());
+        }
+        let Self { bytes, pos } = self;
+        let mut val: u64 = u64::from(first_digit);
+        *pos += 1;
+        loop {
+            let d: u8 = bytes[*pos].wrapping_sub(JSON_DIGIT_ZERO);
+            if d >= 10 {
+                break;
+            }
+            val = val
+                .checked_mul(10)
+                .and_then(|v: u64| v.checked_add(u64::from(d)))
+                .ok_or_else(Self::syntax_err)?;
+            *pos += 1;
+        }
+        Ok(val)
+    }
+
+    /// Parses a boolean or unsigned-integer LLVM segment flag.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, CoverageError>` - Decoded flag value or `ReportParseFailed`.
+    #[inline(always)]
+    pub(crate) fn parse_flag(&mut self) -> Result<bool, CoverageError> {
+        self.skip_ws();
+        let b: u8 = self.peek().ok_or_else(Self::syntax_err)?;
+        let Self { bytes, pos } = self;
+        match b {
+            JSON_CHAR_T => {
+                if bytes[*pos..].starts_with(JSON_LIT_TRUE) {
+                    *pos += JSON_LIT_TRUE.len();
+                    Ok(true)
+                } else {
+                    Err(Self::syntax_err())
+                }
+            }
+            JSON_CHAR_F => {
+                if bytes[*pos..].starts_with(JSON_LIT_FALSE) {
+                    *pos += JSON_LIT_FALSE.len();
+                    Ok(false)
+                } else {
+                    Err(Self::syntax_err())
+                }
+            }
+            JSON_DIGIT_ZERO..=JSON_DIGIT_NINE => Ok(self.parse_u64()? != 0),
+            _ => Err(Self::syntax_err()),
+        }
+    }
+
+    /// Captures a balanced `{...}` or `[...]` byte span in one linear scan, respecting strings and escapes.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Opening delimiter (`b'{'` or `b'['`).
+    /// - `u8` - Matching closing delimiter (`b'}'` or `b']'`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<&'a [u8], CoverageError>` - Raw balanced JSON slice including outer delimiters.
+    #[inline]
+    pub(crate) fn capture_bracket_span(
+        &mut self,
+        open: u8,
+        close: u8,
+    ) -> Result<&'a [u8], CoverageError> {
+        self.expect_byte(open)?;
+        let Self { bytes, pos } = self;
+        let start: usize = *pos - 1;
+        let len: usize = bytes.len();
+        let mut depth: usize = 1;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let (v_open, v_close, v_quote): (uint8x16_t, uint8x16_t, uint8x16_t) =
+            unsafe { (vdupq_n_u8(open), vdupq_n_u8(close), vdupq_n_u8(JSON_QUOTE)) };
+        #[cfg(target_arch = "x86_64")]
+        let (v_open, v_close, v_quote): (__m128i, __m128i, __m128i) = unsafe {
+            (
+                _mm_set1_epi8(open as i8),
+                _mm_set1_epi8(close as i8),
+                _mm_set1_epi8(JSON_QUOTE as i8),
+            )
+        };
+        while *pos < len {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            while *pos + 16 <= len {
+                let chunk: uint8x16_t = unsafe { vld1q_u8(bytes.as_ptr().add(*pos)) };
+                let hit: uint8x16_t = unsafe {
+                    vorrq_u8(
+                        vorrq_u8(vceqq_u8(chunk, v_open), vceqq_u8(chunk, v_close)),
+                        vceqq_u8(chunk, v_quote),
+                    )
+                };
+                if unsafe { vmaxvq_u8(hit) } == 0 {
+                    *pos += 16;
+                } else {
+                    break;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            while *pos + 16 <= len {
+                let chunk: __m128i =
+                    unsafe { _mm_loadu_si128(bytes.as_ptr().add(*pos).cast::<__m128i>()) };
+                let hit: __m128i = unsafe {
+                    _mm_or_si128(
+                        _mm_or_si128(
+                            _mm_cmpeq_epi8(chunk, v_open),
+                            _mm_cmpeq_epi8(chunk, v_close),
+                        ),
+                        _mm_cmpeq_epi8(chunk, v_quote),
+                    )
+                };
+                let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+                if mask == 0 {
+                    *pos += 16;
+                } else {
+                    *pos += mask.trailing_zeros() as usize;
+                    break;
+                }
+            }
+            let b: u8 = bytes[*pos];
+            if b == JSON_QUOTE {
+                *pos += 1;
+                while *pos < len {
+                    let sb: u8 = bytes[*pos];
+                    if sb == JSON_QUOTE {
+                        *pos += 1;
+                        break;
+                    }
+                    if sb == JSON_BACKSLASH {
+                        *pos += 2;
+                    } else {
+                        *pos += 1;
+                    }
+                }
+                continue;
+            }
+            *pos += 1;
+            if b == open {
+                depth += 1;
+            } else if b == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(&bytes[start..*pos]);
+                }
+            }
+        }
+        Err(Self::syntax_err())
+    }
+
+    /// Collects every `{...}` object byte slice from a JSON array into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<&'a [u8]>` - Destination list of raw JSON object slices.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` on valid object array, or `ReportParseFailed`.
+    pub(crate) fn collect_object_array(
+        &mut self,
+        out: &mut Vec<&'a [u8]>,
+    ) -> Result<(), CoverageError> {
+        self.expect_byte(JSON_LBRACKET)?;
+        let mut first: bool = true;
+        loop {
+            self.skip_ws();
+            if self.consume_if(JSON_RBRACKET) {
+                return Ok(());
+            }
+            if !first {
+                self.expect_byte(JSON_COMMA)?;
+            }
+            first = false;
+            out.push(self.capture_bracket_span(JSON_LBRACE, JSON_RBRACE)?);
+        }
+    }
+
+    /// Skips any single JSON value without heap allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` on valid JSON value, or `ReportParseFailed`.
+    pub(crate) fn skip_value(&mut self) -> Result<(), CoverageError> {
+        self.skip_ws();
+        let Self { bytes, pos } = self;
+        if *pos >= bytes.len() {
+            return Err(Self::syntax_err());
+        }
+        match bytes[*pos] {
+            JSON_LBRACE => {
+                let _: &[u8] = self.capture_bracket_span(JSON_LBRACE, JSON_RBRACE)?;
+                Ok(())
+            }
+            JSON_LBRACKET => {
+                let _: &[u8] = self.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?;
+                Ok(())
+            }
+            JSON_QUOTE => {
+                let _: (usize, usize, bool) = self.scan_string_bounds()?;
+                Ok(())
+            }
+            JSON_CHAR_T if bytes[*pos..].starts_with(JSON_LIT_TRUE) => {
+                *pos += JSON_LIT_TRUE.len();
+                Ok(())
+            }
+            JSON_CHAR_F if bytes[*pos..].starts_with(JSON_LIT_FALSE) => {
+                *pos += JSON_LIT_FALSE.len();
+                Ok(())
+            }
+            JSON_CHAR_N if bytes[*pos..].starts_with(JSON_LIT_NULL) => {
+                *pos += JSON_LIT_NULL.len();
+                Ok(())
+            }
+            JSON_CHAR_MINUS | JSON_DIGIT_ZERO..=JSON_DIGIT_NINE => {
+                while *pos < bytes.len() && Self::is_num_byte(bytes[*pos]) {
+                    *pos += 1;
+                }
+                Ok(())
+            }
+            _ => Err(Self::syntax_err()),
+        }
+    }
+
+    /// Skips remaining trailing elements in a JSON array until the closing `]`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` once `]` is consumed, or `ReportParseFailed`.
+    #[inline]
+    fn finish_array_tail(&mut self) -> Result<(), CoverageError> {
+        loop {
+            self.skip_ws();
+            if self.consume_if(JSON_RBRACKET) {
+                return Ok(());
+            }
+            self.expect_byte(JSON_COMMA)?;
+            self.skip_value()?;
+        }
+    }
+
+    /// Decodes one `files[].segments` element (string placeholder or 6-element tuple).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<LlvmSegmentRow, CoverageError>` - Decoded compact segment row.
+    #[inline]
+    pub(crate) fn parse_segment_row(&mut self) -> Result<LlvmSegmentRow, CoverageError> {
+        self.skip_ws();
+        if self.peek() == Some(JSON_QUOTE) {
+            let _: (usize, usize, bool) = self.scan_string_bounds()?;
+            return Ok(LlvmSegmentRow::default());
+        }
+        self.expect_byte(JSON_LBRACKET)?;
+        let mut row: LlvmSegmentRow = LlvmSegmentRow::default();
+        self.skip_ws();
+        if self.consume_if(JSON_RBRACKET) {
+            return Ok(row);
+        }
+        row.line = self.parse_u64()? as usize;
+        row.tuple_len = 1;
+        self.skip_ws();
+        if self.consume_if(JSON_RBRACKET) {
+            return Ok(row);
+        }
+        self.expect_byte(JSON_COMMA)?;
+        row.col = self.parse_u64()? as usize;
+        row.tuple_len = 2;
+        self.skip_ws();
+        if self.consume_if(JSON_RBRACKET) {
+            return Ok(row);
+        }
+        self.expect_byte(JSON_COMMA)?;
+        row.count = self.parse_u64()? as usize;
+        row.tuple_len = 3;
+        self.skip_ws();
+        if self.consume_if(JSON_RBRACKET) {
+            return Ok(row);
+        }
+        self.expect_byte(JSON_COMMA)?;
+        row.has_count = self.parse_flag()?;
+        row.tuple_len = 4;
+        self.skip_ws();
+        if self.consume_if(JSON_RBRACKET) {
+            return Ok(row);
+        }
+        self.expect_byte(JSON_COMMA)?;
+        row.is_entry = self.parse_flag()?;
+        row.tuple_len = 5;
+        self.skip_ws();
+        if self.consume_if(JSON_RBRACKET) {
+            return Ok(row);
+        }
+        self.expect_byte(JSON_COMMA)?;
+        row.is_gap = self.parse_flag()?;
+        row.tuple_len = 6;
+        self.finish_array_tail()?;
         Ok(row)
     }
-}
 
-/// Deserializes [`LlvmSegmentRow`] directly from JSON without `serde_json::Value` allocation.
-impl<'de> Deserialize<'de> for LlvmSegmentRow {
-    /// Delegates segment row decoding to [`LlvmSegmentRowVisitor`].
-    ///
-    /// # Arguments
-    ///
-    /// - `D` - Serde deserializer.
+    /// Decodes one `files[].branches` element (string placeholder or `>= 6`-element tuple).
     ///
     /// # Returns
     ///
-    /// - `Result<Self, D::Error>` - Decoded segment row.
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(LlvmSegmentRowVisitor)
-    }
-}
-
-/// Zero-DOM serde visitor decoding [`LlvmBranchRow`] tuples.
-impl<'de> Visitor<'de> for LlvmBranchRowVisitor {
-    type Value = LlvmBranchRow;
-
-    /// Formats the expected value description for deserialization errors.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Formatter<'_>` - Destination formatter.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<(), Error>` - Formatting outcome.
-    fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
-        formatter.write_str(LLVM_ROW_EXPECTING_MSG)
-    }
-
-    /// Ignores non-sequence string placeholders inside malformed branch arrays.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - Ignored string value.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, E>` - Invalid marker row (`valid == false`).
-    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Ok(LlvmBranchRow::default())
-    }
-
-    /// Streams branch tuple fields directly into a compact [`LlvmBranchRow`].
-    ///
-    /// # Arguments
-    ///
-    /// - `A` - JSON array element accessor.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, A::Error>` - Decoded branch row.
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
+    /// - `Result<Option<(CoverageSpanKey, usize, usize)>, CoverageError>` - Parsed branch span and `(true, false)` counts.
+    #[inline]
+    pub(crate) fn parse_branch_row(
+        &mut self,
+    ) -> Result<Option<(CoverageSpanKey, usize, usize)>, CoverageError> {
+        self.skip_ws();
+        if self.peek() == Some(JSON_QUOTE) {
+            let _: (usize, usize, bool) = self.scan_string_bounds()?;
+            return Ok(None);
+        }
+        self.expect_byte(JSON_LBRACKET)?;
         let mut vals: [usize; 6] = [0usize; 6];
-        let mut count: usize = 0;
-        while count < 6 {
-            let Some(val) = seq.next_element::<usize>()? else {
-                return Ok(LlvmBranchRow::default());
-            };
-            vals[count] = val;
-            count += 1;
+        let mut idx: usize = 0;
+        while idx < 6 {
+            self.skip_ws();
+            if self.consume_if(JSON_RBRACKET) {
+                return Ok(None);
+            }
+            if idx > 0 {
+                self.expect_byte(JSON_COMMA)?;
+            }
+            vals[idx] = self.parse_u64()? as usize;
+            idx += 1;
         }
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(LlvmBranchRow {
-            l_start: vals[0],
-            c_start: vals[1],
-            l_end: vals[2],
-            c_end: vals[3],
-            true_cnt: vals[4],
-            false_cnt: vals[5],
-            valid: true,
-        })
+        self.finish_array_tail()?;
+        Ok(Some((
+            (vals[0], vals[1], vals[2], vals[3]),
+            vals[4],
+            vals[5],
+        )))
     }
-}
 
-/// Deserializes [`LlvmBranchRow`] directly from JSON without `serde_json::Value` allocation.
-impl<'de> Deserialize<'de> for LlvmBranchRow {
-    /// Delegates branch row decoding to [`LlvmBranchRowVisitor`].
-    ///
-    /// # Arguments
-    ///
-    /// - `D` - Serde deserializer.
+    /// Decodes one `functions[].regions` element (string placeholder or `>= 8`-element tuple).
     ///
     /// # Returns
     ///
-    /// - `Result<Self, D::Error>` - Decoded branch row.
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(LlvmBranchRowVisitor)
-    }
-}
-
-/// Zero-DOM serde visitor decoding [`LlvmRegionRow`] tuples.
-impl<'de> Visitor<'de> for LlvmRegionRowVisitor {
-    type Value = LlvmRegionRow;
-
-    /// Formats the expected value description for deserialization errors.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Formatter<'_>` - Destination formatter.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<(), Error>` - Formatting outcome.
-    fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
-        formatter.write_str(LLVM_ROW_EXPECTING_MSG)
-    }
-
-    /// Ignores non-sequence string placeholders inside malformed region arrays.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - Ignored string value.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, E>` - Invalid marker row (`valid == false`).
-    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Ok(LlvmRegionRow::default())
-    }
-
-    /// Streams region tuple fields directly into a compact [`LlvmRegionRow`].
-    ///
-    /// # Arguments
-    ///
-    /// - `A` - JSON array element accessor.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self::Value, A::Error>` - Decoded region row.
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
+    /// - `Result<Option<(CoverageSpanKey, usize, usize, u64)>, CoverageError>` - Parsed `(coords, count, file_id, kind)`.
+    #[inline]
+    pub(crate) fn parse_region_row(
+        &mut self,
+    ) -> Result<Option<(CoverageSpanKey, usize, usize, u64)>, CoverageError> {
+        self.skip_ws();
+        if self.peek() == Some(JSON_QUOTE) {
+            let _: (usize, usize, bool) = self.scan_string_bounds()?;
+            return Ok(None);
+        }
+        self.expect_byte(JSON_LBRACKET)?;
         let mut vals: [u64; 8] = [0u64; 8];
-        let mut count: usize = 0;
-        while count < 8 {
-            let Some(val) = seq.next_element::<u64>()? else {
-                return Ok(LlvmRegionRow::default());
-            };
-            vals[count] = val;
-            count += 1;
+        let mut idx: usize = 0;
+        while idx < 8 {
+            self.skip_ws();
+            if self.consume_if(JSON_RBRACKET) {
+                return Ok(None);
+            }
+            if idx > 0 {
+                self.expect_byte(JSON_COMMA)?;
+            }
+            vals[idx] = self.parse_u64()?;
+            idx += 1;
         }
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(LlvmRegionRow {
-            l_start: vals[0] as usize,
-            c_start: vals[1] as usize,
-            l_end: vals[2] as usize,
-            c_end: vals[3] as usize,
-            count: vals[4] as usize,
-            file_id: vals[5] as usize,
-            kind: vals[7],
-            valid: true,
-        })
-    }
-}
-
-/// Deserializes [`LlvmRegionRow`] directly from JSON without `serde_json::Value` allocation.
-impl<'de> Deserialize<'de> for LlvmRegionRow {
-    /// Delegates region row decoding to [`LlvmRegionRowVisitor`].
-    ///
-    /// # Arguments
-    ///
-    /// - `D` - Serde deserializer.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self, D::Error>` - Decoded region row.
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(LlvmRegionRowVisitor)
+        self.finish_array_tail()?;
+        Ok(Some((
+            (
+                vals[0] as usize,
+                vals[1] as usize,
+                vals[2] as usize,
+                vals[3] as usize,
+            ),
+            vals[4] as usize,
+            vals[5] as usize,
+            vals[7],
+        )))
     }
 }
 
@@ -438,6 +714,269 @@ impl From<io::Error> for CoverageError {
     /// - `Self` - Wrapped coverage error.
     fn from(err: io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+/// Chunked `BufReader`-backed streaming JSON reader methods for [`ChunkedJsonReader`].
+impl<R> ChunkedJsonReader<R>
+where
+    R: Read,
+{
+    /// Wraps `reader` in a `64 KiB` buffered streaming JSON reader.
+    ///
+    /// # Arguments
+    ///
+    /// - `R` - Underlying byte stream.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized chunked JSON reader.
+    #[inline]
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::with_capacity(COV_STREAM_BUF_BYTES, reader),
+        }
+    }
+
+    /// Peeks the next unread byte from the underlying chunk buffer without consuming it.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<u8>, CoverageError>` - Next byte or `None` at EOF.
+    #[inline(always)]
+    pub(crate) fn peek_byte(&mut self) -> Result<Option<u8>, CoverageError> {
+        let Self { reader } = self;
+        let buf: &[u8] = reader.fill_buf()?;
+        Ok(buf.first().copied())
+    }
+
+    /// Skips JSON ASCII whitespace across chunk boundaries.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` on success or I/O error.
+    #[inline]
+    pub(crate) fn skip_ws(&mut self) -> Result<(), CoverageError> {
+        let Self { reader } = self;
+        loop {
+            let buf: &[u8] = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let mut n: usize = 0;
+            while n < buf.len() && JsonCursor::is_ws(buf[n]) {
+                n += 1;
+            }
+            let done: bool = n < buf.len();
+            reader.consume(n);
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Consumes `expected` if it is the next unread byte.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Byte to match.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, CoverageError>` - `true` when matched and consumed.
+    #[inline(always)]
+    pub(crate) fn consume_if(&mut self, expected: u8) -> Result<bool, CoverageError> {
+        if self.peek_byte()? == Some(expected) {
+            let Self { reader } = self;
+            reader.consume(1);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Skips whitespace and requires the next byte to equal `expected`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Required delimiter byte.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` when matched, or `ReportParseFailed`.
+    #[inline(always)]
+    pub(crate) fn expect_byte(&mut self, expected: u8) -> Result<(), CoverageError> {
+        self.skip_ws()?;
+        if self.consume_if(expected)? {
+            Ok(())
+        } else {
+            Err(JsonCursor::syntax_err())
+        }
+    }
+
+    /// Streams one quoted JSON string literal (including quotes) into `out` across chunk boundaries.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Reusable destination buffer overwritten with the raw JSON string bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` on balanced string literal, or `ReportParseFailed`.
+    pub(crate) fn read_string_into(&mut self, out: &mut Vec<u8>) -> Result<(), CoverageError> {
+        self.expect_byte(JSON_QUOTE)?;
+        out.clear();
+        out.push(JSON_QUOTE);
+        let Self { reader } = self;
+        let mut escaped: bool = false;
+        loop {
+            let buf: &[u8] = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Err(JsonCursor::syntax_err());
+            }
+            let mut i: usize = 0;
+            let mut finished: bool = false;
+            while i < buf.len() {
+                let b: u8 = buf[i];
+                i += 1;
+                if escaped {
+                    escaped = false;
+                } else if b == JSON_BACKSLASH {
+                    escaped = true;
+                } else if b == JSON_QUOTE {
+                    finished = true;
+                    break;
+                }
+            }
+            out.extend_from_slice(&buf[..i]);
+            reader.consume(i);
+            if finished {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Streams and decodes one JSON string literal into an owned `String` reusing `buf`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Reusable raw string scratch buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, CoverageError>` - Decoded UTF-8 string or syntax error.
+    pub(crate) fn parse_string(&mut self, buf: &mut Vec<u8>) -> Result<String, CoverageError> {
+        self.read_string_into(buf)?;
+        let mut cur: JsonCursor<'_> = JsonCursor::new(buf);
+        let decoded: Cow<'_, str> = cur.parse_string()?;
+        Ok(decoded.into_owned())
+    }
+
+    /// Streams one balanced `{...}` or `[...]` JSON payload into `out` across chunk boundaries.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Opening delimiter (`b'{'` or `b'['`).
+    /// - `u8` - Matching closing delimiter (`b'}'` or `b']'`).
+    /// - `&mut Vec<u8>` - Reusable destination buffer overwritten with the raw JSON object/array bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` once balanced delimiters close, or `ReportParseFailed`.
+    pub(crate) fn read_balanced_into(
+        &mut self,
+        open: u8,
+        close: u8,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CoverageError> {
+        self.expect_byte(open)?;
+        out.clear();
+        out.push(open);
+        let Self { reader } = self;
+        let mut depth: usize = 1;
+        let mut in_string: bool = false;
+        let mut escaped: bool = false;
+        loop {
+            let buf: &[u8] = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Err(JsonCursor::syntax_err());
+            }
+            let mut i: usize = 0;
+            while i < buf.len() {
+                let b: u8 = buf[i];
+                i += 1;
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == JSON_BACKSLASH {
+                        escaped = true;
+                    } else if b == JSON_QUOTE {
+                        in_string = false;
+                    }
+                } else if b == JSON_QUOTE {
+                    in_string = true;
+                } else if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.extend_from_slice(&buf[..i]);
+                        reader.consume(i);
+                        return Ok(());
+                    }
+                }
+            }
+            out.extend_from_slice(&buf[..i]);
+            reader.consume(i);
+        }
+    }
+
+    /// Skips one arbitrary JSON value across chunk boundaries while validating syntax.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Reusable scratch buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` on valid JSON value, or `ReportParseFailed`.
+    pub(crate) fn skip_value(&mut self, scratch: &mut Vec<u8>) -> Result<(), CoverageError> {
+        self.skip_ws()?;
+        match self.peek_byte()? {
+            Some(JSON_LBRACE) => self.read_balanced_into(JSON_LBRACE, JSON_RBRACE, scratch),
+            Some(JSON_LBRACKET) => self.read_balanced_into(JSON_LBRACKET, JSON_RBRACKET, scratch),
+            Some(JSON_QUOTE) => self.read_string_into(scratch),
+            Some(_) => {
+                scratch.clear();
+                let Self { reader } = self;
+                loop {
+                    let buf: &[u8] = reader.fill_buf()?;
+                    if buf.is_empty() {
+                        break;
+                    }
+                    let mut n: usize = 0;
+                    while n < buf.len() {
+                        let b: u8 = buf[n];
+                        if JsonCursor::is_ws(b) || b == JSON_COMMA || b == JSON_RBRACE {
+                            break;
+                        }
+                        n += 1;
+                    }
+                    scratch.extend_from_slice(&buf[..n]);
+                    let done: bool = n < buf.len();
+                    reader.consume(n);
+                    if done {
+                        break;
+                    }
+                }
+                let mut cur: JsonCursor<'_> = JsonCursor::new(scratch);
+                cur.skip_value()?;
+                if cur.pos != scratch.len() {
+                    return Err(JsonCursor::syntax_err());
+                }
+                Ok(())
+            }
+            None => Err(JsonCursor::syntax_err()),
+        }
     }
 }
 
@@ -568,7 +1107,39 @@ impl CoverageRunner {
         })
     }
 
-    /// Evaluates a `cargo llvm-cov --json` payload against all optionally configured metric thresholds.
+    /// Evaluates a `cargo llvm-cov --json` payload from any byte reader using bounded-memory `64 KiB` chunked streaming.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Canonical workspace root directory.
+    /// - `R` - Byte reader producing `cargo llvm-cov --json` output.
+    /// - `&HashMap<PathBuf, HashSet<usize>>` - Changed 1-based lines per canonical file path.
+    /// - `&CoverageOptions` - Thresholds and exclusion filters.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<CoverageReport, CoverageError>` - Passing report or `ThresholdNotMet` / parse / I/O error.
+    pub fn evaluate_llvm_cov_reader<R>(
+        repo_root: &Path,
+        reader: R,
+        changed_lines: &HashMap<PathBuf, HashSet<usize>>,
+        options: &CoverageOptions,
+    ) -> Result<CoverageReport, CoverageError>
+    where
+        R: Read,
+    {
+        let accum: WorkerAccumResult =
+            stream_llvm_export_reader(reader, repo_root, options.get_excludes())?;
+        Self::finalize_coverage_report(
+            accum.merged_files,
+            accum.inst_covered,
+            accum.inst_total,
+            changed_lines,
+            options,
+        )
+    }
+
+    /// Evaluates a `cargo llvm-cov --json` payload from a `&str` slice against all optionally configured metric thresholds.
     ///
     /// Generic monomorphizations and repeated file entries are folded by exact source coordinates before
     /// computing file and workspace totals so covered generic code is never penalized by empty test targets.
@@ -590,104 +1161,103 @@ impl CoverageRunner {
         changed_lines: &HashMap<PathBuf, HashSet<usize>>,
         options: &CoverageOptions,
     ) -> Result<CoverageReport, CoverageError> {
-        let parsed: LlvmExportRoot<'_> = serde_json::from_str(raw_json).map_err(map_serde_err)?;
-        let mut raw_path_cache: HashMap<&str, Option<usize>> = HashMap::new();
-        let mut rel_to_slot: HashMap<String, usize> = HashMap::new();
-        let mut merged_files: Vec<MergedFileAccum> = Vec::new();
-        let mut inst_covered: usize = 0;
-        let mut inst_total: usize = 0;
+        Self::evaluate_llvm_cov_bytes(repo_root, raw_json.as_bytes(), changed_lines, options)
+    }
+
+    /// Evaluates raw `cargo llvm-cov --json` bytes using zero-DOM streaming and parallel file + function region merging.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Canonical workspace root directory.
+    /// - `&[u8]` - Raw UTF-8 JSON bytes produced by `cargo llvm-cov --json`.
+    /// - `&HashMap<PathBuf, HashSet<usize>>` - Changed 1-based lines per canonical file path.
+    /// - `&CoverageOptions` - Thresholds and exclusion filters.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<CoverageReport, CoverageError>` - Passing report or `ThresholdNotMet` / parse error.
+    pub fn evaluate_llvm_cov_bytes(
+        repo_root: &Path,
+        raw_bytes: &[u8],
+        changed_lines: &HashMap<PathBuf, HashSet<usize>>,
+        options: &CoverageOptions,
+    ) -> Result<CoverageReport, CoverageError> {
+        let (file_spans, func_spans): (Vec<&[u8]>, Vec<&[u8]>) =
+            collect_llvm_export_spans(raw_bytes)?;
         let excludes: &[String] = options.get_excludes();
-        for data_entry in &parsed.data {
-            for f_entry in &data_entry.files {
-                let Some(slot_idx) = resolve_file_slot(
-                    f_entry.filename.as_ref(),
-                    repo_root,
-                    excludes,
-                    &mut raw_path_cache,
-                    &mut rel_to_slot,
-                    &mut merged_files,
-                ) else {
-                    continue;
-                };
-                let entry: &mut MergedFileAccum = &mut merged_files[slot_idx];
-                accumulate_segment_line_counts(&f_entry.segments, &mut entry.lines);
-                for br in &f_entry.branches {
-                    if br.valid {
-                        let key: CoverageSpanKey = (br.l_start, br.c_start, br.l_end, br.c_end);
-                        let slot: &mut (usize, usize) = entry.branches.entry(key).or_insert((0, 0));
-                        slot.0 = slot.0.saturating_add(br.true_cnt);
-                        slot.1 = slot.1.saturating_add(br.false_cnt);
-                    }
+        let total_spans: usize = file_spans.len() + func_spans.len();
+        let parse_workers: usize = coverage_worker_count(total_spans);
+        let (merged_files, inst_covered, inst_total): (Vec<MergedFileAccum>, usize, usize) =
+            if parse_workers <= 1 {
+                let single: WorkerAccumResult =
+                    process_spans_chunk(&file_spans, &func_spans, repo_root, excludes)?;
+                (single.merged_files, single.inst_covered, single.inst_total)
+            } else {
+                let file_chunk: usize = file_spans.len().div_ceil(parse_workers).max(1);
+                let func_chunk: usize = func_spans.len().div_ceil(parse_workers).max(1);
+                let worker_results: Vec<Result<WorkerAccumResult, CoverageError>> =
+                    scope(|s: &Scope<'_, '_>| {
+                        let mut handles: Vec<
+                            ScopedJoinHandle<'_, Result<WorkerAccumResult, CoverageError>>,
+                        > = Vec::with_capacity(parse_workers);
+                        let mut w: usize = 0;
+                        while w < parse_workers {
+                            let f_start: usize = (w * file_chunk).min(file_spans.len());
+                            let f_end: usize = ((w + 1) * file_chunk).min(file_spans.len());
+                            let fn_start: usize = (w * func_chunk).min(func_spans.len());
+                            let fn_end: usize = ((w + 1) * func_chunk).min(func_spans.len());
+                            let f_slice: &[&[u8]] = &file_spans[f_start..f_end];
+                            let fn_slice: &[&[u8]] = &func_spans[fn_start..fn_end];
+                            handles.push(s.spawn(move || {
+                                process_spans_chunk(f_slice, fn_slice, repo_root, excludes)
+                            }));
+                            w += 1;
+                        }
+                        let mut out: Vec<Result<WorkerAccumResult, CoverageError>> =
+                            Vec::with_capacity(handles.len());
+                        for handle in handles {
+                            out.push(handle.join().unwrap_or(Ok(WorkerAccumResult::default())));
+                        }
+                        out
+                    });
+                let mut ok_batches: Vec<WorkerAccumResult> =
+                    Vec::with_capacity(worker_results.len());
+                for res in worker_results {
+                    ok_batches.push(res?);
                 }
-            }
-            for func_entry in &data_entry.functions {
-                let Some(primary_name) = func_entry.filenames.first() else {
-                    continue;
-                };
-                let Some(primary_slot) = resolve_file_slot(
-                    primary_name.as_ref(),
-                    repo_root,
-                    excludes,
-                    &mut raw_path_cache,
-                    &mut rel_to_slot,
-                    &mut merged_files,
-                ) else {
-                    continue;
-                };
-                inst_total += 1;
-                if func_entry.count > 0 {
-                    inst_covered += 1;
-                }
-                let mut fn_span: Option<CoverageSpanKey> = None;
-                for reg in &func_entry.regions {
-                    if !reg.valid || reg.kind != 0 {
-                        continue;
-                    }
-                    let Some(reg_fname) = func_entry.filenames.get(reg.file_id) else {
-                        continue;
-                    };
-                    let Some(reg_slot) = resolve_file_slot(
-                        reg_fname.as_ref(),
-                        repo_root,
-                        excludes,
-                        &mut raw_path_cache,
-                        &mut rel_to_slot,
-                        &mut merged_files,
-                    ) else {
-                        continue;
-                    };
-                    let coords: CoverageSpanKey = (reg.l_start, reg.c_start, reg.l_end, reg.c_end);
-                    if reg.file_id == 0 && fn_span.is_none() {
-                        fn_span = Some(coords);
-                    }
-                    let r_slot: &mut usize =
-                        merged_files[reg_slot].regions.entry(coords).or_insert(0);
-                    if reg.count > *r_slot {
-                        *r_slot = reg.count;
-                    }
-                }
-                if let Some(span_key) = fn_span {
-                    let f_slot: &mut usize = merged_files[primary_slot]
-                        .functions
-                        .entry(span_key)
-                        .or_insert(0);
-                    if func_entry.count > *f_slot {
-                        *f_slot = func_entry.count;
-                    }
-                }
-            }
-        }
+                merge_worker_accum_results(ok_batches)
+            };
+        Self::finalize_coverage_report(
+            merged_files,
+            inst_covered,
+            inst_total,
+            changed_lines,
+            options,
+        )
+    }
+
+    /// Summarizes merged per-file coverage accumulators, writes optional JSON output, logs diagnostics, and enforces gates.
+    ///
+    /// # Arguments
+    ///
+    /// - `Vec<MergedFileAccum>` - Deduplicated per-file coverage accumulators.
+    /// - `usize` - Covered instantiation count.
+    /// - `usize` - Total instantiation count.
+    /// - `&HashMap<PathBuf, HashSet<usize>>` - Changed 1-based lines per canonical file path.
+    /// - `&CoverageOptions` - Thresholds and reporting options.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<CoverageReport, CoverageError>` - Passing report or `ThresholdNotMet` / I/O error.
+    fn finalize_coverage_report(
+        merged_files: Vec<MergedFileAccum>,
+        inst_covered: usize,
+        inst_total: usize,
+        changed_lines: &HashMap<PathBuf, HashSet<usize>>,
+        options: &CoverageOptions,
+    ) -> Result<CoverageReport, CoverageError> {
         let total_merged: usize = merged_files.len();
-        let worker_count: usize = if total_merged < COV_PARALLEL_FILE_THRESHOLD {
-            1
-        } else {
-            let scaled: usize = (total_merged / COV_FILES_PER_WORKER).max(1);
-            available_parallelism()
-                .map(|n: NonZeroUsize| n.get())
-                .unwrap_or(1)
-                .min(scaled)
-                .min(total_merged)
-        };
+        let worker_count: usize = coverage_worker_count(total_merged);
         let summary: FileSummaryBatch = if worker_count <= 1 {
             summarize_merged_slice(&merged_files, changed_lines)
         } else {
@@ -1000,10 +1570,12 @@ impl CoverageRunner {
             .parent()
             .unwrap_or(Path::new("."))
             .to_path_buf();
-        let raw_json: String = if let Some(input_path) = options.try_get_input_json() {
-            fs::read_to_string(input_path)?
+        let (json_path, remove_raw_after): (PathBuf, bool) = if let Some(input_path) =
+            options.try_get_input_json()
+        {
+            (input_path.clone(), false)
         } else {
-            let (raw_json_path, remove_raw_after): (PathBuf, bool) =
+            let (raw_json_path, remove_after): (PathBuf, bool) =
                 match options.try_get_raw_json_out() {
                     Some(custom) => (custom.clone(), false),
                     None => {
@@ -1047,7 +1619,7 @@ impl CoverageRunner {
             }
             let cov_out: Output = cov_cmd.output().await?;
             if !cov_out.status.success() {
-                if remove_raw_after {
+                if remove_after {
                     let _: Result<(), io::Error> = fs::remove_file(&raw_json_path);
                 }
                 let stderr: String = String::from_utf8_lossy(&cov_out.stderr).into_owned();
@@ -1064,11 +1636,7 @@ impl CoverageRunner {
                 }
                 return Err(CoverageError::CargoCoverageFailed(combined));
             }
-            let loaded: String = fs::read_to_string(&raw_json_path)?;
-            if remove_raw_after {
-                let _: Result<(), io::Error> = fs::remove_file(&raw_json_path);
-            }
-            loaded
+            (raw_json_path, remove_after)
         };
         let mut diff_cmd: Command = Command::new(options.get_git_bin());
         diff_cmd
@@ -1079,25 +1647,39 @@ impl CoverageRunner {
             .arg(options.get_base_ref())
             .arg(CLI_PASSTHROUGH_SEP)
             .arg(GIT_RS_PATHSPEC);
-        let changed_lines: HashMap<PathBuf, HashSet<usize>> = match diff_cmd.output().await {
-            Ok(diff_out) if diff_out.status.success() => {
-                let diff_text: String = String::from_utf8_lossy(&diff_out.stdout).into_owned();
-                CoverageRunner::parse_unified_diff_lines(&repo_root, &diff_text)
-            }
-            Ok(diff_out) => {
-                if has_incremental_gate(options) {
-                    let stderr: String = String::from_utf8_lossy(&diff_out.stderr).into_owned();
-                    return Err(CoverageError::GitDiffFailed(stderr));
+        let changed_res: Result<HashMap<PathBuf, HashSet<usize>>, CoverageError> =
+            match diff_cmd.output().await {
+                Ok(diff_out) if diff_out.status.success() => {
+                    let diff_text: String = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+                    Ok(CoverageRunner::parse_unified_diff_lines(
+                        &repo_root, &diff_text,
+                    ))
                 }
-                HashMap::new()
-            }
-            Err(err) => {
-                if has_incremental_gate(options) {
-                    return Err(CoverageError::Io(err));
+                Ok(diff_out) => {
+                    if has_incremental_gate(options) {
+                        let stderr: String = String::from_utf8_lossy(&diff_out.stderr).into_owned();
+                        Err(CoverageError::GitDiffFailed(stderr))
+                    } else {
+                        Ok(HashMap::new())
+                    }
                 }
-                HashMap::new()
-            }
-        };
-        CoverageRunner::evaluate_llvm_cov_export(&repo_root, &raw_json, &changed_lines, options)
+                Err(err) => {
+                    if has_incremental_gate(options) {
+                        Err(CoverageError::Io(err))
+                    } else {
+                        Ok(HashMap::new())
+                    }
+                }
+            };
+        let report_res: Result<CoverageReport, CoverageError> = changed_res.and_then(
+            |changed_lines: HashMap<PathBuf, HashSet<usize>>| -> Result<CoverageReport, CoverageError> {
+                let file: File = File::open(&json_path)?;
+                CoverageRunner::evaluate_llvm_cov_reader(&repo_root, file, &changed_lines, options)
+            },
+        );
+        if remove_raw_after {
+            let _: Result<(), io::Error> = fs::remove_file(&json_path);
+        }
+        report_res
     }
 }

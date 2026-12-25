@@ -13,7 +13,16 @@ pub(crate) const SEED_MIX_SALT: u64 = 0x517C_C1B7_2722_0A95;
 /// Number of cache-line-isolated per-thread reader slots eliminating cross-core lock bouncing.
 pub(crate) const READER_SLOT_COUNT: usize = 64;
 
+/// Fibonacci golden-ratio multiplier distributing thread TLS pointers uniformly across `ReaderSlot`s.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) const READER_SLOT_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Right shift extracting the top 6 bits (`0..64`) from a 64-bit Fibonacci thread-slot hash.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) const READER_SLOT_HASH_SHIFT: u32 = 58;
+
 /// Bitmask mapping thread slot indices into `0..READER_SLOT_COUNT`.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 pub(crate) const READER_SLOT_MASK: usize = READER_SLOT_COUNT - 1;
 
 /// Uninitialized sentinel for zero-overhead `const` thread-local reader slot storage.
@@ -80,6 +89,24 @@ pub(crate) const SWAR_GROUP_WIDTH: usize = 8;
 /// Bitmask for aligning a slot index to an 8-byte SWAR control group boundary.
 pub(crate) const SWAR_GROUP_MASK: usize = SWAR_GROUP_WIDTH - 1;
 
+/// Number of fully-associative thread-private lease slots stored inside each `ReaderSlot`.
+pub(crate) const LEASE_CACHE_WAYS: usize = 4;
+
+/// Number of 4-way sets in the lazily allocated thread-private extended lease table (`512 * 4 = 2048` slots).
+pub(crate) const EXT_LEASE_SETS: usize = 512;
+
+/// Bitmask mapping key hashes into extended lease sets (`0..EXT_LEASE_SETS`).
+pub(crate) const EXT_LEASE_SET_MASK: usize = EXT_LEASE_SETS - 1;
+
+/// Total slots in the lazily allocated thread-private extended lease table (`2048 * 64B = 128 KiB`).
+pub(crate) const EXT_LEASE_SLOTS: usize = EXT_LEASE_SETS * LEASE_CACHE_WAYS;
+
+/// CAS contention events before a compact shard auto-promotes its entries to 128-byte cache-line isolation.
+pub(crate) const SHARD_PAD_PROMOTE_THRESHOLD: u32 = 4;
+
+/// Maximum entries in a shard eligible for 128-byte cache-line-isolated entry promotion.
+pub(crate) const SHARD_PAD_MAX_ENTRIES: usize = 64;
+
 /// Minimum configured policy limit required before contention-triggered per-thread leasing activates.
 pub(crate) const LEASE_MIN_CAPACITY: u64 = 1_024;
 
@@ -88,3 +115,9 @@ pub(crate) const LEASE_BATCH_SIZE: u64 = 64;
 
 /// Maximum forward timestamp drift (`1ms`) permitted while serving a cached TokenBucket or GCRA lease.
 pub(crate) const LEASE_MAX_DRIFT_NS: u64 = 1_000_000;
+
+/// Minimum batch length required to enable 4-ahead cross-shard software prefetching.
+pub(crate) const BATCH_PREFETCH_MIN_LEN: usize = 2_048;
+
+/// Lookahead distance for prefetching upcoming shards on large batches.
+pub(crate) const BATCH_SHARD_PREFETCH: usize = 4;

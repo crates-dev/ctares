@@ -291,46 +291,46 @@ pub(crate) fn month_day_mask_weekday(
     }
 }
 
-/// Computes the next valid `(hour, minute, second)` on the same day, or `None` on day overflow.
+/// Computes the next valid `(hour, minute, second)` on the same day using parallel 64-bit bitmask shifts.
 ///
 /// # Arguments
 ///
 /// - `&CronSchedule` - Compiled schedule bitmasks.
-/// - `u8` - Minimum allowed minute.
-/// - `u8` - Minimum allowed second.
-/// - `u8` - Current hour.
-/// - `u8` - Current minute.
-/// - `u8` - Current second.
+/// - `u8` - Current hour (`0..=23`).
+/// - `u8` - Current minute (`0..=59`).
+/// - `u8` - Current second (`0..=59`).
 ///
 /// # Returns
 ///
-/// - `Option<(u8, u8, u8)>` - Matching `(hour, minute, second)` on the current day.
+/// - `Option<(u8, u8, u8)>` - Matching `(hour, minute, second)` on the current day, or `None` on day overflow.
 #[inline(always)]
 pub(crate) fn next_hms_same_day(
     schedule: &CronSchedule,
-    first_min: u8,
-    first_sec: u8,
     hour: u8,
     minute: u8,
     second: u8,
 ) -> Option<(u8, u8, u8)> {
-    let next_h: u8 = next_set_bit(schedule.hours, hour)?;
-    if next_h > hour {
-        return Some((next_h, first_min, first_sec));
+    let s_rem: u64 = schedule.seconds & (!0u64 << second);
+    let m_cur: u64 = schedule.minutes & (!0u64 << minute);
+    let m_nxt: u64 = schedule.minutes & (!0u64 << (minute + 1));
+    let m_rem: u64 = if s_rem != 0 { m_cur } else { m_nxt };
+    let h_cur: u64 = schedule.hours & (!0u64 << hour);
+    let h_nxt: u64 = schedule.hours & (!0u64 << (hour + 1));
+    let h_rem: u64 = if m_rem != 0 { h_cur } else { h_nxt };
+    if h_rem == 0 {
+        return None;
     }
-    if let Some(next_m) = next_set_bit(schedule.minutes, minute) {
-        if next_m > minute {
-            return Some((next_h, next_m, first_sec));
-        }
-        if let Some(next_s) = next_set_bit(schedule.seconds, second) {
-            return Some((next_h, next_m, next_s));
-        }
-        if let Some(carry_m) = next_set_bit(schedule.minutes, minute + 1) {
-            return Some((next_h, carry_m, first_sec));
-        }
-    }
-    let carry_h: u8 = next_set_bit(schedule.hours, hour + 1)?;
-    Some((carry_h, first_min, first_sec))
+    let h: u8 = h_rem.trailing_zeros() as u8;
+    let same_h: bool = h == hour;
+    let m_mask: u64 = if same_h { m_rem } else { schedule.minutes };
+    let m: u8 = m_mask.trailing_zeros() as u8;
+    let s_mask: u64 = if same_h && m == minute {
+        s_rem
+    } else {
+        schedule.seconds
+    };
+    let s: u8 = s_mask.trailing_zeros() as u8;
+    Some((h, m, s))
 }
 
 /// Finds the smallest set bit `>= min_val` inside `mask`, or `None` if none exists.
@@ -371,54 +371,49 @@ pub(crate) fn prev_set_bit(mask: u64, max_val: u8) -> Option<u8> {
     Some(63 - clamped.leading_zeros() as u8)
 }
 
-/// Computes the previous valid `(hour, minute, second)` on the same day, or `None` on day underflow.
+/// Computes the previous valid `(hour, minute, second)` on the same day using parallel 64-bit bitmask shifts.
 ///
 /// # Arguments
 ///
 /// - `&CronSchedule` - Compiled schedule bitmasks.
-/// - `u8` - Maximum allowed minute.
-/// - `u8` - Maximum allowed second.
-/// - `u8` - Current hour.
-/// - `u8` - Current minute.
-/// - `u8` - Current second.
+/// - `u8` - Current hour (`0..=23`).
+/// - `u8` - Current minute (`0..=59`).
+/// - `u8` - Current second (`0..=59`).
 ///
 /// # Returns
 ///
-/// - `Option<(u8, u8, u8)>` - Matching `(hour, minute, second)` on the current day.
+/// - `Option<(u8, u8, u8)>` - Matching `(hour, minute, second)` on the current day, or `None` on day underflow.
 #[inline(always)]
 pub(crate) fn prev_hms_same_day(
     schedule: &CronSchedule,
-    last_min: u8,
-    last_sec: u8,
     hour: u8,
     minute: u8,
     second: u8,
 ) -> Option<(u8, u8, u8)> {
-    let prev_h: u8 = prev_set_bit(schedule.hours, hour)?;
-    if prev_h < hour {
-        return Some((prev_h, last_min, last_sec));
-    }
-    if let Some(prev_m) = prev_set_bit(schedule.minutes, minute) {
-        if prev_m < minute {
-            return Some((prev_h, prev_m, last_sec));
-        }
-        if let Some(prev_s) = prev_set_bit(schedule.seconds, second) {
-            return Some((prev_h, prev_m, prev_s));
-        }
-        if minute > 0
-            && let Some(carry_m) = prev_set_bit(schedule.minutes, minute - 1)
-        {
-            return Some((prev_h, carry_m, last_sec));
-        }
-    }
-    if hour == 0 {
+    let s_rem: u64 = schedule.seconds & (u64::MAX >> (63 - second));
+    let m_cur: u64 = schedule.minutes & (u64::MAX >> (63 - minute));
+    let m_prv: u64 = ((schedule.minutes << 1) & (u64::MAX >> (63 - minute))) >> 1;
+    let m_rem: u64 = if s_rem != 0 { m_cur } else { m_prv };
+    let h_cur: u64 = schedule.hours & (u64::MAX >> (63 - hour));
+    let h_prv: u64 = ((schedule.hours << 1) & (u64::MAX >> (63 - hour))) >> 1;
+    let h_rem: u64 = if m_rem != 0 { h_cur } else { h_prv };
+    if h_rem == 0 {
         return None;
     }
-    let carry_h: u8 = prev_set_bit(schedule.hours, hour - 1)?;
-    Some((carry_h, last_min, last_sec))
+    let h: u8 = 63 - h_rem.leading_zeros() as u8;
+    let same_h: bool = h == hour;
+    let m_mask: u64 = if same_h { m_rem } else { schedule.minutes };
+    let m: u8 = 63 - m_mask.leading_zeros() as u8;
+    let s_mask: u64 = if same_h && m == minute {
+        s_rem
+    } else {
+        schedule.seconds
+    };
+    let s: u8 = 63 - s_mask.leading_zeros() as u8;
+    Some((h, m, s))
 }
 
-/// Computes a 32-bit space-position bitmask for an ASCII-only byte slice of length `16..=32` using NEON.
+/// Computes a 32-bit space-position bitmask for an ASCII-only byte slice of length `16..=32` using SIMD.
 ///
 /// # Arguments
 ///
@@ -429,7 +424,7 @@ pub(crate) fn prev_hms_same_day(
 /// - `Option<u32>` - Bitmask with bit `i` set iff `bytes[i] == b' '`, or `None` if any byte is `< 0x20` or `>= 0x80`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub(crate) fn space_mask_neon_16_32(bytes: &[u8]) -> Option<u32> {
+pub(crate) fn space_mask_simd_16_32(bytes: &[u8]) -> Option<u32> {
     let len: usize = bytes.len();
     let ptr: *const u8 = bytes.as_ptr();
     unsafe {
@@ -450,6 +445,36 @@ pub(crate) fn space_mask_neon_16_32(bytes: &[u8]) -> Option<u32> {
         let packed: u32 = vgetq_lane_u32(vreinterpretq_u32_u8(p2), 0);
         let lo: u32 = packed & 0xFFFF;
         let hi: u32 = (packed >> 16) >> (32 - len);
+        Some(lo | (hi << 16))
+    }
+}
+
+/// Computes a 32-bit space-position bitmask for an ASCII-only byte slice of length `16..=32` using baseline SSE2.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed byte slice of length `16..=32`.
+///
+/// # Returns
+///
+/// - `Option<u32>` - Bitmask with bit `i` set iff `bytes[i] == b' '`, or `None` if any byte is `< 0x20` or `>= 0x80`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn space_mask_simd_16_32(bytes: &[u8]) -> Option<u32> {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let v0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let v1: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+        let min_ascii: __m128i = _mm_set1_epi8(0x1F);
+        let ok0: __m128i = _mm_cmpgt_epi8(v0, min_ascii);
+        let ok1: __m128i = _mm_cmpgt_epi8(v1, min_ascii);
+        if _mm_movemask_epi8(_mm_and_si128(ok0, ok1)) != 0xFFFF {
+            return None;
+        }
+        let sp: __m128i = _mm_set1_epi8(CRON_SPACE_BYTE as i8);
+        let lo: u32 = (_mm_movemask_epi8(_mm_cmpeq_epi8(v0, sp)) as u32) & 0xFFFF;
+        let hi: u32 = ((_mm_movemask_epi8(_mm_cmpeq_epi8(v1, sp)) as u32) & 0xFFFF) >> (32 - len);
         Some(lo | (hi << 16))
     }
 }

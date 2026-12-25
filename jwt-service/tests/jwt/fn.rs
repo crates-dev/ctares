@@ -979,6 +979,55 @@ fn test_subject_expiry_and_custom_claims_paths() {
             .level,
         2
     );
+    let mut multi_req_svc: JwtService = create_test_jwt_service();
+    let mut multi_req_val: Validation = Validation::new(Algorithm::HS256);
+    multi_req_val.set_required_spec_claims(&["exp", "iss"]);
+    multi_req_val.set_issuer(&["test_issuer"]);
+    multi_req_svc.set_validation(multi_req_val);
+    assert_eq!(
+        multi_req_svc
+            .validate_token_with_claims::<TestCustomClaims, _>(custom_tok.get_token())
+            .unwrap()
+            .get_sub(),
+        "cust_u"
+    );
+    let mut zero_req_svc: JwtService = create_test_jwt_service();
+    let mut zero_req_val: Validation = Validation::new(Algorithm::HS256);
+    zero_req_val.set_required_spec_claims(&[] as &[&str]);
+    zero_req_val.set_issuer(&["test_issuer"]);
+    zero_req_svc.set_validation(zero_req_val);
+    assert_eq!(
+        zero_req_svc
+            .validate_token_with_claims::<TestCustomClaims, _>(custom_tok.get_token())
+            .unwrap()
+            .get_sub(),
+        "cust_u"
+    );
+    let esc_iss_payload: String = format!(
+        r#"{{"sub":"u","iss":"test_\"issuer","exp":{future_exp},"iat":{now},"role":"ok"}}"#
+    );
+    let esc_iss_tok: String = sign_raw_hs256_payload(&esc_iss_payload, b"test_secret_key");
+    let mut esc_iss_svc: JwtService = create_test_jwt_service();
+    let mut esc_iss_val: Validation = Validation::new(Algorithm::HS256);
+    esc_iss_val.set_issuer(&["test_\"issuer"]);
+    esc_iss_svc.set_validation(esc_iss_val);
+    assert_eq!(
+        esc_iss_svc
+            .validate_token_with_extra_claims(&esc_iss_tok)
+            .unwrap()
+            .get_extra()
+            .get("role"),
+        Some(&json!("ok"))
+    );
+    let double_obj_payload: String = format!(
+        r#"{{"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now},"role":"ok"}} {{}}"#
+    );
+    let double_obj_tok: String = sign_raw_hs256_payload(&double_obj_payload, b"test_secret_key");
+    assert!(
+        jwt_service
+            .validate_token_with_extra_claims(&double_obj_tok)
+            .is_err()
+    );
     assert_eq!(
         jwt_service
             .validate_token_with_extra_claims(&wrong_secret_tok)
@@ -1406,6 +1455,45 @@ fn test_jwt_simd_pipeline_edge_cases_and_throughput() {
             .get_sub(),
         long_sub
     );
+    let empty_extra_tok: JwtToken = svc
+        .generate_token_with_extra_claims(long_sub, HashMap::new())
+        .unwrap();
+    let empty_parsed: ExtraJwtClaims = svc
+        .validate_token_with_extra_claims(empty_extra_tok.get_token())
+        .unwrap();
+    assert!(empty_parsed.get_extra().is_empty());
+    let mut big_extra: HashMap<String, Value> = HashMap::new();
+    for idx in 0..18usize {
+        let _: Option<Value> = big_extra.insert(format!("k{idx:02}"), json!(idx));
+    }
+    let big_extra_tok: JwtToken = svc
+        .generate_token_with_extra_claims(long_sub, big_extra)
+        .unwrap();
+    let big_parsed: ExtraJwtClaims = svc
+        .validate_token_with_extra_claims(big_extra_tok.get_token())
+        .unwrap();
+    assert_eq!(big_parsed.get_extra().len(), 18);
+    let utf8_sub: &str = "user_0123456789_caf\u{00e9}_end";
+    let utf8_tok: JwtToken = svc.generate_token(utf8_sub).unwrap();
+    assert_eq!(
+        svc.validate_token(utf8_tok.get_token()).unwrap().get_sub(),
+        utf8_sub
+    );
+    let bad_extra_sep: String = sign_raw_hs256_payload(
+        r#"{"sub":"u1","iss":"auth.example.com","exp":4102444800,"iat":1700000000 }"#,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(svc.validate_token_with_extra_claims(&bad_extra_sep).is_ok());
+    let unordered_empty_extra: String = sign_raw_hs256_payload(
+        r#"{"iss":"auth.example.com","sub":"u1","exp":4102444800,"iat":1700000000}"#,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(
+        svc.validate_token_with_extra_claims(&unordered_empty_extra)
+            .unwrap()
+            .get_extra()
+            .is_empty()
+    );
     let aud_far_payload: &str = r#"{"sub":"user_0123456789_abcdef","iss":"auth.example.com","exp":4102444800,"iat":1700000000,"nbf":1700000000,"note":"0123456789abcdef0123456789abcdef","aud":"other"}"#;
     let aud_far_tok: String = sign_raw_hs256_payload(
         aud_far_payload,
@@ -1438,6 +1526,25 @@ fn test_jwt_simd_pipeline_edge_cases_and_throughput() {
         sub_len = sub_len.wrapping_add(black_box(s.len()));
     }
     let sub_ns: f64 = start_sub.elapsed().as_nanos() as f64 / iterations as f64;
-    assert!(gen_len > 0 && val_exp > 0 && sub_len > 0);
-    println!("[bench jwt-service] gen={gen_ns:.2}ns/op val={val_ns:.2}ns/op sub={sub_ns:.2}ns/op");
+    let mut extra_map: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = extra_map.insert("role".to_string(), json!("admin"));
+    let _: Option<Value> = extra_map.insert("uid".to_string(), json!(424242));
+    let _: Option<Value> = extra_map.insert("active".to_string(), json!(true));
+    let extra_tok: JwtToken = svc
+        .generate_token_with_extra_claims(long_sub, extra_map)
+        .unwrap();
+    let raw_extra_tok: &str = extra_tok.get_token();
+    let start_extra: Instant = Instant::now();
+    let mut extra_cnt: usize = 0;
+    for _ in 0..iterations {
+        let ec: ExtraJwtClaims = svc
+            .validate_token_with_extra_claims(black_box(raw_extra_tok))
+            .unwrap();
+        extra_cnt = extra_cnt.wrapping_add(black_box(ec.get_extra().len()));
+    }
+    let extra_ns: f64 = start_extra.elapsed().as_nanos() as f64 / iterations as f64;
+    assert!(gen_len > 0 && val_exp > 0 && sub_len > 0 && extra_cnt > 0);
+    println!(
+        "[bench jwt-service] gen={gen_ns:.2}ns/op val={val_ns:.2}ns/op sub={sub_ns:.2}ns/op extra={extra_ns:.2}ns/op"
+    );
 }

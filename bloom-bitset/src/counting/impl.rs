@@ -165,7 +165,8 @@ impl CountingBloomFilter {
     /// - `*mut u32` - Pointer to the 8 `u32` words of the target half-block.
     /// - `u64` - Secondary 64-bit hash word.
     /// - `u32` - Active probe count (`1..=8`).
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
     unsafe fn insert_half_avx2(ptr: *mut u32, h2: u64, k: u32) {
         unsafe {
@@ -209,7 +210,8 @@ impl CountingBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `true` if all active counters were non-zero and decremented.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
     unsafe fn remove_half_avx2(ptr: *mut u32, h2: u64, k: u32) -> bool {
         unsafe {
@@ -259,7 +261,8 @@ impl CountingBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `true` when every active counter is non-zero.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
     unsafe fn contains_half_avx2(ptr: *const u32, h2: u64, k: u32) -> bool {
         unsafe {
@@ -346,6 +349,90 @@ impl CountingBloomFilter {
         self.insert_hashed(h1, h2);
     }
 
+    /// Increments up to 8 counters in a precomputed 256-bit half-block without recomputing fast-range reduction.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Precomputed 256-bit half-block index.
+    /// - `u64` - Secondary 64-bit hash deriving intra-block nibble positions.
+    #[inline(always)]
+    fn insert_half_at(&mut self, half_idx: usize, h2: u64) {
+        let Self {
+            nibbles,
+            hash_count,
+            ..
+        } = self;
+        let k: u32 = *hash_count;
+        let base: usize = half_idx << 3;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unsafe {
+                let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+                let rot: usize = ((h2 >> 32) as usize) & 7;
+                let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+                let nib_ptr: *const u32 = ACTIVE_NIBBLE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr();
+                let one_ptr: *const u32 = ACTIVE_ONE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr();
+                let s0: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                    vmulq_u32(vh, vld1q_u32(salt_ptr)),
+                )));
+                let s1: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                    vmulq_u32(vh, vld1q_u32(salt_ptr.add(4))),
+                )));
+                let ptr: *mut u32 = nibbles.as_mut_ptr().add(base);
+                let b0: uint32x4_t = vld1q_u32(ptr);
+                let b1: uint32x4_t = vld1q_u32(ptr.add(4));
+                let m0: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr), s0);
+                let m1: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr.add(4)), s1);
+                let inc0: uint32x4_t = vbicq_u32(
+                    vshlq_u32(vld1q_u32(one_ptr), s0),
+                    vceqq_u32(vandq_u32(b0, m0), m0),
+                );
+                let inc1: uint32x4_t = vbicq_u32(
+                    vshlq_u32(vld1q_u32(one_ptr.add(4)), s1),
+                    vceqq_u32(vandq_u32(b1, m1), m1),
+                );
+                vst1q_u32(ptr, vaddq_u32(b0, inc0));
+                vst1q_u32(ptr.add(4), vaddq_u32(b1, inc1));
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            unsafe {
+                Self::insert_half_avx2(nibbles.as_mut_ptr().add(base), h2, k);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if has_x86_avx2() {
+                unsafe {
+                    Self::insert_half_avx2(nibbles.as_mut_ptr().add(base), h2, k);
+                }
+                return;
+            }
+            let h_lo: u32 = h2 as u32;
+            let rot: usize = ((h2 >> 32) as usize) & 7;
+            let mut step: usize = 0;
+            while step < k as usize {
+                let lane: usize = (rot + step) & 7;
+                let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                let word: &mut u32 = unsafe { nibbles.get_unchecked_mut(base + lane) };
+                let cur: u32 = (*word >> shift) & u32::from(MAX_NIBBLE);
+                if cur < u32::from(MAX_NIBBLE) {
+                    *word += 1u32 << shift;
+                }
+                step += 1;
+            }
+        }
+    }
+
     /// Inserts pre-hashed `(h1, h2)` into the counting Bloom filter.
     ///
     /// # Arguments
@@ -355,79 +442,16 @@ impl CountingBloomFilter {
     #[inline(always)]
     fn insert_hashed(&mut self, h1: u64, h2: u64) {
         let Self {
-            nibbles,
             block_count,
             hash_count,
             ..
         } = self;
-        let k: u32 = *hash_count;
-        if *block_count != 0 && k <= 8 {
-            let half_count: usize = *block_count << 1;
+        let blocks: usize = *block_count;
+        if blocks != 0 && *hash_count <= 8 {
+            let half_count: usize = blocks << 1;
             let half_idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-            let base: usize = half_idx << 3;
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            {
-                unsafe {
-                    let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
-                    let rot: usize = ((h2 >> 32) as usize) & 7;
-                    let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
-                    let nib_ptr: *const u32 = ACTIVE_NIBBLE_8
-                        .get_unchecked((k - 1) as usize)
-                        .get_unchecked(rot)
-                        .as_ptr();
-                    let one_ptr: *const u32 = ACTIVE_ONE_8
-                        .get_unchecked((k - 1) as usize)
-                        .get_unchecked(rot)
-                        .as_ptr();
-                    let s0: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
-                        vmulq_u32(vh, vld1q_u32(salt_ptr)),
-                    )));
-                    let s1: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
-                        vmulq_u32(vh, vld1q_u32(salt_ptr.add(4))),
-                    )));
-                    let ptr: *mut u32 = nibbles.as_mut_ptr().add(base);
-                    let b0: uint32x4_t = vld1q_u32(ptr);
-                    let b1: uint32x4_t = vld1q_u32(ptr.add(4));
-                    let m0: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr), s0);
-                    let m1: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr.add(4)), s1);
-                    let inc0: uint32x4_t = vbicq_u32(
-                        vshlq_u32(vld1q_u32(one_ptr), s0),
-                        vceqq_u32(vandq_u32(b0, m0), m0),
-                    );
-                    let inc1: uint32x4_t = vbicq_u32(
-                        vshlq_u32(vld1q_u32(one_ptr.add(4)), s1),
-                        vceqq_u32(vandq_u32(b1, m1), m1),
-                    );
-                    vst1q_u32(ptr, vaddq_u32(b0, inc0));
-                    vst1q_u32(ptr.add(4), vaddq_u32(b1, inc1));
-                }
-                return;
-            }
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-            {
-                unsafe {
-                    Self::insert_half_avx2(nibbles.as_mut_ptr().add(base), h2, k);
-                }
-                return;
-            }
-            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-            {
-                let h_lo: u32 = h2 as u32;
-                let rot: usize = ((h2 >> 32) as usize) & 7;
-                let mut step: usize = 0;
-                while step < k as usize {
-                    let lane: usize = (rot + step) & 7;
-                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
-                    let word: &mut u32 = unsafe { nibbles.get_unchecked_mut(base + lane) };
-                    let cur: u32 = (*word >> shift) & u32::from(MAX_NIBBLE);
-                    if cur < u32::from(MAX_NIBBLE) {
-                        *word += 1u32 << shift;
-                    }
-                    step += 1;
-                }
-                return;
-            }
+            self.insert_half_at(half_idx, h2);
+            return;
         }
         self.insert_slow(h1, h2);
     }
@@ -601,6 +625,12 @@ impl CountingBloomFilter {
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
             #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
             {
+                #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+                if has_x86_avx2() {
+                    return unsafe {
+                        Self::remove_half_avx2(nibbles.as_mut_ptr().add(base), h2, k)
+                    };
+                }
                 let h_lo: u32 = h2 as u32;
                 let rot: usize = ((h2 >> 32) as usize) & 7;
                 let mut step: usize = 0;
@@ -775,6 +805,76 @@ impl CountingBloomFilter {
         self.contains_hashed(h1, h2)
     }
 
+    /// Tests membership in a precomputed 256-bit half-block without recomputing fast-range reduction.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Precomputed 256-bit half-block index.
+    /// - `u64` - Secondary 64-bit hash deriving intra-block nibble positions.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `false` if definitely absent, `true` if probably present.
+    #[inline(always)]
+    fn contains_half_at(&self, half_idx: usize, h2: u64) -> bool {
+        let Self {
+            nibbles,
+            hash_count,
+            ..
+        } = self;
+        let k: u32 = *hash_count;
+        let base: usize = half_idx << 3;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unsafe {
+                let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+                let rot: usize = ((h2 >> 32) as usize) & 7;
+                let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+                let nib_ptr: *const u32 = ACTIVE_NIBBLE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr();
+                let s0: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                    vmulq_u32(vh, vld1q_u32(salt_ptr)),
+                )));
+                let s1: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
+                    vmulq_u32(vh, vld1q_u32(salt_ptr.add(4))),
+                )));
+                let ptr: *const u32 = nibbles.as_ptr().add(base);
+                let m0: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr), s0);
+                let m1: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr.add(4)), s1);
+                let z0: uint32x4_t = vbicq_u32(m0, vtstq_u32(vld1q_u32(ptr), m0));
+                let z1: uint32x4_t = vbicq_u32(m1, vtstq_u32(vld1q_u32(ptr.add(4)), m1));
+                vmaxvq_u32(vorrq_u32(z0, z1)) == 0
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            unsafe { Self::contains_half_avx2(nibbles.as_ptr().add(base), h2, k) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if has_x86_avx2() {
+                return unsafe { Self::contains_half_avx2(nibbles.as_ptr().add(base), h2, k) };
+            }
+            let h_lo: u32 = h2 as u32;
+            let rot: usize = ((h2 >> 32) as usize) & 7;
+            let mut step: usize = 0;
+            while step < k as usize {
+                let lane: usize = (rot + step) & 7;
+                let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
+                if ((word >> shift) & u32::from(MAX_NIBBLE)) == 0 {
+                    return false;
+                }
+                step += 1;
+            }
+            true
+        }
+    }
+
     /// Tests membership for pre-hashed `(h1, h2)` in the counting Bloom filter.
     ///
     /// # Arguments
@@ -788,61 +888,15 @@ impl CountingBloomFilter {
     #[inline(always)]
     fn contains_hashed(&self, h1: u64, h2: u64) -> bool {
         let Self {
-            nibbles,
             block_count,
             hash_count,
             ..
         } = self;
-        let k: u32 = *hash_count;
-        if *block_count != 0 && k <= 8 {
-            let half_count: usize = *block_count << 1;
+        let blocks: usize = *block_count;
+        if blocks != 0 && *hash_count <= 8 {
+            let half_count: usize = blocks << 1;
             let half_idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-            let base: usize = half_idx << 3;
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            {
-                unsafe {
-                    let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
-                    let rot: usize = ((h2 >> 32) as usize) & 7;
-                    let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
-                    let nib_ptr: *const u32 = ACTIVE_NIBBLE_8
-                        .get_unchecked((k - 1) as usize)
-                        .get_unchecked(rot)
-                        .as_ptr();
-                    let s0: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
-                        vmulq_u32(vh, vld1q_u32(salt_ptr)),
-                    )));
-                    let s1: int32x4_t = vreinterpretq_s32_u32(vshlq_n_u32::<2>(vshrq_n_u32::<29>(
-                        vmulq_u32(vh, vld1q_u32(salt_ptr.add(4))),
-                    )));
-                    let ptr: *const u32 = nibbles.as_ptr().add(base);
-                    let m0: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr), s0);
-                    let m1: uint32x4_t = vshlq_u32(vld1q_u32(nib_ptr.add(4)), s1);
-                    let z0: uint32x4_t = vbicq_u32(m0, vtstq_u32(vld1q_u32(ptr), m0));
-                    let z1: uint32x4_t = vbicq_u32(m1, vtstq_u32(vld1q_u32(ptr.add(4)), m1));
-                    return vmaxvq_u32(vorrq_u32(z0, z1)) == 0;
-                }
-            }
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-            {
-                return unsafe { Self::contains_half_avx2(nibbles.as_ptr().add(base), h2, k) };
-            }
-            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-            {
-                let h_lo: u32 = h2 as u32;
-                let rot: usize = ((h2 >> 32) as usize) & 7;
-                let mut step: usize = 0;
-                while step < k as usize {
-                    let lane: usize = (rot + step) & 7;
-                    let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
-                    let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
-                    if ((word >> shift) & u32::from(MAX_NIBBLE)) == 0 {
-                        return false;
-                    }
-                    step += 1;
-                }
-                return true;
-            }
+            return self.contains_half_at(half_idx, h2);
         }
         self.contains_slow(h1, h2)
     }
@@ -1085,12 +1139,12 @@ impl CountingBloomFilter {
             return;
         }
         let half_count: usize = blocks << 1;
-        let mut ring: [(u64, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
+        let mut ring: [(usize, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
         let mut init: usize = 0;
         while init < COUNTING_BATCH_PREFETCH {
-            let pair: (u64, u64) = hash_pair(items[init]);
-            ring[init] = pair;
-            let idx: usize = (((pair.0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            let (h1, h2): (u64, u64) = hash_pair(unsafe { items.get_unchecked(init) });
+            let idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            ring[init] = (idx, h2);
             let Self { nibbles, .. } = self;
             unsafe {
                 Self::prefetch_write(nibbles.as_ptr().add(idx << 3));
@@ -1100,19 +1154,88 @@ impl CountingBloomFilter {
         let mut i: usize = 0;
         while i < len {
             let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
-            let (h1, h2): (u64, u64) = ring[slot];
+            let (idx, h2): (usize, u64) = ring[slot];
             let next: usize = i + COUNTING_BATCH_PREFETCH;
             if next < len {
-                let np: (u64, u64) = hash_pair(items[next]);
-                ring[slot] = np;
-                let idx: usize = (((np.0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                let (nh1, nh2): (u64, u64) = hash_pair(unsafe { items.get_unchecked(next) });
+                let nidx: usize = (((nh1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                ring[slot] = (nidx, nh2);
                 let Self { nibbles, .. } = self;
                 unsafe {
-                    Self::prefetch_write(nibbles.as_ptr().add(idx << 3));
+                    Self::prefetch_write(nibbles.as_ptr().add(nidx << 3));
                 }
             }
-            self.insert_hashed(h1, h2);
+            self.insert_half_at(idx, h2);
             i += 1;
+        }
+    }
+
+    /// Tests membership for a batch of elements into a reusable `out` buffer with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Slice of element byte slices to query.
+    /// - `&mut Vec<bool>` - Reusable output buffer cleared and populated in input order.
+    pub fn contains_batch_into(&self, items: &[&[u8]], out: &mut Vec<bool>) {
+        out.clear();
+        let len: usize = items.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
+        let blocks: usize = {
+            let Self { block_count, .. } = self;
+            *block_count
+        };
+        if len < COUNTING_BATCH_PREFETCH || blocks == 0 || self.hash_count() > 8 {
+            let mut i: usize = 0;
+            while i < len {
+                unsafe {
+                    dst.add(i).write(self.contains(items.get_unchecked(i)));
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let half_count: usize = blocks << 1;
+        let Self { nibbles, .. } = self;
+        let base_ptr: *const u32 = nibbles.as_ptr();
+        let mut ring: [(usize, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < COUNTING_BATCH_PREFETCH {
+            let (h1, h2): (u64, u64) = hash_pair(unsafe { items.get_unchecked(init) });
+            let idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            ring[init] = (idx, h2);
+            unsafe {
+                Self::prefetch_read(base_ptr.add(idx << 3));
+            }
+            init += 1;
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            let next: usize = i + COUNTING_BATCH_PREFETCH;
+            if next < len {
+                let (nh1, nh2): (u64, u64) = hash_pair(unsafe { items.get_unchecked(next) });
+                let nidx: usize = (((nh1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                ring[slot] = (nidx, nh2);
+                unsafe {
+                    Self::prefetch_read(base_ptr.add(nidx << 3));
+                }
+            }
+            let hit: bool = self.contains_half_at(idx, h2);
+            unsafe {
+                dst.add(i).write(hit);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
         }
     }
 
@@ -1126,48 +1249,8 @@ impl CountingBloomFilter {
     ///
     /// - `Vec<bool>` - Per-item membership indicators.
     pub fn contains_batch(&self, items: &[&[u8]]) -> Vec<bool> {
-        let len: usize = items.len();
-        let mut out: Vec<bool> = Vec::with_capacity(len);
-        let blocks: usize = {
-            let Self { block_count, .. } = self;
-            *block_count
-        };
-        if len < COUNTING_BATCH_PREFETCH || blocks == 0 || self.hash_count() > 8 {
-            for &item in items {
-                out.push(self.contains(item));
-            }
-            return out;
-        }
-        let half_count: usize = blocks << 1;
-        let Self { nibbles, .. } = self;
-        let base_ptr: *const u32 = nibbles.as_ptr();
-        let mut ring: [(u64, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
-        let mut init: usize = 0;
-        while init < COUNTING_BATCH_PREFETCH {
-            let pair: (u64, u64) = hash_pair(items[init]);
-            ring[init] = pair;
-            let idx: usize = (((pair.0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-            unsafe {
-                Self::prefetch_read(base_ptr.add(idx << 3));
-            }
-            init += 1;
-        }
-        let mut i: usize = 0;
-        while i < len {
-            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
-            let (h1, h2): (u64, u64) = ring[slot];
-            let next: usize = i + COUNTING_BATCH_PREFETCH;
-            if next < len {
-                let np: (u64, u64) = hash_pair(items[next]);
-                ring[slot] = np;
-                let idx: usize = (((np.0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-                unsafe {
-                    Self::prefetch_read(base_ptr.add(idx << 3));
-                }
-            }
-            out.push(self.contains_hashed(h1, h2));
-            i += 1;
-        }
+        let mut out: Vec<bool> = Vec::with_capacity(items.len());
+        self.contains_batch_into(items, &mut out);
         out
     }
 

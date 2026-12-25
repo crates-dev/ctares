@@ -9,6 +9,7 @@ pub(crate) const INLINE_HMAC_KEY_CAP: usize = 64;
 pub(crate) const JSON_TS_TAIL_BUF_LEN: usize = 96;
 pub(crate) const STACK_JSON_BUF_LEN: usize = 256;
 pub(crate) const STACK_PAYLOAD_B64_MAX: usize = 340;
+pub(crate) const EXTRA_STACK_SLOTS: usize = 16;
 pub(crate) const AUD_CLAIM_PATTERN: &[u8] = b"\"aud\"";
 pub(crate) const CLAIM_EXP: &str = "exp";
 pub(crate) const CLAIM_NBF: &str = "nbf";
@@ -23,7 +24,13 @@ pub(crate) const JSON_ISS_PREFIX: &[u8] = b"\",\"iss\":\"";
 pub(crate) const JSON_EXP_PREFIX: &[u8] = b"\",\"exp\":";
 pub(crate) const JSON_IAT_PREFIX: &[u8] = b",\"iat\":";
 pub(crate) const JSON_NBF_PREFIX: &[u8] = b",\"nbf\":";
+pub(crate) const JSON_OPEN_BRACE: u8 = b'{';
 pub(crate) const JSON_CLOSE_BRACE: u8 = b'}';
+pub(crate) const JSON_COMMA: u8 = b',';
+pub(crate) const JSON_COLON: u8 = b':';
+pub(crate) const JSON_TRUE_BYTES: &[u8] = b"true";
+pub(crate) const JSON_FALSE_BYTES: &[u8] = b"false";
+pub(crate) const JSON_NULL_BYTES: &[u8] = b"null";
 pub(crate) const JSON_QUOTE: u8 = b'"';
 pub(crate) const JSON_BACKSLASH: u8 = b'\\';
 pub(crate) const JSON_CONTROL_LIMIT: u8 = 0x20;
@@ -56,35 +63,65 @@ pub(crate) const B64URL_DECODE_TABLE: [u8; 256] = {
     table
 };
 
-/// NEON lookup table for ASCII bytes `45..=108` (`val | 0x80` for valid chars, `0x00` for invalid).
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const B64URL_NEON_LO: [u8; 64] = {
-    let mut table: [u8; 64] = [0x00; 64];
-    let mut idx: usize = 0;
-    while idx < 64 {
-        let val: u8 = B64URL_DECODE_TABLE[45 + idx];
-        if val != B64URL_INVALID {
-            table[idx] = val | 0x80;
-        }
-        idx += 1;
-    }
-    table
-};
+/// Single-register SIMD Base64URL high-nibble validity class bitmask (`0..=15`).
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(
+        target_arch = "x86_64",
+        any(
+            target_feature = "ssse3",
+            target_feature = "avx2",
+            not(debug_assertions)
+        )
+    )
+))]
+pub(crate) const B64URL_SIMD_HI_VALID: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x18, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 
-/// NEON lookup table for ASCII bytes `109..=124` (`val | 0x80` for valid chars, `0x00` for invalid).
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const B64URL_NEON_HI: [u8; 16] = {
-    let mut table: [u8; 16] = [0x00; 16];
-    let mut idx: usize = 0;
-    while idx < 16 {
-        let val: u8 = B64URL_DECODE_TABLE[109 + idx];
-        if val != B64URL_INVALID {
-            table[idx] = val | 0x80;
-        }
-        idx += 1;
-    }
-    table
-};
+/// Single-register SIMD Base64URL low-nibble validity class bitmask (`0..=15`).
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(
+        target_arch = "x86_64",
+        any(
+            target_feature = "ssse3",
+            target_feature = "avx2",
+            not(debug_assertions)
+        )
+    )
+))]
+pub(crate) const B64URL_SIMD_LO_VALID: [u8; 16] = [
+    0x0A, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0C, 0x04, 0x04, 0x05, 0x04, 0x14,
+];
+
+/// Single-register SIMD Base64URL ASCII-to-6bit additive offset indexed by high nibble (`_` adjusted by `+33`).
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(
+        target_arch = "x86_64",
+        any(
+            target_feature = "ssse3",
+            target_feature = "avx2",
+            not(debug_assertions)
+        )
+    )
+))]
+pub(crate) const B64URL_SIMD_SHIFT: [u8; 16] =
+    [0, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// SSSE3/AVX2 byte-pack shuffle condensing four 24-bit Base64URL groups per 128-bit lane into 12 contiguous bytes.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(
+        target_feature = "ssse3",
+        target_feature = "avx2",
+        not(debug_assertions)
+    )
+))]
+pub(crate) const B64URL_SSSE3_PACK_SHUF: [u8; 16] = [
+    2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80,
+];
 
 /// SHA-256 block length in bytes (`64`).
 pub(crate) const SHA256_BLOCK_LEN: usize = 64;
@@ -116,6 +153,7 @@ pub(crate) const SHA256_INIT_STATE: [u32; 8] = [
     target_endian = "little",
     any(target_feature = "sha2", target_os = "macos")
 )))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
 pub(crate) const SHA256_OUTER_PAD_TAIL: [u8; 32] = [
     0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0x03, 0x00,

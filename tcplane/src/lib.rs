@@ -32,7 +32,7 @@ use std::{
     fmt::{self, Display},
     future::Future,
     io::{self, ErrorKind, IoSlice},
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, MaybeUninit},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},

@@ -38,7 +38,7 @@ impl Worker {
         Some(Worker { id })
     }
 
-    /// Spawns a worker backed by the internal contiguous spinlock batch queue.
+    /// Spawns a worker backed by per-worker lock-free Chase-Lev deques and Vyukov inbox rings.
     ///
     /// # Arguments
     ///
@@ -51,11 +51,15 @@ impl Worker {
     pub(crate) fn spawn_pooled(id: usize, queue: Arc<SharedQueue>) -> Worker {
         spawn(move || {
             let _: Result<(), Box<dyn Any + Send>> = RecoverableSpawn::recoverable_spawn(|| {});
+            let _guard: ActiveWorkerGuard = ActiveWorkerGuard::enter(Arc::as_ptr(&queue), id);
             let me: Thread = thread::current();
-            let mut local_batch: Vec<InlineTask> = Vec::with_capacity(INITIAL_QUEUE_CAP);
-            while queue.drain_batch_with_thread(id, &mut local_batch, &me) {
+            let mut rng: u64 = (id as u64).wrapping_add(1).wrapping_mul(STEAL_RNG_SEED);
+            let mut local_batch: Vec<InlineTask> = Vec::with_capacity(INITIAL_INBOX_CAP);
+            let mut child_batch: Vec<InlineTask> = Vec::with_capacity(DEQUE_POP_BATCH);
+            while queue.drain_next_for_worker(id, &mut local_batch, &mut rng, &me) {
                 for task in local_batch.drain(..) {
                     task.run();
+                    queue.run_local_deque(id, &mut child_batch);
                 }
             }
         });

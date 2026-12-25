@@ -186,10 +186,35 @@ impl ArcRwLockStream {
         Ok(())
     }
 
+    /// Drives an already-constructed slice of non-empty `IoSlice` buffers over the TCP stream.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [IoSlice<'_>]` - Non-empty vectored slices to transmit completely.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - `Ok(())` on full write, or `ResponseError::WriteError`.
+    async fn send_io_slices(&self, slices: &mut [IoSlice<'_>]) -> Result<(), ResponseError> {
+        let mut idx: usize = 0;
+        if let Ok(guard) = self.0.try_write()
+            && let Ok(written) = guard.try_write_vectored(slices)
+        {
+            Self::advance_io_slices(slices, &mut idx, written);
+            if idx >= slices.len() {
+                return Ok(());
+            }
+        }
+        let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
+        Self::write_vectored_all(&mut *stream, slices, idx)
+            .await
+            .map_err(Self::map_write_error)
+    }
+
     /// Attempts to send multiple disjoint byte slices using vectored I/O (`writev`).
     ///
-    /// Performs a zero-copy non-blocking `try_write_vectored` fast path before falling back
-    /// to an async partial-write-safe `write_vectored` loop.
+    /// Uses a zero-allocation stack `IoSlice` buffer for `<= 16` slices and performs a zero-copy
+    /// non-blocking `try_write_vectored` fast path before falling back to async `write_vectored`.
     ///
     /// # Arguments
     ///
@@ -199,6 +224,24 @@ impl ArcRwLockStream {
     ///
     /// - `Result<(), ResponseError>` - `Ok(())` on full write, or `ResponseError::WriteError`.
     pub async fn try_send_vectored(&self, bufs: &[&[u8]]) -> Result<(), ResponseError> {
+        if bufs.len() <= VECTORED_STACK_CAP {
+            let mut stack: [MaybeUninit<IoSlice<'_>>; VECTORED_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; VECTORED_STACK_CAP];
+            let mut count: usize = 0;
+            for &buf in bufs {
+                if !buf.is_empty() {
+                    stack[count].write(IoSlice::new(buf));
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            let slices: &mut [IoSlice<'_>] = unsafe {
+                slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<IoSlice<'_>>(), count)
+            };
+            return self.send_io_slices(slices).await;
+        }
         let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(bufs.len());
         for &buf in bufs {
             if !buf.is_empty() {
@@ -208,19 +251,7 @@ impl ArcRwLockStream {
         if slices.is_empty() {
             return Ok(());
         }
-        let mut idx: usize = 0;
-        if let Ok(guard) = self.0.try_write()
-            && let Ok(written) = guard.try_write_vectored(&slices)
-        {
-            Self::advance_io_slices(&mut slices, &mut idx, written);
-            if idx >= slices.len() {
-                return Ok(());
-            }
-        }
-        let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
-        Self::write_vectored_all(&mut *stream, &mut slices, idx)
-            .await
-            .map_err(Self::map_write_error)
+        self.send_io_slices(&mut slices).await
     }
 
     /// Attempts to send data through the stream.

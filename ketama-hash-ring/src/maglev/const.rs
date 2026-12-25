@@ -5,3 +5,9 @@ pub const DEFAULT_MAGLEV_TABLE_SIZE: usize = 65_537;
 pub(crate) const MAX_MAGLEV_TABLE_SIZE: usize = i32::MAX as usize;
 pub(crate) const MAGLEV_SEED_OFFSET: u64 = 0x517c_c1b7_2722_0a95;
 pub(crate) const MAGLEV_SEED_SKIP: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Lookahead distance for prefetching Maglev lookup slots during batch routing.
+pub(crate) const MAGLEV_BATCH_PREFETCH: usize = 4;
+
+/// Stack chunk size used for Maglev batch slot computation and prefetching.
+pub(crate) const MAGLEV_BATCH_CHUNK: usize = 64;

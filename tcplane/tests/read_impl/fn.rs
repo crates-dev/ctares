@@ -51,3 +51,28 @@ fn test_read_after_wouldblock_returns_short_first_chunk() {
         }
     });
 }
+
+#[test]
+fn test_try_send_vectored_stack_and_heap_paths() {
+    let runtime: Runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+        let stream: ArcRwLockStream = ArcRwLockStream::from_stream(client);
+        let empty_many: [&[u8]; 18] = [b""; 18];
+        stream.try_send_vectored(&empty_many).await.unwrap();
+        let stack_slices: [&[u8]; 4] = [b"ab", b"", b"cd", b"ef"];
+        stream.try_send_vectored(&stack_slices).await.unwrap();
+        let heap_slices: [&[u8]; 18] = [
+            b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"a", b"b", b"c", b"d",
+            b"e", b"f", b"", b"g",
+        ];
+        stream.try_send_vectored(&heap_slices).await.unwrap();
+        stream.try_shutdown().await.unwrap();
+        let mut received: Vec<u8> = Vec::new();
+        let _: usize = server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"abcdef0123456789abcdefg");
+    });
+}

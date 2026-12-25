@@ -22,6 +22,12 @@ pub struct GlobPattern {
     pub(crate) path_aware: bool,
     /// Whether ASCII letter matching is case-insensitive.
     pub(crate) case_insensitive: bool,
+    /// Minimum byte length required by at least one compiled branch.
+    pub(crate) min_len: usize,
+    /// 128-bit ASCII bitset (low 64 codes) of leading candidate bytes compatible with at least one branch.
+    pub(crate) first_ascii_lo: u64,
+    /// 128-bit ASCII bitset (high 64 codes) of leading candidate bytes compatible with at least one branch.
+    pub(crate) first_ascii_hi: u64,
     /// 128-bit ASCII bitset (low 64 codes) of trailing candidate bytes compatible with at least one branch.
     pub(crate) last_ascii_lo: u64,
     /// 128-bit ASCII bitset (high 64 codes) of trailing candidate bytes compatible with at least one branch.

@@ -1022,21 +1022,26 @@ impl JwtTlsScratch {
 
     /// Verifies an HS256 token signature and returns its Base64URL payload slice when eligible.
     ///
+    /// When `forbid_nbf` is `true`, rejects configurations requiring or validating `nbf` in the same
+    /// single pass over `validation.required_spec_claims`.
+    ///
     /// # Arguments
     ///
     /// - `&'a [u8]` - Raw JWT token bytes.
     /// - `&DecodingKey` - Decoding key.
     /// - `&Validation` - Validation rules.
+    /// - `bool` - Whether `nbf` validation/requirement disqualifies the fast path.
     ///
     /// # Returns
     ///
     /// - `Result<Option<&'a [u8]>, JwtValidationError>` - Verified payload Base64URL slice, `None` for fallback, or error.
     #[inline]
-    pub(crate) fn verify_hs256_token<'a>(
+    pub(crate) fn verify_hs256_token_ex<'a>(
         &mut self,
         token: &'a [u8],
         key: &DecodingKey,
         validation: &Validation,
+        forbid_nbf: bool,
     ) -> Result<Option<&'a [u8]>, JwtValidationError> {
         let DecodingKeyKind::SecretOrDer(secret) = key.kind() else {
             return Ok(None);
@@ -1045,7 +1050,7 @@ impl JwtTlsScratch {
             return Ok(None);
         }
         let key_bytes: &[u8] = secret.as_slice();
-        if !Self::validation_supports_hs256_fast(validation) {
+        if !Self::validation_supports_hs256_fast_ex(validation, forbid_nbf) {
             return Ok(None);
         }
         let Some((dot1, dot2, sig_b64)) = Self::split_hs256_parts(token) else {
@@ -1056,6 +1061,27 @@ impl JwtTlsScratch {
             return Ok(None);
         }
         Ok(Some(payload_b64))
+    }
+
+    /// Verifies an HS256 token signature and returns its Base64URL payload slice when eligible.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a [u8]` - Raw JWT token bytes.
+    /// - `&DecodingKey` - Decoding key.
+    /// - `&Validation` - Validation rules.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<&'a [u8]>, JwtValidationError>` - Verified payload Base64URL slice, `None` for fallback, or error.
+    #[inline(always)]
+    pub(crate) fn verify_hs256_token<'a>(
+        &mut self,
+        token: &'a [u8],
+        key: &DecodingKey,
+        validation: &Validation,
+    ) -> Result<Option<&'a [u8]>, JwtValidationError> {
+        self.verify_hs256_token_ex(token, key, validation, false)
     }
 
     /// Verifies an HS256 token with the standard header and decodes its payload into `payload_buf`.
@@ -1102,13 +1128,14 @@ impl JwtTlsScratch {
     /// # Arguments
     ///
     /// - `&Validation` - Validation configuration.
+    /// - `bool` - Whether `nbf` in `required_spec_claims` disqualifies the fast path.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when HS256 fast path applies.
     #[cold]
     #[inline(never)]
-    fn validation_supports_hs256_slow(validation: &Validation) -> bool {
+    fn validation_supports_hs256_slow(validation: &Validation, forbid_nbf: bool) -> bool {
         if validation.algorithms.len() > 1 {
             let mut has_hs256: bool = false;
             for alg in &validation.algorithms {
@@ -1125,11 +1152,16 @@ impl JwtTlsScratch {
         }
         for req in &validation.required_spec_claims {
             let req_str: &str = req.as_str();
+            if req_str == CLAIM_NBF {
+                if forbid_nbf {
+                    return false;
+                }
+                continue;
+            }
             if req_str != CLAIM_EXP
                 && req_str != CLAIM_SUB
                 && req_str != CLAIM_ISS
                 && req_str != CLAIM_IAT
-                && req_str != CLAIM_NBF
             {
                 return false;
             }
@@ -1137,20 +1169,25 @@ impl JwtTlsScratch {
         true
     }
 
-    /// Checks whether `validation` can be evaluated cleanly on the HS256 fast path.
+    /// Checks whether `validation` can be evaluated cleanly on the HS256 fast path in a single pass.
     ///
     /// # Arguments
     ///
     /// - `&Validation` - Validation configuration.
+    /// - `bool` - Whether `nbf` validation or requirement disqualifies the fast path.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when HS256 fast path applies.
     #[inline(always)]
-    pub(crate) fn validation_supports_hs256_fast(validation: &Validation) -> bool {
+    pub(crate) fn validation_supports_hs256_fast_ex(
+        validation: &Validation,
+        forbid_nbf: bool,
+    ) -> bool {
         if validation.algorithms.is_empty()
             || validation.aud.is_some()
             || validation.reject_tokens_expiring_in_less_than != 0
+            || (forbid_nbf && validation.validate_nbf)
         {
             return false;
         }
@@ -1167,12 +1204,12 @@ impl JwtTlsScratch {
                             || req_str == CLAIM_SUB
                             || req_str == CLAIM_ISS
                             || req_str == CLAIM_IAT
-                            || req_str == CLAIM_NBF
+                            || (!forbid_nbf && req_str == CLAIM_NBF)
                     }
                 };
             }
         }
-        Self::validation_supports_hs256_slow(validation)
+        Self::validation_supports_hs256_slow(validation, forbid_nbf)
     }
 
     /// Checks whether `validation` requires `nbf` or enables `nbf` checking.
@@ -2312,6 +2349,60 @@ impl JwtService {
         self.generate_token_with_extra_claims_str(subject.as_ref(), extra)
     }
 
+    /// Validates decoded extra claims JSON bytes via the single-pass flat scanner or `serde_json` fallback.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Decoded JSON payload bytes.
+    /// - `&Validation` - Active validation settings.
+    /// - `u64` - Current Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<ExtraJwtClaims, JwtValidationError>>` - Fast-path outcome or `None` to fall back.
+    #[inline]
+    fn parse_extra_claims_from_payload(
+        payload_slice: &[u8],
+        validation: &Validation,
+        now: u64,
+    ) -> Option<Result<ExtraJwtClaims, JwtValidationError>> {
+        if let Some((sub, iss, exp, iat, saw_aud, extra)) = parse_extra_claims_fast(payload_slice) {
+            if validation.validate_aud && saw_aud {
+                return None;
+            }
+            return match JwtTlsScratch::validate_standard_claims(
+                validation, now, exp, None, sub, iss,
+            ) {
+                Ok(()) => Some(Ok(ExtraJwtClaims {
+                    sub: clone_short_str(sub),
+                    iss: clone_short_str(iss),
+                    exp,
+                    iat,
+                    extra,
+                })),
+                Err(err) => Some(Err(err)),
+            };
+        }
+        if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
+            return None;
+        }
+        let parsed: ExtraJwtClaims = match serde_json::from_slice(payload_slice) {
+            Ok(claims) => claims,
+            Err(_) => return None,
+        };
+        match JwtTlsScratch::validate_standard_claims(
+            validation,
+            now,
+            parsed.get_exp(),
+            None,
+            parsed.get_sub().as_str(),
+            parsed.get_iss().as_str(),
+        ) {
+            Ok(()) => Some(Ok(parsed)),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
     /// Non-generic core for validating a JWT token slice and returning its extra claims.
     ///
     /// # Arguments
@@ -2327,47 +2418,47 @@ impl JwtService {
     ) -> Result<ExtraJwtClaims, JwtValidationError> {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
-        if !JwtTlsScratch::validation_needs_nbf(validation) {
-            let fast_result: Option<Result<ExtraJwtClaims, JwtValidationError>> = JWT_TLS_SCRATCH
-                .with(|cell: &UnsafeCell<JwtTlsScratch>| {
-                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                    let verified: bool = match scratch.verify_and_decode_payload(
-                        token_str.as_bytes(),
-                        key,
-                        validation,
-                    ) {
-                        Ok(flag) => flag,
-                        Err(err) => return Some(Err(err)),
+        let fast_result: Option<Result<ExtraJwtClaims, JwtValidationError>> =
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let payload_b64: &[u8] = match scratch.verify_hs256_token_ex(
+                    token_str.as_bytes(),
+                    key,
+                    validation,
+                    true,
+                ) {
+                    Ok(Some(b64)) => b64,
+                    Ok(None) => return None,
+                    Err(err) => return Some(Err(err)),
+                };
+                let now: u64 = scratch.cached_unix_sec();
+                if payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
+                    let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                        [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+                    let decoded_len: usize = unsafe {
+                        b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>())?
                     };
-                    if !verified {
-                        return None;
-                    }
-                    let now: u64 = scratch.cached_unix_sec();
-                    let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
-                    if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice)
-                    {
-                        return None;
-                    }
-                    let parsed: ExtraJwtClaims = match serde_json::from_slice(payload_slice) {
-                        Ok(claims) => claims,
-                        Err(_) => return None,
+                    let payload_slice: &[u8] = unsafe {
+                        slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len)
                     };
-                    scratch.trim_payload_buf();
-                    match JwtTlsScratch::validate_standard_claims(
+                    return Self::parse_extra_claims_from_payload(payload_slice, validation, now);
+                }
+                let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
+                payload_buf.clear();
+                if !JwtTlsScratch::b64url_decode_into(payload_b64, payload_buf) {
+                    return None;
+                }
+                let outcome: Option<Result<ExtraJwtClaims, JwtValidationError>> =
+                    Self::parse_extra_claims_from_payload(
+                        scratch.get_payload_buf().as_slice(),
                         validation,
                         now,
-                        parsed.get_exp(),
-                        None,
-                        parsed.get_sub().as_str(),
-                        parsed.get_iss().as_str(),
-                    ) {
-                        Ok(()) => Some(Ok(parsed)),
-                        Err(err) => Some(Err(err)),
-                    }
-                });
-            if let Some(outcome) = fast_result {
-                return outcome;
-            }
+                    );
+                scratch.trim_payload_buf();
+                outcome
+            });
+        if let Some(outcome) = fast_result {
+            return outcome;
         }
         let token_data: TokenData<ExtraJwtClaims> =
             decode::<ExtraJwtClaims>(token_str, key, validation)?;
@@ -2394,6 +2485,70 @@ impl JwtService {
         self.validate_token_with_extra_claims_str(token.as_ref())
     }
 
+    /// Validates decoded extra claims bytes and extracts `target_key` without intermediate allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Decoded JSON payload bytes.
+    /// - `&str` - Target extra claim key.
+    /// - `&Validation` - Active token validation settings.
+    /// - `u64` - Current Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<Option<Value>, JwtValidationError>>` - Fast-path outcome or `None` to fall back.
+    #[inline]
+    fn extract_extra_claim_from_payload(
+        payload_slice: &[u8],
+        target_key: &str,
+        validation: &Validation,
+        now: u64,
+    ) -> Option<Result<Option<Value>, JwtValidationError>> {
+        if let Some((sub, iss, exp, saw_aud, found)) =
+            extract_extra_claim_fast(payload_slice, target_key)
+        {
+            if validation.validate_aud && saw_aud {
+                return None;
+            }
+            return match JwtTlsScratch::validate_standard_claims(
+                validation, now, exp, None, sub, iss,
+            ) {
+                Ok(()) => Some(Ok(found)),
+                Err(err) => Some(Err(err)),
+            };
+        }
+        let mut de: serde_json::Deserializer<SliceRead<'_>> =
+            serde_json::Deserializer::from_slice(payload_slice);
+        let captured: SingleFieldCapture<'_> =
+            match (SingleFieldSeed { target_key }).deserialize(&mut de) {
+                Ok(val) => val,
+                Err(_) => return None,
+            };
+        if de.end().is_err() {
+            return None;
+        }
+        if validation.validate_aud && captured.saw_aud {
+            return None;
+        }
+        if !captured.has_exp || !captured.has_iat {
+            return None;
+        }
+        let (Some(sub), Some(iss)) = (captured.sub, captured.iss) else {
+            return None;
+        };
+        match JwtTlsScratch::validate_standard_claims(
+            validation,
+            now,
+            captured.exp,
+            None,
+            sub.as_ref(),
+            iss.as_ref(),
+        ) {
+            Ok(()) => Some(Ok(captured.target_value)),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
     /// Non-generic core for extracting a specific field value from a JWT token's extra claims.
     ///
     /// # Arguments
@@ -2411,80 +2566,53 @@ impl JwtService {
     ) -> Result<Option<Value>, JwtValidationError> {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
-        if !JwtTlsScratch::validation_needs_nbf(validation) {
-            let fast_result: Option<Result<Option<Value>, JwtValidationError>> = JWT_TLS_SCRATCH
-                .with(|cell: &UnsafeCell<JwtTlsScratch>| {
-                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                    let verified: bool = match scratch.verify_and_decode_payload(
-                        token_str.as_bytes(),
-                        key,
+        let fast_result: Option<Result<Option<Value>, JwtValidationError>> =
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let payload_b64: &[u8] = match scratch.verify_hs256_token_ex(
+                    token_str.as_bytes(),
+                    key,
+                    validation,
+                    true,
+                ) {
+                    Ok(Some(b64)) => b64,
+                    Ok(None) => return None,
+                    Err(err) => return Some(Err(err)),
+                };
+                let now: u64 = scratch.cached_unix_sec();
+                if payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
+                    let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                        [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+                    let decoded_len: usize = unsafe {
+                        b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>())?
+                    };
+                    let payload_slice: &[u8] = unsafe {
+                        slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len)
+                    };
+                    return Self::extract_extra_claim_from_payload(
+                        payload_slice,
+                        target_key,
                         validation,
-                    ) {
-                        Ok(flag) => flag,
-                        Err(err) => return Some(Err(err)),
-                    };
-                    if !verified {
-                        return None;
-                    }
-                    let now: u64 = scratch.cached_unix_sec();
-                    let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
-                    if let Some((sub, iss, exp, saw_aud, found)) =
-                        extract_extra_claim_fast(payload_slice, target_key)
-                    {
-                        if validation.validate_aud && saw_aud {
-                            return None;
-                        }
-                        let check_res: Result<(), JwtValidationError> =
-                            JwtTlsScratch::validate_standard_claims(
-                                validation, now, exp, None, sub, iss,
-                            );
-                        let outcome: Option<Result<Option<Value>, JwtValidationError>> =
-                            match check_res {
-                                Ok(()) => Some(Ok(found)),
-                                Err(err) => Some(Err(err)),
-                            };
-                        scratch.trim_payload_buf();
-                        return outcome;
-                    }
-                    let mut de: serde_json::Deserializer<SliceRead<'_>> =
-                        serde_json::Deserializer::from_slice(payload_slice);
-                    let captured: SingleFieldCapture<'_> =
-                        match (SingleFieldSeed { target_key }).deserialize(&mut de) {
-                            Ok(val) => val,
-                            Err(_) => return None,
-                        };
-                    if de.end().is_err() {
-                        return None;
-                    }
-                    if validation.validate_aud && captured.saw_aud {
-                        return None;
-                    }
-                    if !captured.has_exp || !captured.has_iat {
-                        return None;
-                    }
-                    let (Some(sub), Some(iss)) = (captured.sub, captured.iss) else {
-                        return None;
-                    };
-                    let check_res: Result<(), JwtValidationError> =
-                        JwtTlsScratch::validate_standard_claims(
-                            validation,
-                            now,
-                            captured.exp,
-                            None,
-                            sub.as_ref(),
-                            iss.as_ref(),
-                        );
-                    let outcome: Option<Result<Option<Value>, JwtValidationError>> = match check_res
-                    {
-                        Ok(()) => Some(Ok(captured.target_value)),
-                        Err(err) => Some(Err(err)),
-                    };
-                    scratch.trim_payload_buf();
-                    outcome
-                });
-            if let Some(outcome) = fast_result {
-                return outcome;
-            }
+                        now,
+                    );
+                }
+                let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
+                payload_buf.clear();
+                if !JwtTlsScratch::b64url_decode_into(payload_b64, payload_buf) {
+                    return None;
+                }
+                let outcome: Option<Result<Option<Value>, JwtValidationError>> =
+                    Self::extract_extra_claim_from_payload(
+                        scratch.get_payload_buf().as_slice(),
+                        target_key,
+                        validation,
+                        now,
+                    );
+                scratch.trim_payload_buf();
+                outcome
+            });
+        if let Some(outcome) = fast_result {
+            return outcome;
         }
         let mut claims: ExtraJwtClaims = self.validate_token_with_extra_claims_str(token_str)?;
         Ok(claims.remove(target_key))
