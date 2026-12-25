@@ -792,3 +792,287 @@ fn test_cidr_lpm_map_exhaustive_oracle_and_equality() {
     let _: Option<u32> = ib_b.insert(IpCidr::parse("10.0.0.0/15").unwrap(), 1);
     assert_ne!(ib_a, ib_b);
 }
+
+#[test]
+fn cidr_map_and_set_prefetched_batch_lookup_parity() {
+    let mut map: IpCidrMap<u32> = IpCidrMap::new();
+    let mut builder: IpCidrSetBuilder = IpCidrSet::builder();
+    let mut v4_cidrs: Vec<Ipv4Cidr> = Vec::new();
+    let mut v6_cidrs: Vec<Ipv6Cidr> = Vec::new();
+    for i in 0..64u32 {
+        let net: u32 = ((10 + (i % 12)) << 24) | ((i * 3) << 16) | ((i * 5) << 8);
+        let prefix: u8 = if i % 4 == 0 {
+            16
+        } else if i % 4 == 1 {
+            24
+        } else if i % 4 == 2 {
+            28
+        } else {
+            32
+        };
+        let c4: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::from(net), prefix).unwrap();
+        v4_cidrs.push(c4);
+        let _: Option<u32> = map.insert(IpCidr::V4(c4), i + 1);
+        builder.insert_v4(c4);
+    }
+    let slice_v4_a: Ipv4Cidr = Ipv4Cidr::parse("172.16.1.0/24").unwrap();
+    let slice_v4_b: Ipv4Cidr = Ipv4Cidr::parse("172.16.3.0/24").unwrap();
+    let host_v4_deep: Ipv4Cidr = Ipv4Cidr::parse("192.168.77.88/32").unwrap();
+    let _: Option<u32> = map.insert(IpCidr::V4(host_v4_deep), 777);
+    builder.insert_v4(slice_v4_a);
+    builder.insert_v4(slice_v4_b);
+    builder.insert_v4(host_v4_deep);
+    for i in 0..64u32 {
+        let hi_base: u128 = (0x2001_0db8u128 << 96) | (u128::from(i) << 64);
+        let hi: u128 = hi_base | (u128::from(i * 7) << 48);
+        let prefix: u8 = if i % 3 == 0 {
+            48
+        } else if i % 3 == 1 {
+            64
+        } else {
+            128
+        };
+        let c6: Ipv6Cidr = Ipv6Cidr::new(Ipv6Addr::from(hi), prefix).unwrap();
+        v6_cidrs.push(c6);
+        let _: Option<u32> = map.insert(IpCidr::V6(c6), 1000 + i);
+        builder.insert_v6(c6);
+    }
+    let _slice_v6_a: Ipv6Cidr = Ipv6Cidr::parse("2001:db8:0:1::100/120").unwrap();
+    let _slice_v6_b: Ipv6Cidr = Ipv6Cidr::parse("2001:db8:0:1::300/120").unwrap();
+    let host_v6_deep: Ipv6Cidr = Ipv6Cidr::parse("2001:db8:1:2:3:4:5:6/128").unwrap();
+    let mid_v6_deep: Ipv6Cidr = Ipv6Cidr::parse("2001:db8:1:2:3:4::/96").unwrap();
+    let _: Option<u32> = map.insert(IpCidr::V6(host_v6_deep), 8888);
+    let _: Option<u32> = map.insert(IpCidr::V6(mid_v6_deep), 8887);
+    let mut fast_builder: IpCidrSetBuilder = IpCidrSet::builder();
+    for &c4 in &v4_cidrs {
+        fast_builder.insert_v4(c4);
+    }
+    fast_builder.insert_v4(slice_v4_a);
+    fast_builder.insert_v4(slice_v4_b);
+    fast_builder.insert_v6(Ipv6Cidr::parse("2001:db8:0:0::/64").unwrap());
+    fast_builder.insert_v6(Ipv6Cidr::parse("2001:db8:0:2::/64").unwrap());
+    fast_builder.insert_v6(Ipv6Cidr::parse("2001:db8:0:4::/64").unwrap());
+    fast_builder.insert_v6(Ipv6Cidr::parse("2001:db8:ffff::/48").unwrap());
+    let set_fast: IpCidrSet = fast_builder.build();
+    let mut general_builder: IpCidrSetBuilder = IpCidrSet::builder();
+    for &c4 in &v4_cidrs {
+        general_builder.insert_v4(c4);
+    }
+    general_builder.insert_v4(slice_v4_a);
+    general_builder.insert_v4(slice_v4_b);
+    for &c6 in &v6_cidrs {
+        general_builder.insert_v6(c6);
+    }
+    general_builder.insert_v6(Ipv6Cidr::parse("fd00:1234::/32").unwrap());
+    general_builder.insert_v6(Ipv6Cidr::parse("fe80::/10").unwrap());
+    general_builder.insert_v6(Ipv6Cidr::parse("2a00::/8").unwrap());
+    for i in 0..24u32 {
+        let raw: u128 = (0x2606_4700u128 << 96) | (u128::from(i * 2) << 80);
+        general_builder.insert_v6(Ipv6Cidr::new(Ipv6Addr::from(raw), 48).unwrap());
+    }
+    let set_general: IpCidrSet = general_builder.build();
+    let mut v4_addrs: Vec<Ipv4Addr> = Vec::with_capacity(48);
+    let mut v4_raws: Vec<u32> = Vec::with_capacity(48);
+    let mut v6_addrs: Vec<Ipv6Addr> = Vec::with_capacity(48);
+    let mut v6_raws: Vec<u128> = Vec::with_capacity(48);
+    let mut mixed: Vec<IpAddr> = Vec::with_capacity(96);
+    for i in 0..40u32 {
+        let ip4: Ipv4Addr = if i % 2 == 0 {
+            let idx: usize = (i as usize) % v4_cidrs.len();
+            Ipv4Addr::from(v4_cidrs[idx].get_network_u32())
+        } else {
+            Ipv4Addr::new(198, 51, (i % 250) as u8, (i * 3 % 250) as u8)
+        };
+        v4_addrs.push(ip4);
+        v4_raws.push(u32::from(ip4));
+        mixed.push(IpAddr::V4(ip4));
+        let ip6: Ipv6Addr = if i % 4 == 0 {
+            let idx: usize = (i as usize) % v6_cidrs.len();
+            Ipv6Addr::from(v6_cidrs[idx].get_network_u128())
+        } else if i % 4 == 1 {
+            Ipv6Addr::from((0x2606_4700u128 << 96) | (u128::from((i % 12) * 2) << 80))
+        } else if i % 4 == 2 {
+            Ipv6Addr::from((0x2606_9999u128 << 96) | u128::from(i))
+        } else {
+            Ipv6Addr::from((0x2a00u128 << 112) | u128::from(i))
+        };
+        v6_addrs.push(ip6);
+        v6_raws.push(u128::from(ip6));
+        mixed.push(IpAddr::V6(ip6));
+    }
+    for extra4 in [
+        Ipv4Addr::new(172, 16, 1, 5),
+        Ipv4Addr::new(172, 16, 2, 5),
+        Ipv4Addr::new(192, 168, 77, 88),
+        Ipv4Addr::new(192, 168, 77, 89),
+    ] {
+        v4_addrs.push(extra4);
+        v4_raws.push(u32::from(extra4));
+        mixed.push(IpAddr::V4(extra4));
+    }
+    for extra6 in [
+        Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2001, 0x0db8, 0, 1, 0, 0, 0, 0x0105),
+        Ipv6Addr::new(0x2001, 0x0db8, 0, 2, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2001, 0x0db8, 0xffff, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2001, 0x0db8, 1, 2, 3, 4, 5, 6),
+        Ipv6Addr::new(0x2001, 0x0db8, 1, 2, 3, 4, 0, 9),
+        Ipv6Addr::new(0x2606, 0x4700, 1, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1),
+    ] {
+        v6_addrs.push(extra6);
+        v6_raws.push(u128::from(extra6));
+        mixed.push(IpAddr::V6(extra6));
+    }
+    let empty_map: IpCidrMap<u32> = IpCidrMap::new();
+    let empty_set: IpCidrSet = IpCidrSet::new();
+    assert!(empty_map.lookup_v4_batch(&[]).is_empty());
+    assert!(empty_map.lookup_v6_batch(&[]).is_empty());
+    assert!(empty_map.lookup_batch(&[]).is_empty());
+    assert!(
+        empty_map
+            .lookup_v4_batch(&v4_addrs)
+            .iter()
+            .all(|v: &Option<&u32>| v.is_none())
+    );
+    assert!(
+        empty_map
+            .lookup_v6_batch(&v6_addrs)
+            .iter()
+            .all(|v: &Option<&u32>| v.is_none())
+    );
+    assert!(
+        empty_map
+            .lookup_batch(&mixed)
+            .iter()
+            .all(|v: &Option<&u32>| v.is_none())
+    );
+    assert!(empty_set.contains_v4_batch(&[]).is_empty());
+    assert!(empty_set.contains_v6_batch(&[]).is_empty());
+    assert!(empty_set.contains_batch(&[]).is_empty());
+    assert!(
+        empty_set
+            .contains_v4_batch(&v4_addrs)
+            .iter()
+            .all(|&b: &bool| !b)
+    );
+    assert!(
+        empty_set
+            .contains_v6_batch(&v6_addrs)
+            .iter()
+            .all(|&b: &bool| !b)
+    );
+    assert!(empty_set.contains_batch(&mixed).iter().all(|&b: &bool| !b));
+    let mut map_v4_out: Vec<Option<&u32>> = Vec::new();
+    map.lookup_v4_batch_into(&v4_addrs[..4], &mut map_v4_out);
+    assert_eq!(map_v4_out.len(), 4);
+    for (&ip, &got) in v4_addrs[..4].iter().zip(map_v4_out.iter()) {
+        assert_eq!(got, map.get_v4(ip));
+    }
+    assert_eq!(
+        map.lookup_v4_batch(&v4_addrs),
+        v4_addrs
+            .iter()
+            .map(|&ip: &Ipv4Addr| map.get_v4(ip))
+            .collect::<Vec<Option<&u32>>>()
+    );
+    assert_eq!(
+        map.lookup_v4_u32_batch(&v4_raws),
+        v4_addrs
+            .iter()
+            .map(|&ip: &Ipv4Addr| map.get_v4(ip))
+            .collect::<Vec<Option<&u32>>>()
+    );
+    let mut map_v6_out: Vec<Option<&u32>> = Vec::new();
+    map.lookup_v6_batch_into(&v6_addrs[..4], &mut map_v6_out);
+    assert_eq!(map_v6_out.len(), 4);
+    assert_eq!(
+        map.lookup_v6_batch(&v6_addrs),
+        v6_addrs
+            .iter()
+            .map(|&ip: &Ipv6Addr| map.get_v6(ip))
+            .collect::<Vec<Option<&u32>>>()
+    );
+    assert_eq!(
+        map.lookup_v6_u128_batch(&v6_raws),
+        v6_addrs
+            .iter()
+            .map(|&ip: &Ipv6Addr| map.get_v6(ip))
+            .collect::<Vec<Option<&u32>>>()
+    );
+    assert_eq!(
+        map.lookup_batch(&mixed[..4]),
+        mixed[..4]
+            .iter()
+            .map(|&ip: &IpAddr| map.get(ip))
+            .collect::<Vec<Option<&u32>>>()
+    );
+    assert_eq!(
+        map.lookup_batch(&mixed),
+        mixed
+            .iter()
+            .map(|&ip: &IpAddr| map.get(ip))
+            .collect::<Vec<Option<&u32>>>()
+    );
+    for set in [&set_fast, &set_general] {
+        let mut bool_out: Vec<bool> = Vec::new();
+        set.contains_v4_batch_into(&v4_addrs[..4], &mut bool_out);
+        assert_eq!(
+            bool_out,
+            v4_addrs[..4]
+                .iter()
+                .map(|&ip: &Ipv4Addr| set.contains_v4(ip))
+                .collect::<Vec<bool>>()
+        );
+        assert_eq!(
+            set.contains_v4_batch(&v4_addrs),
+            v4_addrs
+                .iter()
+                .map(|&ip: &Ipv4Addr| set.contains_v4(ip))
+                .collect::<Vec<bool>>()
+        );
+        assert_eq!(
+            set.contains_v4_u32_batch(&v4_raws),
+            v4_raws
+                .iter()
+                .map(|&ip: &u32| set.contains_v4_u32(ip))
+                .collect::<Vec<bool>>()
+        );
+        set.contains_v6_batch_into(&v6_addrs[..4], &mut bool_out);
+        assert_eq!(
+            bool_out,
+            v6_addrs[..4]
+                .iter()
+                .map(|&ip: &Ipv6Addr| set.contains_v6(ip))
+                .collect::<Vec<bool>>()
+        );
+        assert_eq!(
+            set.contains_v6_batch(&v6_addrs),
+            v6_addrs
+                .iter()
+                .map(|&ip: &Ipv6Addr| set.contains_v6(ip))
+                .collect::<Vec<bool>>()
+        );
+        assert_eq!(
+            set.contains_v6_u128_batch(&v6_raws),
+            v6_raws
+                .iter()
+                .map(|&ip: &u128| set.contains_v6_u128(ip))
+                .collect::<Vec<bool>>()
+        );
+        assert_eq!(
+            set.contains_batch(&mixed[..4]),
+            mixed[..4]
+                .iter()
+                .map(|&ip: &IpAddr| set.contains(ip))
+                .collect::<Vec<bool>>()
+        );
+        assert_eq!(
+            set.contains_batch(&mixed),
+            mixed
+                .iter()
+                .map(|&ip: &IpAddr| set.contains(ip))
+                .collect::<Vec<bool>>()
+        );
+    }
+}

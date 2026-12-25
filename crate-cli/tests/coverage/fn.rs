@@ -1170,4 +1170,149 @@ fn test_coverage_parallel_file_aggregation_and_incremental() {
     assert_eq!(report.get_inc_lines().get_covered(), 6);
     assert_eq!(report.get_files()[0].get_path(), "src/par_00.rs");
     assert_eq!(report.get_files()[23].get_path(), "src/par_23.rs");
+    let reader_report: CoverageReport =
+        CoverageRunner::evaluate_llvm_cov_reader(&root, payload.as_bytes(), &changed, &opts)
+            .unwrap();
+    assert_eq!(reader_report, report);
+    let escaped_full: String = root.join("src/\\u0065sc.rs").to_string_lossy().into_owned();
+    let escaped_payload: String = format!(
+        "{{\t\r\n \"type\":\"llvm.coverage.json.export\",\"k_true\":true,\"k_false\":false,\"k_null\":null,\"k_num1\":-1.5e2,\"k_num2\":2.5E+1,\"extra\":[{{\"nested\":true,\"q\":\"a\\\"b\"}}],\"data\":[{{\"totals\":{{\"lines\":1}},\"files\":[{{\"branches\":[[1,1,1,5,1,0,\"skip\"],\"ignored_br\",[1,2]],\"filename\":\"{escaped_full}\",\"segments\":[[1,1,1,1,true,0],\"ignored_seg\",[2,1,0,false,false,false]],\"summary\":{{\"ok\":true}}}}],\"functions\":[{{\"count\":2,\"filenames\":[\"{escaped_full}\"],\"name\":\"f\",\"regions\":[[1,1,1,5,2,0,0,0,\"extra\"],\"ignored_reg\",[1,2]]}},{{\"count\":1,\"filenames\":[\"{escaped_full}\"]}}]}},{{\"files\":[],\"functions\":[]}}]}}"
+    );
+    let esc_rep: CoverageReport = CoverageRunner::evaluate_llvm_cov_bytes(
+        &root,
+        escaped_payload.as_bytes(),
+        &HashMap::new(),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(esc_rep.get_files().len(), 1);
+    assert_eq!(esc_rep.get_full_lines().get_covered(), 1);
+    assert_eq!(esc_rep.get_full_regions().get_covered(), 1);
+    assert_eq!(esc_rep.get_full_functions().get_covered(), 1);
+    let par_dup_full: String = root.join("src/par_dup.rs").to_string_lossy().into_owned();
+    let mut dup_files: Vec<serde_json::Value> = Vec::new();
+    let mut dup_funcs: Vec<serde_json::Value> = Vec::new();
+    for idx in 0..32usize {
+        let extra_line: usize = if idx < 16 { 2 } else { 5 };
+        let cnt: usize = if idx == 0 {
+            1
+        } else if idx == 31 {
+            9
+        } else if idx < 16 {
+            5
+        } else {
+            3
+        };
+        let br_count: usize = if idx < 16 { 1 } else { 3 };
+        let mut brs: Vec<serde_json::Value> = Vec::new();
+        for b in 0..br_count {
+            brs.push(serde_json::json!([1 + b, 1, 1 + b, 4, cnt, 1, 0, 0, 4]));
+        }
+        dup_files.push(serde_json::json!({
+            "filename": par_dup_full,
+            "segments": [
+                [1, 1, cnt, true, true, false],
+                [extra_line, 1, cnt, true, true, false]
+            ],
+            "branches": brs
+        }));
+        let fn_span_base: usize = if idx < 16 { 1 } else { 1 + (idx & 3) };
+        let mut regs: Vec<serde_json::Value> = Vec::new();
+        for r in 0..br_count {
+            regs.push(serde_json::json!([
+                fn_span_base + r,
+                1,
+                fn_span_base + r,
+                5,
+                cnt,
+                0,
+                0,
+                0
+            ]));
+        }
+        dup_funcs.push(serde_json::json!({
+            "count": cnt,
+            "filenames": [par_dup_full],
+            "regions": regs
+        }));
+    }
+    let dup_payload: String = serde_json::json!({
+        "data": [{ "files": dup_files, "functions": dup_funcs }]
+    })
+    .to_string();
+    let dup_rep: CoverageReport = CoverageRunner::evaluate_llvm_cov_bytes(
+        &root,
+        dup_payload.as_bytes(),
+        &HashMap::new(),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(dup_rep.get_files().len(), 1);
+    assert_eq!(dup_rep.get_full_lines().get_covered(), 5);
+    let malformed_cases: [&str; 24] = [
+        "",
+        "[]",
+        "{} trailing",
+        r#"{"unterminated"#,
+        r#"{"data":123}"#,
+        r#"{"data":[123]}"#,
+        r#"{"data":[{"files":123}]}"#,
+        r#"{"data":[{"files":[123]}]}"#,
+        r#"{"data":[{"functions":[123]}]}"#,
+        r#"{"data":[{"files":[{"filename":"unterminated"#,
+        r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,tru]]}]}]}"#,
+        r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,fals]]}]}]}"#,
+        r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,"#,
+        r#"{"data":[{"files":[{"filename":"a.rs","segments":[[99999999999999999999999]]}]}]}"#,
+        r#"{"data":[{"files":[{"filename":"a.rs","segments":[["#,
+        r#"{"data":[{"files":[{"filename":"a.rs","segments":["#,
+        r#"{"data":[{"files":[{"filename":"a.rs","branches":["#,
+        r#"{"data":[{"functions":[{"count":1,"filenames":["a.rs"],"regions":["#,
+        r#"{"data":[{"functions":[{"count":"bad"}]}]}"#,
+        r#"{"data":[{"functions":[{"count":1,"filenames":["a.rs"],"regions":[[1,2,3,4,5,6,7,8]]}]}],"extra":tru}"#,
+        r#"{"data":[],"extra":fals}"#,
+        r#"{"data":[],"extra":nul}"#,
+        r#"{"data":[],"extra":x}"#,
+        r#"{"data":[],"extra":"#,
+    ];
+    for bad in malformed_cases {
+        let err: CoverageError =
+            CoverageRunner::evaluate_llvm_cov_bytes(&root, bad.as_bytes(), &HashMap::new(), &opts)
+                .unwrap_err();
+        assert!(matches!(err, CoverageError::ReportParseFailed(_)));
+    }
+    let eof_num: &str = r#"{"data":[{"functions":[{"count":"#;
+    assert!(matches!(
+        CoverageRunner::evaluate_llvm_cov_bytes(&root, eof_num.as_bytes(), &HashMap::new(), &opts)
+            .unwrap_err(),
+        CoverageError::ReportParseFailed(_)
+    ));
+    let trailing_num_eof: &str = r#"{"data":[],"k":123"#;
+    assert!(matches!(
+        CoverageRunner::evaluate_llvm_cov_bytes(
+            &root,
+            trailing_num_eof.as_bytes(),
+            &HashMap::new(),
+            &opts
+        )
+        .unwrap_err(),
+        CoverageError::ReportParseFailed(_)
+    ));
+    let bad_escape_json: &str = r#"{"data":[{"files":[{"filename":"\q"}]}]}"#;
+    assert!(matches!(
+        CoverageRunner::evaluate_llvm_cov_bytes(
+            &root,
+            bad_escape_json.as_bytes(),
+            &HashMap::new(),
+            &opts
+        )
+        .unwrap_err(),
+        CoverageError::ReportParseFailed(_)
+    ));
+    let bad_utf8: [u8; 6] = [b'{', b'"', 0xFF, b'"', b':', b'1'];
+    assert!(matches!(
+        CoverageRunner::evaluate_llvm_cov_bytes(&root, &bad_utf8, &HashMap::new(), &opts)
+            .unwrap_err(),
+        CoverageError::ReportParseFailed(_)
+    ));
 }

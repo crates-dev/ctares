@@ -467,7 +467,7 @@ fn test_broadcast_map_many_thread_reader_slots_overflow_and_len_consistency() {
     }
     assert_eq!(map.len(), 64);
     assert!(!map.is_empty());
-    let reader_threads: usize = 40;
+    let reader_threads: usize = 72;
     let writer_threads: usize = 4;
     let total_threads: usize = reader_threads + writer_threads;
     let barrier: Arc<Barrier> = Arc::new(Barrier::new(total_threads));
@@ -525,4 +525,44 @@ fn test_broadcast_map_many_thread_reader_slots_overflow_and_len_consistency() {
     map.clear();
     assert_eq!(map.len(), 0);
     assert!(map.is_empty());
+    let race_map: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
+    let _: Option<Broadcast<u64>> = race_map.insert("s0_17", 4);
+    assert!(race_map.unsubscribe("s0_21").is_none());
+    assert!(!race_map.unsubscribe_if_empty("s0_21"));
+    assert!(!race_map.unsubscribe_if_empty("missing-shard-key"));
+    let r_bar: Arc<Barrier> = Arc::new(Barrier::new(3));
+    let m1: Arc<BroadcastMap<u64>> = Arc::clone(&race_map);
+    let b1: Arc<Barrier> = Arc::clone(&r_bar);
+    let t1: JoinHandle<()> = thread::spawn(move || {
+        b1.wait();
+        for i in 0..6_000usize {
+            let _: Option<Broadcast<u64>> = m1.insert("s0_17", 4);
+            if (i & 1) == 0 {
+                let rx: Option<BroadcastReceiver<u64>> = m1.subscribe("s0_17");
+                thread::yield_now();
+                drop(rx);
+            } else {
+                let _: Option<Broadcast<u64>> = m1.unsubscribe("s0_17");
+            }
+        }
+    });
+    let m2: Arc<BroadcastMap<u64>> = Arc::clone(&race_map);
+    let b2: Arc<Barrier> = Arc::clone(&r_bar);
+    let t2: JoinHandle<()> = thread::spawn(move || {
+        b2.wait();
+        for _ in 0..6_000usize {
+            let _: bool = m2.unsubscribe_if_empty("s0_17");
+        }
+    });
+    let m3: Arc<BroadcastMap<u64>> = Arc::clone(&race_map);
+    let b3: Arc<Barrier> = Arc::clone(&r_bar);
+    let t3: JoinHandle<()> = thread::spawn(move || {
+        b3.wait();
+        for _ in 0..2_000usize {
+            let _: usize = m3.prune_empty();
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    t3.join().unwrap();
 }

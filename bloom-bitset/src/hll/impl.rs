@@ -76,25 +76,164 @@ impl HyperLogLog {
         }
     }
 
-    /// Register-wise unsigned byte max merge using x86_64 AVX2 256-bit vectors.
+    /// Issues a write-intent L1D prefetch hint for an HLL register byte on supported architectures.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Target register byte address.
+    #[inline(always)]
+    unsafe fn prefetch_reg_write(ptr: *const u8) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            asm!("prfm pstl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let _: *const u8 = ptr;
+    }
+
+    /// Inserts a batch of elements with 8-ahead software register cache-line prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Slice of element byte slices to observe.
+    pub fn insert_batch(&mut self, items: &[&[u8]]) {
+        let len: usize = items.len();
+        if len < HLL_BATCH_PREFETCH {
+            for &item in items {
+                self.insert(item);
+            }
+            return;
+        }
+        let Self {
+            precision,
+            registers,
+        } = self;
+        let p: u32 = u32::from(*precision);
+        let shift: u32 = 64 - p;
+        let sentinel: u64 = 1u64 << (p - 1);
+        let base: *mut u8 = registers.as_mut_ptr();
+        let mut ring: [(usize, u8); HLL_BATCH_PREFETCH] = [(0, 0); HLL_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < HLL_BATCH_PREFETCH {
+            let h: u64 = hash_one(unsafe { items.get_unchecked(init) });
+            let idx: usize = (h >> shift) as usize;
+            let rank: u8 = (((h << p) | sentinel).leading_zeros() + 1) as u8;
+            ring[init] = (idx, rank);
+            unsafe {
+                Self::prefetch_reg_write(base.add(idx));
+            }
+            init += 1;
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let slot: usize = i & (HLL_BATCH_PREFETCH - 1);
+            let (idx, rank): (usize, u8) = ring[slot];
+            let next: usize = i + HLL_BATCH_PREFETCH;
+            if next < len {
+                let nh: u64 = hash_one(unsafe { items.get_unchecked(next) });
+                let nidx: usize = (nh >> shift) as usize;
+                let nrank: u8 = (((nh << p) | sentinel).leading_zeros() + 1) as u8;
+                ring[slot] = (nidx, nrank);
+                unsafe {
+                    Self::prefetch_reg_write(base.add(nidx));
+                }
+            }
+            unsafe {
+                let dst: *mut u8 = base.add(idx);
+                if rank > *dst {
+                    *dst = rank;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Register-wise unsigned byte max merge using x86_64 AVX2 256-bit vectors (4x unrolled).
     ///
     /// # Arguments
     ///
     /// - `&mut [u8]` - Destination registers (power-of-two length `>= 16`).
     /// - `&[u8]` - Source registers of identical length.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
     unsafe fn merge_regs_avx2(dst: &mut [u8], src: &[u8]) {
+        let len: usize = dst.len();
+        let d_base: *mut u8 = dst.as_mut_ptr();
+        let s_base: *const u8 = src.as_ptr();
+        let mut idx: usize = 0;
         unsafe {
-            let len: usize = dst.len();
-            let d_base: *mut u8 = dst.as_mut_ptr();
-            let s_base: *const u8 = src.as_ptr();
-            let mut idx: usize = 0;
+            while idx + 128 <= len {
+                let d0: __m256i = _mm256_loadu_si256(d_base.add(idx).cast::<__m256i>());
+                let s0: __m256i = _mm256_loadu_si256(s_base.add(idx).cast::<__m256i>());
+                let d1: __m256i = _mm256_loadu_si256(d_base.add(idx + 32).cast::<__m256i>());
+                let s1: __m256i = _mm256_loadu_si256(s_base.add(idx + 32).cast::<__m256i>());
+                let d2: __m256i = _mm256_loadu_si256(d_base.add(idx + 64).cast::<__m256i>());
+                let s2: __m256i = _mm256_loadu_si256(s_base.add(idx + 64).cast::<__m256i>());
+                let d3: __m256i = _mm256_loadu_si256(d_base.add(idx + 96).cast::<__m256i>());
+                let s3: __m256i = _mm256_loadu_si256(s_base.add(idx + 96).cast::<__m256i>());
+                _mm256_storeu_si256(d_base.add(idx).cast::<__m256i>(), _mm256_max_epu8(d0, s0));
+                _mm256_storeu_si256(
+                    d_base.add(idx + 32).cast::<__m256i>(),
+                    _mm256_max_epu8(d1, s1),
+                );
+                _mm256_storeu_si256(
+                    d_base.add(idx + 64).cast::<__m256i>(),
+                    _mm256_max_epu8(d2, s2),
+                );
+                _mm256_storeu_si256(
+                    d_base.add(idx + 96).cast::<__m256i>(),
+                    _mm256_max_epu8(d3, s3),
+                );
+                idx += 128;
+            }
             while idx + 32 <= len {
                 let d: __m256i = _mm256_loadu_si256(d_base.add(idx).cast::<__m256i>());
                 let s: __m256i = _mm256_loadu_si256(s_base.add(idx).cast::<__m256i>());
                 _mm256_storeu_si256(d_base.add(idx).cast::<__m256i>(), _mm256_max_epu8(d, s));
                 idx += 32;
+            }
+            while idx + 16 <= len {
+                let d: __m128i = _mm_loadu_si128(d_base.add(idx).cast::<__m128i>());
+                let s: __m128i = _mm_loadu_si128(s_base.add(idx).cast::<__m128i>());
+                _mm_storeu_si128(d_base.add(idx).cast::<__m128i>(), _mm_max_epu8(d, s));
+                idx += 16;
+            }
+        }
+    }
+
+    /// Register-wise unsigned byte max merge using baseline x86_64 SSE2 128-bit vectors (4x unrolled).
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination registers (power-of-two length `>= 16`).
+    /// - `&[u8]` - Source registers of identical length.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_feature = "avx2"))]
+    fn merge_regs_sse2(dst: &mut [u8], src: &[u8]) {
+        let len: usize = dst.len();
+        let d_base: *mut u8 = dst.as_mut_ptr();
+        let s_base: *const u8 = src.as_ptr();
+        let mut idx: usize = 0;
+        unsafe {
+            while idx + 64 <= len {
+                let d0: __m128i = _mm_loadu_si128(d_base.add(idx).cast::<__m128i>());
+                let s0: __m128i = _mm_loadu_si128(s_base.add(idx).cast::<__m128i>());
+                let d1: __m128i = _mm_loadu_si128(d_base.add(idx + 16).cast::<__m128i>());
+                let s1: __m128i = _mm_loadu_si128(s_base.add(idx + 16).cast::<__m128i>());
+                let d2: __m128i = _mm_loadu_si128(d_base.add(idx + 32).cast::<__m128i>());
+                let s2: __m128i = _mm_loadu_si128(s_base.add(idx + 32).cast::<__m128i>());
+                let d3: __m128i = _mm_loadu_si128(d_base.add(idx + 48).cast::<__m128i>());
+                let s3: __m128i = _mm_loadu_si128(s_base.add(idx + 48).cast::<__m128i>());
+                _mm_storeu_si128(d_base.add(idx).cast::<__m128i>(), _mm_max_epu8(d0, s0));
+                _mm_storeu_si128(d_base.add(idx + 16).cast::<__m128i>(), _mm_max_epu8(d1, s1));
+                _mm_storeu_si128(d_base.add(idx + 32).cast::<__m128i>(), _mm_max_epu8(d2, s2));
+                _mm_storeu_si128(d_base.add(idx + 48).cast::<__m128i>(), _mm_max_epu8(d3, s3));
+                idx += 64;
             }
             while idx + 16 <= len {
                 let d: __m128i = _mm_loadu_si128(d_base.add(idx).cast::<__m128i>());
@@ -163,15 +302,27 @@ impl HyperLogLog {
             }
             true
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        #[cfg(target_arch = "x86_64")]
         {
+            #[cfg(target_feature = "avx2")]
             unsafe {
                 Self::merge_regs_avx2(registers, other_regs);
+            }
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                #[cfg(not(debug_assertions))]
+                if is_x86_feature_detected!("avx2") {
+                    unsafe {
+                        Self::merge_regs_avx2(registers, other_regs);
+                    }
+                    return true;
+                }
+                Self::merge_regs_sse2(registers, other_regs);
             }
             true
         }
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        #[cfg(not(target_arch = "x86_64"))]
         {
             for (dst, &src) in registers.iter_mut().zip(other_regs.iter()) {
                 *dst = (*dst).max(src);
@@ -236,17 +387,26 @@ impl HyperLogLog {
             64 => 0.709,
             _ => 0.7213 / (1.0 + 1.079 / mf),
         };
-        let mut hist: [u32; 65] = [0u32; 65];
-        for &reg in registers {
-            let bucket: usize = (reg as usize).min(64);
+        let mut h0: [u32; 65] = [0u32; 65];
+        let mut h1: [u32; 65] = [0u32; 65];
+        let mut h2: [u32; 65] = [0u32; 65];
+        let mut h3: [u32; 65] = [0u32; 65];
+        let (quads, _): (&[[u8; 4]], &[u8]) = registers.as_chunks::<4>();
+        for &[r0, r1, r2, r3] in quads {
             unsafe {
-                *hist.get_unchecked_mut(bucket) += 1;
+                *h0.get_unchecked_mut(usize::from(r0).min(64)) += 1;
+                *h1.get_unchecked_mut(usize::from(r1).min(64)) += 1;
+                *h2.get_unchecked_mut(usize::from(r2).min(64)) += 1;
+                *h3.get_unchecked_mut(usize::from(r3).min(64)) += 1;
             }
         }
-        let zeros: usize = hist[0] as usize;
+        let zeros: usize = (h0[0] + h1[0] + h2[0] + h3[0]) as usize;
         let mut sum: f64 = 0.0;
-        for (i, &count) in hist.iter().enumerate() {
+        let mut i: usize = 0;
+        while i < 65 {
+            let count: u32 = h0[i] + h1[i] + h2[i] + h3[i];
             sum += (count as f64) * HLL_POW2_NEG[i];
+            i += 1;
         }
         let raw: f64 = alpha * mf * mf / sum;
         if raw <= 2.5 * mf && zeros > 0 {

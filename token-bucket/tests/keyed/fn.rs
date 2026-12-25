@@ -340,7 +340,7 @@ fn test_keyed_contains_batch_evict_older_and_large_shard_eviction() {
     assert!(batch[2].is_allowed());
     assert!(lim.contains_key("alpha"));
     assert!(lim.contains_key("beta"));
-    let live_batch: Vec<RateLimitDecision> = lim.check_batch(&["gamma"]);
+    let live_batch: Vec<RateLimitDecision> = lim.check_batch(&["live_gamma"]);
     assert_eq!(live_batch.len(), 1);
     assert!(live_batch[0].is_allowed());
     let mut reused_out: Vec<RateLimitDecision> = Vec::new();
@@ -353,7 +353,7 @@ fn test_keyed_contains_batch_evict_older_and_large_shard_eviction() {
     for decision in &reused_out {
         assert!(decision.is_allowed());
     }
-    lim.check_batch_into(&["alpha", "delta"], &mut reused_out);
+    lim.check_batch_into(&["live_delta", "live_eps"], &mut reused_out);
     assert_eq!(reused_out.len(), 2);
     let empty_keys: [&str; 0] = [];
     lim.check_batch_at_ns_into(&empty_keys, 200, &mut reused_out);
@@ -665,5 +665,28 @@ fn test_keyed_batch_prefetch_all_policies_and_chunk_boundaries() {
         for h in handles {
             h.join().unwrap();
         }
+    }
+    let ov_lim: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 100_000).unwrap()),
+            64,
+        )
+        .unwrap(),
+    );
+    assert!(ov_lim.check_at_ns("ov-hot", 0).is_allowed());
+    let ov_bar: Arc<Barrier> = Arc::new(Barrier::new(72));
+    let mut ov_handles: Vec<JoinHandle<()>> = Vec::with_capacity(72);
+    for _ in 0..72usize {
+        let l_ref: Arc<KeyedRateLimiter<String>> = Arc::clone(&ov_lim);
+        let b_ref: Arc<Barrier> = Arc::clone(&ov_bar);
+        ov_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            for step in 1..=400u64 {
+                let _: RateLimitDecision = l_ref.check_at_ns("ov-hot", step);
+            }
+        }));
+    }
+    for h in ov_handles {
+        h.join().unwrap();
     }
 }

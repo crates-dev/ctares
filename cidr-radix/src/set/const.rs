@@ -154,6 +154,12 @@ pub(crate) const TBM_DIR_NODE_SHIFT: u32 = 32;
 /// Bit position of the highest valid bit in a 16-bit internal Tree-Bitmap word.
 pub(crate) const TBM_BITMAP_TOP_BIT: u32 = 15;
 
+/// Stage-1 software prefetch lookahead distance for batched CIDR lookups (`power of two`).
+pub(crate) const BATCH_PREFETCH_AHEAD: usize = 8;
+
+/// Stage-2 Tree-Bitmap node prefetch lookahead distance for batched LPM lookups (`power of two`).
+pub(crate) const TBM_STAGE2_PREFETCH_AHEAD: usize = 4;
+
 /// Precomputed internal-prefix ancestor bitmasks for each 4-bit nibble `0..=15` in a Tree-Bitmap node.
 pub(crate) const TBM_PREFIX_MASKS: [u16; 16] = {
     let mut table: [u16; 16] = [0; 16];

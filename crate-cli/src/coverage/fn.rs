@@ -16,8 +16,16 @@ pub(crate) fn classify_tracked_source(
     repo_root: &Path,
     excludes: &[String],
 ) -> Option<(String, PathBuf)> {
-    let resolved: PathBuf =
-        fs::canonicalize(file_path).unwrap_or_else(|_: io::Error| file_path.to_path_buf());
+    let resolved: PathBuf = match file_path.strip_prefix(repo_root) {
+        Ok(rel)
+            if !rel
+                .components()
+                .any(|c: Component<'_>| matches!(c, Component::ParentDir)) =>
+        {
+            file_path.to_path_buf()
+        }
+        _ => fs::canonicalize(file_path).unwrap_or_else(|_: io::Error| file_path.to_path_buf()),
+    };
     let rel_path: &Path = resolved.strip_prefix(repo_root).ok()?;
     let rel_str: String = rel_path.to_string_lossy().replace('\\', "/");
     if !rel_str.ends_with(EXT_RS_SUFFIX)
@@ -59,41 +67,37 @@ fn record_line_count(line_counts: &mut Vec<u64>, line: usize, count: usize) {
     }
 }
 
-/// Accumulates per-line execution counts from typed `llvm-cov` segment rows into dense `line_counts`.
+/// Applies one decoded `llvm-cov` segment row using its immediate lookahead row into dense `line_counts`.
 ///
 /// # Arguments
 ///
-/// - `&[LlvmSegmentRow]` - Decoded segment rows from an `llvm-cov` JSON file entry.
+/// - `LlvmSegmentRow` - Current segment row to apply.
+/// - `Option<LlvmSegmentRow>` - Immediate next segment row for span termination, if any.
 /// - `&mut Vec<u64>` - Destination dense table from 1-based line number to max execution count.
-pub(crate) fn accumulate_segment_line_counts(
-    segments: &[LlvmSegmentRow],
+#[inline(always)]
+pub(crate) fn apply_segment_with_lookahead(
+    seg: LlvmSegmentRow,
+    next: Option<LlvmSegmentRow>,
     line_counts: &mut Vec<u64>,
 ) {
-    let len: usize = segments.len();
-    let mut idx: usize = 0;
-    while idx < len {
-        let seg: LlvmSegmentRow = segments[idx];
-        if seg.tuple_len >= 5 && seg.has_count && !seg.is_gap {
-            if seg.is_entry {
-                record_line_count(line_counts, seg.line, seg.count);
-            }
-            if idx + 1 < len {
-                let next: LlvmSegmentRow = segments[idx + 1];
-                if next.tuple_len >= 2 {
-                    let end_line: usize = if next.col > 1 {
-                        next.line
-                    } else {
-                        next.line.saturating_sub(1)
-                    };
-                    if end_line >= seg.line {
-                        for ln in seg.line..=end_line {
-                            record_line_count(line_counts, ln, seg.count);
-                        }
-                    }
+    if seg.tuple_len >= 5 && seg.has_count && !seg.is_gap {
+        if seg.is_entry {
+            record_line_count(line_counts, seg.line, seg.count);
+        }
+        if let Some(next_seg) = next
+            && next_seg.tuple_len >= 2
+        {
+            let end_line: usize = if next_seg.col > 1 {
+                next_seg.line
+            } else {
+                next_seg.line.saturating_sub(1)
+            };
+            if end_line >= seg.line {
+                for ln in seg.line..=end_line {
+                    record_line_count(line_counts, ln, seg.count);
                 }
             }
         }
-        idx += 1;
     }
 }
 
@@ -130,10 +134,10 @@ pub(crate) fn map_serde_err(err: serde_json::Error) -> CoverageError {
 ///
 /// # Arguments
 ///
-/// - `&'a str` - Raw filename string from the LLVM JSON payload.
+/// - `Cow<'a, str>` - Raw filename string from the LLVM JSON payload.
 /// - `&Path` - Canonical workspace root directory.
 /// - `&[String]` - Excluded package or directory prefixes.
-/// - `&mut HashMap<&'a str, Option<usize>>` - Per-run cache mapping raw filenames to slot indices.
+/// - `&mut HashMap<Cow<'a, str>, Option<usize>>` - Per-worker cache mapping raw filenames to slot indices.
 /// - `&mut HashMap<String, usize>` - Map from normalized workspace-relative path to slot index.
 /// - `&mut Vec<MergedFileAccum>` - Dense list of per-file coverage accumulators.
 ///
@@ -141,34 +145,36 @@ pub(crate) fn map_serde_err(err: serde_json::Error) -> CoverageError {
 ///
 /// - `Option<usize>` - Accumulator slot index when the file is tracked, otherwise `None`.
 pub(crate) fn resolve_file_slot<'a>(
-    raw_filename: &'a str,
+    raw_filename: Cow<'a, str>,
     repo_root: &Path,
     excludes: &[String],
-    raw_path_cache: &mut HashMap<&'a str, Option<usize>>,
+    raw_path_cache: &mut HashMap<Cow<'a, str>, Option<usize>>,
     rel_to_slot: &mut HashMap<String, usize>,
     merged_files: &mut Vec<MergedFileAccum>,
 ) -> Option<usize> {
-    if let Some(&cached) = raw_path_cache.get(raw_filename) {
+    if let Some(&cached) = raw_path_cache.get(raw_filename.as_ref()) {
         return cached;
     }
-    let slot: Option<usize> = classify_tracked_source(Path::new(raw_filename), repo_root, excludes)
-        .map(|(rel_name, resolved_file): (String, PathBuf)| {
-            if let Some(&existing) = rel_to_slot.get(&rel_name) {
-                existing
-            } else {
-                let idx: usize = merged_files.len();
-                rel_to_slot.insert(rel_name.clone(), idx);
-                merged_files.push(MergedFileAccum {
-                    rel_name,
-                    resolved_file,
-                    lines: Vec::new(),
-                    branches: HashMap::new(),
-                    regions: HashMap::new(),
-                    functions: HashMap::new(),
-                });
-                idx
-            }
-        });
+    let slot: Option<usize> =
+        classify_tracked_source(Path::new(raw_filename.as_ref()), repo_root, excludes).map(
+            |(rel_name, resolved_file): (String, PathBuf)| {
+                if let Some(&existing) = rel_to_slot.get(&rel_name) {
+                    existing
+                } else {
+                    let idx: usize = merged_files.len();
+                    rel_to_slot.insert(rel_name.clone(), idx);
+                    merged_files.push(MergedFileAccum {
+                        rel_name,
+                        resolved_file,
+                        lines: Vec::new(),
+                        branches: SpanHashMap::default(),
+                        regions: SpanHashMap::default(),
+                        functions: SpanHashMap::default(),
+                    });
+                    idx
+                }
+            },
+        );
     raw_path_cache.insert(raw_filename, slot);
     slot
 }
@@ -190,29 +196,417 @@ pub(crate) fn range_intersects_sorted(sorted_lines: &[usize], start: usize, end:
     idx < sorted_lines.len() && sorted_lines[idx] <= end
 }
 
-/// Accumulates segment line counts and branch counters across a disjoint slice of file accumulators.
+/// Scans top-level `data[].files[]` and `data[].functions[]` raw JSON object spans in one pass.
 ///
 /// # Arguments
 ///
-/// - `&mut [MergedFileAccum]` - Disjoint slice of per-file coverage accumulators.
-/// - `&[Vec<&LlvmFileEntry<'_>>]` - Grouped LLVM file entries aligned 1:1 with `accums`.
-pub(crate) fn accumulate_file_entries_slice(
-    accums: &mut [MergedFileAccum],
-    grouped_entries: &[Vec<&LlvmFileEntry<'_>>],
-) {
-    for (entry, file_rows) in accums.iter_mut().zip(grouped_entries.iter()) {
-        for f_entry in file_rows {
-            accumulate_segment_line_counts(&f_entry.segments, &mut entry.lines);
-            for br in &f_entry.branches {
-                if br.valid {
-                    let key: CoverageSpanKey = (br.l_start, br.c_start, br.l_end, br.c_end);
-                    let slot: &mut (usize, usize) = entry.branches.entry(key).or_insert((0, 0));
-                    slot.0 = slot.0.saturating_add(br.true_cnt);
-                    slot.1 = slot.1.saturating_add(br.false_cnt);
+/// - `&'a [u8]` - Raw UTF-8 JSON bytes produced by `cargo llvm-cov --json`.
+///
+/// # Returns
+///
+/// - `Result<JsonSpanPair<'a>, CoverageError>` - Raw object spans for `files` and `functions`.
+pub(crate) fn collect_llvm_export_spans<'a>(
+    raw_bytes: &'a [u8],
+) -> Result<JsonSpanPair<'a>, CoverageError> {
+    let mut cur: JsonCursor<'a> = JsonCursor::new(raw_bytes);
+    let mut file_spans: Vec<&'a [u8]> = Vec::new();
+    let mut func_spans: Vec<&'a [u8]> = Vec::new();
+    cur.expect_byte(JSON_LBRACE)?;
+    let mut first_top: bool = true;
+    loop {
+        cur.skip_ws();
+        if cur.consume_if(JSON_RBRACE) {
+            break;
+        }
+        if !first_top {
+            cur.expect_byte(JSON_COMMA)?;
+        }
+        first_top = false;
+        let key: Cow<'a, str> = cur.parse_string()?;
+        cur.expect_byte(JSON_COLON)?;
+        if key.as_ref() == COV_JSON_KEY_DATA {
+            cur.expect_byte(JSON_LBRACKET)?;
+            let mut first_data: bool = true;
+            loop {
+                cur.skip_ws();
+                if cur.consume_if(JSON_RBRACKET) {
+                    break;
                 }
+                if !first_data {
+                    cur.expect_byte(JSON_COMMA)?;
+                }
+                first_data = false;
+                cur.expect_byte(JSON_LBRACE)?;
+                let mut first_field: bool = true;
+                loop {
+                    cur.skip_ws();
+                    if cur.consume_if(JSON_RBRACE) {
+                        break;
+                    }
+                    if !first_field {
+                        cur.expect_byte(JSON_COMMA)?;
+                    }
+                    first_field = false;
+                    let dkey: Cow<'a, str> = cur.parse_string()?;
+                    cur.expect_byte(JSON_COLON)?;
+                    if dkey.as_ref() == COV_JSON_KEY_FILES {
+                        cur.collect_object_array(&mut file_spans)?;
+                    } else if dkey.as_ref() == COV_JSON_KEY_FUNCTIONS {
+                        cur.collect_object_array(&mut func_spans)?;
+                    } else {
+                        cur.skip_value()?;
+                    }
+                }
+            }
+        } else {
+            cur.skip_value()?;
+        }
+    }
+    cur.skip_ws();
+    if cur.pos != cur.bytes.len() {
+        return Err(CoverageError::ReportParseFailed(
+            COV_JSON_ERR_SYNTAX.to_owned(),
+        ));
+    }
+    Ok((file_spans, func_spans))
+}
+
+/// Streams a `files[].segments` JSON array directly into `line_counts` with zero intermediate `Vec` allocation.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON byte slice for the `segments` array (`[...]`).
+/// - `Option<&mut Vec<u64>>` - Optional destination dense line table (`None` validates syntax only).
+///
+/// # Returns
+///
+/// - `Result<(), CoverageError>` - `Ok(())` on valid JSON segment rows, or `ReportParseFailed`.
+fn stream_segments_array(
+    seg_bytes: &[u8],
+    mut line_counts: Option<&mut Vec<u64>>,
+) -> Result<(), CoverageError> {
+    let mut cur: JsonCursor<'_> = JsonCursor::new(seg_bytes);
+    cur.expect_byte(JSON_LBRACKET)?;
+    let mut prev: Option<LlvmSegmentRow> = None;
+    let mut first: bool = true;
+    loop {
+        cur.skip_ws();
+        if cur.consume_if(JSON_RBRACKET) {
+            break;
+        }
+        if !first {
+            cur.expect_byte(JSON_COMMA)?;
+        }
+        first = false;
+        let row: LlvmSegmentRow = cur.parse_segment_row()?;
+        if let Some(lines) = line_counts.as_deref_mut() {
+            if let Some(prev_row) = prev {
+                apply_segment_with_lookahead(prev_row, Some(row), lines);
+            }
+            prev = Some(row);
+        }
+    }
+    if let (Some(prev_row), Some(lines)) = (prev, line_counts) {
+        apply_segment_with_lookahead(prev_row, None, lines);
+    }
+    Ok(())
+}
+
+/// Streams a `files[].branches` JSON array directly into `branches` with zero intermediate `Vec` allocation.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON byte slice for the `branches` array (`[...]`).
+/// - `Option<&mut SpanHashMap<(usize, usize)>>` - Optional destination branch map.
+///
+/// # Returns
+///
+/// - `Result<(), CoverageError>` - `Ok(())` on valid JSON branch rows, or `ReportParseFailed`.
+fn stream_branches_array(
+    br_bytes: &[u8],
+    mut branches: Option<&mut SpanHashMap<(usize, usize)>>,
+) -> Result<(), CoverageError> {
+    let mut cur: JsonCursor<'_> = JsonCursor::new(br_bytes);
+    cur.expect_byte(JSON_LBRACKET)?;
+    let mut first: bool = true;
+    loop {
+        cur.skip_ws();
+        if cur.consume_if(JSON_RBRACKET) {
+            break;
+        }
+        if !first {
+            cur.expect_byte(JSON_COMMA)?;
+        }
+        first = false;
+        if let Some((key, t_cnt, f_cnt)) = cur.parse_branch_row()?
+            && let Some(map) = branches.as_deref_mut()
+        {
+            let slot: &mut (usize, usize) = map.entry(key).or_insert((0, 0));
+            slot.0 = slot.0.saturating_add(t_cnt);
+            slot.1 = slot.1.saturating_add(f_cnt);
+        }
+    }
+    Ok(())
+}
+
+/// Streams a `functions[].regions` JSON array directly into per-file region accumulators.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON byte slice for the `regions` array (`[...]`).
+/// - `&[Option<usize>]` - Pre-resolved accumulator slot indices aligned with `functions[].filenames`.
+/// - `bool` - Whether the function's primary file is tracked.
+/// - `&mut [MergedFileAccum]` - Worker-local per-file accumulators.
+///
+/// # Returns
+///
+/// - `Result<Option<CoverageSpanKey>, CoverageError>` - Primary function span key (if any) or parse error.
+fn stream_regions_array(
+    reg_bytes: &[u8],
+    file_slots: &[Option<usize>],
+    track_primary: bool,
+    merged_files: &mut [MergedFileAccum],
+) -> Result<Option<CoverageSpanKey>, CoverageError> {
+    let mut cur: JsonCursor<'_> = JsonCursor::new(reg_bytes);
+    cur.expect_byte(JSON_LBRACKET)?;
+    let mut fn_span: Option<CoverageSpanKey> = None;
+    let mut first: bool = true;
+    loop {
+        cur.skip_ws();
+        if cur.consume_if(JSON_RBRACKET) {
+            break;
+        }
+        if !first {
+            cur.expect_byte(JSON_COMMA)?;
+        }
+        first = false;
+        if let Some((coords, count, file_id, kind)) = cur.parse_region_row()?
+            && track_primary
+            && kind == 0
+            && let Some(Some(reg_slot)) = file_slots.get(file_id).copied()
+        {
+            if file_id == 0 && fn_span.is_none() {
+                fn_span = Some(coords);
+            }
+            let r_slot: &mut usize = merged_files[reg_slot].regions.entry(coords).or_insert(0);
+            if count > *r_slot {
+                *r_slot = count;
             }
         }
     }
+    Ok(fn_span)
+}
+
+/// Parses and accumulates a worker shard of `files[]` and `functions[]` raw JSON object spans.
+///
+/// # Arguments
+///
+/// - `&[&[u8]]` - Slice of raw `files[]` JSON object bytes assigned to this worker.
+/// - `&[&[u8]]` - Slice of raw `functions[]` JSON object bytes assigned to this worker.
+/// - `&Path` - Canonical workspace root directory.
+/// - `&[String]` - Excluded package or relative directory prefixes.
+///
+/// # Returns
+///
+/// - `Result<WorkerAccumResult, CoverageError>` - Worker-local merged coverage accumulators or parse error.
+pub(crate) fn process_spans_chunk(
+    file_spans: &[&[u8]],
+    func_spans: &[&[u8]],
+    repo_root: &Path,
+    excludes: &[String],
+) -> Result<WorkerAccumResult, CoverageError> {
+    let mut raw_path_cache: HashMap<Cow<'_, str>, Option<usize>> = HashMap::new();
+    let mut rel_to_slot: HashMap<String, usize> = HashMap::new();
+    let mut merged_files: Vec<MergedFileAccum> = Vec::new();
+    let mut inst_covered: usize = 0;
+    let mut inst_total: usize = 0;
+    for &span in file_spans {
+        let mut cur: JsonCursor<'_> = JsonCursor::new(span);
+        cur.expect_byte(JSON_LBRACE)?;
+        let mut filename: Option<Cow<'_, str>> = None;
+        let mut seg_span: Option<&[u8]> = None;
+        let mut br_span: Option<&[u8]> = None;
+        let mut first: bool = true;
+        loop {
+            cur.skip_ws();
+            if cur.consume_if(JSON_RBRACE) {
+                break;
+            }
+            if !first {
+                cur.expect_byte(JSON_COMMA)?;
+            }
+            first = false;
+            let key: Cow<'_, str> = cur.parse_string()?;
+            cur.expect_byte(JSON_COLON)?;
+            match key.as_ref() {
+                COV_JSON_KEY_FILENAME => filename = Some(cur.parse_string()?),
+                COV_JSON_KEY_SEGMENTS => {
+                    seg_span = Some(cur.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?);
+                }
+                COV_JSON_KEY_BRANCHES => {
+                    br_span = Some(cur.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?);
+                }
+                _ => cur.skip_value()?,
+            }
+        }
+        let slot_opt: Option<usize> = filename.and_then(|fname: Cow<'_, str>| {
+            resolve_file_slot(
+                fname,
+                repo_root,
+                excludes,
+                &mut raw_path_cache,
+                &mut rel_to_slot,
+                &mut merged_files,
+            )
+        });
+        if let Some(seg_bytes) = seg_span {
+            let target: Option<&mut Vec<u64>> = slot_opt.map(|s: usize| &mut merged_files[s].lines);
+            stream_segments_array(seg_bytes, target)?;
+        }
+        if let Some(br_bytes) = br_span {
+            let target: Option<&mut SpanHashMap<(usize, usize)>> =
+                slot_opt.map(|s: usize| &mut merged_files[s].branches);
+            stream_branches_array(br_bytes, target)?;
+        }
+    }
+    let mut func_filenames: Vec<Cow<'_, str>> = Vec::new();
+    let mut resolved_slots: Vec<Option<usize>> = Vec::new();
+    for &span in func_spans {
+        let mut cur: JsonCursor<'_> = JsonCursor::new(span);
+        cur.expect_byte(JSON_LBRACE)?;
+        let mut count: usize = 0;
+        let mut reg_span: Option<&[u8]> = None;
+        func_filenames.clear();
+        let mut first: bool = true;
+        loop {
+            cur.skip_ws();
+            if cur.consume_if(JSON_RBRACE) {
+                break;
+            }
+            if !first {
+                cur.expect_byte(JSON_COMMA)?;
+            }
+            first = false;
+            let key: Cow<'_, str> = cur.parse_string()?;
+            cur.expect_byte(JSON_COLON)?;
+            match key.as_ref() {
+                COV_JSON_KEY_COUNT => count = cur.parse_u64()? as usize,
+                COV_JSON_KEY_FILENAMES => cur.parse_string_array(&mut func_filenames)?,
+                COV_JSON_KEY_REGIONS => {
+                    reg_span = Some(cur.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?);
+                }
+                _ => cur.skip_value()?,
+            }
+        }
+        resolved_slots.clear();
+        for fname in func_filenames.drain(..) {
+            let slot: Option<usize> = resolve_file_slot(
+                fname,
+                repo_root,
+                excludes,
+                &mut raw_path_cache,
+                &mut rel_to_slot,
+                &mut merged_files,
+            );
+            resolved_slots.push(slot);
+        }
+        let primary_slot: Option<usize> = resolved_slots.first().copied().flatten();
+        if primary_slot.is_some() {
+            inst_total += 1;
+            if count > 0 {
+                inst_covered += 1;
+            }
+        }
+        let fn_span: Option<CoverageSpanKey> = match reg_span {
+            Some(reg_bytes) => stream_regions_array(
+                reg_bytes,
+                &resolved_slots,
+                primary_slot.is_some(),
+                &mut merged_files,
+            )?,
+            None => None,
+        };
+        if let (Some(p_slot), Some(span_key)) = (primary_slot, fn_span) {
+            let f_slot: &mut usize = merged_files[p_slot].functions.entry(span_key).or_insert(0);
+            if count > *f_slot {
+                *f_slot = count;
+            }
+        }
+    }
+    Ok(WorkerAccumResult {
+        merged_files,
+        inst_covered,
+        inst_total,
+    })
+}
+
+/// Folds multiple per-worker [`WorkerAccumResult`] maps into a single canonical file vector and instantiation totals.
+///
+/// # Arguments
+///
+/// - `Vec<WorkerAccumResult>` - Per-worker coverage accumulation batches.
+///
+/// # Returns
+///
+/// - `(Vec<MergedFileAccum>, usize, usize)` - Combined per-file accumulators, covered instantiations, total instantiations.
+pub(crate) fn merge_worker_accum_results(
+    workers: Vec<WorkerAccumResult>,
+) -> (Vec<MergedFileAccum>, usize, usize) {
+    let mut rel_to_slot: HashMap<String, usize> = HashMap::new();
+    let mut merged: Vec<MergedFileAccum> = Vec::new();
+    let mut inst_covered: usize = 0;
+    let mut inst_total: usize = 0;
+    for worker in workers {
+        inst_covered += worker.inst_covered;
+        inst_total += worker.inst_total;
+        for mut file_acc in worker.merged_files {
+            if let Some(&slot_idx) = rel_to_slot.get(&file_acc.rel_name) {
+                let dst: &mut MergedFileAccum = &mut merged[slot_idx];
+                if file_acc.lines.len() > dst.lines.len() {
+                    dst.lines.resize(file_acc.lines.len(), LINE_COUNT_UNSET);
+                }
+                for (ln, &cnt) in file_acc.lines.iter().enumerate() {
+                    if cnt != LINE_COUNT_UNSET {
+                        let d_slot: &mut u64 = &mut dst.lines[ln];
+                        if *d_slot == LINE_COUNT_UNSET || cnt > *d_slot {
+                            *d_slot = cnt;
+                        }
+                    }
+                }
+                if file_acc.branches.len() > dst.branches.len() {
+                    swap(&mut dst.branches, &mut file_acc.branches);
+                }
+                for (key, (t_cnt, f_cnt)) in file_acc.branches {
+                    let b_slot: &mut (usize, usize) = dst.branches.entry(key).or_insert((0, 0));
+                    b_slot.0 = b_slot.0.saturating_add(t_cnt);
+                    b_slot.1 = b_slot.1.saturating_add(f_cnt);
+                }
+                if file_acc.regions.len() > dst.regions.len() {
+                    swap(&mut dst.regions, &mut file_acc.regions);
+                }
+                for (key, cnt) in file_acc.regions {
+                    let r_slot: &mut usize = dst.regions.entry(key).or_insert(0);
+                    if cnt > *r_slot {
+                        *r_slot = cnt;
+                    }
+                }
+                if file_acc.functions.len() > dst.functions.len() {
+                    swap(&mut dst.functions, &mut file_acc.functions);
+                }
+                for (key, cnt) in file_acc.functions {
+                    let f_slot: &mut usize = dst.functions.entry(key).or_insert(0);
+                    if cnt > *f_slot {
+                        *f_slot = cnt;
+                    }
+                }
+            } else {
+                let idx: usize = merged.len();
+                rel_to_slot.insert(file_acc.rel_name.clone(), idx);
+                merged.push(file_acc);
+            }
+        }
+    }
+    (merged, inst_covered, inst_total)
 }
 
 /// Computes the worker count for parallel coverage processing given `total_files`.
@@ -554,11 +948,13 @@ pub(crate) fn apply_profile_overrides(cmd: &mut Command) {
         .env(ENV_DEV_DEBUG, ENV_VAL_TWO)
         .env(ENV_DEV_STRIP, ENV_VAL_NONE)
         .env(ENV_DEV_OVERFLOW_CHECKS, ENV_VAL_FALSE)
+        .env(ENV_DEV_DEBUG_ASSERTIONS, ENV_VAL_TRUE)
         .env(ENV_TEST_OPT_LEVEL, ENV_VAL_ZERO)
         .env(ENV_TEST_LTO, ENV_VAL_OFF)
         .env(ENV_TEST_DEBUG, ENV_VAL_TWO)
         .env(ENV_TEST_STRIP, ENV_VAL_NONE)
-        .env(ENV_TEST_OVERFLOW_CHECKS, ENV_VAL_FALSE);
+        .env(ENV_TEST_OVERFLOW_CHECKS, ENV_VAL_FALSE)
+        .env(ENV_TEST_DEBUG_ASSERTIONS, ENV_VAL_TRUE);
 }
 
 /// Returns whether any incremental coverage threshold is explicitly enabled.

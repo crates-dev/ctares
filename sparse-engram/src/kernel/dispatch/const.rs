@@ -116,11 +116,48 @@ pub(crate) const SWAR_SHARED_MAX_GROUP: usize = 16;
 ))]
 pub(crate) const SWAR_SHARED_BITSET_WORDS: usize = 64;
 
-/// Number of 128-doc NEON blocks per L1D tile (`4 * 16B = 64B`, keeps 1024-plane working set within 64 KiB of L1D).
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+/// Maximum number of eligible queries tiled together per L1/L2 pass over the bit-plane matrix.
+pub(crate) const SWAR_BATCH_GROUP_CAP: usize = 256;
+
+/// Minimum eligible query group length before applying O(Q) locality sorting for cross-query plane reuse.
+pub(crate) const SWAR_LOCALITY_SORT_MIN_QUERIES: usize = 8;
+
+/// Number of 128-doc NEON blocks per L1D tile (`8 * 16B = 128B` matching Apple Silicon cache lines for `<= 1024` planes).
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_os = "macos"))]
+pub(crate) const SWAR_NEON_TILE_BLOCKS: usize = 8;
+
+/// Number of 128-doc NEON blocks per L1D tile for medium-width matrices (`<= 2048` planes; `4 * 16B = 64B`, `128 KiB` working set).
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_os = "macos"))]
+pub(crate) const SWAR_NEON_TILE_BLOCKS_WIDE: usize = 4;
+
+/// Number of 128-doc NEON blocks per L1D tile for ultra-wide matrices (`> 2048` planes; `2 * 16B = 32B`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_os = "macos"))]
+pub(crate) const SWAR_NEON_TILE_BLOCKS_ULTRA_WIDE: usize = 2;
+
+/// Number of 128-doc NEON blocks per L1D tile (`4 * 16B = 64B` on standard 64-byte cache-line ARM64).
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
+#[cfg(not(target_os = "macos"))]
 pub(crate) const SWAR_NEON_TILE_BLOCKS: usize = 4;
+
+/// Number of 128-doc NEON blocks per L1D tile for medium-width matrices on non-macOS ARM64 (`2 * 16B = 32B`).
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
+#[cfg(not(target_os = "macos"))]
+pub(crate) const SWAR_NEON_TILE_BLOCKS_WIDE: usize = 2;
+
+/// Number of 128-doc NEON blocks per L1D tile for ultra-wide matrices on non-macOS ARM64 (`2 * 16B = 32B`).
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
+#[cfg(not(target_os = "macos"))]
+pub(crate) const SWAR_NEON_TILE_BLOCKS_ULTRA_WIDE: usize = 2;
 
 /// Number of 256-doc AVX2 blocks per L1D tile (`4 * 32B = 128B`).
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
 pub(crate) const SWAR_AVX2_TILE_BLOCKS: usize = 4;
+
+/// Number of 512-doc AVX-512F blocks per L1D tile (`2 * 64B = 128B`).
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "avx512f", not(debug_assertions)))]
+pub(crate) const SWAR_AVX512_TILE_BLOCKS: usize = 2;

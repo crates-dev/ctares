@@ -197,11 +197,11 @@ impl CronSchedule {
                 _ => Err(CronError::InvalidFieldCount),
             };
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let (fields, is_six): ([&[u8]; 6], bool) = {
             let len: usize = bytes.len();
             if (16..=32).contains(&len)
-                && let Some(ws) = space_mask_neon_16_32(bytes)
+                && let Some(ws) = space_mask_simd_16_32(bytes)
                 && (ws & (ws >> 1)) == 0
             {
                 let spaces: u32 = ws.count_ones();
@@ -252,7 +252,7 @@ impl CronSchedule {
                 Self::split_fields_scalar(bytes)?
             }
         };
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let (fields, is_six): ([&[u8]; 6], bool) = Self::split_fields_scalar(bytes)?;
         if is_six {
             Self::parse_six_fields(
@@ -578,8 +578,15 @@ impl CronSchedule {
             return Vec::new();
         };
         let mut out: Vec<i64> = Vec::with_capacity(count);
-        out.push(first_ts);
+        let dst: *mut i64 = out.as_mut_ptr();
+        unsafe {
+            dst.write(first_ts);
+        }
+        let mut written: usize = 1;
         if count == 1 {
+            unsafe {
+                out.set_len(1);
+            }
             return out;
         }
         let Self {
@@ -648,7 +655,7 @@ impl CronSchedule {
             single_zero_sec && (minutes.count_ones() == 1) && (hours.count_ones() == 1);
         if single_hms && simple_weekdays {
             let hms_offset: i64 = i64::from(hour) * 3600 + i64::from(minute) * 60;
-            while out.len() < count {
+            while written < count {
                 let delta: u32 = (w14 >> (dow + 1)).trailing_zeros() + 1;
                 day_base += i64::from(delta) * 86_400;
                 let next_dow: u8 = dow + (delta as u8);
@@ -657,18 +664,27 @@ impl CronSchedule {
                 } else {
                     next_dow
                 };
-                out.push(day_base + hms_offset);
+                unsafe {
+                    dst.add(written).write(day_base + hms_offset);
+                }
+                written += 1;
+            }
+            unsafe {
+                out.set_len(written);
             }
             return out;
         }
         loop {
             if !single_zero_sec {
-                while sec_rem != 0 && out.len() < count {
+                while sec_rem != 0 && written < count {
                     let s: u32 = sec_rem.trailing_zeros();
                     sec_rem &= sec_rem - 1;
-                    out.push(min_base + i64::from(s));
+                    unsafe {
+                        dst.add(written).write(min_base + i64::from(s));
+                    }
+                    written += 1;
                 }
-                if out.len() >= count {
+                if written >= count {
                     break;
                 }
                 if min_rem != 0 {
@@ -679,12 +695,15 @@ impl CronSchedule {
                     continue;
                 }
             } else {
-                while min_rem != 0 && out.len() < count {
+                while min_rem != 0 && written < count {
                     let m: u32 = min_rem.trailing_zeros();
                     min_rem &= min_rem - 1;
-                    out.push(hr_base + i64::from(m) * 60);
+                    unsafe {
+                        dst.add(written).write(hr_base + i64::from(m) * 60);
+                    }
+                    written += 1;
                 }
-                if out.len() >= count {
+                if written >= count {
                     break;
                 }
             }
@@ -759,6 +778,9 @@ impl CronSchedule {
                 min_base = hr_base + i64::from(m) * 60;
                 sec_rem = *seconds;
             }
+        }
+        unsafe {
+            out.set_len(written);
         }
         out
     }

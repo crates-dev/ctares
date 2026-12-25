@@ -30,3 +30,6 @@ pub(crate) const TCP_MAX_READ_CHUNK: usize = 65_536;
 
 /// Error message emitted when a vectored socket write returns zero bytes before finishing.
 pub(crate) const VECTORED_WRITE_ZERO_MSG: &str = "failed to write whole vectored buffer";
+
+/// Maximum number of non-empty `IoSlice` buffers kept on the stack in `try_send_vectored`.
+pub(crate) const VECTORED_STACK_CAP: usize = 16;

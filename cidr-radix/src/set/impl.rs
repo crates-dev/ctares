@@ -318,6 +318,480 @@ impl IpCidrSet {
         self.get_v6_ranges().len()
     }
 
+    /// Issues a non-temporal L1D read prefetch hint for `ptr` on supported architectures.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const T` - Target memory address to prefetch into L1D cache.
+    #[inline(always)]
+    pub(crate) unsafe fn prefetch_l1<T>(ptr: *const T) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let _: *const T = ptr;
+    }
+
+    /// Evaluates IPv4 membership given a preloaded `/8` bucket entry to avoid reloading `v4_buckets`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Host-order IPv4 address.
+    /// - `u64` - Preloaded L1 `/8` bucket entry.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if `ip` is matched by this set.
+    #[inline(always)]
+    fn contains_v4_u32_with_entry(&self, ip: u32, mut entry: u64) -> bool {
+        if (entry as i64) < 0 {
+            let table_offset: usize = (entry as u32) as usize;
+            let o2_idx: usize = ((ip >> IPV4_SECOND_OCTET_SHIFT) as usize) & IPV4_SECOND_OCTET_MASK;
+            entry = unsafe {
+                *self
+                    .get_v4_sub_buckets()
+                    .get_unchecked(table_offset + o2_idx)
+            };
+        }
+        if (entry & BUCKET_SLICE_FLAG) == 0 {
+            let host: u32 = ip & IPV4_BUCKET_HOST_MASK;
+            let lo: u32 = (entry as u32) & V4_LEAF_LO_MASK;
+            let span: u32 = ((entry >> V4_LEAF_SPAN_SHIFT) as u32) & V4_LEAF_SPAN_MASK;
+            return host.wrapping_sub(lo) <= span;
+        }
+        let lo: usize = (entry & SLICE_LO_MASK) as usize;
+        let hi: usize = ((entry >> SLICE_HI_SHIFT) & SLICE_LO_MASK) as usize;
+        Self::search_v4_slice(unsafe { self.get_v4_ranges().get_unchecked(lo..hi) }, ip)
+    }
+
+    /// Evaluates a slice of IPv4 items into `out` with 8-ahead L2 sub-bucket prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Input IPv4 items.
+    /// - `&mut Vec<bool>` - Reusable output buffer cleared and populated in input order.
+    /// - `F` - Conversion closure from `T` to host-order `u32`.
+    #[inline(always)]
+    fn contains_v4_batch_core<T, F>(&self, items: &[T], out: &mut Vec<bool>, to_u32: F)
+    where
+        T: Copy,
+        F: Fn(T) -> u32,
+    {
+        out.clear();
+        let len: usize = items.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
+        if len < BATCH_PREFETCH_AHEAD {
+            let mut i: usize = 0;
+            while i < len {
+                let ip: u32 = to_u32(unsafe { *items.get_unchecked(i) });
+                unsafe {
+                    dst.add(i).write(self.contains_v4_u32(ip));
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let buckets: &[u64] = self.get_v4_buckets();
+        let sub_ptr: *const u64 = self.get_v4_sub_buckets().as_ptr();
+        let mut ring: [(u32, u64); BATCH_PREFETCH_AHEAD] = [(0, 0); BATCH_PREFETCH_AHEAD];
+        let mut init: usize = 0;
+        while init < BATCH_PREFETCH_AHEAD {
+            let ip: u32 = to_u32(unsafe { *items.get_unchecked(init) });
+            let b_entry: u64 =
+                unsafe { *buckets.get_unchecked((ip >> IPV4_FIRST_OCTET_SHIFT) as usize) };
+            ring[init] = (ip, b_entry);
+            if (b_entry as i64) < 0 {
+                let o2_idx: usize =
+                    ((ip >> IPV4_SECOND_OCTET_SHIFT) as usize) & IPV4_SECOND_OCTET_MASK;
+                unsafe {
+                    Self::prefetch_l1(sub_ptr.add((b_entry as u32) as usize + o2_idx));
+                }
+            }
+            init += 1;
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let slot: usize = i & (BATCH_PREFETCH_AHEAD - 1);
+            let (ip, b_entry): (u32, u64) = ring[slot];
+            let next: usize = i + BATCH_PREFETCH_AHEAD;
+            if next < len {
+                let nip: u32 = to_u32(unsafe { *items.get_unchecked(next) });
+                let nb_entry: u64 =
+                    unsafe { *buckets.get_unchecked((nip >> IPV4_FIRST_OCTET_SHIFT) as usize) };
+                ring[slot] = (nip, nb_entry);
+                if (nb_entry as i64) < 0 {
+                    let o2_idx: usize =
+                        ((nip >> IPV4_SECOND_OCTET_SHIFT) as usize) & IPV4_SECOND_OCTET_MASK;
+                    unsafe {
+                        Self::prefetch_l1(sub_ptr.add((nb_entry as u32) as usize + o2_idx));
+                    }
+                }
+            }
+            let hit: bool = self.contains_v4_u32_with_entry(ip, b_entry);
+            unsafe {
+                dst.add(i).write(hit);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Tests a batch of host-order `u32` IPv4 addresses into `out` with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32]` - Host-order IPv4 addresses to test.
+    /// - `&mut Vec<bool>` - Reusable destination buffer cleared and filled in input order.
+    pub fn contains_v4_u32_batch_into(&self, ips: &[u32], out: &mut Vec<bool>) {
+        self.contains_v4_batch_core(ips, out, |ip: u32| ip);
+    }
+
+    /// Tests a batch of host-order `u32` IPv4 addresses with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32]` - Host-order IPv4 addresses to test.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<bool>` - Per-address membership results.
+    pub fn contains_v4_u32_batch(&self, ips: &[u32]) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(ips.len());
+        self.contains_v4_u32_batch_into(ips, &mut out);
+        out
+    }
+
+    /// Tests a batch of `Ipv4Addr` addresses into `out` with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Ipv4Addr]` - IPv4 addresses to test.
+    /// - `&mut Vec<bool>` - Reusable destination buffer cleared and filled in input order.
+    pub fn contains_v4_batch_into(&self, addrs: &[Ipv4Addr], out: &mut Vec<bool>) {
+        self.contains_v4_batch_core(addrs, out, |addr: Ipv4Addr| u32::from(addr));
+    }
+
+    /// Tests a batch of `Ipv4Addr` addresses with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Ipv4Addr]` - IPv4 addresses to test.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<bool>` - Per-address membership results.
+    pub fn contains_v4_batch(&self, addrs: &[Ipv4Addr]) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(addrs.len());
+        self.contains_v4_batch_into(addrs, &mut out);
+        out
+    }
+
+    /// Evaluates a slice of IPv6 items into `out` with 8-ahead flat-table or sub-table prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Input IPv6 items.
+    /// - `&mut Vec<bool>` - Reusable output buffer cleared and populated in input order.
+    /// - `F` - Conversion closure from `T` to host-order `u128`.
+    #[inline(always)]
+    fn contains_v6_batch_core<T, F>(&self, items: &[T], out: &mut Vec<bool>, to_u128: F)
+    where
+        T: Copy,
+        F: Fn(T) -> u128,
+    {
+        out.clear();
+        let len: usize = items.len();
+        if len == 0 {
+            return;
+        }
+        let fast_table: &[u64] = self.get_v6_fast_table();
+        if !fast_table.is_empty() {
+            out.reserve(len);
+            let dst: *mut bool = out.as_mut_ptr();
+            let prefix_mask: u64 = self.get_v6_fast_prefix_mask();
+            let prefix_val: u64 = self.get_v6_fast_prefix_val();
+            let rem_mask: u64 = self.get_v6_fast_rem_mask();
+            let shift: u32 = self.get_v6_fast_shift();
+            let mask: usize = self.get_v6_fast_mask();
+            let ranges: &[(u128, u128)] = self.get_v6_ranges();
+            if len < BATCH_PREFETCH_AHEAD {
+                let mut i: usize = 0;
+                while i < len {
+                    let ip: u128 = to_u128(unsafe { *items.get_unchecked(i) });
+                    unsafe {
+                        dst.add(i).write(self.contains_v6_u128(ip));
+                    }
+                    i += 1;
+                }
+                unsafe {
+                    out.set_len(len);
+                }
+                return;
+            }
+            let fast_ptr: *const u64 = fast_table.as_ptr();
+            let mut ring: [(u128, usize, bool); BATCH_PREFETCH_AHEAD] =
+                [(0, 0, false); BATCH_PREFETCH_AHEAD];
+            let mut init: usize = 0;
+            while init < BATCH_PREFETCH_AHEAD {
+                let ip: u128 = to_u128(unsafe { *items.get_unchecked(init) });
+                let ip_hi: u64 = (ip >> 64) as u64;
+                let in_prefix: bool = (ip_hi & prefix_mask) == prefix_val;
+                let sub_idx: usize = ((ip_hi >> shift) as usize) & mask;
+                ring[init] = (ip, sub_idx, in_prefix);
+                if in_prefix {
+                    unsafe {
+                        Self::prefetch_l1(fast_ptr.add(sub_idx));
+                    }
+                }
+                init += 1;
+            }
+            let mut i: usize = 0;
+            while i < len {
+                let slot: usize = i & (BATCH_PREFETCH_AHEAD - 1);
+                let (ip, sub_idx, in_prefix): (u128, usize, bool) = ring[slot];
+                let next: usize = i + BATCH_PREFETCH_AHEAD;
+                if next < len {
+                    let nip: u128 = to_u128(unsafe { *items.get_unchecked(next) });
+                    let nip_hi: u64 = (nip >> 64) as u64;
+                    let nin_prefix: bool = (nip_hi & prefix_mask) == prefix_val;
+                    let nsub_idx: usize = ((nip_hi >> shift) as usize) & mask;
+                    ring[slot] = (nip, nsub_idx, nin_prefix);
+                    if nin_prefix {
+                        unsafe {
+                            Self::prefetch_l1(fast_ptr.add(nsub_idx));
+                        }
+                    }
+                }
+                let hit: bool = if !in_prefix {
+                    false
+                } else {
+                    let entry: u64 = unsafe { *fast_ptr.add(sub_idx) };
+                    if (entry & BUCKET_SLICE_FLAG) == 0 {
+                        let host: u64 = ((ip >> 64) as u64) & rem_mask;
+                        let lo: u64 = entry & V6_LEAF_LO_MASK;
+                        let span: u64 = (entry >> V6_LEAF_SPAN_SHIFT) & V6_LEAF_SPAN_MASK;
+                        host.wrapping_sub(lo) <= span
+                    } else {
+                        let lo: usize = (entry & SLICE_LO_MASK) as usize;
+                        let hi: usize = ((entry >> SLICE_HI_SHIFT) & SLICE_LO_MASK) as usize;
+                        Self::search_v6_slice(unsafe { ranges.get_unchecked(lo..hi) }, ip)
+                    }
+                };
+                unsafe {
+                    dst.add(i).write(hit);
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let Some(buckets) = self.get_v6_buckets() else {
+            out.resize(len, false);
+            return;
+        };
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
+        let sub_meta: &[(u128, u128, u32, u32)] = self.get_v6_sub_meta();
+        let sub_buckets: &[u64] = self.get_v6_sub_buckets();
+        let ranges: &[(u128, u128)] = self.get_v6_ranges();
+        let mut i: usize = 0;
+        while i < len {
+            let next: usize = i + BATCH_PREFETCH_AHEAD;
+            if next < len {
+                let nip: u128 = to_u128(unsafe { *items.get_unchecked(next) });
+                let nb_entry: u64 =
+                    unsafe { *buckets.get_unchecked((nip >> IPV6_FIRST_BYTE_SHIFT) as usize) };
+                if (nb_entry & BUCKET_SUBTABLE_FLAG) != 0 {
+                    let meta_idx: usize = (nb_entry & BUCKET_LO_MASK) as usize;
+                    let (p_val, p_mask, s_and_m, t_off): (u128, u128, u32, u32) =
+                        unsafe { *sub_meta.get_unchecked(meta_idx) };
+                    if (nip & p_mask) == p_val {
+                        let s_shift: u32 = s_and_m & IPV6_META_SHIFT_MASK;
+                        let s_mask: usize = (s_and_m >> IPV6_META_MASK_POS) as usize;
+                        let s_idx: usize = ((nip >> s_shift) as usize) & s_mask;
+                        unsafe {
+                            Self::prefetch_l1(sub_buckets.as_ptr().add((t_off as usize) + s_idx));
+                        }
+                    }
+                }
+            }
+            let ip: u128 = to_u128(unsafe { *items.get_unchecked(i) });
+            let bucket_idx: usize = (ip >> IPV6_FIRST_BYTE_SHIFT) as usize;
+            let mut entry: u64 = unsafe { *buckets.get_unchecked(bucket_idx) };
+            let mut hit: bool = false;
+            let mut skip: bool = false;
+            if (entry & BUCKET_SUBTABLE_FLAG) != 0 {
+                let meta_idx: usize = (entry & BUCKET_LO_MASK) as usize;
+                let (p_val, p_mask, s_and_m, t_off): (u128, u128, u32, u32) =
+                    unsafe { *sub_meta.get_unchecked(meta_idx) };
+                if (ip & p_mask) != p_val {
+                    skip = true;
+                } else {
+                    let s_shift: u32 = s_and_m & IPV6_META_SHIFT_MASK;
+                    let s_mask: usize = (s_and_m >> IPV6_META_MASK_POS) as usize;
+                    let s_idx: usize = ((ip >> s_shift) as usize) & s_mask;
+                    entry = unsafe { *sub_buckets.get_unchecked((t_off as usize) + s_idx) };
+                }
+            }
+            if !skip && entry != BUCKET_EMPTY {
+                if entry == BUCKET_FULL {
+                    hit = true;
+                } else {
+                    let lo: usize = (entry & BUCKET_LO_MASK) as usize;
+                    let hi: usize = (entry >> BUCKET_HI_SHIFT) as usize;
+                    hit = Self::search_v6_slice(unsafe { ranges.get_unchecked(lo..hi) }, ip);
+                }
+            }
+            unsafe {
+                dst.add(i).write(hit);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Tests a batch of host-order `u128` IPv6 addresses into `out` with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u128]` - Host-order IPv6 addresses to test.
+    /// - `&mut Vec<bool>` - Reusable destination buffer cleared and filled in input order.
+    pub fn contains_v6_u128_batch_into(&self, ips: &[u128], out: &mut Vec<bool>) {
+        self.contains_v6_batch_core(ips, out, |ip: u128| ip);
+    }
+
+    /// Tests a batch of host-order `u128` IPv6 addresses with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u128]` - Host-order IPv6 addresses to test.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<bool>` - Per-address membership results.
+    pub fn contains_v6_u128_batch(&self, ips: &[u128]) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(ips.len());
+        self.contains_v6_u128_batch_into(ips, &mut out);
+        out
+    }
+
+    /// Tests a batch of `Ipv6Addr` addresses into `out` with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Ipv6Addr]` - IPv6 addresses to test.
+    /// - `&mut Vec<bool>` - Reusable destination buffer cleared and filled in input order.
+    pub fn contains_v6_batch_into(&self, addrs: &[Ipv6Addr], out: &mut Vec<bool>) {
+        self.contains_v6_batch_core(addrs, out, |addr: Ipv6Addr| u128::from(addr));
+    }
+
+    /// Tests a batch of `Ipv6Addr` addresses with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Ipv6Addr]` - IPv6 addresses to test.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<bool>` - Per-address membership results.
+    pub fn contains_v6_batch(&self, addrs: &[Ipv6Addr]) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(addrs.len());
+        self.contains_v6_batch_into(addrs, &mut out);
+        out
+    }
+
+    /// Tests a mixed batch of `IpAddr` addresses into `out` with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[IpAddr]` - Mixed IPv4/IPv6 addresses to test.
+    /// - `&mut Vec<bool>` - Reusable destination buffer cleared and filled in input order.
+    pub fn contains_batch_into(&self, addrs: &[IpAddr], out: &mut Vec<bool>) {
+        out.clear();
+        let len: usize = addrs.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
+        let v4_buckets: &[u64] = self.get_v4_buckets();
+        let v4_sub: *const u64 = self.get_v4_sub_buckets().as_ptr();
+        let v6_fast: &[u64] = self.get_v6_fast_table();
+        let v6_shift: u32 = self.get_v6_fast_shift();
+        let v6_mask: usize = self.get_v6_fast_mask();
+        let mut i: usize = 0;
+        while i < len {
+            let next: usize = i + BATCH_PREFETCH_AHEAD;
+            if next < len {
+                match unsafe { *addrs.get_unchecked(next) } {
+                    IpAddr::V4(v4) => {
+                        let ip: u32 = u32::from(v4);
+                        let b_entry: u64 = unsafe {
+                            *v4_buckets.get_unchecked((ip >> IPV4_FIRST_OCTET_SHIFT) as usize)
+                        };
+                        if (b_entry as i64) < 0 {
+                            let o2_idx: usize =
+                                ((ip >> IPV4_SECOND_OCTET_SHIFT) as usize) & IPV4_SECOND_OCTET_MASK;
+                            unsafe {
+                                Self::prefetch_l1(v4_sub.add((b_entry as u32) as usize + o2_idx));
+                            }
+                        }
+                    }
+                    IpAddr::V6(v6) => {
+                        if !v6_fast.is_empty() {
+                            let ip_hi: u64 = (u128::from(v6) >> 64) as u64;
+                            let sub_idx: usize = ((ip_hi >> v6_shift) as usize) & v6_mask;
+                            unsafe {
+                                Self::prefetch_l1(v6_fast.as_ptr().add(sub_idx));
+                            }
+                        }
+                    }
+                }
+            }
+            let hit: bool = self.contains(unsafe { *addrs.get_unchecked(i) });
+            unsafe {
+                dst.add(i).write(hit);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Tests a mixed batch of `IpAddr` addresses with 8-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[IpAddr]` - Mixed IPv4/IPv6 addresses to test.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<bool>` - Per-address membership results.
+    pub fn contains_batch(&self, addrs: &[IpAddr]) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(addrs.len());
+        self.contains_batch_into(addrs, &mut out);
+        out
+    }
+
     /// Checks whether an `IpAddr` matches any CIDR block in the set.
     ///
     /// # Arguments
@@ -2394,6 +2868,335 @@ impl<V> TbmTrie<V> {
         }
     }
 
+    /// Completes an IPv4 Tree-Bitmap walk from a preloaded DIR-12 root entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Host-order IPv4 address.
+    /// - `u64` - Preloaded DIR-12 table entry.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&V>` - Borrowed value of the longest matching prefix, or `None`.
+    #[inline(always)]
+    fn lookup_v4_from_dir_entry(&self, raw: u32, entry: u64) -> Option<&V> {
+        let Self { nodes, values, .. } = self;
+        let mut best: u32 = entry as u32;
+        let mut node_plus_one: u32 = (entry >> TBM_DIR_NODE_SHIFT) as u32;
+        if node_plus_one != 0 {
+            let mut shift: u32 = 16;
+            loop {
+                let node: &TbmNode = unsafe { nodes.get_unchecked((node_plus_one - 1) as usize) };
+                let nibble: usize = if shift < 32 {
+                    ((raw >> shift) & 0xF) as usize
+                } else {
+                    0
+                };
+                let hit: u32 = node.best_internal_for_nibble(nibble);
+                if hit != 0 {
+                    best = hit;
+                }
+                if shift >= 32 {
+                    break;
+                }
+                let Some(next) = node.child_for_nibble(nibble) else {
+                    break;
+                };
+                node_plus_one = next + 1;
+                shift = shift.wrapping_sub(4);
+            }
+        }
+        if best == 0 {
+            None
+        } else {
+            unsafe { values.get_unchecked((best - 1) as usize) }.as_ref()
+        }
+    }
+
+    /// Resolves a batch of IPv4 items into `out` using a 2-stage 8-ahead DIR-12 + 4-ahead TBM node prefetch pipeline.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target IPv4 Tree-Bitmap trie.
+    /// - `&[T]` - Input IPv4 items.
+    /// - `&mut Vec<Option<&'a V>>` - Reusable output buffer cleared and populated in input order.
+    /// - `F` - Conversion closure from `T` to host-order `u32`.
+    #[inline(always)]
+    pub(crate) fn lookup_v4_batch_core<'a, T, F>(
+        &'a self,
+        items: &[T],
+        out: &mut Vec<Option<&'a V>>,
+        to_u32: F,
+    ) where
+        T: Copy,
+        F: Fn(T) -> u32,
+    {
+        out.clear();
+        let len: usize = items.len();
+        if len == 0 {
+            return;
+        }
+        let Self { nodes, dir, .. } = self;
+        if dir.is_empty() {
+            out.resize(len, None);
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut Option<&'a V> = out.as_mut_ptr();
+        if len < BATCH_PREFETCH_AHEAD {
+            let mut i: usize = 0;
+            while i < len {
+                let raw: u32 = to_u32(unsafe { *items.get_unchecked(i) });
+                unsafe {
+                    dst.add(i).write(self.lookup_v4(raw));
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let dir_ptr: *const u64 = dir.as_ptr();
+        let nodes_ptr: *const TbmNode = nodes.as_ptr();
+        let mut ring: [(u32, u64); TBM_STAGE2_PREFETCH_AHEAD] = [(0, 0); TBM_STAGE2_PREFETCH_AHEAD];
+        let mut w: usize = 0;
+        while w < TBM_STAGE2_PREFETCH_AHEAD {
+            let raw: u32 = to_u32(unsafe { *items.get_unchecked(w) });
+            let entry: u64 = unsafe { *dir_ptr.add((raw >> TBM_V4_DIR_SHIFT) as usize) };
+            ring[w] = (raw, entry);
+            let node_plus_one: u32 = (entry >> TBM_DIR_NODE_SHIFT) as u32;
+            if node_plus_one != 0 {
+                unsafe {
+                    IpCidrSet::prefetch_l1(nodes_ptr.add((node_plus_one - 1) as usize));
+                }
+            }
+            let raw_dir: u32 =
+                to_u32(unsafe { *items.get_unchecked(w + TBM_STAGE2_PREFETCH_AHEAD) });
+            unsafe {
+                IpCidrSet::prefetch_l1(dir_ptr.add((raw_dir >> TBM_V4_DIR_SHIFT) as usize));
+            }
+            w += 1;
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let slot: usize = i & (TBM_STAGE2_PREFETCH_AHEAD - 1);
+            let (raw, entry): (u32, u64) = ring[slot];
+            let s1: usize = i + BATCH_PREFETCH_AHEAD;
+            if s1 < len {
+                let raw1: u32 = to_u32(unsafe { *items.get_unchecked(s1) });
+                unsafe {
+                    IpCidrSet::prefetch_l1(dir_ptr.add((raw1 >> TBM_V4_DIR_SHIFT) as usize));
+                }
+            }
+            let s2: usize = i + TBM_STAGE2_PREFETCH_AHEAD;
+            if s2 < len {
+                let raw2: u32 = to_u32(unsafe { *items.get_unchecked(s2) });
+                let entry2: u64 = unsafe { *dir_ptr.add((raw2 >> TBM_V4_DIR_SHIFT) as usize) };
+                ring[slot] = (raw2, entry2);
+                let node_plus_one: u32 = (entry2 >> TBM_DIR_NODE_SHIFT) as u32;
+                if node_plus_one != 0 {
+                    unsafe {
+                        IpCidrSet::prefetch_l1(nodes_ptr.add((node_plus_one - 1) as usize));
+                    }
+                }
+            }
+            let res: Option<&'a V> = self.lookup_v4_from_dir_entry(raw, entry);
+            unsafe {
+                dst.add(i).write(res);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Completes an IPv6 Tree-Bitmap walk from a preloaded DIR-12 root entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Upper 64 bits of the IPv6 address.
+    /// - `u64` - Lower 64 bits of the IPv6 address.
+    /// - `u64` - Preloaded DIR-12 table entry.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&V>` - Borrowed value of the longest matching prefix, or `None`.
+    #[inline(always)]
+    fn lookup_v6_from_dir_entry(&self, hi: u64, lo: u64, entry: u64) -> Option<&V> {
+        let Self { nodes, values, .. } = self;
+        let mut best: u32 = entry as u32;
+        let mut node_plus_one: u32 = (entry >> TBM_DIR_NODE_SHIFT) as u32;
+        if node_plus_one != 0 {
+            let mut shift: u32 = 112;
+            loop {
+                let node: &TbmNode = unsafe { nodes.get_unchecked((node_plus_one - 1) as usize) };
+                let nibble: usize = if shift >= 128 {
+                    0
+                } else if shift >= 64 {
+                    ((hi >> (shift - 64)) & 0xF) as usize
+                } else {
+                    ((lo >> shift) & 0xF) as usize
+                };
+                let hit: u32 = node.best_internal_for_nibble(nibble);
+                if hit != 0 {
+                    best = hit;
+                }
+                if shift >= 128 {
+                    break;
+                }
+                let Some(next) = node.child_for_nibble(nibble) else {
+                    break;
+                };
+                node_plus_one = next + 1;
+                shift = shift.wrapping_sub(4);
+            }
+        }
+        if best == 0 {
+            None
+        } else {
+            unsafe { values.get_unchecked((best - 1) as usize) }.as_ref()
+        }
+    }
+
+    /// Resolves a batch of IPv6 items into `out` using a 2-stage 8-ahead DIR-12 + 4-ahead TBM node prefetch pipeline.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target IPv6 Tree-Bitmap trie.
+    /// - `&[T]` - Input IPv6 items.
+    /// - `&mut Vec<Option<&'a V>>` - Reusable output buffer cleared and populated in input order.
+    /// - `F` - Conversion closure from `T` to host-order `u128`.
+    #[inline(always)]
+    pub(crate) fn lookup_v6_batch_core<'a, T, F>(
+        &'a self,
+        items: &[T],
+        out: &mut Vec<Option<&'a V>>,
+        to_u128: F,
+    ) where
+        T: Copy,
+        F: Fn(T) -> u128,
+    {
+        out.clear();
+        let len: usize = items.len();
+        if len == 0 {
+            return;
+        }
+        let Self { nodes, dir, .. } = self;
+        if dir.is_empty() {
+            out.resize(len, None);
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut Option<&'a V> = out.as_mut_ptr();
+        if len < BATCH_PREFETCH_AHEAD {
+            let mut i: usize = 0;
+            while i < len {
+                let raw: u128 = to_u128(unsafe { *items.get_unchecked(i) });
+                unsafe {
+                    dst.add(i).write(self.lookup_v6(raw));
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let dir_ptr: *const u64 = dir.as_ptr();
+        let nodes_ptr: *const TbmNode = nodes.as_ptr();
+        let mut ring: [(u64, u64, u64); TBM_STAGE2_PREFETCH_AHEAD] =
+            [(0, 0, 0); TBM_STAGE2_PREFETCH_AHEAD];
+        let mut w: usize = 0;
+        while w < TBM_STAGE2_PREFETCH_AHEAD {
+            let raw: u128 = to_u128(unsafe { *items.get_unchecked(w) });
+            let hi: u64 = (raw >> 64) as u64;
+            let lo: u64 = raw as u64;
+            let entry: u64 = unsafe { *dir_ptr.add((hi >> TBM_V6_HI_DIR_SHIFT) as usize) };
+            ring[w] = (hi, lo, entry);
+            let node_plus_one: u32 = (entry >> TBM_DIR_NODE_SHIFT) as u32;
+            if node_plus_one != 0 {
+                unsafe {
+                    IpCidrSet::prefetch_l1(nodes_ptr.add((node_plus_one - 1) as usize));
+                }
+            }
+            let raw_dir: u128 =
+                to_u128(unsafe { *items.get_unchecked(w + TBM_STAGE2_PREFETCH_AHEAD) });
+            let hi_dir: u64 = (raw_dir >> 64) as u64;
+            unsafe {
+                IpCidrSet::prefetch_l1(dir_ptr.add((hi_dir >> TBM_V6_HI_DIR_SHIFT) as usize));
+            }
+            w += 1;
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let slot: usize = i & (TBM_STAGE2_PREFETCH_AHEAD - 1);
+            let (hi, lo, entry): (u64, u64, u64) = ring[slot];
+            let s1: usize = i + BATCH_PREFETCH_AHEAD;
+            if s1 < len {
+                let raw1: u128 = to_u128(unsafe { *items.get_unchecked(s1) });
+                let hi1: u64 = (raw1 >> 64) as u64;
+                unsafe {
+                    IpCidrSet::prefetch_l1(dir_ptr.add((hi1 >> TBM_V6_HI_DIR_SHIFT) as usize));
+                }
+            }
+            let s2: usize = i + TBM_STAGE2_PREFETCH_AHEAD;
+            if s2 < len {
+                let raw2: u128 = to_u128(unsafe { *items.get_unchecked(s2) });
+                let hi2: u64 = (raw2 >> 64) as u64;
+                let lo2: u64 = raw2 as u64;
+                let entry2: u64 = unsafe { *dir_ptr.add((hi2 >> TBM_V6_HI_DIR_SHIFT) as usize) };
+                ring[slot] = (hi2, lo2, entry2);
+                let node_plus_one: u32 = (entry2 >> TBM_DIR_NODE_SHIFT) as u32;
+                if node_plus_one != 0 {
+                    unsafe {
+                        IpCidrSet::prefetch_l1(nodes_ptr.add((node_plus_one - 1) as usize));
+                    }
+                }
+            }
+            let res: Option<&'a V> = self.lookup_v6_from_dir_entry(hi, lo, entry);
+            unsafe {
+                dst.add(i).write(res);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Prefetches the DIR-12 entry for an IPv4 address if the directory is populated.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Host-order IPv4 address.
+    #[inline(always)]
+    pub(crate) fn prefetch_dir_v4(&self, raw: u32) {
+        let Self { dir, .. } = self;
+        if !dir.is_empty() {
+            unsafe {
+                IpCidrSet::prefetch_l1(dir.as_ptr().add((raw >> TBM_V4_DIR_SHIFT) as usize));
+            }
+        }
+    }
+
+    /// Prefetches the DIR-12 entry for an IPv6 address if the directory is populated.
+    ///
+    /// # Arguments
+    ///
+    /// - `u128` - Host-order IPv6 address.
+    #[inline(always)]
+    pub(crate) fn prefetch_dir_v6(&self, raw: u128) {
+        let Self { dir, .. } = self;
+        if !dir.is_empty() {
+            let hi: u64 = (raw >> 64) as u64;
+            unsafe {
+                IpCidrSet::prefetch_l1(dir.as_ptr().add((hi >> TBM_V6_HI_DIR_SHIFT) as usize));
+            }
+        }
+    }
+
     /// Compares two Tree-Bitmap subtrees canonically by logical prefix structure and stored values.
     ///
     /// # Arguments
@@ -2639,5 +3442,164 @@ impl<V> IpCidrMap<V> {
     pub fn get_v6(&self, addr: Ipv6Addr) -> Option<&V> {
         let Self { v6, .. } = self;
         v6.lookup_v6(u128::from(addr))
+    }
+
+    /// Resolves a batch of host-order `u32` IPv4 addresses into `out` with 2-stage DIR-12 + TBM node prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target CIDR routing map.
+    /// - `&[u32]` - Host-order IPv4 addresses to resolve.
+    /// - `&mut Vec<Option<&'a V>>` - Reusable output buffer cleared and populated in input order.
+    pub fn lookup_v4_u32_batch_into<'a>(&'a self, ips: &[u32], out: &mut Vec<Option<&'a V>>) {
+        let Self { v4, .. } = self;
+        v4.lookup_v4_batch_core(ips, out, |ip: u32| ip);
+    }
+
+    /// Resolves a batch of host-order `u32` IPv4 addresses with 2-stage DIR-12 + TBM node prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32]` - Host-order IPv4 addresses to resolve.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Option<&V>>` - Longest-prefix route matches aligned with `ips`.
+    pub fn lookup_v4_u32_batch(&self, ips: &[u32]) -> Vec<Option<&V>> {
+        let mut out: Vec<Option<&V>> = Vec::with_capacity(ips.len());
+        self.lookup_v4_u32_batch_into(ips, &mut out);
+        out
+    }
+
+    /// Resolves a batch of `Ipv4Addr` addresses into `out` with 2-stage DIR-12 + TBM node prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target CIDR routing map.
+    /// - `&[Ipv4Addr]` - IPv4 addresses to resolve.
+    /// - `&mut Vec<Option<&'a V>>` - Reusable output buffer cleared and populated in input order.
+    pub fn lookup_v4_batch_into<'a>(&'a self, addrs: &[Ipv4Addr], out: &mut Vec<Option<&'a V>>) {
+        let Self { v4, .. } = self;
+        v4.lookup_v4_batch_core(addrs, out, |addr: Ipv4Addr| u32::from(addr));
+    }
+
+    /// Resolves a batch of `Ipv4Addr` addresses with 2-stage DIR-12 + TBM node prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Ipv4Addr]` - IPv4 addresses to resolve.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Option<&V>>` - Longest-prefix route matches aligned with `addrs`.
+    pub fn lookup_v4_batch(&self, addrs: &[Ipv4Addr]) -> Vec<Option<&V>> {
+        let mut out: Vec<Option<&V>> = Vec::with_capacity(addrs.len());
+        self.lookup_v4_batch_into(addrs, &mut out);
+        out
+    }
+
+    /// Resolves a batch of host-order `u128` IPv6 addresses into `out` with 2-stage DIR-12 + TBM node prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target CIDR routing map.
+    /// - `&[u128]` - Host-order IPv6 addresses to resolve.
+    /// - `&mut Vec<Option<&'a V>>` - Reusable output buffer cleared and populated in input order.
+    pub fn lookup_v6_u128_batch_into<'a>(&'a self, ips: &[u128], out: &mut Vec<Option<&'a V>>) {
+        let Self { v6, .. } = self;
+        v6.lookup_v6_batch_core(ips, out, |ip: u128| ip);
+    }
+
+    /// Resolves a batch of host-order `u128` IPv6 addresses with 2-stage DIR-12 + TBM node prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u128]` - Host-order IPv6 addresses to resolve.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Option<&V>>` - Longest-prefix route matches aligned with `ips`.
+    pub fn lookup_v6_u128_batch(&self, ips: &[u128]) -> Vec<Option<&V>> {
+        let mut out: Vec<Option<&V>> = Vec::with_capacity(ips.len());
+        self.lookup_v6_u128_batch_into(ips, &mut out);
+        out
+    }
+
+    /// Resolves a batch of `Ipv6Addr` addresses into `out` with 2-stage DIR-12 + TBM node prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target CIDR routing map.
+    /// - `&[Ipv6Addr]` - IPv6 addresses to resolve.
+    /// - `&mut Vec<Option<&'a V>>` - Reusable output buffer cleared and populated in input order.
+    pub fn lookup_v6_batch_into<'a>(&'a self, addrs: &[Ipv6Addr], out: &mut Vec<Option<&'a V>>) {
+        let Self { v6, .. } = self;
+        v6.lookup_v6_batch_core(addrs, out, |addr: Ipv6Addr| u128::from(addr));
+    }
+
+    /// Resolves a batch of `Ipv6Addr` addresses with 2-stage DIR-12 + TBM node prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Ipv6Addr]` - IPv6 addresses to resolve.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Option<&V>>` - Longest-prefix route matches aligned with `addrs`.
+    pub fn lookup_v6_batch(&self, addrs: &[Ipv6Addr]) -> Vec<Option<&V>> {
+        let mut out: Vec<Option<&V>> = Vec::with_capacity(addrs.len());
+        self.lookup_v6_batch_into(addrs, &mut out);
+        out
+    }
+
+    /// Resolves a mixed batch of `IpAddr` addresses into `out` with 8-ahead DIR-12 software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target CIDR routing map.
+    /// - `&[IpAddr]` - Mixed IPv4/IPv6 addresses to resolve.
+    /// - `&mut Vec<Option<&'a V>>` - Reusable output buffer cleared and populated in input order.
+    pub fn lookup_batch_into<'a>(&'a self, addrs: &[IpAddr], out: &mut Vec<Option<&'a V>>) {
+        out.clear();
+        let len: usize = addrs.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut Option<&'a V> = out.as_mut_ptr();
+        let Self { v4, v6 } = self;
+        let mut i: usize = 0;
+        while i < len {
+            let next: usize = i + BATCH_PREFETCH_AHEAD;
+            if next < len {
+                match unsafe { *addrs.get_unchecked(next) } {
+                    IpAddr::V4(ip4) => v4.prefetch_dir_v4(u32::from(ip4)),
+                    IpAddr::V6(ip6) => v6.prefetch_dir_v6(u128::from(ip6)),
+                }
+            }
+            let res: Option<&'a V> = self.get(unsafe { *addrs.get_unchecked(i) });
+            unsafe {
+                dst.add(i).write(res);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Resolves a mixed batch of `IpAddr` addresses with 8-ahead DIR-12 software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[IpAddr]` - Mixed IPv4/IPv6 addresses to resolve.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Option<&V>>` - Longest-prefix route matches aligned with `addrs`.
+    pub fn lookup_batch(&self, addrs: &[IpAddr]) -> Vec<Option<&V>> {
+        let mut out: Vec<Option<&V>> = Vec::with_capacity(addrs.len());
+        self.lookup_batch_into(addrs, &mut out);
+        out
     }
 }

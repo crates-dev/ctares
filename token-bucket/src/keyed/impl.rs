@@ -1259,7 +1259,74 @@ impl<T> ShardRwLock<T> {
         atomic::fence(Ordering::SeqCst);
     }
 
+    /// Marks an owned reader slot active and checks whether any writer is active or waiting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU32` - Caller's owned reader counter.
+    /// - `u32` - Previously observed counter value.
+    /// - `&AtomicU32` - Writer flag indicating active or waiting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when no writer is active or waiting.
+    #[inline(always)]
+    fn enter_owned_reader(active: &AtomicU32, prev: u32, writer_flag: &AtomicU32) -> bool {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            active.store(prev + 1, Ordering::Relaxed);
+            atomic::compiler_fence(Ordering::SeqCst);
+            return writer_flag.load(Ordering::Relaxed) == 0;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            active.store(prev + 1, Ordering::Relaxed);
+            atomic::compiler_fence(Ordering::SeqCst);
+            return writer_flag.load(Ordering::Relaxed) == 0;
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            active.store(prev + 1, Ordering::SeqCst);
+            writer_flag.load(Ordering::SeqCst) == 0
+        }
+    }
+
+    /// Releases an owned reader slot with platform-appropriate memory ordering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU32` - Caller's owned reader counter.
+    /// - `u32` - Previous nesting depth to restore.
+    #[inline(always)]
+    pub(crate) fn exit_owned_reader(active: &AtomicU32, prev: u32) {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            atomic::compiler_fence(Ordering::Release);
+            active.store(prev, Ordering::Relaxed);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            atomic::compiler_fence(Ordering::Release);
+            active.store(prev, Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            active.store(prev, Ordering::Release);
+        }
+    }
+
     /// Acquires a shared read lock using the caller's owned `ReaderSlot` with zero RMW ops.
+    ///
+    /// On Linux and Windows, uses a zero-fence `compiler_fence(SeqCst)` paired with writer-side
+    /// OS asymmetric barriers (`sys_membarrier` / `FlushProcessWriteBuffers`). On macOS and other
+    /// platforms, pairs `store(SeqCst)` (`stlr`) with `load(SeqCst)` (`ldar`) to establish Dekker
+    /// ordering without issuing a full store-buffer-draining `dmb ish` hardware fence.
     ///
     /// # Arguments
     ///
@@ -1281,9 +1348,8 @@ impl<T> ShardRwLock<T> {
         if slot.get_owner_tid().load(Ordering::Relaxed) == tid {
             let active: &AtomicU32 = slot.get_active();
             let prev: u32 = active.load(Ordering::Relaxed);
-            active.store(prev + 1, Ordering::Relaxed);
-            Self::reader_entry_barrier();
-            if self.get_writer_flag().load(Ordering::Relaxed) == 0 {
+            let writer_clear: bool = Self::enter_owned_reader(active, prev, self.get_writer_flag());
+            if writer_clear {
                 return ShardReadGuard {
                     counter: active,
                     owned_prev: prev,
@@ -1439,6 +1505,7 @@ impl<T> ShardRwLock<T> {
         while overflow.get_readers().load(Ordering::SeqCst) != 0 {
             Self::backoff_spin(&mut overflow_spins);
         }
+        Self::issue_asymmetric_writer_barrier();
         ShardWriteGuard { lock: self }
     }
 }
@@ -1529,12 +1596,12 @@ impl<T> Deref for ShardReadGuard<'_, T> {
 
 /// Release on drop for `ShardReadGuard`.
 impl<T> Drop for ShardReadGuard<'_, T> {
-    /// Releases the reader slot with `Release` ordering (plain store for owned slots).
+    /// Releases the reader slot with asymmetric compiler-fence ordering on Linux/Windows or `Release` store elsewhere.
     #[inline(always)]
     fn drop(&mut self) {
         let prev: u32 = self.get_owned_prev();
         if prev != GUARD_SHARED_OVERFLOW {
-            self.get_counter().store(prev, Ordering::Release);
+            ShardRwLock::<T>::exit_owned_reader(self.get_counter(), prev);
         } else {
             Self::release_overflow(self.get_counter());
         }

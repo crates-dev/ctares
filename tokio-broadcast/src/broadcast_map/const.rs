@@ -17,10 +17,28 @@ pub(crate) const MAP_SHARD_MASK: usize = MAP_SHARD_COUNT - 1;
 pub(crate) const MAP_SHARD_SHIFT: u32 = 50;
 
 /// Number of cache-line-isolated per-thread reader slots eliminating cross-core lock bouncing.
-pub(crate) const READER_SLOT_COUNT: usize = 32;
+pub(crate) const READER_SLOT_COUNT: usize = 64;
 
 /// Bitmask mapping thread slot indices into `0..READER_SLOT_COUNT`.
 pub(crate) const READER_SLOT_MASK: usize = READER_SLOT_COUNT - 1;
+
+/// Linux `membarrier(2)` syscall number on `x86_64`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) const SYS_MEMBARRIER: isize = 324;
+
+/// Linux `membarrier(2)` syscall number on `aarch64`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) const SYS_MEMBARRIER: isize = 283;
+
+/// Linux `MEMBARRIER_CMD_PRIVATE_EXPEDITED` command flag for asymmetric writer barriers.
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 8;
+
+/// Linux `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` command flag executed once per process.
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 16;
 
 /// Uninitialized sentinel for zero-overhead `const` thread-local reader slot storage.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]

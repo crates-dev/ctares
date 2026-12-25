@@ -194,7 +194,7 @@ pub(crate) const NEON_BIT_WEIGHTS: [u8; 16] =
     [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
 /// ASCII space byte (`0x20`).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const CRON_SPACE_BYTE: u8 = b' ';
 
 /// ASCII printable lower bound (`0x21`, `'!'`).

@@ -37,10 +37,11 @@ pub(crate) use std::{
     ffi::{OsStr, OsString},
     fmt::{Arguments, Display, Error, Formatter},
     fs::{self, DirEntry, File, FileType},
+    hash::{BuildHasherDefault, Hasher},
     io::{self, ErrorKind, Read},
-    mem::MaybeUninit,
+    mem::{MaybeUninit, swap},
     num::NonZeroUsize,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{self, ExitStatus, Output, Stdio},
     str::{Split, SplitWhitespace, from_utf8},
     sync::{
@@ -67,10 +68,7 @@ pub(crate) use {
     color_output::*,
     log::{self, SetLoggerError},
     lombok_macros::*,
-    serde::{
-        Deserialize, Serialize,
-        de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor},
-    },
+    serde::Serialize,
     tidy::{
         self, Eol, Language, Options, Shared, Whitespace, Wrap,
         css::Dialect,

@@ -381,3 +381,52 @@ fn test_prefetched_batch_filters_and_benchmark() {
     black_box(acc);
     println!("[bench bloom-bitset] blocked_batch={bf_ns:.2}ns/op counting_batch={cbf_ns:.2}ns/op");
 }
+
+#[test]
+fn blocked_bloom_contains_batch_into_and_hll_insert_batch_parity() {
+    let keys: Vec<String> = (0..128usize)
+        .map(|i: usize| format!("batch-elem-{i}"))
+        .collect();
+    let key_refs: Vec<&[u8]> = keys.iter().map(|s: &String| s.as_bytes()).collect();
+    let absent: Vec<String> = (1000..1128usize)
+        .map(|i: usize| format!("absent-elem-{i}"))
+        .collect();
+    let absent_refs: Vec<&[u8]> = absent.iter().map(|s: &String| s.as_bytes()).collect();
+    let mut bf: BlockedBloomFilter = BlockedBloomFilter::with_rate(2_000, 0.01);
+    let inserted: usize = bf.insert_batch(&key_refs);
+    assert_eq!(inserted, key_refs.len());
+    let mut out: Vec<bool> = vec![false; 3];
+    bf.contains_batch_into(&key_refs[..4], &mut out);
+    assert_eq!(out, vec![true; 4]);
+    bf.contains_batch_into(&key_refs, &mut out);
+    assert_eq!(out.len(), key_refs.len());
+    assert!(out.iter().all(|&b: &bool| b));
+    bf.contains_batch_into(&absent_refs, &mut out);
+    let fp: usize = out.iter().filter(|&&b: &&bool| b).count();
+    assert!(fp < 8);
+    let mut bf_wide: BlockedBloomFilter = BlockedBloomFilter::with_blocks(32, 12);
+    let _: usize = bf_wide.insert_batch(&key_refs);
+    bf_wide.contains_batch_into(&key_refs, &mut out);
+    assert_eq!(out.len(), key_refs.len());
+    assert!(out.iter().all(|&b: &bool| b));
+    let mut hll_scalar: HyperLogLog = HyperLogLog::new(10);
+    let mut hll_batch: HyperLogLog = HyperLogLog::new(10);
+    for &item in &key_refs {
+        hll_scalar.insert(item);
+    }
+    hll_batch.insert_batch(&key_refs[..4]);
+    hll_batch.insert_batch(&key_refs[4..]);
+    assert_eq!(hll_batch.as_registers(), hll_scalar.as_registers());
+    assert!((hll_batch.estimate() - hll_scalar.estimate()).abs() < 1e-9);
+    let mut hll_small: HyperLogLog = HyperLogLog::new(4);
+    hll_small.insert_batch(&key_refs);
+    assert!(hll_small.estimate() > 50.0);
+    let mut hll_a: HyperLogLog = HyperLogLog::new(6);
+    let mut hll_b: HyperLogLog = HyperLogLog::new(6);
+    hll_a.insert_batch(&key_refs[..64]);
+    hll_b.insert_batch(&key_refs[64..]);
+    assert!(hll_a.merge(&hll_b));
+    let mut hll_all: HyperLogLog = HyperLogLog::new(6);
+    hll_all.insert_batch(&key_refs);
+    assert_eq!(hll_a.as_registers(), hll_all.as_registers());
+}

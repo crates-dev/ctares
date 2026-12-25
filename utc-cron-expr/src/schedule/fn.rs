@@ -418,7 +418,7 @@ pub(crate) fn prev_hms_same_day(
     Some((carry_h, last_min, last_sec))
 }
 
-/// Computes a 32-bit space-position bitmask for an ASCII-only byte slice of length `16..=32` using NEON.
+/// Computes a 32-bit space-position bitmask for an ASCII-only byte slice of length `16..=32` using SIMD.
 ///
 /// # Arguments
 ///
@@ -429,7 +429,7 @@ pub(crate) fn prev_hms_same_day(
 /// - `Option<u32>` - Bitmask with bit `i` set iff `bytes[i] == b' '`, or `None` if any byte is `< 0x20` or `>= 0x80`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub(crate) fn space_mask_neon_16_32(bytes: &[u8]) -> Option<u32> {
+pub(crate) fn space_mask_simd_16_32(bytes: &[u8]) -> Option<u32> {
     let len: usize = bytes.len();
     let ptr: *const u8 = bytes.as_ptr();
     unsafe {
@@ -450,6 +450,36 @@ pub(crate) fn space_mask_neon_16_32(bytes: &[u8]) -> Option<u32> {
         let packed: u32 = vgetq_lane_u32(vreinterpretq_u32_u8(p2), 0);
         let lo: u32 = packed & 0xFFFF;
         let hi: u32 = (packed >> 16) >> (32 - len);
+        Some(lo | (hi << 16))
+    }
+}
+
+/// Computes a 32-bit space-position bitmask for an ASCII-only byte slice of length `16..=32` using baseline SSE2.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed byte slice of length `16..=32`.
+///
+/// # Returns
+///
+/// - `Option<u32>` - Bitmask with bit `i` set iff `bytes[i] == b' '`, or `None` if any byte is `< 0x20` or `>= 0x80`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn space_mask_simd_16_32(bytes: &[u8]) -> Option<u32> {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let v0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let v1: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+        let min_ascii: __m128i = _mm_set1_epi8(0x1F);
+        let ok0: __m128i = _mm_cmpgt_epi8(v0, min_ascii);
+        let ok1: __m128i = _mm_cmpgt_epi8(v1, min_ascii);
+        if _mm_movemask_epi8(_mm_and_si128(ok0, ok1)) != 0xFFFF {
+            return None;
+        }
+        let sp: __m128i = _mm_set1_epi8(CRON_SPACE_BYTE as i8);
+        let lo: u32 = (_mm_movemask_epi8(_mm_cmpeq_epi8(v0, sp)) as u32) & 0xFFFF;
+        let hi: u32 = ((_mm_movemask_epi8(_mm_cmpeq_epi8(v1, sp)) as u32) & 0xFFFF) >> (32 - len);
         Some(lo | (hi << 16))
     }
 }
