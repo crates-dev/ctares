@@ -383,7 +383,7 @@ unsafe fn sha256_compress_x86_sha(state: &mut [u32; 8], block: &[u8; SHA256_BLOC
 ///
 /// - `[u8; SHA256_DIGEST_LEN]` - Final 32-byte big-endian SHA-256 digest.
 #[cfg(target_arch = "x86_64")]
-#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[cfg(target_feature = "sha")]
 #[target_feature(enable = "sha,sse4.1")]
 unsafe fn sha256_oneshot_x86_sha(
     mut state: [u32; 8],
@@ -625,8 +625,15 @@ pub(crate) fn sha256_oneshot_from_state(
         // SAFETY: ARMv8 `sha2` is guaranteed on this target.
         unsafe { sha256_oneshot_aarch64(state, prefix_bytes, data) }
     }
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_feature = "sha")]
+    {
+        // SAFETY: Compile-time `sha` target feature implies `sse4.1` support.
+        unsafe { sha256_oneshot_x86_sha(state, prefix_bytes, data) }
+    }
     #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
     {
         #[cfg(target_arch = "aarch64")]
         #[cfg(target_endian = "little")]
@@ -634,19 +641,6 @@ pub(crate) fn sha256_oneshot_from_state(
         if has_aarch64_sha2() {
             // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
             return unsafe { sha256_oneshot_aarch64(state, prefix_bytes, data) };
-        }
-        #[cfg(target_arch = "x86_64")]
-        #[cfg(target_feature = "sha")]
-        {
-            // SAFETY: Compile-time `sha` target feature guarantees `sha` and `sse4.1` support.
-            return unsafe { sha256_oneshot_x86_sha(state, prefix_bytes, data) };
-        }
-        #[cfg(target_arch = "x86_64")]
-        #[cfg(not(target_feature = "sha"))]
-        #[cfg(not(debug_assertions))]
-        if has_x86_sha() {
-            // SAFETY: Runtime detection confirmed `sha` support.
-            return unsafe { sha256_oneshot_x86_sha(state, prefix_bytes, data) };
         }
         let mut running: [u32; 8] = state;
         let total_bytes: u64 = prefix_bytes.wrapping_add(data.len() as u64);
