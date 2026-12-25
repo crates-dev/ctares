@@ -19,7 +19,10 @@ use std::{
     io::{self, BufRead, BufReader, Cursor, Read},
     path::{Path, PathBuf},
     process, ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{self, Scope, ScopedJoinHandle, sleep},
     time::{Duration, Instant},
 };

@@ -63,11 +63,23 @@ impl GlobPattern {
     pub fn compile_with_mode(pattern: &str, path_aware: bool) -> Result<Self, GlobError> {
         let expanded: Vec<String> = expand_braces(pattern)?;
         let mut branches: Vec<CompiledBranch> = Vec::with_capacity(expanded.len());
+        let mut min_len: usize = usize::MAX;
+        let mut first_ascii_lo: u64 = 0;
+        let mut first_ascii_hi: u64 = 0;
         let mut last_ascii_lo: u64 = 0;
         let mut last_ascii_hi: u64 = 0;
         for raw in expanded {
             let branch: CompiledBranch = compile_branch(&raw, path_aware)?;
-            let (_, req_last): (Option<u8>, Option<u8>) = branch_anchor_bytes(&branch);
+            min_len = min_len.min(branch_min_len(&branch));
+            let (req_first, req_last): (Option<u8>, Option<u8>) = branch_anchor_bytes(&branch);
+            match req_first {
+                Some(b) if b < 64 => first_ascii_lo |= 1u64 << b,
+                Some(b) if b < 128 => first_ascii_hi |= 1u64 << (b - 64),
+                _ => {
+                    first_ascii_lo = u64::MAX;
+                    first_ascii_hi = u64::MAX;
+                }
+            }
             match req_last {
                 Some(b) if b < 64 => last_ascii_lo |= 1u64 << b,
                 Some(b) if b < 128 => last_ascii_hi |= 1u64 << (b - 64),
@@ -82,6 +94,9 @@ impl GlobPattern {
             source: pattern.to_owned(),
             path_aware,
             case_insensitive: false,
+            min_len,
+            first_ascii_lo,
+            first_ascii_hi,
             last_ascii_lo,
             last_ascii_hi,
             branches,
@@ -180,12 +195,30 @@ impl GlobPattern {
     fn is_match_raw(&self, candidate: &str) -> bool {
         let Self {
             path_aware,
+            min_len,
+            first_ascii_lo,
+            first_ascii_hi,
             last_ascii_lo,
             last_ascii_hi,
             branches,
             ..
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
+        if bytes.len() < *min_len {
+            return false;
+        }
+        if let Some(&first) = bytes.first()
+            && first < 128
+        {
+            let word: u64 = if first < 64 {
+                *first_ascii_lo
+            } else {
+                *first_ascii_hi
+            };
+            if ((word >> (first & 63)) & 1) == 0 {
+                return false;
+            }
+        }
         if let Some(&last) = bytes.last()
             && last < 128
         {

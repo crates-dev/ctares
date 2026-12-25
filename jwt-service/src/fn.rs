@@ -1346,6 +1346,69 @@ pub(crate) unsafe fn b64url_encode_raw(input: &[u8], mut dst: *mut u8) {
     }
 }
 
+/// Decodes 16 Base64URL ASCII bytes into 6-bit indices and an error mask using single-register NEON `vqtbl1q_u8`.
+///
+/// # Arguments
+///
+/// - `uint8x16_t` - Input 16 Base64URL ASCII bytes.
+/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(hi_lut, lo_lut, shift_lut)` tables.
+///
+/// # Returns
+///
+/// - `(uint8x16_t, uint8x16_t)` - `(decoded_6bit, bad_lane_mask)` where invalid lanes are `0xFF`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn b64url_decode_16_aarch64(
+    v: uint8x16_t,
+    luts: (uint8x16_t, uint8x16_t, uint8x16_t),
+) -> (uint8x16_t, uint8x16_t) {
+    let (hi_lut, lo_lut, shift_lut): (uint8x16_t, uint8x16_t, uint8x16_t) = luts;
+    // SAFETY: Pure NEON register arithmetic; baseline on little-endian aarch64.
+    unsafe {
+        let hi_nib: uint8x16_t = vshrq_n_u8(v, 4);
+        let lo_nib: uint8x16_t = vandq_u8(v, vdupq_n_u8(0x0F));
+        let ok: uint8x16_t = vandq_u8(vqtbl1q_u8(lo_lut, lo_nib), vqtbl1q_u8(hi_lut, hi_nib));
+        let bad_mask: uint8x16_t = vceqq_u8(ok, vdupq_n_u8(0));
+        let base_shift: uint8x16_t = vqtbl1q_u8(shift_lut, hi_nib);
+        let under_adj: uint8x16_t = vandq_u8(vceqq_u8(v, vdupq_n_u8(0x5F)), vdupq_n_u8(33));
+        let val: uint8x16_t = vaddq_u8(vaddq_u8(v, base_shift), under_adj);
+        (val, bad_mask)
+    }
+}
+
+/// Decodes 64 Base64URL ASCII bytes at `src` into 48 decoded bytes at `dst`, returning an accumulated error mask.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to 64 readable Base64URL ASCII bytes.
+/// - `*mut u8` - Pointer to 48 writable output bytes.
+/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(hi_lut, lo_lut, shift_lut)` tables.
+///
+/// # Returns
+///
+/// - `uint8x16_t` - Accumulated per-lane error mask (`0xFF` on any invalid byte, `0x00` otherwise).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn b64url_decode_64_aarch64(
+    src: *const u8,
+    dst: *mut u8,
+    luts: (uint8x16_t, uint8x16_t, uint8x16_t),
+) -> uint8x16_t {
+    // SAFETY: Caller guarantees 64 readable bytes at `src` and 48 writable bytes at `dst`.
+    unsafe {
+        let raw: uint8x16x4_t = vld4q_u8(src);
+        let (d0, e0): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.0, luts);
+        let (d1, e1): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.1, luts);
+        let (d2, e2): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.2, luts);
+        let (d3, e3): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.3, luts);
+        let b0: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d1, 4), d0, 2);
+        let b1: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d2, 2), d1, 4);
+        let b2: uint8x16_t = vsliq_n_u8(d3, d2, 6);
+        vst3q_u8(dst, uint8x16x3_t(b0, b1, b2));
+        vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3))
+    }
+}
+
 /// Decodes unpadded Base64URL `input` directly at `dst`, returning written byte length on success.
 ///
 /// # Arguments
@@ -1373,94 +1436,28 @@ pub(crate) unsafe fn b64url_decode_raw(input: &[u8], mut dst: *mut u8) -> Option
             let src_base: *const u8 = input.as_ptr();
             // SAFETY: Caller guarantees `dst` can hold `decoded_len` bytes and NEON is baseline on aarch64.
             unsafe {
-                let lo_ptr: *const u8 = B64URL_NEON_LO.as_ptr();
-                let tbl_lo: uint8x16x4_t = uint8x16x4_t(
-                    vld1q_u8(lo_ptr),
-                    vld1q_u8(lo_ptr.add(16)),
-                    vld1q_u8(lo_ptr.add(32)),
-                    vld1q_u8(lo_ptr.add(48)),
+                let luts: (uint8x16_t, uint8x16_t, uint8x16_t) = (
+                    vld1q_u8(B64URL_SIMD_HI_VALID.as_ptr()),
+                    vld1q_u8(B64URL_SIMD_LO_VALID.as_ptr()),
+                    vld1q_u8(B64URL_SIMD_SHIFT.as_ptr()),
                 );
-                let tbl_hi: uint8x16_t = vld1q_u8(B64URL_NEON_HI.as_ptr());
-                let v45: uint8x16_t = vdupq_n_u8(45);
-                let v109: uint8x16_t = vdupq_n_u8(109);
-                let v80: uint8x16_t = vdupq_n_u8(0x80);
                 let mut err: uint8x16_t = vdupq_n_u8(0);
                 let mut src_off: usize = 0;
                 while src_off + 64 <= aligned {
-                    let raw: uint8x16x4_t = vld4q_u8(src_base.add(src_off));
-                    let d0: uint8x16_t = veorq_u8(
-                        vorrq_u8(
-                            vqtbl4q_u8(tbl_lo, vsubq_u8(raw.0, v45)),
-                            vqtbl1q_u8(tbl_hi, vsubq_u8(raw.0, v109)),
-                        ),
-                        v80,
-                    );
-                    let d1: uint8x16_t = veorq_u8(
-                        vorrq_u8(
-                            vqtbl4q_u8(tbl_lo, vsubq_u8(raw.1, v45)),
-                            vqtbl1q_u8(tbl_hi, vsubq_u8(raw.1, v109)),
-                        ),
-                        v80,
-                    );
-                    let d2: uint8x16_t = veorq_u8(
-                        vorrq_u8(
-                            vqtbl4q_u8(tbl_lo, vsubq_u8(raw.2, v45)),
-                            vqtbl1q_u8(tbl_hi, vsubq_u8(raw.2, v109)),
-                        ),
-                        v80,
-                    );
-                    let d3: uint8x16_t = veorq_u8(
-                        vorrq_u8(
-                            vqtbl4q_u8(tbl_lo, vsubq_u8(raw.3, v45)),
-                            vqtbl1q_u8(tbl_hi, vsubq_u8(raw.3, v109)),
-                        ),
-                        v80,
-                    );
-                    err = vorrq_u8(err, vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3)));
-                    let b0: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d1, 4), d0, 2);
-                    let b1: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d2, 2), d1, 4);
-                    let b2: uint8x16_t = vsliq_n_u8(d3, d2, 6);
-                    vst3q_u8(dst, uint8x16x3_t(b0, b1, b2));
+                    let e: uint8x16_t = b64url_decode_64_aarch64(src_base.add(src_off), dst, luts);
+                    err = vorrq_u8(err, e);
                     src_off += 64;
                     dst = dst.add(48);
                 }
                 if src_off < aligned {
                     let tail_src: usize = aligned - 64;
                     let tail_dst: usize = (tail_src >> 2) * 3;
-                    let raw: uint8x16x4_t = vld4q_u8(src_base.add(tail_src));
-                    let d0: uint8x16_t = veorq_u8(
-                        vorrq_u8(
-                            vqtbl4q_u8(tbl_lo, vsubq_u8(raw.0, v45)),
-                            vqtbl1q_u8(tbl_hi, vsubq_u8(raw.0, v109)),
-                        ),
-                        v80,
+                    let e: uint8x16_t = b64url_decode_64_aarch64(
+                        src_base.add(tail_src),
+                        dst_base.add(tail_dst),
+                        luts,
                     );
-                    let d1: uint8x16_t = veorq_u8(
-                        vorrq_u8(
-                            vqtbl4q_u8(tbl_lo, vsubq_u8(raw.1, v45)),
-                            vqtbl1q_u8(tbl_hi, vsubq_u8(raw.1, v109)),
-                        ),
-                        v80,
-                    );
-                    let d2: uint8x16_t = veorq_u8(
-                        vorrq_u8(
-                            vqtbl4q_u8(tbl_lo, vsubq_u8(raw.2, v45)),
-                            vqtbl1q_u8(tbl_hi, vsubq_u8(raw.2, v109)),
-                        ),
-                        v80,
-                    );
-                    let d3: uint8x16_t = veorq_u8(
-                        vorrq_u8(
-                            vqtbl4q_u8(tbl_lo, vsubq_u8(raw.3, v45)),
-                            vqtbl1q_u8(tbl_hi, vsubq_u8(raw.3, v109)),
-                        ),
-                        v80,
-                    );
-                    err = vorrq_u8(err, vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3)));
-                    let b0: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d1, 4), d0, 2);
-                    let b1: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d2, 2), d1, 4);
-                    let b2: uint8x16_t = vsliq_n_u8(d3, d2, 6);
-                    vst3q_u8(dst_base.add(tail_dst), uint8x16x3_t(b0, b1, b2));
+                    err = vorrq_u8(err, e);
                     dst = dst_base.add((aligned >> 2) * 3);
                 }
                 bad |= vmaxvq_u8(err);
@@ -1470,7 +1467,55 @@ pub(crate) unsafe fn b64url_decode_raw(input: &[u8], mut dst: *mut u8) -> Option
             input
         }
     };
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    let rest_after_simd: &[u8] = {
+        let aligned: usize = len & !3;
+        if aligned >= 20 {
+            let src_base: *const u8 = input.as_ptr();
+            let mut src_off: usize = 0;
+            // SAFETY: SSSE3 is guaranteed by `target_feature = "ssse3"` and `src_off + 20 <= aligned` ensures 16-byte stores stay inside `decoded_len`.
+            unsafe {
+                let hi_lut: __m128i = _mm_loadu_si128(B64URL_SIMD_HI_VALID.as_ptr().cast());
+                let lo_lut: __m128i = _mm_loadu_si128(B64URL_SIMD_LO_VALID.as_ptr().cast());
+                let shift_lut: __m128i = _mm_loadu_si128(B64URL_SIMD_SHIFT.as_ptr().cast());
+                let pack_shuf: __m128i = _mm_loadu_si128(B64URL_SSSE3_PACK_SHUF.as_ptr().cast());
+                let v0f: __m128i = _mm_set1_epi8(0x0F);
+                let v5f: __m128i = _mm_set1_epi8(0x5F);
+                let v33: __m128i = _mm_set1_epi8(33);
+                let zero: __m128i = _mm_set1_epi8(0);
+                let mul12: __m128i = _mm_set1_epi32(0x0140_0140);
+                let mul24: __m128i = _mm_set1_epi32(0x0001_1000);
+                let mut err: __m128i = zero;
+                while src_off + 20 <= aligned {
+                    let v: __m128i = _mm_loadu_si128(src_base.add(src_off).cast());
+                    let hi_nib: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), v0f);
+                    let lo_nib: __m128i = _mm_and_si128(v, v0f);
+                    let ok: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(lo_lut, lo_nib),
+                        _mm_shuffle_epi8(hi_lut, hi_nib),
+                    );
+                    err = _mm_or_si128(err, _mm_cmpeq_epi8(ok, zero));
+                    let shift: __m128i = _mm_shuffle_epi8(shift_lut, hi_nib);
+                    let under: __m128i = _mm_and_si128(_mm_cmpeq_epi8(v, v5f), v33);
+                    let d: __m128i = _mm_add_epi8(_mm_add_epi8(v, shift), under);
+                    let merged12: __m128i = _mm_maddubs_epi16(d, mul12);
+                    let merged24: __m128i = _mm_madd_epi16(merged12, mul24);
+                    let packed: __m128i = _mm_shuffle_epi8(merged24, pack_shuf);
+                    _mm_storeu_si128(dst.cast(), packed);
+                    src_off += 16;
+                    dst = dst.add(12);
+                }
+                if _mm_movemask_epi8(err) != 0 {
+                    bad |= 0x80;
+                }
+            }
+            &input[src_off..]
+        } else {
+            input
+        }
+    };
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
     let rest_after_simd: &[u8] = input;
     let (chunks, tail): (&[[u8; 4]], &[u8]) = rest_after_simd.as_chunks::<4>();
     for chunk in chunks {
@@ -1750,12 +1795,12 @@ pub(crate) fn parse_standard_claims_fast(
         return None;
     }
     let (exp, exp_end): (usize, usize) =
-        scan_json_usize(bytes, iss_end + JSON_EXP_PREFIX.len(), b',')?;
+        scan_json_usize(bytes, iss_end + JSON_EXP_PREFIX.len(), JSON_COMMA)?;
     if !bytes[exp_end..].starts_with(JSON_IAT_PREFIX) {
         return None;
     }
     let (iat, iat_end): (usize, usize) =
-        scan_json_usize(bytes, exp_end + JSON_IAT_PREFIX.len(), b',')?;
+        scan_json_usize(bytes, exp_end + JSON_IAT_PREFIX.len(), JSON_COMMA)?;
     if !bytes[iat_end..].starts_with(JSON_NBF_PREFIX) {
         return None;
     }
@@ -1765,6 +1810,66 @@ pub(crate) fn parse_standard_claims_fast(
         return None;
     }
     Some((sub, iss, exp, iat, nbf))
+}
+
+/// Scans a non-negative ASCII JSON integer starting at `start` up to `,` or `}` using SWAR 8-digit chunks.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full JSON payload bytes (guaranteed to end with `}`).
+/// - `usize` - Starting digit index (`< bytes.len()`).
+///
+/// # Returns
+///
+/// - `Option<(u64, usize)>` - Parsed integer value and delimiter index, or `None`.
+#[inline(always)]
+fn scan_json_u64_delim(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
+    let len: usize = bytes.len();
+    let d0: u8 = bytes[start].wrapping_sub(ASCII_DIGIT_ZERO);
+    if d0 > 9 {
+        return None;
+    }
+    let mut idx: usize = start + 1;
+    if d0 == 0 {
+        let next: u8 = bytes[idx];
+        if next == JSON_COMMA || next == JSON_CLOSE_BRACE {
+            return Some((0, idx));
+        }
+        return None;
+    }
+    let mut val: u64 = u64::from(d0);
+    if start + 8 <= len {
+        // SAFETY: `start + 8 <= len` guarantees 8 readable bytes at `bytes.as_ptr().add(start)`.
+        if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(start)) } {
+            val = chunk8;
+            idx = start + 8;
+        }
+    }
+    let fast_end: usize = len.min(start + 18);
+    while idx < fast_end {
+        let b: u8 = bytes[idx];
+        if b == JSON_COMMA || b == JSON_CLOSE_BRACE {
+            return Some((val, idx));
+        }
+        let d: u8 = b.wrapping_sub(ASCII_DIGIT_ZERO);
+        if d > 9 {
+            return None;
+        }
+        val = val * 10 + u64::from(d);
+        idx += 1;
+    }
+    loop {
+        let b: u8 = bytes[idx];
+        if b == JSON_COMMA || b == JSON_CLOSE_BRACE {
+            return Some((val, idx));
+        }
+        let d: u8 = b.wrapping_sub(ASCII_DIGIT_ZERO);
+        if d > 9 {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(d))?;
+        idx += 1;
+    }
 }
 
 /// Fast-scans a flat compact JSON claims object for standard claims plus one target extra claim.
@@ -1786,7 +1891,7 @@ pub(crate) fn extract_extra_claim_fast<'a>(
     target_key: &str,
 ) -> Option<(&'a str, &'a str, usize, bool, Option<Value>)> {
     let len: usize = bytes.len();
-    if len < 2 || bytes[0] != b'{' || bytes[len - 1] != b'}' {
+    if len < 2 || bytes[0] != JSON_OPEN_BRACE || bytes[len - 1] != JSON_CLOSE_BRACE {
         return None;
     }
     let mut sub: Option<&'a str> = None;
@@ -1806,7 +1911,7 @@ pub(crate) fn extract_extra_claim_fast<'a>(
         }
         let (key_str, key_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
         idx = key_end + 1;
-        if bytes[idx] != b':' {
+        if bytes[idx] != JSON_COLON {
             return None;
         }
         idx += 1;
@@ -1828,45 +1933,16 @@ pub(crate) fn extract_extra_claim_fast<'a>(
             if has_exp {
                 return None;
             }
-            let d0: u8 = bytes[idx].wrapping_sub(ASCII_DIGIT_ZERO);
-            if d0 > 9 {
-                return None;
-            }
-            let mut val: usize = usize::from(d0);
-            idx += 1;
-            if d0 > 0 {
-                loop {
-                    let b: u8 = bytes[idx];
-                    if b == b',' || b == b'}' {
-                        break;
-                    }
-                    let d: u8 = b.wrapping_sub(ASCII_DIGIT_ZERO);
-                    if d > 9 {
-                        return None;
-                    }
-                    val = val.checked_mul(10)?.checked_add(usize::from(d))?;
-                    idx += 1;
-                }
-            }
-            exp = val;
+            let (val, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+            exp = usize::try_from(val).ok()?;
+            idx = end_idx;
             has_exp = true;
         } else if key_str == CLAIM_IAT {
             if has_iat {
                 return None;
             }
-            let d0: u8 = bytes[idx].wrapping_sub(ASCII_DIGIT_ZERO);
-            if d0 > 9 {
-                return None;
-            }
-            idx += 1;
-            if d0 > 0 {
-                while bytes[idx] != b',' && bytes[idx] != b'}' {
-                    if bytes[idx].wrapping_sub(ASCII_DIGIT_ZERO) > 9 {
-                        return None;
-                    }
-                    idx += 1;
-                }
-            }
+            let (_, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+            idx = end_idx;
             has_iat = true;
         } else {
             let is_target: bool = key_str == target_key;
@@ -1881,33 +1957,22 @@ pub(crate) fn extract_extra_claim_fast<'a>(
                 }
                 idx = s_end + 1;
             } else if vb.is_ascii_digit() {
-                let start: usize = idx;
-                let mut acc: u64 = 0;
-                while bytes[idx] != b',' && bytes[idx] != b'}' {
-                    let d: u8 = bytes[idx].wrapping_sub(ASCII_DIGIT_ZERO);
-                    if d > 9 {
-                        return None;
-                    }
-                    acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
-                    idx += 1;
-                }
-                if idx - start > 1 && bytes[start] == b'0' {
-                    return None;
-                }
+                let (acc, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+                idx = end_idx;
                 if is_target {
                     target_val = Some(Value::from(acc));
                 }
-            } else if bytes[idx..].starts_with(b"true") {
+            } else if bytes[idx..].starts_with(JSON_TRUE_BYTES) {
                 if is_target {
                     target_val = Some(Value::Bool(true));
                 }
                 idx += 4;
-            } else if bytes[idx..].starts_with(b"false") {
+            } else if bytes[idx..].starts_with(JSON_FALSE_BYTES) {
                 if is_target {
                     target_val = Some(Value::Bool(false));
                 }
                 idx += 5;
-            } else if bytes[idx..].starts_with(b"null") {
+            } else if bytes[idx..].starts_with(JSON_NULL_BYTES) {
                 if is_target {
                     target_val = Some(Value::Null);
                 }
@@ -1917,11 +1982,11 @@ pub(crate) fn extract_extra_claim_fast<'a>(
             }
         }
         let sep: u8 = bytes[idx];
-        if sep == b',' {
+        if sep == JSON_COMMA {
             idx += 1;
             continue;
         }
-        if sep == b'}' && idx + 1 == len {
+        if sep == JSON_CLOSE_BRACE && idx + 1 == len {
             break;
         }
         return None;

@@ -16,6 +16,7 @@ fn eager_text_router() -> TextSparseRouter {
 
 #[test]
 fn shared_singleton_is_stable_and_matches_cpu_parity() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let first: &'static WgpuSdrAccelerator = WgpuSdrAccelerator::shared();
     let second: &'static WgpuSdrAccelerator = WgpuSdrAccelerator::shared();
     assert!(ptr::eq(first, second));
@@ -34,6 +35,7 @@ fn shared_singleton_is_stable_and_matches_cpu_parity() {
 
 #[test]
 fn router_query_batch_runs_on_gpu_and_falls_back_when_disabled() {
+    let _gpu_guard: Result<MutexGuard<'_, ()>, _> = GPU_TEST_LOCK.lock();
     let router: TextSparseRouter = eager_text_router();
     let queries: [&str; 2] = ["rust sparse engram", "vulkan metal gpu"];
     let (expected_rows, _): (Vec<Vec<SparseSearchHit>>, ComputeBackend) =

@@ -1092,3 +1092,73 @@ fn bit_plane_matrix_scattered_correlated_and_uncorrelated_large_batch_parity() {
         assert_eq!(rows, pack_res);
     }
 }
+
+#[test]
+fn bit_plane_matrix_dynamic_topk_pruning_and_exact_early_exit_parity() {
+    let mut rng: SeededRng = SeededRng::new(4242);
+    let mut index: InvertedBitIndex = InvertedBitIndex::with_width(512);
+    let hot_a: Sdr = Sdr::random_block_code(512, 16, &mut rng).unwrap();
+    let hot_b: Sdr = Sdr::random_block_code(512, 16, &mut rng).unwrap();
+    for id in 0..8_500_u32 {
+        let sdr: Sdr = if id < 12 {
+            hot_a.clone()
+        } else if id < 24 {
+            hot_b.clone()
+        } else {
+            Sdr::random_block_code(512, 16, &mut rng).unwrap()
+        };
+        index.insert(id, &sdr);
+    }
+    let mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&index).unwrap();
+    let mut queries: Vec<Sdr> = Vec::with_capacity(48);
+    queries.push(hot_a.clone());
+    queries.push(hot_b.clone());
+    for _ in 2..48usize {
+        queries.push(Sdr::random_block_code(512, 16, &mut rng).unwrap());
+    }
+    let q_refs: Vec<&Sdr> = queries.iter().collect();
+    for (min_ov, top_k) in [
+        (4usize, Some(5usize)),
+        (8usize, Some(5usize)),
+        (12usize, Some(4usize)),
+        (20usize, Some(3usize)),
+        (24usize, None),
+    ] {
+        let got: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&q_refs, min_ov, top_k);
+        assert_eq!(got.len(), queries.len());
+        for (idx, q) in queries.iter().enumerate() {
+            let expected: Vec<BitOverlap> = mat.query_overlaps_swar(q, min_ov as u32, top_k);
+            assert_eq!(got[idx], expected);
+        }
+    }
+    let mut small_idx: InvertedBitIndex = InvertedBitIndex::with_width(512);
+    let short_q: Sdr = Sdr::from_bits(512, (0..10_u16).collect()).unwrap();
+    for id in 0..2_115_u32 {
+        let sdr: Sdr = if id < 6 {
+            hot_a.clone()
+        } else if id == 6 {
+            short_q.clone()
+        } else {
+            Sdr::random_block_code(512, 16, &mut rng).unwrap()
+        };
+        small_idx.insert(id, &sdr);
+    }
+    let small_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&small_idx).unwrap();
+    let mut small_qs: Vec<&Sdr> = queries.iter().take(6).collect();
+    small_qs.push(&short_q);
+    for (min_ov, top_k) in [
+        (8usize, None),
+        (8usize, Some(4usize)),
+        (8usize, Some(2usize)),
+        (20usize, Some(3usize)),
+    ] {
+        let got: Vec<Vec<BitOverlap>> =
+            small_mat.query_overlaps_batch_swar(&small_qs, min_ov, top_k);
+        for (idx, &q) in small_qs.iter().enumerate() {
+            assert_eq!(
+                got[idx],
+                small_mat.query_overlaps_swar(q, min_ov as u32, top_k)
+            );
+        }
+    }
+}

@@ -168,13 +168,28 @@ impl WorkspaceFormatter {
         } else {
             (root.to_path_buf(), root.join(CARGO_TOML))
         };
+        if !check && manifest_path.exists() {
+            let manifest_str: String = manifest_path.display().to_string();
+            let (text_res, derive_res): (
+                Result<UnifiedFmtReport, io::Error>,
+                Result<(), io::Error>,
+            ) = scope(|s: &Scope<'_, '_>| {
+                let derive_handle: ScopedJoinHandle<'_, Result<(), io::Error>> =
+                    s.spawn(|| format_derive_attributes_sync(&manifest_str));
+                let text_out: Result<UnifiedFmtReport, io::Error> =
+                    WorkspaceFormatter::format_workspace_text_files(&workspace_root, false);
+                let derive_out: Result<(), io::Error> = derive_handle.join().unwrap_or(Ok(()));
+                (text_out, derive_out)
+            });
+            let report: UnifiedFmtReport = text_res?;
+            derive_res?;
+            run_cargo_fmt(Some(&manifest_str), false).await?;
+            return Ok(report);
+        }
         let report: UnifiedFmtReport =
             WorkspaceFormatter::format_workspace_text_files(&workspace_root, check)?;
         if manifest_path.exists() {
             let manifest_str: String = manifest_path.display().to_string();
-            if !check {
-                format_derive_attributes(&manifest_str).await?;
-            }
             run_cargo_fmt(Some(&manifest_str), check).await?;
         }
         Ok(report)
@@ -199,17 +214,30 @@ impl WorkspaceFormatter {
             .parent()
             .filter(|p: &&Path| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let report: UnifiedFmtReport =
-            WorkspaceFormatter::format_workspace_text_files(workspace_root, args.check)?;
+        let report: UnifiedFmtReport = if !args.check {
+            let (text_res, derive_res): (
+                Result<UnifiedFmtReport, io::Error>,
+                Result<(), io::Error>,
+            ) = scope(|s: &Scope<'_, '_>| {
+                let derive_handle: ScopedJoinHandle<'_, Result<(), io::Error>> =
+                    s.spawn(|| format_derive_attributes_sync(&manifest_path));
+                let text_out: Result<UnifiedFmtReport, io::Error> =
+                    WorkspaceFormatter::format_workspace_text_files(workspace_root, false);
+                let derive_out: Result<(), io::Error> = derive_handle.join().unwrap_or(Ok(()));
+                (text_out, derive_out)
+            });
+            let report: UnifiedFmtReport = text_res?;
+            derive_res?;
+            report
+        } else {
+            WorkspaceFormatter::format_workspace_text_files(workspace_root, true)?
+        };
         if report.get_files_formatted() > 0 {
             log::info!(
                 "Formatted {} text files (scanned {})",
                 report.get_files_formatted(),
                 report.get_files_scanned()
             );
-        }
-        if !args.check {
-            format_derive_attributes(&manifest_path).await?;
         }
         run_cargo_fmt(args.manifest_path.as_deref(), args.check).await?;
         if !args.check {

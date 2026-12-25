@@ -108,9 +108,41 @@ impl UuidV7 {
         let p14: [u8; 2] = HEX_LOWER_PAIRS[b[14] as usize];
         let p15: [u8; 2] = HEX_LOWER_PAIRS[b[15] as usize];
         [
-            p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], b'-', p4[0], p4[1], p5[0],
-            p5[1], b'-', p6[0], p6[1], p7[0], p7[1], b'-', p8[0], p8[1], p9[0], p9[1], b'-',
-            p10[0], p10[1], p11[0], p11[1], p12[0], p12[1], p13[0], p13[1], p14[0], p14[1], p15[0],
+            p0[0],
+            p0[1],
+            p1[0],
+            p1[1],
+            p2[0],
+            p2[1],
+            p3[0],
+            p3[1],
+            UUID_HYPHEN_BYTE,
+            p4[0],
+            p4[1],
+            p5[0],
+            p5[1],
+            UUID_HYPHEN_BYTE,
+            p6[0],
+            p6[1],
+            p7[0],
+            p7[1],
+            UUID_HYPHEN_BYTE,
+            p8[0],
+            p8[1],
+            p9[0],
+            p9[1],
+            UUID_HYPHEN_BYTE,
+            p10[0],
+            p10[1],
+            p11[0],
+            p11[1],
+            p12[0],
+            p12[1],
+            p13[0],
+            p13[1],
+            p14[0],
+            p14[1],
+            p15[0],
             p15[1],
         ]
     }
@@ -271,7 +303,12 @@ impl UuidV7 {
     pub fn parse(input: &str) -> Result<Self, IdError> {
         let bytes: &[u8] = input.as_bytes();
         if let Ok(b) = <&[u8; 36]>::try_from(bytes) {
-            if ((b[8] ^ b'-') | (b[13] ^ b'-') | (b[18] ^ b'-') | (b[23] ^ b'-')) != 0 {
+            if ((b[8] ^ UUID_HYPHEN_BYTE)
+                | (b[13] ^ UUID_HYPHEN_BYTE)
+                | (b[18] ^ UUID_HYPHEN_BYTE)
+                | (b[23] ^ UUID_HYPHEN_BYTE))
+                != 0
+            {
                 return Err(IdError::InvalidUuidFormat);
             }
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

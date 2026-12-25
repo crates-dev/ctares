@@ -41,7 +41,9 @@ use std::arch::x86_64::{
     __m512i, _mm512_and_si512, _mm512_loadu_si512, _mm512_or_si512, _mm512_set1_epi64,
     _mm512_storeu_si512, _mm512_ternarylogic_epi64, _mm512_test_epi64_mask, _mm512_xor_si512,
 };
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(target_endian = "little")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
 use std::ptr::copy_nonoverlapping;
 use std::{
     borrow::Cow,
@@ -69,7 +71,7 @@ use std::{
     hint::spin_loop,
     slice::{from_raw_parts, from_raw_parts_mut},
     sync::atomic::{AtomicBool, AtomicUsize},
-    thread::{self, JoinHandle, Scope, ScopedJoinHandle, Thread, park, yield_now},
+    thread::{self, Builder, JoinHandle, Scope, ScopedJoinHandle, Thread, park, yield_now},
 };
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::{

@@ -44,20 +44,24 @@ pub struct IpCidrSetBuilder {
     pub(crate) v6_raw: Vec<(u128, u128)>,
 }
 
-/// Compact 4-bit stride Tree-Bitmap node indexed by hardware popcount.
+/// Compact 4-bit stride Tree-Bitmap node indexed by hardware popcount with inline single-entry fast paths.
 #[derive(Clone, Debug)]
 pub(crate) struct TbmNode {
     /// 15-bit internal prefix bitmap covering sub-prefix lengths `0..=3`.
     pub(crate) internal_bitmap: u16,
     /// 16-bit external child bitmap indicating populated 4-bit nibble children.
     pub(crate) child_bitmap: u16,
-    /// Packed value slot indices ordered by ascending bit position in `internal_bitmap`.
+    /// Inline value handle stored without heap indirection when `internal_bitmap` has exactly 1 set bit.
+    pub(crate) inline_val: u32,
+    /// Inline child node index stored without heap indirection when `child_bitmap` has exactly 1 set bit.
+    pub(crate) inline_child: u32,
+    /// Packed value slot indices ordered by ascending bit position when `internal_bitmap.count_ones() > 1`.
     pub(crate) vals: Vec<u32>,
-    /// Packed child node indices ordered by ascending bit position in `child_bitmap`.
+    /// Packed child node indices ordered by ascending bit position when `child_bitmap.count_ones() > 1`.
     pub(crate) children: Vec<u32>,
 }
 
-/// Arena-backed 4-bit stride Tree-Bitmap with an L1-resident direct root lookup table.
+/// Arena-backed 4-bit stride Tree-Bitmap with a DIR-16 root and optional IPv6 DIR-16+8 L2 sub-tables.
 #[derive(Clone, Debug)]
 pub(crate) struct TbmTrie<V> {
     /// Tree-Bitmap node arena (index `0` is always the root when non-empty).
@@ -68,8 +72,12 @@ pub(crate) struct TbmTrie<V> {
     pub(crate) free_values: Vec<u32>,
     /// Recycled pruned node indices.
     pub(crate) free_nodes: Vec<u32>,
-    /// Direct root table packing `(child_node_plus_one << 32) | best_val_plus_one`.
+    /// Direct root table packing `(child_node_plus_one << 32) | best_val_plus_one` or `TBM_DIR_L2_FLAG | l2_idx`.
     pub(crate) dir: Vec<u64>,
+    /// Compact 256-entry L2 `/24` sub-tables backing dense IPv6 `/16` buckets.
+    pub(crate) dir_l2: Vec<u64>,
+    /// Recycled L2 `/24` sub-table slot indices.
+    pub(crate) free_l2: Vec<u32>,
     /// Number of active routes stored in this trie.
     pub(crate) len: usize,
 }

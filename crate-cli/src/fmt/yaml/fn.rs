@@ -61,8 +61,8 @@ pub(crate) fn is_fast_yaml_plain_scalar(val: &[u8]) -> bool {
             || b == YAML_BYTE_LBRACKET
             || b == YAML_BYTE_RBRACKET
             || b == YAML_BYTE_COMMA
-            || b == b'%'
-            || b == b'`'
+            || b == YAML_BYTE_PERCENT
+            || b == YAML_BYTE_BACKTICK
         {
             return false;
         }

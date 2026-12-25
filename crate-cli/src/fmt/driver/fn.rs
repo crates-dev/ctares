@@ -281,7 +281,117 @@ pub(crate) fn collect_text_files(
     if !path.is_dir() {
         return Ok(());
     }
-    collect_text_files_in_dir(root, path, ignore_rules, has_negated_rules, out)
+    collect_text_files_root(root, path, ignore_rules, has_negated_rules, out)
+}
+
+/// Walks the root directory, fanning out top-level subdirectories across CPU cores via lock-free atomic work-stealing.
+///
+/// # Arguments
+///
+/// - `&Path` - Workspace root used to compute relative paths for `.prettierignore`.
+/// - `&Path` - Root directory to scan.
+/// - `&[PrettierIgnoreRule]` - Parsed `.prettierignore` rules from the workspace root.
+/// - `bool` - Whether any `.prettierignore` rule uses `!` negation.
+/// - `&mut Vec<(PathBuf, FileFormatKind)>` - Output accumulator.
+///
+/// # Returns
+///
+/// - `Result<(), io::Error>` - Traversal status.
+pub(crate) fn collect_text_files_root(
+    root: &Path,
+    dir: &Path,
+    ignore_rules: &[PrettierIgnoreRule],
+    has_negated_rules: bool,
+    out: &mut Vec<(PathBuf, FileFormatKind)>,
+) -> Result<(), io::Error> {
+    let has_ignore: bool = !ignore_rules.is_empty();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry_res in fs::read_dir(dir)? {
+        let entry: DirEntry = entry_res?;
+        let file_type: FileType = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            let name_os: OsString = entry.file_name();
+            let name: &str = name_os.to_str().unwrap_or_default();
+            if FMT_SKIP_DIRS.contains(&name) {
+                continue;
+            }
+            let child: PathBuf = entry.path();
+            if has_ignore {
+                let rel_posix: Cow<'_, str> = to_relative_posix(root, &child);
+                if is_prettier_ignored(&rel_posix, true, ignore_rules, has_negated_rules) {
+                    continue;
+                }
+            }
+            subdirs.push(child);
+        } else if file_type.is_file() {
+            let name_os: OsString = entry.file_name();
+            let name: &str = name_os.to_str().unwrap_or_default();
+            let kind: FileFormatKind = detect_format_kind_name(name);
+            if !is_active_text_format(kind) {
+                continue;
+            }
+            let child: PathBuf = entry.path();
+            if has_ignore {
+                let rel_posix: Cow<'_, str> = to_relative_posix(root, &child);
+                if is_prettier_ignored(&rel_posix, false, ignore_rules, has_negated_rules) {
+                    continue;
+                }
+            }
+            out.push((child, kind));
+        }
+    }
+    let worker_count: usize = if subdirs.len() < FMT_PARALLEL_THRESHOLD {
+        1
+    } else {
+        available_parallelism()
+            .map(|n: NonZeroUsize| n.get())
+            .unwrap_or(1)
+            .min(subdirs.len())
+    };
+    if worker_count <= 1 {
+        for sub in &subdirs {
+            collect_text_files_in_dir(root, sub, ignore_rules, has_negated_rules, out)?;
+        }
+        return Ok(());
+    }
+    let next_idx: AtomicUsize = AtomicUsize::new(0);
+    let results: Vec<DiscoveredFilesResult> = scope(|s: &Scope<'_, '_>| {
+        let mut handles: Vec<ScopedJoinHandle<'_, DiscoveredFilesResult>> =
+            Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let dirs_ref: &[PathBuf] = &subdirs;
+            let next_ref: &AtomicUsize = &next_idx;
+            handles.push(s.spawn(move || {
+                let mut local: Vec<(PathBuf, FileFormatKind)> = Vec::new();
+                loop {
+                    let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= dirs_ref.len() {
+                        break;
+                    }
+                    collect_text_files_in_dir(
+                        root,
+                        &dirs_ref[idx],
+                        ignore_rules,
+                        has_negated_rules,
+                        &mut local,
+                    )?;
+                }
+                Ok(local)
+            }));
+        }
+        let mut collected: Vec<DiscoveredFilesResult> = Vec::with_capacity(worker_count);
+        for handle in handles {
+            collected.push(handle.join().unwrap_or_else(|_| Ok(Vec::new())));
+        }
+        collected
+    });
+    for part in results {
+        out.extend(part?);
+    }
+    Ok(())
 }
 
 /// Recursively walks a known directory classifying filenames before allocating `PathBuf`s.
@@ -325,7 +435,7 @@ pub(crate) fn collect_text_files_in_dir(
                 }
             }
             collect_text_files_in_dir(root, &child, ignore_rules, has_negated_rules, out)?;
-        } else if file_type.is_file() {
+        } else {
             let name_os: OsString = entry.file_name();
             let name: &str = name_os.to_str().unwrap_or_default();
             let kind: FileFormatKind = detect_format_kind_name(name);
@@ -784,11 +894,11 @@ pub(crate) fn format_derive_in_file_sync(
 ///
 /// - `Result<Vec<PathBuf>, io::Error>` - List of Rust file paths
 pub(crate) fn find_rust_files_sync(manifest_path: &Path) -> Result<Vec<PathBuf>, io::Error> {
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     let workspace_root: &Path = manifest_path.parent().unwrap_or(Path::new("."));
     let src_dir: PathBuf = workspace_root.join("src");
     if src_dir.exists() {
-        find_rust_files_in_dir_sync(&src_dir, &mut files)?;
+        dirs.push(src_dir);
     }
     let content: String = fs::read_to_string(manifest_path)?;
     if let Ok(doc) = from_str::<Value>(&content)
@@ -801,10 +911,53 @@ pub(crate) fn find_rust_files_sync(manifest_path: &Path) -> Result<Vec<PathBuf>,
             if let Some(pattern) = member.as_str() {
                 let member_src: PathBuf = workspace_root.join(pattern).join("src");
                 if member_src.exists() {
-                    find_rust_files_in_dir_sync(&member_src, &mut files)?;
+                    dirs.push(member_src);
                 }
             }
         }
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    let worker_count: usize = if dirs.len() < FMT_PARALLEL_THRESHOLD {
+        1
+    } else {
+        available_parallelism()
+            .map(|n: NonZeroUsize| n.get())
+            .unwrap_or(1)
+            .min(dirs.len())
+    };
+    if worker_count <= 1 {
+        for dir in &dirs {
+            find_rust_files_in_dir_sync(dir, &mut files)?;
+        }
+        return Ok(files);
+    }
+    let next_idx: AtomicUsize = AtomicUsize::new(0);
+    let results: Vec<Result<Vec<PathBuf>, io::Error>> = scope(|s: &Scope<'_, '_>| {
+        let mut handles: Vec<ScopedJoinHandle<'_, Result<Vec<PathBuf>, io::Error>>> =
+            Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let dirs_ref: &[PathBuf] = &dirs;
+            let next_ref: &AtomicUsize = &next_idx;
+            handles.push(s.spawn(move || {
+                let mut local: Vec<PathBuf> = Vec::new();
+                loop {
+                    let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= dirs_ref.len() {
+                        break;
+                    }
+                    find_rust_files_in_dir_sync(&dirs_ref[idx], &mut local)?;
+                }
+                Ok(local)
+            }));
+        }
+        let mut collected: Vec<Result<Vec<PathBuf>, io::Error>> = Vec::with_capacity(worker_count);
+        for handle in handles {
+            collected.push(handle.join().unwrap_or_else(|_| Ok(Vec::new())));
+        }
+        collected
+    });
+    for part in results {
+        files.extend(part?);
     }
     Ok(files)
 }
@@ -838,7 +991,7 @@ pub(crate) fn find_rust_files_in_dir_sync(
     Ok(())
 }
 
-/// Format derive attributes in all workspace files using bounded worker threads.
+/// Format derive attributes in all workspace files synchronously using bounded worker threads.
 ///
 /// # Arguments
 ///
@@ -847,7 +1000,7 @@ pub(crate) fn find_rust_files_in_dir_sync(
 /// # Returns
 ///
 /// - `Result<(), io::Error>` - Success or error
-pub(crate) async fn format_derive_attributes(manifest_path: &str) -> Result<(), io::Error> {
+pub(crate) fn format_derive_attributes_sync(manifest_path: &str) -> Result<(), io::Error> {
     let path: &Path = Path::new(manifest_path);
     let files: Vec<PathBuf> = find_rust_files_sync(path)?;
     let total_files: usize = files.len();

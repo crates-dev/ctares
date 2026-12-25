@@ -478,3 +478,62 @@ fn test_glob_simd_anchor_jumps_and_throughput() {
     assert_eq!(hits, iterations * 2);
     println!("[bench wildcard-glob] simd_path_glob={ns_per_op:.2}ns/op");
 }
+
+#[test]
+fn test_first_byte_min_len_prefilter_and_multibyte_anchor_jumps() {
+    let low_first: GlobPattern = GlobPattern::compile("0/abc/**/def_ghi/*/xyz.rs").unwrap();
+    assert!(!low_first.is_match("short"));
+    assert!(!low_first.is_match("9/abc/1/def_ghi/2/xyz.rs"));
+    assert!(!low_first.is_match("0/abc/1/def_ghi/2/xyz.ts"));
+    assert!(low_first.is_match("0/abc/x/def_ghi/seg/xyz.rs"));
+    let star_multi: GlobPattern = GlobPattern::compile("a*needle_long*tail_end?").unwrap();
+    assert!(star_multi.is_match("a_xxx_needle_long_yyy_tail_end1"));
+    assert!(!star_multi.is_match("a_xxx/needle_long_yyy_tail_end1"));
+    assert!(!star_multi.is_match("a_x/tail_end1"));
+    let dstar_multi_bt: GlobPattern = GlobPattern::compile("p**mid_tok*end_tok?").unwrap();
+    assert!(dstar_multi_bt.is_match("p/mid_tok/bad/mid_tok_ok_end_tok9"));
+    assert!(!dstar_multi_bt.is_match("p/mid_tok/bad/end_tok9"));
+    assert!(!dstar_multi_bt.is_match("p/short"));
+    let dstar_short_tail: GlobPattern = GlobPattern::compile("p**abcdef*z").unwrap();
+    assert!(!dstar_short_tail.is_match("p/abcde_z"));
+    let multi_bt_seg: GlobPattern = GlobPattern::compile("p*xy_z*ok?").unwrap();
+    assert!(multi_bt_seg.is_match("p_xy_z_bad_xy_z_ok1"));
+    assert!(!multi_bt_seg.is_match("p_xy_z_bad/xy_z_ok1"));
+    let star_single_lit: GlobPattern = GlobPattern::compile("a*b*c?").unwrap();
+    assert!(star_single_lit.is_match("axxbxxbxxc1"));
+    assert!(!star_single_lit.is_match("axx/bxxc1"));
+    let dstar_single_lit: GlobPattern = GlobPattern::compile("a**b?c").unwrap();
+    assert!(dstar_single_lit.is_match("a/b/x/b1c"));
+    assert!(!dstar_single_lit.is_match("a/x/y/z"));
+    let non_ascii_first: GlobPattern = GlobPattern::compile("α*/β").unwrap();
+    assert!(non_ascii_first.is_match("α_1/β"));
+    assert!(!non_ascii_first.is_match("a_1/β"));
+    let star_non_ascii_anchor: GlobPattern = GlobPattern::compile("a*β*c").unwrap();
+    assert!(star_non_ascii_anchor.is_match("a_1_β_2_c"));
+    let long_lit_anchor: GlobPattern =
+        GlobPattern::compile("a**012345678901234567890123456789012345*z").unwrap();
+    assert!(long_lit_anchor.is_match("a/xx/012345678901234567890123456789012345_ok_z"));
+    let non_ascii_cand: GlobPattern = GlobPattern::compile("a*z").unwrap();
+    assert!(!non_ascii_cand.is_match("αz"));
+    assert!(GlobPattern::compile("*").unwrap().is_match(""));
+    assert!(GlobPattern::compile("**").unwrap().is_match(""));
+    let long_single: GlobPattern = GlobPattern::compile("a*b?").unwrap();
+    assert!(long_single.is_match("a_0123456789abcdef_x_0123456789abcdef_b1"));
+    assert!(!long_single.is_match("a_0123456789abcdef_x_0123456789abcdef/b1"));
+    assert!(!long_single.is_match("a_0123456789abcdef_x_0123456789abcdef_none"));
+    let dstar_bt_short: GlobPattern = GlobPattern::compile("p*x**abcdefg?").unwrap();
+    assert!(!dstar_bt_short.is_match("p_012345_x_ab"));
+    for pat in [
+        "{long_pre*a,a}",
+        "{long_pre**a,a}",
+        "{**long_mid**,a}",
+        "{long_pre/**/a,a}",
+        "{**/long_mid/**/a,a}",
+        "{long_pre*m/n*a,a}",
+        "{long_pre*mid?a,a}",
+    ] {
+        let compiled: GlobPattern = GlobPattern::compile(pat).unwrap();
+        assert!(!compiled.is_match("aa"), "pattern {pat}");
+        assert!(!compiled.is_match("long_pre_x"), "pattern {pat}");
+    }
+}

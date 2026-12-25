@@ -377,6 +377,7 @@ impl GpuContext {
     ///
     /// - `Option<Self>` - Ready GPU compute context, or `None` when no suitable adapter/device exists.
     pub(crate) fn initialize(config: WgpuAcceleratorConfig) -> Option<Self> {
+        let _lifecycle_guard: Result<MutexGuard<'_, ()>, _> = GPU_LIFECYCLE_LOCK.lock();
         let instance: Instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let power_preference: PowerPreference = if config.get_prefer_high_performance() {
             PowerPreference::HighPerformance
@@ -592,6 +593,25 @@ impl Default for WgpuSdrAccelerator {
     }
 }
 
+/// Serialized Vulkan/Metal context teardown for [`WgpuSdrAccelerator`].
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+/// Implements [`Drop`] for [`WgpuSdrAccelerator`].
+impl Drop for WgpuSdrAccelerator {
+    /// Releases resident GPU buffers and drops any initialized `wgpu` context under [`GPU_LIFECYCLE_LOCK`].
+    fn drop(&mut self) {
+        let Self {
+            resident, context, ..
+        }: &mut Self = self;
+        let _lifecycle_guard: Result<MutexGuard<'_, ()>, _> = GPU_LIFECYCLE_LOCK.lock();
+        let _: Option<()> = resident.write().ok().map(
+            |mut guard: RwLockWriteGuard<'_, Vec<Arc<ResidentBitPlanes>>>| {
+                guard.clear();
+            },
+        );
+        let _: Option<Option<GpuContext>> = context.take();
+    }
+}
+
 /// Portable constructors and process-wide lazy singleton for [`WgpuSdrAccelerator`].
 impl WgpuSdrAccelerator {
     /// Creates a new [`WgpuSdrAccelerator`] with default configuration and zero eager GPU initialization.
@@ -752,6 +772,7 @@ impl WgpuSdrAccelerator {
     /// Evicts cached GPU buffers and destroys any initialized `wgpu` device so subsequent queries fall back cleanly to CPU.
     pub fn shutdown(&self) {
         self.clear_cache();
+        let _lifecycle_guard: Result<MutexGuard<'_, ()>, _> = GPU_LIFECYCLE_LOCK.lock();
         if let Some(Some(ctx)) = self.get_context().get() {
             ctx.get_device().destroy();
             let _: Result<PollStatus, PollError> =

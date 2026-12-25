@@ -154,6 +154,27 @@ pub(crate) const TBM_V6_HI_DIR_SHIFT: u32 = 48;
 /// Initial nibble shift for IPv6 Tree-Bitmap traversal immediately below the flat DIR-16 root (`128 - 16 - 4`).
 pub(crate) const TBM_V6_START_SHIFT: u32 = 108;
 
+/// Tag bit on an IPv6 DIR-16 root entry indicating a 256-entry L2 `/24` sub-table (sign bit for single-instruction test).
+pub(crate) const TBM_DIR_L2_FLAG: u64 = 1u64 << 63;
+
+/// Number of entries in each IPv6 DIR-16+8 L2 sub-table (`2^8 = 256` entries = 2 KiB).
+pub(crate) const TBM_V6_L2_ENTRIES: usize = 256;
+
+/// Prefix bit depth covered by an IPv6 DIR-16+8 L2 sub-table (`16 + 8 = 24`).
+pub(crate) const TBM_V6_L2_DEPTH: u8 = 24;
+
+/// Right shift extracting the 8-bit L2 index (bits `16..24`) from the upper 64 bits of an IPv6 address.
+pub(crate) const TBM_V6_L2_SHIFT: u32 = 40;
+
+/// Bitmask extracting the 8-bit IPv6 L2 table index (`0..=255`).
+pub(crate) const TBM_V6_L2_INDEX_MASK: u64 = 0xFF;
+
+/// Initial nibble shift for IPv6 Tree-Bitmap traversal immediately below an L2 `/24` sub-table (`128 - 24 - 4`).
+pub(crate) const TBM_V6_L2_START_SHIFT: u32 = 100;
+
+/// Minimum nibble children at depth 16 required to promote an IPv6 `/16` bucket into a 256-entry L2 table.
+pub(crate) const TBM_V6_L2_MIN_CHILDREN: u32 = 2;
+
 /// Bit shift packing the child node index (`+1`) into the upper 32 bits of a direct root entry.
 pub(crate) const TBM_DIR_NODE_SHIFT: u32 = 32;
 
@@ -164,7 +185,7 @@ pub(crate) const TBM_BITMAP_TOP_BIT: u32 = 15;
 pub(crate) const BATCH_PREFETCH_AHEAD: usize = 8;
 
 /// Number of independent Tree-Bitmap walks interleaved simultaneously in batch LPM lookups.
-pub(crate) const TBM_INTERLEAVE_WIDTH: usize = 4;
+pub(crate) const TBM_INTERLEAVE_WIDTH: usize = 8;
 
 /// Precomputed internal-prefix ancestor bitmasks for each 4-bit nibble `0..=15` in a Tree-Bitmap node.
 pub(crate) const TBM_PREFIX_MASKS: [u16; 16] = {

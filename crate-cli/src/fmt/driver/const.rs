@@ -142,7 +142,7 @@ pub(crate) const FMT_EXT_MAX_LEN: usize = 16;
 pub(crate) const FMT_PARALLEL_THRESHOLD: usize = 4;
 
 /// Target files per worker thread to balance thread spawn overhead against multi-core throughput.
-pub(crate) const FMT_FILES_PER_WORKER: usize = 10;
+pub(crate) const FMT_FILES_PER_WORKER: usize = 4;
 
 /// Leading dot byte for dotfile filename dispatch.
 pub(crate) const FMT_BYTE_DOT: u8 = b'.';

@@ -43,6 +43,12 @@ pub(crate) const YAML_BYTE_BACKSLASH: u8 = b'\\';
 /// ASCII dollar byte (`$`).
 pub(crate) const YAML_BYTE_DOLLAR: u8 = b'$';
 
+/// ASCII percent byte (`%`).
+pub(crate) const YAML_BYTE_PERCENT: u8 = b'%';
+
+/// ASCII backtick byte (`` ` ``).
+pub(crate) const YAML_BYTE_BACKTICK: u8 = b'`';
+
 /// First non-printable high ASCII byte (`0x7F`).
 pub(crate) const YAML_BYTE_DEL: u8 = 0x7F;
 
