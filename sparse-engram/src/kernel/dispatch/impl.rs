@@ -1394,27 +1394,24 @@ impl BitPlaneMatrix {
         w2: __m256i,
         w3: __m256i,
     ) {
-        unsafe {
-            let ab0: __m256i = _mm256_xor_si256(acc[0], w0);
-            let s0: __m256i = _mm256_xor_si256(ab0, w1);
-            let k1_a: __m256i =
-                _mm256_or_si256(_mm256_and_si256(acc[0], w0), _mm256_and_si256(ab0, w1));
-            let ab1: __m256i = _mm256_xor_si256(s0, w2);
-            acc[0] = _mm256_xor_si256(ab1, w3);
-            let k1_b: __m256i =
-                _mm256_or_si256(_mm256_and_si256(s0, w2), _mm256_and_si256(ab1, w3));
-            let ab2: __m256i = _mm256_xor_si256(acc[1], k1_a);
-            let k2: __m256i =
-                _mm256_or_si256(_mm256_and_si256(acc[1], k1_a), _mm256_and_si256(ab2, k1_b));
-            acc[1] = _mm256_xor_si256(ab2, k1_b);
-            let k3: __m256i = _mm256_and_si256(acc[2], k2);
-            acc[2] = _mm256_xor_si256(acc[2], k2);
-            let k4: __m256i = _mm256_and_si256(acc[3], k3);
-            acc[3] = _mm256_xor_si256(acc[3], k3);
-            let k5: __m256i = _mm256_and_si256(acc[4], k4);
-            acc[4] = _mm256_xor_si256(acc[4], k4);
-            acc[5] = _mm256_xor_si256(acc[5], k5);
-        }
+        let ab0: __m256i = _mm256_xor_si256(acc[0], w0);
+        let s0: __m256i = _mm256_xor_si256(ab0, w1);
+        let k1_a: __m256i =
+            _mm256_or_si256(_mm256_and_si256(acc[0], w0), _mm256_and_si256(ab0, w1));
+        let ab1: __m256i = _mm256_xor_si256(s0, w2);
+        acc[0] = _mm256_xor_si256(ab1, w3);
+        let k1_b: __m256i = _mm256_or_si256(_mm256_and_si256(s0, w2), _mm256_and_si256(ab1, w3));
+        let ab2: __m256i = _mm256_xor_si256(acc[1], k1_a);
+        let k2: __m256i =
+            _mm256_or_si256(_mm256_and_si256(acc[1], k1_a), _mm256_and_si256(ab2, k1_b));
+        acc[1] = _mm256_xor_si256(ab2, k1_b);
+        let k3: __m256i = _mm256_and_si256(acc[2], k2);
+        acc[2] = _mm256_xor_si256(acc[2], k2);
+        let k4: __m256i = _mm256_and_si256(acc[3], k3);
+        acc[3] = _mm256_xor_si256(acc[3], k3);
+        let k5: __m256i = _mm256_and_si256(acc[4], k4);
+        acc[4] = _mm256_xor_si256(acc[4], k4);
+        acc[5] = _mm256_xor_si256(acc[5], k5);
     }
 
     /// Advances a 6-plane AVX2 vertical accumulator by one 256-lane vector.
@@ -1427,19 +1424,17 @@ impl BitPlaneMatrix {
     #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
     unsafe fn avx2_csa_add_1(acc: &mut [__m256i; 6], w: __m256i) {
-        unsafe {
-            let k0: __m256i = _mm256_and_si256(acc[0], w);
-            acc[0] = _mm256_xor_si256(acc[0], w);
-            let k1: __m256i = _mm256_and_si256(acc[1], k0);
-            acc[1] = _mm256_xor_si256(acc[1], k0);
-            let k2: __m256i = _mm256_and_si256(acc[2], k1);
-            acc[2] = _mm256_xor_si256(acc[2], k1);
-            let k3: __m256i = _mm256_and_si256(acc[3], k2);
-            acc[3] = _mm256_xor_si256(acc[3], k2);
-            let k4: __m256i = _mm256_and_si256(acc[4], k3);
-            acc[4] = _mm256_xor_si256(acc[4], k3);
-            acc[5] = _mm256_xor_si256(acc[5], k4);
-        }
+        let k0: __m256i = _mm256_and_si256(acc[0], w);
+        acc[0] = _mm256_xor_si256(acc[0], w);
+        let k1: __m256i = _mm256_and_si256(acc[1], k0);
+        acc[1] = _mm256_xor_si256(acc[1], k0);
+        let k2: __m256i = _mm256_and_si256(acc[2], k1);
+        acc[2] = _mm256_xor_si256(acc[2], k1);
+        let k3: __m256i = _mm256_and_si256(acc[3], k2);
+        acc[3] = _mm256_xor_si256(acc[3], k2);
+        let k4: __m256i = _mm256_and_si256(acc[4], k3);
+        acc[4] = _mm256_xor_si256(acc[4], k3);
+        acc[5] = _mm256_xor_si256(acc[5], k4);
     }
 
     /// Computes the 256-lane `>= threshold` bitmask for a 6-plane AVX2 vertical accumulator.
@@ -1461,33 +1456,31 @@ impl BitPlaneMatrix {
         vmasks: &[__m256i; 6],
         ones: __m256i,
     ) -> __m256i {
-        unsafe {
-            let mut ge: __m256i = ones;
-            ge = _mm256_or_si256(
-                _mm256_and_si256(acc[0], ge),
-                _mm256_andnot_si256(vmasks[0], _mm256_or_si256(acc[0], ge)),
-            );
-            ge = _mm256_or_si256(
-                _mm256_and_si256(acc[1], ge),
-                _mm256_andnot_si256(vmasks[1], _mm256_or_si256(acc[1], ge)),
-            );
-            ge = _mm256_or_si256(
-                _mm256_and_si256(acc[2], ge),
-                _mm256_andnot_si256(vmasks[2], _mm256_or_si256(acc[2], ge)),
-            );
-            ge = _mm256_or_si256(
-                _mm256_and_si256(acc[3], ge),
-                _mm256_andnot_si256(vmasks[3], _mm256_or_si256(acc[3], ge)),
-            );
-            ge = _mm256_or_si256(
-                _mm256_and_si256(acc[4], ge),
-                _mm256_andnot_si256(vmasks[4], _mm256_or_si256(acc[4], ge)),
-            );
-            _mm256_or_si256(
-                _mm256_and_si256(acc[5], ge),
-                _mm256_andnot_si256(vmasks[5], _mm256_or_si256(acc[5], ge)),
-            )
-        }
+        let mut ge: __m256i = ones;
+        ge = _mm256_or_si256(
+            _mm256_and_si256(acc[0], ge),
+            _mm256_andnot_si256(vmasks[0], _mm256_or_si256(acc[0], ge)),
+        );
+        ge = _mm256_or_si256(
+            _mm256_and_si256(acc[1], ge),
+            _mm256_andnot_si256(vmasks[1], _mm256_or_si256(acc[1], ge)),
+        );
+        ge = _mm256_or_si256(
+            _mm256_and_si256(acc[2], ge),
+            _mm256_andnot_si256(vmasks[2], _mm256_or_si256(acc[2], ge)),
+        );
+        ge = _mm256_or_si256(
+            _mm256_and_si256(acc[3], ge),
+            _mm256_andnot_si256(vmasks[3], _mm256_or_si256(acc[3], ge)),
+        );
+        ge = _mm256_or_si256(
+            _mm256_and_si256(acc[4], ge),
+            _mm256_andnot_si256(vmasks[4], _mm256_or_si256(acc[4], ge)),
+        );
+        _mm256_or_si256(
+            _mm256_and_si256(acc[5], ge),
+            _mm256_andnot_si256(vmasks[5], _mm256_or_si256(acc[5], ge)),
+        )
     }
 
     /// Emits matching document hits from a 256-lane AVX2 vertical accumulator block.

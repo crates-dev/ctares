@@ -677,48 +677,50 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; SHA256_BLOCK_LEN]) {
 /// - `[u8; SHA256_DIGEST_LEN]` - 32-byte big-endian digest.
 #[inline]
 fn sha256_oneshot_from_state(
-    mut state: [u32; 8],
+    state: [u32; 8],
     prefix_bytes: u64,
     data: &[u8],
 ) -> [u8; SHA256_DIGEST_LEN] {
-    #[cfg(target_arch = "x86_64")]
-    #[cfg(all(target_feature = "sha", target_feature = "sse4.1"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sha"))]
     {
-        return unsafe { sha256_oneshot_x86_sha(state, prefix_bytes, data) };
+        unsafe { sha256_oneshot_x86_sha(state, prefix_bytes, data) }
     }
-    #[cfg(target_arch = "x86_64")]
-    #[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
-    #[cfg(not(debug_assertions))]
-    if has_x86_sha() {
-        return unsafe { sha256_oneshot_x86_sha(state, prefix_bytes, data) };
-    }
-    let total_bytes: u64 = prefix_bytes.wrapping_add(data.len() as u64);
-    let (chunks, rem): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) = data.as_chunks::<SHA256_BLOCK_LEN>();
-    for block in chunks {
-        sha256_compress(&mut state, block);
-    }
-    let mut buf: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
-    buf[..rem.len()].copy_from_slice(rem);
-    buf[rem.len()] = 0x80;
-    if rem.len() >= 56 {
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
+    {
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+        if has_x86_sha() {
+            return unsafe { sha256_oneshot_x86_sha(state, prefix_bytes, data) };
+        }
+        let mut state: [u32; 8] = state;
+        let total_bytes: u64 = prefix_bytes.wrapping_add(data.len() as u64);
+        let (chunks, rem): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            data.as_chunks::<SHA256_BLOCK_LEN>();
+        for block in chunks {
+            sha256_compress(&mut state, block);
+        }
+        let mut buf: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+        buf[..rem.len()].copy_from_slice(rem);
+        buf[rem.len()] = 0x80;
+        if rem.len() >= 56 {
+            sha256_compress(&mut state, &buf);
+            buf = [0u8; SHA256_BLOCK_LEN];
+        }
+        let bit_len: u64 = total_bytes.wrapping_mul(8);
+        buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &buf);
-        buf = [0u8; SHA256_BLOCK_LEN];
+        let mut out: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
+        let mut i: usize = 0;
+        while i < 8 {
+            let bytes: [u8; 4] = state[i].to_be_bytes();
+            let off: usize = i * 4;
+            out[off] = bytes[0];
+            out[off + 1] = bytes[1];
+            out[off + 2] = bytes[2];
+            out[off + 3] = bytes[3];
+            i += 1;
+        }
+        out
     }
-    let bit_len: u64 = total_bytes.wrapping_mul(8);
-    buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-    sha256_compress(&mut state, &buf);
-    let mut out: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
-    let mut i: usize = 0;
-    while i < 8 {
-        let bytes: [u8; 4] = state[i].to_be_bytes();
-        let off: usize = i * 4;
-        out[off] = bytes[0];
-        out[off + 1] = bytes[1];
-        out[off + 2] = bytes[2];
-        out[off + 3] = bytes[3];
-        i += 1;
-    }
-    out
 }
 
 /// Precomputes the inner and outer SHA-256 midstates for an HS256 secret key.

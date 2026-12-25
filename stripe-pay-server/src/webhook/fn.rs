@@ -814,66 +814,68 @@ unsafe fn verify_regs_hex_eq_aarch64(
 #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
 #[inline]
 fn hmac_sha256_two_parts_portable(
-    mut inner: [u32; 8],
-    mut outer: [u32; 8],
+    inner: [u32; 8],
+    outer: [u32; 8],
     part1: &[u8],
     part2: &[u8],
 ) -> [u8; DIGEST_RAW_BYTES] {
-    #[cfg(target_arch = "x86_64")]
-    #[cfg(all(target_feature = "sha", target_feature = "sse4.1"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sha"))]
     {
-        return unsafe { hmac_sha256_two_parts_x86_sha(inner, outer, part1, part2) };
+        unsafe { hmac_sha256_two_parts_x86_sha(inner, outer, part1, part2) }
     }
-    #[cfg(target_arch = "x86_64")]
-    #[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
-    #[cfg(not(debug_assertions))]
-    if has_x86_sha() {
-        return unsafe { hmac_sha256_two_parts_x86_sha(inner, outer, part1, part2) };
-    }
-    let len1: usize = part1.len();
-    let len2: usize = part2.len();
-    let total_msg: usize = len1 + len2;
-    let mut buf: [u8; 64] = [0u8; 64];
-    let buf_len: usize = if total_msg >= 64 {
-        let take: usize = 64 - len1;
-        buf[..len1].copy_from_slice(part1);
-        buf[len1..64].copy_from_slice(&part2[..take]);
-        sha256_compress(&mut inner, &buf);
-        let (chunks, tail): (&[[u8; 64]], &[u8]) = part2[take..].as_chunks::<64>();
-        for chunk in chunks {
-            sha256_compress(&mut inner, chunk);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
+    {
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+        if has_x86_sha() {
+            return unsafe { hmac_sha256_two_parts_x86_sha(inner, outer, part1, part2) };
         }
-        buf = [0u8; 64];
-        buf[..tail.len()].copy_from_slice(tail);
-        tail.len()
-    } else {
-        buf[..len1].copy_from_slice(part1);
-        buf[len1..total_msg].copy_from_slice(part2);
-        total_msg
-    };
-    buf[buf_len] = 0x80;
-    if buf_len >= 56 {
+        let mut inner: [u32; 8] = inner;
+        let mut outer: [u32; 8] = outer;
+        let len1: usize = part1.len();
+        let len2: usize = part2.len();
+        let total_msg: usize = len1 + len2;
+        let mut buf: [u8; 64] = [0u8; 64];
+        let buf_len: usize = if total_msg >= 64 {
+            let take: usize = 64 - len1;
+            buf[..len1].copy_from_slice(part1);
+            buf[len1..64].copy_from_slice(&part2[..take]);
+            sha256_compress(&mut inner, &buf);
+            let (chunks, tail): (&[[u8; 64]], &[u8]) = part2[take..].as_chunks::<64>();
+            for chunk in chunks {
+                sha256_compress(&mut inner, chunk);
+            }
+            buf = [0u8; 64];
+            buf[..tail.len()].copy_from_slice(tail);
+            tail.len()
+        } else {
+            buf[..len1].copy_from_slice(part1);
+            buf[len1..total_msg].copy_from_slice(part2);
+            total_msg
+        };
+        buf[buf_len] = 0x80;
+        if buf_len >= 56 {
+            sha256_compress(&mut inner, &buf);
+            buf = [0u8; 64];
+        }
+        let total_bits: u64 = ((64 + total_msg) as u64) * 8;
+        buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
         sha256_compress(&mut inner, &buf);
-        buf = [0u8; 64];
+        let mut outer_block: [u8; 64] = [0u8; 64];
+        let mut i: usize = 0;
+        while i < 8 {
+            outer_block[i * 4..i * 4 + 4].copy_from_slice(&inner[i].to_be_bytes());
+            i += 1;
+        }
+        outer_block[32..64].copy_from_slice(&SHA256_OUTER_PAD_TAIL);
+        sha256_compress(&mut outer, &outer_block);
+        let mut digest: [u8; DIGEST_RAW_BYTES] = [0u8; DIGEST_RAW_BYTES];
+        let mut j: usize = 0;
+        while j < 8 {
+            digest[j * 4..j * 4 + 4].copy_from_slice(&outer[j].to_be_bytes());
+            j += 1;
+        }
+        digest
     }
-    let total_bits: u64 = ((64 + total_msg) as u64) * 8;
-    buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
-    sha256_compress(&mut inner, &buf);
-    let mut outer_block: [u8; 64] = [0u8; 64];
-    let mut i: usize = 0;
-    while i < 8 {
-        outer_block[i * 4..i * 4 + 4].copy_from_slice(&inner[i].to_be_bytes());
-        i += 1;
-    }
-    outer_block[32..64].copy_from_slice(&SHA256_OUTER_PAD_TAIL);
-    sha256_compress(&mut outer, &outer_block);
-    let mut digest: [u8; DIGEST_RAW_BYTES] = [0u8; DIGEST_RAW_BYTES];
-    let mut j: usize = 0;
-    while j < 8 {
-        digest[j * 4..j * 4 + 4].copy_from_slice(&outer[j].to_be_bytes());
-        j += 1;
-    }
-    digest
 }
 
 /// Encodes a 32-byte digest into 64 lowercase ASCII hex bytes using a 2-byte pair table.
