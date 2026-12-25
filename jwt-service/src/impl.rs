@@ -2312,6 +2312,60 @@ impl JwtService {
         self.generate_token_with_extra_claims_str(subject.as_ref(), extra)
     }
 
+    /// Validates decoded extra claims JSON bytes via the single-pass flat scanner or `serde_json` fallback.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Decoded JSON payload bytes.
+    /// - `&Validation` - Active validation settings.
+    /// - `u64` - Current Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<ExtraJwtClaims, JwtValidationError>>` - Fast-path outcome or `None` to fall back.
+    #[inline]
+    fn parse_extra_claims_from_payload(
+        payload_slice: &[u8],
+        validation: &Validation,
+        now: u64,
+    ) -> Option<Result<ExtraJwtClaims, JwtValidationError>> {
+        if let Some((sub, iss, exp, iat, saw_aud, extra)) = parse_extra_claims_fast(payload_slice) {
+            if validation.validate_aud && saw_aud {
+                return None;
+            }
+            return match JwtTlsScratch::validate_standard_claims(
+                validation, now, exp, None, sub, iss,
+            ) {
+                Ok(()) => Some(Ok(ExtraJwtClaims {
+                    sub: clone_short_str(sub),
+                    iss: clone_short_str(iss),
+                    exp,
+                    iat,
+                    extra,
+                })),
+                Err(err) => Some(Err(err)),
+            };
+        }
+        if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
+            return None;
+        }
+        let parsed: ExtraJwtClaims = match serde_json::from_slice(payload_slice) {
+            Ok(claims) => claims,
+            Err(_) => return None,
+        };
+        match JwtTlsScratch::validate_standard_claims(
+            validation,
+            now,
+            parsed.get_exp(),
+            None,
+            parsed.get_sub().as_str(),
+            parsed.get_iss().as_str(),
+        ) {
+            Ok(()) => Some(Ok(parsed)),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
     /// Non-generic core for validating a JWT token slice and returning its extra claims.
     ///
     /// # Arguments
@@ -2331,39 +2385,41 @@ impl JwtService {
             let fast_result: Option<Result<ExtraJwtClaims, JwtValidationError>> = JWT_TLS_SCRATCH
                 .with(|cell: &UnsafeCell<JwtTlsScratch>| {
                     let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                    let verified: bool = match scratch.verify_and_decode_payload(
-                        token_str.as_bytes(),
-                        key,
-                        validation,
-                    ) {
-                        Ok(flag) => flag,
-                        Err(err) => return Some(Err(err)),
-                    };
-                    if !verified {
-                        return None;
-                    }
+                    let payload_b64: &[u8] =
+                        match scratch.verify_hs256_token(token_str.as_bytes(), key, validation) {
+                            Ok(Some(b64)) => b64,
+                            Ok(None) => return None,
+                            Err(err) => return Some(Err(err)),
+                        };
                     let now: u64 = scratch.cached_unix_sec();
-                    let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
-                    if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice)
-                    {
+                    if payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
+                        let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                            [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+                        let decoded_len: usize = unsafe {
+                            b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>())?
+                        };
+                        let payload_slice: &[u8] = unsafe {
+                            slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len)
+                        };
+                        return Self::parse_extra_claims_from_payload(
+                            payload_slice,
+                            validation,
+                            now,
+                        );
+                    }
+                    let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
+                    payload_buf.clear();
+                    if !JwtTlsScratch::b64url_decode_into(payload_b64, payload_buf) {
                         return None;
                     }
-                    let parsed: ExtraJwtClaims = match serde_json::from_slice(payload_slice) {
-                        Ok(claims) => claims,
-                        Err(_) => return None,
-                    };
+                    let outcome: Option<Result<ExtraJwtClaims, JwtValidationError>> =
+                        Self::parse_extra_claims_from_payload(
+                            scratch.get_payload_buf().as_slice(),
+                            validation,
+                            now,
+                        );
                     scratch.trim_payload_buf();
-                    match JwtTlsScratch::validate_standard_claims(
-                        validation,
-                        now,
-                        parsed.get_exp(),
-                        None,
-                        parsed.get_sub().as_str(),
-                        parsed.get_iss().as_str(),
-                    ) {
-                        Ok(()) => Some(Ok(parsed)),
-                        Err(err) => Some(Err(err)),
-                    }
+                    outcome
                 });
             if let Some(outcome) = fast_result {
                 return outcome;

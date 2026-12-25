@@ -368,3 +368,121 @@ fn test_worker_count_pending_batch_and_small_burst_parallelism() {
     drop(wake_pool);
     drop(pool);
 }
+
+#[test]
+fn test_thread_pool_throughput_benchmark() {
+    #[repr(align(128))]
+    struct PaddedCounter(AtomicUsize);
+    static SP_COUNTERS: [PaddedCounter; 16] = [
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+        PaddedCounter(AtomicUsize::new(0)),
+    ];
+    fn reset_counters(counters: &[PaddedCounter; 16]) {
+        for c in counters {
+            c.0.store(0, Ordering::Relaxed);
+        }
+    }
+    fn sum_counters(counters: &[PaddedCounter; 16]) -> usize {
+        let mut s: usize = 0;
+        for c in counters {
+            s += c.0.load(Ordering::Acquire);
+        }
+        s
+    }
+    let sp_pool: ThreadPool = ThreadPool::new(4);
+    let sp_tasks: usize = 400_000;
+    reset_counters(&SP_COUNTERS);
+    let sp_start: Instant = Instant::now();
+    for i in 0..sp_tasks {
+        let stripe: usize = i & 15;
+        assert!(
+            sp_pool
+                .execute(move || {
+                    SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+                })
+                .is_ok()
+        );
+    }
+    while sum_counters(&SP_COUNTERS) < sp_tasks {
+        yield_now();
+    }
+    let sp_mops: f64 = sp_tasks as f64 * 1_000.0 / sp_start.elapsed().as_nanos() as f64;
+    drop(sp_pool);
+    let mp_pool: Arc<ThreadPool> = Arc::new(ThreadPool::new(4));
+    let mp_producers: usize = 4;
+    let mp_per_prod: usize = 100_000;
+    let mp_total: usize = mp_producers * mp_per_prod;
+    reset_counters(&SP_COUNTERS);
+    let mp_barrier: Arc<Barrier> = Arc::new(Barrier::new(mp_producers));
+    let mp_start: Instant = Instant::now();
+    let mut mp_handles: Vec<JoinHandle<()>> = Vec::with_capacity(mp_producers);
+    for counter in SP_COUNTERS.iter().take(mp_producers) {
+        let p: Arc<ThreadPool> = Arc::clone(&mp_pool);
+        let b: Arc<Barrier> = Arc::clone(&mp_barrier);
+        mp_handles.push(spawn(move || {
+            let _: BarrierWaitResult = b.wait();
+            for _ in 0..mp_per_prod {
+                assert!(
+                    p.execute(move || {
+                        counter.0.fetch_add(1, Ordering::Relaxed);
+                    })
+                    .is_ok()
+                );
+            }
+        }));
+    }
+    for h in mp_handles {
+        assert!(h.join().is_ok());
+    }
+    while sum_counters(&SP_COUNTERS) < mp_total {
+        yield_now();
+    }
+    let mp_mops: f64 = mp_total as f64 * 1_000.0 / mp_start.elapsed().as_nanos() as f64;
+    drop(mp_pool);
+    let fj_pool: Arc<ThreadPool> = Arc::new(ThreadPool::new(4));
+    let fj_parents: usize = 16_000;
+    let fj_children: usize = 32;
+    let fj_total: usize = fj_parents * fj_children;
+    reset_counters(&SP_COUNTERS);
+    let fj_start: Instant = Instant::now();
+    for p_idx in 0..fj_parents {
+        let p: Arc<ThreadPool> = Arc::clone(&fj_pool);
+        let stripe: usize = p_idx & 15;
+        assert!(
+            fj_pool
+                .execute(move || {
+                    for _ in 0..fj_children {
+                        assert!(
+                            p.execute(move || {
+                                SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+                            })
+                            .is_ok()
+                        );
+                    }
+                })
+                .is_ok()
+        );
+    }
+    while sum_counters(&SP_COUNTERS) < fj_total {
+        yield_now();
+    }
+    let fj_mops: f64 = fj_total as f64 * 1_000.0 / fj_start.elapsed().as_nanos() as f64;
+    drop(fj_pool);
+    println!(
+        "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s"
+    );
+}

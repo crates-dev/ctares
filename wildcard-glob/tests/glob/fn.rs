@@ -536,4 +536,24 @@ fn test_first_byte_min_len_prefilter_and_multibyte_anchor_jumps() {
         assert!(!compiled.is_match("aa"), "pattern {pat}");
         assert!(!compiled.is_match("long_pre_x"), "pattern {pat}");
     }
+    assert!(
+        !GlobPattern::compile("{foo**bar,f}")
+            .unwrap()
+            .is_match("fxxxxxxbar")
+    );
+    assert!(
+        !GlobPattern::compile("{foo/**/*bar,f}")
+            .unwrap()
+            .is_match("fxx/xxbar")
+    );
+    assert!(
+        !GlobPattern::compile("{foo*/bar*baz,f}")
+            .unwrap()
+            .is_match("fxx/barxxbaz")
+    );
+    assert!(
+        !GlobPattern::compile("{abc?def,a}")
+            .unwrap()
+            .is_match("axxxdef")
+    );
 }

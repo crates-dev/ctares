@@ -215,3 +215,30 @@ pub(crate) const FMT_BYTE_LF: u8 = b'\n';
 
 /// ASCII carriage return byte (`\r`) for trimming CRLF line endings.
 pub(crate) const FMT_BYTE_CR: u8 = b'\r';
+
+/// `--edition` flag passed directly to sharded `rustfmt` workers.
+pub(crate) const RUSTFMT_FLAG_EDITION: &str = "--edition";
+
+/// `--config` flag passed directly to sharded `rustfmt` workers.
+pub(crate) const RUSTFMT_FLAG_CONFIG: &str = "--config";
+
+/// `skip_children=true` config option letting each parallel `rustfmt` worker format disjoint `.rs` files.
+pub(crate) const RUSTFMT_CONFIG_SKIP_CHILDREN: &str = "skip_children=true";
+
+/// Default Rust edition used when `[package].edition = { workspace = true }` has no workspace edition.
+pub(crate) const RUSTFMT_DEFAULT_EDITION: &str = "2021";
+
+/// Legacy Rust edition used by Cargo when `[package].edition` is omitted.
+pub(crate) const RUSTFMT_LEGACY_EDITION: &str = "2015";
+
+/// Default Cargo build script filename.
+pub(crate) const CARGO_BUILD_RS: &str = "build.rs";
+
+/// Standard Cargo package source directories scanned for `.rs` files.
+pub(crate) const CARGO_TARGET_DIRS: &[&str] = &["src", "tests", "benches", "examples"];
+
+/// File suffix identifying Rust source files.
+pub(crate) const FMT_RUST_SUFFIX: &str = ".rs";
+
+/// Canonical comma-space byte separator inside `#[derive(...)]` lists.
+pub(crate) const FMT_DERIVE_SEP_BYTES: &[u8] = b", ";

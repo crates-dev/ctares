@@ -11,10 +11,11 @@ mod r#fn;
 mod r#impl;
 mod r#static;
 mod r#struct;
+mod r#type;
 
 pub use {r#enum::*, r#struct::*};
 
-use {r#const::*, r#fn::*, r#static::*};
+use {r#const::*, r#fn::*, r#static::*, r#type::*};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
@@ -34,16 +35,25 @@ use std::arch::asm;
 #[cfg(not(debug_assertions))]
 use std::arch::is_aarch64_feature_detected;
 #[cfg(target_arch = "x86_64")]
-#[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
+#[cfg(not(all(target_feature = "sha", target_feature = "avx2")))]
 #[cfg(not(debug_assertions))]
 use std::arch::is_x86_feature_detected;
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(
     target_feature = "sha",
     target_feature = "ssse3",
+    target_feature = "avx2",
     not(debug_assertions)
 ))]
 use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_shuffle_epi8, _mm_storeu_si128};
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+use std::arch::x86_64::{
+    __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_broadcastsi128_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_extracti128_si256, _mm256_loadu_si256,
+    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_movemask_epi8, _mm256_or_si256,
+    _mm256_set1_epi8, _mm256_set1_epi32, _mm256_shuffle_epi8, _mm256_srli_epi16,
+};
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 use std::arch::x86_64::{
     _mm_add_epi8, _mm_and_si128, _mm_cmpeq_epi8, _mm_madd_epi16, _mm_maddubs_epi16,

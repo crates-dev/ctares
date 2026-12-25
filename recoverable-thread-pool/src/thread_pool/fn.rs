@@ -1,5 +1,70 @@
 use super::*;
 
+/// Advances a non-zero xorshift64 PRNG state for randomized 2-choice work stealing.
+///
+/// # Arguments
+///
+/// - `&mut u64` - Mutable per-worker PRNG state.
+///
+/// # Returns
+///
+/// - `u64` - Next pseudo-random 64-bit word.
+#[inline(always)]
+pub(crate) fn next_steal_rand(state: &mut u64) -> u64 {
+    let mut x: u64 = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+/// Acquires a boolean spin-flag using test-and-test-and-set to avoid cache-line invalidation storms.
+///
+/// # Arguments
+///
+/// - `&AtomicBool` - Spin-flag to acquire.
+#[inline(always)]
+pub(crate) fn acquire_flag(flag: &AtomicBool) {
+    if flag.swap(true, Ordering::Acquire) {
+        acquire_flag_slow(flag);
+    }
+}
+
+/// Cold TTAS backoff loop when [`acquire_flag`] encounters contention.
+///
+/// # Arguments
+///
+/// - `&AtomicBool` - Contended spin-flag.
+#[cold]
+#[inline(never)]
+fn acquire_flag_slow(flag: &AtomicBool) {
+    let mut spins: u32 = 0;
+    loop {
+        while flag.load(Ordering::Relaxed) {
+            if spins < 32 {
+                spin_loop();
+                spins += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+        if !flag.swap(true, Ordering::Acquire) {
+            return;
+        }
+    }
+}
+
+/// Releases a cold boolean spin-flag with `Release` ordering.
+///
+/// # Arguments
+///
+/// - `&AtomicBool` - Spin-flag to release.
+#[inline(always)]
+pub(crate) fn release_flag(flag: &AtomicBool) {
+    flag.store(false, Ordering::Release);
+}
+
 /// Invokes or drops an inline unguarded task stored directly in `storage`, catching unwinding panics.
 ///
 /// # Arguments

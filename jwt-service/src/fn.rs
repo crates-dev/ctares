@@ -1409,6 +1409,87 @@ unsafe fn b64url_decode_64_aarch64(
     }
 }
 
+/// Returns `true` if the host `x86_64` CPU supports AVX2 instructions.
+///
+/// # Returns
+///
+/// - `bool` - Whether AVX2 Base64URL decoding is available at runtime.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+fn has_x86_avx2() -> bool {
+    is_x86_feature_detected!("avx2")
+}
+
+/// Decodes 32-byte AVX2 Base64URL chunks directly into `dst`, returning `(consumed_input_bytes, error_flag)`.
+///
+/// # Arguments
+///
+/// - `*const u8` - Base pointer to Base64URL ASCII bytes.
+/// - `usize` - 4-byte-aligned input length (`len & !3`).
+/// - `*mut u8` - Destination pointer with capacity for decoded bytes.
+///
+/// # Returns
+///
+/// - `(usize, u8)` - `(consumed_input_bytes, error_mask_or_zero)`.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+#[target_feature(enable = "avx2")]
+unsafe fn b64url_decode_avx2_chunks(
+    src_base: *const u8,
+    aligned: usize,
+    mut dst: *mut u8,
+) -> (usize, u8) {
+    let mut src_off: usize = 0;
+    let hi_lut: __m256i = _mm256_broadcastsi128_si256(unsafe {
+        _mm_loadu_si128(B64URL_SIMD_HI_VALID.as_ptr().cast())
+    });
+    let lo_lut: __m256i = _mm256_broadcastsi128_si256(unsafe {
+        _mm_loadu_si128(B64URL_SIMD_LO_VALID.as_ptr().cast())
+    });
+    let shift_lut: __m256i =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(B64URL_SIMD_SHIFT.as_ptr().cast()) });
+    let pack_shuf: __m256i = _mm256_broadcastsi128_si256(unsafe {
+        _mm_loadu_si128(B64URL_SSSE3_PACK_SHUF.as_ptr().cast())
+    });
+    let v0f: __m256i = _mm256_set1_epi8(0x0F);
+    let v5f: __m256i = _mm256_set1_epi8(0x5F);
+    let v33: __m256i = _mm256_set1_epi8(33);
+    let zero: __m256i = _mm256_set1_epi8(0);
+    let mul12: __m256i = _mm256_set1_epi32(0x0140_0140);
+    let mul24: __m256i = _mm256_set1_epi32(0x0001_1000);
+    let mut err: __m256i = zero;
+    while src_off + 36 <= aligned {
+        let v: __m256i = unsafe { _mm256_loadu_si256(src_base.add(src_off).cast()) };
+        let hi_nib: __m256i = _mm256_and_si256(_mm256_srli_epi16(v, 4), v0f);
+        let lo_nib: __m256i = _mm256_and_si256(v, v0f);
+        let ok: __m256i = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_lut, lo_nib),
+            _mm256_shuffle_epi8(hi_lut, hi_nib),
+        );
+        err = _mm256_or_si256(err, _mm256_cmpeq_epi8(ok, zero));
+        let shift: __m256i = _mm256_shuffle_epi8(shift_lut, hi_nib);
+        let under: __m256i = _mm256_and_si256(_mm256_cmpeq_epi8(v, v5f), v33);
+        let d: __m256i = _mm256_add_epi8(_mm256_add_epi8(v, shift), under);
+        let merged12: __m256i = _mm256_maddubs_epi16(d, mul12);
+        let merged24: __m256i = _mm256_madd_epi16(merged12, mul24);
+        let packed: __m256i = _mm256_shuffle_epi8(merged24, pack_shuf);
+        unsafe {
+            _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(packed));
+            _mm_storeu_si128(dst.add(12).cast(), _mm256_extracti128_si256::<1>(packed));
+            dst = dst.add(24);
+        }
+        src_off += 32;
+    }
+    let bad_flag: u8 = if _mm256_movemask_epi8(err) != 0 {
+        0x80
+    } else {
+        0
+    };
+    (src_off, bad_flag)
+}
+
 /// Decodes unpadded Base64URL `input` directly at `dst`, returning written byte length on success.
 ///
 /// # Arguments
@@ -1467,7 +1548,85 @@ pub(crate) unsafe fn b64url_decode_raw(input: &[u8], mut dst: *mut u8) -> Option
             input
         }
     };
-    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    let rest_after_simd: &[u8] = {
+        let aligned: usize = len & !3;
+        let use_avx2: bool = {
+            #[cfg(target_feature = "avx2")]
+            {
+                true
+            }
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                has_x86_avx2()
+            }
+        };
+        if use_avx2 && aligned >= 36 {
+            let (consumed, err_flag): (usize, u8) =
+                unsafe { b64url_decode_avx2_chunks(input.as_ptr(), aligned, dst) };
+            bad |= err_flag;
+            unsafe {
+                dst = dst.add((consumed >> 2) * 3);
+            }
+            &input[consumed..]
+        } else {
+            #[cfg(target_feature = "ssse3")]
+            {
+                if aligned >= 20 {
+                    let src_base: *const u8 = input.as_ptr();
+                    let mut src_off: usize = 0;
+                    unsafe {
+                        let hi_lut: __m128i = _mm_loadu_si128(B64URL_SIMD_HI_VALID.as_ptr().cast());
+                        let lo_lut: __m128i = _mm_loadu_si128(B64URL_SIMD_LO_VALID.as_ptr().cast());
+                        let shift_lut: __m128i = _mm_loadu_si128(B64URL_SIMD_SHIFT.as_ptr().cast());
+                        let pack_shuf: __m128i =
+                            _mm_loadu_si128(B64URL_SSSE3_PACK_SHUF.as_ptr().cast());
+                        let v0f: __m128i = _mm_set1_epi8(0x0F);
+                        let v5f: __m128i = _mm_set1_epi8(0x5F);
+                        let v33: __m128i = _mm_set1_epi8(33);
+                        let zero: __m128i = _mm_set1_epi8(0);
+                        let mul12: __m128i = _mm_set1_epi32(0x0140_0140);
+                        let mul24: __m128i = _mm_set1_epi32(0x0001_1000);
+                        let mut err: __m128i = zero;
+                        while src_off + 20 <= aligned {
+                            let v: __m128i = _mm_loadu_si128(src_base.add(src_off).cast());
+                            let hi_nib: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), v0f);
+                            let lo_nib: __m128i = _mm_and_si128(v, v0f);
+                            let ok: __m128i = _mm_and_si128(
+                                _mm_shuffle_epi8(lo_lut, lo_nib),
+                                _mm_shuffle_epi8(hi_lut, hi_nib),
+                            );
+                            err = _mm_or_si128(err, _mm_cmpeq_epi8(ok, zero));
+                            let shift: __m128i = _mm_shuffle_epi8(shift_lut, hi_nib);
+                            let under: __m128i = _mm_and_si128(_mm_cmpeq_epi8(v, v5f), v33);
+                            let d: __m128i = _mm_add_epi8(_mm_add_epi8(v, shift), under);
+                            let merged12: __m128i = _mm_maddubs_epi16(d, mul12);
+                            let merged24: __m128i = _mm_madd_epi16(merged12, mul24);
+                            let packed: __m128i = _mm_shuffle_epi8(merged24, pack_shuf);
+                            _mm_storeu_si128(dst.cast(), packed);
+                            src_off += 16;
+                            dst = dst.add(12);
+                        }
+                        if _mm_movemask_epi8(err) != 0 {
+                            bad |= 0x80;
+                        }
+                    }
+                    &input[src_off..]
+                } else {
+                    input
+                }
+            }
+            #[cfg(not(target_feature = "ssse3"))]
+            {
+                input
+            }
+        }
+    };
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_feature = "ssse3")]
+    #[cfg(not(target_feature = "avx2"))]
+    #[cfg(debug_assertions)]
     let rest_after_simd: &[u8] = {
         let aligned: usize = len & !3;
         if aligned >= 20 {
@@ -1516,6 +1675,8 @@ pub(crate) unsafe fn b64url_decode_raw(input: &[u8], mut dst: *mut u8) -> Option
     };
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(not(all(target_arch = "x86_64", not(debug_assertions))))]
     let rest_after_simd: &[u8] = input;
     let (chunks, tail): (&[[u8; 4]], &[u8]) = rest_after_simd.as_chunks::<4>();
     for chunk in chunks {
@@ -1995,6 +2156,120 @@ pub(crate) fn extract_extra_claim_fast<'a>(
         return None;
     }
     Some((sub?, iss?, exp, saw_aud, target_val))
+}
+
+/// Parses a flat unescaped extra-claims JSON payload in a single pass without `serde(flatten)` buffering.
+///
+/// Handles arbitrary flat string, unsigned integer, boolean, and null extra claims alongside standard
+/// `sub`, `iss`, `exp`, and `iat` fields; returns `None` on escaped strings, nested structures, or
+/// non-flat values so the caller transparently falls back to `serde_json`.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Decoded JSON payload bytes.
+///
+/// # Returns
+///
+/// - `Option<FastExtraClaims<'a>>` - `(sub, iss, exp, iat, saw_aud, extra)`.
+#[inline]
+pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraClaims<'a>> {
+    let len: usize = bytes.len();
+    if len < 2 || bytes[0] != JSON_OPEN_BRACE || bytes[len - 1] != JSON_CLOSE_BRACE {
+        return None;
+    }
+    let mut sub: Option<&'a str> = None;
+    let mut iss: Option<&'a str> = None;
+    let mut exp: usize = 0;
+    let mut iat: usize = 0;
+    let mut has_exp: bool = false;
+    let mut has_iat: bool = false;
+    let mut saw_aud: bool = false;
+    let mut extra: HashMap<String, Value> = HashMap::with_capacity(4);
+    let mut idx: usize = 1;
+    if idx == len - 1 {
+        return None;
+    }
+    loop {
+        if bytes[idx] != JSON_QUOTE {
+            return None;
+        }
+        let (key_str, key_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+        idx = key_end + 1;
+        if bytes[idx] != JSON_COLON {
+            return None;
+        }
+        idx += 1;
+        if key_str == CLAIM_SUB {
+            if sub.is_some() || bytes[idx] != JSON_QUOTE {
+                return None;
+            }
+            let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+            sub = Some(s);
+            idx = s_end + 1;
+        } else if key_str == CLAIM_ISS {
+            if iss.is_some() || bytes[idx] != JSON_QUOTE {
+                return None;
+            }
+            let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+            iss = Some(s);
+            idx = s_end + 1;
+        } else if key_str == CLAIM_EXP {
+            if has_exp {
+                return None;
+            }
+            let (val, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+            exp = usize::try_from(val).ok()?;
+            idx = end_idx;
+            has_exp = true;
+        } else if key_str == CLAIM_IAT {
+            if has_iat {
+                return None;
+            }
+            let (val, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+            iat = usize::try_from(val).ok()?;
+            idx = end_idx;
+            has_iat = true;
+        } else {
+            if key_str == CLAIM_AUD {
+                saw_aud = true;
+            }
+            let vb: u8 = bytes[idx];
+            let parsed_val: Value = if vb == JSON_QUOTE {
+                let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+                idx = s_end + 1;
+                Value::String(clone_short_str(s))
+            } else if vb.is_ascii_digit() {
+                let (acc, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+                idx = end_idx;
+                Value::from(acc)
+            } else if bytes[idx..].starts_with(JSON_TRUE_BYTES) {
+                idx += 4;
+                Value::Bool(true)
+            } else if bytes[idx..].starts_with(JSON_FALSE_BYTES) {
+                idx += 5;
+                Value::Bool(false)
+            } else if bytes[idx..].starts_with(JSON_NULL_BYTES) {
+                idx += 4;
+                Value::Null
+            } else {
+                return None;
+            };
+            let _: Option<Value> = extra.insert(clone_short_str(key_str), parsed_val);
+        }
+        let sep: u8 = bytes[idx];
+        if sep == JSON_COMMA {
+            idx += 1;
+            continue;
+        }
+        if sep == JSON_CLOSE_BRACE && idx + 1 == len {
+            break;
+        }
+        return None;
+    }
+    if !has_exp || !has_iat {
+        return None;
+    }
+    Some((sub?, iss?, exp, iat, saw_aud, extra))
 }
 
 #[cfg(test)]

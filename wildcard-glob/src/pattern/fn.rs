@@ -19,7 +19,7 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     let mut idx: usize = 0;
     while idx < len {
         let b: u8 = bytes[idx];
-        if b == b'\\' {
+        if b == BYTE_BACKSLASH {
             if idx + 1 >= len {
                 return Err(GlobError::TrailingEscape);
             }
@@ -28,23 +28,23 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
             continue;
         }
         if in_class {
-            if b == b']' {
+            if b == BYTE_CLOSE_BRACKET {
                 in_class = false;
             }
             idx += 1;
             continue;
         }
-        if b == b'[' {
+        if b == BYTE_OPEN_BRACKET {
             in_class = true;
             idx += 1;
             continue;
         }
-        if b == b'{' {
+        if b == BYTE_OPEN_BRACE {
             if depth == 0 {
                 open_idx = idx;
             }
             depth += 1;
-        } else if b == b'}' {
+        } else if b == BYTE_CLOSE_BRACE {
             if depth == 0 {
                 return Err(GlobError::UnmatchedCloseBrace);
             }
@@ -74,7 +74,7 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     let mut pos: usize = start + 1;
     while pos < end {
         let b: u8 = bytes[pos];
-        if b == b'\\' {
+        if b == BYTE_BACKSLASH {
             let next_len: usize = pattern[pos + 1..end]
                 .chars()
                 .next()
@@ -83,19 +83,19 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
             continue;
         }
         if inner_class {
-            if b == b']' {
+            if b == BYTE_CLOSE_BRACKET {
                 inner_class = false;
             }
             pos += 1;
             continue;
         }
-        if b == b'[' {
+        if b == BYTE_OPEN_BRACKET {
             inner_class = true;
-        } else if b == b'{' {
+        } else if b == BYTE_OPEN_BRACE {
             nested_depth += 1;
-        } else if b == b'}' {
+        } else if b == BYTE_CLOSE_BRACE {
             nested_depth = nested_depth.saturating_sub(1);
-        } else if b == b',' && nested_depth == 0 {
+        } else if b == BYTE_COMMA && nested_depth == 0 {
             alternatives.push(&pattern[alt_start..pos]);
             alt_start = pos + 1;
         }
@@ -695,7 +695,7 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
             }
             '*' => {
                 let mut is_double: bool = false;
-                while idx + 1 < len && bytes[idx + 1] == b'*' {
+                while idx + 1 < len && bytes[idx + 1] == BYTE_STAR {
                     is_double = true;
                     idx += 1;
                 }
@@ -709,7 +709,7 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
             }
             '[' => {
                 idx += 1;
-                let negated: bool = bytes[idx] == b'!' || bytes[idx] == b'^';
+                let negated: bool = bytes[idx] == BYTE_BANG || bytes[idx] == BYTE_CARET;
                 if negated {
                     idx += 1;
                 }
@@ -717,14 +717,17 @@ pub(crate) fn compile_branch(pattern: &str, path_aware: bool) -> Result<Compiled
                 let mut closed: bool = false;
                 let mut first_in_class: bool = true;
                 while idx < len {
-                    if bytes[idx] == b']' && !first_in_class {
+                    if bytes[idx] == BYTE_CLOSE_BRACKET && !first_in_class {
                         closed = true;
                         idx += 1;
                         break;
                     }
                     first_in_class = false;
                     let start_ch: char = read_class_char(pattern, bytes, &mut idx);
-                    if idx + 1 < len && bytes[idx] == b'-' && bytes[idx + 1] != b']' {
+                    if idx + 1 < len
+                        && bytes[idx] == BYTE_DASH
+                        && bytes[idx + 1] != BYTE_CLOSE_BRACKET
+                    {
                         idx += 1;
                         let end_ch: char = read_class_char(pattern, bytes, &mut idx);
                         if start_ch > end_ch {

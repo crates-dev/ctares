@@ -1133,6 +1133,7 @@ fn bit_plane_matrix_dynamic_topk_pruning_and_exact_early_exit_parity() {
     }
     let mut small_idx: InvertedBitIndex = InvertedBitIndex::with_width(512);
     let short_q: Sdr = Sdr::from_bits(512, (0..10_u16).collect()).unwrap();
+    let tiny_q: Sdr = Sdr::from_bits(512, vec![0, 1, 2, 3]).unwrap();
     for id in 0..2_115_u32 {
         let sdr: Sdr = if id < 6 {
             hot_a.clone()
@@ -1146,6 +1147,11 @@ fn bit_plane_matrix_dynamic_topk_pruning_and_exact_early_exit_parity() {
     let small_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&small_idx).unwrap();
     let mut small_qs: Vec<&Sdr> = queries.iter().take(6).collect();
     small_qs.push(&short_q);
+    small_qs.push(&tiny_q);
+    assert_eq!(
+        small_mat.query_overlaps_swar(&tiny_q, 2, Some(4)),
+        small_mat.query_overlaps_batch_swar(&[&tiny_q], 2, Some(4))[0]
+    );
     for (min_ov, top_k) in [
         (8usize, None),
         (8usize, Some(4usize)),

@@ -2051,3 +2051,132 @@ async fn test_parallel_multi_directory_discovery_and_workspace_formatting() {
     assert!(sorted_lib.contains("#[derive(Clone, Debug)]"));
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
+
+#[tokio::test]
+async fn test_parallel_rustfmt_editions_targets_check_write_and_glob_fallback() {
+    let root: PathBuf = temp_dir().join("crate_cli_parallel_rustfmt_sharding");
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+    create_dir_all(root.join("pkg_ws/src/sub")).await.unwrap();
+    create_dir_all(root.join("pkg_ws/src/target"))
+        .await
+        .unwrap();
+    create_dir_all(root.join("pkg_ws/tests")).await.unwrap();
+    create_dir_all(root.join("pkg_legacy/src")).await.unwrap();
+    create_dir_all(root.join("pkg_empty")).await.unwrap();
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pkg_ws\", \"pkg_legacy\", \"pkg_empty\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+    )
+    .await
+    .unwrap();
+    write(
+        root.join("pkg_ws/Cargo.toml"),
+        "[package]\nname = \"pkg_ws\"\nversion = \"0.1.0\"\nedition.workspace = true\nbuild = \"custom_build.rs\"\n\n[lib]\npath = \"custom_lib.rs\"\n\n[[bin]]\nname = \"pkg_bin\"\npath = \"custom_bin.rs\"\n\n[[bin]]\nname = \"pkg_dup\"\npath = \"src/sub/mod.rs\"\n\n[[bin]]\nname = \"pkg_no_path\"\n\n[[example]]\nname = \"pkg_dir_path\"\npath = \"src\"\n\n[[test]]\nname = \"pkg_dup_lib\"\npath = \"custom_lib.rs\"\n",
+    )
+    .await
+    .unwrap();
+    write(root.join("pkg_ws/custom_build.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    write(
+        root.join("pkg_ws/custom_lib.rs"),
+        "pub fn a() -> i32 { 1 }\n",
+    )
+    .await
+    .unwrap();
+    write(root.join("pkg_ws/custom_bin.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    write(root.join("pkg_ws/src/readme.txt"), "not rust\n")
+        .await
+        .unwrap();
+    write(
+        root.join("pkg_ws/src/sub/mod.rs"),
+        "pub fn b() -> i32 {2}\n",
+    )
+    .await
+    .unwrap();
+    write(root.join("pkg_ws/src/target/ignored.rs"), "fn x(){}\n")
+        .await
+        .unwrap();
+    write(root.join("pkg_ws/tests/t.rs"), "#[test]\nfn t() {}\n")
+        .await
+        .unwrap();
+    write(
+        root.join("pkg_legacy/Cargo.toml"),
+        "[package]\nname = \"pkg_legacy\"\nversion = \"0.1.0\"\nedition = { workspace = false }\n",
+    )
+    .await
+    .unwrap();
+    write(root.join("pkg_legacy/build.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    write(root.join("pkg_legacy/src/lib.rs"), "pub fn legacy() {}\n")
+        .await
+        .unwrap();
+    write(
+        root.join("pkg_empty/Cargo.toml"),
+        "[package]\nname = \"pkg_empty\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .await
+    .unwrap();
+    let manifest_path: PathBuf = root.join("Cargo.toml");
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&manifest_path, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&manifest_path, false)
+            .await
+            .is_ok()
+    );
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&manifest_path, true)
+            .await
+            .is_ok()
+    );
+    let single_root: PathBuf = root.join("single_pkg");
+    create_dir_all(single_root.join("src")).await.unwrap();
+    write(
+        single_root.join("Cargo.toml"),
+        "[package]\nname = \"single_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .await
+    .unwrap();
+    write(single_root.join("src/lib.rs"), "pub fn ok() {}\n")
+        .await
+        .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&single_root.join("Cargo.toml"), true)
+            .await
+            .is_ok()
+    );
+    let glob_root: PathBuf = root.join("glob_ws");
+    create_dir_all(glob_root.join("crates/m1/src"))
+        .await
+        .unwrap();
+    write(
+        glob_root.join("crates/m1/Cargo.toml"),
+        "[package]\nname = \"m1\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .await
+    .unwrap();
+    write(glob_root.join("crates/m1/src/lib.rs"), "pub fn m() {}\n")
+        .await
+        .unwrap();
+    for pattern in ["crates/*", "crates/m?", "crates/[m]1"] {
+        write(
+            glob_root.join("Cargo.toml"),
+            format!("[workspace]\nmembers = [\"{pattern}\"]\n"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            WorkspaceFormatter::execute_unified_fmt(&glob_root.join("Cargo.toml"), true)
+                .await
+                .is_ok()
+        );
+    }
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+}

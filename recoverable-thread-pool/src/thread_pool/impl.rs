@@ -2,9 +2,391 @@ use super::*;
 
 unsafe impl Send for InlineTask {}
 
+unsafe impl Send for DequeBuffer {}
+
+unsafe impl Sync for DequeBuffer {}
+
+unsafe impl Send for ChaseLevDeque {}
+
+unsafe impl Sync for ChaseLevDeque {}
+
 unsafe impl Send for WorkerSlot {}
 
 unsafe impl Sync for WorkerSlot {}
+
+/// Alignment wrapper constructors for [`CachePadded`].
+impl<T> CachePadded<T> {
+    /// Wraps `value` on its own 128-byte cache line.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - Value to isolate.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Cache-line-isolated wrapper.
+    #[inline(always)]
+    pub(crate) fn new(value: T) -> Self {
+        Self { value }
+    }
+}
+
+/// Power-of-two circular buffer operations for [`DequeBuffer`].
+impl DequeBuffer {
+    /// Allocates a new uninitialized circular buffer with power-of-two capacity `cap`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Power-of-two slot count (`>= 2`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Allocated circular buffer.
+    pub(crate) fn new(cap: usize) -> Self {
+        let mut slots: Vec<UnsafeCell<MaybeUninit<InlineTask>>> = Vec::with_capacity(cap);
+        let mut idx: usize = 0;
+        while idx < cap {
+            slots.push(UnsafeCell::new(MaybeUninit::uninit()));
+            idx += 1;
+        }
+        Self {
+            cap,
+            mask: cap - 1,
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    /// Writes `task` into the circular slot for monotonic index `idx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `isize` - Monotonic deque index.
+    /// - `InlineTask` - Task to store.
+    #[inline(always)]
+    pub(crate) unsafe fn put(&self, idx: isize, task: InlineTask) {
+        let Self { mask, slots, .. } = self;
+        let slot: &UnsafeCell<MaybeUninit<InlineTask>> =
+            unsafe { slots.get_unchecked((idx as usize) & *mask) };
+        unsafe {
+            (*slot.get()).write(task);
+        }
+    }
+
+    /// Reads raw task bytes from the circular slot for monotonic index `idx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `isize` - Monotonic deque index.
+    ///
+    /// # Returns
+    ///
+    /// - `MaybeUninit<InlineTask>` - Raw copy valid only after ownership is secured.
+    #[inline(always)]
+    pub(crate) unsafe fn read_uninit(&self, idx: isize) -> MaybeUninit<InlineTask> {
+        let Self { mask, slots, .. } = self;
+        let slot: &UnsafeCell<MaybeUninit<InlineTask>> =
+            unsafe { slots.get_unchecked((idx as usize) & *mask) };
+        unsafe { ptr::read(slot.get()) }
+    }
+
+    /// Allocates a double-sized buffer and copies live entries `[top..bottom)` into it.
+    ///
+    /// # Arguments
+    ///
+    /// - `isize` - Exclusive bottom index.
+    /// - `isize` - Inclusive top index.
+    ///
+    /// # Returns
+    ///
+    /// - `*mut Self` - Newly heap-allocated grown buffer.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn grow(&self, bottom: isize, top: isize) -> *mut Self {
+        let Self { cap, .. } = self;
+        let next: Self = Self::new(*cap << 1);
+        let mut idx: isize = top;
+        while idx < bottom {
+            let raw: MaybeUninit<InlineTask> = unsafe { self.read_uninit(idx) };
+            unsafe {
+                next.put(idx, raw.assume_init());
+            }
+            idx += 1;
+        }
+        Box::into_raw(Box::new(next))
+    }
+}
+
+/// Lock-free Chase-Lev work-stealing deque operations for [`ChaseLevDeque`].
+impl ChaseLevDeque {
+    /// Creates a new [`ChaseLevDeque`] with default initial capacity.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized Chase-Lev deque.
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(DEQUE_INITIAL_CAP)
+    }
+
+    /// Creates a new [`ChaseLevDeque`] with explicit power-of-two capacity `cap`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Initial power-of-two capacity.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized Chase-Lev deque.
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        let raw_buf: *mut DequeBuffer = Box::into_raw(Box::new(DequeBuffer::new(cap)));
+        Self {
+            top: CachePadded::new(AtomicIsize::new(0)),
+            bottom: CachePadded::new(AtomicIsize::new(0)),
+            cached_top: Cell::new(0),
+            buffer: AtomicPtr::new(raw_buf),
+            retired: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    /// Pushes `task` onto the owner's bottom end (wait-free unless growing; caches `top` to avoid cross-core loads).
+    ///
+    /// # Arguments
+    ///
+    /// - `InlineTask` - Task to push onto the local deque.
+    #[inline(always)]
+    pub(crate) fn push_bottom(&self, task: InlineTask) {
+        let Self {
+            top,
+            bottom,
+            cached_top,
+            buffer,
+            retired,
+        } = self;
+        let b: isize = bottom.value.load(Ordering::Relaxed);
+        let mut buf: *mut DequeBuffer = buffer.load(Ordering::Relaxed);
+        let cap: isize = unsafe { (*buf).cap as isize };
+        if b - cached_top.get() >= cap {
+            let t: isize = top.value.load(Ordering::Acquire);
+            cached_top.set(t);
+            if b - t >= cap {
+                let next: *mut DequeBuffer = unsafe { (*buf).grow(b, t) };
+                unsafe {
+                    (*retired.get()).push(buf);
+                }
+                buffer.store(next, Ordering::Release);
+                buf = next;
+            }
+        }
+        unsafe {
+            (*buf).put(b, task);
+        }
+        bottom.value.store(b + 1, Ordering::Release);
+    }
+
+    /// Pops up to `max_batch` tasks from the owner's bottom end in a single `SeqCst` fence when safe from stealers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<InlineTask>` - Destination local execution buffer.
+    /// - `usize` - Maximum number of tasks to pop in one batch.
+    /// - `usize` - Total worker count bounding maximum concurrent in-flight stealers.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one task was appended to `dst`.
+    #[inline(always)]
+    pub(crate) fn pop_batch_into(
+        &self,
+        dst: &mut Vec<InlineTask>,
+        max_batch: usize,
+        worker_count: usize,
+    ) -> bool {
+        let Self {
+            top,
+            bottom,
+            buffer,
+            ..
+        } = self;
+        let b: isize = bottom.value.load(Ordering::Relaxed);
+        let t_fast: isize = top.value.load(Ordering::Relaxed);
+        let avail: isize = b - t_fast;
+        if avail <= 0 {
+            return false;
+        }
+        let guard_margin: isize = worker_count as isize;
+        if avail > guard_margin + 1 {
+            let take: isize = (avail - guard_margin).min(max_batch as isize);
+            let new_b: isize = b - take;
+            let buf: *mut DequeBuffer = buffer.load(Ordering::Relaxed);
+            bottom.value.store(new_b, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            let t_now: isize = top.value.load(Ordering::Relaxed);
+            if t_now + guard_margin <= new_b {
+                let mut idx: isize = b - 1;
+                while idx >= new_b {
+                    let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(idx) };
+                    dst.push(unsafe { raw.assume_init() });
+                    idx -= 1;
+                }
+                return true;
+            }
+            bottom.value.store(b, Ordering::Relaxed);
+        }
+        if let Some(task) = self.pop_bottom() {
+            dst.push(task);
+            return true;
+        }
+        false
+    }
+
+    /// Pops the most recently pushed task from the owner's bottom end in LIFO order.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<InlineTask>` - Popped local task, or `None` when empty.
+    #[inline(always)]
+    pub(crate) fn pop_bottom(&self) -> Option<InlineTask> {
+        let Self {
+            top,
+            bottom,
+            buffer,
+            ..
+        } = self;
+        let b: isize = bottom.value.load(Ordering::Relaxed);
+        if b <= top.value.load(Ordering::Relaxed) {
+            return None;
+        }
+        let new_b: isize = b - 1;
+        let buf: *mut DequeBuffer = buffer.load(Ordering::Relaxed);
+        bottom.value.store(new_b, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        let t: isize = top.value.load(Ordering::Relaxed);
+        if t <= new_b {
+            let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(new_b) };
+            if t == new_b {
+                let won: bool = top
+                    .value
+                    .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok();
+                bottom.value.store(b, Ordering::Relaxed);
+                return if won {
+                    Some(unsafe { raw.assume_init() })
+                } else {
+                    None
+                };
+            }
+            Some(unsafe { raw.assume_init() })
+        } else {
+            bottom.value.store(b, Ordering::Relaxed);
+            None
+        }
+    }
+
+    /// Steals the oldest task from the top end in FIFO order without blocking.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<InlineTask>` - Stolen task, or `None` when empty.
+    #[inline(always)]
+    pub(crate) fn steal_top(&self) -> Option<InlineTask> {
+        let Self {
+            top,
+            bottom,
+            buffer,
+            ..
+        } = self;
+        loop {
+            let t_fast: isize = top.value.load(Ordering::Relaxed);
+            let b_fast: isize = bottom.value.load(Ordering::Relaxed);
+            if t_fast >= b_fast {
+                return None;
+            }
+            let t: isize = top.value.load(Ordering::Acquire);
+            fence(Ordering::SeqCst);
+            let b: isize = bottom.value.load(Ordering::Acquire);
+            if t >= b {
+                return None;
+            }
+            let buf: *mut DequeBuffer = buffer.load(Ordering::Acquire);
+            let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(t) };
+            if top
+                .value
+                .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(unsafe { raw.assume_init() });
+            }
+            spin_loop();
+        }
+    }
+
+    /// Returns the approximate number of queued tasks in this deque.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Approximate deque length.
+    #[inline(always)]
+    pub(crate) fn len_approx(&self) -> usize {
+        let Self { top, bottom, .. } = self;
+        let diff: isize = bottom.value.load(Ordering::Relaxed) - top.value.load(Ordering::Relaxed);
+        if diff > 0 { diff as usize } else { 0 }
+    }
+}
+
+/// Drops any remaining tasks and all allocated circular buffers owned by [`ChaseLevDeque`].
+impl Drop for ChaseLevDeque {
+    /// Drains remaining tasks and reclaims the active and retired [`DequeBuffer`] allocations.
+    fn drop(&mut self) {
+        while self.pop_bottom().is_some() {}
+        let Self {
+            buffer, retired, ..
+        } = self;
+        let current: *mut DequeBuffer = buffer.load(Ordering::Relaxed);
+        unsafe {
+            drop(Box::from_raw(current));
+        }
+        let old_list: &mut Vec<*mut DequeBuffer> = unsafe { &mut *retired.get() };
+        for old_ptr in old_list.drain(..) {
+            unsafe {
+                drop(Box::from_raw(old_ptr));
+            }
+        }
+    }
+}
+
+/// Thread-local worker registration guard for [`ActiveWorkerGuard`].
+impl ActiveWorkerGuard {
+    /// Registers the calling thread as worker `worker_idx` of `queue_ptr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const SharedQueue` - Owning shared queue pointer.
+    /// - `usize` - Worker slot index.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Guard restoring prior state on drop.
+    #[inline(always)]
+    pub(crate) fn enter(queue_ptr: *const SharedQueue, worker_idx: usize) -> Self {
+        let prev: (usize, usize) = ACTIVE_WORKER.with(|cell: &Cell<(usize, usize)>| {
+            let old: (usize, usize) = cell.get();
+            cell.set((queue_ptr as usize, worker_idx));
+            old
+        });
+        Self { prev }
+    }
+}
+
+/// Restores the prior `ACTIVE_WORKER` binding when a worker thread exits.
+impl Drop for ActiveWorkerGuard {
+    /// Restores the saved thread-local worker identity.
+    fn drop(&mut self) {
+        let Self { prev } = self;
+        let saved: (usize, usize) = *prev;
+        ACTIVE_WORKER.with(|cell: &Cell<(usize, usize)>| {
+            cell.set(saved);
+        });
+    }
+}
 
 /// Small-buffer-optimized task construction and execution helpers for [`InlineTask`].
 impl InlineTask {
@@ -106,138 +488,177 @@ impl Drop for InlineTask {
     }
 }
 
-/// Inline spinlock queue and selective condvar parking operations for [`WorkerSlot`].
+/// Lock-free Chase-Lev deque, O(1)-swapped inbox, and cold idle parking operations for [`WorkerSlot`].
 impl WorkerSlot {
-    /// Creates an empty worker slot with a pre-allocated contiguous task buffer.
+    /// Creates an empty worker slot with default Chase-Lev deque and pre-allocated inbox capacities.
     ///
     /// # Returns
     ///
     /// - `Self` - Initialized worker slot.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            deque: ChaseLevDeque::new(),
+            inbox_lock: AtomicBool::new(false),
+            inbox_len: AtomicUsize::new(0),
+            inbox: UnsafeCell::new(Vec::with_capacity(INITIAL_INBOX_CAP)),
+            park_lock: AtomicBool::new(false),
             parked: AtomicBool::new(false),
-            pending: AtomicUsize::new(0),
-            queue: UnsafeCell::new(WorkerQueue {
-                jobs: Vec::with_capacity(INITIAL_QUEUE_CAP),
-                parker: None,
-                closed: false,
-            }),
+            closed: AtomicBool::new(false),
+            parker: UnsafeCell::new(None),
         }
     }
 
-    /// Acquires the inline spinlock with `Acquire` ordering.
-    #[inline(always)]
-    fn lock_spin(&self) {
-        let Self { locked, .. } = self;
-        if locked.swap(true, Ordering::Acquire) {
-            self.lock_spin_slow();
-        }
-    }
-
-    /// Cold contention backoff loop when `lock_spin` encounters an active holder.
-    #[cold]
-    #[inline(never)]
-    fn lock_spin_slow(&self) {
-        let Self { locked, .. } = self;
-        loop {
-            while locked.load(Ordering::Relaxed) {
-                thread::yield_now();
-            }
-            if !locked.swap(true, Ordering::Acquire) {
-                return;
-            }
-        }
-    }
-
-    /// Releases the inline spinlock with `Release` ordering.
-    #[inline(always)]
-    fn unlock_spin(&self) {
-        let Self { locked, .. } = self;
-        locked.store(false, Ordering::Release);
-    }
-
-    /// Takes any registered park handle under the slot spinlock and updates `parked_count`.
+    /// Pushes `task` into the O(1)-swapped inbox, returning `true` on an empty-to-nonempty transition.
     ///
     /// # Arguments
     ///
-    /// - `&mut WorkerQueue` - Locked queue state.
+    /// - `InlineTask` - Task to enqueue.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the inbox transitioned from empty to non-empty (`SeqCst` published).
+    #[inline(always)]
+    pub(crate) fn push_external(&self, task: InlineTask) -> bool {
+        let Self {
+            inbox_lock,
+            inbox_len,
+            inbox,
+            ..
+        } = self;
+        acquire_flag(inbox_lock);
+        let buf: &mut Vec<InlineTask> = unsafe { &mut *inbox.get() };
+        let was_empty: bool = buf.is_empty();
+        buf.push(task);
+        let new_len: usize = buf.len();
+        if was_empty {
+            inbox_len.store(new_len, Ordering::SeqCst);
+        } else {
+            inbox_len.store(new_len, Ordering::Relaxed);
+        }
+        release_flag(inbox_lock);
+        was_empty
+    }
+
+    /// Appends `tasks[start..]` into the O(1)-swapped inbox under one spin-flag acquisition.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<InlineTask>` - Source task buffer drained from `start..`.
+    /// - `usize` - Starting index of the slice to drain.
+    #[inline(always)]
+    pub(crate) fn push_external_batch(&self, tasks: &mut Vec<InlineTask>, start: usize) {
+        let Self {
+            inbox_lock,
+            inbox_len,
+            inbox,
+            ..
+        } = self;
+        acquire_flag(inbox_lock);
+        let buf: &mut Vec<InlineTask> = unsafe { &mut *inbox.get() };
+        buf.extend(tasks.drain(start..));
+        inbox_len.store(buf.len(), Ordering::SeqCst);
+        release_flag(inbox_lock);
+    }
+
+    /// Swaps the entire external inbox into `dst` in O(1) without per-task atomics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<InlineTask>` - Empty local batch buffer to swap with `inbox`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `dst` received at least one task.
+    #[inline(always)]
+    pub(crate) fn drain_inbox_swap(&self, dst: &mut Vec<InlineTask>) -> bool {
+        let Self {
+            inbox_lock,
+            inbox_len,
+            inbox,
+            ..
+        } = self;
+        if inbox_len.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        acquire_flag(inbox_lock);
+        let buf: &mut Vec<InlineTask> = unsafe { &mut *inbox.get() };
+        let got_work: bool = !buf.is_empty();
+        if got_work {
+            mem::swap(dst, buf);
+            inbox_len.store(0, Ordering::Release);
+        }
+        release_flag(inbox_lock);
+        got_work
+    }
+
+    /// Steals from this slot: lock-free Chase-Lev top first, then half of the inbox if non-empty.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<InlineTask>` - Destination batch buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one task was stolen.
+    #[inline(always)]
+    pub(crate) fn steal_peer_batch(&self, dst: &mut Vec<InlineTask>) -> bool {
+        let Self {
+            deque,
+            inbox_lock,
+            inbox_len,
+            inbox,
+            ..
+        } = self;
+        if let Some(task) = deque.steal_top() {
+            dst.push(task);
+            return true;
+        }
+        if inbox_len.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        acquire_flag(inbox_lock);
+        let buf: &mut Vec<InlineTask> = unsafe { &mut *inbox.get() };
+        let got_work: bool = !buf.is_empty();
+        if got_work {
+            let split_at: usize = buf.len() >> 1;
+            dst.extend(buf.drain(split_at..));
+            inbox_len.store(buf.len(), Ordering::Release);
+        }
+        release_flag(inbox_lock);
+        got_work
+    }
+
+    /// Returns the approximate number of queued tasks in this worker slot.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Approximate pending tasks.
+    #[inline(always)]
+    pub(crate) fn pending_approx(&self) -> usize {
+        let Self {
+            deque, inbox_len, ..
+        } = self;
+        deque.len_approx() + inbox_len.load(Ordering::Relaxed)
+    }
+
+    /// Takes any registered park handle under `park_lock` and updates `parked_count`.
+    ///
+    /// # Arguments
+    ///
     /// - `&AtomicUsize` - Shared parked worker counter.
     ///
     /// # Returns
     ///
     /// - `Option<Thread>` - The parked worker thread handle, if one was registered.
     #[inline(always)]
-    fn take_parker_locked(
-        &self,
-        inner: &mut WorkerQueue,
-        parked_count: &AtomicUsize,
-    ) -> Option<Thread> {
-        let wake: Option<Thread> = inner.parker.take();
+    fn take_parker_locked(&self, parked_count: &AtomicUsize) -> Option<Thread> {
+        let Self { parked, parker, .. } = self;
+        let wake: Option<Thread> = unsafe { (*parker.get()).take() };
         if wake.is_some() {
-            let Self { parked, .. } = self;
             parked.store(false, Ordering::Release);
             parked_count.fetch_sub(1, Ordering::Release);
         }
         wake
-    }
-
-    /// Pushes `task` under the inline spinlock and unparks the worker only when parked.
-    ///
-    /// # Arguments
-    ///
-    /// - `InlineTask` - Task to enqueue.
-    /// - `&AtomicUsize` - Shared parked worker counter.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when this slot's own parked worker was woken.
-    #[inline(always)]
-    fn push(&self, task: InlineTask, parked_count: &AtomicUsize) -> bool {
-        let Self { pending, queue, .. } = self;
-        self.lock_spin();
-        let inner: &mut WorkerQueue = unsafe { &mut *queue.get() };
-        inner.jobs.push(task);
-        pending.store(inner.jobs.len(), Ordering::SeqCst);
-        let wake_thread: Option<Thread> = self.take_parker_locked(inner, parked_count);
-        self.unlock_spin();
-        if let Some(worker) = wake_thread {
-            worker.unpark();
-            return true;
-        }
-        false
-    }
-
-    /// Appends `tasks[start..]` under a single inline spinlock acquisition and wakes the worker if parked.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Vec<InlineTask>` - Source task buffer drained from `start..`.
-    /// - `usize` - Starting index of the slice to drain into this slot.
-    /// - `&AtomicUsize` - Shared parked worker counter.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when this slot's own parked worker was woken.
-    #[inline(always)]
-    fn push_batch(
-        &self,
-        tasks: &mut Vec<InlineTask>,
-        start: usize,
-        parked_count: &AtomicUsize,
-    ) -> bool {
-        let Self { pending, queue, .. } = self;
-        self.lock_spin();
-        let inner: &mut WorkerQueue = unsafe { &mut *queue.get() };
-        inner.jobs.extend(tasks.drain(start..));
-        pending.store(inner.jobs.len(), Ordering::SeqCst);
-        let wake_thread: Option<Thread> = self.take_parker_locked(inner, parked_count);
-        self.unlock_spin();
-        if let Some(worker) = wake_thread {
-            worker.unpark();
-            return true;
-        }
-        false
     }
 
     /// Wakes this slot's worker if it is currently parked.
@@ -250,104 +671,52 @@ impl WorkerSlot {
     ///
     /// - `bool` - `true` when a parked worker was woken.
     #[inline(always)]
-    fn wake_if_parked(&self, parked_count: &AtomicUsize) -> bool {
-        let Self { parked, queue, .. } = self;
+    pub(crate) fn wake_if_parked(&self, parked_count: &AtomicUsize) -> bool {
+        let Self {
+            park_lock, parked, ..
+        } = self;
         if !parked.load(Ordering::Acquire) {
             return false;
         }
-        self.lock_spin();
-        let inner: &mut WorkerQueue = unsafe { &mut *queue.get() };
-        let wake_thread: Option<Thread> = self.take_parker_locked(inner, parked_count);
-        self.unlock_spin();
+        acquire_flag(park_lock);
+        let wake_thread: Option<Thread> = self.take_parker_locked(parked_count);
+        release_flag(park_lock);
         wake_thread.map(|worker: Thread| worker.unpark()).is_some()
     }
 
-    /// Steals half of this slot's queued tasks into `batch` if non-empty.
+    /// Registers `me` as parked unless the slot is already closed.
     ///
     /// # Arguments
     ///
-    /// - `&mut Vec<InlineTask>` - Empty local batch buffer to populate.
-    #[inline(always)]
-    fn try_steal_into(&self, batch: &mut Vec<InlineTask>) {
-        let Self { pending, queue, .. } = self;
-        if pending.load(Ordering::SeqCst) == 0 {
-            return;
-        }
-        self.lock_spin();
-        let inner: &mut WorkerQueue = unsafe { &mut *queue.get() };
-        let split_at: usize = inner.jobs.len() >> 1;
-        batch.extend(inner.jobs.drain(split_at..));
-        pending.store(inner.jobs.len(), Ordering::Release);
-        self.unlock_spin();
-    }
-
-    /// Swaps all queued tasks into `batch` and returns whether any tasks were drained.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Vec<InlineTask>` - Empty local batch buffer.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when `batch` received at least one task.
-    #[inline(always)]
-    fn try_drain(&self, batch: &mut Vec<InlineTask>) -> bool {
-        let Self { pending, queue, .. } = self;
-        self.lock_spin();
-        let inner: &mut WorkerQueue = unsafe { &mut *queue.get() };
-        let got_work: bool = !inner.jobs.is_empty();
-        if got_work {
-            mem::swap(batch, &mut inner.jobs);
-            pending.store(0, Ordering::Release);
-        }
-        self.unlock_spin();
-        got_work
-    }
-
-    /// Registers `me` as parked unless own work is ready or the slot is closed.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Vec<InlineTask>` - Empty local batch buffer.
     /// - `&Thread` - Cached thread handle of the owning worker.
     /// - `&AtomicUsize` - Shared parked worker counter.
     ///
     /// # Returns
     ///
-    /// - `Option<bool>` - `Some(true)` if own work was drained, `Some(false)` if closed, `None` when parked.
+    /// - `bool` - `true` when registered as parked, `false` when already closed.
     #[cold]
     #[inline(never)]
-    fn register_park(
-        &self,
-        batch: &mut Vec<InlineTask>,
-        me: &Thread,
-        parked_count: &AtomicUsize,
-    ) -> Option<bool> {
+    pub(crate) fn register_park(&self, me: &Thread, parked_count: &AtomicUsize) -> bool {
         let Self {
+            park_lock,
             parked,
-            pending,
-            queue,
+            closed,
+            parker,
             ..
         } = self;
-        self.lock_spin();
-        let inner: &mut WorkerQueue = unsafe { &mut *queue.get() };
-        if !inner.jobs.is_empty() {
-            let _: Option<Thread> = self.take_parker_locked(inner, parked_count);
-            mem::swap(batch, &mut inner.jobs);
-            pending.store(0, Ordering::Release);
-            self.unlock_spin();
-            return Some(true);
+        acquire_flag(park_lock);
+        if closed.load(Ordering::Acquire) {
+            let _: Option<Thread> = self.take_parker_locked(parked_count);
+            release_flag(park_lock);
+            return false;
         }
-        if inner.closed {
-            let _: Option<Thread> = self.take_parker_locked(inner, parked_count);
-            self.unlock_spin();
-            return Some(false);
+        unsafe {
+            *parker.get() = Some(me.clone());
         }
-        inner.parker = Some(me.clone());
         parked.store(true, Ordering::Release);
         parked_count.fetch_add(1, Ordering::SeqCst);
-        self.unlock_spin();
-        None
+        release_flag(park_lock);
+        true
     }
 
     /// Clears any unconsumed park registration after waking or stealing before sleep.
@@ -357,44 +726,16 @@ impl WorkerSlot {
     /// - `&AtomicUsize` - Shared parked worker counter.
     #[cold]
     #[inline(never)]
-    fn clear_park(&self, parked_count: &AtomicUsize) {
-        let Self { parked, queue, .. } = self;
+    pub(crate) fn clear_park(&self, parked_count: &AtomicUsize) {
+        let Self {
+            park_lock, parked, ..
+        } = self;
         if !parked.load(Ordering::Acquire) {
             return;
         }
-        self.lock_spin();
-        let inner: &mut WorkerQueue = unsafe { &mut *queue.get() };
-        let _: Option<Thread> = self.take_parker_locked(inner, parked_count);
-        self.unlock_spin();
-    }
-
-    /// Parks the owning worker using a cached [`Thread`] handle until new tasks arrive or the pool closes.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Vec<InlineTask>` - Empty local batch buffer.
-    /// - `&Thread` - Cached thread handle of the owning worker.
-    /// - `&AtomicUsize` - Shared parked worker counter.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when `batch` received tasks, `false` when closed and empty.
-    #[cfg(test)]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn park_and_drain(
-        &self,
-        batch: &mut Vec<InlineTask>,
-        me: &Thread,
-        parked_count: &AtomicUsize,
-    ) -> bool {
-        loop {
-            if let Some(got_work) = self.register_park(batch, me, parked_count) {
-                return got_work;
-            }
-            thread::park();
-            self.clear_park(parked_count);
-        }
+        acquire_flag(park_lock);
+        let _: Option<Thread> = self.take_parker_locked(parked_count);
+        release_flag(park_lock);
     }
 
     /// Marks this slot closed and unparks its worker if parked.
@@ -402,14 +743,14 @@ impl WorkerSlot {
     /// # Arguments
     ///
     /// - `&AtomicUsize` - Shared parked worker counter.
-    fn close(&self, parked_count: &AtomicUsize) {
-        let Self { pending, queue, .. } = self;
-        self.lock_spin();
-        let inner: &mut WorkerQueue = unsafe { &mut *queue.get() };
-        inner.closed = true;
-        pending.store(inner.jobs.len().max(1), Ordering::Release);
-        let wake_thread: Option<Thread> = self.take_parker_locked(inner, parked_count);
-        self.unlock_spin();
+    pub(crate) fn close(&self, parked_count: &AtomicUsize) {
+        let Self {
+            park_lock, closed, ..
+        } = self;
+        acquire_flag(park_lock);
+        closed.store(true, Ordering::SeqCst);
+        let wake_thread: Option<Thread> = self.take_parker_locked(parked_count);
+        release_flag(park_lock);
         if let Some(worker) = wake_thread {
             worker.unpark();
         }
@@ -432,7 +773,7 @@ impl Debug for SharedQueue {
     }
 }
 
-/// Internal sharded batch-draining queue operations for [`SharedQueue`].
+/// Internal lock-free Chase-Lev + Vyukov work-stealing queue operations for [`SharedQueue`].
 impl SharedQueue {
     /// Creates a sharded queue with one cache-line-isolated slot per worker.
     ///
@@ -475,7 +816,7 @@ impl SharedQueue {
     /// - `usize` - Slot index whose owning worker was already busy.
     #[cold]
     #[inline(never)]
-    fn wake_any_parked(&self, skip_idx: usize) {
+    pub(crate) fn wake_any_parked(&self, skip_idx: usize) {
         let Self {
             slots,
             parked_count,
@@ -490,32 +831,98 @@ impl SharedQueue {
         }
     }
 
-    /// Attempts to steal tasks from any peer slot other than `worker_idx`.
+    /// Wakes `slot_idx` if parked, otherwise wakes any parked peer when `parked_count > 0`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Primary slot index that received new work.
+    #[cold]
+    #[inline(never)]
+    fn wake_for_slot(&self, slot_idx: usize) {
+        let Self {
+            slots,
+            parked_count,
+        } = self;
+        let slot: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
+        if !slot.wake_if_parked(parked_count) {
+            self.wake_any_parked(slot_idx);
+        }
+    }
+
+    /// Attempts randomized 2-choice stealing across peer slots into `batch`.
     ///
     /// # Arguments
     ///
     /// - `usize` - Calling worker index.
-    /// - `&mut Vec<InlineTask>` - Empty local batch buffer.
+    /// - `&mut Vec<InlineTask>` - Destination batch buffer.
+    /// - `&mut u64` - Per-worker xorshift64 PRNG state.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when at least one task was stolen.
     #[inline(always)]
-    fn steal_from_peers(&self, worker_idx: usize, batch: &mut Vec<InlineTask>) -> bool {
+    fn try_steal_two_choice_batch(
+        &self,
+        worker_idx: usize,
+        batch: &mut Vec<InlineTask>,
+        rng: &mut u64,
+    ) -> bool {
+        let Self { slots, .. } = self;
+        let len: usize = slots.len();
+        if len <= 1 {
+            return false;
+        }
+        if len == 2 {
+            let peer: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx ^ 1) };
+            return peer.steal_peer_batch(batch);
+        }
+        let others: usize = len - 1;
+        let r1: usize = (next_steal_rand(rng) as usize) % others;
+        let p1: usize = if r1 >= worker_idx { r1 + 1 } else { r1 };
+        let r2: usize = (next_steal_rand(rng) as usize) % others;
+        let p2: usize = if r2 >= worker_idx { r2 + 1 } else { r2 };
+        let s1: &WorkerSlot = unsafe { slots.get_unchecked(p1) };
+        let s2: &WorkerSlot = unsafe { slots.get_unchecked(p2) };
+        let (first, second): (&WorkerSlot, &WorkerSlot) =
+            if s1.pending_approx() >= s2.pending_approx() {
+                (s1, s2)
+            } else {
+                (s2, s1)
+            };
+        if first.steal_peer_batch(batch) {
+            return true;
+        }
+        if p1 != p2 {
+            return second.steal_peer_batch(batch);
+        }
+        false
+    }
+
+    /// Linearly scans every peer slot other than `worker_idx` before parking to prevent missed work.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Calling worker index.
+    /// - `&mut Vec<InlineTask>` - Destination batch buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one task was stolen.
+    #[inline(always)]
+    fn steal_sweep_all_batch(&self, worker_idx: usize, batch: &mut Vec<InlineTask>) -> bool {
         let Self { slots, .. } = self;
         let len: usize = slots.len();
         for offset in 1..len {
             let peer_idx: usize = (worker_idx + offset) % len;
             let peer: &WorkerSlot = unsafe { slots.get_unchecked(peer_idx) };
-            peer.try_steal_into(batch);
-            if !batch.is_empty() {
+            if peer.steal_peer_batch(batch) {
                 return true;
             }
         }
         false
     }
 
-    /// Pushes `task` into a batched worker slot using a lock-free per-thread cursor and inline spinlock.
+    /// Enqueues `task` wait-free onto the calling worker's Chase-Lev deque or lock-free into a sharded Vyukov inbox.
     ///
     /// # Arguments
     ///
@@ -526,6 +933,18 @@ impl SharedQueue {
             slots,
             parked_count,
         } = self;
+        let self_addr: usize = ptr::from_ref(self) as usize;
+        let active: (usize, usize) = ACTIVE_WORKER.with(Cell::get);
+        if active.0 == self_addr {
+            let worker_idx: usize = active.1;
+            let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
+            own.deque.push_bottom(task);
+            if slots.len() > 1 && parked_count.load(Ordering::Relaxed) > 0 {
+                fence(Ordering::SeqCst);
+                self.wake_any_parked(worker_idx);
+            }
+            return;
+        }
         let len: usize = slots.len();
         let slot_idx: usize = if len == 1 {
             0
@@ -534,7 +953,7 @@ impl SharedQueue {
                 let mut cur: usize = cell.get();
                 if cur == 0 {
                     cur =
-                        (PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) << DISPATCH_BATCH_SHIFT) | 1;
+                        (PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1) << DISPATCH_BATCH_SHIFT;
                 }
                 cell.set(cur.wrapping_add(1));
                 cur
@@ -547,12 +966,18 @@ impl SharedQueue {
             }
         };
         let slot: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
-        if !slot.push(task, parked_count) && len > 1 && parked_count.load(Ordering::SeqCst) > 0 {
-            self.wake_any_parked(slot_idx);
+        let was_empty: bool = slot.push_external(task);
+        let need_wake: bool = if was_empty {
+            parked_count.load(Ordering::SeqCst) > 0
+        } else {
+            parked_count.load(Ordering::Relaxed) > 0
+        };
+        if need_wake {
+            self.wake_for_slot(slot_idx);
         }
     }
 
-    /// Distributes a batch of tasks evenly across worker slots with at most one lock acquire per slot.
+    /// Distributes a batch of tasks evenly across worker slots in O(1) per slot and wakes parked workers.
     ///
     /// # Arguments
     ///
@@ -575,30 +1000,98 @@ impl SharedQueue {
             let take: usize = remaining.div_ceil(workers_left);
             let start: usize = remaining - take;
             let slot: &WorkerSlot = unsafe { slots.get_unchecked(idx) };
-            if !slot.push_batch(&mut tasks, start, parked_count)
-                && len > 1
-                && parked_count.load(Ordering::SeqCst) > 0
-            {
-                self.wake_any_parked(idx);
+            slot.push_external_batch(&mut tasks, start);
+            if parked_count.load(Ordering::SeqCst) > 0 {
+                self.wake_for_slot(idx);
             }
             idx += 1;
         }
         total
     }
 
-    /// Drains a full batch of tasks for worker `worker_idx` using a cached [`Thread`] handle.
+    /// Runs locally spawned Chase-Lev deque tasks immediately in L1-hot LIFO batches with amortized fencing.
     ///
     /// # Arguments
     ///
     /// - `usize` - Calling worker index in `0..slots.len()`.
-    /// - `&mut Vec<InlineTask>` - Empty local batch buffer swapped with queued tasks.
+    /// - `&mut Vec<InlineTask>` - Reusable local child batch buffer.
+    #[inline(always)]
+    pub(crate) fn run_local_deque(&self, worker_idx: usize, child_batch: &mut Vec<InlineTask>) {
+        let Self { slots, .. } = self;
+        let worker_count: usize = slots.len();
+        let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
+        if own.deque.len_approx() == 0 {
+            return;
+        }
+        while own
+            .deque
+            .pop_batch_into(child_batch, DEQUE_POP_BATCH, worker_count)
+        {
+            for child in child_batch.drain(..) {
+                child.run();
+            }
+        }
+    }
+
+    /// Drains the next task batch for worker `worker_idx` using batch Chase-Lev pop, O(1) inbox swap, 2-choice stealing, and idle parking.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Calling worker index in `0..slots.len()`.
+    /// - `&mut Vec<InlineTask>` - Reusable empty batch buffer.
+    /// - `&mut u64` - Per-worker xorshift64 PRNG state.
     /// - `&Thread` - Cached thread handle of the calling worker.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when `batch` received at least one task, `false` when closed and empty.
     #[inline(always)]
-    pub(crate) fn drain_batch_with_thread(
+    pub(crate) fn drain_next_for_worker(
+        &self,
+        worker_idx: usize,
+        batch: &mut Vec<InlineTask>,
+        rng: &mut u64,
+        me: &Thread,
+    ) -> bool {
+        let Self { slots, .. } = self;
+        let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
+        if own.drain_inbox_swap(batch) {
+            return true;
+        }
+        let mut spins: u32 = 0;
+        loop {
+            if own.drain_inbox_swap(batch) {
+                return true;
+            }
+            if spins >= WORKER_SPIN_LIMIT {
+                break;
+            }
+            spin_loop();
+            spins += 1;
+        }
+        if self.try_steal_two_choice_batch(worker_idx, batch, rng) {
+            return true;
+        }
+        if self.steal_sweep_all_batch(worker_idx, batch) {
+            return true;
+        }
+        self.park_and_wait_batch(worker_idx, batch, me)
+    }
+
+    /// Cold idle parking loop ensuring zero lost wakeups and full work drain before exit.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Calling worker index.
+    /// - `&mut Vec<InlineTask>` - Reusable empty batch buffer.
+    /// - `&Thread` - Cached thread handle of the calling worker.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `batch` received tasks, `false` when closed and empty.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn park_and_wait_batch(
         &self,
         worker_idx: usize,
         batch: &mut Vec<InlineTask>,
@@ -609,57 +1102,27 @@ impl SharedQueue {
             parked_count,
         } = self;
         let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
-        let mut spins: u32 = 0;
         loop {
-            if own.pending.load(Ordering::Acquire) > 0 && own.try_drain(batch) {
+            if !own.register_park(me, parked_count) {
+                if own.drain_inbox_swap(batch) {
+                    return true;
+                }
+                return self.steal_sweep_all_batch(worker_idx, batch);
+            }
+            if own.drain_inbox_swap(batch) {
+                own.clear_park(parked_count);
                 return true;
             }
-            if spins >= WORKER_SPIN_LIMIT {
-                break;
-            }
-            spin_loop();
-            spins += 1;
-        }
-        if self.steal_from_peers(worker_idx, batch) {
-            return true;
-        }
-        self.park_and_drain_or_steal(worker_idx, batch, me, parked_count)
-    }
-
-    /// Cold park/recheck/steal loop preventing lost wakeups when tasks land on busy peer slots.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - Calling worker index.
-    /// - `&mut Vec<InlineTask>` - Empty local batch buffer.
-    /// - `&Thread` - Cached thread handle of the calling worker.
-    /// - `&AtomicUsize` - Shared parked worker counter.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when `batch` received tasks, `false` when closed and empty.
-    #[cold]
-    #[inline(never)]
-    fn park_and_drain_or_steal(
-        &self,
-        worker_idx: usize,
-        batch: &mut Vec<InlineTask>,
-        me: &Thread,
-        parked_count: &AtomicUsize,
-    ) -> bool {
-        let Self { slots, .. } = self;
-        let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
-        loop {
-            if let Some(got_work) = own.register_park(batch, me, parked_count) {
-                return got_work;
-            }
-            if self.steal_from_peers(worker_idx, batch) {
+            if self.steal_sweep_all_batch(worker_idx, batch) {
                 own.clear_park(parked_count);
                 return true;
             }
             thread::park();
             own.clear_park(parked_count);
-            if self.steal_from_peers(worker_idx, batch) {
+            if own.drain_inbox_swap(batch) {
+                return true;
+            }
+            if self.steal_sweep_all_batch(worker_idx, batch) {
                 return true;
             }
         }
@@ -686,7 +1149,7 @@ impl SharedQueue {
         let Self { slots, .. } = self;
         let mut total: usize = 0;
         for slot in slots.iter() {
-            total += slot.pending.load(Ordering::Relaxed);
+            total += slot.pending_approx();
         }
         total
     }

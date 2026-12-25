@@ -900,4 +900,57 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
         h.join().unwrap();
     }
     assert_eq!(big_shard_lim.len(), 70);
+    let force_pad_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1, 1).unwrap();
+    let force_pad: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(force_pad_cfg), 8_192).unwrap());
+    let _: RateLimitDecision = force_pad.check_at_ns(&CollidingKey(0), 1_000);
+    let fp_bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut fp_handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+    for t in 0..4usize {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&force_pad);
+        let b_ref: Arc<Barrier> = Arc::clone(&fp_bar);
+        fp_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            let mut step: u64 = 0;
+            while step < 20_000 {
+                let _: RateLimitDecision =
+                    l_ref.check_at_ns(&CollidingKey(0), 2_000 + step + (t as u64));
+                step += 1;
+            }
+        }));
+    }
+    for h in fp_handles {
+        h.join().unwrap();
+    }
+    for k in 1..128u32 {
+        let _: RateLimitDecision =
+            force_pad.check_at_ns(&CollidingKey(k), 50_000 + (k as u64) * 10);
+    }
+    assert_eq!(force_pad.len(), 128);
+    let ext_full_fw: FixedWindowConfig =
+        FixedWindowConfig::from_nanos(200_000, 10_000_000_000).unwrap();
+    let ext_full: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(ext_full_fw), 1_024).unwrap());
+    for k in 0..6u32 {
+        assert!(ext_full.check_at_ns(&CollidingKey(k), 1_000).is_allowed());
+    }
+    let ef_bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut ef_handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+    for t in 0..4usize {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&ext_full);
+        let b_ref: Arc<Barrier> = Arc::clone(&ef_bar);
+        ef_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            let mut step: usize = 0;
+            while step < 12_000 {
+                let key: CollidingKey = CollidingKey(((step + t) % 6) as u32);
+                let _: RateLimitDecision = l_ref.check_at_ns(&key, 1_000);
+                step += 1;
+            }
+        }));
+    }
+    for h in ef_handles {
+        h.join().unwrap();
+    }
+    assert_eq!(ext_full.len(), 6);
 }

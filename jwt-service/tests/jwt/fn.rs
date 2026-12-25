@@ -1438,6 +1438,25 @@ fn test_jwt_simd_pipeline_edge_cases_and_throughput() {
         sub_len = sub_len.wrapping_add(black_box(s.len()));
     }
     let sub_ns: f64 = start_sub.elapsed().as_nanos() as f64 / iterations as f64;
-    assert!(gen_len > 0 && val_exp > 0 && sub_len > 0);
-    println!("[bench jwt-service] gen={gen_ns:.2}ns/op val={val_ns:.2}ns/op sub={sub_ns:.2}ns/op");
+    let mut extra_map: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = extra_map.insert("role".to_string(), json!("admin"));
+    let _: Option<Value> = extra_map.insert("uid".to_string(), json!(424242));
+    let _: Option<Value> = extra_map.insert("active".to_string(), json!(true));
+    let extra_tok: JwtToken = svc
+        .generate_token_with_extra_claims(long_sub, extra_map)
+        .unwrap();
+    let raw_extra_tok: &str = extra_tok.get_token();
+    let start_extra: Instant = Instant::now();
+    let mut extra_cnt: usize = 0;
+    for _ in 0..iterations {
+        let ec: ExtraJwtClaims = svc
+            .validate_token_with_extra_claims(black_box(raw_extra_tok))
+            .unwrap();
+        extra_cnt = extra_cnt.wrapping_add(black_box(ec.get_extra().len()));
+    }
+    let extra_ns: f64 = start_extra.elapsed().as_nanos() as f64 / iterations as f64;
+    assert!(gen_len > 0 && val_exp > 0 && sub_len > 0 && extra_cnt > 0);
+    println!(
+        "[bench jwt-service] gen={gen_ns:.2}ns/op val={val_ns:.2}ns/op sub={sub_ns:.2}ns/op extra={extra_ns:.2}ns/op"
+    );
 }

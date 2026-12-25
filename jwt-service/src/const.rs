@@ -65,7 +65,14 @@ pub(crate) const B64URL_DECODE_TABLE: [u8; 256] = {
 /// Single-register SIMD Base64URL high-nibble validity class bitmask (`0..=15`).
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
+    all(
+        target_arch = "x86_64",
+        any(
+            target_feature = "ssse3",
+            target_feature = "avx2",
+            not(debug_assertions)
+        )
+    )
 ))]
 pub(crate) const B64URL_SIMD_HI_VALID: [u8; 16] = [
     0x00, 0x00, 0x01, 0x02, 0x04, 0x18, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -74,7 +81,14 @@ pub(crate) const B64URL_SIMD_HI_VALID: [u8; 16] = [
 /// Single-register SIMD Base64URL low-nibble validity class bitmask (`0..=15`).
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
+    all(
+        target_arch = "x86_64",
+        any(
+            target_feature = "ssse3",
+            target_feature = "avx2",
+            not(debug_assertions)
+        )
+    )
 ))]
 pub(crate) const B64URL_SIMD_LO_VALID: [u8; 16] = [
     0x0A, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0C, 0x04, 0x04, 0x05, 0x04, 0x14,
@@ -83,13 +97,27 @@ pub(crate) const B64URL_SIMD_LO_VALID: [u8; 16] = [
 /// Single-register SIMD Base64URL ASCII-to-6bit additive offset indexed by high nibble (`_` adjusted by `+33`).
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
+    all(
+        target_arch = "x86_64",
+        any(
+            target_feature = "ssse3",
+            target_feature = "avx2",
+            not(debug_assertions)
+        )
+    )
 ))]
 pub(crate) const B64URL_SIMD_SHIFT: [u8; 16] =
     [0, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0];
 
-/// SSSE3 byte-pack shuffle condensing four 24-bit Base64URL groups into 12 contiguous bytes.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// SSSE3/AVX2 byte-pack shuffle condensing four 24-bit Base64URL groups per 128-bit lane into 12 contiguous bytes.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(
+        target_feature = "ssse3",
+        target_feature = "avx2",
+        not(debug_assertions)
+    )
+))]
 pub(crate) const B64URL_SSSE3_PACK_SHUF: [u8; 16] = [
     2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80,
 ];
