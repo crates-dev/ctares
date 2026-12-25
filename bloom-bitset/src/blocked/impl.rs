@@ -111,7 +111,8 @@ impl BlockedBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `true` when at least one bit changed from `0` to `1`.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
     unsafe fn insert_half_avx2(ptr: *mut u32, h2: u64, k: u32) -> bool {
         unsafe {
@@ -145,7 +146,8 @@ impl BlockedBloomFilter {
     /// # Returns
     ///
     /// - `bool` - `true` when all active probe bits are set.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
     unsafe fn contains_half_avx2(ptr: *const u32, h2: u64, k: u32) -> bool {
         unsafe {
@@ -172,7 +174,8 @@ impl BlockedBloomFilter {
     ///
     /// - `&mut [BloomBlock]` - Destination blocks updated in place.
     /// - `&[BloomBlock]` - Source blocks of identical length.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
     unsafe fn union_blocks_avx2(dst: &mut [BloomBlock], src: &[BloomBlock]) {
         unsafe {
@@ -197,7 +200,8 @@ impl BlockedBloomFilter {
     ///
     /// - `&mut [BloomBlock]` - Destination blocks updated in place.
     /// - `&[BloomBlock]` - Source blocks of identical length.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
     unsafe fn intersect_blocks_avx2(dst: &mut [BloomBlock], src: &[BloomBlock]) {
         unsafe {
@@ -331,6 +335,11 @@ impl BlockedBloomFilter {
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if has_x86_avx2() {
+                let ptr: *mut u32 = unsafe { blocks.as_mut_ptr().cast::<u32>().add(half_idx << 3) };
+                return unsafe { Self::insert_half_avx2(ptr, h2, k) };
+            }
             let block: &mut BloomBlock = unsafe { blocks.get_unchecked_mut(half_idx >> 1) };
             let word_base: usize = (half_idx & 1) << 2;
             let h_lo: u32 = h2 as u32;
@@ -495,6 +504,11 @@ impl BlockedBloomFilter {
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if has_x86_avx2() {
+                let ptr: *const u32 = unsafe { blocks.as_ptr().cast::<u32>().add(half_idx << 3) };
+                return unsafe { Self::contains_half_avx2(ptr, h2, k) };
+            }
             let block: &BloomBlock = unsafe { blocks.get_unchecked(half_idx >> 1) };
             let word_base: usize = (half_idx & 1) << 2;
             let h_lo: u32 = h2 as u32;
@@ -626,8 +640,53 @@ impl BlockedBloomFilter {
         {
             unsafe {
                 let mut acc: uint64x2_t = vdupq_n_u64(0);
-                for block in blocks {
-                    let ptr: *const u8 = block.words.as_ptr().cast::<u8>();
+                let mut ptr: *const u8 = blocks.as_ptr().cast::<u8>();
+                let mut rem: usize = blocks.len();
+                while rem >= 4 {
+                    let s0: uint8x16_t = vaddq_u8(
+                        vaddq_u8(vcntq_u8(vld1q_u8(ptr)), vcntq_u8(vld1q_u8(ptr.add(16)))),
+                        vaddq_u8(
+                            vcntq_u8(vld1q_u8(ptr.add(32))),
+                            vcntq_u8(vld1q_u8(ptr.add(48))),
+                        ),
+                    );
+                    let s1: uint8x16_t = vaddq_u8(
+                        vaddq_u8(
+                            vcntq_u8(vld1q_u8(ptr.add(64))),
+                            vcntq_u8(vld1q_u8(ptr.add(80))),
+                        ),
+                        vaddq_u8(
+                            vcntq_u8(vld1q_u8(ptr.add(96))),
+                            vcntq_u8(vld1q_u8(ptr.add(112))),
+                        ),
+                    );
+                    let s2: uint8x16_t = vaddq_u8(
+                        vaddq_u8(
+                            vcntq_u8(vld1q_u8(ptr.add(128))),
+                            vcntq_u8(vld1q_u8(ptr.add(144))),
+                        ),
+                        vaddq_u8(
+                            vcntq_u8(vld1q_u8(ptr.add(160))),
+                            vcntq_u8(vld1q_u8(ptr.add(176))),
+                        ),
+                    );
+                    let s3: uint8x16_t = vaddq_u8(
+                        vaddq_u8(
+                            vcntq_u8(vld1q_u8(ptr.add(192))),
+                            vcntq_u8(vld1q_u8(ptr.add(208))),
+                        ),
+                        vaddq_u8(
+                            vcntq_u8(vld1q_u8(ptr.add(224))),
+                            vcntq_u8(vld1q_u8(ptr.add(240))),
+                        ),
+                    );
+                    let sum8: uint8x16_t = vaddq_u8(vaddq_u8(s0, s1), vaddq_u8(s2, s3));
+                    let sum32: uint32x4_t = vpaddlq_u16(vpaddlq_u8(sum8));
+                    acc = vpadalq_u32(acc, sum32);
+                    ptr = ptr.add(256);
+                    rem -= 4;
+                }
+                while rem > 0 {
                     let c0: uint8x16_t = vcntq_u8(vld1q_u8(ptr));
                     let c1: uint8x16_t = vcntq_u8(vld1q_u8(ptr.add(16)));
                     let c2: uint8x16_t = vcntq_u8(vld1q_u8(ptr.add(32)));
@@ -635,6 +694,8 @@ impl BlockedBloomFilter {
                     let sum8: uint8x16_t = vaddq_u8(vaddq_u8(c0, c1), vaddq_u8(c2, c3));
                     let sum32: uint32x4_t = vpaddlq_u16(vpaddlq_u8(sum8));
                     acc = vpadalq_u32(acc, sum32);
+                    ptr = ptr.add(64);
+                    rem -= 1;
                 }
                 vaddvq_u64(acc) as usize
             }
@@ -689,8 +750,36 @@ impl BlockedBloomFilter {
             unsafe {
                 let mut dst_ptr: *mut u64 = blocks.as_mut_ptr().cast::<u64>();
                 let mut src_ptr: *const u64 = other_blocks.as_ptr().cast::<u64>();
-                let end_ptr: *const u64 = src_ptr.add(blocks.len() * BLOCK_WORDS);
-                while src_ptr < end_ptr {
+                let mut rem: usize = blocks.len();
+                while rem >= 2 {
+                    let d0: uint64x2_t = vorrq_u64(vld1q_u64(dst_ptr), vld1q_u64(src_ptr));
+                    let d1: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(2)), vld1q_u64(src_ptr.add(2)));
+                    let d2: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(4)), vld1q_u64(src_ptr.add(4)));
+                    let d3: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(6)), vld1q_u64(src_ptr.add(6)));
+                    let d4: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(8)), vld1q_u64(src_ptr.add(8)));
+                    let d5: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(10)), vld1q_u64(src_ptr.add(10)));
+                    let d6: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(12)), vld1q_u64(src_ptr.add(12)));
+                    let d7: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(14)), vld1q_u64(src_ptr.add(14)));
+                    vst1q_u64(dst_ptr, d0);
+                    vst1q_u64(dst_ptr.add(2), d1);
+                    vst1q_u64(dst_ptr.add(4), d2);
+                    vst1q_u64(dst_ptr.add(6), d3);
+                    vst1q_u64(dst_ptr.add(8), d4);
+                    vst1q_u64(dst_ptr.add(10), d5);
+                    vst1q_u64(dst_ptr.add(12), d6);
+                    vst1q_u64(dst_ptr.add(14), d7);
+                    dst_ptr = dst_ptr.add(BLOCK_WORDS * 2);
+                    src_ptr = src_ptr.add(BLOCK_WORDS * 2);
+                    rem -= 2;
+                }
+                if rem != 0 {
                     let d0: uint64x2_t = vorrq_u64(vld1q_u64(dst_ptr), vld1q_u64(src_ptr));
                     let d1: uint64x2_t =
                         vorrq_u64(vld1q_u64(dst_ptr.add(2)), vld1q_u64(src_ptr.add(2)));
@@ -702,8 +791,6 @@ impl BlockedBloomFilter {
                     vst1q_u64(dst_ptr.add(2), d1);
                     vst1q_u64(dst_ptr.add(4), d2);
                     vst1q_u64(dst_ptr.add(6), d3);
-                    dst_ptr = dst_ptr.add(BLOCK_WORDS);
-                    src_ptr = src_ptr.add(BLOCK_WORDS);
                 }
             }
             true
@@ -718,6 +805,13 @@ impl BlockedBloomFilter {
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if has_x86_avx2() {
+                unsafe {
+                    Self::union_blocks_avx2(blocks, other_blocks);
+                }
+                return true;
+            }
             for (dst, src) in blocks.iter_mut().zip(other_blocks.iter()) {
                 for (d, s) in dst.words.iter_mut().zip(src.words.iter()) {
                     *d |= *s;
@@ -750,8 +844,36 @@ impl BlockedBloomFilter {
             unsafe {
                 let mut dst_ptr: *mut u64 = blocks.as_mut_ptr().cast::<u64>();
                 let mut src_ptr: *const u64 = other_blocks.as_ptr().cast::<u64>();
-                let end_ptr: *const u64 = src_ptr.add(blocks.len() * BLOCK_WORDS);
-                while src_ptr < end_ptr {
+                let mut rem: usize = blocks.len();
+                while rem >= 2 {
+                    let d0: uint64x2_t = vandq_u64(vld1q_u64(dst_ptr), vld1q_u64(src_ptr));
+                    let d1: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(2)), vld1q_u64(src_ptr.add(2)));
+                    let d2: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(4)), vld1q_u64(src_ptr.add(4)));
+                    let d3: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(6)), vld1q_u64(src_ptr.add(6)));
+                    let d4: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(8)), vld1q_u64(src_ptr.add(8)));
+                    let d5: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(10)), vld1q_u64(src_ptr.add(10)));
+                    let d6: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(12)), vld1q_u64(src_ptr.add(12)));
+                    let d7: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(14)), vld1q_u64(src_ptr.add(14)));
+                    vst1q_u64(dst_ptr, d0);
+                    vst1q_u64(dst_ptr.add(2), d1);
+                    vst1q_u64(dst_ptr.add(4), d2);
+                    vst1q_u64(dst_ptr.add(6), d3);
+                    vst1q_u64(dst_ptr.add(8), d4);
+                    vst1q_u64(dst_ptr.add(10), d5);
+                    vst1q_u64(dst_ptr.add(12), d6);
+                    vst1q_u64(dst_ptr.add(14), d7);
+                    dst_ptr = dst_ptr.add(BLOCK_WORDS * 2);
+                    src_ptr = src_ptr.add(BLOCK_WORDS * 2);
+                    rem -= 2;
+                }
+                if rem != 0 {
                     let d0: uint64x2_t = vandq_u64(vld1q_u64(dst_ptr), vld1q_u64(src_ptr));
                     let d1: uint64x2_t =
                         vandq_u64(vld1q_u64(dst_ptr.add(2)), vld1q_u64(src_ptr.add(2)));
@@ -763,8 +885,6 @@ impl BlockedBloomFilter {
                     vst1q_u64(dst_ptr.add(2), d1);
                     vst1q_u64(dst_ptr.add(4), d2);
                     vst1q_u64(dst_ptr.add(6), d3);
-                    dst_ptr = dst_ptr.add(BLOCK_WORDS);
-                    src_ptr = src_ptr.add(BLOCK_WORDS);
                 }
             }
             true
@@ -779,6 +899,13 @@ impl BlockedBloomFilter {
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if has_x86_avx2() {
+                unsafe {
+                    Self::intersect_blocks_avx2(blocks, other_blocks);
+                }
+                return true;
+            }
             for (dst, src) in blocks.iter_mut().zip(other_blocks.iter()) {
                 for (d, s) in dst.words.iter_mut().zip(src.words.iter()) {
                     *d &= *s;

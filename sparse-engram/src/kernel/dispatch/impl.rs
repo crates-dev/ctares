@@ -653,14 +653,12 @@ impl WorkerPoolShared {
     /// - `usize` - Zero-based background worker slot index (executes chunk `slot_idx + 1`).
     fn worker_loop(&self, slot_idx: usize) {
         let Self {
-            epoch,
-            remaining,
-            park_slots,
-            job,
-            ..
+            remaining, slots, ..
         }: &Self = self;
         let chunk_idx: usize = slot_idx + 1;
-        let park_flag: &AtomicBool = &park_slots[slot_idx].parked;
+        let slot: &WorkerSlot = &slots[slot_idx];
+        let epoch: &AtomicU64 = &slot.epoch;
+        let park_flag: &AtomicBool = &slot.parked;
         let mut seen_epoch: u64 = 0;
         loop {
             let mut spins: u32 = 0;
@@ -685,14 +683,12 @@ impl WorkerPoolShared {
             }
             park_flag.store(false, Ordering::Relaxed);
             seen_epoch = next_epoch;
-            // SAFETY: Observing `epoch` with `Acquire` establishes happens-before with the caller's write to `job`.
-            let current_job: BatchDispatchJob = unsafe { *job.get() };
-            if chunk_idx < current_job.active_workers {
-                unsafe {
-                    Self::run_chunk(&current_job, chunk_idx);
-                }
-                let _: usize = remaining.fetch_sub(1, Ordering::Release);
+            // SAFETY: Observing `slot.epoch` with `Acquire` establishes happens-before with the caller's write to `slot.job`, and the caller never overwrites `slot.job` until after `remaining.fetch_sub(1, Release)` is observed.
+            let current_job: BatchDispatchJob = unsafe { *slot.job.get() };
+            unsafe {
+                Self::run_chunk(&current_job, chunk_idx);
             }
+            let _: usize = remaining.fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -721,29 +717,30 @@ impl CpuBatchWorkerPool {
             .map_or(1, usize::from)
             .saturating_sub(1)
             .max(1);
-        let mut slots_vec: Vec<WorkerParkSlot> = Vec::with_capacity(bg_count);
+        let empty_job: BatchDispatchJob = BatchDispatchJob {
+            index_ptr: 0,
+            matrix_ptr: 0,
+            queries_ptr: 0,
+            queries_len: 0,
+            out_ptr: 0,
+            min_overlap: 1,
+            clamped_min: 1,
+            top_k: None,
+            active_workers: 0,
+            chunk_len: 1,
+        };
+        let mut slots_vec: Vec<WorkerSlot> = Vec::with_capacity(bg_count);
         for _ in 0..bg_count {
-            slots_vec.push(WorkerParkSlot {
+            slots_vec.push(WorkerSlot {
+                epoch: AtomicU64::new(0),
                 parked: AtomicBool::new(false),
+                job: UnsafeCell::new(empty_job),
             });
         }
         let shared: Arc<WorkerPoolShared> = Arc::new(WorkerPoolShared {
-            epoch: AtomicU64::new(0),
             remaining: AtomicUsize::new(0),
             dispatch_busy: AtomicBool::new(false),
-            park_slots: slots_vec.into_boxed_slice(),
-            job: UnsafeCell::new(BatchDispatchJob {
-                index_ptr: 0,
-                matrix_ptr: 0,
-                queries_ptr: 0,
-                queries_len: 0,
-                out_ptr: 0,
-                min_overlap: 1,
-                clamped_min: 1,
-                top_k: None,
-                active_workers: 0,
-                chunk_len: 1,
-            }),
+            slots: slots_vec.into_boxed_slice(),
         });
         let mut threads_vec: Vec<Thread> = Vec::with_capacity(bg_count);
         for slot_idx in 0..bg_count {
@@ -779,14 +776,15 @@ impl CpuBatchWorkerPool {
         let _guard: PoolDispatchGuard<'_> = PoolDispatchGuard {
             busy: &shared.dispatch_busy,
         };
-        // SAFETY: Exclusive `dispatch_busy` guard ensures no prior job is running (`remaining == 0`).
-        unsafe {
-            *shared.job.get() = job;
-        }
         shared.remaining.store(bg_needed, Ordering::Release);
-        let _: u64 = shared.epoch.fetch_add(1, Ordering::SeqCst);
         for idx in 0..bg_needed {
-            if shared.park_slots[idx].parked.load(Ordering::SeqCst) {
+            let slot: &WorkerSlot = &shared.slots[idx];
+            // SAFETY: Exclusive `dispatch_busy` guard ensures the prior job completed (`remaining == 0`), so no worker is reading `slot.job`.
+            unsafe {
+                *slot.job.get() = job;
+            }
+            let _: u64 = slot.epoch.fetch_add(1, Ordering::SeqCst);
+            if slot.parked.load(Ordering::SeqCst) {
                 threads[idx].unpark();
             }
         }
@@ -1242,6 +1240,72 @@ impl BitPlaneMatrix {
         }
     }
 
+    /// Evaluates `[block_start..block_end)` 128-doc blocks from any plane buffer with row stride `row_stride` on little-endian ARM64.
+    ///
+    /// # Arguments
+    ///
+    /// - `(*const u32, usize, usize)` - `(words_ptr, row_stride_words, word_block_base)` addressing descriptor.
+    /// - `(usize, usize)` - Inclusive starting and exclusive ending 128-doc block indices.
+    /// - `usize` - Total matrix item capacity for masking trailing lanes.
+    /// - `&[u16]` - Active query bit indices (`<= 63`).
+    /// - `&[u64; 6]` - Bit-replicated threshold masks for the 6-bit vertical adder.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe fn eval_swar_fast_neon_raw(
+        plane_buf: (*const u32, usize, usize),
+        block_range: (usize, usize),
+        cap: usize,
+        q_bits: &[u16],
+        masks: &[u64; 6],
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        let (words_ptr, row_stride, word_block_base): (*const u32, usize, usize) = plane_buf;
+        let (block_start, block_end): (usize, usize) = block_range;
+        // SAFETY: NEON is baseline on little-endian aarch64 and all row offsets stay within `words_ptr`.
+        unsafe {
+            let vmasks: [uint64x2_t; 6] = [
+                vdupq_n_u64(masks[0]),
+                vdupq_n_u64(masks[1]),
+                vdupq_n_u64(masks[2]),
+                vdupq_n_u64(masks[3]),
+                vdupq_n_u64(masks[4]),
+                vdupq_n_u64(masks[5]),
+            ];
+            let zero: uint64x2_t = vdupq_n_u64(0);
+            let ones: uint64x2_t = vdupq_n_u64(u64::MAX);
+            let mut block_idx: usize = block_start;
+            while block_idx + 2 <= block_end {
+                let word_off: usize = (block_idx - word_block_base) * 4;
+                let base_doc: usize = block_idx * 128;
+                let mut acc0: [uint64x2_t; 6] = [zero; 6];
+                let mut acc1: [uint64x2_t; 6] = [zero; 6];
+                Self::neon_accum_pair_bits(
+                    words_ptr, row_stride, word_off, q_bits, &mut acc0, &mut acc1,
+                );
+                let ge0: uint64x2_t = Self::neon_threshold_ge(&acc0, &vmasks, ones);
+                let ge1: uint64x2_t = Self::neon_threshold_ge(&acc1, &vmasks, ones);
+                let any_hit: uint64x2_t = vorrq_u64(ge0, ge1);
+                if (vgetq_lane_u64(any_hit, 0) | vgetq_lane_u64(any_hit, 1)) != 0 {
+                    Self::neon_emit_block_hits(base_doc, cap, ge0, &acc0, hits, max_ov);
+                    Self::neon_emit_block_hits(base_doc + 128, cap, ge1, &acc1, hits, max_ov);
+                }
+                block_idx += 2;
+            }
+            if block_idx < block_end {
+                let word_off: usize = (block_idx - word_block_base) * 4;
+                let base_doc: usize = block_idx * 128;
+                let mut acc: [uint64x2_t; 6] = [zero; 6];
+                Self::neon_accum_single_bits(words_ptr, row_stride, word_off, q_bits, &mut acc);
+                let ge: uint64x2_t = Self::neon_threshold_ge(&acc, &vmasks, ones);
+                if (vgetq_lane_u64(ge, 0) | vgetq_lane_u64(ge, 1)) != 0 {
+                    Self::neon_emit_block_hits(base_doc, cap, ge, &acc, hits, max_ov);
+                }
+            }
+        }
+    }
+
     /// Evaluates `[block_start..block_end)` 128-doc blocks on little-endian ARM64 using a 2x-unrolled 256-doc NEON Harley-Seal 3:2 CSA vertical adder.
     ///
     /// # Arguments
@@ -1262,47 +1326,16 @@ impl BitPlaneMatrix {
         hits: &mut Vec<BitOverlap>,
         max_ov: &mut u32,
     ) {
-        let wpp: usize = self.get_words_per_plane();
-        let cap: usize = self.get_item_capacity();
-        let words_ptr: *const u32 = self.get_words().as_ptr();
-        // SAFETY: NEON is baseline on little-endian aarch64 and all row offsets stay within `words`.
         unsafe {
-            let vmasks: [uint64x2_t; 6] = [
-                vdupq_n_u64(masks[0]),
-                vdupq_n_u64(masks[1]),
-                vdupq_n_u64(masks[2]),
-                vdupq_n_u64(masks[3]),
-                vdupq_n_u64(masks[4]),
-                vdupq_n_u64(masks[5]),
-            ];
-            let zero: uint64x2_t = vdupq_n_u64(0);
-            let ones: uint64x2_t = vdupq_n_u64(u64::MAX);
-            let mut block_idx: usize = block_start;
-            while block_idx + 2 <= block_end {
-                let word_off: usize = block_idx * 4;
-                let base_doc: usize = block_idx * 128;
-                let mut acc0: [uint64x2_t; 6] = [zero; 6];
-                let mut acc1: [uint64x2_t; 6] = [zero; 6];
-                Self::neon_accum_pair_bits(words_ptr, wpp, word_off, q_bits, &mut acc0, &mut acc1);
-                let ge0: uint64x2_t = Self::neon_threshold_ge(&acc0, &vmasks, ones);
-                let ge1: uint64x2_t = Self::neon_threshold_ge(&acc1, &vmasks, ones);
-                let any_hit: uint64x2_t = vorrq_u64(ge0, ge1);
-                if (vgetq_lane_u64(any_hit, 0) | vgetq_lane_u64(any_hit, 1)) != 0 {
-                    Self::neon_emit_block_hits(base_doc, cap, ge0, &acc0, hits, max_ov);
-                    Self::neon_emit_block_hits(base_doc + 128, cap, ge1, &acc1, hits, max_ov);
-                }
-                block_idx += 2;
-            }
-            if block_idx < block_end {
-                let word_off: usize = block_idx * 4;
-                let base_doc: usize = block_idx * 128;
-                let mut acc: [uint64x2_t; 6] = [zero; 6];
-                Self::neon_accum_single_bits(words_ptr, wpp, word_off, q_bits, &mut acc);
-                let ge: uint64x2_t = Self::neon_threshold_ge(&acc, &vmasks, ones);
-                if (vgetq_lane_u64(ge, 0) | vgetq_lane_u64(ge, 1)) != 0 {
-                    Self::neon_emit_block_hits(base_doc, cap, ge, &acc, hits, max_ov);
-                }
-            }
+            Self::eval_swar_fast_neon_raw(
+                (self.get_words().as_ptr(), self.get_words_per_plane(), 0),
+                (block_start, block_end),
+                self.get_item_capacity(),
+                q_bits,
+                masks,
+                hits,
+                max_ov,
+            );
         }
     }
 
@@ -2691,20 +2724,6 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Builds an O(k) bitset shared-plane CSA factoring plan across locality-ordered `q_indices`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[&Sdr]` - Full batch of query sparse representations.
-    /// - `&[usize]` - Locality-ordered eligible query indices (`<= SWAR_BATCH_GROUP_CAP`).
-    /// - `&mut [MaybeUninit<[u16; 64]>; 128]` - Output stack storage for shared plane lists.
-    /// - `&mut [MaybeUninit<[u16; 64]>; SWAR_BATCH_GROUP_CAP]` - Output stack storage for per-query residual planes.
-    /// - `&mut [u8; SWAR_BATCH_GROUP_CAP]` - Output per-query residual plane counts.
-    /// - `&mut [(u8, u8, u8, u8); SWAR_BATCH_GROUP_CAP]` - Output plan descriptors `(start_slot, group_len, shared_slot, shared_len)`.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Number of populated entries in `plan`.
     #[cfg(target_endian = "little")]
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[cfg(any(
@@ -2712,18 +2731,29 @@ impl BitPlaneMatrix {
         target_feature = "avx2",
         not(debug_assertions)
     ))]
+    /// Builds an O(k) bitset shared-plane CSA factoring plan across locality-ordered `q_indices` with zero large stack buffers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Sdr]` - Full batch of query sparse representations.
+    /// - `&[usize]` - Locality-ordered eligible query indices.
+    /// - `&mut Vec<[u16; 64]>` - Heap storage for shared plane lists.
+    /// - `&mut Vec<[u16; 64]>` - Heap storage for per-query residual planes.
+    /// - `&mut Vec<u8>` - Per-query residual plane counts.
+    /// - `&mut Vec<(usize, usize, usize, usize)>` - Output plan descriptors `(start_slot, group_len, shared_slot, shared_len)`.
     fn build_swar_shared_plan(
         &self,
         queries: &[&Sdr],
         q_indices: &[usize],
-        shared_buf: &mut [MaybeUninit<[u16; 64]>; 128],
-        unique_buf: &mut [MaybeUninit<[u16; 64]>; SWAR_BATCH_GROUP_CAP],
-        unique_lens: &mut [u8; SWAR_BATCH_GROUP_CAP],
-        plan: &mut [(u8, u8, u8, u8); SWAR_BATCH_GROUP_CAP],
-    ) -> usize {
+        shared_buf: &mut Vec<[u16; 64]>,
+        unique_buf: &mut Vec<[u16; 64]>,
+        unique_lens: &mut Vec<u8>,
+        plan: &mut Vec<(usize, usize, usize, usize)>,
+    ) {
         let total_q: usize = q_indices.len();
-        let mut p_len: usize = 0;
-        let mut s_slot: usize = 0;
+        unique_buf.resize(total_q, [0; 64]);
+        unique_lens.resize(total_q, 0);
+        plan.reserve(total_q);
         let mut slot_idx: usize = 0;
         let width_fits: bool = usize::from(self.get_width()) <= SWAR_SHARED_BITSET_WORDS * 64;
         let mut mask: [u64; SWAR_SHARED_BITSET_WORDS] = [0; SWAR_SHARED_BITSET_WORDS];
@@ -2735,44 +2765,40 @@ impl BitPlaneMatrix {
                     let idx: usize = usize::from(bit);
                     mask[idx >> 6] |= 1_u64 << (idx & 63);
                 }
-                let dst_shared_ptr: *mut u16 = shared_buf[s_slot].as_mut_ptr().cast::<u16>();
+                let mut shared_arr: [u16; 64] = [0; 64];
                 let mut n01: usize = 0;
                 for &bit in b1 {
                     let idx: usize = usize::from(bit);
                     let hit: bool = (mask[idx >> 6] & (1_u64 << (idx & 63))) != 0;
-                    unsafe {
-                        dst_shared_ptr.add(n01).write(bit);
-                    }
+                    shared_arr[n01] = bit;
                     n01 += usize::from(hit);
                 }
                 for &bit in b0 {
                     mask[usize::from(bit) >> 6] = 0;
                 }
                 if n01 >= SWAR_SHARED_MIN_BITS {
-                    let shared: &[u16] = unsafe { from_raw_parts(dst_shared_ptr, n01) };
+                    let s_slot: usize = shared_buf.len();
+                    shared_buf.push(shared_arr);
+                    let shared: &[u16] = &shared_buf[s_slot][..n01];
                     for &bit in shared {
                         let idx: usize = usize::from(bit);
                         mask[idx >> 6] |= 1_u64 << (idx & 63);
                     }
-                    let u0_ptr: *mut u16 = unique_buf[slot_idx].as_mut_ptr().cast::<u16>();
+                    let u0_arr: &mut [u16; 64] = &mut unique_buf[slot_idx];
                     let mut u0: usize = 0;
                     for &bit in b0 {
                         let idx: usize = usize::from(bit);
                         let in_s: bool = (mask[idx >> 6] & (1_u64 << (idx & 63))) != 0;
-                        unsafe {
-                            u0_ptr.add(u0).write(bit);
-                        }
+                        u0_arr[u0] = bit;
                         u0 += usize::from(!in_s);
                     }
                     unique_lens[slot_idx] = u0 as u8;
-                    let u1_ptr: *mut u16 = unique_buf[slot_idx + 1].as_mut_ptr().cast::<u16>();
+                    let u1_arr: &mut [u16; 64] = &mut unique_buf[slot_idx + 1];
                     let mut u1: usize = 0;
                     for &bit in b1 {
                         let idx: usize = usize::from(bit);
                         let in_s: bool = (mask[idx >> 6] & (1_u64 << (idx & 63))) != 0;
-                        unsafe {
-                            u1_ptr.add(u1).write(bit);
-                        }
+                        u1_arr[u1] = bit;
                         u1 += usize::from(!in_s);
                     }
                     unique_lens[slot_idx + 1] = u1 as u8;
@@ -2780,16 +2806,13 @@ impl BitPlaneMatrix {
                     while grp_cnt < SWAR_SHARED_MAX_GROUP && slot_idx + grp_cnt < total_q {
                         let bm: &[u16] =
                             queries[q_indices[slot_idx + grp_cnt]].get_bits().as_slice();
-                        let um_ptr: *mut u16 =
-                            unique_buf[slot_idx + grp_cnt].as_mut_ptr().cast::<u16>();
+                        let um_arr: &mut [u16; 64] = &mut unique_buf[slot_idx + grp_cnt];
                         let mut um: usize = 0;
                         let mut hit_cnt: usize = 0;
                         for &bit in bm {
                             let idx: usize = usize::from(bit);
                             let in_s: bool = (mask[idx >> 6] & (1_u64 << (idx & 63))) != 0;
-                            unsafe {
-                                um_ptr.add(um).write(bit);
-                            }
+                            um_arr[um] = bit;
                             um += usize::from(!in_s);
                             hit_cnt += usize::from(in_s);
                         }
@@ -2803,26 +2826,25 @@ impl BitPlaneMatrix {
                     for &bit in shared {
                         mask[usize::from(bit) >> 6] = 0;
                     }
-                    plan[p_len] = (slot_idx as u8, grp_cnt as u8, s_slot as u8, n01 as u8);
-                    p_len += 1;
-                    s_slot += 1;
+                    plan.push((slot_idx, grp_cnt, s_slot, n01));
                     slot_idx += grp_cnt;
                     continue;
                 }
-                plan[p_len] = (slot_idx as u8, 1, 0, 0);
-                plan[p_len + 1] = ((slot_idx + 1) as u8, 1, 0, 0);
-                p_len += 2;
+                plan.push((slot_idx, 1, 0, 0));
+                plan.push((slot_idx + 1, 1, 0, 0));
                 slot_idx += 2;
                 continue;
             }
-            plan[p_len] = (slot_idx as u8, 1, 0, 0);
-            p_len += 1;
+            plan.push((slot_idx, 1, 0, 0));
             slot_idx += 1;
         }
-        p_len
     }
 
-    /// Evaluates L1D-tiled NEON blocks for a batch of eligible fast queries using O(k) bitset shared-plane factoring.
+    /// Evaluates L1D/L2-tiled NEON blocks for a batch of eligible fast queries in a single matrix pass.
+    ///
+    /// On large corpora (`wpp >= SWAR_PACK_MIN_WPP`) with `>= SWAR_PACK_MIN_QUERIES` queries, applies
+    /// GotoBLAS-style contiguous 2D tile packing per doc-tile to eliminate power-of-two L1D cache-set
+    /// aliasing and DTLB thrashing across thousands of scattered bit-plane rows.
     ///
     /// # Arguments
     ///
@@ -2830,7 +2852,7 @@ impl BitPlaneMatrix {
     /// - `&[usize]` - Locality-ordered indices of eligible fast queries within `queries` and `out`.
     /// - `&[u64; 6]` - Bit-replicated threshold masks for the 6-bit vertical adder.
     /// - `&mut [Vec<BitOverlap>]` - Destination hit lists aligned with `queries`.
-    /// - `&mut [u32; SWAR_BATCH_GROUP_CAP]` - Running per-slot maximum overlap array.
+    /// - `&mut [u32]` - Running per-slot maximum overlap slice.
     ///
     /// # Returns
     ///
@@ -2842,27 +2864,13 @@ impl BitPlaneMatrix {
         q_indices: &[usize],
         masks: &[u64; 6],
         out: &mut [Vec<BitOverlap>],
-        max_ovs: &mut [u32; SWAR_BATCH_GROUP_CAP],
+        max_ovs: &mut [u32],
     ) -> usize {
         let wpp: usize = self.get_words_per_plane();
         let neon_chunks: usize = wpp / 4;
         if neon_chunks == 0 {
             return 0;
         }
-        let mut shared_buf: [MaybeUninit<[u16; 64]>; 128] = [MaybeUninit::uninit(); 128];
-        let mut unique_buf: [MaybeUninit<[u16; 64]>; SWAR_BATCH_GROUP_CAP] =
-            [MaybeUninit::uninit(); SWAR_BATCH_GROUP_CAP];
-        let mut unique_lens: [u8; SWAR_BATCH_GROUP_CAP] = [0; SWAR_BATCH_GROUP_CAP];
-        let mut plan: [(u8, u8, u8, u8); SWAR_BATCH_GROUP_CAP] =
-            [(0, 0, 0, 0); SWAR_BATCH_GROUP_CAP];
-        let plan_len: usize = self.build_swar_shared_plan(
-            queries,
-            q_indices,
-            &mut shared_buf,
-            &mut unique_buf,
-            &mut unique_lens,
-            &mut plan,
-        );
         let planes: usize = usize::from(self.get_width());
         let tile_blocks: usize = if planes <= 1024 {
             SWAR_NEON_TILE_BLOCKS
@@ -2871,12 +2879,84 @@ impl BitPlaneMatrix {
         } else {
             SWAR_NEON_TILE_BLOCKS_ULTRA_WIDE
         };
+        if wpp >= SWAR_PACK_MIN_WPP && q_indices.len() >= SWAR_PACK_MIN_QUERIES {
+            let cap: usize = self.get_item_capacity();
+            let src_ptr: *const u32 = self.get_words().as_ptr();
+            let mut remap: Vec<u16> = vec![u16::MAX; planes];
+            let mut active_planes: Vec<u16> = Vec::with_capacity(planes);
+            let mut q_remapped: Vec<u16> = Vec::with_capacity(q_indices.len() * 32);
+            let mut q_ranges: Vec<(usize, usize)> = Vec::with_capacity(q_indices.len());
+            for &q_idx in q_indices {
+                let start: usize = q_remapped.len();
+                for &bit in queries[q_idx].get_bits().as_slice() {
+                    let b_idx: usize = usize::from(bit);
+                    let mapped: u16 = if remap[b_idx] == u16::MAX {
+                        let next_id: u16 = active_planes.len() as u16;
+                        remap[b_idx] = next_id;
+                        active_planes.push(bit);
+                        next_id
+                    } else {
+                        remap[b_idx]
+                    };
+                    q_remapped.push(mapped);
+                }
+                q_ranges.push((start, q_remapped.len()));
+            }
+            let active_count: usize = active_planes.len();
+            let max_tile_words: usize = tile_blocks * 4;
+            let mut packed: Vec<u32> = vec![0; active_count * max_tile_words];
+            let packed_ptr: *mut u32 = packed.as_mut_ptr();
+            let mut tile_start: usize = 0;
+            while tile_start < neon_chunks {
+                let tile_end: usize = (tile_start + tile_blocks).min(neon_chunks);
+                let tile_words: usize = (tile_end - tile_start) * 4;
+                let word_start: usize = tile_start * 4;
+                for (compact_idx, &bit) in active_planes.iter().enumerate() {
+                    // SAFETY: `bit < planes` and `word_start + tile_words <= wpp`; `packed` holds `active_count * max_tile_words` words.
+                    unsafe {
+                        copy_nonoverlapping(
+                            src_ptr.add(usize::from(bit) * wpp + word_start),
+                            packed_ptr.add(compact_idx * tile_words),
+                            tile_words,
+                        );
+                    }
+                }
+                for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
+                    let (r_start, r_end): (usize, usize) = q_ranges[slot_idx];
+                    let q_bits: &[u16] = &q_remapped[r_start..r_end];
+                    // SAFETY: NEON is baseline on little-endian aarch64 and all remapped bits are `< active_count`.
+                    unsafe {
+                        Self::eval_swar_fast_neon_raw(
+                            (packed_ptr, tile_words, tile_start),
+                            (tile_start, tile_end),
+                            cap,
+                            q_bits,
+                            masks,
+                            &mut out[q_idx],
+                            &mut max_ovs[slot_idx],
+                        );
+                    }
+                }
+                tile_start = tile_end;
+            }
+            return neon_chunks * 2;
+        }
+        let mut shared_buf: Vec<[u16; 64]> = Vec::new();
+        let mut unique_buf: Vec<[u16; 64]> = Vec::new();
+        let mut unique_lens: Vec<u8> = Vec::new();
+        let mut plan: Vec<(usize, usize, usize, usize)> = Vec::new();
+        self.build_swar_shared_plan(
+            queries,
+            q_indices,
+            &mut shared_buf,
+            &mut unique_buf,
+            &mut unique_lens,
+            &mut plan,
+        );
         let mut tile_start: usize = 0;
         while tile_start < neon_chunks {
             let tile_end: usize = (tile_start + tile_blocks).min(neon_chunks);
-            for &(start_u8, cnt_u8, s_slot_u8, s_len_u8) in &plan[..plan_len] {
-                let slot_idx: usize = usize::from(start_u8);
-                let cnt: usize = usize::from(cnt_u8);
+            for &(slot_idx, cnt, s_slot, s_len) in &plan {
                 if cnt == 1 {
                     let q_idx: usize = q_indices[slot_idx];
                     let q_bits: &[u16] = queries[q_idx].get_bits().as_slice();
@@ -2893,12 +2973,7 @@ impl BitPlaneMatrix {
                         );
                     }
                 } else {
-                    let shared: &[u16] = unsafe {
-                        from_raw_parts(
-                            shared_buf[usize::from(s_slot_u8)].as_ptr().cast::<u16>(),
-                            usize::from(s_len_u8),
-                        )
-                    };
+                    let shared: &[u16] = &shared_buf[s_slot][..s_len];
                     // SAFETY: NEON is baseline on little-endian aarch64 and `tile_end * 4 <= wpp`.
                     unsafe {
                         Self::eval_swar_fast_neon_shared(
@@ -2906,7 +2981,7 @@ impl BitPlaneMatrix {
                             (tile_start, tile_end),
                             (
                                 shared,
-                                unique_buf[slot_idx..].as_ptr().cast::<[u16; 64]>(),
+                                unique_buf[slot_idx..].as_ptr(),
                                 &unique_lens[slot_idx..slot_idx + cnt],
                             ),
                             &q_indices[slot_idx..slot_idx + cnt],
@@ -2930,7 +3005,7 @@ impl BitPlaneMatrix {
     /// - `&[usize]` - Locality-ordered indices of eligible fast queries within `queries` and `out`.
     /// - `&[u64; 6]` - Bit-replicated threshold masks for the 6-bit vertical adder.
     /// - `&mut [Vec<BitOverlap>]` - Destination hit lists aligned with `queries`.
-    /// - `&mut [u32; SWAR_BATCH_GROUP_CAP]` - Running per-slot maximum overlap array.
+    /// - `&mut [u32]` - Running per-slot maximum overlap slice.
     ///
     /// # Returns
     ///
@@ -2943,7 +3018,7 @@ impl BitPlaneMatrix {
         q_indices: &[usize],
         masks: &[u64; 6],
         out: &mut [Vec<BitOverlap>],
-        max_ovs: &mut [u32; SWAR_BATCH_GROUP_CAP],
+        max_ovs: &mut [u32],
     ) -> usize {
         let use_avx512f: bool = {
             #[cfg(target_feature = "avx512f")]
@@ -2983,13 +3058,11 @@ impl BitPlaneMatrix {
         if avx512_chunks == 0 && avx2_chunks == 0 {
             return 0;
         }
-        let mut shared_buf: [MaybeUninit<[u16; 64]>; 128] = [MaybeUninit::uninit(); 128];
-        let mut unique_buf: [MaybeUninit<[u16; 64]>; SWAR_BATCH_GROUP_CAP] =
-            [MaybeUninit::uninit(); SWAR_BATCH_GROUP_CAP];
-        let mut unique_lens: [u8; SWAR_BATCH_GROUP_CAP] = [0; SWAR_BATCH_GROUP_CAP];
-        let mut plan: [(u8, u8, u8, u8); SWAR_BATCH_GROUP_CAP] =
-            [(0, 0, 0, 0); SWAR_BATCH_GROUP_CAP];
-        let plan_len: usize = self.build_swar_shared_plan(
+        let mut shared_buf: Vec<[u16; 64]> = Vec::new();
+        let mut unique_buf: Vec<[u16; 64]> = Vec::new();
+        let mut unique_lens: Vec<u8> = Vec::new();
+        let mut plan: Vec<(usize, usize, usize, usize)> = Vec::new();
+        self.build_swar_shared_plan(
             queries,
             q_indices,
             &mut shared_buf,
@@ -3003,9 +3076,7 @@ impl BitPlaneMatrix {
             let mut tile_start: usize = 0;
             while tile_start < avx512_chunks {
                 let tile_end: usize = (tile_start + SWAR_AVX512_TILE_BLOCKS).min(avx512_chunks);
-                for &(start_u8, cnt_u8, s_slot_u8, s_len_u8) in &plan[..plan_len] {
-                    let slot_idx: usize = usize::from(start_u8);
-                    let cnt: usize = usize::from(cnt_u8);
+                for &(slot_idx, cnt, s_slot, s_len) in &plan {
                     if cnt == 1 {
                         let q_idx: usize = q_indices[slot_idx];
                         let q_bits: &[u16] = queries[q_idx].get_bits().as_slice();
@@ -3021,19 +3092,14 @@ impl BitPlaneMatrix {
                             );
                         }
                     } else {
-                        let shared: &[u16] = unsafe {
-                            from_raw_parts(
-                                shared_buf[usize::from(s_slot_u8)].as_ptr().cast::<u16>(),
-                                usize::from(s_len_u8),
-                            )
-                        };
+                        let shared: &[u16] = &shared_buf[s_slot][..s_len];
                         unsafe {
                             Self::eval_swar_fast_avx512_shared(
                                 self,
                                 (tile_start, tile_end),
                                 (
                                     shared,
-                                    unique_buf[slot_idx..].as_ptr().cast::<[u16; 64]>(),
+                                    unique_buf[slot_idx..].as_ptr(),
                                     &unique_lens[slot_idx..slot_idx + cnt],
                                 ),
                                 &q_indices[slot_idx..slot_idx + cnt],
@@ -3053,9 +3119,7 @@ impl BitPlaneMatrix {
             let mut tile_start: usize = done_chunks / 4;
             while tile_start < avx2_chunks {
                 let tile_end: usize = (tile_start + SWAR_AVX2_TILE_BLOCKS).min(avx2_chunks);
-                for &(start_u8, cnt_u8, s_slot_u8, s_len_u8) in &plan[..plan_len] {
-                    let slot_idx: usize = usize::from(start_u8);
-                    let cnt: usize = usize::from(cnt_u8);
+                for &(slot_idx, cnt, s_slot, s_len) in &plan {
                     if cnt == 1 {
                         let q_idx: usize = q_indices[slot_idx];
                         let q_bits: &[u16] = queries[q_idx].get_bits().as_slice();
@@ -3071,19 +3135,14 @@ impl BitPlaneMatrix {
                             );
                         }
                     } else {
-                        let shared: &[u16] = unsafe {
-                            from_raw_parts(
-                                shared_buf[usize::from(s_slot_u8)].as_ptr().cast::<u16>(),
-                                usize::from(s_len_u8),
-                            )
-                        };
+                        let shared: &[u16] = &shared_buf[s_slot][..s_len];
                         unsafe {
                             Self::eval_swar_fast_avx2_shared(
                                 self,
                                 (tile_start, tile_end),
                                 (
                                     shared,
-                                    unique_buf[slot_idx..].as_ptr().cast::<[u16; 64]>(),
+                                    unique_buf[slot_idx..].as_ptr(),
                                     &unique_lens[slot_idx..slot_idx + cnt],
                                 ),
                                 &q_indices[slot_idx..slot_idx + cnt],
@@ -3101,15 +3160,58 @@ impl BitPlaneMatrix {
         done_chunks
     }
 
-    /// Evaluates a cache-line-tiled group of eligible fast queries (`<= 63` bits) directly into `out`.
+    /// Clusters eligible queries by shared plane popularity and multi-anchor signatures for L1/L2 plane reuse.
     ///
-    /// Applies O(Q) locality sorting by `(first_bit, mid_bit)` on groups of `>= 8` queries to cluster
-    /// scattered correlated queries for shared-plane CSA factoring and boost L1/L2 plane reuse.
+    /// For batches of `>= 64` queries, performs an O(Q * k) inverted plane-frequency pass so each query's
+    /// primary clustering key is its hottest shared bit-plane across the batch, maximizing cache-line reuse.
     ///
     /// # Arguments
     ///
     /// - `&[&Sdr]` - Full batch of query sparse representations.
-    /// - `&mut [usize]` - Indices of eligible fast queries within `queries` and `out` (sorted in place for locality).
+    /// - `&mut [usize]` - Eligible query indices sorted in place.
+    fn cluster_swar_queries(&self, queries: &[&Sdr], q_indices: &mut [usize]) {
+        if q_indices.len() >= SWAR_INVERTED_CLUSTER_MIN_QUERIES {
+            let width: usize = usize::from(self.get_width());
+            let mut plane_freq: Vec<u32> = vec![0; width];
+            for &q_idx in q_indices.iter() {
+                for &bit in queries[q_idx].get_bits().as_slice() {
+                    plane_freq[usize::from(bit)] += 1;
+                }
+            }
+            let mut keyed: Vec<(u16, u16, usize)> = Vec::with_capacity(q_indices.len());
+            for &q_idx in q_indices.iter() {
+                let bits: &[u16] = queries[q_idx].get_bits().as_slice();
+                let mut best_bit: u16 = bits[0];
+                let mut best_freq: u32 = plane_freq[usize::from(best_bit)];
+                for &bit in &bits[1..] {
+                    let freq: u32 = plane_freq[usize::from(bit)];
+                    if freq > best_freq {
+                        best_freq = freq;
+                        best_bit = bit;
+                    }
+                }
+                keyed.push((best_bit, bits[bits.len() >> 1], q_idx));
+            }
+            keyed.sort_unstable_by_key(|&(h, m, _): &(u16, u16, usize)| (h, m));
+            for (dst, (_, _, q_idx)) in q_indices.iter_mut().zip(keyed) {
+                *dst = q_idx;
+            }
+            return;
+        }
+        if q_indices.len() >= SWAR_LOCALITY_SORT_MIN_QUERIES {
+            q_indices.sort_unstable_by_key(|&q_idx: &usize| {
+                let bits: &[u16] = queries[q_idx].get_bits().as_slice();
+                (bits[0], bits[bits.len() >> 1])
+            });
+        }
+    }
+
+    /// Evaluates a single-pass cache-line-tiled group of eligible fast queries (`<= 63` bits) directly into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Sdr]` - Full batch of query sparse representations.
+    /// - `&mut [usize]` - Indices of eligible fast queries within `queries` and `out` (clustered in place).
     /// - `u32` - Normalized inclusive minimum overlap threshold (`>= 1`).
     /// - `Option<usize>` - Optional top-k hit cap applied per query.
     /// - `&mut [Vec<BitOverlap>]` - Destination hit lists aligned with `queries`.
@@ -3121,12 +3223,7 @@ impl BitPlaneMatrix {
         top_k: Option<usize>,
         out: &mut [Vec<BitOverlap>],
     ) {
-        if q_indices.len() >= SWAR_LOCALITY_SORT_MIN_QUERIES {
-            q_indices.sort_unstable_by_key(|&q_idx: &usize| {
-                let bits: &[u16] = queries[q_idx].get_bits().as_slice();
-                (bits[0], bits[bits.len() >> 1])
-            });
-        }
+        self.cluster_swar_queries(queries, q_indices);
         let masks: [u64; 6] = [
             0_u64.wrapping_sub(u64::from(thr & 1)),
             0_u64.wrapping_sub(u64::from((thr >> 1) & 1)),
@@ -3138,7 +3235,7 @@ impl BitPlaneMatrix {
         let wpp: usize = self.get_words_per_plane();
         let full_chunks: usize = wpp / 2;
         let has_tail: bool = (wpp & 1) != 0;
-        let mut max_ovs: [u32; SWAR_BATCH_GROUP_CAP] = [0; SWAR_BATCH_GROUP_CAP];
+        let mut max_ovs: Vec<u32> = vec![0; q_indices.len()];
         let start_chunk: usize = {
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             {
@@ -3193,7 +3290,7 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Evaluates a batch of queries into a preallocated `out` slice using L1D cache-line tiling and 2x-unrolled SIMD kernels.
+    /// Evaluates a batch of queries into a preallocated `out` slice using single-pass cache-line tiling and SIMD CSA kernels.
     ///
     /// # Arguments
     ///
@@ -3213,24 +3310,18 @@ impl BitPlaneMatrix {
         }
         let width: u16 = self.get_width();
         let min_bits: usize = thr as usize;
-        let mut group: [usize; SWAR_BATCH_GROUP_CAP] = [0; SWAR_BATCH_GROUP_CAP];
-        let mut group_len: usize = 0;
+        let mut eligible: Vec<usize> = Vec::with_capacity(queries.len());
         for (q_idx, &query) in queries.iter().enumerate() {
-            let eligible: bool = query.get_width() == width
+            let is_fast: bool = query.get_width() == width
                 && (min_bits..=SWAR_FAST_MAX_BITS).contains(&query.len());
-            if eligible {
-                group[group_len] = q_idx;
-                group_len += 1;
-                if group_len == group.len() {
-                    self.eval_swar_batch_tiled_fast(queries, &mut group, thr, top_k, out);
-                    group_len = 0;
-                }
+            if is_fast {
+                eligible.push(q_idx);
             } else {
                 out[q_idx] = self.query_overlaps_swar(query, thr, top_k);
             }
         }
-        if group_len > 0 {
-            self.eval_swar_batch_tiled_fast(queries, &mut group[..group_len], thr, top_k, out);
+        if !eligible.is_empty() {
+            self.eval_swar_batch_tiled_fast(queries, &mut eligible, thr, top_k, out);
         }
     }
 

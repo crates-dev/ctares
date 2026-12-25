@@ -1,6 +1,6 @@
 use super::*;
 
-/// Compact L1-friendly per-key atomic state stored inside a `KeyedRateLimiter` shard.
+/// Compact per-key atomic state stored inside a `KeyedRateLimiter` shard.
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct KeyEntry {
@@ -56,15 +56,24 @@ pub(crate) struct LeaseState {
     pub(crate) exact_window_reset: bool,
 }
 
+/// 4-way fully-associative thread-private lease cache stored inline in its owning `ReaderSlot`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeaseCache {
+    /// Bitmask of ways with active bindings (`bit i` set iff `slots[i].entry_addr != 0`).
+    pub(crate) active_mask: u8,
+    /// Four fully-associative hot-key lease slots avoiding hash-index way collisions.
+    pub(crate) slots: [LeaseState; LEASE_CACHE_WAYS],
+}
+
 /// Cache-line-isolated per-thread reader slot eliminating cross-core RWLock bouncing and RMW ops.
 #[repr(align(128))]
 pub(crate) struct ReaderSlot {
-    /// Non-zero OS thread token owning exclusive store access to `active` and `lease` (`0` = unclaimed).
+    /// Non-zero OS thread token owning exclusive store access to `active` and `leases` (`0` = unclaimed).
     pub(crate) owner_tid: AtomicU64,
     /// Active reentrant reader nesting count updated with plain `SeqCst`/`Release` stores by `owner_tid`.
     pub(crate) active: AtomicU32,
-    /// Thread-private contention-triggered hot-key lease accessed exclusively by `owner_tid`.
-    pub(crate) lease: UnsafeCell<LeaseState>,
+    /// Thread-private 4-way hot-key lease cache accessed exclusively by `owner_tid`.
+    pub(crate) leases: UnsafeCell<LeaseCache>,
 }
 
 /// Cache-line-isolated shared fallback reader counter used only when >32 threads collide on a slot.

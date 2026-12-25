@@ -13,7 +13,16 @@ pub(crate) const SEED_MIX_SALT: u64 = 0x517C_C1B7_2722_0A95;
 /// Number of cache-line-isolated per-thread reader slots eliminating cross-core lock bouncing.
 pub(crate) const READER_SLOT_COUNT: usize = 64;
 
+/// Fibonacci golden-ratio multiplier distributing thread TLS pointers uniformly across `ReaderSlot`s.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) const READER_SLOT_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Right shift extracting the top 6 bits (`0..64`) from a 64-bit Fibonacci thread-slot hash.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) const READER_SLOT_HASH_SHIFT: u32 = 58;
+
 /// Bitmask mapping thread slot indices into `0..READER_SLOT_COUNT`.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 pub(crate) const READER_SLOT_MASK: usize = READER_SLOT_COUNT - 1;
 
 /// Uninitialized sentinel for zero-overhead `const` thread-local reader slot storage.
@@ -79,6 +88,9 @@ pub(crate) const SWAR_GROUP_WIDTH: usize = 8;
 
 /// Bitmask for aligning a slot index to an 8-byte SWAR control group boundary.
 pub(crate) const SWAR_GROUP_MASK: usize = SWAR_GROUP_WIDTH - 1;
+
+/// Number of fully-associative thread-private lease slots stored inside each `ReaderSlot`.
+pub(crate) const LEASE_CACHE_WAYS: usize = 4;
 
 /// Minimum configured policy limit required before contention-triggered per-thread leasing activates.
 pub(crate) const LEASE_MIN_CAPACITY: u64 = 1_024;

@@ -160,12 +160,14 @@ impl<N> MaglevHash<N> {
     {
         let m_u128: u128 = table_size as u128;
         let tbl_ptr: *const T = table.as_ptr();
+        let dst: *mut Option<&'a N> = out.as_mut_ptr();
+        let mut written: usize = 0;
         let mut slot_buf: [usize; MAGLEV_BATCH_CHUNK] = [0usize; MAGLEV_BATCH_CHUNK];
         for chunk in keys.chunks(MAGLEV_BATCH_CHUNK) {
             let n: usize = chunk.len();
             let mut idx: usize = 0;
             while idx < n {
-                let h: u64 = KetamaHasher::hash_bytes(chunk[idx].as_ref());
+                let h: u64 = KetamaHasher::hash_bytes(unsafe { chunk.get_unchecked(idx) }.as_ref());
                 slot_buf[idx] = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
                 idx += 1;
             }
@@ -180,9 +182,16 @@ impl<N> MaglevHash<N> {
                 }
                 let slot: usize = unsafe { *slot_buf.get_unchecked(i) };
                 let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
-                out.push(Some(unsafe { values.get_unchecked(node_idx) }));
+                unsafe {
+                    dst.add(written + i)
+                        .write(Some(values.get_unchecked(node_idx)));
+                }
                 i += 1;
             }
+            written += n;
+        }
+        unsafe {
+            out.set_len(written);
         }
     }
 

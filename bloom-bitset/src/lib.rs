@@ -10,13 +10,15 @@ mod hll;
 
 pub use {blocked::*, counting::*, hash::*, hll::*};
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) use hash::LANE_INDICES;
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "avx2")
-))]
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(debug_assertions))]
+pub(crate) use hash::has_x86_avx2;
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
 pub(crate) use hash::{ACTIVE_NIBBLE_8, ACTIVE_ONE_8};
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) use hash::{ACTIVE_NIBBLE_8, ACTIVE_ONE_8, LANE_INDICES};
 pub(crate) use hash::{BLOOM_SALT, hash_pair};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -40,12 +42,11 @@ use std::arch::x86_64::{
 };
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
-use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_max_epu8, _mm256_storeu_si256};
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use std::arch::x86_64::{
-    _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_cmpeq_epi32,
-    _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi32, _mm256_sllv_epi32, _mm256_srli_epi32,
-    _mm256_sub_epi32, _mm256_testc_si256, _mm256_testz_si256,
+    __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_cmpeq_epi32,
+    _mm256_loadu_si256, _mm256_max_epu8, _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi32,
+    _mm256_sllv_epi32, _mm256_srli_epi32, _mm256_storeu_si256, _mm256_sub_epi32,
+    _mm256_testc_si256, _mm256_testz_si256,
 };
 use std::{
     collections::hash_map::DefaultHasher,

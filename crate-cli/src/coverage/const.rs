@@ -238,6 +238,9 @@ pub(crate) const COV_PARALLEL_FILE_THRESHOLD: usize = 16;
 /// Target number of merged source files assigned per worker thread during coverage summarization.
 pub(crate) const COV_FILES_PER_WORKER: usize = 8;
 
+/// Chunk size in bytes (`64 KiB`) used by [`ChunkedJsonReader`] to stream `llvm-cov --json` exports with bounded memory.
+pub(crate) const COV_STREAM_BUF_BYTES: usize = 64 * 1024;
+
 /// Multiplicative mixing constant for fast non-cryptographic coverage span hashing.
 pub(crate) const SPAN_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 

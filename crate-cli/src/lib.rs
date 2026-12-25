@@ -38,7 +38,7 @@ pub(crate) use std::{
     fmt::{Arguments, Display, Error, Formatter},
     fs::{self, DirEntry, File, FileType},
     hash::{BuildHasherDefault, Hasher},
-    io::{self, ErrorKind, Read},
+    io::{self, BufRead, BufReader, ErrorKind, Read},
     mem::{MaybeUninit, swap},
     num::NonZeroUsize,
     path::{Component, Path, PathBuf},

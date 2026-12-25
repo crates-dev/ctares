@@ -233,7 +233,7 @@ impl KeyEntry {
     /// - `u64` - Current monotonic timestamp in nanoseconds.
     #[inline(always)]
     pub(crate) fn touch(&self, now_ns: u64) {
-        if now_ns.wrapping_sub(self.load_last_seen_ns()) >= TOUCH_COARSEN_NS {
+        if now_ns.saturating_sub(self.load_last_seen_ns()) >= TOUCH_COARSEN_NS {
             self.get_last_seen_ns().store(now_ns, Ordering::Relaxed);
         }
     }
@@ -960,6 +960,26 @@ impl LeaseState {
         *entry_addr != 0
     }
 
+    /// Returns whether this lease still holds unconsumed permits valid at `(target_epoch, now_ns)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when unconsumed permits remain within the lease's validity window.
+    #[inline(always)]
+    pub(crate) fn is_live_at(&self, now_ns: u64) -> bool {
+        let Self {
+            remaining_lease,
+            anchor_ns,
+            valid_until_ns,
+            ..
+        } = self;
+        (*remaining_lease > 0) & (now_ns >= *anchor_ns) & (now_ns < *valid_until_ns)
+    }
+
     /// Returns whether this lease is already bound to `(target_addr, target_epoch)` for fast hot-key refill.
     ///
     /// # Arguments
@@ -1047,6 +1067,106 @@ impl LeaseState {
     }
 }
 
+/// Accessors and way-indexed helpers for `LeaseCache`.
+impl LeaseCache {
+    /// Creates an empty 4-way lease cache with all ways inactive.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Inactive 4-way lease cache.
+    #[inline(always)]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            active_mask: 0,
+            slots: [LeaseState::empty(); LEASE_CACHE_WAYS],
+        }
+    }
+
+    /// Returns whether any of the 4 lease ways currently holds an active binding.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one way is active.
+    #[inline(always)]
+    pub(crate) fn has_any_binding(&self) -> bool {
+        let Self { active_mask, .. } = self;
+        *active_mask != 0
+    }
+
+    /// Finds the active way bound to `(target_addr, target_epoch)`, if any.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Raw address of the matched `KeyEntry`.
+    /// - `u64` - Current shard structural epoch.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Matching way index in `0..LEASE_CACHE_WAYS`, or `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn find_bound_way(&self, target_addr: usize, target_epoch: u64) -> Option<usize> {
+        let Self { slots, .. } = self;
+        let mut way: usize = 0;
+        while way < LEASE_CACHE_WAYS {
+            if unsafe { slots.get_unchecked(way) }.is_bound_to(target_addr, target_epoch) {
+                return Some(way);
+            }
+            way += 1;
+        }
+        None
+    }
+
+    /// Finds the first way without a live unconsumed lease at `now_ns` for installing a new hot-key lease.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Available way index in `0..LEASE_CACHE_WAYS`, or `None` if all 4 ways are live.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn find_free_way(&self, now_ns: u64) -> Option<usize> {
+        let Self { slots, .. } = self;
+        let mut way: usize = 0;
+        while way < LEASE_CACHE_WAYS {
+            if !unsafe { slots.get_unchecked(way) }.is_live_at(now_ns) {
+                return Some(way);
+            }
+            way += 1;
+        }
+        None
+    }
+
+    /// Returns a mutable reference to lease slot `way`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Way index in `0..LEASE_CACHE_WAYS`.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut LeaseState` - Mutable reference to the selected lease way.
+    #[inline(always)]
+    pub(crate) fn slot_mut(&mut self, way: usize) -> &mut LeaseState {
+        let Self { slots, .. } = self;
+        unsafe { slots.get_unchecked_mut(way) }
+    }
+
+    /// Synchronizes `active_mask` bit `way` branchlessly with `slots[way].has_binding()`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Way index in `0..LEASE_CACHE_WAYS`.
+    #[inline(always)]
+    pub(crate) fn sync_way_bit(&mut self, way: usize) {
+        let Self { active_mask, slots } = self;
+        let bit: u8 = 1u8 << way;
+        let active: u8 = u8::from(unsafe { slots.get_unchecked(way) }.has_binding());
+        *active_mask = (*active_mask & !bit) | (active << way);
+    }
+}
+
 /// Accessors for `ReaderSlot`.
 impl ReaderSlot {
     /// Creates an unclaimed zeroed cache-line-isolated reader slot.
@@ -1059,7 +1179,7 @@ impl ReaderSlot {
         Self {
             owner_tid: AtomicU64::new(0),
             active: AtomicU32::new(0),
-            lease: UnsafeCell::new(LeaseState::empty()),
+            leases: UnsafeCell::new(LeaseCache::empty()),
         }
     }
 
@@ -1083,14 +1203,14 @@ impl ReaderSlot {
         &self.active
     }
 
-    /// Returns a raw pointer to the thread-private `LeaseState`.
+    /// Returns a raw pointer to the thread-private 4-way `LeaseCache`.
     ///
     /// # Returns
     ///
-    /// - `*mut LeaseState` - Mutable pointer owned exclusively by `owner_tid`.
+    /// - `*mut LeaseCache` - Mutable pointer owned exclusively by `owner_tid`.
     #[inline(always)]
-    pub(crate) fn get_lease_ptr(&self) -> *mut LeaseState {
-        self.lease.get()
+    pub(crate) fn get_lease_cache_ptr(&self) -> *mut LeaseCache {
+        self.leases.get()
     }
 }
 
@@ -1996,7 +2116,8 @@ where
                 );
             }
             let tid: u64 = (raw & !7) | 1;
-            let slot_idx: usize = (((raw >> 14) ^ (raw >> 20)) as usize) & READER_SLOT_MASK;
+            let slot_idx: usize =
+                (raw.wrapping_mul(READER_SLOT_HASH_MUL) >> READER_SLOT_HASH_SHIFT) as usize;
             (tid, unsafe {
                 self.get_reader_slots().get_unchecked(slot_idx)
             })
@@ -2133,25 +2254,29 @@ where
             if let Some(entry) = guard.get_by_hash(hash, key) {
                 if cost == 1 {
                     if guard.get_owned_prev() != GUARD_SHARED_OVERFLOW {
-                        // SAFETY: `owned_prev != GUARD_SHARED_OVERFLOW` proves `reader_slot` is owned exclusively by this thread and no user callback runs while `lease` is borrowed.
-                        let lease: &mut LeaseState = unsafe { &mut *reader_slot.get_lease_ptr() };
-                        if lease.has_binding() {
+                        // SAFETY: `owned_prev != GUARD_SHARED_OVERFLOW` proves `reader_slot` is owned exclusively by this thread and no user callback runs while `lease_cache` is borrowed.
+                        let lease_cache: &mut LeaseCache =
+                            unsafe { &mut *reader_slot.get_lease_cache_ptr() };
+                        if lease_cache.has_any_binding() {
                             let entry_addr: usize = (entry as *const KeyEntry) as usize;
                             let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                            let limit: u64 = policy.limit();
-                            if let Some(decision) =
-                                lease.try_consume(entry_addr, shard_epoch, now_ns, limit)
-                            {
-                                return decision;
-                            }
-                            if lease.is_bound_to(entry_addr, shard_epoch) {
-                                return lease.refill_or_exact(
+                            if let Some(way) = lease_cache.find_bound_way(entry_addr, shard_epoch) {
+                                let lease: &mut LeaseState = lease_cache.slot_mut(way);
+                                let limit: u64 = policy.limit();
+                                if let Some(decision) =
+                                    lease.try_consume(entry_addr, shard_epoch, now_ns, limit)
+                                {
+                                    return decision;
+                                }
+                                let decision: RateLimitDecision = lease.refill_or_exact(
                                     policy,
                                     entry,
                                     entry_addr,
                                     shard_epoch,
                                     now_ns,
                                 );
+                                lease_cache.sync_way_bit(way);
+                                return decision;
                             }
                         }
                         if let Some(decision) =
@@ -2160,16 +2285,21 @@ where
                             entry.touch(now_ns);
                             return decision;
                         }
-                        if policy.limit() >= LEASE_MIN_CAPACITY {
+                        if policy.limit() >= LEASE_MIN_CAPACITY
+                            && let Some(way) = lease_cache.find_free_way(now_ns)
+                        {
                             let entry_addr: usize = (entry as *const KeyEntry) as usize;
                             let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                            return lease.refill_or_exact(
+                            let lease: &mut LeaseState = lease_cache.slot_mut(way);
+                            let decision: RateLimitDecision = lease.refill_or_exact(
                                 policy,
                                 entry,
                                 entry_addr,
                                 shard_epoch,
                                 now_ns,
                             );
+                            lease_cache.sync_way_bit(way);
+                            return decision;
                         }
                     } else if let Some(decision) =
                         policy.try_check_one_uncontended(entry.get_state(), now_ns)

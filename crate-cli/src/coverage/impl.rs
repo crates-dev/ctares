@@ -55,7 +55,7 @@ impl<'a> JsonCursor<'a> {
     /// - `CoverageError` - Wrapped parse error.
     #[cold]
     #[inline(never)]
-    fn syntax_err() -> CoverageError {
+    pub(crate) fn syntax_err() -> CoverageError {
         CoverageError::ReportParseFailed(COV_JSON_ERR_SYNTAX.to_owned())
     }
 
@@ -69,7 +69,7 @@ impl<'a> JsonCursor<'a> {
     ///
     /// - `bool` - `true` for space, tab, CR, or LF.
     #[inline(always)]
-    fn is_ws(byte: u8) -> bool {
+    pub(crate) fn is_ws(byte: u8) -> bool {
         byte == JSON_WS_SPACE || byte == JSON_WS_TAB || byte == JSON_WS_CR || byte == JSON_WS_LF
     }
 
@@ -717,6 +717,269 @@ impl From<io::Error> for CoverageError {
     }
 }
 
+/// Chunked `BufReader`-backed streaming JSON reader methods for [`ChunkedJsonReader`].
+impl<R> ChunkedJsonReader<R>
+where
+    R: Read,
+{
+    /// Wraps `reader` in a `64 KiB` buffered streaming JSON reader.
+    ///
+    /// # Arguments
+    ///
+    /// - `R` - Underlying byte stream.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized chunked JSON reader.
+    #[inline]
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::with_capacity(COV_STREAM_BUF_BYTES, reader),
+        }
+    }
+
+    /// Peeks the next unread byte from the underlying chunk buffer without consuming it.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<u8>, CoverageError>` - Next byte or `None` at EOF.
+    #[inline(always)]
+    pub(crate) fn peek_byte(&mut self) -> Result<Option<u8>, CoverageError> {
+        let Self { reader } = self;
+        let buf: &[u8] = reader.fill_buf()?;
+        Ok(buf.first().copied())
+    }
+
+    /// Skips JSON ASCII whitespace across chunk boundaries.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` on success or I/O error.
+    #[inline]
+    pub(crate) fn skip_ws(&mut self) -> Result<(), CoverageError> {
+        let Self { reader } = self;
+        loop {
+            let buf: &[u8] = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let mut n: usize = 0;
+            while n < buf.len() && JsonCursor::is_ws(buf[n]) {
+                n += 1;
+            }
+            let done: bool = n < buf.len();
+            reader.consume(n);
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Consumes `expected` if it is the next unread byte.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Byte to match.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, CoverageError>` - `true` when matched and consumed.
+    #[inline(always)]
+    pub(crate) fn consume_if(&mut self, expected: u8) -> Result<bool, CoverageError> {
+        if self.peek_byte()? == Some(expected) {
+            let Self { reader } = self;
+            reader.consume(1);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Skips whitespace and requires the next byte to equal `expected`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Required delimiter byte.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` when matched, or `ReportParseFailed`.
+    #[inline(always)]
+    pub(crate) fn expect_byte(&mut self, expected: u8) -> Result<(), CoverageError> {
+        self.skip_ws()?;
+        if self.consume_if(expected)? {
+            Ok(())
+        } else {
+            Err(JsonCursor::syntax_err())
+        }
+    }
+
+    /// Streams one quoted JSON string literal (including quotes) into `out` across chunk boundaries.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Reusable destination buffer overwritten with the raw JSON string bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` on balanced string literal, or `ReportParseFailed`.
+    pub(crate) fn read_string_into(&mut self, out: &mut Vec<u8>) -> Result<(), CoverageError> {
+        self.expect_byte(JSON_QUOTE)?;
+        out.clear();
+        out.push(JSON_QUOTE);
+        let Self { reader } = self;
+        let mut escaped: bool = false;
+        loop {
+            let buf: &[u8] = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Err(JsonCursor::syntax_err());
+            }
+            let mut i: usize = 0;
+            let mut finished: bool = false;
+            while i < buf.len() {
+                let b: u8 = buf[i];
+                i += 1;
+                if escaped {
+                    escaped = false;
+                } else if b == JSON_BACKSLASH {
+                    escaped = true;
+                } else if b == JSON_QUOTE {
+                    finished = true;
+                    break;
+                }
+            }
+            out.extend_from_slice(&buf[..i]);
+            reader.consume(i);
+            if finished {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Streams and decodes one JSON string literal into an owned `String` reusing `buf`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Reusable raw string scratch buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, CoverageError>` - Decoded UTF-8 string or syntax error.
+    pub(crate) fn parse_string(&mut self, buf: &mut Vec<u8>) -> Result<String, CoverageError> {
+        self.read_string_into(buf)?;
+        let mut cur: JsonCursor<'_> = JsonCursor::new(buf);
+        let decoded: Cow<'_, str> = cur.parse_string()?;
+        Ok(decoded.into_owned())
+    }
+
+    /// Streams one balanced `{...}` or `[...]` JSON payload into `out` across chunk boundaries.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Opening delimiter (`b'{'` or `b'['`).
+    /// - `u8` - Matching closing delimiter (`b'}'` or `b']'`).
+    /// - `&mut Vec<u8>` - Reusable destination buffer overwritten with the raw JSON object/array bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` once balanced delimiters close, or `ReportParseFailed`.
+    pub(crate) fn read_balanced_into(
+        &mut self,
+        open: u8,
+        close: u8,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CoverageError> {
+        self.expect_byte(open)?;
+        out.clear();
+        out.push(open);
+        let Self { reader } = self;
+        let mut depth: usize = 1;
+        let mut in_string: bool = false;
+        let mut escaped: bool = false;
+        loop {
+            let buf: &[u8] = reader.fill_buf()?;
+            if buf.is_empty() {
+                return Err(JsonCursor::syntax_err());
+            }
+            let mut i: usize = 0;
+            while i < buf.len() {
+                let b: u8 = buf[i];
+                i += 1;
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == JSON_BACKSLASH {
+                        escaped = true;
+                    } else if b == JSON_QUOTE {
+                        in_string = false;
+                    }
+                } else if b == JSON_QUOTE {
+                    in_string = true;
+                } else if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.extend_from_slice(&buf[..i]);
+                        reader.consume(i);
+                        return Ok(());
+                    }
+                }
+            }
+            out.extend_from_slice(&buf[..i]);
+            reader.consume(i);
+        }
+    }
+
+    /// Skips one arbitrary JSON value across chunk boundaries while validating syntax.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Reusable scratch buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), CoverageError>` - `Ok(())` on valid JSON value, or `ReportParseFailed`.
+    pub(crate) fn skip_value(&mut self, scratch: &mut Vec<u8>) -> Result<(), CoverageError> {
+        self.skip_ws()?;
+        match self.peek_byte()? {
+            Some(JSON_LBRACE) => self.read_balanced_into(JSON_LBRACE, JSON_RBRACE, scratch),
+            Some(JSON_LBRACKET) => self.read_balanced_into(JSON_LBRACKET, JSON_RBRACKET, scratch),
+            Some(JSON_QUOTE) => self.read_string_into(scratch),
+            Some(_) => {
+                scratch.clear();
+                let Self { reader } = self;
+                loop {
+                    let buf: &[u8] = reader.fill_buf()?;
+                    if buf.is_empty() {
+                        break;
+                    }
+                    let mut n: usize = 0;
+                    while n < buf.len() {
+                        let b: u8 = buf[n];
+                        if JsonCursor::is_ws(b) || b == JSON_COMMA || b == JSON_RBRACE {
+                            break;
+                        }
+                        n += 1;
+                    }
+                    scratch.extend_from_slice(&buf[..n]);
+                    let done: bool = n < buf.len();
+                    reader.consume(n);
+                    if done {
+                        break;
+                    }
+                }
+                let mut cur: JsonCursor<'_> = JsonCursor::new(scratch);
+                cur.skip_value()?;
+                if cur.pos != scratch.len() {
+                    return Err(JsonCursor::syntax_err());
+                }
+                Ok(())
+            }
+            None => Err(JsonCursor::syntax_err()),
+        }
+    }
+}
+
 /// Static methods for [`CoverageRunner`].
 impl CoverageRunner {
     /// Evaluates whether a measured `(covered, total)` metric satisfies `threshold_pct`.
@@ -844,7 +1107,7 @@ impl CoverageRunner {
         })
     }
 
-    /// Evaluates a `cargo llvm-cov --json` payload from any byte reader without full-file UTF-8 re-validation.
+    /// Evaluates a `cargo llvm-cov --json` payload from any byte reader using bounded-memory `64 KiB` chunked streaming.
     ///
     /// # Arguments
     ///
@@ -858,16 +1121,22 @@ impl CoverageRunner {
     /// - `Result<CoverageReport, CoverageError>` - Passing report or `ThresholdNotMet` / parse / I/O error.
     pub fn evaluate_llvm_cov_reader<R>(
         repo_root: &Path,
-        mut reader: R,
+        reader: R,
         changed_lines: &HashMap<PathBuf, HashSet<usize>>,
         options: &CoverageOptions,
     ) -> Result<CoverageReport, CoverageError>
     where
         R: Read,
     {
-        let mut raw_bytes: Vec<u8> = Vec::new();
-        let _: usize = reader.read_to_end(&mut raw_bytes)?;
-        Self::evaluate_llvm_cov_bytes(repo_root, &raw_bytes, changed_lines, options)
+        let accum: WorkerAccumResult =
+            stream_llvm_export_reader(reader, repo_root, options.get_excludes())?;
+        Self::finalize_coverage_report(
+            accum.merged_files,
+            accum.inst_covered,
+            accum.inst_total,
+            changed_lines,
+            options,
+        )
     }
 
     /// Evaluates a `cargo llvm-cov --json` payload from a `&str` slice against all optionally configured metric thresholds.
@@ -958,6 +1227,35 @@ impl CoverageRunner {
                 }
                 merge_worker_accum_results(ok_batches)
             };
+        Self::finalize_coverage_report(
+            merged_files,
+            inst_covered,
+            inst_total,
+            changed_lines,
+            options,
+        )
+    }
+
+    /// Summarizes merged per-file coverage accumulators, writes optional JSON output, logs diagnostics, and enforces gates.
+    ///
+    /// # Arguments
+    ///
+    /// - `Vec<MergedFileAccum>` - Deduplicated per-file coverage accumulators.
+    /// - `usize` - Covered instantiation count.
+    /// - `usize` - Total instantiation count.
+    /// - `&HashMap<PathBuf, HashSet<usize>>` - Changed 1-based lines per canonical file path.
+    /// - `&CoverageOptions` - Thresholds and reporting options.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<CoverageReport, CoverageError>` - Passing report or `ThresholdNotMet` / I/O error.
+    fn finalize_coverage_report(
+        merged_files: Vec<MergedFileAccum>,
+        inst_covered: usize,
+        inst_total: usize,
+        changed_lines: &HashMap<PathBuf, HashSet<usize>>,
+        options: &CoverageOptions,
+    ) -> Result<CoverageReport, CoverageError> {
         let total_merged: usize = merged_files.len();
         let worker_count: usize = coverage_worker_count(total_merged);
         let summary: FileSummaryBatch = if worker_count <= 1 {
@@ -1272,10 +1570,12 @@ impl CoverageRunner {
             .parent()
             .unwrap_or(Path::new("."))
             .to_path_buf();
-        let raw_bytes: Vec<u8> = if let Some(input_path) = options.try_get_input_json() {
-            fs::read(input_path)?
+        let (json_path, remove_raw_after): (PathBuf, bool) = if let Some(input_path) =
+            options.try_get_input_json()
+        {
+            (input_path.clone(), false)
         } else {
-            let (raw_json_path, remove_raw_after): (PathBuf, bool) =
+            let (raw_json_path, remove_after): (PathBuf, bool) =
                 match options.try_get_raw_json_out() {
                     Some(custom) => (custom.clone(), false),
                     None => {
@@ -1319,7 +1619,7 @@ impl CoverageRunner {
             }
             let cov_out: Output = cov_cmd.output().await?;
             if !cov_out.status.success() {
-                if remove_raw_after {
+                if remove_after {
                     let _: Result<(), io::Error> = fs::remove_file(&raw_json_path);
                 }
                 let stderr: String = String::from_utf8_lossy(&cov_out.stderr).into_owned();
@@ -1336,11 +1636,7 @@ impl CoverageRunner {
                 }
                 return Err(CoverageError::CargoCoverageFailed(combined));
             }
-            let loaded: Vec<u8> = fs::read(&raw_json_path)?;
-            if remove_raw_after {
-                let _: Result<(), io::Error> = fs::remove_file(&raw_json_path);
-            }
-            loaded
+            (raw_json_path, remove_after)
         };
         let mut diff_cmd: Command = Command::new(options.get_git_bin());
         diff_cmd
@@ -1351,25 +1647,39 @@ impl CoverageRunner {
             .arg(options.get_base_ref())
             .arg(CLI_PASSTHROUGH_SEP)
             .arg(GIT_RS_PATHSPEC);
-        let changed_lines: HashMap<PathBuf, HashSet<usize>> = match diff_cmd.output().await {
-            Ok(diff_out) if diff_out.status.success() => {
-                let diff_text: String = String::from_utf8_lossy(&diff_out.stdout).into_owned();
-                CoverageRunner::parse_unified_diff_lines(&repo_root, &diff_text)
-            }
-            Ok(diff_out) => {
-                if has_incremental_gate(options) {
-                    let stderr: String = String::from_utf8_lossy(&diff_out.stderr).into_owned();
-                    return Err(CoverageError::GitDiffFailed(stderr));
+        let changed_res: Result<HashMap<PathBuf, HashSet<usize>>, CoverageError> =
+            match diff_cmd.output().await {
+                Ok(diff_out) if diff_out.status.success() => {
+                    let diff_text: String = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+                    Ok(CoverageRunner::parse_unified_diff_lines(
+                        &repo_root, &diff_text,
+                    ))
                 }
-                HashMap::new()
-            }
-            Err(err) => {
-                if has_incremental_gate(options) {
-                    return Err(CoverageError::Io(err));
+                Ok(diff_out) => {
+                    if has_incremental_gate(options) {
+                        let stderr: String = String::from_utf8_lossy(&diff_out.stderr).into_owned();
+                        Err(CoverageError::GitDiffFailed(stderr))
+                    } else {
+                        Ok(HashMap::new())
+                    }
                 }
-                HashMap::new()
-            }
-        };
-        CoverageRunner::evaluate_llvm_cov_bytes(&repo_root, &raw_bytes, &changed_lines, options)
+                Err(err) => {
+                    if has_incremental_gate(options) {
+                        Err(CoverageError::Io(err))
+                    } else {
+                        Ok(HashMap::new())
+                    }
+                }
+            };
+        let report_res: Result<CoverageReport, CoverageError> = changed_res.and_then(
+            |changed_lines: HashMap<PathBuf, HashSet<usize>>| -> Result<CoverageReport, CoverageError> {
+                let file: File = File::open(&json_path)?;
+                CoverageRunner::evaluate_llvm_cov_reader(&repo_root, file, &changed_lines, options)
+            },
+        );
+        if remove_raw_after {
+            let _: Result<(), io::Error> = fs::remove_file(&json_path);
+        }
+        report_res
     }
 }

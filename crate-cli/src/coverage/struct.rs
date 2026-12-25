@@ -168,6 +168,30 @@ pub(crate) struct JsonCursor<'a> {
     pub(crate) pos: usize,
 }
 
+/// Chunked `BufReader`-backed streaming JSON reader extracting `files[]` and `functions[]` objects with bounded memory.
+pub(crate) struct ChunkedJsonReader<R>
+where
+    R: Read,
+{
+    /// Underlying `64 KiB` buffered byte stream.
+    pub(crate) reader: BufReader<R>,
+}
+
+/// Reusable per-worker or streaming accumulator shared across `files[]` and `functions[]` span parsers.
+#[derive(Default)]
+pub(crate) struct StreamAccum {
+    /// Cache mapping raw LLVM filenames to tracked accumulator slot indices (`None` for excluded/external paths).
+    pub(crate) raw_path_cache: HashMap<String, Option<usize>>,
+    /// Map from normalized workspace-relative POSIX path to slot index in `merged_files`.
+    pub(crate) rel_to_slot: HashMap<String, usize>,
+    /// Dense per-file coverage accumulators.
+    pub(crate) merged_files: Vec<MergedFileAccum>,
+    /// Covered function instantiation count.
+    pub(crate) inst_covered: usize,
+    /// Total function instantiation count.
+    pub(crate) inst_total: usize,
+}
+
 /// Compact stack-allocated segment row used for 1-element lookahead line-coverage streaming.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LlvmSegmentRow {

@@ -14,6 +14,7 @@ fn main() {
     bench_text_sparse_router();
     bench_grounded_memory();
     bench_alias_router();
+    bench_ultra_large_uncorrelated_swar();
 }
 
 /// Benchmarks `TextSparseRouter` batch indexing, single/batch top-k query, compaction, and snapshot roundtrip.
@@ -168,5 +169,47 @@ fn bench_alias_router() {
         router.len(),
         total_hits,
         match_elapsed
+    );
+}
+
+/// Benchmarks `BitPlaneMatrix::query_overlaps_batch_swar` on a 64K-doc, 2048-plane corpus with 512 uncorrelated queries.
+fn bench_ultra_large_uncorrelated_swar() {
+    let mut rng: SeededRng = SeededRng::new(0xC0FF_EE42);
+    let mut index: InvertedBitIndex = InvertedBitIndex::with_width(BENCH_SWAR_LARGE_WIDTH);
+    let mut id: u32 = 0;
+    while id < BENCH_SWAR_LARGE_DOCS {
+        let Ok(sdr) =
+            Sdr::random_block_code(BENCH_SWAR_LARGE_WIDTH, BENCH_SWAR_LARGE_ACTIVE, &mut rng)
+        else {
+            return;
+        };
+        index.insert(id, &sdr);
+        id += 1;
+    }
+    let Ok(matrix) = BitPlaneMatrix::from_index(&index) else {
+        return;
+    };
+    let mut queries: Vec<Sdr> = Vec::with_capacity(BENCH_SWAR_LARGE_QUERIES);
+    for _ in 0..BENCH_SWAR_LARGE_QUERIES {
+        let Ok(sdr) =
+            Sdr::random_block_code(BENCH_SWAR_LARGE_WIDTH, BENCH_SWAR_LARGE_ACTIVE, &mut rng)
+        else {
+            return;
+        };
+        queries.push(sdr);
+    }
+    let q_refs: Vec<&Sdr> = queries.iter().collect();
+    let start: Instant = Instant::now();
+    let mut total_hits: usize = 0;
+    for _ in 0..3usize {
+        let rows: Vec<Vec<BitOverlap>> =
+            matrix.query_overlaps_batch_swar(black_box(&q_refs), 5, Some(10));
+        total_hits += black_box(rows.len());
+    }
+    let elapsed: Duration = start.elapsed();
+    let qps: f64 = (3 * BENCH_SWAR_LARGE_QUERIES) as f64 / elapsed.as_secs_f64();
+    println!(
+        "[swar_64k_2048x512] total_rows={} elapsed={:?} throughput={:.1}q/s",
+        total_hits, elapsed, qps
     );
 }

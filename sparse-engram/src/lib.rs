@@ -42,10 +42,7 @@ use std::arch::x86_64::{
     _mm512_storeu_si512, _mm512_ternarylogic_epi64, _mm512_test_epi64_mask, _mm512_xor_si512,
 };
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-use std::mem::MaybeUninit;
-#[cfg(target_arch = "x86_64")]
-#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
-use std::mem::MaybeUninit;
+use std::ptr::copy_nonoverlapping;
 use std::{
     borrow::Cow,
     cell::{RefCell, RefMut},

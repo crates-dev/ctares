@@ -145,3 +145,16 @@ pub(crate) fn hash_pair(bytes: &[u8]) -> (u64, u64) {
     let hi: u64 = (r >> 64) as u64;
     (lo ^ hi, hi ^ lo.rotate_left(32))
 }
+
+/// Returns whether the host x86_64 CPU supports AVX2 at runtime in non-debug builds.
+///
+/// # Returns
+///
+/// - `bool` - `true` when AVX2 instructions are supported at runtime.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(crate) fn has_x86_avx2() -> bool {
+    is_x86_feature_detected!("avx2")
+}

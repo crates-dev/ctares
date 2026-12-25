@@ -690,3 +690,55 @@ fn test_keyed_batch_prefetch_all_policies_and_chunk_boundaries() {
         h.join().unwrap();
     }
 }
+
+#[test]
+fn test_keyed_multi_way_lease_cache_and_quota_conservation() {
+    let fw_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(2_000, 10_000_000_000).unwrap();
+    let lim: Arc<KeyedRateLimiter<String>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(fw_cfg), 256).unwrap());
+    let hot_keys: [String; 8] = [
+        String::from("hot-tenant-alpha"),
+        String::from("hot-tenant-beta"),
+        String::from("hot-tenant-gamma"),
+        String::from("hot-tenant-delta"),
+        String::from("hot-tenant-epsilon"),
+        String::from("hot-tenant-zeta"),
+        String::from("hot-tenant-eta"),
+        String::from("hot-tenant-theta"),
+    ];
+    for key in &hot_keys {
+        assert!(lim.check_at_ns(key.as_str(), 100).is_allowed());
+    }
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let keys_arc: Arc<[String; 8]> = Arc::new(hot_keys);
+    let mut handles: Vec<JoinHandle<usize>> = Vec::with_capacity(8);
+    for t in 0..8usize {
+        let l_ref: Arc<KeyedRateLimiter<String>> = Arc::clone(&lim);
+        let k_ref: Arc<[String; 8]> = Arc::clone(&keys_arc);
+        let b_ref: Arc<Barrier> = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            b_ref.wait();
+            let mut allowed: usize = 0;
+            let mut step: usize = 0;
+            while step < 2_400 {
+                let key: &str = k_ref[(step + t) & 7].as_str();
+                if l_ref.check_at_ns(key, 200 + (step as u64)).is_allowed() {
+                    allowed += 1;
+                }
+                step += 1;
+            }
+            allowed
+        }));
+    }
+    let mut total_allowed: usize = 0;
+    for h in handles {
+        total_allowed += h.join().unwrap();
+    }
+    assert!(total_allowed <= 8 * 1_999);
+    assert!(total_allowed >= 8 * 1_500);
+    for key in keys_arc.iter() {
+        assert!(!lim.check_at_ns(key.as_str(), 10_000).is_allowed());
+    }
+    assert!(lim.remove("hot-tenant-alpha"));
+    assert!(lim.check_at_ns("hot-tenant-alpha", 10_000).is_allowed());
+}

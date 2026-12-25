@@ -311,7 +311,7 @@ impl HyperLogLog {
             #[cfg(not(target_feature = "avx2"))]
             {
                 #[cfg(not(debug_assertions))]
-                if is_x86_feature_detected!("avx2") {
+                if has_x86_avx2() {
                     unsafe {
                         Self::merge_regs_avx2(registers, other_regs);
                     }

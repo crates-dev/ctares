@@ -1315,4 +1315,98 @@ fn test_coverage_parallel_file_aggregation_and_incremental() {
             .unwrap_err(),
         CoverageError::ReportParseFailed(_)
     ));
+    struct TinyChunkReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk: usize,
+    }
+    impl io::Read for TinyChunkReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let take: usize = self.chunk.min(buf.len()).min(self.data.len() - self.pos);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+    let stream_src: PathBuf = root.join("src/stream.rs");
+    let rich_stream_json: String = format!(
+        "  {{ \"meta\": {{\"nested\": {{\"inner\": [1, true, false, null, \"a\\\"b\\\\c\"]}}}}, \"extra_arr\": [1, 2], \"extra_str\": \"hello\\\"world\", \"extra_num\": 42 , \"extra_bool\": true, \"data\": [ {{\"summary\": {{\"ok\": true}}, \"files\": [ {{\"filename\": \"{}\", \"segments\": [[1,1,1,true,true,false],[2,1,0,false,false,false]], \"branches\": [[1,1,1,5,1,0,0,0,0]]}}, {{\"filename\": \"{}\", \"segments\": [[1,1,2,true,true,false],[2,1,0,false,false,false]], \"branches\": []}} ], \"functions\": [ {{\"count\": 1, \"filenames\": [\"{}\"], \"regions\": [[1,1,1,10,1,0,0,0]]}}, {{\"count\": 0, \"filenames\": [\"{}\"], \"regions\": [[1,1,1,10,0,0,0,0]]}} ]}}, {{\"files\": [], \"functions\": []}} ] }}  ",
+        stream_src.to_string_lossy(),
+        stream_src.to_string_lossy(),
+        stream_src.to_string_lossy(),
+        stream_src.to_string_lossy()
+    );
+    let bytes_rep: CoverageReport = CoverageRunner::evaluate_llvm_cov_bytes(
+        &root,
+        rich_stream_json.as_bytes(),
+        &HashMap::new(),
+        &opts,
+    )
+    .unwrap();
+    let stream_rep: CoverageReport = CoverageRunner::evaluate_llvm_cov_reader(
+        &root,
+        TinyChunkReader {
+            data: rich_stream_json.as_bytes(),
+            pos: 0,
+            chunk: 5,
+        },
+        &HashMap::new(),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(stream_rep, bytes_rep);
+    let stream_bad_cases: [&str; 13] = [
+        "",
+        "{} extra",
+        r#"{"a":"unterminated"#,
+        r#"{"a":{"nested":1"#,
+        r#"{"a":123"#,
+        r#"{"a":tru}"#,
+        r#"{"a":123abc}"#,
+        r#"{"a":"#,
+        r#"{"data":1}"#,
+        r#"{"data":[1]}"#,
+        r#"{"data":[{"files":[1]}]}"#,
+        r#"{"data":[{"functions":[1]}]}"#,
+        r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,tru]]}]}]}"#,
+    ];
+    for bad in stream_bad_cases {
+        let err: CoverageError = CoverageRunner::evaluate_llvm_cov_reader(
+            &root,
+            TinyChunkReader {
+                data: bad.as_bytes(),
+                pos: 0,
+                chunk: 3,
+            },
+            &HashMap::new(),
+            &opts,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoverageError::ReportParseFailed(_)));
+    }
+    let long_ws_payload: String = format!(
+        "{}{{\"data\":[]}}{}",
+        " ".repeat(70_000),
+        " ".repeat(70_000)
+    );
+    let ws_rep: CoverageReport = CoverageRunner::evaluate_llvm_cov_reader(
+        &root,
+        long_ws_payload.as_bytes(),
+        &HashMap::new(),
+        &opts,
+    )
+    .unwrap();
+    assert!(ws_rep.get_files().is_empty());
+    let long_val_payload: String = format!("{{\"pad\":{},\"data\":[]}}", "1".repeat(70_000));
+    let val_rep: CoverageReport = CoverageRunner::evaluate_llvm_cov_reader(
+        &root,
+        long_val_payload.as_bytes(),
+        &HashMap::new(),
+        &opts,
+    )
+    .unwrap();
+    assert!(val_rep.get_files().is_empty());
 }

@@ -1067,4 +1067,28 @@ fn bit_plane_matrix_scattered_correlated_and_uncorrelated_large_batch_parity() {
     for (idx, q) in mid_qs.iter().enumerate() {
         assert_eq!(mid_res[idx], mid_mat.query_overlaps_swar(q, 2, Some(4)));
     }
+    let mut pack_idx: InvertedBitIndex = InvertedBitIndex::with_width(128);
+    for id in 0..8_200_u32 {
+        let sdr: Sdr = Sdr::random_block_code(128, 16, &mut rng).unwrap();
+        pack_idx.insert(id, &sdr);
+    }
+    let pack_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&pack_idx).unwrap();
+    let pack_qs: Vec<Sdr> = (0..64usize)
+        .map(|_: usize| Sdr::random_block_code(128, 16, &mut rng).unwrap())
+        .collect();
+    let pack_refs: Vec<&Sdr> = pack_qs.iter().collect();
+    let pack_res: Vec<Vec<BitOverlap>> = pack_mat.query_overlaps_batch_swar(&pack_refs, 3, Some(6));
+    assert_eq!(pack_res.len(), pack_qs.len());
+    for (idx, q) in pack_qs.iter().enumerate() {
+        assert_eq!(pack_res[idx], pack_mat.query_overlaps_swar(q, 3, Some(6)));
+    }
+    let mut mt_var: DispatchPolicy = DispatchPolicy::with_mode(ComputeMode::Cpu);
+    let _: &mut DispatchPolicy = mt_var.set_batch_cpu_mt_work(1);
+    for max_t in [2usize, 0, 3, 2, 4, 0] {
+        let _: &mut DispatchPolicy = mt_var.set_max_cpu_threads(max_t);
+        let (rows, be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+            pack_idx.query_top_k_batch_with_backend(&pack_refs, 3, 6, &mt_var, None);
+        assert_eq!(be, ComputeBackend::CpuMulti);
+        assert_eq!(rows, pack_res);
+    }
 }

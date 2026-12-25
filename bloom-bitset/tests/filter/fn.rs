@@ -429,4 +429,25 @@ fn blocked_bloom_contains_batch_into_and_hll_insert_batch_parity() {
     let mut hll_all: HyperLogLog = HyperLogLog::new(6);
     hll_all.insert_batch(&key_refs);
     assert_eq!(hll_a.as_registers(), hll_all.as_registers());
+    let mut cbf: CountingBloomFilter = CountingBloomFilter::with_rate(2_000, 0.01);
+    cbf.insert_batch(&key_refs);
+    cbf.contains_batch_into(&key_refs[..0], &mut out);
+    assert!(out.is_empty());
+    cbf.contains_batch_into(&key_refs[..4], &mut out);
+    assert_eq!(out, vec![true; 4]);
+    cbf.contains_batch_into(&key_refs, &mut out);
+    assert_eq!(out, vec![true; key_refs.len()]);
+    for blocks in [1usize, 2, 3, 4, 5, 7, 8, 9] {
+        let mut a: BlockedBloomFilter = BlockedBloomFilter::with_blocks(blocks, 6);
+        let mut b: BlockedBloomFilter = BlockedBloomFilter::with_blocks(blocks, 6);
+        let _: usize = a.insert_batch(&key_refs[..64]);
+        let _: usize = b.insert_batch(&key_refs[32..96]);
+        let ones_a: usize = a.count_ones();
+        let ones_b: usize = b.count_ones();
+        let mut u: BlockedBloomFilter = a.clone();
+        assert!(u.union_with(&b));
+        let mut inter: BlockedBloomFilter = a.clone();
+        assert!(inter.intersect_with(&b));
+        assert_eq!(u.count_ones() + inter.count_ones(), ones_a + ones_b);
+    }
 }

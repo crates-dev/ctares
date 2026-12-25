@@ -130,11 +130,11 @@ pub(crate) const TBM_STRIDE_BITS: u8 = 4;
 /// Bitmask extracting one 4-bit Tree-Bitmap nibble (`0..=15`).
 pub(crate) const TBM_NIBBLE_MASK: u128 = 0xF;
 
-/// Direct root lookup prefix length for IPv4 `IpCidrMap` (`2^12 = 4096` entries = 32 KB L1-resident).
-pub(crate) const TBM_V4_DIR_BITS: u8 = 12;
+/// Direct root lookup prefix length for IPv4 `IpCidrMap` (`2^16 = 65536` entries = 512 KB flat DIR-16 root).
+pub(crate) const TBM_V4_DIR_BITS: u8 = 16;
 
-/// Direct root lookup prefix length for IPv6 `IpCidrMap` (`2^12 = 4096` entries = 32 KB L1-resident).
-pub(crate) const TBM_V6_DIR_BITS: u8 = 12;
+/// Direct root lookup prefix length for IPv6 `IpCidrMap` (`2^16 = 65536` entries = 512 KB flat DIR-16 root).
+pub(crate) const TBM_V6_DIR_BITS: u8 = 16;
 
 /// Maximum IPv4 prefix bit width (`32`).
 pub(crate) const TBM_V4_MAX_BITS: u8 = 32;
@@ -142,11 +142,17 @@ pub(crate) const TBM_V4_MAX_BITS: u8 = 32;
 /// Maximum IPv6 prefix bit width (`128`).
 pub(crate) const TBM_V6_MAX_BITS: u8 = 128;
 
-/// Right shift extracting the 12-bit IPv4 direct root index from a host-order `u32`.
-pub(crate) const TBM_V4_DIR_SHIFT: u32 = 20;
+/// Right shift extracting the 16-bit IPv4 direct root index from a host-order `u32`.
+pub(crate) const TBM_V4_DIR_SHIFT: u32 = 16;
 
-/// Right shift extracting the 12-bit IPv6 direct root index from the upper 64 bits of an IPv6 address.
-pub(crate) const TBM_V6_HI_DIR_SHIFT: u32 = 52;
+/// Initial nibble shift for IPv4 Tree-Bitmap traversal immediately below the flat DIR-16 root (`32 - 16 - 4`).
+pub(crate) const TBM_V4_START_SHIFT: u32 = 12;
+
+/// Right shift extracting the 16-bit IPv6 direct root index from the upper 64 bits of an IPv6 address.
+pub(crate) const TBM_V6_HI_DIR_SHIFT: u32 = 48;
+
+/// Initial nibble shift for IPv6 Tree-Bitmap traversal immediately below the flat DIR-16 root (`128 - 16 - 4`).
+pub(crate) const TBM_V6_START_SHIFT: u32 = 108;
 
 /// Bit shift packing the child node index (`+1`) into the upper 32 bits of a direct root entry.
 pub(crate) const TBM_DIR_NODE_SHIFT: u32 = 32;
@@ -157,8 +163,8 @@ pub(crate) const TBM_BITMAP_TOP_BIT: u32 = 15;
 /// Stage-1 software prefetch lookahead distance for batched CIDR lookups (`power of two`).
 pub(crate) const BATCH_PREFETCH_AHEAD: usize = 8;
 
-/// Stage-2 Tree-Bitmap node prefetch lookahead distance for batched LPM lookups (`power of two`).
-pub(crate) const TBM_STAGE2_PREFETCH_AHEAD: usize = 4;
+/// Number of independent Tree-Bitmap walks interleaved simultaneously in batch LPM lookups.
+pub(crate) const TBM_INTERLEAVE_WIDTH: usize = 4;
 
 /// Precomputed internal-prefix ancestor bitmasks for each 4-bit nibble `0..=15` in a Tree-Bitmap node.
 pub(crate) const TBM_PREFIX_MASKS: [u16; 16] = {
