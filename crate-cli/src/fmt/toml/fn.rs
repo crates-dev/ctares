@@ -115,7 +115,7 @@ pub(crate) fn write_toml_fast_primitive(
             }
             false
         }
-        b't' => {
+        TOML_BYTE_LOWER_T => {
             if line[start..].starts_with(TOML_BYTES_TRUE) {
                 let end: usize = start + TOML_BYTES_TRUE.len();
                 if end < len && is_toml_bare_key_byte(line[end]) {
@@ -127,7 +127,7 @@ pub(crate) fn write_toml_fast_primitive(
             }
             false
         }
-        b'f' => {
+        TOML_BYTE_LOWER_F => {
             if line[start..].starts_with(TOML_BYTES_FALSE) {
                 let end: usize = start + TOML_BYTES_FALSE.len();
                 if end < len && is_toml_bare_key_byte(line[end]) {
@@ -170,8 +170,8 @@ pub(crate) fn write_toml_fast_primitive(
             if i < len
                 && (line[i] == TOML_BYTE_DOT
                     || line[i] == TOML_BYTE_DASH
-                    || line[i] == b':'
-                    || line[i] == b'+')
+                    || line[i] == TOML_BYTE_COLON
+                    || line[i] == TOML_BYTE_PLUS)
             {
                 return false;
             }

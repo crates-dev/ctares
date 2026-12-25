@@ -833,3 +833,106 @@ fn swar_bit_plane_kernel_and_auto_batch_parity() {
         tail_neon_idx.query_top_k_min(&simd_docs[100], 5, 5)
     );
 }
+
+#[test]
+fn bit_plane_matrix_multi_query_batch4_parity_and_throughput() {
+    let mut rng: SeededRng = SeededRng::new(4242);
+    let mut index: InvertedBitIndex = InvertedBitIndex::with_width(1024);
+    let mut docs: Vec<Sdr> = Vec::with_capacity(2048);
+    for id in 0..2048_u32 {
+        let sdr: Sdr = Sdr::random_block_code(1024, 32, &mut rng).unwrap();
+        index.insert(id, &sdr);
+        docs.push(sdr);
+    }
+    let matrix: BitPlaneMatrix = BitPlaneMatrix::from_index(&index).unwrap();
+    let mut queries: Vec<Sdr> = Vec::with_capacity(512);
+    for idx in 0..512_usize {
+        if idx < 256 {
+            let base: &[u16] = docs[idx / 16].get_bits();
+            let mut bits: Vec<u16> = base[..20].to_vec();
+            for extra in 0..16_u16 {
+                bits.push(((idx as u16 * 37 + extra * 53) % 1024).min(1023));
+            }
+            bits.sort_unstable();
+            bits.dedup();
+            queries.push(Sdr::from_bits(1024, bits).unwrap());
+        } else {
+            queries.push(Sdr::random_block_code(1024, 32, &mut rng).unwrap());
+        }
+    }
+    let q_refs: Vec<&Sdr> = queries.iter().collect();
+    let batch_res: Vec<Vec<BitOverlap>> = matrix.query_overlaps_batch_swar(&q_refs, 6, Some(10));
+    for (idx, q) in queries.iter().enumerate() {
+        let expected: Vec<BitOverlap> = matrix.query_overlaps_swar(q, 6, Some(10));
+        assert_eq!(batch_res[idx], expected);
+    }
+    let empty_mat: BitPlaneMatrix = BitPlaneMatrix::default();
+    assert_eq!(
+        empty_mat.query_overlaps_batch_swar(&q_refs[..4], 4, Some(5)),
+        vec![Vec::new(); 4]
+    );
+    assert_eq!(
+        matrix.query_overlaps_batch_swar(&q_refs[..4], 4, Some(0)),
+        vec![Vec::new(); 4]
+    );
+    let wide_q: Sdr = Sdr::from_bits(1024, (0..70_u16).collect()).unwrap();
+    let short_q: Sdr = Sdr::from_bits(1024, vec![1, 2]).unwrap();
+    let wrong_w_q: Sdr = Sdr::from_bits(512, vec![1, 2, 3, 4, 5, 6]).unwrap();
+    let mixed: Vec<&Sdr> = vec![
+        &queries[0],
+        &wide_q,
+        &short_q,
+        &wrong_w_q,
+        &queries[1],
+        &queries[2],
+        &queries[3],
+    ];
+    let mixed_res: Vec<Vec<BitOverlap>> = matrix.query_overlaps_batch_swar(&mixed, 4, Some(5));
+    for (idx, &q) in mixed.iter().enumerate() {
+        assert_eq!(mixed_res[idx], matrix.query_overlaps_swar(q, 4, Some(5)));
+    }
+    for cap in [60_u32, 100_u32, 190_u32, 220_u32] {
+        let mut small_idx: InvertedBitIndex = InvertedBitIndex::with_width(1024);
+        for id in 0..cap {
+            small_idx.insert(id, &docs[id as usize]);
+        }
+        let small_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&small_idx).unwrap();
+        let small_batch: Vec<Vec<BitOverlap>> =
+            small_mat.query_overlaps_batch_swar(&q_refs[..8], 5, Some(8));
+        for (i, &q) in q_refs[..8].iter().enumerate() {
+            assert_eq!(small_batch[i], small_mat.query_overlaps_swar(q, 5, Some(8)));
+        }
+        let empty_batch: Vec<Vec<BitOverlap>> =
+            small_mat.query_overlaps_batch_swar(&q_refs[..4], 32, Some(8));
+        for row in empty_batch {
+            assert!(row.is_empty());
+        }
+    }
+    let mut mt_policy: DispatchPolicy = DispatchPolicy::with_mode(ComputeMode::Cpu);
+    let _: &mut DispatchPolicy = mt_policy.set_batch_cpu_mt_work(1);
+    let (mt_res, mt_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_top_k_batch_with_backend(&q_refs, 6, 10, &mt_policy, None);
+    assert_eq!(mt_res, batch_res);
+    let iters: usize = 8;
+    let start_1t: Instant = Instant::now();
+    let mut h1: usize = 0;
+    for _ in 0..iters {
+        let rows: Vec<Vec<BitOverlap>> =
+            matrix.query_overlaps_batch_swar(black_box(&q_refs), 6, Some(10));
+        h1 += black_box(rows.len());
+    }
+    let qps_1t: f64 = (iters * q_refs.len()) as f64 / start_1t.elapsed().as_secs_f64();
+    let start_mt: Instant = Instant::now();
+    let mut hm: usize = 0;
+    for _ in 0..iters {
+        let (rows, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+            index.query_top_k_batch_with_backend(black_box(&q_refs), 6, 10, &mt_policy, None);
+        hm += black_box(rows.len());
+    }
+    let qps_mt: f64 = (iters * q_refs.len()) as f64 / start_mt.elapsed().as_secs_f64();
+    black_box((h1, hm, mt_be));
+    println!(
+        "[bench sparse-engram] swar_2048x512_1t={:.0}q/s swar_2048x512_mt={:.0}q/s",
+        qps_1t, qps_mt
+    );
+}

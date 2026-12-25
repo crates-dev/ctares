@@ -404,3 +404,77 @@ fn test_glob_case_insensitive_bytes_and_multiword_set_matches() {
     assert_eq!(big_brace.first_match("early_exact"), Some(0));
     assert_eq!(big_brace.matches("early_exact"), vec![0, 71]);
 }
+
+#[test]
+fn test_glob_simd_anchor_jumps_and_throughput() {
+    let deep_pat: GlobPattern =
+        GlobPattern::compile("src/**/components/*button*primary*.tsx").unwrap();
+    let long_match: &str =
+        "src/packages/design-system/v2/modules/ui/components/icon_button_outline_primary_lg.tsx";
+    let long_miss_slash: &str =
+        "src/packages/design-system/v2/modules/ui/components/icon_button/outline_primary_lg.tsx";
+    let long_miss_end: &str =
+        "src/packages/design-system/v2/modules/ui/components/icon_badge_outline_secondary_lg.tsx";
+    assert!(deep_pat.is_match(long_match));
+    assert!(!deep_pat.is_match(long_miss_slash));
+    assert!(!deep_pat.is_match(long_miss_end));
+    let mid_pat: GlobPattern = GlobPattern::compile("**/modules/ui/**/*.tsx").unwrap();
+    assert!(mid_pat.is_match(long_match));
+    assert!(!mid_pat.is_match("src/packages/design-system/v2/other/path/file.tsx"));
+    let multi_star: GlobPattern = GlobPattern::compile("*alpha*beta*gamma*").unwrap();
+    assert!(
+        multi_star
+            .is_match("0123456789abcdef_alpha_0123456789abcdef_beta_0123456789abcdef_gamma_end")
+    );
+    assert!(
+        !multi_star
+            .is_match("0123456789abcdef_alpha_0123456789abcdef_beta_0123456789abcdef_delta_end")
+    );
+    assert!(!multi_star.is_match("0123456789abcdef_alpha_0123456789/beta_gamma_end"));
+    let dstar_lit: GlobPattern = GlobPattern::compile("a**zzz*end").unwrap();
+    assert!(dstar_lit.is_match("a/01234567890123456789/zzz_mid_end"));
+    assert!(!dstar_lit.is_match("a/01234567890123456789/xxx_mid_end"));
+    assert!(!dstar_lit.is_match("a/01234567890123456789/zzz/mid_end"));
+    let utf8_anchor: GlobPattern = GlobPattern::compile("a**b*c").unwrap();
+    assert!(utf8_anchor.is_match("a/αβγδεζηθικλμνξοπ/b_στφ_c"));
+    let non_ascii_after_wild: GlobPattern = GlobPattern::compile("a**é*ê?").unwrap();
+    assert!(!non_ascii_after_wild.is_match("a/0123456789abcdef/xyz"));
+    let non_ascii_star_bt: GlobPattern = GlobPattern::compile("a*é*z").unwrap();
+    assert!(!non_ascii_star_bt.is_match("a_0123456789abcdef_z"));
+    let star_bt_retry: GlobPattern = GlobPattern::compile("a*button*z").unwrap();
+    assert!(star_bt_retry.is_match("a_badge_0123456789abcdef_button_end_z"));
+    assert!(!star_bt_retry.is_match("a_badge_0123456789abcdef_box_end_z"));
+    assert!(!star_bt_retry.is_match("a_badge_0123456789abcdef/button_z"));
+    let dstar_star_bt: GlobPattern = GlobPattern::compile("a**/x*button*z").unwrap();
+    assert!(dstar_star_bt.is_match("a/x_bad/0123456789abcdef/x_box_button_z"));
+    assert!(!dstar_star_bt.is_match("a/x_bad/0123456789abcdef/x_box_nope_z"));
+    let contains_simd: GlobPattern = GlobPattern::compile("**abXYcd**").unwrap();
+    assert!(contains_simd.is_match("0123456789_abZZcd_0123456789_abXYcd_tail"));
+    assert!(!contains_simd.is_match("0123456789_abZZcd_0123456789_abWWcd_tail"));
+    assert!(!contains_simd.is_match("short"));
+    let dstar_any: GlobPattern = GlobPattern::compile("a**?z").unwrap();
+    assert!(dstar_any.is_match("a/xx/yy_1z"));
+    assert!(!dstar_any.is_match("a/xx/yy_1w"));
+    let star_any: GlobPattern = GlobPattern::compile("a*?z").unwrap();
+    assert!(star_any.is_match("a_xx_1z"));
+    assert!(!star_any.is_match("a_xx_1w"));
+    let iterations: usize = 300_000;
+    let start: Instant = Instant::now();
+    let mut hits: usize = 0;
+    let mut i: usize = 0;
+    while i < iterations {
+        if deep_pat.is_match(black_box(long_match)) {
+            hits += 1;
+        }
+        if deep_pat.is_match(black_box(long_miss_end)) {
+            hits += 1;
+        }
+        if mid_pat.is_match(black_box(long_match)) {
+            hits += 1;
+        }
+        i += 1;
+    }
+    let ns_per_op: f64 = start.elapsed().as_nanos() as f64 / (iterations * 3) as f64;
+    assert_eq!(hits, iterations * 2);
+    println!("[bench wildcard-glob] simd_path_glob={ns_per_op:.2}ns/op");
+}

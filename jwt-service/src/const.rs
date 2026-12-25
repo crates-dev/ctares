@@ -131,6 +131,10 @@ pub(crate) const JSON_UNICODE_ESCAPE_PREFIX: &[u8] = b"\\u00";
 #[cfg(target_arch = "aarch64")]
 pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
 
+/// Bitmask isolating the low bit of each 4-bit nibble produced by `vshrn_n_u16(..., 4)`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_NIBBLE_LO: u64 = 0x1111_1111_1111_1111;
+
 /// NEON byte-shuffle indices expanding 12 input bytes into four 32-bit Base64URL bit-extraction words.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const B64URL_SIG_SHUF: [u8; 16] = [1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10];

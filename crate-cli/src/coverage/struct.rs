@@ -160,23 +160,23 @@ pub struct CoverageReport {
     pub(crate) files: Vec<FileCoverageStat>,
 }
 
-/// Top-level `cargo llvm-cov --json` document.
+/// Top-level `cargo llvm-cov --json` document borrowing raw filename slices directly from input JSON.
 #[derive(Deserialize)]
-pub(crate) struct LlvmExportRoot {
+pub(crate) struct LlvmExportRoot<'a> {
     /// Exported coverage data sets.
-    #[serde(default)]
-    pub(crate) data: Vec<LlvmExportData>,
+    #[serde(borrow, default)]
+    pub(crate) data: Vec<LlvmExportData<'a>>,
 }
 
 /// Single coverage data entry in `cargo llvm-cov --json` output.
 #[derive(Deserialize)]
-pub(crate) struct LlvmExportData {
+pub(crate) struct LlvmExportData<'a> {
     /// Per-file coverage entries.
-    #[serde(default)]
-    pub(crate) files: Vec<LlvmFileEntry>,
+    #[serde(borrow, default)]
+    pub(crate) files: Vec<LlvmFileEntry<'a>>,
     /// Per-function instantiation coverage entries.
-    #[serde(default)]
-    pub(crate) functions: Vec<LlvmFunctionEntry>,
+    #[serde(borrow, default)]
+    pub(crate) functions: Vec<LlvmFunctionEntry<'a>>,
 }
 
 /// Boolean or integer flag parsed directly from LLVM JSON coverage tuples.
@@ -256,10 +256,10 @@ pub(crate) struct LlvmRegionRowVisitor;
 
 /// Per-file coverage record in `cargo llvm-cov --json`.
 #[derive(Deserialize)]
-pub(crate) struct LlvmFileEntry {
+pub(crate) struct LlvmFileEntry<'a> {
     /// Source file path recorded in debug/coverage mapping.
-    #[serde(default)]
-    pub(crate) filename: String,
+    #[serde(borrow, default)]
+    pub(crate) filename: Cow<'a, str>,
     /// Compact coverage segments `[line, col, count, has_count, is_entry, is_gap]`.
     #[serde(default)]
     pub(crate) segments: Vec<LlvmSegmentRow>,
@@ -270,13 +270,13 @@ pub(crate) struct LlvmFileEntry {
 
 /// Per-function instantiation record in `cargo llvm-cov --json`.
 #[derive(Deserialize)]
-pub(crate) struct LlvmFunctionEntry {
+pub(crate) struct LlvmFunctionEntry<'a> {
     /// Execution count of the function entry block.
     #[serde(default)]
     pub(crate) count: usize,
     /// Filenames referenced by region `file_id` indices (`filenames[0]` is primary file).
-    #[serde(default)]
-    pub(crate) filenames: Vec<String>,
+    #[serde(borrow, default)]
+    pub(crate) filenames: Vec<Cow<'a, str>>,
     /// Compact function regions `[l_start, c_start, l_end, c_end, count, file_id, expanded_file_id, kind]`.
     #[serde(default)]
     pub(crate) regions: Vec<LlvmRegionRow>,

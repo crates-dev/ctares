@@ -15,11 +15,13 @@ use std::{
     env,
     error::Error,
     fs::{self, File},
+    hint::black_box,
     io::{self, BufRead, BufReader, Cursor, Read},
     path::{Path, PathBuf},
     process, ptr,
     sync::atomic::{AtomicU64, Ordering},
     thread::{self, Scope, ScopedJoinHandle},
+    time::Instant,
 };
 
 use sparse_engram::*;

@@ -55,6 +55,18 @@ pub(crate) const TOML_BYTE_ZERO: u8 = b'0';
 /// ASCII digit nine byte (`9`).
 pub(crate) const TOML_BYTE_NINE: u8 = b'9';
 
+/// Lowercase ASCII `t` byte starting the `true` boolean literal.
+pub(crate) const TOML_BYTE_LOWER_T: u8 = b't';
+
+/// Lowercase ASCII `f` byte starting the `false` boolean literal.
+pub(crate) const TOML_BYTE_LOWER_F: u8 = b'f';
+
+/// ASCII colon byte (`:`) distinguishing TOML date/time literals from integers.
+pub(crate) const TOML_BYTE_COLON: u8 = b':';
+
+/// ASCII plus byte (`+`) distinguishing TOML signed/offset literals from plain integers.
+pub(crate) const TOML_BYTE_PLUS: u8 = b'+';
+
 /// First non-printable high ASCII byte (`0x7F`).
 pub(crate) const TOML_BYTE_DEL: u8 = 0x7F;
 

@@ -269,3 +269,87 @@ fn test_consistent_hash_ring_batch_and_lookup_apis() {
     let uniq20: HashSet<usize> = r20.iter().copied().copied().collect();
     assert_eq!(uniq20.len(), 20);
 }
+
+#[test]
+fn test_consistent_hash_ring_eytzinger_oracle_and_benchmark() {
+    let nodes: Vec<(String, usize, usize)> = (0..2048usize)
+        .map(|i: usize| (format!("srv-{i:04}"), i, 1))
+        .collect();
+    let ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(128, nodes);
+    assert_eq!(ring.virtual_len(), 262_144);
+    let mut probe: u64 = 0;
+    while probe < 2048 {
+        let h: u64 = KetamaHasher::hash_bytes(&probe.to_le_bytes());
+        assert!(ring.get_by_hash(h).is_some());
+        probe += 1;
+    }
+    assert_eq!(ring.get_replicas(b"eytzinger-replica", 3).len(), 3);
+    assert!(ring.get_by_hash(u64::MAX).is_some());
+    assert!(ring.get_by_hash(0).is_some());
+    let mut wrap_hit: bool = false;
+    let mut wrap_key: u64 = 0;
+    while wrap_key < 512 {
+        let h: u64 = (wrap_key << 52) | ((1u64 << 52) - 1);
+        assert!(ring.get_by_hash(h).is_some());
+        let reps: Vec<&usize> = ring.get_replicas(&wrap_key.to_le_bytes(), 2);
+        assert_eq!(reps.len(), 2);
+        wrap_hit = true;
+        wrap_key += 1;
+    }
+    let mut rep_key: u64 = 0;
+    while rep_key < 1024 {
+        let reps: Vec<&usize> = ring.get_replicas(&rep_key.to_be_bytes(), 2);
+        assert_eq!(reps.len(), 2);
+        rep_key += 1;
+    }
+    assert!(wrap_hit);
+    let mut end_bucket: ConsistentHashRing<usize> = ConsistentHashRing::new(40_000);
+    end_bucket.add_node("end-a", 1);
+    end_bucket.add_node("end-b", 2);
+    assert_eq!(end_bucket.get_replicas(&[0xFFu8; 8], 2).len(), 2);
+    assert!(end_bucket.get_by_hash(u64::MAX).is_some());
+    let mut best_k: u64 = 0;
+    let mut best_h: u64 = 0;
+    let mut scan_k: u64 = 0;
+    while scan_k < 3_000_000 {
+        let h: u64 = KetamaHasher::hash_bytes(&scan_k.to_le_bytes());
+        if h > best_h {
+            best_h = h;
+            best_k = scan_k;
+        }
+        scan_k += 1;
+    }
+    assert_eq!(ring.get_replicas(&best_k.to_le_bytes(), 2).len(), 2);
+    assert_eq!(end_bucket.get_replicas(&best_k.to_le_bytes(), 2).len(), 2);
+    let small_nodes: Vec<(String, usize, usize)> = (0..32usize)
+        .map(|i: usize| (format!("sm-{i:02}"), i, 1))
+        .collect();
+    let small_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(128, small_nodes);
+    let iterations: usize = 500_000;
+    let start_small: Instant = Instant::now();
+    let mut acc_small: usize = 0;
+    let mut i: u64 = 0;
+    while (i as usize) < iterations {
+        let h: u64 = black_box(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        if let Some(&v) = small_ring.get_by_hash(h) {
+            acc_small = acc_small.wrapping_add(v);
+        }
+        i += 1;
+    }
+    let small_ns: f64 = start_small.elapsed().as_nanos() as f64 / iterations as f64;
+    let start_large: Instant = Instant::now();
+    let mut acc_large: usize = 0;
+    let mut j: u64 = 0;
+    while (j as usize) < iterations {
+        let h: u64 = black_box(j.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        if let Some(&v) = ring.get_by_hash(h) {
+            acc_large = acc_large.wrapping_add(v);
+        }
+        j += 1;
+    }
+    let large_ns: f64 = start_large.elapsed().as_nanos() as f64 / iterations as f64;
+    black_box((acc_small, acc_large));
+    println!(
+        "[bench ketama-hash-ring] ring_4k_vnodes={small_ns:.2}ns/op ring_262k_vnodes={large_ns:.2}ns/op"
+    );
+}

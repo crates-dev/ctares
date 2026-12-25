@@ -1,8 +1,7 @@
 use super::*;
 
-/// Cache-line-isolated per-key atomic state stored inside a `KeyedRateLimiter` shard.
-#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
-#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
+/// Compact L1-friendly per-key atomic state stored inside a `KeyedRateLimiter` shard.
+#[repr(C)]
 #[derive(Debug)]
 pub(crate) struct KeyEntry {
     /// Algorithm-specific lock-free atomic state word.
@@ -21,12 +20,11 @@ pub(crate) struct ShardKey<K> {
 }
 
 /// Zero-dependency SoA open-addressing shard map isolating read-only keys from mutable atomic entries.
-#[derive(Debug)]
 pub(crate) struct ShardMap<K> {
     /// 1-byte per-slot control metadata (`0` empty, `1` tombstone, `0x80|h2` occupied).
     pub(crate) ctrl: Vec<u8>,
-    /// Parallel read-only `(hash, key)` slot storage staying Shared across cores during hot reads.
-    pub(crate) keys: Vec<Option<ShardKey<K>>>,
+    /// Parallel read-only `(hash, key)` slot storage initialized iff `ctrl[idx] >= SLOT_OCCUPIED_BIT`.
+    pub(crate) keys: Vec<MaybeUninit<ShardKey<K>>>,
     /// Parallel mutable per-key atomic state storage separated from read-only keys.
     pub(crate) entries: Vec<KeyEntry>,
     /// Number of live keys stored in the table.

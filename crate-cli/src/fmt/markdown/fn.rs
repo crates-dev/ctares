@@ -481,7 +481,7 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             let mut d: usize = 0;
             let mut num: usize = 0;
             while d < raw_bytes.len() && d < 3 && raw_bytes[d].is_ascii_digit() {
-                num = num * 10 + (raw_bytes[d] - b'0') as usize;
+                num = num * 10 + (raw_bytes[d] - MD_BYTE_ZERO) as usize;
                 d += 1;
             }
             if d + 2 <= raw_bytes.len()
@@ -973,7 +973,7 @@ pub(crate) fn is_thematic_break_line(stripped: &str) -> bool {
     let mut marker: u8 = 0;
     let mut count: usize = 0;
     for &b in stripped.as_bytes() {
-        if b == b' ' || b == b'\t' {
+        if b == MD_BYTE_SPACE || b == MD_BYTE_TAB {
             continue;
         }
         if b != MD_BYTE_STAR && b != MD_BYTE_UNDER {
@@ -1007,7 +1007,7 @@ pub(crate) fn rewrite_triple_emphasis_line(line: &str) -> Cow<'_, str> {
     let mut out: Option<String> = None;
     let mut i: usize = 0;
     while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
+        if bytes[i] == MD_BYTE_BACKSLASH && i + 1 < len {
             let next_len: usize = if bytes[i + 1] < 0x80 {
                 1
             } else {
@@ -1113,12 +1113,12 @@ pub(crate) fn rewrite_triple_emphasis_line(line: &str) -> Cow<'_, str> {
 pub(crate) fn scan_inline_link_tail(bytes: &[u8], start: usize) -> Option<usize> {
     let len: usize = bytes.len();
     let mut i: usize = start;
-    while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+    while i < len && (bytes[i] == MD_BYTE_SPACE || bytes[i] == MD_BYTE_TAB) {
         i += 1;
     }
     let after_dest: usize = scan_link_destination(bytes, i)?;
     let mut j: usize = after_dest;
-    while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+    while j < len && (bytes[j] == MD_BYTE_SPACE || bytes[j] == MD_BYTE_TAB) {
         j += 1;
     }
     if j < len && bytes[j] == MD_BYTE_RPAREN {
@@ -1135,7 +1135,7 @@ pub(crate) fn scan_inline_link_tail(bytes: &[u8], start: usize) -> Option<usize>
         };
         j += 1;
         while j < len {
-            if bytes[j] == b'\\' && j + 1 < len {
+            if bytes[j] == MD_BYTE_BACKSLASH && j + 1 < len {
                 j += 2;
                 continue;
             }
@@ -1145,7 +1145,7 @@ pub(crate) fn scan_inline_link_tail(bytes: &[u8], start: usize) -> Option<usize>
             }
             j += 1;
         }
-        while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+        while j < len && (bytes[j] == MD_BYTE_SPACE || bytes[j] == MD_BYTE_TAB) {
             j += 1;
         }
         if j < len && bytes[j] == MD_BYTE_RPAREN {
@@ -1203,7 +1203,7 @@ pub(crate) fn find_closing_triple_emphasis(line: &str, start: usize, delim: u8) 
     let len: usize = bytes.len();
     let mut i: usize = start;
     while i + 2 < len {
-        if bytes[i] == b'\\' {
+        if bytes[i] == MD_BYTE_BACKSLASH {
             i += 2;
             continue;
         }
@@ -1445,10 +1445,10 @@ pub(crate) fn strip_blockquote_and_measure_indent(line: &str) -> (usize, usize, 
         let mut scan: usize = idx;
         let mut ws_cols: usize = 0;
         while scan < len {
-            if bytes[scan] == b' ' {
+            if bytes[scan] == MD_BYTE_SPACE {
                 ws_cols += 1;
                 scan += 1;
-            } else if bytes[scan] == b'\t' {
+            } else if bytes[scan] == MD_BYTE_TAB {
                 ws_cols += 4 - (ws_cols % 4);
                 scan += 1;
             } else {
@@ -1459,7 +1459,7 @@ pub(crate) fn strip_blockquote_and_measure_indent(line: &str) -> (usize, usize, 
             bq_depth += 1;
             scan += 1;
             bq_end = scan;
-            if scan < len && bytes[scan] == b' ' {
+            if scan < len && bytes[scan] == MD_BYTE_SPACE {
                 scan += 1;
             }
             idx = scan;
@@ -1501,16 +1501,16 @@ pub(crate) fn parse_list_marker(stripped: &str) -> Option<(usize, &str)> {
     if marker_len == len {
         return Some((marker_len + 1, ""));
     }
-    if bytes[marker_len] != b' ' && bytes[marker_len] != b'\t' {
+    if bytes[marker_len] != MD_BYTE_SPACE && bytes[marker_len] != MD_BYTE_TAB {
         return None;
     }
     let mut scan: usize = marker_len;
     let mut ws_cols: usize = 0;
     while scan < len {
-        if bytes[scan] == b' ' {
+        if bytes[scan] == MD_BYTE_SPACE {
             ws_cols += 1;
             scan += 1;
-        } else if bytes[scan] == b'\t' {
+        } else if bytes[scan] == MD_BYTE_TAB {
             ws_cols += 4 - ((marker_len + ws_cols) % 4);
             scan += 1;
         } else {
@@ -1541,7 +1541,9 @@ pub(crate) fn is_atx_heading_or_dash_break(stripped: &str) -> bool {
             .take_while(|&&b: &&u8| b == MD_BYTE_HASH)
             .count();
         if (1..=6).contains(&hashes) {
-            return hashes == bytes.len() || bytes[hashes] == b' ' || bytes[hashes] == b'\t';
+            return hashes == bytes.len()
+                || bytes[hashes] == MD_BYTE_SPACE
+                || bytes[hashes] == MD_BYTE_TAB;
         }
         return false;
     }
@@ -1550,7 +1552,7 @@ pub(crate) fn is_atx_heading_or_dash_break(stripped: &str) -> bool {
     }
     let mut dashes: usize = 0;
     for &b in bytes {
-        if b == b' ' || b == b'\t' {
+        if b == MD_BYTE_SPACE || b == MD_BYTE_TAB {
             continue;
         }
         if b != MD_BYTE_DASH {
@@ -1625,7 +1627,7 @@ pub(crate) fn normalize_link_def_title<'a>(line: &'a str, trimmed: &str) -> Cow<
     let len: usize = bytes.len();
     let mut i: usize = 1;
     while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
+        if bytes[i] == MD_BYTE_BACKSLASH && i + 1 < len {
             i += 2;
             continue;
         }
@@ -1638,14 +1640,14 @@ pub(crate) fn normalize_link_def_title<'a>(line: &'a str, trimmed: &str) -> Cow<
         return Cow::Borrowed(line);
     }
     i += 2;
-    while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+    while i < len && (bytes[i] == MD_BYTE_SPACE || bytes[i] == MD_BYTE_TAB) {
         i += 1;
     }
     let Some(after_dest) = scan_link_destination(bytes, i) else {
         return Cow::Borrowed(line);
     };
     let mut ws: usize = after_dest;
-    while ws < len && (bytes[ws] == b' ' || bytes[ws] == b'\t') {
+    while ws < len && (bytes[ws] == MD_BYTE_SPACE || bytes[ws] == MD_BYTE_TAB) {
         ws += 1;
     }
     if ws == after_dest || ws >= len || bytes[ws] != MD_BYTE_DQUOTE {
@@ -1691,7 +1693,7 @@ pub(crate) fn normalize_inline_prettier_line(line: &str) -> Cow<'_, str> {
     let mut out: Option<String> = None;
     let mut i: usize = 0;
     while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
+        if bytes[i] == MD_BYTE_BACKSLASH && i + 1 < len {
             let next_len: usize = if bytes[i + 1] < 0x80 {
                 1
             } else {
@@ -1796,12 +1798,12 @@ pub(crate) fn try_rewrite_inline_link_title(
     let bytes: &[u8] = line.as_bytes();
     let len: usize = bytes.len();
     let mut i: usize = bracket_idx + 2;
-    while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+    while i < len && (bytes[i] == MD_BYTE_SPACE || bytes[i] == MD_BYTE_TAB) {
         i += 1;
     }
     let after_dest: usize = scan_link_destination(bytes, i)?;
     let mut ws: usize = after_dest;
-    while ws < len && (bytes[ws] == b' ' || bytes[ws] == b'\t') {
+    while ws < len && (bytes[ws] == MD_BYTE_SPACE || bytes[ws] == MD_BYTE_TAB) {
         ws += 1;
     }
     if ws == after_dest || ws >= len || bytes[ws] != MD_BYTE_DQUOTE {
@@ -1809,7 +1811,7 @@ pub(crate) fn try_rewrite_inline_link_title(
     }
     let close_quote: usize = scan_double_quoted_title(bytes, ws)?;
     let mut tail: usize = close_quote + 1;
-    while tail < len && (bytes[tail] == b' ' || bytes[tail] == b'\t') {
+    while tail < len && (bytes[tail] == MD_BYTE_SPACE || bytes[tail] == MD_BYTE_TAB) {
         tail += 1;
     }
     if tail >= len || bytes[tail] != MD_BYTE_RPAREN {
@@ -1845,7 +1847,7 @@ pub(crate) fn scan_link_destination(bytes: &[u8], start: usize) -> Option<usize>
     if bytes[start] == MD_BYTE_LT {
         let mut i: usize = start + 1;
         while i < len {
-            if bytes[i] == b'\\' && i + 1 < len {
+            if bytes[i] == MD_BYTE_BACKSLASH && i + 1 < len {
                 i += 2;
                 continue;
             }
@@ -1863,11 +1865,11 @@ pub(crate) fn scan_link_destination(bytes: &[u8], start: usize) -> Option<usize>
     let mut paren_depth: usize = 0;
     while i < len {
         let b: u8 = bytes[i];
-        if b == b'\\' && i + 1 < len {
+        if b == MD_BYTE_BACKSLASH && i + 1 < len {
             i += 2;
             continue;
         }
-        if b == b' ' || b == b'\t' {
+        if b == MD_BYTE_SPACE || b == MD_BYTE_TAB {
             break;
         }
         if b == MD_BYTE_LPAREN {
@@ -1900,7 +1902,7 @@ pub(crate) fn scan_double_quoted_title(bytes: &[u8], open_quote: usize) -> Optio
     let len: usize = bytes.len();
     let mut i: usize = open_quote + 1;
     while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
+        if bytes[i] == MD_BYTE_BACKSLASH && i + 1 < len {
             i += 2;
             continue;
         }
@@ -1938,7 +1940,7 @@ pub(crate) fn convert_double_title_to_prettier(inner: &str) -> Option<(char, Str
     let mut out: String = String::with_capacity(len);
     let mut i: usize = 0;
     while i < len {
-        if bytes[i] == b'\\' {
+        if bytes[i] == MD_BYTE_BACKSLASH {
             if bytes[i + 1] == MD_BYTE_DQUOTE {
                 out.push('"');
             } else {

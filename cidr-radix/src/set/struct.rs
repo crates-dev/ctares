@@ -44,13 +44,41 @@ pub struct IpCidrSetBuilder {
     pub(crate) v6_raw: Vec<(u128, u128)>,
 }
 
-/// Longest-prefix-match (LPM) IPv4/IPv6 CIDR routing map grouped by active prefix length.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Compact 4-bit stride Tree-Bitmap node indexed by hardware popcount.
+#[derive(Clone, Debug)]
+pub(crate) struct TbmNode {
+    /// 15-bit internal prefix bitmap covering sub-prefix lengths `0..=3`.
+    pub(crate) internal_bitmap: u16,
+    /// 16-bit external child bitmap indicating populated 4-bit nibble children.
+    pub(crate) child_bitmap: u16,
+    /// Packed value slot indices ordered by ascending bit position in `internal_bitmap`.
+    pub(crate) vals: Vec<u32>,
+    /// Packed child node indices ordered by ascending bit position in `child_bitmap`.
+    pub(crate) children: Vec<u32>,
+}
+
+/// Arena-backed 4-bit stride Tree-Bitmap with an L1-resident direct root lookup table.
+#[derive(Clone, Debug)]
+pub(crate) struct TbmTrie<V> {
+    /// Tree-Bitmap node arena (index `0` is always the root when non-empty).
+    pub(crate) nodes: Vec<TbmNode>,
+    /// Value storage indexed by compact `u32` handles stored in `TbmNode::vals`.
+    pub(crate) values: Vec<Option<V>>,
+    /// Recycled empty value slot indices.
+    pub(crate) free_values: Vec<u32>,
+    /// Recycled pruned node indices.
+    pub(crate) free_nodes: Vec<u32>,
+    /// Direct root table packing `(child_node_plus_one << 32) | best_val_plus_one`.
+    pub(crate) dir: Vec<u64>,
+    /// Number of active routes stored in this trie.
+    pub(crate) len: usize,
+}
+
+/// Longest-prefix-match (LPM) IPv4/IPv6 CIDR routing map backed by a multi-bit Tree-Bitmap.
+#[derive(Clone, Debug)]
 pub struct IpCidrMap<V> {
-    /// IPv4 buckets `(prefix_len, mask, sorted (network, value))` ordered by `prefix_len` descending.
-    pub(crate) v4_buckets: Vec<V4MapBucket<V>>,
-    /// IPv6 buckets `(prefix_len, mask, sorted (network, value))` ordered by `prefix_len` descending.
-    pub(crate) v6_buckets: Vec<V6MapBucket<V>>,
-    /// Total number of stored IPv4 and IPv6 routes.
-    pub(crate) count: usize,
+    /// IPv4 Tree-Bitmap trie accelerated by a 12-bit L1-resident direct root table.
+    pub(crate) v4: TbmTrie<V>,
+    /// IPv6 Tree-Bitmap trie accelerated by an 8-bit L1-resident direct root table.
+    pub(crate) v6: TbmTrie<V>,
 }
