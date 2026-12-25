@@ -24,6 +24,16 @@ pub use {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
 use std::arch::aarch64::{__crc32b, __crc32d};
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::arch::aarch64::{
+    uint64x2_t, vandq_u64, vbslq_u64, vdupq_n_u64, veorq_u64, vgetq_lane_u64, vld1q_u32, vorrq_u64,
+    vreinterpretq_u64_u32,
+};
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+use std::arch::x86_64::{
+    __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_loadu_si256, _mm256_or_si256,
+    _mm256_set1_epi64x, _mm256_storeu_si256, _mm256_testz_si256, _mm256_xor_si256,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, Scope, ScopedJoinHandle};
 use std::{
@@ -42,7 +52,7 @@ use std::{
     path::Path,
     str::{self, FromStr, from_utf8},
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -50,7 +60,7 @@ use std::{
 use std::{
     mem::size_of_val,
     sync::{
-        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::AtomicBool,
         mpsc::{Receiver, SendError, Sender, channel},
     },

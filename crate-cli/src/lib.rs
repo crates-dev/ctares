@@ -29,14 +29,16 @@ pub(crate) use {cli::*, message::*, tool::*};
 
 pub(crate) use std::{
     borrow::Cow,
+    cell::{RefCell, RefMut},
     cmp,
     collections::{HashMap, HashSet},
     env::{args, temp_dir},
     error,
     ffi::{OsStr, OsString},
     fmt::{Arguments, Display, Error, Formatter},
-    fs::{self, DirEntry, FileType},
-    io::{self, ErrorKind},
+    fs::{self, DirEntry, File, FileType},
+    io::{self, ErrorKind, Read},
+    mem::MaybeUninit,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{self, ExitStatus, Output, Stdio},

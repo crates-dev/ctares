@@ -11,7 +11,7 @@ use super::*;
 /// - `bool` - Whether `b` is allowed in an unquoted TOML bare key.
 #[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn is_toml_bare_key_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == TOML_BYTE_UNDER || b == TOML_BYTE_DASH
+    TOML_BARE_KEY_LUT[b as usize] != 0
 }
 
 /// Advances `pos` past ASCII spaces inside a single TOML line.

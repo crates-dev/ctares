@@ -24,13 +24,16 @@ use std::{
     mem,
     ops::{Deref, DerefMut},
     str,
-    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    },
     thread::yield_now,
 };
 use {
     dashmap::DashMap,
     tokio::sync::broadcast::{
-        error::SendError,
+        error::{RecvError, SendError, TryRecvError},
         {Receiver, Sender},
     },
     twox_hash::XxHash3_64,

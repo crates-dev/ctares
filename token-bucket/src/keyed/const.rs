@@ -61,3 +61,12 @@ pub(crate) const SWAR_GROUP_WIDTH: usize = 8;
 
 /// Bitmask for aligning a slot index to an 8-byte SWAR control group boundary.
 pub(crate) const SWAR_GROUP_MASK: usize = SWAR_GROUP_WIDTH - 1;
+
+/// Minimum configured policy limit required before contention-triggered per-thread leasing activates.
+pub(crate) const LEASE_MIN_CAPACITY: u64 = 1_024;
+
+/// Number of unit-cost tokens debited per atomic batch into a thread-private lease under hot-key contention.
+pub(crate) const LEASE_BATCH_SIZE: u64 = 64;
+
+/// Maximum forward timestamp drift (`1ms`) permitted while serving a cached TokenBucket or GCRA lease.
+pub(crate) const LEASE_MAX_DRIFT_NS: u64 = 1_000_000;

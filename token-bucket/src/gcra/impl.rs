@@ -358,6 +358,65 @@ impl GcraCell {
         )
     }
 
+    /// Attempts a single uncontended unit-cost GCRA check, returning `None` on CAS contention or cold edge cases.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic TAT storage.
+    /// - `&GcraConfig` - GCRA configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RateLimitDecision>` - Resolved decision on uncontended hit/denial, or `None` on contention.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn try_check_one_uncontended(
+        tat_atomic: &AtomicU64,
+        config: &GcraConfig,
+        now_ns: u64,
+    ) -> Option<RateLimitDecision> {
+        let burst_offset_u128: u128 = config.get_burst_offset_ns();
+        if burst_offset_u128 > u64::MAX as u128 {
+            return Some(Self::check_n_atomic_u128(tat_atomic, config, now_ns, 1));
+        }
+        let burst: u64 = config.get_burst();
+        let burst_offset: u64 = burst_offset_u128 as u64;
+        let increment: u64 = config.get_emission_interval_ns();
+        let max_used_before: u64 = burst_offset - increment;
+        let current: u64 = tat_atomic.load(Ordering::Relaxed);
+        let is_idle: bool = current <= now_ns;
+        let used_before: u64 = current.wrapping_sub(now_ns);
+        if is_idle || used_before <= max_used_before {
+            let (new_used, next_tat): (u64, u64) = if is_idle {
+                (increment, now_ns.saturating_add(increment))
+            } else {
+                let used: u64 = used_before + increment;
+                (used, now_ns.saturating_add(used))
+            };
+            if tat_atomic
+                .compare_exchange_weak(current, next_tat, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                let remaining: u64 = if is_idle {
+                    burst - 1
+                } else {
+                    config.div_interval(burst_offset - new_used)
+                };
+                return Some(RateLimitDecision::new(true, remaining, new_used, 0, burst));
+            }
+            return None;
+        }
+        let remaining: u64 = config.div_interval(burst_offset.saturating_sub(used_before));
+        let retry_ns: u64 = used_before - max_used_before;
+        Some(RateLimitDecision::new(
+            false,
+            remaining,
+            used_before,
+            retry_ns,
+            burst,
+        ))
+    }
+
     /// Lock-free GCRA check and consumption against a raw atomic TAT storage.
     ///
     /// # Arguments

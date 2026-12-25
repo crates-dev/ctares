@@ -1,6 +1,8 @@
 use super::*;
 
-/// Compact 16-byte per-key atomic state stored inside a `KeyedRateLimiter` shard.
+/// Cache-line-isolated per-key atomic state stored inside a `KeyedRateLimiter` shard.
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 #[derive(Debug)]
 pub(crate) struct KeyEntry {
     /// Algorithm-specific lock-free atomic state word.
@@ -35,14 +37,36 @@ pub(crate) struct ShardMap<K> {
     pub(crate) evict_cursor: usize,
 }
 
+/// Thread-private hot-key token lease state stored inline in its owning `ReaderSlot`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeaseState {
+    /// Raw address of the leased `KeyEntry` (`0` = inactive).
+    pub(crate) entry_addr: usize,
+    /// Shard structural epoch captured when the lease was acquired.
+    pub(crate) shard_epoch: u64,
+    /// Remaining pre-debited unit-cost permits owned exclusively by this thread.
+    pub(crate) remaining_lease: u32,
+    /// Earliest valid monotonic timestamp in nanoseconds for this lease.
+    pub(crate) anchor_ns: u64,
+    /// Exclusive upper monotonic timestamp bound in nanoseconds for this lease.
+    pub(crate) valid_until_ns: u64,
+    /// Remaining global quota observed immediately after the batched debit.
+    pub(crate) base_remaining: u64,
+    /// Cached reset timing in nanoseconds captured at lease acquisition.
+    pub(crate) reset_after_ns: u64,
+    /// Whether `reset_after_ns` is computed dynamically as `valid_until_ns - now_ns`.
+    pub(crate) exact_window_reset: bool,
+}
+
 /// Cache-line-isolated per-thread reader slot eliminating cross-core RWLock bouncing and RMW ops.
 #[repr(align(128))]
-#[derive(Debug)]
 pub(crate) struct ReaderSlot {
-    /// Non-zero OS thread token owning exclusive store access to `active` (`0` = unclaimed).
+    /// Non-zero OS thread token owning exclusive store access to `active` and `lease` (`0` = unclaimed).
     pub(crate) owner_tid: AtomicU64,
     /// Active reentrant reader nesting count updated with plain `SeqCst`/`Release` stores by `owner_tid`.
     pub(crate) active: AtomicU32,
+    /// Thread-private contention-triggered hot-key lease accessed exclusively by `owner_tid`.
+    pub(crate) lease: UnsafeCell<LeaseState>,
 }
 
 /// Cache-line-isolated shared fallback reader counter used only when >32 threads collide on a slot.
@@ -95,6 +119,8 @@ pub(crate) struct KeyedShard<K> {
     pub(crate) map: ShardRwLock<ShardMap<K>>,
     /// Atomic live key count mirrored for O(1) empty-shard skipping during eviction and clear.
     pub(crate) count: AtomicUsize,
+    /// Monotonic structural mutation epoch invalidating per-thread leases on shard writes.
+    pub(crate) epoch: AtomicU64,
 }
 
 /// 64-way cache-line-aligned sharded, bounded, lock-free-CAS keyed rate limiter.

@@ -465,3 +465,39 @@ fn test_cron_next_n_time_until_and_prev_before() {
     );
     assert!(only_15th.prev_before(0).is_some());
 }
+
+#[test]
+fn test_cron_next_n_after_stateful_cursor_exact_parity() {
+    let patterns: [&str; 9] = [
+        "*/5 * * * *",
+        "0 9 * * 1-5",
+        "0 0 15 * *",
+        "30 8 1,15 * 1-5",
+        "*/10 * * * * *",
+        "59 59 23 * * *",
+        "0 0 29 2 *",
+        "0 0 30 FEB,APR *",
+        "15,45 0,30 8,20 1,15 JAN,DEC MON",
+    ];
+    let starts: [i64; 3] = [
+        UtcDateTime::days_from_civil(1969, 12, 30) * 86_400 + 85_000,
+        UtcDateTime::days_from_civil(2026, 1, 15) * 86_400 + 28_800,
+        UtcDateTime::days_from_civil(2095, 12, 31) * 86_400 + 86_390,
+    ];
+    for pat in patterns {
+        let sched: CronSchedule = CronSchedule::parse(pat).unwrap();
+        for &start in &starts {
+            let one: Vec<i64> = sched.next_n_after(start, 1);
+            assert_eq!(one, vec![sched.next_after(start).unwrap()]);
+            let batch: Vec<i64> = sched.next_n_after(start, 40);
+            let mut expected: Vec<i64> = Vec::with_capacity(40);
+            let mut cur: i64 = start;
+            for _ in 0..40usize {
+                let nxt: i64 = sched.next_after(cur).unwrap();
+                expected.push(nxt);
+                cur = nxt;
+            }
+            assert_eq!(batch, expected, "mismatch for pattern {pat} at {start}");
+        }
+    }
+}

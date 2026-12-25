@@ -16,9 +16,6 @@ use std::{
 use twox_hash::XxHash3_64;
 
 use tokio::{
-    sync::broadcast::{
-        Receiver,
-        error::{RecvError, SendError},
-    },
+    sync::broadcast::error::{RecvError, SendError},
     time::{error::Elapsed, timeout},
 };

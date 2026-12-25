@@ -78,6 +78,14 @@ fn test_sha256_streaming_all_block_boundaries_and_hex_errors() {
         Sha256::hex_encode(&Sha256::digest(b"")),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
+    for exact_len in [16usize, 32usize] {
+        let exact_data: Vec<u8> = (0..exact_len)
+            .map(|i: usize| (i as u8).wrapping_mul(11))
+            .collect();
+        let mut h_exact: Sha256 = Sha256::new();
+        h_exact.update(&exact_data);
+        assert_eq!(Sha256::digest(&exact_data), h_exact.finalize());
+    }
     let lengths: [usize; 12] = [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 192, 257];
     for len in lengths {
         let mut data: Vec<u8> = Vec::with_capacity(len);

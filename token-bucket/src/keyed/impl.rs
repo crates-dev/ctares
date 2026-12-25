@@ -98,6 +98,33 @@ impl RateLimitPolicy {
         }
     }
 
+    /// Attempts a single uncontended unit-cost check-and-consume, returning `None` on CAS contention.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Per-key atomic state storage.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RateLimitDecision>` - Resolved decision on uncontended hit/denial, or `None` on contention.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn try_check_one_uncontended(
+        &self,
+        atomic: &AtomicU64,
+        now_ns: u64,
+    ) -> Option<RateLimitDecision> {
+        match self {
+            Self::Gcra(cfg) => GcraCell::try_check_one_uncontended(atomic, cfg, now_ns),
+            Self::FixedWindow(cfg) => {
+                FixedWindowCell::try_check_one_uncontended(atomic, cfg, now_ns)
+            }
+            Self::TokenBucket(cfg) => {
+                TokenBucketCell::try_check_one_uncontended(atomic, cfg, now_ns)
+            }
+        }
+    }
+
     /// Executes the lock-free atomic check-and-consume transition for `cost` units.
     ///
     /// # Arguments
@@ -807,6 +834,162 @@ impl<K> ShardMap<K> {
     }
 }
 
+/// Construction and consumption helpers for `LeaseState`.
+impl LeaseState {
+    /// Creates an inactive zeroed `LeaseState`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Inactive thread-private lease state.
+    #[inline(always)]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            entry_addr: 0,
+            shard_epoch: 0,
+            remaining_lease: 0,
+            anchor_ns: 0,
+            valid_until_ns: 0,
+            base_remaining: 0,
+            reset_after_ns: 0,
+            exact_window_reset: false,
+        }
+    }
+
+    /// Attempts to satisfy a unit-cost check directly from this thread-private lease with zero atomics.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Raw address of the matched `KeyEntry`.
+    /// - `u64` - Current shard structural epoch.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Policy burst or window limit.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RateLimitDecision>` - Admitted decision if a cached permit was consumed.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn try_consume(
+        &mut self,
+        target_addr: usize,
+        target_epoch: u64,
+        now_ns: u64,
+        limit: u64,
+    ) -> Option<RateLimitDecision> {
+        let Self {
+            entry_addr,
+            shard_epoch,
+            remaining_lease,
+            anchor_ns,
+            valid_until_ns,
+            base_remaining,
+            reset_after_ns,
+            exact_window_reset,
+        } = self;
+        let hit: bool = (*remaining_lease > 0)
+            & (*entry_addr == target_addr)
+            & (*shard_epoch == target_epoch)
+            & (now_ns >= *anchor_ns)
+            & (now_ns < *valid_until_ns);
+        if hit {
+            *remaining_lease -= 1;
+            let rem_units: u64 = *base_remaining + (*remaining_lease as u64);
+            let reset_ns: u64 = if *exact_window_reset {
+                *valid_until_ns - now_ns
+            } else {
+                *reset_after_ns
+            };
+            return Some(RateLimitDecision::new(true, rem_units, reset_ns, 0, limit));
+        }
+        None
+    }
+
+    /// Returns whether this lease is already bound to `(target_addr, target_epoch)` for fast hot-key refill.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Raw address of the matched `KeyEntry`.
+    /// - `u64` - Current shard structural epoch.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when this slot previously observed contention on the same live entry.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn is_bound_to(&self, target_addr: usize, target_epoch: u64) -> bool {
+        let Self {
+            entry_addr,
+            shard_epoch,
+            ..
+        } = self;
+        *entry_addr == target_addr && *shard_epoch == target_epoch
+    }
+
+    /// Refills a batched permit lease under contention or falls back to an exact single-unit debit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&RateLimitPolicy` - Active rate-limiting policy.
+    /// - `&KeyEntry` - Contended per-key atomic entry.
+    /// - `usize` - Raw address of `entry`.
+    /// - `u64` - Current shard structural epoch.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision for the triggering unit-cost request.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refill_or_exact(
+        &mut self,
+        policy: &RateLimitPolicy,
+        entry: &KeyEntry,
+        target_addr: usize,
+        target_epoch: u64,
+        now_ns: u64,
+    ) -> RateLimitDecision {
+        let Self {
+            entry_addr,
+            shard_epoch,
+            remaining_lease,
+            anchor_ns,
+            valid_until_ns,
+            base_remaining,
+            reset_after_ns,
+            exact_window_reset,
+        } = self;
+        let batch_decision: RateLimitDecision =
+            policy.check_n_atomic(entry.get_state(), now_ns, LEASE_BATCH_SIZE);
+        entry.touch(now_ns);
+        if batch_decision.is_allowed() {
+            let is_fixed_window: bool = matches!(policy, RateLimitPolicy::FixedWindow(_));
+            let batch_rem: u64 = batch_decision.get_remaining();
+            let batch_reset: u64 = batch_decision.get_reset_after_ns();
+            let extra: u32 = (LEASE_BATCH_SIZE - 1) as u32;
+            *entry_addr = target_addr;
+            *shard_epoch = target_epoch;
+            *remaining_lease = extra;
+            *anchor_ns = now_ns;
+            *valid_until_ns = if is_fixed_window {
+                now_ns.saturating_add(batch_reset)
+            } else {
+                now_ns.saturating_add(LEASE_MAX_DRIFT_NS)
+            };
+            *base_remaining = batch_rem;
+            *reset_after_ns = batch_reset;
+            *exact_window_reset = is_fixed_window;
+            return RateLimitDecision::new(
+                true,
+                batch_rem + (extra as u64),
+                batch_reset,
+                0,
+                batch_decision.get_limit(),
+            );
+        }
+        *entry_addr = 0;
+        *remaining_lease = 0;
+        policy.check_n_atomic(entry.get_state(), now_ns, 1)
+    }
+}
+
 /// Accessors for `ReaderSlot`.
 impl ReaderSlot {
     /// Creates an unclaimed zeroed cache-line-isolated reader slot.
@@ -819,6 +1002,7 @@ impl ReaderSlot {
         Self {
             owner_tid: AtomicU64::new(0),
             active: AtomicU32::new(0),
+            lease: UnsafeCell::new(LeaseState::empty()),
         }
     }
 
@@ -840,6 +1024,39 @@ impl ReaderSlot {
     #[inline(always)]
     pub(crate) fn get_active(&self) -> &AtomicU32 {
         &self.active
+    }
+
+    /// Returns a raw pointer to the thread-private `LeaseState`.
+    ///
+    /// # Returns
+    ///
+    /// - `*mut LeaseState` - Mutable pointer owned exclusively by `owner_tid`.
+    #[inline(always)]
+    pub(crate) fn get_lease_ptr(&self) -> *mut LeaseState {
+        self.lease.get()
+    }
+}
+
+unsafe impl Send for ReaderSlot {}
+
+unsafe impl Sync for ReaderSlot {}
+
+/// Debug formatting for `ReaderSlot`.
+impl fmt::Debug for ReaderSlot {
+    /// Formats ownership and reader nesting count without touching the thread-private lease cell.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut fmt::Formatter<'_>` - Target formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReaderSlot")
+            .field("owner_tid", &self.get_owner_tid().load(Ordering::Relaxed))
+            .field("active", &self.get_active().load(Ordering::Relaxed))
+            .finish()
     }
 }
 
@@ -1303,6 +1520,7 @@ impl<K> KeyedShard<K> {
         Self {
             count: AtomicUsize::new(0),
             map: ShardRwLock::new(ShardMap::new()),
+            epoch: AtomicU64::new(1),
         }
     }
 
@@ -1314,6 +1532,23 @@ impl<K> KeyedShard<K> {
     #[inline(always)]
     pub(crate) fn get_count(&self) -> &AtomicUsize {
         &self.count
+    }
+
+    /// Returns a reference to the shard structural mutation epoch.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicU64` - Reference to the monotonic structural epoch counter.
+    #[inline(always)]
+    pub(crate) fn get_epoch(&self) -> &AtomicU64 {
+        &self.epoch
+    }
+
+    /// Advances the shard structural mutation epoch to invalidate cached thread-private leases.
+    #[inline(always)]
+    pub(crate) fn bump_epoch(&self) {
+        let next: u64 = self.get_epoch().load(Ordering::Relaxed).wrapping_add(1);
+        self.get_epoch().store(next, Ordering::Release);
     }
 
     /// Returns a reference to the shard `ShardRwLock`.
@@ -1689,6 +1924,37 @@ where
             let guard: ShardReadGuard<'_, ShardMap<K>> =
                 shard.read_map(reader_slot, self.get_overflow_readers(), tid);
             if let Some(entry) = guard.get_by_hash(hash, key) {
+                let limit: u64 = policy.limit();
+                let can_lease: bool = (cost == 1)
+                    & (limit >= LEASE_MIN_CAPACITY)
+                    & (guard.get_owned_prev() != GUARD_SHARED_OVERFLOW);
+                if can_lease {
+                    let entry_addr: usize = (entry as *const KeyEntry) as usize;
+                    let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
+                    // SAFETY: `owned_prev != GUARD_SHARED_OVERFLOW` proves `reader_slot` is owned exclusively by this thread and no user callback runs while `lease` is borrowed.
+                    let lease: &mut LeaseState = unsafe { &mut *reader_slot.get_lease_ptr() };
+                    if let Some(decision) =
+                        lease.try_consume(entry_addr, shard_epoch, now_ns, limit)
+                    {
+                        return decision;
+                    }
+                    if lease.is_bound_to(entry_addr, shard_epoch) {
+                        return lease.refill_or_exact(
+                            policy,
+                            entry,
+                            entry_addr,
+                            shard_epoch,
+                            now_ns,
+                        );
+                    }
+                    if let Some(decision) =
+                        policy.try_check_one_uncontended(entry.get_state(), now_ns)
+                    {
+                        entry.touch(now_ns);
+                        return decision;
+                    }
+                    return lease.refill_or_exact(policy, entry, entry_addr, shard_epoch, now_ns);
+                }
                 let decision: RateLimitDecision =
                     policy.check_n_atomic(entry.get_state(), now_ns, cost);
                 entry.touch(now_ns);
@@ -1745,6 +2011,7 @@ where
         let entry: KeyEntry = KeyEntry::new(policy.initial_state_at_ns(now_ns), now_ns);
         let decision: RateLimitDecision = policy.check_n_atomic(entry.get_state(), now_ns, cost);
         guard.insert_with_hash(hash, key.to_owned(), entry);
+        shard.bump_epoch();
         let new_len: usize = guard.len();
         shard.get_count().store(new_len, Ordering::Relaxed);
         if new_len > prev_len {
@@ -1823,6 +2090,7 @@ where
             shard.write_map(self.get_reader_slots(), self.get_overflow_readers());
         let removed: bool = guard.remove_by_hash(hash, key);
         if removed {
+            shard.bump_epoch();
             shard.get_count().store(guard.len(), Ordering::Relaxed);
             self.get_total_len().fetch_sub(1, Ordering::Relaxed);
         }
@@ -1863,6 +2131,7 @@ where
                 shard.write_map(reader_slots, overflow);
             let evicted: usize = guard.retain_active(policy, now_ns);
             if evicted > 0 {
+                shard.bump_epoch();
                 shard.get_count().store(guard.len(), Ordering::Relaxed);
                 self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
                 removed += evicted;
@@ -1886,6 +2155,7 @@ where
                 shard.write_map(reader_slots, overflow);
             let prev_len: usize = guard.len();
             guard.clear();
+            shard.bump_epoch();
             shard.get_count().store(0, Ordering::Relaxed);
             self.get_total_len().fetch_sub(prev_len, Ordering::Relaxed);
         }
@@ -2038,6 +2308,7 @@ where
                 shard.write_map(reader_slots, overflow);
             let evicted: usize = guard.retain_newer_than(cutoff_ns);
             if evicted > 0 {
+                shard.bump_epoch();
                 shard.get_count().store(guard.len(), Ordering::Relaxed);
                 self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
                 removed += evicted;

@@ -347,6 +347,27 @@ impl FixedWindowCell {
         RateLimitDecision::new(allowed, remaining, reset_after_ns, retry_after_ns, limit)
     }
 
+    /// Attempts a single uncontended unit-cost fixed-window check, returning `None` on CAS contention or rollover.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `&FixedWindowConfig` - Fixed-window configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RateLimitDecision>` - Resolved decision on uncontended hit/denial, or `None` on contention.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn try_check_one_uncontended(
+        atomic: &AtomicU64,
+        config: &FixedWindowConfig,
+        now_ns: u64,
+    ) -> Option<RateLimitDecision> {
+        let current: u64 = atomic.load(Ordering::Relaxed);
+        Self::try_direct_window(atomic, config, now_ns, 1, current)
+    }
+
     /// Lock-free fixed-window check and consumption against a raw atomic word.
     ///
     /// # Arguments

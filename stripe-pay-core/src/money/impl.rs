@@ -23,7 +23,7 @@ impl Currency {
     /// # Returns
     ///
     /// - `&'static [u8; 4]` - Four-byte ASCII display suffix.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) const fn spaced_code(&self) -> &'static [u8; 4] {
         match self {
             Currency::Usd => SPACED_CODE_USD,

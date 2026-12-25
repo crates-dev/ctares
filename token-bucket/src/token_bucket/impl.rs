@@ -471,6 +471,80 @@ impl TokenBucketCell {
         RateLimitDecision::new(allowed, available, reset_after_ns, retry_after_ns, capacity)
     }
 
+    /// Attempts a single uncontended unit-cost token-bucket check, returning `None` on CAS contention or slow config.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RateLimitDecision>` - Resolved decision on uncontended hit/denial, or `None` on contention.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn try_check_one_uncontended(
+        atomic: &AtomicU64,
+        config: &TokenBucketConfig,
+        now_ns: u64,
+    ) -> Option<RateLimitDecision> {
+        if config.get_step_tokens() != 1 {
+            return None;
+        }
+        let capacity: u64 = config.get_capacity();
+        let token_bits: u32 = config.get_token_bits();
+        let token_mask: u64 = config.get_token_mask();
+        let step_ns: u64 = config.get_step_ns();
+        let (cur_step_full, base_rem_ns): (u64, u64) = if step_ns == 1 {
+            (now_ns, 1)
+        } else {
+            let q: u64 = config.div_step_ns(now_ns);
+            (q, step_ns - (now_ns - q.wrapping_mul(step_ns)))
+        };
+        let cur_step_shifted: u64 = cur_step_full << token_bits;
+        let current: u64 = atomic.load(Ordering::Relaxed);
+        let step_delta: i64 = cur_step_shifted.wrapping_sub(current & !token_mask) as i64;
+        if step_delta < 0 {
+            return None;
+        }
+        let forward_diff: u64 = (step_delta as u64) >> token_bits;
+        let stored_tokens: u64 = current & token_mask;
+        let is_full: bool = forward_diff >= capacity - stored_tokens;
+        let partial_avail: u64 = stored_tokens + forward_diff;
+        if is_full || partial_avail >= 1 {
+            let remaining: u64 = if is_full {
+                capacity - 1
+            } else {
+                partial_avail - 1
+            };
+            let next_packed: u64 = cur_step_shifted | remaining;
+            if atomic
+                .compare_exchange_weak(current, next_packed, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                let reset_after_ns: u64 =
+                    base_rem_ns.saturating_add((capacity - remaining - 1).saturating_mul(step_ns));
+                return Some(RateLimitDecision::new(
+                    true,
+                    remaining,
+                    reset_after_ns,
+                    0,
+                    capacity,
+                ));
+            }
+            return None;
+        }
+        let reset_after_ns: u64 =
+            base_rem_ns.saturating_add((capacity - partial_avail - 1).saturating_mul(step_ns));
+        Some(RateLimitDecision::new(
+            false,
+            partial_avail,
+            reset_after_ns,
+            base_rem_ns,
+            capacity,
+        ))
+    }
+
     /// Lock-free token-bucket check and consumption against a raw atomic word.
     ///
     /// # Arguments

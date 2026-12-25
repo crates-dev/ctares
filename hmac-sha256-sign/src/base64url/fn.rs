@@ -66,6 +66,67 @@ unsafe fn base64url_encode_ssse3(input: &[u8], mut dst: *mut u8) -> usize {
     src_off
 }
 
+/// Decodes 16-byte Base64URL ASCII blocks to 12 raw bytes using x86_64 SSSE3 instructions.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Base64URL ASCII bytes (at least 24 bytes long so 16-byte SIMD stores stay in bounds).
+/// - `*mut u8` - Destination pointer with capacity for at least `(bytes.len() >> 2) * 3` bytes.
+///
+/// # Returns
+///
+/// - `(usize, bool)` - `(consumed_input_bytes, valid)` where `consumed_input_bytes` is a multiple of 16.
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[target_feature(enable = "ssse3")]
+pub(crate) unsafe fn base64url_decode_ssse3(bytes: &[u8], mut dst: *mut u8) -> (usize, bool) {
+    let aligned: usize = bytes.len() & !3;
+    let src_base: *const u8 = bytes.as_ptr();
+    let mut src_off: usize = 0;
+    let mut err_mask: i32 = 0;
+    unsafe {
+        let mask_0f: __m128i = _mm_set1_epi8(0x0f);
+        let zero: __m128i = _mm_setzero_si128();
+        let hi_lut: __m128i = _mm_set_epi8(
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x20, 0x18, 0x04, 0x02, 0x01,
+            0x00, 0x00,
+        );
+        let lo_lut: __m128i = _mm_set_epi8(
+            0x34, 0x24, 0x25, 0x24, 0x24, 0x6c, 0x6e, 0x6e, 0x6e, 0x6e, 0x6e, 0x6e, 0x6e, 0x6e,
+            0x6e, 0x4a,
+        );
+        let shift_lut: __m128i =
+            _mm_set_epi8(0, 0, 0, 0, 0, 0, 0, 0, -71, -71, -65, -65, 4, 17, 0, 0);
+        let v_under: __m128i = _mm_set1_epi8(b'_' as i8);
+        let v_33: __m128i = _mm_set1_epi8(33);
+        let mul_ab: __m128i = _mm_set1_epi32(0x0140_0140);
+        let mul_cd: __m128i = _mm_set1_epi32(0x0001_1000);
+        let pack_shuf: __m128i =
+            _mm_set_epi8(-1, -1, -1, -1, 12, 13, 14, 8, 9, 10, 4, 5, 6, 0, 1, 2);
+        while src_off + 24 <= aligned {
+            let v: __m128i = _mm_loadu_si128(src_base.add(src_off).cast::<__m128i>());
+            let lo: __m128i = _mm_and_si128(v, mask_0f);
+            let hi: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
+            let valid_cls: __m128i =
+                _mm_and_si128(_mm_shuffle_epi8(hi_lut, hi), _mm_shuffle_epi8(lo_lut, lo));
+            let bad_vec: __m128i = _mm_or_si128(_mm_cmpeq_epi8(valid_cls, zero), v);
+            err_mask |= _mm_movemask_epi8(bad_vec);
+            let is_under: __m128i = _mm_cmpeq_epi8(v, v_under);
+            let offset: __m128i = _mm_add_epi8(
+                _mm_shuffle_epi8(shift_lut, hi),
+                _mm_and_si128(is_under, v_33),
+            );
+            let vals: __m128i = _mm_add_epi8(v, offset);
+            let merged_16: __m128i = _mm_maddubs_epi16(vals, mul_ab);
+            let merged_32: __m128i = _mm_madd_epi16(merged_16, mul_cd);
+            let packed: __m128i = _mm_shuffle_epi8(merged_32, pack_shuf);
+            _mm_storeu_si128(dst.cast::<__m128i>(), packed);
+            src_off += 16;
+            dst = dst.add(12);
+        }
+    }
+    (src_off, err_mask == 0)
+}
+
 /// Encodes `input` directly at `dst` and returns the number of written ASCII bytes.
 ///
 /// # Arguments

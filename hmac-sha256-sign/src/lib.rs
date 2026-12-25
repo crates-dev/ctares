@@ -19,12 +19,13 @@ pub use {base64url::*, hkdf::*, hmac::*, sha256::*, token::*, totp::*};
 #[cfg(not(debug_assertions))]
 use std::arch::is_aarch64_feature_detected;
 #[cfg(target_arch = "x86_64")]
-#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(not(debug_assertions))]
 use std::arch::is_x86_feature_detected;
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(
-    target_feature = "sha",
     target_feature = "ssse3",
+    target_feature = "sha",
     not(debug_assertions)
 ))]
 use std::arch::x86_64::{
@@ -32,8 +33,9 @@ use std::arch::x86_64::{
 };
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 use std::arch::x86_64::{
-    _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128,
-    _mm_set1_epi8, _mm_set1_epi32, _mm_subs_epu8,
+    _mm_add_epi8, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_madd_epi16, _mm_maddubs_epi16,
+    _mm_movemask_epi8, _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128, _mm_set1_epi8,
+    _mm_set1_epi32, _mm_setzero_si128, _mm_srli_epi16, _mm_subs_epu8,
 };
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "sha", not(debug_assertions)))]
