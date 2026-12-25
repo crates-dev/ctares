@@ -196,13 +196,14 @@ pub(crate) fn format_text_by_kind(kind: FileFormatKind, path: &Path, input: &str
     }
 }
 
-/// Formats a single file on disk (or checks it in `--check` mode) and returns its display path if changed.
+/// Formats a single file on disk (or checks it in `--check` mode) reusing `read_buf` across files.
 ///
 /// # Arguments
 ///
 /// - `&Path` - Target file path.
 /// - `FileFormatKind` - Pre-classified format kind.
 /// - `bool` - When `true`, skips writing changes to disk.
+/// - `&mut String` - Reusable per-worker UTF-8 read buffer.
 ///
 /// # Returns
 ///
@@ -211,13 +212,17 @@ pub(crate) fn format_single_text_file(
     file_path: &Path,
     kind: FileFormatKind,
     check: bool,
+    read_buf: &mut String,
 ) -> Result<Option<String>, io::Error> {
-    let original: String = match fs::read_to_string(file_path) {
-        Ok(text) => text,
-        Err(_) => return Ok(None),
-    };
-    let formatted: String = format_text_by_kind(kind, file_path, &original);
-    if formatted != original {
+    read_buf.clear();
+    if File::open(file_path)
+        .and_then(|mut file: File| file.read_to_string(read_buf))
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let formatted: String = format_text_by_kind(kind, file_path, read_buf);
+    if formatted != *read_buf {
         if !check {
             fs::write(file_path, formatted)?;
         }

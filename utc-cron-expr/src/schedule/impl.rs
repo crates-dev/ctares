@@ -558,6 +558,9 @@ impl CronSchedule {
 
     /// Computes up to `count` subsequent matching Unix timestamps strictly greater than `after_unix_secs`.
     ///
+    /// Uses a stateful incremental `(year, month, day, hour, minute, second)` bitset-jump cursor
+    /// to avoid repeated `civil_from_days` decompositions across consecutive occurrences.
+    ///
     /// # Arguments
     ///
     /// - `i64` - Exclusive lower bound Unix timestamp in seconds.
@@ -568,14 +571,194 @@ impl CronSchedule {
     /// - `Vec<i64>` - Chronologically ordered matching timestamps.
     #[inline]
     pub fn next_n_after(&self, after_unix_secs: i64, count: usize) -> Vec<i64> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let Some(first_ts) = self.next_after(after_unix_secs) else {
+            return Vec::new();
+        };
         let mut out: Vec<i64> = Vec::with_capacity(count);
-        let mut cursor: i64 = after_unix_secs;
-        while out.len() < count {
-            let Some(next) = self.next_after(cursor) else {
-                break;
+        out.push(first_ts);
+        if count == 1 {
+            return out;
+        }
+        let Self {
+            seconds,
+            minutes,
+            hours,
+            days,
+            months,
+            weekdays,
+            day_restricted,
+            weekday_restricted,
+        } = self;
+        let (mut cur_days, sod): (i64, u32) = if first_ts >= 0 {
+            let u: u64 = first_ts as u64;
+            let d: u64 = u / 86_400;
+            (d as i64, (u - d * 86_400) as u32)
+        } else {
+            (
+                first_ts.div_euclid(86_400),
+                first_ts.rem_euclid(86_400) as u32,
+            )
+        };
+        let hour: u8 = (sod / 3600) as u8;
+        let rem: u32 = sod - (hour as u32) * 3600;
+        let minute: u8 = (rem / 60) as u8;
+        let second: u8 = (rem - (minute as u32) * 60) as u8;
+        let mut day_base: i64 = cur_days * 86_400;
+        let mut hr_base: i64 = day_base + i64::from(hour) * 3600;
+        let mut min_base: i64 = hr_base + i64::from(minute) * 60;
+        let mut sec_rem: u64 = if second < 59 {
+            *seconds & (!0u64 << (second + 1))
+        } else {
+            0
+        };
+        let mut min_rem: u64 = if minute < 59 {
+            *minutes & (!0u64 << (minute + 1))
+        } else {
+            0
+        };
+        let mut hr_rem: u64 = if hour < 23 {
+            *hours & (!0u64 << (hour + 1))
+        } else {
+            0
+        };
+        let first_month: u8 = months.trailing_zeros() as u8;
+        let simple_weekdays: bool = *months == ALL_MONTHS_MASK && !*day_restricted;
+        let w14: u64 = *weekdays | (*weekdays << 7);
+        let mut dow: u8 = UtcDateTime::weekday_from_days(cur_days);
+        let (mut year, mut month, mut month_start_days, mut rem_days): (i32, u8, i64, u64) =
+            if simple_weekdays {
+                (0, 1, 0, 0)
+            } else {
+                let (y, m, d): (i32, u8, u8) = UtcDateTime::civil_from_days(cur_days);
+                let ms: i64 = cur_days - i64::from(d - 1);
+                let dim: u8 = UtcDateTime::days_in_month(y, m);
+                let valid: u64 = if *weekday_restricted {
+                    let first_dow: u8 = UtcDateTime::weekday_from_days(ms);
+                    month_day_mask_weekday(*days, *weekdays, *day_restricted, first_dow, dim)
+                } else {
+                    *days & (((1u64 << dim) - 1) << 1)
+                };
+                (y, m, ms, valid & (!0u64 << (d + 1)))
             };
-            out.push(next);
-            cursor = next;
+        let single_zero_sec: bool = *seconds == 1;
+        let single_hms: bool =
+            single_zero_sec && (minutes.count_ones() == 1) && (hours.count_ones() == 1);
+        if single_hms && simple_weekdays {
+            let hms_offset: i64 = i64::from(hour) * 3600 + i64::from(minute) * 60;
+            while out.len() < count {
+                let delta: u32 = (w14 >> (dow + 1)).trailing_zeros() + 1;
+                day_base += i64::from(delta) * 86_400;
+                let next_dow: u8 = dow + (delta as u8);
+                dow = if next_dow >= 7 {
+                    next_dow - 7
+                } else {
+                    next_dow
+                };
+                out.push(day_base + hms_offset);
+            }
+            return out;
+        }
+        loop {
+            if !single_zero_sec {
+                while sec_rem != 0 && out.len() < count {
+                    let s: u32 = sec_rem.trailing_zeros();
+                    sec_rem &= sec_rem - 1;
+                    out.push(min_base + i64::from(s));
+                }
+                if out.len() >= count {
+                    break;
+                }
+                if min_rem != 0 {
+                    let m: u32 = min_rem.trailing_zeros();
+                    min_rem &= min_rem - 1;
+                    min_base = hr_base + i64::from(m) * 60;
+                    sec_rem = *seconds;
+                    continue;
+                }
+            } else {
+                while min_rem != 0 && out.len() < count {
+                    let m: u32 = min_rem.trailing_zeros();
+                    min_rem &= min_rem - 1;
+                    out.push(hr_base + i64::from(m) * 60);
+                }
+                if out.len() >= count {
+                    break;
+                }
+            }
+            if hr_rem != 0 {
+                let h: u32 = hr_rem.trailing_zeros();
+                hr_rem &= hr_rem - 1;
+                hr_base = day_base + i64::from(h) * 3600;
+                min_rem = *minutes;
+                if !single_zero_sec {
+                    let m: u32 = min_rem.trailing_zeros();
+                    min_rem &= min_rem - 1;
+                    min_base = hr_base + i64::from(m) * 60;
+                    sec_rem = *seconds;
+                }
+                continue;
+            }
+            if simple_weekdays {
+                let delta: u32 = (w14 >> (dow + 1)).trailing_zeros() + 1;
+                cur_days += i64::from(delta);
+                let next_dow: u8 = dow + (delta as u8);
+                dow = if next_dow >= 7 {
+                    next_dow - 7
+                } else {
+                    next_dow
+                };
+                day_base = cur_days * 86_400;
+            } else {
+                if rem_days == 0 {
+                    loop {
+                        match next_set_bit(*months, month + 1) {
+                            Some(next_m) => month = next_m,
+                            None => {
+                                year += 1;
+                                month = first_month;
+                            }
+                        }
+                        let dim: u8 = UtcDateTime::days_in_month(year, month);
+                        let valid: u64 = if *weekday_restricted {
+                            month_start_days = UtcDateTime::days_from_civil(year, month, 1);
+                            let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
+                            month_day_mask_weekday(
+                                *days,
+                                *weekdays,
+                                *day_restricted,
+                                first_dow,
+                                dim,
+                            )
+                        } else {
+                            *days & (((1u64 << dim) - 1) << 1)
+                        };
+                        if valid != 0 {
+                            if !*weekday_restricted {
+                                month_start_days = UtcDateTime::days_from_civil(year, month, 1);
+                            }
+                            rem_days = valid;
+                            break;
+                        }
+                    }
+                }
+                let next_day: u32 = rem_days.trailing_zeros();
+                rem_days &= rem_days - 1;
+                day_base = (month_start_days + i64::from(next_day - 1)) * 86_400;
+            }
+            hr_rem = *hours;
+            let h: u32 = hr_rem.trailing_zeros();
+            hr_rem &= hr_rem - 1;
+            hr_base = day_base + i64::from(h) * 3600;
+            min_rem = *minutes;
+            if !single_zero_sec {
+                let m: u32 = min_rem.trailing_zeros();
+                min_rem &= min_rem - 1;
+                min_base = hr_base + i64::from(m) * 60;
+                sec_rem = *seconds;
+            }
         }
         out
     }

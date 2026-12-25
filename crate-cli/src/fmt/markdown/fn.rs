@@ -47,20 +47,7 @@ pub(crate) fn is_fast_md_plain_text(text: &str) -> bool {
         if prev_colon && b == MD_BYTE_SLASH {
             return false;
         }
-        let allowed: bool = b.is_ascii_alphanumeric()
-            || b == MD_BYTE_DOT
-            || b == MD_BYTE_DASH
-            || b == MD_BYTE_COLON
-            || b == MD_BYTE_SLASH
-            || b == MD_BYTE_LPAREN
-            || b == MD_BYTE_RPAREN
-            || b == MD_BYTE_BANG
-            || b == MD_BYTE_PLUS
-            || b == b','
-            || b == b';'
-            || b == b'?'
-            || b == b'=';
-        if !allowed {
+        if MD_FAST_PLAIN_LUT[b as usize] == 0 {
             return false;
         }
         prev_colon = b == MD_BYTE_COLON;

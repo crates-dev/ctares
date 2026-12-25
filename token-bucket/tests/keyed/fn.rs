@@ -87,7 +87,7 @@ fn test_keyed_limiter_concurrent_sharded_race() {
 
 #[test]
 fn test_live_monotonic_clock_methods() {
-    let gcra: GcraLimiter = GcraLimiter::per_second(1_000, 3).unwrap();
+    let gcra: GcraLimiter = GcraLimiter::per_second(1, 3).unwrap();
     assert!(gcra.check().is_allowed());
     assert!(gcra.check_n(2).is_allowed());
     assert!(!gcra.check().is_allowed());
@@ -448,4 +448,106 @@ fn test_keyed_swar_probing_tombstone_reuse_batch_and_clock() {
     for h in handles {
         h.join().unwrap();
     }
+}
+
+#[test]
+fn test_keyed_high_capacity_hot_key_contention_exact_bounds_and_invalidation() {
+    let tb_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(2_048, 1, 1_000_000_000).unwrap();
+    let tb_lim: Arc<KeyedRateLimiter<String>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(tb_cfg), 256).unwrap());
+    assert!(tb_lim.check_at_ns("hot-tb", 0).is_allowed());
+    let tb_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let tb_ok: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+    let mut tb_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<KeyedRateLimiter<String>> = Arc::clone(&tb_lim);
+        let bar: Arc<Barrier> = Arc::clone(&tb_bar);
+        let ok: Arc<AtomicU64> = Arc::clone(&tb_ok);
+        tb_handles.push(thread::spawn(move || {
+            bar.wait();
+            for step in 0..500u64 {
+                if lim.check_at_ns("hot-tb", step).is_allowed() {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    for h in tb_handles {
+        h.join().unwrap();
+    }
+    assert!(tb_ok.load(Ordering::Acquire) < 2_048);
+    assert!(tb_ok.load(Ordering::Acquire) >= 1_500);
+    assert!(!tb_lim.check_at_ns("hot-tb", 500).is_allowed());
+    assert!(tb_lim.remove("hot-tb"));
+    assert!(tb_lim.check_at_ns("hot-tb", 500).is_allowed());
+    let fw_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(4_096, 1_000_000).unwrap();
+    let fw_lim: Arc<KeyedRateLimiter<String>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(fw_cfg), 256).unwrap());
+    assert!(fw_lim.check_at_ns("hot-fw", 10).is_allowed());
+    let fw_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let fw_ok: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+    let mut fw_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<KeyedRateLimiter<String>> = Arc::clone(&fw_lim);
+        let bar: Arc<Barrier> = Arc::clone(&fw_bar);
+        let ok: Arc<AtomicU64> = Arc::clone(&fw_ok);
+        fw_handles.push(thread::spawn(move || {
+            bar.wait();
+            for step in 0..1_000u64 {
+                if lim.check_at_ns("hot-fw", 10 + step).is_allowed() {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    for h in fw_handles {
+        h.join().unwrap();
+    }
+    assert!(fw_ok.load(Ordering::Acquire) < 4_096);
+    assert!(!fw_lim.check_at_ns("hot-fw", 1_100).is_allowed());
+    assert!(fw_lim.check_at_ns("hot-fw", 2_000_000).is_allowed());
+    let gcra_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1_000_000, 2_048).unwrap();
+    let gcra_lim: Arc<KeyedRateLimiter<String>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 256).unwrap());
+    assert!(gcra_lim.check_at_ns("hot-gcra", 0).is_allowed());
+    let gcra_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let gcra_ok: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+    let mut gcra_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let lim: Arc<KeyedRateLimiter<String>> = Arc::clone(&gcra_lim);
+        let bar: Arc<Barrier> = Arc::clone(&gcra_bar);
+        let ok: Arc<AtomicU64> = Arc::clone(&gcra_ok);
+        gcra_handles.push(thread::spawn(move || {
+            bar.wait();
+            for step in 0..500u64 {
+                if lim.check_at_ns("hot-gcra", step).is_allowed() {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    for h in gcra_handles {
+        h.join().unwrap();
+    }
+    assert!(gcra_ok.load(Ordering::Acquire) < 2_048);
+    assert!(!gcra_lim.check_at_ns("hot-gcra", 500).is_allowed());
+    gcra_lim.clear();
+    assert!(gcra_lim.check_at_ns("hot-gcra", 500).is_allowed());
+    let wide_gcra: GcraConfig = GcraConfig::from_emission_interval_ns(u64::MAX / 2, 1_024).unwrap();
+    let wide_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(wide_gcra), 64).unwrap();
+    assert!(wide_lim.check_at_ns("wide-key", 0).is_allowed());
+    assert!(wide_lim.check_at_ns("wide-key", 0).is_allowed());
+    let multi_step_tb: TokenBucketConfig = TokenBucketConfig::from_nanos(2_048, 3, 1_000).unwrap();
+    let multi_step_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(multi_step_tb), 64).unwrap();
+    assert!(multi_step_lim.check_at_ns("ms-key", 0).is_allowed());
+    assert!(multi_step_lim.check_at_ns("ms-key", 1_000).is_allowed());
+    let unit_ns_tb: TokenBucketConfig = TokenBucketConfig::from_nanos(1_024, 1, 1).unwrap();
+    let unit_ns_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(unit_ns_tb), 64).unwrap();
+    assert!(unit_ns_lim.check_at_ns("u-key", 10_000).is_allowed());
+    assert!(unit_ns_lim.check_at_ns("u-key", 10_000).is_allowed());
+    assert!(unit_ns_lim.check_at_ns("u-key", 20_000).is_allowed());
+    assert!(unit_ns_lim.check_at_ns("u-key", 5_000).is_allowed());
 }

@@ -81,8 +81,11 @@ impl WorkspaceFormatter {
         };
         let mut changed_files: Vec<String> = Vec::new();
         if worker_count <= 1 {
+            let mut read_buf: String = String::with_capacity(4_096);
             for (file_path, kind) in &files {
-                if let Some(changed) = format_single_text_file(file_path, *kind, check)? {
+                if let Some(changed) =
+                    format_single_text_file(file_path, *kind, check, &mut read_buf)?
+                {
                     changed_files.push(changed);
                 }
             }
@@ -96,13 +99,14 @@ impl WorkspaceFormatter {
                     let next_ref: &AtomicUsize = &next_idx;
                     handles.push(s.spawn(move || {
                         let mut local: Vec<IndexedFmtOutcome> = Vec::new();
+                        let mut read_buf: String = String::with_capacity(4_096);
                         loop {
                             let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
                             if idx >= files_ref.len() {
                                 break;
                             }
                             let (ref path, kind): (PathBuf, FileFormatKind) = files_ref[idx];
-                            match format_single_text_file(path, kind, check) {
+                            match format_single_text_file(path, kind, check, &mut read_buf) {
                                 Ok(Some(changed)) => local.push((idx, Ok(changed))),
                                 Ok(None) => {}
                                 Err(err) => local.push((idx, Err(err))),

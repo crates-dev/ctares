@@ -782,4 +782,54 @@ fn swar_bit_plane_kernel_and_auto_batch_parity() {
     let (warm_c, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
         cache_idx.query_top_k_batch_with_backend(&query_refs, 2, 4, &single_pol, None);
     assert!(!warm_c[0].is_empty());
+    let mut simd_idx: InvertedBitIndex = InvertedBitIndex::with_width(512);
+    let mut rng_simd: SeededRng = SeededRng::new(2026);
+    let mut simd_docs: Vec<Sdr> = Vec::with_capacity(520);
+    for id in 0..520_u32 {
+        let base_sdr: Sdr = Sdr::random_block_code(512, 32, &mut rng_simd).unwrap();
+        let mut raw_bits: Vec<u16> = base_sdr.get_bits().clone();
+        for extra in 0..5_u16 {
+            raw_bits.push((id as u16 + extra * 97) % 512);
+        }
+        raw_bits.sort_unstable();
+        raw_bits.dedup();
+        let sdr: Sdr = Sdr::from_bits(512, raw_bits).unwrap();
+        simd_idx.insert(id, &sdr);
+        simd_docs.push(sdr);
+    }
+    let simd_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&simd_idx).unwrap();
+    for q_idx in [0_usize, 17, 127, 255, 519] {
+        let q: &Sdr = &simd_docs[q_idx];
+        assert_eq!(
+            simd_mat.query_overlaps_swar(q, 5, Some(10)),
+            simd_idx.query_top_k_min(q, 5, 10)
+        );
+        assert_eq!(
+            simd_mat.query_overlaps_swar(q, q.len() as u32, None),
+            simd_idx.query_overlaps_min(q, q.len() as u32)
+        );
+    }
+    let simd_q_refs: Vec<&Sdr> = simd_docs.iter().take(64).collect();
+    let (mt_first, mt_be1): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        simd_idx.query_top_k_batch_with_backend(&simd_q_refs, 4, 8, &multi_pol, None);
+    let (mt_second, mt_be2): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        simd_idx.query_top_k_batch_with_backend(&simd_q_refs, 4, 8, &multi_pol, None);
+    assert_eq!(mt_be1, mt_be2);
+    assert_eq!(mt_first, mt_second);
+    let expected_mt0: Vec<BitOverlap> = simd_idx.query_top_k_min(&simd_docs[0], 4, 8);
+    assert_eq!(mt_second[0], expected_mt0);
+    simd_idx.insert(520, &simd_docs[0]);
+    let (mt_after, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        simd_idx.query_top_k_batch_with_backend(&simd_q_refs, 4, 8, &multi_pol, None);
+    assert_eq!(mt_after[0], simd_idx.query_top_k_min(&simd_docs[0], 4, 8));
+    let mut tail_neon_idx: InvertedBitIndex = InvertedBitIndex::with_width(512);
+    for id in 0..=100_u32 {
+        tail_neon_idx.insert(id, &simd_docs[id as usize]);
+    }
+    let tail_neon_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&tail_neon_idx).unwrap();
+    assert_eq!(tail_neon_mat.get_words_per_plane(), 4);
+    assert_eq!(
+        tail_neon_mat.query_overlaps_swar(&simd_docs[100], 5, Some(5)),
+        tail_neon_idx.query_top_k_min(&simd_docs[100], 5, 5)
+    );
 }

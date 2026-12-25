@@ -31,14 +31,14 @@ cargo add tokio-broadcast
 ## Usage
 
 ```rust
-use tokio_broadcast::{Broadcast, BroadcastMap};
+use tokio_broadcast::{Broadcast, BroadcastMap, BroadcastReceiver};
 
 let channel: Broadcast<u64> = Broadcast::new(64);
-let _rx = channel.subscribe();
+let _rx: BroadcastReceiver<u64> = channel.subscribe();
 let _ = channel.send(42);
 
 let map: BroadcastMap<String> = BroadcastMap::new();
-let _room_rx = map.subscribe_or_insert("room-1", 64);
+let _room_rx: BroadcastReceiver<String> = map.subscribe_or_insert("room-1", 64);
 let _ = map.send("room-1", "hello".to_string());
 ```
 

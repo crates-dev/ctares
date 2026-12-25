@@ -531,26 +531,44 @@ where
         }
     }
 
+    /// Returns `true` if a multi-entry shard table currently contains any channel with zero active receivers.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether a `Many` shard table has at least one channel eligible for pruning.
+    #[inline]
+    pub(super) fn has_empty_in_many(&self) -> bool {
+        matches!(
+            self,
+            Self::Many(table)
+                if table
+                    .slots
+                    .iter()
+                    .flatten()
+                    .any(|slot: &BroadcastSlot<T>| slot.value.receiver_count() == 0)
+        )
+    }
+
     /// Removes all channels with zero active receivers from this shard and returns the count removed.
     ///
     /// # Returns
     ///
     /// - `usize` - Number of empty channels removed.
     pub(super) fn prune_empty(&mut self) -> usize {
-        if let Self::Many(table) = self {
-            let removed: usize = table.prune_empty();
-            if table.len == 0 {
+        match self {
+            Self::Many(table) => {
+                let removed: usize = table.prune_empty();
+                if table.len == 0 {
+                    *self = Self::Empty;
+                }
+                removed
+            }
+            Self::One(slot) if slot.value.receiver_count() == 0 => {
                 *self = Self::Empty;
+                1
             }
-            return removed;
+            Self::One(_) | Self::Empty => 0,
         }
-        if let Self::One(slot) = mem::replace(self, Self::Empty) {
-            if slot.value.receiver_count() == 0 {
-                return 1;
-            }
-            *self = Self::One(slot);
-        }
-        0
     }
 }
 
@@ -1231,9 +1249,9 @@ where
     ///
     /// # Returns
     ///
-    /// - `Option<Receiver<T>>` - New receiver if channel exists.
+    /// - `Option<BroadcastReceiver<T>>` - New tracked receiver if channel exists.
     #[inline(always)]
-    pub fn subscribe<K>(&self, key: K) -> Option<Receiver<T>>
+    pub fn subscribe<K>(&self, key: K) -> Option<BroadcastReceiver<T>>
     where
         K: AsRef<str>,
     {
@@ -1256,9 +1274,9 @@ where
     ///
     /// # Returns
     ///
-    /// - `Receiver<T>` - New receiver for the channel.
+    /// - `BroadcastReceiver<T>` - New tracked receiver for the channel.
     #[inline(always)]
-    pub fn subscribe_or_insert<K>(&self, key: K, capacity: usize) -> Receiver<T>
+    pub fn subscribe_or_insert<K>(&self, key: K, capacity: usize) -> BroadcastReceiver<T>
     where
         K: AsRef<str>,
     {
@@ -1286,7 +1304,7 @@ where
     ///
     /// # Returns
     ///
-    /// - `Receiver<T>` - New receiver for the existing or newly inserted channel.
+    /// - `BroadcastReceiver<T>` - New tracked receiver for the existing or newly inserted channel.
     #[cold]
     #[inline(never)]
     fn subscribe_or_insert_cold(
@@ -1295,13 +1313,13 @@ where
         hash: u64,
         key_ref: &str,
         capacity: usize,
-    ) -> Receiver<T> {
+    ) -> BroadcastReceiver<T> {
         let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
         if let Some(sender) = guard.get_by_hash(hash, key_ref) {
             return sender.subscribe();
         }
         let broadcast: Broadcast<T> = Broadcast::new(capacity);
-        let rx: Receiver<T> = broadcast.subscribe();
+        let rx: BroadcastReceiver<T> = broadcast.subscribe();
         let _: Option<Broadcast<T>> = guard.insert_with_hash(hash, key_ref, broadcast);
         shard.count.store(guard.len(), Ordering::Relaxed);
         map.total_len.fetch_add(1, Ordering::Relaxed);
@@ -1548,6 +1566,16 @@ where
         let map: &BroadcastMapStorage<T> = self.get();
         let mut removed: usize = 0;
         for shard in map.shards.iter() {
+            let shard_len: usize = shard.count.load(Ordering::Relaxed);
+            if shard_len == 0 {
+                continue;
+            }
+            if shard_len > 1 {
+                let read_guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
+                if !read_guard.has_empty_in_many() {
+                    continue;
+                }
+            }
             let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
             let evicted: usize = guard.prune_empty();
             if evicted > 0 {

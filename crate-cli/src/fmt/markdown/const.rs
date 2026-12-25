@@ -118,6 +118,33 @@ pub(crate) const MD_BYTE_SQUOTE: u8 = b'\'';
 /// ASCII forward-slash byte used in closing HTML tags.
 pub(crate) const MD_BYTE_SLASH: u8 = b'/';
 
+/// 256-byte lookup table marking plain-ASCII characters safe for zero-CST Markdown fast-path text.
+pub(crate) const MD_FAST_PLAIN_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let b: u8 = i as u8;
+        if b.is_ascii_alphanumeric()
+            || b == b'.'
+            || b == b'-'
+            || b == b':'
+            || b == b'/'
+            || b == b'('
+            || b == b')'
+            || b == b'!'
+            || b == b'+'
+            || b == b','
+            || b == b';'
+            || b == b'?'
+            || b == b'='
+        {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
 /// ASCII exclamation byte used in HTML declarations and comments.
 pub(crate) const MD_BYTE_BANG: u8 = b'!';
 

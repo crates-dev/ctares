@@ -75,3 +75,17 @@ pub(crate) const TOML_INLINE_TABLE_OPEN: &str = "{ ";
 
 /// Taplo inline table closing delimiter with space (` }`).
 pub(crate) const TOML_INLINE_TABLE_CLOSE: &str = " }";
+
+/// 256-byte lookup table marking valid unquoted TOML bare key bytes (`A-Za-z0-9_-`).
+pub(crate) const TOML_BARE_KEY_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let b: u8 = i as u8;
+        if b.is_ascii_alphanumeric() || b == TOML_BYTE_UNDER || b == TOML_BYTE_DASH {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};

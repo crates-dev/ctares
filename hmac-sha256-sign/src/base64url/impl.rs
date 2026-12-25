@@ -383,7 +383,26 @@ impl Base64Url {
             }
         };
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-        let rest_after_simd: &[u8] = bytes;
+        let rest_after_simd: &[u8] = {
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            {
+                if bytes.len() >= 24 {
+                    let (consumed, ok): (usize, bool) =
+                        unsafe { base64url_decode_ssse3(bytes, dst) };
+                    if !ok {
+                        bad |= 0x80;
+                    }
+                    dst = unsafe { dst.add((consumed >> 2) * 3) };
+                    &bytes[consumed..]
+                } else {
+                    bytes
+                }
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+            {
+                bytes
+            }
+        };
         let (blocks16, rest16): (&[[u8; 16]], &[u8]) = rest_after_simd.as_chunks::<16>();
         for blk in blocks16 {
             let mut g: usize = 0;

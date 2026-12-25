@@ -196,8 +196,8 @@ pub(crate) fn parse_fast_json_value(
                 arena.node_len = idx + 1;
                 return Some((idx as u16, 2, false));
             }
-            let mut local_entries: [(u32, u32, u16); JSON_FAST_MAX_ENTRIES] =
-                [(0, 0, 0); JSON_FAST_MAX_ENTRIES];
+            let mut local_entries: [MaybeUninit<(u32, u32, u16)>; JSON_FAST_MAX_ENTRIES] =
+                [MaybeUninit::uninit(); JSON_FAST_MAX_ENTRIES];
             let mut local_count: usize = 0;
             let mut flat_len: u32 = 4;
             let mut force_break: bool = saw_nl_open;
@@ -219,7 +219,7 @@ pub(crate) fn parse_fast_json_value(
                 }
                 flat_len = flat_len.saturating_add((k_end - k_start) + 2 + val_flat);
                 force_break |= val_break;
-                local_entries[local_count] = (k_start, k_end, val_idx);
+                local_entries[local_count].write((k_start, k_end, val_idx));
                 local_count += 1;
                 let _: bool = skip_fast_json_ws(bytes, pos)?;
                 if *pos >= len {
@@ -243,8 +243,11 @@ pub(crate) fn parse_fast_json_value(
                 return None;
             }
             let first_entry: usize = arena.entry_len;
-            arena.entries[first_entry..(first_entry + local_count)]
-                .copy_from_slice(&local_entries[..local_count]);
+            for copy_idx in 0..local_count {
+                // SAFETY: `local_entries[0..local_count]` were initialized in the loop above.
+                arena.entries[first_entry + copy_idx] =
+                    unsafe { local_entries[copy_idx].assume_init() };
+            }
             arena.entry_len = first_entry + local_count;
             let idx: usize = arena.node_len;
             arena.nodes[idx] = FastJsonNode::Object(
@@ -444,29 +447,28 @@ pub(crate) fn try_format_json_fast(input: &str) -> Option<String> {
     }
     let mut pos: usize = 0;
     let _: bool = skip_fast_json_ws(bytes, &mut pos)?;
-    let mut arena: FastJsonArena = FastJsonArena {
-        nodes: [FastJsonNode::Scalar(0, 0); JSON_FAST_MAX_NODES],
-        node_len: 0,
-        entries: [(0, 0, 0); JSON_FAST_MAX_ENTRIES],
-        entry_len: 0,
-        items: [(0, 0); JSON_FAST_MAX_ITEMS],
-        item_len: 0,
-    };
-    let (root_idx, _, _): (u16, u32, bool) = parse_fast_json_value(bytes, &mut pos, 0, &mut arena)?;
-    let _: bool = skip_fast_json_ws(bytes, &mut pos)?;
-    if pos != bytes.len() {
-        return None;
-    }
-    let mut out: String = String::with_capacity(input.len() + (input.len() >> 1) + 32);
-    write_fast_json_node(
-        input,
-        root_idx,
-        0,
-        0,
-        PRETTIER_PRINT_WIDTH,
-        &arena,
-        &mut out,
-    );
-    out.push(TEXT_LF);
-    Some(out)
+    FAST_JSON_ARENA.with(|cell: &RefCell<FastJsonArena>| {
+        let mut arena: RefMut<'_, FastJsonArena> = cell.borrow_mut();
+        arena.node_len = 0;
+        arena.entry_len = 0;
+        arena.item_len = 0;
+        let (root_idx, _, _): (u16, u32, bool) =
+            parse_fast_json_value(bytes, &mut pos, 0, &mut arena)?;
+        let _: bool = skip_fast_json_ws(bytes, &mut pos)?;
+        if pos != bytes.len() {
+            return None;
+        }
+        let mut out: String = String::with_capacity(input.len() + (input.len() >> 1) + 32);
+        write_fast_json_node(
+            input,
+            root_idx,
+            0,
+            0,
+            PRETTIER_PRINT_WIDTH,
+            &arena,
+            &mut out,
+        );
+        out.push(TEXT_LF);
+        Some(out)
+    })
 }

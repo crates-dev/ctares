@@ -148,6 +148,30 @@ pub(crate) unsafe fn sha256_absorb_final_aarch64(
             );
             return sha256_block_regs_aarch64(abcd, efgh, p0, zero, zero, p3, k_ptr);
         }
+        if rem.len() == 32 {
+            let ptr: *const u8 = rem.as_ptr();
+            let zero: uint32x4_t = vdupq_n_u32(0);
+            let m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+            let m1: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+            let m2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+            let m3: uint32x4_t = vsetq_lane_u32(
+                bit_len as u32,
+                vsetq_lane_u32((bit_len >> 32) as u32, zero, 2),
+                3,
+            );
+            return sha256_block_regs_aarch64(abcd, efgh, m0, m1, m2, m3, k_ptr);
+        }
+        if rem.len() == 16 {
+            let zero: uint32x4_t = vdupq_n_u32(0);
+            let m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(rem.as_ptr())));
+            let m1: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+            let m3: uint32x4_t = vsetq_lane_u32(
+                bit_len as u32,
+                vsetq_lane_u32((bit_len >> 32) as u32, zero, 2),
+                3,
+            );
+            return sha256_block_regs_aarch64(abcd, efgh, m0, m1, zero, m3, k_ptr);
+        }
         let mut buf: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
         copy_nonoverlapping(rem.as_ptr(), buf.as_mut_ptr(), rem.len());
         buf[rem.len()] = 0x80;
@@ -252,17 +276,17 @@ pub(crate) fn has_aarch64_sha2() -> bool {
     is_aarch64_feature_detected!("sha2")
 }
 
-/// Returns whether runtime CPU detection confirms x86_64 SHA-NI and SSE4.1 support.
+/// Returns whether runtime CPU detection confirms x86_64 SHA-NI support (which implies SSSE3 + SSE4.1).
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when `sha` and `sse4.1` instructions are supported.
+/// - `bool` - `true` when `sha` instructions are supported.
 #[cfg(target_arch = "x86_64")]
-#[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
+#[cfg(not(target_feature = "sha"))]
 #[cfg(not(debug_assertions))]
 #[inline(always)]
 fn has_x86_sha() -> bool {
-    is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1")
+    is_x86_feature_detected!("sha")
 }
 
 /// Compresses one 64-byte block using x86_64 Intel SHA-NI and SSE4.1 instructions.
@@ -347,6 +371,45 @@ unsafe fn sha256_compress_x86_sha(state: &mut [u32; 8], block: &[u8; SHA256_BLOC
     }
 }
 
+/// Computes one-shot SHA-256 on x86_64 keeping `(st0, st1)` resident in XMM registers across all blocks.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Initial or precomputed SHA-256 state vector.
+/// - `u64` - Bytes already absorbed into `state`.
+/// - `&[u8]` - Input message bytes.
+///
+/// # Returns
+///
+/// - `[u8; SHA256_DIGEST_LEN]` - Final 32-byte big-endian SHA-256 digest.
+#[cfg(target_arch = "x86_64")]
+#[cfg(target_feature = "sha")]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn sha256_oneshot_x86_sha(
+    mut state: [u32; 8],
+    prefix_bytes: u64,
+    data: &[u8],
+) -> [u8; SHA256_DIGEST_LEN] {
+    let total_bytes: u64 = prefix_bytes.wrapping_add(data.len() as u64);
+    let (chunks, rem): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) = data.as_chunks::<SHA256_BLOCK_LEN>();
+    unsafe {
+        for block in chunks {
+            sha256_compress_x86_sha(&mut state, block);
+        }
+        let mut buf: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+        buf[..rem.len()].copy_from_slice(rem);
+        buf[rem.len()] = 0x80;
+        if rem.len() >= 56 {
+            sha256_compress_x86_sha(&mut state, &buf);
+            buf = [0u8; SHA256_BLOCK_LEN];
+        }
+        let bit_len: u64 = total_bytes.wrapping_mul(8);
+        buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress_x86_sha(&mut state, &buf);
+    }
+    sha256_state_to_bytes(&state)
+}
+
 /// Executes one scalar SHA-256 compression round rotating the 8 working state words in place.
 ///
 /// # Arguments
@@ -355,7 +418,7 @@ unsafe fn sha256_compress_x86_sha(state: &mut [u32; 8], block: &[u8; SHA256_BLOC
 /// - `u32` - Sum `SHA256_K[i].wrapping_add(w[i])`.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
-#[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
 #[inline(always)]
 fn sha256_round_scalar(v: &mut [u32; 8], kw: u32) {
     let s1: u32 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
@@ -384,7 +447,7 @@ fn sha256_round_scalar(v: &mut [u32; 8], kw: u32) {
 /// - `&[u8; SHA256_BLOCK_LEN]` - Input message block.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
-#[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
 #[inline(always)]
 fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; SHA256_BLOCK_LEN]) {
     let mut w: [u32; 16] = [0u32; 16];
@@ -469,19 +532,18 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; SHA256_BLOCK_LE
     }
     #[cfg(target_arch = "x86_64")]
     #[cfg(target_feature = "sha")]
-    #[cfg(target_feature = "sse4.1")]
     {
-        // SAFETY: Compile-time target features guarantee `sha` and `sse4.1` support.
+        // SAFETY: Compile-time `sha` target feature implies `sse4.1` support.
         unsafe {
             sha256_compress_x86_sha(state, block);
         }
     }
     #[cfg(target_arch = "x86_64")]
-    #[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
+    #[cfg(not(target_feature = "sha"))]
     #[cfg(not(debug_assertions))]
     {
         if has_x86_sha() {
-            // SAFETY: Runtime feature detection confirmed `sha` and `sse4.1` support.
+            // SAFETY: Runtime feature detection confirmed `sha` support.
             unsafe {
                 sha256_compress_x86_sha(state, block);
             }
@@ -490,7 +552,7 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; SHA256_BLOCK_LE
         sha256_compress_scalar(state, block);
     }
     #[cfg(target_arch = "x86_64")]
-    #[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
+    #[cfg(not(target_feature = "sha"))]
     #[cfg(debug_assertions)]
     {
         sha256_compress_scalar(state, block);
@@ -563,8 +625,15 @@ pub(crate) fn sha256_oneshot_from_state(
         // SAFETY: ARMv8 `sha2` is guaranteed on this target.
         unsafe { sha256_oneshot_aarch64(state, prefix_bytes, data) }
     }
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_feature = "sha")]
+    {
+        // SAFETY: Compile-time `sha` target feature implies `sse4.1` support.
+        unsafe { sha256_oneshot_x86_sha(state, prefix_bytes, data) }
+    }
     #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
     {
         #[cfg(target_arch = "aarch64")]
         #[cfg(target_endian = "little")]
