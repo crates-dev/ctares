@@ -419,7 +419,9 @@ impl ColorContrast {
     pub fn has_sufficient_contrast(text_color: &ColorType, bg_color: &ColorType) -> bool {
         let text_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(text_color);
         let bg_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(bg_color);
-        Self::calculate_contrast_ratio(text_rgb, bg_rgb) >= 4.5
+        let text_lum: f64 = Self::calculate_luminance(text_rgb.0, text_rgb.1, text_rgb.2);
+        let bg_lum: f64 = Self::calculate_luminance(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+        Self::has_min_contrast_luminance(text_lum, bg_lum)
     }
 
     /// Automatically adjusts text color to ensure sufficient contrast with background.
@@ -773,7 +775,12 @@ impl<'a> ColorOutputList<'a> {
     #[inline]
     pub fn to_ansi_string(&self) -> String {
         let Self(items) = self;
-        let mut out: String = String::new();
+        let mut cap: usize = 0;
+        for item in items {
+            let ColorOutput { text, .. } = item;
+            cap += text.len() + 24;
+        }
+        let mut out: String = String::with_capacity(cap);
         for item in items {
             let ColorOutput {
                 text,

@@ -136,18 +136,45 @@ impl InvertedBitIndex {
         }
     }
 
-    /// Removes all record identifiers contained in `ids` across every posting list in a single pass.
+    /// Removes all record identifiers contained in non-empty `ids` across every posting list in a single pass.
     ///
     /// # Arguments
     ///
-    /// - `&BTreeSet<u32>` - Set of record identifiers to purge.
+    /// - `&BTreeSet<u32>` - Non-empty set of record identifiers to purge.
     pub(crate) fn remove_batch(&mut self, ids: &BTreeSet<u32>) {
         let id_list: Vec<u32> = ids.iter().copied().collect();
+        let klen: usize = id_list.len();
+        let min_id: u32 = id_list[0];
+        let max_id: u32 = id_list[klen - 1];
         let mut removed_any: bool = false;
         for list in self.get_mut_postings().iter_mut() {
-            let before: usize = list.len();
-            list.retain(|id: &u32| id_list.binary_search(id).is_err());
-            removed_any |= list.len() != before;
+            if list.is_empty() {
+                continue;
+            }
+            if list[0] > max_id || list[list.len() - 1] < min_id {
+                continue;
+            }
+            let len: usize = list.len();
+            let mut write: usize = 0;
+            let mut read: usize = 0;
+            let mut kill: usize = 0;
+            while read < len {
+                let val: u32 = list[read];
+                while kill < klen && id_list[kill] < val {
+                    kill += 1;
+                }
+                if kill < klen && id_list[kill] == val {
+                    kill += 1;
+                } else {
+                    list[write] = val;
+                    write += 1;
+                }
+                read += 1;
+            }
+            if write != len {
+                list.truncate(write);
+                removed_any = true;
+            }
         }
         for id in id_list {
             self.clear_item_degree(id);

@@ -19,25 +19,39 @@ pub use {base64url::*, hkdf::*, hmac::*, sha256::*, token::*, totp::*};
 #[cfg(not(debug_assertions))]
 use std::arch::is_aarch64_feature_detected;
 #[cfg(target_arch = "x86_64")]
-#[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
-#[cfg(not(debug_assertions))]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
 use std::arch::is_x86_feature_detected;
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_feature = "sha",
+    target_feature = "ssse3",
+    not(debug_assertions)
+))]
+use std::arch::x86_64::{
+    __m128i, _mm_loadu_si128, _mm_set_epi8, _mm_shuffle_epi8, _mm_storeu_si128,
+};
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+use std::arch::x86_64::{
+    _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128,
+    _mm_set1_epi8, _mm_set1_epi32, _mm_subs_epu8,
+};
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "sha", not(debug_assertions)))]
 use std::arch::x86_64::{
-    __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_loadu_si128, _mm_set_epi8,
-    _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi8,
-    _mm_shuffle_epi32, _mm_storeu_si128,
+    _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_sha256msg1_epu32, _mm_sha256msg2_epu32,
+    _mm_sha256rnds2_epu32, _mm_shuffle_epi32,
 };
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::{
     arch::aarch64::{
-        uint8x16_t, uint8x16x2_t, uint8x16x3_t, uint8x16x4_t, uint32x4_t, vaddq_u8, vaddq_u32,
-        vandq_u8, vbslq_u8, vcltq_u8, vdupq_n_u8, vdupq_n_u32, veorq_u8, veorq_u32, vld1q_u8,
-        vld1q_u32, vld2q_u8, vld3q_u8, vld4q_u8, vmaxvq_u8, vminvq_u8, vorrq_u8, vqtbl1q_u8,
-        vqtbl4q_u8, vreinterpretq_u8_u32, vreinterpretq_u32_u8, vrev32q_u8, vsetq_lane_u32,
-        vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshrq_n_u8, vsliq_n_u8,
-        vst1q_u8, vst1q_u32, vst2q_u8, vst3q_u8, vst4q_u8, vsubq_u8,
+        uint8x8_t, uint8x8x3_t, uint8x8x4_t, uint8x16_t, uint8x16x2_t, uint8x16x3_t, uint8x16x4_t,
+        uint32x4_t, vaddq_u8, vaddq_u32, vand_u8, vandq_u8, vbslq_u8, vcltq_u8, vdup_n_u8,
+        vdupq_n_u8, vdupq_n_u32, veor_u8, veorq_u8, veorq_u32, vld1q_u8, vld1q_u32, vld2q_u8,
+        vld3_u8, vld3q_u8, vld4_u8, vld4q_u8, vmaxv_u8, vmaxvq_u8, vminvq_u8, vorr_u8, vorrq_u8,
+        vqtbl1_u8, vqtbl1q_u8, vqtbl4_u8, vqtbl4q_u8, vreinterpretq_u8_u32, vreinterpretq_u32_u8,
+        vrev32q_u8, vsetq_lane_u32, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32,
+        vsha256su1q_u32, vshr_n_u8, vshrq_n_u8, vsli_n_u8, vsliq_n_u8, vst1q_u8, vst1q_u32,
+        vst2q_u8, vst3_u8, vst3q_u8, vst4_u8, vst4q_u8, vsub_u8, vsubq_u8,
     },
     ptr::copy_nonoverlapping,
 };

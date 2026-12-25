@@ -158,6 +158,133 @@ impl CountingBloomFilter {
         }
     }
 
+    /// Increments up to 8 4-bit counters in a 256-bit half-block with saturation using x86_64 AVX2.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u32` - Pointer to the 8 `u32` words of the target half-block.
+    /// - `u64` - Secondary 64-bit hash word.
+    /// - `u32` - Active probe count (`1..=8`).
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn insert_half_avx2(ptr: *mut u32, h2: u64, k: u32) {
+        unsafe {
+            let vh: __m256i = _mm256_set1_epi32(h2 as i32);
+            let rot: usize = ((h2 >> 32) as usize) & 7;
+            let salt: __m256i = _mm256_loadu_si256(BLOOM_SALT.as_ptr().cast::<__m256i>());
+            let shifts: __m256i = _mm256_sllv_epi32(
+                _mm256_srli_epi32(_mm256_mullo_epi32(vh, salt), 29),
+                _mm256_set1_epi32(2),
+            );
+            let nib: __m256i = _mm256_loadu_si256(
+                ACTIVE_NIBBLE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr()
+                    .cast::<__m256i>(),
+            );
+            let one: __m256i = _mm256_loadu_si256(
+                ACTIVE_ONE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr()
+                    .cast::<__m256i>(),
+            );
+            let cur: __m256i = _mm256_loadu_si256(ptr.cast::<__m256i>());
+            let mask: __m256i = _mm256_sllv_epi32(nib, shifts);
+            let sat: __m256i = _mm256_cmpeq_epi32(_mm256_and_si256(cur, mask), mask);
+            let inc: __m256i = _mm256_andnot_si256(sat, _mm256_sllv_epi32(one, shifts));
+            _mm256_storeu_si256(ptr.cast::<__m256i>(), _mm256_add_epi32(cur, inc));
+        }
+    }
+
+    /// Decrements up to 8 non-zero 4-bit counters in a 256-bit half-block using x86_64 AVX2.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u32` - Pointer to the 8 `u32` words of the target half-block.
+    /// - `u64` - Secondary 64-bit hash word.
+    /// - `u32` - Active probe count (`1..=8`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if all active counters were non-zero and decremented.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn remove_half_avx2(ptr: *mut u32, h2: u64, k: u32) -> bool {
+        unsafe {
+            let vh: __m256i = _mm256_set1_epi32(h2 as i32);
+            let rot: usize = ((h2 >> 32) as usize) & 7;
+            let salt: __m256i = _mm256_loadu_si256(BLOOM_SALT.as_ptr().cast::<__m256i>());
+            let shifts: __m256i = _mm256_sllv_epi32(
+                _mm256_srli_epi32(_mm256_mullo_epi32(vh, salt), 29),
+                _mm256_set1_epi32(2),
+            );
+            let nib: __m256i = _mm256_loadu_si256(
+                ACTIVE_NIBBLE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr()
+                    .cast::<__m256i>(),
+            );
+            let one: __m256i = _mm256_loadu_si256(
+                ACTIVE_ONE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr()
+                    .cast::<__m256i>(),
+            );
+            let cur: __m256i = _mm256_loadu_si256(ptr.cast::<__m256i>());
+            let mask: __m256i = _mm256_sllv_epi32(nib, shifts);
+            let val: __m256i = _mm256_and_si256(cur, mask);
+            let is_zero: __m256i = _mm256_cmpeq_epi32(val, _mm256_set1_epi32(0));
+            if _mm256_testz_si256(is_zero, mask) == 0 {
+                return false;
+            }
+            let sat: __m256i = _mm256_cmpeq_epi32(val, mask);
+            let dec: __m256i = _mm256_andnot_si256(sat, _mm256_sllv_epi32(one, shifts));
+            _mm256_storeu_si256(ptr.cast::<__m256i>(), _mm256_sub_epi32(cur, dec));
+            true
+        }
+    }
+
+    /// Tests whether up to 8 active 4-bit counters in a 256-bit half-block are non-zero via AVX2.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Pointer to the 8 `u32` words of the target half-block.
+    /// - `u64` - Secondary 64-bit hash word.
+    /// - `u32` - Active probe count (`1..=8`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when every active counter is non-zero.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn contains_half_avx2(ptr: *const u32, h2: u64, k: u32) -> bool {
+        unsafe {
+            let vh: __m256i = _mm256_set1_epi32(h2 as i32);
+            let rot: usize = ((h2 >> 32) as usize) & 7;
+            let salt: __m256i = _mm256_loadu_si256(BLOOM_SALT.as_ptr().cast::<__m256i>());
+            let shifts: __m256i = _mm256_sllv_epi32(
+                _mm256_srli_epi32(_mm256_mullo_epi32(vh, salt), 29),
+                _mm256_set1_epi32(2),
+            );
+            let nib: __m256i = _mm256_loadu_si256(
+                ACTIVE_NIBBLE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr()
+                    .cast::<__m256i>(),
+            );
+            let cur: __m256i = _mm256_loadu_si256(ptr.cast::<__m256i>());
+            let mask: __m256i = _mm256_sllv_epi32(nib, shifts);
+            let val: __m256i = _mm256_and_si256(cur, mask);
+            let is_zero: __m256i = _mm256_cmpeq_epi32(val, _mm256_set1_epi32(0));
+            _mm256_testz_si256(is_zero, mask) != 0
+        }
+    }
+
     /// Inserts `item`, saturating any counter that reaches `15` to prevent overflow wrap.
     ///
     /// # Arguments
@@ -215,7 +342,15 @@ impl CountingBloomFilter {
                 }
                 return;
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                unsafe {
+                    Self::insert_half_avx2(nibbles.as_mut_ptr().add(base), h2, k);
+                }
+                return;
+            }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
             {
                 let h_lo: u32 = h2 as u32;
                 let rot: usize = ((h2 >> 32) as usize) & 7;
@@ -398,7 +533,12 @@ impl CountingBloomFilter {
                     return true;
                 }
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                return unsafe { Self::remove_half_avx2(nibbles.as_mut_ptr().add(base), h2, k) };
+            }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
             {
                 let h_lo: u32 = h2 as u32;
                 let rot: usize = ((h2 >> 32) as usize) & 7;
@@ -606,7 +746,12 @@ impl CountingBloomFilter {
                     return vmaxvq_u32(vorrq_u32(z0, z1)) == 0;
                 }
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                return unsafe { Self::contains_half_avx2(nibbles.as_ptr().add(base), h2, k) };
+            }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
             {
                 let h_lo: u32 = h2 as u32;
                 let rot: usize = ((h2 >> 32) as usize) & 7;
@@ -743,6 +888,7 @@ impl CountingBloomFilter {
     /// # Returns
     ///
     /// - `u8` - Upper-bound occurrence count in `0..=15`.
+    #[inline]
     pub fn estimate_count(&self, item: &[u8]) -> u8 {
         let (h1, h2): (u64, u64) = hash_pair(item);
         let Self {
@@ -753,23 +899,69 @@ impl CountingBloomFilter {
             hash_count,
         } = self;
         let k: u32 = *hash_count;
-        let mut min_val: u8 = MAX_NIBBLE;
         if *block_count != 0 {
-            let h_lo: u32 = h2 as u32;
-            let (base, lane_mask): (usize, usize) = if k <= 8 {
+            if k <= 8 {
                 let half_count: usize = *block_count << 1;
                 let half_idx: usize =
                     (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-                (half_idx << 3, 7)
-            } else {
-                let block_idx: usize =
-                    (((h1 as u128).wrapping_mul(*block_count as u128)) >> 64) as usize;
-                (block_idx << 4, 15)
-            };
-            let rot: usize = ((h2 >> 32) as usize) & lane_mask;
+                let base: usize = half_idx << 3;
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                {
+                    unsafe {
+                        let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+                        let rot: usize = ((h2 >> 32) as usize) & 7;
+                        let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+                        let nib_ptr: *const u32 = ACTIVE_NIBBLE_8
+                            .get_unchecked((k - 1) as usize)
+                            .get_unchecked(rot)
+                            .as_ptr();
+                        let neg_s0: int32x4_t = vnegq_s32(vreinterpretq_s32_u32(vshlq_n_u32::<2>(
+                            vshrq_n_u32::<29>(vmulq_u32(vh, vld1q_u32(salt_ptr))),
+                        )));
+                        let neg_s1: int32x4_t = vnegq_s32(vreinterpretq_s32_u32(vshlq_n_u32::<2>(
+                            vshrq_n_u32::<29>(vmulq_u32(vh, vld1q_u32(salt_ptr.add(4)))),
+                        )));
+                        let v15: uint32x4_t = vdupq_n_u32(u32::from(MAX_NIBBLE));
+                        let ptr: *const u32 = nibbles.as_ptr().add(base);
+                        let n0: uint32x4_t = vld1q_u32(nib_ptr);
+                        let n1: uint32x4_t = vld1q_u32(nib_ptr.add(4));
+                        let v0: uint32x4_t = vorrq_u32(
+                            vandq_u32(vshlq_u32(vld1q_u32(ptr), neg_s0), n0),
+                            veorq_u32(n0, v15),
+                        );
+                        let v1: uint32x4_t = vorrq_u32(
+                            vandq_u32(vshlq_u32(vld1q_u32(ptr.add(4)), neg_s1), n1),
+                            veorq_u32(n1, v15),
+                        );
+                        return vminvq_u32(vminq_u32(v0, v1)) as u8;
+                    }
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                {
+                    let h_lo: u32 = h2 as u32;
+                    let rot: usize = ((h2 >> 32) as usize) & 7;
+                    let mut min_val: u8 = MAX_NIBBLE;
+                    let mut step: usize = 0;
+                    while step < k as usize {
+                        let lane: usize = (rot + step) & 7;
+                        let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                        let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
+                        let count: u8 = ((word >> shift) & u32::from(MAX_NIBBLE)) as u8;
+                        min_val = min_val.min(count);
+                        step += 1;
+                    }
+                    return min_val;
+                }
+            }
+            let h_lo: u32 = h2 as u32;
+            let block_idx: usize =
+                (((h1 as u128).wrapping_mul(*block_count as u128)) >> 64) as usize;
+            let base: usize = block_idx << 4;
+            let rot: usize = ((h2 >> 32) as usize) & 15;
+            let mut min_val: u8 = MAX_NIBBLE;
             let mut step: usize = 0;
             while step < k as usize {
-                let lane: usize = (rot + step) & lane_mask;
+                let lane: usize = (rot + step) & 15;
                 let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
                 let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
                 let count: u8 = ((word >> shift) & u32::from(MAX_NIBBLE)) as u8;
@@ -778,6 +970,7 @@ impl CountingBloomFilter {
             }
             return min_val;
         }
+        let mut min_val: u8 = MAX_NIBBLE;
         let step: u64 = h2 | 1;
         let mut probe: u64 = h1;
         if *slot_mask != 0 {

@@ -565,17 +565,17 @@ fn custom_debug_fast_path_matches_std_debug_for_all_types() {
     let long_s: String = "x".repeat(300);
     let item: FastDbg = FastDbg {
         id: 255,
-        plain: String::from("hello world"),
-        escaped: String::from("a\"b\\c\nd"),
+        plain: String::from("hello world 0123456789!~"),
+        escaped: String::from("abcdefgh\"b\\c\nd\x7f"),
         long_text: long_s.clone(),
         flag_t: true,
         flag_f: false,
         opt_some: Some(String::from("ok")),
         opt_none: None,
-        slice_ref: "static-str",
+        slice_ref: "static-str-0123456789",
     };
     let expected: String = format!(
-        "FastDbg {{ id: 255, plain: \"hello world\", escaped: \"a\\\"b\\\\c\\nd\", long_text: \"{long_s}\", flag_t: true, flag_f: false, opt_some: Some(\"ok\"), opt_none: None, slice_ref: \"static-str\" }}"
+        "FastDbg {{ id: 255, plain: \"hello world 0123456789!~\", escaped: \"abcdefgh\\\"b\\\\c\\nd\\u{{7f}}\", long_text: \"{long_s}\", flag_t: true, flag_f: false, opt_some: Some(\"ok\"), opt_none: None, slice_ref: \"static-str-0123456789\" }}"
     );
     assert_eq!(format!("{item:?}"), expected);
     assert!(format!("{item:x?}").contains("id: ff"));

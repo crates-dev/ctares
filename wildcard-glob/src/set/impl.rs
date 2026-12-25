@@ -214,7 +214,57 @@ impl GlobSet {
         }
     }
 
-    /// Evaluates one wildcard branch against `candidate`, applying ASCII lowercasing when `case_insensitive` is set.
+    /// Resolves an ASCII-lowercased view of `candidate` lazily on first case-insensitive branch,
+    /// using the caller's 256-byte stack buffer for short inputs and falling back to `heap_lower`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Original candidate string.
+    /// - `&'a mut [MaybeUninit<u8>; 256]` - Stack buffer for zero-allocation lowercasing.
+    /// - `&'a mut String` - Heap fallback buffer for inputs longer than 256 bytes.
+    /// - `&mut u8` - Cache state (`0` = uninitialized, `1` = already lowercase, `2` = stack, `3` = heap).
+    ///
+    /// # Returns
+    ///
+    /// - `&'a str` - Lowercased candidate view.
+    #[inline(always)]
+    fn resolve_lowered<'a>(
+        candidate: &'a str,
+        stack_buf: &'a mut [MaybeUninit<u8>; 256],
+        heap_lower: &'a mut String,
+        lower_state: &mut u8,
+    ) -> &'a str {
+        let bytes: &[u8] = candidate.as_bytes();
+        let len: usize = bytes.len();
+        if *lower_state == 0 {
+            if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
+                *lower_state = 1;
+            } else if len <= 256 {
+                let mut i: usize = 0;
+                while i < len {
+                    unsafe {
+                        stack_buf
+                            .get_unchecked_mut(i)
+                            .write(bytes.get_unchecked(i).to_ascii_lowercase());
+                    }
+                    i += 1;
+                }
+                *lower_state = 2;
+            } else {
+                *heap_lower = candidate.to_ascii_lowercase();
+                *lower_state = 3;
+            }
+        }
+        match *lower_state {
+            1 => candidate,
+            2 => unsafe {
+                from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), len))
+            },
+            _ => heap_lower.as_str(),
+        }
+    }
+
+    /// Evaluates one wildcard branch against `candidate`, reusing a lazily computed lowercase view.
     ///
     /// # Arguments
     ///
@@ -222,20 +272,27 @@ impl GlobSet {
     /// - `&str` - Candidate string.
     /// - `bool` - Whether single-segment wildcards stop at `/`.
     /// - `bool` - Whether ASCII letters match case-insensitively.
+    /// - `&mut [MaybeUninit<u8>; 256]` - Stack lowercase cache buffer.
+    /// - `&mut String` - Heap lowercase fallback buffer.
+    /// - `&mut u8` - Lazy lowercase cache state.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when `branch` matches `candidate`.
-    #[inline]
-    fn match_branch_with_case(
+    #[inline(always)]
+    fn match_branch_cached(
         branch: &CompiledBranch,
         candidate: &str,
         path_aware: bool,
         case_insensitive: bool,
+        stack_buf: &mut [MaybeUninit<u8>; 256],
+        heap_lower: &mut String,
+        lower_state: &mut u8,
     ) -> bool {
-        if case_insensitive && candidate.bytes().any(|b: u8| b.is_ascii_uppercase()) {
-            let lowered: String = candidate.to_ascii_lowercase();
-            return match_branch(branch, &lowered, path_aware);
+        if case_insensitive {
+            let lowered: &str =
+                Self::resolve_lowered(candidate, stack_buf, heap_lower, lower_state);
+            return match_branch(branch, lowered, path_aware);
         }
         match_branch(branch, candidate, path_aware)
     }
@@ -367,6 +424,9 @@ impl GlobSet {
         if branches.is_empty() {
             return false;
         }
+        let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+        let mut heap_lower: String = String::new();
+        let mut lower_state: u8 = 0;
         let mut mask: u64 = if len > 0 {
             first_masks[bytes[0] as usize] & last_masks[bytes[len - 1] as usize]
         } else {
@@ -377,7 +437,15 @@ impl GlobSet {
             mask &= mask - 1;
             let (branch, path_aware, case_insensitive, _): &(CompiledBranch, bool, bool, usize) =
                 unsafe { branches.get_unchecked(idx) };
-            if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
+            if Self::match_branch_cached(
+                branch,
+                candidate,
+                *path_aware,
+                *case_insensitive,
+                &mut stack_buf,
+                &mut heap_lower,
+                &mut lower_state,
+            ) {
                 return true;
             }
         }
@@ -397,7 +465,15 @@ impl GlobSet {
                     bool,
                     usize,
                 ) = unsafe { branches.get_unchecked(idx) };
-                if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
+                if Self::match_branch_cached(
+                    branch,
+                    candidate,
+                    *path_aware,
+                    *case_insensitive,
+                    &mut stack_buf,
+                    &mut heap_lower,
+                    &mut lower_state,
+                ) {
                     return true;
                 }
             }
@@ -428,7 +504,7 @@ impl GlobSet {
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
         let len: usize = bytes.len();
-        let mut best: Option<usize> = if len >= *min_exact_len && len <= *max_exact_len {
+        let best: Option<usize> = if len >= *min_exact_len && len <= *max_exact_len {
             exact.get(candidate).copied()
         } else {
             None
@@ -436,6 +512,9 @@ impl GlobSet {
         if branches.is_empty() {
             return best;
         }
+        let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+        let mut heap_lower: String = String::new();
+        let mut lower_state: u8 = 0;
         let mut mask: u64 = if len > 0 {
             first_masks[bytes[0] as usize] & last_masks[bytes[len - 1] as usize]
         } else {
@@ -451,10 +530,18 @@ impl GlobSet {
                 usize,
             ) = unsafe { branches.get_unchecked(idx) };
             if best.is_some_and(|cur: usize| *pat_idx >= cur) {
-                continue;
+                return best;
             }
-            if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
-                best = Some(*pat_idx);
+            if Self::match_branch_cached(
+                branch,
+                candidate,
+                *path_aware,
+                *case_insensitive,
+                &mut stack_buf,
+                &mut heap_lower,
+                &mut lower_state,
+            ) {
+                return Some(*pat_idx);
             }
         }
         for (block_idx, block) in extra_masks.iter().enumerate() {
@@ -474,10 +561,18 @@ impl GlobSet {
                     usize,
                 ) = unsafe { branches.get_unchecked(idx) };
                 if best.is_some_and(|cur: usize| *pat_idx >= cur) {
-                    continue;
+                    return best;
                 }
-                if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
-                    best = Some(*pat_idx);
+                if Self::match_branch_cached(
+                    branch,
+                    candidate,
+                    *path_aware,
+                    *case_insensitive,
+                    &mut stack_buf,
+                    &mut heap_lower,
+                    &mut lower_state,
+                ) {
+                    return Some(*pat_idx);
                 }
             }
         }
@@ -507,14 +602,16 @@ impl GlobSet {
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
         let len: usize = bytes.len();
+        let exact_idx: Option<usize> = if len >= *min_exact_len && len <= *max_exact_len {
+            exact.get(candidate).copied()
+        } else {
+            None
+        };
         let mut matched: Vec<usize> = Vec::new();
-        if len >= *min_exact_len
-            && len <= *max_exact_len
-            && let Some(&idx) = exact.get(candidate)
-        {
-            matched.push(idx);
-        }
         if !branches.is_empty() {
+            let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+            let mut heap_lower: String = String::new();
+            let mut lower_state: u8 = 0;
             let mut mask: u64 = if len > 0 {
                 first_masks[bytes[0] as usize] & last_masks[bytes[len - 1] as usize]
             } else {
@@ -529,7 +626,18 @@ impl GlobSet {
                     bool,
                     usize,
                 ) = unsafe { branches.get_unchecked(idx) };
-                if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
+                if matched.last() == Some(pat_idx) {
+                    continue;
+                }
+                if Self::match_branch_cached(
+                    branch,
+                    candidate,
+                    *path_aware,
+                    *case_insensitive,
+                    &mut stack_buf,
+                    &mut heap_lower,
+                    &mut lower_state,
+                ) {
                     matched.push(*pat_idx);
                 }
             }
@@ -549,19 +657,27 @@ impl GlobSet {
                         bool,
                         usize,
                     ) = unsafe { branches.get_unchecked(idx) };
-                    if Self::match_branch_with_case(
+                    if matched.last() == Some(pat_idx) {
+                        continue;
+                    }
+                    if Self::match_branch_cached(
                         branch,
                         candidate,
                         *path_aware,
                         *case_insensitive,
+                        &mut stack_buf,
+                        &mut heap_lower,
+                        &mut lower_state,
                     ) {
                         matched.push(*pat_idx);
                     }
                 }
             }
         }
-        matched.sort_unstable();
-        matched.dedup();
+        if let Some(eidx) = exact_idx {
+            let pos: usize = matched.partition_point(|&v: &usize| v < eidx);
+            matched.insert(pos, eidx);
+        }
         matched
     }
 }

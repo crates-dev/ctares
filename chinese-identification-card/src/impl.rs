@@ -127,22 +127,18 @@ impl ChineseIdCard {
         ((lo_hi | gt_nine) & 0x8080_8080_8080_8080) == 0
     }
 
-    /// Validates a Chinese ID card number directly from its raw ASCII bytes using NEON SIMD.
+    /// Computes the GB 11643-1999 check byte for a 17-byte ID body using NEON SIMD and magic mod-11.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Candidate ID card number bytes.
+    /// - `*const u8` - Pointer to at least 17 bytes of candidate ASCII digits.
     ///
     /// # Returns
     ///
-    /// - `bool` - Validation result.
+    /// - `Option<u8>` - Expected check byte (`b'0'..=b'9'` or `b'X'`), or `None` if any digit is invalid.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn is_valid_id_bytes(bytes: &[u8]) -> bool {
-        if bytes.len() != ID_CARD_LEN {
-            return false;
-        }
-        let ptr: *const u8 = bytes.as_ptr();
+    unsafe fn check_byte_from_body_ptr(ptr: *const u8) -> Option<u8> {
         let d16: u8 = unsafe { *ptr.add(16) }.wrapping_sub(ASCII_ZERO);
         let (max_digit, sum16): (u8, u32) = unsafe {
             let raw: uint8x16_t = vld1q_u8(ptr);
@@ -154,12 +150,55 @@ impl ChineseIdCard {
             (max_d, vaddlvq_u16(acc))
         };
         if max_digit.max(d16) > 9 {
-            return false;
+            return None;
         }
         let sum: u32 = sum16 + (u32::from(d16) << 1);
         let q: u32 = (sum * 2979) >> 15;
         let rem: usize = (sum - q * 11) as usize;
-        unsafe { *CHECK_CODES.get_unchecked(rem) == *ptr.add(ID_BODY_LEN) }
+        Some(unsafe { *CHECK_CODES.get_unchecked(rem) })
+    }
+
+    /// Computes the GB 11643-1999 check byte for a 17-byte ID body using SWAR digit validation and magic mod-11.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 17 bytes of candidate ASCII digits.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u8>` - Expected check byte (`b'0'..=b'9'` or `b'X'`), or `None` if any digit is invalid.
+    #[cfg(not(target_arch = "aarch64"))]
+    #[inline(always)]
+    unsafe fn check_byte_from_body_ptr(ptr: *const u8) -> Option<u8> {
+        let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() };
+        let w1: u64 = unsafe { ptr.add(8).cast::<u64>().read_unaligned() };
+        let d16: u8 = unsafe { *ptr.add(16) }.wrapping_sub(ASCII_ZERO);
+        if !Self::is_eight_ascii_digits(w0) || !Self::is_eight_ascii_digits(w1) || d16 > 9 {
+            return None;
+        }
+        let sum: u32 = unsafe {
+            u32::from(*ptr - ASCII_ZERO) * 7
+                + u32::from(*ptr.add(1) - ASCII_ZERO) * 9
+                + u32::from(*ptr.add(2) - ASCII_ZERO) * 10
+                + u32::from(*ptr.add(3) - ASCII_ZERO) * 5
+                + u32::from(*ptr.add(4) - ASCII_ZERO) * 8
+                + u32::from(*ptr.add(5) - ASCII_ZERO) * 4
+                + u32::from(*ptr.add(6) - ASCII_ZERO) * 2
+                + u32::from(*ptr.add(7) - ASCII_ZERO)
+                + u32::from(*ptr.add(8) - ASCII_ZERO) * 6
+                + u32::from(*ptr.add(9) - ASCII_ZERO) * 3
+                + u32::from(*ptr.add(10) - ASCII_ZERO) * 7
+                + u32::from(*ptr.add(11) - ASCII_ZERO) * 9
+                + u32::from(*ptr.add(12) - ASCII_ZERO) * 10
+                + u32::from(*ptr.add(13) - ASCII_ZERO) * 5
+                + u32::from(*ptr.add(14) - ASCII_ZERO) * 8
+                + u32::from(*ptr.add(15) - ASCII_ZERO) * 4
+                + u32::from(d16) * 2
+        };
+        let q: u32 = (sum * 2979) >> 15;
+        let rem: usize = (sum - q * 11) as usize;
+        let _: [u8; 17] = WEIGHTS;
+        Some(CHECK_CODES[rem])
     }
 
     /// Validates a Chinese ID card number directly from its raw ASCII bytes.
@@ -171,40 +210,16 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `bool` - Validation result.
-    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn is_valid_id_bytes(bytes: &[u8]) -> bool {
         if bytes.len() != ID_CARD_LEN {
             return false;
         }
         let ptr: *const u8 = bytes.as_ptr();
-        let w0: u64 = unsafe { ptr.cast::<u64>().read_unaligned() };
-        let w1: u64 = unsafe { ptr.add(8).cast::<u64>().read_unaligned() };
-        let d16: u8 = bytes[16].wrapping_sub(ASCII_ZERO);
-        if !Self::is_eight_ascii_digits(w0) || !Self::is_eight_ascii_digits(w1) || d16 > 9 {
-            return false;
+        match unsafe { Self::check_byte_from_body_ptr(ptr) } {
+            Some(expected) => expected == unsafe { *ptr.add(ID_BODY_LEN) },
+            None => false,
         }
-        let sum: u32 = u32::from(bytes[0] - ASCII_ZERO) * 7
-            + u32::from(bytes[1] - ASCII_ZERO) * 9
-            + u32::from(bytes[2] - ASCII_ZERO) * 10
-            + u32::from(bytes[3] - ASCII_ZERO) * 5
-            + u32::from(bytes[4] - ASCII_ZERO) * 8
-            + u32::from(bytes[5] - ASCII_ZERO) * 4
-            + u32::from(bytes[6] - ASCII_ZERO) * 2
-            + u32::from(bytes[7] - ASCII_ZERO)
-            + u32::from(bytes[8] - ASCII_ZERO) * 6
-            + u32::from(bytes[9] - ASCII_ZERO) * 3
-            + u32::from(bytes[10] - ASCII_ZERO) * 7
-            + u32::from(bytes[11] - ASCII_ZERO) * 9
-            + u32::from(bytes[12] - ASCII_ZERO) * 10
-            + u32::from(bytes[13] - ASCII_ZERO) * 5
-            + u32::from(bytes[14] - ASCII_ZERO) * 8
-            + u32::from(bytes[15] - ASCII_ZERO) * 4
-            + u32::from(d16) * 2;
-        let q: u32 = (sum * 2979) >> 15;
-        let rem: usize = (sum - q * 11) as usize;
-        let _: [u8; 17] = WEIGHTS;
-        CHECK_CODES[rem] == bytes[ID_BODY_LEN]
     }
 
     /// Converts an erased reference back to `String` via `T::to_string`.
@@ -304,24 +319,13 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `Option<char>` - Computed 18th check character, or `None` if length or digits are invalid.
-    #[inline]
+    #[inline(always)]
     pub fn compute_check_char(prefix17: &str) -> Option<char> {
         let bytes: &[u8] = prefix17.as_bytes();
         if bytes.len() != ID_BODY_LEN {
             return None;
         }
-        let mut sum: u32 = 0;
-        let mut i: usize = 0;
-        while i < ID_BODY_LEN {
-            let d: u8 = bytes[i].wrapping_sub(ASCII_ZERO);
-            if d > 9 {
-                return None;
-            }
-            sum += u32::from(d) * u32::from(WEIGHTS[i]);
-            i += 1;
-        }
-        let rem: usize = (sum % 11) as usize;
-        Some(char::from(CHECK_CODES[rem]))
+        unsafe { Self::check_byte_from_body_ptr(bytes.as_ptr()) }.map(char::from)
     }
 
     /// Validates checksum and calendar date, extracting structured [`ChineseIdInfo`].

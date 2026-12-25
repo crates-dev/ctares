@@ -7,7 +7,7 @@ impl Currency {
     /// # Returns
     ///
     /// - `&'static str` - the three-letter uppercase currency code.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub const fn code(&self) -> &'static str {
         match self {
             Currency::Usd => "USD",
@@ -43,7 +43,7 @@ impl Currency {
     /// # Returns
     ///
     /// - `u32` - the exponent Stripe uses when serializing amounts.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub const fn exponent(&self) -> u32 {
         match self {
             Currency::Usd | Currency::Eur | Currency::Gbp | Currency::Chf => {
@@ -58,7 +58,7 @@ impl Currency {
     /// # Returns
     ///
     /// - `u32` - `100` for two-decimal currencies and `1` for JPY.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub const fn minor_units_divisor(&self) -> u32 {
         match self {
             Currency::Usd | Currency::Eur | Currency::Gbp | Currency::Chf => MINOR_UNITS_DIVISOR,
@@ -78,7 +78,7 @@ impl Display for Currency {
     /// # Returns
     ///
     /// A `Formatter` writing the uppercase currency code.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.code())
     }
@@ -98,7 +98,7 @@ impl FromStr for Currency {
     ///
     /// - `Result<Self, Self::Err>` - the parsed currency, or the
     ///   reason the code was not recognised.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let bytes: &[u8] = text.as_bytes();
         if bytes.len() == 3 {
@@ -129,7 +129,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - a zero-valued amount.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub const fn zero(currency: Currency) -> Self {
         Self {
             amount: 0,
@@ -150,7 +150,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - the amount, unchanged.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub const fn from_minor(amount: i64, currency: Currency) -> Self {
         Self { amount, currency }
     }
@@ -168,7 +168,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - the amount converted into minor units.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub const fn from_major(amount: i64, currency: Currency) -> Self {
         let scale: i64 = currency.minor_units_divisor() as i64;
         Self {
@@ -182,7 +182,7 @@ impl Money {
     /// # Returns
     ///
     /// - `&'static str` - the three-letter uppercase currency code.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn currency_code(&self) -> &'static str {
         self.get_currency().code()
     }
@@ -193,7 +193,7 @@ impl Money {
     ///
     /// - `Decimal` - the minor-unit count rescaled by the currency's
     ///   exponent, so `200` USD reads back as `2.00`.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn to_major(&self) -> Decimal {
         Decimal::new(self.get_amount(), self.get_currency().exponent())
     }
@@ -210,7 +210,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - the same minor-unit count under a new currency.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn with_currency(&self, currency: Currency) -> Self {
         Self {
             amount: self.get_amount(),
@@ -223,7 +223,7 @@ impl Money {
     /// # Returns
     ///
     /// - `bool` - `true` when the amount is below zero.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn is_negative(&self) -> bool {
         self.get_amount() < 0
     }
@@ -233,7 +233,7 @@ impl Money {
     /// # Returns
     ///
     /// - `Self` - the absolute value of the amount.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn abs(&self) -> Self {
         Self {
             amount: self.get_amount().abs(),
@@ -251,7 +251,7 @@ impl Money {
     ///
     /// - `Result<Self, StripeParseError>` - the sum, or an error when
     ///   the currencies differ or the addition overflows `i64`.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn checked_add(&self, other: Self) -> Result<Self, StripeParseError> {
         if self.get_currency() != other.get_currency() {
             return Err(StripeParseError::CurrencyMismatch {
@@ -281,7 +281,7 @@ impl Display for Money {
     /// # Returns
     ///
     /// A `Formatter` writing the decimal amount and its currency code.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let amount: i64 = self.get_amount();
         let currency: Currency = self.get_currency();

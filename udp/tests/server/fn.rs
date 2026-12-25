@@ -60,10 +60,12 @@ async fn test_server_config_and_equality() {
 #[tokio::test]
 async fn test_context_socket_response_panic_errors_and_utils() {
     let raw_socket: UdpSocket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let wrapped_from_arc: ArcRwLockUdpSocket =
-        ArcRwLockUdpSocket::from(Arc::new(RwLock::new(raw_socket)));
-    let write_guard: RwLockWriteGuard<'_, UdpSocket> = wrapped_from_arc.get_write_lock().await;
-    drop(write_guard);
+    let wrapped_from_arc: ArcRwLockUdpSocket = ArcRwLockUdpSocket::from(Arc::new(raw_socket));
+    assert!(wrapped_from_arc.as_socket().local_addr().is_ok());
+    let cloned_arc: Arc<UdpSocket> = wrapped_from_arc.clone_arc();
+    assert!(cloned_arc.local_addr().is_ok());
+    let locked_num: Arc<RwLock<u32>> = LockUtils::arc_rwlock(7u32);
+    assert_eq!(*locked_num.read().await, 7u32);
     let default_ctx: Context = Context::default();
     assert!(!default_ctx.get_aborted().await);
     assert!(default_ctx.try_get_socket().await.is_none());
@@ -112,16 +114,6 @@ async fn test_context_socket_response_panic_errors_and_utils() {
     let mut recv_buf: [u8; 64] = [0u8; 64];
     let (n, _): (usize, SocketAddr) = receiver.recv_from(&mut recv_buf).await.unwrap();
     assert_eq!(&recv_buf[..n], b"fast-path");
-    let lock_sock: ArcRwLockUdpSocket = arc_socket.clone();
-    let write_holder: JoinHandle<()> = tokio::spawn(async move {
-        let _w: RwLockWriteGuard<'_, UdpSocket> = lock_sock.get_write_lock().await;
-        sleep(Duration::from_millis(20)).await;
-    });
-    sleep(Duration::from_millis(5)).await;
-    ctx.send(b"contended-path").await.unwrap();
-    write_holder.await.unwrap();
-    let (n2, _): (usize, SocketAddr) = receiver.recv_from(&mut recv_buf).await.unwrap();
-    assert_eq!(&recv_buf[..n2], b"contended-path");
     let oversize: Vec<u8> = vec![0u8; 70_000];
     assert!(matches!(
         ctx.send(oversize.clone()).await.unwrap_err(),
@@ -242,6 +234,7 @@ async fn test_server_run_all_paths() {
     cfg.host("127.0.0.1").await;
     cfg.port(port).await;
     cfg.buffer_size(65535).await;
+    cfg.ttl(64).await;
     let srv: Server = Server::new().await;
     srv.server_config(cfg).await;
     let ctrl: ServerControlHook = srv.run().await.unwrap();

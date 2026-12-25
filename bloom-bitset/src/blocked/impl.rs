@@ -100,6 +100,122 @@ impl BlockedBloomFilter {
         }
     }
 
+    /// Inserts up to 8 probes into a 256-bit half-block using x86_64 AVX2 `vpsllvd`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u32` - Pointer to the 8 `u32` words of the target half-block.
+    /// - `u64` - Secondary 64-bit hash word.
+    /// - `u32` - Active probe count (`1..=8`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one bit changed from `0` to `1`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn insert_half_avx2(ptr: *mut u32, h2: u64, k: u32) -> bool {
+        unsafe {
+            let vh: __m256i = _mm256_set1_epi32(h2 as i32);
+            let rot: usize = ((h2 >> 32) as usize) & 7;
+            let salt: __m256i = _mm256_loadu_si256(BLOOM_SALT.as_ptr().cast::<__m256i>());
+            let ones: __m256i = _mm256_loadu_si256(
+                ACTIVE_ONE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr()
+                    .cast::<__m256i>(),
+            );
+            let shifts: __m256i = _mm256_srli_epi32(_mm256_mullo_epi32(vh, salt), 27);
+            let mask: __m256i = _mm256_sllv_epi32(ones, shifts);
+            let cur: __m256i = _mm256_loadu_si256(ptr.cast::<__m256i>());
+            let updated: __m256i = _mm256_or_si256(cur, mask);
+            _mm256_storeu_si256(ptr.cast::<__m256i>(), updated);
+            _mm256_testc_si256(cur, mask) == 0
+        }
+    }
+
+    /// Tests up to 8 probes against a 256-bit half-block using x86_64 AVX2 `vpsllvd`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Pointer to the 8 `u32` words of the target half-block.
+    /// - `u64` - Secondary 64-bit hash word.
+    /// - `u32` - Active probe count (`1..=8`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when all active probe bits are set.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn contains_half_avx2(ptr: *const u32, h2: u64, k: u32) -> bool {
+        unsafe {
+            let vh: __m256i = _mm256_set1_epi32(h2 as i32);
+            let rot: usize = ((h2 >> 32) as usize) & 7;
+            let salt: __m256i = _mm256_loadu_si256(BLOOM_SALT.as_ptr().cast::<__m256i>());
+            let ones: __m256i = _mm256_loadu_si256(
+                ACTIVE_ONE_8
+                    .get_unchecked((k - 1) as usize)
+                    .get_unchecked(rot)
+                    .as_ptr()
+                    .cast::<__m256i>(),
+            );
+            let shifts: __m256i = _mm256_srli_epi32(_mm256_mullo_epi32(vh, salt), 27);
+            let mask: __m256i = _mm256_sllv_epi32(ones, shifts);
+            let cur: __m256i = _mm256_loadu_si256(ptr.cast::<__m256i>());
+            _mm256_testc_si256(cur, mask) != 0
+        }
+    }
+
+    /// Bitwise-ORs two equal-length block slices using x86_64 AVX2 256-bit registers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [BloomBlock]` - Destination blocks updated in place.
+    /// - `&[BloomBlock]` - Source blocks of identical length.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn union_blocks_avx2(dst: &mut [BloomBlock], src: &[BloomBlock]) {
+        unsafe {
+            let mut d_ptr: *mut __m256i = dst.as_mut_ptr().cast::<__m256i>();
+            let mut s_ptr: *const __m256i = src.as_ptr().cast::<__m256i>();
+            let count: usize = dst.len() * 2;
+            let mut i: usize = 0;
+            while i < count {
+                let a: __m256i = _mm256_loadu_si256(d_ptr);
+                let b: __m256i = _mm256_loadu_si256(s_ptr);
+                _mm256_storeu_si256(d_ptr, _mm256_or_si256(a, b));
+                d_ptr = d_ptr.add(1);
+                s_ptr = s_ptr.add(1);
+                i += 1;
+            }
+        }
+    }
+
+    /// Bitwise-ANDs two equal-length block slices using x86_64 AVX2 256-bit registers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [BloomBlock]` - Destination blocks updated in place.
+    /// - `&[BloomBlock]` - Source blocks of identical length.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn intersect_blocks_avx2(dst: &mut [BloomBlock], src: &[BloomBlock]) {
+        unsafe {
+            let mut d_ptr: *mut __m256i = dst.as_mut_ptr().cast::<__m256i>();
+            let mut s_ptr: *const __m256i = src.as_ptr().cast::<__m256i>();
+            let count: usize = dst.len() * 2;
+            let mut i: usize = 0;
+            while i < count {
+                let a: __m256i = _mm256_loadu_si256(d_ptr);
+                let b: __m256i = _mm256_loadu_si256(s_ptr);
+                _mm256_storeu_si256(d_ptr, _mm256_and_si256(a, b));
+                d_ptr = d_ptr.add(1);
+                s_ptr = s_ptr.add(1);
+                i += 1;
+            }
+        }
+    }
+
     /// Inserts `item` into the filter and returns `true` if at least one bit changed from `0` to `1`.
     ///
     /// # Arguments
@@ -147,7 +263,13 @@ impl BlockedBloomFilter {
                     return vmaxvq_u32(vorrq_u32(m0, m1)) != 0;
                 }
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                let ptr: *mut u32 = unsafe { blocks.as_mut_ptr().cast::<u32>().add(half_idx << 3) };
+                return unsafe { Self::insert_half_avx2(ptr, h2, k) };
+            }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
             {
                 let block: &mut BloomBlock = unsafe { blocks.get_unchecked_mut(half_idx >> 1) };
                 let word_base: usize = (half_idx & 1) << 2;
@@ -275,7 +397,13 @@ impl BlockedBloomFilter {
                     return vmaxvq_u32(vorrq_u32(m0, m1)) == 0;
                 }
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                let ptr: *const u32 = unsafe { blocks.as_ptr().cast::<u32>().add(half_idx << 3) };
+                return unsafe { Self::contains_half_avx2(ptr, h2, k) };
+            }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
             {
                 let block: &BloomBlock = unsafe { blocks.get_unchecked(half_idx >> 1) };
                 let word_base: usize = (half_idx & 1) << 2;
@@ -377,20 +505,40 @@ impl BlockedBloomFilter {
         *hash_count
     }
 
-    /// Counts total set bits across all blocks.
+    /// Counts total set bits across all blocks using NEON `vcntq_u8` vector popcount on aarch64.
     ///
     /// # Returns
     ///
     /// - `usize` - Number of `1` bits currently set.
     pub fn count_ones(&self) -> usize {
         let Self { blocks, .. } = self;
-        let mut ones: usize = 0;
-        for block in blocks {
-            for &word in &block.words {
-                ones += word.count_ones() as usize;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unsafe {
+                let mut acc: uint64x2_t = vdupq_n_u64(0);
+                for block in blocks {
+                    let ptr: *const u8 = block.words.as_ptr().cast::<u8>();
+                    let c0: uint8x16_t = vcntq_u8(vld1q_u8(ptr));
+                    let c1: uint8x16_t = vcntq_u8(vld1q_u8(ptr.add(16)));
+                    let c2: uint8x16_t = vcntq_u8(vld1q_u8(ptr.add(32)));
+                    let c3: uint8x16_t = vcntq_u8(vld1q_u8(ptr.add(48)));
+                    let sum8: uint8x16_t = vaddq_u8(vaddq_u8(c0, c1), vaddq_u8(c2, c3));
+                    let sum32: uint32x4_t = vpaddlq_u16(vpaddlq_u8(sum8));
+                    acc = vpadalq_u32(acc, sum32);
+                }
+                vaddvq_u64(acc) as usize
             }
         }
-        ones
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let mut ones: usize = 0;
+            for block in blocks {
+                for &word in &block.words {
+                    ones += word.count_ones() as usize;
+                }
+            }
+            ones
+        }
     }
 
     /// Estimates the number of distinct inserted elements from bit density.
@@ -426,12 +574,47 @@ impl BlockedBloomFilter {
         if blocks.len() != other_blocks.len() || *hash_count != *other_k {
             return false;
         }
-        for (dst, src) in blocks.iter_mut().zip(other_blocks.iter()) {
-            for (d, s) in dst.words.iter_mut().zip(src.words.iter()) {
-                *d |= *s;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unsafe {
+                let mut dst_ptr: *mut u64 = blocks.as_mut_ptr().cast::<u64>();
+                let mut src_ptr: *const u64 = other_blocks.as_ptr().cast::<u64>();
+                let end_ptr: *const u64 = src_ptr.add(blocks.len() * BLOCK_WORDS);
+                while src_ptr < end_ptr {
+                    let d0: uint64x2_t = vorrq_u64(vld1q_u64(dst_ptr), vld1q_u64(src_ptr));
+                    let d1: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(2)), vld1q_u64(src_ptr.add(2)));
+                    let d2: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(4)), vld1q_u64(src_ptr.add(4)));
+                    let d3: uint64x2_t =
+                        vorrq_u64(vld1q_u64(dst_ptr.add(6)), vld1q_u64(src_ptr.add(6)));
+                    vst1q_u64(dst_ptr, d0);
+                    vst1q_u64(dst_ptr.add(2), d1);
+                    vst1q_u64(dst_ptr.add(4), d2);
+                    vst1q_u64(dst_ptr.add(6), d3);
+                    dst_ptr = dst_ptr.add(BLOCK_WORDS);
+                    src_ptr = src_ptr.add(BLOCK_WORDS);
+                }
             }
+            true
         }
-        true
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            unsafe {
+                Self::union_blocks_avx2(blocks, other_blocks);
+            }
+            true
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            for (dst, src) in blocks.iter_mut().zip(other_blocks.iter()) {
+                for (d, s) in dst.words.iter_mut().zip(src.words.iter()) {
+                    *d |= *s;
+                }
+            }
+            true
+        }
     }
 
     /// Computes bitwise intersection (`self &= other`) when dimensions and hash counts match.
@@ -452,12 +635,47 @@ impl BlockedBloomFilter {
         if blocks.len() != other_blocks.len() || *hash_count != *other_k {
             return false;
         }
-        for (dst, src) in blocks.iter_mut().zip(other_blocks.iter()) {
-            for (d, s) in dst.words.iter_mut().zip(src.words.iter()) {
-                *d &= *s;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unsafe {
+                let mut dst_ptr: *mut u64 = blocks.as_mut_ptr().cast::<u64>();
+                let mut src_ptr: *const u64 = other_blocks.as_ptr().cast::<u64>();
+                let end_ptr: *const u64 = src_ptr.add(blocks.len() * BLOCK_WORDS);
+                while src_ptr < end_ptr {
+                    let d0: uint64x2_t = vandq_u64(vld1q_u64(dst_ptr), vld1q_u64(src_ptr));
+                    let d1: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(2)), vld1q_u64(src_ptr.add(2)));
+                    let d2: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(4)), vld1q_u64(src_ptr.add(4)));
+                    let d3: uint64x2_t =
+                        vandq_u64(vld1q_u64(dst_ptr.add(6)), vld1q_u64(src_ptr.add(6)));
+                    vst1q_u64(dst_ptr, d0);
+                    vst1q_u64(dst_ptr.add(2), d1);
+                    vst1q_u64(dst_ptr.add(4), d2);
+                    vst1q_u64(dst_ptr.add(6), d3);
+                    dst_ptr = dst_ptr.add(BLOCK_WORDS);
+                    src_ptr = src_ptr.add(BLOCK_WORDS);
+                }
             }
+            true
         }
-        true
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            unsafe {
+                Self::intersect_blocks_avx2(blocks, other_blocks);
+            }
+            true
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            for (dst, src) in blocks.iter_mut().zip(other_blocks.iter()) {
+                for (d, s) in dst.words.iter_mut().zip(src.words.iter()) {
+                    *d &= *s;
+                }
+            }
+            true
+        }
     }
 
     /// Returns the fraction of bits currently set (`count_ones / bit_len`) in `[0.0, 1.0]`.

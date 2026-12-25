@@ -208,3 +208,131 @@ fn test_thread_request() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn test_write_vectored_all_partial_interrupted_zero_and_large_tcp_frame() {
+    struct MockVectoredWriter {
+        out: Vec<u8>,
+        max_per_call: usize,
+        interrupt_once: bool,
+        fail_zero: bool,
+        fail_broken_pipe: bool,
+    }
+    impl Write for MockVectoredWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_vectored(&[IoSlice::new(buf)])
+        }
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            if self.interrupt_once {
+                self.interrupt_once = false;
+                return Err(io::Error::new(ErrorKind::Interrupted, "retry"));
+            }
+            if self.fail_broken_pipe {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "broken"));
+            }
+            if self.fail_zero {
+                return Ok(0);
+            }
+            let mut rem: usize = self.max_per_call;
+            let mut written: usize = 0;
+            for b in bufs {
+                if rem == 0 {
+                    break;
+                }
+                let take: usize = b.len().min(rem);
+                self.out.extend_from_slice(&b[..take]);
+                written += take;
+                rem -= take;
+            }
+            Ok(written)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for step in [1usize, 2, 3, 5, 7, 16] {
+        let mut mock: MockVectoredWriter = MockVectoredWriter {
+            out: Vec::new(),
+            max_per_call: step,
+            interrupt_once: true,
+            fail_zero: false,
+            fail_broken_pipe: false,
+        };
+        let mut slices: [IoSlice<'_>; 4] = [
+            IoSlice::new(b""),
+            IoSlice::new(b"hello-"),
+            IoSlice::new(b""),
+            IoSlice::new(b"world\r\n\r\n"),
+        ];
+        RequestBuilder::write_vectored_all(&mut mock, &mut slices).unwrap();
+        assert_eq!(mock.out, b"hello-world\r\n\r\n");
+    }
+    let mut mock_zero: MockVectoredWriter = MockVectoredWriter {
+        out: Vec::new(),
+        max_per_call: 4,
+        interrupt_once: false,
+        fail_zero: true,
+        fail_broken_pipe: false,
+    };
+    let mut one_slice: [IoSlice<'_>; 1] = [IoSlice::new(b"abc")];
+    assert_eq!(
+        RequestBuilder::write_vectored_all(&mut mock_zero, &mut one_slice)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WriteZero
+    );
+    let mut mock_err: MockVectoredWriter = MockVectoredWriter {
+        out: Vec::new(),
+        max_per_call: 4,
+        interrupt_once: false,
+        fail_zero: false,
+        fail_broken_pipe: true,
+    };
+    let mut err_slice: [IoSlice<'_>; 1] = [IoSlice::new(b"abc")];
+    assert_eq!(
+        RequestBuilder::write_vectored_all(&mut mock_err, &mut err_slice)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::BrokenPipe
+    );
+    let mut mock_empty: MockVectoredWriter = MockVectoredWriter {
+        out: Vec::new(),
+        max_per_call: 4,
+        interrupt_once: false,
+        fail_zero: false,
+        fail_broken_pipe: false,
+    };
+    let mut empty_slices: [IoSlice<'_>; 2] = [IoSlice::new(b""), IoSlice::new(b"")];
+    RequestBuilder::write_vectored_all(&mut mock_empty, &mut empty_slices).unwrap();
+    assert!(mock_empty.out.is_empty());
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port: usize = listener.local_addr().unwrap().port() as usize;
+    let big_payload: Vec<u8> = vec![b'V'; 12_288];
+    let expected_len: usize = big_payload.len() + 4;
+    let server: JoinHandle<Vec<u8>> = spawn(move || {
+        let (mut stream, _): (TcpStream, _) = listener.accept().unwrap();
+        let mut received: Vec<u8> = Vec::with_capacity(expected_len);
+        let mut chunk: [u8; 4096] = [0u8; 4096];
+        while received.len() < expected_len {
+            let n: usize = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..n]);
+        }
+        let _: Result<(), _> = stream.write_all(b"vectored-ok");
+        let _: Result<(), _> = stream.shutdown(Shutdown::Write);
+        received
+    });
+    let mut client: BoxRequestTrait = RequestBuilder::new()
+        .host("127.0.0.1")
+        .port(port)
+        .timeout(2_000)
+        .buffer(1_024)
+        .build();
+    let resp: BoxResponseTrait = client.send(&big_payload).unwrap();
+    assert_eq!(resp.text(), "vectored-ok");
+    let got: Vec<u8> = server.join().unwrap();
+    assert_eq!(got.len(), expected_len);
+    assert!(got.ends_with(b"\r\n\r\n"));
+}

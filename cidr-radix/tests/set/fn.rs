@@ -598,4 +598,50 @@ fn test_cidr_ipv4_helpers_set_algebra_and_lpm_map() {
     );
     assert_eq!(map.remove(IpCidr::parse("2001:db8:1::/48").unwrap()), None);
     assert_eq!(map.len(), 3);
+    let any_v4_set: IpCidrSet = IpCidrSet::parse_list(["0.0.0.0/0"]).unwrap();
+    assert!(any_v4_set.overlaps_cidr(IpCidr::parse("10.0.0.0/24").unwrap()));
+    let mut dense_v4: Vec<IpCidr> = Vec::new();
+    for b in 0..20u8 {
+        dense_v4.push(IpCidr::V4(
+            Ipv4Cidr::new(Ipv4Addr::new(10, b * 2, 1, 0), 24).unwrap(),
+        ));
+    }
+    dense_v4.push(IpCidr::V4(
+        Ipv4Cidr::new(Ipv4Addr::new(10, 0, 5, 0), 24).unwrap(),
+    ));
+    dense_v4.push(IpCidr::V4(
+        Ipv4Cidr::new(Ipv4Addr::new(20, 0, 1, 0), 24).unwrap(),
+    ));
+    dense_v4.push(IpCidr::V4(
+        Ipv4Cidr::new(Ipv4Addr::new(20, 0, 5, 0), 24).unwrap(),
+    ));
+    let dense_set: IpCidrSet = IpCidrSet::from_cidrs(&dense_v4);
+    assert!(dense_set.overlaps_cidr(IpCidr::parse("10.0.0.0/20").unwrap()));
+    assert!(dense_set.overlaps_cidr(IpCidr::parse("10.0.4.0/22").unwrap()));
+    assert!(!dense_set.overlaps_cidr(IpCidr::parse("10.0.2.0/24").unwrap()));
+    assert!(!dense_set.overlaps_cidr(IpCidr::parse("10.1.0.0/24").unwrap()));
+    assert!(dense_set.overlaps_cidr(IpCidr::parse("10.2.1.0/24").unwrap()));
+    assert!(!dense_set.overlaps_cidr(IpCidr::parse("10.2.2.0/24").unwrap()));
+    assert!(dense_set.overlaps_cidr(IpCidr::parse("20.0.4.0/22").unwrap()));
+    assert!(!dense_set.overlaps_cidr(IpCidr::parse("20.0.0.0/24").unwrap()));
+    assert!(!dense_set.overlaps_cidr(IpCidr::parse("20.0.2.0/24").unwrap()));
+    assert!(!dense_set.overlaps_cidr(IpCidr::parse("20.0.10.0/24").unwrap()));
+    assert!(dense_set.overlaps_cidr(IpCidr::parse("10.0.0.0/7").unwrap()));
+    assert!(!dense_set.overlaps_cidr(IpCidr::parse("8.0.0.0/7").unwrap()));
+    assert!(!dense_set.overlaps_cidr(IpCidr::parse("220.0.0.0/7").unwrap()));
+    let u_a: IpCidrSet =
+        IpCidrSet::parse_list(["10.0.0.0/16", "2001:db8::/32", "2001:db9::/48"]).unwrap();
+    let u_b: IpCidrSet = IpCidrSet::parse_list([
+        "10.0.1.0/24",
+        "10.1.0.0/16",
+        "2001:db7::/48",
+        "2001:db8:1::/48",
+        "2001:db9:1::/48",
+    ])
+    .unwrap();
+    let u_ab: IpCidrSet = u_a.union(&u_b);
+    assert_eq!(u_ab.v4_range_count(), 1);
+    assert_eq!(u_ab.v6_range_count(), 2);
+    let u_ba: IpCidrSet = u_b.union(&u_a);
+    assert_eq!(u_ba, u_ab);
 }

@@ -12,7 +12,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `Self` - the field.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub const fn new(key: String, value: String) -> Self {
         Self { key, value }
     }
@@ -26,7 +26,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - the percent-encoded text.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn percent_encode(raw: &str) -> String {
         let bytes: &[u8] = raw.as_bytes();
         if bytes.len() <= STACK_PERCENT_ENCODE_LIMIT {
@@ -101,7 +101,7 @@ impl FormField {
         }
     }
 
-    /// Percent-encodes `bytes` directly to `dst` using 4-byte fast chunks and returns bytes written.
+    /// Percent-encodes `bytes` directly to `dst` using 16-byte SIMD and 4-byte fast chunks.
     ///
     /// # Arguments
     ///
@@ -119,6 +119,89 @@ impl FormField {
         let mut idx: usize = 0;
         // SAFETY: Caller guarantees sufficient writable capacity at `dst`.
         unsafe {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            if len >= 16 {
+                let v20: uint8x16_t = vdupq_n_u8(0x20);
+                let va: uint8x16_t = vdupq_n_u8(b'a');
+                let v25: uint8x16_t = vdupq_n_u8(25);
+                let v0: uint8x16_t = vdupq_n_u8(ASCII_ZERO_BYTE);
+                let v9: uint8x16_t = vdupq_n_u8(9);
+                let vdash: uint8x16_t = vdupq_n_u8(UNRESERVED_DASH);
+                let v1: uint8x16_t = vdupq_n_u8(1);
+                let vunder: uint8x16_t = vdupq_n_u8(UNRESERVED_UNDERSCORE);
+                let vtilde: uint8x16_t = vdupq_n_u8(UNRESERVED_TILDE);
+                let vspace: uint8x16_t = vdupq_n_u8(SPACE);
+                let vplus: uint8x16_t = vdupq_n_u8(PLUS_BYTE);
+                while idx + 16 <= len {
+                    let v: uint8x16_t = vld1q_u8(src.add(idx));
+                    let is_alpha: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v, v20), va), v25);
+                    let is_digit: uint8x16_t = vcleq_u8(vsubq_u8(v, v0), v9);
+                    let is_dash_dot: uint8x16_t = vcleq_u8(vsubq_u8(v, vdash), v1);
+                    let is_punct: uint8x16_t = vorrq_u8(vceqq_u8(v, vunder), vceqq_u8(v, vtilde));
+                    let is_space: uint8x16_t = vceqq_u8(v, vspace);
+                    let ok: uint8x16_t = vorrq_u8(
+                        vorrq_u8(is_alpha, is_digit),
+                        vorrq_u8(vorrq_u8(is_dash_dot, is_punct), is_space),
+                    );
+                    if vminvq_u8(ok) == 0xFF {
+                        vst1q_u8(p, vbslq_u8(is_space, vplus, v));
+                        p = p.add(16);
+                        idx += 16;
+                        continue;
+                    }
+                    let chunk_end: usize = idx + 16;
+                    while idx < chunk_end {
+                        let byte: u8 = *src.add(idx);
+                        let mapped: u8 = *FORM_ENCODE_LUT.get_unchecked(byte as usize);
+                        p = Self::write_encoded_byte_raw(p, byte, mapped);
+                        idx += 1;
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if len >= 16 {
+                let v20: __m128i = _mm_set1_epi8(0x20);
+                let va_bias: __m128i = _mm_set1_epi8(b'a'.wrapping_add(128) as i8);
+                let va_lim: __m128i = _mm_set1_epi8(-102);
+                let v0_bias: __m128i = _mm_set1_epi8(ASCII_ZERO_BYTE.wrapping_add(128) as i8);
+                let v0_lim: __m128i = _mm_set1_epi8(-118);
+                let vdash_bias: __m128i = _mm_set1_epi8(UNRESERVED_DASH.wrapping_add(128) as i8);
+                let vdash_lim: __m128i = _mm_set1_epi8(-126);
+                let vunder: __m128i = _mm_set1_epi8(UNRESERVED_UNDERSCORE as i8);
+                let vtilde: __m128i = _mm_set1_epi8(UNRESERVED_TILDE as i8);
+                let vspace: __m128i = _mm_set1_epi8(SPACE as i8);
+                let vspace_delta: __m128i = _mm_set1_epi8((PLUS_BYTE - SPACE) as i8);
+                while idx + 16 <= len {
+                    let v: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
+                    let is_alpha: __m128i =
+                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v, v20), va_bias));
+                    let is_digit: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v, v0_bias));
+                    let is_dash_dot: __m128i =
+                        _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v, vdash_bias));
+                    let is_punct: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(v, vunder), _mm_cmpeq_epi8(v, vtilde));
+                    let is_space: __m128i = _mm_cmpeq_epi8(v, vspace);
+                    let ok: __m128i = _mm_or_si128(
+                        _mm_or_si128(is_alpha, is_digit),
+                        _mm_or_si128(_mm_or_si128(is_dash_dot, is_punct), is_space),
+                    );
+                    if _mm_movemask_epi8(ok) == 0xFFFF {
+                        let mapped: __m128i =
+                            _mm_add_epi8(v, _mm_and_si128(is_space, vspace_delta));
+                        _mm_storeu_si128(p.cast::<__m128i>(), mapped);
+                        p = p.add(16);
+                        idx += 16;
+                        continue;
+                    }
+                    let chunk_end: usize = idx + 16;
+                    while idx < chunk_end {
+                        let byte: u8 = *src.add(idx);
+                        let mapped: u8 = *FORM_ENCODE_LUT.get_unchecked(byte as usize);
+                        p = Self::write_encoded_byte_raw(p, byte, mapped);
+                        idx += 1;
+                    }
+                }
+            }
             while idx + 4 <= len {
                 let b0: u8 = *src.add(idx);
                 let b1: u8 = *src.add(idx + 1);
@@ -163,6 +246,87 @@ impl FormField {
         let mut extra: usize = 0;
         let mut idx: usize = 0;
         let len: usize = bytes.len();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if len >= 16 {
+            let src: *const u8 = bytes.as_ptr();
+            unsafe {
+                let v20: uint8x16_t = vdupq_n_u8(0x20);
+                let va: uint8x16_t = vdupq_n_u8(b'a');
+                let v25: uint8x16_t = vdupq_n_u8(25);
+                let v0: uint8x16_t = vdupq_n_u8(ASCII_ZERO_BYTE);
+                let v9: uint8x16_t = vdupq_n_u8(9);
+                let vdash: uint8x16_t = vdupq_n_u8(UNRESERVED_DASH);
+                let v1: uint8x16_t = vdupq_n_u8(1);
+                let vunder: uint8x16_t = vdupq_n_u8(UNRESERVED_UNDERSCORE);
+                let vtilde: uint8x16_t = vdupq_n_u8(UNRESERVED_TILDE);
+                let vspace: uint8x16_t = vdupq_n_u8(SPACE);
+                while idx + 16 <= len {
+                    let v: uint8x16_t = vld1q_u8(src.add(idx));
+                    let is_alpha: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v, v20), va), v25);
+                    let is_digit: uint8x16_t = vcleq_u8(vsubq_u8(v, v0), v9);
+                    let is_dash_dot: uint8x16_t = vcleq_u8(vsubq_u8(v, vdash), v1);
+                    let is_punct: uint8x16_t = vorrq_u8(vceqq_u8(v, vunder), vceqq_u8(v, vtilde));
+                    let is_space: uint8x16_t = vceqq_u8(v, vspace);
+                    let ok: uint8x16_t = vorrq_u8(
+                        vorrq_u8(is_alpha, is_digit),
+                        vorrq_u8(vorrq_u8(is_dash_dot, is_punct), is_space),
+                    );
+                    if vminvq_u8(ok) == 0xFF {
+                        idx += 16;
+                        continue;
+                    }
+                    let chunk_end: usize = idx + 16;
+                    while idx < chunk_end {
+                        if FORM_ENCODE_LUT[bytes[idx] as usize] == 0 {
+                            extra += 2;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
+            let src: *const u8 = bytes.as_ptr();
+            unsafe {
+                let v20: __m128i = _mm_set1_epi8(0x20);
+                let va_bias: __m128i = _mm_set1_epi8(b'a'.wrapping_add(128) as i8);
+                let va_lim: __m128i = _mm_set1_epi8(-102);
+                let v0_bias: __m128i = _mm_set1_epi8(ASCII_ZERO_BYTE.wrapping_add(128) as i8);
+                let v0_lim: __m128i = _mm_set1_epi8(-118);
+                let vdash_bias: __m128i = _mm_set1_epi8(UNRESERVED_DASH.wrapping_add(128) as i8);
+                let vdash_lim: __m128i = _mm_set1_epi8(-126);
+                let vunder: __m128i = _mm_set1_epi8(UNRESERVED_UNDERSCORE as i8);
+                let vtilde: __m128i = _mm_set1_epi8(UNRESERVED_TILDE as i8);
+                let vspace: __m128i = _mm_set1_epi8(SPACE as i8);
+                while idx + 16 <= len {
+                    let v: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
+                    let is_alpha: __m128i =
+                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v, v20), va_bias));
+                    let is_digit: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v, v0_bias));
+                    let is_dash_dot: __m128i =
+                        _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v, vdash_bias));
+                    let is_punct: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(v, vunder), _mm_cmpeq_epi8(v, vtilde));
+                    let is_space: __m128i = _mm_cmpeq_epi8(v, vspace);
+                    let ok: __m128i = _mm_or_si128(
+                        _mm_or_si128(is_alpha, is_digit),
+                        _mm_or_si128(_mm_or_si128(is_dash_dot, is_punct), is_space),
+                    );
+                    if _mm_movemask_epi8(ok) == 0xFFFF {
+                        idx += 16;
+                        continue;
+                    }
+                    let chunk_end: usize = idx + 16;
+                    while idx < chunk_end {
+                        if FORM_ENCODE_LUT[bytes[idx] as usize] == 0 {
+                            extra += 2;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        }
         while idx < len {
             let byte: u8 = bytes[idx];
             if FORM_ENCODE_LUT[byte as usize] == 0 {
@@ -242,7 +406,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `&[u8]` - Formatted ASCII slice inside `buf`.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
         let mut pos: usize = 20;
         while value >= 100 {
@@ -273,7 +437,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `bool` - `true` when the byte needs no percent-escaping.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn is_unreserved(byte: u8) -> bool {
         UNRESERVED_LUT[byte as usize]
     }
@@ -287,7 +451,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - the full parameter name `metadata[order_id]`.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn metadata_key(key: &str) -> String {
         let key_bytes: &[u8] = key.as_bytes();
         let prefix_len: usize = METADATA_PREFIX.len();
@@ -314,7 +478,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - Bracketed metadata parameter name.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn metadata_key_owned(key: String) -> String {
         let mut buf: Vec<u8> = key.into_bytes();
         let old_len: usize = buf.len();
@@ -342,7 +506,7 @@ impl FormField {
     /// # Returns
     ///
     /// - `String` - the full parameter name `expand[0]`.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn expand_key(index: usize) -> String {
         let mut digit_buf: [u8; 20] = [0u8; 20];
         let digits: &[u8] = Self::format_usize_stack(index, &mut digit_buf);
@@ -362,7 +526,7 @@ impl Default for FormParams {
     /// # Returns
     ///
     /// - `Self` - Empty parameter builder.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     fn default() -> Self {
         Self::new()
     }
@@ -413,7 +577,7 @@ impl PartialEq for FormParams {
     /// # Returns
     ///
     /// - `bool` - `true` when both contain identical ordered fields.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.get_fields() == other.get_fields()
     }
@@ -425,7 +589,7 @@ impl Eq for FormParams {}
 /// Drop implementation releasing initialized inline `FormField` values.
 impl Drop for FormParams {
     /// Drops any initialized inline `FormField` entries when `heap` was not used.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     fn drop(&mut self) {
         let count: usize = self.get_inline_len() as usize;
         self.set_inline_len(0);
@@ -446,7 +610,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `Self` - a builder with no fields.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub const fn new() -> Self {
         Self {
             inline_len: 0,
@@ -520,7 +684,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `&[FormField]` - the fields, in insertion order.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn get_fields(&self) -> &[FormField] {
         if !self.get_heap().is_empty() {
             return self.get_heap().as_slice();
@@ -538,7 +702,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `usize` - the field count.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn len(&self) -> usize {
         self.get_fields().len()
     }
@@ -548,7 +712,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `bool` - `true` when there is nothing to encode.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -563,7 +727,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `&mut Self` - the builder with the field added or replaced.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn set(&mut self, key: String, value: String) -> &mut Self {
         if !self.get_heap().is_empty() {
             for field in self.get_mut_heap().iter_mut() {
@@ -648,7 +812,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `Self` - the builder with the field added or replaced.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn with(mut self, key: String, value: String) -> Self {
         self.set(key, value);
         self
@@ -664,7 +828,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `Result<Self, StripeError>` - the builder, or the validation error.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn with_metadata(mut self, key: String, value: String) -> Result<Self, StripeError> {
         if key.is_empty()
             || (key.len() > METADATA_KEY_MAX_CHARS && key.chars().count() > METADATA_KEY_MAX_CHARS)
@@ -738,7 +902,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `String` - the encoded body.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn encode(&self) -> String {
         let fields: &[FormField] = self.get_fields();
         let count: usize = fields.len();
@@ -844,7 +1008,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `String` - the encoded request body.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn encode_create_payment_intent(amount: Money, customer: Option<String>) -> String {
         let mut amt_buf: [u8; 20] = [0u8; 20];
         let amt_bytes: &[u8] = FormField::format_i64_stack(amount.get_amount(), &mut amt_buf);

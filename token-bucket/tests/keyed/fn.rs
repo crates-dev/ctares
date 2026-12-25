@@ -366,3 +366,86 @@ fn test_keyed_contains_batch_evict_older_and_large_shard_eviction() {
     }
     assert_eq!(big_col.len(), cap);
 }
+
+#[test]
+fn test_keyed_swar_probing_tombstone_reuse_batch_and_clock() {
+    let clk_new: MonotonicClock = MonotonicClock::new();
+    let t0: u64 = clk_new.now_ns();
+    let t1: u64 = clk_new.now_ns();
+    assert!(t1 >= t0);
+    let clk_from: MonotonicClock = MonotonicClock::from_instant(Instant::now());
+    let f0: u64 = clk_from.now_ns();
+    let f1: u64 = clk_from.now_ns();
+    assert!(f1 >= f0);
+    let cfg: TokenBucketConfig = TokenBucketConfig::per_second(100, 100).unwrap();
+    let lim: KeyedRateLimiter<CollidingKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(cfg), 4_096).unwrap();
+    assert!(lim.check_batch_at_ns(&[], 0).is_empty());
+    for k in 0..24u32 {
+        assert!(lim.check_at_ns(&CollidingKey(k), 1_000).is_allowed());
+    }
+    for k in 0..12u32 {
+        assert!(lim.remove(&CollidingKey(k)));
+        assert!(!lim.remove(&CollidingKey(k)));
+    }
+    for k in 24..36u32 {
+        assert!(lim.check_at_ns(&CollidingKey(k), 2_000).is_allowed());
+    }
+    for k in 12..36u32 {
+        assert!(lim.contains_key(&CollidingKey(k)));
+    }
+    let key_objs: Vec<CollidingKey> = (12..36u32).map(CollidingKey).collect();
+    let mut batch_refs: Vec<&CollidingKey> = key_objs.iter().collect();
+    let miss_key: CollidingKey = CollidingKey(999);
+    batch_refs.push(&miss_key);
+    batch_refs.push(&key_objs[0]);
+    let decisions: Vec<RateLimitDecision> = lim.check_batch_at_ns(&batch_refs, 3_000);
+    assert_eq!(decisions.len(), batch_refs.len());
+    for d in &decisions {
+        assert!(d.is_allowed());
+    }
+    assert!(lim.contains_key(&miss_key));
+    let tail_miss: CollidingKey = CollidingKey(1000);
+    let tail_decisions: Vec<RateLimitDecision> = lim.check_batch_at_ns(&[&tail_miss], 3_100);
+    assert_eq!(tail_decisions.len(), 1);
+    assert!(tail_decisions[0].is_allowed());
+    let tomb_lim: KeyedRateLimiter<CollidingKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(cfg), 4_096).unwrap();
+    for k in 0..27u32 {
+        assert!(tomb_lim.check_at_ns(&CollidingKey(k), 1_000).is_allowed());
+    }
+    for k in 0..20u32 {
+        assert!(tomb_lim.remove(&CollidingKey(k)));
+    }
+    assert!(tomb_lim.check_at_ns(&CollidingKey(100), 1_000).is_allowed());
+    let shared: Arc<KeyedRateLimiter<CollidingKey>> = Arc::new(lim);
+    let threads: usize = 40;
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(threads));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(threads);
+    for tid in 0..threads {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&shared);
+        let b_ref: Arc<Barrier> = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            let k1: CollidingKey = CollidingKey(12);
+            let k2: CollidingKey = CollidingKey(13);
+            let k3: CollidingKey = CollidingKey(200 + (tid as u32));
+            b_ref.wait();
+            if tid < 4 {
+                for step in 0..200u32 {
+                    let dyn_k: CollidingKey = CollidingKey(500 + (step & 15));
+                    let _: RateLimitDecision = l_ref.check_at_ns(&dyn_k, 4_000);
+                    let _: bool = l_ref.remove(&dyn_k);
+                }
+            } else {
+                for _ in 0..50usize {
+                    let res: Vec<RateLimitDecision> =
+                        l_ref.check_batch_at_ns(&[&k1, &k2, &k3], 4_000);
+                    assert_eq!(res.len(), 3);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+}

@@ -254,3 +254,65 @@ fn test_bloom_and_hll_additive_apis() {
     assert!(HyperLogLog::from_registers(17, &[0u8; 8]).is_none());
     assert!(HyperLogLog::from_registers(10, &[0u8; 16]).is_none());
 }
+
+#[test]
+fn test_simd_union_intersect_popcount_counting_estimate_and_hll_merge() {
+    for block_count in [1usize, 3, 8, 17] {
+        let mut a: BlockedBloomFilter = BlockedBloomFilter::with_blocks(block_count, 5);
+        let mut b: BlockedBloomFilter = BlockedBloomFilter::with_blocks(block_count, 5);
+        for i in 0u32..400 {
+            let key: [u8; 4] = i.to_le_bytes();
+            if i < 250 {
+                let _: bool = a.insert(&key);
+            }
+            if i >= 150 {
+                let _: bool = b.insert(&key);
+            }
+        }
+        let ones_a: usize = a.count_ones();
+        let ones_b: usize = b.count_ones();
+        assert!(ones_a > 0);
+        assert!(ones_b > 0);
+        let mut u: BlockedBloomFilter = a.clone();
+        assert!(u.union_with(&b));
+        let ones_u: usize = u.count_ones();
+        assert!(ones_u >= ones_a.max(ones_b));
+        for i in 0u32..400 {
+            assert!(u.contains(&i.to_le_bytes()));
+        }
+        let mut inter: BlockedBloomFilter = a.clone();
+        assert!(inter.intersect_with(&b));
+        assert!(inter.count_ones() <= ones_a.min(ones_b));
+        for i in 150u32..250 {
+            assert!(inter.contains(&i.to_le_bytes()));
+        }
+    }
+    for k in 1u32..=8 {
+        let mut cbf: CountingBloomFilter = CountingBloomFilter::with_slots(256, k);
+        assert_eq!(cbf.estimate_count(b"probe-key"), 0);
+        for expected in 1u8..=15 {
+            cbf.insert(b"probe-key");
+            assert_eq!(cbf.estimate_count(b"probe-key"), expected);
+        }
+        cbf.insert(b"probe-key");
+        assert_eq!(cbf.estimate_count(b"probe-key"), 15);
+    }
+    for precision in [4u8, 5, 6, 10, 14] {
+        let mut h1: HyperLogLog = HyperLogLog::new(precision);
+        let mut h2: HyperLogLog = HyperLogLog::new(precision);
+        for i in 0u32..300 {
+            h1.insert(&i.to_le_bytes());
+        }
+        for i in 150u32..450 {
+            h2.insert(&i.to_le_bytes());
+        }
+        let expected: Vec<u8> = h1
+            .as_registers()
+            .iter()
+            .zip(h2.as_registers().iter())
+            .map(|(&x, &y): (&u8, &u8)| x.max(y))
+            .collect();
+        assert!(h1.merge(&h2));
+        assert_eq!(h1.as_registers(), expected.as_slice());
+    }
+}

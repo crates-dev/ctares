@@ -2,6 +2,95 @@ use super::*;
 
 /// Provides encoding functionality.
 impl Encode {
+    /// Compares two 64-byte charset slices for equality using x86_64 SSE2 128-bit vectors.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - First 64-byte buffer.
+    /// - `*const u8` - Second 64-byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when all 64 bytes match.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn eq_64_sse2(a: *const u8, b: *const u8) -> bool {
+        unsafe {
+            let d0: __m128i = _mm_xor_si128(
+                _mm_loadu_si128(a.cast::<__m128i>()),
+                _mm_loadu_si128(b.cast::<__m128i>()),
+            );
+            let d1: __m128i = _mm_xor_si128(
+                _mm_loadu_si128(a.add(16).cast::<__m128i>()),
+                _mm_loadu_si128(b.add(16).cast::<__m128i>()),
+            );
+            let d2: __m128i = _mm_xor_si128(
+                _mm_loadu_si128(a.add(32).cast::<__m128i>()),
+                _mm_loadu_si128(b.add(32).cast::<__m128i>()),
+            );
+            let d3: __m128i = _mm_xor_si128(
+                _mm_loadu_si128(a.add(48).cast::<__m128i>()),
+                _mm_loadu_si128(b.add(48).cast::<__m128i>()),
+            );
+            let any: __m128i = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+            _mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_set1_epi8(0))) == 0xFFFF
+        }
+    }
+
+    /// Vectorized 16-bytes-in -> 64-bytes-out encoder using x86_64 SSSE3 `pshufb`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - 64-byte ASCII charset pointer.
+    /// - `*const u8` - Input byte slice pointer.
+    /// - `usize` - Input byte length (`>= 16`).
+    /// - `*mut u8` - Output buffer pointer with capacity `>= len * 4`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn encode_ssse3(tbl_ptr: *const u8, in_ptr: *const u8, len: usize, out_ptr: *mut u8) {
+        unsafe {
+            let t0: __m128i = _mm_loadu_si128(tbl_ptr.cast::<__m128i>());
+            let t1: __m128i = _mm_loadu_si128(tbl_ptr.add(16).cast::<__m128i>());
+            let t2: __m128i = _mm_loadu_si128(tbl_ptr.add(32).cast::<__m128i>());
+            let t3: __m128i = _mm_loadu_si128(tbl_ptr.add(48).cast::<__m128i>());
+            let c0_vec: __m128i = _mm_set1_epi8(*tbl_ptr as i8);
+            let mask3: __m128i = _mm_set1_epi8(3);
+            let mask63: __m128i = _mm_set1_epi8(SIX_BIT_MASK as i8);
+            let v15: __m128i = _mm_set1_epi8(15);
+            let v16: __m128i = _mm_set1_epi8(16);
+            let v32: __m128i = _mm_set1_epi8(32);
+            let v48: __m128i = _mm_set1_epi8(48);
+            let mut idx: usize = 0;
+            loop {
+                let off: usize = if idx + 16 <= len { idx } else { len - 16 };
+                let raw: __m128i = _mm_loadu_si128(in_ptr.add(off).cast::<__m128i>());
+                let b2_idx: __m128i = _mm_and_si128(_mm_srli_epi16(raw, 6), mask3);
+                let b3_idx: __m128i = _mm_and_si128(raw, mask63);
+                let b2: __m128i = _mm_shuffle_epi8(t0, b2_idx);
+                let q0: __m128i =
+                    _mm_shuffle_epi8(t0, _mm_or_si128(b3_idx, _mm_cmpgt_epi8(b3_idx, v15)));
+                let i1: __m128i = _mm_sub_epi8(b3_idx, v16);
+                let q1: __m128i = _mm_shuffle_epi8(t1, _mm_or_si128(i1, _mm_cmpgt_epi8(i1, v15)));
+                let i2: __m128i = _mm_sub_epi8(b3_idx, v32);
+                let q2: __m128i = _mm_shuffle_epi8(t2, _mm_or_si128(i2, _mm_cmpgt_epi8(i2, v15)));
+                let i3: __m128i = _mm_sub_epi8(b3_idx, v48);
+                let q3: __m128i = _mm_shuffle_epi8(t3, i3);
+                let b3: __m128i = _mm_or_si128(_mm_or_si128(q0, q1), _mm_or_si128(q2, q3));
+                let b23_lo: __m128i = _mm_unpacklo_epi8(b2, b3);
+                let b23_hi: __m128i = _mm_unpackhi_epi8(b2, b3);
+                let dst: *mut __m128i = out_ptr.add(off * 4).cast::<__m128i>();
+                _mm_storeu_si128(dst, _mm_unpacklo_epi16(c0_vec, b23_lo));
+                _mm_storeu_si128(dst.add(1), _mm_unpackhi_epi16(c0_vec, b23_lo));
+                _mm_storeu_si128(dst.add(2), _mm_unpacklo_epi16(c0_vec, b23_hi));
+                _mm_storeu_si128(dst.add(3), _mm_unpackhi_epi16(c0_vec, b23_hi));
+                if off + 16 >= len {
+                    break;
+                }
+                idx += 16;
+            }
+        }
+    }
+
     /// Encodes input string using specified character set.
     ///
     /// Processes 3-byte chunks to produce 4-character encoded segments.
@@ -32,7 +121,10 @@ impl Encode {
                             let d3: uint8x16_t = veorq_u8(vld1q_u8(a.add(48)), vld1q_u8(b.add(48)));
                             vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) == 0
                         };
-                    #[cfg(not(target_arch = "aarch64"))]
+                    #[cfg(target_arch = "x86_64")]
+                    let cache_hit: bool = cache.valid
+                        && unsafe { Self::eq_64_sse2(cache.charset.as_ptr(), table.as_ptr()) };
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                     let cache_hit: bool = cache.valid && cache.charset.as_slice() == table;
                     if !cache_hit {
                         if !charset.is_ascii() {
@@ -122,6 +214,46 @@ impl Encode {
                                 idx = len;
                             }
                         }
+                    } else if len >= 8 {
+                        unsafe {
+                            let tbl_ptr: *const u8 = cache.charset.as_ptr();
+                            let tbl: uint8x16x4_t = uint8x16x4_t(
+                                vld1q_u8(tbl_ptr),
+                                vld1q_u8(tbl_ptr.add(16)),
+                                vld1q_u8(tbl_ptr.add(32)),
+                                vld1q_u8(tbl_ptr.add(48)),
+                            );
+                            let c0_vec: uint8x8_t = vdup_n_u8(cache.charset[0]);
+                            let mask63: uint8x8_t = vdup_n_u8(SIX_BIT_MASK);
+                            let out_ptr: *mut u8 = out.as_mut_ptr();
+                            let raw0: uint8x8_t = vld1_u8(in_ptr);
+                            let b2_0: uint8x8_t = vqtbl1_u8(tbl.0, vshr_n_u8(raw0, 6));
+                            let b3_0: uint8x8_t = vqtbl4_u8(tbl, vand_u8(raw0, mask63));
+                            vst4_u8(out_ptr, uint8x8x4_t(c0_vec, c0_vec, b2_0, b3_0));
+                            if len > 8 {
+                                let tail: usize = len - 8;
+                                let raw1: uint8x8_t = vld1_u8(in_ptr.add(tail));
+                                let b2_1: uint8x8_t = vqtbl1_u8(tbl.0, vshr_n_u8(raw1, 6));
+                                let b3_1: uint8x8_t = vqtbl4_u8(tbl, vand_u8(raw1, mask63));
+                                vst4_u8(
+                                    out_ptr.add(tail * 4),
+                                    uint8x8x4_t(c0_vec, c0_vec, b2_1, b3_1),
+                                );
+                            }
+                            idx = len;
+                        }
+                    }
+                    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+                    if len >= 16 {
+                        unsafe {
+                            Self::encode_ssse3(
+                                cache.charset.as_ptr(),
+                                in_ptr,
+                                len,
+                                out.as_mut_ptr(),
+                            );
+                        }
+                        idx = len;
                     }
                     while idx + 4 <= len {
                         unsafe {

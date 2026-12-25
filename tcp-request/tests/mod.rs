@@ -1,7 +1,7 @@
 mod request_builder;
 
 use std::{
-    io::{Read, Write},
+    io::{self, ErrorKind, IoSlice, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{Arc, Mutex, MutexGuard},
     thread::{JoinHandle, sleep, spawn},

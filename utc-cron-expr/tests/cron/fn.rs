@@ -463,4 +463,5 @@ fn test_cron_next_n_time_until_and_prev_before() {
         impossible_pair.prev_before(UtcDateTime::days_from_civil(2026, 5, 1) * 86_400),
         None
     );
+    assert!(only_15th.prev_before(0).is_some());
 }

@@ -1,3 +1,5 @@
+use super::*;
+
 /// Metadata for one physical node stored separately from hot payloads in [`ConsistentHashRing`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RingNodeMeta {
@@ -14,6 +16,8 @@ pub struct ConsistentHashRing<N> {
     pub(crate) virtual_nodes: usize,
     /// Cold physical node metadata (`id`, `weight`) parallel to `values`.
     pub(crate) node_meta: Vec<RingNodeMeta>,
+    /// O(1) map from physical node identifier to index in `node_meta` and `values`.
+    pub(crate) node_index: HashMap<String, usize>,
     /// Hot contiguous physical node payloads indexed by compact `u32`.
     pub(crate) values: Vec<N>,
     /// Sorted contiguous virtual-node hash points.

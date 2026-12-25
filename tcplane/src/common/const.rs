@@ -27,3 +27,6 @@ pub(crate) const CONTEXT_ERROR_KEY: &str = "error";
 
 /// Maximum growth step when progressively reading a TCP request buffer.
 pub(crate) const TCP_MAX_READ_CHUNK: usize = 65_536;
+
+/// Error message emitted when a vectored socket write returns zero bytes before finishing.
+pub(crate) const VECTORED_WRITE_ZERO_MSG: &str = "failed to write whole vectored buffer";
