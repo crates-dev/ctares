@@ -190,6 +190,53 @@ pub(crate) fn range_intersects_sorted(sorted_lines: &[usize], start: usize, end:
     idx < sorted_lines.len() && sorted_lines[idx] <= end
 }
 
+/// Accumulates segment line counts and branch counters across a disjoint slice of file accumulators.
+///
+/// # Arguments
+///
+/// - `&mut [MergedFileAccum]` - Disjoint slice of per-file coverage accumulators.
+/// - `&[Vec<&LlvmFileEntry<'_>>]` - Grouped LLVM file entries aligned 1:1 with `accums`.
+pub(crate) fn accumulate_file_entries_slice(
+    accums: &mut [MergedFileAccum],
+    grouped_entries: &[Vec<&LlvmFileEntry<'_>>],
+) {
+    for (entry, file_rows) in accums.iter_mut().zip(grouped_entries.iter()) {
+        for f_entry in file_rows {
+            accumulate_segment_line_counts(&f_entry.segments, &mut entry.lines);
+            for br in &f_entry.branches {
+                if br.valid {
+                    let key: CoverageSpanKey = (br.l_start, br.c_start, br.l_end, br.c_end);
+                    let slot: &mut (usize, usize) = entry.branches.entry(key).or_insert((0, 0));
+                    slot.0 = slot.0.saturating_add(br.true_cnt);
+                    slot.1 = slot.1.saturating_add(br.false_cnt);
+                }
+            }
+        }
+    }
+}
+
+/// Computes the worker count for parallel coverage processing given `total_files`.
+///
+/// # Arguments
+///
+/// - `usize` - Number of tracked source files to process.
+///
+/// # Returns
+///
+/// - `usize` - Number of worker threads (`>= 1`).
+#[inline(always)]
+pub(crate) fn coverage_worker_count(total_files: usize) -> usize {
+    if total_files < COV_PARALLEL_FILE_THRESHOLD {
+        return 1;
+    }
+    let scaled: usize = (total_files / COV_FILES_PER_WORKER).max(1);
+    available_parallelism()
+        .map(|n: NonZeroUsize| n.get())
+        .unwrap_or(1)
+        .min(scaled)
+        .min(total_files)
+}
+
 /// Summarizes a slice of merged per-file coverage accumulators into totals and per-file stats.
 ///
 /// # Arguments

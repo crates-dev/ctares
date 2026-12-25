@@ -832,6 +832,12 @@ fn swar_bit_plane_kernel_and_auto_batch_parity() {
         tail_neon_mat.query_overlaps_swar(&simd_docs[100], 5, Some(5)),
         tail_neon_idx.query_top_k_min(&simd_docs[100], 5, 5)
     );
+    let tail_zero_q: Sdr = Sdr::from_bits(512, (0..20_u16).collect()).unwrap();
+    assert!(
+        tail_neon_mat
+            .query_overlaps_swar(&tail_zero_q, 20, Some(5))
+            .is_empty()
+    );
 }
 
 #[test]
@@ -908,6 +914,40 @@ fn bit_plane_matrix_multi_query_batch4_parity_and_throughput() {
             assert!(row.is_empty());
         }
     }
+    let mut wide_w_idx: InvertedBitIndex = InvertedBitIndex::with_width(4160);
+    let wide_q0: Sdr = Sdr::from_bits(4160, (0..12_u16).collect()).unwrap();
+    let wide_q1: Sdr = Sdr::from_bits(4160, (0..12_u16).collect()).unwrap();
+    for id in 0..128_u32 {
+        wide_w_idx.insert(id, &wide_q0);
+    }
+    let wide_w_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&wide_w_idx).unwrap();
+    let wide_w_batch: Vec<Vec<BitOverlap>> =
+        wide_w_mat.query_overlaps_batch_swar(&[&wide_q0, &wide_q1], 6, Some(4));
+    assert_eq!(
+        wide_w_batch[0],
+        wide_w_mat.query_overlaps_swar(&wide_q0, 6, Some(4))
+    );
+    assert_eq!(
+        wide_w_batch[1],
+        wide_w_mat.query_overlaps_swar(&wide_q1, 6, Some(4))
+    );
+    let part_q0: Sdr = Sdr::from_bits(1024, (0..12_u16).collect()).unwrap();
+    let part_q1: Sdr = Sdr::from_bits(1024, (0..12_u16).collect()).unwrap();
+    let part_q2: Sdr = Sdr::from_bits(1024, (6..18_u16).collect()).unwrap();
+    let part_res: Vec<Vec<BitOverlap>> =
+        matrix.query_overlaps_batch_swar(&[&part_q0, &part_q1, &part_q2], 4, Some(5));
+    assert_eq!(
+        part_res[0],
+        matrix.query_overlaps_swar(&part_q0, 4, Some(5))
+    );
+    assert_eq!(
+        part_res[1],
+        matrix.query_overlaps_swar(&part_q1, 4, Some(5))
+    );
+    assert_eq!(
+        part_res[2],
+        matrix.query_overlaps_swar(&part_q2, 4, Some(5))
+    );
     let mut mt_policy: DispatchPolicy = DispatchPolicy::with_mode(ComputeMode::Cpu);
     let _: &mut DispatchPolicy = mt_policy.set_batch_cpu_mt_work(1);
     let (mt_res, mt_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =

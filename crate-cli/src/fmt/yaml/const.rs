@@ -54,3 +54,28 @@ pub(crate) const YAML_SEQ_PREFIX: &str = "- ";
 
 /// Formatted YAML flow-array item separator (`, `).
 pub(crate) const YAML_COMMA_SPACE: &str = ", ";
+
+/// 256-byte lookup table marking bytes that disqualify the YAML fast formatter (`1` = forbidden).
+pub(crate) const YAML_FORBIDDEN_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0u8; 256];
+    let mut idx: usize = 0x80;
+    while idx < 256 {
+        lut[idx] = 1;
+        idx += 1;
+    }
+    lut[b'\r' as usize] = 1;
+    lut[b'\t' as usize] = 1;
+    lut[YAML_BYTE_HASH as usize] = 1;
+    lut[YAML_BYTE_SQUOTE as usize] = 1;
+    lut[YAML_BYTE_BACKSLASH as usize] = 1;
+    lut[YAML_BYTE_DOLLAR as usize] = 1;
+    lut[b'{' as usize] = 1;
+    lut[b'}' as usize] = 1;
+    lut[b'|' as usize] = 1;
+    lut[b'>' as usize] = 1;
+    lut[b'&' as usize] = 1;
+    lut[b'*' as usize] = 1;
+    lut[b'!' as usize] = 1;
+    lut[b'?' as usize] = 1;
+    lut
+};

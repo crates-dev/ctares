@@ -187,9 +187,9 @@ impl<N> ConsistentHashRing<N> {
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Address of the future Eytzinger cache line to prefetch.
+    /// - `*const T` - Address of the future cache line to prefetch.
     #[inline(always)]
-    unsafe fn prefetch_l1(ptr: *const u64) {
+    unsafe fn prefetch_l1<T>(ptr: *const T) {
         #[cfg(target_arch = "aarch64")]
         // SAFETY: `prfm pldl1keep` is an architectural non-faulting prefetch hint on ARMv8.
         unsafe {
@@ -206,7 +206,37 @@ impl<N> ConsistentHashRing<N> {
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
-            let _: *const u64 = ptr;
+            let _: *const T = ptr;
+        }
+    }
+
+    /// Issues L1 cache prefetch hints for the radix bucket data backing `hash` on a non-empty ring.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit key hash.
+    #[inline(always)]
+    fn prefetch_bucket_for_hash(&self, hash: u64) {
+        let Self {
+            ring_hashes,
+            eytzinger_keys,
+            radix_offsets,
+            ..
+        } = self;
+        let b: usize = (hash >> RADIX_SHIFT) as usize;
+        let lo: usize = unsafe { *radix_offsets.get_unchecked(b) as usize };
+        let hi: usize = unsafe { *radix_offsets.get_unchecked(b + 1) as usize };
+        let m: usize = hi - lo;
+        if m <= EYTZINGER_MIN_BUCKET {
+            unsafe {
+                Self::prefetch_l1(ring_hashes.as_ptr().add(lo));
+            }
+        } else {
+            let base_ptr: *const u64 = unsafe { eytzinger_keys.as_ptr().add(lo) };
+            unsafe {
+                Self::prefetch_l1(base_ptr.add(1));
+                Self::prefetch_l1(base_ptr.add(16));
+            }
         }
     }
 
@@ -552,7 +582,7 @@ impl<N> ConsistentHashRing<N> {
             .map(|(meta, val): (&RingNodeMeta, &N)| (meta.id.as_str(), val, meta.weight))
     }
 
-    /// Resolves the primary physical node responsible for a precomputed 64-bit `hash`.
+    /// Resolves the primary physical node responsible for `hash` assuming the ring is non-empty.
     ///
     /// # Arguments
     ///
@@ -560,9 +590,9 @@ impl<N> ConsistentHashRing<N> {
     ///
     /// # Returns
     ///
-    /// - `Option<&N>` - Borrowed reference to the owning node, or `None` if empty.
+    /// - `&N` - Borrowed reference to the owning physical node.
     #[inline(always)]
-    pub fn get_by_hash(&self, hash: u64) -> Option<&N> {
+    fn get_by_hash_nonempty(&self, hash: u64) -> &N {
         let Self {
             values,
             ring_hashes,
@@ -573,9 +603,6 @@ impl<N> ConsistentHashRing<N> {
             ..
         } = self;
         let ring_len: usize = ring_hashes.len();
-        if ring_len == 0 {
-            return None;
-        }
         let b: usize = (hash >> RADIX_SHIFT) as usize;
         let lo: usize = unsafe { *radix_offsets.get_unchecked(b) as usize };
         let hi: usize = unsafe { *radix_offsets.get_unchecked(b + 1) as usize };
@@ -611,7 +638,24 @@ impl<N> ConsistentHashRing<N> {
                 unsafe { *ring_nodes.get_unchecked(next_slot) as usize }
             }
         };
-        Some(unsafe { values.get_unchecked(node_idx) })
+        unsafe { values.get_unchecked(node_idx) }
+    }
+
+    /// Resolves the primary physical node responsible for a precomputed 64-bit `hash`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit key hash.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&N>` - Borrowed reference to the owning node, or `None` if empty.
+    #[inline(always)]
+    pub fn get_by_hash(&self, hash: u64) -> Option<&N> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(self.get_by_hash_nonempty(hash))
     }
 
     /// Resolves the primary physical node responsible for `key`.
@@ -626,6 +670,135 @@ impl<N> ConsistentHashRing<N> {
     #[inline(always)]
     pub fn get(&self, key: &[u8]) -> Option<&N> {
         self.get_by_hash(KetamaHasher::hash_bytes(key))
+    }
+
+    /// Appends resolved node references for a non-empty ring across `hashes` using 4-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Non-empty consistent hash ring.
+    /// - `&[u64]` - Slice of precomputed 64-bit hashes.
+    /// - `&mut Vec<Option<&'a N>>` - Destination buffer with reserved capacity.
+    #[inline(always)]
+    fn append_by_hash_batch<'a>(&'a self, hashes: &[u64], out: &mut Vec<Option<&'a N>>) {
+        let len: usize = hashes.len();
+        let base_len: usize = out.len();
+        let dst: *mut Option<&'a N> = unsafe { out.as_mut_ptr().add(base_len) };
+        let mut i: usize = 0;
+        while i < len {
+            if i + RING_BATCH_BUCKET_PREFETCH < len {
+                let h_b: u64 = unsafe { *hashes.get_unchecked(i + RING_BATCH_BUCKET_PREFETCH) };
+                self.prefetch_bucket_for_hash(h_b);
+            }
+            let h: u64 = unsafe { *hashes.get_unchecked(i) };
+            unsafe {
+                dst.add(i).write(Some(self.get_by_hash_nonempty(h)));
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(base_len + len);
+        }
+    }
+
+    /// Resolves primary physical nodes for a batch of precomputed 64-bit `hashes` into reusable `out`.
+    ///
+    /// Uses 4-ahead software cache prefetching on the radix offset table and Eytzinger bucket roots
+    /// to hide L2/L3 cache miss latency on large virtual-node rings.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Consistent hash ring instance.
+    /// - `&[u64]` - Slice of precomputed 64-bit key hashes.
+    /// - `&mut Vec<Option<&'a N>>` - Reusable output buffer cleared and populated in input order.
+    #[inline]
+    pub fn get_by_hash_batch_into<'a>(&'a self, hashes: &[u64], out: &mut Vec<Option<&'a N>>) {
+        out.clear();
+        let len: usize = hashes.len();
+        if len == 0 {
+            return;
+        }
+        if self.is_empty() {
+            out.resize(len, None);
+            return;
+        }
+        out.reserve(len);
+        self.append_by_hash_batch(hashes, out);
+    }
+
+    /// Resolves primary physical nodes for a batch of precomputed 64-bit `hashes`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u64]` - Slice of precomputed 64-bit key hashes.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Option<&N>>` - Resolved node references aligned with `hashes`.
+    #[inline]
+    pub fn get_by_hash_batch(&self, hashes: &[u64]) -> Vec<Option<&N>> {
+        let mut out: Vec<Option<&N>> = Vec::with_capacity(hashes.len());
+        self.get_by_hash_batch_into(hashes, &mut out);
+        out
+    }
+
+    /// Resolves primary physical nodes for a batch of keys into reusable `out` with 4-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Consistent hash ring instance.
+    /// - `&[K]` - Slice of byte-key references.
+    /// - `&mut Vec<Option<&'a N>>` - Reusable output buffer cleared and populated in key order.
+    #[inline]
+    pub fn get_batch_into<'a, K>(&'a self, keys: &[K], out: &mut Vec<Option<&'a N>>)
+    where
+        K: AsRef<[u8]>,
+    {
+        out.clear();
+        let len: usize = keys.len();
+        if len == 0 {
+            return;
+        }
+        if self.is_empty() {
+            out.resize(len, None);
+            return;
+        }
+        out.reserve(len);
+        let Self { radix_offsets, .. } = self;
+        let mut hash_buf: [u64; RING_BATCH_CHUNK] = [0u64; RING_BATCH_CHUNK];
+        for chunk in keys.chunks(RING_BATCH_CHUNK) {
+            let n: usize = chunk.len();
+            let mut idx: usize = 0;
+            while idx < n {
+                let h: u64 = KetamaHasher::hash_bytes(chunk[idx].as_ref());
+                hash_buf[idx] = h;
+                let b: usize = (h >> RADIX_SHIFT) as usize;
+                unsafe {
+                    Self::prefetch_l1(radix_offsets.as_ptr().add(b));
+                }
+                idx += 1;
+            }
+            self.append_by_hash_batch(&hash_buf[..n], out);
+        }
+    }
+
+    /// Resolves primary physical nodes for a batch of keys with 4-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[K]` - Slice of byte-key references.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Option<&N>>` - Resolved node references aligned with `keys`.
+    #[inline]
+    pub fn get_batch<K>(&self, keys: &[K]) -> Vec<Option<&N>>
+    where
+        K: AsRef<[u8]>,
+    {
+        let mut out: Vec<Option<&N>> = Vec::with_capacity(keys.len());
+        self.get_batch_into(keys, &mut out);
+        out
     }
 
     /// Resolves up to `count` distinct physical nodes clockwise around the ring for `key`.

@@ -380,3 +380,109 @@ fn test_consistent_hash_ring_eytzinger_oracle_and_benchmark() {
         "[bench ketama-hash-ring] ring_4k_vnodes={small_ns:.2}ns/op ring_262k_vnodes={large_ns:.2}ns/op"
     );
 }
+
+#[test]
+fn test_consistent_hash_ring_and_maglev_batch_routing_parity_and_bench() {
+    let empty_ring: ConsistentHashRing<usize> = ConsistentHashRing::new(16);
+    let keys_sample: Vec<&[u8]> = vec![b"k0", b"k1", b"k2", b"k3", b"k4", b"k5"];
+    let hashes_sample: Vec<u64> = vec![0, 1, 2, 3, u64::MAX];
+    assert_eq!(empty_ring.get_batch(&keys_sample), vec![None; 6]);
+    assert_eq!(empty_ring.get_by_hash_batch(&hashes_sample), vec![None; 5]);
+    assert!(empty_ring.get_batch(&[] as &[&[u8]]).is_empty());
+    assert!(empty_ring.get_by_hash_batch(&[]).is_empty());
+    let small_nodes: Vec<(String, usize, usize)> = (0..16usize)
+        .map(|i: usize| (format!("bsm-{i:02}"), i, 1))
+        .collect();
+    let small_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(64, small_nodes);
+    let mut small_out: Vec<Option<&usize>> = vec![Some(&0usize); 3];
+    small_ring.get_batch_into(&keys_sample, &mut small_out);
+    let small_expected: Vec<Option<&usize>> = keys_sample
+        .iter()
+        .map(|k: &&[u8]| small_ring.get(k))
+        .collect();
+    assert_eq!(small_out, small_expected);
+    let mut small_hash_out: Vec<Option<&usize>> = Vec::new();
+    small_ring.get_by_hash_batch_into(&hashes_sample, &mut small_hash_out);
+    let small_hash_expected: Vec<Option<&usize>> = hashes_sample
+        .iter()
+        .map(|&h: &u64| small_ring.get_by_hash(h))
+        .collect();
+    assert_eq!(small_hash_out, small_hash_expected);
+    let large_nodes: Vec<(String, usize, usize)> = (0..256usize)
+        .map(|i: usize| (format!("blg-{i:03}"), i, 1))
+        .collect();
+    let large_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(1024, large_nodes);
+    let owned_keys: Vec<Vec<u8>> = (0..4096usize)
+        .map(|i: usize| format!("batch-route-key-{i:06}").into_bytes())
+        .collect();
+    let key_slices: Vec<&[u8]> = owned_keys.iter().map(Vec::as_slice).collect();
+    let batch_res: Vec<Option<&usize>> = large_ring.get_batch(&key_slices);
+    for (idx, &k) in key_slices.iter().enumerate() {
+        assert_eq!(batch_res[idx], large_ring.get(k));
+    }
+    let test_hashes: Vec<u64> = (0..4096u64)
+        .map(|i: u64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .chain([0u64, u64::MAX, (1u64 << 52) - 1, (4095u64 << 52) | 1])
+        .collect();
+    let hash_res: Vec<Option<&usize>> = large_ring.get_by_hash_batch(&test_hashes);
+    for (idx, &h) in test_hashes.iter().enumerate() {
+        assert_eq!(hash_res[idx], large_ring.get_by_hash(h));
+    }
+    let many_phys_nodes: Vec<(String, usize, usize)> = (0..4_100usize)
+        .map(|i: usize| (format!("bnp-{i:04}"), i, 1))
+        .collect();
+    let many_phys_ring: ConsistentHashRing<usize> =
+        ConsistentHashRing::from_nodes(40, many_phys_nodes);
+    let unpacked_res: Vec<Option<&usize>> = many_phys_ring.get_by_hash_batch(&test_hashes[..128]);
+    for (idx, &h) in test_hashes[..128].iter().enumerate() {
+        assert_eq!(unpacked_res[idx], many_phys_ring.get_by_hash(h));
+    }
+    let empty_mag: MaglevHash<usize> = MaglevHash::with_table_size(Vec::new(), 101);
+    assert_eq!(empty_mag.get_batch(&keys_sample), vec![None; 6]);
+    assert!(empty_mag.get_batch(&[] as &[&[u8]]).is_empty());
+    let mag_u8: MaglevHash<usize> = MaglevHash::with_table_size(
+        (0..8usize)
+            .map(|i: usize| (format!("mu8-{i}"), i))
+            .collect(),
+        1009,
+    );
+    let mut mag_out: Vec<Option<&usize>> = Vec::new();
+    mag_u8.get_batch_into(&key_slices[..64], &mut mag_out);
+    for (idx, &k) in key_slices[..64].iter().enumerate() {
+        assert_eq!(mag_out[idx], mag_u8.get(k));
+    }
+    let mag_u16: MaglevHash<usize> = MaglevHash::with_table_size(
+        (0..260usize)
+            .map(|i: usize| (format!("mu16-{i}"), i))
+            .collect(),
+        1009,
+    );
+    let mag_u16_res: Vec<Option<&usize>> = mag_u16.get_batch(&key_slices[..32]);
+    for (idx, &k) in key_slices[..32].iter().enumerate() {
+        assert_eq!(mag_u16_res[idx], mag_u16.get(k));
+    }
+    let mag_u32: MaglevHash<usize> = MaglevHash::with_table_size(
+        (0..65_540usize)
+            .map(|i: usize| (format!("mu32-{i}"), i))
+            .collect(),
+        65_537,
+    );
+    let mag_u32_res: Vec<Option<&usize>> = mag_u32.get_batch(&key_slices[..16]);
+    for (idx, &k) in key_slices[..16].iter().enumerate() {
+        assert_eq!(mag_u32_res[idx], mag_u32.get(k));
+    }
+    let rounds: usize = 64;
+    let mut bench_out: Vec<Option<&usize>> = Vec::with_capacity(test_hashes.len());
+    let start_batch: Instant = Instant::now();
+    let mut batch_acc: usize = 0;
+    for _ in 0..rounds {
+        large_ring.get_by_hash_batch_into(black_box(&test_hashes), &mut bench_out);
+        if let Some(&Some(&v)) = bench_out.first() {
+            batch_acc = batch_acc.wrapping_add(v);
+        }
+    }
+    let batch_ns: f64 =
+        start_batch.elapsed().as_nanos() as f64 / (rounds * test_hashes.len()) as f64;
+    black_box(batch_acc);
+    println!("[bench ketama-hash-ring] ring_262k_batch={batch_ns:.2}ns/op");
+}

@@ -85,3 +85,42 @@ pub(crate) const SWAR_AUTO_MAX_BYTES: usize = 1_048_576;
 /// Spin iterations executed by a persistent CPU batch worker before parking in the OS kernel.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const WORKER_SPIN_LIMIT: u32 = 256;
+
+/// Minimum shared active query bits required to activate multi-query shared-plane CSA factoring.
+#[cfg(target_endian = "little")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_feature = "avx2",
+    not(debug_assertions)
+))]
+pub(crate) const SWAR_SHARED_MIN_BITS: usize = 8;
+
+/// Maximum number of consecutive correlated queries fused into one shared-plane CSA group.
+#[cfg(target_endian = "little")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_feature = "avx2",
+    not(debug_assertions)
+))]
+pub(crate) const SWAR_SHARED_MAX_GROUP: usize = 16;
+
+/// Number of `u64` words in the stack bitset used for O(k) shared-plane query grouping (`64 * 64 = 4096` bits).
+#[cfg(target_endian = "little")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_feature = "avx2",
+    not(debug_assertions)
+))]
+pub(crate) const SWAR_SHARED_BITSET_WORDS: usize = 64;
+
+/// Number of 128-doc NEON blocks per L1D tile (`4 * 16B = 64B`, keeps 1024-plane working set within 64 KiB of L1D).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const SWAR_NEON_TILE_BLOCKS: usize = 4;
+
+/// Number of 256-doc AVX2 blocks per L1D tile (`4 * 32B = 128B`).
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+pub(crate) const SWAR_AVX2_TILE_BLOCKS: usize = 4;

@@ -108,6 +108,148 @@ impl<N> MaglevHash<N> {
         Some(unsafe { values.get_unchecked(idx) })
     }
 
+    /// Issues a non-faulting L1 cache read prefetch hint for a Maglev lookup table element.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const T` - Pointer to the upcoming Maglev table entry.
+    #[inline(always)]
+    unsafe fn prefetch_slot<T>(ptr: *const T) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `prfm pldl1keep` is an architectural non-faulting prefetch hint on ARMv8.
+        unsafe {
+            asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `prefetcht0` is an architectural non-faulting prefetch hint on x86_64.
+        unsafe {
+            _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _: *const T = ptr;
+        }
+    }
+
+    /// Resolves a batch of keys against a typed Maglev lookup table using 4-ahead software prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[K]` - Input keys.
+    /// - `usize` - Prime lookup table size `M`.
+    /// - `&[T]` - Compact Maglev lookup table.
+    /// - `&'a [N]` - Contiguous backend node slice.
+    /// - `&mut Vec<Option<&'a N>>` - Destination buffer with reserved capacity.
+    /// - `F` - Conversion function mapping `T` table entries to `usize` node indices.
+    #[inline(always)]
+    fn run_batch_table<'a, K, T, F>(
+        keys: &[K],
+        table_size: usize,
+        table: &[T],
+        values: &'a [N],
+        out: &mut Vec<Option<&'a N>>,
+        decode: F,
+    ) where
+        K: AsRef<[u8]>,
+        T: Copy,
+        F: Fn(T) -> usize,
+    {
+        let m_u128: u128 = table_size as u128;
+        let tbl_ptr: *const T = table.as_ptr();
+        let mut slot_buf: [usize; MAGLEV_BATCH_CHUNK] = [0usize; MAGLEV_BATCH_CHUNK];
+        for chunk in keys.chunks(MAGLEV_BATCH_CHUNK) {
+            let n: usize = chunk.len();
+            let mut idx: usize = 0;
+            while idx < n {
+                let h: u64 = KetamaHasher::hash_bytes(chunk[idx].as_ref());
+                slot_buf[idx] = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                idx += 1;
+            }
+            let mut i: usize = 0;
+            while i < n {
+                if i + MAGLEV_BATCH_PREFETCH < n {
+                    let pf_slot: usize =
+                        unsafe { *slot_buf.get_unchecked(i + MAGLEV_BATCH_PREFETCH) };
+                    unsafe {
+                        Self::prefetch_slot(tbl_ptr.add(pf_slot));
+                    }
+                }
+                let slot: usize = unsafe { *slot_buf.get_unchecked(i) };
+                let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
+                out.push(Some(unsafe { values.get_unchecked(node_idx) }));
+                i += 1;
+            }
+        }
+    }
+
+    /// Performs O(1) batched Maglev lookups into reusable `out` with 4-ahead table prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Maglev lookup table instance.
+    /// - `&[K]` - Slice of byte-key references to route.
+    /// - `&mut Vec<Option<&'a N>>` - Reusable output buffer cleared and populated in key order.
+    #[inline]
+    pub fn get_batch_into<'a, K>(&'a self, keys: &[K], out: &mut Vec<Option<&'a N>>)
+    where
+        K: AsRef<[u8]>,
+    {
+        out.clear();
+        let len: usize = keys.len();
+        if len == 0 {
+            return;
+        }
+        let Self {
+            table_size,
+            values,
+            lookup,
+        } = self;
+        match lookup {
+            MaglevTable::Empty => {
+                out.resize(len, None);
+            }
+            MaglevTable::U8(table) => {
+                out.reserve(len);
+                Self::run_batch_table(keys, *table_size, table, values, out, |v: u8| {
+                    usize::from(v)
+                });
+            }
+            MaglevTable::U16(table) => {
+                out.reserve(len);
+                Self::run_batch_table(keys, *table_size, table, values, out, |v: u16| {
+                    usize::from(v)
+                });
+            }
+            MaglevTable::U32(table) => {
+                out.reserve(len);
+                Self::run_batch_table(keys, *table_size, table, values, out, |v: u32| v as usize);
+            }
+        }
+    }
+
+    /// Performs O(1) batched Maglev lookups with 4-ahead table prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[K]` - Slice of byte-key references to route.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Option<&N>>` - Selected backend nodes aligned with `keys`.
+    #[inline]
+    pub fn get_batch<K>(&self, keys: &[K]) -> Vec<Option<&N>>
+    where
+        K: AsRef<[u8]>,
+    {
+        let mut out: Vec<Option<&N>> = Vec::with_capacity(keys.len());
+        self.get_batch_into(keys, &mut out);
+        out
+    }
+
     /// Advances `cursor` by `skip` modulo `m` using guaranteed branchless arithmetic.
     ///
     /// # Arguments

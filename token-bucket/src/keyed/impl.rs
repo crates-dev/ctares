@@ -520,6 +520,33 @@ impl<K> ShardMap<K> {
         self.set_len(next_len);
     }
 
+    /// Issues a non-faulting L1 cache read prefetch hint for `ptr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const T` - Address of the cache line to prefetch.
+    #[inline(always)]
+    pub(crate) unsafe fn prefetch_l1<T>(ptr: *const T) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `prfm pldl1keep` is an architectural non-faulting prefetch hint on ARMv8.
+        unsafe {
+            asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `prefetcht0` is an architectural non-faulting prefetch hint on x86_64.
+        unsafe {
+            _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _: *const T = ptr;
+        }
+    }
+
     /// Looks up `key` using its precomputed 64-bit `hash` with 8-byte SWAR control group probing.
     ///
     /// # Arguments
@@ -2347,9 +2374,146 @@ where
         self.check_batch_at_ns_into(keys, self.get_clock().now_ns(), out);
     }
 
+    /// Evaluates one batch key inside an active reader epoch, falling back to `check_n_at_ns` on writer contention or cold miss.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, usize)` - Precomputed `(hash, shard_idx)` pair for `key`.
+    /// - `&Q` - Borrowed lookup key.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `bool` - Whether more keys follow in the batch so the reader epoch should resume after fallback.
+    /// - `&mut BatchReaderGuard<'_>` - Active reader epoch guard.
+    /// - `&F` - Policy-specialized single-unit atomic check closure.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Decision for `key`.
+    #[inline(always)]
+    fn eval_batch_key<Q, F>(
+        &self,
+        hash_shard: (u64, usize),
+        key: &Q,
+        now_ns: u64,
+        resume_after: bool,
+        batch_guard: &mut BatchReaderGuard<'_>,
+        check_fast: &F,
+    ) -> RateLimitDecision
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+        F: Fn(&AtomicU64) -> RateLimitDecision,
+    {
+        let (hash, shard_idx): (u64, usize) = hash_shard;
+        let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
+        if lock.get_writer_flag().load(Ordering::Acquire) == 0 {
+            let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
+            if let Some(entry) = map_ref.get_by_hash(hash, key) {
+                let decision: RateLimitDecision = check_fast(entry.get_state());
+                entry.touch(now_ns);
+                return decision;
+            }
+        }
+        batch_guard.pause();
+        let fallback: RateLimitDecision = self.check_n_at_ns(key, now_ns, 1);
+        if resume_after {
+            batch_guard.resume();
+        }
+        fallback
+    }
+
+    /// Evaluates `keys` with hoisted policy dispatch, direct pointer writes, and adaptive shard prefetching on large batches.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Q]` - Borrowed key slice to evaluate.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `&mut BatchReaderGuard<'_>` - Active amortized Dekker reader guard.
+    /// - `&mut Vec<RateLimitDecision>` - Destination buffer with capacity `>= keys.len()`.
+    /// - `F` - Policy-specialized single-key atomic check closure.
+    #[inline(always)]
+    fn check_batch_loop_with<Q, F>(
+        &self,
+        keys: &[&Q],
+        now_ns: u64,
+        batch_guard: &mut BatchReaderGuard<'_>,
+        out: &mut Vec<RateLimitDecision>,
+        check_fast: F,
+    ) where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+        F: Fn(&AtomicU64) -> RateLimitDecision,
+    {
+        let shards: &[KeyedShard<K>] = self.get_shards();
+        let len: usize = keys.len();
+        let dst: *mut RateLimitDecision = out.as_mut_ptr();
+        if len >= BATCH_PREFETCH_MIN_LEN {
+            let mut pipe: [(u64, usize); BATCH_SHARD_PREFETCH] =
+                [(0u64, 0usize); BATCH_SHARD_PREFETCH];
+            let mut w: usize = 0;
+            while w < BATCH_SHARD_PREFETCH {
+                let pair: (u64, usize) = self.hash_and_shard(unsafe { *keys.get_unchecked(w) });
+                pipe[w] = pair;
+                unsafe {
+                    ShardMap::<K>::prefetch_l1(shards.as_ptr().add(pair.1));
+                }
+                w += 1;
+            }
+            let mut i: usize = 0;
+            while i < len {
+                let slot: usize = i & (BATCH_SHARD_PREFETCH - 1);
+                let hash_shard: (u64, usize) = pipe[slot];
+                let next_pf: usize = i + BATCH_SHARD_PREFETCH;
+                if next_pf < len {
+                    let pf_pair: (u64, usize) =
+                        self.hash_and_shard(unsafe { *keys.get_unchecked(next_pf) });
+                    pipe[slot] = pf_pair;
+                    unsafe {
+                        ShardMap::<K>::prefetch_l1(shards.as_ptr().add(pf_pair.1));
+                    }
+                }
+                let key: &Q = unsafe { keys.get_unchecked(i) };
+                let decision: RateLimitDecision = self.eval_batch_key(
+                    hash_shard,
+                    key,
+                    now_ns,
+                    i + 1 < len,
+                    batch_guard,
+                    &check_fast,
+                );
+                unsafe {
+                    dst.add(i).write(decision);
+                }
+                i += 1;
+            }
+        } else {
+            let mut i: usize = 0;
+            while i < len {
+                let key: &Q = unsafe { keys.get_unchecked(i) };
+                let hash_shard: (u64, usize) = self.hash_and_shard(key);
+                let decision: RateLimitDecision = self.eval_batch_key(
+                    hash_shard,
+                    key,
+                    now_ns,
+                    i + 1 < len,
+                    batch_guard,
+                    &check_fast,
+                );
+                unsafe {
+                    dst.add(i).write(decision);
+                }
+                i += 1;
+            }
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
     /// Checks and consumes 1 unit for each key in `keys` at explicit timestamp `now_ns` into a caller-reusable `out` buffer.
     ///
-    /// Amortizes the Dekker `SeqCst` reader fence once across contiguous warm hits and software-prefetches upcoming shards.
+    /// Amortizes the Dekker `SeqCst` reader fence once across contiguous warm hits, hoists policy dispatch
+    /// outside the inner loop, and software-prefetches upcoming shards 4 keys ahead.
     ///
     /// # Arguments
     ///
@@ -2389,31 +2553,34 @@ where
         }
         let mut batch_guard: BatchReaderGuard<'_> =
             BatchReaderGuard::acquire(reader_slot.get_active());
-        let shards: &[KeyedShard<K>] = self.get_shards();
-        let mut i: usize = 0;
-        while i < len {
-            let key: &Q = keys[i];
-            let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
-            let shard: &KeyedShard<K> = unsafe { shards.get_unchecked(shard_idx) };
-            let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
-            if lock.get_writer_flag().load(Ordering::Acquire) == 0 {
-                let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
-                if let Some(entry) = map_ref.get_by_hash(hash, key) {
-                    let decision: RateLimitDecision = policy
-                        .try_check_one_uncontended(entry.get_state(), now_ns)
-                        .unwrap_or_else(|| policy.check_n_atomic(entry.get_state(), now_ns, 1));
-                    entry.touch(now_ns);
-                    out.push(decision);
-                    i += 1;
-                    continue;
-                }
+        match policy {
+            RateLimitPolicy::Gcra(cfg) => {
+                self.check_batch_loop_with(
+                    keys,
+                    now_ns,
+                    &mut batch_guard,
+                    out,
+                    |atomic: &AtomicU64| GcraCell::check_n_atomic(atomic, cfg, now_ns, 1),
+                );
             }
-            batch_guard.pause();
-            out.push(self.check_n_at_ns(key, now_ns, 1));
-            if i + 1 < len {
-                batch_guard.resume();
+            RateLimitPolicy::FixedWindow(cfg) => {
+                self.check_batch_loop_with(
+                    keys,
+                    now_ns,
+                    &mut batch_guard,
+                    out,
+                    |atomic: &AtomicU64| FixedWindowCell::check_n_atomic(atomic, cfg, now_ns, 1),
+                );
             }
-            i += 1;
+            RateLimitPolicy::TokenBucket(cfg) => {
+                self.check_batch_loop_with(
+                    keys,
+                    now_ns,
+                    &mut batch_guard,
+                    out,
+                    |atomic: &AtomicU64| TokenBucketCell::check_n_atomic(atomic, cfg, now_ns, 1),
+                );
+            }
         }
     }
 

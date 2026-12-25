@@ -593,3 +593,77 @@ fn test_keyed_low_capacity_uncontended_fallback_contention() {
         h.join().unwrap();
     }
 }
+
+#[test]
+fn test_keyed_batch_prefetch_all_policies_and_chunk_boundaries() {
+    let policies: [RateLimitPolicy; 3] = [
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(10, 100).unwrap()),
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(100, 1_000_000).unwrap()),
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(100, 10, 1_000).unwrap()),
+    ];
+    let owned_keys: Vec<String> = (0..136usize)
+        .map(|i: usize| format!("batch-pf-key-{i:04}"))
+        .collect();
+    let key_refs: Vec<&str> = owned_keys.iter().map(String::as_str).collect();
+    for policy in policies {
+        let lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(policy, 512).unwrap();
+        let mut out: Vec<RateLimitDecision> = Vec::new();
+        lim.check_batch_at_ns_into(&key_refs[..0], 1_000, &mut out);
+        assert!(out.is_empty());
+        lim.check_batch_at_ns_into(&key_refs, 1_000, &mut out);
+        assert_eq!(out.len(), key_refs.len());
+        assert!(out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+        lim.check_batch_at_ns_into(&key_refs, 2_000, &mut out);
+        assert_eq!(out.len(), key_refs.len());
+        assert!(out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+        lim.check_batch_at_ns_into(&key_refs, 2_000_000, &mut out);
+        assert_eq!(out.len(), key_refs.len());
+        assert!(out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+        let mixed_keys: Vec<String> = (0..72usize)
+            .map(|i: usize| format!("batch-pf-cold-{i:04}"))
+            .collect();
+        let mixed_refs: Vec<&str> = mixed_keys.iter().map(String::as_str).collect();
+        lim.check_batch_at_ns_into(&mixed_refs, 3_000, &mut out);
+        assert_eq!(out.len(), mixed_refs.len());
+    }
+    let big_lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 10_000).unwrap()),
+        4_096,
+    )
+    .unwrap();
+    let big_keys: Vec<String> = (0..2_100usize)
+        .map(|i: usize| format!("big-pf-{i:05}"))
+        .collect();
+    let big_refs: Vec<&str> = big_keys.iter().map(String::as_str).collect();
+    let mut big_out: Vec<RateLimitDecision> = Vec::new();
+    big_lim.check_batch_at_ns_into(&big_refs, 10_000, &mut big_out);
+    assert_eq!(big_out.len(), big_refs.len());
+    big_lim.check_batch_at_ns_into(&big_refs, 20_000, &mut big_out);
+    assert_eq!(big_out.len(), big_refs.len());
+    for hot_policy in [
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 100_000).unwrap()),
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(100_000, 10_000).unwrap()),
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(20, 1, 1).unwrap()),
+    ] {
+        let hot_lim: Arc<KeyedRateLimiter<String>> =
+            Arc::new(KeyedRateLimiter::new(hot_policy, 64).unwrap());
+        assert!(hot_lim.check_at_ns("batch-hot", 0).is_allowed());
+        let bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+        for _ in 0..4usize {
+            let l_ref: Arc<KeyedRateLimiter<String>> = Arc::clone(&hot_lim);
+            let b_ref: Arc<Barrier> = Arc::clone(&bar);
+            handles.push(thread::spawn(move || {
+                let hot_keys: [&str; 4] = ["batch-hot"; 4];
+                let mut local_out: Vec<RateLimitDecision> = Vec::with_capacity(4);
+                b_ref.wait();
+                for step in 1..=2_500u64 {
+                    l_ref.check_batch_at_ns_into(&hot_keys, step, &mut local_out);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+}

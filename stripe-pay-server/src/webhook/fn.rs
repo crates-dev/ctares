@@ -101,34 +101,83 @@ fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
     }
 }
 
-/// Compresses one 64-byte block using x86_64 Intel SHA-NI and SSE4.1 instructions.
+/// Loads an 8-word SHA-256 state into Intel SHA-NI `(abef, cdgh)` XMM register layout.
 ///
 /// # Arguments
 ///
-/// - `&mut [u32; 8]` - Running SHA-256 state.
-/// - `&[u8; 64]` - 64-byte input block.
+/// - `&[u32; 8]` - Source SHA-256 state vector.
+///
+/// # Returns
+///
+/// - `(__m128i, __m128i)` - SHA-NI `(abef, cdgh)` register pair.
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "sha", not(debug_assertions)))]
 #[target_feature(enable = "sha,sse4.1")]
-unsafe fn sha256_compress_x86_sha(state: &mut [u32; 8], block: &[u8; 64]) {
-    // SAFETY: Caller confirmed `sha` and `sse4.1` CPU features; pointers cover valid arrays.
+unsafe fn sha256_load_state_x86_sha(state: &[u32; 8]) -> (__m128i, __m128i) {
     unsafe {
         let state_ptr: *const __m128i = state.as_ptr().cast::<__m128i>();
         let tmp_load: __m128i = _mm_loadu_si128(state_ptr);
         let st1_load: __m128i = _mm_loadu_si128(state_ptr.add(1));
         let tmp_shuf: __m128i = _mm_shuffle_epi32(tmp_load, 0xB1);
         let st1_shuf: __m128i = _mm_shuffle_epi32(st1_load, 0x1B);
-        let abef_save: __m128i = _mm_alignr_epi8(tmp_shuf, st1_shuf, 8);
-        let cdgh_save: __m128i = _mm_blend_epi16(st1_shuf, tmp_shuf, 0xF0);
+        (
+            _mm_alignr_epi8(tmp_shuf, st1_shuf, 8),
+            _mm_blend_epi16(st1_shuf, tmp_shuf, 0xF0),
+        )
+    }
+}
+
+/// Stores Intel SHA-NI `(abef, cdgh)` XMM registers into an 8-word SHA-256 state array.
+///
+/// # Arguments
+///
+/// - `__m128i` - SHA-NI `abef` register.
+/// - `__m128i` - SHA-NI `cdgh` register.
+/// - `&mut [u32; 8]` - Destination SHA-256 state vector.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn sha256_store_state_x86_sha(st0: __m128i, st1: __m128i, state: &mut [u32; 8]) {
+    unsafe {
+        let out_tmp: __m128i = _mm_shuffle_epi32(st0, 0x1B);
+        let out_st1: __m128i = _mm_shuffle_epi32(st1, 0xB1);
+        let out_ptr: *mut __m128i = state.as_mut_ptr().cast::<__m128i>();
+        _mm_storeu_si128(out_ptr, _mm_blend_epi16(out_tmp, out_st1, 0xF0));
+        _mm_storeu_si128(out_ptr.add(1), _mm_alignr_epi8(out_st1, out_tmp, 8));
+    }
+}
+
+/// Compresses one 64-byte block directly in Intel SHA-NI XMM registers without state memory roundtrips.
+///
+/// # Arguments
+///
+/// - `__m128i` - Current `abef` register.
+/// - `__m128i` - Current `cdgh` register.
+/// - `*const u8` - Pointer to 64 readable input bytes.
+/// - `*const __m128i` - Pointer to `SHA256_K`.
+/// - `__m128i` - Byte-swap shuffle mask for big-endian `u32` words.
+///
+/// # Returns
+///
+/// - `(__m128i, __m128i)` - Updated `(abef, cdgh)` XMM register pair.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn sha256_block_regs_x86_sha(
+    abef_save: __m128i,
+    cdgh_save: __m128i,
+    blk_raw: *const u8,
+    k_ptr: *const __m128i,
+    shuf_mask: __m128i,
+) -> (__m128i, __m128i) {
+    unsafe {
         let mut st0: __m128i = abef_save;
         let mut st1: __m128i = cdgh_save;
-        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
-        let blk_ptr: *const __m128i = block.as_ptr().cast::<__m128i>();
+        let blk_ptr: *const __m128i = blk_raw.cast::<__m128i>();
         let mut m0: __m128i = _mm_shuffle_epi8(_mm_loadu_si128(blk_ptr), shuf_mask);
         let mut m1: __m128i = _mm_shuffle_epi8(_mm_loadu_si128(blk_ptr.add(1)), shuf_mask);
         let mut m2: __m128i = _mm_shuffle_epi8(_mm_loadu_si128(blk_ptr.add(2)), shuf_mask);
         let mut m3: __m128i = _mm_shuffle_epi8(_mm_loadu_si128(blk_ptr.add(3)), shuf_mask);
-        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
         let mut round_group: usize = 0;
         while round_group < 12 {
             let mut msg0: __m128i = _mm_add_epi32(m0, _mm_loadu_si128(k_ptr.add(round_group)));
@@ -173,14 +222,105 @@ unsafe fn sha256_compress_x86_sha(state: &mut [u32; 8], block: &[u8; 64]) {
         st1 = _mm_sha256rnds2_epu32(st1, st0, msg15);
         msg15 = _mm_shuffle_epi32(msg15, 0x0E);
         st0 = _mm_sha256rnds2_epu32(st0, st1, msg15);
-        st0 = _mm_add_epi32(st0, abef_save);
-        st1 = _mm_add_epi32(st1, cdgh_save);
-        let out_tmp: __m128i = _mm_shuffle_epi32(st0, 0x1B);
-        let out_st1: __m128i = _mm_shuffle_epi32(st1, 0xB1);
-        let out_ptr: *mut __m128i = state.as_mut_ptr().cast::<__m128i>();
-        _mm_storeu_si128(out_ptr, _mm_blend_epi16(out_tmp, out_st1, 0xF0));
-        _mm_storeu_si128(out_ptr.add(1), _mm_alignr_epi8(out_st1, out_tmp, 8));
+        (_mm_add_epi32(st0, abef_save), _mm_add_epi32(st1, cdgh_save))
     }
+}
+
+/// Compresses one 64-byte block using x86_64 Intel SHA-NI and SSE4.1 instructions.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running SHA-256 state.
+/// - `&[u8; 64]` - 64-byte input block.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn sha256_compress_x86_sha(state: &mut [u32; 8], block: &[u8; 64]) {
+    // SAFETY: Caller confirmed `sha` and `sse4.1` CPU features; pointers cover valid arrays.
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let (st0, st1): (__m128i, __m128i) = sha256_load_state_x86_sha(state);
+        let (out0, out1): (__m128i, __m128i) =
+            sha256_block_regs_x86_sha(st0, st1, block.as_ptr(), k_ptr, shuf_mask);
+        sha256_store_state_x86_sha(out0, out1, state);
+    }
+}
+
+/// Computes HMAC-SHA256 over `part1 || part2` keeping SHA-NI state resident in XMM registers.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Precomputed inner pad midstate.
+/// - `[u32; 8]` - Precomputed outer pad midstate.
+/// - `&[u8]` - First message slice (`"{timestamp}."`).
+/// - `&[u8]` - Second message slice (webhook payload).
+///
+/// # Returns
+///
+/// - `[u8; DIGEST_RAW_BYTES]` - Raw 32-byte HMAC-SHA256 digest.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn hmac_sha256_two_parts_x86_sha(
+    mut inner: [u32; 8],
+    mut outer: [u32; 8],
+    part1: &[u8],
+    part2: &[u8],
+) -> [u8; DIGEST_RAW_BYTES] {
+    let len1: usize = part1.len();
+    let len2: usize = part2.len();
+    let total_msg: usize = len1 + len2;
+    let mut buf: [u8; 64] = [0u8; 64];
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let (mut st0, mut st1): (__m128i, __m128i) = sha256_load_state_x86_sha(&inner);
+        let buf_len: usize = if total_msg >= 64 {
+            let take: usize = 64 - len1;
+            buf[..len1].copy_from_slice(part1);
+            buf[len1..64].copy_from_slice(&part2[..take]);
+            (st0, st1) = sha256_block_regs_x86_sha(st0, st1, buf.as_ptr(), k_ptr, shuf_mask);
+            let (chunks, tail): (&[[u8; 64]], &[u8]) = part2[take..].as_chunks::<64>();
+            for chunk in chunks {
+                (st0, st1) = sha256_block_regs_x86_sha(st0, st1, chunk.as_ptr(), k_ptr, shuf_mask);
+            }
+            buf = [0u8; 64];
+            buf[..tail.len()].copy_from_slice(tail);
+            tail.len()
+        } else {
+            buf[..len1].copy_from_slice(part1);
+            buf[len1..total_msg].copy_from_slice(part2);
+            total_msg
+        };
+        buf[buf_len] = 0x80;
+        if buf_len >= 56 {
+            (st0, st1) = sha256_block_regs_x86_sha(st0, st1, buf.as_ptr(), k_ptr, shuf_mask);
+            buf = [0u8; 64];
+        }
+        let total_bits: u64 = ((64 + total_msg) as u64) * 8;
+        buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        (st0, st1) = sha256_block_regs_x86_sha(st0, st1, buf.as_ptr(), k_ptr, shuf_mask);
+        sha256_store_state_x86_sha(st0, st1, &mut inner);
+        let mut outer_block: [u8; 64] = [0u8; 64];
+        let mut i: usize = 0;
+        while i < 8 {
+            outer_block[i * 4..i * 4 + 4].copy_from_slice(&inner[i].to_be_bytes());
+            i += 1;
+        }
+        outer_block[32..64].copy_from_slice(&SHA256_OUTER_PAD_TAIL);
+        let (ost0, ost1): (__m128i, __m128i) = sha256_load_state_x86_sha(&outer);
+        let (fin0, fin1): (__m128i, __m128i) =
+            sha256_block_regs_x86_sha(ost0, ost1, outer_block.as_ptr(), k_ptr, shuf_mask);
+        sha256_store_state_x86_sha(fin0, fin1, &mut outer);
+    }
+    let mut digest: [u8; DIGEST_RAW_BYTES] = [0u8; DIGEST_RAW_BYTES];
+    let mut j: usize = 0;
+    while j < 8 {
+        digest[j * 4..j * 4 + 4].copy_from_slice(&outer[j].to_be_bytes());
+        j += 1;
+    }
+    digest
 }
 
 /// Compresses one 64-byte message block in NEON registers using ARMv8 SHA-2 instructions.
@@ -679,6 +819,17 @@ fn hmac_sha256_two_parts_portable(
     part1: &[u8],
     part2: &[u8],
 ) -> [u8; DIGEST_RAW_BYTES] {
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_feature = "sha", target_feature = "sse4.1"))]
+    {
+        return unsafe { hmac_sha256_two_parts_x86_sha(inner, outer, part1, part2) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
+    #[cfg(not(debug_assertions))]
+    if has_x86_sha() {
+        return unsafe { hmac_sha256_two_parts_x86_sha(inner, outer, part1, part2) };
+    }
     let len1: usize = part1.len();
     let len2: usize = part2.len();
     let total_msg: usize = len1 + len2;

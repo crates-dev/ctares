@@ -166,6 +166,20 @@ impl HmacSha256Key {
                 // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
                 return unsafe { hmac_sha256_sign_aarch64(inner_state, outer_state, message) };
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sha"))]
+            {
+                // SAFETY: Compile-time `sha` target feature implies `sse4.1` support.
+                return unsafe { hmac_sha256_sign_x86_sha(inner_state, outer_state, message) };
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(target_feature = "sha"),
+                not(debug_assertions)
+            ))]
+            if has_x86_sha() {
+                // SAFETY: Runtime detection confirmed `sha` support.
+                return unsafe { hmac_sha256_sign_x86_sha(inner_state, outer_state, message) };
+            }
             let inner_digest: [u8; SHA256_DIGEST_LEN] =
                 sha256_oneshot_from_state(*inner_state, SHA256_BLOCK_LEN as u64, message);
             Self::finish_outer(outer_state, &inner_digest)

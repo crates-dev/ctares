@@ -1221,17 +1221,25 @@ fn test_fmt_toml_fast_and_fallback_full_coverage() {
 
 #[test]
 fn test_fmt_yaml_fast_and_fallback_full_coverage() {
-    let yaml_fast_cases: [&str; 6] = [
+    let yaml_fast_cases: [&str; 7] = [
         "a: 1\n\nb: /path/ok\n_c: \"hello\"\narr_empty: []\narr: [1, \"two\", _x]\n",
         "root:\n  child:\n    - item1\n    - \"item2\"\n    - key: val\n      sub:\n        - nested\n",
         "seq:\n- a\n- b\n",
         "seq:\n  - a\n  - b\n",
         "a: 1\nb: 2",
         "k: foo:bar baz\n",
+        "x: 1\n",
     ];
     for case in yaml_fast_cases {
         let out: String = YamlFormatter::format_yaml(case);
         assert!(!out.is_empty());
+    }
+    let long_yaml_forbidden: [&str; 2] = [
+        "long_yaml_prefix_key: value_with_comment # trailing\n",
+        "long_yaml_prefix_key: value_with_utf8_\u{00E9}_tail\n",
+    ];
+    for case in long_yaml_forbidden {
+        let _: String = YamlFormatter::format_yaml(case);
     }
     let mut deep_map: String = String::new();
     let mut deep_seq: String = String::new();
@@ -1476,7 +1484,15 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
     }
     flat_64.push('}');
     assert!(JsonFormatter::format_json(&flat_64).is_ok());
-    for case in ["{\"a\":1}\r", "-", "0"] {
+    for case in [
+        "{\"a\":1}\r",
+        "-",
+        "0",
+        "{\"k\":\"0123456789abcdef0123456789\\n\"}",
+        "{\"k\":\"0123456789abcdef0123456789\x01\"}",
+        "{\"k\":\"0123456789abcdef0123456789\u{00E9}\"}",
+        "{\"k\":\"0123456789abcdef0123456789unterminated",
+    ] {
         let _: Result<String, io::Error> = JsonFormatter::format_json(case);
     }
     assert!(JsonFormatter::format_json_stringify("{invalid").is_err());

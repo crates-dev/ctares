@@ -197,6 +197,49 @@ impl UuidV7 {
         self.encode_stack()
     }
 
+    /// Decodes 16 high-nibble and 16 low-nibble ASCII hex characters in NEON registers into a [`UuidV7`].
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - 16 high-nibble ASCII hex characters.
+    /// - `uint8x16_t` - 16 low-nibble ASCII hex characters.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IdError>` - Decoded UUIDv7 or `IdError::InvalidUuidFormat`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn decode_hex_vecs_neon(hi_ch: uint8x16_t, lo_ch: uint8x16_t) -> Result<Self, IdError> {
+        // SAFETY: Pure NEON register arithmetic and 16-byte stack store on little-endian aarch64.
+        unsafe {
+            let v_zero: uint8x16_t = vdupq_n_u8(b'0');
+            let v_lower: uint8x16_t = vdupq_n_u8(0x20);
+            let v_a: uint8x16_t = vdupq_n_u8(b'a');
+            let v_10: uint8x16_t = vdupq_n_u8(10);
+            let v_6: uint8x16_t = vdupq_n_u8(6);
+            let hi_num: uint8x16_t = vsubq_u8(hi_ch, v_zero);
+            let hi_is_num: uint8x16_t = vcltq_u8(hi_num, v_10);
+            let hi_hex: uint8x16_t = vsubq_u8(vorrq_u8(hi_ch, v_lower), v_a);
+            let hi_is_hex: uint8x16_t = vcltq_u8(hi_hex, v_6);
+            let hi_nib: uint8x16_t = vbslq_u8(hi_is_num, hi_num, vaddq_u8(hi_hex, v_10));
+            let lo_num: uint8x16_t = vsubq_u8(lo_ch, v_zero);
+            let lo_is_num: uint8x16_t = vcltq_u8(lo_num, v_10);
+            let lo_hex: uint8x16_t = vsubq_u8(vorrq_u8(lo_ch, v_lower), v_a);
+            let lo_is_hex: uint8x16_t = vcltq_u8(lo_hex, v_6);
+            let lo_nib: uint8x16_t = vbslq_u8(lo_is_num, lo_num, vaddq_u8(lo_hex, v_10));
+            let valid: uint8x16_t = vandq_u8(
+                vorrq_u8(hi_is_num, hi_is_hex),
+                vorrq_u8(lo_is_num, lo_is_hex),
+            );
+            if vminvq_u8(valid) == 0 {
+                return Err(IdError::InvalidUuidFormat);
+            }
+            let mut out: [u8; 16] = [0u8; 16];
+            vst1q_u8(out.as_mut_ptr(), vsliq_n_u8::<4>(lo_nib, hi_nib));
+            Ok(Self::from_bytes(out))
+        }
+    }
+
     /// Decodes one pair of ASCII hex nibbles into `(byte, invalid_mask)`.
     ///
     /// # Arguments
@@ -207,6 +250,7 @@ impl UuidV7 {
     /// # Returns
     ///
     /// - `(u8, u8)` - Decoded byte and bitwise-OR error accumulator.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     #[inline(always)]
     fn decode_hex_pair(hi_ch: u8, lo_ch: u8) -> (u8, u8) {
         let nh: u8 = HEX_DECODE[hi_ch as usize];
@@ -230,61 +274,87 @@ impl UuidV7 {
             if ((b[8] ^ b'-') | (b[13] ^ b'-') | (b[18] ^ b'-') | (b[23] ^ b'-')) != 0 {
                 return Err(IdError::InvalidUuidFormat);
             }
-            let (x0, e0): (u8, u8) = Self::decode_hex_pair(b[0], b[1]);
-            let (x1, e1): (u8, u8) = Self::decode_hex_pair(b[2], b[3]);
-            let (x2, e2): (u8, u8) = Self::decode_hex_pair(b[4], b[5]);
-            let (x3, e3): (u8, u8) = Self::decode_hex_pair(b[6], b[7]);
-            let (x4, e4): (u8, u8) = Self::decode_hex_pair(b[9], b[10]);
-            let (x5, e5): (u8, u8) = Self::decode_hex_pair(b[11], b[12]);
-            let (x6, e6): (u8, u8) = Self::decode_hex_pair(b[14], b[15]);
-            let (x7, e7): (u8, u8) = Self::decode_hex_pair(b[16], b[17]);
-            let (x8, e8): (u8, u8) = Self::decode_hex_pair(b[19], b[20]);
-            let (x9, e9): (u8, u8) = Self::decode_hex_pair(b[21], b[22]);
-            let (x10, e10): (u8, u8) = Self::decode_hex_pair(b[24], b[25]);
-            let (x11, e11): (u8, u8) = Self::decode_hex_pair(b[26], b[27]);
-            let (x12, e12): (u8, u8) = Self::decode_hex_pair(b[28], b[29]);
-            let (x13, e13): (u8, u8) = Self::decode_hex_pair(b[30], b[31]);
-            let (x14, e14): (u8, u8) = Self::decode_hex_pair(b[32], b[33]);
-            let (x15, e15): (u8, u8) = Self::decode_hex_pair(b[34], b[35]);
-            let mut bad: u8 = e0;
-            bad |= e1;
-            bad |= e2;
-            bad |= e3;
-            bad |= e4;
-            bad |= e5;
-            bad |= e6;
-            bad |= e7;
-            bad |= e8;
-            bad |= e9;
-            bad |= e10;
-            bad |= e11;
-            bad |= e12;
-            bad |= e13;
-            bad |= e14;
-            bad |= e15;
-            if (bad & 0x80) != 0 {
-                return Err(IdError::InvalidUuidFormat);
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                let ptr: *const u8 = b.as_ptr();
+                // SAFETY: `b` has 36 readable bytes and NEON is baseline on little-endian aarch64.
+                return unsafe {
+                    let tbl: uint8x16x3_t =
+                        uint8x16x3_t(vld1q_u8(ptr), vld1q_u8(ptr.add(16)), vld1q_u8(ptr.add(20)));
+                    let hi_ch: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_HI_SHUF.as_ptr()));
+                    let lo_ch: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_LO_SHUF.as_ptr()));
+                    Self::decode_hex_vecs_neon(hi_ch, lo_ch)
+                };
             }
-            return Ok(Self::from_bytes([
-                x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15,
-            ]));
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let (x0, e0): (u8, u8) = Self::decode_hex_pair(b[0], b[1]);
+                let (x1, e1): (u8, u8) = Self::decode_hex_pair(b[2], b[3]);
+                let (x2, e2): (u8, u8) = Self::decode_hex_pair(b[4], b[5]);
+                let (x3, e3): (u8, u8) = Self::decode_hex_pair(b[6], b[7]);
+                let (x4, e4): (u8, u8) = Self::decode_hex_pair(b[9], b[10]);
+                let (x5, e5): (u8, u8) = Self::decode_hex_pair(b[11], b[12]);
+                let (x6, e6): (u8, u8) = Self::decode_hex_pair(b[14], b[15]);
+                let (x7, e7): (u8, u8) = Self::decode_hex_pair(b[16], b[17]);
+                let (x8, e8): (u8, u8) = Self::decode_hex_pair(b[19], b[20]);
+                let (x9, e9): (u8, u8) = Self::decode_hex_pair(b[21], b[22]);
+                let (x10, e10): (u8, u8) = Self::decode_hex_pair(b[24], b[25]);
+                let (x11, e11): (u8, u8) = Self::decode_hex_pair(b[26], b[27]);
+                let (x12, e12): (u8, u8) = Self::decode_hex_pair(b[28], b[29]);
+                let (x13, e13): (u8, u8) = Self::decode_hex_pair(b[30], b[31]);
+                let (x14, e14): (u8, u8) = Self::decode_hex_pair(b[32], b[33]);
+                let (x15, e15): (u8, u8) = Self::decode_hex_pair(b[34], b[35]);
+                let mut bad: u8 = e0;
+                bad |= e1;
+                bad |= e2;
+                bad |= e3;
+                bad |= e4;
+                bad |= e5;
+                bad |= e6;
+                bad |= e7;
+                bad |= e8;
+                bad |= e9;
+                bad |= e10;
+                bad |= e11;
+                bad |= e12;
+                bad |= e13;
+                bad |= e14;
+                bad |= e15;
+                if (bad & 0x80) != 0 {
+                    return Err(IdError::InvalidUuidFormat);
+                }
+                return Ok(Self::from_bytes([
+                    x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15,
+                ]));
+            }
         }
         let Ok(b): Result<&[u8; 32], _> = bytes.try_into() else {
             return Err(IdError::InvalidUuidFormat);
         };
-        let mut out: [u8; 16] = [0u8; 16];
-        let mut bad: u8 = 0;
-        let mut i: usize = 0;
-        while i < 16 {
-            let (byte, err): (u8, u8) = Self::decode_hex_pair(b[i * 2], b[i * 2 + 1]);
-            out[i] = byte;
-            bad |= err;
-            i += 1;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `b` has 32 readable bytes and NEON is baseline on little-endian aarch64.
+            unsafe {
+                let pairs: uint8x16x2_t = vld2q_u8(b.as_ptr());
+                Self::decode_hex_vecs_neon(pairs.0, pairs.1)
+            }
         }
-        if (bad & 0x80) != 0 {
-            return Err(IdError::InvalidUuidFormat);
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let mut out: [u8; 16] = [0u8; 16];
+            let mut bad: u8 = 0;
+            let mut i: usize = 0;
+            while i < 16 {
+                let (byte, err): (u8, u8) = Self::decode_hex_pair(b[i * 2], b[i * 2 + 1]);
+                out[i] = byte;
+                bad |= err;
+                i += 1;
+            }
+            if (bad & 0x80) != 0 {
+                return Err(IdError::InvalidUuidFormat);
+            }
+            Ok(Self::from_bytes(out))
         }
-        Ok(Self::from_bytes(out))
     }
 }
 

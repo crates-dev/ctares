@@ -594,6 +594,7 @@ impl CoverageRunner {
         let mut raw_path_cache: HashMap<&str, Option<usize>> = HashMap::new();
         let mut rel_to_slot: HashMap<String, usize> = HashMap::new();
         let mut merged_files: Vec<MergedFileAccum> = Vec::new();
+        let mut file_entries_by_slot: Vec<Vec<&LlvmFileEntry<'_>>> = Vec::new();
         let mut inst_covered: usize = 0;
         let mut inst_total: usize = 0;
         let excludes: &[String] = options.get_excludes();
@@ -609,17 +610,32 @@ impl CoverageRunner {
                 ) else {
                     continue;
                 };
-                let entry: &mut MergedFileAccum = &mut merged_files[slot_idx];
-                accumulate_segment_line_counts(&f_entry.segments, &mut entry.lines);
-                for br in &f_entry.branches {
-                    if br.valid {
-                        let key: CoverageSpanKey = (br.l_start, br.c_start, br.l_end, br.c_end);
-                        let slot: &mut (usize, usize) = entry.branches.entry(key).or_insert((0, 0));
-                        slot.0 = slot.0.saturating_add(br.true_cnt);
-                        slot.1 = slot.1.saturating_add(br.false_cnt);
-                    }
+                if slot_idx == file_entries_by_slot.len() {
+                    file_entries_by_slot.push(Vec::with_capacity(2));
                 }
+                file_entries_by_slot[slot_idx].push(f_entry);
             }
+        }
+        let file_slots_len: usize = file_entries_by_slot.len();
+        let accum_workers: usize = coverage_worker_count(file_slots_len);
+        if accum_workers <= 1 {
+            accumulate_file_entries_slice(
+                &mut merged_files[..file_slots_len],
+                &file_entries_by_slot,
+            );
+        } else {
+            let chunk_size: usize = file_slots_len.div_ceil(accum_workers);
+            scope(|s: &Scope<'_, '_>| {
+                for (acc_chunk, row_chunk) in merged_files[..file_slots_len]
+                    .chunks_mut(chunk_size)
+                    .zip(file_entries_by_slot.chunks(chunk_size))
+                {
+                    let _: ScopedJoinHandle<'_, ()> =
+                        s.spawn(move || accumulate_file_entries_slice(acc_chunk, row_chunk));
+                }
+            });
+        }
+        for data_entry in &parsed.data {
             for func_entry in &data_entry.functions {
                 let Some(primary_name) = func_entry.filenames.first() else {
                     continue;
@@ -678,16 +694,7 @@ impl CoverageRunner {
             }
         }
         let total_merged: usize = merged_files.len();
-        let worker_count: usize = if total_merged < COV_PARALLEL_FILE_THRESHOLD {
-            1
-        } else {
-            let scaled: usize = (total_merged / COV_FILES_PER_WORKER).max(1);
-            available_parallelism()
-                .map(|n: NonZeroUsize| n.get())
-                .unwrap_or(1)
-                .min(scaled)
-                .min(total_merged)
-        };
+        let worker_count: usize = coverage_worker_count(total_merged);
         let summary: FileSummaryBatch = if worker_count <= 1 {
             summarize_merged_slice(&merged_files, changed_lines)
         } else {

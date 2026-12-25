@@ -18,6 +18,8 @@ pub(crate) use hasher::*;
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 use std::cell::Cell;
 #[cfg(target_os = "linux")]
