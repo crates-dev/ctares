@@ -626,19 +626,20 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
         CompiledBranch::Suffix(suf) => candidate.ends_with(suf.as_str()),
         CompiledBranch::StarPrefix(pre) => {
             candidate.starts_with(pre.as_str())
-                && !candidate.as_bytes()[pre.len()..].contains(&PATH_SEP_BYTE)
+                && !contains_slash(&candidate.as_bytes()[pre.len()..])
         }
         CompiledBranch::StarSuffix(suf) => {
             candidate.ends_with(suf.as_str())
-                && !candidate.as_bytes()[..candidate.len() - suf.len()].contains(&PATH_SEP_BYTE)
+                && !contains_slash(&candidate.as_bytes()[..candidate.len() - suf.len()])
         }
         CompiledBranch::PrefixStarSuffix { prefix, suffix } => {
             let min_len: usize = prefix.len() + suffix.len();
             candidate.len() >= min_len
                 && candidate.starts_with(prefix.as_str())
                 && candidate.ends_with(suffix.as_str())
-                && !candidate.as_bytes()[prefix.len()..candidate.len() - suffix.len()]
-                    .contains(&PATH_SEP_BYTE)
+                && !contains_slash(
+                    &candidate.as_bytes()[prefix.len()..candidate.len() - suffix.len()],
+                )
         }
         CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix } => {
             candidate.len() >= prefix.len() + suffix.len()

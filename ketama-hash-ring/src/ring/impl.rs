@@ -27,6 +27,7 @@ impl<N> ConsistentHashRing<N> {
         Self {
             virtual_nodes: virtual_nodes.max(1),
             node_meta: Vec::new(),
+            node_index: HashMap::new(),
             values: Vec::new(),
             ring_hashes: Vec::new(),
             ring_nodes: Vec::new(),
@@ -161,9 +162,12 @@ impl<N> ConsistentHashRing<N> {
         let id_str: String = id.into();
         let effective_weight: usize = weight.max(1);
         let Self {
-            node_meta, values, ..
+            node_meta,
+            node_index,
+            values,
+            ..
         } = self;
-        if let Some(pos) = node_meta.iter().position(|m: &RingNodeMeta| m.id == id_str) {
+        if let Some(&pos) = node_index.get(&id_str) {
             let same_weight: bool = node_meta[pos].weight == effective_weight;
             values[pos] = value;
             node_meta[pos].weight = effective_weight;
@@ -173,6 +177,7 @@ impl<N> ConsistentHashRing<N> {
             return;
         }
         let node_idx: usize = node_meta.len();
+        let _: Option<usize> = node_index.insert(id_str.clone(), node_idx);
         node_meta.push(RingNodeMeta {
             id: id_str,
             weight: effective_weight,
@@ -192,12 +197,18 @@ impl<N> ConsistentHashRing<N> {
     /// - `Option<N>` - The removed node payload, or `None` if absent.
     pub fn remove_node(&mut self, id: &str) -> Option<N> {
         let Self {
-            node_meta, values, ..
+            node_meta,
+            node_index,
+            values,
+            ..
         } = self;
-        let pos: usize = node_meta.iter().position(|m: &RingNodeMeta| m.id == id)?;
+        let pos: usize = node_index.remove(id)?;
         let _: RingNodeMeta = node_meta.swap_remove(pos);
         let removed: N = values.swap_remove(pos);
         let moved_from: u32 = node_meta.len() as u32;
+        if pos < node_meta.len() {
+            let _: Option<usize> = node_index.insert(node_meta[pos].id.clone(), pos);
+        }
         self.compact_after_swap_remove(pos as u32, moved_from);
         Some(removed)
     }
@@ -270,18 +281,23 @@ impl<N> ConsistentHashRing<N> {
     {
         let mut changed: bool = false;
         let Self {
-            node_meta, values, ..
+            node_meta,
+            node_index,
+            values,
+            ..
         } = self;
         for (id, value, weight) in nodes {
             let id_str: String = id.into();
             let effective_weight: usize = weight.max(1);
-            if let Some(pos) = node_meta.iter().position(|m: &RingNodeMeta| m.id == id_str) {
+            if let Some(&pos) = node_index.get(&id_str) {
                 if node_meta[pos].weight != effective_weight {
                     node_meta[pos].weight = effective_weight;
                     changed = true;
                 }
                 values[pos] = value;
             } else {
+                let node_idx: usize = node_meta.len();
+                let _: Option<usize> = node_index.insert(id_str.clone(), node_idx);
                 node_meta.push(RingNodeMeta {
                     id: id_str,
                     weight: effective_weight,
@@ -305,8 +321,8 @@ impl<N> ConsistentHashRing<N> {
     ///
     /// - `bool` - `true` when `id` exists.
     pub fn contains_node(&self, id: &str) -> bool {
-        let Self { node_meta, .. } = self;
-        node_meta.iter().any(|m: &RingNodeMeta| m.id == id)
+        let Self { node_index, .. } = self;
+        node_index.contains_key(id)
     }
 
     /// Returns a borrowed reference to the payload of physical node `id`, if present.
@@ -320,9 +336,9 @@ impl<N> ConsistentHashRing<N> {
     /// - `Option<&N>` - Borrowed node payload, or `None` if absent.
     pub fn get_node(&self, id: &str) -> Option<&N> {
         let Self {
-            node_meta, values, ..
+            node_index, values, ..
         } = self;
-        let pos: usize = node_meta.iter().position(|m: &RingNodeMeta| m.id == id)?;
+        let &pos: &usize = node_index.get(id)?;
         Some(&values[pos])
     }
 
@@ -465,6 +481,34 @@ impl<N> ConsistentHashRing<N> {
             }
             return;
         }
+        if wanted <= 16 {
+            let mut seen: [usize; 16] = [0usize; 16];
+            seen[0] = first_idx;
+            while found < wanted {
+                let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
+                let mut duplicate: bool = false;
+                let mut k: usize = 0;
+                while k < found {
+                    if unsafe { *seen.get_unchecked(k) } == node_idx {
+                        duplicate = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !duplicate {
+                    unsafe {
+                        *seen.get_unchecked_mut(found) = node_idx;
+                    }
+                    out.push(unsafe { values.get_unchecked(node_idx) });
+                    found += 1;
+                }
+                slot += 1;
+                if slot == ring_len {
+                    slot = 0;
+                }
+            }
+            return;
+        }
         let mut seen: HashSet<usize> = HashSet::with_capacity(wanted);
         let _: bool = seen.insert(first_idx);
         while found < wanted {
@@ -513,32 +557,37 @@ impl<N> ConsistentHashRing<N> {
             return;
         }
         let total: usize = old_len + vcount;
-        let mut merged_hashes: Vec<u64> = Vec::with_capacity(total);
-        let mut merged_nodes: Vec<u32> = Vec::with_capacity(total);
-        let mut i: usize = 0;
-        let mut j: usize = 0;
-        while i < old_len && j < vcount {
-            let oh: u64 = ring_hashes[i];
-            let nh: u64 = new_points[j];
-            if oh <= nh {
-                merged_hashes.push(oh);
-                merged_nodes.push(ring_nodes[i]);
-                i += 1;
+        ring_hashes.resize(total, 0);
+        ring_nodes.resize(total, node_u32);
+        let mut i: usize = old_len;
+        let mut j: usize = vcount;
+        let mut dst: usize = total;
+        while i > 0 && j > 0 {
+            dst -= 1;
+            let oh: u64 = unsafe { *ring_hashes.get_unchecked(i - 1) };
+            let nh: u64 = unsafe { *new_points.get_unchecked(j - 1) };
+            if oh > nh {
+                unsafe {
+                    *ring_hashes.get_unchecked_mut(dst) = oh;
+                    *ring_nodes.get_unchecked_mut(dst) = *ring_nodes.get_unchecked(i - 1);
+                }
+                i -= 1;
             } else {
-                merged_hashes.push(nh);
-                merged_nodes.push(node_u32);
-                j += 1;
+                unsafe {
+                    *ring_hashes.get_unchecked_mut(dst) = nh;
+                    *ring_nodes.get_unchecked_mut(dst) = node_u32;
+                }
+                j -= 1;
             }
         }
-        if i < old_len {
-            merged_hashes.extend_from_slice(&ring_hashes[i..]);
-            merged_nodes.extend_from_slice(&ring_nodes[i..]);
-        } else {
-            merged_hashes.extend_from_slice(&new_points[j..]);
-            merged_nodes.resize(total, node_u32);
+        while j > 0 {
+            dst -= 1;
+            j -= 1;
+            unsafe {
+                *ring_hashes.get_unchecked_mut(dst) = *new_points.get_unchecked(j);
+                *ring_nodes.get_unchecked_mut(dst) = node_u32;
+            }
         }
-        *ring_hashes = merged_hashes;
-        *ring_nodes = merged_nodes;
         self.rebuild_radix_index();
     }
 

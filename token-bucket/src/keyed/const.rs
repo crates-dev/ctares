@@ -49,3 +49,15 @@ pub(crate) const EVICT_FULL_SCAN_THRESHOLD: usize = 32;
 
 /// Number of occupied slots sampled per bounded clock-sweep eviction on large shard tables.
 pub(crate) const EVICT_SAMPLE_LIMIT: usize = 16;
+
+/// SWAR broadcast constant with the lowest bit set in every byte lane.
+pub(crate) const SWAR_LO_BYTES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast constant with the highest bit set in every byte lane.
+pub(crate) const SWAR_HI_BYTES: u64 = 0x8080_8080_8080_8080;
+
+/// Number of 1-byte control slots inspected in parallel per SWAR probe group.
+pub(crate) const SWAR_GROUP_WIDTH: usize = 8;
+
+/// Bitmask for aligning a slot index to an 8-byte SWAR control group boundary.
+pub(crate) const SWAR_GROUP_MASK: usize = SWAR_GROUP_WIDTH - 1;

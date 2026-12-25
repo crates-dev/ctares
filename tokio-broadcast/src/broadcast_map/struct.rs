@@ -31,29 +31,57 @@ pub(crate) struct BroadcastShardTable<T: BroadcastTrait> {
     pub(super) tombstones: usize,
 }
 
-/// Cache-line-aligned shard protecting a `ShardStorage` with an inline Acquire/Release RW lock.
+/// Cache-line-isolated per-thread reader slot eliminating cross-core RW lock bouncing and RMW ops.
+#[repr(align(128))]
+pub(super) struct ReaderSlot {
+    /// Non-zero OS thread token owning exclusive store access to `active` (`0` = unclaimed).
+    pub(super) owner_tid: AtomicU64,
+    /// Active reentrant reader nesting count updated with plain `SeqCst`/`Release` stores by `owner_tid`.
+    pub(super) active: AtomicU32,
+}
+
+/// Cache-line-isolated shared fallback reader counter used only when >32 threads collide on a slot.
+#[repr(align(128))]
+pub(super) struct OverflowReaders {
+    /// Active concurrent reader count for overflow threads.
+    pub(super) readers: AtomicU32,
+}
+
+/// Cache-line-aligned shard protecting a `ShardStorage` with an asymmetric Dekker RW lock.
 #[repr(align(128))]
 pub(super) struct BroadcastShard<T: BroadcastTrait> {
-    /// Bit 0 (`RW_WRITER_BIT`) marks an active/draining writer; upper bits count active readers.
-    pub(super) state: AtomicU32,
+    /// Exclusive writer flag (`0` unlocked, `1` writer active or draining readers).
+    pub(super) writer_flag: AtomicU32,
+    /// Atomic per-shard live channel count enabling O(1) empty-shard skipping.
+    pub(super) count: AtomicUsize,
     /// Protected inline-or-table shard storage.
     pub(super) storage: UnsafeCell<ShardStorage<T>>,
 }
 
-/// Panic-safe RAII shared read guard for `BroadcastShard`.
+/// Panic-safe RAII shared read guard releasing its `ReaderSlot` or `OverflowReaders` on drop.
 pub(super) struct BroadcastReadGuard<'a, T: BroadcastTrait> {
-    /// Parent shard lock released on drop.
-    pub(super) shard: &'a BroadcastShard<T>,
+    /// Target atomic reader counter released on drop.
+    pub(super) counter: &'a AtomicU32,
+    /// Previous nesting depth for owned-slot `store`, or `GUARD_SHARED_OVERFLOW` for `fetch_sub`.
+    pub(super) owned_prev: u32,
+    /// Raw pointer to the protected shard storage.
+    pub(super) storage: *const ShardStorage<T>,
 }
 
-/// Panic-safe RAII exclusive write guard for `BroadcastShard`.
+/// Panic-safe RAII exclusive write guard clearing `writer_flag` on drop.
 pub(super) struct BroadcastWriteGuard<'a, T: BroadcastTrait> {
     /// Parent shard lock released on drop.
     pub(super) shard: &'a BroadcastShard<T>,
 }
 
-/// Fixed 16-shard concurrent map backing `BroadcastMap<T>`.
+/// Fixed 64-shard concurrent map with cache-line-isolated per-thread reader slots.
 pub(super) struct BroadcastShardedMap<T: BroadcastTrait> {
-    /// Fixed thin-pointer array of 16 cache-line-aligned shards.
+    /// Atomic total live channel count across all shards for O(1) `len` / `is_empty`.
+    pub(super) total_len: AtomicUsize,
+    /// Fixed array of 32 cache-line-isolated per-thread reader slots.
+    pub(super) reader_slots: Box<[ReaderSlot; READER_SLOT_COUNT]>,
+    /// Shared fallback reader counter for threads colliding past 32 active slots.
+    pub(super) overflow_readers: OverflowReaders,
+    /// Fixed thin-pointer array of 64 cache-line-aligned shards.
     pub(super) shards: Box<[BroadcastShard<T>; MAP_SHARD_COUNT]>,
 }

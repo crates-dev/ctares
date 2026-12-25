@@ -383,4 +383,24 @@ fn test_glob_case_insensitive_bytes_and_multiword_set_matches() {
     assert_eq!(big.matches("r135_mid_end"), vec![135, 140]);
     assert_eq!(big.first_match(""), Some(140));
     assert_eq!(big.matches(""), vec![140]);
+    let mut ci_multi: GlobSet = GlobSet::new();
+    ci_multi.add_pattern(GlobPattern::compile_case_insensitive("LONG_NOPE_*_END").unwrap());
+    ci_multi.add_pattern(GlobPattern::compile_case_insensitive("LONG_*_END").unwrap());
+    let long_upper: String = format!("LONG_{}_END", "A".repeat(260));
+    assert!(ci_multi.is_match(&long_upper));
+    assert_eq!(ci_multi.first_match(&long_upper), Some(1));
+    assert_eq!(ci_multi.matches(&long_upper), vec![1]);
+    assert_eq!(ci_multi.first_match("long_lower_end"), Some(1));
+    let mut brace_dup: GlobSet = GlobSet::new();
+    assert!(brace_dup.add_str("{a*,*z}").is_ok());
+    assert_eq!(brace_dup.matches("az"), vec![0]);
+    let mut big_brace: GlobSet = GlobSet::new();
+    assert!(big_brace.add_str("early_exact").is_ok());
+    for i in 0..70usize {
+        let pat: String = format!("p{i:03}*");
+        assert!(big_brace.add_str(&pat).is_ok());
+    }
+    assert!(big_brace.add_str("{early_*,*_exact}").is_ok());
+    assert_eq!(big_brace.first_match("early_exact"), Some(0));
+    assert_eq!(big_brace.matches("early_exact"), vec![0, 71]);
 }

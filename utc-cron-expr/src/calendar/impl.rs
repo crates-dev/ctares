@@ -13,8 +13,12 @@ impl UtcDateTime {
     /// - `Self` - Decomposed UTC civil date and time.
     #[inline(always)]
     pub const fn from_unix_secs(secs: i64) -> Self {
-        let days: i64 = secs.div_euclid(86_400);
-        let sod: u32 = secs.rem_euclid(86_400) as u32;
+        let (days, sod): (i64, u32) = if secs >= 0 {
+            let u: u64 = secs as u64;
+            ((u / 86_400) as i64, (u % 86_400) as u32)
+        } else {
+            (secs.div_euclid(86_400), secs.rem_euclid(86_400) as u32)
+        };
         let (year, month, day): (i32, u8, u8) = Self::civil_from_days(days);
         let weekday: u8 = Self::weekday_from_days(days);
         let hour: u8 = (sod / 3600) as u8;

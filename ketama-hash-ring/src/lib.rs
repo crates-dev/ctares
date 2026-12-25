@@ -10,6 +10,6 @@ mod ring;
 pub use {hash::*, maglev::*, ring::*};
 
 use std::{
-    collections::{HashSet, hash_map::DefaultHasher},
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
 };

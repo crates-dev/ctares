@@ -11,6 +11,10 @@ mod broadcast_map;
 
 pub use {broadcast::*, broadcast_map::*};
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::asm;
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+use std::cell::Cell;
 use std::{
     array,
     cell::UnsafeCell,
@@ -20,7 +24,7 @@ use std::{
     mem,
     ops::{Deref, DerefMut},
     str,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     thread::yield_now,
 };
 use {

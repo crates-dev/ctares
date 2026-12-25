@@ -1,13 +1,12 @@
 use super::*;
 
-/// Thread-safe wrapper for UDP socket with read-write lock.
+/// Thread-safe lock-free wrapper for an immutable shared `Arc<UdpSocket>`.
 ///
-/// Provides synchronized access to UDP socket operations.
-#[derive(Clone, Data, Debug)]
+/// `tokio::net::UdpSocket` performs all receive and send I/O through `&self`, so sharing
+/// an immutable `Arc<UdpSocket>` eliminates per-packet `tokio::sync::RwLock` acquisition.
+#[derive(Clone, Debug, Getter)]
 pub struct ArcRwLockUdpSocket {
-    /// Underlying UDP socket with read-write lock.
+    /// Underlying lock-free shared UDP socket.
     #[get(pub(crate))]
-    #[get_mut(pub(crate))]
-    #[set(pub(crate))]
-    pub(super) socket: Arc<RwLock<UdpSocket>>,
+    pub(super) socket: Arc<UdpSocket>,
 }

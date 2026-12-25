@@ -384,20 +384,17 @@ impl Context {
     ///
     /// - `Result<(), ResponseError>` - Result of the send operation.
     async fn send_bytes(&self, payload: Vec<u8>) -> Result<(), ResponseError> {
-        let (socket_lock, addr): (ArcRwLockUdpSocket, SocketAddr) = {
+        let (socket_arc, addr): (Arc<UdpSocket>, SocketAddr) = {
             let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             let (Some(sock_ref), Some(addr)) = (ctx.socket.as_ref(), ctx.client_addr) else {
                 return Err(ResponseError::SocketNotAvailable);
             };
-            if let Ok(guard) = sock_ref.get_socket().try_read()
-                && guard.try_send_to(&payload, addr).is_ok()
-            {
+            if sock_ref.as_socket().try_send_to(&payload, addr).is_ok() {
                 return Ok(());
             }
-            (sock_ref.clone(), addr)
+            (sock_ref.clone_arc(), addr)
         };
-        let socket: RwLockReadGuard<'_, UdpSocket> = socket_lock.get_read_lock().await;
-        socket
+        socket_arc
             .send_to(&payload, addr)
             .await
             .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;

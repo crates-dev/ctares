@@ -756,3 +756,148 @@ async fn test_server_basic_usage() {
     });
     server_control_hook_1.wait().await;
 }
+
+#[tokio::test]
+async fn test_vectored_send_fast_partial_contended_and_errors() {
+    struct MockAsyncVectoredWriter {
+        out: Vec<u8>,
+        max_per_call: usize,
+        fail_zero: bool,
+    }
+    impl AsyncWrite for MockAsyncVectoredWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut task::Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            if self.fail_zero {
+                return Poll::Ready(Ok(0));
+            }
+            let mut rem: usize = self.max_per_call;
+            let mut written: usize = 0;
+            for b in bufs {
+                if rem == 0 {
+                    break;
+                }
+                let take: usize = b.len().min(rem);
+                self.out.extend_from_slice(&b[..take]);
+                written += take;
+                rem -= take;
+            }
+            Poll::Ready(Ok(written))
+        }
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let mut mock_ok: MockAsyncVectoredWriter = MockAsyncVectoredWriter {
+        out: Vec::new(),
+        max_per_call: 3,
+        fail_zero: false,
+    };
+    let mut mock_slices: [IoSlice<'_>; 2] = [IoSlice::new(b"hello-"), IoSlice::new(b"world")];
+    ArcRwLockStream::write_vectored_all(&mut mock_ok, &mut mock_slices, 0)
+        .await
+        .unwrap();
+    assert_eq!(mock_ok.out, b"hello-world");
+    let mut mock_zero: MockAsyncVectoredWriter = MockAsyncVectoredWriter {
+        out: Vec::new(),
+        max_per_call: 3,
+        fail_zero: true,
+    };
+    let mut zero_slices: [IoSlice<'_>; 1] = [IoSlice::new(b"x")];
+    assert_eq!(
+        ArcRwLockStream::write_vectored_all(&mut mock_zero, &mut zero_slices, 0)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WriteZero
+    );
+    let empty_ctx: Context = Context::new();
+    assert!(matches!(
+        empty_ctx.try_send_vectored(&[b"a"]).await.unwrap_err(),
+        ResponseError::NotFoundStream
+    ));
+    empty_ctx.abort().await;
+    assert!(matches!(
+        empty_ctx.try_send_vectored(&[b"a"]).await.unwrap_err(),
+        ResponseError::Terminated
+    ));
+    empty_ctx.cancel_abort().await;
+    empty_ctx.set_closed(true).await;
+    assert!(matches!(
+        empty_ctx.try_send_vectored(&[b"a"]).await.unwrap_err(),
+        ResponseError::Terminated
+    ));
+    let (mut client, server): (TcpStream, TcpStream) = make_tcp_pair().await;
+    let stream: ArcRwLockStream = ArcRwLockStream::from_stream(server);
+    let ctx: Context = Context::from(stream.clone());
+    ctx.try_send_vectored(&[b"", b""]).await.unwrap();
+    ctx.try_send_vectored(&[b"head:", b"", b"body"])
+        .await
+        .unwrap();
+    let hold: ArcRwLockStream = stream.clone();
+    let holder: JoinHandle<()> = tokio::spawn(async move {
+        let _r: RwLockReadGuard<'_, TcpStream> = hold.read().await;
+        sleep(Duration::from_millis(15)).await;
+    });
+    sleep(Duration::from_millis(4)).await;
+    ctx.try_send_vectored(&[b":tail"]).await.unwrap();
+    holder.await.unwrap();
+    let mut prefill_len: usize = 0;
+    let fill_chunk: Vec<u8> = vec![b'Z'; 64 * 1024];
+    {
+        let raw_s: RwLockReadGuard<'_, TcpStream> = stream.read().await;
+        loop {
+            match raw_s.try_write(&fill_chunk) {
+                Ok(n) if n > 0 => prefill_len += n,
+                _ => break,
+            }
+        }
+    }
+    let big_a: Vec<u8> = vec![b'X'; 2 * 1024 * 1024];
+    let big_b: Vec<u8> = vec![b'Y'; 2 * 1024 * 1024];
+    let reader: JoinHandle<Vec<u8>> = tokio::spawn(async move {
+        sleep(Duration::from_millis(10)).await;
+        let mut all: Vec<u8> = Vec::new();
+        let _: usize = client.read_to_end(&mut all).await.unwrap();
+        all
+    });
+    ctx.try_send_vectored(&[big_a.as_slice(), big_b.as_slice()])
+        .await
+        .unwrap();
+    ctx.shutdown().await;
+    let got: Vec<u8> = reader.await.unwrap();
+    assert_eq!(got.len(), 14 + prefill_len + big_a.len() + big_b.len());
+    assert!(got.starts_with(b"head:body:tail"));
+    let (mut client2, server2): (TcpStream, TcpStream) = make_tcp_pair().await;
+    let ctx2: Context = Context::from(ArcRwLockStream::from_stream(server2));
+    let reader2: JoinHandle<Vec<u8>> = tokio::spawn(async move {
+        sleep(Duration::from_millis(10)).await;
+        let mut all: Vec<u8> = Vec::new();
+        let _: usize = client2.read_to_end(&mut all).await.unwrap();
+        all
+    });
+    ctx2.try_send_vectored(&[big_a.as_slice(), big_b.as_slice()])
+        .await
+        .unwrap();
+    ctx2.shutdown().await;
+    let got2: Vec<u8> = reader2.await.unwrap();
+    assert_eq!(got2.len(), big_a.len() + big_b.len());
+}

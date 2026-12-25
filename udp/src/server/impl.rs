@@ -192,15 +192,20 @@ impl Server {
         let config: ServerConfigData = self.read_sync().get_server_config().clone();
         let host: &String = config.get_host();
         let port: u16 = config.get_port();
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return UdpSocket::bind(SocketAddr::new(ip, port))
+        let socket: UdpSocket = if let Ok(ip) = host.parse::<IpAddr>() {
+            UdpSocket::bind(SocketAddr::new(ip, port))
                 .await
-                .map_err(|error: io::Error| ServerError::UdpBind(error.to_string()));
+                .map_err(|error: io::Error| ServerError::UdpBind(error.to_string()))?
+        } else {
+            let addr: String = format!("{host}:{port}");
+            UdpSocket::bind(&addr)
+                .await
+                .map_err(|error: io::Error| ServerError::UdpBind(error.to_string()))?
+        };
+        if let Some(ttl) = config.get_ttl() {
+            let _: io::Result<()> = socket.set_ttl(ttl);
         }
-        let addr: String = format!("{host}:{port}");
-        UdpSocket::bind(&addr)
-            .await
-            .map_err(|error: io::Error| ServerError::UdpBind(error.to_string()))
+        Ok(socket)
     }
 
     /// Executes the request hook pipeline using owned packet data and a lock-free hook snapshot.
@@ -261,19 +266,18 @@ impl Server {
                 if loop_shutdown_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let recv_res: io::Result<(usize, SocketAddr)> = {
-                    let guard: RwLockReadGuard<'_, UdpSocket> = socket.get_read_lock().await;
-                    match guard.try_recv_from(&mut buf) {
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let raw_sock: &UdpSocket = socket.as_socket();
+                let recv_res: io::Result<(usize, SocketAddr)> =
+                    match raw_sock.try_recv_from(&mut buf) {
+                        Ok(res) => Ok(res),
+                        Err(_) => {
                             tokio::select! {
                                 biased;
-                                res = guard.recv_from(&mut buf) => res,
+                                res = raw_sock.recv_from(&mut buf) => res,
                                 _ = &mut shutdown_fut => break,
                             }
                         }
-                        res => res,
-                    }
-                };
+                    };
                 match recv_res {
                     Ok((data_len, client_addr)) => {
                         let current_version: u64 = server.1.load(Ordering::Acquire);

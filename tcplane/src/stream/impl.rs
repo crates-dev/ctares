@@ -132,6 +132,97 @@ impl ArcRwLockStream {
         Ok(())
     }
 
+    /// Advances `slices` starting at `*idx` by `written` bytes across partial vectored writes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [IoSlice<'_>]` - Vectored slice list being transmitted.
+    /// - `&mut usize` - Index of the first non-empty remaining slice.
+    /// - `usize` - Number of bytes written by the preceding `write_vectored` call.
+    #[inline(always)]
+    fn advance_io_slices(slices: &mut [IoSlice<'_>], idx: &mut usize, mut written: usize) {
+        while *idx < slices.len() && written > 0 {
+            let slice_len: usize = slices[*idx].len();
+            if written < slice_len {
+                let rest: &[u8] = &slices[*idx][written..];
+                slices[*idx] =
+                    IoSlice::new(unsafe { slice::from_raw_parts(rest.as_ptr(), rest.len()) });
+                break;
+            }
+            written -= slice_len;
+            *idx += 1;
+        }
+    }
+
+    /// Writes all remaining slices in `slices[idx..]` to an async writer using `write_vectored`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut W` - Target async writer supporting vectored I/O.
+    /// - `&mut [IoSlice<'_>]` - Ordered non-empty slices to transmit completely.
+    /// - `usize` - Starting slice index.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - `Ok(())` once all bytes are written, or the underlying I/O error.
+    pub async fn write_vectored_all<W>(
+        writer: &mut W,
+        slices: &mut [IoSlice<'_>],
+        mut idx: usize,
+    ) -> io::Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        while idx < slices.len() {
+            let written: usize = writer.write_vectored(&slices[idx..]).await?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    VECTORED_WRITE_ZERO_MSG,
+                ));
+            }
+            Self::advance_io_slices(slices, &mut idx, written);
+        }
+        Ok(())
+    }
+
+    /// Attempts to send multiple disjoint byte slices using vectored I/O (`writev`).
+    ///
+    /// Performs a zero-copy non-blocking `try_write_vectored` fast path before falling back
+    /// to an async partial-write-safe `write_vectored` loop.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Ordered payload slices to write atomically via `writev`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - `Ok(())` on full write, or `ResponseError::WriteError`.
+    pub async fn try_send_vectored(&self, bufs: &[&[u8]]) -> Result<(), ResponseError> {
+        let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(bufs.len());
+        for &buf in bufs {
+            if !buf.is_empty() {
+                slices.push(IoSlice::new(buf));
+            }
+        }
+        if slices.is_empty() {
+            return Ok(());
+        }
+        let mut idx: usize = 0;
+        if let Ok(guard) = self.0.try_write()
+            && let Ok(written) = guard.try_write_vectored(&slices)
+        {
+            Self::advance_io_slices(&mut slices, &mut idx, written);
+            if idx >= slices.len() {
+                return Ok(());
+            }
+        }
+        let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
+        Self::write_vectored_all(&mut *stream, &mut slices, idx)
+            .await
+            .map_err(Self::map_write_error)
+    }
+
     /// Attempts to send data through the stream.
     ///
     /// # Arguments

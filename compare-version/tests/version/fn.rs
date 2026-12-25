@@ -258,6 +258,8 @@ fn test_version_comparators_validation_satisfies_all_and_sort() {
     assert!(CompareVersion::matches_comparator("1.2.3", ">=bad").is_err());
     assert!(CompareVersion::matches_comparator("1.2.3", "<=bad").is_err());
     assert!(CompareVersion::satisfies_all("1.5.2", &[">=1.2.0", "<2.0.0", "^1.4.0"]).unwrap());
+    assert!(CompareVersion::satisfies_all("1.5.2", &[]).unwrap());
+    assert!(CompareVersion::satisfies_all("1.5.2", &[""]).is_err());
     assert!(!CompareVersion::satisfies_all("2.0.0", &[">=1.2.0", "<2.0.0"]).unwrap());
     assert!(CompareVersion::satisfies_all("1.5.2", &["bad"]).is_err());
     let mut list: [&str; 4] = ["2.0.0", "1.10.0", "1.2.0", "1.2.0-alpha"];

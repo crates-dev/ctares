@@ -401,30 +401,23 @@ impl CompareVersion {
         }
     }
 
-    /// Checks whether a version matches a specified range, supporting `^` and `~` ranges.
+    /// Checks whether a pre-parsed `Version` satisfies a `^` or `~` range expression.
     ///
     /// # Arguments
     ///
-    /// - `&str` - The version string to check.
-    /// - `&str` - The version range string to match against.
+    /// - `&Version<'_>` - Pre-parsed target version.
+    /// - `&str` - The version range string starting with `^` or `~`.
     ///
     /// # Returns
     ///
-    /// - `Result<bool, VersionError>` - A `Result` indicating whether the version matches the range on success, or a `VersionError` on failure.
+    /// - `Result<bool, VersionError>` - Match result or parse/range error.
     #[inline(always)]
-    pub fn matches_version_range(version: &str, range: &str) -> Result<bool, VersionError> {
+    fn matches_version_range_parsed(
+        target: &Version<'_>,
+        range: &str,
+    ) -> Result<bool, VersionError> {
         let range_bytes: &[u8] = range.as_bytes();
-        if range_bytes.is_empty() {
-            return Err(VersionError::InvalidRangeFormat);
-        }
         let first_byte: u8 = unsafe { *range_bytes.get_unchecked(0) };
-        if first_byte != CARET_BYTE && first_byte != TILDE_BYTE {
-            return Err(VersionError::InvalidRangeFormat);
-        }
-        let target: Version<'_> = match Version::parse_fast(version) {
-            Ok(v) => v,
-            Err(tag) => return Err(Version::tag_to_error(tag)),
-        };
         let base: Version<'_> = match Version::parse_fast(unsafe { range.get_unchecked(1..) }) {
             Ok(v) => v,
             Err(tag) => return Err(Version::tag_to_error(tag)),
@@ -449,6 +442,85 @@ impl CompareVersion {
         Ok(target.get_pre_release() >= base.get_pre_release())
     }
 
+    /// Checks whether a pre-parsed `Version` satisfies a single comparator expression.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Version<'_>` - Pre-parsed target version.
+    /// - `&str` - Comparator expression (`^`, `~`, `>=`, `<=`, `>`, `<`, or `=`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, VersionError>` - Match result or parse/range error.
+    #[inline(always)]
+    fn matches_comparator_parsed(
+        target: &Version<'_>,
+        comparator: &str,
+    ) -> Result<bool, VersionError> {
+        let bytes: &[u8] = comparator.as_bytes();
+        if bytes.is_empty() {
+            return Err(VersionError::InvalidRangeFormat);
+        }
+        match bytes[0] {
+            CARET_BYTE | TILDE_BYTE => Self::matches_version_range_parsed(target, comparator),
+            EQ_BYTE => {
+                let rhs: Version<'_> =
+                    Version::parse_fast(&comparator[1..]).map_err(Version::tag_to_error)?;
+                Ok(Self::cmp_parsed(target, &rhs) == Ordering::Equal)
+            }
+            GT_BYTE => {
+                if bytes.len() >= 2 && bytes[1] == EQ_BYTE {
+                    let rhs: Version<'_> =
+                        Version::parse_fast(&comparator[2..]).map_err(Version::tag_to_error)?;
+                    Ok(Self::cmp_parsed(target, &rhs) != Ordering::Less)
+                } else {
+                    let rhs: Version<'_> =
+                        Version::parse_fast(&comparator[1..]).map_err(Version::tag_to_error)?;
+                    Ok(Self::cmp_parsed(target, &rhs) == Ordering::Greater)
+                }
+            }
+            LT_BYTE => {
+                if bytes.len() >= 2 && bytes[1] == EQ_BYTE {
+                    let rhs: Version<'_> =
+                        Version::parse_fast(&comparator[2..]).map_err(Version::tag_to_error)?;
+                    Ok(Self::cmp_parsed(target, &rhs) != Ordering::Greater)
+                } else {
+                    let rhs: Version<'_> =
+                        Version::parse_fast(&comparator[1..]).map_err(Version::tag_to_error)?;
+                    Ok(Self::cmp_parsed(target, &rhs) == Ordering::Less)
+                }
+            }
+            _ => Err(VersionError::InvalidRangeFormat),
+        }
+    }
+
+    /// Checks whether a version matches a specified range, supporting `^` and `~` ranges.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The version string to check.
+    /// - `&str` - The version range string to match against.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, VersionError>` - A `Result` indicating whether the version matches the range on success, or a `VersionError` on failure.
+    #[inline(always)]
+    pub fn matches_version_range(version: &str, range: &str) -> Result<bool, VersionError> {
+        let range_bytes: &[u8] = range.as_bytes();
+        if range_bytes.is_empty() {
+            return Err(VersionError::InvalidRangeFormat);
+        }
+        let first_byte: u8 = unsafe { *range_bytes.get_unchecked(0) };
+        if first_byte != CARET_BYTE && first_byte != TILDE_BYTE {
+            return Err(VersionError::InvalidRangeFormat);
+        }
+        let target: Version<'_> = match Version::parse_fast(version) {
+            Ok(v) => v,
+            Err(tag) => return Err(Version::tag_to_error(tag)),
+        };
+        Self::matches_version_range_parsed(&target, range)
+    }
+
     /// Checks whether a version satisfies a comparator (`^`, `~`, `>=`, `<=`, `>`, `<`, or `=`).
     ///
     /// # Arguments
@@ -465,25 +537,17 @@ impl CompareVersion {
         if bytes.is_empty() {
             return Err(VersionError::InvalidRangeFormat);
         }
-        match bytes[0] {
-            CARET_BYTE | TILDE_BYTE => Self::matches_version_range(version, comparator),
-            EQ_BYTE => Ok(Self::compare_version(version, &comparator[1..])? == VersionLevel::Equal),
-            GT_BYTE => {
-                if bytes.len() >= 2 && bytes[1] == EQ_BYTE {
-                    Ok(Self::compare_version(version, &comparator[2..])? != VersionLevel::Less)
-                } else {
-                    Ok(Self::compare_version(version, &comparator[1..])? == VersionLevel::Greater)
-                }
-            }
-            LT_BYTE => {
-                if bytes.len() >= 2 && bytes[1] == EQ_BYTE {
-                    Ok(Self::compare_version(version, &comparator[2..])? != VersionLevel::Greater)
-                } else {
-                    Ok(Self::compare_version(version, &comparator[1..])? == VersionLevel::Less)
-                }
-            }
-            _ => Err(VersionError::InvalidRangeFormat),
+        let first: u8 = bytes[0];
+        if first != CARET_BYTE
+            && first != TILDE_BYTE
+            && first != EQ_BYTE
+            && first != GT_BYTE
+            && first != LT_BYTE
+        {
+            return Err(VersionError::InvalidRangeFormat);
         }
+        let target: Version<'_> = Version::parse_fast(version).map_err(Version::tag_to_error)?;
+        Self::matches_comparator_parsed(&target, comparator)
     }
 
     /// Checks whether `version` satisfies every comparator in `comparators`.
@@ -498,8 +562,12 @@ impl CompareVersion {
     /// - `Result<bool, VersionError>` - `Ok(true)` when all comparators match, or the first error.
     #[inline]
     pub fn satisfies_all(version: &str, comparators: &[&str]) -> Result<bool, VersionError> {
+        if comparators.is_empty() {
+            return Ok(true);
+        }
+        let target: Version<'_> = Version::parse_fast(version).map_err(Version::tag_to_error)?;
         for &comparator in comparators {
-            if !Self::matches_comparator(version, comparator)? {
+            if !Self::matches_comparator_parsed(&target, comparator)? {
                 return Ok(false);
             }
         }

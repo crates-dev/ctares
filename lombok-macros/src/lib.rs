@@ -17,7 +17,12 @@ mod internal;
 
 use {config::*, func::*, generate::*, parse::*, visibility::*};
 
-use std::{borrow::Cow, iter::Peekable, str::from_utf8_unchecked};
+use std::{
+    borrow::Cow,
+    fmt::{self, Write},
+    iter::Peekable,
+    str::from_utf8_unchecked,
+};
 
 use {
     proc_macro::TokenStream,

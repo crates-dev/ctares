@@ -76,6 +76,35 @@ impl HyperLogLog {
         }
     }
 
+    /// Register-wise unsigned byte max merge using x86_64 AVX2 256-bit vectors.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination registers (power-of-two length `>= 16`).
+    /// - `&[u8]` - Source registers of identical length.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn merge_regs_avx2(dst: &mut [u8], src: &[u8]) {
+        unsafe {
+            let len: usize = dst.len();
+            let d_base: *mut u8 = dst.as_mut_ptr();
+            let s_base: *const u8 = src.as_ptr();
+            let mut idx: usize = 0;
+            while idx + 32 <= len {
+                let d: __m256i = _mm256_loadu_si256(d_base.add(idx).cast::<__m256i>());
+                let s: __m256i = _mm256_loadu_si256(s_base.add(idx).cast::<__m256i>());
+                _mm256_storeu_si256(d_base.add(idx).cast::<__m256i>(), _mm256_max_epu8(d, s));
+                idx += 32;
+            }
+            while idx + 16 <= len {
+                let d: __m128i = _mm_loadu_si128(d_base.add(idx).cast::<__m128i>());
+                let s: __m128i = _mm_loadu_si128(s_base.add(idx).cast::<__m128i>());
+                _mm_storeu_si128(d_base.add(idx).cast::<__m128i>(), _mm_max_epu8(d, s));
+                idx += 16;
+            }
+        }
+    }
+
     /// Merges another [`HyperLogLog`] of identical precision into `self` (register-wise max).
     ///
     /// # Arguments
@@ -97,10 +126,58 @@ impl HyperLogLog {
         if *precision != *other_p {
             return false;
         }
-        for (dst, &src) in registers.iter_mut().zip(other_regs.iter()) {
-            *dst = (*dst).max(src);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            let len: usize = registers.len();
+            let d_base: *mut u8 = registers.as_mut_ptr();
+            let s_base: *const u8 = other_regs.as_ptr();
+            let mut idx: usize = 0;
+            unsafe {
+                while idx + 64 <= len {
+                    let m0: uint8x16_t =
+                        vmaxq_u8(vld1q_u8(d_base.add(idx)), vld1q_u8(s_base.add(idx)));
+                    let m1: uint8x16_t = vmaxq_u8(
+                        vld1q_u8(d_base.add(idx + 16)),
+                        vld1q_u8(s_base.add(idx + 16)),
+                    );
+                    let m2: uint8x16_t = vmaxq_u8(
+                        vld1q_u8(d_base.add(idx + 32)),
+                        vld1q_u8(s_base.add(idx + 32)),
+                    );
+                    let m3: uint8x16_t = vmaxq_u8(
+                        vld1q_u8(d_base.add(idx + 48)),
+                        vld1q_u8(s_base.add(idx + 48)),
+                    );
+                    vst1q_u8(d_base.add(idx), m0);
+                    vst1q_u8(d_base.add(idx + 16), m1);
+                    vst1q_u8(d_base.add(idx + 32), m2);
+                    vst1q_u8(d_base.add(idx + 48), m3);
+                    idx += 64;
+                }
+                while idx + 16 <= len {
+                    let m: uint8x16_t =
+                        vmaxq_u8(vld1q_u8(d_base.add(idx)), vld1q_u8(s_base.add(idx)));
+                    vst1q_u8(d_base.add(idx), m);
+                    idx += 16;
+                }
+            }
+            true
         }
-        true
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            unsafe {
+                Self::merge_regs_avx2(registers, other_regs);
+            }
+            true
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            for (dst, &src) in registers.iter_mut().zip(other_regs.iter()) {
+                *dst = (*dst).max(src);
+            }
+            true
+        }
     }
 
     /// Returns a borrowed slice of the raw HyperLogLog register array (`len == 2^precision`).

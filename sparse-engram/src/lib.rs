@@ -22,6 +22,8 @@ pub use {
     kernel::*, memory::*,
 };
 
+#[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+use std::arch::aarch64::{__crc32b, __crc32d};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, Scope, ScopedJoinHandle};
 use std::{

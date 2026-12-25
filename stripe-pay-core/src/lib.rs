@@ -29,6 +29,16 @@ pub use serde_json::{Value, json};
 
 pub use lombok_macros::*;
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::arch::aarch64::{
+    uint8x16_t, vbslq_u8, vceqq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vminvq_u8, vorrq_u8, vst1q_u8,
+    vsubq_u8,
+};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_loadu_si128,
+    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_storeu_si128, _mm_sub_epi8,
+};
 use std::{
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,

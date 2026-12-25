@@ -46,10 +46,9 @@ impl TcpRequest {
             };
             stream.write_all(filled)
         } else {
-            let _: io::Result<()> = stream.set_nodelay(true);
-            stream
-                .write_all(data)
-                .and_then(|(): ()| stream.write_all(SPLIT_REQUEST_BYTES))
+            let mut slices: [IoSlice<'_>; 2] =
+                [IoSlice::new(data), IoSlice::new(SPLIT_REQUEST_BYTES)];
+            RequestBuilder::write_vectored_all(stream, &mut slices)
         };
         res.map_err(|_: io::Error| RequestError::RequestError)
     }

@@ -573,6 +573,30 @@ impl Context {
         stream.try_send_bytes(&bytes[offset..]).await
     }
 
+    /// Attempts to send multiple disjoint byte slices through the stream via vectored I/O.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Ordered payload slices to send.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - `Ok(())` on success, or an error on failure.
+    #[inline(always)]
+    pub async fn try_send_vectored(&self, bufs: &[&[u8]]) -> Result<(), ResponseError> {
+        let stream: ArcRwLockStream = {
+            let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
+            if ctx.aborted || ctx.closed {
+                return Err(ResponseError::Terminated);
+            }
+            match ctx.stream.as_ref() {
+                Some(s) => s.clone(),
+                None => return Err(ResponseError::NotFoundStream),
+            }
+        };
+        stream.try_send_vectored(bufs).await
+    }
+
     /// Attempts to send data through the stream.
     ///
     /// # Arguments

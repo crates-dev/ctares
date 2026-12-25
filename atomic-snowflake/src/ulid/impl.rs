@@ -571,7 +571,9 @@ impl UlidGenerator {
         let hi_atomic: &AtomicU64 = &hi_state.inner;
         let lo_atomic: &AtomicU64 = &lo_state.inner;
         while shared_lock.swap(true, Ordering::Acquire) {
-            spin_loop();
+            while shared_lock.load(Ordering::Relaxed) {
+                spin_loop();
+            }
         }
         let observed_hi: u64 = hi_atomic.load(Ordering::Relaxed);
         let last_ts: u64 = observed_hi >> 16;

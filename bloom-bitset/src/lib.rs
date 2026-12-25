@@ -11,14 +11,29 @@ mod hll;
 pub use {blocked::*, counting::*, hash::*, hll::*};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) use hash::{ACTIVE_NIBBLE_8, ACTIVE_ONE_8, LANE_INDICES};
+pub(crate) use hash::LANE_INDICES;
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "x86_64", target_feature = "avx2")
+))]
+pub(crate) use hash::{ACTIVE_NIBBLE_8, ACTIVE_ONE_8};
 pub(crate) use hash::{BLOOM_SALT, hash_pair};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    int32x4_t, uint32x4_t, vaddq_u32, vandq_u32, vbicq_u32, vceqq_u32, vcltq_u32, vdupq_n_u32,
-    vld1q_u32, vmaxvq_u32, vmulq_u32, vmvnq_u32, vorrq_u32, vreinterpretq_s32_u32, vshlq_n_u32,
-    vshlq_u32, vshrq_n_u32, vst1q_u32, vsubq_u32, vtstq_u32,
+    int32x4_t, uint8x16_t, uint32x4_t, uint64x2_t, vaddq_u8, vaddq_u32, vaddvq_u64, vandq_u32,
+    vandq_u64, vbicq_u32, vceqq_u32, vcltq_u32, vcntq_u8, vdupq_n_u32, vdupq_n_u64, veorq_u32,
+    vld1q_u8, vld1q_u32, vld1q_u64, vmaxq_u8, vmaxvq_u32, vminq_u32, vminvq_u32, vmulq_u32,
+    vmvnq_u32, vnegq_s32, vorrq_u32, vorrq_u64, vpadalq_u32, vpaddlq_u8, vpaddlq_u16,
+    vreinterpretq_s32_u32, vshlq_n_u32, vshlq_u32, vshrq_n_u32, vst1q_u8, vst1q_u32, vst1q_u64,
+    vsubq_u32, vtstq_u32,
+};
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+use std::arch::x86_64::{
+    __m128i, __m256i, _mm_loadu_si128, _mm_max_epu8, _mm_storeu_si128, _mm256_add_epi32,
+    _mm256_and_si256, _mm256_andnot_si256, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_max_epu8,
+    _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi32, _mm256_sllv_epi32, _mm256_srli_epi32,
+    _mm256_storeu_si256, _mm256_sub_epi32, _mm256_testc_si256, _mm256_testz_si256,
 };
 use std::{
     collections::hash_map::DefaultHasher,

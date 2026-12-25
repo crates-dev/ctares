@@ -200,3 +200,44 @@ fn form_encoding_covers_long_inputs_heap_spill_traits_and_sorting() {
     let meta_params: FormParams = FormParams::new().with_metadata(mb_key, mb_val).unwrap();
     assert_eq!(meta_params.len(), 1);
 }
+
+#[test]
+fn form_percent_encode_simd_all_bytes_and_chunk_boundaries() {
+    let mut all_ascii: String = String::with_capacity(128);
+    for b in 0u8..128 {
+        all_ascii.push(b as char);
+    }
+    let enc_all: String = FormField::percent_encode(&all_ascii);
+    let mut expected_all: String = String::new();
+    for b in 0u8..128 {
+        if FormField::is_unreserved(b) {
+            expected_all.push(b as char);
+        } else if b == b' ' {
+            expected_all.push('+');
+        } else {
+            expected_all.push_str(&format!("%{b:02X}"));
+        }
+    }
+    assert_eq!(enc_all, expected_all);
+    for len in 0..=120usize {
+        let plain: String = "azAZ09-._~ ".chars().cycle().take(len).collect();
+        let expected: String = plain.replace(' ', "+");
+        assert_eq!(FormField::percent_encode(&plain), expected);
+    }
+    for bad_pos in 0..16usize {
+        let mut s: Vec<u8> = vec![b'a'; 32];
+        s[bad_pos] = b'&';
+        let raw: String = String::from_utf8(s).unwrap();
+        let enc: String = FormField::percent_encode(&raw);
+        assert_eq!(enc.len(), 34);
+        assert!(enc.contains("%26"));
+    }
+    let long_mixed: String = format!(
+        "{}&{}",
+        "abcDEF0123456789".repeat(6),
+        "xyz 0123456789-_".repeat(3)
+    );
+    let enc_mixed: String = FormField::percent_encode(&long_mixed);
+    assert!(enc_mixed.contains("%26"));
+    assert!(enc_mixed.contains("xyz+0123456789-_"));
+}

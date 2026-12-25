@@ -31,12 +31,13 @@ use std::{
     error::Error,
     fmt::{self, Display},
     future::Future,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, IoSlice},
     mem::ManuallyDrop,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
+    slice,
     sync::{
         self, Arc, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -48,7 +49,7 @@ use std::{
 use {
     lombok_macros::*,
     tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         spawn,
         sync::{

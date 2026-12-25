@@ -17,6 +17,53 @@ impl Default for RequestBuilder {
 
 /// Implementation for RequestBuilder methods.
 impl RequestBuilder {
+    /// Writes all slices in `bufs` using `write_vectored`, handling partial writes and `Interrupted`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut W` - Target writer supporting vectored I/O.
+    /// - `&mut [IoSlice<'_>]` - Ordered buffer slices to transmit completely.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - `Ok(())` once all bytes are written, or the underlying I/O error.
+    #[inline]
+    pub fn write_vectored_all<W>(writer: &mut W, bufs: &mut [IoSlice<'_>]) -> io::Result<()>
+    where
+        W: Write,
+    {
+        let mut idx: usize = 0;
+        while idx < bufs.len() && bufs[idx].is_empty() {
+            idx += 1;
+        }
+        while idx < bufs.len() {
+            match writer.write_vectored(&bufs[idx..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(ErrorKind::WriteZero, WRITE_ZERO_ERR_MSG));
+                }
+                Ok(mut written) => {
+                    while written > 0 {
+                        let slice_len: usize = bufs[idx].len();
+                        if written < slice_len {
+                            let rest: &[u8] = &bufs[idx][written..];
+                            bufs[idx] = IoSlice::new(unsafe {
+                                slice::from_raw_parts(rest.as_ptr(), rest.len())
+                            });
+                            break;
+                        }
+                        written -= slice_len;
+                        idx += 1;
+                        while idx < bufs.len() && bufs[idx].is_empty() {
+                            idx += 1;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
     /// Creates a new RequestBuilder instance.
     ///
     /// # Returns

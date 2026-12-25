@@ -1,21 +1,22 @@
 use super::*;
 
-/// Implementation of ArcRwLockUdpSocket methods.
+/// Implementation of lock-free [`ArcRwLockUdpSocket`] methods.
 impl ArcRwLockUdpSocket {
-    /// Creates a new instance from existing `Arc<RwLock<UdpSocket>>`.
+    /// Creates a new instance from an existing `Arc<UdpSocket>`.
     ///
     /// # Arguments
     ///
-    /// - `Arc<RwLock<UdpSocket>>` - Existing socket with read-write lock.
+    /// - `Arc<UdpSocket>` - Existing shared UDP socket.
     ///
     /// # Returns
     ///
     /// - `ArcRwLockUdpSocket` - New wrapper instance.
-    pub fn from(socket: Arc<RwLock<UdpSocket>>) -> Self {
+    #[inline(always)]
+    pub fn from(socket: Arc<UdpSocket>) -> Self {
         Self { socket }
     }
 
-    /// Creates a new instance from raw UdpSocket.
+    /// Creates a new instance from a raw `UdpSocket`.
     ///
     /// # Arguments
     ///
@@ -24,27 +25,30 @@ impl ArcRwLockUdpSocket {
     /// # Returns
     ///
     /// - `ArcRwLockUdpSocket` - New wrapper instance.
+    #[inline(always)]
     pub fn from_socket(socket: UdpSocket) -> Self {
         Self {
-            socket: LockUtils::arc_rwlock(socket),
+            socket: Arc::new(socket),
         }
     }
 
-    /// Acquires a read lock on the socket.
+    /// Returns a direct lock-free reference to the underlying `UdpSocket`.
     ///
     /// # Returns
     ///
-    /// - `RwLockReadGuard<'_, UdpSocket>` - Read guard for the socket.
-    pub async fn get_read_lock(&self) -> RwLockReadGuard<'_, UdpSocket> {
-        self.get_socket().read().await
+    /// - `&UdpSocket` - Borrowed reference to the shared UDP socket.
+    #[inline(always)]
+    pub fn as_socket(&self) -> &UdpSocket {
+        self.get_socket()
     }
 
-    /// Acquires a write lock on the socket.
+    /// Clones and returns the underlying `Arc<UdpSocket>`.
     ///
     /// # Returns
     ///
-    /// - `RwLockWriteGuard<'_, UdpSocket>` - Write guard for the socket.
-    pub async fn get_write_lock(&self) -> RwLockWriteGuard<'_, UdpSocket> {
-        self.get_socket().write().await
+    /// - `Arc<UdpSocket>` - Shared handle to the UDP socket.
+    #[inline(always)]
+    pub fn clone_arc(&self) -> Arc<UdpSocket> {
+        Arc::clone(self.get_socket())
     }
 }

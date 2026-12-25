@@ -24,3 +24,6 @@ pub(crate) const INLINE_RESPONSE_CAP: usize = 56;
 
 /// Maximum stack buffer size used to coalesce small TCP writes into one syscall.
 pub(crate) const TCP_WRITE_STACK_BUF_SIZE: usize = 4096;
+
+/// Error message returned when a vectored write returns zero bytes before completion.
+pub(crate) const WRITE_ZERO_ERR_MSG: &str = "failed to write whole vectored buffer";

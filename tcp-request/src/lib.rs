@@ -17,7 +17,7 @@ use lombok_macros::*;
 use std::{
     error::Error,
     fmt::{self, Debug, Display},
-    io::{self, Read, Write},
+    io::{self, ErrorKind, IoSlice, Read, Write},
     mem::{MaybeUninit, take},
     net::{IpAddr, SocketAddr, TcpStream},
     ptr, slice,

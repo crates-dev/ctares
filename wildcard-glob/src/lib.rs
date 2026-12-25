@@ -14,5 +14,7 @@ use std::{
     error::Error,
     fmt,
     hash::{BuildHasher, Hasher},
+    mem::MaybeUninit,
+    slice::from_raw_parts,
     str::{FromStr, from_utf8, from_utf8_unchecked},
 };

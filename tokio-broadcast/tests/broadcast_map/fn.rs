@@ -358,6 +358,8 @@ async fn test_broadcast_map_inspection_clear_and_prune_empty() {
     map.clear();
     assert!(map.is_empty());
     assert_eq!(map.len(), 0);
+    map.clear();
+    assert_eq!(map.prune_empty(), 0);
     drop(keep_rxs);
 }
 
@@ -403,20 +405,20 @@ fn test_broadcast_map_swar_groups_tombstones_rehash_and_race() {
         }
     }
     let compact_tomb_map: BroadcastMap<u64> = BroadcastMap::new();
-    for i in 0..220usize {
+    for i in 0..1_200usize {
         let key: String = format!("cmp-seed-{i}");
         let _: Option<Broadcast<u64>> = compact_tomb_map.insert(&key, 4);
     }
-    for i in 0..200usize {
+    for i in 0..1_180usize {
         let key: String = format!("cmp-seed-{i}");
         assert!(compact_tomb_map.unsubscribe(&key).is_some());
     }
-    for round in 0..8usize {
-        for i in 0..160usize {
+    for round in 0..12usize {
+        for i in 0..400usize {
             let key: String = format!("cmp-cycle-{round}-{i}");
             let _: Option<Broadcast<u64>> = compact_tomb_map.insert(&key, 4);
         }
-        for i in 0..150usize {
+        for i in 0..395usize {
             let key: String = format!("cmp-cycle-{round}-{i}");
             assert!(compact_tomb_map.unsubscribe(&key).is_some());
         }
@@ -448,4 +450,74 @@ fn test_broadcast_map_swar_groups_tombstones_rehash_and_race() {
         handle.join().unwrap();
     }
     assert_eq!(shared.len(), 128);
+}
+
+#[test]
+fn test_broadcast_map_many_thread_reader_slots_overflow_and_len_consistency() {
+    let map: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
+    let mut kept_receivers: Vec<Receiver<u64>> = Vec::with_capacity(64);
+    for idx in 0..64usize {
+        let key: String = format!("hot-channel-{idx:03}");
+        kept_receivers.push(map.subscribe_or_insert(&key, 32));
+    }
+    assert_eq!(map.len(), 64);
+    assert!(!map.is_empty());
+    let reader_threads: usize = 40;
+    let writer_threads: usize = 4;
+    let total_threads: usize = reader_threads + writer_threads;
+    let barrier: Arc<Barrier> = Arc::new(Barrier::new(total_threads));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(total_threads);
+    for tid in 0..reader_threads {
+        let map_ref: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+        let bar_ref: Arc<Barrier> = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar_ref.wait();
+            for iter in 0..2_000usize {
+                let key_idx: usize = (tid + iter) & 63;
+                let key: String = format!("hot-channel-{key_idx:03}");
+                assert!(map_ref.contains_key(&key));
+                assert!(map_ref.receiver_count(&key).unwrap_or(0) >= 1);
+                if (iter & 127) == 0 {
+                    let _: usize = map_ref.len();
+                    let _: bool = map_ref.is_empty();
+                    let _: Option<Broadcast<u64>> = map_ref.get_channel(&key);
+                }
+            }
+        }));
+    }
+    for wid in 0..writer_threads {
+        let map_ref: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+        let bar_ref: Arc<Barrier> = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar_ref.wait();
+            for iter in 0..400usize {
+                let key: String = format!("churn-{wid}-{}", iter & 15);
+                let _: Option<Broadcast<u64>> = map_ref.insert(&key, 8);
+                let _: bool = map_ref.contains_key(&key);
+                if (iter & 3) == 0 {
+                    let _: bool = map_ref.unsubscribe_if_empty(&key);
+                } else {
+                    let _: Option<Broadcast<u64>> = map_ref.unsubscribe(&key);
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let _: usize = map.prune_empty();
+    assert_eq!(map.len(), 64);
+    assert!(!map.is_empty());
+    let cloned: BroadcastMap<u64> = (*map).clone();
+    assert_eq!(cloned.len(), 64);
+    assert!(format!("{cloned:?}").contains("hot-channel-000"));
+    drop(kept_receivers);
+    assert_eq!(map.prune_empty(), 64);
+    assert_eq!(map.len(), 0);
+    assert!(map.is_empty());
+    let _: Option<Broadcast<u64>> = map.insert("reinsert-after-prune", 4);
+    assert_eq!(map.len(), 1);
+    map.clear();
+    assert_eq!(map.len(), 0);
+    assert!(map.is_empty());
 }

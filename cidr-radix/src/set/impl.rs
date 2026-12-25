@@ -684,12 +684,47 @@ impl IpCidrSet {
     pub fn overlaps_cidr(&self, cidr: IpCidr) -> bool {
         match cidr {
             IpCidr::V4(v4) => {
+                if self.get_v4_any() {
+                    return true;
+                }
                 let ranges: &[(u32, u32)] = self.get_v4_ranges();
                 if ranges.is_empty() {
                     return false;
                 }
                 let start: u32 = v4.get_network_u32();
                 let end: u32 = v4.get_last_u32();
+                let bucket_idx: usize = (start >> IPV4_FIRST_OCTET_SHIFT) as usize;
+                let mut entry: u64 = unsafe { *self.get_v4_buckets().get_unchecked(bucket_idx) };
+                let mut active_shift: u32 = IPV4_FIRST_OCTET_SHIFT;
+                if (entry as i64) < 0 {
+                    let table_offset: usize = (entry as u32) as usize;
+                    let sub_idx: usize =
+                        ((start >> IPV4_SECOND_OCTET_SHIFT) as usize) & IPV4_SECOND_OCTET_MASK;
+                    entry = unsafe {
+                        *self
+                            .get_v4_sub_buckets()
+                            .get_unchecked(table_offset + sub_idx)
+                    };
+                    active_shift = IPV4_SECOND_OCTET_SHIFT;
+                }
+                if (start >> active_shift) == (end >> active_shift) {
+                    if entry == V4_LEAF_EMPTY {
+                        return false;
+                    }
+                    if (entry & BUCKET_SLICE_FLAG) == 0 {
+                        let s_host: u32 = start & IPV4_BUCKET_HOST_MASK;
+                        let e_host: u32 = end & IPV4_BUCKET_HOST_MASK;
+                        let lo: u32 = (entry as u32) & V4_LEAF_LO_MASK;
+                        let span: u32 = ((entry >> V4_LEAF_SPAN_SHIFT) as u32) & V4_LEAF_SPAN_MASK;
+                        return s_host <= lo + span && e_host >= lo;
+                    }
+                    let lo: usize = (entry & SLICE_LO_MASK) as usize;
+                    let hi: usize = ((entry >> SLICE_HI_SHIFT) & SLICE_LO_MASK) as usize;
+                    let slice: &[(u32, u32)] = unsafe { ranges.get_unchecked(lo..hi) };
+                    let idx: usize = Self::lower_bound_v4(slice, start);
+                    return (slice[idx].0 <= end && slice[idx].1 >= start)
+                        || (idx + 1 < slice.len() && slice[idx + 1].0 <= end);
+                }
                 let idx: usize = Self::lower_bound_v4(ranges, start);
                 (ranges[idx].0 <= end && ranges[idx].1 >= start)
                     || (idx + 1 < ranges.len() && ranges[idx + 1].0 <= end)
@@ -708,6 +743,143 @@ impl IpCidrSet {
         }
     }
 
+    /// Merges and coalesces two sorted disjoint IPv4 interval slices in `O(len(a) + len(b))`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(u32, u32)]` - First sorted disjoint inclusive IPv4 interval slice.
+    /// - `&[(u32, u32)]` - Second sorted disjoint inclusive IPv4 interval slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<(u32, u32)>` - Coalesced sorted disjoint IPv4 intervals.
+    fn merge_coalesce_v4(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(a.len() + b.len());
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < a.len() || j < b.len() {
+            let next: (u32, u32) = if j == b.len() || (i < a.len() && a[i].0 <= b[j].0) {
+                let item: (u32, u32) = a[i];
+                i += 1;
+                item
+            } else {
+                let item: (u32, u32) = b[j];
+                j += 1;
+                item
+            };
+            if let Some(last) = out.last_mut()
+                && next.0 <= last.1.saturating_add(1)
+            {
+                if next.1 > last.1 {
+                    last.1 = next.1;
+                }
+            } else {
+                out.push(next);
+            }
+        }
+        out
+    }
+
+    /// Merges and coalesces two sorted disjoint IPv6 interval slices in `O(len(a) + len(b))`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(u128, u128)]` - First sorted disjoint inclusive IPv6 interval slice.
+    /// - `&[(u128, u128)]` - Second sorted disjoint inclusive IPv6 interval slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<(u128, u128)>` - Coalesced sorted disjoint IPv6 intervals.
+    fn merge_coalesce_v6(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
+        let mut out: Vec<(u128, u128)> = Vec::with_capacity(a.len() + b.len());
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < a.len() || j < b.len() {
+            let next: (u128, u128) = if j == b.len() || (i < a.len() && a[i].0 <= b[j].0) {
+                let item: (u128, u128) = a[i];
+                i += 1;
+                item
+            } else {
+                let item: (u128, u128) = b[j];
+                j += 1;
+                item
+            };
+            if let Some(last) = out.last_mut()
+                && next.0 <= last.1.saturating_add(1)
+            {
+                if next.1 > last.1 {
+                    last.1 = next.1;
+                }
+            } else {
+                out.push(next);
+            }
+        }
+        out
+    }
+
+    /// Compiles an [`IpCidrSet`] directly from already-sorted, non-adjacent coalesced intervals.
+    ///
+    /// # Arguments
+    ///
+    /// - `Vec<(u32, u32)>` - Sorted, strictly disjoint, non-adjacent IPv4 intervals.
+    /// - `Vec<(u128, u128)>` - Sorted, strictly disjoint, non-adjacent IPv6 intervals.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Indexed CIDR lookup set.
+    pub(crate) fn build_from_coalesced(
+        v4_ranges: Vec<(u32, u32)>,
+        v6_ranges: Vec<(u128, u128)>,
+    ) -> Self {
+        let v4_any: bool = v4_ranges.len() == 1 && v4_ranges[0] == (0, u32::MAX);
+        let (v4_buckets, v4_sub_buckets): V4RadixIndex = if v4_any {
+            ([V4_LEAF_FULL; RADIX_BUCKET_COUNT], Vec::new())
+        } else {
+            Self::build_v4_index(&v4_ranges)
+        };
+        let v6_any: bool = v6_ranges.len() == 1 && v6_ranges[0] == (0, u128::MAX);
+        let (
+            (
+                v6_fast_prefix_val,
+                v6_fast_prefix_mask,
+                v6_fast_rem_mask,
+                v6_fast_shift,
+                v6_fast_mask,
+                v6_fast_table,
+            ),
+            (v6_buckets, v6_sub_meta, v6_sub_buckets),
+        ): V6CompiledIndex = if v6_any {
+            (
+                (0, 0, 0, 0, 0, vec![V6_LEAF_FULL]),
+                (None, Vec::new(), Vec::new()),
+            )
+        } else if let Some(fast) = Self::build_v6_fast_index(&v6_ranges) {
+            (fast, (None, Vec::new(), Vec::new()))
+        } else {
+            (
+                (0, 0, 0, 0, 0, Vec::new()),
+                Self::build_v6_index(&v6_ranges),
+            )
+        };
+        Self {
+            v4_ranges,
+            v4_sub_buckets,
+            v4_any,
+            v6_fast_prefix_val,
+            v6_fast_prefix_mask,
+            v6_fast_rem_mask,
+            v6_fast_shift,
+            v6_fast_mask,
+            v6_fast_table,
+            v6_ranges,
+            v6_buckets,
+            v6_sub_meta,
+            v6_sub_buckets,
+            v6_any,
+            v4_buckets,
+        }
+    }
+
     /// Returns a new [`IpCidrSet`] representing the union (`self ∪ other`).
     ///
     /// # Arguments
@@ -718,15 +890,11 @@ impl IpCidrSet {
     ///
     /// - `Self` - Coalesced union set.
     pub fn union(&self, other: &Self) -> Self {
-        let mut v4_raw: Vec<(u32, u32)> =
-            Vec::with_capacity(self.get_v4_ranges().len() + other.get_v4_ranges().len());
-        v4_raw.extend_from_slice(self.get_v4_ranges());
-        v4_raw.extend_from_slice(other.get_v4_ranges());
-        let mut v6_raw: Vec<(u128, u128)> =
-            Vec::with_capacity(self.get_v6_ranges().len() + other.get_v6_ranges().len());
-        v6_raw.extend_from_slice(self.get_v6_ranges());
-        v6_raw.extend_from_slice(other.get_v6_ranges());
-        IpCidrSetBuilder { v4_raw, v6_raw }.build()
+        let v4_ranges: Vec<(u32, u32)> =
+            Self::merge_coalesce_v4(self.get_v4_ranges(), other.get_v4_ranges());
+        let v6_ranges: Vec<(u128, u128)> =
+            Self::merge_coalesce_v6(self.get_v6_ranges(), other.get_v6_ranges());
+        Self::build_from_coalesced(v4_ranges, v6_ranges)
     }
 
     /// Intersects two sorted disjoint interval slices in `O(len(a) + len(b))`.
@@ -771,11 +939,11 @@ impl IpCidrSet {
     ///
     /// - `Self` - Coalesced intersection set.
     pub fn intersect(&self, other: &Self) -> Self {
-        let v4_raw: Vec<(u32, u32)> =
+        let v4_ranges: Vec<(u32, u32)> =
             Self::intersect_sorted(self.get_v4_ranges(), other.get_v4_ranges());
-        let v6_raw: Vec<(u128, u128)> =
+        let v6_ranges: Vec<(u128, u128)> =
             Self::intersect_sorted(self.get_v6_ranges(), other.get_v6_ranges());
-        IpCidrSetBuilder { v4_raw, v6_raw }.build()
+        Self::build_from_coalesced(v4_ranges, v6_ranges)
     }
 
     /// Subtracts sorted disjoint `u32` intervals (`a \ b`) in `O(len(a) + len(b))`.
@@ -809,6 +977,7 @@ impl IpCidrSet {
                 cur = b[k].1 + 1;
                 k += 1;
             }
+            j = k;
             if !exhausted {
                 out.push((cur, end));
             }
@@ -847,6 +1016,7 @@ impl IpCidrSet {
                 cur = b[k].1 + 1;
                 k += 1;
             }
+            j = k;
             if !exhausted {
                 out.push((cur, end));
             }
@@ -864,11 +1034,11 @@ impl IpCidrSet {
     ///
     /// - `Self` - Remaining CIDR set not covered by `other`.
     pub fn difference(&self, other: &Self) -> Self {
-        let v4_raw: Vec<(u32, u32)> =
+        let v4_ranges: Vec<(u32, u32)> =
             Self::diff_sorted_v4(self.get_v4_ranges(), other.get_v4_ranges());
-        let v6_raw: Vec<(u128, u128)> =
+        let v6_ranges: Vec<(u128, u128)> =
             Self::diff_sorted_v6(self.get_v6_ranges(), other.get_v6_ranges());
-        IpCidrSetBuilder { v4_raw, v6_raw }.build()
+        Self::build_from_coalesced(v4_ranges, v6_ranges)
     }
 
     /// Verifies whether a sorted disjoint IPv4 slice contains an interval covering `[start, end]`.
@@ -1659,54 +1829,8 @@ impl IpCidrSetBuilder {
         let raw_v4: Vec<(u32, u32)> = mem::take(self.get_v4_raw_mut());
         let raw_v6: Vec<(u128, u128)> = mem::take(self.get_v6_raw_mut());
         let v4_ranges: Vec<(u32, u32)> = IpCidrSet::coalesce_v4(raw_v4);
-        let v4_any: bool = v4_ranges.len() == 1 && v4_ranges[0] == (0, u32::MAX);
-        let (v4_buckets, v4_sub_buckets): V4RadixIndex = if v4_any {
-            ([V4_LEAF_FULL; RADIX_BUCKET_COUNT], Vec::new())
-        } else {
-            IpCidrSet::build_v4_index(&v4_ranges)
-        };
         let v6_ranges: Vec<(u128, u128)> = IpCidrSet::coalesce_v6(raw_v6);
-        let v6_any: bool = v6_ranges.len() == 1 && v6_ranges[0] == (0, u128::MAX);
-        let (
-            (
-                v6_fast_prefix_val,
-                v6_fast_prefix_mask,
-                v6_fast_rem_mask,
-                v6_fast_shift,
-                v6_fast_mask,
-                v6_fast_table,
-            ),
-            (v6_buckets, v6_sub_meta, v6_sub_buckets),
-        ): V6CompiledIndex = if v6_any {
-            (
-                (0, 0, 0, 0, 0, vec![V6_LEAF_FULL]),
-                (None, Vec::new(), Vec::new()),
-            )
-        } else if let Some(fast) = IpCidrSet::build_v6_fast_index(&v6_ranges) {
-            (fast, (None, Vec::new(), Vec::new()))
-        } else {
-            (
-                (0, 0, 0, 0, 0, Vec::new()),
-                IpCidrSet::build_v6_index(&v6_ranges),
-            )
-        };
-        IpCidrSet {
-            v4_ranges,
-            v4_sub_buckets,
-            v4_any,
-            v6_fast_prefix_val,
-            v6_fast_prefix_mask,
-            v6_fast_rem_mask,
-            v6_fast_shift,
-            v6_fast_mask,
-            v6_fast_table,
-            v6_ranges,
-            v6_buckets,
-            v6_sub_meta,
-            v6_sub_buckets,
-            v6_any,
-            v4_buckets,
-        }
+        IpCidrSet::build_from_coalesced(v4_ranges, v6_ranges)
     }
 }
 

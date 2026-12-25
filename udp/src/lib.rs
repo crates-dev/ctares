@@ -28,7 +28,7 @@ use std::{
     error::Error,
     fmt::{self, Display},
     future::Future,
-    io::{self, ErrorKind},
+    io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
@@ -44,7 +44,7 @@ use {
         net::UdpSocket,
         spawn,
         sync::{
-            RwLock, RwLockReadGuard, RwLockWriteGuard,
+            RwLock,
             watch::{
                 Receiver, Sender, channel,
                 error::{RecvError, SendError},

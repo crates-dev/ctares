@@ -339,3 +339,34 @@ fn test_streaming_hmac_base64url_into_and_key_rotation() {
     assert_eq!(SignedTokenCodec::verify_any(&[], &t_old, 1_500), None);
     assert_eq!(SignedTokenCodec::verify_any(&keys, "bad", 1_500), None);
 }
+
+#[test]
+fn test_base64url_all_lengths_simd_and_invalid_lanes() {
+    for len in 0..=160usize {
+        let mut raw: Vec<u8> = Vec::with_capacity(len);
+        for i in 0..len {
+            raw.push(((i * 37 + 13) & 0xff) as u8);
+        }
+        let enc: String = Base64Url::encode(&raw);
+        let dec: Vec<u8> = Base64Url::decode(&enc).unwrap();
+        assert_eq!(dec, raw);
+        let mut buf: Vec<u8> = Vec::new();
+        assert!(Base64Url::decode_into(enc.as_bytes(), &mut buf));
+        assert_eq!(buf, raw);
+    }
+    let raw_150: Vec<u8> = (0u8..150).collect();
+    let valid_200: String = Base64Url::encode(&raw_150);
+    for bad_pos in [0usize, 1, 7, 15, 31, 32, 39, 63, 64, 127, 128, 199] {
+        let mut corrupt: Vec<u8> = valid_200.as_bytes().to_vec();
+        corrupt[bad_pos] = b'!';
+        assert_eq!(Base64Url::decode_bytes(&corrupt), None);
+    }
+    let raw_32: Vec<u8> = (0u8..32).collect();
+    let valid_43: String = Base64Url::encode(&raw_32);
+    assert_eq!(valid_43.len(), 43);
+    for bad_pos in [0usize, 10, 20, 31, 35, 39, 42] {
+        let mut corrupt: Vec<u8> = valid_43.as_bytes().to_vec();
+        corrupt[bad_pos] = b'+';
+        assert_eq!(Base64Url::decode_bytes(&corrupt), None);
+    }
+}

@@ -457,4 +457,9 @@ fn expand_custom_debug_and_new_and_data_all_shapes() {
     for new_case in new_cases {
         assert!(!expand_new_constructor(&new_case, Visibility::Public).is_empty());
     }
+    let mut stack_buf: StackFmtBuf = StackFmtBuf::new();
+    let long_chunk: String = "a".repeat(130);
+    let _: fmt::Result = Write::write_str(&mut stack_buf, &long_chunk);
+    let _: fmt::Result = Write::write_str(&mut stack_buf, "extra");
+    assert!(stack_buf.as_str().is_none());
 }

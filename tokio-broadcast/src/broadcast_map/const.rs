@@ -16,11 +16,18 @@ pub(crate) const MAP_SHARD_MASK: usize = MAP_SHARD_COUNT - 1;
 /// Bit shift selecting shard bits independent of table index and H2 tag bits.
 pub(crate) const MAP_SHARD_SHIFT: u32 = 50;
 
-/// Bit 0 indicating an active or waiting exclusive writer on a shard lock.
-pub(crate) const RW_WRITER_BIT: u32 = 1;
+/// Number of cache-line-isolated per-thread reader slots eliminating cross-core lock bouncing.
+pub(crate) const READER_SLOT_COUNT: usize = 32;
 
-/// Reader unit added/subtracted on shard lock state (`state >> 1` = active readers).
-pub(crate) const RW_READER_UNIT: u32 = 2;
+/// Bitmask mapping thread slot indices into `0..READER_SLOT_COUNT`.
+pub(crate) const READER_SLOT_MASK: usize = READER_SLOT_COUNT - 1;
+
+/// Uninitialized sentinel for zero-overhead `const` thread-local reader slot storage.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+pub(crate) const READER_SLOT_UNINIT: usize = usize::MAX;
+
+/// Sentinel stored in `BroadcastReadGuard::owned_prev` indicating a shared overflow release.
+pub(crate) const GUARD_SHARED_OVERFLOW: u32 = u32::MAX;
 
 /// Number of `spin_loop` iterations before yielding to the OS scheduler under contention.
 pub(crate) const RW_SPIN_LIMIT: u32 = 32;

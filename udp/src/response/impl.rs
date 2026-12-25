@@ -47,14 +47,14 @@ impl Response {
         socket_opt: &Option<ArcRwLockUdpSocket>,
         addr_opt: &Option<SocketAddr>,
     ) -> Result<(), ResponseError> {
-        let Some(socket_lock) = socket_opt else {
+        let Some(socket_wrapper) = socket_opt else {
             return Err(ResponseError::SocketNotAvailable);
         };
         let Some(addr) = addr_opt else {
             return Err(ResponseError::AddressNotAvailable);
         };
-        let socket: RwLockReadGuard<'_, UdpSocket> = socket_lock.get_read_lock().await;
-        socket
+        socket_wrapper
+            .as_socket()
             .send_to(self.get_data(), addr)
             .await
             .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;

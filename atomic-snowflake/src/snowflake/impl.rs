@@ -105,11 +105,23 @@ impl SnowflakeId {
         }
         let mut tmp: [u8; 11] = [0u8; 11];
         let mut pos: usize = 11;
-        while value > 0 {
-            let rem: usize = (value % 62) as usize;
-            value /= 62;
+        while value >= BASE62_RADIX_SQ {
+            let q: u64 = value / BASE62_RADIX_SQ;
+            let rem: usize = (value - q * BASE62_RADIX_SQ) as usize;
+            value = q;
+            pos -= 2;
+            let pair: [u8; 2] = BASE62_PAIRS_U16[rem].to_ne_bytes();
+            tmp[pos] = pair[0];
+            tmp[pos + 1] = pair[1];
+        }
+        if value >= 62 {
+            pos -= 2;
+            let pair: [u8; 2] = BASE62_PAIRS_U16[value as usize].to_ne_bytes();
+            tmp[pos] = pair[0];
+            tmp[pos + 1] = pair[1];
+        } else {
             pos -= 1;
-            tmp[pos] = BASE62_ALPHABET[rem];
+            tmp[pos] = BASE62_ALPHABET[value as usize];
         }
         let len: usize = 11 - pos;
         out[..len].copy_from_slice(&tmp[pos..]);

@@ -256,4 +256,16 @@ fn test_consistent_hash_ring_batch_and_lookup_apis() {
     assert_eq!(buf, ring.get_replicas(b"session:99", 2));
     ring.get_replicas_into(b"session:99", 0, &mut buf);
     assert!(buf.is_empty());
+    let large_nodes: Vec<(String, usize, usize)> = (0..260usize)
+        .map(|i: usize| (format!("node-{i:03}"), i, 1))
+        .collect();
+    let large_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(2, large_nodes);
+    for seed in 0..500u32 {
+        let r16: Vec<&usize> = large_ring.get_replicas(&seed.to_le_bytes(), 16);
+        assert_eq!(r16.len(), 16);
+    }
+    let r20: Vec<&usize> = large_ring.get_replicas(b"hot-key-260", 20);
+    assert_eq!(r20.len(), 20);
+    let uniq20: HashSet<usize> = r20.iter().copied().copied().collect();
+    assert_eq!(uniq20.len(), 20);
 }

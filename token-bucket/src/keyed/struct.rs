@@ -77,6 +77,16 @@ pub(crate) struct ShardWriteGuard<'a, T> {
     pub(crate) lock: &'a ShardRwLock<T>,
 }
 
+/// Panic-safe RAII batch reader-slot guard amortizing `SeqCst` fencing across `check_batch_at_ns`.
+pub(crate) struct BatchReaderGuard<'a> {
+    /// Owned thread-private atomic reader counter.
+    pub(crate) active: &'a AtomicU32,
+    /// Previous nesting count restored on release.
+    pub(crate) prev: u32,
+    /// Whether the batch guard currently holds the reader slot active.
+    pub(crate) held: bool,
+}
+
 /// Cache-line-aligned shard protecting a partition of keyed rate-limit entries.
 #[repr(align(128))]
 #[derive(Debug)]

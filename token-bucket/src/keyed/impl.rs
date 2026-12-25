@@ -293,6 +293,51 @@ impl<K> ShardMap<K> {
         SLOT_OCCUPIED_BIT | ((hash >> SLOT_H2_SHIFT) as u8)
     }
 
+    /// Reads an unaligned little-endian 8-byte control group word at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Control metadata base pointer.
+    /// - `usize` - 8-byte-aligned group start index.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Eight packed control tags in little-endian lane order.
+    #[inline(always)]
+    unsafe fn read_ctrl_group(ptr: *const u8, offset: usize) -> u64 {
+        u64::from_le(unsafe { ptr.add(offset).cast::<u64>().read_unaligned() })
+    }
+
+    /// Returns a bitmask with bit 7 set in every byte lane equal to `0` (`SLOT_EMPTY`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Eight packed control tags.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Lane mask with `0x80` set for every empty lane.
+    #[inline(always)]
+    fn swar_match_zero(word: u64) -> u64 {
+        word.wrapping_sub(SWAR_LO_BYTES) & !word & SWAR_HI_BYTES
+    }
+
+    /// Returns a bitmask with bit 7 set in every byte lane equal to `needle`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Eight packed control tags.
+    /// - `u8` - Target control byte to match across all eight lanes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Lane mask with `0x80` set for every matching lane.
+    #[inline(always)]
+    fn swar_match_byte(word: u64, needle: u8) -> u64 {
+        let diff: u64 = word ^ SWAR_LO_BYTES.wrapping_mul(needle as u64);
+        Self::swar_match_zero(diff)
+    }
+
     /// Returns the control metadata slice.
     ///
     /// # Returns
@@ -423,16 +468,16 @@ impl<K> ShardMap<K> {
         self.evict_cursor = cursor;
     }
 
-    /// Clears a single occupied slot at `idx`, avoiding tombstone creation when the next slot is empty.
+    /// Clears a single occupied slot at `idx`, avoiding tombstone creation when its 8-byte group has an empty lane.
     ///
     /// # Arguments
     ///
     /// - `usize` - Occupied slot index to clear.
     #[inline(always)]
     fn clear_slot_at(&mut self, idx: usize) {
-        let mask: usize = self.get_ctrl().len() - 1;
-        let next_empty: bool = self.get_ctrl()[(idx + 1) & mask] == SLOT_EMPTY;
-        if next_empty {
+        let group: usize = idx & !SWAR_GROUP_MASK;
+        let word: u64 = unsafe { Self::read_ctrl_group(self.get_ctrl().as_ptr(), group) };
+        if Self::swar_match_zero(word) != 0 {
             self.get_mut_ctrl()[idx] = SLOT_EMPTY;
         } else {
             self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
@@ -444,7 +489,7 @@ impl<K> ShardMap<K> {
         self.set_len(next_len);
     }
 
-    /// Looks up `key` using its precomputed 64-bit `hash` without re-hashing.
+    /// Looks up `key` using its precomputed 64-bit `hash` with 8-byte SWAR control group probing.
     ///
     /// # Arguments
     ///
@@ -466,13 +511,18 @@ impl<K> ShardMap<K> {
             return None;
         }
         let mask: usize = cap - 1;
+        let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let keys: &[Option<ShardKey<K>>] = self.get_keys();
         let entries: &[KeyEntry] = self.get_entries();
-        let mut idx: usize = (hash as usize) & mask;
+        let ctrl_ptr: *const u8 = ctrl.as_ptr();
+        let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let tag: u8 = unsafe { *ctrl.get_unchecked(idx) };
-            if tag == h2 {
+            let word: u64 = unsafe { Self::read_ctrl_group(ctrl_ptr, group) };
+            let mut matches: u64 = Self::swar_match_byte(word, h2);
+            while matches != 0 {
+                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                matches &= matches - 1;
                 let slot: &ShardKey<K> =
                     unsafe { keys.get_unchecked(idx).as_ref().unwrap_unchecked() };
                 if slot.get_hash() == hash {
@@ -489,10 +539,11 @@ impl<K> ShardMap<K> {
                         return Some(entry);
                     }
                 }
-            } else if tag == SLOT_EMPTY {
+            }
+            if Self::swar_match_zero(word) != 0 {
                 return None;
             }
-            idx = (idx + 1) & mask;
+            group = (group + SWAR_GROUP_WIDTH) & mask;
         }
     }
 
@@ -512,19 +563,26 @@ impl<K> ShardMap<K> {
             init_idx += 1;
         }
         let mask: usize = new_cap - 1;
+        let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let old_keys: Vec<Option<ShardKey<K>>> = mem::replace(self.get_mut_keys(), new_keys);
         let old_entries: Vec<KeyEntry> = mem::replace(self.get_mut_entries(), new_entries);
         for (maybe_key, entry) in old_keys.into_iter().zip(old_entries) {
             if let Some(slot) = maybe_key {
                 let hash: u64 = slot.get_hash();
                 let h2: u8 = Self::h2_tag(hash);
-                let mut idx: usize = (hash as usize) & mask;
-                while new_ctrl[idx] != SLOT_EMPTY {
-                    idx = (idx + 1) & mask;
+                let mut group: usize = (hash as usize) & group_mask;
+                loop {
+                    let word: u64 = unsafe { Self::read_ctrl_group(new_ctrl.as_ptr(), group) };
+                    let empty_mask: u64 = Self::swar_match_zero(word);
+                    if empty_mask != 0 {
+                        let idx: usize = group + ((empty_mask.trailing_zeros() >> 3) as usize);
+                        new_ctrl[idx] = h2;
+                        self.get_mut_keys()[idx] = Some(slot);
+                        self.get_mut_entries()[idx] = entry;
+                        break;
+                    }
+                    group = (group + SWAR_GROUP_WIDTH) & mask;
                 }
-                new_ctrl[idx] = h2;
-                self.get_mut_keys()[idx] = Some(slot);
-                self.get_mut_entries()[idx] = entry;
             }
         }
         *self.get_mut_ctrl() = new_ctrl;
@@ -553,12 +611,17 @@ impl<K> ShardMap<K> {
             cap = next_cap;
         }
         let mask: usize = cap - 1;
+        let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
-        let mut idx: usize = (hash as usize) & mask;
+        let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let tag: u8 = self.get_ctrl()[idx];
-            if tag < SLOT_OCCUPIED_BIT {
-                if tag == SLOT_TOMBSTONE {
+            let word: u64 = unsafe { Self::read_ctrl_group(self.get_ctrl().as_ptr(), group) };
+            let tomb_mask: u64 = Self::swar_match_byte(word, SLOT_TOMBSTONE);
+            let empty_mask: u64 = Self::swar_match_zero(word);
+            let free_mask: u64 = tomb_mask | empty_mask;
+            if free_mask != 0 {
+                let idx: usize = group + ((free_mask.trailing_zeros() >> 3) as usize);
+                if self.get_ctrl()[idx] == SLOT_TOMBSTONE {
                     let next_tombs: usize = self.get_tombstones() - 1;
                     self.set_tombstones(next_tombs);
                 }
@@ -569,7 +632,7 @@ impl<K> ShardMap<K> {
                 self.set_len(next_len);
                 return;
             }
-            idx = (idx + 1) & mask;
+            group = (group + SWAR_GROUP_WIDTH) & mask;
         }
     }
 
@@ -593,11 +656,15 @@ impl<K> ShardMap<K> {
             return false;
         }
         let mask: usize = cap - 1;
+        let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
-        let mut idx: usize = (hash as usize) & mask;
+        let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let tag: u8 = self.get_ctrl()[idx];
-            if tag == h2 {
+            let word: u64 = unsafe { Self::read_ctrl_group(self.get_ctrl().as_ptr(), group) };
+            let mut matches: u64 = Self::swar_match_byte(word, h2);
+            while matches != 0 {
+                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                matches &= matches - 1;
                 let slot: &ShardKey<K> = unsafe {
                     self.get_keys()
                         .get_unchecked(idx)
@@ -608,10 +675,11 @@ impl<K> ShardMap<K> {
                     self.clear_slot_at(idx);
                     return true;
                 }
-            } else if tag == SLOT_EMPTY {
+            }
+            if Self::swar_match_zero(word) != 0 {
                 return false;
             }
-            idx = (idx + 1) & mask;
+            group = (group + SWAR_GROUP_WIDTH) & mask;
         }
     }
 
@@ -825,7 +893,7 @@ impl<T> ShardRwLock<T> {
     ///
     /// - `&AtomicU32` - Writer flag reference.
     #[inline(always)]
-    fn get_writer_flag(&self) -> &AtomicU32 {
+    pub(crate) fn get_writer_flag(&self) -> &AtomicU32 {
         &self.writer_flag
     }
 
@@ -835,7 +903,7 @@ impl<T> ShardRwLock<T> {
     ///
     /// - `&UnsafeCell<T>` - Cell reference.
     #[inline(always)]
-    fn get_data(&self) -> &UnsafeCell<T> {
+    pub(crate) fn get_data(&self) -> &UnsafeCell<T> {
         &self.data
     }
 
@@ -1168,6 +1236,58 @@ impl<T> Drop for ShardWriteGuard<'_, T> {
         self.get_lock()
             .get_writer_flag()
             .store(0, Ordering::Release);
+    }
+}
+
+/// Amortized single-fence reader slot operations for `BatchReaderGuard`.
+impl<'a> BatchReaderGuard<'a> {
+    /// Enters the caller's owned `ReaderSlot` once with `SeqCst` visibility.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a AtomicU32` - Caller's owned thread-private reader nesting counter.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Active panic-safe batch reader guard.
+    #[inline(always)]
+    pub(crate) fn acquire(active: &'a AtomicU32) -> Self {
+        let prev: u32 = active.load(Ordering::Relaxed);
+        active.store(prev + 1, Ordering::SeqCst);
+        Self {
+            active,
+            prev,
+            held: true,
+        }
+    }
+
+    /// Temporarily releases the reader slot prior to a cold miss or write contention fallback.
+    #[inline(always)]
+    pub(crate) fn pause(&mut self) {
+        let Self { active, prev, held } = self;
+        active.store(*prev, Ordering::Release);
+        *held = false;
+    }
+
+    /// Re-acquires the reader slot after a cold fallback when further keys remain.
+    #[inline(always)]
+    pub(crate) fn resume(&mut self) {
+        let Self { active, prev, held } = self;
+        active.store(*prev + 1, Ordering::SeqCst);
+        *held = true;
+    }
+}
+
+/// Panic-safe release for `BatchReaderGuard`.
+impl Drop for BatchReaderGuard<'_> {
+    /// Restores the reader nesting count if still active when the batch exits or unwinds.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { active, prev, held } = self;
+        if *held {
+            active.store(*prev, Ordering::Release);
+            *held = false;
+        }
     }
 }
 
@@ -1833,6 +1953,8 @@ where
 
     /// Checks and consumes 1 unit for each key in `keys` at explicit monotonic timestamp `now_ns`.
     ///
+    /// Amortizes the per-thread Dekker `SeqCst` reader fence once across contiguous warm hits.
+    ///
     /// # Arguments
     ///
     /// - `&[&Q]` - Slice of borrowed keys to evaluate in order.
@@ -1847,8 +1969,47 @@ where
         Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     {
         let mut decisions: Vec<RateLimitDecision> = Vec::with_capacity(keys.len());
-        for &key in keys {
+        if keys.is_empty() {
+            return decisions;
+        }
+        let policy: &RateLimitPolicy = self.get_policy_ref();
+        let (tid, reader_slot): (u64, &ReaderSlot) = self.current_thread_reader();
+        let owned: bool = if reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid {
+            true
+        } else {
+            reader_slot
+                .get_owner_tid()
+                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        };
+        if !owned {
+            for &key in keys {
+                decisions.push(self.check_n_at_ns(key, now_ns, 1));
+            }
+            return decisions;
+        }
+        let mut batch_guard: BatchReaderGuard<'_> =
+            BatchReaderGuard::acquire(reader_slot.get_active());
+        let len: usize = keys.len();
+        for (i, &key) in keys.iter().enumerate() {
+            let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
+            let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+            let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
+            if lock.get_writer_flag().load(Ordering::SeqCst) == 0 {
+                let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
+                if let Some(entry) = map_ref.get_by_hash(hash, key) {
+                    let decision: RateLimitDecision =
+                        policy.check_n_atomic(entry.get_state(), now_ns, 1);
+                    entry.touch(now_ns);
+                    decisions.push(decision);
+                    continue;
+                }
+            }
+            batch_guard.pause();
             decisions.push(self.check_n_at_ns(key, now_ns, 1));
+            if i + 1 < len {
+                batch_guard.resume();
+            }
         }
         decisions
     }

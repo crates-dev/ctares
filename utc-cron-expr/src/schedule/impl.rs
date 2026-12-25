@@ -609,8 +609,15 @@ impl CronSchedule {
     #[inline]
     pub fn prev_before(&self, before_unix_secs: i64) -> Option<i64> {
         let start_secs: i64 = before_unix_secs.checked_sub(1)?;
-        let start_days: i64 = start_secs.div_euclid(86_400);
-        let sod: u32 = start_secs.rem_euclid(86_400) as u32;
+        let (start_days, sod): (i64, u32) = if start_secs >= 0 {
+            let u: u64 = start_secs as u64;
+            ((u / 86_400) as i64, (u % 86_400) as u32)
+        } else {
+            (
+                start_secs.div_euclid(86_400),
+                start_secs.rem_euclid(86_400) as u32,
+            )
+        };
         let Self {
             seconds,
             minutes,

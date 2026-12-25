@@ -554,7 +554,38 @@ where
     }
 }
 
-/// Inline Acquire/Release RW lock operations for `BroadcastShard`.
+/// Constructors for `ReaderSlot`.
+impl ReaderSlot {
+    /// Creates an unclaimed zeroed cache-line-isolated reader slot.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Unclaimed reader slot.
+    #[inline(always)]
+    pub(super) const fn new() -> Self {
+        Self {
+            owner_tid: AtomicU64::new(0),
+            active: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Constructors for `OverflowReaders`.
+impl OverflowReaders {
+    /// Creates a zeroed shared overflow reader counter.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Zeroed overflow counter.
+    #[inline(always)]
+    pub(super) const fn new() -> Self {
+        Self {
+            readers: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Asymmetric zero-RMW reader-side Dekker RW lock operations for `BroadcastShard`.
 impl<T> BroadcastShard<T>
 where
     T: BroadcastTrait,
@@ -567,69 +598,161 @@ where
     #[inline(always)]
     pub(super) const fn new() -> Self {
         Self {
-            state: AtomicU32::new(0),
+            writer_flag: AtomicU32::new(0),
+            count: AtomicUsize::new(0),
             storage: UnsafeCell::new(ShardStorage::Empty),
         }
     }
 
-    /// Creates a new unlocked shard wrapping pre-populated `storage`.
+    /// Creates a new unlocked shard wrapping pre-populated `storage` and `len`.
     ///
     /// # Arguments
     ///
     /// - `ShardStorage<T>` - Initial shard storage.
+    /// - `usize` - Number of live channels inside `storage`.
     ///
     /// # Returns
     ///
     /// - `Self` - Constructed shard.
     #[inline(always)]
-    pub(super) const fn from_storage(storage: ShardStorage<T>) -> Self {
+    pub(super) const fn from_storage(storage: ShardStorage<T>, len: usize) -> Self {
         Self {
-            state: AtomicU32::new(0),
+            writer_flag: AtomicU32::new(0),
+            count: AtomicUsize::new(len),
             storage: UnsafeCell::new(storage),
         }
     }
 
-    /// Acquires a shared read guard without bouncing writer cache lines under write contention.
+    /// Acquires a shared read guard using the caller's owned `ReaderSlot` with zero RMW ops.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target shard instance.
+    /// - `&'a ReaderSlot` - Caller's cache-line-isolated reader slot.
+    /// - `&'a OverflowReaders` - Shared fallback counter if another thread owns `slot`.
+    /// - `u64` - Non-zero thread identifier of the caller.
     ///
     /// # Returns
     ///
-    /// - `BroadcastReadGuard<'_, T>` - Panic-safe shared read guard.
+    /// - `BroadcastReadGuard<'a, T>` - Panic-safe shared read guard.
     #[inline(always)]
-    pub(super) fn read(&self) -> BroadcastReadGuard<'_, T> {
-        let Self { state, .. } = self;
-        let prev: u32 = state.fetch_add(RW_READER_UNIT, Ordering::Acquire);
-        if (prev & RW_WRITER_BIT) == 0 {
-            return BroadcastReadGuard { shard: self };
+    pub(super) fn read_with_slot<'a>(
+        &'a self,
+        slot: &'a ReaderSlot,
+        overflow: &'a OverflowReaders,
+        tid: u64,
+    ) -> BroadcastReadGuard<'a, T> {
+        let Self {
+            writer_flag,
+            storage,
+            ..
+        } = self;
+        let ReaderSlot { owner_tid, active } = slot;
+        if owner_tid.load(Ordering::Relaxed) == tid {
+            let prev: u32 = active.load(Ordering::Relaxed);
+            active.store(prev + 1, Ordering::SeqCst);
+            if writer_flag.load(Ordering::SeqCst) == 0 {
+                return BroadcastReadGuard {
+                    counter: active,
+                    owned_prev: prev,
+                    storage: storage.get() as *const ShardStorage<T>,
+                };
+            }
+            return self.read_slow_owned(active, prev);
         }
-        state.fetch_sub(RW_READER_UNIT, Ordering::Release);
-        self.read_slow()
+        self.read_unowned(slot, overflow, tid)
     }
 
-    /// Cold contention path for `read` when a writer holds or drains the shard.
+    /// Cold path claiming an unclaimed `ReaderSlot` or falling back to `OverflowReaders`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target shard instance.
+    /// - `&'a ReaderSlot` - Candidate reader slot.
+    /// - `&'a OverflowReaders` - Shared overflow fallback counter.
+    /// - `u64` - Non-zero thread identifier of the caller.
     ///
     /// # Returns
     ///
-    /// - `BroadcastReadGuard<'_, T>` - Panic-safe shared read guard.
+    /// - `BroadcastReadGuard<'a, T>` - Panic-safe shared read guard.
     #[cold]
     #[inline(never)]
-    fn read_slow(&self) -> BroadcastReadGuard<'_, T> {
-        let Self { state, .. } = self;
+    fn read_unowned<'a>(
+        &'a self,
+        slot: &'a ReaderSlot,
+        overflow: &'a OverflowReaders,
+        tid: u64,
+    ) -> BroadcastReadGuard<'a, T> {
+        let Self {
+            writer_flag,
+            storage,
+            ..
+        } = self;
+        let ReaderSlot { owner_tid, active } = slot;
+        let owner: u64 =
+            match owner_tid.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => tid,
+                Err(existing) => existing,
+            };
+        if owner == tid {
+            return self.read_slow_owned(active, 0);
+        }
+        let OverflowReaders { readers: shared } = overflow;
         let mut spins: u32 = 0;
         loop {
-            let cur: u32 = state.load(Ordering::Relaxed);
-            if (cur & RW_WRITER_BIT) == 0
-                && state
-                    .compare_exchange_weak(
-                        cur,
-                        cur + RW_READER_UNIT,
-                        Ordering::Acquire,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                return BroadcastReadGuard { shard: self };
+            shared.fetch_add(1, Ordering::SeqCst);
+            if writer_flag.load(Ordering::SeqCst) == 0 {
+                return BroadcastReadGuard {
+                    counter: shared,
+                    owned_prev: GUARD_SHARED_OVERFLOW,
+                    storage: storage.get() as *const ShardStorage<T>,
+                };
             }
-            Self::backoff_spin(&mut spins);
+            shared.fetch_sub(1, Ordering::Release);
+            while writer_flag.load(Ordering::Acquire) != 0 {
+                Self::backoff_spin(&mut spins);
+            }
+        }
+    }
+
+    /// Cold contention path for an owned `ReaderSlot` when a writer holds or drains the shard.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target shard instance.
+    /// - `&'a AtomicU32` - Owned thread-private reader nesting counter.
+    /// - `u32` - Previous nesting depth prior to failed entry.
+    ///
+    /// # Returns
+    ///
+    /// - `BroadcastReadGuard<'a, T>` - Panic-safe shared read guard.
+    #[cold]
+    #[inline(never)]
+    fn read_slow_owned<'a>(
+        &'a self,
+        active: &'a AtomicU32,
+        prev: u32,
+    ) -> BroadcastReadGuard<'a, T> {
+        let Self {
+            writer_flag,
+            storage,
+            ..
+        } = self;
+        active.store(prev, Ordering::Release);
+        let mut spins: u32 = 0;
+        loop {
+            while writer_flag.load(Ordering::Acquire) != 0 {
+                Self::backoff_spin(&mut spins);
+            }
+            active.store(prev + 1, Ordering::SeqCst);
+            if writer_flag.load(Ordering::SeqCst) == 0 {
+                return BroadcastReadGuard {
+                    counter: active,
+                    owned_prev: prev,
+                    storage: storage.get() as *const ShardStorage<T>,
+                };
+            }
+            active.store(prev, Ordering::Release);
         }
     }
 
@@ -648,34 +771,41 @@ where
         }
     }
 
-    /// Acquires an exclusive write guard, blocking new readers and draining active readers.
+    /// Acquires an exclusive write guard and drains all reader slots and overflow readers via Dekker ordering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[ReaderSlot]` - All per-thread reader slots belonging to the parent map.
+    /// - `&OverflowReaders` - Shared overflow reader counter belonging to the parent map.
     ///
     /// # Returns
     ///
     /// - `BroadcastWriteGuard<'_, T>` - Panic-safe exclusive write guard.
     #[inline]
-    pub(super) fn write(&self) -> BroadcastWriteGuard<'_, T> {
-        let Self { state, .. } = self;
+    pub(super) fn write_draining(
+        &self,
+        reader_slots: &[ReaderSlot],
+        overflow: &OverflowReaders,
+    ) -> BroadcastWriteGuard<'_, T> {
+        let Self { writer_flag, .. } = self;
         let mut spins: u32 = 0;
-        loop {
-            let cur: u32 = state.load(Ordering::Relaxed);
-            if (cur & RW_WRITER_BIT) == 0
-                && state
-                    .compare_exchange_weak(
-                        cur,
-                        cur | RW_WRITER_BIT,
-                        Ordering::Acquire,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                break;
-            }
+        while writer_flag
+            .compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
             Self::backoff_spin(&mut spins);
         }
-        let mut drain_spins: u32 = 0;
-        while (state.load(Ordering::Acquire) & !RW_WRITER_BIT) != 0 {
-            Self::backoff_spin(&mut drain_spins);
+        for slot in reader_slots {
+            let ReaderSlot { active, .. } = slot;
+            let mut drain_spins: u32 = 0;
+            while active.load(Ordering::SeqCst) != 0 {
+                Self::backoff_spin(&mut drain_spins);
+            }
+        }
+        let OverflowReaders { readers } = overflow;
+        let mut overflow_spins: u32 = 0;
+        while readers.load(Ordering::SeqCst) != 0 {
+            Self::backoff_spin(&mut overflow_spins);
         }
         BroadcastWriteGuard { shard: self }
     }
@@ -695,6 +825,23 @@ where
 {
 }
 
+/// Cold overflow release helper for `BroadcastReadGuard`.
+impl<T> BroadcastReadGuard<'_, T>
+where
+    T: BroadcastTrait,
+{
+    /// Decrements the shared overflow reader counter with `Release` ordering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU32` - Shared overflow reader counter.
+    #[cold]
+    #[inline(never)]
+    fn release_overflow(counter: &AtomicU32) {
+        counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Deref support for `BroadcastReadGuard`.
 impl<T> Deref for BroadcastReadGuard<'_, T>
 where
@@ -709,8 +856,8 @@ where
     /// - `&Self::Target` - Protected storage reference.
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        let Self { shard } = self;
-        unsafe { &*shard.storage.get() }
+        let Self { storage, .. } = self;
+        unsafe { &**storage }
     }
 }
 
@@ -719,11 +866,20 @@ impl<T> Drop for BroadcastReadGuard<'_, T>
 where
     T: BroadcastTrait,
 {
-    /// Releases one shared reader unit with `Release` ordering.
+    /// Releases the reader slot with `Release` ordering (plain store for owned slots).
     #[inline(always)]
     fn drop(&mut self) {
-        let Self { shard } = self;
-        shard.state.fetch_sub(RW_READER_UNIT, Ordering::Release);
+        let Self {
+            counter,
+            owned_prev,
+            ..
+        } = self;
+        let prev: u32 = *owned_prev;
+        if prev != GUARD_SHARED_OVERFLOW {
+            counter.store(prev, Ordering::Release);
+        } else {
+            Self::release_overflow(counter);
+        }
     }
 }
 
@@ -768,20 +924,20 @@ impl<T> Drop for BroadcastWriteGuard<'_, T>
 where
     T: BroadcastTrait,
 {
-    /// Clears `RW_WRITER_BIT` with `Release` ordering.
+    /// Clears `writer_flag` with `Release` ordering.
     #[inline(always)]
     fn drop(&mut self) {
         let Self { shard } = self;
-        shard.state.fetch_and(!RW_WRITER_BIT, Ordering::Release);
+        shard.writer_flag.store(0, Ordering::Release);
     }
 }
 
-/// Core 16-shard lookup and mutation helpers for `BroadcastShardedMap`.
+/// Core 64-shard lookup and mutation helpers for `BroadcastShardedMap`.
 impl<T> BroadcastShardedMap<T>
 where
     T: BroadcastTrait,
 {
-    /// Creates a new empty 16-shard storage container.
+    /// Creates a new empty 64-shard storage container with 32 cache-line-isolated reader slots.
     ///
     /// # Returns
     ///
@@ -789,8 +945,95 @@ where
     #[inline(always)]
     pub(super) fn new() -> Self {
         Self {
+            total_len: AtomicUsize::new(0),
+            reader_slots: Box::new(array::from_fn(|_: usize| ReaderSlot::new())),
+            overflow_readers: OverflowReaders::new(),
             shards: Box::new(array::from_fn(|_: usize| BroadcastShard::new())),
         }
+    }
+
+    /// Returns `(thread_token, reader_slot)` for the calling OS thread with zero TLS calls on macOS ARM64.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, &ReaderSlot)` - Non-zero thread token and its cache-line-isolated reader slot.
+    #[inline(always)]
+    pub(super) fn current_thread_reader(&self) -> (u64, &ReaderSlot) {
+        let Self { reader_slots, .. } = self;
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let raw: u64;
+            unsafe {
+                asm!(
+                    "mrs {}, tpidrro_el0",
+                    out(reg) raw,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            let tid: u64 = (raw & !7) | 1;
+            let slot_idx: usize = ((raw >> 14) as usize) & READER_SLOT_MASK;
+            (tid, unsafe { reader_slots.get_unchecked(slot_idx) })
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            let raw_id: usize = THREAD_READER_SLOT.with(|cell: &Cell<usize>| {
+                let cached: usize = cell.get();
+                if cached != READER_SLOT_UNINIT {
+                    return cached;
+                }
+                let assigned: usize = NEXT_READER_SLOT.fetch_add(1, Ordering::Relaxed);
+                cell.set(assigned);
+                assigned
+            });
+            let tid: u64 = ((raw_id as u64) << 1) | 1;
+            let slot_idx: usize = raw_id & READER_SLOT_MASK;
+            (tid, unsafe { reader_slots.get_unchecked(slot_idx) })
+        }
+    }
+
+    /// Acquires a shared read guard on `shard` using the calling thread's isolated reader slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Owning broadcast map storage.
+    /// - `&'a BroadcastShard<T>` - Target shard reference belonging to `self`.
+    ///
+    /// # Returns
+    ///
+    /// - `BroadcastReadGuard<'a, T>` - Panic-safe shared read guard.
+    #[inline(always)]
+    pub(super) fn read_shard<'a>(
+        &'a self,
+        shard: &'a BroadcastShard<T>,
+    ) -> BroadcastReadGuard<'a, T> {
+        let Self {
+            overflow_readers, ..
+        } = self;
+        let (tid, slot): (u64, &ReaderSlot) = self.current_thread_reader();
+        shard.read_with_slot(slot, overflow_readers, tid)
+    }
+
+    /// Acquires an exclusive write guard on `shard`, draining all per-thread reader slots.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Owning broadcast map storage.
+    /// - `&'a BroadcastShard<T>` - Target shard reference belonging to `self`.
+    ///
+    /// # Returns
+    ///
+    /// - `BroadcastWriteGuard<'a, T>` - Panic-safe exclusive write guard.
+    #[inline(always)]
+    pub(super) fn write_shard<'a>(
+        &'a self,
+        shard: &'a BroadcastShard<T>,
+    ) -> BroadcastWriteGuard<'a, T> {
+        let Self {
+            reader_slots,
+            overflow_readers,
+            ..
+        } = self;
+        shard.write_draining(reader_slots.as_slice(), overflow_readers)
     }
 
     /// Computes `(hash, shard_ref)` for `key` in one pass.
@@ -804,7 +1047,7 @@ where
     /// - `(u64, &BroadcastShard<T>)` - Precomputed 64-bit hash and target shard reference.
     #[inline(always)]
     pub(super) fn hash_and_shard(&self, key: &str) -> (u64, &BroadcastShard<T>) {
-        let Self { shards } = self;
+        let Self { shards, .. } = self;
         let hash: u64 = hash_bytes(HASH_SECRET_0, key.as_bytes());
         let shard_idx: usize = ((hash >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK;
         let shard: &BroadcastShard<T> = unsafe { shards.get_unchecked(shard_idx) };
@@ -823,15 +1066,27 @@ where
     ///
     /// - `Self` - Independently mutable clone of the sharded map.
     fn clone(&self) -> Self {
-        let Self { shards } = self;
+        let Self { shards, .. } = self;
+        let mut total: usize = 0;
         let cloned: Box<[BroadcastShard<T>; MAP_SHARD_COUNT]> =
             Box::new(array::from_fn(|idx: usize| {
-                let guard: BroadcastReadGuard<'_, T> = shards[idx].read();
+                let shard: &BroadcastShard<T> = &shards[idx];
+                if shard.count.load(Ordering::Relaxed) == 0 {
+                    return BroadcastShard::new();
+                }
+                let guard: BroadcastReadGuard<'_, T> = self.read_shard(shard);
                 let storage_copy: ShardStorage<T> = (*guard).clone();
+                let shard_len: usize = storage_copy.len();
                 drop(guard);
-                BroadcastShard::from_storage(storage_copy)
+                total += shard_len;
+                BroadcastShard::from_storage(storage_copy, shard_len)
             }));
-        Self { shards: cloned }
+        Self {
+            total_len: AtomicUsize::new(total),
+            reader_slots: Box::new(array::from_fn(|_: usize| ReaderSlot::new())),
+            overflow_readers: OverflowReaders::new(),
+            shards: cloned,
+        }
     }
 }
 
@@ -840,7 +1095,7 @@ impl<T> fmt::Debug for BroadcastShardedMap<T>
 where
     T: BroadcastTrait,
 {
-    /// Formats all live `(key, channel)` entries across all 16 shards.
+    /// Formats all live `(key, channel)` entries across all 64 shards.
     ///
     /// # Arguments
     ///
@@ -850,10 +1105,10 @@ where
     ///
     /// - `fmt::Result` - Formatting outcome.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { shards } = self;
+        let Self { shards, .. } = self;
         let mut map_dbg: fmt::DebugMap<'_, '_> = f.debug_map();
         for shard in shards.iter() {
-            let guard: BroadcastReadGuard<'_, T> = shard.read();
+            let guard: BroadcastReadGuard<'_, T> = self.read_shard(shard);
             match &*guard {
                 ShardStorage::Empty => {}
                 ShardStorage::One(slot) => {
@@ -872,7 +1127,7 @@ where
 
 /// Provides a default implementation for `BroadcastMap` instances.
 ///
-/// The default broadcast map is initialized with 16 cache-line-aligned shards.
+/// The default broadcast map is initialized with 64 cache-line-aligned shards.
 impl<T> Default for BroadcastMap<T>
 where
     T: BroadcastTrait,
@@ -934,9 +1189,15 @@ where
     {
         let key_ref: &str = key.as_ref();
         let broadcast: Broadcast<T> = Broadcast::new(capacity);
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
-        let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
-        guard.insert_with_hash(hash, key_ref, broadcast)
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
+        let prev: Option<Broadcast<T>> = guard.insert_with_hash(hash, key_ref, broadcast);
+        if prev.is_none() {
+            shard.count.store(guard.len(), Ordering::Relaxed);
+            map.total_len.fetch_add(1, Ordering::Relaxed);
+        }
+        prev
     }
 
     /// Retrieves the number of active receivers for the broadcast channel associated with the given key.
@@ -954,8 +1215,9 @@ where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
-        let guard: BroadcastReadGuard<'_, T> = shard.read();
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
         guard
             .get_by_hash(hash, key_ref)
             .map(|receiver: &Broadcast<T>| receiver.receiver_count())
@@ -976,8 +1238,9 @@ where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
-        let guard: BroadcastReadGuard<'_, T> = shard.read();
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
         guard
             .get_by_hash(hash, key_ref)
             .map(|receiver: &Broadcast<T>| receiver.subscribe())
@@ -1000,20 +1263,22 @@ where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
         {
-            let guard: BroadcastReadGuard<'_, T> = shard.read();
+            let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
             if let Some(sender) = guard.get_by_hash(hash, key_ref) {
                 return sender.subscribe();
             }
         }
-        Self::subscribe_or_insert_cold(shard, hash, key_ref, capacity)
+        Self::subscribe_or_insert_cold(map, shard, hash, key_ref, capacity)
     }
 
     /// Cold insertion path for `subscribe_or_insert` holding an exclusive shard write guard.
     ///
     /// # Arguments
     ///
+    /// - `&BroadcastMapStorage<T>` - Owning sharded map storage.
     /// - `&BroadcastShard<T>` - Target shard partition.
     /// - `u64` - Precomputed 64-bit hash of `key_ref`.
     /// - `&str` - Key string slice.
@@ -1025,18 +1290,21 @@ where
     #[cold]
     #[inline(never)]
     fn subscribe_or_insert_cold(
+        map: &BroadcastMapStorage<T>,
         shard: &BroadcastShard<T>,
         hash: u64,
         key_ref: &str,
         capacity: usize,
     ) -> Receiver<T> {
-        let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
+        let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
         if let Some(sender) = guard.get_by_hash(hash, key_ref) {
             return sender.subscribe();
         }
         let broadcast: Broadcast<T> = Broadcast::new(capacity);
         let rx: Receiver<T> = broadcast.subscribe();
         let _: Option<Broadcast<T>> = guard.insert_with_hash(hash, key_ref, broadcast);
+        shard.count.store(guard.len(), Ordering::Relaxed);
+        map.total_len.fetch_add(1, Ordering::Relaxed);
         rx
     }
 
@@ -1056,8 +1324,9 @@ where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
-        let guard: BroadcastReadGuard<'_, T> = shard.read();
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
         match guard.get_by_hash(hash, key_ref) {
             Some(sender) => sender.send(data).map(Some),
             None => Ok(None),
@@ -1101,40 +1370,35 @@ where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
-        let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
-        guard.remove_by_hash(hash, key_ref)
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
+        let removed: Option<Broadcast<T>> = guard.remove_by_hash(hash, key_ref);
+        if removed.is_some() {
+            shard.count.store(guard.len(), Ordering::Relaxed);
+            map.total_len.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
     }
 
-    /// Returns the total number of channels stored across all shards.
+    /// Returns the total number of channels stored across all shards in O(1) time.
     ///
     /// # Returns
     ///
     /// - `usize` - Total live channel count.
-    #[inline]
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        let mut total: usize = 0;
-        for shard in self.get().shards.iter() {
-            let guard: BroadcastReadGuard<'_, T> = shard.read();
-            total += guard.len();
-        }
-        total
+        self.get().total_len.load(Ordering::Relaxed)
     }
 
-    /// Returns `true` when no channels are currently stored in the map.
+    /// Returns `true` when no channels are currently stored in the map in O(1) time.
     ///
     /// # Returns
     ///
     /// - `bool` - Whether the map has zero channels.
-    #[inline]
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        for shard in self.get().shards.iter() {
-            let guard: BroadcastReadGuard<'_, T> = shard.read();
-            if guard.len() != 0 {
-                return false;
-            }
-        }
-        true
+        self.len() == 0
     }
 
     /// Checks whether a channel exists for `key`.
@@ -1152,8 +1416,9 @@ where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
-        let guard: BroadcastReadGuard<'_, T> = shard.read();
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
         guard.get_by_hash(hash, key_ref).is_some()
     }
 
@@ -1172,8 +1437,9 @@ where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
-        let guard: BroadcastReadGuard<'_, T> = shard.read();
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
         guard.get_by_hash(hash, key_ref).cloned()
     }
 
@@ -1193,20 +1459,22 @@ where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
         {
-            let guard: BroadcastReadGuard<'_, T> = shard.read();
+            let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
             if let Some(sender) = guard.get_by_hash(hash, key_ref) {
                 return sender.clone();
             }
         }
-        Self::get_or_insert_cold(shard, hash, key_ref, capacity)
+        Self::get_or_insert_cold(map, shard, hash, key_ref, capacity)
     }
 
     /// Cold insertion path for `get_or_insert` holding an exclusive shard write guard.
     ///
     /// # Arguments
     ///
+    /// - `&BroadcastMapStorage<T>` - Owning sharded map storage.
     /// - `&BroadcastShard<T>` - Target shard partition.
     /// - `u64` - Precomputed 64-bit hash of `key_ref`.
     /// - `&str` - Key string slice.
@@ -1218,17 +1486,20 @@ where
     #[cold]
     #[inline(never)]
     fn get_or_insert_cold(
+        map: &BroadcastMapStorage<T>,
         shard: &BroadcastShard<T>,
         hash: u64,
         key_ref: &str,
         capacity: usize,
     ) -> Broadcast<T> {
-        let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
+        let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
         if let Some(sender) = guard.get_by_hash(hash, key_ref) {
             return sender.clone();
         }
         let broadcast: Broadcast<T> = Broadcast::new(capacity);
         let _: Option<Broadcast<T>> = guard.insert_with_hash(hash, key_ref, broadcast.clone());
+        shard.count.store(guard.len(), Ordering::Relaxed);
+        map.total_len.fetch_add(1, Ordering::Relaxed);
         broadcast
     }
 
@@ -1238,9 +1509,10 @@ where
     ///
     /// - `Vec<String>` - All keys present at the time of inspection.
     pub fn keys(&self) -> Vec<String> {
-        let mut result: Vec<String> = Vec::new();
-        for shard in self.get().shards.iter() {
-            let guard: BroadcastReadGuard<'_, T> = shard.read();
+        let map: &BroadcastMapStorage<T> = self.get();
+        let mut result: Vec<String> = Vec::with_capacity(self.len());
+        for shard in map.shards.iter() {
+            let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
             guard.push_keys(&mut result);
         }
         result
@@ -1248,9 +1520,19 @@ where
 
     /// Removes all channels across all shards.
     pub fn clear(&self) {
-        for shard in self.get().shards.iter() {
-            let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
+        if self.is_empty() {
+            return;
+        }
+        let map: &BroadcastMapStorage<T> = self.get();
+        for shard in map.shards.iter() {
+            if shard.count.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
+            let prev_len: usize = guard.len();
             *guard = ShardStorage::Empty;
+            shard.count.store(0, Ordering::Relaxed);
+            map.total_len.fetch_sub(prev_len, Ordering::Relaxed);
         }
     }
 
@@ -1260,10 +1542,19 @@ where
     ///
     /// - `usize` - Total number of empty channels pruned.
     pub fn prune_empty(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let map: &BroadcastMapStorage<T> = self.get();
         let mut removed: usize = 0;
-        for shard in self.get().shards.iter() {
-            let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
-            removed += guard.prune_empty();
+        for shard in map.shards.iter() {
+            let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
+            let evicted: usize = guard.prune_empty();
+            if evicted > 0 {
+                shard.count.store(guard.len(), Ordering::Relaxed);
+                map.total_len.fetch_sub(evicted, Ordering::Relaxed);
+                removed += evicted;
+            }
         }
         removed
     }
@@ -1282,14 +1573,17 @@ where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
-        let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
         let is_empty: bool = match guard.get_by_hash(hash, key_ref) {
             Some(sender) => sender.receiver_count() == 0,
             None => false,
         };
         if is_empty {
             let _: Option<Broadcast<T>> = guard.remove_by_hash(hash, key_ref);
+            shard.count.store(guard.len(), Ordering::Relaxed);
+            map.total_len.fetch_sub(1, Ordering::Relaxed);
             return true;
         }
         false
