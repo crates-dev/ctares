@@ -547,6 +547,11 @@ fn test_first_byte_min_len_prefilter_and_multibyte_anchor_jumps() {
             .is_match("fxx/xxbar")
     );
     assert!(
+        !GlobPattern::compile("{foo/**/*bar,f}")
+            .unwrap()
+            .is_match("foobr")
+    );
+    assert!(
         !GlobPattern::compile("{foo*/bar*baz,f}")
             .unwrap()
             .is_match("fxx/barxxbaz")

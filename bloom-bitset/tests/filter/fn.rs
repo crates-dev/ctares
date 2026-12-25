@@ -451,3 +451,50 @@ fn blocked_bloom_contains_batch_into_and_hll_insert_batch_parity() {
         assert_eq!(u.count_ones() + inter.count_ones(), ones_a + ones_b);
     }
 }
+
+#[test]
+fn blocked_bloom_4way_batch_sizes_and_aliasing_parity() {
+    let keys: Vec<String> = (0..70usize)
+        .map(|i: usize| format!("unroll-k-{i:04}"))
+        .collect();
+    let refs: Vec<&[u8]> = keys.iter().map(|s: &String| s.as_bytes()).collect();
+    for &n in &[0usize, 1, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 65] {
+        let mut bf_batch: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 6);
+        let mut bf_scalar: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 6);
+        let added_batch: usize = bf_batch.insert_batch(&refs[..n]);
+        let mut added_scalar: usize = 0;
+        for &k in &refs[..n] {
+            added_scalar += usize::from(bf_scalar.insert(k));
+        }
+        assert_eq!(added_batch, added_scalar);
+        assert_eq!(bf_batch.to_bytes(), bf_scalar.to_bytes());
+        let mut out: Vec<bool> = Vec::new();
+        bf_batch.contains_batch_into(&refs[..n], &mut out);
+        assert_eq!(out.len(), n);
+        assert!(out.iter().all(|&b: &bool| b));
+        let mut all_out: Vec<bool> = Vec::new();
+        bf_batch.contains_batch_into(&refs, &mut all_out);
+        for (idx, &k) in refs.iter().enumerate() {
+            assert_eq!(all_out[idx], bf_scalar.contains(k));
+        }
+    }
+    let dup_refs: Vec<&[u8]> = vec![
+        refs[0], refs[0], refs[1], refs[1], refs[2], refs[2], refs[3], refs[3], refs[0], refs[1],
+        refs[2], refs[3], refs[4], refs[4], refs[5], refs[5],
+    ];
+    let mut bf_dup: BlockedBloomFilter = BlockedBloomFilter::with_blocks(4, 5);
+    let mut bf_dup_ref: BlockedBloomFilter = BlockedBloomFilter::with_blocks(4, 5);
+    let added_dup: usize = bf_dup.insert_batch(&dup_refs);
+    let mut expected_dup: usize = 0;
+    for &k in &dup_refs {
+        expected_dup += usize::from(bf_dup_ref.insert(k));
+    }
+    assert_eq!(added_dup, expected_dup);
+    assert_eq!(bf_dup.to_bytes(), bf_dup_ref.to_bytes());
+    let mut bf_wide: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 12);
+    let added_wide: usize = bf_wide.insert_batch(&refs[..13]);
+    assert_eq!(added_wide, 13);
+    let mut wide_out: Vec<bool> = Vec::new();
+    bf_wide.contains_batch_into(&refs[..13], &mut wide_out);
+    assert_eq!(wide_out, vec![true; 13]);
+}

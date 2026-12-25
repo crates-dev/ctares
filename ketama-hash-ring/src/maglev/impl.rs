@@ -171,15 +171,22 @@ impl<N> MaglevHash<N> {
                 slot_buf[idx] = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
                 idx += 1;
             }
+            let main_end: usize = n.saturating_sub(MAGLEV_BATCH_PREFETCH);
             let mut i: usize = 0;
-            while i < n {
-                if i + MAGLEV_BATCH_PREFETCH < n {
-                    let pf_slot: usize =
-                        unsafe { *slot_buf.get_unchecked(i + MAGLEV_BATCH_PREFETCH) };
-                    unsafe {
-                        Self::prefetch_slot(tbl_ptr.add(pf_slot));
-                    }
+            while i < main_end {
+                let pf_slot: usize = unsafe { *slot_buf.get_unchecked(i + MAGLEV_BATCH_PREFETCH) };
+                unsafe {
+                    Self::prefetch_slot(tbl_ptr.add(pf_slot));
                 }
+                let slot: usize = unsafe { *slot_buf.get_unchecked(i) };
+                let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
+                unsafe {
+                    dst.add(written + i)
+                        .write(Some(values.get_unchecked(node_idx)));
+                }
+                i += 1;
+            }
+            while i < n {
                 let slot: usize = unsafe { *slot_buf.get_unchecked(i) };
                 let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
                 unsafe {

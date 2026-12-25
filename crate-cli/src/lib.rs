@@ -32,7 +32,7 @@ pub(crate) use std::{
     cell::{RefCell, RefMut},
     cmp,
     collections::{HashMap, HashSet},
-    env::{args, temp_dir},
+    env::{args, temp_dir, var},
     error,
     ffi::{OsStr, OsString},
     fmt::{Arguments, Display, Error, Formatter},

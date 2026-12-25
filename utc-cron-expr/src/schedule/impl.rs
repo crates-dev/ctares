@@ -394,16 +394,6 @@ impl CronSchedule {
     #[inline]
     pub fn next_after(&self, after_unix_secs: i64) -> Option<i64> {
         let start_secs: i64 = after_unix_secs.checked_add(1)?;
-        let (start_days, sod): (i64, u32) = if start_secs >= 0 {
-            let u: u64 = start_secs as u64;
-            let d: u64 = u / 86_400;
-            (d as i64, (u - d * 86_400) as u32)
-        } else {
-            (
-                start_secs.div_euclid(86_400),
-                start_secs.rem_euclid(86_400) as u32,
-            )
-        };
         let Self {
             seconds,
             minutes,
@@ -414,6 +404,44 @@ impl CronSchedule {
             day_restricted,
             weekday_restricted,
         } = self;
+        if *seconds == 1 && *months == ALL_MONTHS_MASK && !*day_restricted && after_unix_secs >= 0 {
+            let total_mins: u64 = (after_unix_secs as u64) / 60 + 1;
+            let total_hours: u64 = total_mins / 60;
+            let start_days: u64 = total_mins / 1_440;
+            let w7: u64 = *weekdays;
+            let dow: u8 = ((start_days + 4) % 7) as u8;
+            if (w7 & (1u64 << dow)) != 0 {
+                let minute: u32 = (total_mins - total_hours * 60) as u32;
+                let hour: u32 = (total_hours - start_days * 24) as u32;
+                let m_rem: u64 = *minutes & (!0u64 << minute);
+                let h_cur: u64 = *hours & (!0u64 << hour);
+                let h_nxt: u64 = *hours & (!0u64 << (hour + 1));
+                let h_rem: u64 = if m_rem != 0 { h_cur } else { h_nxt };
+                if h_rem != 0 {
+                    let h: u32 = h_rem.trailing_zeros();
+                    let m_mask: u64 = if h == hour { m_rem } else { *minutes };
+                    let m: u32 = m_mask.trailing_zeros();
+                    return Some(
+                        (start_days as i64) * 86_400 + i64::from(h) * 3600 + i64::from(m) * 60,
+                    );
+                }
+            }
+            let first_hm_secs: i64 =
+                i64::from(hours.trailing_zeros()) * 3600 + i64::from(minutes.trailing_zeros()) * 60;
+            let w14: u64 = w7 | (w7 << 7);
+            let delta_days: i64 = i64::from((w14 >> (dow + 1)).trailing_zeros()) + 1;
+            return Some(((start_days as i64) + delta_days) * 86_400 + first_hm_secs);
+        }
+        let (start_days, sod): (i64, u32) = if start_secs >= 0 {
+            let u: u64 = start_secs as u64;
+            let d: u64 = u / 86_400;
+            (d as i64, (u - d * 86_400) as u32)
+        } else {
+            (
+                start_secs.div_euclid(86_400),
+                start_secs.rem_euclid(86_400) as u32,
+            )
+        };
         let first_sec: u8 = seconds.trailing_zeros() as u8;
         let first_min: u8 = minutes.trailing_zeros() as u8;
         let first_hr: u8 = hours.trailing_zeros() as u8;
@@ -425,9 +453,7 @@ impl CronSchedule {
                 let rem: u32 = sod - (hour as u32) * 3600;
                 let minute: u8 = (rem / 60) as u8;
                 let second: u8 = (rem - (minute as u32) * 60) as u8;
-                if let Some((h, m, s)) =
-                    next_hms_same_day(self, first_min, first_sec, hour, minute, second)
-                {
+                if let Some((h, m, s)) = next_hms_same_day(self, hour, minute, second) {
                     return Some(
                         start_days * 86_400
                             + i64::from(h) * 3600
@@ -457,9 +483,7 @@ impl CronSchedule {
                         let rem: u32 = sod - (hour as u32) * 3600;
                         let minute: u8 = (rem / 60) as u8;
                         let second: u8 = (rem - (minute as u32) * 60) as u8;
-                        if let Some((h, m, s)) =
-                            next_hms_same_day(self, first_min, first_sec, hour, minute, second)
-                        {
+                        if let Some((h, m, s)) = next_hms_same_day(self, hour, minute, second) {
                             return Some(
                                 start_days * 86_400
                                     + i64::from(h) * 3600
@@ -518,9 +542,7 @@ impl CronSchedule {
                     let rem: u32 = sod - (hour as u32) * 3600;
                     let minute: u8 = (rem / 60) as u8;
                     let second: u8 = (rem - (minute as u32) * 60) as u8;
-                    if let Some((h, m, s)) =
-                        next_hms_same_day(self, first_min, first_sec, hour, minute, second)
-                    {
+                    if let Some((h, m, s)) = next_hms_same_day(self, hour, minute, second) {
                         return Some(
                             start_days * 86_400
                                 + i64::from(h) * 3600
@@ -814,15 +836,6 @@ impl CronSchedule {
     #[inline]
     pub fn prev_before(&self, before_unix_secs: i64) -> Option<i64> {
         let start_secs: i64 = before_unix_secs.checked_sub(1)?;
-        let (start_days, sod): (i64, u32) = if start_secs >= 0 {
-            let u: u64 = start_secs as u64;
-            ((u / 86_400) as i64, (u % 86_400) as u32)
-        } else {
-            (
-                start_secs.div_euclid(86_400),
-                start_secs.rem_euclid(86_400) as u32,
-            )
-        };
         let Self {
             seconds,
             minutes,
@@ -833,9 +846,73 @@ impl CronSchedule {
             day_restricted,
             weekday_restricted,
         } = self;
+        if *seconds == 1 && *months == ALL_MONTHS_MASK && !*day_restricted && start_secs >= 0 {
+            let total_mins: u64 = (start_secs as u64) / 60;
+            let total_hours: u64 = total_mins / 60;
+            let start_days: u64 = total_mins / 1_440;
+            let w7: u64 = *weekdays;
+            let dow: u8 = ((start_days + 4) % 7) as u8;
+            if (w7 & (1u64 << dow)) != 0 {
+                let minute: u32 = (total_mins - total_hours * 60) as u32;
+                let hour: u32 = (total_hours - start_days * 24) as u32;
+                let m_rem: u64 = *minutes & (u64::MAX >> (63 - minute));
+                let h_cur: u64 = *hours & (u64::MAX >> (63 - hour));
+                let h_prv: u64 = ((*hours << 1) & (u64::MAX >> (63 - hour))) >> 1;
+                let h_rem: u64 = if m_rem != 0 { h_cur } else { h_prv };
+                if h_rem != 0 {
+                    let h: u32 = 63 - h_rem.leading_zeros();
+                    let m_mask: u64 = if h == hour { m_rem } else { *minutes };
+                    let m: u32 = 63 - m_mask.leading_zeros();
+                    return Some(
+                        (start_days as i64) * 86_400 + i64::from(h) * 3600 + i64::from(m) * 60,
+                    );
+                }
+            }
+            let last_hm_secs: i64 = i64::from(63 - hours.leading_zeros()) * 3600
+                + i64::from(63 - minutes.leading_zeros()) * 60;
+            let w14: u64 = w7 | (w7 << 7);
+            let prev_w: u64 = w14 & ((1u64 << (dow + 7)) - 1);
+            let hi_bit: u32 = 63 - prev_w.leading_zeros();
+            let delta_days: i64 = i64::from(dow + 7) - i64::from(hi_bit);
+            return Some(((start_days as i64) - delta_days) * 86_400 + last_hm_secs);
+        }
+        let (start_days, sod): (i64, u32) = if start_secs >= 0 {
+            let u: u64 = start_secs as u64;
+            ((u / 86_400) as i64, (u % 86_400) as u32)
+        } else {
+            (
+                start_secs.div_euclid(86_400),
+                start_secs.rem_euclid(86_400) as u32,
+            )
+        };
         let last_sec: u8 = 63 - seconds.leading_zeros() as u8;
         let last_min: u8 = 63 - minutes.leading_zeros() as u8;
         let last_hr: u8 = 63 - hours.leading_zeros() as u8;
+        if *months == ALL_MONTHS_MASK && !*day_restricted {
+            let w7: u64 = *weekdays;
+            let dow: u8 = UtcDateTime::weekday_from_days(start_days);
+            if (w7 & (1u64 << dow)) != 0 {
+                let hour: u8 = (sod / 3600) as u8;
+                let rem: u32 = sod - (hour as u32) * 3600;
+                let minute: u8 = (rem / 60) as u8;
+                let second: u8 = (rem - (minute as u32) * 60) as u8;
+                if let Some((h, m, s)) = prev_hms_same_day(self, hour, minute, second) {
+                    return Some(
+                        start_days * 86_400
+                            + i64::from(h) * 3600
+                            + i64::from(m) * 60
+                            + i64::from(s),
+                    );
+                }
+            }
+            let last_hms_secs: i64 =
+                i64::from(last_hr) * 3600 + i64::from(last_min) * 60 + i64::from(last_sec);
+            let w14: u64 = w7 | (w7 << 7);
+            let prev_w: u64 = w14 & ((1u64 << (dow + 7)) - 1);
+            let hi_bit: u32 = 63 - prev_w.leading_zeros();
+            let delta_days: i64 = i64::from(dow + 7) - i64::from(hi_bit);
+            return Some((start_days - delta_days) * 86_400 + last_hms_secs);
+        }
         let last_hms_secs: i64 =
             i64::from(last_hr) * 3600 + i64::from(last_min) * 60 + i64::from(last_sec);
         let last_month: u8 = 63 - months.leading_zeros() as u8;
@@ -856,9 +933,7 @@ impl CronSchedule {
                     let rem: u32 = sod - (hour as u32) * 3600;
                     let minute: u8 = (rem / 60) as u8;
                     let second: u8 = (rem - (minute as u32) * 60) as u8;
-                    if let Some((h, m, s)) =
-                        prev_hms_same_day(self, last_min, last_sec, hour, minute, second)
-                    {
+                    if let Some((h, m, s)) = prev_hms_same_day(self, hour, minute, second) {
                         return Some(
                             start_days * 86_400
                                 + i64::from(h) * 3600

@@ -959,6 +959,118 @@ unsafe fn b64url_verify_sig_regs_aarch64(
     }
 }
 
+/// Fused x86_64 Intel SHA-NI inner+outer HMAC-SHA256 keeping state resident in XMM registers.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `&[u8]` - Signing input (`header_b64.payload_b64`).
+///
+/// # Returns
+///
+/// - `[u8; SHA256_DIGEST_LEN]` - 32-byte big-endian HMAC-SHA256 digest.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn hmac_sha256_x86_sha(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    message: &[u8],
+) -> [u8; SHA256_DIGEST_LEN] {
+    let total_bytes: u64 = (SHA256_BLOCK_LEN as u64).wrapping_add(message.len() as u64);
+    let (chunks, rem): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) = message.as_chunks::<SHA256_BLOCK_LEN>();
+    let mut final_state: [u32; 8] = [0u32; 8];
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let (mut st0, mut st1): (__m128i, __m128i) = sha256_load_state_x86_sha(inner_state);
+        for block in chunks {
+            (st0, st1) = sha256_block_regs_x86_sha(st0, st1, block.as_ptr(), k_ptr, shuf_mask);
+        }
+        let mut buf: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+        copy_short_bytes(rem.as_ptr(), buf.as_mut_ptr(), rem.len());
+        buf[rem.len()] = 0x80;
+        if rem.len() >= 56 {
+            (st0, st1) = sha256_block_regs_x86_sha(st0, st1, buf.as_ptr(), k_ptr, shuf_mask);
+            buf = [0u8; SHA256_BLOCK_LEN];
+        }
+        let bit_len: u64 = total_bytes.wrapping_mul(8);
+        write_unaligned(buf.as_mut_ptr().add(56).cast::<u64>(), bit_len.to_be());
+        (st0, st1) = sha256_block_regs_x86_sha(st0, st1, buf.as_ptr(), k_ptr, shuf_mask);
+        let out_tmp: __m128i = _mm_shuffle_epi32(st0, 0x1B);
+        let out_st1: __m128i = _mm_shuffle_epi32(st1, 0xB1);
+        let mut m0: __m128i = _mm_blend_epi16(out_tmp, out_st1, 0xF0);
+        let mut m1: __m128i = _mm_alignr_epi8(out_st1, out_tmp, 8);
+        let mut m2: __m128i = _mm_set_epi32(0, 0, 0, 0x8000_0000u32 as i32);
+        let mut m3: __m128i = _mm_set_epi32(768, 0, 0, 0);
+        let (ost0_save, ost1_save): (__m128i, __m128i) = sha256_load_state_x86_sha(outer_state);
+        let mut ost0: __m128i = ost0_save;
+        let mut ost1: __m128i = ost1_save;
+        let mut round_group: usize = 0;
+        while round_group < 12 {
+            let mut msg0: __m128i = _mm_add_epi32(m0, _mm_loadu_si128(k_ptr.add(round_group)));
+            ost1 = _mm_sha256rnds2_epu32(ost1, ost0, msg0);
+            msg0 = _mm_shuffle_epi32(msg0, 0x0E);
+            ost0 = _mm_sha256rnds2_epu32(ost0, ost1, msg0);
+            m0 = _mm_sha256msg1_epu32(m0, m1);
+            m0 = _mm_sha256msg2_epu32(_mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4)), m3);
+            let mut msg1: __m128i = _mm_add_epi32(m1, _mm_loadu_si128(k_ptr.add(round_group + 1)));
+            ost1 = _mm_sha256rnds2_epu32(ost1, ost0, msg1);
+            msg1 = _mm_shuffle_epi32(msg1, 0x0E);
+            ost0 = _mm_sha256rnds2_epu32(ost0, ost1, msg1);
+            m1 = _mm_sha256msg1_epu32(m1, m2);
+            m1 = _mm_sha256msg2_epu32(_mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4)), m0);
+            let mut msg2: __m128i = _mm_add_epi32(m2, _mm_loadu_si128(k_ptr.add(round_group + 2)));
+            ost1 = _mm_sha256rnds2_epu32(ost1, ost0, msg2);
+            msg2 = _mm_shuffle_epi32(msg2, 0x0E);
+            ost0 = _mm_sha256rnds2_epu32(ost0, ost1, msg2);
+            m2 = _mm_sha256msg1_epu32(m2, m3);
+            m2 = _mm_sha256msg2_epu32(_mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4)), m1);
+            let mut msg3: __m128i = _mm_add_epi32(m3, _mm_loadu_si128(k_ptr.add(round_group + 3)));
+            ost1 = _mm_sha256rnds2_epu32(ost1, ost0, msg3);
+            msg3 = _mm_shuffle_epi32(msg3, 0x0E);
+            ost0 = _mm_sha256rnds2_epu32(ost0, ost1, msg3);
+            m3 = _mm_sha256msg1_epu32(m3, m0);
+            m3 = _mm_sha256msg2_epu32(_mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4)), m2);
+            round_group += 4;
+        }
+        let mut msg12: __m128i = _mm_add_epi32(m0, _mm_loadu_si128(k_ptr.add(12)));
+        ost1 = _mm_sha256rnds2_epu32(ost1, ost0, msg12);
+        msg12 = _mm_shuffle_epi32(msg12, 0x0E);
+        ost0 = _mm_sha256rnds2_epu32(ost0, ost1, msg12);
+        let mut msg13: __m128i = _mm_add_epi32(m1, _mm_loadu_si128(k_ptr.add(13)));
+        ost1 = _mm_sha256rnds2_epu32(ost1, ost0, msg13);
+        msg13 = _mm_shuffle_epi32(msg13, 0x0E);
+        ost0 = _mm_sha256rnds2_epu32(ost0, ost1, msg13);
+        let mut msg14: __m128i = _mm_add_epi32(m2, _mm_loadu_si128(k_ptr.add(14)));
+        ost1 = _mm_sha256rnds2_epu32(ost1, ost0, msg14);
+        msg14 = _mm_shuffle_epi32(msg14, 0x0E);
+        ost0 = _mm_sha256rnds2_epu32(ost0, ost1, msg14);
+        let mut msg15: __m128i = _mm_add_epi32(m3, _mm_loadu_si128(k_ptr.add(15)));
+        ost1 = _mm_sha256rnds2_epu32(ost1, ost0, msg15);
+        msg15 = _mm_shuffle_epi32(msg15, 0x0E);
+        ost0 = _mm_sha256rnds2_epu32(ost0, ost1, msg15);
+        sha256_store_state_x86_sha(
+            _mm_add_epi32(ost0, ost0_save),
+            _mm_add_epi32(ost1, ost1_save),
+            &mut final_state,
+        );
+    }
+    let mut out: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
+    let mut i: usize = 0;
+    while i < 8 {
+        let bytes: [u8; 4] = final_state[i].to_be_bytes();
+        let off: usize = i * 4;
+        out[off] = bytes[0];
+        out[off + 1] = bytes[1];
+        out[off + 2] = bytes[2];
+        out[off + 3] = bytes[3];
+        i += 1;
+    }
+    out
+}
+
 /// Computes an HS256 tag directly onto the stack from precomputed inner/outer midstates (portable).
 ///
 /// # Arguments
@@ -978,25 +1090,36 @@ fn hmac_sha256_from_midstate_portable(
     outer_state: &[u32; 8],
     message: &[u8],
 ) -> [u8; SHA256_DIGEST_LEN] {
-    let inner_digest: [u8; SHA256_DIGEST_LEN] =
-        sha256_oneshot_from_state(*inner_state, SHA256_BLOCK_LEN as u64, message);
-    let mut outer_block: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
-    outer_block[..SHA256_DIGEST_LEN].copy_from_slice(&inner_digest);
-    outer_block[SHA256_DIGEST_LEN..SHA256_BLOCK_LEN].copy_from_slice(&SHA256_OUTER_PAD_TAIL);
-    let mut state: [u32; 8] = *outer_state;
-    sha256_compress(&mut state, &outer_block);
-    let mut out: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
-    let mut i: usize = 0;
-    while i < 8 {
-        let bytes: [u8; 4] = state[i].to_be_bytes();
-        let off: usize = i * 4;
-        out[off] = bytes[0];
-        out[off + 1] = bytes[1];
-        out[off + 2] = bytes[2];
-        out[off + 3] = bytes[3];
-        i += 1;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sha"))]
+    {
+        return unsafe { hmac_sha256_x86_sha(inner_state, outer_state, message) };
     }
-    out
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
+    {
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+        if has_x86_sha() {
+            return unsafe { hmac_sha256_x86_sha(inner_state, outer_state, message) };
+        }
+        let inner_digest: [u8; SHA256_DIGEST_LEN] =
+            sha256_oneshot_from_state(*inner_state, SHA256_BLOCK_LEN as u64, message);
+        let mut outer_block: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+        outer_block[..SHA256_DIGEST_LEN].copy_from_slice(&inner_digest);
+        outer_block[SHA256_DIGEST_LEN..SHA256_BLOCK_LEN].copy_from_slice(&SHA256_OUTER_PAD_TAIL);
+        let mut state: [u32; 8] = *outer_state;
+        sha256_compress(&mut state, &outer_block);
+        let mut out: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
+        let mut i: usize = 0;
+        while i < 8 {
+            let bytes: [u8; 4] = state[i].to_be_bytes();
+            let off: usize = i * 4;
+            out[off] = bytes[0];
+            out[off + 1] = bytes[1];
+            out[off + 2] = bytes[2];
+            out[off + 3] = bytes[3];
+            i += 1;
+        }
+        out
+    }
 }
 
 /// Computes the canonical 43-byte Base64URL HS256 signature directly into `out_ptr`.
@@ -1788,32 +1911,30 @@ fn scan_plain_json_str(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
         unsafe {
             let vquote: uint8x16_t = vdupq_n_u8(JSON_QUOTE);
             let vbackslash: uint8x16_t = vdupq_n_u8(JSON_BACKSLASH);
-            let vctrl: uint8x16_t = vdupq_n_u8(JSON_CONTROL_LIMIT);
-            let mut v_ascii: uint8x16_t = vdupq_n_u8(0);
+            let vctrl_s8: int8x16_t = vdupq_n_s8(JSON_CONTROL_LIMIT as i8);
             while idx + 16 <= len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let special: uint8x16_t = vorrq_u8(
                     vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbackslash)),
-                    vcltq_u8(chunk, vctrl),
+                    vcltq_s8(vreinterpretq_s8_u8(chunk), vctrl_s8),
                 );
                 let mask: u64 = neon_byte_mask(special);
                 if mask != 0 {
                     let pos: usize = idx + ((mask.trailing_zeros() as usize) >> 2);
-                    if *ptr.add(pos) != JSON_QUOTE {
+                    let hit: u8 = *ptr.add(pos);
+                    if hit == JSON_QUOTE {
+                        // SAFETY: Every byte in `start..pos` passed signed `>= 0x20`, hence pure ASCII (`0x20..=0x7F`).
+                        return Some((from_utf8_unchecked(&bytes[start..pos]), pos));
+                    }
+                    if hit < JSON_CONTROL_LIMIT || hit == JSON_BACKSLASH {
                         return None;
                     }
-                    let slice: &[u8] = &bytes[start..pos];
-                    if vmaxvq_u8(vorrq_u8(v_ascii, chunk)) < 0x80 {
-                        // SAFETY: Every byte in `start..idx + 16` (including `slice`) is `< 0x80`.
-                        return Some((from_utf8_unchecked(slice), pos));
-                    }
-                    let s: &str = from_utf8(slice).ok()?;
-                    return Some((s, pos));
+                    ascii_or = hit;
+                    idx = pos + 1;
+                    break;
                 }
-                v_ascii = vorrq_u8(v_ascii, chunk);
                 idx += 16;
             }
-            ascii_or = vmaxvq_u8(v_ascii);
         }
     }
     while idx < len {
@@ -2158,11 +2279,59 @@ pub(crate) fn extract_extra_claim_fast<'a>(
     Some((sub?, iss?, exp, saw_aud, target_val))
 }
 
-/// Parses a flat unescaped extra-claims JSON payload in a single pass without `serde(flatten)` buffering.
+/// Converts a stack-staged [`FastExtraVal`] into an owned `serde_json::Value`.
 ///
-/// Handles arbitrary flat string, unsigned integer, boolean, and null extra claims alongside standard
-/// `sub`, `iss`, `exp`, and `iat` fields; returns `None` on escaped strings, nested structures, or
-/// non-flat values so the caller transparently falls back to `serde_json`.
+/// # Arguments
+///
+/// - `FastExtraVal<'_>` - Staged flat claim value.
+///
+/// # Returns
+///
+/// - `Value` - Owned JSON value.
+#[inline(always)]
+fn materialize_fast_extra_val(val: FastExtraVal<'_>) -> Value {
+    match val {
+        FastExtraVal::Str(s) => Value::String(clone_short_str(s)),
+        FastExtraVal::U64(n) => Value::from(n),
+        FastExtraVal::Bool(b) => Value::Bool(b),
+        FastExtraVal::Null => Value::Null,
+    }
+}
+
+/// Scans a flat JSON primitive value at `bytes[idx..]` without heap allocation.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Full JSON payload bytes.
+/// - `usize` - Index of the first value byte.
+///
+/// # Returns
+///
+/// - `Option<(FastExtraVal<'a>, usize)>` - Parsed staged value and next byte index, or `None`.
+#[inline(always)]
+fn scan_fast_extra_val<'a>(bytes: &'a [u8], idx: usize) -> Option<(FastExtraVal<'a>, usize)> {
+    let vb: u8 = bytes[idx];
+    if vb == JSON_QUOTE {
+        let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+        Some((FastExtraVal::Str(s), s_end + 1))
+    } else if vb.is_ascii_digit() {
+        let (acc, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+        Some((FastExtraVal::U64(acc), end_idx))
+    } else if bytes[idx..].starts_with(JSON_TRUE_BYTES) {
+        Some((FastExtraVal::Bool(true), idx + 4))
+    } else if bytes[idx..].starts_with(JSON_FALSE_BYTES) {
+        Some((FastExtraVal::Bool(false), idx + 5))
+    } else if bytes[idx..].starts_with(JSON_NULL_BYTES) {
+        Some((FastExtraVal::Null, idx + 4))
+    } else {
+        None
+    }
+}
+
+/// Parses a flat unescaped extra-claims JSON payload in a single pass with exact-capacity deferred `HashMap` construction.
+///
+/// Fast-skips the canonical `{"sub":"...","iss":"...","exp":N,"iat":N` prefix when present and stages
+/// up to `EXTRA_STACK_SLOTS` flat claims on the stack before allocating an exact-capacity `HashMap`.
 ///
 /// # Arguments
 ///
@@ -2184,10 +2353,39 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
     let mut has_exp: bool = false;
     let mut has_iat: bool = false;
     let mut saw_aud: bool = false;
-    let mut extra: HashMap<String, Value> = HashMap::with_capacity(4);
+    let mut staged: [MaybeUninit<(&'a str, FastExtraVal<'a>)>; EXTRA_STACK_SLOTS] =
+        [const { MaybeUninit::uninit() }; EXTRA_STACK_SLOTS];
+    let mut staged_len: usize = 0;
+    let mut overflow: Option<HashMap<String, Value>> = None;
     let mut idx: usize = 1;
     if idx == len - 1 {
         return None;
+    }
+    if bytes.starts_with(JSON_SUB_PREFIX)
+        && let Some((s_val, sub_end)) = scan_plain_json_str(bytes, JSON_SUB_PREFIX.len())
+        && bytes[sub_end..].starts_with(JSON_ISS_PREFIX)
+        && let Some((i_val, iss_end)) = scan_plain_json_str(bytes, sub_end + JSON_ISS_PREFIX.len())
+        && bytes[iss_end..].starts_with(JSON_EXP_PREFIX)
+        && let Some((exp_u64, exp_end)) =
+            scan_json_u64_delim(bytes, iss_end + JSON_EXP_PREFIX.len())
+        && bytes[exp_end..].starts_with(JSON_IAT_PREFIX)
+        && let Some((iat_u64, iat_end)) =
+            scan_json_u64_delim(bytes, exp_end + JSON_IAT_PREFIX.len())
+    {
+        sub = Some(s_val);
+        iss = Some(i_val);
+        exp = usize::try_from(exp_u64).ok()?;
+        iat = usize::try_from(iat_u64).ok()?;
+        has_exp = true;
+        has_iat = true;
+        let sep: u8 = bytes[iat_end];
+        if sep == JSON_CLOSE_BRACE && iat_end + 1 == len {
+            return Some((s_val, i_val, exp, iat, false, HashMap::new()));
+        }
+        if sep != JSON_COMMA {
+            return None;
+        }
+        idx = iat_end + 1;
     }
     loop {
         if bytes[idx] != JSON_QUOTE {
@@ -2233,28 +2431,34 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
             if key_str == CLAIM_AUD {
                 saw_aud = true;
             }
-            let vb: u8 = bytes[idx];
-            let parsed_val: Value = if vb == JSON_QUOTE {
-                let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
-                idx = s_end + 1;
-                Value::String(clone_short_str(s))
-            } else if vb.is_ascii_digit() {
-                let (acc, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
-                idx = end_idx;
-                Value::from(acc)
-            } else if bytes[idx..].starts_with(JSON_TRUE_BYTES) {
-                idx += 4;
-                Value::Bool(true)
-            } else if bytes[idx..].starts_with(JSON_FALSE_BYTES) {
-                idx += 5;
-                Value::Bool(false)
-            } else if bytes[idx..].starts_with(JSON_NULL_BYTES) {
-                idx += 4;
-                Value::Null
+            let (parsed_val, next_idx): (FastExtraVal<'a>, usize) =
+                scan_fast_extra_val(bytes, idx)?;
+            idx = next_idx;
+            if let Some(ref mut map) = overflow {
+                let _: Option<Value> = map.insert(
+                    clone_short_str(key_str),
+                    materialize_fast_extra_val(parsed_val),
+                );
+            } else if staged_len < EXTRA_STACK_SLOTS {
+                let _: &mut (&'a str, FastExtraVal<'a>) =
+                    staged[staged_len].write((key_str, parsed_val));
+                staged_len += 1;
             } else {
-                return None;
-            };
-            let _: Option<Value> = extra.insert(clone_short_str(key_str), parsed_val);
+                let mut map: HashMap<String, Value> = HashMap::with_capacity(EXTRA_STACK_SLOTS + 4);
+                let mut j: usize = 0;
+                while j < staged_len {
+                    // SAFETY: Indices `0..staged_len` were initialized above.
+                    let (k, v): (&'a str, FastExtraVal<'a>) = unsafe { staged[j].assume_init() };
+                    let _: Option<Value> =
+                        map.insert(clone_short_str(k), materialize_fast_extra_val(v));
+                    j += 1;
+                }
+                let _: Option<Value> = map.insert(
+                    clone_short_str(key_str),
+                    materialize_fast_extra_val(parsed_val),
+                );
+                overflow = Some(map);
+            }
         }
         let sep: u8 = bytes[idx];
         if sep == JSON_COMMA {
@@ -2269,7 +2473,28 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
     if !has_exp || !has_iat {
         return None;
     }
-    Some((sub?, iss?, exp, iat, saw_aud, extra))
+    let sub_str: &'a str = sub?;
+    let iss_str: &'a str = iss?;
+    let extra: HashMap<String, Value> = match overflow {
+        Some(map) => map,
+        None => {
+            if staged_len == 0 {
+                HashMap::new()
+            } else {
+                let mut map: HashMap<String, Value> = HashMap::with_capacity(staged_len);
+                let mut j: usize = 0;
+                while j < staged_len {
+                    // SAFETY: Indices `0..staged_len` were initialized above.
+                    let (k, v): (&'a str, FastExtraVal<'a>) = unsafe { staged[j].assume_init() };
+                    let _: Option<Value> =
+                        map.insert(clone_short_str(k), materialize_fast_extra_val(v));
+                    j += 1;
+                }
+                map
+            }
+        }
+    };
+    Some((sub_str, iss_str, exp, iat, saw_aud, extra))
 }
 
 #[cfg(test)]

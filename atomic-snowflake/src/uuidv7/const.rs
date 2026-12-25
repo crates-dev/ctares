@@ -17,6 +17,16 @@ pub(crate) const HEX_LOWER_PAIRS: [[u8; 2]; 256] = {
     table
 };
 
+/// NEON `vqtbl3q_u8` shuffle mask emitting bytes `0..16` of a hyphenated UUID from `(hex0, hex1, hyphens)`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const UUID_ENC_SHUF0: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 32, 8, 9, 10, 11, 32, 12, 13];
+
+/// NEON `vqtbl3q_u8` shuffle mask emitting bytes `16..32` of a hyphenated UUID from `(hex0, hex1, hyphens)`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const UUID_ENC_SHUF1: [u8; 16] = [
+    14, 15, 32, 16, 17, 18, 19, 32, 20, 21, 22, 23, 24, 25, 26, 27,
+];
+
 /// NEON `vqtbl3q_u8` shuffle mask extracting the 16 high-nibble hex bytes from a 36-byte hyphenated UUID.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const UUID_HI_SHUF: [u8; 16] =

@@ -484,5 +484,46 @@ fn test_consistent_hash_ring_and_maglev_batch_routing_parity_and_bench() {
     let batch_ns: f64 =
         start_batch.elapsed().as_nanos() as f64 / (rounds * test_hashes.len()) as f64;
     black_box(batch_acc);
-    println!("[bench ketama-hash-ring] ring_262k_batch={batch_ns:.2}ns/op");
+    let mut mag_out: Vec<Option<&usize>> = Vec::with_capacity(key_slices.len());
+    let mut small_wrap: ConsistentHashRing<usize> = ConsistentHashRing::new(128);
+    for i in 0..32usize {
+        small_wrap.add_node(format!("sw-{i}"), i);
+    }
+    let mut sw_queries: Vec<u64> = (0..32u64).map(|b: u64| b << 52).collect();
+    sw_queries.push(u64::MAX);
+    let sw_res: Vec<Option<&usize>> = small_wrap.get_by_hash_batch(&sw_queries);
+    for (idx, &h) in sw_queries.iter().enumerate() {
+        assert_eq!(sw_res[idx], small_wrap.get_by_hash(h));
+    }
+    let mut big_unpacked: ConsistentHashRing<usize> = ConsistentHashRing::new(20);
+    for i in 0..4_100usize {
+        big_unpacked.add_node(format!("bu-{i}"), i);
+    }
+    let bu_res: Vec<Option<&usize>> = big_unpacked.get_by_hash_batch(&[u64::MAX, 0]);
+    assert_eq!(bu_res[0], big_unpacked.get_by_hash(u64::MAX));
+    assert_eq!(bu_res[1], big_unpacked.get_by_hash(0));
+    for &n in &[0usize, 1, 2, 3, 4, 5, 7, 8, 63, 64, 65] {
+        let mut ring_out: Vec<Option<&usize>> = Vec::new();
+        large_ring.get_by_hash_batch_into(&test_hashes[..n], &mut ring_out);
+        for (idx, &h) in test_hashes[..n].iter().enumerate() {
+            assert_eq!(ring_out[idx], large_ring.get_by_hash(h));
+        }
+        mag_u16.get_batch_into(&key_slices[..n], &mut mag_out);
+        for (idx, &k) in key_slices[..n].iter().enumerate() {
+            assert_eq!(mag_out[idx], mag_u16.get(k));
+        }
+    }
+    let start_mag: Instant = Instant::now();
+    let mut mag_acc: usize = 0;
+    for _ in 0..rounds {
+        mag_u16.get_batch_into(black_box(&key_slices), &mut mag_out);
+        if let Some(&Some(&v)) = mag_out.first() {
+            mag_acc = mag_acc.wrapping_add(v);
+        }
+    }
+    let mag_ns: f64 = start_mag.elapsed().as_nanos() as f64 / (rounds * key_slices.len()) as f64;
+    black_box(mag_acc);
+    println!(
+        "[bench ketama-hash-ring] ring_262k_batch={batch_ns:.2}ns/op maglev_batch={mag_ns:.2}ns/op"
+    );
 }

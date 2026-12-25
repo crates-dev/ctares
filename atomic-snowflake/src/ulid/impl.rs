@@ -103,24 +103,24 @@ impl Ulid {
         let hi: u64 = (raw >> 64) as u64;
         let lo: u64 = raw as u64;
         let pairs: [u16; 13] = [
-            CROCKFORD_PAIRS_U16[(hi >> 56) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((hi >> 46) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((hi >> 36) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((hi >> 26) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((hi >> 16) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((hi >> 6) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[(((hi & 0x3f) << 4) | (lo >> 60)) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((lo >> 50) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((lo >> 40) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((lo >> 30) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((lo >> 20) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[((lo >> 10) & 0x3ff) as usize] & 0x7f7f,
-            CROCKFORD_PAIRS_U16[(lo & 0x3ff) as usize] & 0x7f7f,
+            CROCKFORD_PAIRS_U16[(hi >> 56) as usize],
+            CROCKFORD_PAIRS_U16[((hi >> 46) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[((hi >> 36) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[((hi >> 26) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[((hi >> 16) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[((hi >> 6) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[(((hi & 0x3f) << 4) | (lo >> 60)) as usize],
+            CROCKFORD_PAIRS_U16[((lo >> 50) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[((lo >> 40) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[((lo >> 30) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[((lo >> 20) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[((lo >> 10) & 0x3ff) as usize],
+            CROCKFORD_PAIRS_U16[(lo & 0x3ff) as usize],
         ];
         unsafe { transmute::<[u16; 13], [u8; ULID_STR_LEN]>(pairs) }
     }
 
-    /// Encodes the ULID into a 26-byte ASCII buffer using ARM64 NEON 32-byte table lookups.
+    /// Encodes the ULID into a 26-byte ASCII buffer using register-only ARM64 NEON 32-byte table lookups.
     ///
     /// # Returns
     ///
@@ -131,48 +131,42 @@ impl Ulid {
         let raw: u128 = self.as_u128();
         let hi: u64 = (raw >> 64) as u64;
         let lo: u64 = raw as u64;
-        let idx0: [u8; 16] = [
-            ((hi >> 61) & 0x1f) as u8,
-            ((hi >> 56) & 0x1f) as u8,
-            ((hi >> 51) & 0x1f) as u8,
-            ((hi >> 46) & 0x1f) as u8,
-            ((hi >> 41) & 0x1f) as u8,
-            ((hi >> 36) & 0x1f) as u8,
-            ((hi >> 31) & 0x1f) as u8,
-            ((hi >> 26) & 0x1f) as u8,
-            ((hi >> 21) & 0x1f) as u8,
-            ((hi >> 16) & 0x1f) as u8,
-            ((hi >> 11) & 0x1f) as u8,
-            ((hi >> 6) & 0x1f) as u8,
-            ((hi >> 1) & 0x1f) as u8,
-            (((hi & 1) << 4) | (lo >> 60)) as u8,
-            ((lo >> 55) & 0x1f) as u8,
-            ((lo >> 50) & 0x1f) as u8,
-        ];
-        let idx1: [u8; 16] = [
-            ((lo >> 45) & 0x1f) as u8,
-            ((lo >> 40) & 0x1f) as u8,
-            ((lo >> 35) & 0x1f) as u8,
-            ((lo >> 30) & 0x1f) as u8,
-            ((lo >> 25) & 0x1f) as u8,
-            ((lo >> 20) & 0x1f) as u8,
-            ((lo >> 15) & 0x1f) as u8,
-            ((lo >> 10) & 0x1f) as u8,
-            ((lo >> 5) & 0x1f) as u8,
-            (lo & 0x1f) as u8,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ];
-        let mut buf: [u8; ULID_STR_LEN] = [0u8; ULID_STR_LEN];
+        let w0: u64 = ((hi >> 61) & 0x1f)
+            | (((hi >> 56) & 0x1f) << 8)
+            | (((hi >> 51) & 0x1f) << 16)
+            | (((hi >> 46) & 0x1f) << 24)
+            | (((hi >> 41) & 0x1f) << 32)
+            | (((hi >> 36) & 0x1f) << 40)
+            | (((hi >> 31) & 0x1f) << 48)
+            | (((hi >> 26) & 0x1f) << 56);
+        let cross: u64 = ((hi & 1) << 4) | (lo >> 60);
+        let w1: u64 = ((hi >> 21) & 0x1f)
+            | (((hi >> 16) & 0x1f) << 8)
+            | (((hi >> 11) & 0x1f) << 16)
+            | (((hi >> 6) & 0x1f) << 24)
+            | (((hi >> 1) & 0x1f) << 32)
+            | (cross << 40)
+            | (((lo >> 55) & 0x1f) << 48)
+            | (((lo >> 50) & 0x1f) << 56);
+        let w2: u64 = ((lo >> 45) & 0x1f)
+            | (((lo >> 40) & 0x1f) << 8)
+            | (((lo >> 35) & 0x1f) << 16)
+            | (((lo >> 30) & 0x1f) << 24)
+            | (((lo >> 25) & 0x1f) << 32)
+            | (((lo >> 20) & 0x1f) << 40)
+            | (((lo >> 15) & 0x1f) << 48)
+            | (((lo >> 10) & 0x1f) << 56);
+        let w3: u64 = ((lo >> 5) & 0x1f) | ((lo & 0x1f) << 8);
+        let mut buf: MaybeUninit<[u8; ULID_STR_LEN]> = MaybeUninit::uninit();
         unsafe {
             let lut: uint8x16x2_t = vld1q_u8_x2(CROCKFORD_ENCODE.as_ptr());
-            let ch0: uint8x16_t = vqtbl2q_u8(lut, vld1q_u8(idx0.as_ptr()));
-            let ch1: uint8x16_t = vqtbl2q_u8(lut, vld1q_u8(idx1.as_ptr()));
-            let dst: *mut u8 = buf.as_mut_ptr();
+            let v0: uint8x16_t =
+                vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(w0), vcreate_u64(w1)));
+            let v1: uint8x16_t =
+                vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(w2), vcreate_u64(w3)));
+            let ch0: uint8x16_t = vqtbl2q_u8(lut, v0);
+            let ch1: uint8x16_t = vqtbl2q_u8(lut, v1);
+            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
             vst1q_u8(dst, ch0);
             dst.add(16)
                 .cast::<u64>()
@@ -180,8 +174,8 @@ impl Ulid {
             dst.add(24)
                 .cast::<u16>()
                 .write_unaligned(vgetq_lane_u16::<4>(vreinterpretq_u16_u8(ch1)));
+            buf.assume_init()
         }
-        buf
     }
 
     /// Encodes the ULID into a 26-byte ASCII buffer using pair table lookups on non-NEON targets.

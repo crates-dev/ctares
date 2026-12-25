@@ -1717,8 +1717,8 @@ where
 
     /// Atomically removes `key` only if it currently exists and has zero active receivers.
     ///
-    /// Uses a lock-free reader fast path to reject absent or active channels without acquiring
-    /// an exclusive shard write lock.
+    /// Uses a lock-free empty-shard pre-check to reject empty shards without locking, then
+    /// confirms and removes under a single exclusive shard write lock.
     ///
     /// # Arguments
     ///
@@ -1736,13 +1736,6 @@ where
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
         if shard.count.load(Ordering::Relaxed) == 0 {
             return false;
-        }
-        {
-            let read_guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
-            match read_guard.get_by_hash(hash, key_ref) {
-                Some(sender) if sender.receiver_count() == 0 => {}
-                _ => return false,
-            }
         }
         Self::unsubscribe_if_empty_cold(map, shard, hash, key_ref)
     }

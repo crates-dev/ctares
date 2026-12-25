@@ -55,6 +55,8 @@ pub(crate) struct TbmNode {
     pub(crate) inline_val: u32,
     /// Inline child node index stored without heap indirection when `child_bitmap` has exactly 1 set bit.
     pub(crate) inline_child: u32,
+    /// Inherited best route handle (`val_id + 1`) from ancestors strictly above this node when referenced from a 32-bit direct table entry.
+    pub(crate) dir_best: u32,
     /// Packed value slot indices ordered by ascending bit position when `internal_bitmap.count_ones() > 1`.
     pub(crate) vals: Vec<u32>,
     /// Packed child node indices ordered by ascending bit position when `child_bitmap.count_ones() > 1`.
@@ -72,10 +74,10 @@ pub(crate) struct TbmTrie<V> {
     pub(crate) free_values: Vec<u32>,
     /// Recycled pruned node indices.
     pub(crate) free_nodes: Vec<u32>,
-    /// Direct root table packing `(child_node_plus_one << 32) | best_val_plus_one` or `TBM_DIR_L2_FLAG | l2_idx`.
-    pub(crate) dir: Vec<u64>,
-    /// Compact 256-entry L2 `/24` sub-tables backing dense IPv6 `/16` buckets.
-    pub(crate) dir_l2: Vec<u64>,
+    /// Compact 32-bit direct root table (256 KiB) packing leaf `best_val_plus_one`, `TBM_DIR_NODE_FLAG | node_idx`, or `TBM_DIR_L2_FLAG | l2_idx`.
+    pub(crate) dir: Vec<u32>,
+    /// Compact 32-bit 256-entry L2/L3 sub-tables (1 KiB each) backing dense `/16` and IPv6 `/24` buckets.
+    pub(crate) dir_l2: Vec<u32>,
     /// Recycled L2 `/24` sub-table slot indices.
     pub(crate) free_l2: Vec<u32>,
     /// Number of active routes stored in this trie.

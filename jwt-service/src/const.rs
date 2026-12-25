@@ -9,6 +9,7 @@ pub(crate) const INLINE_HMAC_KEY_CAP: usize = 64;
 pub(crate) const JSON_TS_TAIL_BUF_LEN: usize = 96;
 pub(crate) const STACK_JSON_BUF_LEN: usize = 256;
 pub(crate) const STACK_PAYLOAD_B64_MAX: usize = 340;
+pub(crate) const EXTRA_STACK_SLOTS: usize = 16;
 pub(crate) const AUD_CLAIM_PATTERN: &[u8] = b"\"aud\"";
 pub(crate) const CLAIM_EXP: &str = "exp";
 pub(crate) const CLAIM_NBF: &str = "nbf";
@@ -152,6 +153,7 @@ pub(crate) const SHA256_INIT_STATE: [u32; 8] = [
     target_endian = "little",
     any(target_feature = "sha2", target_os = "macos")
 )))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
 pub(crate) const SHA256_OUTER_PAD_TAIL: [u8; 32] = [
     0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0x03, 0x00,

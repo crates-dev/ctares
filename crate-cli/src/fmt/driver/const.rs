@@ -242,3 +242,33 @@ pub(crate) const FMT_RUST_SUFFIX: &str = ".rs";
 
 /// Canonical comma-space byte separator inside `#[derive(...)]` lists.
 pub(crate) const FMT_DERIVE_SEP_BYTES: &[u8] = b", ";
+
+/// Environment variable overriding the active rustup toolchain.
+pub(crate) const ENV_RUSTUP_TOOLCHAIN: &str = "RUSTUP_TOOLCHAIN";
+
+/// Cargo home directory name used to detect rustup proxy shims under `.cargo/bin`.
+pub(crate) const CARGO_DIR_NAME: &str = ".cargo";
+
+/// Rustup home directory name sibling to `.cargo`.
+pub(crate) const RUSTUP_DIR_NAME: &str = ".rustup";
+
+/// Subdirectory name holding toolchain binaries.
+pub(crate) const RUSTUP_BIN_DIR: &str = "bin";
+
+/// Subdirectory name holding installed rustup toolchains.
+pub(crate) const RUSTUP_TOOLCHAINS_DIR: &str = "toolchains";
+
+/// Rustup configuration filename declaring `default_toolchain` and `[overrides]`.
+pub(crate) const RUSTUP_SETTINGS_FILE: &str = "settings.toml";
+
+/// Key name in rustup `settings.toml` specifying the default toolchain.
+pub(crate) const RUSTUP_DEFAULT_TOOLCHAIN_KEY: &str = "default_toolchain";
+
+/// Section header in rustup `settings.toml` listing per-directory toolchain overrides.
+pub(crate) const RUSTUP_OVERRIDES_HEADER: &str = "[overrides]";
+
+/// Legacy directory-level rustup toolchain pin filename.
+pub(crate) const RUST_TOOLCHAIN_FILE: &str = "rust-toolchain";
+
+/// TOML directory-level rustup toolchain pin filename.
+pub(crate) const RUST_TOOLCHAIN_TOML_FILE: &str = "rust-toolchain.toml";

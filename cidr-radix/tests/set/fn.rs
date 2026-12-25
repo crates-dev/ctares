@@ -1438,4 +1438,55 @@ fn test_ipv4_dir24_8_and_ipv6_dir16_8_8_promotion_demotion_and_batch_parity() {
         clear_v6.get_v6(Ipv6Addr::from_str("2a00:1010::1").unwrap()),
         None
     );
+    let mut leaf_map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = leaf_map.insert(IpCidr::parse("0.0.0.0/0").unwrap(), 1);
+    let _: Option<u32> = leaf_map.insert(IpCidr::parse("10.0.0.0/16").unwrap(), 10);
+    for oct3 in 0..8u8 {
+        let _: Option<u32> = leaf_map.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 20, oct3 * 16, 0), 24).unwrap()),
+            100 + u32::from(oct3),
+        );
+    }
+    let _: Option<u32> = leaf_map.insert(IpCidr::parse("::/0").unwrap(), 2);
+    let _: Option<u32> = leaf_map.insert(IpCidr::parse("2001:db8::/32").unwrap(), 20);
+    let _: Option<u32> = leaf_map.insert(IpCidr::parse("2001:1000::/20").unwrap(), 21);
+    let _: Option<u32> = leaf_map.insert(IpCidr::parse("2001:2000::/20").unwrap(), 22);
+    let mut leaf_v4_q: Vec<u32> = Vec::new();
+    let mut leaf_v6_q: Vec<u128> = Vec::new();
+    for k in 0..16u8 {
+        leaf_v4_q.push(u32::from(Ipv4Addr::new(10, 0, k, 1)));
+        leaf_v6_q.push(u128::from(Ipv6Addr::new(
+            0x2002,
+            u16::from(k),
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+        )));
+    }
+    for k in 0..8u8 {
+        leaf_v4_q.push(u32::from(Ipv4Addr::new(10, 20, k * 16, 5)));
+        leaf_v6_q.push(u128::from(Ipv6Addr::new(
+            0x2001,
+            0x1000 + u16::from(k) * 0x100,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+        )));
+    }
+    let mut leaf_v4_out: Vec<Option<&u32>> = Vec::new();
+    let mut leaf_v6_out: Vec<Option<&u32>> = Vec::new();
+    leaf_map.lookup_v4_u32_batch_into(&leaf_v4_q, &mut leaf_v4_out);
+    leaf_map.lookup_v6_u128_batch_into(&leaf_v6_q, &mut leaf_v6_out);
+    for (idx, &raw) in leaf_v4_q.iter().enumerate() {
+        assert_eq!(leaf_v4_out[idx], leaf_map.get_v4(Ipv4Addr::from(raw)));
+    }
+    for (idx, &raw) in leaf_v6_q.iter().enumerate() {
+        assert_eq!(leaf_v6_out[idx], leaf_map.get_v6(Ipv6Addr::from(raw)));
+    }
 }

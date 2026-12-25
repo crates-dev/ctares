@@ -1174,6 +1174,147 @@ fn resolve_package_edition(pkg_doc: &Value, ws_edition: Option<&str>) -> String 
     }
 }
 
+/// Reads `default_toolchain` from rustup `settings.toml`, returning `None` if directory `[overrides]` are present.
+///
+/// # Arguments
+///
+/// - `&Path` - Path to rustup `settings.toml`.
+///
+/// # Returns
+///
+/// - `Option<String>` - Default toolchain identifier when unambiguous.
+fn read_default_rustup_toolchain(settings_path: &Path) -> Option<String> {
+    let content: String = fs::read_to_string(settings_path).ok()?;
+    let mut default_tc: Option<String> = None;
+    let mut in_overrides: bool = false;
+    for line in content.lines() {
+        let trimmed: &str = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_overrides = trimmed == RUSTUP_OVERRIDES_HEADER;
+            continue;
+        }
+        if in_overrides {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix(RUSTUP_DEFAULT_TOOLCHAIN_KEY)
+            && let Some(rhs) = rest.trim().strip_prefix('=')
+            && let Some(unquoted) = rhs
+                .trim()
+                .strip_prefix('"')
+                .and_then(|s: &str| s.strip_suffix('"'))
+            && !unquoted.is_empty()
+        {
+            default_tc = Some(unquoted.to_string());
+        }
+    }
+    default_tc
+}
+
+/// Resolves the underlying toolchain `rustfmt` executable when `found` is a `.cargo/bin` rustup proxy shim.
+///
+/// Falls back to `found` whenever `found` is not a rustup proxy, a directory toolchain override exists,
+/// or the direct toolchain binary cannot be confirmed on disk.
+///
+/// # Arguments
+///
+/// - `&Path` - Path returned by `which("rustfmt")`.
+/// - `&Path` - Workspace root directory checked for `rust-toolchain` overrides.
+/// - `Option<&str>` - Optional active `RUSTUP_TOOLCHAIN` override.
+///
+/// # Returns
+///
+/// - `Option<PathBuf>` - Direct toolchain `rustfmt` executable if resolved, otherwise `None`.
+pub(crate) fn resolve_direct_rustfmt(
+    found: &Path,
+    workspace_root: &Path,
+    toolchain_override: Option<&str>,
+) -> Option<PathBuf> {
+    let bin_dir: &Path = found.parent()?;
+    let cargo_dir: &Path = bin_dir.parent()?;
+    let home_dir: &Path = cargo_dir.parent()?;
+    let is_cargo_bin: bool = bin_dir.file_name() == Some(OsStr::new(RUSTUP_BIN_DIR))
+        && cargo_dir.file_name() == Some(OsStr::new(CARGO_DIR_NAME));
+    if !is_cargo_bin
+        || workspace_root.join(RUST_TOOLCHAIN_FILE).exists()
+        || workspace_root.join(RUST_TOOLCHAIN_TOML_FILE).exists()
+    {
+        return None;
+    }
+    let rustup_dir: PathBuf = home_dir.join(RUSTUP_DIR_NAME);
+    let toolchain: String = match toolchain_override {
+        Some(tc) if !tc.is_empty() => tc.to_string(),
+        _ => read_default_rustup_toolchain(&rustup_dir.join(RUSTUP_SETTINGS_FILE))?,
+    };
+    let file_name: &OsStr = found.file_name()?;
+    let candidate: PathBuf = rustup_dir
+        .join(RUSTUP_TOOLCHAINS_DIR)
+        .join(toolchain)
+        .join(RUSTUP_BIN_DIR)
+        .join(file_name);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Collects all Rust source files and resolved edition for a single package directory.
+///
+/// # Arguments
+///
+/// - `&Path` - Package directory containing `Cargo.toml`.
+/// - `Option<&str>` - Workspace `[workspace.package].edition`, if defined.
+///
+/// # Returns
+///
+/// - `Option<(String, Vec<(u64, PathBuf)>)>` - Resolved edition and `(byte_size, path)` entries.
+fn collect_package_rust_targets(
+    pkg_dir: &Path,
+    ws_edition: Option<&str>,
+) -> Option<(String, Vec<(u64, PathBuf)>)> {
+    let pkg_manifest: PathBuf = pkg_dir.join(CARGO_TOML);
+    let pkg_content: String = fs::read_to_string(&pkg_manifest).ok()?;
+    let pkg_doc: Value = from_str::<Value>(&pkg_content).ok()?;
+    let edition: String = resolve_package_edition(&pkg_doc, ws_edition);
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut bucket: Vec<(u64, PathBuf)> = Vec::new();
+    if let Some(build_rel) = pkg_doc
+        .get(TOML_PACKAGE)
+        .and_then(|pkg: &Value| pkg.get(TOML_BUILD))
+        .and_then(Value::as_str)
+    {
+        push_single_rust_file(pkg_dir.join(build_rel), &mut seen, &mut bucket);
+    } else {
+        push_single_rust_file(pkg_dir.join(CARGO_BUILD_RS), &mut seen, &mut bucket);
+    }
+    if let Some(lib_path) = pkg_doc
+        .get(TOML_LIB)
+        .and_then(|lib: &Value| lib.get(TOML_PATH))
+        .and_then(Value::as_str)
+    {
+        push_single_rust_file(pkg_dir.join(lib_path), &mut seen, &mut bucket);
+    }
+    for target_key in CARGO_ARRAY_TARGET_KEYS {
+        if let Some(targets) = pkg_doc.get(*target_key).and_then(Value::as_array) {
+            for target in targets {
+                if let Some(target_path) = target.get(TOML_PATH).and_then(Value::as_str) {
+                    push_single_rust_file(pkg_dir.join(target_path), &mut seen, &mut bucket);
+                }
+            }
+        }
+    }
+    for sub_dir in CARGO_TARGET_DIRS {
+        let dir_path: PathBuf = pkg_dir.join(sub_dir);
+        if dir_path.is_dir() {
+            collect_rust_files_sized_in_dir(&dir_path, &mut seen, &mut bucket).ok()?;
+        }
+    }
+    Some((edition, bucket))
+}
+
 /// Collects all Rust source files belonging to a Cargo workspace or single-package manifest, grouped by edition.
 ///
 /// Returns `None` when the manifest is missing, unparseable, or uses glob workspace members so the caller
@@ -1220,44 +1361,53 @@ pub(crate) fn collect_workspace_rust_targets(
     if pkg_dirs.is_empty() {
         return None;
     }
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let worker_count: usize = if pkg_dirs.len() < FMT_PARALLEL_THRESHOLD {
+        1
+    } else {
+        available_parallelism()
+            .map(|n: NonZeroUsize| n.get())
+            .unwrap_or(1)
+            .min(pkg_dirs.len())
+    };
     let mut by_edition: HashMap<String, Vec<(u64, PathBuf)>> = HashMap::new();
-    for pkg_dir in pkg_dirs {
-        let pkg_manifest: PathBuf = pkg_dir.join(CARGO_TOML);
-        let pkg_content: String = fs::read_to_string(&pkg_manifest).ok()?;
-        let pkg_doc: Value = from_str::<Value>(&pkg_content).ok()?;
-        let edition: String = resolve_package_edition(&pkg_doc, ws_edition);
-        let bucket: &mut Vec<(u64, PathBuf)> = by_edition.entry(edition).or_default();
-        if let Some(build_rel) = pkg_doc
-            .get(TOML_PACKAGE)
-            .and_then(|pkg: &Value| pkg.get(TOML_BUILD))
-            .and_then(Value::as_str)
-        {
-            push_single_rust_file(pkg_dir.join(build_rel), &mut seen, bucket);
-        } else {
-            push_single_rust_file(pkg_dir.join(CARGO_BUILD_RS), &mut seen, bucket);
+    if worker_count <= 1 {
+        for pkg_dir in &pkg_dirs {
+            let (edition, files): (String, Vec<(u64, PathBuf)>) =
+                collect_package_rust_targets(pkg_dir, ws_edition)?;
+            by_edition.entry(edition).or_default().extend(files);
         }
-        if let Some(lib_path) = pkg_doc
-            .get(TOML_LIB)
-            .and_then(|lib: &Value| lib.get(TOML_PATH))
-            .and_then(Value::as_str)
-        {
-            push_single_rust_file(pkg_dir.join(lib_path), &mut seen, bucket);
-        }
-        for target_key in CARGO_ARRAY_TARGET_KEYS {
-            if let Some(targets) = pkg_doc.get(*target_key).and_then(Value::as_array) {
-                for target in targets {
-                    if let Some(target_path) = target.get(TOML_PATH).and_then(Value::as_str) {
-                        push_single_rust_file(pkg_dir.join(target_path), &mut seen, bucket);
+        return Some(by_edition);
+    }
+    let next_idx: AtomicUsize = AtomicUsize::new(0);
+    let pkg_results: Vec<PackageRustTargetsBatch> = scope(|s: &Scope<'_, '_>| {
+        let mut handles: Vec<ScopedJoinHandle<'_, PackageRustTargetsBatch>> =
+            Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let dirs_ref: &[PathBuf] = &pkg_dirs;
+            let next_ref: &AtomicUsize = &next_idx;
+            handles.push(s.spawn(move || {
+                let mut local: Vec<PackageRustTargets> = Vec::new();
+                loop {
+                    let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= dirs_ref.len() {
+                        break;
                     }
+                    let pair: PackageRustTargets =
+                        collect_package_rust_targets(&dirs_ref[idx], ws_edition)?;
+                    local.push(pair);
                 }
-            }
+                Some(local)
+            }));
         }
-        for sub_dir in CARGO_TARGET_DIRS {
-            let dir_path: PathBuf = pkg_dir.join(sub_dir);
-            if dir_path.is_dir() {
-                collect_rust_files_sized_in_dir(&dir_path, &mut seen, bucket).ok()?;
-            }
+        let mut collected: Vec<PackageRustTargetsBatch> = Vec::with_capacity(worker_count);
+        for handle in handles {
+            collected.push(handle.join().ok().flatten());
+        }
+        collected
+    });
+    for part in pkg_results {
+        for (edition, files) in part? {
+            by_edition.entry(edition).or_default().extend(files);
         }
     }
     Some(by_edition)
@@ -1267,6 +1417,7 @@ pub(crate) fn collect_workspace_rust_targets(
 ///
 /// # Arguments
 ///
+/// - `&Path` - Resolved `rustfmt` binary path to execute.
 /// - `HashMap<String, Vec<(u64, PathBuf)>>` - Edition-grouped `(byte_size, path)` entries.
 /// - `bool` - Whether to pass `--check`.
 ///
@@ -1274,6 +1425,7 @@ pub(crate) fn collect_workspace_rust_targets(
 ///
 /// - `Result<(), io::Error>` - Formatting outcome across all shards.
 fn run_rustfmt_shards(
+    rustfmt_bin: &Path,
     by_edition: HashMap<String, Vec<(u64, PathBuf)>>,
     check: bool,
 ) -> Result<(), io::Error> {
@@ -1315,7 +1467,7 @@ fn run_rustfmt_shards(
             for shard in &shards {
                 let shard_ref: &[PathBuf] = shard.as_slice();
                 handles.push(s.spawn(move || {
-                    let mut cmd: process::Command = process::Command::new(RUSTFMT);
+                    let mut cmd: process::Command = process::Command::new(rustfmt_bin);
                     cmd.arg(RUSTFMT_FLAG_EDITION)
                         .arg(ed_ref)
                         .arg(RUSTFMT_FLAG_CONFIG)
@@ -1365,12 +1517,17 @@ pub(crate) fn run_parallel_rustfmt(
     manifest_path: &Path,
     check: bool,
 ) -> Option<Result<(), io::Error>> {
-    if which(RUSTFMT).is_err() {
-        return None;
-    }
+    let found: PathBuf = which(RUSTFMT).ok()?;
+    let workspace_root: &Path = manifest_path
+        .parent()
+        .filter(|p: &&Path| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let env_tc: Option<String> = var(ENV_RUSTUP_TOOLCHAIN).ok();
+    let rustfmt_bin: PathBuf =
+        WorkspaceFormatter::resolve_rustfmt_binary(&found, workspace_root, env_tc.as_deref());
     let by_edition: HashMap<String, Vec<(u64, PathBuf)>> =
         collect_workspace_rust_targets(manifest_path)?;
-    Some(run_rustfmt_shards(by_edition, check))
+    Some(run_rustfmt_shards(&rustfmt_bin, by_edition, check))
 }
 
 /// Runs `rustfmt` in parallel across sharded workspace files, falling back to `cargo fmt` when needed.

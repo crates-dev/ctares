@@ -209,9 +209,6 @@ impl ChaseLevDeque {
         let b: isize = bottom.value.load(Ordering::Relaxed);
         let t_fast: isize = top.value.load(Ordering::Relaxed);
         let avail: isize = b - t_fast;
-        if avail <= 0 {
-            return false;
-        }
         let guard_margin: isize = worker_count as isize;
         if avail > guard_margin + 1 {
             let take: isize = (avail - guard_margin).min(max_batch as isize);
@@ -260,23 +257,19 @@ impl ChaseLevDeque {
         bottom.value.store(new_b, Ordering::Relaxed);
         fence(Ordering::SeqCst);
         let t: isize = top.value.load(Ordering::Relaxed);
-        if t <= new_b {
+        if t < new_b {
             let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(new_b) };
-            if t == new_b {
-                let won: bool = top
-                    .value
-                    .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_ok();
-                bottom.value.store(b, Ordering::Relaxed);
-                return if won {
-                    Some(unsafe { raw.assume_init() })
-                } else {
-                    None
-                };
-            }
+            return Some(unsafe { raw.assume_init() });
+        }
+        let won: bool = top
+            .value
+            .compare_exchange(new_b, new_b + 1, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok();
+        bottom.value.store(b, Ordering::Relaxed);
+        if won {
+            let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(new_b) };
             Some(unsafe { raw.assume_init() })
         } else {
-            bottom.value.store(b, Ordering::Relaxed);
             None
         }
     }

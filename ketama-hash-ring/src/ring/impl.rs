@@ -210,13 +210,17 @@ impl<N> ConsistentHashRing<N> {
         }
     }
 
-    /// Issues L1 cache prefetch hints for the radix bucket data backing `hash` on a non-empty ring.
+    /// Resolves radix bucket bounds `(lo, hi)` for `hash` and issues L1 cache prefetch hints for its backing data.
     ///
     /// # Arguments
     ///
     /// - `u64` - Precomputed 64-bit key hash.
+    ///
+    /// # Returns
+    ///
+    /// - `(u32, u32)` - Inclusive start `lo` and exclusive end `hi` of the radix bucket.
     #[inline(always)]
-    fn prefetch_bucket_for_hash(&self, hash: u64) {
+    fn prefetch_and_resolve_bucket(&self, hash: u64) -> (u32, u32) {
         let Self {
             ring_hashes,
             eytzinger_keys,
@@ -224,9 +228,10 @@ impl<N> ConsistentHashRing<N> {
             ..
         } = self;
         let b: usize = (hash >> RADIX_SHIFT) as usize;
-        let lo: usize = unsafe { *radix_offsets.get_unchecked(b) as usize };
-        let hi: usize = unsafe { *radix_offsets.get_unchecked(b + 1) as usize };
-        let m: usize = hi - lo;
+        let lo_u32: u32 = unsafe { *radix_offsets.get_unchecked(b) };
+        let hi_u32: u32 = unsafe { *radix_offsets.get_unchecked(b + 1) };
+        let lo: usize = lo_u32 as usize;
+        let m: usize = (hi_u32 as usize) - lo;
         if m <= EYTZINGER_MIN_BUCKET {
             unsafe {
                 Self::prefetch_l1(ring_hashes.as_ptr().add(lo));
@@ -238,6 +243,7 @@ impl<N> ConsistentHashRing<N> {
                 Self::prefetch_l1(base_ptr.add(16));
             }
         }
+        (lo_u32, hi_u32)
     }
 
     /// Scans a small sorted bucket `[lo..hi)` branchlessly via unrolled 4-way GPR comparison count.
@@ -672,6 +678,100 @@ impl<N> ConsistentHashRing<N> {
         self.get_by_hash(KetamaHasher::hash_bytes(key))
     }
 
+    /// Runs unrolled branchless Eytzinger BFS lower-bound search assuming level 4 (`base_ptr + 16`) was already prefetched.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u64` - Base pointer to `eytzinger_keys[lo]` (`m > EYTZINGER_MIN_BUCKET`).
+    /// - `usize` - Number of elements in the bucket (`> EYTZINGER_MIN_BUCKET`).
+    /// - `u64` - Target comparison key (`target << 12` when packed, else raw `target`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - 1-based Eytzinger position of first key `>= target_key`, or `0` if `target_key` exceeds all entries.
+    #[inline(always)]
+    unsafe fn eytzinger_lower_bound_prefetched(
+        base_ptr: *const u64,
+        m: usize,
+        target_key: u64,
+    ) -> usize {
+        let mut k: usize = 1;
+        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target_key);
+        unsafe {
+            Self::prefetch_l1(base_ptr.add(k << 4));
+        }
+        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target_key);
+        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target_key);
+        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target_key);
+        while k <= m {
+            unsafe {
+                Self::prefetch_l1(base_ptr.add(k << 4));
+            }
+            let h: u64 = unsafe { *base_ptr.add(k) };
+            k = (k << 1) + usize::from(h < target_key);
+        }
+        k >> ((!k).trailing_zeros() + 1)
+    }
+
+    /// Resolves the primary physical node using pre-resolved radix bucket bounds `(lo, hi)` without re-reading `radix_offsets`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit key hash.
+    /// - `usize` - Inclusive radix bucket start index.
+    /// - `usize` - Exclusive radix bucket end index.
+    /// - `bool` - Whether Eytzinger keys pack node indices inline.
+    ///
+    /// # Returns
+    ///
+    /// - `&N` - Borrowed reference to the owning physical node.
+    #[inline(always)]
+    fn get_by_hash_resolved(&self, hash: u64, lo: usize, hi: usize, is_packed: bool) -> &N {
+        let Self {
+            values,
+            ring_hashes,
+            ring_nodes,
+            eytzinger_keys,
+            eytzinger_nodes,
+            ..
+        } = self;
+        let ring_len: usize = ring_hashes.len();
+        let m: usize = hi - lo;
+        let node_idx: usize = if m <= EYTZINGER_MIN_BUCKET {
+            let pos: usize =
+                unsafe { Self::linear_lower_bound_branchless(ring_hashes.as_ptr(), lo, hi, hash) };
+            let target_slot: usize = if pos < hi {
+                pos
+            } else if hi == ring_len {
+                0
+            } else {
+                hi
+            };
+            unsafe { *ring_nodes.get_unchecked(target_slot) as usize }
+        } else if is_packed {
+            let base_ptr: *const u64 = unsafe { eytzinger_keys.as_ptr().add(lo) };
+            let idx: usize =
+                unsafe { Self::eytzinger_lower_bound_prefetched(base_ptr, m, hash << RADIX_BITS) };
+            if idx != 0 {
+                (unsafe { *base_ptr.add(idx) } & PACKED_NODE_MASK) as usize
+            } else {
+                let next_slot: usize = if hi == ring_len { 0 } else { hi };
+                unsafe { *ring_nodes.get_unchecked(next_slot) as usize }
+            }
+        } else {
+            let idx: usize = unsafe {
+                Self::eytzinger_lower_bound_prefetched(eytzinger_keys.as_ptr().add(lo), m, hash)
+            };
+            if idx != 0 {
+                unsafe { *eytzinger_nodes.get_unchecked(lo + idx) as usize }
+            } else {
+                let next_slot: usize = if hi == ring_len { 0 } else { hi };
+                unsafe { *ring_nodes.get_unchecked(next_slot) as usize }
+            }
+        };
+        unsafe { values.get_unchecked(node_idx) }
+    }
+
     /// Appends resolved node references for a non-empty ring across `hashes` using 4-ahead software prefetching.
     ///
     /// # Arguments
@@ -684,15 +784,48 @@ impl<N> ConsistentHashRing<N> {
         let len: usize = hashes.len();
         let base_len: usize = out.len();
         let dst: *mut Option<&'a N> = unsafe { out.as_mut_ptr().add(base_len) };
+        let Self {
+            eytzinger_nodes, ..
+        } = self;
+        let is_packed: bool = eytzinger_nodes.is_empty();
+        let warm: usize = len.min(RING_BATCH_BUCKET_PREFETCH);
+        let mut bounds: [(u32, u32); RING_BATCH_BUCKET_PREFETCH] =
+            [(0u32, 0u32); RING_BATCH_BUCKET_PREFETCH];
+        let mut init: usize = 0;
+        while init < warm {
+            let h: u64 = unsafe { *hashes.get_unchecked(init) };
+            bounds[init] = self.prefetch_and_resolve_bucket(h);
+            init += 1;
+        }
+        let main_end: usize = len.saturating_sub(RING_BATCH_BUCKET_PREFETCH);
         let mut i: usize = 0;
-        while i < len {
-            if i + RING_BATCH_BUCKET_PREFETCH < len {
-                let h_b: u64 = unsafe { *hashes.get_unchecked(i + RING_BATCH_BUCKET_PREFETCH) };
-                self.prefetch_bucket_for_hash(h_b);
-            }
+        while i < main_end {
+            let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+            let (lo, hi): (u32, u32) = bounds[slot];
+            let h_next: u64 = unsafe { *hashes.get_unchecked(i + RING_BATCH_BUCKET_PREFETCH) };
+            bounds[slot] = self.prefetch_and_resolve_bucket(h_next);
             let h: u64 = unsafe { *hashes.get_unchecked(i) };
             unsafe {
-                dst.add(i).write(Some(self.get_by_hash_nonempty(h)));
+                dst.add(i).write(Some(self.get_by_hash_resolved(
+                    h,
+                    lo as usize,
+                    hi as usize,
+                    is_packed,
+                )));
+            }
+            i += 1;
+        }
+        while i < len {
+            let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+            let (lo, hi): (u32, u32) = bounds[slot];
+            let h: u64 = unsafe { *hashes.get_unchecked(i) };
+            unsafe {
+                dst.add(i).write(Some(self.get_by_hash_resolved(
+                    h,
+                    lo as usize,
+                    hi as usize,
+                    is_packed,
+                )));
             }
             i += 1;
         }
@@ -764,18 +897,13 @@ impl<N> ConsistentHashRing<N> {
             return;
         }
         out.reserve(len);
-        let Self { radix_offsets, .. } = self;
         let mut hash_buf: [u64; RING_BATCH_CHUNK] = [0u64; RING_BATCH_CHUNK];
         for chunk in keys.chunks(RING_BATCH_CHUNK) {
             let n: usize = chunk.len();
             let mut idx: usize = 0;
             while idx < n {
-                let h: u64 = KetamaHasher::hash_bytes(chunk[idx].as_ref());
-                hash_buf[idx] = h;
-                let b: usize = (h >> RADIX_SHIFT) as usize;
-                unsafe {
-                    Self::prefetch_l1(radix_offsets.as_ptr().add(b));
-                }
+                hash_buf[idx] =
+                    KetamaHasher::hash_bytes(unsafe { chunk.get_unchecked(idx) }.as_ref());
                 idx += 1;
             }
             self.append_by_hash_batch(&hash_buf[..n], out);

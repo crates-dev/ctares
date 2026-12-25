@@ -1609,6 +1609,136 @@ impl BitPlaneMatrix {
         (active_planes, q_remapped, q_ranges)
     }
 
+    /// Greedily pairs remapped queries by maximum shared bit-plane overlap using an O(Q * k) flat CSR inverted index.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of active compact bit-planes.
+    /// - `&[u16]` - Flat remapped query bit indices (each query slice strictly ascending).
+    /// - `&[(usize, usize)]` - Per-query `(start, end)` ranges within `q_remapped`.
+    ///
+    /// # Returns
+    ///
+    /// - `JaccardPairPlan` - Flat shared/unique bit buffer and pair descriptors `(slot_a, slot_b_or_max, s_start, s_len, ua_start, ua_len, ub_start, ub_len)`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    fn build_packed_jaccard_pairs(
+        active_count: usize,
+        q_remapped: &[u16],
+        q_ranges: &[(usize, usize)],
+    ) -> JaccardPairPlan {
+        let num_q: usize = q_ranges.len();
+        let mut offsets: Vec<u32> = vec![0; active_count + 1];
+        for &bit in q_remapped {
+            offsets[usize::from(bit) + 1] += 1;
+        }
+        let mut acc: u32 = 0;
+        for slot in &mut offsets {
+            acc += *slot;
+            *slot = acc;
+        }
+        let mut cursors: Vec<u32> = offsets[..active_count].to_vec();
+        let mut postings: Vec<u32> = vec![0; q_remapped.len()];
+        for (slot_idx, &(start, end)) in q_ranges.iter().enumerate() {
+            let slot_u32: u32 = slot_idx as u32;
+            for &bit in &q_remapped[start..end] {
+                let p: usize = usize::from(bit);
+                let dst: usize = cursors[p] as usize;
+                postings[dst] = slot_u32;
+                cursors[p] = (dst + 1) as u32;
+            }
+        }
+        let mut paired: Vec<bool> = vec![false; num_q];
+        let mut ov_counts: Vec<u8> = vec![0; num_q];
+        let mut touched: Vec<usize> = Vec::with_capacity(num_q);
+        let mut pair_bits: Vec<u16> = Vec::with_capacity(q_remapped.len());
+        let mut pairs: Vec<JaccardPairDesc> = Vec::with_capacity(num_q.div_ceil(2));
+        for slot_a in 0..num_q {
+            if paired[slot_a] {
+                continue;
+            }
+            paired[slot_a] = true;
+            let (a_start, a_end): (usize, usize) = q_ranges[slot_a];
+            let a_bits: &[u16] = &q_remapped[a_start..a_end];
+            for &bit in a_bits {
+                let p: usize = usize::from(bit);
+                let p_start: usize = offsets[p] as usize;
+                let p_end: usize = offsets[p + 1] as usize;
+                for &cand_u32 in &postings[p_start..p_end] {
+                    let cand: usize = cand_u32 as usize;
+                    if !paired[cand] {
+                        let prev: u8 = ov_counts[cand];
+                        if prev == 0 {
+                            touched.push(cand);
+                        }
+                        ov_counts[cand] = prev.saturating_add(1);
+                    }
+                }
+            }
+            let mut best_b: usize = usize::MAX;
+            let mut best_ov: usize = 0;
+            for &cand in &touched {
+                let c: usize = usize::from(ov_counts[cand]);
+                ov_counts[cand] = 0;
+                if c > best_ov || (c == best_ov && cand < best_b) {
+                    best_ov = c;
+                    best_b = cand;
+                }
+            }
+            touched.clear();
+            if best_ov >= SWAR_JACCARD_PAIR_MIN_SHARED {
+                paired[best_b] = true;
+                let (b_start, b_end): (usize, usize) = q_ranges[best_b];
+                let b_bits: &[u16] = &q_remapped[b_start..b_end];
+                let mut s_tmp: [u16; 64] = [0; 64];
+                let mut ua_tmp: [u16; 64] = [0; 64];
+                let mut ub_tmp: [u16; 64] = [0; 64];
+                let mut s_len: usize = 0;
+                let mut ua_len: usize = 0;
+                let mut ub_len: usize = 0;
+                let mut ia: usize = 0;
+                let mut ib: usize = 0;
+                while ia < a_bits.len() && ib < b_bits.len() {
+                    let va: u16 = a_bits[ia];
+                    let vb: u16 = b_bits[ib];
+                    if va == vb {
+                        s_tmp[s_len] = va;
+                        s_len += 1;
+                        ia += 1;
+                        ib += 1;
+                    } else if va < vb {
+                        ua_tmp[ua_len] = va;
+                        ua_len += 1;
+                        ia += 1;
+                    } else {
+                        ub_tmp[ub_len] = vb;
+                        ub_len += 1;
+                        ib += 1;
+                    }
+                }
+                while ia < a_bits.len() {
+                    ua_tmp[ua_len] = a_bits[ia];
+                    ua_len += 1;
+                    ia += 1;
+                }
+                while ib < b_bits.len() {
+                    ub_tmp[ub_len] = b_bits[ib];
+                    ub_len += 1;
+                    ib += 1;
+                }
+                let s_off: usize = pair_bits.len();
+                pair_bits.extend_from_slice(&s_tmp[..s_len]);
+                let ua_off: usize = pair_bits.len();
+                pair_bits.extend_from_slice(&ua_tmp[..ua_len]);
+                let ub_off: usize = pair_bits.len();
+                pair_bits.extend_from_slice(&ub_tmp[..ub_len]);
+                pairs.push((slot_a, best_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len));
+            } else {
+                pairs.push((slot_a, usize::MAX, 0, 0, a_start, a_end - a_start, 0, 0));
+            }
+        }
+        (pair_bits, pairs)
+    }
+
     /// Returns whether any lane in `acc` has a vertical count `>= (1 << shift)` (`shift` in `{2, 3}`).
     ///
     /// # Arguments
@@ -1691,6 +1821,505 @@ impl BitPlaneMatrix {
         }
     }
 
+    /// Advances a 5-plane NEON vertical accumulator (sums `<= 31`) by four loaded 128-lane bit-plane vectors.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - First 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Second 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Third 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Fourth 128-lane bit-plane vector.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_add_4(
+        acc: &mut [uint64x2_t; 5],
+        w0: uint64x2_t,
+        w1: uint64x2_t,
+        w2: uint64x2_t,
+        w3: uint64x2_t,
+    ) {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let ab0: uint64x2_t = veorq_u64(acc[0], w0);
+            let s0: uint64x2_t = veorq_u64(ab0, w1);
+            let k1_a: uint64x2_t = vbslq_u64(ab0, w1, acc[0]);
+            let ab1: uint64x2_t = veorq_u64(s0, w2);
+            acc[0] = veorq_u64(ab1, w3);
+            let k1_b: uint64x2_t = vbslq_u64(ab1, w3, s0);
+            let ab2: uint64x2_t = veorq_u64(acc[1], k1_a);
+            let k2: uint64x2_t = vbslq_u64(ab2, k1_b, acc[1]);
+            acc[1] = veorq_u64(ab2, k1_b);
+            let k3: uint64x2_t = vandq_u64(acc[2], k2);
+            acc[2] = veorq_u64(acc[2], k2);
+            let k4: uint64x2_t = vandq_u64(acc[3], k3);
+            acc[3] = veorq_u64(acc[3], k3);
+            acc[4] = veorq_u64(acc[4], k4);
+        }
+    }
+
+    /// Advances a 5-plane NEON vertical accumulator (sums `<= 31`) by one loaded 128-lane bit-plane vector.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - Loaded 128-lane bit-plane vector.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_add_1(acc: &mut [uint64x2_t; 5], w: uint64x2_t) {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let k0: uint64x2_t = vandq_u64(acc[0], w);
+            acc[0] = veorq_u64(acc[0], w);
+            let k1: uint64x2_t = vandq_u64(acc[1], k0);
+            acc[1] = veorq_u64(acc[1], k0);
+            let k2: uint64x2_t = vandq_u64(acc[2], k1);
+            acc[2] = veorq_u64(acc[2], k1);
+            let k3: uint64x2_t = vandq_u64(acc[3], k2);
+            acc[3] = veorq_u64(acc[3], k2);
+            acc[4] = veorq_u64(acc[4], k3);
+        }
+    }
+
+    /// Computes a specialized branchless NEON `>= thr` mask in 2-5 ops for common small thresholds `1..=8`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[uint64x2_t; 6]` - 6-plane vertical accumulator.
+    /// - `u32` - Effective inclusive overlap threshold (`1..=63`).
+    /// - `&[u64; 6]` - Precomputed bit-replicated threshold masks used when `thr > 8`.
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - 128-lane bitmask of lanes meeting or exceeding `thr`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_threshold_ge_fast(
+        acc: &[uint64x2_t; 6],
+        thr: u32,
+        masks: &[u64; 6],
+    ) -> uint64x2_t {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let hi3: uint64x2_t = vorrq_u64(vorrq_u64(acc[3], acc[4]), acc[5]);
+            match thr {
+                1 => vorrq_u64(vorrq_u64(vorrq_u64(acc[0], acc[1]), acc[2]), hi3),
+                2 => vorrq_u64(vorrq_u64(acc[1], acc[2]), hi3),
+                3 => vorrq_u64(vorrq_u64(vandq_u64(acc[0], acc[1]), acc[2]), hi3),
+                4 => vorrq_u64(acc[2], hi3),
+                5 => vorrq_u64(vandq_u64(vorrq_u64(acc[0], acc[1]), acc[2]), hi3),
+                6 => vorrq_u64(vandq_u64(acc[1], acc[2]), hi3),
+                7 => vorrq_u64(vandq_u64(vandq_u64(acc[0], acc[1]), acc[2]), hi3),
+                8 => hi3,
+                _ => {
+                    let ones: uint64x2_t = vdupq_n_u64(u64::MAX);
+                    let vmasks: [uint64x2_t; 6] = [
+                        vdupq_n_u64(masks[0]),
+                        vdupq_n_u64(masks[1]),
+                        vdupq_n_u64(masks[2]),
+                        vdupq_n_u64(masks[3]),
+                        vdupq_n_u64(masks[4]),
+                        vdupq_n_u64(masks[5]),
+                    ];
+                    Self::neon_threshold_ge(acc, &vmasks, ones)
+                }
+            }
+        }
+    }
+
+    /// Initializes a 5-plane NEON vertical accumulator (sums `<= 31`) from `bits` (`bits.len() <= 31`) for a single 128-doc block at `word_off`.
+    ///
+    /// Uses optimal minimal-op CSA trees for `2`, `3`, `4`, and `8` inputs (`1.0-2.25 ops/plane`).
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Packed L1D sub-tile pointer (`active_planes * 8` `u32` words).
+    /// - `usize` - Block word offset within each 8-word plane (`0` or `4`).
+    /// - `&[u16]` - Shared remapped bit indices (`<= 31`).
+    /// - `uint64x2_t` - Zero vector.
+    ///
+    /// # Returns
+    ///
+    /// - `[uint64x2_t; 5]` - Populated 5-plane accumulator for the 128-doc block.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_init_single5_packed32(
+        words_ptr: *const u32,
+        word_off: usize,
+        bits: &[u16],
+        zero: uint64x2_t,
+    ) -> [uint64x2_t; 5] {
+        let len: usize = bits.len();
+        // SAFETY: Caller guarantees all bit indices are within `active_planes` and `word_off + 4 <= 8`.
+        unsafe {
+            let mut acc: [uint64x2_t; 5] = if len >= 8 {
+                let p0: *const u32 = words_ptr.add((usize::from(bits[0]) << 3) + word_off);
+                let p1: *const u32 = words_ptr.add((usize::from(bits[1]) << 3) + word_off);
+                let p2: *const u32 = words_ptr.add((usize::from(bits[2]) << 3) + word_off);
+                let p3: *const u32 = words_ptr.add((usize::from(bits[3]) << 3) + word_off);
+                let p4: *const u32 = words_ptr.add((usize::from(bits[4]) << 3) + word_off);
+                let p5: *const u32 = words_ptr.add((usize::from(bits[5]) << 3) + word_off);
+                let p6: *const u32 = words_ptr.add((usize::from(bits[6]) << 3) + word_off);
+                let p7: *const u32 = words_ptr.add((usize::from(bits[7]) << 3) + word_off);
+                let mut a: [uint64x2_t; 5] = Self::neon_csa5_init_8(
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(p0)),
+                        vreinterpretq_u64_u32(vld1q_u32(p1)),
+                        vreinterpretq_u64_u32(vld1q_u32(p2)),
+                        vreinterpretq_u64_u32(vld1q_u32(p3)),
+                        vreinterpretq_u64_u32(vld1q_u32(p4)),
+                        vreinterpretq_u64_u32(vld1q_u32(p5)),
+                        vreinterpretq_u64_u32(vld1q_u32(p6)),
+                        vreinterpretq_u64_u32(vld1q_u32(p7)),
+                    ],
+                    zero,
+                );
+                Self::neon_accum_single5_packed32(words_ptr, word_off, &bits[8..], &mut a);
+                return a;
+            } else if len >= 4 {
+                let w0: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bits[0]) << 3) + word_off),
+                ));
+                let w1: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bits[1]) << 3) + word_off),
+                ));
+                let w2: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bits[2]) << 3) + word_off),
+                ));
+                let w3: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bits[3]) << 3) + word_off),
+                ));
+                let ab0: uint64x2_t = veorq_u64(w0, w1);
+                let s0: uint64x2_t = veorq_u64(ab0, w2);
+                let c0: uint64x2_t = vbslq_u64(ab0, w2, w0);
+                let a0: uint64x2_t = veorq_u64(s0, w3);
+                let c1: uint64x2_t = vandq_u64(s0, w3);
+                let a1: uint64x2_t = veorq_u64(c0, c1);
+                let a2: uint64x2_t = vandq_u64(c0, c1);
+                [a0, a1, a2, zero, zero]
+            } else if len == 3 {
+                let w0: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bits[0]) << 3) + word_off),
+                ));
+                let w1: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bits[1]) << 3) + word_off),
+                ));
+                let w2: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bits[2]) << 3) + word_off),
+                ));
+                let ab0: uint64x2_t = veorq_u64(w0, w1);
+                let a0: uint64x2_t = veorq_u64(ab0, w2);
+                let a1: uint64x2_t = vbslq_u64(ab0, w2, w0);
+                return [a0, a1, zero, zero, zero];
+            } else {
+                let w0: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bits[0]) << 3) + word_off),
+                ));
+                let w1: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bits[1]) << 3) + word_off),
+                ));
+                return [veorq_u64(w0, w1), vandq_u64(w0, w1), zero, zero, zero];
+            };
+            for &bit in &bits[4..] {
+                let w: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add((usize::from(bit) << 3) + word_off),
+                ));
+                Self::neon_csa5_add_1(&mut acc, w);
+            }
+            acc
+        }
+    }
+
+    /// Accumulates `bits` into one 5-plane NEON vertical accumulator from a `32B`-per-plane L1D sub-tile (`sums <= 31`).
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Packed L1D sub-tile pointer (`active_planes * 8` `u32` words).
+    /// - `usize` - Block word offset within each 8-word plane (`0` or `4`).
+    /// - `&[u16]` - Remapped bit indices to accumulate.
+    /// - `&mut [uint64x2_t; 5]` - 128-doc 5-plane vertical accumulator.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_accum_single5_packed32(
+        words_ptr: *const u32,
+        word_off: usize,
+        bits: &[u16],
+        acc: &mut [uint64x2_t; 5],
+    ) {
+        let (octets, after_oct): (&[[u16; 8]], &[u16]) = bits.as_chunks::<8>();
+        let (quads, rem): (&[[u16; 4]], &[u16]) = after_oct.as_chunks::<4>();
+        // SAFETY: Caller guarantees all bit indices are within `active_planes` and `word_off + 4 <= 8`.
+        unsafe {
+            for oct in octets {
+                Self::neon_csa5_add_8(
+                    acc,
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[0]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[1]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[2]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[3]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[4]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[5]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[6]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[7]) << 3) + word_off),
+                        )),
+                    ],
+                );
+            }
+            for quad in quads {
+                Self::neon_csa5_add_4(
+                    acc,
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(quad[0]) << 3) + word_off),
+                    )),
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(quad[1]) << 3) + word_off),
+                    )),
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(quad[2]) << 3) + word_off),
+                    )),
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(quad[3]) << 3) + word_off),
+                    )),
+                );
+            }
+            for &bit in rem {
+                Self::neon_csa5_add_1(
+                    acc,
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(bit) << 3) + word_off),
+                    )),
+                );
+            }
+        }
+    }
+
+    /// Accumulates `bits` into one 6-plane NEON vertical accumulator from a `32B`-per-plane L1D sub-tile.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Packed L1D sub-tile pointer (`active_planes * 8` `u32` words).
+    /// - `usize` - Block word offset within each 8-word plane (`0` or `4`).
+    /// - `&[u16]` - Remapped bit indices to accumulate.
+    /// - `&mut [uint64x2_t; 6]` - 128-doc 6-plane vertical accumulator.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_accum_single6_packed32(
+        words_ptr: *const u32,
+        word_off: usize,
+        bits: &[u16],
+        acc: &mut [uint64x2_t; 6],
+    ) {
+        let (octets, after_oct): (&[[u16; 8]], &[u16]) = bits.as_chunks::<8>();
+        let (quads, rem): (&[[u16; 4]], &[u16]) = after_oct.as_chunks::<4>();
+        // SAFETY: Caller guarantees all bit indices are within `active_planes` and `word_off + 4 <= 8`.
+        unsafe {
+            for oct in octets {
+                Self::neon_csa_add_8(
+                    acc,
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[0]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[1]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[2]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[3]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[4]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[5]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[6]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oct[7]) << 3) + word_off),
+                        )),
+                    ],
+                );
+            }
+            for quad in quads {
+                Self::neon_csa_add_4(
+                    acc,
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(quad[0]) << 3) + word_off),
+                    )),
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(quad[1]) << 3) + word_off),
+                    )),
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(quad[2]) << 3) + word_off),
+                    )),
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(quad[3]) << 3) + word_off),
+                    )),
+                );
+            }
+            for &bit in rem {
+                Self::neon_csa_add_1(
+                    acc,
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add((usize::from(bit) << 3) + word_off),
+                    )),
+                );
+            }
+        }
+    }
+
+    /// Evaluates a Jaccard-paired `(q_a, q_b)` query pair across ONE 128-doc block using a `2Q x 5-plane` (`10` acc regs) zero-spill interleaved NEON microkernel.
+    ///
+    /// Shared planes are loaded and reduced ONCE into 5 registers, cloned via register rename into `(a, b)`,
+    /// and unique octets of `q_a` and `q_b` are interleaved to saturate all 4 NEON execution pipes with zero spills.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Packed L1D sub-tile pointer (`active_planes * 8` `u32` words).
+    /// - `(usize, usize, usize)` - `(word_off, base_doc, item_capacity)` for this 128-doc block.
+    /// - `(&[u16], &[u16], &[u16])` - `(shared_bits, unique_a, unique_b)` remapped bit slices.
+    /// - `(QueryThrMask<'_>, QueryThrMask<'_>)` - Threshold and mask pairs for `(q_a, q_b)`.
+    /// - `(&mut Vec<BitOverlap>, &mut u32)` - Hit collector and running max overlap for `q_a`.
+    /// - `(&mut Vec<BitOverlap>, &mut u32)` - Hit collector and running max overlap for `q_b`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn eval_swar_2q_block5_packed32_neon(
+        words_ptr: *const u32,
+        block_desc: (usize, usize, usize),
+        bit_slices: (&[u16], &[u16], &[u16]),
+        thrs: (QueryThrMask<'_>, QueryThrMask<'_>),
+        out_a: (&mut Vec<BitOverlap>, &mut u32),
+        out_b: (&mut Vec<BitOverlap>, &mut u32),
+    ) {
+        let (word_off, base_doc, cap): (usize, usize, usize) = block_desc;
+        let (shared, ua, ub): (&[u16], &[u16], &[u16]) = bit_slices;
+        let ((thr_a, masks_a), (thr_b, masks_b)): (QueryThrMask<'_>, QueryThrMask<'_>) = thrs;
+        let (hits_a, max_a): (&mut Vec<BitOverlap>, &mut u32) = out_a;
+        let (hits_b, max_b): (&mut Vec<BitOverlap>, &mut u32) = out_b;
+        let s_len: usize = shared.len();
+        let safe_a: usize = 31usize.saturating_sub(s_len).min(ua.len());
+        let safe_b: usize = 31usize.saturating_sub(s_len).min(ub.len());
+        let oct_a_cnt: usize = safe_a / 8;
+        let oct_b_cnt: usize = safe_b / 8;
+        let common_octs: usize = oct_a_cnt.min(oct_b_cnt);
+        // SAFETY: NEON is baseline on little-endian aarch64 and all remapped bits are within `active_planes`.
+        unsafe {
+            let zero: uint64x2_t = vdupq_n_u64(0);
+            let mut a: [uint64x2_t; 5] =
+                Self::neon_init_single5_packed32(words_ptr, word_off, shared, zero);
+            let mut b: [uint64x2_t; 5] = a;
+            let mut k: usize = 0;
+            while k < common_octs {
+                let oa: &[u16] = &ua[k * 8..k * 8 + 8];
+                let ob: &[u16] = &ub[k * 8..k * 8 + 8];
+                Self::neon_csa5_add_8(
+                    &mut a,
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oa[0]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oa[1]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oa[2]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oa[3]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oa[4]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oa[5]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oa[6]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(oa[7]) << 3) + word_off),
+                        )),
+                    ],
+                );
+                Self::neon_csa5_add_8(
+                    &mut b,
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(ob[0]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(ob[1]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(ob[2]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(ob[3]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(ob[4]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(ob[5]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(ob[6]) << 3) + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add((usize::from(ob[7]) << 3) + word_off),
+                        )),
+                    ],
+                );
+                k += 1;
+            }
+            let done_common: usize = common_octs * 8;
+            let acc_a: [uint64x2_t; 6] = if s_len + ua.len() <= 31 {
+                Self::neon_accum_single5_packed32(words_ptr, word_off, &ua[done_common..], &mut a);
+                [a[0], a[1], a[2], a[3], a[4], zero]
+            } else {
+                let mut f: [uint64x2_t; 6] = [a[0], a[1], a[2], a[3], a[4], zero];
+                Self::neon_accum_single6_packed32(words_ptr, word_off, &ua[done_common..], &mut f);
+                f
+            };
+            let acc_b: [uint64x2_t; 6] = if s_len + ub.len() <= 31 {
+                Self::neon_accum_single5_packed32(words_ptr, word_off, &ub[done_common..], &mut b);
+                [b[0], b[1], b[2], b[3], b[4], zero]
+            } else {
+                let mut f: [uint64x2_t; 6] = [b[0], b[1], b[2], b[3], b[4], zero];
+                Self::neon_accum_single6_packed32(words_ptr, word_off, &ub[done_common..], &mut f);
+                f
+            };
+            let ge_a: uint64x2_t = Self::neon_threshold_ge_fast(&acc_a, thr_a, masks_a);
+            if (vgetq_lane_u64(ge_a, 0) | vgetq_lane_u64(ge_a, 1)) != 0 {
+                Self::neon_emit_block_hits(base_doc, cap, ge_a, &acc_a, hits_a, max_a);
+            }
+            let ge_b: uint64x2_t = Self::neon_threshold_ge_fast(&acc_b, thr_b, masks_b);
+            if (vgetq_lane_u64(ge_b, 0) | vgetq_lane_u64(ge_b, 1)) != 0 {
+                Self::neon_emit_block_hits(base_doc, cap, ge_b, &acc_b, hits_b, max_b);
+            }
+        }
+    }
+
     /// Evaluates one contiguous 256-doc (`ROW_STRIDE = 8` `u32` words = `32B` per plane) L1D-resident sub-tile for a 32-bit query using 5-plane zero-spill 8-input Harley-Seal CSA (`10` acc regs, `22` free NEON regs).
     ///
     /// # Arguments
@@ -1698,7 +2327,7 @@ impl BitPlaneMatrix {
     /// - `*const u32` - Packed L1D sub-tile pointer (`active_planes * 8` `u32` words).
     /// - `(usize, usize)` - `(base_doc, item_capacity)` for the 256-doc block pair.
     /// - `&[u16]` - Remapped 32-bit query slice.
-    /// - `&[u64; 6]` - Precomputed bit-replicated threshold masks.
+    /// - `(u32, &[u64; 6])` - `(eff_thr, masks)` for fast threshold evaluation.
     /// - `&mut Vec<BitOverlap>` - Output hit collector.
     /// - `&mut u32` - Running maximum observed overlap.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -1707,11 +2336,12 @@ impl BitPlaneMatrix {
         words_ptr: *const u32,
         doc_cap: (usize, usize),
         q_bits: &[u16],
-        masks: &[u64; 6],
+        thr_masks: (u32, &[u64; 6]),
         hits: &mut Vec<BitOverlap>,
         max_ov: &mut u32,
     ) {
         let (base_doc, cap): (usize, usize) = doc_cap;
+        let (thr, masks): (u32, &[u64; 6]) = thr_masks;
         // SAFETY: Caller guarantees `q_bits.len() == 32` and all remapped bits are within `active_planes`.
         unsafe {
             let zero: uint64x2_t = vdupq_n_u64(0);
@@ -1830,17 +2460,8 @@ impl BitPlaneMatrix {
                     ],
                 );
             }
-            let ones: uint64x2_t = vdupq_n_u64(u64::MAX);
-            let vmasks: [uint64x2_t; 6] = [
-                vdupq_n_u64(masks[0]),
-                vdupq_n_u64(masks[1]),
-                vdupq_n_u64(masks[2]),
-                vdupq_n_u64(masks[3]),
-                vdupq_n_u64(masks[4]),
-                vdupq_n_u64(masks[5]),
-            ];
-            let ge0: uint64x2_t = Self::neon_threshold_ge(&acc0, &vmasks, ones);
-            let ge1: uint64x2_t = Self::neon_threshold_ge(&acc1, &vmasks, ones);
+            let ge0: uint64x2_t = Self::neon_threshold_ge_fast(&acc0, thr, masks);
+            let ge1: uint64x2_t = Self::neon_threshold_ge_fast(&acc1, thr, masks);
             let any_hit: uint64x2_t = vorrq_u64(ge0, ge1);
             if (vgetq_lane_u64(any_hit, 0) | vgetq_lane_u64(any_hit, 1)) != 0 {
                 Self::neon_emit_block_hits(base_doc, cap, ge0, &acc0, hits, max_ov);
@@ -3916,6 +4537,8 @@ impl BitPlaneMatrix {
             let (active_planes, q_remapped, q_ranges): (Vec<u16>, Vec<u16>, Vec<(usize, usize)>) =
                 self.build_packed_query_remap(queries, q_indices);
             let active_count: usize = active_planes.len();
+            let (pair_bits, pairs): JaccardPairPlan =
+                Self::build_packed_jaccard_pairs(active_count, &q_remapped, &q_ranges);
             let max_tile_words: usize = tile_blocks * 4;
             let needed_words: usize = active_count * (max_tile_words.max(8) + 24);
             let mut q_masks_cache: Vec<[u64; 6]> = Vec::with_capacity(q_indices.len());
@@ -3962,50 +4585,191 @@ impl BitPlaneMatrix {
                             (packed_d_ptr, (tile_start + 6) * 128),
                         ];
                         for (buf_ptr, base_doc) in sub_tiles {
-                            for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
-                                let (r_start, r_end): (usize, usize) = q_ranges[slot_idx];
-                                let q_bits: &[u16] = &q_remapped[r_start..r_end];
-                                let cur_thr: u32 = eff_thrs[slot_idx];
-                                if cur_thr > (q_bits.len() as u32) {
+                            for &(slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len) in
+                                &pairs
+                            {
+                                let q_idx_a: usize = q_indices[slot_a];
+                                let cur_thr_a: u32 = eff_thrs[slot_a];
+                                let len_a: usize = s_len + ua_len;
+                                let active_a: bool = cur_thr_a <= (len_a as u32);
+                                if slot_b != usize::MAX {
+                                    let q_idx_b: usize = q_indices[slot_b];
+                                    let cur_thr_b: u32 = eff_thrs[slot_b];
+                                    let len_b: usize = s_len + ub_len;
+                                    let active_b: bool = cur_thr_b <= (len_b as u32);
+                                    if active_a
+                                        && active_b
+                                        && s_len <= 31
+                                        && q_prune_cache[slot_a].1 == 0
+                                        && q_prune_cache[slot_b].1 == 0
+                                    {
+                                        let shared_slice: &[u16] = &pair_bits[s_off..s_off + s_len];
+                                        let ua_slice: &[u16] = &pair_bits[ua_off..ua_off + ua_len];
+                                        let ub_slice: &[u16] = &pair_bits[ub_off..ub_off + ub_len];
+                                        let prev_a: usize = out[q_idx_a].len();
+                                        let prev_b: usize = out[q_idx_b].len();
+                                        // SAFETY: NEON is baseline on little-endian aarch64 and `q_idx_a != q_idx_b` guarantees disjoint hit vectors.
+                                        unsafe {
+                                            let out_ptr: *mut Vec<BitOverlap> = out.as_mut_ptr();
+                                            let max_ptr: *mut u32 = max_ovs.as_mut_ptr();
+                                            let hits_a: &mut Vec<BitOverlap> =
+                                                &mut *out_ptr.add(q_idx_a);
+                                            let hits_b: &mut Vec<BitOverlap> =
+                                                &mut *out_ptr.add(q_idx_b);
+                                            let max_a: &mut u32 = &mut *max_ptr.add(slot_a);
+                                            let max_b: &mut u32 = &mut *max_ptr.add(slot_b);
+                                            Self::eval_swar_2q_block5_packed32_neon(
+                                                buf_ptr,
+                                                (0, base_doc, cap),
+                                                (shared_slice, ua_slice, ub_slice),
+                                                (
+                                                    (cur_thr_a, &q_masks_cache[slot_a]),
+                                                    (cur_thr_b, &q_masks_cache[slot_b]),
+                                                ),
+                                                (hits_a, max_a),
+                                                (hits_b, max_b),
+                                            );
+                                            Self::eval_swar_2q_block5_packed32_neon(
+                                                buf_ptr,
+                                                (4, base_doc + 128, cap),
+                                                (shared_slice, ua_slice, ub_slice),
+                                                (
+                                                    (cur_thr_a, &q_masks_cache[slot_a]),
+                                                    (cur_thr_b, &q_masks_cache[slot_b]),
+                                                ),
+                                                (hits_a, max_a),
+                                                (hits_b, max_b),
+                                            );
+                                        }
+                                        if let Some(k) = top_k {
+                                            if out[q_idx_a].len() > prev_a {
+                                                let new_thr: u32 = Self::raise_top_k_threshold(
+                                                    &out[q_idx_a],
+                                                    k,
+                                                    cur_thr_a,
+                                                    max_ovs[slot_a],
+                                                );
+                                                if new_thr != cur_thr_a {
+                                                    eff_thrs[slot_a] = new_thr;
+                                                    q_masks_cache[slot_a] =
+                                                        Self::make_fast_masks(new_thr);
+                                                    q_prune_cache[slot_a] =
+                                                        Self::compute_prune_plan(len_a, new_thr);
+                                                }
+                                            }
+                                            if out[q_idx_b].len() > prev_b {
+                                                let new_thr: u32 = Self::raise_top_k_threshold(
+                                                    &out[q_idx_b],
+                                                    k,
+                                                    cur_thr_b,
+                                                    max_ovs[slot_b],
+                                                );
+                                                if new_thr != cur_thr_b {
+                                                    eff_thrs[slot_b] = new_thr;
+                                                    q_masks_cache[slot_b] =
+                                                        Self::make_fast_masks(new_thr);
+                                                    q_prune_cache[slot_b] =
+                                                        Self::compute_prune_plan(len_b, new_thr);
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    for (slot_idx, q_idx) in [(slot_a, q_idx_a), (slot_b, q_idx_b)]
+                                    {
+                                        let (r_start, r_end): (usize, usize) = q_ranges[slot_idx];
+                                        let q_bits: &[u16] = &q_remapped[r_start..r_end];
+                                        let cur_thr: u32 = eff_thrs[slot_idx];
+                                        if cur_thr > (q_bits.len() as u32) {
+                                            continue;
+                                        }
+                                        let prev_len: usize = out[q_idx].len();
+                                        // SAFETY: NEON is baseline on little-endian aarch64 and all remapped bits are `< active_count`.
+                                        unsafe {
+                                            if q_bits.len() == 32 && q_prune_cache[slot_idx].1 == 0
+                                            {
+                                                Self::eval_swar_pair_q32_packed32_neon(
+                                                    buf_ptr,
+                                                    (base_doc, cap),
+                                                    q_bits,
+                                                    (cur_thr, &q_masks_cache[slot_idx]),
+                                                    &mut out[q_idx],
+                                                    &mut max_ovs[slot_idx],
+                                                );
+                                            } else {
+                                                Self::eval_swar_pair_packed32_neon(
+                                                    buf_ptr,
+                                                    (base_doc, cap),
+                                                    q_bits,
+                                                    &q_masks_cache[slot_idx],
+                                                    q_prune_cache[slot_idx],
+                                                    &mut out[q_idx],
+                                                    &mut max_ovs[slot_idx],
+                                                );
+                                            }
+                                        }
+                                        if let Some(k) = top_k
+                                            && out[q_idx].len() > prev_len
+                                        {
+                                            let new_thr: u32 = Self::raise_top_k_threshold(
+                                                &out[q_idx],
+                                                k,
+                                                cur_thr,
+                                                max_ovs[slot_idx],
+                                            );
+                                            if new_thr != cur_thr {
+                                                eff_thrs[slot_idx] = new_thr;
+                                                q_masks_cache[slot_idx] =
+                                                    Self::make_fast_masks(new_thr);
+                                                q_prune_cache[slot_idx] =
+                                                    Self::compute_prune_plan(q_bits.len(), new_thr);
+                                            }
+                                        }
+                                    }
                                     continue;
                                 }
-                                let prev_len: usize = out[q_idx].len();
+                                if !active_a {
+                                    continue;
+                                }
+                                let (r_start, r_end): (usize, usize) = q_ranges[slot_a];
+                                let q_bits: &[u16] = &q_remapped[r_start..r_end];
+                                let prev_len: usize = out[q_idx_a].len();
                                 // SAFETY: NEON is baseline on little-endian aarch64 and all remapped bits are `< active_count`.
                                 unsafe {
-                                    if q_bits.len() == 32 && q_prune_cache[slot_idx].1 == 0 {
+                                    if q_bits.len() == 32 && q_prune_cache[slot_a].1 == 0 {
                                         Self::eval_swar_pair_q32_packed32_neon(
                                             buf_ptr,
                                             (base_doc, cap),
                                             q_bits,
-                                            &q_masks_cache[slot_idx],
-                                            &mut out[q_idx],
-                                            &mut max_ovs[slot_idx],
+                                            (cur_thr_a, &q_masks_cache[slot_a]),
+                                            &mut out[q_idx_a],
+                                            &mut max_ovs[slot_a],
                                         );
                                     } else {
                                         Self::eval_swar_pair_packed32_neon(
                                             buf_ptr,
                                             (base_doc, cap),
                                             q_bits,
-                                            &q_masks_cache[slot_idx],
-                                            q_prune_cache[slot_idx],
-                                            &mut out[q_idx],
-                                            &mut max_ovs[slot_idx],
+                                            &q_masks_cache[slot_a],
+                                            q_prune_cache[slot_a],
+                                            &mut out[q_idx_a],
+                                            &mut max_ovs[slot_a],
                                         );
                                     }
                                 }
                                 if let Some(k) = top_k
-                                    && out[q_idx].len() > prev_len
+                                    && out[q_idx_a].len() > prev_len
                                 {
                                     let new_thr: u32 = Self::raise_top_k_threshold(
-                                        &out[q_idx],
+                                        &out[q_idx_a],
                                         k,
-                                        cur_thr,
-                                        max_ovs[slot_idx],
+                                        cur_thr_a,
+                                        max_ovs[slot_a],
                                     );
-                                    if new_thr != cur_thr {
-                                        eff_thrs[slot_idx] = new_thr;
-                                        q_masks_cache[slot_idx] = Self::make_fast_masks(new_thr);
-                                        q_prune_cache[slot_idx] =
+                                    if new_thr != cur_thr_a {
+                                        eff_thrs[slot_a] = new_thr;
+                                        q_masks_cache[slot_a] = Self::make_fast_masks(new_thr);
+                                        q_prune_cache[slot_a] =
                                             Self::compute_prune_plan(q_bits.len(), new_thr);
                                     }
                                 }

@@ -154,8 +154,14 @@ pub(crate) const TBM_V6_HI_DIR_SHIFT: u32 = 48;
 /// Initial nibble shift for IPv6 Tree-Bitmap traversal immediately below the flat DIR-16 root (`128 - 16 - 4`).
 pub(crate) const TBM_V6_START_SHIFT: u32 = 108;
 
-/// Tag bit on a direct root or L2 entry indicating a 256-entry child sub-table (sign bit for single-instruction test).
-pub(crate) const TBM_DIR_L2_FLAG: u64 = 1u64 << 63;
+/// Tag bit on a 32-bit direct root or L2 entry indicating a 256-entry child sub-table (sign bit for single-instruction test).
+pub(crate) const TBM_DIR_L2_FLAG: u32 = 1u32 << 31;
+
+/// Tag bit on a 32-bit direct entry indicating a deeper Tree-Bitmap node walk (`entry >= TBM_DIR_NODE_FLAG` and `(entry as i32) >= 0`).
+pub(crate) const TBM_DIR_NODE_FLAG: u32 = 1u32 << 30;
+
+/// 30-bit payload mask extracting a sub-table index or Tree-Bitmap node index from a tagged 32-bit direct entry.
+pub(crate) const TBM_DIR_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
 
 /// Number of entries in each 8-bit direct sub-table (`2^8 = 256` entries = 2 KiB).
 pub(crate) const TBM_V6_L2_ENTRIES: usize = 256;
@@ -192,9 +198,6 @@ pub(crate) const TBM_V4_L2_MIN_CHILDREN: u32 = 6;
 
 /// Minimum nibble children at depth 16 or depth 24 required to promote a dense IPv6 bucket into a 256-entry direct sub-table.
 pub(crate) const TBM_V6_L2_MIN_CHILDREN: u32 = 2;
-
-/// Bit shift packing the child node index (`+1`) into the upper 32 bits of a direct root entry.
-pub(crate) const TBM_DIR_NODE_SHIFT: u32 = 32;
 
 /// Bit position of the highest valid bit in a 16-bit internal Tree-Bitmap word.
 pub(crate) const TBM_BITMAP_TOP_BIT: u32 = 15;

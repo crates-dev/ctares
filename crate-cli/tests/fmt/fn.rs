@@ -2180,3 +2180,127 @@ async fn test_parallel_rustfmt_editions_targets_check_write_and_glob_fallback() 
     }
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
+
+#[tokio::test]
+async fn test_resolve_rustfmt_binary_and_parallel_workspace_discovery() {
+    let root: PathBuf = temp_dir().join("crate_cli_resolve_rustfmt_and_par_ws");
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+    let fake_home: PathBuf = root.join("home");
+    let cargo_bin: PathBuf = fake_home.join(".cargo/bin");
+    let tc_bin: PathBuf = fake_home.join(".rustup/toolchains/stable-test/bin");
+    let nightly_bin: PathBuf = fake_home.join(".rustup/toolchains/nightly-test/bin");
+    let ws_dir: PathBuf = root.join("ws");
+    create_dir_all(&cargo_bin).await.unwrap();
+    create_dir_all(&tc_bin).await.unwrap();
+    create_dir_all(&nightly_bin).await.unwrap();
+    create_dir_all(&ws_dir).await.unwrap();
+    let proxy: PathBuf = cargo_bin.join("rustfmt");
+    let real_stable: PathBuf = tc_bin.join("rustfmt");
+    let real_nightly: PathBuf = nightly_bin.join("rustfmt");
+    write(&proxy, "").await.unwrap();
+    write(&real_stable, "").await.unwrap();
+    write(&real_nightly, "").await.unwrap();
+    let non_proxy: PathBuf = root.join("custom/rustfmt");
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(&non_proxy, &ws_dir, None),
+        non_proxy
+    );
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(Path::new("rustfmt"), &ws_dir, None),
+        PathBuf::from("rustfmt")
+    );
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(&proxy, &ws_dir, None),
+        proxy
+    );
+    let settings: PathBuf = fake_home.join(".rustup/settings.toml");
+    write(
+        &settings,
+        "# header\n\nversion = \"12\"\ndefault_toolchain_extra = \"x\"\ndefault_toolchain = unquoted\ndefault_toolchain = \"\"\ndefault_toolchain = \"stable-test\"\n[overrides]\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(&proxy, &ws_dir, None),
+        real_stable
+    );
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(&proxy, &ws_dir, Some("")),
+        real_stable
+    );
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(&proxy, &ws_dir, Some("nightly-test")),
+        real_nightly
+    );
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(&proxy, &ws_dir, Some("missing-tc")),
+        proxy
+    );
+    write(
+        &settings,
+        "default_toolchain = \"stable-test\"\n[overrides]\n\"/tmp/a\" = \"nightly\"\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(&proxy, &ws_dir, None),
+        proxy
+    );
+    write(&settings, "default_toolchain = \"stable-test\"\n")
+        .await
+        .unwrap();
+    let pin_toml: PathBuf = ws_dir.join("rust-toolchain.toml");
+    write(&pin_toml, "[toolchain]\nchannel = \"nightly\"\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(&proxy, &ws_dir, None),
+        proxy
+    );
+    let _: Result<(), io::Error> = fs::remove_file(&pin_toml).await;
+    let pin_legacy: PathBuf = ws_dir.join("rust-toolchain");
+    write(&pin_legacy, "nightly\n").await.unwrap();
+    assert_eq!(
+        WorkspaceFormatter::resolve_rustfmt_binary(&proxy, &ws_dir, None),
+        proxy
+    );
+    let _: Result<(), io::Error> = fs::remove_file(&pin_legacy).await;
+    let mut members: Vec<String> = Vec::new();
+    for idx in 0..5usize {
+        let name: String = format!("m{idx}");
+        let m_dir: PathBuf = ws_dir.join(&name);
+        create_dir_all(m_dir.join("src")).await.unwrap();
+        write(
+            m_dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .await
+        .unwrap();
+        write(m_dir.join("src/lib.rs"), format!("pub fn f{idx}() {{}}\n"))
+            .await
+            .unwrap();
+        members.push(format!("\"{name}\""));
+    }
+    write(
+        ws_dir.join("Cargo.toml"),
+        format!("[workspace]\nmembers = [{}]\n", members.join(", ")),
+    )
+    .await
+    .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&ws_dir.join("Cargo.toml"), true)
+            .await
+            .is_ok()
+    );
+    let no_manifest_dir: PathBuf = root.join("no_manifest");
+    create_dir_all(&no_manifest_dir).await.unwrap();
+    write(no_manifest_dir.join("README.md"), "# Ok\n")
+        .await
+        .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&no_manifest_dir, true)
+            .await
+            .is_ok()
+    );
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+}

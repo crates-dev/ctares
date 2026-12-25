@@ -178,7 +178,7 @@ impl UuidV7 {
         ]
     }
 
-    /// Encodes the UUIDv7 into a 36-byte ASCII buffer using ARM64 NEON table lookups.
+    /// Encodes the UUIDv7 into a 36-byte ASCII buffer using ARM64 NEON table lookups and vectorized hyphen insertion.
     ///
     /// # Returns
     ///
@@ -187,7 +187,7 @@ impl UuidV7 {
     #[inline(always)]
     fn encode_stack_fast(self) -> [u8; UUID_STR_LEN] {
         let b: [u8; 16] = self.to_bytes();
-        let mut buf: [u8; UUID_STR_LEN] = [b'-'; UUID_STR_LEN];
+        let mut buf: MaybeUninit<[u8; UUID_STR_LEN]> = MaybeUninit::uninit();
         unsafe {
             let v: uint8x16_t = vld1q_u8(b.as_ptr());
             let lut: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
@@ -196,26 +196,17 @@ impl UuidV7 {
             let hi_ch: uint8x16_t = vqtbl1q_u8(lut, hi_n);
             let lo_ch: uint8x16_t = vqtbl1q_u8(lut, lo_n);
             let zipped: uint8x16x2_t = vzipq_u8(hi_ch, lo_ch);
-            let dst: *mut u8 = buf.as_mut_ptr();
-            dst.cast::<u64>()
-                .write_unaligned(vgetq_lane_u64::<0>(vreinterpretq_u64_u8(zipped.0)));
-            dst.add(9)
+            let tbl: uint8x16x3_t = uint8x16x3_t(zipped.0, zipped.1, vdupq_n_u8(UUID_HYPHEN_BYTE));
+            let out0: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_ENC_SHUF0.as_ptr()));
+            let out1: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_ENC_SHUF1.as_ptr()));
+            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+            vst1q_u8(dst, out0);
+            vst1q_u8(dst.add(16), out1);
+            dst.add(32)
                 .cast::<u32>()
-                .write_unaligned(vgetq_lane_u32::<2>(vreinterpretq_u32_u8(zipped.0)));
-            dst.add(14)
-                .cast::<u32>()
-                .write_unaligned(vgetq_lane_u32::<3>(vreinterpretq_u32_u8(zipped.0)));
-            dst.add(19)
-                .cast::<u32>()
-                .write_unaligned(vgetq_lane_u32::<0>(vreinterpretq_u32_u8(zipped.1)));
-            dst.add(24)
-                .cast::<u32>()
-                .write_unaligned(vgetq_lane_u32::<1>(vreinterpretq_u32_u8(zipped.1)));
-            dst.add(28)
-                .cast::<u64>()
-                .write_unaligned(vgetq_lane_u64::<1>(vreinterpretq_u64_u8(zipped.1)));
+                .write_unaligned(vgetq_lane_u32::<3>(vreinterpretq_u32_u8(zipped.1)));
+            buf.assume_init()
         }
-        buf
     }
 
     /// Encodes the UUIDv7 into a 36-byte ASCII buffer using pair table lookups on non-NEON targets.
