@@ -570,3 +570,26 @@ fn test_keyed_high_capacity_hot_key_contention_exact_bounds_and_invalidation() {
     assert!(unit_ns_lim.check_at_ns("u-key", 20_000).is_allowed());
     assert!(unit_ns_lim.check_at_ns("u-key", 5_000).is_allowed());
 }
+
+#[test]
+fn test_keyed_low_capacity_uncontended_fallback_contention() {
+    let cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(20, 1, 1).unwrap();
+    let lim: Arc<KeyedRateLimiter<String>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(cfg), 64).unwrap());
+    assert!(lim.check_at_ns("hot-low-cap", 0).is_allowed());
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let l_ref: Arc<KeyedRateLimiter<String>> = Arc::clone(&lim);
+        let b_ref: Arc<Barrier> = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            b_ref.wait();
+            for step in 1..=4_000u64 {
+                let _: RateLimitDecision = l_ref.check_at_ns("hot-low-cap", step);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+}
