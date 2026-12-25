@@ -173,8 +173,17 @@ impl CircuitBreaker {
     #[inline(always)]
     pub fn allow_at_ns(&self, now_ns: u64) -> bool {
         let current: u64 = self.get_state_word().load(Ordering::Relaxed);
-        if (current >> STATE_SHIFT) == STATE_CLOSED {
+        let tag: u64 = current >> STATE_SHIFT;
+        if tag == STATE_CLOSED {
             return true;
+        }
+        if tag == STATE_OPEN {
+            fence(Ordering::Acquire);
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            let opened_at: u64 = self.load_opened_at_relaxed(generation);
+            if now_ns.saturating_sub(opened_at) < self.get_config().get_cooldown_ns() {
+                return false;
+            }
         }
         self.try_acquire_slow_at_ns(now_ns).is_allowed()
     }
@@ -211,9 +220,26 @@ impl CircuitBreaker {
     #[inline(always)]
     pub fn try_acquire_at_ns(&self, now_ns: u64) -> CircuitDecision {
         let initial: u64 = self.get_state_word().load(Ordering::Relaxed);
-        if (initial >> STATE_SHIFT) == STATE_CLOSED {
+        let tag: u64 = initial >> STATE_SHIFT;
+        if tag == STATE_CLOSED {
             let generation: u32 = ((initial >> GEN_SHIFT) & GEN_MASK) as u32;
             return CircuitDecision::new(true, CircuitState::Closed, generation, 0, false);
+        }
+        if tag == STATE_OPEN {
+            fence(Ordering::Acquire);
+            let generation: u32 = ((initial >> GEN_SHIFT) & GEN_MASK) as u32;
+            let opened_at: u64 = self.load_opened_at_relaxed(generation);
+            let elapsed: u64 = now_ns.saturating_sub(opened_at);
+            let cooldown_ns: u64 = self.get_config().get_cooldown_ns();
+            if elapsed < cooldown_ns {
+                return CircuitDecision::new(
+                    false,
+                    CircuitState::Open,
+                    generation,
+                    cooldown_ns - elapsed,
+                    false,
+                );
+            }
         }
         self.try_acquire_slow_at_ns(now_ns)
     }
@@ -756,7 +782,35 @@ impl CircuitBreaker {
     /// - `u16` - Updated consecutive failure count (`0` if state transitioned away).
     #[inline(always)]
     pub(crate) fn increment_closed_consecutive(&self, target_gen: u32, initial_word: u64) -> u16 {
-        let _: u64 = initial_word;
+        let state_atomic: &AtomicU64 = self.get_state_word();
+        let initial_consec: u16 = ((initial_word >> HI_AUX_SHIFT) & AUX_MASK) as u16;
+        if initial_consec < u16::MAX
+            && state_atomic
+                .compare_exchange_weak(
+                    initial_word,
+                    initial_word + (1u64 << HI_AUX_SHIFT),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            return initial_consec + 1;
+        }
+        self.increment_closed_consecutive_slow(target_gen)
+    }
+
+    /// Cold CAS loop incrementing the consecutive failure streak under contention or saturation.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Active closed generation.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Updated consecutive failure count (`0` if state transitioned away).
+    #[cold]
+    #[inline(never)]
+    fn increment_closed_consecutive_slow(&self, target_gen: u32) -> u16 {
         let expected_prefix: u64 = target_gen as u64;
         let state_atomic: &AtomicU64 = self.get_state_word();
         match state_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {

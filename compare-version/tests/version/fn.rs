@@ -268,3 +268,77 @@ fn test_version_comparators_validation_satisfies_all_and_sort() {
     let mut bad_list: [&str; 2] = ["1.0.0", "x.y.z"];
     assert!(CompareVersion::sort_versions(&mut bad_list).is_err());
 }
+
+#[test]
+fn test_version_packed_fast_path_boundaries_and_ranges() {
+    assert_eq!(
+        CompareVersion::compare_version("12.34.56", "12.34.56").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("12.34.56", "12.34.57").unwrap(),
+        VersionLevel::Less
+    );
+    assert_eq!(
+        CompareVersion::compare_version("12.34.58", "12.34.57").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::compare_version("999999.999999.999999", "999999.999999.999998").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1000000.0.0", "999999.999999.999999").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.1000000.0", "1.999999.0").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.1000000", "1.2.999999").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::compare_version("123456.123456.1234567", "123456.123456.1234566").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::compare_version("123456", "0.0.123456").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("12345.", "1.0.0").unwrap_err(),
+        VersionError::PatchVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("10..20", "1.0.0").unwrap_err(),
+        VersionError::MinorVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("10.234", "10.0.234").unwrap(),
+        VersionLevel::Equal
+    );
+    assert_eq!(
+        CompareVersion::compare_version("10.20.", "1.0.0").unwrap_err(),
+        VersionError::PatchVersionError
+    );
+    assert_eq!(
+        CompareVersion::compare_version("10.20.3a", "1.0.0").unwrap_err(),
+        VersionError::PatchVersionError
+    );
+    assert!(CompareVersion::is_valid("12.34.56"));
+    assert!(CompareVersion::is_valid("1234567.0.0"));
+    assert!(!CompareVersion::is_valid("10.20.3a"));
+    assert!(CompareVersion::matches_version_range("1.2.5", "^1.2.0").unwrap());
+    assert!(CompareVersion::matches_version_range("1.3.0", "^1.2.0").unwrap());
+    assert!(!CompareVersion::matches_version_range("1.1.9", "^1.2.0").unwrap());
+    assert!(!CompareVersion::matches_version_range("2.0.0", "^1.2.0").unwrap());
+    assert!(CompareVersion::matches_version_range("1.2.5", "~1.2.3").unwrap());
+    assert!(!CompareVersion::matches_version_range("1.2.2", "~1.2.3").unwrap());
+    assert!(!CompareVersion::matches_version_range("1.3.0", "~1.2.3").unwrap());
+    assert!(!CompareVersion::matches_version_range("2.2.3", "~1.2.3").unwrap());
+    assert!(CompareVersion::matches_version_range("1.2.3-rc", "~1.2.3").unwrap());
+    assert!(!CompareVersion::matches_version_range("2.0.0-alpha", "^1.2.0").unwrap());
+    assert!(!CompareVersion::matches_version_range("1.3.0-alpha", "~1.2.3").unwrap());
+}

@@ -278,9 +278,9 @@ fn test_keyed_concurrent_insert_race_overflow_readers_and_evict_race() {
         Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(cfg), 256).unwrap());
     assert!(ov_lim.check_at_ns(&CollidingKey(0), 0).is_allowed());
     let writers_left: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(6));
-    let bar_ov: Arc<Barrier> = Arc::new(Barrier::new(48));
-    let mut ov_handles: Vec<JoinHandle<()>> = Vec::with_capacity(48);
-    for tid in 0..48u32 {
+    let bar_ov: Arc<Barrier> = Arc::new(Barrier::new(72));
+    let mut ov_handles: Vec<JoinHandle<()>> = Vec::with_capacity(72);
+    for tid in 0..72u32 {
         let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&ov_lim);
         let left_ref: Arc<AtomicUsize> = Arc::clone(&writers_left);
         let b_ref: Arc<Barrier> = Arc::clone(&bar_ov);
@@ -343,6 +343,21 @@ fn test_keyed_contains_batch_evict_older_and_large_shard_eviction() {
     let live_batch: Vec<RateLimitDecision> = lim.check_batch(&["gamma"]);
     assert_eq!(live_batch.len(), 1);
     assert!(live_batch[0].is_allowed());
+    let mut reused_out: Vec<RateLimitDecision> = Vec::new();
+    lim.check_batch_at_ns_into(
+        &["alpha", "beta", "gamma", "delta", "alpha"],
+        200,
+        &mut reused_out,
+    );
+    assert_eq!(reused_out.len(), 5);
+    for decision in &reused_out {
+        assert!(decision.is_allowed());
+    }
+    lim.check_batch_into(&["alpha", "delta"], &mut reused_out);
+    assert_eq!(reused_out.len(), 2);
+    let empty_keys: [&str; 0] = [];
+    lim.check_batch_at_ns_into(&empty_keys, 200, &mut reused_out);
+    assert!(reused_out.is_empty());
     assert_eq!(lim.evict_older_than_ns(50), 0);
     let _: RateLimitDecision = lim.check_at_ns("beta", 2_000_000);
     let evicted: usize = lim.evict_older_than_ns(1_000_000);
@@ -419,7 +434,7 @@ fn test_keyed_swar_probing_tombstone_reuse_batch_and_clock() {
     }
     assert!(tomb_lim.check_at_ns(&CollidingKey(100), 1_000).is_allowed());
     let shared: Arc<KeyedRateLimiter<CollidingKey>> = Arc::new(lim);
-    let threads: usize = 40;
+    let threads: usize = 72;
     let bar: Arc<Barrier> = Arc::new(Barrier::new(threads));
     let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(threads);
     for tid in 0..threads {

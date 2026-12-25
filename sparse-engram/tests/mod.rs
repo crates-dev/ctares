@@ -20,8 +20,8 @@ use std::{
     path::{Path, PathBuf},
     process, ptr,
     sync::atomic::{AtomicU64, Ordering},
-    thread::{self, Scope, ScopedJoinHandle},
-    time::Instant,
+    thread::{self, Scope, ScopedJoinHandle, sleep},
+    time::{Duration, Instant},
 };
 
 use sparse_engram::*;

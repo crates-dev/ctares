@@ -7,3 +7,5 @@ pub(crate) const RADIX_BITS: u32 = 12;
 pub(crate) const RADIX_BUCKETS: usize = 1 << RADIX_BITS;
 pub(crate) const RADIX_SHIFT: u32 = 64 - RADIX_BITS;
 pub(crate) const EYTZINGER_MIN_BUCKET: usize = 16;
+pub(crate) const PACKED_NODE_MASK: u64 = (1u64 << RADIX_BITS) - 1;
+pub(crate) const PACKED_NODE_LIMIT: usize = 1usize << RADIX_BITS;

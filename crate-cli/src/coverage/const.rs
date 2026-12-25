@@ -198,3 +198,9 @@ pub(crate) const LLVM_FLAG_EXPECTING_MSG: &str = "a boolean or unsigned integer 
 
 /// Serde error expectation message for LLVM coverage tuple rows.
 pub(crate) const LLVM_ROW_EXPECTING_MSG: &str = "a sequence or ignored string marker";
+
+/// Minimum number of merged source files required to fan out coverage summarization across threads.
+pub(crate) const COV_PARALLEL_FILE_THRESHOLD: usize = 16;
+
+/// Target number of merged source files assigned per worker thread during coverage summarization.
+pub(crate) const COV_FILES_PER_WORKER: usize = 8;

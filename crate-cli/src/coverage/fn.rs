@@ -190,6 +190,176 @@ pub(crate) fn range_intersects_sorted(sorted_lines: &[usize], start: usize, end:
     idx < sorted_lines.len() && sorted_lines[idx] <= end
 }
 
+/// Summarizes a slice of merged per-file coverage accumulators into totals and per-file stats.
+///
+/// # Arguments
+///
+/// - `&[MergedFileAccum]` - Slice of per-file coverage accumulators.
+/// - `&HashMap<PathBuf, HashSet<usize>>` - Changed 1-based lines per canonical file path.
+///
+/// # Returns
+///
+/// - `FileSummaryBatch` - Partial totals and per-file statistics for the slice.
+pub(crate) fn summarize_merged_slice(
+    slice: &[MergedFileAccum],
+    changed_lines: &HashMap<PathBuf, HashSet<usize>>,
+) -> FileSummaryBatch {
+    let mut batch: FileSummaryBatch = FileSummaryBatch {
+        files: Vec::with_capacity(slice.len()),
+        ..FileSummaryBatch::default()
+    };
+    for accum in slice {
+        let mut f_lc: usize = 0;
+        let mut f_lcov: usize = 0;
+        let mut missed_lines: Vec<usize> = Vec::new();
+        for (ln, &cnt) in accum.lines.iter().enumerate() {
+            if cnt != LINE_COUNT_UNSET {
+                f_lc += 1;
+                if cnt > 0 {
+                    f_lcov += 1;
+                } else {
+                    missed_lines.push(ln);
+                }
+            }
+        }
+        let f_bc: usize = accum.branches.len() * 2;
+        let f_bcov: usize = accum
+            .branches
+            .values()
+            .map(|&(tc, fc): &(usize, usize)| usize::from(tc > 0) + usize::from(fc > 0))
+            .sum();
+        let f_rc: usize = accum.regions.len();
+        let f_rcov: usize = accum
+            .regions
+            .values()
+            .filter(|&&cnt: &&usize| cnt > 0)
+            .count();
+        let f_fc: usize = accum.functions.len();
+        let f_fcov: usize = accum
+            .functions
+            .values()
+            .filter(|&&cnt: &&usize| cnt > 0)
+            .count();
+        batch.lines_total += f_lc;
+        batch.lines_covered += f_lcov;
+        batch.branches_total += f_bc;
+        batch.branches_covered += f_bcov;
+        batch.regions_total += f_rc;
+        batch.regions_covered += f_rcov;
+        batch.functions_total += f_fc;
+        batch.functions_covered += f_fcov;
+        let mut missed_branches: Vec<[usize; 4]> = accum
+            .branches
+            .iter()
+            .filter_map(
+                |(&(ls, cs, _, _), &(tc, fc)): (&(usize, usize, usize, usize), &(usize, usize))| {
+                    if tc == 0 || fc == 0 {
+                        Some([ls, cs, tc, fc])
+                    } else {
+                        None
+                    }
+                },
+            )
+            .collect();
+        missed_branches.sort_unstable();
+        if let Some(diff_set) = changed_lines.get(&accum.resolved_file) {
+            let mut sorted_diff: Vec<usize> = diff_set.iter().copied().collect();
+            sorted_diff.sort_unstable();
+            for &ln in &sorted_diff {
+                if let Some(&cnt) = accum.lines.get(ln)
+                    && cnt != LINE_COUNT_UNSET
+                {
+                    batch.inc_lines_total += 1;
+                    if cnt > 0 {
+                        batch.inc_lines_covered += 1;
+                    }
+                }
+            }
+            for (&(ls, _, _, _), &(tc, fc)) in &accum.branches {
+                if diff_set.contains(&ls) {
+                    batch.inc_branches_total += 2;
+                    if tc > 0 {
+                        batch.inc_branches_covered += 1;
+                    }
+                    if fc > 0 {
+                        batch.inc_branches_covered += 1;
+                    }
+                }
+            }
+            for (&(ls, _, le, _), &cnt) in &accum.regions {
+                if range_intersects_sorted(&sorted_diff, ls, le) {
+                    batch.inc_regions_total += 1;
+                    if cnt > 0 {
+                        batch.inc_regions_covered += 1;
+                    }
+                }
+            }
+            for (&(ls, _, le, _), &cnt) in &accum.functions {
+                if range_intersects_sorted(&sorted_diff, ls, le) {
+                    batch.inc_functions_total += 1;
+                    if cnt > 0 {
+                        batch.inc_functions_covered += 1;
+                    }
+                }
+            }
+        }
+        batch.files.push(FileCoverageStat {
+            path: accum.rel_name.clone(),
+            lines_covered: f_lcov,
+            lines_total: f_lc,
+            branches_covered: f_bcov,
+            branches_total: f_bc,
+            regions_covered: f_rcov,
+            regions_total: f_rc,
+            functions_covered: f_fcov,
+            functions_total: f_fc,
+            missed_lines,
+            missed_branches,
+        });
+    }
+    batch
+}
+
+/// Merges partial [`FileSummaryBatch`] results produced by parallel workers into a single batch.
+///
+/// # Arguments
+///
+/// - `Vec<FileSummaryBatch>` - Worker batches to fold.
+/// - `usize` - Total number of files across all batches for exact preallocation.
+///
+/// # Returns
+///
+/// - `FileSummaryBatch` - Combined totals and concatenated per-file statistics.
+pub(crate) fn merge_summary_batches(
+    batches: Vec<FileSummaryBatch>,
+    total_files: usize,
+) -> FileSummaryBatch {
+    let mut merged: FileSummaryBatch = FileSummaryBatch {
+        files: Vec::with_capacity(total_files),
+        ..FileSummaryBatch::default()
+    };
+    for part in batches {
+        merged.lines_covered += part.lines_covered;
+        merged.lines_total += part.lines_total;
+        merged.branches_covered += part.branches_covered;
+        merged.branches_total += part.branches_total;
+        merged.regions_covered += part.regions_covered;
+        merged.regions_total += part.regions_total;
+        merged.functions_covered += part.functions_covered;
+        merged.functions_total += part.functions_total;
+        merged.inc_lines_covered += part.inc_lines_covered;
+        merged.inc_lines_total += part.inc_lines_total;
+        merged.inc_branches_covered += part.inc_branches_covered;
+        merged.inc_branches_total += part.inc_branches_total;
+        merged.inc_regions_covered += part.inc_regions_covered;
+        merged.inc_regions_total += part.inc_regions_total;
+        merged.inc_functions_covered += part.inc_functions_covered;
+        merged.inc_functions_total += part.inc_functions_total;
+        merged.files.extend(part.files);
+    }
+    merged
+}
+
 /// Evaluates one metric against an optional threshold and records any gate failure.
 ///
 /// # Arguments

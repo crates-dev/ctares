@@ -81,3 +81,7 @@ pub(crate) const SWAR_BATCH_MIN_CORPUS: usize = 256;
 
 /// Maximum transient [`BitPlaneMatrix`] byte footprint (`1 MiB`) allowed for automatic CPU SWAR batch evaluation.
 pub(crate) const SWAR_AUTO_MAX_BYTES: usize = 1_048_576;
+
+/// Spin iterations executed by a persistent CPU batch worker before parking in the OS kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const WORKER_SPIN_LIMIT: u32 = 256;

@@ -316,3 +316,68 @@ fn test_simd_union_intersect_popcount_counting_estimate_and_hll_merge() {
         assert_eq!(h1.as_registers(), expected.as_slice());
     }
 }
+
+#[test]
+fn test_prefetched_batch_filters_and_benchmark() {
+    let mut bf: BlockedBloomFilter = BlockedBloomFilter::with_rate(131_072, 0.01);
+    let mut cbf: CountingBloomFilter = CountingBloomFilter::with_rate(65_536, 0.01);
+    let mut keys: Vec<[u8; 8]> = Vec::with_capacity(4_096);
+    for i in 0u64..4_096 {
+        keys.push(i.to_le_bytes());
+    }
+    let key_refs: Vec<&[u8]> = keys.iter().map(|k: &[u8; 8]| k.as_slice()).collect();
+    let empty: [&[u8]; 0] = [];
+    assert_eq!(bf.insert_batch(&empty), 0);
+    assert!(bf.contains_batch(&empty).is_empty());
+    cbf.insert_batch(&empty);
+    assert!(cbf.contains_batch(&empty).is_empty());
+    let added: usize = bf.insert_batch(&key_refs);
+    assert!(added > 4_000);
+    let hits: Vec<bool> = bf.contains_batch(&key_refs);
+    assert_eq!(hits.len(), key_refs.len());
+    assert!(hits.iter().all(|&b: &bool| b));
+    cbf.insert_batch(&key_refs);
+    let c_hits: Vec<bool> = cbf.contains_batch(&key_refs);
+    assert_eq!(c_hits.len(), key_refs.len());
+    assert!(c_hits.iter().all(|&b: &bool| b));
+    let mut cbf_small: CountingBloomFilter = CountingBloomFilter::with_slots(64, 3);
+    cbf_small.insert_batch(&key_refs[..16]);
+    assert!(
+        cbf_small
+            .contains_batch(&key_refs[..16])
+            .iter()
+            .all(|&b: &bool| b)
+    );
+    let mut cbf_wide: CountingBloomFilter = CountingBloomFilter::with_slots(1_024, 9);
+    cbf_wide.insert_batch(&key_refs[..16]);
+    assert!(
+        cbf_wide
+            .contains_batch(&key_refs[..16])
+            .iter()
+            .all(|&b: &bool| b)
+    );
+    let mut bf_wide: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 12);
+    let _: usize = bf_wide.insert_batch(&key_refs[..16]);
+    assert!(
+        bf_wide
+            .contains_batch(&key_refs[..16])
+            .iter()
+            .all(|&b: &bool| b)
+    );
+    let rounds: usize = 32;
+    let start_bf: Instant = Instant::now();
+    let mut acc: usize = 0;
+    for _ in 0..rounds {
+        let res: Vec<bool> = bf.contains_batch(black_box(&key_refs));
+        acc += res.len();
+    }
+    let bf_ns: f64 = start_bf.elapsed().as_nanos() as f64 / (rounds * key_refs.len()) as f64;
+    let start_cbf: Instant = Instant::now();
+    for _ in 0..rounds {
+        let res: Vec<bool> = cbf.contains_batch(black_box(&key_refs));
+        acc += res.len();
+    }
+    let cbf_ns: f64 = start_cbf.elapsed().as_nanos() as f64 / (rounds * key_refs.len()) as f64;
+    black_box(acc);
+    println!("[bench bloom-bitset] blocked_batch={bf_ns:.2}ns/op counting_batch={cbf_ns:.2}ns/op");
+}

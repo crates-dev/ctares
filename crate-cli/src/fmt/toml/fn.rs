@@ -323,6 +323,72 @@ pub(crate) fn write_toml_fast_value(
     }
 }
 
+/// Returns `true` when `bytes` contains any byte requiring full CST TOML formatting (`>= 0x80`, `#`, `'`, `\`, or `\t`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw TOML source bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` if a slow-path trigger byte is present.
+#[inline]
+pub(crate) fn has_toml_slow_byte_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut i: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let vhash: uint8x16_t = vdupq_n_u8(TOML_BYTE_HASH);
+        let vsquote: uint8x16_t = vdupq_n_u8(TOML_BYTE_SQUOTE);
+        let vbslash: uint8x16_t = vdupq_n_u8(TOML_BYTE_BACKSLASH);
+        let vtab: uint8x16_t = vdupq_n_u8(TOML_BYTE_TAB);
+        while i + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+            let non_ascii: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(chunk));
+            let m0: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vhash), vceqq_u8(chunk, vsquote));
+            let m1: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vbslash), vceqq_u8(chunk, vtab));
+            let hit: uint8x16_t = vorrq_u8(non_ascii, vorrq_u8(m0, m1));
+            if vmaxvq_u8(hit) != 0 {
+                return true;
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let vhash: __m128i = _mm_set1_epi8(TOML_BYTE_HASH as i8);
+        let vsquote: __m128i = _mm_set1_epi8(TOML_BYTE_SQUOTE as i8);
+        let vbslash: __m128i = _mm_set1_epi8(TOML_BYTE_BACKSLASH as i8);
+        let vtab: __m128i = _mm_set1_epi8(TOML_BYTE_TAB as i8);
+        while i + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+            let m0: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, vhash), _mm_cmpeq_epi8(chunk, vsquote));
+            let m1: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, vbslash), _mm_cmpeq_epi8(chunk, vtab));
+            let mask: i32 = _mm_movemask_epi8(chunk) | _mm_movemask_epi8(_mm_or_si128(m0, m1));
+            if mask != 0 {
+                return true;
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        let b: u8 = unsafe { *ptr.add(i) };
+        if b >= 0x80
+            || b == TOML_BYTE_HASH
+            || b == TOML_BYTE_SQUOTE
+            || b == TOML_BYTE_BACKSLASH
+            || b == TOML_BYTE_TAB
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Attempts zero-CST Taplo 0.7.0 formatting for clean comment-free single-line-value ASCII TOML fitting within 80 columns.
 ///
 /// # Arguments
@@ -334,28 +400,15 @@ pub(crate) fn write_toml_fast_value(
 /// - `Option<String>` - Formatted TOML on fast-path hit, or `None` to fall back to `tidy::toml::format`.
 pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
     let bytes: &[u8] = input.as_bytes();
-    if bytes.is_empty() {
+    if bytes.is_empty() || has_toml_slow_byte_simd(bytes) {
         return None;
-    }
-    for &b in bytes {
-        if b >= 0x80
-            || b == TOML_BYTE_HASH
-            || b == TOML_BYTE_SQUOTE
-            || b == TOML_BYTE_BACKSLASH
-            || b == TOML_BYTE_TAB
-        {
-            return None;
-        }
     }
     let mut out: String = String::with_capacity(bytes.len() + 32);
     let mut pending_blanks: usize = 0;
     let mut line_start: usize = 0;
     let total_len: usize = bytes.len();
     while line_start < total_len {
-        let mut line_end: usize = line_start;
-        while line_end < total_len && bytes[line_end] != TOML_BYTE_LF {
-            line_end += 1;
-        }
+        let line_end: usize = find_byte_simd(bytes, line_start, TOML_BYTE_LF);
         let next_start: usize = if line_end < total_len {
             line_end + 1
         } else {

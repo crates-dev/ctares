@@ -31,6 +31,9 @@ pub(crate) const SWAR_DOLLAR: u64 = 0x2424_2424_2424_2424;
 /// SWAR broadcast mask for ASCII double quote (`"`).
 pub(crate) const SWAR_DQUOTE: u64 = 0x2222_2222_2222_2222;
 
+/// SWAR broadcast mask for ASCII single quote (`'`).
+pub(crate) const SWAR_SQUOTE: u64 = 0x2727_2727_2727_2727;
+
 /// SWAR broadcast mask for ASCII backslash (`\`).
 pub(crate) const SWAR_BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
 

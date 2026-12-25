@@ -1154,6 +1154,84 @@ impl<T> ShardRwLock<T> {
         &self.data
     }
 
+    /// Ensures one-time OS registration for expedited asymmetric process-wide memory barriers.
+    #[inline(always)]
+    pub(crate) fn ensure_asymmetric_barrier_ready() {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if !LINUX_MEMBARRIER_REGISTERED.swap(true, Ordering::Relaxed) {
+            unsafe extern "C" {
+                /// Implements the `syscall` operation on [`Self`].
+                ///
+                /// # Arguments
+                ///
+                /// - `isize` - A `isize` parameter.
+                /// - `...` - A `...` parameter.
+                ///
+                /// # Returns
+                ///
+                /// - `isize` - A `isize` value.
+                fn syscall(num: isize, ...) -> isize;
+            }
+            let _: isize = unsafe {
+                syscall(
+                    SYS_MEMBARRIER,
+                    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+                    0i32,
+                )
+            };
+        }
+    }
+
+    /// Issues an OS asymmetric process-wide memory barrier on the cold writer path when active.
+    #[inline(always)]
+    fn issue_asymmetric_writer_barrier() {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            unsafe extern "C" {
+                /// Implements the `syscall` operation on [`Self`].
+                ///
+                /// # Arguments
+                ///
+                /// - `isize` - A `isize` parameter.
+                /// - `...` - A `...` parameter.
+                ///
+                /// # Returns
+                ///
+                /// - `isize` - A `isize` value.
+                fn syscall(num: isize, ...) -> isize;
+            }
+            let _: isize =
+                unsafe { syscall(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0i32) };
+        }
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                /// Implements the `FlushProcessWriteBuffers` operation on [`Self`].
+                fn FlushProcessWriteBuffers();
+            }
+            unsafe {
+                FlushProcessWriteBuffers();
+            }
+        }
+    }
+
+    /// Issues the reader-entry ordering barrier paired with `issue_asymmetric_writer_barrier`.
+    #[inline(always)]
+    pub(crate) fn reader_entry_barrier() {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        atomic::compiler_fence(Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        atomic::compiler_fence(Ordering::SeqCst);
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        atomic::fence(Ordering::SeqCst);
+    }
+
     /// Acquires a shared read lock using the caller's owned `ReaderSlot` with zero RMW ops.
     ///
     /// # Arguments
@@ -1176,8 +1254,9 @@ impl<T> ShardRwLock<T> {
         if slot.get_owner_tid().load(Ordering::Relaxed) == tid {
             let active: &AtomicU32 = slot.get_active();
             let prev: u32 = active.load(Ordering::Relaxed);
-            active.store(prev + 1, Ordering::SeqCst);
-            if self.get_writer_flag().load(Ordering::SeqCst) == 0 {
+            active.store(prev + 1, Ordering::Relaxed);
+            Self::reader_entry_barrier();
+            if self.get_writer_flag().load(Ordering::Relaxed) == 0 {
                 return ShardReadGuard {
                     counter: active,
                     owned_prev: prev,
@@ -1322,6 +1401,7 @@ impl<T> ShardRwLock<T> {
         {
             Self::backoff_spin(&mut spins);
         }
+        Self::issue_asymmetric_writer_barrier();
         for slot in reader_slots {
             let mut drain_spins: u32 = 0;
             while slot.get_active().load(Ordering::SeqCst) != 0 {
@@ -1501,7 +1581,7 @@ impl<'a> BatchReaderGuard<'a> {
     pub(crate) fn acquire(active: &'a AtomicU32) -> Self {
         let prev: u32 = active.load(Ordering::Relaxed);
         active.store(prev + 1, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
+        ShardRwLock::<()>::reader_entry_barrier();
         Self {
             active,
             prev,
@@ -1522,7 +1602,7 @@ impl<'a> BatchReaderGuard<'a> {
     pub(crate) fn resume(&mut self) {
         let Self { active, prev, held } = self;
         active.store(*prev + 1, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
+        ShardRwLock::<()>::reader_entry_barrier();
         *held = true;
     }
 }
@@ -1673,6 +1753,7 @@ where
         if max_entries == 0 {
             return Err(RateLimitError::ZeroCapacity);
         }
+        ShardRwLock::<()>::ensure_asymmetric_barrier_ready();
         let per_shard_capacity: usize = max_entries.div_ceil(KEYED_SHARD_COUNT).max(1);
         let addr_entropy: u64 = (&policy as *const RateLimitPolicy) as usize as u64;
         let time_entropy: u64 = clock.now_ns();
@@ -1821,7 +1902,7 @@ where
                 );
             }
             let tid: u64 = (raw & !7) | 1;
-            let slot_idx: usize = ((raw >> 14) as usize) & READER_SLOT_MASK;
+            let slot_idx: usize = (((raw >> 14) ^ (raw >> 20)) as usize) & READER_SLOT_MASK;
             (tid, unsafe {
                 self.get_reader_slots().get_unchecked(slot_idx)
             })
@@ -1956,22 +2037,38 @@ where
             let guard: ShardReadGuard<'_, ShardMap<K>> =
                 shard.read_map(reader_slot, self.get_overflow_readers(), tid);
             if let Some(entry) = guard.get_by_hash(hash, key) {
-                let limit: u64 = policy.limit();
-                let can_lease: bool = (cost == 1)
-                    & (limit >= LEASE_MIN_CAPACITY)
-                    & (guard.get_owned_prev() != GUARD_SHARED_OVERFLOW);
-                if can_lease {
-                    // SAFETY: `owned_prev != GUARD_SHARED_OVERFLOW` proves `reader_slot` is owned exclusively by this thread and no user callback runs while `lease` is borrowed.
-                    let lease: &mut LeaseState = unsafe { &mut *reader_slot.get_lease_ptr() };
-                    if lease.has_binding() {
-                        let entry_addr: usize = (entry as *const KeyEntry) as usize;
-                        let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
+                if cost == 1 {
+                    if guard.get_owned_prev() != GUARD_SHARED_OVERFLOW {
+                        // SAFETY: `owned_prev != GUARD_SHARED_OVERFLOW` proves `reader_slot` is owned exclusively by this thread and no user callback runs while `lease` is borrowed.
+                        let lease: &mut LeaseState = unsafe { &mut *reader_slot.get_lease_ptr() };
+                        if lease.has_binding() {
+                            let entry_addr: usize = (entry as *const KeyEntry) as usize;
+                            let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
+                            let limit: u64 = policy.limit();
+                            if let Some(decision) =
+                                lease.try_consume(entry_addr, shard_epoch, now_ns, limit)
+                            {
+                                return decision;
+                            }
+                            if lease.is_bound_to(entry_addr, shard_epoch) {
+                                return lease.refill_or_exact(
+                                    policy,
+                                    entry,
+                                    entry_addr,
+                                    shard_epoch,
+                                    now_ns,
+                                );
+                            }
+                        }
                         if let Some(decision) =
-                            lease.try_consume(entry_addr, shard_epoch, now_ns, limit)
+                            policy.try_check_one_uncontended(entry.get_state(), now_ns)
                         {
+                            entry.touch(now_ns);
                             return decision;
                         }
-                        if lease.is_bound_to(entry_addr, shard_epoch) {
+                        if policy.limit() >= LEASE_MIN_CAPACITY {
+                            let entry_addr: usize = (entry as *const KeyEntry) as usize;
+                            let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
                             return lease.refill_or_exact(
                                 policy,
                                 entry,
@@ -1980,16 +2077,12 @@ where
                                 now_ns,
                             );
                         }
-                    }
-                    if let Some(decision) =
+                    } else if let Some(decision) =
                         policy.try_check_one_uncontended(entry.get_state(), now_ns)
                     {
                         entry.touch(now_ns);
                         return decision;
                     }
-                    let entry_addr: usize = (entry as *const KeyEntry) as usize;
-                    let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                    return lease.refill_or_exact(policy, entry, entry_addr, shard_epoch, now_ns);
                 }
                 let decision: RateLimitDecision =
                     policy.check_n_atomic(entry.get_state(), now_ns, cost);
@@ -2240,6 +2333,90 @@ where
         guard.get_by_hash(hash, key).is_some()
     }
 
+    /// Checks and consumes 1 unit for each key in `keys` into a caller-reusable `out` buffer using the embedded clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Q]` - Slice of borrowed keys to evaluate in order.
+    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in key order.
+    pub fn check_batch_into<Q>(&self, keys: &[&Q], out: &mut Vec<RateLimitDecision>)
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        self.check_batch_at_ns_into(keys, self.get_clock().now_ns(), out);
+    }
+
+    /// Checks and consumes 1 unit for each key in `keys` at explicit timestamp `now_ns` into a caller-reusable `out` buffer.
+    ///
+    /// Amortizes the Dekker `SeqCst` reader fence once across contiguous warm hits and software-prefetches upcoming shards.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Q]` - Slice of borrowed keys to evaluate in order.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in key order.
+    pub fn check_batch_at_ns_into<Q>(
+        &self,
+        keys: &[&Q],
+        now_ns: u64,
+        out: &mut Vec<RateLimitDecision>,
+    ) where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        out.clear();
+        let len: usize = keys.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let policy: &RateLimitPolicy = self.get_policy_ref();
+        let (tid, reader_slot): (u64, &ReaderSlot) = self.current_thread_reader();
+        let owned: bool = if reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid {
+            true
+        } else {
+            reader_slot
+                .get_owner_tid()
+                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        };
+        if !owned {
+            for &key in keys {
+                out.push(self.check_n_at_ns(key, now_ns, 1));
+            }
+            return;
+        }
+        let mut batch_guard: BatchReaderGuard<'_> =
+            BatchReaderGuard::acquire(reader_slot.get_active());
+        let shards: &[KeyedShard<K>] = self.get_shards();
+        let mut i: usize = 0;
+        while i < len {
+            let key: &Q = keys[i];
+            let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
+            let shard: &KeyedShard<K> = unsafe { shards.get_unchecked(shard_idx) };
+            let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
+            if lock.get_writer_flag().load(Ordering::Acquire) == 0 {
+                let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
+                if let Some(entry) = map_ref.get_by_hash(hash, key) {
+                    let decision: RateLimitDecision = policy
+                        .try_check_one_uncontended(entry.get_state(), now_ns)
+                        .unwrap_or_else(|| policy.check_n_atomic(entry.get_state(), now_ns, 1));
+                    entry.touch(now_ns);
+                    out.push(decision);
+                    i += 1;
+                    continue;
+                }
+            }
+            batch_guard.pause();
+            out.push(self.check_n_at_ns(key, now_ns, 1));
+            if i + 1 < len {
+                batch_guard.resume();
+            }
+            i += 1;
+        }
+    }
+
     /// Checks and consumes 1 unit for each key in `keys` using a single monotonic clock read.
     ///
     /// # Arguments
@@ -2275,48 +2452,7 @@ where
         Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     {
         let mut decisions: Vec<RateLimitDecision> = Vec::with_capacity(keys.len());
-        if keys.is_empty() {
-            return decisions;
-        }
-        let policy: &RateLimitPolicy = self.get_policy_ref();
-        let (tid, reader_slot): (u64, &ReaderSlot) = self.current_thread_reader();
-        let owned: bool = if reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid {
-            true
-        } else {
-            reader_slot
-                .get_owner_tid()
-                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        };
-        if !owned {
-            for &key in keys {
-                decisions.push(self.check_n_at_ns(key, now_ns, 1));
-            }
-            return decisions;
-        }
-        let mut batch_guard: BatchReaderGuard<'_> =
-            BatchReaderGuard::acquire(reader_slot.get_active());
-        let len: usize = keys.len();
-        for (i, &key) in keys.iter().enumerate() {
-            let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
-            let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
-            let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
-            if lock.get_writer_flag().load(Ordering::Acquire) == 0 {
-                let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
-                if let Some(entry) = map_ref.get_by_hash(hash, key) {
-                    let decision: RateLimitDecision =
-                        policy.check_n_atomic(entry.get_state(), now_ns, 1);
-                    entry.touch(now_ns);
-                    decisions.push(decision);
-                    continue;
-                }
-            }
-            batch_guard.pause();
-            decisions.push(self.check_n_at_ns(key, now_ns, 1));
-            if i + 1 < len {
-                batch_guard.resume();
-            }
-        }
+        self.check_batch_at_ns_into(keys, now_ns, &mut decisions);
         decisions
     }
 

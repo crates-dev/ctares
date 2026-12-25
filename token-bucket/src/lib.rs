@@ -20,6 +20,8 @@ pub(crate) use hasher::*;
 use std::arch::asm;
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::{
     borrow::Borrow,
     cell::UnsafeCell,
@@ -29,7 +31,7 @@ use std::{
     hint::spin_loop,
     mem::{self, MaybeUninit},
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+    sync::atomic::{self, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     thread::yield_now,
     time::{Duration, Instant},
 };

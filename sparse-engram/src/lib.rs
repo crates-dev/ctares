@@ -34,8 +34,6 @@ use std::arch::x86_64::{
     __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_loadu_si256, _mm256_or_si256,
     _mm256_set1_epi64x, _mm256_storeu_si256, _mm256_testz_si256, _mm256_xor_si256,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use std::thread::{self, Scope, ScopedJoinHandle};
 use std::{
     borrow::Cow,
     cell::{RefCell, RefMut},
@@ -56,12 +54,19 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    cell::UnsafeCell,
+    hint::spin_loop,
+    slice::{from_raw_parts, from_raw_parts_mut},
+    sync::atomic::{AtomicBool, AtomicUsize},
+    thread::{self, JoinHandle, Scope, ScopedJoinHandle, Thread, park, yield_now},
+};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::{
     mem::size_of_val,
     sync::{
         Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::AtomicBool,
         mpsc::{Receiver, SendError, Sender, channel},
     },
 };

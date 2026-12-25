@@ -677,139 +677,54 @@ impl CoverageRunner {
                 }
             }
         }
-        let mut lines_covered: usize = 0;
-        let mut lines_total: usize = 0;
-        let mut branches_covered: usize = 0;
-        let mut branches_total: usize = 0;
-        let mut regions_covered: usize = 0;
-        let mut regions_total: usize = 0;
-        let mut functions_covered: usize = 0;
-        let mut functions_total: usize = 0;
-        let mut inc_lines_covered: usize = 0;
-        let mut inc_lines_total: usize = 0;
-        let mut inc_branches_covered: usize = 0;
-        let mut inc_branches_total: usize = 0;
-        let mut inc_regions_covered: usize = 0;
-        let mut inc_regions_total: usize = 0;
-        let mut inc_functions_covered: usize = 0;
-        let mut inc_functions_total: usize = 0;
-        let mut files: Vec<FileCoverageStat> = Vec::with_capacity(merged_files.len());
-        for MergedFileAccum {
-            rel_name,
-            resolved_file,
-            lines: line_counts,
-            branches: folded_branches,
-            regions: folded_regions,
-            functions: folded_functions,
-        } in merged_files
-        {
-            let mut f_lc: usize = 0;
-            let mut f_lcov: usize = 0;
-            let mut missed_lines: Vec<usize> = Vec::new();
-            for (ln, &cnt) in line_counts.iter().enumerate() {
-                if cnt != LINE_COUNT_UNSET {
-                    f_lc += 1;
-                    if cnt > 0 {
-                        f_lcov += 1;
-                    } else {
-                        missed_lines.push(ln);
-                    }
+        let total_merged: usize = merged_files.len();
+        let worker_count: usize = if total_merged < COV_PARALLEL_FILE_THRESHOLD {
+            1
+        } else {
+            let scaled: usize = (total_merged / COV_FILES_PER_WORKER).max(1);
+            available_parallelism()
+                .map(|n: NonZeroUsize| n.get())
+                .unwrap_or(1)
+                .min(scaled)
+                .min(total_merged)
+        };
+        let summary: FileSummaryBatch = if worker_count <= 1 {
+            summarize_merged_slice(&merged_files, changed_lines)
+        } else {
+            let chunk_size: usize = total_merged.div_ceil(worker_count);
+            let batches: Vec<FileSummaryBatch> = scope(|s: &Scope<'_, '_>| {
+                let mut handles: Vec<ScopedJoinHandle<'_, FileSummaryBatch>> =
+                    Vec::with_capacity(worker_count);
+                for chunk in merged_files.chunks(chunk_size) {
+                    handles.push(s.spawn(move || summarize_merged_slice(chunk, changed_lines)));
                 }
-            }
-            let f_bc: usize = folded_branches.len() * 2;
-            let f_bcov: usize = folded_branches
-                .values()
-                .map(|&(tc, fc): &(usize, usize)| usize::from(tc > 0) + usize::from(fc > 0))
-                .sum();
-            let f_rc: usize = folded_regions.len();
-            let f_rcov: usize = folded_regions
-                .values()
-                .filter(|&&cnt: &&usize| cnt > 0)
-                .count();
-            let f_fc: usize = folded_functions.len();
-            let f_fcov: usize = folded_functions
-                .values()
-                .filter(|&&cnt: &&usize| cnt > 0)
-                .count();
-            lines_total += f_lc;
-            lines_covered += f_lcov;
-            branches_total += f_bc;
-            branches_covered += f_bcov;
-            regions_total += f_rc;
-            regions_covered += f_rcov;
-            functions_total += f_fc;
-            functions_covered += f_fcov;
-            let mut missed_branches: Vec<[usize; 4]> = folded_branches
-                .iter()
-                .filter_map(
-                    |(&(ls, cs, _, _), &(tc, fc)): (
-                        &(usize, usize, usize, usize),
-                        &(usize, usize),
-                    )| {
-                        if tc == 0 || fc == 0 {
-                            Some([ls, cs, tc, fc])
-                        } else {
-                            None
-                        }
-                    },
-                )
-                .collect();
-            missed_branches.sort_unstable();
-            if let Some(diff_set) = changed_lines.get(&resolved_file) {
-                let mut sorted_diff: Vec<usize> = diff_set.iter().copied().collect();
-                sorted_diff.sort_unstable();
-                for &ln in &sorted_diff {
-                    if let Some(&cnt) = line_counts.get(ln)
-                        && cnt != LINE_COUNT_UNSET
-                    {
-                        inc_lines_total += 1;
-                        if cnt > 0 {
-                            inc_lines_covered += 1;
-                        }
-                    }
+                let mut out: Vec<FileSummaryBatch> = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    out.push(handle.join().unwrap_or_default());
                 }
-                for (&(ls, _, _, _), &(tc, fc)) in &folded_branches {
-                    if diff_set.contains(&ls) {
-                        inc_branches_total += 2;
-                        if tc > 0 {
-                            inc_branches_covered += 1;
-                        }
-                        if fc > 0 {
-                            inc_branches_covered += 1;
-                        }
-                    }
-                }
-                for (&(ls, _, le, _), &cnt) in &folded_regions {
-                    if range_intersects_sorted(&sorted_diff, ls, le) {
-                        inc_regions_total += 1;
-                        if cnt > 0 {
-                            inc_regions_covered += 1;
-                        }
-                    }
-                }
-                for (&(ls, _, le, _), &cnt) in &folded_functions {
-                    if range_intersects_sorted(&sorted_diff, ls, le) {
-                        inc_functions_total += 1;
-                        if cnt > 0 {
-                            inc_functions_covered += 1;
-                        }
-                    }
-                }
-            }
-            files.push(FileCoverageStat {
-                path: rel_name,
-                lines_covered: f_lcov,
-                lines_total: f_lc,
-                branches_covered: f_bcov,
-                branches_total: f_bc,
-                regions_covered: f_rcov,
-                regions_total: f_rc,
-                functions_covered: f_fcov,
-                functions_total: f_fc,
-                missed_lines,
-                missed_branches,
+                out
             });
-        }
+            merge_summary_batches(batches, total_merged)
+        };
+        let FileSummaryBatch {
+            lines_covered,
+            lines_total,
+            branches_covered,
+            branches_total,
+            regions_covered,
+            regions_total,
+            functions_covered,
+            functions_total,
+            inc_lines_covered,
+            inc_lines_total,
+            inc_branches_covered,
+            inc_branches_total,
+            inc_regions_covered,
+            inc_regions_total,
+            inc_functions_covered,
+            inc_functions_total,
+            mut files,
+        } = summary;
         files.sort_by(|a: &FileCoverageStat, b: &FileCoverageStat| a.get_path().cmp(b.get_path()));
         let mut failed_gates: Vec<String> = Vec::new();
         let full_lines: MetricCoverage = evaluate_metric(

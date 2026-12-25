@@ -855,7 +855,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `usize` - Number of ASCII bytes written.
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     unsafe fn write_encoded_field_raw(field: &FormField, dst: *mut u8) -> usize {
         // SAFETY: Caller guarantees sufficient writable capacity at `dst`.
         unsafe {

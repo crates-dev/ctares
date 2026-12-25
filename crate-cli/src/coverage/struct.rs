@@ -298,6 +298,45 @@ pub(crate) struct MergedFileAccum {
     pub(crate) functions: HashMap<CoverageSpanKey, usize>,
 }
 
+/// Partial coverage totals and per-file statistics produced by summarizing a slice of [`MergedFileAccum`].
+#[derive(Default)]
+pub(crate) struct FileSummaryBatch {
+    /// Covered executable lines across summarized files.
+    pub(crate) lines_covered: usize,
+    /// Total executable lines across summarized files.
+    pub(crate) lines_total: usize,
+    /// Covered branch outcomes across summarized files.
+    pub(crate) branches_covered: usize,
+    /// Total branch outcomes across summarized files.
+    pub(crate) branches_total: usize,
+    /// Covered code regions across summarized files.
+    pub(crate) regions_covered: usize,
+    /// Total code regions across summarized files.
+    pub(crate) regions_total: usize,
+    /// Covered deduplicated functions across summarized files.
+    pub(crate) functions_covered: usize,
+    /// Total deduplicated functions across summarized files.
+    pub(crate) functions_total: usize,
+    /// Covered incremental changed lines across summarized files.
+    pub(crate) inc_lines_covered: usize,
+    /// Total incremental changed lines across summarized files.
+    pub(crate) inc_lines_total: usize,
+    /// Covered incremental changed branch outcomes across summarized files.
+    pub(crate) inc_branches_covered: usize,
+    /// Total incremental changed branch outcomes across summarized files.
+    pub(crate) inc_branches_total: usize,
+    /// Covered incremental changed code regions across summarized files.
+    pub(crate) inc_regions_covered: usize,
+    /// Total incremental changed code regions across summarized files.
+    pub(crate) inc_regions_total: usize,
+    /// Covered incremental changed functions across summarized files.
+    pub(crate) inc_functions_covered: usize,
+    /// Total incremental changed functions across summarized files.
+    pub(crate) inc_functions_total: usize,
+    /// Per-file statistics collected for this batch.
+    pub(crate) files: Vec<FileCoverageStat>,
+}
+
 /// Namespace for LLVM coverage execution and threshold evaluation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CoverageRunner;

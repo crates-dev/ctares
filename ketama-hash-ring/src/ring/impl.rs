@@ -31,7 +31,7 @@ impl<N> ConsistentHashRing<N> {
             values: Vec::new(),
             ring_hashes: Vec::new(),
             ring_nodes: Vec::new(),
-            eytzinger_hashes: Vec::new(),
+            eytzinger_keys: Vec::new(),
             eytzinger_nodes: Vec::new(),
             eytzinger_slots: Vec::new(),
             radix_offsets: Vec::new(),
@@ -72,41 +72,52 @@ impl<N> ConsistentHashRing<N> {
 
     /// Populates a 1-indexed Eytzinger (BFS) layout for one sorted radix bucket `[lo..lo + m)`.
     ///
+    /// When `packed` is `true` (`values.len() <= 4096`), each 64-bit entry embeds `(hash << 12) | node_idx`,
+    /// eliminating secondary `eytzinger_nodes` cache misses on `get` / `get_by_hash`.
+    ///
     /// # Arguments
     ///
     /// - `usize` - Bucket start index in `self.ring_hashes`.
     /// - `usize` - Number of elements in this bucket.
     /// - `usize` - Current 1-based Eytzinger node index.
     /// - `&mut usize` - In-order cursor offset within `0..m`.
-    fn fill_eytzinger(&mut self, lo: usize, m: usize, k: usize, cursor: &mut usize) {
+    /// - `bool` - Whether to pack `node_idx` into the low 12 bits of each Eytzinger key.
+    fn fill_eytzinger(&mut self, lo: usize, m: usize, k: usize, cursor: &mut usize, packed: bool) {
         if k <= m {
-            self.fill_eytzinger(lo, m, k << 1, cursor);
+            self.fill_eytzinger(lo, m, k << 1, cursor, packed);
             let src_slot: usize = lo + *cursor;
             let dst: usize = lo + k;
             {
                 let Self {
                     ring_hashes,
                     ring_nodes,
-                    eytzinger_hashes,
+                    eytzinger_keys,
                     eytzinger_nodes,
                     eytzinger_slots,
                     ..
                 } = self;
-                eytzinger_hashes[dst] = ring_hashes[src_slot];
-                eytzinger_nodes[dst] = ring_nodes[src_slot];
+                let h: u64 = ring_hashes[src_slot];
+                let n: u32 = ring_nodes[src_slot];
+                if packed {
+                    eytzinger_keys[dst] = (h << RADIX_BITS) | u64::from(n);
+                } else {
+                    eytzinger_keys[dst] = h;
+                    eytzinger_nodes[dst] = n;
+                }
                 eytzinger_slots[dst] = src_slot as u32;
             }
             *cursor += 1;
-            self.fill_eytzinger(lo, m, (k << 1) + 1, cursor);
+            self.fill_eytzinger(lo, m, (k << 1) + 1, cursor, packed);
         }
     }
 
-    /// Rebuilds the 4097-entry L1-resident radix prefix table and per-bucket Eytzinger BFS arrays.
+    /// Rebuilds the 4097-entry L1-resident radix prefix table and per-bucket packed Eytzinger BFS arrays.
     fn rebuild_radix_index(&mut self) {
-        let any_large: bool = {
+        let (any_large, packed): (bool, bool) = {
             let Self {
+                values,
                 ring_hashes,
-                eytzinger_hashes,
+                eytzinger_keys,
                 eytzinger_nodes,
                 eytzinger_slots,
                 radix_offsets,
@@ -115,7 +126,7 @@ impl<N> ConsistentHashRing<N> {
             let n: usize = ring_hashes.len();
             if n == 0 {
                 radix_offsets.clear();
-                eytzinger_hashes.clear();
+                eytzinger_keys.clear();
                 eytzinger_nodes.clear();
                 eytzinger_slots.clear();
                 return;
@@ -137,16 +148,21 @@ impl<N> ConsistentHashRing<N> {
                 bucket += 1;
             }
             radix_offsets[RADIX_BUCKETS] = n as u32;
+            let can_pack: bool = values.len() <= PACKED_NODE_LIMIT;
             if !large {
-                eytzinger_hashes.clear();
+                eytzinger_keys.clear();
                 eytzinger_nodes.clear();
                 eytzinger_slots.clear();
             } else {
-                eytzinger_hashes.resize(n + 1, 0);
-                eytzinger_nodes.resize(n + 1, 0);
+                eytzinger_keys.resize(n + 1, 0);
+                if can_pack {
+                    eytzinger_nodes.clear();
+                } else {
+                    eytzinger_nodes.resize(n + 1, 0);
+                }
                 eytzinger_slots.resize(n + 1, 0);
             }
-            large
+            (large, can_pack)
         };
         if !any_large {
             return;
@@ -161,7 +177,7 @@ impl<N> ConsistentHashRing<N> {
             };
             if m > EYTZINGER_MIN_BUCKET {
                 let mut in_order: usize = 0;
-                self.fill_eytzinger(lo, m, 1, &mut in_order);
+                self.fill_eytzinger(lo, m, 1, &mut in_order, packed);
             }
             bucket += 1;
         }
@@ -194,41 +210,78 @@ impl<N> ConsistentHashRing<N> {
         }
     }
 
-    /// Runs unrolled branchless Eytzinger BFS lower-bound search with 4-level software prefetch on `[lo..lo + m)` (`m > 16`).
+    /// Scans a small sorted bucket `[lo..hi)` branchlessly via unrolled 4-way GPR comparison count.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to `eytzinger_hashes[lo]` (`m > EYTZINGER_MIN_BUCKET`).
-    /// - `usize` - Number of elements in the bucket (`> EYTZINGER_MIN_BUCKET`).
+    /// - `*const u64` - Base pointer to `self.ring_hashes`.
+    /// - `usize` - Inclusive bucket start index.
+    /// - `usize` - Exclusive bucket end index.
     /// - `u64` - Target key hash.
     ///
     /// # Returns
     ///
-    /// - `usize` - 1-based Eytzinger position of first hash `>= target`, or `0` if `target` exceeds all bucket entries.
+    /// - `usize` - Index in `lo..=hi` (`hi` when `target` exceeds every element in `[lo..hi)`).
     #[inline(always)]
-    unsafe fn eytzinger_lower_bound(base_ptr: *const u64, m: usize, target: u64) -> usize {
+    unsafe fn linear_lower_bound_branchless(
+        hashes_ptr: *const u64,
+        lo: usize,
+        hi: usize,
+        target: u64,
+    ) -> usize {
+        let mut cur: usize = lo;
+        let mut lt_count: usize = 0;
+        while cur + 4 <= hi {
+            let p: *const u64 = unsafe { hashes_ptr.add(cur) };
+            let c0: usize = usize::from(unsafe { *p } < target);
+            let c1: usize = usize::from(unsafe { *p.add(1) } < target);
+            let c2: usize = usize::from(unsafe { *p.add(2) } < target);
+            let c3: usize = usize::from(unsafe { *p.add(3) } < target);
+            lt_count += (c0 + c1) + (c2 + c3);
+            cur += 4;
+        }
+        while cur < hi {
+            lt_count += usize::from(unsafe { *hashes_ptr.add(cur) } < target);
+            cur += 1;
+        }
+        lo + lt_count
+    }
+
+    /// Runs unrolled branchless Eytzinger BFS lower-bound search with 4-level software prefetch on `[lo..lo + m)` (`m > 16`).
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u64` - Base pointer to `eytzinger_keys[lo]` (`m > EYTZINGER_MIN_BUCKET`).
+    /// - `usize` - Number of elements in the bucket (`> EYTZINGER_MIN_BUCKET`).
+    /// - `u64` - Target comparison key (`target << 12` when packed, else raw `target`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - 1-based Eytzinger position of first key `>= target_key`, or `0` if `target_key` exceeds all entries.
+    #[inline(always)]
+    unsafe fn eytzinger_lower_bound(base_ptr: *const u64, m: usize, target_key: u64) -> usize {
         unsafe {
             Self::prefetch_l1(base_ptr.add(16));
         }
         let mut k: usize = 1;
-        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target);
+        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target_key);
         unsafe {
             Self::prefetch_l1(base_ptr.add(k << 4));
         }
-        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target);
-        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target);
-        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target);
+        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target_key);
+        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target_key);
+        k = (k << 1) + usize::from(unsafe { *base_ptr.add(k) } < target_key);
         while k <= m {
             unsafe {
                 Self::prefetch_l1(base_ptr.add(k << 4));
             }
             let h: u64 = unsafe { *base_ptr.add(k) };
-            k = (k << 1) + usize::from(h < target);
+            k = (k << 1) + usize::from(h < target_key);
         }
         k >> ((!k).trailing_zeros() + 1)
     }
 
-    /// Resolves the first ring index `>= target` via 12-bit radix + linear/Eytzinger BFS search.
+    /// Resolves the first ring index `>= target` via 12-bit radix + branchless linear / packed Eytzinger BFS search.
     ///
     /// # Arguments
     ///
@@ -241,27 +294,36 @@ impl<N> ConsistentHashRing<N> {
     fn locate_slot(&self, target: u64) -> usize {
         let Self {
             ring_hashes,
-            eytzinger_hashes,
+            eytzinger_keys,
+            eytzinger_nodes,
             eytzinger_slots,
             radix_offsets,
             ..
         } = self;
         let ring_len: usize = ring_hashes.len();
         let b: usize = (target >> RADIX_SHIFT) as usize;
-        let mut lo: usize = unsafe { *radix_offsets.get_unchecked(b) as usize };
+        let lo: usize = unsafe { *radix_offsets.get_unchecked(b) as usize };
         let hi: usize = unsafe { *radix_offsets.get_unchecked(b + 1) as usize };
         let m: usize = hi - lo;
         if m <= EYTZINGER_MIN_BUCKET {
-            while lo < hi {
-                if unsafe { *ring_hashes.get_unchecked(lo) } >= target {
-                    return lo;
-                }
-                lo += 1;
-            }
-            return if hi == ring_len { 0 } else { hi };
+            let pos: usize = unsafe {
+                Self::linear_lower_bound_branchless(ring_hashes.as_ptr(), lo, hi, target)
+            };
+            return if pos < hi {
+                pos
+            } else if hi == ring_len {
+                0
+            } else {
+                hi
+            };
         }
+        let target_key: u64 = if eytzinger_nodes.is_empty() {
+            target << RADIX_BITS
+        } else {
+            target
+        };
         let idx: usize =
-            unsafe { Self::eytzinger_lower_bound(eytzinger_hashes.as_ptr().add(lo), m, target) };
+            unsafe { Self::eytzinger_lower_bound(eytzinger_keys.as_ptr().add(lo), m, target_key) };
         if idx != 0 {
             return unsafe { *eytzinger_slots.get_unchecked(lo + idx) as usize };
         }
@@ -505,7 +567,7 @@ impl<N> ConsistentHashRing<N> {
             values,
             ring_hashes,
             ring_nodes,
-            eytzinger_hashes,
+            eytzinger_keys,
             eytzinger_nodes,
             radix_offsets,
             ..
@@ -515,22 +577,33 @@ impl<N> ConsistentHashRing<N> {
             return None;
         }
         let b: usize = (hash >> RADIX_SHIFT) as usize;
-        let mut lo: usize = unsafe { *radix_offsets.get_unchecked(b) as usize };
+        let lo: usize = unsafe { *radix_offsets.get_unchecked(b) as usize };
         let hi: usize = unsafe { *radix_offsets.get_unchecked(b + 1) as usize };
         let m: usize = hi - lo;
         let node_idx: usize = if m <= EYTZINGER_MIN_BUCKET {
-            while lo < hi {
-                if unsafe { *ring_hashes.get_unchecked(lo) } >= hash {
-                    let idx: usize = unsafe { *ring_nodes.get_unchecked(lo) as usize };
-                    return Some(unsafe { values.get_unchecked(idx) });
-                }
-                lo += 1;
+            let pos: usize =
+                unsafe { Self::linear_lower_bound_branchless(ring_hashes.as_ptr(), lo, hi, hash) };
+            let target_slot: usize = if pos < hi {
+                pos
+            } else if hi == ring_len {
+                0
+            } else {
+                hi
+            };
+            unsafe { *ring_nodes.get_unchecked(target_slot) as usize }
+        } else if eytzinger_nodes.is_empty() {
+            let base_ptr: *const u64 = unsafe { eytzinger_keys.as_ptr().add(lo) };
+            let idx: usize =
+                unsafe { Self::eytzinger_lower_bound(base_ptr, m, hash << RADIX_BITS) };
+            if idx != 0 {
+                (unsafe { *base_ptr.add(idx) } & PACKED_NODE_MASK) as usize
+            } else {
+                let next_slot: usize = if hi == ring_len { 0 } else { hi };
+                unsafe { *ring_nodes.get_unchecked(next_slot) as usize }
             }
-            let next_slot: usize = if hi == ring_len { 0 } else { hi };
-            unsafe { *ring_nodes.get_unchecked(next_slot) as usize }
         } else {
             let idx: usize =
-                unsafe { Self::eytzinger_lower_bound(eytzinger_hashes.as_ptr().add(lo), m, hash) };
+                unsafe { Self::eytzinger_lower_bound(eytzinger_keys.as_ptr().add(lo), m, hash) };
             if idx != 0 {
                 unsafe { *eytzinger_nodes.get_unchecked(lo + idx) as usize }
             } else {

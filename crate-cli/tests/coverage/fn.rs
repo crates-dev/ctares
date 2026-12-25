@@ -1109,3 +1109,65 @@ fn test_coverage_zero_dom_row_deserializer_edge_cases() {
             .unwrap();
     assert!(rep.get_passed());
 }
+
+#[test]
+fn test_coverage_parallel_file_aggregation_and_incremental() {
+    let root: PathBuf = temp_dir();
+    let mut files_json: Vec<serde_json::Value> = Vec::with_capacity(24);
+    let mut funcs_json: Vec<serde_json::Value> = Vec::with_capacity(24);
+    let mut changed: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
+    let mut idx: usize = 0;
+    while idx < 24 {
+        let rel: String = format!("src/par_{idx:02}.rs");
+        let full: PathBuf = root.join(&rel);
+        let full_str: String = full.to_string_lossy().into_owned();
+        let covered_cnt: usize = usize::from((idx & 1) == 0);
+        files_json.push(serde_json::json!({
+            "filename": full_str,
+            "segments": [
+                [1, 1, 1, true, true, false],
+                [2, 1, covered_cnt, true, true, false],
+                [3, 1, 0, false, false, false]
+            ],
+            "branches": [
+                [1, 4, 1, 12, 1, covered_cnt, 0, 0, 4]
+            ]
+        }));
+        funcs_json.push(serde_json::json!({
+            "name": format!("pkg::par_{idx:02}"),
+            "count": covered_cnt,
+            "filenames": [full_str],
+            "regions": [
+                [1, 1, 2, 10, covered_cnt, 0, 0, 0]
+            ]
+        }));
+        if idx < 4 {
+            let mut set: HashSet<usize> = HashSet::new();
+            set.insert(1);
+            set.insert(2);
+            changed.insert(full, set);
+        }
+        idx += 1;
+    }
+    let payload: String = serde_json::json!({
+        "type": "llvm.coverage.json.export",
+        "version": "2.0.1",
+        "data": [{
+            "files": files_json,
+            "functions": funcs_json
+        }]
+    })
+    .to_string();
+    let opts: CoverageOptions = CoverageOptions::default();
+    let report: CoverageReport =
+        CoverageRunner::evaluate_llvm_cov_export(&root, &payload, &changed, &opts).unwrap();
+    assert_eq!(report.get_files().len(), 24);
+    assert_eq!(report.get_full_lines().get_total(), 48);
+    assert_eq!(report.get_full_lines().get_covered(), 36);
+    assert_eq!(report.get_full_branches().get_total(), 48);
+    assert_eq!(report.get_full_branches().get_covered(), 36);
+    assert_eq!(report.get_inc_lines().get_total(), 8);
+    assert_eq!(report.get_inc_lines().get_covered(), 6);
+    assert_eq!(report.get_files()[0].get_path(), "src/par_00.rs");
+    assert_eq!(report.get_files()[23].get_path(), "src/par_23.rs");
+}

@@ -913,6 +913,35 @@ fn bit_plane_matrix_multi_query_batch4_parity_and_throughput() {
     let (mt_res, mt_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
         index.query_top_k_batch_with_backend(&q_refs, 6, 10, &mt_policy, None);
     assert_eq!(mt_res, batch_res);
+    sleep(Duration::from_millis(5));
+    let mut cap2_policy: DispatchPolicy = mt_policy;
+    let _: &mut DispatchPolicy = cap2_policy.set_max_cpu_threads(2);
+    let (cap2_res, cap2_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_top_k_batch_with_backend(&q_refs[..64], 6, 10, &cap2_policy, None);
+    assert_eq!(cap2_be, ComputeBackend::CpuMulti);
+    assert_eq!(cap2_res, batch_res[..64]);
+    let (post_res, post_be): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        index.query_top_k_batch_with_backend(&q_refs[..8], 1, 5, &mt_policy, None);
+    assert_eq!(post_be, ComputeBackend::CpuMulti);
+    assert_eq!(post_res[0], index.query_top_k_min(&queries[0], 1, 5));
+    thread::scope(|scope: &Scope<'_, '_>| {
+        let mut handles: Vec<ScopedJoinHandle<'_, Vec<Vec<BitOverlap>>>> = Vec::with_capacity(4);
+        for _ in 0..4usize {
+            let h: ScopedJoinHandle<'_, Vec<Vec<BitOverlap>>> = scope.spawn(|| {
+                let mut last: Vec<Vec<BitOverlap>> = Vec::new();
+                for _ in 0..4usize {
+                    let (rows, _): (Vec<Vec<BitOverlap>>, ComputeBackend) = index
+                        .query_top_k_batch_with_backend(&q_refs[..64], 6, 10, &mt_policy, None);
+                    last = rows;
+                }
+                last
+            });
+            handles.push(h);
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), batch_res[..64]);
+        }
+    });
     let iters: usize = 8;
     let start_1t: Instant = Instant::now();
     let mut h1: usize = 0;

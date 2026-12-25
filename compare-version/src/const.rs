@@ -25,6 +25,15 @@ pub(crate) const LT_BYTE: u8 = b'<';
 /// Maximum decimal digit length that cannot overflow `u32`.
 pub(crate) const MAX_FAST_U32_DIGITS: usize = 9;
 
+/// Maximum decimal digit length per component on the single-register packed `u64` fast path (`< 1_000_000 < 2^21`).
+pub(crate) const PACKED_MAX_DIGITS: usize = 6;
+
+/// Bit shift of the major component inside a packed `(major << 42) | (minor << 21) | patch` word.
+pub(crate) const PACKED_MAJOR_SHIFT: u32 = 42;
+
+/// Bit shift of the minor component inside a packed `(major << 42) | (minor << 21) | patch` word.
+pub(crate) const PACKED_MINOR_SHIFT: u32 = 21;
+
 /// Internal error tag for major version parsing failure.
 pub(crate) const ERR_TAG_MAJOR: u8 = 1;
 

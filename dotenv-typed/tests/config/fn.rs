@@ -368,3 +368,54 @@ fn test_dotenv_default_interpolation_and_keys() {
         vec!["HOST", "EMPTY", "A", "B", "C", "D", "E", "F", "G"]
     );
 }
+
+#[test]
+fn test_dotenv_simd_chunk_boundaries() {
+    let doc: &str = concat!(
+        "K_BASE=alpha\n",
+        "LONG_SQ='0123456789abcdef0123456789abcdef_tail'\n",
+        "MID_SQ='0123456789ab'\n",
+        "LONG_DQ=\"0123456789abcdef0123456789abcdef_end\"\n",
+        "LONG_DQ_MID=\"0123456789abcdef_end\"\n",
+        "LONG_DQ_VAR=\"0123456789abcdef0123456789abcdef_${K_BASE}_done\"\n",
+        "LONG_UNQ=0123456789abcdef0123456789abcdef_plain\n",
+        "LONG_UNQ_COMMENT=0123456789abcdef0123456789abcdef # trailing\n",
+        "LONG_UNQ_VAR=0123456789abcdef0123456789abcdef_${K_BASE}\n",
+        "MID_UNQ=0123456789ab # mid\n",
+        "EOF_NO_LF=0123456789abcdef0123456789abcdef_eof"
+    );
+    let cfg: EnvConfig = EnvConfig::from_dotenv_str(doc).unwrap();
+    assert_eq!(
+        cfg.get("LONG_SQ"),
+        Some("0123456789abcdef0123456789abcdef_tail")
+    );
+    assert_eq!(cfg.get("MID_SQ"), Some("0123456789ab"));
+    assert_eq!(
+        cfg.get("LONG_DQ"),
+        Some("0123456789abcdef0123456789abcdef_end")
+    );
+    assert_eq!(cfg.get("LONG_DQ_MID"), Some("0123456789abcdef_end"));
+    assert_eq!(
+        cfg.get("LONG_DQ_VAR"),
+        Some("0123456789abcdef0123456789abcdef_alpha_done")
+    );
+    assert_eq!(
+        cfg.get("LONG_UNQ"),
+        Some("0123456789abcdef0123456789abcdef_plain")
+    );
+    assert_eq!(
+        cfg.get("LONG_UNQ_COMMENT"),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+    assert_eq!(
+        cfg.get("LONG_UNQ_VAR"),
+        Some("0123456789abcdef0123456789abcdef_alpha")
+    );
+    assert_eq!(cfg.get("MID_UNQ"), Some("0123456789ab"));
+    assert_eq!(
+        cfg.get("EOF_NO_LF"),
+        Some("0123456789abcdef0123456789abcdef_eof")
+    );
+    assert!(DotenvParser::parse_dotenv("UNCLOSED_20=\"0123456789abcdef0123456789").is_err());
+    assert!(DotenvParser::parse_dotenv("UNCLOSED_SQ20='0123456789abcdef0123456789").is_err());
+}

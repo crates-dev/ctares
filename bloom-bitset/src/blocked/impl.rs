@@ -216,6 +216,56 @@ impl BlockedBloomFilter {
         }
     }
 
+    /// Issues a non-faulting L1 read prefetch hint for `ptr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Target block address to prefetch.
+    #[inline(always)]
+    unsafe fn prefetch_read(ptr: *const u32) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _: *const u32 = ptr;
+        }
+    }
+
+    /// Issues a non-faulting L1 write-intent prefetch hint for `ptr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Target block address to prefetch for mutation.
+    #[inline(always)]
+    unsafe fn prefetch_write(ptr: *const u32) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            asm!(
+                "prfm pstl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _: *const u32 = ptr;
+        }
+    }
+
     /// Inserts `item` into the filter and returns `true` if at least one bit changed from `0` to `1`.
     ///
     /// # Arguments
@@ -228,6 +278,21 @@ impl BlockedBloomFilter {
     #[inline(always)]
     pub fn insert(&mut self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
+        self.insert_hashed(h1, h2)
+    }
+
+    /// Inserts pre-hashed `(h1, h2)` into the filter and returns `true` if any bit flipped `0 -> 1`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Primary 64-bit hash selecting the target block or half-block.
+    /// - `u64` - Secondary 64-bit hash deriving intra-block bit positions.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one bit changed from `0` to `1`.
+    #[inline(always)]
+    fn insert_hashed(&mut self, h1: u64, h2: u64) -> bool {
         let Self { blocks, hash_count } = self;
         let k: u32 = *hash_count;
         if k <= 8 {
@@ -366,6 +431,21 @@ impl BlockedBloomFilter {
     #[inline(always)]
     pub fn contains(&self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
+        self.contains_hashed(h1, h2)
+    }
+
+    /// Tests membership for a pre-hashed `(h1, h2)` pair.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Primary 64-bit hash selecting the target block or half-block.
+    /// - `u64` - Secondary 64-bit hash deriving intra-block bit positions.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `false` if definitely absent, `true` if probably present.
+    #[inline(always)]
+    fn contains_hashed(&self, h1: u64, h2: u64) -> bool {
         let Self { blocks, hash_count } = self;
         let k: u32 = *hash_count;
         if k <= 8 {
@@ -687,7 +767,7 @@ impl BlockedBloomFilter {
         (self.count_ones() as f64) / (self.bit_len() as f64)
     }
 
-    /// Inserts a batch of elements and returns how many newly flipped at least one bit.
+    /// Inserts a batch of elements with 8-ahead software cache-line prefetching and returns how many flipped at least one bit.
     ///
     /// # Arguments
     ///
@@ -697,14 +777,55 @@ impl BlockedBloomFilter {
     ///
     /// - `usize` - Count of items that mutated the filter.
     pub fn insert_batch(&mut self, items: &[&[u8]]) -> usize {
+        let len: usize = items.len();
+        if len < BLOOM_BATCH_PREFETCH {
+            let mut added: usize = 0;
+            for &item in items {
+                added += usize::from(self.insert(item));
+            }
+            return added;
+        }
+        let is_half: bool = self.hash_count() <= 8;
+        let units: usize = if is_half {
+            self.bit_len() >> 8
+        } else {
+            self.bit_len() >> 9
+        };
+        let shift: usize = if is_half { 3 } else { 4 };
+        let mut ring: [(u64, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < BLOOM_BATCH_PREFETCH {
+            let pair: (u64, u64) = hash_pair(items[init]);
+            ring[init] = pair;
+            let idx: usize = (((pair.0 as u128).wrapping_mul(units as u128)) >> 64) as usize;
+            let Self { blocks, .. } = self;
+            unsafe {
+                Self::prefetch_write(blocks.as_ptr().cast::<u32>().add(idx << shift));
+            }
+            init += 1;
+        }
         let mut added: usize = 0;
-        for &item in items {
-            added += usize::from(self.insert(item));
+        let mut i: usize = 0;
+        while i < len {
+            let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let (h1, h2): (u64, u64) = ring[slot];
+            let next: usize = i + BLOOM_BATCH_PREFETCH;
+            if next < len {
+                let np: (u64, u64) = hash_pair(items[next]);
+                ring[slot] = np;
+                let idx: usize = (((np.0 as u128).wrapping_mul(units as u128)) >> 64) as usize;
+                let Self { blocks, .. } = self;
+                unsafe {
+                    Self::prefetch_write(blocks.as_ptr().cast::<u32>().add(idx << shift));
+                }
+            }
+            added += usize::from(self.insert_hashed(h1, h2));
+            i += 1;
         }
         added
     }
 
-    /// Tests membership for a batch of elements in input order.
+    /// Tests membership for a batch of elements in input order with 8-ahead software cache-line prefetching.
     ///
     /// # Arguments
     ///
@@ -714,9 +835,49 @@ impl BlockedBloomFilter {
     ///
     /// - `Vec<bool>` - Per-item membership indicators.
     pub fn contains_batch(&self, items: &[&[u8]]) -> Vec<bool> {
-        let mut out: Vec<bool> = Vec::with_capacity(items.len());
-        for &item in items {
-            out.push(self.contains(item));
+        let len: usize = items.len();
+        let mut out: Vec<bool> = Vec::with_capacity(len);
+        if len < BLOOM_BATCH_PREFETCH {
+            for &item in items {
+                out.push(self.contains(item));
+            }
+            return out;
+        }
+        let is_half: bool = self.hash_count() <= 8;
+        let units: usize = if is_half {
+            self.bit_len() >> 8
+        } else {
+            self.bit_len() >> 9
+        };
+        let shift: usize = if is_half { 3 } else { 4 };
+        let Self { blocks, .. } = self;
+        let base_ptr: *const u32 = blocks.as_ptr().cast::<u32>();
+        let mut ring: [(u64, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < BLOOM_BATCH_PREFETCH {
+            let pair: (u64, u64) = hash_pair(items[init]);
+            ring[init] = pair;
+            let idx: usize = (((pair.0 as u128).wrapping_mul(units as u128)) >> 64) as usize;
+            unsafe {
+                Self::prefetch_read(base_ptr.add(idx << shift));
+            }
+            init += 1;
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let (h1, h2): (u64, u64) = ring[slot];
+            let next: usize = i + BLOOM_BATCH_PREFETCH;
+            if next < len {
+                let np: (u64, u64) = hash_pair(items[next]);
+                ring[slot] = np;
+                let idx: usize = (((np.0 as u128).wrapping_mul(units as u128)) >> 64) as usize;
+                unsafe {
+                    Self::prefetch_read(base_ptr.add(idx << shift));
+                }
+            }
+            out.push(self.contains_hashed(h1, h2));
+            i += 1;
         }
         out
     }

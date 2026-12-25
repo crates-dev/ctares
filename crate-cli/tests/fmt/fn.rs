@@ -1205,12 +1205,14 @@ fn test_fmt_toml_fast_and_fallback_full_coverage() {
     for case in toml_inline_fallback_cases {
         let _: String = TomlFormatter::format_toml(case);
     }
-    let toml_branch_cases: [&str; 5] = [
+    let toml_branch_cases: [&str; 7] = [
         "[]\n",
         "k = \"\"\n",
         "k = \"\"x\n",
         "k = 123abc\n",
         "k = { a",
+        "a = \"\u{00E9}\"\n",
+        "a = 1 # c\n",
     ];
     for case in toml_branch_cases {
         let _: String = TomlFormatter::format_toml(case);
