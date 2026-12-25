@@ -17,6 +17,7 @@ use std::{
     fmt,
     future::Future,
     hash::{Hash, Hasher},
+    marker::PhantomData,
     mem::{self, MaybeUninit},
     pin::Pin,
     ptr, slice,

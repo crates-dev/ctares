@@ -458,3 +458,91 @@ fn text_sparse_router_batch_and_accelerator_dispatch() {
         }
     }
 }
+
+#[test]
+fn text_sparse_router_swar_prewarm_list_tags_and_batch_with_tags() {
+    let mut router: TextSparseRouter = TextSparseRouter::new();
+    assert!(!router.prewarm_swar_cache());
+    assert!(router.list_tags().is_empty());
+    assert!(
+        router
+            .query_batch_with_tags(&[], &["infra"], 1, 3)
+            .is_empty()
+    );
+    assert_eq!(
+        router.query_batch_with_tags(&["rust"], &["infra"], 1, 0),
+        vec![Vec::new()]
+    );
+    assert_eq!(
+        router.query_batch_with_tags(&["rust"], &["infra"], 1, 3),
+        vec![Vec::new()]
+    );
+    router.upsert_with_tags("d1", "rust sparse engram retrieval", &["prod", "core"]);
+    router.upsert_with_tags("d2", "rust sparse engram storage", &["staging", "core"]);
+    router.upsert_with_tags("d3", "vulkan metal gpu shader", &["prod", "gpu"]);
+    assert!(router.prewarm_swar_cache());
+    assert!(router.prewarm_swar_cache());
+    router.upsert_with_tags("d4", "network latency router", &["prod"]);
+    assert!(router.prewarm_swar_cache());
+    let mut other_router: TextSparseRouter = TextSparseRouter::new();
+    other_router.upsert("o1", "rust sparse engram");
+    assert!(other_router.prewarm_swar_cache());
+    assert!(router.remove("d4"));
+    assert_eq!(
+        router.list_tags(),
+        vec![
+            "core".to_string(),
+            "gpu".to_string(),
+            "prod".to_string(),
+            "staging".to_string(),
+        ]
+    );
+    assert!(
+        router
+            .query_with_tags("rust sparse engram", &["missing_tag"], 1, 3)
+            .is_empty()
+    );
+    let missing_batch: Vec<Vec<SparseSearchHit>> =
+        router.query_batch_with_tags(&["rust sparse engram", "gpu"], &["missing_tag"], 1, 3);
+    assert_eq!(missing_batch, vec![Vec::new(), Vec::new()]);
+    let unfiltered_batch: Vec<Vec<SparseSearchHit>> =
+        router.query_batch_with_tags(&["rust sparse engram", "   "], &["  "], 1, 2);
+    assert_eq!(unfiltered_batch.len(), 2);
+    assert!(!unfiltered_batch[0].is_empty());
+    assert!(unfiltered_batch[1].is_empty());
+    let filtered_batch: Vec<Vec<SparseSearchHit>> = router.query_batch_with_tags(
+        &["rust sparse engram", "!!!", "vulkan metal gpu"],
+        &["prod"],
+        4,
+        5,
+    );
+    assert_eq!(filtered_batch.len(), 3);
+    assert_eq!(filtered_batch[0].len(), 1);
+    assert_eq!(filtered_batch[0][0].get_id(), "d1");
+    assert!(filtered_batch[1].is_empty());
+    assert_eq!(filtered_batch[2].len(), 1);
+    assert_eq!(filtered_batch[2][0].get_id(), "d3");
+    let multi_tag_batch: Vec<Vec<SparseSearchHit>> =
+        router.query_batch_with_tags(&["rust sparse engram"], &["prod", "core"], 1, 1);
+    assert_eq!(multi_tag_batch[0].len(), 1);
+    assert_eq!(multi_tag_batch[0][0].get_id(), "d1");
+    assert!(router.set_tags("d2", &["prod"]));
+    assert_eq!(
+        router.list_tags(),
+        vec!["core".to_string(), "gpu".to_string(), "prod".to_string()]
+    );
+    assert!(router.remove("d3"));
+    assert_eq!(
+        router.list_tags(),
+        vec!["core".to_string(), "prod".to_string()]
+    );
+    let restored: TextSparseRouter = TextSparseRouter::from_bytes(&router.to_bytes()).unwrap();
+    assert_eq!(
+        restored.list_tags(),
+        vec!["core".to_string(), "prod".to_string()]
+    );
+    assert_eq!(
+        restored.query_batch_with_tags(&["rust sparse"], &["prod", "core"], 1, 5)[0][0].get_id(),
+        "d1"
+    );
+}

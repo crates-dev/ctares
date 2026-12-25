@@ -506,6 +506,23 @@ impl<'a> Default for ColorOutput<'a> {
 }
 
 impl<'a> ColorOutput<'a> {
+    /// Renders this configured segment into an ANSI-styled string without writing to stdout.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Formatted ANSI escape string.
+    #[inline]
+    pub fn to_ansi_string(&self) -> String {
+        let Self {
+            text,
+            color,
+            bg_color,
+            bold,
+            endl,
+        } = self;
+        write_styled_segment_owned(text, color, bg_color, *bold, *endl)
+    }
+
     /// Executes the output operation with current configuration.
     ///
     /// # Returns
@@ -746,6 +763,28 @@ impl<'a> ColorOutputList<'a> {
                 );
             }
         });
+    }
+
+    /// Renders every segment in this list into a single ANSI-styled string without writing to stdout.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Concatenated ANSI escape string.
+    #[inline]
+    pub fn to_ansi_string(&self) -> String {
+        let Self(items) = self;
+        let mut out: String = String::new();
+        for item in items {
+            let ColorOutput {
+                text,
+                color,
+                bg_color,
+                bold,
+                endl,
+            } = item;
+            write_styled_segment(&mut out, text, color, bg_color, *bold, *endl);
+        }
+        out
     }
 }
 

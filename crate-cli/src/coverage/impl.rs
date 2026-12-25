@@ -1,5 +1,349 @@
 use super::*;
 
+/// Zero-DOM serde visitor decoding boolean or numeric LLVM segment flags.
+impl<'de> Visitor<'de> for LlvmFlagVisitor {
+    type Value = LlvmFlag;
+
+    /// Formats the expected value description for deserialization errors.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), Error>` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
+        formatter.write_str(LLVM_FLAG_EXPECTING_MSG)
+    }
+
+    /// Decodes a JSON boolean flag directly.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Boolean JSON token.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Wrapped flag value.
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LlvmFlag(value))
+    }
+
+    /// Decodes an unsigned integer flag (`0` = false, non-zero = true).
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Unsigned integer JSON token.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Wrapped flag value.
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LlvmFlag(value != 0))
+    }
+}
+
+/// Deserializes [`LlvmFlag`] directly from a JSON boolean or integer without heap allocation.
+impl<'de> Deserialize<'de> for LlvmFlag {
+    /// Delegates flag decoding to [`LlvmFlagVisitor`].
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Decoded flag.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LlvmFlagVisitor)
+    }
+}
+
+/// Zero-DOM serde visitor decoding [`LlvmSegmentRow`] tuples.
+impl<'de> Visitor<'de> for LlvmSegmentRowVisitor {
+    type Value = LlvmSegmentRow;
+
+    /// Formats the expected value description for deserialization errors.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), Error>` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
+        formatter.write_str(LLVM_ROW_EXPECTING_MSG)
+    }
+
+    /// Ignores non-sequence string placeholders inside malformed segment arrays.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Ignored string value.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Empty marker row (`tuple_len == 0`).
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LlvmSegmentRow::default())
+    }
+
+    /// Streams segment tuple fields directly into a compact [`LlvmSegmentRow`].
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - JSON array element accessor.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Decoded segment row.
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut row: LlvmSegmentRow = LlvmSegmentRow::default();
+        let Some(line) = seq.next_element::<usize>()? else {
+            return Ok(row);
+        };
+        row.line = line;
+        row.tuple_len = 1;
+        let Some(col) = seq.next_element::<usize>()? else {
+            return Ok(row);
+        };
+        row.col = col;
+        row.tuple_len = 2;
+        let Some(count) = seq.next_element::<usize>()? else {
+            return Ok(row);
+        };
+        row.count = count;
+        row.tuple_len = 3;
+        let Some(has_count) = seq.next_element::<LlvmFlag>()? else {
+            return Ok(row);
+        };
+        row.has_count = has_count.0;
+        row.tuple_len = 4;
+        let Some(is_entry) = seq.next_element::<LlvmFlag>()? else {
+            return Ok(row);
+        };
+        row.is_entry = is_entry.0;
+        row.tuple_len = 5;
+        if let Some(is_gap) = seq.next_element::<LlvmFlag>()? {
+            row.is_gap = is_gap.0;
+            row.tuple_len = 6;
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+        }
+        Ok(row)
+    }
+}
+
+/// Deserializes [`LlvmSegmentRow`] directly from JSON without `serde_json::Value` allocation.
+impl<'de> Deserialize<'de> for LlvmSegmentRow {
+    /// Delegates segment row decoding to [`LlvmSegmentRowVisitor`].
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Decoded segment row.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LlvmSegmentRowVisitor)
+    }
+}
+
+/// Zero-DOM serde visitor decoding [`LlvmBranchRow`] tuples.
+impl<'de> Visitor<'de> for LlvmBranchRowVisitor {
+    type Value = LlvmBranchRow;
+
+    /// Formats the expected value description for deserialization errors.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), Error>` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
+        formatter.write_str(LLVM_ROW_EXPECTING_MSG)
+    }
+
+    /// Ignores non-sequence string placeholders inside malformed branch arrays.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Ignored string value.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Invalid marker row (`valid == false`).
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LlvmBranchRow::default())
+    }
+
+    /// Streams branch tuple fields directly into a compact [`LlvmBranchRow`].
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - JSON array element accessor.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Decoded branch row.
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut vals: [usize; 6] = [0usize; 6];
+        let mut count: usize = 0;
+        while count < 6 {
+            let Some(val) = seq.next_element::<usize>()? else {
+                return Ok(LlvmBranchRow::default());
+            };
+            vals[count] = val;
+            count += 1;
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(LlvmBranchRow {
+            l_start: vals[0],
+            c_start: vals[1],
+            l_end: vals[2],
+            c_end: vals[3],
+            true_cnt: vals[4],
+            false_cnt: vals[5],
+            valid: true,
+        })
+    }
+}
+
+/// Deserializes [`LlvmBranchRow`] directly from JSON without `serde_json::Value` allocation.
+impl<'de> Deserialize<'de> for LlvmBranchRow {
+    /// Delegates branch row decoding to [`LlvmBranchRowVisitor`].
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Decoded branch row.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LlvmBranchRowVisitor)
+    }
+}
+
+/// Zero-DOM serde visitor decoding [`LlvmRegionRow`] tuples.
+impl<'de> Visitor<'de> for LlvmRegionRowVisitor {
+    type Value = LlvmRegionRow;
+
+    /// Formats the expected value description for deserialization errors.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), Error>` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
+        formatter.write_str(LLVM_ROW_EXPECTING_MSG)
+    }
+
+    /// Ignores non-sequence string placeholders inside malformed region arrays.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Ignored string value.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Invalid marker row (`valid == false`).
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LlvmRegionRow::default())
+    }
+
+    /// Streams region tuple fields directly into a compact [`LlvmRegionRow`].
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - JSON array element accessor.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Decoded region row.
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut vals: [u64; 8] = [0u64; 8];
+        let mut count: usize = 0;
+        while count < 8 {
+            let Some(val) = seq.next_element::<u64>()? else {
+                return Ok(LlvmRegionRow::default());
+            };
+            vals[count] = val;
+            count += 1;
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(LlvmRegionRow {
+            l_start: vals[0] as usize,
+            c_start: vals[1] as usize,
+            l_end: vals[2] as usize,
+            c_end: vals[3] as usize,
+            count: vals[4] as usize,
+            file_id: vals[5] as usize,
+            kind: vals[7],
+            valid: true,
+        })
+    }
+}
+
+/// Deserializes [`LlvmRegionRow`] directly from JSON without `serde_json::Value` allocation.
+impl<'de> Deserialize<'de> for LlvmRegionRow {
+    /// Delegates region row decoding to [`LlvmRegionRowVisitor`].
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Decoded region row.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LlvmRegionRowVisitor)
+    }
+}
+
 /// Default ungated coverage options leaving every threshold unset until explicitly configured.
 impl Default for CoverageOptions {
     /// Constructs default coverage options with every threshold set to `None` (no gating).
@@ -49,8 +393,8 @@ impl Display for CoverageError {
     ///
     /// # Returns
     ///
-    /// - `std::fmt::Result` - Formatting outcome.
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    /// - `Result<(), Error>` - Formatting outcome.
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error> {
         match self {
             Self::Io(err) => write!(f, "coverage I/O error: {err}"),
             Self::MissingCoverageTool(msg) => {
@@ -78,8 +422,8 @@ impl Display for CoverageError {
     }
 }
 
-/// Standard [`Error`] implementation for [`CoverageError`].
-impl Error for CoverageError {}
+/// Standard [`error::Error`] implementation for [`CoverageError`].
+impl error::Error for CoverageError {}
 
 /// Converts `io::Error` into [`CoverageError`].
 impl From<io::Error> for CoverageError {
@@ -267,21 +611,12 @@ impl CoverageRunner {
                 };
                 let entry: &mut MergedFileAccum = &mut merged_files[slot_idx];
                 accumulate_segment_line_counts(&f_entry.segments, &mut entry.lines);
-                for br_val in &f_entry.branches {
-                    if let Some(arr) = br_val.as_array()
-                        && arr.len() >= 6
-                    {
-                        let key: CoverageSpanKey = (
-                            arr[0].as_u64().unwrap_or(0) as usize,
-                            arr[1].as_u64().unwrap_or(0) as usize,
-                            arr[2].as_u64().unwrap_or(0) as usize,
-                            arr[3].as_u64().unwrap_or(0) as usize,
-                        );
-                        let t_cnt: usize = arr[4].as_u64().unwrap_or(0) as usize;
-                        let f_cnt: usize = arr[5].as_u64().unwrap_or(0) as usize;
+                for br in &f_entry.branches {
+                    if br.valid {
+                        let key: CoverageSpanKey = (br.l_start, br.c_start, br.l_end, br.c_end);
                         let slot: &mut (usize, usize) = entry.branches.entry(key).or_insert((0, 0));
-                        slot.0 = slot.0.saturating_add(t_cnt);
-                        slot.1 = slot.1.saturating_add(f_cnt);
+                        slot.0 = slot.0.saturating_add(br.true_cnt);
+                        slot.1 = slot.1.saturating_add(br.false_cnt);
                     }
                 }
             }
@@ -304,19 +639,11 @@ impl CoverageRunner {
                     inst_covered += 1;
                 }
                 let mut fn_span: Option<CoverageSpanKey> = None;
-                for reg_val in &func_entry.regions {
-                    let Some(arr) = reg_val.as_array() else {
-                        continue;
-                    };
-                    if arr.len() < 8 {
+                for reg in &func_entry.regions {
+                    if !reg.valid || reg.kind != 0 {
                         continue;
                     }
-                    let kind: u64 = arr[7].as_u64().unwrap_or(u64::MAX);
-                    if kind != 0 {
-                        continue;
-                    }
-                    let file_id: usize = arr[5].as_u64().unwrap_or(0) as usize;
-                    let Some(reg_fname) = func_entry.filenames.get(file_id) else {
+                    let Some(reg_fname) = func_entry.filenames.get(reg.file_id) else {
                         continue;
                     };
                     let Some(reg_slot) = resolve_file_slot(
@@ -329,19 +656,14 @@ impl CoverageRunner {
                     ) else {
                         continue;
                     };
-                    let l_start: usize = arr[0].as_u64().unwrap_or(0) as usize;
-                    let c_start: usize = arr[1].as_u64().unwrap_or(0) as usize;
-                    let l_end: usize = arr[2].as_u64().unwrap_or(0) as usize;
-                    let c_end: usize = arr[3].as_u64().unwrap_or(0) as usize;
-                    let reg_cnt: usize = arr[4].as_u64().unwrap_or(0) as usize;
-                    let coords: CoverageSpanKey = (l_start, c_start, l_end, c_end);
-                    if file_id == 0 && fn_span.is_none() {
+                    let coords: CoverageSpanKey = (reg.l_start, reg.c_start, reg.l_end, reg.c_end);
+                    if reg.file_id == 0 && fn_span.is_none() {
                         fn_span = Some(coords);
                     }
                     let r_slot: &mut usize =
                         merged_files[reg_slot].regions.entry(coords).or_insert(0);
-                    if reg_cnt > *r_slot {
-                        *r_slot = reg_cnt;
+                    if reg.count > *r_slot {
+                        *r_slot = reg.count;
                     }
                 }
                 if let Some(span_key) = fn_span {
@@ -375,14 +697,25 @@ impl CoverageRunner {
         for MergedFileAccum {
             rel_name,
             resolved_file,
-            lines: line_map,
+            lines: line_counts,
             branches: folded_branches,
             regions: folded_regions,
             functions: folded_functions,
         } in merged_files
         {
-            let f_lc: usize = line_map.len();
-            let f_lcov: usize = line_map.values().filter(|&&cnt: &&usize| cnt > 0).count();
+            let mut f_lc: usize = 0;
+            let mut f_lcov: usize = 0;
+            let mut missed_lines: Vec<usize> = Vec::new();
+            for (ln, &cnt) in line_counts.iter().enumerate() {
+                if cnt != LINE_COUNT_UNSET {
+                    f_lc += 1;
+                    if cnt > 0 {
+                        f_lcov += 1;
+                    } else {
+                        missed_lines.push(ln);
+                    }
+                }
+            }
             let f_bc: usize = folded_branches.len() * 2;
             let f_bcov: usize = folded_branches
                 .values()
@@ -406,11 +739,6 @@ impl CoverageRunner {
             regions_covered += f_rcov;
             functions_total += f_fc;
             functions_covered += f_fcov;
-            let mut missed_lines: Vec<usize> = line_map
-                .iter()
-                .filter_map(|(&ln, &cnt): (&usize, &usize)| if cnt == 0 { Some(ln) } else { None })
-                .collect();
-            missed_lines.sort_unstable();
             let mut missed_branches: Vec<[usize; 4]> = folded_branches
                 .iter()
                 .filter_map(
@@ -430,8 +758,10 @@ impl CoverageRunner {
             if let Some(diff_set) = changed_lines.get(&resolved_file) {
                 let mut sorted_diff: Vec<usize> = diff_set.iter().copied().collect();
                 sorted_diff.sort_unstable();
-                for (&ln, &cnt) in &line_map {
-                    if diff_set.contains(&ln) {
+                for &ln in &sorted_diff {
+                    if let Some(&cnt) = line_counts.get(ln)
+                        && cnt != LINE_COUNT_UNSET
+                    {
                         inc_lines_total += 1;
                         if cnt > 0 {
                             inc_lines_covered += 1;

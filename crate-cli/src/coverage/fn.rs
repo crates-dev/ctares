@@ -40,61 +40,54 @@ pub(crate) fn classify_tracked_source(
     Some((rel_str, resolved))
 }
 
-/// Accumulates per-line execution counts from `llvm-cov` segment tuples into `line_counts`.
+/// Records the maximum execution `count` observed for 1-based `line` into dense `line_counts`.
 ///
 /// # Arguments
 ///
-/// - `&[serde_json::Value]` - Raw segment array from an `llvm-cov` JSON file entry.
-/// - `&mut HashMap<usize, usize>` - Destination map from executable 1-based line number to max execution count.
+/// - `&mut Vec<u64>` - Dense 1-based line execution table (`LINE_COUNT_UNSET` for non-executable lines).
+/// - `usize` - 1-based source line number.
+/// - `usize` - Observed execution count.
+#[inline(always)]
+fn record_line_count(line_counts: &mut Vec<u64>, line: usize, count: usize) {
+    if line >= line_counts.len() {
+        line_counts.resize(line + 1, LINE_COUNT_UNSET);
+    }
+    let cnt: u64 = count as u64;
+    let slot: &mut u64 = &mut line_counts[line];
+    if *slot == LINE_COUNT_UNSET || cnt > *slot {
+        *slot = cnt;
+    }
+}
+
+/// Accumulates per-line execution counts from typed `llvm-cov` segment rows into dense `line_counts`.
+///
+/// # Arguments
+///
+/// - `&[LlvmSegmentRow]` - Decoded segment rows from an `llvm-cov` JSON file entry.
+/// - `&mut Vec<u64>` - Destination dense table from 1-based line number to max execution count.
 pub(crate) fn accumulate_segment_line_counts(
-    segments: &[serde_json::Value],
-    line_counts: &mut HashMap<usize, usize>,
+    segments: &[LlvmSegmentRow],
+    line_counts: &mut Vec<u64>,
 ) {
     let len: usize = segments.len();
     let mut idx: usize = 0;
     while idx < len {
-        if let Some(arr) = segments[idx].as_array()
-            && arr.len() >= 5
-        {
-            let line: usize = arr[0].as_u64().unwrap_or(0) as usize;
-            let count: usize = arr[2].as_u64().unwrap_or(0) as usize;
-            let has_count: bool = arr[3]
-                .as_u64()
-                .map_or(arr[3].as_bool().unwrap_or(false), |v: u64| v != 0);
-            let is_entry: bool = arr[4]
-                .as_u64()
-                .map_or(arr[4].as_bool().unwrap_or(false), |v: u64| v != 0);
-            let is_gap: bool = if arr.len() > 5 {
-                arr[5]
-                    .as_u64()
-                    .map_or(arr[5].as_bool().unwrap_or(false), |v: u64| v != 0)
-            } else {
-                false
-            };
-            if has_count && !is_gap {
-                if is_entry {
-                    let entry_ref: &mut usize = line_counts.entry(line).or_insert(0);
-                    if count > *entry_ref {
-                        *entry_ref = count;
-                    }
-                }
-                if idx + 1 < len
-                    && let Some(next_arr) = segments[idx + 1].as_array()
-                    && next_arr.len() >= 2
-                {
-                    let next_line: usize = next_arr[0].as_u64().unwrap_or(0) as usize;
-                    let next_col: usize = next_arr[1].as_u64().unwrap_or(0) as usize;
-                    let end_line: usize = if next_col > 1 {
-                        next_line
+        let seg: LlvmSegmentRow = segments[idx];
+        if seg.tuple_len >= 5 && seg.has_count && !seg.is_gap {
+            if seg.is_entry {
+                record_line_count(line_counts, seg.line, seg.count);
+            }
+            if idx + 1 < len {
+                let next: LlvmSegmentRow = segments[idx + 1];
+                if next.tuple_len >= 2 {
+                    let end_line: usize = if next.col > 1 {
+                        next.line
                     } else {
-                        next_line.saturating_sub(1)
+                        next.line.saturating_sub(1)
                     };
-                    if end_line >= line {
-                        for ln in line..=end_line {
-                            let entry_ref: &mut usize = line_counts.entry(ln).or_insert(0);
-                            if count > *entry_ref {
-                                *entry_ref = count;
-                            }
+                    if end_line >= seg.line {
+                        for ln in seg.line..=end_line {
+                            record_line_count(line_counts, ln, seg.count);
                         }
                     }
                 }
@@ -168,7 +161,7 @@ pub(crate) fn resolve_file_slot<'a>(
                 merged_files.push(MergedFileAccum {
                     rel_name,
                     resolved_file,
-                    lines: HashMap::new(),
+                    lines: Vec::new(),
                     branches: HashMap::new(),
                     regions: HashMap::new(),
                     functions: HashMap::new(),

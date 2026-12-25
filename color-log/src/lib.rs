@@ -27,6 +27,7 @@ use std::arch::aarch64::{uint8x16_t, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, 
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
 use std::{
+    array,
     cell::UnsafeCell,
     ffi::OsString,
     fs::{File, Metadata, OpenOptions, create_dir_all, metadata, read_dir},

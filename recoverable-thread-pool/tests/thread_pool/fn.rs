@@ -276,3 +276,95 @@ fn test_non_pow2_stealing_and_burst_contention() {
     drop(box_pool);
     sleep(Duration::from_millis(20));
 }
+
+#[test]
+fn test_worker_count_pending_batch_and_small_burst_parallelism() {
+    let zero_pool: ThreadPool = ThreadPool::new(0);
+    assert_eq!(zero_pool.worker_count(), 0);
+    assert_eq!(zero_pool.pending_count(), 0);
+    let zero_sent: usize = zero_pool.execute_batch((0..4usize).map(|_: usize| move || {}));
+    assert_eq!(zero_sent, 0);
+    let pool: ThreadPool = ThreadPool::new(4);
+    assert_eq!(pool.worker_count(), 4);
+    let barrier: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let sent: usize = pool.execute_batch((0..4usize).map(|_: usize| {
+        let b: Arc<Barrier> = Arc::clone(&barrier);
+        let d: Arc<AtomicUsize> = Arc::clone(&done);
+        move || {
+            let _: BarrierWaitResult = b.wait();
+            d.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_eq!(sent, 4);
+    while done.load(Ordering::SeqCst) < 4 {
+        yield_now();
+    }
+    assert_eq!(pool.pending_count(), 0);
+    let large_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let large_sent: usize = pool.execute_batch((0..256usize).map(|_: usize| {
+        let d: Arc<AtomicUsize> = Arc::clone(&large_done);
+        move || {
+            d.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_eq!(large_sent, 256);
+    while large_done.load(Ordering::SeqCst) < 256 {
+        yield_now();
+    }
+    let single_pool: ThreadPool = ThreadPool::new(1);
+    let single_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let single_sent: usize = single_pool.execute_batch((0..32usize).map(|_: usize| {
+        let d: Arc<AtomicUsize> = Arc::clone(&single_done);
+        move || {
+            d.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    assert_eq!(single_sent, 32);
+    while single_done.load(Ordering::SeqCst) < 32 {
+        yield_now();
+    }
+    let empty_sent: usize = single_pool.execute_batch(Vec::<fn()>::new());
+    assert_eq!(empty_sent, 0);
+    drop(single_pool);
+    let wake_pool: ThreadPool = ThreadPool::new(2);
+    sleep(Duration::from_millis(25));
+    let busy_enter: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let busy_release: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let be_clone: Arc<Barrier> = Arc::clone(&busy_enter);
+    let br_clone: Arc<Barrier> = Arc::clone(&busy_release);
+    assert!(
+        wake_pool.execute_batch([move || {
+            let _: BarrierWaitResult = be_clone.wait();
+            let _: BarrierWaitResult = br_clone.wait();
+        }]) == 1
+    );
+    let _: BarrierWaitResult = busy_enter.wait();
+    let busy2_enter: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let busy2_release: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let b2e_clone: Arc<Barrier> = Arc::clone(&busy2_enter);
+    let b2r_clone: Arc<Barrier> = Arc::clone(&busy2_release);
+    assert_eq!(
+        wake_pool.execute_batch([move || {
+            let _: BarrierWaitResult = b2e_clone.wait();
+            let _: BarrierWaitResult = b2r_clone.wait();
+        }]),
+        1
+    );
+    let _: BarrierWaitResult = busy2_enter.wait();
+    let stolen_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let sd_clone: Arc<AtomicUsize> = Arc::clone(&stolen_done);
+    assert_eq!(
+        wake_pool.execute_batch([move || {
+            sd_clone.fetch_add(1, Ordering::SeqCst);
+        }]),
+        1
+    );
+    let _: BarrierWaitResult = busy_release.wait();
+    let _: BarrierWaitResult = busy2_release.wait();
+    while stolen_done.load(Ordering::SeqCst) < 1 {
+        yield_now();
+    }
+    drop(wake_pool);
+    drop(pool);
+}

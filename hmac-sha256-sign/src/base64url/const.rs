@@ -15,7 +15,6 @@ pub(crate) const B64URL_PAIRS: [[u8; 2]; 4096] = {
     }
     pairs
 };
-
 pub(crate) const B64URL_DECODE: [u8; 256] = {
     let mut table: [u8; 256] = [0xff; 256];
     let mut i: usize = 0;

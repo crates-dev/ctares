@@ -1873,7 +1873,10 @@ impl Neocortex {
             }
             let mut versions: HashMap<u32, u32> = ids.iter().map(|&id: &u32| (id, 0_u32)).collect();
             let mut heap: BinaryHeap<MergeHeapEntry> = BinaryHeap::new();
-            let gpu_available: bool = accelerator.is_some_and(SdrAccelerator::is_available);
+            let may_use_gpu: bool =
+                policy.select_pairwise_backend(ids.len(), true, true) == ComputeBackend::Gpu;
+            let gpu_available: bool =
+                may_use_gpu && accelerator.is_some_and(SdrAccelerator::is_available);
             let resident: bool = gpu_available
                 && accelerator
                     .is_some_and(|acc: &dyn SdrAccelerator| acc.is_resident(self.get_index()));

@@ -122,16 +122,23 @@ impl CircuitBreaker {
 
     /// Returns the current circuit state without mutating transitions.
     ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The circuit breaker.
-    ///
     /// # Returns
     ///
     /// - `CircuitState` - Current state (`Closed`, `Open`, or `HalfOpen`).
     #[inline(always)]
     pub fn state(&self) -> CircuitState {
         Self::decode_state(self.get_state_word().load(Ordering::Acquire))
+    }
+
+    /// Returns the current monotonic state-transition generation counter.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Active 30-bit generation number incremented on every state transition.
+    #[inline(always)]
+    pub fn generation(&self) -> u32 {
+        let word: u64 = self.get_state_word().load(Ordering::Acquire);
+        ((word >> GEN_SHIFT) & GEN_MASK) as u32
     }
 
     /// Checks whether a call is currently permitted using the embedded monotonic clock.
@@ -316,6 +323,41 @@ impl CircuitBreaker {
             }
         };
         match operation() {
+            Ok(value) => {
+                guard.mark_success();
+                Ok(value)
+            }
+            Err(err) => {
+                guard.mark_failure();
+                Err(CallError::Inner(err))
+            }
+        }
+    }
+
+    /// Executes an async `operation` protected by the circuit breaker, automatically recording its outcome.
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Async operation factory returning a future of `Result<T, E>`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<T, CallError<E>>` - Operation result or `CallError::Rejected` / `CallError::Inner`.
+    pub async fn call_async<T, E, F, Fut>(&self, operation: F) -> Result<T, CallError<E>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let guard: CircuitGuard<'_> = match self.acquire_guard() {
+            Ok(g) => g,
+            Err(rejected) => {
+                return Err(CallError::Rejected {
+                    state: rejected.get_state(),
+                    retry_after_ns: rejected.get_retry_after_ns(),
+                });
+            }
+        };
+        match operation().await {
             Ok(value) => {
                 guard.mark_success();
                 Ok(value)

@@ -45,3 +45,34 @@ fn cast_helpers_roundtrip() {
     }
     assert_eq!(init_bytes, [1, 2, 99, 4]);
 }
+
+#[test]
+fn cast_endian_read_write_helpers_roundtrip() {
+    let mut buf: [u8; 24] = [0u8; 24];
+    unsafe {
+        RawCast::write_le_u32_unaligned(buf.as_mut_ptr(), 1, 0x1122_3344);
+        assert_eq!(RawCast::read_le_u32_unaligned(buf.as_ptr(), 1), 0x1122_3344);
+        RawCast::write_le_u64_unaligned(buf.as_mut_ptr(), 5, 0x0102_0304_0506_0708);
+        assert_eq!(
+            RawCast::read_le_u64_unaligned(buf.as_ptr(), 5),
+            0x0102_0304_0506_0708
+        );
+        RawCast::write_be_u32_unaligned(buf.as_mut_ptr(), 1, 0xAABB_CCDD);
+        assert_eq!(RawCast::read_be_u32_unaligned(buf.as_ptr(), 1), 0xAABB_CCDD);
+        assert_eq!(RawCast::read_be_u16_unaligned(buf.as_ptr(), 1), 0xAABB);
+        RawCast::write_be_u64_unaligned(buf.as_mut_ptr(), 7, 0x1020_3040_5060_7080);
+        assert_eq!(
+            RawCast::read_be_u64_unaligned(buf.as_ptr(), 7),
+            0x1020_3040_5060_7080
+        );
+        RawCast::write_le_u16_unaligned(buf.as_mut_ptr(), 15, 0xCAFE);
+        assert_eq!(RawCast::read_le_u16_unaligned(buf.as_ptr(), 15), 0xCAFE);
+        RawCast::write_be_u16_unaligned(buf.as_mut_ptr(), 17, 0xBEEF);
+        assert_eq!(RawCast::read_be_u16_unaligned(buf.as_ptr(), 17), 0xBEEF);
+        let src: [u8; 6] = [10, 20, 30, 40, 50, 60];
+        RawCast::copy_nonoverlapping_bytes(src.as_ptr(), buf.as_mut_ptr(), src.len());
+        assert_eq!(&buf[..6], &src);
+        RawCast::zero_bytes(buf.as_mut_ptr(), 4);
+        assert_eq!(&buf[..6], &[0, 0, 0, 0, 50, 60]);
+    }
+}

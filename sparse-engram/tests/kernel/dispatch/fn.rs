@@ -753,4 +753,33 @@ fn swar_bit_plane_kernel_and_auto_batch_parity() {
         batch_idx.query_top_k_batch_with_backend(&[&docs[0]], 2, 3, &zero_gpu, Some(&sorted_mock));
     assert_eq!(gpu_be, ComputeBackend::Gpu);
     assert_eq!(gpu_top[0], batch_idx.query_top_k_min(&docs[0], 2, 3));
+    let mut exact64_idx: InvertedBitIndex = InvertedBitIndex::with_width(128);
+    let wide_doc: Sdr = Sdr::from_bits(128, (0..70_u16).collect()).unwrap();
+    let fast_doc: Sdr = Sdr::from_bits(128, vec![0, 1, 2, 3, 4, 5]).unwrap();
+    for id in 0..64_u32 {
+        exact64_idx.insert(id, if id % 2 == 0 { &wide_doc } else { &fast_doc });
+    }
+    let exact64_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&exact64_idx).unwrap();
+    assert_eq!(exact64_mat.get_words_per_plane(), 2);
+    assert_eq!(
+        exact64_mat.query_overlaps_swar(&fast_doc, 2, Some(8)),
+        exact64_idx.query_top_k_min(&fast_doc, 2, 8)
+    );
+    assert_eq!(
+        exact64_mat.query_overlaps_swar(&wide_doc, 5, Some(8)),
+        exact64_idx.query_top_k_min(&wide_doc, 5, 8)
+    );
+    let mut cache_idx: InvertedBitIndex = InvertedBitIndex::with_width(256);
+    for (id, sdr) in docs.iter().enumerate() {
+        cache_idx.insert(id as u32, sdr);
+    }
+    let (warm_a, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        cache_idx.query_top_k_batch_with_backend(&query_refs, 2, 4, &single_pol, None);
+    let (warm_b, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        cache_idx.query_top_k_batch_with_backend(&query_refs, 2, 4, &single_pol, None);
+    assert_eq!(warm_a, warm_b);
+    cache_idx.insert(280, &docs[0]);
+    let (warm_c, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        cache_idx.query_top_k_batch_with_backend(&query_refs, 2, 4, &single_pol, None);
+    assert!(!warm_c[0].is_empty());
 }

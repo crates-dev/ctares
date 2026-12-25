@@ -90,6 +90,32 @@ impl SnowflakeId {
         (self.as_u64() & SEQUENCE_MASK) as u16
     }
 
+    /// Encodes the 64-bit Snowflake ID into a zero-allocation stack Base62 ASCII buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `([u8; 11], usize)` - Left-aligned ASCII Base62 bytes and active byte length (`1..=11`).
+    #[inline]
+    pub fn encode_base62_stack(self) -> ([u8; 11], usize) {
+        let mut value: u64 = self.as_u64();
+        let mut out: [u8; 11] = [0u8; 11];
+        if value == 0 {
+            out[0] = b'0';
+            return (out, 1);
+        }
+        let mut tmp: [u8; 11] = [0u8; 11];
+        let mut pos: usize = 11;
+        while value > 0 {
+            let rem: usize = (value % 62) as usize;
+            value /= 62;
+            pos -= 1;
+            tmp[pos] = BASE62_ALPHABET[rem];
+        }
+        let len: usize = 11 - pos;
+        out[..len].copy_from_slice(&tmp[pos..]);
+        (out, len)
+    }
+
     /// Encodes the Snowflake ID into a compact Base62 string using 2-digit pair lookup.
     ///
     /// # Returns
@@ -463,6 +489,103 @@ impl SnowflakeGenerator {
     #[inline(always)]
     pub fn next_id(&self) -> SnowflakeId {
         self.next_id_at(current_unix_ms())
+    }
+
+    /// Generates `count` strictly monotonic Snowflake IDs using the current wall clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of identifiers to generate.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<SnowflakeId>` - Strictly increasing Snowflake IDs.
+    pub fn next_batch(&self, count: usize) -> Vec<SnowflakeId> {
+        self.next_batch_at(count, current_unix_ms())
+    }
+
+    /// Atomically reserves `count` consecutive `(timestamp, sequence)` slots in one CAS.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Shared packed `(timestamp << 12) | sequence` state cell.
+    /// - `u64` - Masked relative timestamp in milliseconds.
+    /// - `u64` - Non-zero number of IDs to reserve.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - First reserved packed `(timestamp << 12) | sequence` slot.
+    #[inline]
+    fn reserve_batch_atomic(atomic: &AtomicU64, rel_now: u64, count: u64) -> u64 {
+        let mut out_first: u64 = 0;
+        let _: Result<u64, u64> =
+            atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |observed: u64| {
+                let last_ts: u64 = observed >> SEQUENCE_BITS;
+                let last_seq: u64 = observed & SEQUENCE_MASK;
+                let (next_ts, next_seq): (u64, u64) = if rel_now > last_ts {
+                    (rel_now, 0)
+                } else if last_seq < SEQUENCE_MASK {
+                    (last_ts, last_seq + 1)
+                } else {
+                    ((last_ts + 1) & TIMESTAMP_MASK, 0)
+                };
+                let first: u64 = (next_ts << SEQUENCE_BITS) | next_seq;
+                out_first = first;
+                Some(first.wrapping_add(count - 1))
+            });
+        out_first
+    }
+
+    /// Generates `count` strictly monotonic Snowflake IDs at an explicit Unix millisecond timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of identifiers to generate.
+    /// - `u64` - Current Unix timestamp in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<SnowflakeId>` - Strictly increasing Snowflake IDs.
+    pub fn next_batch_at(&self, count: usize, now_unix_ms: u64) -> Vec<SnowflakeId> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let Self {
+            epoch_ms,
+            shifted_node,
+            owner_tid,
+            owner_cur,
+            owner_end,
+            state,
+            ..
+        } = self;
+        let rel_now: u64 = now_unix_ms.saturating_sub(*epoch_ms) & TIMESTAMP_MASK;
+        let tid: u64 = fast_thread_token();
+        let owner: u64 = owner_tid.load(Ordering::Relaxed);
+        let first: u64 = if owner == tid {
+            let cur: u64 = owner_cur.load(Ordering::Relaxed);
+            let end: u64 = owner_end.load(Ordering::Relaxed);
+            let want_end: u64 = cur.saturating_add(count as u64);
+            if want_end <= end && rel_now <= (cur >> SEQUENCE_BITS) {
+                owner_cur.store(want_end, Ordering::Relaxed);
+                cur
+            } else {
+                owner_cur.store(end, Ordering::Relaxed);
+                Self::reserve_batch_atomic(&state.inner, rel_now, count as u64)
+            }
+        } else {
+            Self::reserve_batch_atomic(&state.inner, rel_now, count as u64)
+        };
+        let mut out: Vec<SnowflakeId> = Vec::with_capacity(count);
+        let node_bits: u64 = *shifted_node;
+        for offset in 0..(count as u64) {
+            let slot: u64 = first.wrapping_add(offset);
+            let ts: u64 = (slot >> SEQUENCE_BITS) & TIMESTAMP_MASK;
+            let seq: u64 = slot & SEQUENCE_MASK;
+            let ts_node: u64 = (ts << TIMESTAMP_SHIFT) | node_bits;
+            out.push(SnowflakeId::from_u64(ts_node | seq));
+        }
+        out
     }
 
     /// Generates the next strictly monotonic 64-bit Snowflake ID at an explicit Unix timestamp.

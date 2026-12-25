@@ -112,15 +112,31 @@ impl GlobSet {
     /// - `Self` - Empty glob set.
     pub fn new() -> Self {
         Self {
-            exact: HashSet::with_hasher(FastBuildHasher),
+            exact: HashMap::with_hasher(FastBuildHasher),
             min_exact_len: usize::MAX,
             max_exact_len: 0,
             wildcard_count: 0,
+            pattern_count: 0,
             branches: Vec::new(),
             first_masks: [0u64; 256],
             last_masks: [0u64; 256],
             empty_mask: 0,
+            extra_masks: Vec::new(),
         }
+    }
+
+    /// Compiles a path-aware pattern string and inserts it into the set.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Glob pattern string to compile and add.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), GlobError>` - `Ok(())` on success or syntax error.
+    pub fn add_str(&mut self, pattern: &str) -> Result<(), GlobError> {
+        self.add_pattern(GlobPattern::compile(pattern)?);
+        Ok(())
     }
 
     /// Compiles an iterator of path-aware glob patterns into a [`GlobSet`].
@@ -144,6 +160,86 @@ impl GlobSet {
         Ok(set)
     }
 
+    /// Records anchor bitmask entries for one wildcard branch into a 64-branch mask block.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u64; 256]` - First-byte anchor mask table.
+    /// - `&mut [u64; 256]` - Last-byte anchor mask table.
+    /// - `&mut u64` - Empty-candidate anchor mask.
+    /// - `u64` - Single bit identifying this branch within its 64-branch block.
+    /// - `&CompiledBranch` - Compiled wildcard branch being indexed.
+    /// - `bool` - Whether ASCII letter matching is case-insensitive.
+    fn record_anchor_bit(
+        first_table: &mut [u64; 256],
+        last_table: &mut [u64; 256],
+        empty_slot: &mut u64,
+        bit: u64,
+        branch: &CompiledBranch,
+        case_insensitive: bool,
+    ) {
+        let (req_first, req_last): (Option<u8>, Option<u8>) = branch_anchor_bytes(branch);
+        match req_first {
+            Some(fb) => {
+                first_table[fb as usize] |= bit;
+                if case_insensitive && fb.is_ascii_lowercase() {
+                    first_table[fb.to_ascii_uppercase() as usize] |= bit;
+                }
+            }
+            None => {
+                let mut b: usize = 0;
+                while b < 256 {
+                    first_table[b] |= bit;
+                    b += 1;
+                }
+            }
+        }
+        match req_last {
+            Some(lb) => {
+                last_table[lb as usize] |= bit;
+                if case_insensitive && lb.is_ascii_lowercase() {
+                    last_table[lb.to_ascii_uppercase() as usize] |= bit;
+                }
+            }
+            None => {
+                let mut b: usize = 0;
+                while b < 256 {
+                    last_table[b] |= bit;
+                    b += 1;
+                }
+            }
+        }
+        if req_first.is_none() && req_last.is_none() {
+            *empty_slot |= bit;
+        }
+    }
+
+    /// Evaluates one wildcard branch against `candidate`, applying ASCII lowercasing when `case_insensitive` is set.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CompiledBranch` - Compiled wildcard branch.
+    /// - `&str` - Candidate string.
+    /// - `bool` - Whether single-segment wildcards stop at `/`.
+    /// - `bool` - Whether ASCII letters match case-insensitively.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `branch` matches `candidate`.
+    #[inline]
+    fn match_branch_with_case(
+        branch: &CompiledBranch,
+        candidate: &str,
+        path_aware: bool,
+        case_insensitive: bool,
+    ) -> bool {
+        if case_insensitive && candidate.bytes().any(|b: u8| b.is_ascii_uppercase()) {
+            let lowered: String = candidate.to_ascii_lowercase();
+            return match_branch(branch, &lowered, path_aware);
+        }
+        match_branch(branch, candidate, path_aware)
+    }
+
     /// Adds a compiled [`GlobPattern`] into the set.
     ///
     /// # Arguments
@@ -155,12 +251,18 @@ impl GlobSet {
             min_exact_len,
             max_exact_len,
             wildcard_count,
+            pattern_count,
             branches,
             first_masks,
             last_masks,
             empty_mask,
+            extra_masks,
         } = self;
-        if let Some(lit) = pattern.exact_literal() {
+        let pat_idx: usize = *pattern_count;
+        *pattern_count += 1;
+        if !pattern.is_case_insensitive()
+            && let Some(lit) = pattern.exact_literal()
+        {
             let len: usize = lit.len();
             if len < *min_exact_len {
                 *min_exact_len = len;
@@ -168,43 +270,44 @@ impl GlobSet {
             if len > *max_exact_len {
                 *max_exact_len = len;
             }
-            exact.insert(lit.to_owned());
+            let _: &mut usize = exact.entry(lit.to_owned()).or_insert(pat_idx);
         } else {
             *wildcard_count += 1;
-            let (pat_branches, path_aware): (Vec<CompiledBranch>, bool) =
+            let (pat_branches, path_aware, case_insensitive): (Vec<CompiledBranch>, bool, bool) =
                 pattern.into_compiled_parts();
             branches.reserve(pat_branches.len());
             for branch in pat_branches {
                 let idx: usize = branches.len();
+                let bit: u64 = 1u64 << (idx & 63);
                 if idx < 64 {
-                    let bit: u64 = 1u64 << idx;
-                    let (req_first, req_last): (Option<u8>, Option<u8>) =
-                        branch_anchor_bytes(&branch);
-                    match req_first {
-                        Some(fb) => first_masks[fb as usize] |= bit,
-                        None => {
-                            let mut b: usize = 0;
-                            while b < 256 {
-                                first_masks[b] |= bit;
-                                b += 1;
-                            }
-                        }
+                    Self::record_anchor_bit(
+                        first_masks,
+                        last_masks,
+                        empty_mask,
+                        bit,
+                        &branch,
+                        case_insensitive,
+                    );
+                } else {
+                    let block_idx: usize = (idx >> 6) - 1;
+                    if block_idx >= extra_masks.len() {
+                        extra_masks.push(AnchorBlock {
+                            first: [0u64; 256],
+                            last: [0u64; 256],
+                            empty: 0,
+                        });
                     }
-                    match req_last {
-                        Some(lb) => last_masks[lb as usize] |= bit,
-                        None => {
-                            let mut b: usize = 0;
-                            while b < 256 {
-                                last_masks[b] |= bit;
-                                b += 1;
-                            }
-                        }
-                    }
-                    if req_first.is_none() && req_last.is_none() {
-                        *empty_mask |= bit;
-                    }
+                    let block: &mut AnchorBlock = &mut extra_masks[block_idx];
+                    Self::record_anchor_bit(
+                        &mut block.first,
+                        &mut block.last,
+                        &mut block.empty,
+                        bit,
+                        &branch,
+                        case_insensitive,
+                    );
                 }
-                branches.push((branch, path_aware));
+                branches.push((branch, path_aware, case_insensitive, pat_idx));
             }
         }
     }
@@ -253,15 +356,15 @@ impl GlobSet {
             first_masks,
             last_masks,
             empty_mask,
+            extra_masks,
             ..
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
         let len: usize = bytes.len();
-        if len >= *min_exact_len && len <= *max_exact_len && exact.contains(candidate) {
+        if len >= *min_exact_len && len <= *max_exact_len && exact.contains_key(candidate) {
             return true;
         }
-        let branch_len: usize = branches.len();
-        if branch_len == 0 {
+        if branches.is_empty() {
             return false;
         }
         let mut mask: u64 = if len > 0 {
@@ -272,19 +375,193 @@ impl GlobSet {
         while mask != 0 {
             let idx: usize = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let (branch, path_aware): &(CompiledBranch, bool) =
+            let (branch, path_aware, case_insensitive, _): &(CompiledBranch, bool, bool, usize) =
                 unsafe { branches.get_unchecked(idx) };
-            if match_branch(branch, candidate, *path_aware) {
+            if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
                 return true;
             }
         }
-        if branch_len > 64 {
-            for (branch, path_aware) in &branches[64..] {
-                if match_branch(branch, candidate, *path_aware) {
+        for (block_idx, block) in extra_masks.iter().enumerate() {
+            let base: usize = (block_idx + 1) << 6;
+            let mut extra_mask: u64 = if len > 0 {
+                block.first[bytes[0] as usize] & block.last[bytes[len - 1] as usize]
+            } else {
+                block.empty
+            };
+            while extra_mask != 0 {
+                let idx: usize = base + (extra_mask.trailing_zeros() as usize);
+                extra_mask &= extra_mask - 1;
+                let (branch, path_aware, case_insensitive, _): &(
+                    CompiledBranch,
+                    bool,
+                    bool,
+                    usize,
+                ) = unsafe { branches.get_unchecked(idx) };
+                if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// Returns the lowest insertion index of any pattern matching `candidate`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Input string to match.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Earliest matching pattern index, or `None` when unmatched.
+    pub fn first_match(&self, candidate: &str) -> Option<usize> {
+        let Self {
+            exact,
+            min_exact_len,
+            max_exact_len,
+            branches,
+            first_masks,
+            last_masks,
+            empty_mask,
+            extra_masks,
+            ..
+        } = self;
+        let bytes: &[u8] = candidate.as_bytes();
+        let len: usize = bytes.len();
+        let mut best: Option<usize> = if len >= *min_exact_len && len <= *max_exact_len {
+            exact.get(candidate).copied()
+        } else {
+            None
+        };
+        if branches.is_empty() {
+            return best;
+        }
+        let mut mask: u64 = if len > 0 {
+            first_masks[bytes[0] as usize] & last_masks[bytes[len - 1] as usize]
+        } else {
+            *empty_mask
+        };
+        while mask != 0 {
+            let idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (branch, path_aware, case_insensitive, pat_idx): &(
+                CompiledBranch,
+                bool,
+                bool,
+                usize,
+            ) = unsafe { branches.get_unchecked(idx) };
+            if best.is_some_and(|cur: usize| *pat_idx >= cur) {
+                continue;
+            }
+            if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
+                best = Some(*pat_idx);
+            }
+        }
+        for (block_idx, block) in extra_masks.iter().enumerate() {
+            let base: usize = (block_idx + 1) << 6;
+            let mut extra_mask: u64 = if len > 0 {
+                block.first[bytes[0] as usize] & block.last[bytes[len - 1] as usize]
+            } else {
+                block.empty
+            };
+            while extra_mask != 0 {
+                let idx: usize = base + (extra_mask.trailing_zeros() as usize);
+                extra_mask &= extra_mask - 1;
+                let (branch, path_aware, case_insensitive, pat_idx): &(
+                    CompiledBranch,
+                    bool,
+                    bool,
+                    usize,
+                ) = unsafe { branches.get_unchecked(idx) };
+                if best.is_some_and(|cur: usize| *pat_idx >= cur) {
+                    continue;
+                }
+                if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
+                    best = Some(*pat_idx);
+                }
+            }
+        }
+        best
+    }
+
+    /// Returns sorted unique insertion indices of all patterns matching `candidate`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Input string to match.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<usize>` - Ascending unique matching pattern indices.
+    pub fn matches(&self, candidate: &str) -> Vec<usize> {
+        let Self {
+            exact,
+            min_exact_len,
+            max_exact_len,
+            branches,
+            first_masks,
+            last_masks,
+            empty_mask,
+            extra_masks,
+            ..
+        } = self;
+        let bytes: &[u8] = candidate.as_bytes();
+        let len: usize = bytes.len();
+        let mut matched: Vec<usize> = Vec::new();
+        if len >= *min_exact_len
+            && len <= *max_exact_len
+            && let Some(&idx) = exact.get(candidate)
+        {
+            matched.push(idx);
+        }
+        if !branches.is_empty() {
+            let mut mask: u64 = if len > 0 {
+                first_masks[bytes[0] as usize] & last_masks[bytes[len - 1] as usize]
+            } else {
+                *empty_mask
+            };
+            while mask != 0 {
+                let idx: usize = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let (branch, path_aware, case_insensitive, pat_idx): &(
+                    CompiledBranch,
+                    bool,
+                    bool,
+                    usize,
+                ) = unsafe { branches.get_unchecked(idx) };
+                if Self::match_branch_with_case(branch, candidate, *path_aware, *case_insensitive) {
+                    matched.push(*pat_idx);
+                }
+            }
+            for (block_idx, block) in extra_masks.iter().enumerate() {
+                let base: usize = (block_idx + 1) << 6;
+                let mut extra_mask: u64 = if len > 0 {
+                    block.first[bytes[0] as usize] & block.last[bytes[len - 1] as usize]
+                } else {
+                    block.empty
+                };
+                while extra_mask != 0 {
+                    let idx: usize = base + (extra_mask.trailing_zeros() as usize);
+                    extra_mask &= extra_mask - 1;
+                    let (branch, path_aware, case_insensitive, pat_idx): &(
+                        CompiledBranch,
+                        bool,
+                        bool,
+                        usize,
+                    ) = unsafe { branches.get_unchecked(idx) };
+                    if Self::match_branch_with_case(
+                        branch,
+                        candidate,
+                        *path_aware,
+                        *case_insensitive,
+                    ) {
+                        matched.push(*pat_idx);
+                    }
+                }
+            }
+        }
+        matched.sort_unstable();
+        matched.dedup();
+        matched
     }
 }

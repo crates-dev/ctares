@@ -1,57 +1,69 @@
 use super::*;
 
-/// Invokes an inline unguarded task stored directly in `storage`, catching unwinding panics.
+/// Invokes or drops an inline unguarded task stored directly in `storage`, catching unwinding panics.
 ///
 /// # Arguments
 ///
 /// - `*mut u8` - Pointer to the inline closure storage.
-pub(crate) unsafe fn invoke_inline_raw<F>(storage: *mut u8)
+/// - `bool` - `true` to invoke the closure, `false` to drop it without running.
+pub(crate) unsafe fn invoke_inline_raw<F>(storage: *mut u8, execute: bool)
 where
     F: RecoverableFunction,
 {
     let job: F = unsafe { ptr::read(storage.cast::<F>()) };
-    let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(job));
+    if execute {
+        let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(job));
+    }
 }
 
-/// Invokes a boxed unguarded task stored as a raw pointer in `storage`, catching unwinding panics.
+/// Invokes or drops a boxed unguarded task stored as a raw pointer in `storage`, catching unwinding panics.
 ///
 /// # Arguments
 ///
 /// - `*mut u8` - Pointer to the inline storage holding `*mut F`.
-pub(crate) unsafe fn invoke_boxed_raw<F>(storage: *mut u8)
+/// - `bool` - `true` to invoke the boxed closure, `false` to drop it without running.
+pub(crate) unsafe fn invoke_boxed_raw<F>(storage: *mut u8, execute: bool)
 where
     F: RecoverableFunction,
 {
     let raw: *mut F = unsafe { ptr::read(storage.cast::<*mut F>()) };
     let job: Box<F> = unsafe { Box::from_raw(raw) };
-    let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(*job));
+    if execute {
+        let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(*job));
+    }
 }
 
-/// Invokes an inline already-guarded task stored directly in `storage`.
+/// Invokes or drops an inline already-guarded task stored directly in `storage`.
 ///
 /// # Arguments
 ///
 /// - `*mut u8` - Pointer to the inline closure storage.
-pub(crate) unsafe fn invoke_inline_guarded<F>(storage: *mut u8)
+/// - `bool` - `true` to invoke the closure, `false` to drop it without running.
+pub(crate) unsafe fn invoke_inline_guarded<F>(storage: *mut u8, execute: bool)
 where
     F: RecoverableFunction,
 {
     let job: F = unsafe { ptr::read(storage.cast::<F>()) };
-    job();
+    if execute {
+        job();
+    }
 }
 
-/// Invokes a boxed already-guarded task stored as a raw pointer in `storage`.
+/// Invokes or drops a boxed already-guarded task stored as a raw pointer in `storage`.
 ///
 /// # Arguments
 ///
 /// - `*mut u8` - Pointer to the inline storage holding `*mut F`.
-pub(crate) unsafe fn invoke_boxed_guarded<F>(storage: *mut u8)
+/// - `bool` - `true` to invoke the boxed closure, `false` to drop it without running.
+pub(crate) unsafe fn invoke_boxed_guarded<F>(storage: *mut u8, execute: bool)
 where
     F: RecoverableFunction,
 {
     let raw: *mut F = unsafe { ptr::read(storage.cast::<*mut F>()) };
     let job: Box<F> = unsafe { Box::from_raw(raw) };
-    (*job)();
+    if execute {
+        (*job)();
+    }
 }
 
 /// Returns the cached current-thread Tokio runtime, initializing it once on first async job.

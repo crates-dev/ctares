@@ -326,3 +326,43 @@ fn test_keyed_concurrent_insert_race_overflow_readers_and_evict_race() {
         }
     }
 }
+
+#[test]
+fn test_keyed_contains_batch_evict_older_and_large_shard_eviction() {
+    let cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1_000_000, 5).unwrap();
+    let lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(cfg), 4_096).unwrap();
+    assert!(!lim.contains_key("alpha"));
+    let batch: Vec<RateLimitDecision> = lim.check_batch_at_ns(&["alpha", "beta", "alpha"], 100);
+    assert_eq!(batch.len(), 3);
+    assert!(batch[0].is_allowed());
+    assert!(batch[1].is_allowed());
+    assert!(batch[2].is_allowed());
+    assert!(lim.contains_key("alpha"));
+    assert!(lim.contains_key("beta"));
+    let live_batch: Vec<RateLimitDecision> = lim.check_batch(&["gamma"]);
+    assert_eq!(live_batch.len(), 1);
+    assert!(live_batch[0].is_allowed());
+    assert_eq!(lim.evict_older_than_ns(50), 0);
+    let _: RateLimitDecision = lim.check_at_ns("beta", 2_000_000);
+    let evicted: usize = lim.evict_older_than_ns(1_000_000);
+    assert!(evicted >= 1);
+    assert!(!lim.contains_key("alpha"));
+    assert!(lim.contains_key("beta"));
+    let empty_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(cfg), 64).unwrap();
+    assert_eq!(empty_lim.evict_older_than_ns(10_000_000), 0);
+    let partial_col: KeyedRateLimiter<CollidingKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(cfg), 4_096).unwrap();
+    let _: RateLimitDecision = partial_col.check_at_ns(&CollidingKey(1), 1_000_000);
+    let _: RateLimitDecision = partial_col.check_at_ns(&CollidingKey(2), 5_000_000);
+    assert_eq!(partial_col.evict_older_than_ns(3_000_000), 1);
+    assert_eq!(partial_col.len(), 1);
+    let big_col: KeyedRateLimiter<CollidingKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(cfg), 4_096).unwrap();
+    let cap: usize = big_col.effective_capacity() / 64;
+    for k in 0..(cap + 40) {
+        let _: RateLimitDecision = big_col.check_at_ns(&CollidingKey(k as u32), (k as u64) + 1);
+    }
+    assert_eq!(big_col.len(), cap);
+}

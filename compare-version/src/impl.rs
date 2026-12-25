@@ -335,6 +335,45 @@ impl<'a> Version<'a> {
 
 /// Inherent implementation of [`CompareVersion`].
 impl CompareVersion {
+    /// Compares two already-parsed [`Version`] values.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Version<'_>` - First parsed version.
+    /// - `&Version<'_>` - Second parsed version.
+    ///
+    /// # Returns
+    ///
+    /// - `Ordering` - Ordering between the two versions.
+    #[inline(always)]
+    fn cmp_parsed(v1: &Version<'_>, v2: &Version<'_>) -> Ordering {
+        let mm1: u64 = v1.get_maj_min();
+        let mm2: u64 = v2.get_maj_min();
+        if mm1 != mm2 {
+            return mm1.cmp(&mm2);
+        }
+        let p1: u32 = v1.get_patch();
+        let p2: u32 = v2.get_patch();
+        if p1 != p2 {
+            return p1.cmp(&p2);
+        }
+        v1.get_pre_release().cmp(&v2.get_pre_release())
+    }
+
+    /// Returns whether `version` parses as a valid version string.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate version string.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `version` is syntactically valid.
+    #[inline(always)]
+    pub fn is_valid(version: &str) -> bool {
+        Version::parse_fast(version).is_ok()
+    }
+
     /// Compares two version strings and returns a `VersionLevel` enum.
     ///
     /// # Arguments
@@ -355,25 +394,7 @@ impl CompareVersion {
             Ok(v) => v,
             Err(tag) => return Err(Version::tag_to_error(tag)),
         };
-        let mm1: u64 = v1.get_maj_min();
-        let mm2: u64 = v2.get_maj_min();
-        if mm1 != mm2 {
-            return Ok(if mm1 > mm2 {
-                VersionLevel::Greater
-            } else {
-                VersionLevel::Less
-            });
-        }
-        let p1: u32 = v1.get_patch();
-        let p2: u32 = v2.get_patch();
-        if p1 != p2 {
-            return Ok(if p1 > p2 {
-                VersionLevel::Greater
-            } else {
-                VersionLevel::Less
-            });
-        }
-        match v1.get_pre_release().cmp(&v2.get_pre_release()) {
+        match Self::cmp_parsed(&v1, &v2) {
             Ordering::Greater => Ok(VersionLevel::Greater),
             Ordering::Less => Ok(VersionLevel::Less),
             Ordering::Equal => Ok(VersionLevel::Equal),
@@ -426,5 +447,100 @@ impl CompareVersion {
             return Ok(tp > bp);
         }
         Ok(target.get_pre_release() >= base.get_pre_release())
+    }
+
+    /// Checks whether a version satisfies a comparator (`^`, `~`, `>=`, `<=`, `>`, `<`, or `=`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Version string to test.
+    /// - `&str` - Comparator expression.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, VersionError>` - Match result or parse/range error.
+    #[inline]
+    pub fn matches_comparator(version: &str, comparator: &str) -> Result<bool, VersionError> {
+        let bytes: &[u8] = comparator.as_bytes();
+        if bytes.is_empty() {
+            return Err(VersionError::InvalidRangeFormat);
+        }
+        match bytes[0] {
+            CARET_BYTE | TILDE_BYTE => Self::matches_version_range(version, comparator),
+            EQ_BYTE => Ok(Self::compare_version(version, &comparator[1..])? == VersionLevel::Equal),
+            GT_BYTE => {
+                if bytes.len() >= 2 && bytes[1] == EQ_BYTE {
+                    Ok(Self::compare_version(version, &comparator[2..])? != VersionLevel::Less)
+                } else {
+                    Ok(Self::compare_version(version, &comparator[1..])? == VersionLevel::Greater)
+                }
+            }
+            LT_BYTE => {
+                if bytes.len() >= 2 && bytes[1] == EQ_BYTE {
+                    Ok(Self::compare_version(version, &comparator[2..])? != VersionLevel::Greater)
+                } else {
+                    Ok(Self::compare_version(version, &comparator[1..])? == VersionLevel::Less)
+                }
+            }
+            _ => Err(VersionError::InvalidRangeFormat),
+        }
+    }
+
+    /// Checks whether `version` satisfies every comparator in `comparators`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Version string to test.
+    /// - `&[&str]` - Slice of comparator expressions (`^`, `~`, `>=`, `<=`, `>`, `<`, `=`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, VersionError>` - `Ok(true)` when all comparators match, or the first error.
+    #[inline]
+    pub fn satisfies_all(version: &str, comparators: &[&str]) -> Result<bool, VersionError> {
+        for &comparator in comparators {
+            if !Self::matches_comparator(version, comparator)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Sorts a slice of version strings in ascending semantic order, parsing each version once.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [T]` - Mutable slice of version string items to sort in place.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), VersionError>` - `Ok(())` when all items parsed cleanly and were sorted.
+    pub fn sort_versions<T>(versions: &mut [T]) -> Result<(), VersionError>
+    where
+        T: AsRef<str>,
+    {
+        let len: usize = versions.len();
+        let mut indexed: Vec<(Version<'_>, usize)> = Vec::with_capacity(len);
+        for (idx, item) in versions.iter().enumerate() {
+            let parsed: Version<'_> =
+                Version::parse_fast(item.as_ref()).map_err(Version::tag_to_error)?;
+            indexed.push((parsed, idx));
+        }
+        indexed.sort_by(|a: &(Version<'_>, usize), b: &(Version<'_>, usize)| {
+            Self::cmp_parsed(&a.0, &b.0)
+        });
+        let mut perm: Vec<usize> = indexed
+            .into_iter()
+            .map(|entry: (Version<'_>, usize)| entry.1)
+            .collect();
+        for i in 0..len {
+            let mut target: usize = perm[i];
+            while target < i {
+                target = perm[target];
+            }
+            perm[i] = target;
+            versions.swap(i, target);
+        }
+        Ok(())
     }
 }

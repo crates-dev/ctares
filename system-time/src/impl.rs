@@ -229,13 +229,11 @@ impl SystemClock {
     /// - `u64` - The current hour (0-23)
     #[inline]
     pub fn hour() -> u64 {
-        let remaining_seconds: u64 =
-            TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-                let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-                cached_unix_sec(cache)
-            }) % SECONDS_PER_DAY;
-        let timezone_offset: u64 = Lang::from_env_var().value();
-        ((remaining_seconds + timezone_offset) / SECONDS_PER_HOUR) % HOURS_PER_DAY
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let _: u64 = cached_unix_sec(cache);
+            cache.local_hour
+        })
     }
 
     /// Gets the current minute.
@@ -245,11 +243,11 @@ impl SystemClock {
     /// - `u64` - The current minute (0-59)
     #[inline]
     pub fn minute() -> u64 {
-        let secs: u64 = TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            cached_unix_sec(cache)
-        });
-        (secs % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE
+            let _: u64 = cached_unix_sec(cache);
+            cache.minute
+        })
     }
 
     /// Gets the current second.
@@ -259,11 +257,11 @@ impl SystemClock {
     /// - `u64` - The current second (0-59)
     #[inline]
     pub fn second() -> u64 {
-        let secs: u64 = TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            cached_unix_sec(cache)
-        });
-        secs % SECONDS_PER_MINUTE
+            let _: u64 = cached_unix_sec(cache);
+            cache.second
+        })
     }
 
     /// Gets the current sub-second milliseconds.
@@ -301,23 +299,17 @@ impl SystemClock {
     pub fn calculate_time() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (total_seconds, nanoseconds): (u64, u64) = cached_sec_and_subsec_ns(cache);
+            let (_, nanoseconds): (u64, u64) = cached_sec_and_subsec_ns(cache);
             let milliseconds: u64 = nanoseconds / NANOS_PER_MILLI;
             let microseconds: u64 = nanoseconds / NANOS_PER_MICRO;
             let (year, month, day): (u64, u64, u64) = cache.ymd;
-            let remaining_seconds: u64 = total_seconds % SECONDS_PER_DAY;
-            let timezone_offset: u64 = Lang::from_env_var().value();
-            let hour: u64 =
-                ((remaining_seconds + timezone_offset) / SECONDS_PER_HOUR) % HOURS_PER_DAY;
-            let minute: u64 = (remaining_seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
-            let second: u64 = remaining_seconds % SECONDS_PER_MINUTE;
             (
                 year,
                 month,
                 day,
-                hour,
-                minute,
-                second,
+                cache.local_hour,
+                cache.minute,
+                cache.second,
                 milliseconds,
                 microseconds,
             )
@@ -380,12 +372,11 @@ impl SystemClock {
     /// - `u64` - The current timestamp in seconds
     #[inline]
     pub fn timestamp() -> u64 {
-        let timezone_offset: u64 = Lang::from_env_var().value();
-        let secs: u64 = TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            cached_unix_sec(cache)
-        });
-        secs.saturating_add(timezone_offset)
+            let secs: u64 = cached_unix_sec(cache);
+            secs.saturating_add(cache.tz_offset)
+        })
     }
 
     /// Gets the current timestamp in milliseconds since Unix epoch.
@@ -395,13 +386,11 @@ impl SystemClock {
     /// - `u64` - The current timestamp in milliseconds
     #[inline]
     pub fn timestamp_millis() -> u64 {
-        let timezone_offset: u64 = Lang::from_env_var().value();
-        let (secs, subsec_ns): (u64, u64) =
-            TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-                let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-                cached_sec_and_subsec_ns(cache)
-            });
-        secs.saturating_add(timezone_offset) * 1_000 + (subsec_ns / NANOS_PER_MILLI)
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (secs, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+            secs.saturating_add(cache.tz_offset) * 1_000 + (subsec_ns / NANOS_PER_MILLI)
+        })
     }
 
     /// Gets the current timestamp in microseconds since Unix epoch.
@@ -411,13 +400,11 @@ impl SystemClock {
     /// - `u64` - The current timestamp in microseconds
     #[inline]
     pub fn timestamp_micros() -> u64 {
-        let timezone_offset: u64 = Lang::from_env_var().value();
-        let (secs, subsec_ns): (u64, u64) =
-            TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-                let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-                cached_sec_and_subsec_ns(cache)
-            });
-        secs.saturating_add(timezone_offset) * 1_000_000 + (subsec_ns / NANOS_PER_MICRO)
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (secs, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+            secs.saturating_add(cache.tz_offset) * 1_000_000 + (subsec_ns / NANOS_PER_MICRO)
+        })
     }
 }
 

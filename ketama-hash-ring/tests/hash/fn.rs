@@ -211,3 +211,49 @@ fn test_maglev_empty_primes_and_all_table_widths() {
     assert_eq!(mag_u32.len(), 65_535);
     assert_eq!(mag_u32.get(b"probe-u32"), Some(&42));
 }
+
+#[test]
+fn test_consistent_hash_ring_batch_and_lookup_apis() {
+    let empty_batch: ConsistentHashRing<usize> =
+        ConsistentHashRing::from_nodes(16, Vec::<(&str, usize, usize)>::new());
+    assert!(empty_batch.is_empty());
+    assert_eq!(empty_batch.get_by_hash(12345), None);
+    let mut ring: ConsistentHashRing<&str> = ConsistentHashRing::from_nodes(
+        32,
+        [
+            ("n1", "10.0.0.1", 1),
+            ("n2", "10.0.0.2", 2),
+            ("n1", "10.0.0.11", 3),
+        ],
+    );
+    assert_eq!(ring.len(), 2);
+    assert_eq!(ring.virtual_len(), 32 * 5);
+    assert!(ring.contains_node("n1"));
+    assert!(!ring.contains_node("missing"));
+    assert_eq!(ring.get_node("n1"), Some(&"10.0.0.11"));
+    assert_eq!(ring.get_node("missing"), None);
+    ring.add_nodes_batch(Vec::<(&str, &str, usize)>::new());
+    ring.add_nodes_batch([("n2", "10.0.0.22", 2), ("n3", "10.0.0.3", 0)]);
+    assert_eq!(ring.len(), 3);
+    assert_eq!(ring.get_node("n2"), Some(&"10.0.0.22"));
+    assert_eq!(ring.get_node("n3"), Some(&"10.0.0.3"));
+    let collected: Vec<(&str, &str, usize)> = ring
+        .iter_nodes()
+        .map(|(id, val, w): (&str, &&str, usize)| (id, *val, w))
+        .collect();
+    assert_eq!(
+        collected,
+        vec![
+            ("n1", "10.0.0.11", 3),
+            ("n2", "10.0.0.22", 2),
+            ("n3", "10.0.0.3", 1),
+        ]
+    );
+    let hash: u64 = KetamaHasher::hash_bytes(b"session:99");
+    assert_eq!(ring.get_by_hash(hash), ring.get(b"session:99"));
+    let mut buf: Vec<&&str> = Vec::new();
+    ring.get_replicas_into(b"session:99", 2, &mut buf);
+    assert_eq!(buf, ring.get_replicas(b"session:99", 2));
+    ring.get_replicas_into(b"session:99", 0, &mut buf);
+    assert!(buf.is_empty());
+}

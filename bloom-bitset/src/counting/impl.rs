@@ -734,6 +734,70 @@ impl CountingBloomFilter {
         true
     }
 
+    /// Estimates the multiplicity of `item` as the minimum 4-bit counter across all `k` probes (`0..=15`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Element bytes to query.
+    ///
+    /// # Returns
+    ///
+    /// - `u8` - Upper-bound occurrence count in `0..=15`.
+    pub fn estimate_count(&self, item: &[u8]) -> u8 {
+        let (h1, h2): (u64, u64) = hash_pair(item);
+        let Self {
+            nibbles,
+            slot_count,
+            slot_mask,
+            block_count,
+            hash_count,
+        } = self;
+        let k: u32 = *hash_count;
+        let mut min_val: u8 = MAX_NIBBLE;
+        if *block_count != 0 {
+            let h_lo: u32 = h2 as u32;
+            let (base, lane_mask): (usize, usize) = if k <= 8 {
+                let half_count: usize = *block_count << 1;
+                let half_idx: usize =
+                    (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                (half_idx << 3, 7)
+            } else {
+                let block_idx: usize =
+                    (((h1 as u128).wrapping_mul(*block_count as u128)) >> 64) as usize;
+                (block_idx << 4, 15)
+            };
+            let rot: usize = ((h2 >> 32) as usize) & lane_mask;
+            let mut step: usize = 0;
+            while step < k as usize {
+                let lane: usize = (rot + step) & lane_mask;
+                let shift: u32 = ((h_lo.wrapping_mul(BLOOM_SALT[lane])) >> 29) << 2;
+                let word: u32 = unsafe { *nibbles.get_unchecked(base + lane) };
+                let count: u8 = ((word >> shift) & u32::from(MAX_NIBBLE)) as u8;
+                min_val = min_val.min(count);
+                step += 1;
+            }
+            return min_val;
+        }
+        let step: u64 = h2 | 1;
+        let mut probe: u64 = h1;
+        if *slot_mask != 0 {
+            let mask: usize = *slot_mask;
+            for _ in 0..k {
+                let idx: usize = (probe as usize) & mask;
+                min_val = min_val.min(self.get_counter(idx));
+                probe = probe.wrapping_add(step);
+            }
+            return min_val;
+        }
+        let slots: u128 = *slot_count as u128;
+        for _ in 0..k {
+            let idx: usize = (((probe as u128).wrapping_mul(slots)) >> 64) as usize;
+            min_val = min_val.min(self.get_counter(idx));
+            probe = probe.wrapping_add(step);
+        }
+        min_val
+    }
+
     /// Resets all counters to zero.
     pub fn clear(&mut self) {
         let Self { nibbles, .. } = self;

@@ -32,4 +32,6 @@ pub struct UlidGenerator {
     pub(crate) lo_state: PaddedAtomicU64,
     /// Shared non-owner entropy seed.
     pub(crate) seed: AtomicU64,
+    /// Lightweight atomic spin guard serializing `(hi_state, lo_state)` pair updates on contended threads.
+    pub(crate) shared_lock: AtomicBool,
 }

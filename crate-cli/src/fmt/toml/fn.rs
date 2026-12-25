@@ -397,10 +397,20 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
             out.push_str(line_str);
         } else {
             let mut pos: usize = 0;
-            while pos < line_bytes.len() && is_toml_bare_key_byte(line_bytes[pos]) {
-                pos += 1;
+            let mut prev_dot: bool = true;
+            while pos < line_bytes.len() {
+                let b: u8 = line_bytes[pos];
+                if is_toml_bare_key_byte(b) {
+                    prev_dot = false;
+                    pos += 1;
+                } else if b == TOML_BYTE_DOT && !prev_dot {
+                    prev_dot = true;
+                    pos += 1;
+                } else {
+                    break;
+                }
             }
-            if pos == 0 {
+            if pos == 0 || prev_dot {
                 return None;
             }
             out.push_str(&line_str[..pos]);

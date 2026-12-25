@@ -189,3 +189,12 @@ pub(crate) const METRIC_INC_FUNCTIONS: &str = "inc_functions";
 
 /// Placeholder text printed when a metric threshold is not configured.
 pub(crate) const THRESHOLD_UNGATED_LABEL: &str = "ungated";
+
+/// Sentinel stored in dense per-line execution count vectors for non-executable lines.
+pub(crate) const LINE_COUNT_UNSET: u64 = u64::MAX;
+
+/// Serde error expectation message for LLVM boolean/integer flag values.
+pub(crate) const LLVM_FLAG_EXPECTING_MSG: &str = "a boolean or unsigned integer flag";
+
+/// Serde error expectation message for LLVM coverage tuple rows.
+pub(crate) const LLVM_ROW_EXPECTING_MSG: &str = "a sequence or ignored string marker";

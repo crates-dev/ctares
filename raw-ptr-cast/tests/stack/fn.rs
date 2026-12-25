@@ -54,3 +54,17 @@ fn stack_buf_push_extend_slice_and_drop() {
     }
     assert_eq!(drops.load(Ordering::SeqCst), 4);
 }
+
+#[test]
+fn stack_buf_pop_and_remaining() {
+    let mut buf: StackBuf<u32, 4> = StackBuf::new();
+    assert_eq!(buf.remaining(), 4);
+    assert_eq!(buf.pop(), None);
+    assert!(buf.try_push(10).is_ok());
+    assert!(buf.try_push(20).is_ok());
+    assert_eq!(buf.remaining(), 2);
+    assert_eq!(buf.pop(), Some(20));
+    assert_eq!(buf.remaining(), 3);
+    assert_eq!(buf.pop(), Some(10));
+    assert_eq!(buf.pop(), None);
+}

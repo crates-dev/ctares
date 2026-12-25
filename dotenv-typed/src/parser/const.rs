@@ -73,6 +73,12 @@ pub(crate) const BYTE_LBRACE: u8 = b'{';
 /// ASCII closing brace byte for `${VAR}` interpolation.
 pub(crate) const BYTE_RBRACE: u8 = b'}';
 
+/// ASCII colon byte for `${VAR:-default}` interpolation.
+pub(crate) const BYTE_COLON: u8 = b':';
+
+/// ASCII dash byte for `${VAR-default}` interpolation.
+pub(crate) const BYTE_DASH: u8 = b'-';
+
 /// ASCII underscore byte valid in env keys.
 pub(crate) const BYTE_UNDERSCORE: u8 = b'_';
 

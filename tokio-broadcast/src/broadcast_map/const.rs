@@ -8,7 +8,7 @@ pub(crate) const HASH_SECRET_1: u64 = 0x8bb8_4b93_962e_acc9;
 pub(crate) const HASH_SECRET_2: u64 = 0x4b33_a62e_d433_d4a3;
 
 /// Number of cache-line-aligned shards inside `BroadcastMap`.
-pub(crate) const MAP_SHARD_COUNT: usize = 16;
+pub(crate) const MAP_SHARD_COUNT: usize = 64;
 
 /// Bitmask mapping shifted hash bits into `0..MAP_SHARD_COUNT`.
 pub(crate) const MAP_SHARD_MASK: usize = MAP_SHARD_COUNT - 1;
@@ -42,3 +42,15 @@ pub(crate) const SHARD_TABLE_MIN_CAP: usize = 8;
 
 /// Maximum UTF-8 byte length stored inline inside `SmallKey` without heap allocation.
 pub(crate) const SMALL_KEY_CAP: usize = 22;
+
+/// SWAR broadcast constant with the lowest bit set in every byte lane.
+pub(crate) const SWAR_LO_BYTES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast constant with the highest bit set in every byte lane.
+pub(crate) const SWAR_HI_BYTES: u64 = 0x8080_8080_8080_8080;
+
+/// Number of 1-byte control slots inspected in parallel per SWAR probe group.
+pub(crate) const SWAR_GROUP_WIDTH: usize = 8;
+
+/// Bitmask for aligning a slot index to an 8-byte SWAR control group boundary.
+pub(crate) const SWAR_GROUP_MASK: usize = SWAR_GROUP_WIDTH - 1;

@@ -112,14 +112,21 @@ where
         slot: BroadcastSlot<T>,
     ) {
         let mask: usize = ctrl.len() - 1;
+        let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let hash: u64 = slot.hash;
         let h2: u8 = Self::h2_tag(hash);
-        let mut idx: usize = (hash as usize) & mask;
-        while ctrl[idx] != SLOT_EMPTY {
-            idx = (idx + 1) & mask;
+        let mut group: usize = (hash as usize) & group_mask;
+        loop {
+            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
+            let empty_mask: u64 = swar_match_zero(word);
+            if empty_mask != 0 {
+                let idx: usize = group + ((empty_mask.trailing_zeros() >> 3) as usize);
+                ctrl[idx] = h2;
+                slots[idx] = Some(slot);
+                return;
+            }
+            group = (group + SWAR_GROUP_WIDTH) & mask;
         }
-        ctrl[idx] = h2;
-        slots[idx] = Some(slot);
     }
 
     /// Creates a table initialized with two distinct slots when promoting from `ShardStorage::One`.
@@ -150,25 +157,30 @@ where
     /// # Returns
     ///
     /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
-    #[inline(never)]
+    #[inline]
     pub(super) fn get_by_hash(&self, hash: u64, key: &str) -> Option<&Broadcast<T>> {
         let Self { ctrl, slots, .. } = self;
         let mask: usize = ctrl.len() - 1;
+        let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let key_bytes: &[u8] = key.as_bytes();
-        let mut idx: usize = (hash as usize) & mask;
+        let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let tag: u8 = unsafe { *ctrl.get_unchecked(idx) };
-            if tag == h2 {
+            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
+            let mut matches: u64 = swar_match_byte(word, h2);
+            while matches != 0 {
+                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                matches &= matches - 1;
                 let slot: &BroadcastSlot<T> =
                     unsafe { slots.get_unchecked(idx).as_ref().unwrap_unchecked() };
-                if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
+                if fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
                     return Some(&slot.value);
                 }
-            } else if tag == SLOT_EMPTY {
+            }
+            if swar_match_zero(word) != 0 {
                 return None;
             }
-            idx = (idx + 1) & mask;
+            group = (group + SWAR_GROUP_WIDTH) & mask;
         }
     }
 
@@ -243,25 +255,37 @@ where
             tombstones,
         } = self;
         let mask: usize = cap - 1;
+        let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let key_bytes: &[u8] = key.as_bytes();
-        let mut idx: usize = (hash as usize) & mask;
+        let mut group: usize = (hash as usize) & group_mask;
         let mut first_tombstone: Option<usize> = None;
         loop {
-            let tag: u8 = ctrl[idx];
-            if tag == h2 {
+            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
+            let mut matches: u64 = swar_match_byte(word, h2);
+            while matches != 0 {
+                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                matches &= matches - 1;
                 let slot: &mut BroadcastSlot<T> =
                     unsafe { slots.get_unchecked_mut(idx).as_mut().unwrap_unchecked() };
-                if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
+                if fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
                     return Some(mem::replace(&mut slot.value, value));
                 }
-            } else if tag == SLOT_EMPTY {
+            }
+            if first_tombstone.is_none() {
+                let tomb_mask: u64 = swar_match_byte(word, SLOT_TOMBSTONE);
+                if tomb_mask != 0 {
+                    first_tombstone = Some(group + ((tomb_mask.trailing_zeros() >> 3) as usize));
+                }
+            }
+            let empty_mask: u64 = swar_match_zero(word);
+            if empty_mask != 0 {
                 let target: usize = match first_tombstone {
                     Some(tomb_idx) => {
                         *tombstones -= 1;
                         tomb_idx
                     }
-                    None => idx,
+                    None => group + ((empty_mask.trailing_zeros() >> 3) as usize),
                 };
                 ctrl[target] = h2;
                 slots[target] = Some(BroadcastSlot {
@@ -271,10 +295,8 @@ where
                 });
                 *len += 1;
                 return None;
-            } else if tag == SLOT_TOMBSTONE && first_tombstone.is_none() {
-                first_tombstone = Some(idx);
             }
-            idx = (idx + 1) & mask;
+            group = (group + SWAR_GROUP_WIDTH) & mask;
         }
     }
 
@@ -296,27 +318,86 @@ where
             tombstones,
         } = self;
         let mask: usize = ctrl.len() - 1;
+        let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let key_bytes: &[u8] = key.as_bytes();
-        let mut idx: usize = (hash as usize) & mask;
+        let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let tag: u8 = ctrl[idx];
-            if tag == h2 {
+            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
+            let mut matches: u64 = swar_match_byte(word, h2);
+            while matches != 0 {
+                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                matches &= matches - 1;
                 let slot: &BroadcastSlot<T> =
                     unsafe { slots.get_unchecked(idx).as_ref().unwrap_unchecked() };
-                if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
-                    ctrl[idx] = SLOT_TOMBSTONE;
+                if fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
+                    if swar_match_zero(word) != 0 {
+                        ctrl[idx] = SLOT_EMPTY;
+                    } else {
+                        ctrl[idx] = SLOT_TOMBSTONE;
+                        *tombstones += 1;
+                    }
                     let removed: BroadcastSlot<T> =
                         unsafe { slots.get_unchecked_mut(idx).take().unwrap_unchecked() };
                     *len -= 1;
-                    *tombstones += 1;
                     return Some(removed.value);
                 }
-            } else if tag == SLOT_EMPTY {
+            }
+            if swar_match_zero(word) != 0 {
                 return None;
             }
-            idx = (idx + 1) & mask;
+            group = (group + SWAR_GROUP_WIDTH) & mask;
         }
+    }
+
+    /// Removes all entries in this table whose receiver count is zero and returns the removed count.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of channels pruned from this table.
+    pub(super) fn prune_empty(&mut self) -> usize {
+        let Self {
+            ctrl,
+            slots,
+            len,
+            tombstones,
+        } = self;
+        let cap: usize = ctrl.len();
+        let mut removed: usize = 0;
+        let mut group: usize = 0;
+        while group < cap {
+            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
+            let group_has_empty: bool = swar_match_zero(word) != 0;
+            let mut lane: usize = 0;
+            while lane < SWAR_GROUP_WIDTH {
+                let idx: usize = group + lane;
+                if ctrl[idx] >= SLOT_OCCUPIED_BIT {
+                    let is_empty: bool = unsafe {
+                        slots
+                            .get_unchecked(idx)
+                            .as_ref()
+                            .unwrap_unchecked()
+                            .value
+                            .receiver_count()
+                            == 0
+                    };
+                    if is_empty {
+                        if group_has_empty {
+                            ctrl[idx] = SLOT_EMPTY;
+                        } else {
+                            ctrl[idx] = SLOT_TOMBSTONE;
+                            *tombstones += 1;
+                        }
+                        slots[idx] = None;
+                        *len -= 1;
+                        removed += 1;
+                    }
+                }
+                lane += 1;
+            }
+            group += SWAR_GROUP_WIDTH;
+        }
+        removed
     }
 }
 
@@ -411,12 +492,65 @@ where
             return removed;
         }
         if let Self::One(slot) = mem::replace(self, Self::Empty) {
-            if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key.as_bytes()) {
+            if fast_bytes_eq(slot.key.as_bytes(), key.as_bytes()) {
                 return Some(slot.value);
             }
             *self = Self::One(slot);
         }
         None
+    }
+
+    /// Returns the number of live channels stored in this shard.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of stored channels.
+    #[inline(always)]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(table) => table.len,
+        }
+    }
+
+    /// Appends owned copies of all keys stored in this shard to `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<String>` - Destination key list.
+    pub(super) fn push_keys(&self, out: &mut Vec<String>) {
+        match self {
+            Self::Empty => {}
+            Self::One(slot) => out.push(slot.key.as_str().to_owned()),
+            Self::Many(table) => {
+                for slot in table.slots.iter().flatten() {
+                    out.push(slot.key.as_str().to_owned());
+                }
+            }
+        }
+    }
+
+    /// Removes all channels with zero active receivers from this shard and returns the count removed.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of empty channels removed.
+    pub(super) fn prune_empty(&mut self) -> usize {
+        if let Self::Many(table) = self {
+            let removed: usize = table.prune_empty();
+            if table.len == 0 {
+                *self = Self::Empty;
+            }
+            return removed;
+        }
+        if let Self::One(slot) = mem::replace(self, Self::Empty) {
+            if slot.value.receiver_count() == 0 {
+                return 1;
+            }
+            *self = Self::One(slot);
+        }
+        0
     }
 }
 
@@ -455,7 +589,7 @@ where
         }
     }
 
-    /// Acquires a shared read guard in a single `Acquire` atomic increment on the uncontended path.
+    /// Acquires a shared read guard without bouncing writer cache lines under write contention.
     ///
     /// # Returns
     ///
@@ -467,6 +601,7 @@ where
         if (prev & RW_WRITER_BIT) == 0 {
             return BroadcastReadGuard { shard: self };
         }
+        state.fetch_sub(RW_READER_UNIT, Ordering::Release);
         self.read_slow()
     }
 
@@ -481,14 +616,20 @@ where
         let Self { state, .. } = self;
         let mut spins: u32 = 0;
         loop {
-            state.fetch_sub(RW_READER_UNIT, Ordering::Release);
-            while (state.load(Ordering::Relaxed) & RW_WRITER_BIT) != 0 {
-                Self::backoff_spin(&mut spins);
-            }
-            let prev: u32 = state.fetch_add(RW_READER_UNIT, Ordering::Acquire);
-            if (prev & RW_WRITER_BIT) == 0 {
+            let cur: u32 = state.load(Ordering::Relaxed);
+            if (cur & RW_WRITER_BIT) == 0
+                && state
+                    .compare_exchange_weak(
+                        cur,
+                        cur + RW_READER_UNIT,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
                 return BroadcastReadGuard { shard: self };
             }
+            Self::backoff_spin(&mut spins);
         }
     }
 
@@ -963,5 +1104,194 @@ where
         let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
         let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
         guard.remove_by_hash(hash, key_ref)
+    }
+
+    /// Returns the total number of channels stored across all shards.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total live channel count.
+    #[inline]
+    pub fn len(&self) -> usize {
+        let mut total: usize = 0;
+        for shard in self.get().shards.iter() {
+            let guard: BroadcastReadGuard<'_, T> = shard.read();
+            total += guard.len();
+        }
+        total
+    }
+
+    /// Returns `true` when no channels are currently stored in the map.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether the map has zero channels.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        for shard in self.get().shards.iter() {
+            let guard: BroadcastReadGuard<'_, T> = shard.read();
+            if guard.len() != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Checks whether a channel exists for `key`.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Key convertible to `str`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `key` is present.
+    #[inline(always)]
+    pub fn contains_key<K>(&self, key: K) -> bool
+    where
+        K: AsRef<str>,
+    {
+        let key_ref: &str = key.as_ref();
+        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
+        let guard: BroadcastReadGuard<'_, T> = shard.read();
+        guard.get_by_hash(hash, key_ref).is_some()
+    }
+
+    /// Returns a cloned [`Broadcast`] handle for `key` if it exists.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Key convertible to `str`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Broadcast<T>>` - Cloned channel handle if present.
+    #[inline(always)]
+    pub fn get_channel<K>(&self, key: K) -> Option<Broadcast<T>>
+    where
+        K: AsRef<str>,
+    {
+        let key_ref: &str = key.as_ref();
+        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
+        let guard: BroadcastReadGuard<'_, T> = shard.read();
+        guard.get_by_hash(hash, key_ref).cloned()
+    }
+
+    /// Returns an existing [`Broadcast`] handle for `key`, or atomically creates one with `capacity`.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Key convertible to `str`.
+    /// - `usize` - Buffer capacity when creating a new channel.
+    ///
+    /// # Returns
+    ///
+    /// - `Broadcast<T>` - Existing or newly created channel handle.
+    #[inline(always)]
+    pub fn get_or_insert<K>(&self, key: K, capacity: usize) -> Broadcast<T>
+    where
+        K: AsRef<str>,
+    {
+        let key_ref: &str = key.as_ref();
+        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
+        {
+            let guard: BroadcastReadGuard<'_, T> = shard.read();
+            if let Some(sender) = guard.get_by_hash(hash, key_ref) {
+                return sender.clone();
+            }
+        }
+        Self::get_or_insert_cold(shard, hash, key_ref, capacity)
+    }
+
+    /// Cold insertion path for `get_or_insert` holding an exclusive shard write guard.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastShard<T>` - Target shard partition.
+    /// - `u64` - Precomputed 64-bit hash of `key_ref`.
+    /// - `&str` - Key string slice.
+    /// - `usize` - Buffer capacity if a new channel must be created.
+    ///
+    /// # Returns
+    ///
+    /// - `Broadcast<T>` - Existing or newly created channel handle.
+    #[cold]
+    #[inline(never)]
+    fn get_or_insert_cold(
+        shard: &BroadcastShard<T>,
+        hash: u64,
+        key_ref: &str,
+        capacity: usize,
+    ) -> Broadcast<T> {
+        let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
+        if let Some(sender) = guard.get_by_hash(hash, key_ref) {
+            return sender.clone();
+        }
+        let broadcast: Broadcast<T> = Broadcast::new(capacity);
+        let _: Option<Broadcast<T>> = guard.insert_with_hash(hash, key_ref, broadcast.clone());
+        broadcast
+    }
+
+    /// Collects a snapshot of all currently registered channel keys across all shards.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<String>` - All keys present at the time of inspection.
+    pub fn keys(&self) -> Vec<String> {
+        let mut result: Vec<String> = Vec::new();
+        for shard in self.get().shards.iter() {
+            let guard: BroadcastReadGuard<'_, T> = shard.read();
+            guard.push_keys(&mut result);
+        }
+        result
+    }
+
+    /// Removes all channels across all shards.
+    pub fn clear(&self) {
+        for shard in self.get().shards.iter() {
+            let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
+            *guard = ShardStorage::Empty;
+        }
+    }
+
+    /// Atomically removes all channels with zero active receivers across all shards.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of empty channels pruned.
+    pub fn prune_empty(&self) -> usize {
+        let mut removed: usize = 0;
+        for shard in self.get().shards.iter() {
+            let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
+            removed += guard.prune_empty();
+        }
+        removed
+    }
+
+    /// Atomically removes `key` only if it currently exists and has zero active receivers.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Key convertible to `str`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the channel was empty and removed.
+    pub fn unsubscribe_if_empty<K>(&self, key: K) -> bool
+    where
+        K: AsRef<str>,
+    {
+        let key_ref: &str = key.as_ref();
+        let (hash, shard): (u64, &BroadcastShard<T>) = self.get().hash_and_shard(key_ref);
+        let mut guard: BroadcastWriteGuard<'_, T> = shard.write();
+        let is_empty: bool = match guard.get_by_hash(hash, key_ref) {
+            Some(sender) => sender.receiver_count() == 0,
+            None => false,
+        };
+        if is_empty {
+            let _: Option<Broadcast<T>> = guard.remove_by_hash(hash, key_ref);
+            return true;
+        }
+        false
     }
 }

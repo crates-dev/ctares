@@ -115,6 +115,37 @@ impl UuidV7 {
         ]
     }
 
+    /// Encodes the UUIDv7 into a 32-byte compact lowercase hexadecimal stack buffer without hyphens.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - Compact 32-byte hexadecimal ASCII representation.
+    #[inline(always)]
+    pub const fn encode_compact_stack(self) -> [u8; 32] {
+        let b: [u8; 16] = self.to_bytes();
+        let p0: [u8; 2] = HEX_LOWER_PAIRS[b[0] as usize];
+        let p1: [u8; 2] = HEX_LOWER_PAIRS[b[1] as usize];
+        let p2: [u8; 2] = HEX_LOWER_PAIRS[b[2] as usize];
+        let p3: [u8; 2] = HEX_LOWER_PAIRS[b[3] as usize];
+        let p4: [u8; 2] = HEX_LOWER_PAIRS[b[4] as usize];
+        let p5: [u8; 2] = HEX_LOWER_PAIRS[b[5] as usize];
+        let p6: [u8; 2] = HEX_LOWER_PAIRS[b[6] as usize];
+        let p7: [u8; 2] = HEX_LOWER_PAIRS[b[7] as usize];
+        let p8: [u8; 2] = HEX_LOWER_PAIRS[b[8] as usize];
+        let p9: [u8; 2] = HEX_LOWER_PAIRS[b[9] as usize];
+        let p10: [u8; 2] = HEX_LOWER_PAIRS[b[10] as usize];
+        let p11: [u8; 2] = HEX_LOWER_PAIRS[b[11] as usize];
+        let p12: [u8; 2] = HEX_LOWER_PAIRS[b[12] as usize];
+        let p13: [u8; 2] = HEX_LOWER_PAIRS[b[13] as usize];
+        let p14: [u8; 2] = HEX_LOWER_PAIRS[b[14] as usize];
+        let p15: [u8; 2] = HEX_LOWER_PAIRS[b[15] as usize];
+        [
+            p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], p4[0], p4[1], p5[0], p5[1],
+            p6[0], p6[1], p7[0], p7[1], p8[0], p8[1], p9[0], p9[1], p10[0], p10[1], p11[0], p11[1],
+            p12[0], p12[1], p13[0], p13[1], p14[0], p14[1], p15[0], p15[1],
+        ]
+    }
+
     /// Encodes the UUIDv7 into a 36-byte ASCII buffer using ARM64 NEON table lookups.
     ///
     /// # Returns

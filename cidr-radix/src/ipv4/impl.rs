@@ -273,6 +273,37 @@ impl Ipv4Cidr {
         self.get_prefix_len() == 0
     }
 
+    /// Returns the total number of IPv4 addresses covered by this CIDR block (`2^(32 - prefix_len)`).
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Address count in `1..=2^32`.
+    #[inline(always)]
+    pub const fn host_count(&self) -> u64 {
+        let Self { prefix_len, .. } = *self;
+        1u64 << (IPV4_MAX_PREFIX_LEN - prefix_len)
+    }
+
+    /// Returns the parent supernet (`prefix_len - 1`), or `None` for `0.0.0.0/0`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self>` - Enclosing supernet block, or `None` when already `/0`.
+    #[inline(always)]
+    pub fn supernet(&self) -> Option<Self> {
+        let prefix_len: u8 = self.get_prefix_len();
+        if prefix_len == 0 {
+            return None;
+        }
+        let next_prefix: u8 = prefix_len - 1;
+        let mask: u32 = Self::prefix_to_mask(next_prefix);
+        Some(Self {
+            network: self.get_network_u32() & mask,
+            mask,
+            prefix_len: next_prefix,
+        })
+    }
+
     /// Checks whether the given IPv4 address is contained in this CIDR block in constant time.
     ///
     /// # Arguments

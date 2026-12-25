@@ -318,3 +318,27 @@ fn test_color_all_variants_and_contrast_paths() {
     list_builder.remove(1);
     list_builder.run();
 }
+
+#[test]
+fn test_color_to_ansi_string_and_strip_ansi() {
+    let mut b1: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let seg: ColorOutput<'_> = b1
+        .text("hello")
+        .color(ColorType::Use(Color::Red))
+        .bold(true)
+        .endl(false)
+        .build();
+    let rendered: String = seg.to_ansi_string();
+    assert!(rendered.contains("hello"));
+    assert!(rendered.starts_with("\x1b["));
+    assert_eq!(ColorPrinter::strip_ansi(&rendered), "hello");
+    let mut b2: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let seg2: ColorOutput<'_> = b2.text(" world").endl(true).build();
+    let list: ColorOutputList<'_> = ColorOutputList(vec![seg, seg2]);
+    let list_ansi: String = list.to_ansi_string();
+    assert_eq!(ColorPrinter::strip_ansi(&list_ansi), "hello world\n");
+    assert_eq!(ColorPrinter::strip_ansi("plain text"), "plain text");
+    assert_eq!(ColorPrinter::strip_ansi("a\x1bX"), "a\x1bX");
+    assert_eq!(ColorPrinter::strip_ansi("a\x1b[31"), "a");
+    assert_eq!(ColorPrinter::strip_ansi("a\x1b"), "a\x1b");
+}

@@ -228,7 +228,7 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
     if total_len == 0 {
         return None;
     }
-    let mut out: String = String::with_capacity(total_len + (total_len >> 1) + 32);
+    let mut out: String = String::new();
     let mut prev_block: FastMdBlockKind = FastMdBlockKind::None;
     let mut saw_blank: bool = false;
     let mut prev_ul_indent: usize = 0;

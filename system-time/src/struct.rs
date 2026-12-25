@@ -25,6 +25,16 @@ pub(crate) struct TimeFormatCache {
     pub(crate) anchor_sec: u64,
     /// Sub-second nanoseconds (`0..999_999_999`) at calibration anchor.
     pub(crate) anchor_subsec_ns: u64,
+    /// Unix second for which formatted buffers and H/M/S fields were populated.
+    pub(crate) formatted_sec: u64,
+    /// Cached UTC timezone offset in seconds for the active locale.
+    pub(crate) tz_offset: u64,
+    /// Cached local hour (`0..=23`) for `formatted_sec`.
+    pub(crate) local_hour: u64,
+    /// Cached minute (`0..=59`) for `formatted_sec`.
+    pub(crate) minute: u64,
+    /// Cached second (`0..=59`) for `formatted_sec`.
+    pub(crate) second: u64,
     /// Cached `(year, month, day)` triple for `anchor_sec`.
     pub(crate) ymd: (u64, u64, u64),
     /// Cached `YYYY-MM-DD` ASCII buffer for `anchor_sec`.

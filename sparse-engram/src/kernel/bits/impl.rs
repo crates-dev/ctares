@@ -332,11 +332,10 @@ impl InvertedBitIndex {
         }
         let effective_min: usize = min_overlap.max(1);
         let corpus_len: usize = self.get_item_count();
-        let allow_gpu: bool = matches!(
-            policy.get_compute_mode(),
-            ComputeMode::Auto | ComputeMode::Gpu
-        );
-        let cpu_backend: ComputeBackend = if allow_gpu && let Some(acc) = accelerator {
+        let may_use_gpu: bool =
+            policy.select_batch_backend(corpus_len, queries.len(), effective_min, true, true)
+                == ComputeBackend::Gpu;
+        let cpu_backend: ComputeBackend = if may_use_gpu && let Some(acc) = accelerator {
             let gpu_available: bool = acc.is_available();
             let resident: bool = gpu_available && acc.is_resident(self);
             let selected: ComputeBackend = policy.select_batch_backend(
@@ -669,8 +668,12 @@ impl InvertedBitIndex {
                     postings, query_bits, dense_len, buf, threshold, top_k,
                 );
             }
-            let mut counts: Vec<u8> = vec![0; dense_len];
-            return Self::collect_dense_u8(postings, query_bits, &mut counts, threshold, top_k);
+            return THREAD_DENSE_SCRATCH.with(|cell: &RefCell<DenseScratch>| {
+                let mut buf: RefMut<'_, DenseScratch> = cell.borrow_mut();
+                Self::collect_dense_u8_scratch(
+                    postings, query_bits, dense_len, &mut buf, threshold, top_k,
+                )
+            });
         }
         if query_bits.len() > usize::from(u8::MAX) && max_id <= DENSE_COUNT_MAX_ID && ratio_ok {
             let mut counts: Vec<u16> = vec![0; dense_len];

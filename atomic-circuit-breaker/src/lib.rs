@@ -21,8 +21,10 @@ use std::arch::asm;
 use std::{
     array::from_fn,
     error::Error,
-    fmt, mem,
-    sync::atomic::{AtomicU64, Ordering},
+    fmt,
+    future::Future,
+    mem,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]

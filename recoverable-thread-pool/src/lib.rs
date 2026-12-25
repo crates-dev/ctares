@@ -15,7 +15,7 @@ use std::{
     fmt::{self, Debug, Formatter},
     future::Future,
     hint::spin_loop,
-    mem::{self, MaybeUninit, align_of, size_of},
+    mem::{self, ManuallyDrop, MaybeUninit, align_of, size_of},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{

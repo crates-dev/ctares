@@ -672,6 +672,205 @@ impl IpCidrSet {
         }
     }
 
+    /// Returns `true` if `cidr` shares at least one address with any range in `self`.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpCidr` - Candidate IPv4 or IPv6 CIDR block.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any overlap exists.
+    pub fn overlaps_cidr(&self, cidr: IpCidr) -> bool {
+        match cidr {
+            IpCidr::V4(v4) => {
+                let ranges: &[(u32, u32)] = self.get_v4_ranges();
+                if ranges.is_empty() {
+                    return false;
+                }
+                let start: u32 = v4.get_network_u32();
+                let end: u32 = v4.get_last_u32();
+                let idx: usize = Self::lower_bound_v4(ranges, start);
+                (ranges[idx].0 <= end && ranges[idx].1 >= start)
+                    || (idx + 1 < ranges.len() && ranges[idx + 1].0 <= end)
+            }
+            IpCidr::V6(v6) => {
+                let ranges: &[(u128, u128)] = self.get_v6_ranges();
+                if ranges.is_empty() {
+                    return false;
+                }
+                let start: u128 = v6.get_network_u128();
+                let end: u128 = v6.get_last_u128();
+                let idx: usize = Self::lower_bound_v6(ranges, start);
+                (ranges[idx].0 <= end && ranges[idx].1 >= start)
+                    || (idx + 1 < ranges.len() && ranges[idx + 1].0 <= end)
+            }
+        }
+    }
+
+    /// Returns a new [`IpCidrSet`] representing the union (`self ∪ other`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other CIDR set to combine with `self`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Coalesced union set.
+    pub fn union(&self, other: &Self) -> Self {
+        let mut v4_raw: Vec<(u32, u32)> =
+            Vec::with_capacity(self.get_v4_ranges().len() + other.get_v4_ranges().len());
+        v4_raw.extend_from_slice(self.get_v4_ranges());
+        v4_raw.extend_from_slice(other.get_v4_ranges());
+        let mut v6_raw: Vec<(u128, u128)> =
+            Vec::with_capacity(self.get_v6_ranges().len() + other.get_v6_ranges().len());
+        v6_raw.extend_from_slice(self.get_v6_ranges());
+        v6_raw.extend_from_slice(other.get_v6_ranges());
+        IpCidrSetBuilder { v4_raw, v6_raw }.build()
+    }
+
+    /// Intersects two sorted disjoint interval slices in `O(len(a) + len(b))`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(T, T)]` - First sorted disjoint inclusive interval slice.
+    /// - `&[(T, T)]` - Second sorted disjoint inclusive interval slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<(T, T)>` - Sorted disjoint intersection intervals.
+    fn intersect_sorted<T>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)>
+    where
+        T: Copy + Ord,
+    {
+        let mut out: Vec<(T, T)> = Vec::new();
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < a.len() && j < b.len() {
+            let lo: T = a[i].0.max(b[j].0);
+            let hi: T = a[i].1.min(b[j].1);
+            if lo <= hi {
+                out.push((lo, hi));
+            }
+            if a[i].1 < b[j].1 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        out
+    }
+
+    /// Returns a new [`IpCidrSet`] representing the intersection (`self ∩ other`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other CIDR set to intersect with `self`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Coalesced intersection set.
+    pub fn intersect(&self, other: &Self) -> Self {
+        let v4_raw: Vec<(u32, u32)> =
+            Self::intersect_sorted(self.get_v4_ranges(), other.get_v4_ranges());
+        let v6_raw: Vec<(u128, u128)> =
+            Self::intersect_sorted(self.get_v6_ranges(), other.get_v6_ranges());
+        IpCidrSetBuilder { v4_raw, v6_raw }.build()
+    }
+
+    /// Subtracts sorted disjoint `u32` intervals (`a \ b`) in `O(len(a) + len(b))`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(u32, u32)]` - Minuend sorted disjoint IPv4 intervals.
+    /// - `&[(u32, u32)]` - Subtrahend sorted disjoint IPv4 intervals.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<(u32, u32)>` - Remaining intervals in `a` not covered by `b`.
+    fn diff_sorted_v4(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        let mut j: usize = 0;
+        for &(start, end) in a {
+            let mut cur: u32 = start;
+            let mut exhausted: bool = false;
+            while j < b.len() && b[j].1 < cur {
+                j += 1;
+            }
+            let mut k: usize = j;
+            while k < b.len() && b[k].0 <= end {
+                if b[k].0 > cur {
+                    out.push((cur, b[k].0 - 1));
+                }
+                if b[k].1 >= end {
+                    exhausted = true;
+                    break;
+                }
+                cur = b[k].1 + 1;
+                k += 1;
+            }
+            if !exhausted {
+                out.push((cur, end));
+            }
+        }
+        out
+    }
+
+    /// Subtracts sorted disjoint `u128` intervals (`a \ b`) in `O(len(a) + len(b))`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(u128, u128)]` - Minuend sorted disjoint IPv6 intervals.
+    /// - `&[(u128, u128)]` - Subtrahend sorted disjoint IPv6 intervals.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<(u128, u128)>` - Remaining intervals in `a` not covered by `b`.
+    fn diff_sorted_v6(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
+        let mut out: Vec<(u128, u128)> = Vec::new();
+        let mut j: usize = 0;
+        for &(start, end) in a {
+            let mut cur: u128 = start;
+            let mut exhausted: bool = false;
+            while j < b.len() && b[j].1 < cur {
+                j += 1;
+            }
+            let mut k: usize = j;
+            while k < b.len() && b[k].0 <= end {
+                if b[k].0 > cur {
+                    out.push((cur, b[k].0 - 1));
+                }
+                if b[k].1 >= end {
+                    exhausted = true;
+                    break;
+                }
+                cur = b[k].1 + 1;
+                k += 1;
+            }
+            if !exhausted {
+                out.push((cur, end));
+            }
+        }
+        out
+    }
+
+    /// Returns a new [`IpCidrSet`] representing the set difference (`self \ other`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - CIDR set to subtract from `self`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Remaining CIDR set not covered by `other`.
+    pub fn difference(&self, other: &Self) -> Self {
+        let v4_raw: Vec<(u32, u32)> =
+            Self::diff_sorted_v4(self.get_v4_ranges(), other.get_v4_ranges());
+        let v6_raw: Vec<(u128, u128)> =
+            Self::diff_sorted_v6(self.get_v6_ranges(), other.get_v6_ranges());
+        IpCidrSetBuilder { v4_raw, v6_raw }.build()
+    }
+
     /// Verifies whether a sorted disjoint IPv4 slice contains an interval covering `[start, end]`.
     ///
     /// # Arguments
@@ -1508,5 +1707,231 @@ impl IpCidrSetBuilder {
             v6_any,
             v4_buckets,
         }
+    }
+}
+
+/// Default empty construction for [`IpCidrMap`].
+impl<V> Default for IpCidrMap<V> {
+    /// Creates an empty longest-prefix-match routing map.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty routing map.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Longest-prefix-match IPv4/IPv6 CIDR routing table operations for [`IpCidrMap`].
+impl<V> IpCidrMap<V> {
+    /// Creates an empty [`IpCidrMap`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty routing map.
+    pub fn new() -> Self {
+        Self {
+            v4_buckets: Vec::new(),
+            v6_buckets: Vec::new(),
+            count: 0,
+        }
+    }
+
+    /// Returns the total number of stored CIDR routes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total route count.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        let Self { count, .. } = self;
+        *count
+    }
+
+    /// Returns `true` when the map holds zero routes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether the map is empty.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Inserts or replaces the value associated with `cidr`, returning any previous value.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpCidr` - Route prefix key.
+    /// - `V` - Associated route payload.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<V>` - Replaced previous value, or `None` if `cidr` was absent.
+    pub fn insert(&mut self, cidr: IpCidr, value: V) -> Option<V> {
+        let Self {
+            v4_buckets,
+            v6_buckets,
+            count,
+        } = self;
+        match cidr {
+            IpCidr::V4(v4) => {
+                let prefix_len: u8 = v4.get_prefix_len();
+                let mask: u32 = v4.get_mask_u32();
+                let net: u32 = v4.get_network_u32();
+                let b_idx: usize = match v4_buckets
+                    .binary_search_by(|entry: &V4MapBucket<V>| prefix_len.cmp(&entry.0))
+                {
+                    Ok(idx) => idx,
+                    Err(idx) => {
+                        v4_buckets.insert(idx, (prefix_len, mask, Vec::new()));
+                        idx
+                    }
+                };
+                let entries: &mut Vec<(u32, V)> = &mut v4_buckets[b_idx].2;
+                match entries.binary_search_by_key(&net, |(k, _): &(u32, V)| *k) {
+                    Ok(pos) => Some(mem::replace(&mut entries[pos].1, value)),
+                    Err(pos) => {
+                        entries.insert(pos, (net, value));
+                        *count += 1;
+                        None
+                    }
+                }
+            }
+            IpCidr::V6(v6) => {
+                let prefix_len: u8 = v6.get_prefix_len();
+                let mask: u128 = v6.get_mask_u128();
+                let net: u128 = v6.get_network_u128();
+                let b_idx: usize = match v6_buckets
+                    .binary_search_by(|entry: &V6MapBucket<V>| prefix_len.cmp(&entry.0))
+                {
+                    Ok(idx) => idx,
+                    Err(idx) => {
+                        v6_buckets.insert(idx, (prefix_len, mask, Vec::new()));
+                        idx
+                    }
+                };
+                let entries: &mut Vec<(u128, V)> = &mut v6_buckets[b_idx].2;
+                match entries.binary_search_by_key(&net, |(k, _): &(u128, V)| *k) {
+                    Ok(pos) => Some(mem::replace(&mut entries[pos].1, value)),
+                    Err(pos) => {
+                        entries.insert(pos, (net, value));
+                        *count += 1;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes the route matching `cidr` exactly and returns its stored value.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpCidr` - Exact CIDR key to remove.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<V>` - Removed value, or `None` if absent.
+    pub fn remove(&mut self, cidr: IpCidr) -> Option<V> {
+        let Self {
+            v4_buckets,
+            v6_buckets,
+            count,
+        } = self;
+        match cidr {
+            IpCidr::V4(v4) => {
+                let prefix_len: u8 = v4.get_prefix_len();
+                let net: u32 = v4.get_network_u32();
+                let b_idx: usize = v4_buckets
+                    .binary_search_by(|entry: &V4MapBucket<V>| prefix_len.cmp(&entry.0))
+                    .ok()?;
+                let pos: usize = v4_buckets[b_idx]
+                    .2
+                    .binary_search_by_key(&net, |(k, _): &(u32, V)| *k)
+                    .ok()?;
+                let (_, removed): (u32, V) = v4_buckets[b_idx].2.remove(pos);
+                if v4_buckets[b_idx].2.is_empty() {
+                    let _: V4MapBucket<V> = v4_buckets.remove(b_idx);
+                }
+                *count -= 1;
+                Some(removed)
+            }
+            IpCidr::V6(v6) => {
+                let prefix_len: u8 = v6.get_prefix_len();
+                let net: u128 = v6.get_network_u128();
+                let b_idx: usize = v6_buckets
+                    .binary_search_by(|entry: &V6MapBucket<V>| prefix_len.cmp(&entry.0))
+                    .ok()?;
+                let pos: usize = v6_buckets[b_idx]
+                    .2
+                    .binary_search_by_key(&net, |(k, _): &(u128, V)| *k)
+                    .ok()?;
+                let (_, removed): (u128, V) = v6_buckets[b_idx].2.remove(pos);
+                if v6_buckets[b_idx].2.is_empty() {
+                    let _: V6MapBucket<V> = v6_buckets.remove(b_idx);
+                }
+                *count -= 1;
+                Some(removed)
+            }
+        }
+    }
+
+    /// Resolves the most specific (longest-prefix) route matching `addr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Target IPv4 or IPv6 address.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&V>` - Borrowed value of the longest matching prefix, or `None`.
+    pub fn get(&self, addr: IpAddr) -> Option<&V> {
+        match addr {
+            IpAddr::V4(v4) => self.get_v4(v4),
+            IpAddr::V6(v6) => self.get_v6(v6),
+        }
+    }
+
+    /// Resolves the longest-prefix IPv4 route matching `addr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Ipv4Addr` - Target IPv4 address.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&V>` - Borrowed value of the longest matching IPv4 prefix, or `None`.
+    pub fn get_v4(&self, addr: Ipv4Addr) -> Option<&V> {
+        let Self { v4_buckets, .. } = self;
+        let raw: u32 = u32::from(addr);
+        for (_, mask, entries) in v4_buckets {
+            let masked: u32 = raw & *mask;
+            if let Ok(pos) = entries.binary_search_by_key(&masked, |(k, _): &(u32, V)| *k) {
+                return Some(&entries[pos].1);
+            }
+        }
+        None
+    }
+
+    /// Resolves the longest-prefix IPv6 route matching `addr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Ipv6Addr` - Target IPv6 address.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&V>` - Borrowed value of the longest matching IPv6 prefix, or `None`.
+    pub fn get_v6(&self, addr: Ipv6Addr) -> Option<&V> {
+        let Self { v6_buckets, .. } = self;
+        let raw: u128 = u128::from(addr);
+        for (_, mask, entries) in v6_buckets {
+            let masked: u128 = raw & *mask;
+            if let Ok(pos) = entries.binary_search_by_key(&masked, |(k, _): &(u128, V)| *k) {
+                return Some(&entries[pos].1);
+            }
+        }
+        None
     }
 }

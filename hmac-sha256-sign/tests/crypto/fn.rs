@@ -289,3 +289,53 @@ fn test_signed_token_edge_cases_and_totp_clamping() {
     let non_canon_tok: String = String::from_utf8(non_canon_bytes).unwrap();
     assert_eq!(codec.verify(&non_canon_tok, 0), None);
 }
+
+#[test]
+fn test_streaming_hmac_base64url_into_and_key_rotation() {
+    let key: HmacSha256Key = HmacSha256Key::new(b"stream-key");
+    let mut stream: HmacSha256 = HmacSha256::new(b"stream-key");
+    stream.update(b"hello ");
+    stream.update(b"streaming ");
+    stream.update(b"world");
+    let expected: [u8; 32] = key.sign(b"hello streaming world");
+    assert_eq!(stream.finalize(), expected);
+    let mut from_key: HmacSha256 = HmacSha256::from_key(&key);
+    from_key.update(b"hello streaming world");
+    assert!(from_key.verify(&expected));
+    let mut wrong: HmacSha256 = HmacSha256::from_key(&key);
+    wrong.update(b"tampered");
+    assert!(!wrong.verify(&expected));
+    let mut encoded: String = String::from("pre:");
+    Base64Url::encode_into(b"hello world", &mut encoded);
+    assert_eq!(
+        encoded,
+        format!("pre:{}", Base64Url::encode(b"hello world"))
+    );
+    let mut decoded: Vec<u8> = b"keep:".to_vec();
+    assert!(Base64Url::decode_into(
+        Base64Url::encode(b"hello world").as_bytes(),
+        &mut decoded
+    ));
+    assert_eq!(decoded, b"keep:hello world");
+    assert!(!Base64Url::decode_into(b"!!!invalid", &mut decoded));
+    assert_eq!(decoded, b"keep:hello world");
+    let old_codec: SignedTokenCodec = SignedTokenCodec::new(b"old-secret");
+    let new_codec: SignedTokenCodec = SignedTokenCodec::new(b"new-secret");
+    let keys: [HmacSha256Key; 2] = [
+        HmacSha256Key::new(b"new-secret"),
+        HmacSha256Key::new(b"old-secret"),
+    ];
+    let t_old: String = old_codec.sign(b"session-1", 2_000);
+    let t_new: String = new_codec.sign(b"session-2", 2_000);
+    assert_eq!(
+        SignedTokenCodec::verify_any(&keys, &t_old, 1_500),
+        Some(b"session-1".to_vec())
+    );
+    assert_eq!(
+        SignedTokenCodec::verify_any(&keys, &t_new, 1_500),
+        Some(b"session-2".to_vec())
+    );
+    assert_eq!(SignedTokenCodec::verify_any(&keys, &t_old, 2_500), None);
+    assert_eq!(SignedTokenCodec::verify_any(&[], &t_old, 1_500), None);
+    assert_eq!(SignedTokenCodec::verify_any(&keys, "bad", 1_500), None);
+}

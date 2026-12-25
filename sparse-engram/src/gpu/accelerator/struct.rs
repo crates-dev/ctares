@@ -132,9 +132,9 @@ pub struct WgpuSdrAccelerator {
     /// One-time lazy `wgpu` context initialized on first availability check or GPU dispatch.
     #[get(pub(crate))]
     pub(crate) context: OnceLock<Option<GpuContext>>,
-    /// Identity- and revision-keyed resident transposed bit-plane matrix uploaded to GPU memory.
+    /// Identity- and revision-keyed LRU cache of resident transposed bit-plane matrices uploaded to GPU memory.
     #[get(pub(crate))]
-    pub(crate) resident: RwLock<Option<Arc<ResidentBitPlanes>>>,
+    pub(crate) resident: RwLock<Vec<Arc<ResidentBitPlanes>>>,
     /// Atomic counter of completed GPU batch dispatches.
     #[get(pub(crate))]
     pub(crate) dispatches: AtomicU64,

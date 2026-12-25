@@ -107,6 +107,53 @@ impl ElementConfig {
         Self::has_non_whitespace(secret)
     }
 
+    /// Reports whether `bytes` contains characters requiring JSON string escaping (`"`, `\`, or `< 0x20`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw UTF-8 bytes to scan.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if escaping is needed.
+    #[inline(always)]
+    fn needs_json_escape(bytes: &[u8]) -> bool {
+        bytes
+            .iter()
+            .any(|&b: &u8| b < ASCII_PRINTABLE_MIN || b == b'"' || b == b'\\')
+    }
+
+    /// Appends `bytes` into `out` applying RFC 8259 JSON string escaping.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination UTF-8 byte buffer.
+    /// - `&[u8]` - Source UTF-8 bytes to escape.
+    #[cold]
+    #[inline(never)]
+    fn push_json_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+        for &b in bytes {
+            match b {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                0x00..=0x1f => {
+                    out.extend_from_slice(&[
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX_DIGITS[(b >> 4) as usize],
+                        HEX_DIGITS[(b & 0x0f) as usize],
+                    ]);
+                }
+                _ => out.push(b),
+            }
+        }
+    }
+
     /// Render the options object Stripe.js expects for an element.
     ///
     /// Stripe.js is called from JavaScript, so the crate passes a JSON
@@ -130,6 +177,16 @@ impl ElementConfig {
             return Err(ElementError::MissingClientSecret);
         }
         let locale: &[u8] = self.effective_locale().as_bytes();
+        if Self::needs_json_escape(secret) || Self::needs_json_escape(locale) {
+            let mut out: Vec<u8> =
+                Vec::with_capacity(OPTIONS_FIXED_LEN + secret.len() + locale.len() + 16);
+            out.extend_from_slice(OPTIONS_PREFIX);
+            Self::push_json_escaped(&mut out, secret);
+            out.extend_from_slice(OPTIONS_MID);
+            Self::push_json_escaped(&mut out, locale);
+            out.extend_from_slice(OPTIONS_SUFFIX);
+            return Ok(unsafe { String::from_utf8_unchecked(out) });
+        }
         let total: usize = OPTIONS_FIXED_LEN + secret.len() + locale.len();
         let mut out: Vec<u8> = Vec::with_capacity(total);
         let dst: *mut u8 = out.as_mut_ptr();
@@ -152,6 +209,33 @@ impl ElementConfig {
             out.set_len(total);
             Ok(String::from_utf8_unchecked(out))
         }
+    }
+
+    /// Render a strict RFC 8259 JSON options object (`{"clientSecret":"...","locale":"..."}`) with full string escaping.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, ElementError>` - Strict JSON payload, or `MissingClientSecret` when unusable.
+    pub fn build_options_json(&self) -> Result<String, ElementError> {
+        if !self.is_mountable() {
+            return Err(ElementError::MissingClientSecret);
+        }
+        let secret: &[u8] = self.get_client_secret().as_bytes();
+        let locale: &[u8] = self.effective_locale().as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(
+            JSON_OPTIONS_PREFIX.len()
+                + JSON_OPTIONS_MID.len()
+                + JSON_OPTIONS_SUFFIX.len()
+                + secret.len()
+                + locale.len()
+                + 16,
+        );
+        out.extend_from_slice(JSON_OPTIONS_PREFIX);
+        Self::push_json_escaped(&mut out, secret);
+        out.extend_from_slice(JSON_OPTIONS_MID);
+        Self::push_json_escaped(&mut out, locale);
+        out.extend_from_slice(JSON_OPTIONS_SUFFIX);
+        Ok(unsafe { String::from_utf8_unchecked(out) })
     }
 
     /// Return whether the page has loaded the Stripe.js global.

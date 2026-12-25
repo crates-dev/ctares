@@ -25,12 +25,12 @@ impl BumpRunner {
     ///
     /// # Returns
     ///
-    /// - `Result<String, Box<dyn Error>>` - The new version string, a
+    /// - `Result<String, Box<dyn error::Error>>` - The new version string, a
     ///   workspace bump summary, or an error
     pub async fn execute_bump(
         manifest_path: &str,
         bump_type: &BumpVersionType,
-    ) -> Result<String, Box<dyn Error>> {
+    ) -> Result<String, Box<dyn error::Error>> {
         let path: &Path = Path::new(manifest_path);
         let content: String = read_to_string(path).await?;
         let mut doc: DocumentMut = parse_manifest_doc(path, &content)?;
@@ -60,17 +60,18 @@ impl BumpRunner {
             doc.get_mut(TOML_PACKAGE)
                 .and_then(|package: &mut Item| package.as_table_like_mut())
                 .and_then(|package: &mut dyn TableLike| package.get_mut(TOML_VERSION))
-                .ok_or_else(|| -> Box<dyn Error> { ERROR_PACKAGE_VERSION_MISSING.into() })?
+                .ok_or_else(|| -> Box<dyn error::Error> { ERROR_PACKAGE_VERSION_MISSING.into() })?
         } else {
             return Err(ERROR_NO_VERSION_SLOT.into());
         };
         let version_str: String = version_slot
             .as_str()
-            .ok_or_else(|| -> Box<dyn Error> { ERROR_VERSION_NOT_STRING.into() })?
+            .ok_or_else(|| -> Box<dyn error::Error> { ERROR_VERSION_NOT_STRING.into() })?
             .to_string();
-        let version: Version = parse_version(&version_str).ok_or_else(|| -> Box<dyn Error> {
-            format!("failed to parse version: {}", version_str).into()
-        })?;
+        let version: Version =
+            parse_version(&version_str).ok_or_else(|| -> Box<dyn error::Error> {
+                format!("failed to parse version: {}", version_str).into()
+            })?;
         let bumped: Version = bump_version(&version, bump_type);
         let version_string: String = version_to_string(&bumped);
         set_item_string_preserving_decor(version_slot, &version_string);

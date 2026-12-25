@@ -112,13 +112,31 @@ impl SignedTokenCodec {
     /// - `Option<Vec<u8>>` - Verified payload bytes, or `None` if malformed, tampered, or expired.
     pub fn verify(&self, token: &str, now_unix_secs: u64) -> Option<Vec<u8>> {
         let Self { key } = self;
+        Self::verify_any(slice::from_ref(key), token, now_unix_secs)
+    }
+
+    /// Verifies `token` against any key in `keys` (supporting zero-downtime key rotation) at `now_unix_secs`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[HmacSha256Key]` - Candidate signing keys tried in order.
+    /// - `&str` - Compact signed token.
+    /// - `u64` - Current Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Vec<u8>>` - Verified payload bytes if any key authenticates the unexpired token.
+    pub fn verify_any(keys: &[HmacSha256Key], token: &str, now_unix_secs: u64) -> Option<Vec<u8>> {
         let (signed_part, sig_b64): (&str, &str) = token.rsplit_once('.')?;
         let (payload_b64, exp_str): (&str, &str) = signed_part.split_once('.')?;
         if exp_str.as_bytes().contains(&b'.') {
             return None;
         }
         let sig_bytes: [u8; SHA256_DIGEST_LEN] = base64url_decode_32(sig_b64.as_bytes())?;
-        if !key.verify(signed_part.as_bytes(), &sig_bytes) {
+        let authenticated: bool = keys
+            .iter()
+            .any(|candidate: &HmacSha256Key| candidate.verify(signed_part.as_bytes(), &sig_bytes));
+        if !authenticated {
             return None;
         }
         let exp_secs: u64 = Self::parse_u64_bytes(exp_str.as_bytes())?;

@@ -31,6 +31,8 @@ pub(crate) struct ShardMap<K> {
     pub(crate) len: usize,
     /// Number of tombstone markers currently present in `ctrl`.
     pub(crate) tombstones: usize,
+    /// Rolling clock-sweep cursor for O(1) bounded eviction on large shards.
+    pub(crate) evict_cursor: usize,
 }
 
 /// Cache-line-isolated per-thread reader slot eliminating cross-core RWLock bouncing and RMW ops.

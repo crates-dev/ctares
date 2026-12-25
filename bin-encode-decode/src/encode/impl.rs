@@ -79,6 +79,23 @@ impl Encode {
                             let c0_vec: uint8x16_t = vdupq_n_u8(cache.charset[0]);
                             let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
                             let out_ptr: *mut u8 = out.as_mut_ptr();
+                            while idx + 32 <= len {
+                                let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                                let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
+                                let b2_0: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw0, 6));
+                                let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
+                                let b2_1: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw1, 6));
+                                let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
+                                vst4q_u8(
+                                    out_ptr.add(idx * 4),
+                                    uint8x16x4_t(c0_vec, c0_vec, b2_0, b3_0),
+                                );
+                                vst4q_u8(
+                                    out_ptr.add((idx + 16) * 4),
+                                    uint8x16x4_t(c0_vec, c0_vec, b2_1, b3_1),
+                                );
+                                idx += 32;
+                            }
                             while idx + 16 <= len {
                                 let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
                                 let b2_idx: uint8x16_t = vshrq_n_u8(raw, 6);

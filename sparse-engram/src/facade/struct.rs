@@ -60,6 +60,11 @@ pub struct TextSparseRouter {
     #[get_mut(pub(crate))]
     #[set(skip)]
     pub(crate) slot_tags: HashMap<u32, BTreeSet<String>>,
+    /// Inverted tag index mapping metadata tags to live slot indices for fast tag presence checks and enumeration.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(skip)]
+    pub(crate) tag_to_slots: HashMap<String, BTreeSet<u32>>,
     /// Threshold policy governing single-thread CPU, multi-thread CPU, and GPU batch dispatch.
     pub(crate) dispatch_policy: DispatchPolicy,
 }

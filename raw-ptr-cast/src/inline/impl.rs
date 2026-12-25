@@ -137,8 +137,13 @@ impl<T> InlineDropGuard<T> {
     /// # Returns
     ///
     /// - `Self` - Active drop guard.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must point to a valid, properly aligned, initialized, exclusively owned `T`
+    ///   that remains live until this guard is dropped or disarmed, and must not be dropped elsewhere.
     #[inline(always)]
-    pub const fn new(ptr: RawPtr<T>) -> Self {
+    pub const unsafe fn new(ptr: RawPtr<T>) -> Self {
         Self { ptr }
     }
 
@@ -168,6 +173,86 @@ impl<T> Drop for InlineDropGuard<T> {
         let Self { ptr } = *self;
         unsafe {
             ptr.drop_in_place();
+        }
+    }
+}
+
+/// Safe owning construction, borrowing, extraction, and drop for [`InlineValue`].
+impl<T, const WORDS: usize> InlineValue<T, WORDS> {
+    /// Stores `value` inline if size and alignment fit within `WORDS`, returning `Err(value)` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - Value to move into inline storage.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, T>` - Owning inline wrapper, or `Err(value)` when `T` does not fit.
+    #[inline(always)]
+    pub fn try_new(value: T) -> Result<Self, T> {
+        if !InlineStorage::<WORDS>::fits::<T>() {
+            return Err(value);
+        }
+        let mut storage: InlineStorage<WORDS> = InlineStorage::uninit();
+        let _: RawPtr<T> = unsafe { storage.write_in_place(value) };
+        Ok(Self {
+            storage,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Moves the owned value out of inline storage without running [`Drop`] on the vacated slot.
+    ///
+    /// # Returns
+    ///
+    /// - `T` - Extracted owned value.
+    #[inline(always)]
+    pub fn into_inner(self) -> T {
+        let value: T = {
+            let Self { storage, .. } = &self;
+            unsafe { ptr::read(storage.storage.as_ptr().cast::<T>()) }
+        };
+        mem::forget(self);
+        value
+    }
+}
+
+/// Shared reference access for [`InlineValue`].
+impl<T, const WORDS: usize> AsRef<T> for InlineValue<T, WORDS> {
+    /// Returns a shared reference to the stored inline value.
+    ///
+    /// # Returns
+    ///
+    /// - `&T` - Borrowed reference to the contained value.
+    #[inline(always)]
+    fn as_ref(&self) -> &T {
+        let Self { storage, .. } = self;
+        unsafe { &*storage.storage.as_ptr().cast::<T>() }
+    }
+}
+
+/// Mutable reference access for [`InlineValue`].
+impl<T, const WORDS: usize> AsMut<T> for InlineValue<T, WORDS> {
+    /// Returns a mutable reference to the stored inline value.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut T` - Mutable reference to the contained value.
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut T {
+        let Self { storage, .. } = self;
+        unsafe { &mut *storage.storage.as_mut_ptr().cast::<T>() }
+    }
+}
+
+/// Drops the owned inline value when [`InlineValue`] leaves scope.
+impl<T, const WORDS: usize> Drop for InlineValue<T, WORDS> {
+    /// Drops the stored `T` in place.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { storage, .. } = self;
+        unsafe {
+            ptr::drop_in_place(storage.storage.as_mut_ptr().cast::<T>());
         }
     }
 }

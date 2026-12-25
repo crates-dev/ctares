@@ -13,6 +13,15 @@ pub(crate) const CARET_BYTE: u8 = b'^';
 /// Tilde prefix byte for minor-compatible version ranges.
 pub(crate) const TILDE_BYTE: u8 = b'~';
 
+/// Equals prefix byte for exact or inclusive version comparators.
+pub(crate) const EQ_BYTE: u8 = b'=';
+
+/// Greater-than prefix byte for lower-bounded version comparators.
+pub(crate) const GT_BYTE: u8 = b'>';
+
+/// Less-than prefix byte for upper-bounded version comparators.
+pub(crate) const LT_BYTE: u8 = b'<';
+
 /// Maximum decimal digit length that cannot overflow `u32`.
 pub(crate) const MAX_FAST_U32_DIGITS: usize = 9;
 

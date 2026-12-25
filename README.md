@@ -20,7 +20,7 @@
 
 ## Overview
 
-**ctares** is the foundational Rust 2024 monorepo under the [`crates-dev`](https://github.com/crates-dev) GitHub organization. It unites **38** independently published, version-synchronized crates in a single Cargo workspace covering multi-language code formatting and release tooling, procedural and declarative macros, atomic ANSI logging, lock-free resilience and rate limiting, scheduling, data structures, zero-cost pointer utilities, sparse memory, cryptography, Stripe payment SDKs, and TCP/UDP networking.
+**ctares** is the foundational Rust 2024 monorepo under the [`crates-dev`](https://github.com/crates-dev) GitHub organization. It unites **37** independently published, version-synchronized crates in a single Cargo workspace covering multi-language code formatting and release tooling, procedural and declarative macros, atomic ANSI logging, lock-free resilience and rate limiting, scheduling, data structures, zero-cost pointer utilities, sparse memory, cryptography, Stripe payment SDKs, and TCP/UDP networking.
 
 ```mermaid
 flowchart TB

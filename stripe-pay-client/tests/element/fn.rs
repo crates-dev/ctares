@@ -68,3 +68,35 @@ fn non_ascii_and_leading_space_client_secrets_are_classified_properly() {
     let leading_space_valid: ElementConfig = ElementConfig::new(String::from("  pi_1"));
     assert!(leading_space_valid.is_mountable());
 }
+
+#[test]
+fn build_options_escapes_json_special_characters() {
+    let config: ElementConfig = ElementConfig::new(String::from("pi_\"a\"\\b\nc\rd\te\x07"))
+        .with_locale(String::from("en-\"US\"\\x"));
+    let opts: String = config.build_options().unwrap();
+    assert_eq!(
+        opts,
+        "{clientSecret:\"pi_\\\"a\\\"\\\\b\\nc\\rd\\te\\u0007\",locale:\"\"en-\\\"US\\\"\\\\x\"\"}"
+    );
+    let strict_json: String = config.build_options_json().unwrap();
+    assert_eq!(
+        strict_json,
+        r#"{"clientSecret":"pi_\"a\"\\b\nc\rd\te\u0007","locale":"en-\"US\"\\x"}"#
+    );
+    let blank: ElementConfig = ElementConfig::new(String::from("   "));
+    assert_eq!(
+        blank.build_options_json(),
+        Err(ElementError::MissingClientSecret)
+    );
+    let clean_secret_escaped_locale: ElementConfig =
+        ElementConfig::new(String::from("pi_clean_1")).with_locale(String::from("en\"US"));
+    assert_eq!(
+        clean_secret_escaped_locale.build_options().unwrap(),
+        "{clientSecret:\"pi_clean_1\",locale:\"\"en\\\"US\"\"}"
+    );
+    let ctrl_secret: ElementConfig = ElementConfig::new(String::from("pi_clean\n"));
+    assert_eq!(
+        ctrl_secret.build_options().unwrap(),
+        "{clientSecret:\"pi_clean\\n\",locale:\"\"en\"\"}"
+    );
+}

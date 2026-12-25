@@ -327,3 +327,60 @@ fn test_glob_specialized_wild_segments_and_swar_paths() {
     assert!(set.is_match("/healthz"));
     assert!(!set.is_match("/other/nope.txt"));
 }
+
+#[test]
+fn test_glob_case_insensitive_bytes_and_multiword_set_matches() {
+    let ci: GlobPattern = GlobPattern::compile_case_insensitive("SRC/**/*.RS").unwrap();
+    assert!(ci.is_case_insensitive());
+    assert_eq!(ci.as_str(), "SRC/**/*.RS");
+    assert!(ci.is_match("src/lib/mod.rs"));
+    assert!(ci.is_match("SRC/LIB/MOD.RS"));
+    assert!(ci.is_match_bytes(b"Src/App/Main.Rs"));
+    assert!(!ci.is_match_bytes(&[0xff, 0xfe]));
+    let long_upper: String = format!("SRC/{}/FILE.RS", "A".repeat(300));
+    assert!(ci.is_match(&long_upper));
+    assert!(!ci.is_match("src/lib/mod.toml"));
+    let cs: GlobPattern = GlobPattern::compile("src/*.rs").unwrap();
+    assert!(!cs.is_case_insensitive());
+    assert!(cs.is_match_bytes(b"src/lib.rs"));
+    assert!(!cs.is_match_bytes(b"SRC/lib.rs"));
+    let mut set: GlobSet = GlobSet::new();
+    assert!(set.add_str("*.rs").is_ok());
+    assert!(set.add_str("lib.rs").is_ok());
+    assert!(set.add_str("lib.*").is_ok());
+    assert!(set.add_str("[bad").is_err());
+    assert_eq!(set.first_match("lib.rs"), Some(0));
+    assert_eq!(set.matches("lib.rs"), vec![0, 1, 2]);
+    assert_eq!(set.first_match("main.toml"), None);
+    assert!(set.matches("main.toml").is_empty());
+    let mut exact_first: GlobSet = GlobSet::new();
+    assert!(exact_first.add_str("exact.txt").is_ok());
+    assert!(exact_first.add_str("*.txt").is_ok());
+    assert_eq!(exact_first.first_match("exact.txt"), Some(0));
+    assert_eq!(exact_first.matches("exact.txt"), vec![0, 1]);
+    let mut ci_set: GlobSet = GlobSet::new();
+    ci_set.add_pattern(GlobPattern::compile_case_insensitive("API/*.JSON").unwrap());
+    ci_set.add_pattern(GlobPattern::compile_case_insensitive("123*456").unwrap());
+    assert!(ci_set.is_match("api/users.json"));
+    assert!(ci_set.is_match("API/USERS.JSON"));
+    assert!(ci_set.is_match("123ABC456"));
+    assert_eq!(ci_set.first_match("Api/Orders.Json"), Some(0));
+    assert_eq!(ci_set.matches("Api/Orders.Json"), vec![0]);
+    let mut exact_only: GlobSet = GlobSet::new();
+    assert!(exact_only.add_str("alpha").is_ok());
+    assert_eq!(exact_only.first_match("alpha"), Some(0));
+    assert_eq!(exact_only.first_match("gamma"), None);
+    assert_eq!(exact_only.matches("alpha"), vec![0]);
+    assert!(exact_only.matches("gamma").is_empty());
+    let mut big: GlobSet = GlobSet::new();
+    for i in 0..140usize {
+        let pat: String = format!("r{i:03}*_end");
+        assert!(big.add_str(&pat).is_ok());
+    }
+    assert!(big.add_str("**").is_ok());
+    assert!(big.is_match("r135_mid_end"));
+    assert_eq!(big.first_match("r135_mid_end"), Some(135));
+    assert_eq!(big.matches("r135_mid_end"), vec![135, 140]);
+    assert_eq!(big.first_match(""), Some(140));
+    assert_eq!(big.matches(""), vec![140]);
+}

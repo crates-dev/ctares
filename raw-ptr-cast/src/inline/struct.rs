@@ -18,3 +18,11 @@ pub struct InlineDropGuard<T> {
     /// Typed raw pointer to the initialized value.
     pub(crate) ptr: RawPtr<T>,
 }
+
+/// Safe, owning inline storage wrapper holding an initialized `T` without heap allocation.
+pub struct InlineValue<T, const WORDS: usize> {
+    /// Aligned inline storage slot holding the initialized `T`.
+    pub(crate) storage: InlineStorage<WORDS>,
+    /// Type ownership marker ensuring proper drop check and variance for `T`.
+    pub(crate) _marker: PhantomData<T>,
+}

@@ -455,3 +455,147 @@ fn test_cidr_set_fast_v6_slices_and_builders() {
     let collected_mixed: IpCidrSet = mixed_vec.into_iter().collect();
     assert_eq!(collected_mixed.v6_range_count(), 1);
 }
+
+#[test]
+fn test_cidr_ipv4_helpers_set_algebra_and_lpm_map() {
+    let net24: Ipv4Cidr = Ipv4Cidr::parse("10.0.1.0/24").unwrap();
+    assert_eq!(net24.host_count(), 256);
+    assert_eq!(
+        net24.supernet(),
+        Some(Ipv4Cidr::parse("10.0.0.0/23").unwrap())
+    );
+    assert_eq!(Ipv4Cidr::any().host_count(), 1u64 << 32);
+    assert_eq!(Ipv4Cidr::any().supernet(), None);
+    let set_a: IpCidrSet = IpCidrSet::parse_list([
+        "10.0.0.0/22",
+        "192.168.1.0/24",
+        "2001:db8::/48",
+        "2001:db9::/48",
+    ])
+    .unwrap();
+    let set_b: IpCidrSet = IpCidrSet::parse_list([
+        "10.0.1.0/24",
+        "10.0.4.0/24",
+        "2001:db8:0:1::/64",
+        "2001:dba::/48",
+    ])
+    .unwrap();
+    let empty_set: IpCidrSet = IpCidrSet::new();
+    assert!(!empty_set.overlaps_cidr(IpCidr::parse("10.0.0.0/8").unwrap()));
+    assert!(!empty_set.overlaps_cidr(IpCidr::parse("2001:db8::/32").unwrap()));
+    assert!(set_a.overlaps_cidr(IpCidr::parse("10.0.2.0/24").unwrap()));
+    assert!(set_a.overlaps_cidr(IpCidr::parse("192.168.0.0/23").unwrap()));
+    assert!(!set_a.overlaps_cidr(IpCidr::parse("1.0.0.0/24").unwrap()));
+    assert!(set_a.overlaps_cidr(IpCidr::parse("128.0.0.0/1").unwrap()));
+    assert!(!set_a.overlaps_cidr(IpCidr::parse("172.16.0.0/16").unwrap()));
+    assert!(!set_a.overlaps_cidr(IpCidr::parse("200.0.0.0/8").unwrap()));
+    assert!(set_a.overlaps_cidr(IpCidr::parse("2001:db8:0:1::/64").unwrap()));
+    assert!(set_a.overlaps_cidr(IpCidr::parse("2001:db8::/31").unwrap()));
+    assert!(!set_a.overlaps_cidr(IpCidr::parse("100::/32").unwrap()));
+    assert!(set_a.overlaps_cidr(IpCidr::parse("2001:db0::/28").unwrap()));
+    assert!(!set_a.overlaps_cidr(IpCidr::parse("fe80::/16").unwrap()));
+    let v6_diff_a: IpCidrSet = IpCidrSet::parse_list(["2001:db8:2::/48"]).unwrap();
+    let v6_diff_b: IpCidrSet =
+        IpCidrSet::parse_list(["2001:db8:1::/48", "2001:db8:3::/48"]).unwrap();
+    let v6_diff_res: IpCidrSet = v6_diff_a.difference(&v6_diff_b);
+    assert!(v6_diff_res.contains_v6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1)));
+    let v6_diff_empty_b: IpCidrSet = v6_diff_a.difference(&IpCidrSet::new());
+    assert!(v6_diff_empty_b.contains_v6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1)));
+    let uni: IpCidrSet = set_a.union(&set_b);
+    assert!(uni.contains_v4(Ipv4Addr::new(10, 0, 4, 1)));
+    assert!(uni.contains_v4(Ipv4Addr::new(192, 168, 1, 9)));
+    assert!(uni.contains_v6(Ipv6Addr::new(0x2001, 0xdba, 0, 0, 0, 0, 0, 1)));
+    let inter: IpCidrSet = set_a.intersect(&set_b);
+    assert!(inter.contains_v4(Ipv4Addr::new(10, 0, 1, 5)));
+    assert!(!inter.contains_v4(Ipv4Addr::new(10, 0, 2, 5)));
+    assert!(!inter.contains_v4(Ipv4Addr::new(10, 0, 4, 5)));
+    assert!(inter.contains_v6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 9)));
+    assert!(!inter.contains_v6(Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 9)));
+    let diff: IpCidrSet = set_a.difference(&set_b);
+    assert!(diff.contains_v4(Ipv4Addr::new(10, 0, 0, 5)));
+    assert!(!diff.contains_v4(Ipv4Addr::new(10, 0, 1, 5)));
+    assert!(diff.contains_v4(Ipv4Addr::new(10, 0, 2, 5)));
+    assert!(diff.contains_v4(Ipv4Addr::new(192, 168, 1, 1)));
+    assert!(!diff.contains_v6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1)));
+    assert!(diff.contains_v6(Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 1)));
+    assert!(diff.contains_v6(Ipv6Addr::new(0x2001, 0xdb9, 0, 0, 0, 0, 0, 1)));
+    let all_v4: IpCidrSet = IpCidrSet::parse_list(["0.0.0.0/0", "::/0"]).unwrap();
+    let empty_diff: IpCidrSet = set_a.difference(&all_v4);
+    assert!(empty_diff.is_empty());
+    let mut map: IpCidrMap<&str> = IpCidrMap::default();
+    assert!(map.is_empty());
+    assert_eq!(map.len(), 0);
+    assert_eq!(map.get(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1))), None);
+    assert_eq!(
+        map.insert(IpCidr::parse("0.0.0.0/0").unwrap(), "default"),
+        None
+    );
+    assert_eq!(
+        map.insert(IpCidr::parse("10.0.0.0/8").unwrap(), "corp"),
+        None
+    );
+    assert_eq!(
+        map.insert(IpCidr::parse("10.0.1.0/24").unwrap(), "edge"),
+        None
+    );
+    assert_eq!(
+        map.insert(IpCidr::parse("10.0.1.0/24").unwrap(), "edge-v2"),
+        Some("edge")
+    );
+    assert_eq!(
+        map.insert(IpCidr::parse("2001:db8::/32").unwrap(), "v6-net"),
+        None
+    );
+    assert_eq!(
+        map.insert(IpCidr::parse("2001:db8:1::/48").unwrap(), "v6-sub"),
+        None
+    );
+    assert_eq!(
+        map.insert(IpCidr::parse("2001:db8:1::/48").unwrap(), "v6-sub-v2"),
+        Some("v6-sub")
+    );
+    assert_eq!(map.len(), 5);
+    assert!(!map.is_empty());
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 0, 1, 42)), Some(&"edge-v2"));
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 0, 2, 42)), Some(&"corp"));
+    assert_eq!(map.get_v4(Ipv4Addr::new(1, 1, 1, 1)), Some(&"default"));
+    assert_eq!(
+        map.get(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1))),
+        Some(&"v6-sub-v2")
+    );
+    assert_eq!(
+        map.get_v6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1)),
+        Some(&"v6-net")
+    );
+    assert_eq!(map.get_v6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), None);
+    assert_eq!(
+        map.insert(IpCidr::parse("10.0.2.0/24").unwrap(), "edge-peer"),
+        None
+    );
+    assert_eq!(
+        map.insert(IpCidr::parse("2001:db8:2::/48").unwrap(), "v6-peer"),
+        None
+    );
+    assert_eq!(map.remove(IpCidr::parse("10.0.9.0/24").unwrap()), None);
+    assert_eq!(
+        map.remove(IpCidr::parse("10.0.1.0/24").unwrap()),
+        Some("edge-v2")
+    );
+    assert_eq!(
+        map.remove(IpCidr::parse("10.0.2.0/24").unwrap()),
+        Some("edge-peer")
+    );
+    assert_eq!(map.remove(IpCidr::parse("10.0.1.0/24").unwrap()), None);
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 0, 1, 42)), Some(&"corp"));
+    assert_eq!(map.remove(IpCidr::parse("2001:db8:9::/48").unwrap()), None);
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:db8:1::/48").unwrap()),
+        Some("v6-sub-v2")
+    );
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:db8:2::/48").unwrap()),
+        Some("v6-peer")
+    );
+    assert_eq!(map.remove(IpCidr::parse("2001:db8:1::/48").unwrap()), None);
+    assert_eq!(map.len(), 3);
+}

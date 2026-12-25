@@ -33,7 +33,6 @@ pub(crate) const HEX_DECODE: [u8; 256] = {
     }
     table
 };
-
 pub(crate) const UUID_V7_VERSION_NIBBLE: u64 = 0x7000;
 pub(crate) const UUID_V7_SEQ_MASK: u64 = 0x0fff;
 pub(crate) const UUID_VARIANT_RFC4122_HI: u64 = 0x8000_0000_0000_0000;

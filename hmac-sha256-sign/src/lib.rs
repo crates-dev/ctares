@@ -29,7 +29,6 @@ use std::arch::x86_64::{
     _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi8,
     _mm_shuffle_epi32, _mm_storeu_si128,
 };
-use std::hint::black_box;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::{
     arch::aarch64::{
@@ -42,3 +41,4 @@ use std::{
     },
     ptr::copy_nonoverlapping,
 };
+use std::{hint::black_box, slice};

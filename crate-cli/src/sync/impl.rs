@@ -77,6 +77,17 @@ impl SyncRunner {
                     member_manifest_path.display().to_string(),
                 ));
             }
+            let (current_alias, existing_version): (String, Option<String>) =
+                match dep_index.get(member_path.as_str()) {
+                    Some((alias, ver)) => (alias.clone(), ver.clone()),
+                    None => {
+                        log::info!(
+                            "sync: {} -> no [workspace.dependencies] entry, skipping",
+                            member_path
+                        );
+                        continue;
+                    }
+                };
             let member_content: String = read_to_string(&member_manifest_path).await?;
             let member_doc: DocumentMut = member_content
                 .parse()
@@ -89,17 +100,6 @@ impl SyncRunner {
                 Some(version) => version.clone(),
                 None => read_member_version(&member_doc)?,
             };
-            let (current_alias, existing_version): (String, Option<String>) =
-                match dep_index.get(member_path.as_str()) {
-                    Some((alias, ver)) => (alias.clone(), ver.clone()),
-                    None => {
-                        log::info!(
-                            "sync: {} -> no [workspace.dependencies] entry, skipping",
-                            member_path
-                        );
-                        continue;
-                    }
-                };
             let alias_needs_rename: bool = current_alias != canonical_alias;
             let version_needs_rewrite: bool =
                 existing_version.as_deref() != Some(target_version.as_str());
