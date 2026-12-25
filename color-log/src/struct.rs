@@ -54,6 +54,13 @@ pub(crate) struct LogTimeCache {
     pub(crate) date_buf: [u8; 10],
 }
 
+/// Cache-line-isolated shard holding a small mutex-guarded list of open append log files.
+#[repr(align(128))]
+pub(crate) struct LogFileCacheShard {
+    /// Cached open file handles hashed into this shard.
+    pub(crate) entries: Mutex<Vec<CachedLogFile>>,
+}
+
 /// Cached open append file handle and rotation tracking state for a `(base_path, dir)` log target.
 pub(crate) struct CachedLogFile {
     /// Base log directory path.

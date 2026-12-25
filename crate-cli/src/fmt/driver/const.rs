@@ -138,9 +138,6 @@ pub(crate) const ERROR_TEXT_FMT_CHECK_FAILED: &str = "unformatted text files det
 /// Maximum byte length of a file extension supported by `detect_format_kind`.
 pub(crate) const FMT_EXT_MAX_LEN: usize = 16;
 
-/// Stack buffer capacity used by `glob_match_path` before falling back to heap vectors.
-pub(crate) const FMT_GLOB_STACK_CAP: usize = 256;
-
 /// Minimum file count before `format_workspace_text_files` fans work across worker threads.
 pub(crate) const FMT_PARALLEL_THRESHOLD: usize = 4;
 

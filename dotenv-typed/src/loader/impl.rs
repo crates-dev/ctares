@@ -1101,4 +1101,22 @@ impl EnvConfig {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Returns borrowed slices of all stored keys in insertion order.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<&str>` - Stored key names.
+    #[inline]
+    pub fn keys(&self) -> Vec<&str> {
+        let Self { arena, entries, .. } = self;
+        let slice: &[EnvEntry] = entries.as_slice();
+        let mut out: Vec<&str> = Vec::with_capacity(slice.len());
+        for entry in slice {
+            out.push(unsafe {
+                arena.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+            });
+        }
+        out
+    }
 }

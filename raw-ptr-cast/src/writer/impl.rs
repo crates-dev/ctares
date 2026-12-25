@@ -141,6 +141,47 @@ impl<'a> VecSpareWriter<'a> {
         *written += len;
     }
 
+    /// Safely copies a UTF-8 string slice if reserved capacity remains.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Source UTF-8 string slice to copy.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when written, or `false` when the reserved limit was insufficient.
+    #[inline(always)]
+    pub fn try_write_str(&mut self, text: &str) -> bool {
+        self.try_write_bytes(text.as_bytes())
+    }
+
+    /// Copies a UTF-8 string slice without a runtime capacity check.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Source UTF-8 string slice to copy.
+    ///
+    /// # Safety
+    ///
+    /// - `self.written() + text.len() <= limit` must hold.
+    #[inline(always)]
+    pub unsafe fn write_str_unchecked(&mut self, text: &str) {
+        unsafe {
+            self.write_bytes_unchecked(text.as_bytes());
+        }
+    }
+
+    /// Returns the number of remaining reserved bytes that may still be written.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Remaining byte budget (`limit - written`).
+    #[inline(always)]
+    pub const fn remaining(&self) -> usize {
+        let Self { written, limit, .. } = *self;
+        limit - written
+    }
+
     /// Returns the number of bytes written so far.
     ///
     /// # Returns

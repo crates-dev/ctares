@@ -20,6 +20,8 @@ pub struct GlobPattern {
     pub(crate) source: String,
     /// Whether `*` and `?` do not cross `/` path separators.
     pub(crate) path_aware: bool,
+    /// Whether ASCII letter matching is case-insensitive.
+    pub(crate) case_insensitive: bool,
     /// 128-bit ASCII bitset (low 64 codes) of trailing candidate bytes compatible with at least one branch.
     pub(crate) last_ascii_lo: u64,
     /// 128-bit ASCII bitset (high 64 codes) of trailing candidate bytes compatible with at least one branch.

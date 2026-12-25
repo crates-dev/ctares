@@ -79,6 +79,7 @@ impl TextSparseRouter {
             slots: Vec::new(),
             free_slots: Vec::new(),
             slot_tags: HashMap::new(),
+            tag_to_slots: HashMap::new(),
             dispatch_policy: DispatchPolicy::new(),
         }
     }
@@ -108,6 +109,7 @@ impl TextSparseRouter {
             slots: Vec::new(),
             free_slots: Vec::new(),
             slot_tags: HashMap::new(),
+            tag_to_slots: HashMap::new(),
             dispatch_policy: config.get_dispatch_policy(),
         })
     }
@@ -198,10 +200,9 @@ impl TextSparseRouter {
             .filter(|tag: &&str| !tag.is_empty())
             .map(str::to_string)
             .collect();
-        if normalized.is_empty() {
-            let _: Option<BTreeSet<String>> = self.get_mut_slot_tags().remove(&slot);
-        } else {
-            let _: Option<BTreeSet<String>> = self.get_mut_slot_tags().insert(slot, normalized);
+        self.detach_slot_tags(slot);
+        if !normalized.is_empty() {
+            self.attach_slot_tags(slot, normalized);
         }
         true
     }
@@ -253,7 +254,7 @@ impl TextSparseRouter {
         let Some(slot) = self.get_mut_id_to_slot().remove(trimmed_id) else {
             return false;
         };
-        let _: Option<BTreeSet<String>> = self.get_mut_slot_tags().remove(&slot);
+        self.detach_slot_tags(slot);
         let prev_opt: Option<(String, Sdr)> = self.get_mut_slots()[slot as usize].take();
         let _: Option<()> = prev_opt.map(|(_, prev_sdr): (String, Sdr)| {
             self.get_mut_index().remove(slot, &prev_sdr);
@@ -276,7 +277,7 @@ impl TextSparseRouter {
         for &id in ids {
             let trimmed_id: &str = id.trim();
             if let Some(slot) = self.get_mut_id_to_slot().remove(trimmed_id) {
-                let _: Option<BTreeSet<String>> = self.get_mut_slot_tags().remove(&slot);
+                self.detach_slot_tags(slot);
                 let _: Option<(String, Sdr)> = self.get_mut_slots()[slot as usize].take();
                 self.get_mut_free_slots().push(slot);
                 let _: bool = removed_slots.insert(slot);
@@ -306,6 +307,8 @@ impl TextSparseRouter {
         let mut new_id_to_slot: HashMap<String, u32> = HashMap::with_capacity(live_count);
         let mut new_slots: Vec<Option<(String, Sdr)>> = Vec::with_capacity(live_count);
         let mut new_tags: HashMap<u32, BTreeSet<String>> = HashMap::with_capacity(old_tags.len());
+        let mut new_tag_to_slots: HashMap<String, BTreeSet<u32>> =
+            HashMap::with_capacity(self.get_tag_to_slots().len());
         for (old_idx, entry_opt) in old_slots.into_iter().enumerate() {
             let old_slot: u32 = old_idx as u32;
             if let Some((id, sdr)) = entry_opt {
@@ -314,6 +317,12 @@ impl TextSparseRouter {
                 let _: Option<u32> = new_id_to_slot.insert(id.clone(), new_slot);
                 new_slots.push(Some((id, sdr)));
                 if let Some(tags) = old_tags.get(&old_slot) {
+                    for tag in tags {
+                        let _: bool = new_tag_to_slots
+                            .entry(tag.clone())
+                            .or_default()
+                            .insert(new_slot);
+                    }
                     let _: Option<BTreeSet<String>> = new_tags.insert(new_slot, tags.clone());
                 }
             }
@@ -322,6 +331,7 @@ impl TextSparseRouter {
         *self.get_mut_id_to_slot() = new_id_to_slot;
         *self.get_mut_slots() = new_slots;
         *self.get_mut_slot_tags() = new_tags;
+        *self.get_mut_tag_to_slots() = new_tag_to_slots;
         self.get_mut_free_slots().clear();
         reclaimed
     }
@@ -353,6 +363,7 @@ impl TextSparseRouter {
         self.get_mut_slots().clear();
         self.get_mut_free_slots().clear();
         self.get_mut_slot_tags().clear();
+        self.get_mut_tag_to_slots().clear();
     }
 
     /// Returns the number of indexed external identifiers currently tracked.
@@ -403,6 +414,28 @@ impl TextSparseRouter {
         self.map_overlaps_to_hits(&overlaps, query_bits, top_k)
     }
 
+    /// Prewarms the per-thread 64-bit SWAR bit-plane cache for this router's inverted index.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the index is non-empty and fits within the automatic SWAR cache byte budget.
+    #[must_use]
+    pub fn prewarm_swar_cache(&self) -> bool {
+        DispatchPolicy::prewarm_swar_matrix(self.get_index())
+    }
+
+    /// Returns all distinct metadata tags currently attached to live documents in sorted order.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<String>` - Lexicographically sorted unique tag names.
+    #[must_use]
+    pub fn list_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self.get_tag_to_slots().keys().cloned().collect();
+        tags.sort_unstable();
+        tags
+    }
+
     /// Evaluates a single text query restricted to documents carrying every tag in `required_tags`.
     ///
     /// # Arguments
@@ -431,9 +464,87 @@ impl TextSparseRouter {
         if normalized.is_empty() {
             return self.query(query_text, min_overlap, top_k);
         }
+        if !self.has_all_indexed_tags(&normalized) {
+            return Vec::new();
+        }
         self.query_filtered_slots(query_text, min_overlap, top_k, |slot: u32, _: &str| {
             self.slot_has_all_tags(slot, &normalized)
         })
+    }
+
+    /// Evaluates a batch of text queries restricted to documents carrying every tag in `required_tags`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Ordered slice of natural-language or CJK/English query texts.
+    /// - `&[&str]` - Required metadata tags (empty or blank slice performs an unfiltered batch query).
+    /// - `u16` - Inclusive minimum active-bit overlap required (`0` is clamped to `1`).
+    /// - `usize` - Maximum number of top-ranked matching hits per query.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Vec<SparseSearchHit>>` - Per-query ranked matches satisfying all required tags.
+    #[must_use]
+    pub fn query_batch_with_tags(
+        &self,
+        queries: &[&str],
+        required_tags: &[&str],
+        min_overlap: u16,
+        top_k: usize,
+    ) -> Vec<Vec<SparseSearchHit>> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        if top_k == 0 || self.is_empty() {
+            return vec![Vec::new(); queries.len()];
+        }
+        let normalized: Vec<&str> = required_tags
+            .iter()
+            .map(|tag: &&str| tag.trim())
+            .filter(|tag: &&str| !tag.is_empty())
+            .collect();
+        if normalized.is_empty() {
+            return self.query_batch(queries, min_overlap, top_k).0;
+        }
+        if !self.has_all_indexed_tags(&normalized) {
+            return vec![Vec::new(); queries.len()];
+        }
+        let encoder: SdrEncoder = self.get_encoder();
+        let mut acc: TextFeatureAcc = encoder.new_text_acc();
+        let effective_min: u32 = u32::from(min_overlap.max(FACADE_MIN_OVERLAP_FLOOR));
+        let slots: &[Option<(String, Sdr)>] = self.get_slots();
+        let mut results: Vec<Vec<SparseSearchHit>> = Vec::with_capacity(queries.len());
+        for &query_text in queries {
+            let query_sdr: Sdr = encoder.encode_text_with_acc(query_text, &mut acc);
+            let query_bits: usize = query_sdr.get_bits().len();
+            if query_bits == 0 {
+                results.push(Vec::new());
+                continue;
+            }
+            let overlaps: Vec<BitOverlap> = self
+                .get_index()
+                .query_overlaps_min(&query_sdr, effective_min);
+            let mut hits: Vec<SparseSearchHit> = Vec::with_capacity(top_k.min(overlaps.len()));
+            for item in overlaps {
+                let slot: u32 = item.get_id();
+                let _: Option<()> = slots
+                    .get(slot as usize)
+                    .and_then(|entry: &Option<(String, Sdr)>| entry.as_ref())
+                    .map(|(id, _): &(String, Sdr)| {
+                        if self.slot_has_all_tags(slot, &normalized) {
+                            let raw_overlap: u32 = item.get_overlap();
+                            let overlap_u16: u16 = raw_overlap.min(u32::from(u16::MAX)) as u16;
+                            let score_bps: u16 = compute_overlap_score_bps(raw_overlap, query_bits);
+                            hits.push(SparseSearchHit::new(id.clone(), overlap_u16, score_bps));
+                        }
+                    });
+                if hits.len() == top_k {
+                    break;
+                }
+            }
+            results.push(hits);
+        }
+        results
     }
 
     /// Evaluates a single text query restricted to document identifiers accepted by `predicate`.
@@ -648,7 +759,7 @@ impl TextSparseRouter {
             let _: Option<u32> = router.get_mut_id_to_slot().insert(owned_id.clone(), slot);
             router.get_mut_slots().push(Some((owned_id, sdr)));
             if !tags.is_empty() {
-                let _: Option<BTreeSet<String>> = router.get_mut_slot_tags().insert(slot, tags);
+                router.attach_slot_tags(slot, tags);
             }
         }
         reader.finish()?;
@@ -684,6 +795,59 @@ impl TextSparseRouter {
             next_slot
         };
         let _: Option<u32> = self.get_mut_id_to_slot().insert(owned_id, slot);
+    }
+
+    /// Detaches all indexed metadata tags for `slot` from both `slot_tags` and `tag_to_slots`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Slot index whose tags should be removed.
+    fn detach_slot_tags(&mut self, slot: u32) {
+        if let Some(old_tags) = self.get_mut_slot_tags().remove(&slot) {
+            let inverted: &mut HashMap<String, BTreeSet<u32>> = self.get_mut_tag_to_slots();
+            for tag in old_tags {
+                let empty_after: bool =
+                    inverted
+                        .get_mut(&tag)
+                        .is_some_and(|set: &mut BTreeSet<u32>| {
+                            let _: bool = set.remove(&slot);
+                            set.is_empty()
+                        });
+                if empty_after {
+                    let _: Option<BTreeSet<u32>> = inverted.remove(&tag);
+                }
+            }
+        }
+    }
+
+    /// Attaches a non-empty normalized tag set to `slot` in both `slot_tags` and `tag_to_slots`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Live slot index receiving `tags`.
+    /// - `BTreeSet<String>` - Non-empty normalized tag set.
+    fn attach_slot_tags(&mut self, slot: u32, tags: BTreeSet<String>) {
+        let inverted: &mut HashMap<String, BTreeSet<u32>> = self.get_mut_tag_to_slots();
+        for tag in &tags {
+            let _: bool = inverted.entry(tag.clone()).or_default().insert(slot);
+        }
+        let _: Option<BTreeSet<String>> = self.get_mut_slot_tags().insert(slot, tags);
+    }
+
+    /// Returns `true` when every tag in `required_tags` exists on at least one live document.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Non-empty normalized required tags.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when every required tag is present in the inverted tag index.
+    fn has_all_indexed_tags(&self, required_tags: &[&str]) -> bool {
+        let inverted: &HashMap<String, BTreeSet<u32>> = self.get_tag_to_slots();
+        required_tags
+            .iter()
+            .all(|required: &&str| inverted.contains_key(*required))
     }
 
     /// Returns `true` when `slot` carries every tag listed in `required_tags`.
@@ -1262,6 +1426,72 @@ impl GroundedMemory {
             .collect()
     }
 
+    /// Recalls top-ranked matches for a batch of queries restricted to entries tagged with `category`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Ordered slice of CJK or English recall cues.
+    /// - `&str` - Required category tag (empty or blank falls back to unfiltered batch recall).
+    /// - `usize` - Maximum number of matching hits per query.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Vec<MemoryRecallHit>>` - Per-query ranked recall hits matching `category`.
+    #[must_use]
+    pub fn recall_text_with_category_batch(
+        &self,
+        queries: &[&str],
+        category: &str,
+        top_k: usize,
+    ) -> Vec<Vec<MemoryRecallHit>> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        if top_k == 0 {
+            return vec![Vec::new(); queries.len()];
+        }
+        let trimmed_category: &str = category.trim();
+        if trimmed_category.is_empty() {
+            return self.recall_text_batch(queries, top_k);
+        }
+        let scan_limit: usize = self.len().max(top_k);
+        let mut rows: Vec<Vec<MemoryRecallHit>> = self.recall_text_batch(queries, scan_limit);
+        for hits in &mut rows {
+            hits.retain(|hit: &MemoryRecallHit| hit.get_tag() == trimmed_category);
+            hits.truncate(top_k);
+        }
+        rows
+    }
+
+    /// Forgets all stored memory entries tagged with `category` and returns the number of entries removed.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Category tag identifying entries to remove.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of matching entries forgotten.
+    pub fn forget_category(&mut self, category: &str) -> usize {
+        let trimmed_category: &str = category.trim();
+        if trimmed_category.is_empty() {
+            return 0;
+        }
+        let matching_texts: Vec<String> = self
+            .get_text_metadata()
+            .iter()
+            .filter(|&(_, (_, tag)): &(&String, &(u64, String))| tag == trimmed_category)
+            .map(|(text, _): (&String, &(u64, String))| text.clone())
+            .collect();
+        let mut removed: usize = 0;
+        for text in matching_texts {
+            if self.forget_entry(&text) {
+                removed = removed.saturating_add(1);
+            }
+        }
+        removed
+    }
+
     /// Runs an offline NREM/REM sleep consolidation cycle and returns consolidated episode count.
     ///
     /// # Returns
@@ -1352,10 +1582,9 @@ impl GroundedMemory {
     #[must_use]
     pub fn export_records(&self) -> Vec<MemoryExchangeRecord> {
         let lexicon: &Lexicon = self.get_brain().get_lexicon();
-        let neocortex_state: NeocortexState = self.get_brain().get_neocortex().to_state();
         let mut records: Vec<MemoryExchangeRecord> = Vec::new();
         let mut triples: Vec<(String, String, String)> = Vec::new();
-        for fact in neocortex_state.get_facts() {
+        for fact in self.get_brain().get_neocortex().get_facts().values() {
             if fact.get_status() == FactStatus::Hypothesis {
                 continue;
             }
@@ -1578,8 +1807,7 @@ impl GroundedMemory {
                     _ => {}
                 }
             }
-            let neocortex_state: NeocortexState = self.get_brain().get_neocortex().to_state();
-            for fact in neocortex_state.get_facts() {
+            for fact in self.get_brain().get_neocortex().get_facts().values() {
                 let _: Option<()> = lexicon
                     .resolve(fact.get_subject())
                     .zip(lexicon.resolve(fact.get_relation()))
@@ -1770,31 +1998,40 @@ impl AliasRouter {
         if self.get_aliases().is_empty() {
             return trimmed.to_string();
         }
-        let lower: String = trimmed.to_lowercase();
-        let mut matched: BTreeSet<usize> = BTreeSet::new();
+        let needs_lower: bool = trimmed
+            .bytes()
+            .any(|b: u8| b.is_ascii_uppercase() || !b.is_ascii());
+        let lower: Cow<'_, str> = if needs_lower {
+            Cow::Owned(trimmed.to_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        let mut matched: Vec<usize> = Vec::new();
         if !self.get_token_aliases().is_empty() {
             for token in lower.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
-                let _: Option<()> =
-                    self.get_token_aliases()
-                        .get(token)
-                        .map(|indices: &Vec<usize>| {
-                            for &idx in indices {
-                                let _: bool = matched.insert(idx);
-                            }
-                        });
+                if let Some(indices) = self.get_token_aliases().get(token) {
+                    matched.extend_from_slice(indices);
+                }
             }
         }
         let aliases: &[(String, String)] = self.get_aliases();
         for &idx in self.get_phrase_aliases() {
             if lower.contains(aliases[idx].0.as_str()) {
-                let _: bool = matched.insert(idx);
+                matched.push(idx);
             }
         }
-        let mut expanded: String = trimmed.to_string();
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        if matched.is_empty() {
+            return trimmed.to_string();
+        }
+        matched.sort_unstable();
+        matched.dedup();
+        let mut expanded: String = String::with_capacity(trimmed.len().saturating_add(32));
+        expanded.push_str(trimmed);
+        let mut seen: Vec<&str> = Vec::with_capacity(matched.len());
         for idx in matched {
             let expansion: &str = aliases[idx].1.as_str();
-            if seen.insert(expansion) {
+            if !seen.contains(&expansion) {
+                seen.push(expansion);
                 expanded.push(' ');
                 expanded.push_str(expansion);
             }

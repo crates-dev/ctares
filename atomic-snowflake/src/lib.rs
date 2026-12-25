@@ -33,12 +33,13 @@ use std::time::Instant;
 use std::{
     error::Error,
     fmt,
+    hint::spin_loop,
     mem::transmute,
     ptr::copy_nonoverlapping,
     str::{FromStr, from_utf8_unchecked},
     sync::{
         OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };

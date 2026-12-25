@@ -46,6 +46,31 @@ impl<T, const N: usize> StackBuf<T, N> {
         N
     }
 
+    /// Returns the remaining unused element capacity (`N - self.len()`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of additional elements that can be pushed without overflow.
+    #[inline(always)]
+    pub const fn remaining(&self) -> usize {
+        N - self.len()
+    }
+
+    /// Removes and returns the last initialized element, or `None` when empty.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<T>` - The removed trailing element, or `None` if empty.
+    #[inline(always)]
+    pub fn pop(&mut self) -> Option<T> {
+        let Self { buf, len } = self;
+        if *len == 0 {
+            return None;
+        }
+        *len -= 1;
+        Some(unsafe { buf[*len].assume_init_read() })
+    }
+
     /// Appends `value` if capacity permits, returning `Err(value)` when full.
     ///
     /// # Arguments

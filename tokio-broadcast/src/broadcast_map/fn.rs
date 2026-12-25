@@ -27,8 +27,38 @@ pub(crate) fn folded_mul(lhs: u64, rhs: u64) -> u64 {
 ///
 /// - `u64` - Little-endian 64-bit integer.
 #[inline(always)]
-unsafe fn read_u64_le_at(ptr: *const u8, offset: usize) -> u64 {
+pub(crate) unsafe fn read_u64_le_at(ptr: *const u8, offset: usize) -> u64 {
     u64::from_le(unsafe { ptr.add(offset).cast::<u64>().read_unaligned() })
+}
+
+/// Returns a bitmask with the MSB set in each byte lane of `word` that equals zero.
+///
+/// # Arguments
+///
+/// - `u64` - Eight packed 1-byte control tags.
+///
+/// # Returns
+///
+/// - `u64` - Lane mask with `0x80` set for every zero byte.
+#[inline(always)]
+pub(crate) fn swar_match_zero(word: u64) -> u64 {
+    word.wrapping_sub(SWAR_LO_BYTES) & !word & SWAR_HI_BYTES
+}
+
+/// Returns a bitmask with the MSB set in each byte lane of `word` that equals `needle`.
+///
+/// # Arguments
+///
+/// - `u64` - Eight packed 1-byte control tags.
+/// - `u8` - Target tag byte to match across all eight lanes.
+///
+/// # Returns
+///
+/// - `u64` - Lane mask with `0x80` set for every matching byte.
+#[inline(always)]
+pub(crate) fn swar_match_byte(word: u64, needle: u8) -> u64 {
+    let diff: u64 = word ^ SWAR_LO_BYTES.wrapping_mul(needle as u64);
+    swar_match_zero(diff)
 }
 
 /// Reads an unaligned little-endian `u32` at byte `offset` from `ptr`.

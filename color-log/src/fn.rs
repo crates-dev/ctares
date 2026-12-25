@@ -405,6 +405,32 @@ fn refresh_ts_cache(cache: &mut LogTimeCache, local_seconds: u64) {
     cache.sec = local_seconds;
 }
 
+/// Computes a fast shard index in `0..LOG_CACHE_SHARDS` for `(dir, base_path)`.
+///
+/// # Arguments
+///
+/// - `&str` - Level subdirectory name.
+/// - `&str` - Base log directory path.
+///
+/// # Returns
+///
+/// - `usize` - Target shard index.
+#[inline(always)]
+fn shard_index_for(dir: &str, base_path: &str) -> usize {
+    let mut h: u64 = FNV_OFFSET_BASIS;
+    for &b in dir.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(FNV_PRIME);
+    for &b in base_path.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    ((h ^ (h >> 32)) as usize) & (LOG_CACHE_SHARDS - 1)
+}
+
 /// Opens (creating parent directories lazily on `NotFound`) and appends log bytes to disk.
 ///
 /// # Arguments
@@ -415,10 +441,16 @@ fn refresh_ts_cache(cache: &mut LogTimeCache, local_seconds: u64) {
 /// - `&[u8]` - Pre-formatted log bytes to append.
 pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize, out: &[u8]) {
     let day_num: u64 = cached_utc_day();
-    let cache_mutex: &Mutex<Vec<CachedLogFile>> =
-        LOG_FILE_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
-    let mut cache: MutexGuard<'_, Vec<CachedLogFile>> =
-        cache_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let shards: &[LogFileCacheShard; LOG_CACHE_SHARDS] = LOG_FILE_CACHE.get_or_init(|| {
+        Box::new(array::from_fn(|_: usize| LogFileCacheShard {
+            entries: Mutex::new(Vec::with_capacity(MAX_SHARD_LOG_FILES)),
+        }))
+    });
+    let shard_idx: usize = shard_index_for(dir, base_path);
+    let mut cache: MutexGuard<'_, Vec<CachedLogFile>> = shards[shard_idx]
+        .entries
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let existing_pos: Option<usize> = cache.iter().position(|entry: &CachedLogFile| {
         (entry.day, entry.dir.as_str(), entry.base_path.as_str()) == (day_num, dir, base_path)
     });
@@ -465,7 +497,7 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
         resolve_log_path_and_meta(dir, base_path, date_str, limit_file_size);
     if let Ok(mut file) = open_append_file(&path, &path[..dir_len]) {
         let _: Result<(), Error> = Write::write_all(&mut file, out);
-        if cache.len() >= MAX_CACHED_LOG_FILES {
+        if cache.len() >= MAX_SHARD_LOG_FILES {
             let _: Option<CachedLogFile> = cache.pop();
         }
         let new_idx: usize = cache.len();
@@ -558,18 +590,29 @@ pub(crate) fn common_log_str(input: &str) -> String {
     }
     let mut ts_buf: [u8; 20] = [0u8; 20];
     fill_cached_timestamp(&mut ts_buf);
-    let ts_prefix: &str = unsafe { from_utf8_unchecked(&ts_buf) };
     let line_count: usize = input_bytes
         .iter()
         .filter(|&&byte: &&u8| byte == BR_BYTE)
         .count()
         + 1;
-    let mut log_string: String =
-        String::with_capacity(input.len() + line_count * (ts_prefix.len() + 1));
+    let max_cap: usize = input.len() + line_count * (ts_buf.len() + 1);
+    let mut out: Vec<u8> = Vec::with_capacity(max_cap);
+    let dst_base: *mut u8 = out.as_mut_ptr();
+    let mut written: usize = 0;
     for line in input.lines() {
-        log_string.push_str(ts_prefix);
-        log_string.push_str(line);
-        log_string.push(BR_CHAR);
+        let line_bytes: &[u8] = line.as_bytes();
+        let line_len: usize = line_bytes.len();
+        unsafe {
+            copy_nonoverlapping(ts_buf.as_ptr(), dst_base.add(written), 20);
+            written += 20;
+            copy_nonoverlapping(line_bytes.as_ptr(), dst_base.add(written), line_len);
+            written += line_len;
+            *dst_base.add(written) = BR_BYTE;
+            written += 1;
+        }
     }
-    log_string
+    unsafe {
+        out.set_len(written);
+        String::from_utf8_unchecked(out)
+    }
 }

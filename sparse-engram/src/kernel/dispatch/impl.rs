@@ -397,6 +397,52 @@ impl DispatchPolicy {
         limit.min(task_count).max(1)
     }
 
+    /// Checks whether a CPU batch qualifies for 64-bit SWAR bit-plane evaluation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&InvertedBitIndex` - Target inverted index.
+    /// - `usize` - Number of queries in the batch.
+    /// - `usize` - Inclusive minimum overlap threshold (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when corpus size, query count, and overlap threshold justify SWAR bit-planes.
+    fn swar_eligible(index: &InvertedBitIndex, query_count: usize, min_overlap: usize) -> bool {
+        (query_count >= SWAR_BATCH_MIN_QUERIES)
+            & (index.get_item_count() >= SWAR_BATCH_MIN_CORPUS)
+            & (min_overlap >= 2)
+    }
+
+    /// Prewarms the thread-local [`BitPlaneMatrix`] SWAR cache for `index` when within auto byte limits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&InvertedBitIndex` - Target inverted index to transpose and cache.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when a non-empty SWAR matrix is cached for `index`'s current revision.
+    pub(crate) fn prewarm_swar_matrix(index: &InvertedBitIndex) -> bool {
+        let instance_id: u64 = index.get_instance_id();
+        let revision: u64 = index.get_revision();
+        THREAD_SWAR_MATRIX.with(|cell: &RefCell<Option<(u64, u64, BitPlaneMatrix)>>| {
+            let mut slot: RefMut<'_, Option<(u64, u64, BitPlaneMatrix)>> = cell.borrow_mut();
+            if let Some((cached_id, cached_rev, _)) = slot.as_ref()
+                && (*cached_id == instance_id)
+                && (*cached_rev == revision)
+            {
+                return true;
+            }
+            if let Some(matrix) = BitPlaneMatrix::from_index_bounded(index, SWAR_AUTO_MAX_BYTES) {
+                *slot = Some((instance_id, revision, matrix));
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     /// Builds a compact [`BitPlaneMatrix`] for amortized 64-bit SWAR batch execution when batch heuristics qualify.
     ///
     /// # Arguments
@@ -408,21 +454,19 @@ impl DispatchPolicy {
     /// # Returns
     ///
     /// - `Option<BitPlaneMatrix>` - Compact matrix for SWAR evaluation, or `None` to use posting traversal.
+    #[cfg(not(target_arch = "wasm32"))]
     fn try_swar_matrix(
         index: &InvertedBitIndex,
         query_count: usize,
         min_overlap: usize,
     ) -> Option<BitPlaneMatrix> {
-        let eligible: bool = (query_count >= SWAR_BATCH_MIN_QUERIES)
-            & (index.get_item_count() >= SWAR_BATCH_MIN_CORPUS)
-            & (min_overlap >= 2);
-        if !eligible {
+        if !Self::swar_eligible(index, query_count, min_overlap) {
             return None;
         }
         BitPlaneMatrix::from_index_bounded(index, SWAR_AUTO_MAX_BYTES)
     }
 
-    /// Executes `queries` on `index` using a single thread, choosing SWAR bit-planes or sparse-reset dense scratch.
+    /// Executes `queries` on `index` using a single thread, choosing cached SWAR bit-planes or sparse-reset dense scratch.
     ///
     /// # Arguments
     ///
@@ -441,8 +485,31 @@ impl DispatchPolicy {
         min_overlap: usize,
         top_k: Option<usize>,
     ) -> Vec<Vec<BitOverlap>> {
-        if let Some(matrix) = Self::try_swar_matrix(index, queries.len(), min_overlap) {
-            return matrix.query_overlaps_batch_swar(queries, min_overlap, top_k);
+        if Self::swar_eligible(index, queries.len(), min_overlap) {
+            let instance_id: u64 = index.get_instance_id();
+            let revision: u64 = index.get_revision();
+            let swar_out: Option<Vec<Vec<BitOverlap>>> =
+                THREAD_SWAR_MATRIX.with(|cell: &RefCell<Option<(u64, u64, BitPlaneMatrix)>>| {
+                    let mut slot: RefMut<'_, Option<(u64, u64, BitPlaneMatrix)>> =
+                        cell.borrow_mut();
+                    let cache_hit: bool = slot.as_ref().is_some_and(
+                        |(cached_id, cached_rev, _): &(u64, u64, BitPlaneMatrix)| {
+                            (*cached_id == instance_id) && (*cached_rev == revision)
+                        },
+                    );
+                    if !cache_hit {
+                        let matrix: BitPlaneMatrix =
+                            BitPlaneMatrix::from_index_bounded(index, SWAR_AUTO_MAX_BYTES)?;
+                        *slot = Some((instance_id, revision, matrix));
+                    }
+                    slot.as_ref()
+                        .map(|(_, _, matrix): &(u64, u64, BitPlaneMatrix)| {
+                            matrix.query_overlaps_batch_swar(queries, min_overlap, top_k)
+                        })
+                });
+            if let Some(rows) = swar_out {
+                return rows;
+            }
         }
         let mut scratch: DenseScratch = DenseScratch::default();
         let mut out: Vec<Vec<BitOverlap>> = Vec::with_capacity(queries.len());
@@ -658,128 +725,207 @@ impl BitPlaneMatrix {
             return Vec::new();
         }
         let wpp: usize = self.get_words_per_plane();
-        let cap: usize = self.get_item_capacity();
-        let words: &[u32] = self.get_words().as_slice();
-        let chunk_count: usize = wpp.div_ceil(2);
+        let full_chunks: usize = wpp / 2;
+        let has_tail: bool = (wpp & 1) != 0;
         let mut hits: Vec<BitOverlap> = Vec::new();
         let mut max_ov: u32 = 0;
         if q_bits.len() <= SWAR_FAST_MAX_BITS {
-            let m0: u64 = 0_u64.wrapping_sub(u64::from(thr & 1));
-            let m1: u64 = 0_u64.wrapping_sub(u64::from((thr >> 1) & 1));
-            let m2: u64 = 0_u64.wrapping_sub(u64::from((thr >> 2) & 1));
-            let m3: u64 = 0_u64.wrapping_sub(u64::from((thr >> 3) & 1));
-            let m4: u64 = 0_u64.wrapping_sub(u64::from((thr >> 4) & 1));
-            let m5: u64 = 0_u64.wrapping_sub(u64::from((thr >> 5) & 1));
-            for chunk_idx in 0..chunk_count {
-                let w0: usize = chunk_idx * 2;
-                let w1: usize = w0 + 1;
-                let base_doc: usize = chunk_idx * SWAR_CHUNK_BITS;
-                let remaining: usize = cap - base_doc;
-                let valid_mask: u64 = if remaining >= SWAR_CHUNK_BITS {
-                    u64::MAX
-                } else {
-                    (1_u64 << remaining) - 1
-                };
-                let mut c0: u64 = 0;
-                let mut c1: u64 = 0;
-                let mut c2: u64 = 0;
-                let mut c3: u64 = 0;
-                let mut c4: u64 = 0;
-                let mut c5: u64 = 0;
-                for &bit in q_bits {
-                    let row_off: usize = usize::from(bit) * wpp;
-                    let lo: u64 = u64::from(words[row_off + w0]);
-                    let hi: u64 = if w1 < wpp {
-                        u64::from(words[row_off + w1]) << BIT_PLANE_WORD_BITS
-                    } else {
-                        0
-                    };
-                    let w: u64 = (lo | hi) & valid_mask;
-                    let k0: u64 = c0 & w;
-                    c0 ^= w;
-                    let k1: u64 = c1 & k0;
-                    c1 ^= k0;
-                    let k2: u64 = c2 & k1;
-                    c2 ^= k1;
-                    let k3: u64 = c3 & k2;
-                    c3 ^= k2;
-                    let k4: u64 = c4 & k3;
-                    c4 ^= k3;
-                    c5 ^= k4;
-                }
-                let mut ge: u64 = u64::MAX;
-                ge = (c0 & ge) | (!m0 & (c0 | ge));
-                ge = (c1 & ge) | (!m1 & (c1 | ge));
-                ge = (c2 & ge) | (!m2 & (c2 | ge));
-                ge = (c3 & ge) | (!m3 & (c3 | ge));
-                ge = (c4 & ge) | (!m4 & (c4 | ge));
-                ge = (c5 & ge) | (!m5 & (c5 | ge));
-                let mut hit_mask: u64 = ge & valid_mask;
-                while hit_mask != 0 {
-                    let lane: u32 = hit_mask.trailing_zeros();
-                    hit_mask &= hit_mask - 1;
-                    let ov: u32 = (((c0 >> lane) & 1)
-                        | (((c1 >> lane) & 1) << 1)
-                        | (((c2 >> lane) & 1) << 2)
-                        | (((c3 >> lane) & 1) << 3)
-                        | (((c4 >> lane) & 1) << 4)
-                        | (((c5 >> lane) & 1) << 5)) as u32;
-                    max_ov = max_ov.max(ov);
-                    hits.push(BitOverlap::new((base_doc + lane as usize) as u32, ov));
-                }
+            let masks: [u64; 6] = [
+                0_u64.wrapping_sub(u64::from(thr & 1)),
+                0_u64.wrapping_sub(u64::from((thr >> 1) & 1)),
+                0_u64.wrapping_sub(u64::from((thr >> 2) & 1)),
+                0_u64.wrapping_sub(u64::from((thr >> 3) & 1)),
+                0_u64.wrapping_sub(u64::from((thr >> 4) & 1)),
+                0_u64.wrapping_sub(u64::from((thr >> 5) & 1)),
+            ];
+            for chunk_idx in 0..full_chunks {
+                Self::eval_swar_fast_chunk::<true>(
+                    self,
+                    chunk_idx,
+                    q_bits,
+                    &masks,
+                    &mut hits,
+                    &mut max_ov,
+                );
+            }
+            if has_tail {
+                Self::eval_swar_fast_chunk::<false>(
+                    self,
+                    full_chunks,
+                    q_bits,
+                    &masks,
+                    &mut hits,
+                    &mut max_ov,
+                );
             }
         } else {
             let mut thr_masks: [u64; SWAR_WIDE_PLANES] = [0; SWAR_WIDE_PLANES];
             for (p, slot) in thr_masks.iter_mut().enumerate() {
                 *slot = 0_u64.wrapping_sub(u64::from((thr >> p) & 1));
             }
-            for chunk_idx in 0..chunk_count {
-                let w0: usize = chunk_idx * 2;
-                let w1: usize = w0 + 1;
-                let base_doc: usize = chunk_idx * SWAR_CHUNK_BITS;
-                let remaining: usize = cap - base_doc;
-                let valid_mask: u64 = if remaining >= SWAR_CHUNK_BITS {
-                    u64::MAX
-                } else {
-                    (1_u64 << remaining) - 1
-                };
-                let mut acc: [u64; SWAR_WIDE_PLANES] = [0; SWAR_WIDE_PLANES];
-                for &bit in q_bits {
-                    let row_off: usize = usize::from(bit) * wpp;
-                    let lo: u64 = u64::from(words[row_off + w0]);
-                    let hi: u64 = if w1 < wpp {
-                        u64::from(words[row_off + w1]) << BIT_PLANE_WORD_BITS
-                    } else {
-                        0
-                    };
-                    let mut carry: u64 = (lo | hi) & valid_mask;
-                    for plane in &mut acc {
-                        if carry == 0 {
-                            break;
-                        }
-                        let prev: u64 = *plane;
-                        *plane = prev ^ carry;
-                        carry &= prev;
-                    }
-                }
-                let mut ge: u64 = u64::MAX;
-                for (plane, &mask) in acc.iter().zip(thr_masks.iter()) {
-                    ge = (*plane & ge) | (!mask & (*plane | ge));
-                }
-                let mut hit_mask: u64 = ge & valid_mask;
-                while hit_mask != 0 {
-                    let lane: u32 = hit_mask.trailing_zeros();
-                    hit_mask &= hit_mask - 1;
-                    let mut ov: u32 = 0;
-                    for (p, &plane) in acc.iter().enumerate() {
-                        ov |= (((plane >> lane) & 1) as u32) << p;
-                    }
-                    max_ov = max_ov.max(ov);
-                    hits.push(BitOverlap::new((base_doc + lane as usize) as u32, ov));
-                }
+            for chunk_idx in 0..full_chunks {
+                Self::eval_swar_wide_chunk::<true>(
+                    self,
+                    chunk_idx,
+                    q_bits,
+                    &thr_masks,
+                    &mut hits,
+                    &mut max_ov,
+                );
+            }
+            if has_tail {
+                Self::eval_swar_wide_chunk::<false>(
+                    self,
+                    full_chunks,
+                    q_bits,
+                    &thr_masks,
+                    &mut hits,
+                    &mut max_ov,
+                );
             }
         }
         InvertedBitIndex::finalize_id_sorted_overlaps(hits, thr, max_ov, top_k)
+    }
+
+    /// Evaluates one 64-lane SWAR chunk for queries with `<= 63` active bits using compile-time branchless high-word selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Zero-based 64-doc chunk index.
+    /// - `&[u16]` - Active query bit indices.
+    /// - `&[u64; 6]` - Bit-replicated threshold masks for the 6-bit vertical adder.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    fn eval_swar_fast_chunk<const HAS_HI: bool>(
+        &self,
+        chunk_idx: usize,
+        q_bits: &[u16],
+        masks: &[u64; 6],
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        let wpp: usize = self.get_words_per_plane();
+        let cap: usize = self.get_item_capacity();
+        let words: &[u32] = self.get_words().as_slice();
+        let w0: usize = chunk_idx * 2;
+        let base_doc: usize = chunk_idx * SWAR_CHUNK_BITS;
+        let remaining: usize = cap - base_doc;
+        let valid_mask: u64 = if remaining >= SWAR_CHUNK_BITS {
+            u64::MAX
+        } else {
+            (1_u64 << remaining) - 1
+        };
+        let mut c0: u64 = 0;
+        let mut c1: u64 = 0;
+        let mut c2: u64 = 0;
+        let mut c3: u64 = 0;
+        let mut c4: u64 = 0;
+        let mut c5: u64 = 0;
+        for &bit in q_bits {
+            let row_off: usize = usize::from(bit) * wpp;
+            let lo: u64 = u64::from(words[row_off + w0]);
+            let hi: u64 = if HAS_HI {
+                u64::from(words[row_off + w0 + 1]) << BIT_PLANE_WORD_BITS
+            } else {
+                0
+            };
+            let w: u64 = (lo | hi) & valid_mask;
+            let k0: u64 = c0 & w;
+            c0 ^= w;
+            let k1: u64 = c1 & k0;
+            c1 ^= k0;
+            let k2: u64 = c2 & k1;
+            c2 ^= k1;
+            let k3: u64 = c3 & k2;
+            c3 ^= k2;
+            let k4: u64 = c4 & k3;
+            c4 ^= k3;
+            c5 ^= k4;
+        }
+        let mut ge: u64 = u64::MAX;
+        ge = (c0 & ge) | (!masks[0] & (c0 | ge));
+        ge = (c1 & ge) | (!masks[1] & (c1 | ge));
+        ge = (c2 & ge) | (!masks[2] & (c2 | ge));
+        ge = (c3 & ge) | (!masks[3] & (c3 | ge));
+        ge = (c4 & ge) | (!masks[4] & (c4 | ge));
+        ge = (c5 & ge) | (!masks[5] & (c5 | ge));
+        let mut hit_mask: u64 = ge & valid_mask;
+        while hit_mask != 0 {
+            let lane: u32 = hit_mask.trailing_zeros();
+            hit_mask &= hit_mask - 1;
+            let ov: u32 = (((c0 >> lane) & 1)
+                | (((c1 >> lane) & 1) << 1)
+                | (((c2 >> lane) & 1) << 2)
+                | (((c3 >> lane) & 1) << 3)
+                | (((c4 >> lane) & 1) << 4)
+                | (((c5 >> lane) & 1) << 5)) as u32;
+            *max_ov = (*max_ov).max(ov);
+            hits.push(BitOverlap::new((base_doc + lane as usize) as u32, ov));
+        }
+    }
+
+    /// Evaluates one 64-lane SWAR chunk for wide queries (`> 63` active bits) using compile-time branchless high-word selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Zero-based 64-doc chunk index.
+    /// - `&[u16]` - Active query bit indices.
+    /// - `&[u64; SWAR_WIDE_PLANES]` - Bit-replicated threshold masks for the 16-bit vertical adder.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    fn eval_swar_wide_chunk<const HAS_HI: bool>(
+        &self,
+        chunk_idx: usize,
+        q_bits: &[u16],
+        thr_masks: &[u64; SWAR_WIDE_PLANES],
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        let wpp: usize = self.get_words_per_plane();
+        let cap: usize = self.get_item_capacity();
+        let words: &[u32] = self.get_words().as_slice();
+        let w0: usize = chunk_idx * 2;
+        let base_doc: usize = chunk_idx * SWAR_CHUNK_BITS;
+        let remaining: usize = cap - base_doc;
+        let valid_mask: u64 = if remaining >= SWAR_CHUNK_BITS {
+            u64::MAX
+        } else {
+            (1_u64 << remaining) - 1
+        };
+        let mut acc: [u64; SWAR_WIDE_PLANES] = [0; SWAR_WIDE_PLANES];
+        for &bit in q_bits {
+            let row_off: usize = usize::from(bit) * wpp;
+            let lo: u64 = u64::from(words[row_off + w0]);
+            let hi: u64 = if HAS_HI {
+                u64::from(words[row_off + w0 + 1]) << BIT_PLANE_WORD_BITS
+            } else {
+                0
+            };
+            let mut carry: u64 = (lo | hi) & valid_mask;
+            for plane in &mut acc {
+                if carry == 0 {
+                    break;
+                }
+                let prev: u64 = *plane;
+                *plane = prev ^ carry;
+                carry &= prev;
+            }
+        }
+        let mut ge: u64 = u64::MAX;
+        for (plane, &mask) in acc.iter().zip(thr_masks.iter()) {
+            ge = (*plane & ge) | (!mask & (*plane | ge));
+        }
+        let mut hit_mask: u64 = ge & valid_mask;
+        while hit_mask != 0 {
+            let lane: u32 = hit_mask.trailing_zeros();
+            hit_mask &= hit_mask - 1;
+            let mut ov: u32 = 0;
+            for (p, &plane) in acc.iter().enumerate() {
+                ov |= (((plane >> lane) & 1) as u32) << p;
+            }
+            *max_ov = (*max_ov).max(ov);
+            hits.push(BitOverlap::new((base_doc + lane as usize) as u32, ov));
+        }
     }
 
     /// Evaluates a batch of queries against this matrix using the portable 64-bit SWAR kernel.

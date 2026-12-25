@@ -7,11 +7,14 @@ mod window;
 use atomic_circuit_breaker::*;
 
 use std::{
+    future::Future,
     hint::black_box,
+    pin::{Pin, pin},
     sync::{
         Arc, Barrier,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll, Waker},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };

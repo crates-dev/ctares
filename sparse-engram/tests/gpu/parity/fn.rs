@@ -412,3 +412,34 @@ fn aba_scope_reuse_and_clones_do_not_alias() {
     assert_eq!(actual_b, expected_b);
     assert_eq!(backend_b, ComputeBackend::Gpu);
 }
+
+#[test]
+fn multi_index_lru_residency_avoids_reupload_and_evicts_oldest() {
+    let acc: WgpuSdrAccelerator = test_accelerator();
+    assert!(acc.warm_up());
+    let mut indexes: Vec<InvertedBitIndex> = Vec::with_capacity(5);
+    let mut docs: Vec<Sdr> = Vec::with_capacity(5);
+    for idx in 0..5_usize {
+        let mut index: InvertedBitIndex = InvertedBitIndex::with_width(512);
+        let sdr: Sdr = build_synthetic_sdr(512, 16, (idx as u64 + 1) * 97);
+        index.insert(0, &sdr);
+        indexes.push(index);
+        docs.push(sdr);
+    }
+    for index in indexes.iter().take(4_usize) {
+        assert!(acc.sync_index(index));
+        assert!(acc.is_resident(index));
+    }
+    assert_eq!(acc.stats().get_uploads(), 4);
+    for idx in 0..4_usize {
+        assert!(acc.is_resident(&indexes[idx]));
+        let hits: Option<Vec<Vec<BitOverlap>>> = acc.query_batch(&indexes[idx], &[&docs[idx]], 4);
+        assert_eq!(hits, Some(vec![vec![BitOverlap::new(0, 16)]]));
+    }
+    assert_eq!(acc.stats().get_uploads(), 4);
+    assert!(acc.sync_index(&indexes[4]));
+    assert!(acc.is_resident(&indexes[4]));
+    assert!(!acc.is_resident(&indexes[0]));
+    assert!(acc.is_resident(&indexes[1]));
+    assert_eq!(acc.stats().get_uploads(), 5);
+}

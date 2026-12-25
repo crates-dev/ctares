@@ -258,10 +258,21 @@ impl SlidingWindow {
             fast_div,
             bucket_ns,
             owner_tid: AtomicU64::new(0),
+            active_stripes: AtomicU32::new(0),
             owner_successes,
             successes,
             failures: CachePadded::new(Self::new_counter_array()),
         }
+    }
+
+    /// Returns a reference to the bitmask of active concurrent success stripes.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicU32` - Active stripe bitmask reference.
+    #[inline(always)]
+    pub(crate) fn get_active_stripes(&self) -> &AtomicU32 {
+        &self.active_stripes
     }
 
     /// Returns a reference to the sticky owner thread token atomic.
@@ -351,8 +362,11 @@ impl SlidingWindow {
                 counter.store(0, Ordering::Release);
             }
         }
-        for stripe in self.get_successes() {
-            for counter in stripe.get_value() {
+        let mut active_mask: u32 = self.get_active_stripes().swap(0, Ordering::AcqRel);
+        while active_mask != 0 {
+            let stripe_idx: usize = active_mask.trailing_zeros() as usize;
+            active_mask &= active_mask - 1;
+            for counter in unsafe { self.get_successes().get_unchecked(stripe_idx).get_value() } {
                 counter.store(0, Ordering::Release);
             }
         }
@@ -434,6 +448,12 @@ impl SlidingWindow {
         let group: usize = Self::current_thread_group();
         let lane: usize =
             (group << SUCCESS_STRIPE_SHIFT) | (((now_ns >> 2) as usize) & SUCCESS_STRIPE_MASK);
+        let stripe_bit: u32 = 1u32 << lane;
+        if (self.get_active_stripes().load(Ordering::Relaxed) & stripe_bit) == 0 {
+            let _: u32 = self
+                .get_active_stripes()
+                .fetch_or(stripe_bit, Ordering::Release);
+        }
         Self::increment_counter(
             unsafe {
                 self.get_successes()
@@ -546,8 +566,15 @@ impl SlidingWindow {
             }
             idx += 1;
         }
-        for stripe in self.get_successes() {
-            total += Self::sum_array_at_epoch(stripe.get_value(), generation, cur_epoch);
+        let mut active_mask: u32 = self.get_active_stripes().load(Ordering::Acquire);
+        while active_mask != 0 {
+            let stripe_idx: usize = active_mask.trailing_zeros() as usize;
+            active_mask &= active_mask - 1;
+            total += Self::sum_array_at_epoch(
+                unsafe { self.get_successes().get_unchecked(stripe_idx).get_value() },
+                generation,
+                cur_epoch,
+            );
         }
         total
     }

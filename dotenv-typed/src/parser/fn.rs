@@ -193,8 +193,39 @@ fn interpolate_into_arena(raw: &str, first_dollar: usize, cfg: &mut EnvConfig) {
                 if end_brace < len {
                     cfg.arena
                         .push_str(unsafe { raw.get_unchecked(lit_start..i) });
-                    let var_name: &str = unsafe { raw.get_unchecked(i + 2..end_brace) };
-                    if let Some((vs, ve)) = cfg.lookup_value_range(var_name) {
+                    let inner: &str = unsafe { raw.get_unchecked(i + 2..end_brace) };
+                    let inner_bytes: &[u8] = inner.as_bytes();
+                    let inner_len: usize = inner_bytes.len();
+                    let mut split: usize = 0;
+                    while split < inner_len
+                        && inner_bytes[split] != BYTE_COLON
+                        && inner_bytes[split] != BYTE_DASH
+                    {
+                        split += 1;
+                    }
+                    if split < inner_len && inner_bytes[split] == BYTE_DASH {
+                        let var_name: &str = unsafe { inner.get_unchecked(..split) };
+                        let default_val: &str = unsafe { inner.get_unchecked(split + 1..) };
+                        if let Some((vs, ve)) = cfg.lookup_value_range(var_name) {
+                            unsafe {
+                                cfg.arena.as_mut_vec().extend_from_within(vs..ve);
+                            }
+                        } else {
+                            cfg.arena.push_str(default_val);
+                        }
+                    } else if split + 1 < inner_len && inner_bytes[split + 1] == BYTE_DASH {
+                        let var_name: &str = unsafe { inner.get_unchecked(..split) };
+                        let default_val: &str = unsafe { inner.get_unchecked(split + 2..) };
+                        if let Some((vs, ve)) = cfg.lookup_value_range(var_name)
+                            && vs < ve
+                        {
+                            unsafe {
+                                cfg.arena.as_mut_vec().extend_from_within(vs..ve);
+                            }
+                        } else {
+                            cfg.arena.push_str(default_val);
+                        }
+                    } else if let Some((vs, ve)) = cfg.lookup_value_range(inner) {
                         unsafe {
                             cfg.arena.as_mut_vec().extend_from_within(vs..ve);
                         }

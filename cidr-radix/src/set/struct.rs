@@ -43,3 +43,14 @@ pub struct IpCidrSetBuilder {
     /// Unsorted raw IPv6 `[start, end]` intervals collected prior to coalescing.
     pub(crate) v6_raw: Vec<(u128, u128)>,
 }
+
+/// Longest-prefix-match (LPM) IPv4/IPv6 CIDR routing map grouped by active prefix length.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IpCidrMap<V> {
+    /// IPv4 buckets `(prefix_len, mask, sorted (network, value))` ordered by `prefix_len` descending.
+    pub(crate) v4_buckets: Vec<V4MapBucket<V>>,
+    /// IPv6 buckets `(prefix_len, mask, sorted (network, value))` ordered by `prefix_len` descending.
+    pub(crate) v6_buckets: Vec<V6MapBucket<V>>,
+    /// Total number of stored IPv4 and IPv6 routes.
+    pub(crate) count: usize,
+}

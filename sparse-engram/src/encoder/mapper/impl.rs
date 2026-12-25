@@ -264,8 +264,18 @@ impl SdrEncoder {
     #[inline(always)]
     #[must_use]
     pub fn encode_text(&self, text: &str) -> Sdr {
-        let mut acc: TextFeatureAcc = self.new_text_acc();
-        self.encode_text_with_acc(text, &mut acc)
+        let cfg: &EncoderConfig = self.get_config();
+        let num_blocks: u16 = self
+            .geometry()
+            .map_or(0, |(_, _, blocks): (u16, u16, u16)| blocks);
+        let seed: u64 = cfg.get_seed();
+        let use_char: bool = cfg.get_use_char_ngrams() && num_blocks >= FEATURE_BLOCK_STRIDE;
+        let ngram_len: usize = usize::from(cfg.get_char_ngram_len().max(1));
+        THREAD_TEXT_ACC.with(|cell: &RefCell<TextFeatureAcc>| {
+            let mut acc: RefMut<'_, TextFeatureAcc> = cell.borrow_mut();
+            acc.reconfigure(seed, use_char, ngram_len);
+            self.encode_text_with_acc(text, &mut acc)
+        })
     }
 
     /// Allocates a reusable [`TextFeatureAcc`] configured for this encoder's geometry and seed.
@@ -1211,6 +1221,21 @@ impl TextFeatureAcc {
             ngram_len,
             ..Self::default()
         }
+    }
+
+    /// Updates hash seeds and n-gram settings on a reused accumulator while keeping buffer capacities.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Base encoder seed.
+    /// - `bool` - Whether character n-gram emission is active.
+    /// - `usize` - Sliding character n-gram length (`>= 1`).
+    fn reconfigure(&mut self, seed: u64, use_char: bool, ngram_len: usize) {
+        *self.get_mut_sym_state() = SeededRng::hash_init_seeded(seed ^ SALT_SYMBOL);
+        *self.get_mut_neg_state() = SeededRng::hash_init_seeded(seed ^ SALT_NEG_TOKEN);
+        *self.get_mut_char_state() = SeededRng::hash_init_seeded(seed ^ SALT_CHAR_NGRAM);
+        *self.get_mut_use_char() = use_char;
+        *self.get_mut_ngram_len() = ngram_len;
     }
 
     /// Clears all per-document scratch buffers while retaining their allocated heap capacities.

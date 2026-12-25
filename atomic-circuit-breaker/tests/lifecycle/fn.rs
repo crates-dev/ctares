@@ -211,3 +211,66 @@ fn test_half_open_guard_cancel_and_combined_trip_predicates() {
     both_cb.record_failure_at_ns(64);
     assert_eq!(both_cb.state(), CircuitState::Open);
 }
+
+fn poll_ready<F, O>(future: F) -> O
+where
+    F: Future<Output = O>,
+{
+    let waker: Waker = Waker::noop().clone();
+    let mut cx: Context<'_> = Context::from_waker(&waker);
+    let pinned: Pin<&mut F> = pin!(future);
+    match pinned.poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("future unexpectedly pending"),
+    }
+}
+
+#[test]
+fn test_call_async_and_generation_and_multithread_stripes() {
+    let cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(2))
+        .with_failure_rate_bps(Some(5_000))
+        .with_minimum_calls(10)
+        .with_window_ns(1_000_000_000)
+        .with_cooldown_ns(1_000_000_000);
+    let cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(cfg).unwrap());
+    assert_eq!(cb.generation(), 0);
+    assert_eq!(
+        poll_ready(cb.call_async(|| async { Ok::<u32, &'static str>(42) })),
+        Ok(42)
+    );
+    assert_eq!(
+        poll_ready(cb.call_async(|| async { Err::<u32, &'static str>("boom") })),
+        Err(CallError::Inner("boom"))
+    );
+    assert_eq!(
+        poll_ready(cb.call_async(|| async { Err::<u32, &'static str>("boom2") })),
+        Err(CallError::Inner("boom2"))
+    );
+    assert_eq!(cb.state(), CircuitState::Open);
+    assert!(cb.generation() >= 1);
+    assert!(matches!(
+        poll_ready(cb.call_async(|| async { Ok::<u32, &'static str>(7) })),
+        Err(CallError::Rejected { .. })
+    ));
+    cb.reset();
+    assert_eq!(cb.state(), CircuitState::Closed);
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let b: Arc<CircuitBreaker> = Arc::clone(&cb);
+        handles.push(thread::spawn(move || {
+            for i in 0..64u64 {
+                b.record_success_at_ns(i * 4);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let snap: CircuitSnapshot = cb.snapshot_at_ns(256);
+    assert_eq!(snap.get_window_successes(), 256);
+    cb.record_failure_at_ns(260);
+    assert_eq!(cb.state(), CircuitState::Closed);
+    cb.reset();
+    assert_eq!(cb.snapshot_at_ns(260).get_window_successes(), 0);
+}

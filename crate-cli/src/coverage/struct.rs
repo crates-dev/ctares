@@ -179,18 +179,93 @@ pub(crate) struct LlvmExportData {
     pub(crate) functions: Vec<LlvmFunctionEntry>,
 }
 
+/// Boolean or integer flag parsed directly from LLVM JSON coverage tuples.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LlvmFlag(pub(crate) bool);
+
+/// Serde visitor decoding [`LlvmFlag`] without intermediate JSON DOM allocation.
+pub(crate) struct LlvmFlagVisitor;
+
+/// Compact zero-DOM segment row decoded from `llvm-cov --json` `files[].segments`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LlvmSegmentRow {
+    /// 1-based line number of the segment start.
+    pub(crate) line: usize,
+    /// 1-based column number of the segment start.
+    pub(crate) col: usize,
+    /// Execution count for this segment.
+    pub(crate) count: usize,
+    /// Whether this segment carries a valid execution count.
+    pub(crate) has_count: bool,
+    /// Whether this segment opens a new region entry.
+    pub(crate) is_entry: bool,
+    /// Whether this segment represents a gap region.
+    pub(crate) is_gap: bool,
+    /// Number of parsed elements in the source tuple (`0` for non-sequence entries).
+    pub(crate) tuple_len: u8,
+}
+
+/// Serde visitor decoding [`LlvmSegmentRow`] without intermediate JSON DOM allocation.
+pub(crate) struct LlvmSegmentRowVisitor;
+
+/// Compact zero-DOM branch row decoded from `llvm-cov --json` `files[].branches`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LlvmBranchRow {
+    /// Branch start line.
+    pub(crate) l_start: usize,
+    /// Branch start column.
+    pub(crate) c_start: usize,
+    /// Branch end line.
+    pub(crate) l_end: usize,
+    /// Branch end column.
+    pub(crate) c_end: usize,
+    /// True-branch execution count.
+    pub(crate) true_cnt: usize,
+    /// False-branch execution count.
+    pub(crate) false_cnt: usize,
+    /// Whether the tuple contained at least 6 valid entries.
+    pub(crate) valid: bool,
+}
+
+/// Serde visitor decoding [`LlvmBranchRow`] without intermediate JSON DOM allocation.
+pub(crate) struct LlvmBranchRowVisitor;
+
+/// Compact zero-DOM region row decoded from `llvm-cov --json` `functions[].regions`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LlvmRegionRow {
+    /// Region start line.
+    pub(crate) l_start: usize,
+    /// Region start column.
+    pub(crate) c_start: usize,
+    /// Region end line.
+    pub(crate) l_end: usize,
+    /// Region end column.
+    pub(crate) c_end: usize,
+    /// Region execution count.
+    pub(crate) count: usize,
+    /// File table index into `LlvmFunctionEntry.filenames`.
+    pub(crate) file_id: usize,
+    /// LLVM region kind discriminator (`0` = code region).
+    pub(crate) kind: u64,
+    /// Whether the tuple contained at least 8 valid entries.
+    pub(crate) valid: bool,
+}
+
+/// Serde visitor decoding [`LlvmRegionRow`] without intermediate JSON DOM allocation.
+pub(crate) struct LlvmRegionRowVisitor;
+
 /// Per-file coverage record in `cargo llvm-cov --json`.
 #[derive(Deserialize)]
 pub(crate) struct LlvmFileEntry {
     /// Source file path recorded in debug/coverage mapping.
     #[serde(default)]
     pub(crate) filename: String,
-    /// Raw coverage segments `[line, col, count, has_count, is_entry, is_gap]`.
+    /// Compact coverage segments `[line, col, count, has_count, is_entry, is_gap]`.
     #[serde(default)]
-    pub(crate) segments: Vec<serde_json::Value>,
-    /// Raw branch regions `[l_start, c_start, l_end, c_end, true_cnt, false_cnt, ...]`.
+    pub(crate) segments: Vec<LlvmSegmentRow>,
+    /// Compact branch regions `[l_start, c_start, l_end, c_end, true_cnt, false_cnt, ...]`.
     #[serde(default)]
-    pub(crate) branches: Vec<serde_json::Value>,
+    pub(crate) branches: Vec<LlvmBranchRow>,
 }
 
 /// Per-function instantiation record in `cargo llvm-cov --json`.
@@ -202,9 +277,9 @@ pub(crate) struct LlvmFunctionEntry {
     /// Filenames referenced by region `file_id` indices (`filenames[0]` is primary file).
     #[serde(default)]
     pub(crate) filenames: Vec<String>,
-    /// Raw function regions `[l_start, c_start, l_end, c_end, count, file_id, expanded_file_id, kind]`.
+    /// Compact function regions `[l_start, c_start, l_end, c_end, count, file_id, expanded_file_id, kind]`.
     #[serde(default)]
-    pub(crate) regions: Vec<serde_json::Value>,
+    pub(crate) regions: Vec<LlvmRegionRow>,
 }
 
 /// Merged per-file coverage accumulators across all LLVM export entries and instantiations.
@@ -213,8 +288,8 @@ pub(crate) struct MergedFileAccum {
     pub(crate) rel_name: String,
     /// Canonical filesystem path of the tracked source file.
     pub(crate) resolved_file: PathBuf,
-    /// Maximum execution count observed for each executable 1-based line number.
-    pub(crate) lines: HashMap<usize, usize>,
+    /// Dense 1-based line execution counts (`LINE_COUNT_UNSET` for non-executable lines).
+    pub(crate) lines: Vec<u64>,
     /// Accumulated `(true_count, false_count)` totals keyed by branch coordinate span.
     pub(crate) branches: HashMap<CoverageSpanKey, (usize, usize)>,
     /// Maximum execution count keyed by code region coordinate span.

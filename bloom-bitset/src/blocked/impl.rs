@@ -433,4 +433,137 @@ impl BlockedBloomFilter {
         }
         true
     }
+
+    /// Computes bitwise intersection (`self &= other`) when dimensions and hash counts match.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other filter with identical dimensions.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if intersected, `false` if dimensions or hash counts differed.
+    pub fn intersect_with(&mut self, other: &Self) -> bool {
+        let Self { blocks, hash_count } = self;
+        let Self {
+            blocks: other_blocks,
+            hash_count: other_k,
+        } = other;
+        if blocks.len() != other_blocks.len() || *hash_count != *other_k {
+            return false;
+        }
+        for (dst, src) in blocks.iter_mut().zip(other_blocks.iter()) {
+            for (d, s) in dst.words.iter_mut().zip(src.words.iter()) {
+                *d &= *s;
+            }
+        }
+        true
+    }
+
+    /// Returns the fraction of bits currently set (`count_ones / bit_len`) in `[0.0, 1.0]`.
+    ///
+    /// # Returns
+    ///
+    /// - `f64` - Bit fill ratio.
+    pub fn fill_ratio(&self) -> f64 {
+        (self.count_ones() as f64) / (self.bit_len() as f64)
+    }
+
+    /// Inserts a batch of elements and returns how many newly flipped at least one bit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Slice of element byte slices to insert.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Count of items that mutated the filter.
+    pub fn insert_batch(&mut self, items: &[&[u8]]) -> usize {
+        let mut added: usize = 0;
+        for &item in items {
+            added += usize::from(self.insert(item));
+        }
+        added
+    }
+
+    /// Tests membership for a batch of elements in input order.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Slice of element byte slices to query.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<bool>` - Per-item membership indicators.
+    pub fn contains_batch(&self, items: &[&[u8]]) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(items.len());
+        for &item in items {
+            out.push(self.contains(item));
+        }
+        out
+    }
+
+    /// Serializes this filter into a canonical little-endian byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<u8>` - Encoded header (`hash_count`, `block_count`) followed by all 64-bit block words.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let Self { blocks, hash_count } = self;
+        let block_count: usize = blocks.len();
+        let mut out: Vec<u8> = Vec::with_capacity(8 + block_count * BLOCK_WORDS * 8);
+        out.extend_from_slice(&hash_count.to_le_bytes());
+        out.extend_from_slice(&(block_count as u32).to_le_bytes());
+        for block in blocks {
+            for &word in &block.words {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Deserializes a [`BlockedBloomFilter`] from bytes produced by [`Self::to_bytes`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Canonical little-endian encoded filter bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self>` - Decoded filter, or `None` if malformed, truncated, or out of range.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 8 {
+            return None;
+        }
+        let hash_count: u32 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let block_count: usize =
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        if !(1..=16).contains(&hash_count) || block_count == 0 {
+            return None;
+        }
+        let expected_len: usize = 8usize.checked_add(block_count.checked_mul(BLOCK_WORDS * 8)?)?;
+        if bytes.len() != expected_len {
+            return None;
+        }
+        let mut blocks: Vec<BloomBlock> = Vec::with_capacity(block_count);
+        let mut offset: usize = 8;
+        for _ in 0..block_count {
+            let mut words: [u64; BLOCK_WORDS] = [0u64; BLOCK_WORDS];
+            for word in &mut words {
+                *word = u64::from_le_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                    bytes[offset + 4],
+                    bytes[offset + 5],
+                    bytes[offset + 6],
+                    bytes[offset + 7],
+                ]);
+                offset += 8;
+            }
+            blocks.push(BloomBlock { words });
+        }
+        Some(Self { blocks, hash_count })
+    }
 }

@@ -263,11 +263,11 @@ pub(crate) fn realign_dep_versions(
 ///
 /// # Returns
 ///
-/// - `Result<DocumentMut, Box<dyn Error>>` - Parsed document or formatted parse error.
+/// - `Result<DocumentMut, Box<dyn error::Error>>` - Parsed document or formatted parse error.
 pub(crate) fn parse_manifest_doc(
     path: &Path,
     content: &str,
-) -> Result<DocumentMut, Box<dyn Error>> {
+) -> Result<DocumentMut, Box<dyn error::Error>> {
     content
         .parse()
         .map_err(|e: TomlError| format!("failed to parse {}: {}", path.display(), e).into())
@@ -285,12 +285,12 @@ pub(crate) fn parse_manifest_doc(
 ///
 /// # Returns
 ///
-/// - `Result<(), Box<dyn Error>>` - Success or error
+/// - `Result<(), Box<dyn error::Error>>` - Success or error
 pub(crate) async fn realign_member_manifest(
     member_dir: &Path,
     member_manifest_path: &Path,
     bumped: &HashMap<PathBuf, String>,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let member_content: String = read_to_string(member_manifest_path).await?;
     let mut member_doc: DocumentMut = parse_manifest_doc(member_manifest_path, &member_content)?;
     let mut changed: bool = false;
@@ -357,12 +357,12 @@ pub(crate) async fn realign_member_manifest(
 ///
 /// # Returns
 ///
-/// - `Result<String, Box<dyn Error>>` - Summary string
+/// - `Result<String, Box<dyn error::Error>>` - Summary string
 pub(crate) async fn bump_workspace_members(
     root_path: &Path,
     doc: &mut DocumentMut,
     bump_type: &BumpVersionType,
-) -> Result<String, Box<dyn Error>> {
+) -> Result<String, Box<dyn error::Error>> {
     let root_dir: &Path = root_path.parent().unwrap_or(Path::new("."));
     let member_entries: Vec<String> = doc
         .get(TOML_WORKSPACE)
@@ -400,7 +400,7 @@ pub(crate) async fn bump_workspace_members(
             .get_mut(TOML_PACKAGE)
             .and_then(|package: &mut Item| package.as_table_like_mut())
             .and_then(|package: &mut dyn TableLike| package.get_mut(TOML_VERSION))
-            .ok_or_else(|| -> Box<dyn Error> {
+            .ok_or_else(|| -> Box<dyn error::Error> {
                 format!(
                     "package.version not found in {}",
                     member_manifest_path.display()
@@ -411,7 +411,7 @@ pub(crate) async fn bump_workspace_members(
             continue;
         };
         let new_version: String =
-            bump_version_str(&old_version, bump_type).ok_or_else(|| -> Box<dyn Error> {
+            bump_version_str(&old_version, bump_type).ok_or_else(|| -> Box<dyn error::Error> {
                 format!("failed to parse version: {}", old_version).into()
             })?;
         set_item_string_preserving_decor(version_slot, &new_version);

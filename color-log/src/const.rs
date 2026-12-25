@@ -37,11 +37,17 @@ pub(crate) const POINT: &str = ".";
 /// Dot ASCII byte used when scanning log filenames.
 pub(crate) const POINT_BYTE: u8 = b'.';
 
-/// Maximum number of cached open append log file handles kept process-wide.
-pub(crate) const MAX_CACHED_LOG_FILES: usize = 64;
+/// Number of cache-line-isolated shards partitioning open append log file descriptors.
+pub(crate) const LOG_CACHE_SHARDS: usize = 16;
 
-/// Line break character.
-pub(crate) const BR_CHAR: char = '\n';
+/// Maximum number of cached open append log file handles kept per shard.
+pub(crate) const MAX_SHARD_LOG_FILES: usize = 4;
+
+/// 64-bit FNV-1a offset basis used to map `(dir, base_path)` to a cache shard.
+pub(crate) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// 64-bit FNV-1a prime multiplier for shard hashing.
+pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Line break byte.
 pub(crate) const BR_BYTE: u8 = b'\n';

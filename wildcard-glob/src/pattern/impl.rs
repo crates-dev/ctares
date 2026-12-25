@@ -28,6 +28,28 @@ impl GlobPattern {
         Self::compile_with_mode(pattern, false)
     }
 
+    /// Compiles an ASCII case-insensitive path-aware glob pattern where `*` and `?` do not match `/`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Glob pattern string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, GlobError>` - Compiled ASCII case-insensitive matcher or syntax error.
+    pub fn compile_case_insensitive(pattern: &str) -> Result<Self, GlobError> {
+        let lower: String = pattern.to_ascii_lowercase();
+        let mut compiled: Self = Self::compile_with_mode(&lower, true)?;
+        let Self {
+            source,
+            case_insensitive,
+            ..
+        } = &mut compiled;
+        *source = pattern.to_owned();
+        *case_insensitive = true;
+        Ok(compiled)
+    }
+
     /// Compiles a glob pattern with explicit path-separator awareness.
     ///
     /// # Arguments
@@ -59,6 +81,7 @@ impl GlobPattern {
         Ok(Self {
             source: pattern.to_owned(),
             path_aware,
+            case_insensitive: false,
             last_ascii_lo,
             last_ascii_hi,
             branches,
@@ -87,6 +110,19 @@ impl GlobPattern {
         *path_aware
     }
 
+    /// Returns whether ASCII letter matching is case-insensitive.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` for ASCII case-insensitive matching.
+    #[inline(always)]
+    pub fn is_case_insensitive(&self) -> bool {
+        let Self {
+            case_insensitive, ..
+        } = self;
+        *case_insensitive
+    }
+
     /// Returns whether `candidate` matches this compiled glob pattern.
     ///
     /// # Arguments
@@ -98,6 +134,50 @@ impl GlobPattern {
     /// - `bool` - `true` if any compiled branch matches `candidate`.
     #[inline]
     pub fn is_match(&self, candidate: &str) -> bool {
+        let Self {
+            case_insensitive, ..
+        } = self;
+        if *case_insensitive && candidate.bytes().any(|b: u8| b.is_ascii_uppercase()) {
+            let bytes: &[u8] = candidate.as_bytes();
+            if bytes.len() <= 256 {
+                let mut stack: [u8; 256] = [0u8; 256];
+                for (dst, &src) in stack.iter_mut().zip(bytes.iter()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let lowered: &str = unsafe { from_utf8_unchecked(&stack[..bytes.len()]) };
+                return self.is_match_raw(lowered);
+            }
+            let lowered: String = candidate.to_ascii_lowercase();
+            return self.is_match_raw(&lowered);
+        }
+        self.is_match_raw(candidate)
+    }
+
+    /// Returns whether a UTF-8 byte slice matches this compiled glob pattern (`false` on invalid UTF-8).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if valid UTF-8 and matched by any compiled branch.
+    #[inline]
+    pub fn is_match_bytes(&self, candidate: &[u8]) -> bool {
+        from_utf8(candidate).is_ok_and(|text: &str| self.is_match(text))
+    }
+
+    /// Evaluates compiled branches directly against `candidate` without case folding.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized candidate string.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if any compiled branch matches.
+    #[inline]
+    fn is_match_raw(&self, candidate: &str) -> bool {
         let Self {
             path_aware,
             last_ascii_lo,
@@ -126,19 +206,20 @@ impl GlobPattern {
         false
     }
 
-    /// Consumes this pattern and returns its compiled branches and path-awareness flag.
+    /// Consumes this pattern and returns its compiled branches, path-awareness, and case-insensitivity flags.
     ///
     /// # Returns
     ///
-    /// - `(Vec<CompiledBranch>, bool)` - `(branches, path_aware)`.
+    /// - `(Vec<CompiledBranch>, bool, bool)` - `(branches, path_aware, case_insensitive)`.
     #[inline(always)]
-    pub(crate) fn into_compiled_parts(self) -> (Vec<CompiledBranch>, bool) {
+    pub(crate) fn into_compiled_parts(self) -> (Vec<CompiledBranch>, bool, bool) {
         let Self {
             branches,
             path_aware,
+            case_insensitive,
             ..
         } = self;
-        (branches, path_aware)
+        (branches, path_aware, case_insensitive)
     }
 
     /// Returns `Some(&str)` if this pattern consists of a single pure literal branch.

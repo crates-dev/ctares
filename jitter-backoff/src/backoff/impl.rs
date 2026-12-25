@@ -387,4 +387,53 @@ impl RetrySchedule {
         let Self { attempts_used, .. } = self;
         *attempts_used
     }
+
+    /// Returns the number of retry attempts remaining under this schedule's policy.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Remaining retry count.
+    #[inline(always)]
+    pub const fn remaining_attempts(&self) -> u32 {
+        let Self {
+            policy,
+            attempts_used,
+            ..
+        } = self;
+        policy.max_retries.saturating_sub(*attempts_used)
+    }
+
+    /// Resets attempt counter, previous delay, and timeout start instant to reuse this schedule.
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        let Self {
+            policy,
+            attempts_used,
+            prev_delay_ms,
+            started_at,
+            ..
+        } = self;
+        *attempts_used = 0;
+        *prev_delay_ms = policy.initial_delay_ms;
+        *started_at = if policy.total_timeout_ms > 0 {
+            Some(Instant::now())
+        } else {
+            None
+        };
+    }
+}
+
+/// Iterates over scheduled backoff delays until exhausted or past total timeout.
+impl Iterator for RetrySchedule {
+    type Item = Duration;
+
+    /// Returns the next backoff delay from [`RetrySchedule::next_delay`].
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self::Item>` - Next backoff duration, or `None` when retries are exhausted.
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_delay()
+    }
 }

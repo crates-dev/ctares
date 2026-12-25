@@ -499,86 +499,7 @@ pub(crate) fn match_pattern_against(pattern: &str, anchored: bool, rel_path: &st
     glob_match_path(pattern.as_bytes(), base.as_bytes())
 }
 
-/// Runs one DP step of iterative glob matching over mutable `prev` and `curr` slices.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Pattern bytes.
-/// - `&[u8]` - Candidate text bytes.
-/// - `&mut [bool]` - DP previous state row of length `text.len() + 1`.
-/// - `&mut [bool]` - DP current state row of length `text.len() + 1`.
-///
-/// # Returns
-///
-/// - `bool` - Whether `pat` matches `text`.
-pub(crate) fn glob_match_dp(pat: &[u8], text: &[u8], prev: &mut [bool], curr: &mut [bool]) -> bool {
-    let plen: usize = pat.len();
-    let tlen: usize = text.len();
-    prev[0] = true;
-    let mut pi: usize = 0;
-    let mut use_prev: bool = true;
-    while pi < plen {
-        let (src, dst): (&[bool], &mut [bool]) = if use_prev {
-            (&prev[..=tlen], &mut curr[..=tlen])
-        } else {
-            (&curr[..=tlen], &mut prev[..=tlen])
-        };
-        dst.fill(false);
-        if (pi == 0 || pat[pi - 1] == FMT_GLOB_SLASH)
-            && pi + 2 < plen
-            && pat[pi] == FMT_GLOB_STAR
-            && pat[pi + 1] == FMT_GLOB_STAR
-            && pat[pi + 2] == FMT_GLOB_SLASH
-        {
-            let mut seen: bool = false;
-            for ti in 0..=tlen {
-                if src[ti] {
-                    dst[ti] = true;
-                    seen = true;
-                }
-                if seen && ti < tlen && text[ti] == FMT_GLOB_SLASH {
-                    dst[ti + 1] = true;
-                }
-            }
-            pi += 3;
-        } else if pat[pi] == FMT_GLOB_STAR && pi + 1 < plen && pat[pi + 1] == FMT_GLOB_STAR {
-            let mut seen: bool = false;
-            for ti in 0..=tlen {
-                if src[ti] {
-                    seen = true;
-                }
-                dst[ti] = seen;
-            }
-            pi += 2;
-        } else if pat[pi] == FMT_GLOB_STAR {
-            for ti in 0..=tlen {
-                if src[ti] || (ti > 0 && dst[ti - 1] && text[ti - 1] != FMT_GLOB_SLASH) {
-                    dst[ti] = true;
-                }
-            }
-            pi += 1;
-        } else if pat[pi] == FMT_GLOB_QUESTION {
-            for ti in 1..=tlen {
-                if src[ti - 1] && text[ti - 1] != FMT_GLOB_SLASH {
-                    dst[ti] = true;
-                }
-            }
-            pi += 1;
-        } else {
-            let expected: u8 = pat[pi];
-            for ti in 1..=tlen {
-                if src[ti - 1] && text[ti - 1] == expected {
-                    dst[ti] = true;
-                }
-            }
-            pi += 1;
-        }
-        use_prev = !use_prev;
-    }
-    if use_prev { prev[tlen] } else { curr[tlen] }
-}
-
-/// Iterative glob matcher supporting `*` (non-slash), segment-bounded `**/`, `**` (cross-slash), and `?` (single non-slash char).
+/// Zero-allocation linear-time glob matcher supporting `*` (non-slash), segment-bounded `**/`, `**` (cross-slash), and `?` (single non-slash byte).
 ///
 /// # Arguments
 ///
@@ -589,18 +510,73 @@ pub(crate) fn glob_match_dp(pat: &[u8], text: &[u8], prev: &mut [bool], curr: &m
 ///
 /// - `bool` - `true` when the entire candidate matches the pattern.
 pub(crate) fn glob_match_path(pat: &[u8], text: &[u8]) -> bool {
-    if !pat.contains(&FMT_GLOB_STAR) && !pat.contains(&FMT_GLOB_QUESTION) {
-        return pat == text;
-    }
+    let plen: usize = pat.len();
     let tlen: usize = text.len();
-    if tlen < FMT_GLOB_STACK_CAP {
-        let mut prev: [bool; FMT_GLOB_STACK_CAP] = [false; FMT_GLOB_STACK_CAP];
-        let mut curr: [bool; FMT_GLOB_STACK_CAP] = [false; FMT_GLOB_STACK_CAP];
-        return glob_match_dp(pat, text, &mut prev[..=tlen], &mut curr[..=tlen]);
+    let mut pi: usize = 0;
+    let mut ti: usize = 0;
+    let mut star_pi: usize = usize::MAX;
+    let mut star_ti: usize = 0;
+    let mut ds_pi: usize = usize::MAX;
+    let mut ds_ti: usize = 0;
+    let mut ds_slash_bounded: bool = false;
+    loop {
+        if pi < plen {
+            let p: u8 = pat[pi];
+            if p == FMT_GLOB_STAR {
+                if pi + 1 < plen && pat[pi + 1] == FMT_GLOB_STAR {
+                    let slash_bounded: bool = (pi == 0 || pat[pi - 1] == FMT_GLOB_SLASH)
+                        && pi + 2 < plen
+                        && pat[pi + 2] == FMT_GLOB_SLASH;
+                    pi += if slash_bounded { 3 } else { 2 };
+                    ds_pi = pi;
+                    ds_ti = ti;
+                    ds_slash_bounded = slash_bounded;
+                    star_pi = usize::MAX;
+                    continue;
+                }
+                pi += 1;
+                star_pi = pi;
+                star_ti = ti;
+                continue;
+            }
+            if ti < tlen
+                && ((p == FMT_GLOB_QUESTION && text[ti] != FMT_GLOB_SLASH) || p == text[ti])
+            {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        } else if ti == tlen {
+            return true;
+        }
+        if star_pi != usize::MAX && star_ti < tlen && text[star_ti] != FMT_GLOB_SLASH {
+            star_ti += 1;
+            ti = star_ti;
+            pi = star_pi;
+            continue;
+        }
+        star_pi = usize::MAX;
+        if ds_pi != usize::MAX {
+            if ds_slash_bounded {
+                let mut scan: usize = ds_ti;
+                while scan < tlen && text[scan] != FMT_GLOB_SLASH {
+                    scan += 1;
+                }
+                if scan < tlen {
+                    ds_ti = scan + 1;
+                    ti = ds_ti;
+                    pi = ds_pi;
+                    continue;
+                }
+            } else if ds_ti < tlen {
+                ds_ti += 1;
+                ti = ds_ti;
+                pi = ds_pi;
+                continue;
+            }
+        }
+        return false;
     }
-    let mut prev: Vec<bool> = vec![false; tlen + 1];
-    let mut curr: Vec<bool> = vec![false; tlen + 1];
-    glob_match_dp(pat, text, &mut prev, &mut curr)
 }
 
 /// Compares two trait names by lowercase Unicode ordering without heap allocation.

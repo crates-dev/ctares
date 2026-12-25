@@ -331,9 +331,21 @@ async fn test_evaluate_llvm_cov_export_ungated_and_selective_gates() {
     let mut set: HashSet<usize> = HashSet::new();
     set.insert(10);
     set.insert(12);
-    changed.insert(canon_src, set);
+    changed.insert(canon_src.clone(), set);
     let mut opts_ungated: CoverageOptions = CoverageOptions::default();
     opts_ungated.set_excludes(vec!["ignored".to_owned()]);
+    let mut early_changed: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
+    let mut early_set: HashSet<usize> = HashSet::new();
+    early_set.insert(1);
+    early_changed.insert(canon_src, early_set);
+    let rep_early: CoverageReport = CoverageRunner::evaluate_llvm_cov_export(
+        &canon_root,
+        &raw_json,
+        &early_changed,
+        &opts_ungated,
+    )
+    .unwrap();
+    assert_eq!(rep_early.get_inc_lines().get_total(), 0);
     let rep: CoverageReport =
         CoverageRunner::evaluate_llvm_cov_export(&canon_root, &raw_json, &changed, &opts_ungated)
             .unwrap();
@@ -722,7 +734,7 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
                     "count": 1,
                     "filenames": [a_rs.to_string_lossy()],
                     "regions": [
-                        [1, 1, 2, 5, 1, 0, 0, 0]
+                        [1, 1, 2, 5, 1, 0, 0, 0, 99]
                     ]
                 },
                 {
@@ -740,7 +752,9 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
     let mut changed: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
     let mut a_lines: HashSet<usize> = HashSet::new();
     a_lines.insert(1);
+    a_lines.insert(2);
     a_lines.insert(5);
+    a_lines.insert(999);
     changed.insert(a_rs.clone(), a_lines);
     let mut eval_opts: CoverageOptions = CoverageOptions::default();
     eval_opts.set_excludes(vec!["exact_exclude.rs".to_owned()]);
@@ -1070,4 +1084,28 @@ async fn test_execute_coverage_passthrough_output_path_reads_and_preserves_file(
     assert!(rep_inline.get_passed());
     assert!(out_inline.exists());
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
+}
+
+#[test]
+fn test_coverage_zero_dom_row_deserializer_edge_cases() {
+    let root: PathBuf = temp_dir();
+    let opts: CoverageOptions = CoverageOptions::default();
+    let empty_changed: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
+    let bad_payloads: [&str; 4] = [
+        r#"{"data":[{"files":[{"filename":"a.rs","segments":[123]}]}]}"#,
+        r#"{"data":[{"files":[{"filename":"a.rs","segments":[[1,1,1,"bad"]]}]}]}"#,
+        r#"{"data":[{"files":[{"filename":"a.rs","branches":[123]}]}]}"#,
+        r#"{"data":[{"functions":[{"count":1,"filenames":["a.rs"],"regions":[123]}]}]}"#,
+    ];
+    for payload in bad_payloads {
+        let err: CoverageError =
+            CoverageRunner::evaluate_llvm_cov_export(&root, payload, &empty_changed, &opts)
+                .unwrap_err();
+        assert!(matches!(err, CoverageError::ReportParseFailed(_)));
+    }
+    let short_payload: &str = r#"{"data":[{"files":[{"filename":"a.rs","segments":[[],[1,2],[1,2,3,true],[1,2,3,true,true,false,99]]}]}]}"#;
+    let rep: CoverageReport =
+        CoverageRunner::evaluate_llvm_cov_export(&root, short_payload, &empty_changed, &opts)
+            .unwrap();
+    assert!(rep.get_passed());
 }

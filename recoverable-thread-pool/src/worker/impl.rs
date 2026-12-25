@@ -51,8 +51,9 @@ impl Worker {
     pub(crate) fn spawn_pooled(id: usize, queue: Arc<SharedQueue>) -> Worker {
         spawn(move || {
             let _: Result<(), Box<dyn Any + Send>> = RecoverableSpawn::recoverable_spawn(|| {});
+            let me: Thread = thread::current();
             let mut local_batch: Vec<InlineTask> = Vec::with_capacity(INITIAL_QUEUE_CAP);
-            while queue.drain_batch(id, &mut local_batch) {
+            while queue.drain_batch_with_thread(id, &mut local_batch, &me) {
                 for task in local_batch.drain(..) {
                     task.run();
                 }

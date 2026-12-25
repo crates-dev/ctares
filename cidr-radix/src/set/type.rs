@@ -20,3 +20,9 @@ pub(crate) type V6FastIndex = (u64, u64, u64, u32, usize, Vec<u64>);
 
 /// Combined fast-path and general-fallback IPv6 compiled index pair.
 pub(crate) type V6CompiledIndex = (V6FastIndex, V6RadixIndex);
+
+/// Prefix-length bucket `(prefix_len, mask, sorted (network, value))` for IPv4 LPM routing.
+pub(crate) type V4MapBucket<V> = (u8, u32, Vec<(u32, V)>);
+
+/// Prefix-length bucket `(prefix_len, mask, sorted (network, value))` for IPv6 LPM routing.
+pub(crate) type V6MapBucket<V> = (u8, u128, Vec<(u128, V)>);

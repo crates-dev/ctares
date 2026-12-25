@@ -57,7 +57,9 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
     cache.ticks_to_ns_mul = (((NANOS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
     cache.anchor_sec = sec;
     cache.anchor_subsec_ns = subsec_ns;
-    populate_formatted_buffers(cache, sec);
+    if cache.formatted_sec != sec {
+        populate_formatted_buffers(cache, sec);
+    }
     (sec, subsec_ns)
 }
 
@@ -102,7 +104,9 @@ pub(crate) fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64
         cache.resync_ns = CLOCK_RESYNC_NS.min(NANOS_PER_SEC - subsec_ns);
         cache.anchor_sec = sec;
         cache.anchor_subsec_ns = subsec_ns;
-        populate_formatted_buffers(cache, sec);
+        if cache.formatted_sec != sec {
+            populate_formatted_buffers(cache, sec);
+        }
         (sec, subsec_ns)
     }
 }
@@ -250,6 +254,11 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
     let utc_hour: u64 = remaining_seconds / SECONDS_PER_HOUR;
     let minute: u64 = (remaining_seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
     let second: u64 = remaining_seconds % SECONDS_PER_MINUTE;
+    cache.formatted_sec = total_seconds;
+    cache.tz_offset = timezone_offset;
+    cache.local_hour = local_hour;
+    cache.minute = minute;
+    cache.second = second;
     write_datetime_prefix(
         &mut cache.datetime_buf,
         clamped_year,

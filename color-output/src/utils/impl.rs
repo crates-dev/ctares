@@ -59,4 +59,37 @@ impl ColorPrinter {
             }
         });
     }
+
+    /// Strips ANSI CSI escape sequences (`\x1b[...<final>`) from `input`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Input text possibly containing ANSI CSI escape sequences.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Plain text with all CSI sequences removed.
+    #[inline]
+    pub fn strip_ansi(input: &str) -> String {
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        let mut out: Vec<u8> = Vec::with_capacity(len);
+        let mut i: usize = 0;
+        while i < len {
+            if bytes[i] == ESC_BYTE && i + 1 < len && bytes[i + 1] == CSI_LBRACKET_BYTE {
+                i += 2;
+                while i < len {
+                    let b: u8 = bytes[i];
+                    i += 1;
+                    if (0x40..=0x7E).contains(&b) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        unsafe { String::from_utf8_unchecked(out) }
+    }
 }

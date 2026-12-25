@@ -12,3 +12,21 @@ pub(crate) const WEIGHTS: [u8; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5
 
 /// Check code ASCII bytes used for Chinese ID card validation.
 pub(crate) const CHECK_CODES: [u8; 11] = *b"10X98765432";
+
+/// Minimum accepted birth year when parsing a Chinese ID card number.
+pub(crate) const MIN_BIRTH_YEAR: u16 = 1900;
+
+/// Maximum accepted birth year when parsing a Chinese ID card number.
+pub(crate) const MAX_BIRTH_YEAR: u16 = 2100;
+
+/// Masking byte used to redact birth-date digits (`6..14`).
+pub(crate) const MASK_BYTE: u8 = b'*';
+
+/// Inclusive start byte offset of redacted birth-date digits.
+pub(crate) const MASK_START: usize = 6;
+
+/// Exclusive end byte offset of redacted birth-date digits.
+pub(crate) const MASK_END: usize = 14;
+
+/// Days per calendar month in a non-leap year (`Jan..=Dec`).
+pub(crate) const DAYS_IN_MONTH: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];

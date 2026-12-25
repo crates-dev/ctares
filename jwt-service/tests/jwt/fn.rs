@@ -688,11 +688,13 @@ fn test_malformed_tokens_b64url_and_standard_parser_edges() {
         "A".repeat(66),
         "A".repeat(67),
         format!("{}!", "A".repeat(351)),
+        "A".repeat(345),
     ];
     for payload_b64 in &bad_b64_payloads {
         let tok: String = sign_raw_hs256_b64(payload_b64, b"test_secret_key");
         assert!(jwt_service.validate_token(&tok).is_err());
         assert!(jwt_service.get_subject_from_token(&tok).is_err());
+        assert!(jwt_service.is_token_expired(&tok).is_err());
     }
     let utf8_sub_tok: JwtToken = jwt_service.generate_token("用户_é").unwrap();
     assert_eq!(
@@ -757,6 +759,27 @@ fn test_malformed_tokens_b64url_and_standard_parser_edges() {
         jwt_service.validate_token(&long_expired_tok).unwrap_err(),
         JwtValidationError::Expired
     );
+    assert!(
+        jwt_service
+            .get_subject_from_token(&long_expired_tok)
+            .is_err()
+    );
+    assert!(jwt_service.is_token_expired(&long_expired_tok).is_err());
+    let long_reordered_ok: String = format!(
+        r#"{{"iss":"test_issuer","sub":"{long_expired_sub}","exp":{future_exp},"iat":{now},"nbf":{now}}}"#
+    );
+    let long_reordered_tok: String = sign_raw_hs256_payload(&long_reordered_ok, b"test_secret_key");
+    assert!(!jwt_service.is_token_expired(&long_reordered_tok).unwrap());
+    let long_bad_json: String = format!("{{\"x\":\"{}\"}}", "z".repeat(300));
+    let long_bad_json_tok: String = sign_raw_hs256_payload(&long_bad_json, b"test_secret_key");
+    assert!(jwt_service.is_token_expired(&long_bad_json_tok).is_err());
+    let short_aud_tok: String = sign_raw_hs256_payload(
+        &format!(
+            r#"{{"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now},"aud":"svc"}}"#
+        ),
+        b"test_secret_key",
+    );
+    assert!(jwt_service.is_token_expired(&short_aud_tok).is_err());
     let reordered_expired_payload: String =
         r#"{"iss":"test_issuer","sub":"u","exp":1,"iat":1,"nbf":1}"#.to_string();
     let reordered_expired_tok: String =
@@ -1240,4 +1263,46 @@ fn test_extract_extra_claim_fast_and_single_field_visitor_full_matrix() {
         r#"{"sub":"u","iss":"test_issuer","exp":1000000000000000000x,"iat":1,"nbf":1}"#;
     let big_bad_tok: String = sign_raw_hs256_payload(big_bad_payload, b"test_secret_key");
     assert!(jwt_service.validate_token(&big_bad_tok).is_err());
+}
+
+#[test]
+fn test_validate_token_with_keys_rotation_and_stack_fast_paths() {
+    let old_cfg: JwtConfig = JwtConfig::new("old_secret_key", 3600, "test_issuer");
+    let old_svc: JwtService = JwtService::from(old_cfg);
+    let new_cfg: JwtConfig = JwtConfig::new("new_secret_key", 3600, "test_issuer");
+    let new_svc: JwtService = JwtService::from(new_cfg);
+    let old_token: JwtToken = old_svc.generate_token("alice").unwrap();
+    let new_token: JwtToken = new_svc.generate_token("bob").unwrap();
+    assert_eq!(
+        new_svc
+            .get_subject_from_token(new_token.get_token())
+            .unwrap(),
+        "bob"
+    );
+    assert!(!new_svc.is_token_expired(new_token.get_token()).unwrap());
+    let fallbacks: [DecodingKey; 1] = [DecodingKey::from_secret(b"old_secret_key").unwrap()];
+    let claims_new: JwtExtraJwtClaims = new_svc
+        .validate_token_with_keys(new_token.get_token(), &fallbacks)
+        .unwrap();
+    assert_eq!(claims_new.get_sub(), "bob");
+    let claims_old: JwtExtraJwtClaims = new_svc
+        .validate_token_with_keys(old_token.get_token(), &fallbacks)
+        .unwrap();
+    assert_eq!(claims_old.get_sub(), "alice");
+    let unknown_cfg: JwtConfig = JwtConfig::new("unknown_secret", 3600, "test_issuer");
+    let unknown_svc: JwtService = JwtService::from(unknown_cfg);
+    let unknown_tok: JwtToken = unknown_svc.generate_token("eve").unwrap();
+    assert!(
+        new_svc
+            .validate_token_with_keys(unknown_tok.get_token(), &fallbacks)
+            .is_err()
+    );
+    let expired_payload: &str = r#"{"sub":"exp_u","iss":"test_issuer","exp":1,"iat":1,"nbf":1}"#;
+    let expired_tok: String = sign_raw_hs256_payload(expired_payload, b"new_secret_key");
+    assert_eq!(
+        new_svc
+            .validate_token_with_keys(&expired_tok, &fallbacks)
+            .unwrap_err(),
+        JwtValidationError::Expired
+    );
 }

@@ -14,23 +14,23 @@ pub struct SdrEncoder {
 pub(crate) struct TextFeatureAcc {
     /// Pre-initialized FNV-1a-64 state for standard symbol/unigram hashing.
     #[get(pub(crate), type(copy))]
-    #[get_mut(skip)]
+    #[get_mut(pub(crate))]
     pub(crate) sym_state: u64,
     /// Pre-initialized FNV-1a-64 state for negation-scoped token hashing.
     #[get(pub(crate), type(copy))]
-    #[get_mut(skip)]
+    #[get_mut(pub(crate))]
     pub(crate) neg_state: u64,
     /// Pre-initialized FNV-1a-64 state for padded character n-gram hashing.
     #[get(pub(crate), type(copy))]
-    #[get_mut(skip)]
+    #[get_mut(pub(crate))]
     pub(crate) char_state: u64,
     /// Whether character n-gram extraction is enabled for the active SDR geometry.
     #[get(pub(crate), type(copy))]
-    #[get_mut(skip)]
+    #[get_mut(pub(crate))]
     pub(crate) use_char: bool,
     /// Sliding window length for padded character n-grams (`>= 1`).
     #[get(pub(crate), type(copy))]
-    #[get_mut(skip)]
+    #[get_mut(pub(crate))]
     pub(crate) ngram_len: usize,
     /// Remaining number of subsequent content tokens scoped under negation.
     #[get(pub(crate), type(copy))]

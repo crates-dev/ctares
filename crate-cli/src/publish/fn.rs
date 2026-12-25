@@ -426,8 +426,8 @@ pub(crate) async fn publish_package_with_retry(
 ///
 /// # Returns
 ///
-/// - `Result<(), Box<dyn Error>>` - Success or error
-pub(crate) async fn publish_single_package(package: &Package) -> Result<(), Box<dyn Error>> {
+/// - `Result<(), Box<dyn error::Error>>` - Success or error
+pub(crate) async fn publish_single_package(package: &Package) -> Result<(), Box<dyn error::Error>> {
     let output: Output = Command::new(CARGO)
         .arg(CARGO_PUBLISH)
         .arg(CLI_FLAG_ALLOW_DIRTY)

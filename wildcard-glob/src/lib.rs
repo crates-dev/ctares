@@ -10,9 +10,9 @@ mod set;
 pub use {error::*, pattern::*, set::*};
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     error::Error,
     fmt,
     hash::{BuildHasher, Hasher},
-    str::FromStr,
+    str::{FromStr, from_utf8, from_utf8_unchecked},
 };

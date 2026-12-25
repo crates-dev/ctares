@@ -275,6 +275,7 @@ impl<K> ShardMap<K> {
             entries: Vec::new(),
             len: 0,
             tombstones: 0,
+            evict_cursor: 0,
         }
     }
 
@@ -400,6 +401,47 @@ impl<K> ShardMap<K> {
     #[inline(always)]
     fn set_tombstones(&mut self, tombstones: usize) {
         self.tombstones = tombstones;
+    }
+
+    /// Returns the bounded-eviction clock cursor.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Current clock cursor index.
+    #[inline(always)]
+    fn get_evict_cursor(&self) -> usize {
+        self.evict_cursor
+    }
+
+    /// Sets the bounded-eviction clock cursor.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Next clock cursor index.
+    #[inline(always)]
+    fn set_evict_cursor(&mut self, cursor: usize) {
+        self.evict_cursor = cursor;
+    }
+
+    /// Clears a single occupied slot at `idx`, avoiding tombstone creation when the next slot is empty.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Occupied slot index to clear.
+    #[inline(always)]
+    fn clear_slot_at(&mut self, idx: usize) {
+        let mask: usize = self.get_ctrl().len() - 1;
+        let next_empty: bool = self.get_ctrl()[(idx + 1) & mask] == SLOT_EMPTY;
+        if next_empty {
+            self.get_mut_ctrl()[idx] = SLOT_EMPTY;
+        } else {
+            self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
+            let next_tombs: usize = self.get_tombstones() + 1;
+            self.set_tombstones(next_tombs);
+        }
+        self.get_mut_keys()[idx] = None;
+        let next_len: usize = self.len() - 1;
+        self.set_len(next_len);
     }
 
     /// Looks up `key` using its precomputed 64-bit `hash` without re-hashing.
@@ -563,12 +605,7 @@ impl<K> ShardMap<K> {
                         .unwrap_unchecked()
                 };
                 if slot.get_hash() == hash && slot.get_key().borrow() == key {
-                    self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
-                    self.get_mut_keys()[idx] = None;
-                    let next_len: usize = self.len() - 1;
-                    self.set_len(next_len);
-                    let next_tombs: usize = self.get_tombstones() + 1;
-                    self.set_tombstones(next_tombs);
+                    self.clear_slot_at(idx);
                     return true;
                 }
             } else if tag == SLOT_EMPTY {
@@ -616,28 +653,79 @@ impl<K> ShardMap<K> {
         removed
     }
 
-    /// Evicts the least-recently-used entry in place without cloning or re-hashing the key.
-    pub(crate) fn evict_oldest(&mut self) {
+    /// Evicts entries whose `last_seen_ns` is strictly earlier than `cutoff_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Exclusive nanosecond cutoff timestamp.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of stale entries removed.
+    pub(crate) fn retain_newer_than(&mut self, cutoff_ns: u64) -> usize {
         let cap: usize = self.get_ctrl().len();
-        let mut oldest_idx: usize = usize::MAX;
-        let mut oldest_ts: u64 = u64::MAX;
+        let mut removed: usize = 0;
         let mut idx: usize = 0;
         while idx < cap {
-            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT {
-                let ts: u64 = self.get_entries()[idx].load_last_seen_ns();
-                if oldest_idx == usize::MAX || ts < oldest_ts {
-                    oldest_ts = ts;
-                    oldest_idx = idx;
-                }
+            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT
+                && self.get_entries()[idx].load_last_seen_ns() < cutoff_ns
+            {
+                self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
+                self.get_mut_keys()[idx] = None;
+                removed += 1;
             }
             idx += 1;
         }
-        self.get_mut_ctrl()[oldest_idx] = SLOT_TOMBSTONE;
-        self.get_mut_keys()[oldest_idx] = None;
-        let next_len: usize = self.len() - 1;
-        self.set_len(next_len);
-        let next_tombs: usize = self.get_tombstones() + 1;
-        self.set_tombstones(next_tombs);
+        if removed > 0 {
+            let next_len: usize = self.len() - removed;
+            self.set_len(next_len);
+            if next_len == 0 {
+                self.get_mut_ctrl().fill(SLOT_EMPTY);
+                self.set_tombstones(0);
+            } else {
+                let next_tombs: usize = self.get_tombstones() + removed;
+                self.set_tombstones(next_tombs);
+            }
+        }
+        removed
+    }
+
+    /// Evicts the least-recently-used entry in place, using O(1) bounded clock sampling on large shards.
+    pub(crate) fn evict_oldest(&mut self) {
+        let cap: usize = self.get_ctrl().len();
+        let mask: usize = cap - 1;
+        let mut oldest_idx: usize = usize::MAX;
+        let mut oldest_ts: u64 = u64::MAX;
+        if cap <= EVICT_FULL_SCAN_THRESHOLD {
+            let mut idx: usize = 0;
+            while idx < cap {
+                if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT {
+                    let ts: u64 = self.get_entries()[idx].load_last_seen_ns();
+                    if oldest_idx == usize::MAX || ts < oldest_ts {
+                        oldest_ts = ts;
+                        oldest_idx = idx;
+                    }
+                }
+                idx += 1;
+            }
+        } else {
+            let mut cursor: usize = self.get_evict_cursor() & mask;
+            let target: usize = EVICT_SAMPLE_LIMIT.min(self.len());
+            let mut sampled: usize = 0;
+            while sampled < target {
+                if self.get_ctrl()[cursor] >= SLOT_OCCUPIED_BIT {
+                    let ts: u64 = self.get_entries()[cursor].load_last_seen_ns();
+                    if oldest_idx == usize::MAX || ts < oldest_ts {
+                        oldest_ts = ts;
+                        oldest_idx = cursor;
+                    }
+                    sampled += 1;
+                }
+                cursor = (cursor + 1) & mask;
+            }
+            self.set_evict_cursor(cursor);
+        }
+        self.clear_slot_at(oldest_idx);
     }
 
     /// Removes all entries while retaining allocated slot capacity.
@@ -1701,5 +1789,99 @@ where
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Returns `true` when `key` currently has tracked state in its shard.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Q` - Borrowed key reference.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether `key` is currently tracked.
+    #[inline(always)]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
+        let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        let (tid, reader_slot): (u64, &ReaderSlot) = self.current_thread_reader();
+        let guard: ShardReadGuard<'_, ShardMap<K>> =
+            shard.read_map(reader_slot, self.get_overflow_readers(), tid);
+        guard.get_by_hash(hash, key).is_some()
+    }
+
+    /// Checks and consumes 1 unit for each key in `keys` using a single monotonic clock read.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Q]` - Slice of borrowed keys to evaluate in order.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<RateLimitDecision>` - Decisions aligned with `keys`.
+    pub fn check_batch<Q>(&self, keys: &[&Q]) -> Vec<RateLimitDecision>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        self.check_batch_at_ns(keys, self.get_clock().now_ns())
+    }
+
+    /// Checks and consumes 1 unit for each key in `keys` at explicit monotonic timestamp `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Q]` - Slice of borrowed keys to evaluate in order.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<RateLimitDecision>` - Decisions aligned with `keys`.
+    pub fn check_batch_at_ns<Q>(&self, keys: &[&Q], now_ns: u64) -> Vec<RateLimitDecision>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        let mut decisions: Vec<RateLimitDecision> = Vec::with_capacity(keys.len());
+        for &key in keys {
+            decisions.push(self.check_n_at_ns(key, now_ns, 1));
+        }
+        decisions
+    }
+
+    /// Evicts all entries whose last-seen timestamp is strictly earlier than `cutoff_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Exclusive monotonic cutoff timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of evicted keys across all shards.
+    pub fn evict_older_than_ns(&self, cutoff_ns: u64) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let reader_slots: &[ReaderSlot] = self.get_reader_slots();
+        let overflow: &OverflowReaders = self.get_overflow_readers();
+        let mut removed: usize = 0;
+        for shard in self.get_shards() {
+            if shard.get_count().load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
+                shard.write_map(reader_slots, overflow);
+            let evicted: usize = guard.retain_newer_than(cutoff_ns);
+            if evicted > 0 {
+                shard.get_count().store(guard.len(), Ordering::Relaxed);
+                self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
+                removed += evicted;
+            }
+        }
+        removed
     }
 }

@@ -43,3 +43,9 @@ pub(crate) const SHARD_MAP_MIN_CAP: usize = 8;
 
 /// Timestamp coarsening threshold (`~1ms`) avoiding redundant cache-line writes in `KeyEntry::touch`.
 pub(crate) const TOUCH_COARSEN_NS: u64 = 1 << 20;
+
+/// Maximum shard table capacity using full-table LRU scan before switching to bounded clock sampling.
+pub(crate) const EVICT_FULL_SCAN_THRESHOLD: usize = 32;
+
+/// Number of occupied slots sampled per bounded clock-sweep eviction on large shard tables.
+pub(crate) const EVICT_SAMPLE_LIMIT: usize = 16;

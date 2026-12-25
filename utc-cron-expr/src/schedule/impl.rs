@@ -555,6 +555,151 @@ impl CronSchedule {
         let matched_day: u8 = valid_days.trailing_zeros() as u8;
         Some((next_month_start + i64::from(matched_day - 1)) * 86_400 + first_hms_secs)
     }
+
+    /// Computes up to `count` subsequent matching Unix timestamps strictly greater than `after_unix_secs`.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Exclusive lower bound Unix timestamp in seconds.
+    /// - `usize` - Maximum number of occurrences to collect.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<i64>` - Chronologically ordered matching timestamps.
+    #[inline]
+    pub fn next_n_after(&self, after_unix_secs: i64, count: usize) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::with_capacity(count);
+        let mut cursor: i64 = after_unix_secs;
+        while out.len() < count {
+            let Some(next) = self.next_after(cursor) else {
+                break;
+            };
+            out.push(next);
+            cursor = next;
+        }
+        out
+    }
+
+    /// Computes the number of seconds from `now_unix_secs` until the next scheduled occurrence.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Reference Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Seconds until the next trigger, or `None` if unreachable.
+    #[inline]
+    pub fn time_until_next(&self, now_unix_secs: i64) -> Option<u64> {
+        let next: i64 = self.next_after(now_unix_secs)?;
+        Some(next.abs_diff(now_unix_secs))
+    }
+
+    /// Computes the previous Unix timestamp strictly less than `before_unix_secs` matching this schedule.
+    ///
+    /// Uses direct bitmask field jumps rather than second-by-second backward stepping.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Exclusive upper bound Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<i64>` - Previous matching Unix timestamp in seconds, or `None` if unreachable within 100 years.
+    #[inline]
+    pub fn prev_before(&self, before_unix_secs: i64) -> Option<i64> {
+        let start_secs: i64 = before_unix_secs.checked_sub(1)?;
+        let start_days: i64 = start_secs.div_euclid(86_400);
+        let sod: u32 = start_secs.rem_euclid(86_400) as u32;
+        let Self {
+            seconds,
+            minutes,
+            hours,
+            days,
+            months,
+            weekdays,
+            day_restricted,
+            weekday_restricted,
+        } = self;
+        let last_sec: u8 = 63 - seconds.leading_zeros() as u8;
+        let last_min: u8 = 63 - minutes.leading_zeros() as u8;
+        let last_hr: u8 = 63 - hours.leading_zeros() as u8;
+        let last_hms_secs: i64 =
+            i64::from(last_hr) * 3600 + i64::from(last_min) * 60 + i64::from(last_sec);
+        let last_month: u8 = 63 - months.leading_zeros() as u8;
+        let (mut year, mut month, day): (i32, u8, u8) = UtcDateTime::civil_from_days(start_days);
+        let min_year: i32 = year.saturating_sub(MAX_SEARCH_YEARS);
+        if (*months & (1u64 << month)) != 0 {
+            let dim: u8 = UtcDateTime::days_in_month(year, month);
+            let valid_days: u64 = if *weekday_restricted {
+                let month_start_days: i64 = start_days - i64::from(day - 1);
+                let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
+                month_day_mask_weekday(*days, *weekdays, *day_restricted, first_dow, dim)
+            } else {
+                *days & (((1u64 << dim) - 1) << 1)
+            };
+            if let Some(matched_day) = prev_set_bit(valid_days, day) {
+                if matched_day == day {
+                    let hour: u8 = (sod / 3600) as u8;
+                    let rem: u32 = sod - (hour as u32) * 3600;
+                    let minute: u8 = (rem / 60) as u8;
+                    let second: u8 = (rem - (minute as u32) * 60) as u8;
+                    if let Some((h, m, s)) =
+                        prev_hms_same_day(self, last_min, last_sec, hour, minute, second)
+                    {
+                        return Some(
+                            start_days * 86_400
+                                + i64::from(h) * 3600
+                                + i64::from(m) * 60
+                                + i64::from(s),
+                        );
+                    }
+                    if day > 1
+                        && let Some(prev_day) = prev_set_bit(valid_days, day - 1)
+                    {
+                        return Some(
+                            (start_days - i64::from(day - prev_day)) * 86_400 + last_hms_secs,
+                        );
+                    }
+                } else {
+                    return Some(
+                        (start_days - i64::from(day - matched_day)) * 86_400 + last_hms_secs,
+                    );
+                }
+            }
+        }
+        match prev_set_bit(*months, month - 1) {
+            Some(prev_m) => month = prev_m,
+            None => {
+                year -= 1;
+                month = last_month;
+            }
+        }
+        while year >= min_year {
+            let dim: u8 = UtcDateTime::days_in_month(year, month);
+            let month_start_days: i64 = UtcDateTime::days_from_civil(year, month, 1);
+            let valid_days: u64 = if *weekday_restricted {
+                let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
+                month_day_mask_weekday(*days, *weekdays, *day_restricted, first_dow, dim)
+            } else {
+                *days & (((1u64 << dim) - 1) << 1)
+            };
+            if valid_days != 0 {
+                let matched_day: u8 = 63 - valid_days.leading_zeros() as u8;
+                return Some(
+                    (month_start_days + i64::from(matched_day - 1)) * 86_400 + last_hms_secs,
+                );
+            }
+            match prev_set_bit(*months, month - 1) {
+                Some(prev_m) => month = prev_m,
+                None => {
+                    year -= 1;
+                    month = last_month;
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Parses a [`CronSchedule`] via [`FromStr`].

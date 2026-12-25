@@ -32,9 +32,9 @@ pub(crate) use std::{
     cmp,
     collections::{HashMap, HashSet},
     env::{args, temp_dir},
-    error::Error,
+    error,
     ffi::{OsStr, OsString},
-    fmt::{Arguments, Display, Formatter},
+    fmt::{Arguments, Display, Error, Formatter},
     fs::{self, DirEntry, FileType},
     io::{self, ErrorKind},
     num::NonZeroUsize,
@@ -53,7 +53,10 @@ pub(crate) use {
     color_output::*,
     log::{self, SetLoggerError},
     lombok_macros::*,
-    serde::{Deserialize, Serialize},
+    serde::{
+        Deserialize, Serialize,
+        de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor},
+    },
     tidy::{
         self, Eol, Language, Options, Shared, Whitespace, Wrap,
         css::Dialect,

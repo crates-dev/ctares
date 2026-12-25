@@ -139,6 +139,7 @@ impl TcpRequest {
             let port: u16 = config.port as u16;
             TcpStream::connect((config.host.as_str(), port))?
         };
+        let _: io::Result<()> = tcp_stream.set_nodelay(true);
         if config.timeout != DEFAULT_TIMEOUT {
             let timeout: Duration = Duration::from_millis(config.timeout);
             tcp_stream.set_read_timeout(Some(timeout))?;

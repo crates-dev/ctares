@@ -238,6 +238,134 @@ impl<N> ConsistentHashRing<N> {
         self.rebuild_radix_index();
     }
 
+    /// Builds a consistent hash ring from an iterator of `(id, value, weight)` entries in a single `O(N*V log(N*V))` sort.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Virtual nodes per weight unit (clamped to `>= 1`).
+    /// - `I` - Iterator yielding `(id, value, weight)` tuples.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Populated consistent hash ring.
+    pub fn from_nodes<I, S>(virtual_nodes: usize, nodes: I) -> Self
+    where
+        I: IntoIterator<Item = (S, N, usize)>,
+        S: Into<String>,
+    {
+        let mut ring: Self = Self::new(virtual_nodes);
+        ring.add_nodes_batch(nodes);
+        ring
+    }
+
+    /// Inserts or replaces a batch of `(id, value, weight)` entries and rebuilds the ring once.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator yielding `(id, value, weight)` tuples.
+    pub fn add_nodes_batch<I, S>(&mut self, nodes: I)
+    where
+        I: IntoIterator<Item = (S, N, usize)>,
+        S: Into<String>,
+    {
+        let mut changed: bool = false;
+        let Self {
+            node_meta, values, ..
+        } = self;
+        for (id, value, weight) in nodes {
+            let id_str: String = id.into();
+            let effective_weight: usize = weight.max(1);
+            if let Some(pos) = node_meta.iter().position(|m: &RingNodeMeta| m.id == id_str) {
+                if node_meta[pos].weight != effective_weight {
+                    node_meta[pos].weight = effective_weight;
+                    changed = true;
+                }
+                values[pos] = value;
+            } else {
+                node_meta.push(RingNodeMeta {
+                    id: id_str,
+                    weight: effective_weight,
+                });
+                values.push(value);
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_ring();
+        }
+    }
+
+    /// Returns whether a physical node with identifier `id` is present in the ring.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Node identifier to check.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `id` exists.
+    pub fn contains_node(&self, id: &str) -> bool {
+        let Self { node_meta, .. } = self;
+        node_meta.iter().any(|m: &RingNodeMeta| m.id == id)
+    }
+
+    /// Returns a borrowed reference to the payload of physical node `id`, if present.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Node identifier to look up.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&N>` - Borrowed node payload, or `None` if absent.
+    pub fn get_node(&self, id: &str) -> Option<&N> {
+        let Self {
+            node_meta, values, ..
+        } = self;
+        let pos: usize = node_meta.iter().position(|m: &RingNodeMeta| m.id == id)?;
+        Some(&values[pos])
+    }
+
+    /// Iterates over all physical nodes currently in the ring as `(id, value, weight)`.
+    ///
+    /// # Returns
+    ///
+    /// - `impl Iterator<Item = (&str, &N, usize)>` - Iterator over physical node metadata and payloads.
+    pub fn iter_nodes(&self) -> impl Iterator<Item = (&str, &N, usize)> {
+        let Self {
+            node_meta, values, ..
+        } = self;
+        node_meta
+            .iter()
+            .zip(values.iter())
+            .map(|(meta, val): (&RingNodeMeta, &N)| (meta.id.as_str(), val, meta.weight))
+    }
+
+    /// Resolves the primary physical node responsible for a precomputed 64-bit `hash`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit key hash.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&N>` - Borrowed reference to the owning node, or `None` if empty.
+    #[inline(always)]
+    pub fn get_by_hash(&self, hash: u64) -> Option<&N> {
+        let Self {
+            values,
+            ring_hashes,
+            ring_nodes,
+            ..
+        } = self;
+        if ring_hashes.is_empty() {
+            return None;
+        }
+        let slot: usize = self.locate_slot(hash);
+        let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
+        Some(unsafe { values.get_unchecked(node_idx) })
+    }
+
     /// Resolves the primary physical node responsible for `key`.
     ///
     /// # Arguments
@@ -249,18 +377,7 @@ impl<N> ConsistentHashRing<N> {
     /// - `Option<&N>` - Borrowed reference to the owning node, or `None` if empty.
     #[inline(always)]
     pub fn get(&self, key: &[u8]) -> Option<&N> {
-        let Self {
-            values,
-            ring_hashes,
-            ring_nodes,
-            ..
-        } = self;
-        if ring_hashes.is_empty() {
-            return None;
-        }
-        let slot: usize = self.locate_slot(KetamaHasher::hash_bytes(key));
-        let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
-        Some(unsafe { values.get_unchecked(node_idx) })
+        self.get_by_hash(KetamaHasher::hash_bytes(key))
     }
 
     /// Resolves up to `count` distinct physical nodes clockwise around the ring for `key`.
@@ -275,6 +392,22 @@ impl<N> ConsistentHashRing<N> {
     /// - `Vec<&N>` - Up to `count.min(self.len())` distinct nodes in preference order.
     #[inline]
     pub fn get_replicas(&self, key: &[u8], count: usize) -> Vec<&N> {
+        let mut out: Vec<&N> = Vec::with_capacity(count.min(self.len()));
+        self.get_replicas_into(key, count, &mut out);
+        out
+    }
+
+    /// Resolves up to `count` distinct physical nodes clockwise into a caller-reusable `out` buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Hash ring instance.
+    /// - `&[u8]` - Key bytes to route.
+    /// - `usize` - Desired number of distinct replica nodes.
+    /// - `&mut Vec<&'a N>` - Reusable output buffer cleared and populated in preference order.
+    #[inline]
+    pub fn get_replicas_into<'a>(&'a self, key: &[u8], count: usize, out: &mut Vec<&'a N>) {
+        out.clear();
         let Self {
             values,
             ring_hashes,
@@ -285,15 +418,12 @@ impl<N> ConsistentHashRing<N> {
         let wanted: usize = count.min(node_count);
         let ring_len: usize = ring_hashes.len();
         if wanted == 0 {
-            return Vec::new();
+            return;
         }
+        out.reserve(wanted);
         let mut slot: usize = self.locate_slot(KetamaHasher::hash_bytes(key));
-        let mut out: Vec<&N> = Vec::with_capacity(wanted);
-        let dst: *mut &N = out.as_mut_ptr();
         let first_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
-        unsafe {
-            *dst = values.get_unchecked(first_idx);
-        }
+        out.push(unsafe { values.get_unchecked(first_idx) });
         let mut found: usize = 1;
         slot += 1;
         if slot == ring_len {
@@ -306,9 +436,7 @@ impl<N> ConsistentHashRing<N> {
                 let bit: u64 = 1u64 << node_idx;
                 if (seen & bit) == 0 {
                     seen |= bit;
-                    unsafe {
-                        *dst.add(found) = values.get_unchecked(node_idx);
-                    }
+                    out.push(unsafe { values.get_unchecked(node_idx) });
                     found += 1;
                 }
                 slot += 1;
@@ -316,10 +444,7 @@ impl<N> ConsistentHashRing<N> {
                     slot = 0;
                 }
             }
-            unsafe {
-                out.set_len(wanted);
-            }
-            return out;
+            return;
         }
         if node_count <= 256 {
             let mut seen: [u64; 4] = [0u64; 4];
@@ -330,9 +455,7 @@ impl<N> ConsistentHashRing<N> {
                 let bit: u64 = 1u64 << (node_idx & 63);
                 if (*word & bit) == 0 {
                     *word |= bit;
-                    unsafe {
-                        *dst.add(found) = values.get_unchecked(node_idx);
-                    }
+                    out.push(unsafe { values.get_unchecked(node_idx) });
                     found += 1;
                 }
                 slot += 1;
@@ -340,19 +463,14 @@ impl<N> ConsistentHashRing<N> {
                     slot = 0;
                 }
             }
-            unsafe {
-                out.set_len(wanted);
-            }
-            return out;
+            return;
         }
         let mut seen: HashSet<usize> = HashSet::with_capacity(wanted);
         let _: bool = seen.insert(first_idx);
         while found < wanted {
             let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
             if seen.insert(node_idx) {
-                unsafe {
-                    *dst.add(found) = values.get_unchecked(node_idx);
-                }
+                out.push(unsafe { values.get_unchecked(node_idx) });
                 found += 1;
             }
             slot += 1;
@@ -360,10 +478,6 @@ impl<N> ConsistentHashRing<N> {
                 slot = 0;
             }
         }
-        unsafe {
-            out.set_len(wanted);
-        }
-        out
     }
 
     /// Incrementally merges virtual points for one newly appended physical node into the sorted ring.

@@ -40,3 +40,7 @@ pub(crate) const UPLOAD_CHUNK_WORDS: usize = 4_096;
 /// Stack chunk size in bytes used when streaming bit-planes into a `wgpu` mapped buffer (`16 KiB`).
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(crate) const UPLOAD_CHUNK_BYTES: usize = UPLOAD_CHUNK_WORDS * size_of::<u32>();
+
+/// Maximum number of distinct GPU-resident transposed bit-plane matrices retained in LRU order.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) const MAX_RESIDENT_CACHE_SLOTS: usize = 4;

@@ -390,3 +390,52 @@ fn grounded_memory_recall_consolidate_snapshot_and_exchange_roundtrip() {
     assert!(mem.is_empty());
     assert_eq!(mem.len(), 0);
 }
+
+#[test]
+fn grounded_memory_recall_category_batch_and_forget_category() {
+    let mut mem: GroundedMemory = GroundedMemory::with_config(BrainConfig::compact()).unwrap();
+    assert!(
+        mem.recall_text_with_category_batch(&[], "ops", 3)
+            .is_empty()
+    );
+    assert_eq!(
+        mem.recall_text_with_category_batch(&["deploy"], "ops", 0),
+        vec![Vec::new()]
+    );
+    assert_eq!(mem.forget_category("   "), 0);
+    assert_eq!(mem.forget_category("missing"), 0);
+    assert_eq!(
+        mem.observe_entry("k1", "ops", "deploy blue green cluster"),
+        None
+    );
+    assert_eq!(
+        mem.observe_entry("k2", "ops", "rollback canary release"),
+        None
+    );
+    assert_eq!(mem.observe_entry("k3", "infra", "port = 5432"), None);
+    let unfiltered: Vec<Vec<MemoryRecallHit>> =
+        mem.recall_text_with_category_batch(&["deploy blue green", "   "], "  ", 2);
+    assert_eq!(unfiltered.len(), 2);
+    assert!(!unfiltered[0].is_empty());
+    assert!(unfiltered[1].is_empty());
+    let ops_batch: Vec<Vec<MemoryRecallHit>> =
+        mem.recall_text_with_category_batch(&["deploy blue green", "port 5432", "   "], "ops", 2);
+    assert_eq!(ops_batch.len(), 3);
+    assert_eq!(ops_batch[0].len(), 1);
+    assert_eq!(ops_batch[0][0].get_tag(), "ops");
+    assert!(
+        ops_batch[1]
+            .iter()
+            .all(|hit: &MemoryRecallHit| hit.get_tag() == "ops")
+    );
+    assert!(ops_batch[2].is_empty());
+    let forgotten: usize = mem.forget_category("ops");
+    assert_eq!(forgotten, 2);
+    assert!(
+        mem.recall_text_with_category("deploy blue green", "ops", 3)
+            .is_empty()
+    );
+    assert_eq!(mem.ask_grounded("port is ?").get_answer(), "5432");
+    assert_eq!(mem.forget_category("ops"), 0);
+    assert!(mem.forget_category("infra") >= 1);
+}

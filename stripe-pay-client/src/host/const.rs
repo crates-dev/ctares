@@ -29,6 +29,18 @@ pub(crate) const OPTIONS_SUFFIX: &[u8] = b"\"\"}";
 pub(crate) const OPTIONS_FIXED_LEN: usize =
     OPTIONS_PREFIX.len() + OPTIONS_MID.len() + OPTIONS_SUFFIX.len();
 
+/// Static prefix before `clientSecret` value in strict RFC 8259 options JSON.
+pub(crate) const JSON_OPTIONS_PREFIX: &[u8] = b"{\"clientSecret\":\"";
+
+/// Static separator between `clientSecret` and `locale` values in strict RFC 8259 options JSON.
+pub(crate) const JSON_OPTIONS_MID: &[u8] = b"\",\"locale\":\"";
+
+/// Static suffix closing strict RFC 8259 options JSON.
+pub(crate) const JSON_OPTIONS_SUFFIX: &[u8] = b"\"}";
+
+/// Lowercase hexadecimal digits used for JSON `\u00XX` control-character escapes.
+pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 /// ASCII printable non-whitespace lower bound for fast mountability checks.
 pub(crate) const ASCII_PRINTABLE_MIN: u8 = b' ';
 

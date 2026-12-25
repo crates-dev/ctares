@@ -302,3 +302,150 @@ fn test_heap_key_debug_and_one_or_many_shard_miss_paths() {
     assert!(col_map.unsubscribe(k31).is_some());
     assert!(col_map.unsubscribe("rk_16").is_some());
 }
+
+#[tokio::test]
+async fn test_broadcast_map_inspection_clear_and_prune_empty() {
+    let map: BroadcastMap<u64> = BroadcastMap::new();
+    assert!(map.is_empty());
+    assert_eq!(map.len(), 0);
+    assert!(!map.contains_key("room-a"));
+    assert!(map.get_channel("room-a").is_none());
+    assert!(!map.unsubscribe_if_empty("room-a"));
+    let ch_a: Broadcast<u64> = map.get_or_insert("room-a", 16);
+    let mut rx_a: Receiver<u64> = ch_a.subscribe();
+    let ch_a_again: Broadcast<u64> = map.get_or_insert("room-a", 32);
+    assert_eq!(ch_a_again.receiver_count(), 1);
+    assert_eq!(ch_a_again.send(77).unwrap(), 1);
+    assert_eq!(rx_a.recv().await, Ok(77));
+    assert!(map.contains_key("room-a"));
+    assert!(map.get_channel("room-a").is_some());
+    assert!(!map.is_empty());
+    assert_eq!(map.len(), 1);
+    assert!(!map.unsubscribe_if_empty("room-a"));
+    let _: Option<Broadcast<u64>> = map.insert("room-empty", 8);
+    let _: Option<Broadcast<u64>> = map.insert("room-empty-2", 8);
+    assert_eq!(map.len(), 3);
+    let mut keys: Vec<String> = map.keys();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "room-a".to_owned(),
+            "room-empty".to_owned(),
+            "room-empty-2".to_owned()
+        ]
+    );
+    assert_eq!(map.prune_empty(), 2);
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_key("room-a"));
+    assert!(!map.contains_key("room-empty"));
+    drop(rx_a);
+    assert!(map.unsubscribe_if_empty("room-a"));
+    assert!(map.is_empty());
+    for i in 0..300usize {
+        let key: String = format!("bulk-room-{i}");
+        let _: Option<Broadcast<u64>> = map.insert(&key, 4);
+    }
+    assert_eq!(map.len(), 300);
+    let mut keep_rxs: Vec<Receiver<u64>> = Vec::with_capacity(50);
+    for i in 0..50usize {
+        let key: String = format!("bulk-room-{i}");
+        keep_rxs.push(map.subscribe(&key).unwrap());
+    }
+    assert_eq!(map.prune_empty(), 250);
+    assert_eq!(map.len(), 50);
+    assert_eq!(map.keys().len(), 50);
+    map.clear();
+    assert!(map.is_empty());
+    assert_eq!(map.len(), 0);
+    drop(keep_rxs);
+}
+
+#[test]
+fn test_broadcast_map_swar_groups_tombstones_rehash_and_race() {
+    let map: BroadcastMap<u64> = BroadcastMap::new();
+    let _: Option<Broadcast<u64>> = map.insert("single-seed", 4);
+    for i in 0..256usize {
+        let miss: String = format!("single-miss-{i}");
+        assert!(map.unsubscribe(&miss).is_none());
+    }
+    assert!(map.unsubscribe("single-seed").is_some());
+    for i in 0..8_000usize {
+        let key: String = format!("swar-key-{i}");
+        let _: Option<Broadcast<u64>> = map.insert(&key, 4);
+    }
+    assert_eq!(map.len(), 8_000);
+    for i in 0..8_000usize {
+        let key: String = format!("swar-key-{i}");
+        assert!(map.get_channel(&key).is_some());
+    }
+    for i in 0..200usize {
+        let key: String = format!("swar-key-{i}");
+        assert!(map.insert(&key, 8).is_some());
+    }
+    for i in 0..400usize {
+        let miss: String = format!("swar-absent-{i}");
+        assert!(map.get_channel(&miss).is_none());
+        assert!(map.unsubscribe(&miss).is_none());
+    }
+    for i in 0..800usize {
+        let key: String = format!("swar-key-{i}");
+        assert!(map.unsubscribe(&key).is_some());
+    }
+    for round in 0..6usize {
+        for i in 0..600usize {
+            let key: String = format!("tomb-churn-{round}-{i}");
+            let _: Option<Broadcast<u64>> = map.insert(&key, 4);
+        }
+        for i in 0..600usize {
+            let key: String = format!("tomb-churn-{round}-{i}");
+            assert!(map.unsubscribe(&key).is_some());
+        }
+    }
+    let compact_tomb_map: BroadcastMap<u64> = BroadcastMap::new();
+    for i in 0..220usize {
+        let key: String = format!("cmp-seed-{i}");
+        let _: Option<Broadcast<u64>> = compact_tomb_map.insert(&key, 4);
+    }
+    for i in 0..200usize {
+        let key: String = format!("cmp-seed-{i}");
+        assert!(compact_tomb_map.unsubscribe(&key).is_some());
+    }
+    for round in 0..8usize {
+        for i in 0..160usize {
+            let key: String = format!("cmp-cycle-{round}-{i}");
+            let _: Option<Broadcast<u64>> = compact_tomb_map.insert(&key, 4);
+        }
+        for i in 0..150usize {
+            let key: String = format!("cmp-cycle-{round}-{i}");
+            assert!(compact_tomb_map.unsubscribe(&key).is_some());
+        }
+    }
+    assert!(!compact_tomb_map.is_empty());
+    map.clear();
+    for i in 0..1_400usize {
+        let key: String = format!("prune-full-{i}");
+        let _: Option<Broadcast<u64>> = map.insert(&key, 4);
+    }
+    assert_eq!(map.prune_empty(), 1_400);
+    assert!(map.is_empty());
+    let shared: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
+    let threads: usize = 8;
+    let barrier: Arc<Barrier> = Arc::new(Barrier::new(threads));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let map_ref: Arc<BroadcastMap<u64>> = Arc::clone(&shared);
+        let bar_ref: Arc<Barrier> = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            for k in 0..128usize {
+                let key: String = format!("race-room-{k}");
+                bar_ref.wait();
+                let _: Broadcast<u64> = map_ref.get_or_insert(&key, 4);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(shared.len(), 128);
+}

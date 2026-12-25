@@ -399,3 +399,33 @@ fn test_general_multipliers_overflow_and_execute_sync_all_branches() {
     let one_ms_p: RetryPolicy = RetryPolicy::new(1, 1, 1).with_jitter(JitterMode::None);
     assert_eq!(run_case(one_ms_p, &[Err(1), Err(1)]), Err(1));
 }
+
+#[test]
+fn test_retry_schedule_remaining_reset_and_iterator() {
+    let policy: RetryPolicy = RetryPolicy::new(3, 10, 100)
+        .with_jitter(JitterMode::None)
+        .with_total_timeout_ms(5_000);
+    let mut sched: RetrySchedule = policy.start_with_seed(1);
+    assert_eq!(sched.remaining_attempts(), 3);
+    assert_eq!(sched.next(), Some(Duration::from_millis(10)));
+    assert_eq!(sched.remaining_attempts(), 2);
+    assert_eq!(sched.next(), Some(Duration::from_millis(20)));
+    assert_eq!(sched.remaining_attempts(), 1);
+    sched.reset();
+    assert_eq!(sched.attempts_used(), 0);
+    assert_eq!(sched.remaining_attempts(), 3);
+    let collected: Vec<Duration> = sched.collect();
+    assert_eq!(
+        collected,
+        vec![
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+        ]
+    );
+    let unbounded: RetryPolicy = RetryPolicy::new(1, 5, 50).with_jitter(JitterMode::None);
+    let mut sched_u: RetrySchedule = unbounded.start_with_seed(2);
+    let _: Option<Duration> = sched_u.next();
+    sched_u.reset();
+    assert_eq!(sched_u.remaining_attempts(), 1);
+}

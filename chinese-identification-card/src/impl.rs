@@ -16,8 +16,83 @@ impl<T: ?Sized> NonStaticTypeId for PhantomData<T> {
     }
 }
 
+/// Accessor methods for [`ChineseIdInfo`].
+impl ChineseIdInfo {
+    /// Returns the 6-digit administrative region code.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Region code (`0..=999_999`).
+    #[inline(always)]
+    pub const fn region_code(&self) -> u32 {
+        let Self { region_code, .. } = self;
+        *region_code
+    }
+
+    /// Returns the 4-digit birth year.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Birth year (`1900..=2100`).
+    #[inline(always)]
+    pub const fn birth_year(&self) -> u16 {
+        let Self { birth_year, .. } = self;
+        *birth_year
+    }
+
+    /// Returns the birth month (`1..=12`).
+    ///
+    /// # Returns
+    ///
+    /// - `u8` - Birth month.
+    #[inline(always)]
+    pub const fn birth_month(&self) -> u8 {
+        let Self { birth_month, .. } = self;
+        *birth_month
+    }
+
+    /// Returns the birth day (`1..=31`).
+    ///
+    /// # Returns
+    ///
+    /// - `u8` - Birth day.
+    #[inline(always)]
+    pub const fn birth_day(&self) -> u8 {
+        let Self { birth_day, .. } = self;
+        *birth_day
+    }
+
+    /// Returns whether the holder's gender digit denotes male.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` for male (odd 17th digit), `false` for female.
+    #[inline(always)]
+    pub const fn is_male(&self) -> bool {
+        let Self { is_male, .. } = self;
+        *is_male
+    }
+}
+
 /// Provides validation methods for Chinese ID card numbers.
 impl ChineseIdCard {
+    /// Converts a validated slice of ASCII decimal digits into `u32`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Validated ASCII decimal digit slice.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Parsed unsigned integer value.
+    #[inline(always)]
+    fn parse_digits_u32(bytes: &[u8]) -> u32 {
+        let mut acc: u32 = 0;
+        for &b in bytes {
+            acc = acc * 10 + u32::from(b - ASCII_ZERO);
+        }
+        acc
+    }
     /// Computes the lifetime-erased `TypeId` of `T` for compile-time monomorphized specialization.
     ///
     /// # Returns
@@ -218,5 +293,99 @@ impl ChineseIdCard {
         T: ToString,
     {
         !Self::is_valid_id_number(id_number)
+    }
+
+    /// Computes the GB 11643-1999 check character (`'0'..='9'` or `'X'`) for a 17-digit ID body.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - First 17 ASCII digits of an ID card number.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<char>` - Computed 18th check character, or `None` if length or digits are invalid.
+    #[inline]
+    pub fn compute_check_char(prefix17: &str) -> Option<char> {
+        let bytes: &[u8] = prefix17.as_bytes();
+        if bytes.len() != ID_BODY_LEN {
+            return None;
+        }
+        let mut sum: u32 = 0;
+        let mut i: usize = 0;
+        while i < ID_BODY_LEN {
+            let d: u8 = bytes[i].wrapping_sub(ASCII_ZERO);
+            if d > 9 {
+                return None;
+            }
+            sum += u32::from(d) * u32::from(WEIGHTS[i]);
+            i += 1;
+        }
+        let rem: usize = (sum % 11) as usize;
+        Some(char::from(CHECK_CODES[rem]))
+    }
+
+    /// Validates checksum and calendar date, extracting structured [`ChineseIdInfo`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - 18-character Chinese ID card number.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<ChineseIdInfo>` - Parsed metadata when checksum and calendar date are valid.
+    #[inline]
+    pub fn parse(id_number: &str) -> Option<ChineseIdInfo> {
+        let bytes: &[u8] = id_number.as_bytes();
+        if !Self::is_valid_id_bytes(bytes) {
+            return None;
+        }
+        let region_code: u32 = Self::parse_digits_u32(&bytes[0..6]);
+        let birth_year: u16 = Self::parse_digits_u32(&bytes[6..10]) as u16;
+        let birth_month: u8 = Self::parse_digits_u32(&bytes[10..12]) as u8;
+        let birth_day: u8 = Self::parse_digits_u32(&bytes[12..14]) as u8;
+        if !(MIN_BIRTH_YEAR..=MAX_BIRTH_YEAR).contains(&birth_year)
+            || !(1..=12).contains(&birth_month)
+        {
+            return None;
+        }
+        let is_leap: bool = (birth_year.is_multiple_of(4) && !birth_year.is_multiple_of(100))
+            || birth_year.is_multiple_of(400);
+        let max_day: u8 = if birth_month == 2 && is_leap {
+            29
+        } else {
+            DAYS_IN_MONTH[(birth_month - 1) as usize]
+        };
+        if birth_day == 0 || birth_day > max_day {
+            return None;
+        }
+        let is_male: bool = ((bytes[16] - ASCII_ZERO) & 1) == 1;
+        Some(ChineseIdInfo {
+            region_code,
+            birth_year,
+            birth_month,
+            birth_day,
+            is_male,
+        })
+    }
+
+    /// Validates `id_number` and redacts its 8 birth-date digits (`6..14`) with `'*'`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - 18-character Chinese ID card number.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<String>` - Masked ID string (e.g. `"110101********2176"`), or `None` if invalid.
+    #[inline]
+    pub fn mask(id_number: &str) -> Option<String> {
+        let bytes: &[u8] = id_number.as_bytes();
+        if !Self::is_valid_id_bytes(bytes) {
+            return None;
+        }
+        let mut masked: [u8; ID_CARD_LEN] = [0u8; ID_CARD_LEN];
+        masked.copy_from_slice(bytes);
+        masked[MASK_START..MASK_END].fill(MASK_BYTE);
+        Some(unsafe { String::from_utf8_unchecked(masked.to_vec()) })
     }
 }

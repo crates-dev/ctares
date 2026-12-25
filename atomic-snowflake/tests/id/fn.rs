@@ -394,3 +394,65 @@ fn test_uuidv7_edge_codecs_and_multithreaded() {
         handle.join().unwrap();
     }
 }
+
+#[test]
+fn test_snowflake_batch_stack_base62_and_uuidv7_compact() {
+    let generator: SnowflakeGenerator = SnowflakeGenerator::new(7).unwrap();
+    assert!(generator.next_batch(0).is_empty());
+    let batch: Vec<SnowflakeId> = generator.next_batch(16);
+    assert_eq!(batch.len(), 16);
+    for pair in batch.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
+    let at_batch: Vec<SnowflakeId> = generator.next_batch_at(8, DEFAULT_SNOWFLAKE_EPOCH_MS + 500);
+    assert_eq!(at_batch.len(), 8);
+    let owned_gen: SnowflakeGenerator = SnowflakeGenerator::new(8).unwrap();
+    let seed_id: SnowflakeId = owned_gen.next_id_at(DEFAULT_SNOWFLAKE_EPOCH_MS + 100);
+    let fast_batch: Vec<SnowflakeId> = owned_gen.next_batch_at(8, DEFAULT_SNOWFLAKE_EPOCH_MS + 100);
+    assert!(fast_batch[0] > seed_id);
+    let big_batch: Vec<SnowflakeId> =
+        owned_gen.next_batch_at(4_096, DEFAULT_SNOWFLAKE_EPOCH_MS + 100);
+    assert!(big_batch[0] > *fast_batch.last().unwrap());
+    let after_big: SnowflakeId = owned_gen.next_id_at(DEFAULT_SNOWFLAKE_EPOCH_MS + 100);
+    assert!(after_big > *big_batch.last().unwrap());
+    let wrap_gen: SnowflakeGenerator = SnowflakeGenerator::new(9).unwrap();
+    let wrap_first: Vec<SnowflakeId> =
+        wrap_gen.next_batch_at(4_096, DEFAULT_SNOWFLAKE_EPOCH_MS + 200);
+    assert_eq!(wrap_first.last().unwrap().sequence(), MAX_SEQUENCE);
+    let wrap_next: Vec<SnowflakeId> = wrap_gen.next_batch_at(4, DEFAULT_SNOWFLAKE_EPOCH_MS + 200);
+    assert_eq!(wrap_next[0].sequence(), 0);
+    assert!(wrap_next[0] > *wrap_first.last().unwrap());
+    let jump_batch: Vec<SnowflakeId> =
+        owned_gen.next_batch_at(4, DEFAULT_SNOWFLAKE_EPOCH_MS + 90_000);
+    assert!(jump_batch[0] > after_big);
+    for sample in [0u64, 1, 61, 62, 3844, 14_776_336, u64::MAX] {
+        let id: SnowflakeId = SnowflakeId::from_u64(sample);
+        let (buf, len): ([u8; 11], usize) = id.encode_base62_stack();
+        assert_eq!(&buf[..len], id.to_base62().as_bytes());
+    }
+    let uuid: UuidV7 = UuidV7::from_u128(0x018f_1234_5678_7abc_8def_0123_4567_89ab);
+    let compact: [u8; 32] = uuid.encode_compact_stack();
+    assert_eq!(&compact, b"018f123456787abc8def0123456789ab");
+    let ulid_gen: Arc<UlidGenerator> = Arc::new(UlidGenerator::with_seed(99));
+    let _: Ulid = ulid_gen.next_ulid_at(100);
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut uhandles: Vec<JoinHandle<Vec<Ulid>>> = Vec::with_capacity(4);
+    for t in 0..4u64 {
+        let g: Arc<UlidGenerator> = Arc::clone(&ulid_gen);
+        let b: Arc<Barrier> = Arc::clone(&bar);
+        uhandles.push(thread::spawn(move || {
+            b.wait();
+            let mut out: Vec<Ulid> = Vec::with_capacity(512);
+            for i in 0..512u64 {
+                out.push(g.next_ulid_at(1_000 + (i / 4) + (t & 1)));
+            }
+            out
+        }));
+    }
+    let mut all_ulids: HashSet<u128> = HashSet::with_capacity(2048);
+    for h in uhandles {
+        for u in h.join().unwrap() {
+            assert!(all_ulids.insert(u.as_u128()));
+        }
+    }
+}

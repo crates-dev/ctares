@@ -190,6 +190,30 @@ impl ChunkUploadState {
             *uploaded_count += 1;
         }
     }
+
+    /// Returns whether `chunk_index` is currently marked as uploaded.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Chunk index (`< total_chunks`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the chunk has been uploaded.
+    #[inline(always)]
+    fn is_uploaded(&self, chunk_index: usize) -> bool {
+        let Self {
+            inline_mask,
+            overflow,
+            ..
+        } = self;
+        if chunk_index < 64 {
+            return (*inline_mask & (1u64 << chunk_index)) != 0;
+        }
+        let extra_idx: usize = chunk_index - 64;
+        let byte_idx: usize = extra_idx >> 3;
+        (overflow[byte_idx] & (1u8 << (extra_idx & 7))) != 0
+    }
 }
 
 /// Implementation of chunk strategy methods.
@@ -605,6 +629,95 @@ impl<'a> ChunkStrategy<'a> {
             }
             Ok(())
         })
+    }
+
+    /// Returns the number of distinct chunks currently uploaded for this strategy's file.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Count of uploaded chunks, or `0` if no active upload matches.
+    #[inline]
+    pub fn uploaded_count(&self) -> usize {
+        let file_id: &str = self.get_file_id();
+        let total_chunks: usize = self.get_total_chunks();
+        if let Some(state) = UPLOADING_FILES.get(file_id)
+            && state.total_chunks == total_chunks
+        {
+            return state.uploaded_count;
+        }
+        0
+    }
+
+    /// Returns all chunk indices in `start_chunk_index..total_chunks` not yet uploaded.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<usize>` - Ascending list of missing chunk indices.
+    #[inline]
+    pub fn missing_chunks(&self) -> Vec<usize> {
+        let file_id: &str = self.get_file_id();
+        let start_idx: usize = self.get_start_chunk_index();
+        let total_chunks: usize = self.get_total_chunks();
+        let mut missing: Vec<usize> = Vec::new();
+        if let Some(state) = UPLOADING_FILES.get(file_id)
+            && state.total_chunks == total_chunks
+        {
+            for idx in start_idx..total_chunks {
+                if !state.is_uploaded(idx) {
+                    missing.push(idx);
+                }
+            }
+            return missing;
+        }
+        missing.extend(start_idx..total_chunks);
+        missing
+    }
+
+    /// Cancels an in-progress upload, removing tracked state and deleting uploaded chunk files.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of chunk files removed from disk.
+    pub fn cancel_upload(&self) -> usize {
+        let file_id: &'a str = self.get_file_id();
+        let Some((_, state)) = UPLOADING_FILES.remove(file_id) else {
+            return 0;
+        };
+        let upload_dir: &str = self.get_upload_dir();
+        let start_idx: usize = self.get_start_chunk_index();
+        let total_chunks: usize = state.total_chunks;
+        let ChunkUploadState {
+            seq_cache,
+            first_chunk_file,
+            inline_mask,
+            overflow,
+            ..
+        } = state;
+        drop(first_chunk_file);
+        Self::recycle_seq_cache(seq_cache);
+        let check_state: ChunkUploadState = ChunkUploadState {
+            total_chunks,
+            inline_mask,
+            overflow,
+            uploaded_count: 0,
+            seq_cache: Vec::new(),
+            seq_valid: false,
+            first_chunk_file: None,
+            first_chunk_len: 0,
+        };
+        let mut chunk_path: PathBuf = PathBuf::with_capacity(upload_dir.len() + file_id.len() + 32);
+        let mut removed: usize = 0;
+        for idx in start_idx..total_chunks {
+            if check_state.is_uploaded(idx) {
+                chunk_path.clear();
+                chunk_path.push(upload_dir);
+                chunk_path.push(self.get_chunk_json_path(file_id, idx));
+                if remove_file(&chunk_path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 }
 

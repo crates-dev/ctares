@@ -142,6 +142,7 @@ fn test_cold_thread_cache_paths() {
         let ms2: u64 = SystemClock::millis();
         thread::sleep(Duration::from_millis(2));
         let ms3: u64 = SystemClock::millis();
+        thread::sleep(Duration::from_millis(2));
         let ms4: u64 = SystemClock::millis();
         assert!(ms1 < 1_000);
         assert!(ms2 < 1_000);

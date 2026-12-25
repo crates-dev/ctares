@@ -244,3 +244,79 @@ impl HmacSha256Key {
         }
     }
 }
+
+/// Incremental streaming HMAC-SHA256 operations for [`HmacSha256`].
+impl HmacSha256 {
+    /// Creates a streaming HMAC-SHA256 instance from raw secret `key` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Secret key bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Streaming HMAC-SHA256 state.
+    pub fn new(key: &[u8]) -> Self {
+        let prepared: HmacSha256Key = HmacSha256Key::new(key);
+        Self::from_key(&prepared)
+    }
+
+    /// Creates a streaming HMAC-SHA256 instance from a precomputed [`HmacSha256Key`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&HmacSha256Key` - Precomputed inner/outer midstate key.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Streaming HMAC-SHA256 state.
+    #[inline]
+    pub fn from_key(key: &HmacSha256Key) -> Self {
+        let HmacSha256Key {
+            inner_state,
+            outer_state,
+        } = key;
+        Self {
+            inner: Sha256::from_midstate(*inner_state, SHA256_BLOCK_LEN as u64),
+            outer_state: *outer_state,
+        }
+    }
+
+    /// Feeds additional message bytes into the streaming HMAC state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Next message chunk.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        let Self { inner, .. } = self;
+        inner.update(data);
+    }
+
+    /// Finalizes the streaming HMAC and returns the 32-byte authentication tag.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; SHA256_DIGEST_LEN]` - 32-byte HMAC-SHA256 tag.
+    #[inline]
+    pub fn finalize(self) -> [u8; SHA256_DIGEST_LEN] {
+        let Self { inner, outer_state } = self;
+        let inner_digest: [u8; SHA256_DIGEST_LEN] = inner.finalize();
+        HmacSha256Key::finish_outer(&outer_state, &inner_digest)
+    }
+
+    /// Finalizes the streaming HMAC and compares it against `expected_tag` in constant time.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate authentication tag bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff `expected_tag` equals the finalized 32-byte tag.
+    #[inline]
+    pub fn verify(self, expected_tag: &[u8]) -> bool {
+        let computed: [u8; SHA256_DIGEST_LEN] = self.finalize();
+        Sha256::constant_time_eq(&computed, expected_tag)
+    }
+}

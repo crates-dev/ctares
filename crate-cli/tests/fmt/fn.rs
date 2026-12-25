@@ -1139,7 +1139,7 @@ fn test_fmt_toml_fast_and_fallback_full_coverage() {
         let out: String = TomlFormatter::format_toml(case);
         assert!(!out.is_empty());
     }
-    let toml_fallback_cases: [&str; 42] = [
+    let toml_fallback_cases: [&str; 44] = [
         "",
         "\n\nk = 1\n",
         "# comment\nk = 1\n",
@@ -1154,6 +1154,8 @@ fn test_fmt_toml_fast_and_fallback_full_coverage() {
         "[.a]\n",
         "[a.]\n",
         "[a b]\n",
+        "a..b = 1\n",
+        "a. = 1\n",
         "= 1\n",
         "k\n",
         "k 1\n",
@@ -1557,7 +1559,7 @@ async fn test_fmt_driver_detect_ignore_and_parallel_full_coverage() {
     create_dir_all(root.join("plain_ignore")).await.unwrap();
     write(
         root.join("plain_ignore/.prettierignore"),
-        "# comment\n\n/\n/anchored.js\nskip_dir/\nfoo?.js\n**bar.js\na?b.js\n/a?b.js\n**/z*.js\na*/b*\n",
+        "# comment\n\n/\n/anchored.js\nskip_dir/\nfoo?.js\n**bar.js\na?b.js\n/a?b.js\n**/z*.js\na*/b*\nfoo**/bar.js\nfoo/**\nfoo/**x\n",
     )
     .await
     .unwrap();
@@ -1565,7 +1567,17 @@ async fn test_fmt_driver_detect_ignore_and_parallel_full_coverage() {
         .await
         .unwrap();
     create_dir_all(root.join("plain_ignore/a")).await.unwrap();
+    create_dir_all(root.join("plain_ignore/foo")).await.unwrap();
+    create_dir_all(root.join("plain_ignore/fooz"))
+        .await
+        .unwrap();
     write(root.join("plain_ignore/a/b.js"), "const ab = \"1\"\n")
+        .await
+        .unwrap();
+    write(root.join("plain_ignore/foo/x.js"), "const fx = \"1\"\n")
+        .await
+        .unwrap();
+    write(root.join("plain_ignore/fooz/bar.js"), "const fz = \"1\"\n")
         .await
         .unwrap();
     write(root.join("plain_ignore/anchored.js"), "const a = \"1\"\n")
@@ -1916,4 +1928,12 @@ fn test_fmt_markdown_fast_embed_and_quirks_full_coverage() {
     for case in extra_quirks_cases {
         let _: String = MarkdownFormatter::format_markdown(case);
     }
+}
+
+#[test]
+fn test_toml_fast_path_dotted_keys_and_prettierignore_globs() {
+    let toml_in: &str = "[package]\nname = \"demo\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\n";
+    let toml_out: String = TomlFormatter::format_toml(toml_in);
+    assert_eq!(toml_out, toml_in);
+    assert_eq!(TomlFormatter::format_toml(&toml_out), toml_out);
 }

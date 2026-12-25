@@ -127,6 +127,25 @@ impl RawCast {
         }
     }
 
+    /// Reads an unaligned little-endian `u16` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to the byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - The decoded little-endian integer.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for reading 2 bytes.
+    #[inline(always)]
+    pub unsafe fn read_le_u16_unaligned(base: *const u8, offset: usize) -> u16 {
+        u16::from_le(unsafe { Self::read_unaligned_at::<u16>(base, offset) })
+    }
+
     /// Reads an unaligned little-endian `u32` at byte `offset` from `base`.
     ///
     /// # Arguments
@@ -163,6 +182,207 @@ impl RawCast {
     #[inline(always)]
     pub unsafe fn read_le_u64_unaligned(base: *const u8, offset: usize) -> u64 {
         u64::from_le(unsafe { Self::read_unaligned_at::<u64>(base, offset) })
+    }
+
+    /// Reads an unaligned big-endian `u16` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to the byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - The decoded big-endian integer.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for reading 2 bytes.
+    #[inline(always)]
+    pub unsafe fn read_be_u16_unaligned(base: *const u8, offset: usize) -> u16 {
+        u16::from_be(unsafe { Self::read_unaligned_at::<u16>(base, offset) })
+    }
+
+    /// Reads an unaligned big-endian `u32` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to the byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - The decoded big-endian integer.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for reading 4 bytes.
+    #[inline(always)]
+    pub unsafe fn read_be_u32_unaligned(base: *const u8, offset: usize) -> u32 {
+        u32::from_be(unsafe { Self::read_unaligned_at::<u32>(base, offset) })
+    }
+
+    /// Reads an unaligned big-endian `u64` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to the byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - The decoded big-endian integer.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for reading 8 bytes.
+    #[inline(always)]
+    pub unsafe fn read_be_u64_unaligned(base: *const u8, offset: usize) -> u64 {
+        u64::from_be(unsafe { Self::read_unaligned_at::<u64>(base, offset) })
+    }
+
+    /// Writes an unaligned little-endian `u16` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Base pointer to the writable byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    /// - `u16` - Value to encode in little-endian byte order.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for writing 2 bytes.
+    #[inline(always)]
+    pub unsafe fn write_le_u16_unaligned(base: *mut u8, offset: usize, value: u16) {
+        unsafe {
+            Self::write_unaligned_at::<u16>(base, offset, value.to_le());
+        }
+    }
+
+    /// Writes an unaligned big-endian `u16` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Base pointer to the writable byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    /// - `u16` - Value to encode in big-endian byte order.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for writing 2 bytes.
+    #[inline(always)]
+    pub unsafe fn write_be_u16_unaligned(base: *mut u8, offset: usize, value: u16) {
+        unsafe {
+            Self::write_unaligned_at::<u16>(base, offset, value.to_be());
+        }
+    }
+
+    /// Copies `len` non-overlapping bytes directly from `src` to `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Source byte pointer.
+    /// - `*mut u8` - Non-overlapping destination byte pointer.
+    /// - `usize` - Exact number of bytes to copy.
+    ///
+    /// # Safety
+    ///
+    /// - `src` must be valid for reads of `len` bytes, `dst` must be valid for writes of `len` bytes,
+    ///   and the two memory regions must not overlap.
+    #[inline(always)]
+    pub unsafe fn copy_nonoverlapping_bytes(src: *const u8, dst: *mut u8, len: usize) {
+        unsafe {
+            ptr::copy_nonoverlapping(src, dst, len);
+        }
+    }
+
+    /// Zeroes `len` bytes starting at `dst` without element-wise loops.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Writable destination byte pointer.
+    /// - `usize` - Exact number of bytes to zero.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be valid for writes of `len` bytes.
+    #[inline(always)]
+    pub unsafe fn zero_bytes(dst: *mut u8, len: usize) {
+        unsafe {
+            ptr::write_bytes(dst, 0u8, len);
+        }
+    }
+
+    /// Writes an unaligned little-endian `u32` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Base pointer to the writable byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    /// - `u32` - Value to encode in little-endian byte order.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for writing 4 bytes.
+    #[inline(always)]
+    pub unsafe fn write_le_u32_unaligned(base: *mut u8, offset: usize, value: u32) {
+        unsafe {
+            Self::write_unaligned_at::<u32>(base, offset, value.to_le());
+        }
+    }
+
+    /// Writes an unaligned little-endian `u64` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Base pointer to the writable byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    /// - `u64` - Value to encode in little-endian byte order.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for writing 8 bytes.
+    #[inline(always)]
+    pub unsafe fn write_le_u64_unaligned(base: *mut u8, offset: usize, value: u64) {
+        unsafe {
+            Self::write_unaligned_at::<u64>(base, offset, value.to_le());
+        }
+    }
+
+    /// Writes an unaligned big-endian `u32` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Base pointer to the writable byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    /// - `u32` - Value to encode in big-endian byte order.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for writing 4 bytes.
+    #[inline(always)]
+    pub unsafe fn write_be_u32_unaligned(base: *mut u8, offset: usize, value: u32) {
+        unsafe {
+            Self::write_unaligned_at::<u32>(base, offset, value.to_be());
+        }
+    }
+
+    /// Writes an unaligned big-endian `u64` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Base pointer to the writable byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    /// - `u64` - Value to encode in big-endian byte order.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for writing 8 bytes.
+    #[inline(always)]
+    pub unsafe fn write_be_u64_unaligned(base: *mut u8, offset: usize, value: u64) {
+        unsafe {
+            Self::write_unaligned_at::<u64>(base, offset, value.to_be());
+        }
     }
 
     /// Computes the byte offset between `base` and `target` within the same allocation.

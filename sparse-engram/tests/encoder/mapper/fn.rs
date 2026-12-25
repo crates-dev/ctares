@@ -262,6 +262,15 @@ fn encoder_covers_geometry_and_feature_toggle_branches() {
     no_char_cfg.set_use_bigrams(false);
     let no_char: SdrEncoder = SdrEncoder::new(SdrConfig::default(), no_char_cfg);
     assert_eq!(no_char.encode_text("alpha beta").len(), 32);
+    let mut no_char_router_cfg: TextSparseRouterConfig = TextSparseRouterConfig::default();
+    let _: &mut TextSparseRouterConfig = no_char_router_cfg.set_encoder(no_char_cfg);
+    let mut no_char_router: TextSparseRouter =
+        TextSparseRouter::with_config(no_char_router_cfg).unwrap();
+    no_char_router.upsert_batch(&[("d1", "alpha beta")]);
+    assert_eq!(no_char_router.len(), 1);
+    let tiny_with_ngrams: SdrEncoder =
+        SdrEncoder::new(SdrConfig::new(16, 2, 8), EncoderConfig::default());
+    assert_eq!(tiny_with_ngrams.encode_text("alpha beta").len(), 2);
 }
 
 #[test]

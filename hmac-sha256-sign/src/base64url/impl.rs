@@ -13,12 +13,26 @@ impl Base64Url {
     /// - `String` - Unpadded Base64URL string.
     #[inline(always)]
     pub fn encode(input: &[u8]) -> String {
-        let out_len: usize = base64url_encoded_len(input.len());
-        let mut out: Vec<u8> = Vec::with_capacity(out_len);
+        let mut out: String = String::with_capacity(base64url_encoded_len(input.len()));
+        Self::encode_into(input, &mut out);
+        out
+    }
+
+    /// Appends unpadded RFC 4648 Base64URL text for `input` directly into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw bytes to encode.
+    /// - `&mut String` - Destination string buffer appended in place.
+    #[inline(always)]
+    pub fn encode_into(input: &[u8], out: &mut String) {
+        let add_len: usize = base64url_encoded_len(input.len());
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        let base_len: usize = buf.len();
+        buf.reserve(add_len);
         unsafe {
-            let _: usize = base64url_encode_raw(input, out.as_mut_ptr());
-            out.set_len(out_len);
-            String::from_utf8_unchecked(out)
+            let _: usize = base64url_encode_raw(input, buf.as_mut_ptr().add(base_len));
+            buf.set_len(base_len + add_len);
         }
     }
 
@@ -46,18 +60,39 @@ impl Base64Url {
     ///
     /// - `Option<Vec<u8>>` - Decoded bytes or `None` on invalid UTF-8 or Base64URL input.
     #[inline]
-    pub fn decode_bytes(mut bytes: &[u8]) -> Option<Vec<u8>> {
+    pub fn decode_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::new();
+        if Self::decode_into(bytes, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Appends decoded Base64URL bytes directly into `out`, restoring `out` on invalid input.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw ASCII Base64URL bytes.
+    /// - `&mut Vec<u8>` - Destination byte buffer appended on success.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` on valid Base64URL input, `false` otherwise.
+    #[inline]
+    pub fn decode_into(mut bytes: &[u8], out: &mut Vec<u8>) -> bool {
         while let Some((&b'=', rest)) = bytes.split_last() {
             bytes = rest;
         }
         let rem: usize = bytes.len() & 3;
         if rem == 1 {
-            return None;
+            return false;
         }
         let full_groups: usize = bytes.len() >> 2;
         let out_len: usize = full_groups * 3 + if rem == 0 { 0 } else { rem - 1 };
-        let mut out: Vec<u8> = Vec::with_capacity(out_len);
-        let mut dst: *mut u8 = out.as_mut_ptr();
+        let base_len: usize = out.len();
+        out.reserve(out_len);
+        let mut dst: *mut u8 = unsafe { out.as_mut_ptr().add(base_len) };
         let mut bad: u8 = 0;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let rest_after_simd: &[u8] = {
@@ -224,11 +259,11 @@ impl Base64Url {
             }
         }
         if (bad & 0x80) != 0 {
-            return None;
+            return false;
         }
         unsafe {
-            out.set_len(out_len);
+            out.set_len(base_len + out_len);
         }
-        Some(out)
+        true
     }
 }

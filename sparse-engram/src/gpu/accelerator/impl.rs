@@ -646,7 +646,7 @@ impl WgpuSdrAccelerator {
         Self {
             config,
             context: OnceLock::new(),
-            resident: RwLock::new(None),
+            resident: RwLock::new(Vec::with_capacity(MAX_RESIDENT_CACHE_SLOTS)),
             dispatches: AtomicU64::new(0),
             uploads: AtomicU64::new(0),
             fallbacks: AtomicU64::new(0),
@@ -698,13 +698,11 @@ impl WgpuSdrAccelerator {
             .get_resident()
             .read()
             .ok()
-            .and_then(
-                |guard: RwLockReadGuard<'_, Option<Arc<ResidentBitPlanes>>>| {
-                    guard.as_ref().map(|res: &Arc<ResidentBitPlanes>| {
-                        (Some(res.get_revision()), res.get_byte_len())
-                    })
-                },
-            )
+            .and_then(|guard: RwLockReadGuard<'_, Vec<Arc<ResidentBitPlanes>>>| {
+                guard.last().map(|res: &Arc<ResidentBitPlanes>| {
+                    (Some(res.get_revision()), res.get_byte_len())
+                })
+            })
             .unwrap_or((None, 0));
         WgpuAcceleratorStats {
             dispatches: self.get_dispatches().load(Ordering::Relaxed),
@@ -745,8 +743,8 @@ impl WgpuSdrAccelerator {
     /// Evicts any cached GPU-resident bit-plane buffer without altering GPU initialization state.
     pub fn clear_cache(&self) {
         let _: Option<()> = self.get_resident().write().ok().map(
-            |mut guard: RwLockWriteGuard<'_, Option<Arc<ResidentBitPlanes>>>| {
-                *guard = None;
+            |mut guard: RwLockWriteGuard<'_, Vec<Arc<ResidentBitPlanes>>>| {
+                guard.clear();
             },
         );
     }
@@ -795,13 +793,16 @@ impl WgpuSdrAccelerator {
         let instance_id: u64 = index.get_instance_id();
         let revision: u64 = index.get_revision();
         let cached: Option<Arc<ResidentBitPlanes>> = self.get_resident().read().ok().and_then(
-            |guard: RwLockReadGuard<'_, Option<Arc<ResidentBitPlanes>>>| {
-                guard.as_ref().map(Arc::clone)
+            |guard: RwLockReadGuard<'_, Vec<Arc<ResidentBitPlanes>>>| {
+                guard
+                    .iter()
+                    .find(|res: &&Arc<ResidentBitPlanes>| {
+                        (res.get_instance_id() == instance_id) & (res.get_revision() == revision)
+                    })
+                    .map(Arc::clone)
             },
         );
-        if let Some(existing) = cached
-            && ((existing.get_instance_id() == instance_id) & (existing.get_revision() == revision))
-        {
+        if let Some(existing) = cached {
             return Some(existing);
         }
         let matrix: BitPlaneMatrix = BitPlaneMatrix::from_index(index).ok()?;
@@ -828,9 +829,13 @@ impl WgpuSdrAccelerator {
             byte_len,
             buffer,
         });
-        let mut guard: RwLockWriteGuard<'_, Option<Arc<ResidentBitPlanes>>> =
+        let mut guard: RwLockWriteGuard<'_, Vec<Arc<ResidentBitPlanes>>> =
             self.get_resident().write().ok()?;
-        *guard = Some(Arc::clone(&next));
+        guard.retain(|entry: &Arc<ResidentBitPlanes>| entry.get_instance_id() != instance_id);
+        if guard.len() >= MAX_RESIDENT_CACHE_SLOTS {
+            let _: Arc<ResidentBitPlanes> = guard.remove(0);
+        }
+        guard.push(Arc::clone(&next));
         Some(next)
     }
 
@@ -1013,12 +1018,12 @@ impl WgpuSdrAccelerator {
             Some(())
         })?;
         ctx.check_healthy()?;
-        let meta_bytes: Vec<u8> = Self::read_staging_buffer(
+        let (raw_hit_count, overflow_flag): (u32, u32) = Self::with_staging_bytes(
             device,
             scratch.get_hit_count_staging(),
             HIT_META_BUFFER_BYTES,
+            Self::decode_hit_meta,
         )?;
-        let (raw_hit_count, overflow_flag): (u32, u32) = Self::decode_hit_meta(&meta_bytes)?;
         let hit_count: usize = raw_hit_count as usize;
         if (overflow_flag != 0) | (hit_count > effective_max_hits) {
             return None;
@@ -1043,9 +1048,13 @@ impl WgpuSdrAccelerator {
                     Some(())
                 })?;
             }
-            let hit_bytes: Vec<u8> =
-                Self::read_staging_buffer(device, scratch.get_hits_staging(), read_bytes)?;
-            Self::decode_hits(&hit_bytes, &mut rows)?;
+            let decoded: Option<()> = Self::with_staging_bytes(
+                device,
+                scratch.get_hits_staging(),
+                read_bytes,
+                |hit_bytes: &[u8]| Self::decode_hits(hit_bytes, &mut rows),
+            );
+            decoded?;
         }
         ctx.check_healthy()?;
         for row in rows.iter_mut() {
@@ -1141,28 +1150,37 @@ impl WgpuSdrAccelerator {
         out
     }
 
-    /// Maps `0..byte_len` of `buffer` for host readback, copies the bytes, and unmaps cleanly.
+    /// Maps `0..byte_len` of `buffer` for host readback, decodes directly from the mapped view, and unmaps cleanly.
     ///
     /// # Arguments
     ///
     /// - `&Device` - Logical `wgpu` device to poll until mapping completes.
     /// - `&Buffer` - Host-readable staging buffer.
     /// - `u64` - Number of leading bytes to read back.
+    /// - `F` - Decoder invoked with the borrowed mapped byte slice.
     ///
     /// # Returns
     ///
-    /// - `Option<Vec<u8>>` - Copied bytes on success, or `None` if polling or mapping fails.
-    fn read_staging_buffer(device: &Device, buffer: &Buffer, byte_len: u64) -> Option<Vec<u8>> {
+    /// - `Option<T>` - Decoded value on success, or `None` if polling, mapping, or decoding fails.
+    fn with_staging_bytes<T, F>(
+        device: &Device,
+        buffer: &Buffer,
+        byte_len: u64,
+        reader: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(&[u8]) -> Option<T>,
+    {
         let (tx, rx): MapChannel = channel();
         let slice: BufferSlice<'_> = buffer.slice(..byte_len);
         slice.map_async(MapMode::Read, move |res: MapResult| {
             let _: Result<(), SendError<MapResult>> = tx.send(res);
         });
-        let result: Option<Vec<u8>> = (|| -> Option<Vec<u8>> {
+        let result: Option<T> = (|| -> Option<T> {
             let _: PollStatus = device.poll(PollType::wait_indefinitely()).ok()?;
             rx.recv().ok()?.ok()?;
             let view: BufferView = slice.get_mapped_range().ok()?;
-            Some(view.to_vec())
+            reader(&view)
         })();
         buffer.unmap();
         result
@@ -1256,13 +1274,11 @@ impl SdrAccelerator for WgpuSdrAccelerator {
         self.get_resident()
             .read()
             .ok()
-            .and_then(
-                |guard: RwLockReadGuard<'_, Option<Arc<ResidentBitPlanes>>>| {
-                    guard.as_ref().map(|res: &Arc<ResidentBitPlanes>| {
-                        (res.get_instance_id() == instance_id) & (res.get_revision() == revision)
-                    })
-                },
-            )
+            .map(|guard: RwLockReadGuard<'_, Vec<Arc<ResidentBitPlanes>>>| {
+                guard.iter().any(|res: &Arc<ResidentBitPlanes>| {
+                    (res.get_instance_id() == instance_id) & (res.get_revision() == revision)
+                })
+            })
             .unwrap_or(false)
     }
 

@@ -126,7 +126,10 @@ impl Decode {
                             let c0_vec: uint8x16_t = vdupq_n_u8(c0);
                             let v64: uint8x16_t = vdupq_n_u8(64);
                             let v80: uint8x16_t = vdupq_n_u8(0x80);
+                            let vfc: uint8x16_t = vdupq_n_u8(0xFC);
+                            let vzero: uint8x16_t = vdupq_n_u8(0);
                             let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+                            let mut ascii_vec: uint8x16_t = vzero;
                             while pos + 64 <= len {
                                 let chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(pos));
                                 let p_diff: uint8x16_t =
@@ -141,14 +144,15 @@ impl Decode {
                                 );
                                 let dec: uint8x16_t =
                                     vorrq_u8(vshlq_n_u8(r2, 6), vandq_u8(r3, mask63));
-                                let invalid: bool = (vmaxvq_u8(p_diff) != 0)
-                                    | (vmaxvq_u8(veorq_u8(r2, v80)) > 3)
-                                    | (vminvq_u8(r3) < 0x80)
-                                    | (vminvq_u8(dec) == 0);
-                                if invalid {
+                                let r2_err: uint8x16_t = vandq_u8(veorq_u8(r2, v80), vfc);
+                                let r3_err: uint8x16_t = vbicq_u8(v80, r3);
+                                let zero_err: uint8x16_t = vceqq_u8(dec, vzero);
+                                let err_vec: uint8x16_t =
+                                    vorrq_u8(vorrq_u8(p_diff, r2_err), vorrq_u8(r3_err, zero_err));
+                                if vmaxvq_u8(err_vec) != 0 {
                                     break;
                                 }
-                                ascii_or |= vmaxvq_u8(dec);
+                                ascii_vec = vorrq_u8(ascii_vec, dec);
                                 vst1q_u8(out_ptr.add(out_len), dec);
                                 out_len += 16;
                                 pos += 64;
@@ -168,17 +172,19 @@ impl Decode {
                                 );
                                 let dec: uint8x16_t =
                                     vorrq_u8(vshlq_n_u8(r2, 6), vandq_u8(r3, mask63));
-                                let invalid: bool = (vmaxvq_u8(p_diff) != 0)
-                                    | (vmaxvq_u8(veorq_u8(r2, v80)) > 3)
-                                    | (vminvq_u8(r3) < 0x80)
-                                    | (vminvq_u8(dec) == 0);
-                                if !invalid {
-                                    ascii_or |= vmaxvq_u8(dec);
+                                let r2_err: uint8x16_t = vandq_u8(veorq_u8(r2, v80), vfc);
+                                let r3_err: uint8x16_t = vbicq_u8(v80, r3);
+                                let zero_err: uint8x16_t = vceqq_u8(dec, vzero);
+                                let err_vec: uint8x16_t =
+                                    vorrq_u8(vorrq_u8(p_diff, r2_err), vorrq_u8(r3_err, zero_err));
+                                if vmaxvq_u8(err_vec) == 0 {
+                                    ascii_vec = vorrq_u8(ascii_vec, dec);
                                     vst1q_u8(out_ptr.add(tail_pos >> 2), dec);
                                     out_len = len >> 2;
                                     pos = len;
                                 }
                             }
+                            ascii_or |= vmaxvq_u8(ascii_vec);
                         }
                     }
                     #[cfg(not(target_arch = "aarch64"))]

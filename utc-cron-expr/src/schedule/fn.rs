@@ -352,6 +352,72 @@ pub(crate) fn next_set_bit(mask: u64, min_val: u8) -> Option<u8> {
     Some(min_val + shifted.trailing_zeros() as u8)
 }
 
+/// Finds the largest set bit `<= max_val` inside `mask`, or `None` if none exists.
+///
+/// # Arguments
+///
+/// - `u64` - Bitmask of permitted values.
+/// - `u8` - Inclusive maximum bit index (`0..=63`).
+///
+/// # Returns
+///
+/// - `Option<u8>` - Largest matching value `<= max_val`.
+#[inline(always)]
+pub(crate) fn prev_set_bit(mask: u64, max_val: u8) -> Option<u8> {
+    let clamped: u64 = mask & (u64::MAX >> (63 - max_val));
+    if clamped == 0 {
+        return None;
+    }
+    Some(63 - clamped.leading_zeros() as u8)
+}
+
+/// Computes the previous valid `(hour, minute, second)` on the same day, or `None` on day underflow.
+///
+/// # Arguments
+///
+/// - `&CronSchedule` - Compiled schedule bitmasks.
+/// - `u8` - Maximum allowed minute.
+/// - `u8` - Maximum allowed second.
+/// - `u8` - Current hour.
+/// - `u8` - Current minute.
+/// - `u8` - Current second.
+///
+/// # Returns
+///
+/// - `Option<(u8, u8, u8)>` - Matching `(hour, minute, second)` on the current day.
+#[inline(always)]
+pub(crate) fn prev_hms_same_day(
+    schedule: &CronSchedule,
+    last_min: u8,
+    last_sec: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> Option<(u8, u8, u8)> {
+    let prev_h: u8 = prev_set_bit(schedule.hours, hour)?;
+    if prev_h < hour {
+        return Some((prev_h, last_min, last_sec));
+    }
+    if let Some(prev_m) = prev_set_bit(schedule.minutes, minute) {
+        if prev_m < minute {
+            return Some((prev_h, prev_m, last_sec));
+        }
+        if let Some(prev_s) = prev_set_bit(schedule.seconds, second) {
+            return Some((prev_h, prev_m, prev_s));
+        }
+        if minute > 0
+            && let Some(carry_m) = prev_set_bit(schedule.minutes, minute - 1)
+        {
+            return Some((prev_h, carry_m, last_sec));
+        }
+    }
+    if hour == 0 {
+        return None;
+    }
+    let carry_h: u8 = prev_set_bit(schedule.hours, hour - 1)?;
+    Some((carry_h, last_min, last_sec))
+}
+
 /// Computes a 32-bit space-position bitmask for an ASCII-only byte slice of length `16..=32` using NEON.
 ///
 /// # Arguments

@@ -26,6 +26,7 @@ pub use {
 use std::thread::{self, Scope, ScopedJoinHandle};
 use std::{
     borrow::Cow,
+    cell::{RefCell, RefMut},
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
     error::Error,

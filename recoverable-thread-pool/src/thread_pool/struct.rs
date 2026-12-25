@@ -4,8 +4,8 @@ use super::*;
 pub(crate) struct InlineTask {
     /// Inline storage holding either the closure value directly or a raw `*mut F` heap box pointer.
     pub(crate) storage: [MaybeUninit<usize>; INLINE_TASK_WORDS],
-    /// Monomorphized thunk moving and executing the stored task.
-    pub(crate) invoke: unsafe fn(*mut u8),
+    /// Monomorphized thunk moving and either executing (`true`) or dropping (`false`) the stored task.
+    pub(crate) thunk: unsafe fn(*mut u8, bool),
 }
 
 /// Per-worker task buffer and park/close state protected by an inline spinlock.
@@ -23,6 +23,8 @@ pub(crate) struct WorkerQueue {
 pub(crate) struct WorkerSlot {
     /// Inline spinlock protecting `queue` without OS mutex syscall overhead on hot pushes.
     pub(crate) locked: AtomicBool,
+    /// Fast-path flag indicating whether this worker currently has a registered park handle.
+    pub(crate) parked: AtomicBool,
     /// Approximate queued task count avoiding unnecessary lock touches by idle stealers.
     pub(crate) pending: AtomicUsize,
     /// Protected per-worker contiguous task queue and park state.
@@ -33,6 +35,8 @@ pub(crate) struct WorkerSlot {
 pub(crate) struct SharedQueue {
     /// Per-worker sharded queue slots.
     pub(crate) slots: Box<[WorkerSlot]>,
+    /// Number of workers currently parked across all slots, avoiding peer scans when all are active.
+    pub(crate) parked_count: AtomicUsize,
 }
 
 /// A thread pool that can execute tasks concurrently.

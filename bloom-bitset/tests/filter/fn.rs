@@ -190,3 +190,67 @@ fn test_hyperloglog_edge_cases() {
     }
     assert!(last_est > 100.0);
 }
+
+#[test]
+fn test_bloom_and_hll_additive_apis() {
+    let mut bf1: BlockedBloomFilter = BlockedBloomFilter::with_blocks(2, 4);
+    let mut bf2: BlockedBloomFilter = BlockedBloomFilter::with_blocks(2, 4);
+    let added: usize = bf1.insert_batch(&[b"alpha", b"beta", b"alpha"]);
+    assert_eq!(added, 2);
+    assert_eq!(
+        bf1.contains_batch(&[b"alpha", b"beta", b"gamma"]),
+        vec![true, true, false]
+    );
+    assert!(bf1.fill_ratio() > 0.0 && bf1.fill_ratio() < 1.0);
+    let _: usize = bf2.insert_batch(&[b"beta", b"gamma"]);
+    let diff_blocks: BlockedBloomFilter = BlockedBloomFilter::with_blocks(3, 4);
+    let diff_k: BlockedBloomFilter = BlockedBloomFilter::with_blocks(2, 5);
+    assert!(!bf1.intersect_with(&diff_blocks));
+    assert!(!bf1.intersect_with(&diff_k));
+    assert!(bf1.intersect_with(&bf2));
+    assert!(bf1.contains(b"beta"));
+    let raw: Vec<u8> = bf1.to_bytes();
+    let restored: BlockedBloomFilter = BlockedBloomFilter::from_bytes(&raw).unwrap();
+    assert_eq!(restored, bf1);
+    assert!(BlockedBloomFilter::from_bytes(&[0u8; 4]).is_none());
+    let mut bad_zero_blocks: [u8; 8] = [0u8; 8];
+    bad_zero_blocks[..4].copy_from_slice(&4u32.to_le_bytes());
+    assert!(BlockedBloomFilter::from_bytes(&bad_zero_blocks).is_none());
+    let mut bad_k: Vec<u8> = raw.clone();
+    bad_k[..4].copy_from_slice(&0u32.to_le_bytes());
+    assert!(BlockedBloomFilter::from_bytes(&bad_k).is_none());
+    bad_k[..4].copy_from_slice(&17u32.to_le_bytes());
+    assert!(BlockedBloomFilter::from_bytes(&bad_k).is_none());
+    assert!(BlockedBloomFilter::from_bytes(&raw[..raw.len() - 1]).is_none());
+    let mut cbf_narrow: CountingBloomFilter = CountingBloomFilter::with_slots(128, 4);
+    assert_eq!(cbf_narrow.estimate_count(b"x"), 0);
+    cbf_narrow.insert(b"x");
+    cbf_narrow.insert(b"x");
+    assert_eq!(cbf_narrow.estimate_count(b"x"), 2);
+    let mut cbf_wide: CountingBloomFilter = CountingBloomFilter::with_slots(128, 12);
+    assert_eq!(cbf_wide.estimate_count(b"y"), 0);
+    cbf_wide.insert(b"y");
+    cbf_wide.insert(b"y");
+    cbf_wide.insert(b"y");
+    assert_eq!(cbf_wide.estimate_count(b"y"), 3);
+    let mut cbf_pow2: CountingBloomFilter = CountingBloomFilter::with_slots(64, 3);
+    assert_eq!(cbf_pow2.estimate_count(b"z"), 0);
+    cbf_pow2.insert(b"z");
+    assert_eq!(cbf_pow2.estimate_count(b"z"), 1);
+    let mut cbf_gen: CountingBloomFilter = CountingBloomFilter::with_slots(100, 3);
+    assert_eq!(cbf_gen.estimate_count(b"w"), 0);
+    cbf_gen.insert(b"w");
+    cbf_gen.insert(b"w");
+    assert_eq!(cbf_gen.estimate_count(b"w"), 2);
+    let mut hll: HyperLogLog = HyperLogLog::new(10);
+    for i in 0..500u32 {
+        hll.insert(&i.to_le_bytes());
+    }
+    let regs: &[u8] = hll.as_registers();
+    assert_eq!(regs.len(), 1024);
+    let hll_restored: HyperLogLog = HyperLogLog::from_registers(10, regs).unwrap();
+    assert_eq!(hll_restored.estimate(), hll.estimate());
+    assert!(HyperLogLog::from_registers(3, &[0u8; 8]).is_none());
+    assert!(HyperLogLog::from_registers(17, &[0u8; 8]).is_none());
+    assert!(HyperLogLog::from_registers(10, &[0u8; 16]).is_none());
+}

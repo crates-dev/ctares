@@ -340,3 +340,31 @@ fn test_dotenv_comprehensive_coverage() {
     assert!(DotenvParser::parse_dotenv("UNCLOSED_8=\"1234567812345678").is_err());
     assert!(DotenvParser::parse_dotenv("UNCLOSED_10=\"1234567890").is_err());
 }
+
+#[test]
+fn test_dotenv_default_interpolation_and_keys() {
+    let doc: &str = concat!(
+        "HOST=prod.local\n",
+        "EMPTY=\n",
+        "A=${HOST:-fallback}\n",
+        "B=${MISSING:-fallback}\n",
+        "C=${EMPTY:-empty_fallback}\n",
+        "D=${EMPTY-only_unset}\n",
+        "E=${MISSING-unset_default}\n",
+        "F=${HOST:}\n",
+        "G=${HOST:other}\n"
+    );
+    let cfg: EnvConfig = EnvConfig::from_dotenv_str(doc).unwrap();
+    assert_eq!(cfg.get("A"), Some("prod.local"));
+    assert_eq!(cfg.get("B"), Some("fallback"));
+    assert_eq!(cfg.get("C"), Some("empty_fallback"));
+    assert_eq!(cfg.get("D"), Some(""));
+    assert_eq!(cfg.get("E"), Some("unset_default"));
+    assert_eq!(cfg.get("F"), Some(""));
+    assert_eq!(cfg.get("G"), Some(""));
+    let keys: Vec<&str> = cfg.keys();
+    assert_eq!(
+        keys,
+        vec!["HOST", "EMPTY", "A", "B", "C", "D", "E", "F", "G"]
+    );
+}

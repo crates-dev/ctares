@@ -98,11 +98,44 @@ impl HyperLogLog {
             return false;
         }
         for (dst, &src) in registers.iter_mut().zip(other_regs.iter()) {
-            if src > *dst {
-                *dst = src;
-            }
+            *dst = (*dst).max(src);
         }
         true
+    }
+
+    /// Returns a borrowed slice of the raw HyperLogLog register array (`len == 2^precision`).
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Raw register values.
+    #[inline(always)]
+    pub fn as_registers(&self) -> &[u8] {
+        let Self { registers, .. } = self;
+        registers.as_slice()
+    }
+
+    /// Reconstructs a [`HyperLogLog`] from a validated `precision` and raw `registers` slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Precision parameter `p` in `4..=16`.
+    /// - `&[u8]` - Register slice whose length must equal `1 << p`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self>` - Reconstructed estimator, or `None` when precision or length is invalid.
+    pub fn from_registers(precision: u8, registers: &[u8]) -> Option<Self> {
+        if !(HLL_MIN_PRECISION..=HLL_MAX_PRECISION).contains(&precision) {
+            return None;
+        }
+        let expected_len: usize = 1usize << precision;
+        if registers.len() != expected_len {
+            return None;
+        }
+        Some(Self {
+            precision,
+            registers: registers.to_vec(),
+        })
     }
 
     /// Resets all registers to zero.
@@ -126,11 +159,17 @@ impl HyperLogLog {
             64 => 0.709,
             _ => 0.7213 / (1.0 + 1.079 / mf),
         };
-        let mut sum: f64 = 0.0;
-        let mut zeros: usize = 0;
+        let mut hist: [u32; 65] = [0u32; 65];
         for &reg in registers {
-            zeros += usize::from(reg == 0);
-            sum += HLL_POW2_NEG[(reg as usize).min(64)];
+            let bucket: usize = (reg as usize).min(64);
+            unsafe {
+                *hist.get_unchecked_mut(bucket) += 1;
+            }
+        }
+        let zeros: usize = hist[0] as usize;
+        let mut sum: f64 = 0.0;
+        for (i, &count) in hist.iter().enumerate() {
+            sum += (count as f64) * HLL_POW2_NEG[i];
         }
         let raw: f64 = alpha * mf * mf / sum;
         if raw <= 2.5 * mf && zeros > 0 {

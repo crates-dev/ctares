@@ -598,3 +598,57 @@ async fn test_chunkify_cache_pool_streaming_and_io_errors() {
         Err(ChunkStrategyError::WriteOutput(_))
     ));
 }
+
+#[tokio::test]
+async fn test_chunk_strategy_progress_missing_and_cancel() {
+    let dir: PathBuf = temp_dir().join(format!("chunkify_cancel_progress_{}", process::id()));
+    let _: io::Result<()> = remove_dir_all(&dir);
+    let dir_str: String = dir.to_string_lossy().into_owned();
+    let strategy: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &dir_str,
+        "cancel_file_1",
+        "out.bin",
+        4,
+        |id: &str, idx: usize| format!("{id}.part{idx}"),
+    )
+    .unwrap();
+    assert_eq!(strategy.uploaded_count(), 0);
+    assert_eq!(strategy.missing_chunks(), vec![0, 1, 2, 3]);
+    assert_eq!(strategy.cancel_upload(), 0);
+    strategy.save_chunk(b"aa", 0).await.unwrap();
+    strategy.save_chunk(b"cc", 2).await.unwrap();
+    assert_eq!(strategy.uploaded_count(), 2);
+    assert_eq!(strategy.missing_chunks(), vec![1, 3]);
+    let mismatched: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &dir_str,
+        "cancel_file_1",
+        "out.bin",
+        5,
+        |id: &str, idx: usize| format!("{id}.part{idx}"),
+    )
+    .unwrap();
+    assert_eq!(mismatched.uploaded_count(), 0);
+    assert_eq!(mismatched.missing_chunks(), vec![0, 1, 2, 3, 4]);
+    remove_file(dir.join("cancel_file_1.part2")).unwrap();
+    let removed: usize = strategy.cancel_upload();
+    assert_eq!(removed, 1);
+    assert_eq!(strategy.uploaded_count(), 0);
+    assert_eq!(strategy.missing_chunks(), vec![0, 1, 2, 3]);
+    let big_strategy: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        &dir_str,
+        "big_missing_1",
+        "big.bin",
+        66,
+        |id: &str, idx: usize| format!("{id}.part{idx}"),
+    )
+    .unwrap();
+    big_strategy.save_chunk(b"x", 65).await.unwrap();
+    let big_missing: Vec<usize> = big_strategy.missing_chunks();
+    assert_eq!(big_missing.len(), 65);
+    assert!(!big_missing.contains(&65));
+    assert_eq!(big_strategy.cancel_upload(), 1);
+    let _: io::Result<()> = remove_dir_all(&dir);
+}
