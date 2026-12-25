@@ -120,7 +120,249 @@ pub(crate) fn hash_key_bytes(bytes: &[u8]) -> u64 {
     )
 }
 
-/// Scans `bytes[start..]` for the next ASCII LF (`\n`) using 8-byte SWAR reads.
+/// Scans `bytes[start..]` for the next occurrence of `needle` using 16-byte NEON/SSE2 SIMD and 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte buffer.
+/// - `usize` - Starting byte offset.
+/// - `u8` - Target byte to search for.
+/// - `u64` - Broadcast 8-byte SWAR pattern of `needle`.
+///
+/// # Returns
+///
+/// - `usize` - Index of the next matching byte, or `bytes.len()` if none remains.
+#[inline(always)]
+fn find_byte_simd(bytes: &[u8], start: usize, needle: u8, swar_needle: u64) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut p: usize = start;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let vneedle: uint8x16_t = vdupq_n_u8(needle);
+        while p + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(p));
+            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+            let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(eq),
+            )));
+            if mask != 0 {
+                return p + ((mask.trailing_zeros() as usize) >> 2);
+            }
+            p += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+        while p + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(p).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+            if mask != 0 {
+                return p + (mask.trailing_zeros() as usize);
+            }
+            p += 16;
+        }
+    }
+    #[cfg(target_endian = "little")]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    while p + 8 <= len {
+        let word: u64 = unsafe { ptr.add(p).cast::<u64>().read_unaligned() };
+        let xor: u64 = word ^ swar_needle;
+        let has_zero: u64 = xor.wrapping_sub(SWAR_LO) & !xor & SWAR_HI;
+        if has_zero != 0 {
+            return p + ((has_zero.trailing_zeros() as usize) >> 3);
+        }
+        p += 8;
+    }
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if p + 8 <= len {
+        let word: u64 = unsafe { ptr.add(p).cast::<u64>().read_unaligned() };
+        let xor: u64 = word ^ swar_needle;
+        let has_zero: u64 = xor.wrapping_sub(SWAR_LO) & !xor & SWAR_HI;
+        if has_zero != 0 {
+            return p + ((has_zero.trailing_zeros() as usize) >> 3);
+        }
+        p += 8;
+    }
+    let _: u64 = swar_needle;
+    while p < len {
+        if unsafe { *ptr.add(p) } == needle {
+            return p;
+        }
+        p += 1;
+    }
+    len
+}
+
+/// Scans `bytes[start..]` for the next `"`, `\`, or `$` using 16-byte SIMD and 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Double-quoted value byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - Index of the next special byte, or `bytes.len()` if none remains.
+#[inline(always)]
+fn find_dq_special_simd(bytes: &[u8], start: usize) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut scan: usize = start;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let vq: uint8x16_t = vdupq_n_u8(BYTE_DQUOTE);
+        let vb: uint8x16_t = vdupq_n_u8(BYTE_BSLASH);
+        let vd: uint8x16_t = vdupq_n_u8(BYTE_DOLLAR);
+        while scan + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(scan));
+            let hit: uint8x16_t = vorrq_u8(
+                vorrq_u8(vceqq_u8(chunk, vq), vceqq_u8(chunk, vb)),
+                vceqq_u8(chunk, vd),
+            );
+            let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(hit),
+            )));
+            if mask != 0 {
+                return scan + ((mask.trailing_zeros() as usize) >> 2);
+            }
+            scan += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let vq: __m128i = _mm_set1_epi8(BYTE_DQUOTE as i8);
+        let vb: __m128i = _mm_set1_epi8(BYTE_BSLASH as i8);
+        let vd: __m128i = _mm_set1_epi8(BYTE_DOLLAR as i8);
+        while scan + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(scan).cast::<__m128i>());
+            let hit: __m128i = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, vq), _mm_cmpeq_epi8(chunk, vb)),
+                _mm_cmpeq_epi8(chunk, vd),
+            );
+            let mask: i32 = _mm_movemask_epi8(hit);
+            if mask != 0 {
+                return scan + (mask.trailing_zeros() as usize);
+            }
+            scan += 16;
+        }
+    }
+    #[cfg(target_endian = "little")]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    while scan + 8 <= len {
+        let word: u64 = unsafe { ptr.add(scan).cast::<u64>().read_unaligned() };
+        let xq: u64 = word ^ SWAR_DQUOTE;
+        let has_q: u64 = xq.wrapping_sub(SWAR_LO) & !xq & SWAR_HI;
+        let xb: u64 = word ^ SWAR_BSLASH;
+        let has_b: u64 = xb.wrapping_sub(SWAR_LO) & !xb & SWAR_HI;
+        let xd: u64 = word ^ SWAR_DOLLAR;
+        let has_d: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
+        let any: u64 = (has_q | has_b) | has_d;
+        if any != 0 {
+            return scan + ((any.trailing_zeros() as usize) >> 3);
+        }
+        scan += 8;
+    }
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if scan + 8 <= len {
+        let word: u64 = unsafe { ptr.add(scan).cast::<u64>().read_unaligned() };
+        let xq: u64 = word ^ SWAR_DQUOTE;
+        let has_q: u64 = xq.wrapping_sub(SWAR_LO) & !xq & SWAR_HI;
+        let xb: u64 = word ^ SWAR_BSLASH;
+        let has_b: u64 = xb.wrapping_sub(SWAR_LO) & !xb & SWAR_HI;
+        let xd: u64 = word ^ SWAR_DOLLAR;
+        let has_d: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
+        let any: u64 = (has_q | has_b) | has_d;
+        if any != 0 {
+            return scan + ((any.trailing_zeros() as usize) >> 3);
+        }
+        scan += 8;
+    }
+    scan
+}
+
+/// Advances `start` past runs of bytes containing neither `#` nor `$` using 16-byte SIMD and 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Unquoted value byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - Byte offset at or before the first `#` or `$` in `bytes[start..]`.
+#[inline(always)]
+fn skip_unquoted_plain_simd(bytes: &[u8], start: usize) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut i: usize = start;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let vh: uint8x16_t = vdupq_n_u8(BYTE_HASH);
+        let vd: uint8x16_t = vdupq_n_u8(BYTE_DOLLAR);
+        while i + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+            let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vh), vceqq_u8(chunk, vd));
+            let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(hit),
+            )));
+            if mask != 0 {
+                return i + ((mask.trailing_zeros() as usize) >> 2);
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let vh: __m128i = _mm_set1_epi8(BYTE_HASH as i8);
+        let vd: __m128i = _mm_set1_epi8(BYTE_DOLLAR as i8);
+        while i + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(chunk, vh),
+                _mm_cmpeq_epi8(chunk, vd),
+            ));
+            if mask != 0 {
+                return i + (mask.trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_endian = "little")]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    while i + 8 <= len {
+        let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+        let xh: u64 = word ^ SWAR_HASH;
+        let has_hash: u64 = xh.wrapping_sub(SWAR_LO) & !xh & SWAR_HI;
+        let xd: u64 = word ^ SWAR_DOLLAR;
+        let has_dollar: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
+        let any: u64 = has_hash | has_dollar;
+        if any != 0 {
+            return i + ((any.trailing_zeros() as usize) >> 3);
+        }
+        i += 8;
+    }
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if i + 8 <= len {
+        let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+        let xh: u64 = word ^ SWAR_HASH;
+        let has_hash: u64 = xh.wrapping_sub(SWAR_LO) & !xh & SWAR_HI;
+        let xd: u64 = word ^ SWAR_DOLLAR;
+        let has_dollar: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
+        let any: u64 = has_hash | has_dollar;
+        if any != 0 {
+            return i + ((any.trailing_zeros() as usize) >> 3);
+        }
+        i += 8;
+    }
+    i
+}
+
+/// Scans `bytes[start..]` for the next ASCII LF (`\n`) using 16-byte SIMD and 8-byte SWAR reads.
 ///
 /// # Arguments
 ///
@@ -132,26 +374,7 @@ pub(crate) fn hash_key_bytes(bytes: &[u8]) -> u64 {
 /// - `usize` - Index of the next `\n` byte, or `bytes.len()` if none remains.
 #[inline(always)]
 fn find_lf(bytes: &[u8], start: usize) -> usize {
-    let len: usize = bytes.len();
-    let ptr: *const u8 = bytes.as_ptr();
-    let mut p: usize = start;
-    #[cfg(target_endian = "little")]
-    while p + 8 <= len {
-        let word: u64 = unsafe { ptr.add(p).cast::<u64>().read_unaligned() };
-        let xor: u64 = word ^ SWAR_LF;
-        let has_zero: u64 = xor.wrapping_sub(SWAR_LO) & !xor & SWAR_HI;
-        if has_zero != 0 {
-            return p + ((has_zero.trailing_zeros() as usize) >> 3);
-        }
-        p += 8;
-    }
-    while p < len {
-        if unsafe { *ptr.add(p) } == BYTE_LF {
-            return p;
-        }
-        p += 1;
-    }
-    len
+    find_byte_simd(bytes, start, BYTE_LF, SWAR_LF)
 }
 
 /// Expands `$VAR` and `${VAR}` references directly into `cfg.arena` without intermediate allocations.
@@ -287,30 +510,12 @@ fn parse_double_quoted_into(
 ) -> Result<(usize, usize), EnvError> {
     let bytes: &[u8] = rest.as_bytes();
     let len: usize = bytes.len();
-    let ptr: *const u8 = bytes.as_ptr();
     let mut scan: usize = 0;
     let mut has_escape: bool = false;
     let mut first_dollar: usize = usize::MAX;
     let mut close_idx: Option<usize> = None;
     while scan < len {
-        #[cfg(target_endian = "little")]
-        while scan + 8 <= len {
-            let word: u64 = unsafe { ptr.add(scan).cast::<u64>().read_unaligned() };
-            let xq: u64 = word ^ SWAR_DQUOTE;
-            let has_q: u64 = xq.wrapping_sub(SWAR_LO) & !xq & SWAR_HI;
-            let xb: u64 = word ^ SWAR_BSLASH;
-            let has_b: u64 = xb.wrapping_sub(SWAR_LO) & !xb & SWAR_HI;
-            let xd: u64 = word ^ SWAR_DOLLAR;
-            let has_d: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
-            let has_qb: u64 = has_q | has_b;
-            let any: u64 = has_qb | has_d;
-            if any == 0 {
-                scan += 8;
-                continue;
-            }
-            scan += (any.trailing_zeros() as usize) >> 3;
-            break;
-        }
+        scan = find_dq_special_simd(bytes, scan);
         if scan >= len {
             break;
         }
@@ -426,20 +631,7 @@ fn scan_unquoted_value(val: &str) -> (usize, usize) {
     } else {
         usize::MAX
     };
-    let mut i: usize = 1;
-    #[cfg(target_endian = "little")]
-    while i + 8 <= len {
-        let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
-        let xh: u64 = word ^ SWAR_HASH;
-        let has_hash: u64 = xh.wrapping_sub(SWAR_LO) & !xh & SWAR_HI;
-        let xd: u64 = word ^ SWAR_DOLLAR;
-        let has_dollar: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
-        if (has_hash | has_dollar) == 0 {
-            i += 8;
-            continue;
-        }
-        break;
-    }
+    let mut i: usize = skip_unquoted_plain_simd(bytes, 1);
     while i < len {
         let b: u8 = unsafe { *ptr.add(i) };
         if b == BYTE_HASH && unsafe { *ptr.add(i - 1) } == BYTE_SPACE {
@@ -578,12 +770,8 @@ pub(crate) fn parse_dotenv_into(content: &str, cfg: &mut EnvConfig) -> Result<()
                 let after_dq: &str = unsafe { content.get_unchecked(val_pos + 1..line_end) };
                 parse_double_quoted_into(after_dq, base + val_pos + 1, line_no, cfg)?
             } else if lead == BYTE_SQUOTE {
-                let mut close_sq: usize = val_pos + 1;
-                while close_sq < line_end
-                    && unsafe { *bytes.get_unchecked(close_sq) } != BYTE_SQUOTE
-                {
-                    close_sq += 1;
-                }
+                let close_sq: usize =
+                    find_byte_simd(&bytes[..line_end], val_pos + 1, BYTE_SQUOTE, SWAR_SQUOTE);
                 if close_sq == line_end {
                     return Err(EnvError::InvalidSyntax {
                         line: line_no,

@@ -125,6 +125,105 @@ impl<'a> Version<'a> {
         s.parse::<u32>().map_err(|_: ParseIntError| err_tag)
     }
 
+    /// Attempts a single-pass branch-minimal parse of a numeric `major.minor.patch` string into `(major << 42) | (minor << 21) | patch`.
+    ///
+    /// Returns `None` for pre-release versions, non-3-part strings, components exceeding 6 digits, or invalid syntax,
+    /// delegating cleanly to `parse_fast` / `parse_slow`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate version string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Packed monotonic 64-bit semver key on fast-path hit, else `None`.
+    #[inline(always)]
+    pub(crate) fn try_parse_packed_u64(version: &str) -> Option<u64> {
+        let bytes: &[u8] = version.as_bytes();
+        let len: usize = bytes.len();
+        if !(5..=20).contains(&len) {
+            return None;
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        if len == 5 {
+            let b0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO);
+            let b1: u8 = unsafe { *ptr.add(1) };
+            let b2: u8 = unsafe { *ptr.add(2) }.wrapping_sub(ASCII_ZERO);
+            let b3: u8 = unsafe { *ptr.add(3) };
+            let b4: u8 = unsafe { *ptr.add(4) }.wrapping_sub(ASCII_ZERO);
+            if (b1 == DOT_SEP) & (b3 == DOT_SEP) & (b0 <= 9) & (b2 <= 9) & (b4 <= 9) {
+                return Some(
+                    (u64::from(b0) << PACKED_MAJOR_SHIFT)
+                        | (u64::from(b2) << PACKED_MINOR_SHIFT)
+                        | u64::from(b4),
+                );
+            }
+            return None;
+        }
+        let d0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO);
+        if d0 > 9 {
+            return None;
+        }
+        let mut major: u64 = u64::from(d0);
+        let mut i: usize = 1;
+        loop {
+            if i >= len {
+                return None;
+            }
+            let b: u8 = unsafe { *ptr.add(i) };
+            if b == DOT_SEP {
+                i += 1;
+                break;
+            }
+            let d: u8 = b.wrapping_sub(ASCII_ZERO);
+            if d > 9 || i >= PACKED_MAX_DIGITS {
+                return None;
+            }
+            major = major * 10 + u64::from(d);
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+        let m0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
+        if m0 > 9 {
+            return None;
+        }
+        let min_start: usize = i;
+        let mut minor: u64 = u64::from(m0);
+        i += 1;
+        loop {
+            if i >= len {
+                return None;
+            }
+            let b: u8 = unsafe { *ptr.add(i) };
+            if b == DOT_SEP {
+                i += 1;
+                break;
+            }
+            let d: u8 = b.wrapping_sub(ASCII_ZERO);
+            if d > 9 || (i - min_start) >= PACKED_MAX_DIGITS {
+                return None;
+            }
+            minor = minor * 10 + u64::from(d);
+            i += 1;
+        }
+        let patch_len: usize = len - i;
+        if patch_len == 0 || patch_len > PACKED_MAX_DIGITS {
+            return None;
+        }
+        let mut patch: u64 = 0;
+        while i < len {
+            let d: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
+            if d > 9 {
+                return None;
+            }
+            patch = patch * 10 + u64::from(d);
+            i += 1;
+        }
+        Some((major << PACKED_MAJOR_SHIFT) | (minor << PACKED_MINOR_SHIFT) | patch)
+    }
+
     /// Parses a standard `major.minor.patch[-pre]` version in a single forward pass with zero drop glue.
     ///
     /// Falls back to `parse_slow` for non-standard forms (`a.b`, `a`, `a.b.c.d`, leading `+`,
@@ -371,7 +470,7 @@ impl CompareVersion {
     /// - `bool` - `true` when `version` is syntactically valid.
     #[inline(always)]
     pub fn is_valid(version: &str) -> bool {
-        Version::parse_fast(version).is_ok()
+        Version::try_parse_packed_u64(version).is_some() || Version::parse_fast(version).is_ok()
     }
 
     /// Compares two version strings and returns a `VersionLevel` enum.
@@ -386,6 +485,16 @@ impl CompareVersion {
     /// - `Result<VersionLevel, VersionError>` - A `Result` indicating the comparison result on success, or a `VersionError` on failure.
     #[inline(always)]
     pub fn compare_version(version1: &str, version2: &str) -> Result<VersionLevel, VersionError> {
+        if let (Some(p1), Some(p2)) = (
+            Version::try_parse_packed_u64(version1),
+            Version::try_parse_packed_u64(version2),
+        ) {
+            return Ok(match p1.cmp(&p2) {
+                Ordering::Greater => VersionLevel::Greater,
+                Ordering::Less => VersionLevel::Less,
+                Ordering::Equal => VersionLevel::Equal,
+            });
+        }
         let v1: Version<'_> = match Version::parse_fast(version1) {
             Ok(v) => v,
             Err(tag) => return Err(Version::tag_to_error(tag)),
@@ -513,6 +622,15 @@ impl CompareVersion {
         let first_byte: u8 = unsafe { *range_bytes.get_unchecked(0) };
         if first_byte != CARET_BYTE && first_byte != TILDE_BYTE {
             return Err(VersionError::InvalidRangeFormat);
+        }
+        if let (Some(t), Some(b)) = (
+            Version::try_parse_packed_u64(version),
+            Version::try_parse_packed_u64(unsafe { range.get_unchecked(1..) }),
+        ) {
+            if first_byte == CARET_BYTE {
+                return Ok((t >> PACKED_MAJOR_SHIFT) == (b >> PACKED_MAJOR_SHIFT) && t >= b);
+            }
+            return Ok((t >> PACKED_MINOR_SHIFT) == (b >> PACKED_MINOR_SHIFT) && t >= b);
         }
         let target: Version<'_> = match Version::parse_fast(version) {
             Ok(v) => v,

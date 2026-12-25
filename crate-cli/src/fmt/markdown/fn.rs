@@ -78,21 +78,22 @@ pub(crate) fn parse_fast_md_table_row<'a>(
     let mut col: usize = 0;
     let mut start: usize = 1;
     let end_limit: usize = bytes.len() - 1;
-    let mut i: usize = 1;
-    while i <= end_limit {
-        if i == end_limit || bytes[i] == MD_BYTE_PIPE {
-            if col >= MD_FAST_TABLE_MAX_COLS {
-                return None;
-            }
-            let cell: &'a str = line[start..i].trim_matches(TEXT_SPACE);
-            if !cell.is_empty() && !is_fast_md_plain_text(cell) {
-                return None;
-            }
-            cells[col] = cell;
-            col += 1;
-            start = i + 1;
+    let inner: &[u8] = &bytes[..end_limit];
+    loop {
+        let next_pipe: usize = find_byte_simd(inner, start, MD_BYTE_PIPE);
+        if col >= MD_FAST_TABLE_MAX_COLS {
+            return None;
         }
-        i += 1;
+        let cell: &'a str = line[start..next_pipe].trim_matches(TEXT_SPACE);
+        if !cell.is_empty() && !is_fast_md_plain_text(cell) {
+            return None;
+        }
+        cells[col] = cell;
+        col += 1;
+        if next_pipe == end_limit {
+            break;
+        }
+        start = next_pipe + 1;
     }
     Some(col)
 }
@@ -121,38 +122,39 @@ pub(crate) fn parse_fast_md_table_delim(
     let mut col: usize = 0;
     let mut start: usize = 1;
     let end_limit: usize = bytes.len() - 1;
-    let mut i: usize = 1;
-    while i <= end_limit {
-        if i == end_limit || bytes[i] == MD_BYTE_PIPE {
-            if col >= expected_cols {
-                return false;
-            }
-            let cell: &[u8] = line[start..i].trim_matches(TEXT_SPACE).as_bytes();
-            if cell.is_empty() {
-                return false;
-            }
-            let left_colon: bool = cell[0] == MD_BYTE_COLON;
-            let right_colon: bool = cell[cell.len() - 1] == MD_BYTE_COLON;
-            let dash_start: usize = usize::from(left_colon);
-            let dash_end: usize = cell.len().saturating_sub(usize::from(right_colon));
-            if dash_end <= dash_start {
-                return false;
-            }
-            for &b in &cell[dash_start..dash_end] {
-                if b != MD_BYTE_DASH {
-                    return false;
-                }
-            }
-            aligns[col] = match (left_colon, right_colon) {
-                (true, true) => FastMdTableAlign::Center,
-                (true, false) => FastMdTableAlign::Left,
-                (false, true) => FastMdTableAlign::Right,
-                (false, false) => FastMdTableAlign::None,
-            };
-            col += 1;
-            start = i + 1;
+    let inner: &[u8] = &bytes[..end_limit];
+    loop {
+        let next_pipe: usize = find_byte_simd(inner, start, MD_BYTE_PIPE);
+        if col >= expected_cols {
+            return false;
         }
-        i += 1;
+        let cell: &[u8] = line[start..next_pipe].trim_matches(TEXT_SPACE).as_bytes();
+        if cell.is_empty() {
+            return false;
+        }
+        let left_colon: bool = cell[0] == MD_BYTE_COLON;
+        let right_colon: bool = cell[cell.len() - 1] == MD_BYTE_COLON;
+        let dash_start: usize = usize::from(left_colon);
+        let dash_end: usize = cell.len().saturating_sub(usize::from(right_colon));
+        if dash_end <= dash_start {
+            return false;
+        }
+        for &b in &cell[dash_start..dash_end] {
+            if b != MD_BYTE_DASH {
+                return false;
+            }
+        }
+        aligns[col] = match (left_colon, right_colon) {
+            (true, true) => FastMdTableAlign::Center,
+            (true, false) => FastMdTableAlign::Left,
+            (false, true) => FastMdTableAlign::Right,
+            (false, false) => FastMdTableAlign::None,
+        };
+        col += 1;
+        if next_pipe == end_limit {
+            break;
+        }
+        start = next_pipe + 1;
     }
     col == expected_cols
 }
@@ -223,9 +225,7 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
     let mut cursor: usize = 0;
     while cursor < total_len {
         let line_start: usize = cursor;
-        while cursor < total_len && bytes[cursor] != MD_BYTE_LF {
-            cursor += 1;
-        }
+        cursor = find_byte_simd(bytes, cursor, MD_BYTE_LF);
         let mut line_end: usize = cursor;
         if cursor < total_len {
             cursor += 1;
@@ -297,9 +297,7 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             let mut found_close: bool = false;
             while cursor < total_len {
                 let fl_start: usize = cursor;
-                while cursor < total_len && bytes[cursor] != MD_BYTE_LF {
-                    cursor += 1;
-                }
+                cursor = find_byte_simd(bytes, cursor, MD_BYTE_LF);
                 let mut fl_end: usize = cursor;
                 if cursor < total_len {
                     cursor += 1;
@@ -351,9 +349,7 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             if delim_start >= total_len {
                 return None;
             }
-            while cursor < total_len && bytes[cursor] != MD_BYTE_LF {
-                cursor += 1;
-            }
+            cursor = find_byte_simd(bytes, cursor, MD_BYTE_LF);
             let mut delim_end: usize = cursor;
             if cursor < total_len {
                 cursor += 1;
@@ -374,10 +370,7 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             let mut row_count: usize = 1;
             while cursor < total_len {
                 let row_start: usize = cursor;
-                let mut row_scan: usize = cursor;
-                while row_scan < total_len && bytes[row_scan] != MD_BYTE_LF {
-                    row_scan += 1;
-                }
+                let row_scan: usize = find_byte_simd(bytes, cursor, MD_BYTE_LF);
                 let mut row_end: usize = row_scan;
                 if row_end > row_start && bytes[row_end - 1] == MD_BYTE_CR {
                     row_end -= 1;

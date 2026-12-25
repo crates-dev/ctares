@@ -28,6 +28,8 @@ use std::arch::aarch64::{
     vreinterpretq_s32_u32, vshlq_n_u32, vshlq_u32, vshrq_n_u32, vst1q_u8, vst1q_u32, vst1q_u64,
     vsubq_u32, vtstq_u32,
 };
+#[cfg(target_arch = "aarch64")]
+use std::arch::asm;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_loadu_si128, _mm_max_epu8, _mm_storeu_si128, _mm256_add_epi32,
@@ -35,6 +37,8 @@ use std::arch::x86_64::{
     _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi32, _mm256_sllv_epi32, _mm256_srli_epi32,
     _mm256_storeu_si256, _mm256_sub_epi32, _mm256_testc_si256, _mm256_testz_si256,
 };
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::{
     collections::hash_map::DefaultHasher,
     f64::consts::LN_2,

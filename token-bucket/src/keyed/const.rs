@@ -11,7 +11,7 @@ pub(crate) const KEYED_SHARD_SHIFT: u32 = 50;
 pub(crate) const SEED_MIX_SALT: u64 = 0x517C_C1B7_2722_0A95;
 
 /// Number of cache-line-isolated per-thread reader slots eliminating cross-core lock bouncing.
-pub(crate) const READER_SLOT_COUNT: usize = 32;
+pub(crate) const READER_SLOT_COUNT: usize = 64;
 
 /// Bitmask mapping thread slot indices into `0..READER_SLOT_COUNT`.
 pub(crate) const READER_SLOT_MASK: usize = READER_SLOT_COUNT - 1;
@@ -19,6 +19,24 @@ pub(crate) const READER_SLOT_MASK: usize = READER_SLOT_COUNT - 1;
 /// Uninitialized sentinel for zero-overhead `const` thread-local reader slot storage.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 pub(crate) const READER_SLOT_UNINIT: usize = usize::MAX;
+
+/// Linux `SYS_membarrier` syscall number on x86_64.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) const SYS_MEMBARRIER: isize = 324;
+
+/// Linux `SYS_membarrier` syscall number on aarch64.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) const SYS_MEMBARRIER: isize = 283;
+
+/// Linux `membarrier` command issuing an expedited process-wide memory barrier.
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 8;
+
+/// Linux `membarrier` command registering the process for expedited private barriers.
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 16;
 
 /// Sentinel stored in `ShardReadGuard::owned_prev` indicating a shared `overflow_readers` release.
 pub(crate) const GUARD_SHARED_OVERFLOW: u32 = u32::MAX;

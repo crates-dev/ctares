@@ -86,6 +86,10 @@ fn test_guard_drop_cancel_and_call_helper() {
     cb.reset();
     assert_eq!(cb.state(), CircuitState::Closed);
     cb.force_open_at_ns(100);
+    assert!(!cb.allow_at_ns(500));
+    assert!(cb.allow_at_ns(1_000_000_100));
+    cb.reset();
+    cb.force_open_at_ns(100);
     assert_eq!(cb.state(), CircuitState::Open);
     let probe: CircuitDecision = cb.try_acquire_at_ns(1_000_000_100);
     assert!(probe.is_allowed());

@@ -325,6 +325,33 @@ fn test_consistent_hash_ring_eytzinger_oracle_and_benchmark() {
         .map(|i: usize| (format!("sm-{i:02}"), i, 1))
         .collect();
     let small_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(128, small_nodes);
+    let many_phys_nodes: Vec<(String, usize, usize)> = (0..4_100usize)
+        .map(|i: usize| (format!("np-{i:04}"), i, 1))
+        .collect();
+    let many_phys_ring: ConsistentHashRing<usize> =
+        ConsistentHashRing::from_nodes(40, many_phys_nodes);
+    assert!(many_phys_ring.get_by_hash(0).is_some());
+    assert!(many_phys_ring.get_by_hash(u64::MAX).is_some());
+    let mut mp_bucket: u64 = 0;
+    while mp_bucket < 64 {
+        let h: u64 = (mp_bucket << 52) | ((1u64 << 52) - 1);
+        assert!(many_phys_ring.get_by_hash(h).is_some());
+        mp_bucket += 1;
+    }
+    assert_eq!(many_phys_ring.get_replicas(b"unpacked-key", 3).len(), 3);
+    assert_eq!(
+        many_phys_ring.get_replicas(&best_k.to_le_bytes(), 2).len(),
+        2
+    );
+    let mut med_ring: ConsistentHashRing<usize> = ConsistentHashRing::new(1000);
+    for i in 0..20usize {
+        med_ring.add_node(format!("m-{i}"), i);
+    }
+    for probe in 0..256u64 {
+        let h: u64 = probe.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        assert!(med_ring.get_by_hash(h).is_some());
+        assert_eq!(med_ring.get_replicas(&h.to_le_bytes(), 2).len(), 2);
+    }
     let iterations: usize = 500_000;
     let start_small: Instant = Instant::now();
     let mut acc_small: usize = 0;

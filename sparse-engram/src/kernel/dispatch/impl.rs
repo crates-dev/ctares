@@ -511,7 +511,7 @@ impl DispatchPolicy {
         out
     }
 
-    /// Executes `queries` across scoped CPU worker threads, falling back to single-threaded execution when `workers <= 1`.
+    /// Executes `queries` across persistent CPU worker threads, falling back to single-threaded execution when `workers <= 1`.
     ///
     /// # Arguments
     ///
@@ -541,34 +541,24 @@ impl DispatchPolicy {
         }
         let swar_matrix: Option<Arc<BitPlaneMatrix>> =
             Self::try_swar_matrix(index, queries.len(), min_overlap);
-        let chunk_len: usize = queries.len().div_ceil(workers);
         let mut out: Vec<Vec<BitOverlap>> = vec![Vec::new(); queries.len()];
         let clamped_min: u32 = min_overlap.clamp(1, MAX_QUERY_THRESHOLD) as u32;
-        thread::scope(|scope: &Scope<'_, '_>| {
-            for (out_chunk, q_chunk) in out.chunks_mut(chunk_len).zip(queries.chunks(chunk_len)) {
-                let matrix_ref: Option<&BitPlaneMatrix> = swar_matrix.as_deref();
-                let _: ScopedJoinHandle<'_, ()> = scope.spawn(move || {
-                    if let Some(matrix) = matrix_ref {
-                        matrix.query_overlaps_batch_swar_into(
-                            q_chunk,
-                            clamped_min,
-                            top_k,
-                            out_chunk,
-                        );
-                    } else {
-                        let mut scratch: DenseScratch = DenseScratch::default();
-                        for (slot, query) in out_chunk.iter_mut().zip(q_chunk.iter()) {
-                            *slot = index.query_top_k_min_with_scratch(
-                                query,
-                                min_overlap,
-                                top_k,
-                                &mut scratch,
-                            );
-                        }
-                    }
-                });
-            }
+        let matrix_ptr: usize = swar_matrix.as_deref().map_or(0, |m: &BitPlaneMatrix| {
+            (m as *const BitPlaneMatrix) as usize
         });
+        let job: BatchDispatchJob = BatchDispatchJob {
+            index_ptr: (index as *const InvertedBitIndex) as usize,
+            matrix_ptr,
+            queries_ptr: queries.as_ptr() as usize,
+            queries_len: queries.len(),
+            out_ptr: out.as_mut_ptr() as usize,
+            min_overlap,
+            clamped_min,
+            top_k,
+            active_workers: workers,
+            chunk_len: queries.len().div_ceil(workers),
+        };
+        CpuBatchWorkerPool::global().execute(job);
         (out, ComputeBackend::CpuMulti)
     }
 
@@ -597,6 +587,215 @@ impl DispatchPolicy {
             Self::run_cpu_single(index, queries, min_overlap, top_k),
             ComputeBackend::CpuSingle,
         )
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl Send for WorkerPoolShared {}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl Sync for WorkerPoolShared {}
+
+/// Release guard for `PoolDispatchGuard`.
+#[cfg(not(target_arch = "wasm32"))]
+/// Implements [`Drop`] for [`PoolDispatchGuard`].
+impl Drop for PoolDispatchGuard<'_> {
+    /// Releases the exclusive pool dispatch flag with `Release` ordering.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { busy }: &mut Self = self;
+        busy.store(false, Ordering::Release);
+    }
+}
+
+/// Persistent spin-then-park batch execution helpers for [`WorkerPoolShared`].
+#[cfg(not(target_arch = "wasm32"))]
+/// Inherent implementation of [`WorkerPoolShared`].
+impl WorkerPoolShared {
+    /// Executes chunk `chunk_idx` of `job` directly into its disjoint output slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BatchDispatchJob` - Active borrowed job descriptor.
+    /// - `usize` - Zero-based chunk index (`0` = caller thread, `1..active_workers` = pool workers).
+    #[inline]
+    unsafe fn run_chunk(job: &BatchDispatchJob, chunk_idx: usize) {
+        let start: usize = chunk_idx * job.chunk_len;
+        let end: usize = (start + job.chunk_len).min(job.queries_len);
+        let slice_len: usize = end - start;
+        // SAFETY: Caller keeps `index`, `matrix`, `queries`, and `out` alive until `remaining == 0`, and each `chunk_idx` owns a disjoint `[start..end)` subslice.
+        let q_chunk: &[&Sdr] =
+            unsafe { from_raw_parts((job.queries_ptr as *const &Sdr).add(start), slice_len) };
+        let out_chunk: &mut [Vec<BitOverlap>] = unsafe {
+            from_raw_parts_mut((job.out_ptr as *mut Vec<BitOverlap>).add(start), slice_len)
+        };
+        if job.matrix_ptr != 0 {
+            let matrix: &BitPlaneMatrix = unsafe { &*(job.matrix_ptr as *const BitPlaneMatrix) };
+            matrix.query_overlaps_batch_swar_into(q_chunk, job.clamped_min, job.top_k, out_chunk);
+        } else {
+            let index: &InvertedBitIndex = unsafe { &*(job.index_ptr as *const InvertedBitIndex) };
+            let mut scratch: DenseScratch = DenseScratch::default();
+            for (slot, query) in out_chunk.iter_mut().zip(q_chunk.iter()) {
+                *slot = index.query_top_k_min_with_scratch(
+                    query,
+                    job.min_overlap,
+                    job.top_k,
+                    &mut scratch,
+                );
+            }
+        }
+    }
+
+    /// Runs the persistent spin-then-park event loop for background worker `slot_idx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Zero-based background worker slot index (executes chunk `slot_idx + 1`).
+    fn worker_loop(&self, slot_idx: usize) {
+        let Self {
+            epoch,
+            remaining,
+            park_slots,
+            job,
+            ..
+        }: &Self = self;
+        let chunk_idx: usize = slot_idx + 1;
+        let park_flag: &AtomicBool = &park_slots[slot_idx].parked;
+        let mut seen_epoch: u64 = 0;
+        loop {
+            let mut spins: u32 = 0;
+            let mut parked_armed: bool = false;
+            let mut next_epoch: u64 = epoch.load(Ordering::Acquire);
+            while next_epoch == seen_epoch {
+                if spins < WORKER_SPIN_LIMIT {
+                    spin_loop();
+                    spins += 1;
+                    next_epoch = epoch.load(Ordering::Acquire);
+                } else if !parked_armed {
+                    park_flag.store(true, Ordering::SeqCst);
+                    parked_armed = true;
+                    next_epoch = epoch.load(Ordering::SeqCst);
+                } else {
+                    park();
+                    park_flag.store(false, Ordering::Relaxed);
+                    parked_armed = false;
+                    spins = 0;
+                    next_epoch = epoch.load(Ordering::Acquire);
+                }
+            }
+            park_flag.store(false, Ordering::Relaxed);
+            seen_epoch = next_epoch;
+            // SAFETY: Observing `epoch` with `Acquire` establishes happens-before with the caller's write to `job`.
+            let current_job: BatchDispatchJob = unsafe { *job.get() };
+            if chunk_idx < current_job.active_workers {
+                unsafe {
+                    Self::run_chunk(&current_job, chunk_idx);
+                }
+                let _: usize = remaining.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Lazily initialized persistent CPU worker pool implementation for [`CpuBatchWorkerPool`].
+#[cfg(not(target_arch = "wasm32"))]
+/// Inherent implementation of [`CpuBatchWorkerPool`].
+impl CpuBatchWorkerPool {
+    /// Returns the process-wide persistent CPU worker pool, spawning background workers once.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Shared persistent worker pool instance.
+    #[inline]
+    pub(crate) fn global() -> &'static Self {
+        CPU_BATCH_POOL.get_or_init(Self::spawn_default)
+    }
+
+    /// Spawns `available_parallelism().saturating_sub(1).max(1)` persistent background workers.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized worker pool.
+    fn spawn_default() -> Self {
+        let bg_count: usize = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .saturating_sub(1)
+            .max(1);
+        let mut slots_vec: Vec<WorkerParkSlot> = Vec::with_capacity(bg_count);
+        for _ in 0..bg_count {
+            slots_vec.push(WorkerParkSlot {
+                parked: AtomicBool::new(false),
+            });
+        }
+        let shared: Arc<WorkerPoolShared> = Arc::new(WorkerPoolShared {
+            epoch: AtomicU64::new(0),
+            remaining: AtomicUsize::new(0),
+            dispatch_busy: AtomicBool::new(false),
+            park_slots: slots_vec.into_boxed_slice(),
+            job: UnsafeCell::new(BatchDispatchJob {
+                index_ptr: 0,
+                matrix_ptr: 0,
+                queries_ptr: 0,
+                queries_len: 0,
+                out_ptr: 0,
+                min_overlap: 1,
+                clamped_min: 1,
+                top_k: None,
+                active_workers: 0,
+                chunk_len: 1,
+            }),
+        });
+        let mut threads_vec: Vec<Thread> = Vec::with_capacity(bg_count);
+        for slot_idx in 0..bg_count {
+            let shared_clone: Arc<WorkerPoolShared> = Arc::clone(&shared);
+            let handle: JoinHandle<()> = thread::spawn(move || {
+                shared_clone.worker_loop(slot_idx);
+            });
+            threads_vec.push(handle.thread().clone());
+        }
+        Self {
+            shared,
+            threads: threads_vec.into_boxed_slice(),
+        }
+    }
+
+    /// Dispatches `job` across the caller thread (`chunk 0`) and `active_workers - 1` persistent workers.
+    ///
+    /// # Arguments
+    ///
+    /// - `BatchDispatchJob` - Borrowed batch job whose pointers remain valid for the duration of this call.
+    pub(crate) fn execute(&self, mut job: BatchDispatchJob) {
+        let Self { shared, threads }: &Self = self;
+        let max_chunks: usize = threads.len() + 1;
+        let total_chunks: usize = job.active_workers.min(max_chunks);
+        job.active_workers = total_chunks;
+        job.chunk_len = job.queries_len.div_ceil(total_chunks);
+        let actual_chunks: usize = job.queries_len.div_ceil(job.chunk_len);
+        job.active_workers = actual_chunks;
+        let bg_needed: usize = actual_chunks - 1;
+        while shared.dispatch_busy.swap(true, Ordering::Acquire) {
+            yield_now();
+        }
+        let _guard: PoolDispatchGuard<'_> = PoolDispatchGuard {
+            busy: &shared.dispatch_busy,
+        };
+        // SAFETY: Exclusive `dispatch_busy` guard ensures no prior job is running (`remaining == 0`).
+        unsafe {
+            *shared.job.get() = job;
+        }
+        shared.remaining.store(bg_needed, Ordering::Release);
+        let _: u64 = shared.epoch.fetch_add(1, Ordering::SeqCst);
+        for idx in 0..bg_needed {
+            if shared.park_slots[idx].parked.load(Ordering::SeqCst) {
+                threads[idx].unpark();
+            }
+        }
+        unsafe {
+            WorkerPoolShared::run_chunk(&job, 0);
+        }
+        while shared.remaining.load(Ordering::Acquire) != 0 {
+            spin_loop();
+        }
     }
 }
 
@@ -761,6 +960,7 @@ impl BitPlaneMatrix {
                         unsafe {
                             Self::eval_swar_fast_avx2(
                                 self,
+                                0,
                                 avx2_chunks,
                                 q_bits,
                                 &masks,
@@ -965,11 +1165,191 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Evaluates `avx2_chunks` 256-doc blocks on x86_64 using an AVX2 Harley-Seal 3:2 CSA vertical adder.
+    /// Advances a 6-plane AVX2 vertical accumulator by four 256-lane vectors using a Harley-Seal 3:2 CSA.
     ///
     /// # Arguments
     ///
-    /// - `usize` - Number of full 256-doc blocks (`8` `u32` words each) to evaluate.
+    /// - `&mut [__m256i; 6]` - 6-plane AVX2 vertical accumulator.
+    /// - `__m256i` - First 256-lane bit-plane vector.
+    /// - `__m256i` - Second 256-lane bit-plane vector.
+    /// - `__m256i` - Third 256-lane bit-plane vector.
+    /// - `__m256i` - Fourth 256-lane bit-plane vector.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_csa_add_4(
+        acc: &mut [__m256i; 6],
+        w0: __m256i,
+        w1: __m256i,
+        w2: __m256i,
+        w3: __m256i,
+    ) {
+        unsafe {
+            let ab0: __m256i = _mm256_xor_si256(acc[0], w0);
+            let s0: __m256i = _mm256_xor_si256(ab0, w1);
+            let k1_a: __m256i =
+                _mm256_or_si256(_mm256_and_si256(acc[0], w0), _mm256_and_si256(ab0, w1));
+            let ab1: __m256i = _mm256_xor_si256(s0, w2);
+            acc[0] = _mm256_xor_si256(ab1, w3);
+            let k1_b: __m256i =
+                _mm256_or_si256(_mm256_and_si256(s0, w2), _mm256_and_si256(ab1, w3));
+            let ab2: __m256i = _mm256_xor_si256(acc[1], k1_a);
+            let k2: __m256i =
+                _mm256_or_si256(_mm256_and_si256(acc[1], k1_a), _mm256_and_si256(ab2, k1_b));
+            acc[1] = _mm256_xor_si256(ab2, k1_b);
+            let k3: __m256i = _mm256_and_si256(acc[2], k2);
+            acc[2] = _mm256_xor_si256(acc[2], k2);
+            let k4: __m256i = _mm256_and_si256(acc[3], k3);
+            acc[3] = _mm256_xor_si256(acc[3], k3);
+            let k5: __m256i = _mm256_and_si256(acc[4], k4);
+            acc[4] = _mm256_xor_si256(acc[4], k4);
+            acc[5] = _mm256_xor_si256(acc[5], k5);
+        }
+    }
+
+    /// Advances a 6-plane AVX2 vertical accumulator by one 256-lane vector.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [__m256i; 6]` - 6-plane AVX2 vertical accumulator.
+    /// - `__m256i` - Loaded 256-lane bit-plane vector.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_csa_add_1(acc: &mut [__m256i; 6], w: __m256i) {
+        unsafe {
+            let k0: __m256i = _mm256_and_si256(acc[0], w);
+            acc[0] = _mm256_xor_si256(acc[0], w);
+            let k1: __m256i = _mm256_and_si256(acc[1], k0);
+            acc[1] = _mm256_xor_si256(acc[1], k0);
+            let k2: __m256i = _mm256_and_si256(acc[2], k1);
+            acc[2] = _mm256_xor_si256(acc[2], k1);
+            let k3: __m256i = _mm256_and_si256(acc[3], k2);
+            acc[3] = _mm256_xor_si256(acc[3], k2);
+            let k4: __m256i = _mm256_and_si256(acc[4], k3);
+            acc[4] = _mm256_xor_si256(acc[4], k3);
+            acc[5] = _mm256_xor_si256(acc[5], k4);
+        }
+    }
+
+    /// Computes the 256-lane `>= threshold` bitmask for a 6-plane AVX2 vertical accumulator.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[__m256i; 6]` - 6-plane AVX2 vertical accumulator.
+    /// - `&[__m256i; 6]` - Broadcast threshold masks.
+    /// - `__m256i` - All-ones vector.
+    ///
+    /// # Returns
+    ///
+    /// - `__m256i` - Bitmask of lanes meeting or exceeding the overlap threshold.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_threshold_ge(
+        acc: &[__m256i; 6],
+        vmasks: &[__m256i; 6],
+        ones: __m256i,
+    ) -> __m256i {
+        unsafe {
+            let mut ge: __m256i = ones;
+            ge = _mm256_or_si256(
+                _mm256_and_si256(acc[0], ge),
+                _mm256_andnot_si256(vmasks[0], _mm256_or_si256(acc[0], ge)),
+            );
+            ge = _mm256_or_si256(
+                _mm256_and_si256(acc[1], ge),
+                _mm256_andnot_si256(vmasks[1], _mm256_or_si256(acc[1], ge)),
+            );
+            ge = _mm256_or_si256(
+                _mm256_and_si256(acc[2], ge),
+                _mm256_andnot_si256(vmasks[2], _mm256_or_si256(acc[2], ge)),
+            );
+            ge = _mm256_or_si256(
+                _mm256_and_si256(acc[3], ge),
+                _mm256_andnot_si256(vmasks[3], _mm256_or_si256(acc[3], ge)),
+            );
+            ge = _mm256_or_si256(
+                _mm256_and_si256(acc[4], ge),
+                _mm256_andnot_si256(vmasks[4], _mm256_or_si256(acc[4], ge)),
+            );
+            _mm256_or_si256(
+                _mm256_and_si256(acc[5], ge),
+                _mm256_andnot_si256(vmasks[5], _mm256_or_si256(acc[5], ge)),
+            )
+        }
+    }
+
+    /// Emits matching document hits from a 256-lane AVX2 vertical accumulator block.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Base document identifier for lane 0.
+    /// - `usize` - Matrix item capacity for masking trailing lanes.
+    /// - `__m256i` - 256-lane threshold match bitmask.
+    /// - `&[__m256i; 6]` - 6-plane AVX2 vertical accumulator.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_emit_block_hits(
+        base_doc: usize,
+        cap: usize,
+        ge: __m256i,
+        acc: &[__m256i; 6],
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        unsafe {
+            if _mm256_testz_si256(ge, ge) != 0 {
+                return;
+            }
+            let mut ge_arr: [u64; 4] = [0; 4];
+            let mut p0: [u64; 4] = [0; 4];
+            let mut p1: [u64; 4] = [0; 4];
+            let mut p2: [u64; 4] = [0; 4];
+            let mut p3: [u64; 4] = [0; 4];
+            let mut p4: [u64; 4] = [0; 4];
+            let mut p5: [u64; 4] = [0; 4];
+            _mm256_storeu_si256(ge_arr.as_mut_ptr().cast::<__m256i>(), ge);
+            _mm256_storeu_si256(p0.as_mut_ptr().cast::<__m256i>(), acc[0]);
+            _mm256_storeu_si256(p1.as_mut_ptr().cast::<__m256i>(), acc[1]);
+            _mm256_storeu_si256(p2.as_mut_ptr().cast::<__m256i>(), acc[2]);
+            _mm256_storeu_si256(p3.as_mut_ptr().cast::<__m256i>(), acc[3]);
+            _mm256_storeu_si256(p4.as_mut_ptr().cast::<__m256i>(), acc[4]);
+            _mm256_storeu_si256(p5.as_mut_ptr().cast::<__m256i>(), acc[5]);
+            for lane_group in 0..4usize {
+                let lane_base: usize = base_doc + lane_group * SWAR_CHUNK_BITS;
+                let rem: usize = cap.saturating_sub(lane_base);
+                let valid_mask: u64 = if rem >= SWAR_CHUNK_BITS {
+                    u64::MAX
+                } else {
+                    (1_u64 << rem) - 1
+                };
+                let hit_mask: u64 = ge_arr[lane_group] & valid_mask;
+                if hit_mask != 0 {
+                    Self::emit_fast_lane_hits(
+                        lane_base,
+                        hit_mask,
+                        [
+                            p0[lane_group],
+                            p1[lane_group],
+                            p2[lane_group],
+                            p3[lane_group],
+                            p4[lane_group],
+                            p5[lane_group],
+                        ],
+                        hits,
+                        max_ov,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Evaluates `[block_start..block_end)` 256-doc blocks on x86_64 using a 2x-unrolled 512-doc AVX2 Harley-Seal 3:2 CSA vertical adder.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Inclusive starting 256-doc block index.
+    /// - `usize` - Exclusive ending 256-doc block index (`block_end * 8 <= wpp`).
     /// - `&[u16]` - Active query bit indices (`<= 63`).
     /// - `&[u64; 6]` - Bit-replicated threshold masks for the 6-bit vertical adder.
     /// - `&mut Vec<BitOverlap>` - Output hit collector.
@@ -978,7 +1358,8 @@ impl BitPlaneMatrix {
     #[target_feature(enable = "avx2")]
     unsafe fn eval_swar_fast_avx2(
         &self,
-        avx2_chunks: usize,
+        block_start: usize,
+        block_end: usize,
         q_bits: &[u16],
         masks: &[u64; 6],
         hits: &mut Vec<BitOverlap>,
@@ -988,25 +1369,60 @@ impl BitPlaneMatrix {
         let cap: usize = self.get_item_capacity();
         let words_ptr: *const u32 = self.get_words().as_ptr();
         let (q_quads, q_rem): (&[[u16; 4]], &[u16]) = q_bits.as_chunks::<4>();
-        // SAFETY: Caller verified AVX2 support and `avx2_chunks * 8 <= wpp`.
+        // SAFETY: Caller verified AVX2 support and `block_end * 8 <= wpp`.
         unsafe {
-            let m0: __m256i = _mm256_set1_epi64x(masks[0] as i64);
-            let m1: __m256i = _mm256_set1_epi64x(masks[1] as i64);
-            let m2: __m256i = _mm256_set1_epi64x(masks[2] as i64);
-            let m3: __m256i = _mm256_set1_epi64x(masks[3] as i64);
-            let m4: __m256i = _mm256_set1_epi64x(masks[4] as i64);
-            let m5: __m256i = _mm256_set1_epi64x(masks[5] as i64);
+            let vmasks: [__m256i; 6] = [
+                _mm256_set1_epi64x(masks[0] as i64),
+                _mm256_set1_epi64x(masks[1] as i64),
+                _mm256_set1_epi64x(masks[2] as i64),
+                _mm256_set1_epi64x(masks[3] as i64),
+                _mm256_set1_epi64x(masks[4] as i64),
+                _mm256_set1_epi64x(masks[5] as i64),
+            ];
             let zero: __m256i = _mm256_set1_epi64x(0);
             let ones: __m256i = _mm256_set1_epi64x(-1);
-            for block_idx in 0..avx2_chunks {
+            let mut block_idx: usize = block_start;
+            while block_idx + 2 <= block_end {
                 let word_off: usize = block_idx * 8;
                 let base_doc: usize = block_idx * 256;
-                let mut c0: __m256i = zero;
-                let mut c1: __m256i = zero;
-                let mut c2: __m256i = zero;
-                let mut c3: __m256i = zero;
-                let mut c4: __m256i = zero;
-                let mut c5: __m256i = zero;
+                let mut acc0: [__m256i; 6] = [zero; 6];
+                let mut acc1: [__m256i; 6] = [zero; 6];
+                for quad in q_quads {
+                    let p0: *const u32 = words_ptr.add(usize::from(quad[0]) * wpp + word_off);
+                    let p1: *const u32 = words_ptr.add(usize::from(quad[1]) * wpp + word_off);
+                    let p2: *const u32 = words_ptr.add(usize::from(quad[2]) * wpp + word_off);
+                    let p3: *const u32 = words_ptr.add(usize::from(quad[3]) * wpp + word_off);
+                    let a0: __m256i = _mm256_loadu_si256(p0.cast::<__m256i>());
+                    let a1: __m256i = _mm256_loadu_si256(p1.cast::<__m256i>());
+                    let a2: __m256i = _mm256_loadu_si256(p2.cast::<__m256i>());
+                    let a3: __m256i = _mm256_loadu_si256(p3.cast::<__m256i>());
+                    let b0: __m256i = _mm256_loadu_si256(p0.add(8).cast::<__m256i>());
+                    let b1: __m256i = _mm256_loadu_si256(p1.add(8).cast::<__m256i>());
+                    let b2: __m256i = _mm256_loadu_si256(p2.add(8).cast::<__m256i>());
+                    let b3: __m256i = _mm256_loadu_si256(p3.add(8).cast::<__m256i>());
+                    Self::avx2_csa_add_4(&mut acc0, a0, a1, a2, a3);
+                    Self::avx2_csa_add_4(&mut acc1, b0, b1, b2, b3);
+                }
+                for &bit in q_rem {
+                    let p: *const u32 = words_ptr.add(usize::from(bit) * wpp + word_off);
+                    let wa: __m256i = _mm256_loadu_si256(p.cast::<__m256i>());
+                    let wb: __m256i = _mm256_loadu_si256(p.add(8).cast::<__m256i>());
+                    Self::avx2_csa_add_1(&mut acc0, wa);
+                    Self::avx2_csa_add_1(&mut acc1, wb);
+                }
+                let ge0: __m256i = Self::avx2_threshold_ge(&acc0, &vmasks, ones);
+                let ge1: __m256i = Self::avx2_threshold_ge(&acc1, &vmasks, ones);
+                let any_hit: __m256i = _mm256_or_si256(ge0, ge1);
+                if _mm256_testz_si256(any_hit, any_hit) == 0 {
+                    Self::avx2_emit_block_hits(base_doc, cap, ge0, &acc0, hits, max_ov);
+                    Self::avx2_emit_block_hits(base_doc + 256, cap, ge1, &acc1, hits, max_ov);
+                }
+                block_idx += 2;
+            }
+            if block_idx < block_end {
+                let word_off: usize = block_idx * 8;
+                let base_doc: usize = block_idx * 256;
+                let mut acc: [__m256i; 6] = [zero; 6];
                 for quad in q_quads {
                     let w0: __m256i = _mm256_loadu_si256(
                         words_ptr
@@ -1028,25 +1444,7 @@ impl BitPlaneMatrix {
                             .add(usize::from(quad[3]) * wpp + word_off)
                             .cast::<__m256i>(),
                     );
-                    let ab0: __m256i = _mm256_xor_si256(c0, w0);
-                    let s0: __m256i = _mm256_xor_si256(ab0, w1);
-                    let k1_a: __m256i =
-                        _mm256_or_si256(_mm256_and_si256(c0, w0), _mm256_and_si256(ab0, w1));
-                    let ab1: __m256i = _mm256_xor_si256(s0, w2);
-                    c0 = _mm256_xor_si256(ab1, w3);
-                    let k1_b: __m256i =
-                        _mm256_or_si256(_mm256_and_si256(s0, w2), _mm256_and_si256(ab1, w3));
-                    let ab2: __m256i = _mm256_xor_si256(c1, k1_a);
-                    let k2: __m256i =
-                        _mm256_or_si256(_mm256_and_si256(c1, k1_a), _mm256_and_si256(ab2, k1_b));
-                    c1 = _mm256_xor_si256(ab2, k1_b);
-                    let k3: __m256i = _mm256_and_si256(c2, k2);
-                    c2 = _mm256_xor_si256(c2, k2);
-                    let k4: __m256i = _mm256_and_si256(c3, k3);
-                    c3 = _mm256_xor_si256(c3, k3);
-                    let k5: __m256i = _mm256_and_si256(c4, k4);
-                    c4 = _mm256_xor_si256(c4, k4);
-                    c5 = _mm256_xor_si256(c5, k5);
+                    Self::avx2_csa_add_4(&mut acc, w0, w1, w2, w3);
                 }
                 for &bit in q_rem {
                     let w: __m256i = _mm256_loadu_si256(
@@ -1054,86 +1452,10 @@ impl BitPlaneMatrix {
                             .add(usize::from(bit) * wpp + word_off)
                             .cast::<__m256i>(),
                     );
-                    let k0: __m256i = _mm256_and_si256(c0, w);
-                    c0 = _mm256_xor_si256(c0, w);
-                    let k1: __m256i = _mm256_and_si256(c1, k0);
-                    c1 = _mm256_xor_si256(c1, k0);
-                    let k2: __m256i = _mm256_and_si256(c2, k1);
-                    c2 = _mm256_xor_si256(c2, k1);
-                    let k3: __m256i = _mm256_and_si256(c3, k2);
-                    c3 = _mm256_xor_si256(c3, k2);
-                    let k4: __m256i = _mm256_and_si256(c4, k3);
-                    c4 = _mm256_xor_si256(c4, k3);
-                    c5 = _mm256_xor_si256(c5, k4);
+                    Self::avx2_csa_add_1(&mut acc, w);
                 }
-                let mut ge: __m256i = ones;
-                ge = _mm256_or_si256(
-                    _mm256_and_si256(c0, ge),
-                    _mm256_andnot_si256(m0, _mm256_or_si256(c0, ge)),
-                );
-                ge = _mm256_or_si256(
-                    _mm256_and_si256(c1, ge),
-                    _mm256_andnot_si256(m1, _mm256_or_si256(c1, ge)),
-                );
-                ge = _mm256_or_si256(
-                    _mm256_and_si256(c2, ge),
-                    _mm256_andnot_si256(m2, _mm256_or_si256(c2, ge)),
-                );
-                ge = _mm256_or_si256(
-                    _mm256_and_si256(c3, ge),
-                    _mm256_andnot_si256(m3, _mm256_or_si256(c3, ge)),
-                );
-                ge = _mm256_or_si256(
-                    _mm256_and_si256(c4, ge),
-                    _mm256_andnot_si256(m4, _mm256_or_si256(c4, ge)),
-                );
-                ge = _mm256_or_si256(
-                    _mm256_and_si256(c5, ge),
-                    _mm256_andnot_si256(m5, _mm256_or_si256(c5, ge)),
-                );
-                if _mm256_testz_si256(ge, ge) != 0 {
-                    continue;
-                }
-                let mut ge_arr: [u64; 4] = [0; 4];
-                let mut p0: [u64; 4] = [0; 4];
-                let mut p1: [u64; 4] = [0; 4];
-                let mut p2: [u64; 4] = [0; 4];
-                let mut p3: [u64; 4] = [0; 4];
-                let mut p4: [u64; 4] = [0; 4];
-                let mut p5: [u64; 4] = [0; 4];
-                _mm256_storeu_si256(ge_arr.as_mut_ptr().cast::<__m256i>(), ge);
-                _mm256_storeu_si256(p0.as_mut_ptr().cast::<__m256i>(), c0);
-                _mm256_storeu_si256(p1.as_mut_ptr().cast::<__m256i>(), c1);
-                _mm256_storeu_si256(p2.as_mut_ptr().cast::<__m256i>(), c2);
-                _mm256_storeu_si256(p3.as_mut_ptr().cast::<__m256i>(), c3);
-                _mm256_storeu_si256(p4.as_mut_ptr().cast::<__m256i>(), c4);
-                _mm256_storeu_si256(p5.as_mut_ptr().cast::<__m256i>(), c5);
-                for lane_group in 0..4usize {
-                    let lane_base: usize = base_doc + lane_group * SWAR_CHUNK_BITS;
-                    let rem: usize = cap.saturating_sub(lane_base);
-                    let valid_mask: u64 = if rem >= SWAR_CHUNK_BITS {
-                        u64::MAX
-                    } else {
-                        (1_u64 << rem) - 1
-                    };
-                    let hit_mask: u64 = ge_arr[lane_group] & valid_mask;
-                    if hit_mask != 0 {
-                        Self::emit_fast_lane_hits(
-                            lane_base,
-                            hit_mask,
-                            [
-                                p0[lane_group],
-                                p1[lane_group],
-                                p2[lane_group],
-                                p3[lane_group],
-                                p4[lane_group],
-                                p5[lane_group],
-                            ],
-                            hits,
-                            max_ov,
-                        );
-                    }
-                }
+                let ge: __m256i = Self::avx2_threshold_ge(&acc, &vmasks, ones);
+                Self::avx2_emit_block_hits(base_doc, cap, ge, &acc, hits, max_ov);
             }
         }
     }
@@ -1532,14 +1854,17 @@ impl BitPlaneMatrix {
             #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
             {
                 let avx2_chunks: usize = wpp / 8;
-                if avx2_chunks > 0 {
+                let mut tile_start: usize = 0;
+                while tile_start < avx2_chunks {
+                    let tile_end: usize = (tile_start + 4).min(avx2_chunks);
                     for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
                         let q_bits: &[u16] = queries[q_idx].get_bits().as_slice();
-                        // SAFETY: Compile-time `avx2` feature verified and `avx2_chunks * 8 <= wpp`.
+                        // SAFETY: Compile-time `avx2` feature verified and `tile_end * 8 <= wpp`.
                         unsafe {
                             Self::eval_swar_fast_avx2(
                                 self,
-                                avx2_chunks,
+                                tile_start,
+                                tile_end,
                                 q_bits,
                                 &masks,
                                 &mut out[q_idx],
@@ -1547,6 +1872,7 @@ impl BitPlaneMatrix {
                             );
                         }
                     }
+                    tile_start = tile_end;
                 }
                 avx2_chunks * 4
             }

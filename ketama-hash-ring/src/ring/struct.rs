@@ -9,7 +9,7 @@ pub(crate) struct RingNodeMeta {
     pub(crate) weight: usize,
 }
 
-/// Weighted Ketama virtual-node consistent hash ring with L1 radix-indexed lookup.
+/// Weighted Ketama virtual-node consistent hash ring with L1 radix-indexed packed Eytzinger lookup.
 #[derive(Clone, Debug)]
 pub struct ConsistentHashRing<N> {
     /// Virtual nodes per unit of weight.
@@ -24,11 +24,11 @@ pub struct ConsistentHashRing<N> {
     pub(crate) ring_hashes: Vec<u64>,
     /// Parallel compact `u32` physical node index for each virtual point.
     pub(crate) ring_nodes: Vec<u32>,
-    /// Per-radix-bucket 1-indexed Eytzinger (BFS) hash points for cache-friendly branchless lookup.
-    pub(crate) eytzinger_hashes: Vec<u64>,
-    /// Direct physical node index parallel to `eytzinger_hashes` for single-hop `get` / `get_by_hash`.
+    /// Per-radix-bucket 1-indexed Eytzinger BFS keys (`(hash << 12) | node_idx` when `values.len() <= 4096`, else raw `hash`).
+    pub(crate) eytzinger_keys: Vec<u64>,
+    /// Fallback physical node index parallel to `eytzinger_keys` (populated only when `values.len() > 4096`).
     pub(crate) eytzinger_nodes: Vec<u32>,
-    /// Original sorted ring slot index parallel to `eytzinger_hashes` for clockwise replica walks.
+    /// Original sorted ring slot index parallel to `eytzinger_keys` for clockwise replica walks.
     pub(crate) eytzinger_slots: Vec<u32>,
     /// 4097-entry L1-resident prefix offset table narrowing searches by `target >> 52`.
     pub(crate) radix_offsets: Vec<u32>,

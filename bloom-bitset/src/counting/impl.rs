@@ -285,6 +285,56 @@ impl CountingBloomFilter {
         }
     }
 
+    /// Issues a non-faulting L1 read prefetch hint for `ptr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Target counter word address to prefetch.
+    #[inline(always)]
+    unsafe fn prefetch_read(ptr: *const u32) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _: *const u32 = ptr;
+        }
+    }
+
+    /// Issues a non-faulting L1 write-intent prefetch hint for `ptr`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Target counter word address to prefetch for mutation.
+    #[inline(always)]
+    unsafe fn prefetch_write(ptr: *const u32) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            asm!(
+                "prfm pstl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _: *const u32 = ptr;
+        }
+    }
+
     /// Inserts `item`, saturating any counter that reaches `15` to prevent overflow wrap.
     ///
     /// # Arguments
@@ -293,6 +343,17 @@ impl CountingBloomFilter {
     #[inline(always)]
     pub fn insert(&mut self, item: &[u8]) {
         let (h1, h2): (u64, u64) = hash_pair(item);
+        self.insert_hashed(h1, h2);
+    }
+
+    /// Inserts pre-hashed `(h1, h2)` into the counting Bloom filter.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Primary 64-bit hash.
+    /// - `u64` - Secondary 64-bit hash.
+    #[inline(always)]
+    fn insert_hashed(&mut self, h1: u64, h2: u64) {
         let Self {
             nibbles,
             block_count,
@@ -711,6 +772,21 @@ impl CountingBloomFilter {
     #[inline(always)]
     pub fn contains(&self, item: &[u8]) -> bool {
         let (h1, h2): (u64, u64) = hash_pair(item);
+        self.contains_hashed(h1, h2)
+    }
+
+    /// Tests membership for pre-hashed `(h1, h2)` in the counting Bloom filter.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Primary 64-bit hash.
+    /// - `u64` - Secondary 64-bit hash.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `false` if definitely absent, `true` if probably present.
+    #[inline(always)]
+    fn contains_hashed(&self, h1: u64, h2: u64) -> bool {
         let Self {
             nibbles,
             block_count,
@@ -989,6 +1065,110 @@ impl CountingBloomFilter {
             probe = probe.wrapping_add(step);
         }
         min_val
+    }
+
+    /// Inserts a batch of elements with 8-ahead software cache-line prefetching on blocked filters.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Slice of element byte slices to insert.
+    pub fn insert_batch(&mut self, items: &[&[u8]]) {
+        let len: usize = items.len();
+        let blocks: usize = {
+            let Self { block_count, .. } = self;
+            *block_count
+        };
+        if len < COUNTING_BATCH_PREFETCH || blocks == 0 || self.hash_count() > 8 {
+            for &item in items {
+                self.insert(item);
+            }
+            return;
+        }
+        let half_count: usize = blocks << 1;
+        let mut ring: [(u64, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < COUNTING_BATCH_PREFETCH {
+            let pair: (u64, u64) = hash_pair(items[init]);
+            ring[init] = pair;
+            let idx: usize = (((pair.0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            let Self { nibbles, .. } = self;
+            unsafe {
+                Self::prefetch_write(nibbles.as_ptr().add(idx << 3));
+            }
+            init += 1;
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let (h1, h2): (u64, u64) = ring[slot];
+            let next: usize = i + COUNTING_BATCH_PREFETCH;
+            if next < len {
+                let np: (u64, u64) = hash_pair(items[next]);
+                ring[slot] = np;
+                let idx: usize = (((np.0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                let Self { nibbles, .. } = self;
+                unsafe {
+                    Self::prefetch_write(nibbles.as_ptr().add(idx << 3));
+                }
+            }
+            self.insert_hashed(h1, h2);
+            i += 1;
+        }
+    }
+
+    /// Tests membership for a batch of elements in input order with 8-ahead software cache-line prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Slice of element byte slices to query.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<bool>` - Per-item membership indicators.
+    pub fn contains_batch(&self, items: &[&[u8]]) -> Vec<bool> {
+        let len: usize = items.len();
+        let mut out: Vec<bool> = Vec::with_capacity(len);
+        let blocks: usize = {
+            let Self { block_count, .. } = self;
+            *block_count
+        };
+        if len < COUNTING_BATCH_PREFETCH || blocks == 0 || self.hash_count() > 8 {
+            for &item in items {
+                out.push(self.contains(item));
+            }
+            return out;
+        }
+        let half_count: usize = blocks << 1;
+        let Self { nibbles, .. } = self;
+        let base_ptr: *const u32 = nibbles.as_ptr();
+        let mut ring: [(u64, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < COUNTING_BATCH_PREFETCH {
+            let pair: (u64, u64) = hash_pair(items[init]);
+            ring[init] = pair;
+            let idx: usize = (((pair.0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+            unsafe {
+                Self::prefetch_read(base_ptr.add(idx << 3));
+            }
+            init += 1;
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let (h1, h2): (u64, u64) = ring[slot];
+            let next: usize = i + COUNTING_BATCH_PREFETCH;
+            if next < len {
+                let np: (u64, u64) = hash_pair(items[next]);
+                ring[slot] = np;
+                let idx: usize = (((np.0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                unsafe {
+                    Self::prefetch_read(base_ptr.add(idx << 3));
+                }
+            }
+            out.push(self.contains_hashed(h1, h2));
+            i += 1;
+        }
+        out
     }
 
     /// Resets all counters to zero.

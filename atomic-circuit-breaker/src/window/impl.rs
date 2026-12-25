@@ -541,30 +541,32 @@ impl SlidingWindow {
     /// - `u64` - Total window successes.
     #[inline(always)]
     pub(crate) fn sum_successes_at_epoch(&self, generation: u32, cur_epoch: u64) -> u64 {
-        let cur_slot: usize = (cur_epoch as usize) & SLIDING_WINDOW_MASK;
-        let cur_cycle: u64 = (cur_epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
-        let gen_shifted: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
-        let tag_cur: u64 = gen_shifted | cur_cycle;
-        let prev_cycle: u64 = cur_cycle.wrapping_sub(1) & BUCKET_CYCLE_MASK;
-        let tag_prev: u64 = gen_shifted | prev_cycle;
-        let owner_buckets: &[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS] =
-            self.get_owner_successes();
         let mut total: u64 = 0;
-        let limit: usize = if cur_epoch < SLIDING_WINDOW_LAST_SLOT {
-            cur_slot + 1
-        } else {
-            SLIDING_WINDOW_BUCKETS
-        };
-        let mut idx: usize = 0;
-        while idx < limit {
-            let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
-            for counter in &owner_buckets[idx] {
-                let word: u64 = counter.load(Ordering::Relaxed);
-                let mask: u64 =
-                    u64::from((word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
-                total += (word & BUCKET_COUNT_MASK) & mask;
+        if self.get_owner_tid().load(Ordering::Relaxed) != 0 {
+            let cur_slot: usize = (cur_epoch as usize) & SLIDING_WINDOW_MASK;
+            let cur_cycle: u64 = (cur_epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+            let gen_shifted: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
+            let tag_cur: u64 = gen_shifted | cur_cycle;
+            let prev_cycle: u64 = cur_cycle.wrapping_sub(1) & BUCKET_CYCLE_MASK;
+            let tag_prev: u64 = gen_shifted | prev_cycle;
+            let owner_buckets: &[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS] =
+                self.get_owner_successes();
+            let limit: usize = if cur_epoch < SLIDING_WINDOW_LAST_SLOT {
+                cur_slot + 1
+            } else {
+                SLIDING_WINDOW_BUCKETS
+            };
+            let mut idx: usize = 0;
+            while idx < limit {
+                let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
+                for counter in &owner_buckets[idx] {
+                    let word: u64 = counter.load(Ordering::Relaxed);
+                    let mask: u64 =
+                        u64::from((word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
+                    total += (word & BUCKET_COUNT_MASK) & mask;
+                }
+                idx += 1;
             }
-            idx += 1;
         }
         let mut active_mask: u32 = self.get_active_stripes().load(Ordering::Acquire);
         while active_mask != 0 {

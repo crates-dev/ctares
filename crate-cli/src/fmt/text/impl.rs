@@ -111,7 +111,7 @@ impl TextFormatter {
     /// # Returns
     ///
     /// - `usize` - Display width (`0` for combining marks, `2` for East Asian wide/fullwidth/emoji characters, `1` otherwise).
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub fn char_display_width(ch: char) -> usize {
         let code: u32 = ch as u32;
         if (0x20..0x7F).contains(&code) {

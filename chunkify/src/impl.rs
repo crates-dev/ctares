@@ -658,10 +658,13 @@ impl<'a> ChunkStrategy<'a> {
         let file_id: &str = self.get_file_id();
         let start_idx: usize = self.get_start_chunk_index();
         let total_chunks: usize = self.get_total_chunks();
-        let mut missing: Vec<usize> = Vec::new();
         if let Some(state) = UPLOADING_FILES.get(file_id)
             && state.total_chunks == total_chunks
         {
+            let expected_missing: usize = total_chunks
+                .saturating_sub(start_idx)
+                .saturating_sub(state.uploaded_count);
+            let mut missing: Vec<usize> = Vec::with_capacity(expected_missing);
             for idx in start_idx..total_chunks {
                 if !state.is_uploaded(idx) {
                     missing.push(idx);
@@ -669,8 +672,7 @@ impl<'a> ChunkStrategy<'a> {
             }
             return missing;
         }
-        missing.extend(start_idx..total_chunks);
-        missing
+        (start_idx..total_chunks).collect()
     }
 
     /// Cancels an in-progress upload, removing tracked state and deleting uploaded chunk files.
