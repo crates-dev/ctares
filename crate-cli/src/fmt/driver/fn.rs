@@ -630,10 +630,10 @@ pub(crate) fn find_derive_content_span(line: &str) -> Option<(usize, usize)> {
     while let Some(rel) = line[search_from..].find(DERIVE_PREFIX) {
         let content_start: usize = search_from + rel + DERIVE_PREFIX.len();
         let mut close: usize = content_start;
-        while close < len && bytes[close] != b')' {
+        while close < len && bytes[close] != FMT_BYTE_RPAREN {
             close += 1;
         }
-        if close > content_start && close + 1 < len && bytes[close + 1] == b']' {
+        if close > content_start && close + 1 < len && bytes[close + 1] == FMT_BYTE_RBRACKET {
             return Some((content_start, close));
         }
         search_from = content_start;
@@ -710,17 +710,24 @@ pub(crate) fn sort_derive_in_line(line: &str) -> Option<String> {
     Some(result)
 }
 
-/// Format derive attributes in a file synchronously with zero allocations when unchanged.
+/// Format derive attributes in a file synchronously using a caller-owned reusable read buffer.
 ///
 /// # Arguments
 ///
 /// - `&Path` - Path to the Rust file
+/// - `&mut String` - Reusable scratch buffer cleared and populated with file contents
 ///
 /// # Returns
 ///
 /// - `Result<bool, io::Error>` - True if file was modified, false otherwise
-pub(crate) fn format_derive_in_file_sync(file_path: &Path) -> Result<bool, io::Error> {
-    let content: String = fs::read_to_string(file_path)?;
+pub(crate) fn format_derive_in_file_sync(
+    file_path: &Path,
+    read_buf: &mut String,
+) -> Result<bool, io::Error> {
+    read_buf.clear();
+    let mut file: File = File::open(file_path)?;
+    let _: usize = file.read_to_string(read_buf)?;
+    let content: &str = read_buf.as_str();
     if !content.contains(DERIVE_PREFIX) {
         return Ok(false);
     }
@@ -730,10 +737,10 @@ pub(crate) fn format_derive_in_file_sync(file_path: &Path) -> Result<bool, io::E
     let total_len: usize = bytes.len();
     while line_start < total_len {
         let mut line_end: usize = line_start;
-        while line_end < total_len && bytes[line_end] != b'\n' {
+        while line_end < total_len && bytes[line_end] != FMT_BYTE_LF {
             line_end += 1;
         }
-        let clean_end: usize = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+        let clean_end: usize = if line_end > line_start && bytes[line_end - 1] == FMT_BYTE_CR {
             line_end - 1
         } else {
             line_end
@@ -859,8 +866,9 @@ pub(crate) async fn format_derive_attributes(manifest_path: &str) -> Result<(), 
     };
     let modified_count: usize = if worker_count <= 1 {
         let mut count: usize = 0;
+        let mut read_buf: String = String::with_capacity(4096);
         for file in &files {
-            if format_derive_in_file_sync(file)? {
+            if format_derive_in_file_sync(file, &mut read_buf)? {
                 count += 1;
             }
         }
@@ -876,12 +884,13 @@ pub(crate) async fn format_derive_attributes(manifest_path: &str) -> Result<(), 
                 let next_ref: &AtomicUsize = &next_idx;
                 let count_ref: &AtomicUsize = &counter;
                 handles.push(s.spawn(move || {
+                    let mut read_buf: String = String::with_capacity(4096);
                     loop {
                         let idx: usize = next_ref.fetch_add(1, Ordering::Relaxed);
                         if idx >= files_ref.len() {
                             break;
                         }
-                        if format_derive_in_file_sync(&files_ref[idx])? {
+                        if format_derive_in_file_sync(&files_ref[idx], &mut read_buf)? {
                             count_ref.fetch_add(1, Ordering::Relaxed);
                         }
                     }

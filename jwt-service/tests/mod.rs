@@ -4,7 +4,8 @@ use jwt_service::*;
 
 use std::{
     collections::{HashMap, HashSet},
-    time::{SystemTime, UNIX_EPOCH},
+    hint::black_box,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use {

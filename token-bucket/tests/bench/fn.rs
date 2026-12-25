@@ -70,7 +70,67 @@ fn test_token_bucket_throughput_benchmark() {
     }
     let keyed_ns: f64 = start_keyed.elapsed().as_nanos() as f64 / iterations as f64;
     assert_eq!(keyed_allowed, iterations);
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let batch_iters: usize = 512;
+    let start_batch: Instant = Instant::now();
+    let mut batch_allowed: usize = 0;
+    let mut b_idx: usize = 0;
+    while b_idx < batch_iters {
+        let decs: Vec<RateLimitDecision> =
+            keyed.check_batch_at_ns(black_box(&key_refs), black_box(b_idx as u64 + 1_000_000));
+        batch_allowed += decs.len();
+        b_idx += 1;
+    }
+    let batch_ns: f64 = start_batch.elapsed().as_nanos() as f64 / (batch_iters * 1024) as f64;
+    assert_eq!(batch_allowed, batch_iters * 1024);
+    let shared_keyed: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 1_000_000).unwrap()),
+            4096,
+        )
+        .unwrap(),
+    );
+    let shared_keys: Arc<Vec<String>> = Arc::new(keys);
+    for k in shared_keys.iter() {
+        let _: RateLimitDecision = shared_keyed.check_at_ns(k.as_str(), 0);
+    }
+    let threads: usize = 8;
+    let per_thread: usize = 200_000;
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(threads));
+    let start_mt: Instant = Instant::now();
+    let mut handles: Vec<JoinHandle<usize>> = Vec::with_capacity(threads);
+    let mut t: usize = 0;
+    while t < threads {
+        let lim: Arc<KeyedRateLimiter<String>> = Arc::clone(&shared_keyed);
+        let ks: Arc<Vec<String>> = Arc::clone(&shared_keys);
+        let b: Arc<Barrier> = Arc::clone(&bar);
+        let offset: usize = t * 128;
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let mut ok: usize = 0;
+            let mut idx: usize = 0;
+            while idx < per_thread {
+                let k: &str = ks[(idx + offset) & 1023].as_str();
+                if lim
+                    .check_at_ns(black_box(k), black_box(idx as u64))
+                    .is_allowed()
+                {
+                    ok += 1;
+                }
+                idx += 1;
+            }
+            ok
+        }));
+        t += 1;
+    }
+    let mut mt_total: usize = 0;
+    for h in handles {
+        mt_total += h.join().unwrap();
+    }
+    let mt_elapsed_ns: f64 = start_mt.elapsed().as_nanos() as f64;
+    let mt_mops: f64 = (threads * per_thread) as f64 * 1_000.0 / mt_elapsed_ns;
+    assert_eq!(mt_total, threads * per_thread);
     println!(
-        "[bench token-bucket] gcra={gcra_ns:.2}ns/op fixed_window={fw_ns:.2}ns/op token_bucket={tb_ns:.2}ns/op keyed_64shard={keyed_ns:.2}ns/op"
+        "[bench token-bucket] gcra={gcra_ns:.2}ns/op fixed_window={fw_ns:.2}ns/op token_bucket={tb_ns:.2}ns/op keyed_64shard={keyed_ns:.2}ns/op keyed_batch={batch_ns:.2}ns/op keyed_8t={mt_mops:.1}Mops/s"
     );
 }

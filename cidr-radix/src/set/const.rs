@@ -123,3 +123,48 @@ pub(crate) const IPV6_META_MASK_POS: u32 = 8;
 
 /// Threshold below which linear scan beats binary search inside a radix bucket.
 pub(crate) const LINEAR_SCAN_THRESHOLD: usize = 4;
+
+/// Stride bit width (`4` bits = 16 children, 15 internal prefix slots) for `IpCidrMap` Tree-Bitmap nodes.
+pub(crate) const TBM_STRIDE_BITS: u8 = 4;
+
+/// Bitmask extracting one 4-bit Tree-Bitmap nibble (`0..=15`).
+pub(crate) const TBM_NIBBLE_MASK: u128 = 0xF;
+
+/// Direct root lookup prefix length for IPv4 `IpCidrMap` (`2^12 = 4096` entries = 32 KB L1-resident).
+pub(crate) const TBM_V4_DIR_BITS: u8 = 12;
+
+/// Direct root lookup prefix length for IPv6 `IpCidrMap` (`2^12 = 4096` entries = 32 KB L1-resident).
+pub(crate) const TBM_V6_DIR_BITS: u8 = 12;
+
+/// Maximum IPv4 prefix bit width (`32`).
+pub(crate) const TBM_V4_MAX_BITS: u8 = 32;
+
+/// Maximum IPv6 prefix bit width (`128`).
+pub(crate) const TBM_V6_MAX_BITS: u8 = 128;
+
+/// Right shift extracting the 12-bit IPv4 direct root index from a host-order `u32`.
+pub(crate) const TBM_V4_DIR_SHIFT: u32 = 20;
+
+/// Right shift extracting the 12-bit IPv6 direct root index from the upper 64 bits of an IPv6 address.
+pub(crate) const TBM_V6_HI_DIR_SHIFT: u32 = 52;
+
+/// Bit shift packing the child node index (`+1`) into the upper 32 bits of a direct root entry.
+pub(crate) const TBM_DIR_NODE_SHIFT: u32 = 32;
+
+/// Bit position of the highest valid bit in a 16-bit internal Tree-Bitmap word.
+pub(crate) const TBM_BITMAP_TOP_BIT: u32 = 15;
+
+/// Precomputed internal-prefix ancestor bitmasks for each 4-bit nibble `0..=15` in a Tree-Bitmap node.
+pub(crate) const TBM_PREFIX_MASKS: [u16; 16] = {
+    let mut table: [u16; 16] = [0; 16];
+    let mut n: usize = 0;
+    while n < 16 {
+        let m0: u16 = 1u16;
+        let m1: u16 = 1u16 << (1 + (n >> 3));
+        let m2: u16 = 1u16 << (3 + (n >> 2));
+        let m3: u16 = 1u16 << (7 + (n >> 1));
+        table[n] = (m0 | m1) | (m2 | m3);
+        n += 1;
+    }
+    table
+};

@@ -487,6 +487,7 @@ fn test_keyed_high_capacity_hot_key_contention_exact_bounds_and_invalidation() {
     let fw_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
     let fw_ok: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let mut fw_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    assert!(fw_lim.check_at_ns("other-fw", 0).is_allowed());
     for _ in 0..8usize {
         let lim: Arc<KeyedRateLimiter<String>> = Arc::clone(&fw_lim);
         let bar: Arc<Barrier> = Arc::clone(&fw_bar);
@@ -498,6 +499,7 @@ fn test_keyed_high_capacity_hot_key_contention_exact_bounds_and_invalidation() {
                     ok.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            let _: RateLimitDecision = lim.check_at_ns("other-fw", 1_500);
         }));
     }
     for h in fw_handles {
@@ -510,6 +512,7 @@ fn test_keyed_high_capacity_hot_key_contention_exact_bounds_and_invalidation() {
     let gcra_lim: Arc<KeyedRateLimiter<String>> =
         Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_cfg), 256).unwrap());
     assert!(gcra_lim.check_at_ns("hot-gcra", 0).is_allowed());
+    assert!(gcra_lim.check_at_ns("other-gcra", 0).is_allowed());
     let gcra_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
     let gcra_ok: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let mut gcra_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
@@ -524,6 +527,7 @@ fn test_keyed_high_capacity_hot_key_contention_exact_bounds_and_invalidation() {
                     ok.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            let _: RateLimitDecision = lim.check_at_ns("other-gcra", 600);
         }));
     }
     for h in gcra_handles {

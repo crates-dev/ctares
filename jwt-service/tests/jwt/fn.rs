@@ -1306,3 +1306,138 @@ fn test_validate_token_with_keys_rotation_and_stack_fast_paths() {
         JwtValidationError::Expired
     );
 }
+
+#[test]
+fn test_jwt_simd_pipeline_edge_cases_and_throughput() {
+    let cfg: JwtConfig = JwtConfig::new(
+        "super_secret_hs256_signing_key_0123456789",
+        3600,
+        "auth.example.com",
+    );
+    let svc: JwtService = JwtService::from(cfg);
+    let long_sub: &str = "user_account_identifier_0123456789_abcdef";
+    let tok: JwtToken = svc.generate_token(long_sub).unwrap();
+    let claims: JwtExtraJwtClaims = svc.validate_token(tok.get_token()).unwrap();
+    assert_eq!(claims.get_sub(), long_sub);
+    assert_eq!(claims.get_iss(), "auth.example.com");
+    let utf8_sub: &str = "用户_αβγδεζηθικλμνξοπ_0123456789";
+    let utf8_tok: JwtToken = svc.generate_token(utf8_sub).unwrap();
+    assert_eq!(
+        svc.validate_token(utf8_tok.get_token()).unwrap().get_sub(),
+        utf8_sub
+    );
+    let esc_sub: &str = "user_0123456789abcdef_\"quoted\"_end";
+    let esc_tok: JwtToken = svc.generate_token(esc_sub).unwrap();
+    assert_eq!(
+        svc.validate_token(esc_tok.get_token()).unwrap().get_sub(),
+        esc_sub
+    );
+    let four_part_bad_sig: String = format!(
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.extra.{}",
+        "A".repeat(43)
+    );
+    assert!(svc.validate_token(&four_part_bad_sig).is_err());
+    let short_four_part: String = format!(
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.a.b.{}",
+        "A".repeat(43)
+    );
+    assert!(svc.validate_token(&short_four_part).is_err());
+    let short_bad_sig: String = format!(
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ9.{}",
+        "A".repeat(43)
+    );
+    assert_eq!(
+        svc.validate_token(&short_bad_sig).unwrap_err(),
+        JwtValidationError::InvalidSignature
+    );
+    let short_sub_tok: String = sign_raw_hs256_payload(
+        r#"{"sub":"u"}"#,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(svc.validate_token(&short_sub_tok).is_err());
+    let tail_utf8_tok: String = sign_raw_hs256_payload(
+        r#"{"sub":"0123456789abcdef","iss":"é"}"#,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(svc.validate_token(&tail_utf8_tok).is_err());
+    let tail_esc_tok: String = sign_raw_hs256_payload(
+        r#"{"sub":"u","iss":"a\\b"}"#,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(svc.validate_token(&tail_esc_tok).is_err());
+    let tail_ctrl_tok: String = sign_raw_hs256_payload(
+        "{\"sub\":\"u\",\"iss\":\"a\x01b\"}",
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(svc.validate_token(&tail_ctrl_tok).is_err());
+    let tail_aud_payload: &str = r#"{"sub":"u1","iss":"auth.example.com","exp":4102444800,"iat":1700000000,"nbf":1700000000,"x":"1234567890","aud":"z"}"#;
+    let tail_aud_tok: String = sign_raw_hs256_payload(
+        tail_aud_payload,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(svc.validate_token(&tail_aud_tok).is_err());
+    let tail_aux_payload: &str = r#"{"sub":"u1","iss":"auth.example.com","exp":4102444800,"iat":1700000000,"nbf":1700000000,"x":"abc","aux":1}"#;
+    let tail_aux_tok: String = sign_raw_hs256_payload(
+        tail_aux_payload,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(svc.validate_token(&tail_aux_tok).is_ok());
+    let tail_audx_payload: &str = r#"{"sub":"u1","iss":"auth.example.com","exp":4102444800,"iat":1700000000,"nbf":1700000000,"x":"abc","audx":1}"#;
+    let tail_audx_tok: String = sign_raw_hs256_payload(
+        tail_audx_payload,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(svc.validate_token(&tail_audx_tok).is_ok());
+    let tail_bs_payload: &str = r#"{"sub":"u1","iss":"auth.example.com","exp":4102444800,"iat":1700000000,"nbf":1700000000,"x":"12345678901234\\z"}"#;
+    let tail_bs_tok: String = sign_raw_hs256_payload(
+        tail_bs_payload,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert!(svc.validate_token(&tail_bs_tok).is_ok());
+    let mut extra: HashMap<String, Value> = HashMap::new();
+    extra.insert("tenant_id".to_string(), json!("org_0123456789_abcdef_xyz"));
+    extra.insert("role".to_string(), json!("platform_administrator"));
+    let extra_tok: JwtToken = svc
+        .generate_token_with_extra_claims(long_sub, extra)
+        .unwrap();
+    assert_eq!(
+        svc.validate_token_with_extra_claims(extra_tok.get_token())
+            .unwrap()
+            .get_sub(),
+        long_sub
+    );
+    let aud_far_payload: &str = r#"{"sub":"user_0123456789_abcdef","iss":"auth.example.com","exp":4102444800,"iat":1700000000,"nbf":1700000000,"note":"0123456789abcdef0123456789abcdef","aud":"other"}"#;
+    let aud_far_tok: String = sign_raw_hs256_payload(
+        aud_far_payload,
+        b"super_secret_hs256_signing_key_0123456789",
+    );
+    assert_eq!(
+        svc.validate_token(&aud_far_tok).unwrap_err(),
+        JwtValidationError::Other("InvalidAudience".to_string())
+    );
+    let iterations: usize = 200_000;
+    let raw_tok: &str = tok.get_token();
+    let start_gen: Instant = Instant::now();
+    let mut gen_len: usize = 0;
+    for _ in 0..iterations {
+        let t: JwtToken = svc.generate_token(black_box(long_sub)).unwrap();
+        gen_len = gen_len.wrapping_add(black_box(t.get_token().len()));
+    }
+    let gen_ns: f64 = start_gen.elapsed().as_nanos() as f64 / iterations as f64;
+    let start_val: Instant = Instant::now();
+    let mut val_exp: usize = 0;
+    for _ in 0..iterations {
+        let c: JwtExtraJwtClaims = svc.validate_token(black_box(raw_tok)).unwrap();
+        val_exp = val_exp.wrapping_add(black_box(c.get_exp()));
+    }
+    let val_ns: f64 = start_val.elapsed().as_nanos() as f64 / iterations as f64;
+    let start_sub: Instant = Instant::now();
+    let mut sub_len: usize = 0;
+    for _ in 0..iterations {
+        let s: String = svc.get_subject_from_token(black_box(raw_tok)).unwrap();
+        sub_len = sub_len.wrapping_add(black_box(s.len()));
+    }
+    let sub_ns: f64 = start_sub.elapsed().as_nanos() as f64 / iterations as f64;
+    assert!(gen_len > 0 && val_exp > 0 && sub_len > 0);
+    println!("[bench jwt-service] gen={gen_ns:.2}ns/op val={val_ns:.2}ns/op sub={sub_ns:.2}ns/op");
+}

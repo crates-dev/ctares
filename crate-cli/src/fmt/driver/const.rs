@@ -203,3 +203,15 @@ pub(crate) const FMT_GLOB_STAR: u8 = b'*';
 
 /// Single-character wildcard question byte used in glob matching.
 pub(crate) const FMT_GLOB_QUESTION: u8 = b'?';
+
+/// ASCII closing parenthesis byte (`)`) delimiting `#[derive(...)]` trait lists.
+pub(crate) const FMT_BYTE_RPAREN: u8 = b')';
+
+/// ASCII closing bracket byte (`]`) delimiting `#[derive(...)]` attributes.
+pub(crate) const FMT_BYTE_RBRACKET: u8 = b']';
+
+/// ASCII line feed byte (`\n`) for scanning source lines.
+pub(crate) const FMT_BYTE_LF: u8 = b'\n';
+
+/// ASCII carriage return byte (`\r`) for trimming CRLF line endings.
+pub(crate) const FMT_BYTE_CR: u8 = b'\r';

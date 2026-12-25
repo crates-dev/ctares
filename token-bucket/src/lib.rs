@@ -27,9 +27,9 @@ use std::{
     fmt,
     hash::{BuildHasher, Hash, Hasher},
     hint::spin_loop,
-    mem,
+    mem::{self, MaybeUninit},
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
     thread::yield_now,
     time::{Duration, Instant},
 };

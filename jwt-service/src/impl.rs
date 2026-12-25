@@ -739,13 +739,15 @@ impl JwtTlsScratch {
 
     /// Verifies `message` against candidate 43-byte Base64URL `sig_b64` using cached HS256 midstates.
     ///
-    /// Returns `Ok(true)` when verified, `Ok(false)` when `sig_b64` is malformed Base64URL so caller
-    /// falls back to `jsonwebtoken::decode`, or `Err(InvalidSignature)` on valid Base64URL mismatch.
+    /// Returns `Ok(true)` when verified, `Ok(false)` when `sig_b64` is malformed Base64URL or `payload_b64`
+    /// contains an unexpected `.` delimiter so caller falls back to `jsonwebtoken::decode`, or
+    /// `Err(InvalidSignature)` on valid Base64URL mismatch.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Secret key bytes.
     /// - `&[u8]` - Signed input (`header_b64.payload_b64`).
+    /// - `&[u8]` - Payload segment (`payload_b64`) checked lazily on signature mismatch.
     /// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature bytes.
     ///
     /// # Returns
@@ -756,13 +758,14 @@ impl JwtTlsScratch {
         &mut self,
         key_bytes: &[u8],
         message: &[u8],
+        payload_b64: &[u8],
         sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
     ) -> Result<bool, JwtValidationError> {
         let (inner, outer): (&[u32; 8], &[u32; 8]) = self.get_or_init_hmac_states(key_bytes);
         if hmac_sha256_verify_b64(inner, outer, message, sig_b64) {
             return Ok(true);
         }
-        if !is_valid_b64url_sig_43(sig_b64) {
+        if !is_valid_b64url_sig_43(sig_b64) || contains_byte_fast(payload_b64, JWT_DOT_BYTE) {
             return Ok(false);
         }
         Err(JwtValidationError::InvalidSignature)
@@ -1048,10 +1051,11 @@ impl JwtTlsScratch {
         let Some((dot1, dot2, sig_b64)) = Self::split_hs256_parts(token) else {
             return Ok(None);
         };
-        if !self.verify_hs256_b64(key_bytes, &token[..dot2], sig_b64)? {
+        let payload_b64: &[u8] = &token[dot1 + 1..dot2];
+        if !self.verify_hs256_b64(key_bytes, &token[..dot2], payload_b64, sig_b64)? {
             return Ok(None);
         }
-        Ok(Some(&token[dot1 + 1..dot2]))
+        Ok(Some(payload_b64))
     }
 
     /// Verifies an HS256 token with the standard header and decodes its payload into `payload_buf`.
@@ -1212,14 +1216,11 @@ impl JwtTlsScratch {
         let dot1: usize = HS256_HEADER_B64.len();
         let (head, sig_b64): (&[u8], &[u8; HS256_SIGNATURE_B64_LEN]) =
             bytes.split_last_chunk::<HS256_SIGNATURE_B64_LEN>()?;
-        if head.len() <= prefix.len() || !head.starts_with(prefix) {
+        if head.len() <= prefix.len() || !bytes_eq_inline(&head[..prefix.len()], prefix) {
             return None;
         }
         let dot2: usize = head.len() - 1;
         if head[dot2] != JWT_DOT_BYTE {
-            return None;
-        }
-        if contains_byte_fast(&head[dot1 + 1..dot2], JWT_DOT_BYTE) {
             return None;
         }
         Some((dot1, dot2, sig_b64))
@@ -1239,6 +1240,37 @@ impl JwtTlsScratch {
         let len: usize = bytes.len();
         let needle_len: usize = AUD_CLAIM_PATTERN.len();
         let mut idx: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is baseline on little-endian aarch64 and `idx + 16 <= len` keeps loads in bounds.
+            unsafe {
+                let vbs: uint8x16_t = vdupq_n_u8(JSON_BACKSLASH);
+                let vq: uint8x16_t = vdupq_n_u8(AUD_CLAIM_PATTERN[0]);
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let mut mask: u64 =
+                        neon_byte_mask(vorrq_u8(vceqq_u8(chunk, vbs), vceqq_u8(chunk, vq)));
+                    while mask != 0 {
+                        let pos: usize = idx + ((mask.trailing_zeros() as usize) >> 2);
+                        let b: u8 = *ptr.add(pos);
+                        if b == JSON_BACKSLASH {
+                            return true;
+                        }
+                        if pos + needle_len <= len
+                            && *ptr.add(pos + 1) == AUD_CLAIM_PATTERN[1]
+                            && *ptr.add(pos + 2) == AUD_CLAIM_PATTERN[2]
+                            && *ptr.add(pos + 3) == AUD_CLAIM_PATTERN[3]
+                            && *ptr.add(pos + 4) == AUD_CLAIM_PATTERN[4]
+                        {
+                            return true;
+                        }
+                        mask &= mask - 1;
+                    }
+                    idx += 16;
+                }
+            }
+        }
         while idx < len {
             let b: u8 = bytes[idx];
             if b == JSON_BACKSLASH {
@@ -1315,7 +1347,9 @@ impl JwtTlsScratch {
         if let Some(correct_iss) = validation.iss.as_ref() {
             let ok: bool = if correct_iss.len() <= 1 {
                 match correct_iss.iter().next() {
-                    Some(s) => s == iss,
+                    Some(s) => {
+                        s.len() == iss.len() && bytes_eq_inline(s.as_bytes(), iss.as_bytes())
+                    }
                     None => false,
                 }
             } else {
@@ -1339,8 +1373,36 @@ impl JwtTlsScratch {
     /// - `bool` - `true` if any byte requires JSON escaping.
     #[inline(always)]
     pub(crate) fn needs_json_escape(bytes: &[u8]) -> bool {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is baseline on little-endian aarch64 and `len >= 16` keeps all 16-byte loads in bounds.
+            unsafe {
+                let vquote: uint8x16_t = vdupq_n_u8(JSON_QUOTE);
+                let vbackslash: uint8x16_t = vdupq_n_u8(JSON_BACKSLASH);
+                let vctrl: uint8x16_t = vdupq_n_u8(JSON_CONTROL_LIMIT);
+                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let mut hit: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(tail, vquote), vceqq_u8(tail, vbackslash)),
+                    vcltq_u8(tail, vctrl),
+                );
+                let mut off: usize = 0;
+                while off + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(off));
+                    hit = vorrq_u8(
+                        hit,
+                        vorrq_u8(
+                            vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbackslash)),
+                            vcltq_u8(chunk, vctrl),
+                        ),
+                    );
+                    off += 16;
+                }
+                return vmaxvq_u8(hit) != 0;
+            }
+        }
+        let mut idx: usize = 0;
         while idx < len {
             let b: u8 = bytes[idx];
             if b < JSON_CONTROL_LIMIT || b == JSON_QUOTE || b == JSON_BACKSLASH {

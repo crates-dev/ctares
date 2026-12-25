@@ -645,3 +645,150 @@ fn test_cidr_ipv4_helpers_set_algebra_and_lpm_map() {
     let u_ba: IpCidrSet = u_b.union(&u_a);
     assert_eq!(u_ba, u_ab);
 }
+
+#[test]
+fn test_cidr_lpm_map_exhaustive_oracle_and_equality() {
+    let mut routes_v4: Vec<(Ipv4Cidr, u32)> = Vec::new();
+    let mut map_fwd: IpCidrMap<u32> = IpCidrMap::new();
+    let mut map_rev: IpCidrMap<u32> = IpCidrMap::new();
+    let mut i: u32 = 0;
+    while i < 256 {
+        let plen: u8 = (i % 33) as u8;
+        let o1: u8 = ((i * 7 + 1) % 240) as u8;
+        let o2: u8 = ((i * 13) % 256) as u8;
+        let o3: u8 = ((i * 29) % 256) as u8;
+        let o4: u8 = ((i * 43) % 256) as u8;
+        let cidr: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(o1, o2, o3, o4), plen).unwrap();
+        let val: u32 = i + 100;
+        if let Some(pos) = routes_v4
+            .iter()
+            .position(|(c, _): &(Ipv4Cidr, u32)| *c == cidr)
+        {
+            routes_v4[pos].1 = val;
+        } else {
+            routes_v4.push((cidr, val));
+        }
+        let _: Option<u32> = map_fwd.insert(IpCidr::V4(cidr), val);
+        i += 1;
+    }
+    for &(cidr, val) in routes_v4.iter().rev() {
+        let _: Option<u32> = map_rev.insert(IpCidr::V4(cidr), val);
+    }
+    assert_eq!(map_fwd, map_rev);
+    assert_eq!(map_fwd.len(), routes_v4.len());
+    let mut p: u32 = 0;
+    while p < 512 {
+        let target: Ipv4Addr = Ipv4Addr::new(
+            ((p * 7 + 1) % 250) as u8,
+            ((p * 13) % 256) as u8,
+            ((p * 29) % 256) as u8,
+            ((p * 43) % 256) as u8,
+        );
+        let expected: Option<u32> = routes_v4
+            .iter()
+            .filter(|(c, _): &&(Ipv4Cidr, u32)| c.contains(target))
+            .max_by_key(|(c, _): &&(Ipv4Cidr, u32)| c.get_prefix_len())
+            .map(|(_, v): &(Ipv4Cidr, u32)| *v);
+        assert_eq!(map_fwd.get_v4(target).copied(), expected);
+        p += 1;
+    }
+    for &(cidr, val) in &routes_v4 {
+        assert_eq!(map_fwd.remove(IpCidr::V4(cidr)), Some(val));
+        assert_eq!(map_fwd.remove(IpCidr::V4(cidr)), None);
+    }
+    assert!(map_fwd.is_empty());
+    assert_eq!(map_fwd.get_v4(Ipv4Addr::new(10, 0, 0, 1)), None);
+    let mut routes_v6: Vec<(Ipv6Cidr, u32)> = Vec::new();
+    let mut map6_fwd: IpCidrMap<u32> = IpCidrMap::new();
+    let mut map6_rev: IpCidrMap<u32> = IpCidrMap::new();
+    let mut k: u32 = 0;
+    while k < 160 {
+        let plen: u8 = ((k * 3) % 129) as u8;
+        let s0: u16 = 0x2000 | ((k % 8) as u16);
+        let s1: u16 = (k.wrapping_mul(17) & 0xFFFF) as u16;
+        let s2: u16 = (k.wrapping_mul(31) & 0xFFFF) as u16;
+        let s7: u16 = (k & 0xFF) as u16;
+        let cidr: Ipv6Cidr =
+            Ipv6Cidr::new(Ipv6Addr::new(s0, s1, s2, 0, 0, 0, 0, s7), plen).unwrap();
+        let val: u32 = k + 1_000;
+        if let Some(pos) = routes_v6
+            .iter()
+            .position(|(c, _): &(Ipv6Cidr, u32)| *c == cidr)
+        {
+            routes_v6[pos].1 = val;
+        } else {
+            routes_v6.push((cidr, val));
+        }
+        let _: Option<u32> = map6_fwd.insert(IpCidr::V6(cidr), val);
+        k += 1;
+    }
+    for &(cidr, val) in routes_v6.iter().rev() {
+        let _: Option<u32> = map6_rev.insert(IpCidr::V6(cidr), val);
+    }
+    assert_eq!(map6_fwd, map6_rev);
+    let mut q: u32 = 0;
+    while q < 256 {
+        let s0: u16 = 0x2000 | ((q % 10) as u16);
+        let s1: u16 = (q.wrapping_mul(17) & 0xFFFF) as u16;
+        let s2: u16 = (q.wrapping_mul(31) & 0xFFFF) as u16;
+        let s7: u16 = (q & 0xFF) as u16;
+        let target: Ipv6Addr = Ipv6Addr::new(s0, s1, s2, 0, 0, 0, 0, s7);
+        let expected: Option<u32> = routes_v6
+            .iter()
+            .filter(|(c, _): &&(Ipv6Cidr, u32)| c.contains(target))
+            .max_by_key(|(c, _): &&(Ipv6Cidr, u32)| c.get_prefix_len())
+            .map(|(_, v): &(Ipv6Cidr, u32)| *v);
+        assert_eq!(map6_fwd.get_v6(target).copied(), expected);
+        q += 1;
+    }
+    for &(cidr, val) in &routes_v6 {
+        assert_eq!(map6_fwd.remove(IpCidr::V6(cidr)), Some(val));
+        assert_eq!(map6_fwd.remove(IpCidr::V6(cidr)), None);
+    }
+    assert!(map6_fwd.is_empty());
+    assert_eq!(map6_fwd, IpCidrMap::new());
+    let mut diff_a: IpCidrMap<u32> = IpCidrMap::new();
+    let mut diff_b: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = diff_a.insert(IpCidr::parse("10.0.0.0/8").unwrap(), 1);
+    let _: Option<u32> = diff_b.insert(IpCidr::parse("10.0.0.0/8").unwrap(), 2);
+    assert_ne!(diff_a, diff_b);
+    let _: Option<u32> = diff_b.insert(IpCidr::parse("10.0.0.0/8").unwrap(), 1);
+    let _: Option<u32> = diff_b.insert(IpCidr::parse("10.1.0.0/16").unwrap(), 3);
+    assert_ne!(diff_a, diff_b);
+    let _: Option<u32> = diff_a.insert(IpCidr::parse("10.1.0.0/16").unwrap(), 9);
+    assert_ne!(diff_a, diff_b);
+    let _: Option<u32> = diff_a.insert(IpCidr::parse("10.1.0.0/16").unwrap(), 3);
+    let _: Option<u32> = diff_a.insert(IpCidr::parse("10.1.2.0/24").unwrap(), 4);
+    let _: Option<u32> = diff_b.insert(IpCidr::parse("10.1.3.0/24").unwrap(), 4);
+    assert_ne!(diff_a, diff_b);
+    let _: Option<u32> = diff_b.remove(IpCidr::parse("10.1.3.0/24").unwrap());
+    let _: Option<u32> = diff_b.insert(IpCidr::parse("10.1.2.0/24").unwrap(), 5);
+    assert_ne!(diff_a, diff_b);
+    let mut reuse_map: IpCidrMap<u32> = IpCidrMap::new();
+    let host_v4: IpCidr = IpCidr::parse("192.168.42.99/32").unwrap();
+    let host_v6: IpCidr = IpCidr::parse("2001:db8:1:2:3:4:5:6/128").unwrap();
+    assert_eq!(reuse_map.insert(host_v4, 10), None);
+    assert_eq!(reuse_map.insert(host_v6, 20), None);
+    assert_eq!(reuse_map.get_v4(Ipv4Addr::new(192, 168, 42, 99)), Some(&10));
+    assert_eq!(
+        reuse_map.get_v6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6)),
+        Some(&20)
+    );
+    assert_eq!(reuse_map.remove(host_v4), Some(10));
+    assert_eq!(reuse_map.remove(host_v6), Some(20));
+    assert_eq!(reuse_map.insert(host_v4, 30), None);
+    assert_eq!(reuse_map.insert(host_v6, 40), None);
+    assert_eq!(reuse_map.get_v4(Ipv4Addr::new(192, 168, 42, 99)), Some(&30));
+    assert_eq!(
+        reuse_map.get_v6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6)),
+        Some(&40)
+    );
+    assert_eq!(reuse_map.get_v4(Ipv4Addr::new(1, 2, 3, 4)), None);
+    let empty_v6: IpCidrMap<u32> = IpCidrMap::new();
+    assert_eq!(empty_v6.get_v6(Ipv6Addr::LOCALHOST), None);
+    let mut ib_a: IpCidrMap<u32> = IpCidrMap::new();
+    let mut ib_b: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = ib_a.insert(IpCidr::parse("10.0.0.0/14").unwrap(), 1);
+    let _: Option<u32> = ib_b.insert(IpCidr::parse("10.0.0.0/15").unwrap(), 1);
+    assert_ne!(ib_a, ib_b);
+}

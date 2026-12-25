@@ -269,18 +269,14 @@ impl Hasher for FastHasher {
         self.set_state(Self::wymix(a ^ MIX_PRIME_A ^ (len as u64), b ^ state));
     }
 
-    /// Mixes a `u8` directly into the hash state (`str::hash` delimiter fast path).
+    /// Mixes a `u8` directly into the hash state (`str::hash` delimiter fast path) in a single XOR.
     ///
     /// # Arguments
     ///
     /// - `u8` - Byte value to hash.
     #[inline(always)]
     fn write_u8(&mut self, value: u8) {
-        self.set_state(
-            self.get_state()
-                .wrapping_add((value as u64).wrapping_mul(MIX_PRIME_A))
-                .rotate_left(MIX_ROTATE_BITS),
-        );
+        self.set_state(self.get_state() ^ (value as u64));
     }
 
     /// Mixes a `u16` directly into the hash state.

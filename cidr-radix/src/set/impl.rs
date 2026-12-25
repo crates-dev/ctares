@@ -1834,6 +1834,662 @@ impl IpCidrSetBuilder {
     }
 }
 
+/// Construction and bitmap helpers for [`TbmNode`].
+impl TbmNode {
+    /// Creates an empty 4-bit Tree-Bitmap node.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty node with cleared bitmaps and empty vectors.
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            internal_bitmap: 0,
+            child_bitmap: 0,
+            vals: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    /// Resets a recycled node to empty while preserving heap vector capacity.
+    #[inline(always)]
+    pub(crate) fn reset(&mut self) {
+        let Self {
+            internal_bitmap,
+            child_bitmap,
+            vals,
+            children,
+        } = self;
+        *internal_bitmap = 0;
+        *child_bitmap = 0;
+        vals.clear();
+        children.clear();
+    }
+
+    /// Computes the bit position (`0..=14`) in `internal_bitmap` for sub-prefix `(sub_len, sub_val)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Sub-prefix length within the 4-bit stride (`0..=3`).
+    /// - `u32` - Sub-prefix bit pattern (`0..(1 << sub_len)`).
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Bit index in `0..=14`.
+    #[inline(always)]
+    pub(crate) const fn internal_bit_pos(sub_len: u32, sub_val: u32) -> u32 {
+        ((1u32 << sub_len) - 1) + sub_val
+    }
+
+    /// Finds the longest matching internal prefix value (`+1`) for `nibble`, or `0` if none matches.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - 4-bit nibble value (`0..=15`).
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - `val_id + 1` of the longest internal match, or `0` when absent.
+    #[inline(always)]
+    pub(crate) fn best_internal_for_nibble(&self, nibble: usize) -> u32 {
+        let Self {
+            internal_bitmap,
+            vals,
+            ..
+        } = self;
+        let masked: u16 = *internal_bitmap & unsafe { *TBM_PREFIX_MASKS.get_unchecked(nibble) };
+        if masked == 0 {
+            return 0;
+        }
+        let bit: u32 = TBM_BITMAP_TOP_BIT - masked.leading_zeros();
+        let idx: usize = (*internal_bitmap & ((1u16 << bit) - 1)).count_ones() as usize;
+        (unsafe { *vals.get_unchecked(idx) }) + 1
+    }
+
+    /// Returns the child node index for `nibble`, or `None` when absent.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - 4-bit nibble value (`0..=15`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u32>` - Arena index of the child node if present.
+    #[inline(always)]
+    pub(crate) fn child_for_nibble(&self, nibble: usize) -> Option<u32> {
+        let Self {
+            child_bitmap,
+            children,
+            ..
+        } = self;
+        let cbit: u16 = 1u16 << nibble;
+        if (*child_bitmap & cbit) == 0 {
+            return None;
+        }
+        let cidx: usize = (*child_bitmap & (cbit - 1)).count_ones() as usize;
+        Some(unsafe { *children.get_unchecked(cidx) })
+    }
+}
+
+/// Core 4-bit Tree-Bitmap operations shared by IPv4 and IPv6 routing tables.
+impl<V> TbmTrie<V> {
+    /// Creates an empty zero-allocation [`TbmTrie`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty trie.
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            values: Vec::new(),
+            free_values: Vec::new(),
+            free_nodes: Vec::new(),
+            dir: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Returns the number of live routes stored in this trie.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Active route count.
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        let Self { len, .. } = self;
+        *len
+    }
+
+    /// Allocates a fresh or recycled node index in `self.nodes`.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Allocated node arena index.
+    fn alloc_node(&mut self) -> u32 {
+        let Self {
+            nodes, free_nodes, ..
+        } = self;
+        if let Some(reused) = free_nodes.pop() {
+            nodes[reused as usize].reset();
+            return reused;
+        }
+        let idx: u32 = nodes.len() as u32;
+        nodes.push(TbmNode::new());
+        idx
+    }
+
+    /// Allocates a fresh or recycled value slot in `self.values` and stores `value`.
+    ///
+    /// # Arguments
+    ///
+    /// - `V` - Route value to store.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Allocated value slot index.
+    fn alloc_value(&mut self, value: V) -> u32 {
+        let Self {
+            values,
+            free_values,
+            ..
+        } = self;
+        if let Some(reused) = free_values.pop() {
+            values[reused as usize] = Some(value);
+            return reused;
+        }
+        let idx: u32 = values.len() as u32;
+        values.push(Some(value));
+        idx
+    }
+
+    /// Packs a direct-root entry from `best_plus_one` and an optional node at `depth == dir_bits`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Best covering route `val_id + 1` from prefixes strictly shorter than `dir_bits`.
+    /// - `Option<u32>` - Optional Tree-Bitmap node arena index at `depth == dir_bits`.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Packed `(child_node_plus_one << 32) | best_val_plus_one` word.
+    #[inline(always)]
+    fn pack_dir_entry(&self, mut best_plus_one: u32, node_opt: Option<u32>) -> u64 {
+        let Self { nodes, .. } = self;
+        let Some(node_idx) = node_opt else {
+            return u64::from(best_plus_one);
+        };
+        let node: &TbmNode = &nodes[node_idx as usize];
+        if (node.internal_bitmap & 1) != 0 {
+            best_plus_one = node.vals[0] + 1;
+        }
+        let has_deeper: bool = (node.internal_bitmap > 1) || (node.child_bitmap != 0);
+        let hi: u64 = if has_deeper {
+            u64::from(node_idx + 1) << TBM_DIR_NODE_SHIFT
+        } else {
+            0
+        };
+        hi | u64::from(best_plus_one)
+    }
+
+    /// Recursively fills `self.dir` slots beneath `node_opt` starting at stride `depth`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<u32>` - Current Tree-Bitmap node index at `depth` (if present).
+    /// - `u8` - Current bit depth (`0, 4, 8, ... <= dir_bits`).
+    /// - `u8` - Target direct-table prefix width (`dir_bits`, multiple of 4).
+    /// - `usize` - Current direct-table prefix slot accumulator.
+    /// - `u32` - Best inherited route `val_id + 1` from ancestor nodes.
+    fn fill_dir_subtree(
+        &mut self,
+        node_opt: Option<u32>,
+        depth: u8,
+        dir_bits: u8,
+        slot_prefix: usize,
+        best_plus_one: u32,
+    ) {
+        if depth == dir_bits {
+            let packed: u64 = self.pack_dir_entry(best_plus_one, node_opt);
+            let Self { dir, .. } = self;
+            dir[slot_prefix] = packed;
+            return;
+        }
+        let Some(node_idx) = node_opt else {
+            let rem_bits: u8 = dir_bits - depth;
+            let count: usize = 1usize << rem_bits;
+            let start: usize = slot_prefix << rem_bits;
+            let val: u64 = u64::from(best_plus_one);
+            let Self { dir, .. } = self;
+            dir[start..start + count].fill(val);
+            return;
+        };
+        let mut nibble: usize = 0;
+        while nibble < 16 {
+            let (next_best, next_child): (u32, Option<u32>) = {
+                let Self { nodes, .. } = self;
+                let node: &TbmNode = &nodes[node_idx as usize];
+                let hit: u32 = node.best_internal_for_nibble(nibble);
+                let eff_best: u32 = if hit != 0 { hit } else { best_plus_one };
+                (eff_best, node.child_for_nibble(nibble))
+            };
+            self.fill_dir_subtree(
+                next_child,
+                depth + TBM_STRIDE_BITS,
+                dir_bits,
+                (slot_prefix << TBM_STRIDE_BITS) | nibble,
+                next_best,
+            );
+            nibble += 1;
+        }
+    }
+
+    /// Refreshes the minimal affected slice of `self.dir` after inserting or removing `(net, prefix_len)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u128` - Canonical masked network address.
+    /// - `u8` - Route prefix length.
+    /// - `u8` - Address bit width (`32` or `128`).
+    /// - `u8` - Direct-table bit width (`12` or `8`).
+    fn refresh_dir_for_prefix(&mut self, net: u128, prefix_len: u8, max_bits: u8, dir_bits: u8) {
+        let descend_limit: u8 = prefix_len.min(dir_bits) & !(TBM_STRIDE_BITS - 1);
+        let mut cur_opt: Option<u32> = Some(0);
+        let mut best: u32 = 0;
+        let mut slot_prefix: usize = 0;
+        let mut depth: u8 = 0;
+        while depth < descend_limit {
+            let shift: u8 = max_bits - depth - TBM_STRIDE_BITS;
+            let nibble: usize = ((net >> shift) & TBM_NIBBLE_MASK) as usize;
+            if let Some(node_idx) = cur_opt {
+                let Self { nodes, .. } = self;
+                let node: &TbmNode = &nodes[node_idx as usize];
+                let hit: u32 = node.best_internal_for_nibble(nibble);
+                if hit != 0 {
+                    best = hit;
+                }
+                cur_opt = node.child_for_nibble(nibble);
+            }
+            slot_prefix = (slot_prefix << TBM_STRIDE_BITS) | nibble;
+            depth += TBM_STRIDE_BITS;
+        }
+        self.fill_dir_subtree(cur_opt, depth, dir_bits, slot_prefix, best);
+    }
+
+    /// Inserts or replaces `(net, prefix_len) -> value` in this Tree-Bitmap trie.
+    ///
+    /// # Arguments
+    ///
+    /// - `u128` - Canonical masked network address.
+    /// - `u8` - Prefix length (`0..=max_bits`).
+    /// - `u8` - Address bit width (`32` or `128`).
+    /// - `u8` - Direct-table bit width (`12` or `8`).
+    /// - `V` - Route payload value.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<V>` - Replaced previous value if `(net, prefix_len)` already existed.
+    pub(crate) fn insert(
+        &mut self,
+        net: u128,
+        prefix_len: u8,
+        max_bits: u8,
+        dir_bits: u8,
+        value: V,
+    ) -> Option<V> {
+        let is_empty_nodes: bool = {
+            let Self { nodes, .. } = self;
+            nodes.is_empty()
+        };
+        if is_empty_nodes {
+            let _: u32 = self.alloc_node();
+            let Self { dir, .. } = self;
+            dir.resize(1usize << dir_bits, 0);
+        }
+        let mut cur: usize = 0;
+        let mut depth: u8 = 0;
+        while depth + TBM_STRIDE_BITS <= prefix_len {
+            let shift: u8 = max_bits - depth - TBM_STRIDE_BITS;
+            let nibble: usize = ((net >> shift) & TBM_NIBBLE_MASK) as usize;
+            let cbit: u16 = 1u16 << nibble;
+            let existing: Option<u32> = {
+                let Self { nodes, .. } = self;
+                nodes[cur].child_for_nibble(nibble)
+            };
+            let next_node: u32 = match existing {
+                Some(child) => child,
+                None => {
+                    let created: u32 = self.alloc_node();
+                    let Self { nodes, .. } = self;
+                    let cidx: usize = (nodes[cur].child_bitmap & (cbit - 1)).count_ones() as usize;
+                    nodes[cur].child_bitmap |= cbit;
+                    nodes[cur].children.insert(cidx, created);
+                    created
+                }
+            };
+            cur = next_node as usize;
+            depth += TBM_STRIDE_BITS;
+        }
+        let sub_len: u32 = u32::from(prefix_len - depth);
+        let sub_val: u32 = if sub_len == 0 {
+            0
+        } else {
+            ((net >> (max_bits - prefix_len)) & ((1u128 << sub_len) - 1)) as u32
+        };
+        let bit_pos: u32 = TbmNode::internal_bit_pos(sub_len, sub_val);
+        let bit: u16 = 1u16 << bit_pos;
+        let existing_val_id: Option<usize> = {
+            let Self { nodes, .. } = self;
+            if (nodes[cur].internal_bitmap & bit) != 0 {
+                let v_pos: usize = (nodes[cur].internal_bitmap & (bit - 1)).count_ones() as usize;
+                Some(nodes[cur].vals[v_pos] as usize)
+            } else {
+                None
+            }
+        };
+        if let Some(val_id) = existing_val_id {
+            let Self { values, .. } = self;
+            return values[val_id].replace(value);
+        }
+        let val_id: u32 = self.alloc_value(value);
+        {
+            let Self { nodes, len, .. } = self;
+            let v_pos: usize = (nodes[cur].internal_bitmap & (bit - 1)).count_ones() as usize;
+            nodes[cur].internal_bitmap |= bit;
+            nodes[cur].vals.insert(v_pos, val_id);
+            *len += 1;
+        }
+        self.refresh_dir_for_prefix(net, prefix_len, max_bits, dir_bits);
+        None
+    }
+
+    /// Removes the exact route `(net, prefix_len)` from this Tree-Bitmap trie and prunes empty nodes.
+    ///
+    /// # Arguments
+    ///
+    /// - `u128` - Canonical masked network address.
+    /// - `u8` - Prefix length (`0..=max_bits`).
+    /// - `u8` - Address bit width (`32` or `128`).
+    /// - `u8` - Direct-table bit width (`12` or `8`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<V>` - Removed value if present, or `None`.
+    pub(crate) fn remove(
+        &mut self,
+        net: u128,
+        prefix_len: u8,
+        max_bits: u8,
+        dir_bits: u8,
+    ) -> Option<V> {
+        let mut path: [(u32, usize); 32] = [(0, 0); 32];
+        let mut path_len: usize = 0;
+        let mut cur: usize = 0;
+        let removed: Option<V> = {
+            let Self {
+                nodes,
+                values,
+                free_values,
+                free_nodes,
+                dir,
+                len,
+            } = self;
+            if nodes.is_empty() {
+                return None;
+            }
+            let mut depth: u8 = 0;
+            while depth + TBM_STRIDE_BITS <= prefix_len {
+                let shift: u8 = max_bits - depth - TBM_STRIDE_BITS;
+                let nibble: usize = ((net >> shift) & TBM_NIBBLE_MASK) as usize;
+                let next_node: u32 = nodes[cur].child_for_nibble(nibble)?;
+                path[path_len] = (cur as u32, nibble);
+                path_len += 1;
+                cur = next_node as usize;
+                depth += TBM_STRIDE_BITS;
+            }
+            let sub_len: u32 = u32::from(prefix_len - depth);
+            let sub_val: u32 = if sub_len == 0 {
+                0
+            } else {
+                ((net >> (max_bits - prefix_len)) & ((1u128 << sub_len) - 1)) as u32
+            };
+            let bit_pos: u32 = TbmNode::internal_bit_pos(sub_len, sub_val);
+            let bit: u16 = 1u16 << bit_pos;
+            if (nodes[cur].internal_bitmap & bit) == 0 {
+                return None;
+            }
+            let v_pos: usize = (nodes[cur].internal_bitmap & (bit - 1)).count_ones() as usize;
+            let val_id: u32 = nodes[cur].vals.remove(v_pos);
+            nodes[cur].internal_bitmap &= !bit;
+            let taken: Option<V> = values[val_id as usize].take();
+            free_values.push(val_id);
+            *len -= 1;
+            while path_len > 0 && nodes[cur].internal_bitmap == 0 && nodes[cur].child_bitmap == 0 {
+                let dead_node: u32 = cur as u32;
+                path_len -= 1;
+                let (parent, nibble): (u32, usize) = path[path_len];
+                let p_idx: usize = parent as usize;
+                let cbit: u16 = 1u16 << nibble;
+                let cidx: usize = (nodes[p_idx].child_bitmap & (cbit - 1)).count_ones() as usize;
+                let _: u32 = nodes[p_idx].children.remove(cidx);
+                nodes[p_idx].child_bitmap &= !cbit;
+                free_nodes.push(dead_node);
+                cur = p_idx;
+            }
+            if *len == 0 {
+                nodes.clear();
+                values.clear();
+                free_values.clear();
+                free_nodes.clear();
+                dir.clear();
+                return taken;
+            }
+            taken
+        };
+        self.refresh_dir_for_prefix(net, prefix_len, max_bits, dir_bits);
+        removed
+    }
+
+    /// Resolves the longest-prefix IPv4 route matching `raw` via DIR-12 + 4-bit Tree-Bitmap.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Host-order IPv4 address.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&V>` - Borrowed value of the longest matching prefix, or `None`.
+    #[inline(always)]
+    pub(crate) fn lookup_v4(&self, raw: u32) -> Option<&V> {
+        let Self {
+            nodes, values, dir, ..
+        } = self;
+        if dir.is_empty() {
+            return None;
+        }
+        let entry: u64 = unsafe { *dir.get_unchecked((raw >> TBM_V4_DIR_SHIFT) as usize) };
+        let mut best: u32 = entry as u32;
+        let mut node_plus_one: u32 = (entry >> TBM_DIR_NODE_SHIFT) as u32;
+        if node_plus_one != 0 {
+            let mut shift: u32 = 16;
+            loop {
+                let node: &TbmNode = unsafe { nodes.get_unchecked((node_plus_one - 1) as usize) };
+                let nibble: usize = if shift < 32 {
+                    ((raw >> shift) & 0xF) as usize
+                } else {
+                    0
+                };
+                let hit: u32 = node.best_internal_for_nibble(nibble);
+                if hit != 0 {
+                    best = hit;
+                }
+                if shift >= 32 {
+                    break;
+                }
+                let Some(next) = node.child_for_nibble(nibble) else {
+                    break;
+                };
+                node_plus_one = next + 1;
+                shift = shift.wrapping_sub(4);
+            }
+        }
+        if best == 0 {
+            None
+        } else {
+            unsafe { values.get_unchecked((best - 1) as usize) }.as_ref()
+        }
+    }
+
+    /// Resolves the longest-prefix IPv6 route matching `raw` via DIR-12 + 4-bit Tree-Bitmap.
+    ///
+    /// # Arguments
+    ///
+    /// - `u128` - Host-order IPv6 address.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&V>` - Borrowed value of the longest matching prefix, or `None`.
+    #[inline(always)]
+    pub(crate) fn lookup_v6(&self, raw: u128) -> Option<&V> {
+        let Self {
+            nodes, values, dir, ..
+        } = self;
+        if dir.is_empty() {
+            return None;
+        }
+        let hi: u64 = (raw >> 64) as u64;
+        let lo: u64 = raw as u64;
+        let entry: u64 = unsafe { *dir.get_unchecked((hi >> TBM_V6_HI_DIR_SHIFT) as usize) };
+        let mut best: u32 = entry as u32;
+        let mut node_plus_one: u32 = (entry >> TBM_DIR_NODE_SHIFT) as u32;
+        if node_plus_one != 0 {
+            let mut shift: u32 = 112;
+            loop {
+                let node: &TbmNode = unsafe { nodes.get_unchecked((node_plus_one - 1) as usize) };
+                let nibble: usize = if shift >= 128 {
+                    0
+                } else if shift >= 64 {
+                    ((hi >> (shift - 64)) & 0xF) as usize
+                } else {
+                    ((lo >> shift) & 0xF) as usize
+                };
+                let hit: u32 = node.best_internal_for_nibble(nibble);
+                if hit != 0 {
+                    best = hit;
+                }
+                if shift >= 128 {
+                    break;
+                }
+                let Some(next) = node.child_for_nibble(nibble) else {
+                    break;
+                };
+                node_plus_one = next + 1;
+                shift = shift.wrapping_sub(4);
+            }
+        }
+        if best == 0 {
+            None
+        } else {
+            unsafe { values.get_unchecked((best - 1) as usize) }.as_ref()
+        }
+    }
+
+    /// Compares two Tree-Bitmap subtrees canonically by logical prefix structure and stored values.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other trie to compare against.
+    /// - `usize` - Node index in `self`.
+    /// - `usize` - Node index in `other`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when both subtrees encode identical prefix-to-value mappings.
+    fn subtree_eq(&self, other: &Self, a_idx: usize, b_idx: usize) -> bool
+    where
+        V: PartialEq,
+    {
+        let Self {
+            nodes: a_nodes,
+            values: a_values,
+            ..
+        } = self;
+        let Self {
+            nodes: b_nodes,
+            values: b_values,
+            ..
+        } = other;
+        let a: &TbmNode = &a_nodes[a_idx];
+        let b: &TbmNode = &b_nodes[b_idx];
+        if a.internal_bitmap != b.internal_bitmap || a.child_bitmap != b.child_bitmap {
+            return false;
+        }
+        for (&va, &vb) in a.vals.iter().zip(b.vals.iter()) {
+            if a_values[va as usize] != b_values[vb as usize] {
+                return false;
+            }
+        }
+        for (&ca, &cb) in a.children.iter().zip(b.children.iter()) {
+            if !self.subtree_eq(other, ca as usize, cb as usize) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Canonical insertion-order-independent equality for [`TbmTrie`].
+impl<V> PartialEq for TbmTrie<V>
+where
+    V: PartialEq,
+{
+    /// Compares two tries by logical route sets regardless of arena allocation history.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other trie to compare against.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when both tries contain identical prefixes and equal values.
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        if self.len() == 0 {
+            return true;
+        }
+        self.subtree_eq(other, 0, 0)
+    }
+}
+
+/// Reflexive equality marker for [`TbmTrie`].
+impl<V> Eq for TbmTrie<V> where V: Eq {}
+
+/// Canonical equality for [`IpCidrMap`].
+impl<V> PartialEq for IpCidrMap<V>
+where
+    V: PartialEq,
+{
+    /// Compares two routing maps by logical IPv4 and IPv6 route sets.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Other routing map to compare against.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when both maps contain identical IPv4 and IPv6 routes.
+    fn eq(&self, other: &Self) -> bool {
+        let Self { v4: a4, v6: a6 } = self;
+        let Self { v4: b4, v6: b6 } = other;
+        a4 == b4 && a6 == b6
+    }
+}
+
+/// Reflexive equality marker for [`IpCidrMap`].
+impl<V> Eq for IpCidrMap<V> where V: Eq {}
+
 /// Default empty construction for [`IpCidrMap`].
 impl<V> Default for IpCidrMap<V> {
     /// Creates an empty longest-prefix-match routing map.
@@ -1855,9 +2511,8 @@ impl<V> IpCidrMap<V> {
     /// - `Self` - Empty routing map.
     pub fn new() -> Self {
         Self {
-            v4_buckets: Vec::new(),
-            v6_buckets: Vec::new(),
-            count: 0,
+            v4: TbmTrie::new(),
+            v6: TbmTrie::new(),
         }
     }
 
@@ -1868,8 +2523,8 @@ impl<V> IpCidrMap<V> {
     /// - `usize` - Total route count.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        let Self { count, .. } = self;
-        *count
+        let Self { v4, v6 } = self;
+        v4.len() + v6.len()
     }
 
     /// Returns `true` when the map holds zero routes.
@@ -1893,58 +2548,22 @@ impl<V> IpCidrMap<V> {
     ///
     /// - `Option<V>` - Replaced previous value, or `None` if `cidr` was absent.
     pub fn insert(&mut self, cidr: IpCidr, value: V) -> Option<V> {
-        let Self {
-            v4_buckets,
-            v6_buckets,
-            count,
-        } = self;
+        let Self { v4, v6 } = self;
         match cidr {
-            IpCidr::V4(v4) => {
-                let prefix_len: u8 = v4.get_prefix_len();
-                let mask: u32 = v4.get_mask_u32();
-                let net: u32 = v4.get_network_u32();
-                let b_idx: usize = match v4_buckets
-                    .binary_search_by(|entry: &V4MapBucket<V>| prefix_len.cmp(&entry.0))
-                {
-                    Ok(idx) => idx,
-                    Err(idx) => {
-                        v4_buckets.insert(idx, (prefix_len, mask, Vec::new()));
-                        idx
-                    }
-                };
-                let entries: &mut Vec<(u32, V)> = &mut v4_buckets[b_idx].2;
-                match entries.binary_search_by_key(&net, |(k, _): &(u32, V)| *k) {
-                    Ok(pos) => Some(mem::replace(&mut entries[pos].1, value)),
-                    Err(pos) => {
-                        entries.insert(pos, (net, value));
-                        *count += 1;
-                        None
-                    }
-                }
-            }
-            IpCidr::V6(v6) => {
-                let prefix_len: u8 = v6.get_prefix_len();
-                let mask: u128 = v6.get_mask_u128();
-                let net: u128 = v6.get_network_u128();
-                let b_idx: usize = match v6_buckets
-                    .binary_search_by(|entry: &V6MapBucket<V>| prefix_len.cmp(&entry.0))
-                {
-                    Ok(idx) => idx,
-                    Err(idx) => {
-                        v6_buckets.insert(idx, (prefix_len, mask, Vec::new()));
-                        idx
-                    }
-                };
-                let entries: &mut Vec<(u128, V)> = &mut v6_buckets[b_idx].2;
-                match entries.binary_search_by_key(&net, |(k, _): &(u128, V)| *k) {
-                    Ok(pos) => Some(mem::replace(&mut entries[pos].1, value)),
-                    Err(pos) => {
-                        entries.insert(pos, (net, value));
-                        *count += 1;
-                        None
-                    }
-                }
-            }
+            IpCidr::V4(c4) => v4.insert(
+                u128::from(c4.get_network_u32()),
+                c4.get_prefix_len(),
+                TBM_V4_MAX_BITS,
+                TBM_V4_DIR_BITS,
+                value,
+            ),
+            IpCidr::V6(c6) => v6.insert(
+                c6.get_network_u128(),
+                c6.get_prefix_len(),
+                TBM_V6_MAX_BITS,
+                TBM_V6_DIR_BITS,
+                value,
+            ),
         }
     }
 
@@ -1958,46 +2577,20 @@ impl<V> IpCidrMap<V> {
     ///
     /// - `Option<V>` - Removed value, or `None` if absent.
     pub fn remove(&mut self, cidr: IpCidr) -> Option<V> {
-        let Self {
-            v4_buckets,
-            v6_buckets,
-            count,
-        } = self;
+        let Self { v4, v6 } = self;
         match cidr {
-            IpCidr::V4(v4) => {
-                let prefix_len: u8 = v4.get_prefix_len();
-                let net: u32 = v4.get_network_u32();
-                let b_idx: usize = v4_buckets
-                    .binary_search_by(|entry: &V4MapBucket<V>| prefix_len.cmp(&entry.0))
-                    .ok()?;
-                let pos: usize = v4_buckets[b_idx]
-                    .2
-                    .binary_search_by_key(&net, |(k, _): &(u32, V)| *k)
-                    .ok()?;
-                let (_, removed): (u32, V) = v4_buckets[b_idx].2.remove(pos);
-                if v4_buckets[b_idx].2.is_empty() {
-                    let _: V4MapBucket<V> = v4_buckets.remove(b_idx);
-                }
-                *count -= 1;
-                Some(removed)
-            }
-            IpCidr::V6(v6) => {
-                let prefix_len: u8 = v6.get_prefix_len();
-                let net: u128 = v6.get_network_u128();
-                let b_idx: usize = v6_buckets
-                    .binary_search_by(|entry: &V6MapBucket<V>| prefix_len.cmp(&entry.0))
-                    .ok()?;
-                let pos: usize = v6_buckets[b_idx]
-                    .2
-                    .binary_search_by_key(&net, |(k, _): &(u128, V)| *k)
-                    .ok()?;
-                let (_, removed): (u128, V) = v6_buckets[b_idx].2.remove(pos);
-                if v6_buckets[b_idx].2.is_empty() {
-                    let _: V6MapBucket<V> = v6_buckets.remove(b_idx);
-                }
-                *count -= 1;
-                Some(removed)
-            }
+            IpCidr::V4(c4) => v4.remove(
+                u128::from(c4.get_network_u32()),
+                c4.get_prefix_len(),
+                TBM_V4_MAX_BITS,
+                TBM_V4_DIR_BITS,
+            ),
+            IpCidr::V6(c6) => v6.remove(
+                c6.get_network_u128(),
+                c6.get_prefix_len(),
+                TBM_V6_MAX_BITS,
+                TBM_V6_DIR_BITS,
+            ),
         }
     }
 
@@ -2010,6 +2603,7 @@ impl<V> IpCidrMap<V> {
     /// # Returns
     ///
     /// - `Option<&V>` - Borrowed value of the longest matching prefix, or `None`.
+    #[inline(always)]
     pub fn get(&self, addr: IpAddr) -> Option<&V> {
         match addr {
             IpAddr::V4(v4) => self.get_v4(v4),
@@ -2026,16 +2620,10 @@ impl<V> IpCidrMap<V> {
     /// # Returns
     ///
     /// - `Option<&V>` - Borrowed value of the longest matching IPv4 prefix, or `None`.
+    #[inline(always)]
     pub fn get_v4(&self, addr: Ipv4Addr) -> Option<&V> {
-        let Self { v4_buckets, .. } = self;
-        let raw: u32 = u32::from(addr);
-        for (_, mask, entries) in v4_buckets {
-            let masked: u32 = raw & *mask;
-            if let Ok(pos) = entries.binary_search_by_key(&masked, |(k, _): &(u32, V)| *k) {
-                return Some(&entries[pos].1);
-            }
-        }
-        None
+        let Self { v4, .. } = self;
+        v4.lookup_v4(u32::from(addr))
     }
 
     /// Resolves the longest-prefix IPv6 route matching `addr`.
@@ -2047,15 +2635,9 @@ impl<V> IpCidrMap<V> {
     /// # Returns
     ///
     /// - `Option<&V>` - Borrowed value of the longest matching IPv6 prefix, or `None`.
+    #[inline(always)]
     pub fn get_v6(&self, addr: Ipv6Addr) -> Option<&V> {
-        let Self { v6_buckets, .. } = self;
-        let raw: u128 = u128::from(addr);
-        for (_, mask, entries) in v6_buckets {
-            let masked: u128 = raw & *mask;
-            if let Ok(pos) = entries.binary_search_by_key(&masked, |(k, _): &(u128, V)| *k) {
-                return Some(&entries[pos].1);
-            }
-        }
-        None
+        let Self { v6, .. } = self;
+        v6.lookup_v6(u128::from(addr))
     }
 }

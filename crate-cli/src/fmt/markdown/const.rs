@@ -169,6 +169,15 @@ pub(crate) const MD_BYTE_PIPE: u8 = b'|';
 /// ASCII space byte (` `).
 pub(crate) const MD_BYTE_SPACE: u8 = b' ';
 
+/// ASCII horizontal tab byte (`\t`).
+pub(crate) const MD_BYTE_TAB: u8 = b'\t';
+
+/// ASCII backslash byte (`\`).
+pub(crate) const MD_BYTE_BACKSLASH: u8 = b'\\';
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const MD_BYTE_ZERO: u8 = b'0';
+
 /// ASCII line feed byte (`\n`).
 pub(crate) const MD_BYTE_LF: u8 = b'\n';
 

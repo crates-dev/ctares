@@ -590,7 +590,7 @@ impl CoverageRunner {
         changed_lines: &HashMap<PathBuf, HashSet<usize>>,
         options: &CoverageOptions,
     ) -> Result<CoverageReport, CoverageError> {
-        let parsed: LlvmExportRoot = serde_json::from_str(raw_json).map_err(map_serde_err)?;
+        let parsed: LlvmExportRoot<'_> = serde_json::from_str(raw_json).map_err(map_serde_err)?;
         let mut raw_path_cache: HashMap<&str, Option<usize>> = HashMap::new();
         let mut rel_to_slot: HashMap<String, usize> = HashMap::new();
         let mut merged_files: Vec<MergedFileAccum> = Vec::new();
@@ -600,7 +600,7 @@ impl CoverageRunner {
         for data_entry in &parsed.data {
             for f_entry in &data_entry.files {
                 let Some(slot_idx) = resolve_file_slot(
-                    &f_entry.filename,
+                    f_entry.filename.as_ref(),
                     repo_root,
                     excludes,
                     &mut raw_path_cache,
@@ -625,7 +625,7 @@ impl CoverageRunner {
                     continue;
                 };
                 let Some(primary_slot) = resolve_file_slot(
-                    primary_name,
+                    primary_name.as_ref(),
                     repo_root,
                     excludes,
                     &mut raw_path_cache,
@@ -647,7 +647,7 @@ impl CoverageRunner {
                         continue;
                     };
                     let Some(reg_slot) = resolve_file_slot(
-                        reg_fname,
+                        reg_fname.as_ref(),
                         repo_root,
                         excludes,
                         &mut raw_path_cache,

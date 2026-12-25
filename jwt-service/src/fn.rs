@@ -1408,6 +1408,27 @@ pub(crate) fn is_valid_b64url_sig_43(input: &[u8; HS256_SIGNATURE_B64_LEN]) -> b
     (bad & 0x80) == 0 && (last & 0x03) == 0
 }
 
+/// Packs a 16-lane NEON byte comparison result into a 64-bit mask with one bit per lane at `4 * lane`.
+///
+/// # Arguments
+///
+/// - `uint8x16_t` - Comparison mask where each lane is `0x00` or `0xFF`.
+///
+/// # Returns
+///
+/// - `u64` - Bitmask with bit `4 * lane` set iff lane `lane` matched.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) unsafe fn neon_byte_mask(cmp: uint8x16_t) -> u64 {
+    // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+    unsafe {
+        vget_lane_u64(
+            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(cmp), 4)),
+            0,
+        ) & NEON_NIBBLE_LO
+    }
+}
+
 /// Scans an unescaped JSON string literal starting after its opening quote.
 ///
 /// # Arguments
@@ -1423,6 +1444,41 @@ fn scan_plain_json_str(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
     let mut idx: usize = start;
     let len: usize = bytes.len();
     let mut ascii_or: u8 = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if idx + 16 <= len {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is baseline on little-endian aarch64 and `idx + 16 <= len` keeps every load in bounds.
+        unsafe {
+            let vquote: uint8x16_t = vdupq_n_u8(JSON_QUOTE);
+            let vbackslash: uint8x16_t = vdupq_n_u8(JSON_BACKSLASH);
+            let vctrl: uint8x16_t = vdupq_n_u8(JSON_CONTROL_LIMIT);
+            let mut v_ascii: uint8x16_t = vdupq_n_u8(0);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let special: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbackslash)),
+                    vcltq_u8(chunk, vctrl),
+                );
+                let mask: u64 = neon_byte_mask(special);
+                if mask != 0 {
+                    let pos: usize = idx + ((mask.trailing_zeros() as usize) >> 2);
+                    if *ptr.add(pos) != JSON_QUOTE {
+                        return None;
+                    }
+                    let slice: &[u8] = &bytes[start..pos];
+                    if vmaxvq_u8(vorrq_u8(v_ascii, chunk)) < 0x80 {
+                        // SAFETY: Every byte in `start..idx + 16` (including `slice`) is `< 0x80`.
+                        return Some((from_utf8_unchecked(slice), pos));
+                    }
+                    let s: &str = from_utf8(slice).ok()?;
+                    return Some((s, pos));
+                }
+                v_ascii = vorrq_u8(v_ascii, chunk);
+                idx += 16;
+            }
+            ascii_or = vmaxvq_u8(v_ascii);
+        }
+    }
     while idx < len {
         let b: u8 = bytes[idx];
         if b == JSON_QUOTE {

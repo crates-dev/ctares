@@ -227,6 +227,161 @@ fn collect_literals(tokens: &[GlobToken]) -> Option<String> {
     Some(out)
 }
 
+/// Packs a 16-lane NEON byte comparison result into a 64-bit mask with one bit per lane at `4 * lane`.
+///
+/// # Arguments
+///
+/// - `uint8x16_t` - Comparison mask where each lane is `0x00` or `0xFF`.
+///
+/// # Returns
+///
+/// - `u64` - Bitmask with bit `4 * lane` set iff lane `lane` matched.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn neon_byte_mask(cmp: uint8x16_t) -> u64 {
+    // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+    unsafe {
+        vget_lane_u64(
+            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(cmp), 4)),
+            0,
+        ) & NEON_NIBBLE_LO
+    }
+}
+
+/// Returns the byte offset of the first `needle` in `bytes`, or `None` if absent.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Byte slice to scan.
+/// - `u8` - Target byte to locate.
+///
+/// # Returns
+///
+/// - `Option<usize>` - First index of `needle`, or `None`.
+#[inline(always)]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut i: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is baseline on little-endian aarch64 and `i + 16 <= len` keeps every load in bounds.
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            while i + 16 <= len {
+                let mask: u64 = neon_byte_mask(vceqq_u8(vld1q_u8(ptr.add(i)), vneedle));
+                if mask != 0 {
+                    return Some(i + ((mask.trailing_zeros() as usize) >> 2));
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"` and `i + 16 <= len` keeps every load in bounds.
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            while i + 16 <= len {
+                let mask: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(i).cast::<__m128i>()),
+                    vneedle,
+                )) as u32;
+                if mask != 0 {
+                    return Some(i + (mask.trailing_zeros() as usize));
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    #[cfg(target_endian = "little")]
+    {
+        let splat: u64 = u64::from(needle).wrapping_mul(SWAR_LO);
+        while i + 8 <= len {
+            let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+            let xor: u64 = word ^ splat;
+            let has_zero: u64 = xor.wrapping_sub(SWAR_LO) & !xor & SWAR_HI;
+            if has_zero != 0 {
+                return Some(i + ((has_zero.trailing_zeros() as usize) >> 3));
+            }
+            i += 8;
+        }
+    }
+    while i < len {
+        if unsafe { *ptr.add(i) } == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns the offset of the first `needle` or `/` in `bytes`, paired with whether it matched `needle`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Byte slice to scan.
+/// - `u8` - Target byte distinct from `/`.
+///
+/// # Returns
+///
+/// - `Option<(usize, bool)>` - `Some((offset, is_needle))`, or `None` if neither occurs.
+#[inline(always)]
+fn find_byte_or_slash(bytes: &[u8], needle: u8) -> Option<(usize, bool)> {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut i: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is baseline on little-endian aarch64 and `i + 16 <= len` keeps every load in bounds.
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            let vslash: uint8x16_t = vdupq_n_u8(PATH_SEP_BYTE);
+            while i + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vneedle), vceqq_u8(chunk, vslash));
+                let mask: u64 = neon_byte_mask(hit);
+                if mask != 0 {
+                    let pos: usize = i + ((mask.trailing_zeros() as usize) >> 2);
+                    return Some((pos, *ptr.add(pos) == needle));
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"` and `i + 16 <= len` keeps every load in bounds.
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            let vslash: __m128i = _mm_set1_epi8(PATH_SEP_BYTE as i8);
+            while i + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let hit: __m128i = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, vneedle),
+                    _mm_cmpeq_epi8(chunk, vslash),
+                );
+                let mask: u32 = _mm_movemask_epi8(hit) as u32;
+                if mask != 0 {
+                    let pos: usize = i + (mask.trailing_zeros() as usize);
+                    return Some((pos, *ptr.add(pos) == needle));
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < len {
+        let b: u8 = unsafe { *ptr.add(i) };
+        if b == needle || b == PATH_SEP_BYTE {
+            return Some((i, b == needle));
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Returns the byte offset of the first `/` in `bytes`, or `None` if absent.
 ///
 /// # Arguments
@@ -238,26 +393,7 @@ fn collect_literals(tokens: &[GlobToken]) -> Option<String> {
 /// - `Option<usize>` - First index of `b'/'`, or `None`.
 #[inline(always)]
 fn find_slash(bytes: &[u8]) -> Option<usize> {
-    let len: usize = bytes.len();
-    let ptr: *const u8 = bytes.as_ptr();
-    let mut i: usize = 0;
-    #[cfg(target_endian = "little")]
-    while i + 8 <= len {
-        let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
-        let xor: u64 = word ^ SWAR_SLASH;
-        let has_zero: u64 = xor.wrapping_sub(SWAR_LO) & !xor & SWAR_HI;
-        if has_zero != 0 {
-            return Some(i + ((has_zero.trailing_zeros() as usize) >> 3));
-        }
-        i += 8;
-    }
-    while i < len {
-        if unsafe { *ptr.add(i) } == PATH_SEP_BYTE {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    find_byte(bytes, PATH_SEP_BYTE)
 }
 
 /// Returns whether `bytes` contains at least one `/` byte.
@@ -294,6 +430,54 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let limit: usize = hlen - nlen;
     let hptr: *const u8 = haystack.as_ptr();
     let mut i: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is baseline on little-endian aarch64 and `i + 16 <= limit + 1` keeps both `i..i+16` and `i+last_idx..i+last_idx+16` in bounds.
+        unsafe {
+            let vfirst: uint8x16_t = vdupq_n_u8(first);
+            let vlast: uint8x16_t = vdupq_n_u8(last);
+            while i + 16 <= limit + 1 {
+                let c0: uint8x16_t = vceqq_u8(vld1q_u8(hptr.add(i)), vfirst);
+                let c1: uint8x16_t = vceqq_u8(vld1q_u8(hptr.add(i + last_idx)), vlast);
+                let mut hits: u64 = neon_byte_mask(vandq_u8(c0, c1));
+                while hits != 0 {
+                    let off: usize = i + ((hits.trailing_zeros() as usize) >> 2);
+                    if haystack.get_unchecked(off..off + nlen) == needle {
+                        return Some(off);
+                    }
+                    hits &= hits - 1;
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"` and `i + 16 <= limit + 1` keeps both 16-byte loads in bounds.
+        unsafe {
+            let vfirst: __m128i = _mm_set1_epi8(first as i8);
+            let vlast: __m128i = _mm_set1_epi8(last as i8);
+            while i + 16 <= limit + 1 {
+                let c0: __m128i =
+                    _mm_cmpeq_epi8(_mm_loadu_si128(hptr.add(i).cast::<__m128i>()), vfirst);
+                let c1: __m128i = _mm_cmpeq_epi8(
+                    _mm_loadu_si128(hptr.add(i + last_idx).cast::<__m128i>()),
+                    vlast,
+                );
+                let mut hits: u32 = _mm_movemask_epi8(_mm_and_si128(c0, c1)) as u32;
+                while hits != 0 {
+                    let off: usize = i + (hits.trailing_zeros() as usize);
+                    if haystack.get_unchecked(off..off + nlen) == needle {
+                        return Some(off);
+                    }
+                    hits &= hits - 1;
+                }
+                i += 16;
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     #[cfg(target_endian = "little")]
     {
         let splat: u64 = u64::from(first).wrapping_mul(SWAR_LO);
@@ -646,7 +830,11 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
                 && candidate.starts_with(prefix.as_str())
                 && candidate.ends_with(suffix.as_str())
         }
-        CompiledBranch::Contains(sub) => candidate.contains(sub.as_str()),
+        CompiledBranch::Contains(sub) => {
+            let needle: &[u8] = sub.as_bytes();
+            let haystack: &[u8] = candidate.as_bytes();
+            haystack.len() >= needle.len() && find_bytes(haystack, needle).is_some()
+        }
         CompiledBranch::DoubleStarSlashStarSuffix(suf) => {
             candidate.ends_with(suf.as_str())
                 && contains_slash(&candidate.as_bytes()[..candidate.len() - suf.len()])
@@ -817,6 +1005,20 @@ fn match_tokens_ascii(
                     if ti + 1 == tlen {
                         return true;
                     }
+                    if let GlobToken::Literal(anchor) = unsafe { *tokens.get_unchecked(ti + 1) }
+                        && (anchor as u32) < 128
+                    {
+                        let Some(off) = find_byte(&bytes[bi..], anchor as u8) else {
+                            return false;
+                        };
+                        let hit: usize = bi + off;
+                        dstar_ti = Some(ti);
+                        dstar_bi = hit;
+                        star_ti = None;
+                        bi = hit + 1;
+                        ti += 2;
+                        continue;
+                    }
                     dstar_ti = Some(ti);
                     dstar_bi = bi;
                     star_ti = None;
@@ -827,6 +1029,22 @@ fn match_tokens_ascii(
                     if ti + 1 == tlen {
                         if !contains_slash(&bytes[bi..]) {
                             return true;
+                        }
+                        if dstar_ti.is_none() {
+                            return false;
+                        }
+                    } else if let GlobToken::Literal(anchor) =
+                        unsafe { *tokens.get_unchecked(ti + 1) }
+                        && (anchor as u32) < 128
+                        && anchor != PATH_SEP
+                    {
+                        if let Some((off, true)) = find_byte_or_slash(&bytes[bi..], anchor as u8) {
+                            let hit: usize = bi + off;
+                            star_ti = Some(ti);
+                            star_bi = hit;
+                            bi = hit + 1;
+                            ti += 2;
+                            continue;
                         }
                         if dstar_ti.is_none() {
                             return false;
@@ -865,14 +1083,42 @@ fn match_tokens_ascii(
         if let Some(s_ti) = star_ti
             && unsafe { *bytes.get_unchecked(star_bi) } != PATH_SEP_BYTE
         {
-            star_bi += 1;
-            bi = star_bi;
-            ti = s_ti + 1;
-            continue;
+            let next_start: usize = star_bi + 1;
+            if let GlobToken::Literal(anchor) = unsafe { *tokens.get_unchecked(s_ti + 1) }
+                && (anchor as u32) < 128
+                && anchor != PATH_SEP
+            {
+                if let Some((off, true)) = find_byte_or_slash(&bytes[next_start..], anchor as u8) {
+                    let hit: usize = next_start + off;
+                    star_bi = hit;
+                    bi = hit + 1;
+                    ti = s_ti + 2;
+                    continue;
+                }
+            } else {
+                star_bi = next_start;
+                bi = next_start;
+                ti = s_ti + 1;
+                continue;
+            }
         }
         if let Some(ds_ti) = dstar_ti {
-            dstar_bi += 1;
-            bi = dstar_bi;
+            let next_start: usize = dstar_bi + 1;
+            if let GlobToken::Literal(anchor) = unsafe { *tokens.get_unchecked(ds_ti + 1) }
+                && (anchor as u32) < 128
+            {
+                let Some(off) = find_byte(&bytes[next_start..], anchor as u8) else {
+                    return false;
+                };
+                let hit: usize = next_start + off;
+                dstar_bi = hit;
+                bi = hit + 1;
+                ti = ds_ti + 2;
+                star_ti = None;
+                continue;
+            }
+            dstar_bi = next_start;
+            bi = next_start;
             ti = ds_ti + 1;
             star_ti = None;
             continue;

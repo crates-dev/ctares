@@ -549,9 +549,12 @@ impl DispatchPolicy {
                 let matrix_ref: Option<&BitPlaneMatrix> = swar_matrix.as_deref();
                 let _: ScopedJoinHandle<'_, ()> = scope.spawn(move || {
                     if let Some(matrix) = matrix_ref {
-                        for (slot, query) in out_chunk.iter_mut().zip(q_chunk.iter()) {
-                            *slot = matrix.query_overlaps_swar(query, clamped_min, top_k);
-                        }
+                        matrix.query_overlaps_batch_swar_into(
+                            q_chunk,
+                            clamped_min,
+                            top_k,
+                            out_chunk,
+                        );
                     } else {
                         let mut scratch: DenseScratch = DenseScratch::default();
                         for (slot, query) in out_chunk.iter_mut().zip(q_chunk.iter()) {
@@ -739,6 +742,7 @@ impl BitPlaneMatrix {
                         unsafe {
                             Self::eval_swar_fast_neon(
                                 self,
+                                0,
                                 neon_chunks,
                                 q_bits,
                                 &masks,
@@ -854,11 +858,12 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Evaluates `neon_chunks` 128-doc blocks on little-endian ARM64 using a NEON Harley-Seal 3:2 CSA vertical adder.
+    /// Evaluates `[block_start..block_end)` 128-doc blocks on little-endian ARM64 using a 2x-unrolled 256-doc NEON Harley-Seal 3:2 CSA vertical adder.
     ///
     /// # Arguments
     ///
-    /// - `usize` - Number of full 128-doc blocks (`4` `u32` words each) to evaluate.
+    /// - `usize` - Inclusive starting 128-doc block index.
+    /// - `usize` - Exclusive ending 128-doc block index (`block_end * 4 <= wpp`).
     /// - `&[u16]` - Active query bit indices (`<= 63`).
     /// - `&[u64; 6]` - Bit-replicated threshold masks for the 6-bit vertical adder.
     /// - `&mut Vec<BitOverlap>` - Output hit collector.
@@ -866,7 +871,8 @@ impl BitPlaneMatrix {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     unsafe fn eval_swar_fast_neon(
         &self,
-        neon_chunks: usize,
+        block_start: usize,
+        block_end: usize,
         q_bits: &[u16],
         masks: &[u64; 6],
         hits: &mut Vec<BitOverlap>,
@@ -878,115 +884,82 @@ impl BitPlaneMatrix {
         let (q_quads, q_rem): (&[[u16; 4]], &[u16]) = q_bits.as_chunks::<4>();
         // SAFETY: NEON is baseline on little-endian aarch64 and all row offsets stay within `words`.
         unsafe {
-            let m0: uint64x2_t = vdupq_n_u64(masks[0]);
-            let m1: uint64x2_t = vdupq_n_u64(masks[1]);
-            let m2: uint64x2_t = vdupq_n_u64(masks[2]);
-            let m3: uint64x2_t = vdupq_n_u64(masks[3]);
-            let m4: uint64x2_t = vdupq_n_u64(masks[4]);
-            let m5: uint64x2_t = vdupq_n_u64(masks[5]);
+            let vmasks: [uint64x2_t; 6] = [
+                vdupq_n_u64(masks[0]),
+                vdupq_n_u64(masks[1]),
+                vdupq_n_u64(masks[2]),
+                vdupq_n_u64(masks[3]),
+                vdupq_n_u64(masks[4]),
+                vdupq_n_u64(masks[5]),
+            ];
             let zero: uint64x2_t = vdupq_n_u64(0);
             let ones: uint64x2_t = vdupq_n_u64(u64::MAX);
-            for block_idx in 0..neon_chunks {
+            let mut block_idx: usize = block_start;
+            while block_idx + 2 <= block_end {
                 let word_off: usize = block_idx * 4;
                 let base_doc: usize = block_idx * 128;
-                let mut c0: uint64x2_t = zero;
-                let mut c1: uint64x2_t = zero;
-                let mut c2: uint64x2_t = zero;
-                let mut c3: uint64x2_t = zero;
-                let mut c4: uint64x2_t = zero;
-                let mut c5: uint64x2_t = zero;
+                let mut acc0: [uint64x2_t; 6] = [zero; 6];
+                let mut acc1: [uint64x2_t; 6] = [zero; 6];
                 for quad in q_quads {
-                    let w0: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    let p0: *const u32 = words_ptr.add(usize::from(quad[0]) * wpp + word_off);
+                    let p1: *const u32 = words_ptr.add(usize::from(quad[1]) * wpp + word_off);
+                    let p2: *const u32 = words_ptr.add(usize::from(quad[2]) * wpp + word_off);
+                    let p3: *const u32 = words_ptr.add(usize::from(quad[3]) * wpp + word_off);
+                    let a0: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p0));
+                    let a1: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p1));
+                    let a2: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p2));
+                    let a3: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p3));
+                    let b0: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p0.add(4)));
+                    let b1: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p1.add(4)));
+                    let b2: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p2.add(4)));
+                    let b3: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p3.add(4)));
+                    Self::neon_csa_add_4(&mut acc0, a0, a1, a2, a3);
+                    Self::neon_csa_add_4(&mut acc1, b0, b1, b2, b3);
+                }
+                for &bit in q_rem {
+                    let p: *const u32 = words_ptr.add(usize::from(bit) * wpp + word_off);
+                    let wa: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p));
+                    let wb: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(p.add(4)));
+                    Self::neon_csa_add_1(&mut acc0, wa);
+                    Self::neon_csa_add_1(&mut acc1, wb);
+                }
+                let ge0: uint64x2_t = Self::neon_threshold_ge(&acc0, &vmasks, ones);
+                let ge1: uint64x2_t = Self::neon_threshold_ge(&acc1, &vmasks, ones);
+                let any_hit: uint64x2_t = vorrq_u64(ge0, ge1);
+                if (vgetq_lane_u64(any_hit, 0) | vgetq_lane_u64(any_hit, 1)) != 0 {
+                    Self::neon_emit_block_hits(base_doc, cap, ge0, &acc0, hits, max_ov);
+                    Self::neon_emit_block_hits(base_doc + 128, cap, ge1, &acc1, hits, max_ov);
+                }
+                block_idx += 2;
+            }
+            if block_idx < block_end {
+                let word_off: usize = block_idx * 4;
+                let base_doc: usize = block_idx * 128;
+                let mut acc: [uint64x2_t; 6] = [zero; 6];
+                for quad in q_quads {
+                    let a0: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
                         words_ptr.add(usize::from(quad[0]) * wpp + word_off),
                     ));
-                    let w1: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    let a1: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
                         words_ptr.add(usize::from(quad[1]) * wpp + word_off),
                     ));
-                    let w2: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    let a2: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
                         words_ptr.add(usize::from(quad[2]) * wpp + word_off),
                     ));
-                    let w3: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    let a3: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
                         words_ptr.add(usize::from(quad[3]) * wpp + word_off),
                     ));
-                    let ab0: uint64x2_t = veorq_u64(c0, w0);
-                    let s0: uint64x2_t = veorq_u64(ab0, w1);
-                    let k1_a: uint64x2_t = vbslq_u64(ab0, w1, c0);
-                    let ab1: uint64x2_t = veorq_u64(s0, w2);
-                    c0 = veorq_u64(ab1, w3);
-                    let k1_b: uint64x2_t = vbslq_u64(ab1, w3, s0);
-                    let ab2: uint64x2_t = veorq_u64(c1, k1_a);
-                    let k2: uint64x2_t = vbslq_u64(ab2, k1_b, c1);
-                    c1 = veorq_u64(ab2, k1_b);
-                    let k3: uint64x2_t = vandq_u64(c2, k2);
-                    c2 = veorq_u64(c2, k2);
-                    let k4: uint64x2_t = vandq_u64(c3, k3);
-                    c3 = veorq_u64(c3, k3);
-                    let k5: uint64x2_t = vandq_u64(c4, k4);
-                    c4 = veorq_u64(c4, k4);
-                    c5 = veorq_u64(c5, k5);
+                    Self::neon_csa_add_4(&mut acc, a0, a1, a2, a3);
                 }
                 for &bit in q_rem {
                     let w: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
                         words_ptr.add(usize::from(bit) * wpp + word_off),
                     ));
-                    let k0: uint64x2_t = vandq_u64(c0, w);
-                    c0 = veorq_u64(c0, w);
-                    let k1: uint64x2_t = vandq_u64(c1, k0);
-                    c1 = veorq_u64(c1, k0);
-                    let k2: uint64x2_t = vandq_u64(c2, k1);
-                    c2 = veorq_u64(c2, k1);
-                    let k3: uint64x2_t = vandq_u64(c3, k2);
-                    c3 = veorq_u64(c3, k2);
-                    let k4: uint64x2_t = vandq_u64(c4, k3);
-                    c4 = veorq_u64(c4, k3);
-                    c5 = veorq_u64(c5, k4);
+                    Self::neon_csa_add_1(&mut acc, w);
                 }
-                let mut ge: uint64x2_t = ones;
-                ge = vbslq_u64(m0, vandq_u64(c0, ge), vorrq_u64(c0, ge));
-                ge = vbslq_u64(m1, vandq_u64(c1, ge), vorrq_u64(c1, ge));
-                ge = vbslq_u64(m2, vandq_u64(c2, ge), vorrq_u64(c2, ge));
-                ge = vbslq_u64(m3, vandq_u64(c3, ge), vorrq_u64(c3, ge));
-                ge = vbslq_u64(m4, vandq_u64(c4, ge), vorrq_u64(c4, ge));
-                ge = vbslq_u64(m5, vandq_u64(c5, ge), vorrq_u64(c5, ge));
-                let hit_lo: u64 = vgetq_lane_u64(ge, 0);
-                if hit_lo != 0 {
-                    Self::emit_fast_lane_hits(
-                        base_doc,
-                        hit_lo,
-                        [
-                            vgetq_lane_u64(c0, 0),
-                            vgetq_lane_u64(c1, 0),
-                            vgetq_lane_u64(c2, 0),
-                            vgetq_lane_u64(c3, 0),
-                            vgetq_lane_u64(c4, 0),
-                            vgetq_lane_u64(c5, 0),
-                        ],
-                        hits,
-                        max_ov,
-                    );
-                }
-                let rem_hi: usize = cap.saturating_sub(base_doc + SWAR_CHUNK_BITS);
-                let valid_hi: u64 = if rem_hi >= SWAR_CHUNK_BITS {
-                    u64::MAX
-                } else {
-                    (1_u64 << rem_hi) - 1
-                };
-                let hit_hi: u64 = vgetq_lane_u64(ge, 1) & valid_hi;
-                if hit_hi != 0 {
-                    Self::emit_fast_lane_hits(
-                        base_doc + SWAR_CHUNK_BITS,
-                        hit_hi,
-                        [
-                            vgetq_lane_u64(c0, 1),
-                            vgetq_lane_u64(c1, 1),
-                            vgetq_lane_u64(c2, 1),
-                            vgetq_lane_u64(c3, 1),
-                            vgetq_lane_u64(c4, 1),
-                            vgetq_lane_u64(c5, 1),
-                        ],
-                        hits,
-                        max_ov,
-                    );
+                let ge: uint64x2_t = Self::neon_threshold_ge(&acc, &vmasks, ones);
+                if (vgetq_lane_u64(ge, 0) | vgetq_lane_u64(ge, 1)) != 0 {
+                    Self::neon_emit_block_hits(base_doc, cap, ge, &acc, hits, max_ov);
                 }
             }
         }
@@ -1342,7 +1315,326 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Evaluates a batch of queries against this matrix using the portable 64-bit SWAR kernel.
+    /// Advances a 6-plane NEON vertical accumulator by four loaded 128-lane bit-plane vectors using a Harley-Seal 3:2 CSA.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 6]` - 6-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - First 128-lane bit-plane word.
+    /// - `uint64x2_t` - Second 128-lane bit-plane word.
+    /// - `uint64x2_t` - Third 128-lane bit-plane word.
+    /// - `uint64x2_t` - Fourth 128-lane bit-plane word.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa_add_4(
+        acc: &mut [uint64x2_t; 6],
+        w0: uint64x2_t,
+        w1: uint64x2_t,
+        w2: uint64x2_t,
+        w3: uint64x2_t,
+    ) {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let ab0: uint64x2_t = veorq_u64(acc[0], w0);
+            let s0: uint64x2_t = veorq_u64(ab0, w1);
+            let k1_a: uint64x2_t = vbslq_u64(ab0, w1, acc[0]);
+            let ab1: uint64x2_t = veorq_u64(s0, w2);
+            acc[0] = veorq_u64(ab1, w3);
+            let k1_b: uint64x2_t = vbslq_u64(ab1, w3, s0);
+            let ab2: uint64x2_t = veorq_u64(acc[1], k1_a);
+            let k2: uint64x2_t = vbslq_u64(ab2, k1_b, acc[1]);
+            acc[1] = veorq_u64(ab2, k1_b);
+            let k3: uint64x2_t = vandq_u64(acc[2], k2);
+            acc[2] = veorq_u64(acc[2], k2);
+            let k4: uint64x2_t = vandq_u64(acc[3], k3);
+            acc[3] = veorq_u64(acc[3], k3);
+            let k5: uint64x2_t = vandq_u64(acc[4], k4);
+            acc[4] = veorq_u64(acc[4], k4);
+            acc[5] = veorq_u64(acc[5], k5);
+        }
+    }
+
+    /// Advances a 6-plane NEON vertical accumulator by one loaded 128-lane bit-plane vector.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 6]` - 6-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - Loaded 128-lane bit-plane word.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa_add_1(acc: &mut [uint64x2_t; 6], w: uint64x2_t) {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let k0: uint64x2_t = vandq_u64(acc[0], w);
+            acc[0] = veorq_u64(acc[0], w);
+            let k1: uint64x2_t = vandq_u64(acc[1], k0);
+            acc[1] = veorq_u64(acc[1], k0);
+            let k2: uint64x2_t = vandq_u64(acc[2], k1);
+            acc[2] = veorq_u64(acc[2], k1);
+            let k3: uint64x2_t = vandq_u64(acc[3], k2);
+            acc[3] = veorq_u64(acc[3], k2);
+            let k4: uint64x2_t = vandq_u64(acc[4], k3);
+            acc[4] = veorq_u64(acc[4], k3);
+            acc[5] = veorq_u64(acc[5], k4);
+        }
+    }
+
+    /// Computes the NEON 128-lane `>= threshold` bitmask for a 6-plane vertical accumulator using pre-broadcast masks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[uint64x2_t; 6]` - 6-plane vertical accumulator.
+    /// - `&[uint64x2_t; 6]` - Pre-broadcast NEON threshold masks.
+    /// - `uint64x2_t` - All-ones vector.
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - Bitmask of lanes meeting or exceeding the overlap threshold.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_threshold_ge(
+        acc: &[uint64x2_t; 6],
+        vmasks: &[uint64x2_t; 6],
+        ones: uint64x2_t,
+    ) -> uint64x2_t {
+        // SAFETY: Pure NEON register operations on little-endian aarch64.
+        unsafe {
+            let mut ge: uint64x2_t = ones;
+            ge = vbslq_u64(vmasks[0], vandq_u64(acc[0], ge), vorrq_u64(acc[0], ge));
+            ge = vbslq_u64(vmasks[1], vandq_u64(acc[1], ge), vorrq_u64(acc[1], ge));
+            ge = vbslq_u64(vmasks[2], vandq_u64(acc[2], ge), vorrq_u64(acc[2], ge));
+            ge = vbslq_u64(vmasks[3], vandq_u64(acc[3], ge), vorrq_u64(acc[3], ge));
+            ge = vbslq_u64(vmasks[4], vandq_u64(acc[4], ge), vorrq_u64(acc[4], ge));
+            vbslq_u64(vmasks[5], vandq_u64(acc[5], ge), vorrq_u64(acc[5], ge))
+        }
+    }
+
+    /// Emits hits from a 128-lane NEON vertical accumulator pair when `ge` has any matching lane.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Base document identifier for lane 0.
+    /// - `usize` - Total matrix item capacity for masking trailing lanes.
+    /// - `uint64x2_t` - 128-lane `>= threshold` bitmask.
+    /// - `&[uint64x2_t; 6]` - 6-plane vertical accumulator.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_emit_block_hits(
+        base_doc: usize,
+        cap: usize,
+        ge: uint64x2_t,
+        acc: &[uint64x2_t; 6],
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        // SAFETY: Pure NEON lane extractions on little-endian aarch64.
+        unsafe {
+            let hit_lo: u64 = vgetq_lane_u64(ge, 0);
+            if hit_lo != 0 {
+                Self::emit_fast_lane_hits(
+                    base_doc,
+                    hit_lo,
+                    [
+                        vgetq_lane_u64(acc[0], 0),
+                        vgetq_lane_u64(acc[1], 0),
+                        vgetq_lane_u64(acc[2], 0),
+                        vgetq_lane_u64(acc[3], 0),
+                        vgetq_lane_u64(acc[4], 0),
+                        vgetq_lane_u64(acc[5], 0),
+                    ],
+                    hits,
+                    max_ov,
+                );
+            }
+            let rem_hi: usize = cap.saturating_sub(base_doc + SWAR_CHUNK_BITS);
+            let valid_hi: u64 = if rem_hi >= SWAR_CHUNK_BITS {
+                u64::MAX
+            } else {
+                (1_u64 << rem_hi) - 1
+            };
+            let hit_hi: u64 = vgetq_lane_u64(ge, 1) & valid_hi;
+            if hit_hi != 0 {
+                Self::emit_fast_lane_hits(
+                    base_doc + SWAR_CHUNK_BITS,
+                    hit_hi,
+                    [
+                        vgetq_lane_u64(acc[0], 1),
+                        vgetq_lane_u64(acc[1], 1),
+                        vgetq_lane_u64(acc[2], 1),
+                        vgetq_lane_u64(acc[3], 1),
+                        vgetq_lane_u64(acc[4], 1),
+                        vgetq_lane_u64(acc[5], 1),
+                    ],
+                    hits,
+                    max_ov,
+                );
+            }
+        }
+    }
+
+    /// Evaluates a cache-line-tiled group of eligible fast queries (`<= 63` bits) directly into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Sdr]` - Full batch of query sparse representations.
+    /// - `&[usize]` - Indices of eligible fast queries within `queries` and `out`.
+    /// - `u32` - Normalized inclusive minimum overlap threshold (`>= 1`).
+    /// - `Option<usize>` - Optional top-k hit cap applied per query.
+    /// - `&mut [Vec<BitOverlap>]` - Destination hit lists aligned with `queries`.
+    fn eval_swar_batch_tiled_fast(
+        &self,
+        queries: &[&Sdr],
+        q_indices: &[usize],
+        thr: u32,
+        top_k: Option<usize>,
+        out: &mut [Vec<BitOverlap>],
+    ) {
+        let masks: [u64; 6] = [
+            0_u64.wrapping_sub(u64::from(thr & 1)),
+            0_u64.wrapping_sub(u64::from((thr >> 1) & 1)),
+            0_u64.wrapping_sub(u64::from((thr >> 2) & 1)),
+            0_u64.wrapping_sub(u64::from((thr >> 3) & 1)),
+            0_u64.wrapping_sub(u64::from((thr >> 4) & 1)),
+            0_u64.wrapping_sub(u64::from((thr >> 5) & 1)),
+        ];
+        let wpp: usize = self.get_words_per_plane();
+        let full_chunks: usize = wpp / 2;
+        let has_tail: bool = (wpp & 1) != 0;
+        let mut max_ovs: [u32; 64] = [0; 64];
+        let start_chunk: usize = {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                let neon_chunks: usize = wpp / 4;
+                let mut tile_start: usize = 0;
+                while tile_start < neon_chunks {
+                    let tile_end: usize = (tile_start + 4).min(neon_chunks);
+                    for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
+                        let q_bits: &[u16] = queries[q_idx].get_bits().as_slice();
+                        // SAFETY: NEON is baseline on little-endian aarch64 and `tile_end * 4 <= wpp`.
+                        unsafe {
+                            Self::eval_swar_fast_neon(
+                                self,
+                                tile_start,
+                                tile_end,
+                                q_bits,
+                                &masks,
+                                &mut out[q_idx],
+                                &mut max_ovs[slot_idx],
+                            );
+                        }
+                    }
+                    tile_start = tile_end;
+                }
+                neon_chunks * 2
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                let avx2_chunks: usize = wpp / 8;
+                if avx2_chunks > 0 {
+                    for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
+                        let q_bits: &[u16] = queries[q_idx].get_bits().as_slice();
+                        // SAFETY: Compile-time `avx2` feature verified and `avx2_chunks * 8 <= wpp`.
+                        unsafe {
+                            Self::eval_swar_fast_avx2(
+                                self,
+                                avx2_chunks,
+                                q_bits,
+                                &masks,
+                                &mut out[q_idx],
+                                &mut max_ovs[slot_idx],
+                            );
+                        }
+                    }
+                }
+                avx2_chunks * 4
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            {
+                0
+            }
+        };
+        let mut chunk_start: usize = start_chunk;
+        while chunk_start < full_chunks {
+            let chunk_end: usize = (chunk_start + 8).min(full_chunks);
+            for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
+                let q_bits: &[u16] = queries[q_idx].get_bits().as_slice();
+                for chunk_idx in chunk_start..chunk_end {
+                    Self::eval_swar_fast_chunk::<true>(
+                        self,
+                        chunk_idx,
+                        q_bits,
+                        &masks,
+                        &mut out[q_idx],
+                        &mut max_ovs[slot_idx],
+                    );
+                }
+            }
+            chunk_start = chunk_end;
+        }
+        if has_tail {
+            for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
+                Self::eval_swar_fast_chunk::<false>(
+                    self,
+                    full_chunks,
+                    queries[q_idx].get_bits().as_slice(),
+                    &masks,
+                    &mut out[q_idx],
+                    &mut max_ovs[slot_idx],
+                );
+            }
+        }
+        for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
+            let hits: Vec<BitOverlap> = take(&mut out[q_idx]);
+            out[q_idx] =
+                InvertedBitIndex::finalize_id_sorted_overlaps(hits, thr, max_ovs[slot_idx], top_k);
+        }
+    }
+
+    /// Evaluates a batch of queries into a preallocated `out` slice using L1D cache-line tiling and 2x-unrolled SIMD kernels.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Sdr]` - Batch of query sparse representations.
+    /// - `u32` - Normalized inclusive minimum overlap threshold (`>= 1`).
+    /// - `Option<usize>` - Optional top-k cap applied per query.
+    /// - `&mut [Vec<BitOverlap>]` - Destination slice matching `queries.len()`.
+    pub(crate) fn query_overlaps_batch_swar_into(
+        &self,
+        queries: &[&Sdr],
+        thr: u32,
+        top_k: Option<usize>,
+        out: &mut [Vec<BitOverlap>],
+    ) {
+        if self.is_empty() || top_k == Some(0) {
+            return;
+        }
+        let width: u16 = self.get_width();
+        let min_bits: usize = thr as usize;
+        let mut group: [usize; 64] = [0; 64];
+        let mut group_len: usize = 0;
+        for (q_idx, &query) in queries.iter().enumerate() {
+            let eligible: bool = query.get_width() == width
+                && (min_bits..=SWAR_FAST_MAX_BITS).contains(&query.len());
+            if eligible {
+                group[group_len] = q_idx;
+                group_len += 1;
+                if group_len == group.len() {
+                    self.eval_swar_batch_tiled_fast(queries, &group, thr, top_k, out);
+                    group_len = 0;
+                }
+            } else {
+                out[q_idx] = self.query_overlaps_swar(query, thr, top_k);
+            }
+        }
+        if group_len > 0 {
+            self.eval_swar_batch_tiled_fast(queries, &group[..group_len], thr, top_k, out);
+        }
+    }
+
+    /// Evaluates a batch of queries against this matrix using 4x register-blocked SWAR / SIMD kernels.
     ///
     /// # Arguments
     ///
@@ -1361,10 +1653,8 @@ impl BitPlaneMatrix {
         top_k: Option<usize>,
     ) -> Vec<Vec<BitOverlap>> {
         let thr: u32 = min_overlap.clamp(1, MAX_QUERY_THRESHOLD) as u32;
-        let mut out: Vec<Vec<BitOverlap>> = Vec::with_capacity(queries.len());
-        for query in queries {
-            out.push(self.query_overlaps_swar(query, thr, top_k));
-        }
+        let mut out: Vec<Vec<BitOverlap>> = vec![Vec::new(); queries.len()];
+        self.query_overlaps_batch_swar_into(queries, thr, top_k, &mut out);
         out
     }
 

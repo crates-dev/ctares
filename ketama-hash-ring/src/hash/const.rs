@@ -6,3 +6,4 @@ pub(crate) const JUMP_SCALE: f64 = 2_147_483_648.0;
 pub(crate) const RADIX_BITS: u32 = 12;
 pub(crate) const RADIX_BUCKETS: usize = 1 << RADIX_BITS;
 pub(crate) const RADIX_SHIFT: u32 = 64 - RADIX_BITS;
+pub(crate) const EYTZINGER_MIN_BUCKET: usize = 16;
