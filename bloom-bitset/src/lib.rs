@@ -14,6 +14,9 @@ pub use {blocked::*, counting::*, hash::*, hll::*};
 #[cfg(not(target_feature = "avx2"))]
 #[cfg(not(debug_assertions))]
 pub(crate) use hash::has_x86_avx2;
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+pub(crate) use hash::hash_pair_4_aarch64_aes;
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
 pub(crate) use hash::{ACTIVE_NIBBLE_8, ACTIVE_ONE_8};
@@ -32,10 +35,16 @@ use std::arch::aarch64::{
     vst1q_u32, vst1q_u64, vsubq_u32, vtstq_u32,
 };
 #[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+use std::arch::aarch64::{
+    vaeseq_u8, vaesmcq_u8, vdupq_n_u8, veorq_u8, veorq_u64, vgetq_lane_u64, vreinterpretq_u8_u64,
+    vreinterpretq_u64_u8, vsetq_lane_u64,
+};
+#[cfg(target_arch = "aarch64")]
 use std::arch::asm;
 #[cfg(target_arch = "x86_64")]
-#[cfg(not(target_feature = "avx2"))]
 #[cfg(not(debug_assertions))]
+#[cfg(any(not(target_feature = "avx2"), not(target_feature = "aes")))]
 use std::arch::is_x86_feature_detected;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -48,6 +57,12 @@ use std::arch::x86_64::{
     _mm256_loadu_si256, _mm256_max_epu8, _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi32,
     _mm256_sllv_epi32, _mm256_srli_epi32, _mm256_storeu_si256, _mm256_sub_epi32,
     _mm256_testc_si256, _mm256_testz_si256,
+};
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "aes", not(debug_assertions)))]
+use std::arch::x86_64::{
+    _mm_aesenc_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si64, _mm_extract_epi64, _mm_setzero_si128,
+    _mm_xor_si128,
 };
 use std::{
     collections::hash_map::DefaultHasher,

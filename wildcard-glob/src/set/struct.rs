@@ -16,13 +16,21 @@ pub(crate) struct FastBuildHasher;
 pub(crate) struct AnchorBlock {
     /// Bitmask of 64 branches compatible with each leading candidate byte (`0..256`).
     pub(crate) first: [u64; 256],
+    /// Bitmask of 64 branches compatible with each second candidate byte (`0..256`).
+    pub(crate) second: [u64; 256],
+    /// Bitmask of 64 branches compatible with each penultimate candidate byte (`0..256`).
+    pub(crate) penult: [u64; 256],
     /// Bitmask of 64 branches compatible with each trailing candidate byte (`0..256`).
     pub(crate) last: [u64; 256],
+    /// Bitmask of 64 branches compatible with a 1-byte candidate string.
+    pub(crate) len1: u64,
     /// Bitmask of 64 branches compatible with an empty candidate string.
     pub(crate) empty: u64,
+    /// Bitmask of 64 branches requiring at least one `'/'` byte in the candidate.
+    pub(crate) req_slash: u64,
 }
 
-/// High-throughput multi-pattern glob set with O(1) exact-literal and multi-word anchor bitmask prefiltering.
+/// High-throughput multi-pattern glob set with O(1) exact-literal and 4-byte + SIMD slash anchor prefiltering.
 #[derive(Clone, Debug)]
 pub struct GlobSet {
     /// Fast exact-literal lookup table mapping wildcard-free patterns to their earliest insertion index.
@@ -39,10 +47,18 @@ pub struct GlobSet {
     pub(crate) branches: Vec<(CompiledBranch, bool, bool, usize)>,
     /// Bitmask of branches `0..64` compatible with each leading candidate byte (`0..256`).
     pub(crate) first_masks: [u64; 256],
+    /// Bitmask of branches `0..64` compatible with each second candidate byte (`0..256`).
+    pub(crate) second_masks: [u64; 256],
+    /// Bitmask of branches `0..64` compatible with each penultimate candidate byte (`0..256`).
+    pub(crate) penult_masks: [u64; 256],
     /// Bitmask of branches `0..64` compatible with each trailing candidate byte (`0..256`).
     pub(crate) last_masks: [u64; 256],
+    /// Bitmask of branches `0..64` compatible with a 1-byte candidate string.
+    pub(crate) len1_mask: u64,
     /// Bitmask of branches `0..64` compatible with an empty candidate string.
     pub(crate) empty_mask: u64,
+    /// Bitmask of branches `0..64` requiring at least one `'/'` byte in the candidate.
+    pub(crate) req_slash_mask: u64,
     /// Overflow anchor bitmask blocks covering branches `64..` in 64-branch chunks.
     pub(crate) extra_masks: Vec<AnchorBlock>,
 }

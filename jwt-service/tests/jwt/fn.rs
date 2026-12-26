@@ -2224,3 +2224,206 @@ fn test_validate_tokens_batch_2_batch_and_extra_borrowed_matrix() {
         assert!(nh_e[0].is_err());
     }
 }
+
+#[test]
+fn test_generate_tokens_batch_into_parity_and_edges() {
+    let svc: JwtService = create_test_jwt_service();
+    let mut out: Vec<JwtToken> = Vec::new();
+    svc.generate_tokens_batch_into::<&str>(&[], &mut out)
+        .unwrap();
+    assert!(out.is_empty());
+    let short_subs: [&str; 3] = ["u0", "u1", "u2"];
+    let short_batch: Vec<JwtToken> = svc.generate_tokens_batch(&short_subs).unwrap();
+    assert_eq!(short_batch.len(), 3);
+    for (idx, tok) in short_batch.iter().enumerate() {
+        let claims: JwtExtraJwtClaims = svc.validate_token(tok.get_token()).unwrap();
+        assert_eq!(claims.get_sub(), short_subs[idx]);
+    }
+    let long_a: String = "a".repeat(52);
+    let long_b: String = "b".repeat(120);
+    let huge_sub: String = "z".repeat(420);
+    let subs: Vec<&str> = vec![
+        "user-000",
+        "user-001",
+        "user-002",
+        "user-003",
+        "user-004",
+        "esc\"sub",
+        long_a.as_str(),
+        long_b.as_str(),
+        huge_sub.as_str(),
+        "tail-009",
+    ];
+    svc.generate_tokens_batch_into(&subs, &mut out).unwrap();
+    assert_eq!(out.len(), subs.len());
+    let tok_refs: Vec<&str> = out
+        .iter()
+        .map(|t: &JwtToken| t.get_token().as_str())
+        .collect();
+    let validated: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> =
+        svc.validate_tokens_batch(&tok_refs);
+    for (idx, res) in validated.into_iter().enumerate() {
+        let claims: JwtExtraJwtClaims = res.unwrap();
+        assert_eq!(claims.get_sub(), subs[idx]);
+        assert_eq!(claims.get_iss(), "test_issuer");
+    }
+    let quad_diff_blocks: Vec<&str> = vec!["short-0", long_a.as_str(), long_b.as_str(), "short-3"];
+    let diff_out: Vec<JwtToken> = svc.generate_tokens_batch(&quad_diff_blocks).unwrap();
+    for (idx, tok) in diff_out.iter().enumerate() {
+        let claims: JwtExtraJwtClaims = svc.validate_token(tok.get_token()).unwrap();
+        assert_eq!(claims.get_sub(), quad_diff_blocks[idx]);
+    }
+    let esc_iss_svc: JwtService =
+        JwtService::from(JwtConfig::new("test_secret_key", 3600, "iss\"escaped"));
+    let esc_out: Vec<JwtToken> = esc_iss_svc
+        .generate_tokens_batch(&["s0", "s1", "s2", "s3"])
+        .unwrap();
+    assert_eq!(esc_out.len(), 4);
+    for tok in &esc_out {
+        assert_eq!(
+            esc_iss_svc
+                .validate_token(tok.get_token())
+                .unwrap()
+                .get_iss(),
+            "iss\"escaped"
+        );
+    }
+    let fresh_exp_svc: JwtService =
+        JwtService::from(JwtConfig::new("test_secret_key", 7200, "test_issuer"));
+    let fresh_out: Vec<JwtToken> = fresh_exp_svc
+        .generate_tokens_batch(&["f0", "f1", "f2", "f3", "f4"])
+        .unwrap();
+    assert_eq!(fresh_out.len(), 5);
+    let bad_enc_svc: JwtService = JwtService::new(
+        JwtConfig::new("test_secret_key", 3600, "test_issuer"),
+        EncodingKey::from_ed_der(&[]),
+        DecodingKey::from_secret(b"test_secret_key").unwrap(),
+        Validation::new(Algorithm::HS256),
+    );
+    assert!(bad_enc_svc.generate_tokens_batch(&["x"]).is_err());
+    let bad_ts_tok: String = sign_raw_hs256_payload(
+        r#"{"sub":"u0","iss":"test_issuer","exp":12345678a0,"iat":1234567890,"nbf":1234567890}"#,
+        b"test_secret_key",
+    );
+    assert!(svc.validate_token(&bad_ts_tok).is_err());
+    assert!(svc.validate_token_with_extra_claims(&bad_ts_tok).is_err());
+    let bad_ts_tok2: String = sign_raw_hs256_payload(
+        r#"{"sub":"u0","iss":"test_issuer","exp":123456789a,"iat":1234567890,"nbf":1234567890}"#,
+        b"test_secret_key",
+    );
+    assert!(svc.validate_token(&bad_ts_tok2).is_err());
+    assert!(svc.validate_token_with_extra_claims(&bad_ts_tok2).is_err());
+    let cold_thread_res: Vec<JwtToken> = thread::spawn(|| {
+        let cold_svc: JwtService = create_test_jwt_service();
+        cold_svc
+            .generate_tokens_batch(&["c0", "c1", "c2", "c3"])
+            .unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(cold_thread_res.len(), 4);
+    let s_short: String = "s".repeat(4);
+    let s_rem56: String = "r".repeat(32);
+    let s_exact128: String = "e".repeat(35);
+    let s_2blk: String = "m".repeat(58);
+    let s_3blk: String = "l".repeat(110);
+    let s_huge: String = "h".repeat(300);
+    let quad_edge_batches: [[&str; 4]; 18] = [
+        [
+            s_2blk.as_str(),
+            s_2blk.as_str(),
+            s_2blk.as_str(),
+            s_2blk.as_str(),
+        ],
+        [
+            s_exact128.as_str(),
+            s_exact128.as_str(),
+            s_exact128.as_str(),
+            s_exact128.as_str(),
+        ],
+        [
+            s_3blk.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+        ],
+        [
+            s_short.as_str(),
+            s_3blk.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+        ],
+        [
+            s_short.as_str(),
+            s_short.as_str(),
+            s_3blk.as_str(),
+            s_short.as_str(),
+        ],
+        [
+            s_short.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+            s_3blk.as_str(),
+        ],
+        [
+            s_rem56.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+        ],
+        [
+            s_short.as_str(),
+            s_rem56.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+        ],
+        [
+            s_short.as_str(),
+            s_short.as_str(),
+            s_rem56.as_str(),
+            s_short.as_str(),
+        ],
+        [
+            s_short.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+            s_rem56.as_str(),
+        ],
+        [
+            s_huge.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+        ],
+        [
+            s_short.as_str(),
+            s_huge.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+        ],
+        [
+            s_short.as_str(),
+            s_short.as_str(),
+            s_huge.as_str(),
+            s_short.as_str(),
+        ],
+        [
+            s_short.as_str(),
+            s_short.as_str(),
+            s_short.as_str(),
+            s_huge.as_str(),
+        ],
+        ["e\"0", s_short.as_str(), s_short.as_str(), s_short.as_str()],
+        [s_short.as_str(), "e\"1", s_short.as_str(), s_short.as_str()],
+        [s_short.as_str(), s_short.as_str(), "e\"2", s_short.as_str()],
+        [s_short.as_str(), s_short.as_str(), s_short.as_str(), "e\"3"],
+    ];
+    for batch in quad_edge_batches {
+        svc.generate_tokens_batch_into(&batch, &mut out).unwrap();
+        assert_eq!(out.len(), 4);
+        for (idx, tok) in out.iter().enumerate() {
+            let claims: JwtExtraJwtClaims = svc.validate_token(tok.get_token()).unwrap();
+            assert_eq!(claims.get_sub(), batch[idx]);
+        }
+    }
+}

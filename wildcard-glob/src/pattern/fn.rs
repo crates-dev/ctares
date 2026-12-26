@@ -1004,6 +1004,214 @@ pub(crate) fn branch_min_len(branch: &CompiledBranch) -> usize {
     }
 }
 
+/// Extracts the first two bytes of a literal slice.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Literal byte slice.
+///
+/// # Returns
+///
+/// - `(Option<u8>, Option<u8>)` - Bytes at offsets `0` and `1`, when present.
+#[inline(always)]
+fn literal_prefix_2(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
+    (bytes.first().copied(), bytes.get(1).copied())
+}
+
+/// Extracts the last two bytes of a literal slice.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Literal byte slice.
+///
+/// # Returns
+///
+/// - `(Option<u8>, Option<u8>)` - Bytes at offsets `len - 2` and `len - 1`, when present.
+#[inline(always)]
+fn literal_suffix_2(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
+    let len: usize = bytes.len();
+    (
+        if len >= 2 { Some(bytes[len - 2]) } else { None },
+        bytes.last().copied(),
+    )
+}
+
+/// Extracts 4-position literal anchor constraints `(first, second, penult, last, allows_len1, requires_slash)` for a compiled branch.
+///
+/// # Arguments
+///
+/// - `&CompiledBranch` - Compiled glob branch.
+///
+/// # Returns
+///
+/// - `(Option<u8>, Option<u8>, Option<u8>, Option<u8>, bool, bool)` - Byte constraints at offsets `0`, `1`, `len-2`, `len-1`, whether a 1-byte string may match, and whether `'/'` is mandatory.
+pub(crate) fn branch_anchor_profile(
+    branch: &CompiledBranch,
+) -> (Option<u8>, Option<u8>, Option<u8>, Option<u8>, bool, bool) {
+    match branch {
+        CompiledBranch::Exact(s) => {
+            let b: &[u8] = s.as_bytes();
+            let (f0, f1): (Option<u8>, Option<u8>) = literal_prefix_2(b);
+            let (l1, l0): (Option<u8>, Option<u8>) = literal_suffix_2(b);
+            (f0, f1, l1, l0, b.len() == 1, b.contains(&PATH_SEP_BYTE))
+        }
+        CompiledBranch::Prefix(p) | CompiledBranch::StarPrefix(p) => {
+            let b: &[u8] = p.as_bytes();
+            let (f0, f1): (Option<u8>, Option<u8>) = literal_prefix_2(b);
+            (f0, f1, None, None, b.len() <= 1, b.contains(&PATH_SEP_BYTE))
+        }
+        CompiledBranch::Suffix(s)
+        | CompiledBranch::StarSuffix(s)
+        | CompiledBranch::DoubleStarSlashStarSuffix(s) => {
+            let b: &[u8] = s.as_bytes();
+            let (l1, l0): (Option<u8>, Option<u8>) = literal_suffix_2(b);
+            (None, None, l1, l0, b.len() <= 1, b.contains(&PATH_SEP_BYTE))
+        }
+        CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { mid, suffix } => {
+            let sb: &[u8] = suffix.as_bytes();
+            let mb: &[u8] = mid.as_bytes();
+            let (l1, l0): (Option<u8>, Option<u8>) = literal_suffix_2(sb);
+            (
+                None,
+                None,
+                l1,
+                l0,
+                mb.len() + sb.len() <= 1,
+                mb.contains(&PATH_SEP_BYTE),
+            )
+        }
+        CompiledBranch::PrefixStarSuffix { prefix, suffix }
+        | CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix }
+        | CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix } => {
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            let (f0, f1): (Option<u8>, Option<u8>) = literal_prefix_2(pb);
+            let (l1, l0): (Option<u8>, Option<u8>) = literal_suffix_2(sb);
+            (
+                f0,
+                f1,
+                l1,
+                l0,
+                pb.len() + sb.len() <= 1,
+                pb.contains(&PATH_SEP_BYTE) || sb.contains(&PATH_SEP_BYTE),
+            )
+        }
+        CompiledBranch::PrefixStarSlashMidStarSuffix {
+            prefix,
+            mid,
+            suffix,
+            ..
+        } => {
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            let (f0, f1): (Option<u8>, Option<u8>) = literal_prefix_2(pb);
+            let (l1, l0): (Option<u8>, Option<u8>) = literal_suffix_2(sb);
+            (
+                f0,
+                f1,
+                l1,
+                l0,
+                pb.len() + 1 + mid.len() + sb.len() <= 1,
+                true,
+            )
+        }
+        CompiledBranch::Contains(c) => {
+            let cb: &[u8] = c.as_bytes();
+            (
+                None,
+                None,
+                None,
+                None,
+                cb.len() <= 1,
+                cb.contains(&PATH_SEP_BYTE),
+            )
+        }
+        CompiledBranch::WildAnchors {
+            prefix,
+            suffix,
+            min_len,
+            steps,
+            ..
+        } => {
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            let (f0, f1): (Option<u8>, Option<u8>) = literal_prefix_2(pb);
+            let (l1, l0): (Option<u8>, Option<u8>) = literal_suffix_2(sb);
+            let mut has_slash: bool = pb.contains(&PATH_SEP_BYTE) || sb.contains(&PATH_SEP_BYTE);
+            for (_, _, slash_off) in steps {
+                has_slash |= slash_off.is_some();
+            }
+            (f0, f1, l1, l0, *min_len <= 1, has_slash)
+        }
+        CompiledBranch::Tokens {
+            prefix,
+            suffix,
+            min_len,
+            tokens,
+            ..
+        } => {
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            let (f0, f1): (Option<u8>, Option<u8>) = literal_prefix_2(pb);
+            let (l1, l0): (Option<u8>, Option<u8>) = literal_suffix_2(sb);
+            let mut has_slash: bool = pb.contains(&PATH_SEP_BYTE) || sb.contains(&PATH_SEP_BYTE);
+            for tok in tokens {
+                if let GlobToken::Literal(PATH_SEP) = tok {
+                    has_slash = true;
+                }
+            }
+            (f0, f1, l1, l0, *min_len <= 1, has_slash)
+        }
+    }
+}
+
+/// Tests whether `bytes` contains `needle` using 16-byte NEON/SSE2 SIMD vector comparisons.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate byte slice to scan.
+/// - `u8` - Target ASCII byte (such as `b'/'`).
+///
+/// # Returns
+///
+/// - `bool` - `true` when `needle` occurs anywhere in `bytes`.
+#[inline(always)]
+pub(crate) fn has_byte_simd(bytes: &[u8], needle: u8) -> bool {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut i: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let vneedle: uint8x16_t = vdupq_n_u8(needle);
+        while i + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
+            if vmaxvq_u8(vceqq_u8(chunk, vneedle)) != 0 {
+                return true;
+            }
+            i += 16;
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    unsafe {
+        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+        while i + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle)) != 0 {
+                return true;
+            }
+            i += 16;
+        }
+    }
+    let _: *const u8 = ptr;
+    while i < len {
+        if unsafe { *bytes.get_unchecked(i) } == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Extracts optional required first and last ASCII bytes for `GlobSet` bitmask prefiltering.
 ///
 /// # Arguments

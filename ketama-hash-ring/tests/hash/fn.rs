@@ -558,11 +558,41 @@ fn test_maglev_and_ring_hash_bytes_4_and_large_table_prefetch_parity() {
             let d_res: Vec<Option<&usize>> = mag_direct.get_batch(&slices[..n]);
             let l_res: Vec<Option<&usize>> = mag_large_u8.get_batch(&slices[..n]);
             let r_res: Vec<Option<&usize>> = ring.get_batch(&slices[..n]);
+            let mut rn_buf: Vec<Option<&usize>> = Vec::new();
+            ring.get_nodes_batch_into(&slices[..n], &mut rn_buf);
+            assert_eq!(rn_buf, r_res);
+            assert_eq!(ring.get_nodes_batch(&slices[..n]), r_res);
             for (idx, &k) in slices[..n].iter().enumerate() {
                 assert_eq!(d_res[idx], mag_direct.get(k));
                 assert_eq!(l_res[idx], mag_large_u8.get(k));
                 assert_eq!(r_res[idx], ring.get(k));
             }
         }
+    }
+    let mut big_ring: ConsistentHashRing<usize> = ConsistentHashRing::new(1);
+    for i in 0..4_100usize {
+        big_ring.add_node(format!("big-{i}"), i);
+    }
+    let mut big_hashes: Vec<u64> = (0..64u64)
+        .map(|i: u64| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .collect();
+    big_hashes.push(0);
+    big_hashes.push(u64::MAX);
+    big_hashes.push(u64::MAX - 1);
+    let mut big_out: Vec<Option<&usize>> = Vec::new();
+    big_ring.get_by_hash_batch_into(&big_hashes, &mut big_out);
+    for (idx, &h) in big_hashes.iter().enumerate() {
+        assert_eq!(big_out[idx], big_ring.get_by_hash(h));
+    }
+    assert_eq!(big_ring.get_by_hash(u64::MAX), big_ring.get_by_hash(0));
+    let mixed_nodes: Vec<(String, usize, usize)> = (0..512usize)
+        .map(|i: usize| (format!("mx-{i:03}"), i, 1))
+        .collect();
+    let mixed_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(128, mixed_nodes);
+    let mixed_hashes: Vec<u64> = (0..128u64).map(|i: u64| i << 52).collect();
+    let mut mixed_out: Vec<Option<&usize>> = Vec::new();
+    mixed_ring.get_by_hash_batch_into(&mixed_hashes, &mut mixed_out);
+    for (idx, &h) in mixed_hashes.iter().enumerate() {
+        assert_eq!(mixed_out[idx], mixed_ring.get_by_hash(h));
     }
 }

@@ -219,8 +219,102 @@ impl HmacSha256Key {
                     hmac_sha256_sign_batch_2_aarch64(inner_state, outer_state, messages)
                 };
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sha"))]
+            {
+                return unsafe {
+                    hmac_sha256_sign_batch_2_x86_sha(inner_state, outer_state, messages)
+                };
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
+            {
+                #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+                if has_x86_sha() {
+                    return unsafe {
+                        hmac_sha256_sign_batch_2_x86_sha(inner_state, outer_state, messages)
+                    };
+                }
+                let _: (&[u32; 8], &[u32; 8]) = (inner_state, outer_state);
+                [self.sign(messages[0]), self.sign(messages[1])]
+            }
+        }
+    }
+
+    /// Computes four independent 32-byte HMAC-SHA256 authentication tags in parallel using 4-way ARMv8 SHA-2 or dual-stream x86_64 SHA-NI.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&[u8]; 4]` - Quad of message payload slices.
+    ///
+    /// # Returns
+    ///
+    /// - `[[u8; SHA256_DIGEST_LEN]; 4]` - Corresponding four 32-byte authentication tags.
+    #[inline]
+    pub fn sign_batch_4(&self, messages: [&[u8]; 4]) -> [[u8; SHA256_DIGEST_LEN]; 4] {
+        let Self {
+            inner_state,
+            outer_state,
+        } = self;
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+            unsafe { hmac_sha256_sign_batch_4_aarch64(inner_state, outer_state, messages) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
+                return unsafe {
+                    hmac_sha256_sign_batch_4_aarch64(inner_state, outer_state, messages)
+                };
+            }
             let _: (&[u32; 8], &[u32; 8]) = (inner_state, outer_state);
-            [self.sign(messages[0]), self.sign(messages[1])]
+            let [t0, t1]: [[u8; SHA256_DIGEST_LEN]; 2] =
+                self.sign_batch_2([messages[0], messages[1]]);
+            let [t2, t3]: [[u8; SHA256_DIGEST_LEN]; 2] =
+                self.sign_batch_2([messages[2], messages[3]]);
+            [t0, t1, t2, t3]
+        }
+    }
+
+    /// Computes 32-byte HMAC-SHA256 authentication tags for an arbitrary slice of messages into reusable `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Slice of message payload slices.
+    /// - `&mut Vec<[u8; SHA256_DIGEST_LEN]>` - Reusable output buffer cleared and populated in input order.
+    #[inline]
+    pub fn sign_batch_into(&self, messages: &[&[u8]], out: &mut Vec<[u8; SHA256_DIGEST_LEN]>) {
+        out.clear();
+        let len: usize = messages.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let mut i: usize = 0;
+        while i + 4 <= len {
+            let quad: [[u8; SHA256_DIGEST_LEN]; 4] = self.sign_batch_4([
+                messages[i],
+                messages[i + 1],
+                messages[i + 2],
+                messages[i + 3],
+            ]);
+            out.extend_from_slice(&quad);
+            i += 4;
+        }
+        if i + 2 <= len {
+            let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
+                self.sign_batch_2([messages[i], messages[i + 1]]);
+            out.extend_from_slice(&pair);
+            i += 2;
+        }
+        if i < len {
+            out.push(self.sign(messages[i]));
         }
     }
 

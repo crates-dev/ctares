@@ -604,4 +604,69 @@ fn test_first_byte_min_len_prefilter_and_multibyte_anchor_jumps() {
     assert!(non_ascii_tok_q.is_match("a_1_β_2_c9"));
     let star_slash_tok_q: GlobPattern = GlobPattern::compile("a*/b?").unwrap();
     assert!(star_slash_tok_q.is_match("a_123/b9"));
+    let mut set: GlobSet = GlobSet::compile([
+        "*.rs",
+        "*.ts",
+        "*.js",
+        "src/*.rs",
+        "src/**/*.toml",
+        "a*mid/b*.txt",
+        "**/sub/**/leaf*.json",
+        "p*alpha*beta*.yaml",
+        "x*?",
+        "*needle*",
+        "a",
+        "ab*",
+        "*z",
+    ])
+    .unwrap();
+    set.add_pattern(GlobPattern::compile_case_insensitive("Case/Path*.RS").unwrap());
+    assert!(set.is_match("foo.rs"));
+    assert!(set.is_match("src/lib.rs"));
+    assert!(set.is_match("src/a/b/Cargo.toml"));
+    assert!(set.is_match("a123mid/b456.txt"));
+    assert!(set.is_match("long_path_without_any_slash_exceeding_sixteen_bytes.rs"));
+    assert!(!set.is_match("long_path_without_any_slash_exceeding_sixteen_bytes.go"));
+    assert!(set.is_match("long_prefix_with_16b_plus_segment/sub/nested/leaf_item.json"));
+    assert!(set.is_match("p_123_alpha_456_beta_789.yaml"));
+    assert!(set.is_match("x1"));
+    assert!(set.is_match("a"));
+    assert!(!set.is_match("q"));
+    assert!(!set.is_match(""));
+    assert!(set.is_match("case/path_test.rs"));
+    assert_eq!(set.first_match("foo.ts"), Some(1));
+    assert_eq!(set.first_match("missing_extension_long_string.bin"), None);
+    assert_eq!(set.matches("src/lib.rs"), vec![3]);
+    let mut big_set: GlobSet = GlobSet::new();
+    for i in 0..70usize {
+        big_set.add_str(&format!("dir_{i:02}/*.ext{i:02}")).unwrap();
+    }
+    big_set.add_str("**/mid/seg/**/*.rs").unwrap();
+    big_set.add_str("**/mid/**/*.rs").unwrap();
+    big_set.add_str("a/b*c*d").unwrap();
+    big_set.add_str("a/b?[0-9]/c").unwrap();
+    big_set.add_str("a?[0-9]/b?[0-9]").unwrap();
+    big_set.add_str("dir_00/prefix*/*.txt").unwrap();
+    big_set.add_str("dir_00/extra*/*.md").unwrap();
+    assert!(big_set.is_match("dir_68/long_filename_here.ext68"));
+    assert!(big_set.is_match("dir_00/prefix_long_tail_01234567/x.txt"));
+    assert!(!big_set.is_match("dir_00_no_slash_long_filename_exceeding_16_bytes.txt"));
+    assert!(!big_set.is_match("dir_00_no_slash"));
+    assert!(big_set.is_match("0123456789abcdef/mid/seg/sub/file.rs"));
+    assert!(big_set.is_match("a/b_1_c_2_d"));
+    assert!(big_set.is_match("a/bx7/c"));
+    assert!(big_set.is_match("ax1/by2"));
+    assert_eq!(big_set.first_match("dir_68/file.ext68"), Some(68));
+    assert_eq!(big_set.matches("dir_68/file.ext68"), vec![68]);
+    let mut multi_blk_slash: GlobSet = GlobSet::new();
+    for i in 0..68usize {
+        multi_blk_slash.add_str(&format!("p{i:02}/x*")).unwrap();
+    }
+    multi_blk_slash.add_str("common_prefix_*/tail").unwrap();
+    multi_blk_slash.add_str("p00/extra*/tail").unwrap();
+    assert!(!multi_blk_slash.is_match("p00_no_slash_at_all_1234567890"));
+    assert!(multi_blk_slash.is_match("common_prefix_1234567890/tail"));
+    assert!(multi_blk_slash.is_match("p00/extra_1234567890/tail"));
+    assert!(multi_blk_slash.is_match("p00/x1"));
+    assert!(!multi_blk_slash.is_match("p00_short"));
 }

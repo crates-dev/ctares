@@ -169,6 +169,27 @@ pub(crate) const TBM_DIR_NODE_TAG: u64 = TBM_DIR_EXT_FLAG | TBM_DIR_NODE_FLAG;
 /// Combined tag for a 64-bit compact side-leaf entry (`bits 63..61 == 111`).
 pub(crate) const TBM_DIR_LEAF_TAG: u64 = TBM_DIR_NODE_TAG | TBM_DIR_LEAF_FLAG;
 
+/// Combined tag for a 64-bit direct IPv6 `/16 -> /32` entry (`bits 63..61 == 101`), skipping L2 `/24` indirection.
+pub(crate) const TBM_DIR_L32_TAG: u64 = TBM_DIR_EXT_FLAG | TBM_DIR_LEAF_FLAG;
+
+/// Flag on a `TBM_DIR_L32_TAG` entry selecting a flat 65536-entry `/32` table (`1`) vs a compressed single-`/24` jump (`0`).
+pub(crate) const TBM_DIR_L32_FLAT_FLAG: u64 = 1u64 << 60;
+
+/// Bit shift of the expected `byte2` (`/24` selector) inside a compressed single-`/24` `TBM_DIR_L32_TAG` entry.
+pub(crate) const TBM_DIR_L32_BYTE2_SHIFT: u32 = 52;
+
+/// Bit shift of the 21-bit fallback route handle inside a compressed single-`/24` `TBM_DIR_L32_TAG` entry.
+pub(crate) const TBM_DIR_L32_FB_SHIFT: u32 = 31;
+
+/// 31-bit mask extracting the target 256-entry L3 table slot from a compressed single-`/24` `TBM_DIR_L32_TAG` entry.
+pub(crate) const TBM_DIR_L32_L3_MASK: u64 = 0x7FFF_FFFF;
+
+/// Number of entries in each flat IPv6 `/32` direct table (`2^16 = 65536` entries = 512 KiB).
+pub(crate) const TBM_V6_L32_ENTRIES: usize = 65_536;
+
+/// Minimum L3 child tables under an IPv6 `/16` L2 table required to promote directly to a flat `/32` table.
+pub(crate) const TBM_V6_L32_PROMOTE_L3_COUNT: usize = 16;
+
 /// Bitmask isolating the 3-bit directory entry tag (`bits 63..61`).
 pub(crate) const TBM_DIR_TAG_MASK: u64 = TBM_DIR_NODE_TAG | TBM_DIR_LEAF_FLAG;
 
