@@ -17,6 +17,53 @@ pub(crate) const CROCKFORD_PAIRS_U16: [u16; 1024] = {
     }
     pairs
 };
+
+/// SIMD byte-pair shuffle mask preparing big-endian `u16` lanes for ULID symbols `0..16` (`0xff` zeros lane 0 high byte).
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
+pub(crate) const ULID_ENC_SHUF0: [u8; 16] = [0, 0xff, 2, 1, 3, 2, 4, 3, 5, 4, 7, 6, 8, 7, 9, 8];
+
+/// SIMD byte-pair shuffle mask preparing big-endian `u16` lanes for ULID symbols `10..26`.
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "x86_64", target_feature = "ssse3")
+))]
+pub(crate) const ULID_ENC_SHUF1: [u8; 16] =
+    [7, 6, 8, 7, 9, 8, 10, 9, 12, 11, 13, 12, 14, 13, 15, 14];
+
+/// NEON negative right-shift counts extracting even ULID symbols (`0, 2, ..., 14`) from `ULID_ENC_SHUF0`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const ULID_NEON_SHIFT0_EVEN: [i16; 8] = [-5, -11, -9, -7, -5, -11, -9, -7];
+
+/// NEON negative right-shift counts extracting odd ULID symbols (`1, 3, ..., 15`) from `ULID_ENC_SHUF0`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const ULID_NEON_SHIFT0_ODD: [i16; 8] = [0, -6, -4, -2, 0, -6, -4, -2];
+
+/// NEON negative right-shift counts extracting even ULID symbols (`10, 12, ..., 24`) from `ULID_ENC_SHUF1`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const ULID_NEON_SHIFT1_EVEN: [i16; 8] = [-11, -9, -7, -5, -11, -9, -7, -5];
+
+/// NEON negative right-shift counts extracting odd ULID symbols (`11, 13, ..., 25`) from `ULID_ENC_SHUF1`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const ULID_NEON_SHIFT1_ODD: [i16; 8] = [-6, -4, -2, 0, -6, -4, -2, 0];
+
+/// x86_64 `pmulhuw` multipliers right-shifting even ULID symbols (`0, 2, ..., 14`) into the low byte of each `u16` lane.
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+pub(crate) const ULID_X86_MUL0_EVEN: [u16; 8] = [2048, 32, 128, 512, 2048, 32, 128, 512];
+
+/// x86_64 `pmullw` multipliers shifting odd ULID symbols (`1, 3, ..., 15`) directly into the high byte of each `u16` lane.
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+pub(crate) const ULID_X86_MUL0_ODD: [u16; 8] = [256, 4, 16, 64, 256, 4, 16, 64];
+
+/// x86_64 `pmulhuw` multipliers right-shifting even ULID symbols (`10, 12, ..., 24`) into the low byte of each `u16` lane.
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+pub(crate) const ULID_X86_MUL1_EVEN: [u16; 8] = [32, 128, 512, 2048, 32, 128, 512, 2048];
+
+/// x86_64 `pmullw` multipliers shifting odd ULID symbols (`11, 13, ..., 25`) directly into the high byte of each `u16` lane.
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+pub(crate) const ULID_X86_MUL1_ODD: [u16; 8] = [4, 16, 64, 256, 4, 16, 64, 256];
 #[cfg(not(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(target_arch = "x86_64", target_feature = "ssse3")

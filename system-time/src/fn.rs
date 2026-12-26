@@ -55,6 +55,8 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
     cache.anchor_ticks = ticks;
     cache.resync_ticks = max_resync.min(ticks_to_sec);
     cache.ticks_to_ns_mul = (((NANOS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
+    cache.ticks_to_us_mul = (((MICROS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
+    cache.anchor_subsec_us_q32 = (((subsec_ns as u128) << 32) / 1_000u128) as u64;
     cache.anchor_sec = sec;
     cache.anchor_subsec_ns = subsec_ns;
     if cache.formatted_sec != sec {
@@ -118,6 +120,8 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
         cache.anchor_ticks = ticks;
         cache.resync_ticks = max_resync.min(ticks_to_sec);
         cache.ticks_to_ns_mul = (((NANOS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
+        cache.ticks_to_us_mul = (((MICROS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
+        cache.anchor_subsec_us_q32 = (((subsec_ns as u128) << 32) / 1_000u128) as u64;
     } else if cache.clock_origin.is_none() {
         cache.clock_origin = Some(now_inst);
         cache.anchor_ticks = ticks;
@@ -175,6 +179,38 @@ pub(crate) fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64
             populate_formatted_buffers(cache, sec);
         }
         (sec, subsec_ns)
+    }
+}
+
+/// Returns `(total_seconds, subsec_micros)` in a single Q32.32 fused multiply-add on `aarch64`/`x86_64`.
+///
+/// # Arguments
+///
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Whole Unix seconds and sub-second microseconds (`0..=999_999`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) fn cached_sec_and_subsec_us(cache: &mut TimeFormatCache) -> (u64, u64) {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let ticks: u64 = read_hw_counter();
+        let delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
+        if delta < cache.resync_ticks {
+            let us: u64 = cache
+                .anchor_subsec_us_q32
+                .wrapping_add(delta.wrapping_mul(cache.ticks_to_us_mul))
+                >> 32;
+            return (cache.anchor_sec, us);
+        }
+        let (sec, subsec_ns): (u64, u64) = reanchor_hw_clock(cache, ticks);
+        (sec, (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (sec, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+        (sec, (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT)
     }
 }
 

@@ -11,6 +11,15 @@ mod broadcast_map;
 
 pub use {broadcast::*, broadcast_map::*};
 
+use broadcast_map::ensure_membarrier_registered;
+#[cfg(any(
+    target_os = "windows",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+use broadcast_map::issue_asymmetric_writer_barrier;
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
 #[cfg(target_arch = "x86_64")]
@@ -32,26 +41,24 @@ use std::{
     fmt::{self, Debug},
     hash::BuildHasherDefault,
     hint::spin_loop,
-    mem,
+    mem::{self, MaybeUninit},
     ops::{Deref, DerefMut},
+    pin::{Pin, pin},
     ptr, str,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
-    thread::yield_now,
+    thread::{self, Thread, ThreadId, yield_now},
 };
 #[cfg(test)]
-use std::{
-    sync::Barrier,
-    thread::{self, JoinHandle},
-    time::Duration,
-};
+use std::{sync::Barrier, thread::JoinHandle, time::Duration};
 use {
     dashmap::DashMap,
-    tokio::sync::broadcast::{
-        error::{RecvError, SendError, TryRecvError},
-        {Receiver, Sender},
+    tokio::sync::{
+        Notify,
+        broadcast::error::{RecvError, SendError, TryRecvError},
+        futures::Notified,
     },
     twox_hash::XxHash3_64,
 };

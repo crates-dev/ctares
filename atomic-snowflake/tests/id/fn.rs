@@ -770,4 +770,57 @@ fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
         let slice: &[u8] = &v_batch[idx * UUID_STR_LEN..(idx + 1) * UUID_STR_LEN];
         assert_eq!(slice, &id.encode_stack());
     }
+    let odd_ulids: Vec<Ulid> = ulid_ids[..3].to_vec();
+    Ulid::encode_batch_into(&odd_ulids, &mut u_batch);
+    assert_eq!(u_batch.len(), 3 * ULID_STR_LEN);
+    for (idx, id) in odd_ulids.iter().enumerate() {
+        assert_eq!(
+            &u_batch[idx * ULID_STR_LEN..(idx + 1) * ULID_STR_LEN],
+            &id.encode_stack()
+        );
+    }
+    let odd_uuids: Vec<UuidV7> = uuid_ids[..3].to_vec();
+    UuidV7::encode_batch_into(&odd_uuids, &mut v_batch);
+    assert_eq!(v_batch.len(), 3 * UUID_STR_LEN);
+    for (idx, id) in odd_uuids.iter().enumerate() {
+        assert_eq!(
+            &v_batch[idx * UUID_STR_LEN..(idx + 1) * UUID_STR_LEN],
+            &id.encode_stack()
+        );
+    }
+    for sample in [
+        0u64,
+        5,
+        9,
+        10,
+        42,
+        99,
+        100,
+        999,
+        12_345_678,
+        123_456_789_012_345_678,
+        u64::MAX,
+    ] {
+        let id: SnowflakeId = SnowflakeId::from_u64(sample);
+        let text: String = id.to_string();
+        assert_eq!(text, sample.to_string());
+        assert_eq!(SnowflakeId::parse(&text).unwrap(), id);
+        assert_eq!(SnowflakeId::from_str(&text).unwrap(), id);
+    }
+    for bad in [
+        "",
+        "123456789012345678901",
+        "18446744073709551616",
+        "99999999999999999999",
+        "1234a678",
+        "1234567890123456789a",
+        "1234/678",
+        "1234:678",
+        "123x",
+    ] {
+        assert_eq!(
+            SnowflakeId::parse(bad).unwrap_err(),
+            IdError::InvalidSnowflakeString
+        );
+    }
 }

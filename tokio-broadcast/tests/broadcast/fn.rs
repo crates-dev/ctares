@@ -49,3 +49,130 @@ fn test_broadcast_blocking_recv_and_concurrent_receiver_count() {
     }));
     assert_eq!(sent_count, 1);
 }
+
+#[tokio::test]
+async fn test_broadcast_ring_lag_close_cancel_and_async_wake() {
+    let tx: Broadcast<String> = Broadcast::new(2);
+    let tx_clone: Broadcast<String> = tx.clone();
+    let mut rx: BroadcastReceiver<String> = tx.subscribe();
+    assert!(format!("{tx:?}").contains("Broadcast"));
+    assert!(format!("{rx:?}").contains("BroadcastReceiver"));
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(tx.send("m0".to_owned()).unwrap(), 1);
+    assert_eq!(tx_clone.send("m1".to_owned()).unwrap(), 1);
+    assert_eq!(tx.send("m2".to_owned()).unwrap(), 1);
+    assert_eq!(rx.len(), 3);
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Lagged(1)));
+    assert_eq!(rx.len(), 2);
+    assert_eq!(rx.try_recv(), Ok("m1".to_owned()));
+    assert_eq!(rx.try_recv(), Ok("m2".to_owned()));
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    let cancelled: Result<Result<String, RecvError>, Elapsed> =
+        timeout(Duration::from_millis(15), rx.recv()).await;
+    assert!(cancelled.is_err());
+    let sender_task: task::JoinHandle<()> = tokio::spawn(async move {
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(tx_clone.send("woken".to_owned()).unwrap(), 1);
+    });
+    assert_eq!(rx.recv().await, Ok("woken".to_owned()));
+    sender_task.await.unwrap();
+    assert_eq!(tx.send("last".to_owned()).unwrap(), 1);
+    drop(tx);
+    assert_eq!(rx.try_recv(), Ok("last".to_owned()));
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(rx.recv().await, Err(RecvError::Closed));
+}
+
+#[test]
+fn test_broadcast_blocking_recv_wake_close_and_drop_accounting() {
+    #[derive(Clone, Debug)]
+    struct DropTracker {
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for DropTracker {
+        fn drop(&mut self) {
+            let _: usize = self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let drops: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    {
+        let tx: Broadcast<DropTracker> = Broadcast::new(2);
+        let mut rx: BroadcastReceiver<DropTracker> = tx.subscribe();
+        for _ in 0..5usize {
+            assert_eq!(
+                tx.send(DropTracker {
+                    drops: Arc::clone(&drops),
+                })
+                .unwrap(),
+                1
+            );
+        }
+        assert_eq!(rx.blocking_recv().unwrap_err(), RecvError::Lagged(3));
+        let item: DropTracker = rx.blocking_recv().unwrap();
+        drop(item);
+    }
+    assert_eq!(drops.load(Ordering::Relaxed), 6);
+    let tx: Broadcast<u64> = Broadcast::new(4);
+    let mut rx: BroadcastReceiver<u64> = tx.subscribe();
+    let tx_bg: Broadcast<u64> = tx.clone();
+    let waker: JoinHandle<()> = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        assert_eq!(tx_bg.send(777).unwrap(), 1);
+    });
+    assert_eq!(rx.blocking_recv(), Ok(777));
+    waker.join().unwrap();
+    let close_waker: JoinHandle<()> = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        drop(tx);
+    });
+    assert_eq!(rx.blocking_recv(), Err(RecvError::Closed));
+    close_waker.join().unwrap();
+}
+
+#[test]
+fn test_broadcast_multi_sender_multi_receiver_stress() {
+    let tx: Broadcast<u64> = Broadcast::new(64);
+    let barrier: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut rxs: Vec<BroadcastReceiver<u64>> = (0..4usize).map(|_: usize| tx.subscribe()).collect();
+    let mut handles: Vec<JoinHandle<usize>> = Vec::with_capacity(8);
+    for s_id in 0..4usize {
+        let s_tx: Broadcast<u64> = tx.clone();
+        let b: Arc<Barrier> = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let mut ok: usize = 0;
+            for i in 0..5_000usize {
+                if s_tx.send(((s_id as u64) << 32) | (i as u64)).is_ok() {
+                    ok += 1;
+                }
+            }
+            ok
+        }));
+    }
+    for mut rx in rxs.drain(..) {
+        let b: Arc<Barrier> = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let mut got: usize = 0;
+            loop {
+                match rx.blocking_recv() {
+                    Ok(_) => got += 1,
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            got
+        }));
+    }
+    drop(tx);
+    let mut sent_total: usize = 0;
+    for (idx, h) in handles.into_iter().enumerate() {
+        let count: usize = h.join().unwrap();
+        if idx < 4 {
+            sent_total += count;
+        } else {
+            assert!(count > 0);
+        }
+    }
+    assert_eq!(sent_total, 20_000);
+}

@@ -351,6 +351,70 @@ impl SnowflakeId {
         };
         Ok(Self::from_u64(total))
     }
+    /// Parses an 8-byte ASCII decimal chunk into `0..=99_999_999` using branchless SWAR arithmetic.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 8 readable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Parsed 8-digit integer, or `None` if any byte is not `'0'..='9'`.
+    #[inline(always)]
+    unsafe fn parse_8_digits_swar(ptr: *const u8) -> Option<u64> {
+        let chunk: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let digits: u64 = chunk.wrapping_sub(SWAR_ASCII_ZERO);
+        let invalid: u64 = (chunk.wrapping_add(SWAR_ABOVE_NINE_BIAS) | digits) & SWAR_SIGN_BITS;
+        if invalid != 0 {
+            return None;
+        }
+        let pairs: u64 = (digits.wrapping_mul(10) + (digits >> 8)) & SWAR_PAIR_MASK;
+        let quads: u64 = (pairs.wrapping_mul(100) + (pairs >> 16)) & SWAR_QUAD_MASK;
+        Some((quads.wrapping_mul(10_000) + (quads >> 32)) as u32 as u64)
+    }
+
+    /// Parses a base-10 unsigned 64-bit string into a [`SnowflakeId`] using 8-digit SWAR chunks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Decimal string representation (`1..=20` ASCII digits).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IdError>` - Parsed Snowflake ID or `IdError::InvalidSnowflakeString`.
+    #[inline(always)]
+    pub fn parse(input: &str) -> Result<Self, IdError> {
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 || len > U64_MAX_DEC_LEN {
+            return Err(IdError::InvalidSnowflakeString);
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut acc: u64 = 0;
+        let mut pos: usize = 0;
+        while pos + 8 <= len {
+            let Some(chunk_val) = (unsafe { Self::parse_8_digits_swar(ptr.add(pos)) }) else {
+                return Err(IdError::InvalidSnowflakeString);
+            };
+            acc = acc * POW10_8 + chunk_val;
+            pos += 8;
+        }
+        while pos < len {
+            let d: u8 = unsafe { *ptr.add(pos) }.wrapping_sub(ASCII_ZERO_BYTE);
+            if d > 9 {
+                return Err(IdError::InvalidSnowflakeString);
+            }
+            let Some(next_acc) = acc
+                .checked_mul(10)
+                .and_then(|v: u64| v.checked_add(u64::from(d)))
+            else {
+                return Err(IdError::InvalidSnowflakeString);
+            };
+            acc = next_acc;
+            pos += 1;
+        }
+        Ok(Self::from_u64(acc))
+    }
 }
 
 /// Converts [`SnowflakeId`] into `u64`.
@@ -389,7 +453,7 @@ impl From<u64> for SnowflakeId {
 
 /// Formats [`SnowflakeId`] as a base-10 integer string.
 impl fmt::Display for SnowflakeId {
-    /// Writes the decimal representation of the Snowflake ID.
+    /// Writes the decimal representation of the Snowflake ID using 2-digit stack pair lookups.
     ///
     /// # Arguments
     ///
@@ -398,8 +462,37 @@ impl fmt::Display for SnowflakeId {
     /// # Returns
     ///
     /// - `fmt::Result` - Formatting outcome.
+    #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.as_u64())
+        let mut value: u64 = self.as_u64();
+        let mut buf: [u8; U64_MAX_DEC_LEN] = [0u8; U64_MAX_DEC_LEN];
+        let mut pos: usize = U64_MAX_DEC_LEN;
+        while value >= 100 {
+            let q: u64 = value / 100;
+            let rem: usize = (value - q * 100) as usize;
+            value = q;
+            pos -= 2;
+            unsafe {
+                buf.as_mut_ptr()
+                    .add(pos)
+                    .cast::<u16>()
+                    .write_unaligned(*DEC_PAIRS_U16.as_ptr().add(rem));
+            }
+        }
+        if value >= 10 {
+            pos -= 2;
+            unsafe {
+                buf.as_mut_ptr()
+                    .add(pos)
+                    .cast::<u16>()
+                    .write_unaligned(*DEC_PAIRS_U16.as_ptr().add(value as usize));
+            }
+        } else {
+            pos -= 1;
+            buf[pos] = ASCII_ZERO_BYTE + (value as u8);
+        }
+        let text: &str = unsafe { from_utf8_unchecked(buf.get_unchecked(pos..)) };
+        f.write_str(text)
     }
 }
 
@@ -416,11 +509,9 @@ impl FromStr for SnowflakeId {
     /// # Returns
     ///
     /// - `Result<Self, Self::Err>` - Parsed Snowflake ID or error.
+    #[inline(always)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let raw: u64 = s
-            .parse::<u64>()
-            .map_err(|_| IdError::InvalidSnowflakeString)?;
-        Ok(Self::from_u64(raw))
+        Self::parse(s)
     }
 }
 

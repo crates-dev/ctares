@@ -61,6 +61,8 @@ pub(crate) struct FastRingConsumer {
     pub(crate) consume_lock: AtomicBool,
     /// Monotonic consumer read cursor published with `Release` after tasks are moved out.
     pub(crate) head: AtomicUsize,
+    /// Cached snapshot of producer `tail` avoiding cross-core reads while buffered work remains.
+    pub(crate) cached_tail: AtomicUsize,
 }
 
 /// Wait-free-producer bounded ring buffer with O(1) batch drain and peer stealing.

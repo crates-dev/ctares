@@ -28,16 +28,16 @@ pub(crate) const FAST_RING_DRAIN_MAX: usize = 512;
 pub(crate) const DEQUE_POP_BATCH: usize = 64;
 
 /// Number of exponential backoff rounds a worker performs before stealing or parking.
-pub(crate) const WORKER_SPIN_LIMIT: u32 = 32;
+pub(crate) const WORKER_SPIN_LIMIT: u32 = 24;
 
 /// Initial spin pause iterations after an empty ring poll to coalesce producer cache-line writes.
-pub(crate) const WORKER_INIT_PAUSE: u32 = 16;
+pub(crate) const WORKER_INIT_PAUSE: u32 = 96;
 
 /// Maximum spin pause iterations per backoff round before stealing or parking.
-pub(crate) const WORKER_MAX_PAUSE: u32 = 64;
+pub(crate) const WORKER_MAX_PAUSE: u32 = 256;
 
-/// Right shift determining consecutive task batch size routed to each worker slot (`1 << 8 = 256`).
-pub(crate) const DISPATCH_BATCH_SHIFT: u32 = 8;
+/// Right shift determining consecutive task batch size routed to each worker slot (`1 << 9 = 512`).
+pub(crate) const DISPATCH_BATCH_SHIFT: u32 = 9;
 
 /// Linux `SYS_membarrier` syscall number on x86_64.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

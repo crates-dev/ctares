@@ -215,3 +215,66 @@ pub(crate) fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     }
     fast_bytes_eq_fallback(a, b)
 }
+
+/// Registers Linux `MEMBARRIER_CMD_PRIVATE_EXPEDITED` once per process for zero-fence fast paths.
+#[inline(always)]
+pub(crate) fn ensure_membarrier_registered() {
+    #[cfg(target_os = "linux")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    MEMBARRIER_REGISTERED.call_once(|| {
+        unsafe extern "C" {
+            /// Invokes the raw Linux `syscall` entry point for process-wide membarrier registration.
+            ///
+            /// # Arguments
+            ///
+            /// - `isize` - Kernel syscall number.
+            /// - `...` - Variadic syscall arguments.
+            ///
+            /// # Returns
+            ///
+            /// - `isize` - Kernel return code.
+            fn syscall(num: isize, ...) -> isize;
+        }
+        let _: isize = unsafe {
+            syscall(
+                SYS_MEMBARRIER,
+                MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+                0i32,
+            )
+        };
+    });
+}
+
+/// Issues an asymmetric process-wide memory barrier on Linux and Windows.
+#[inline(always)]
+pub(crate) fn issue_asymmetric_writer_barrier() {
+    #[cfg(target_os = "linux")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        unsafe extern "C" {
+            /// Invokes the raw Linux `syscall` entry point for expedited private membarrier.
+            ///
+            /// # Arguments
+            ///
+            /// - `isize` - Kernel syscall number.
+            /// - `...` - Variadic syscall arguments.
+            ///
+            /// # Returns
+            ///
+            /// - `isize` - Kernel return code.
+            fn syscall(num: isize, ...) -> isize;
+        }
+        let _: isize = unsafe { syscall(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0i32) };
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            /// Flushes write buffers across all processor cores in the current process.
+            fn FlushProcessWriteBuffers();
+        }
+        unsafe {
+            FlushProcessWriteBuffers();
+        }
+    }
+}

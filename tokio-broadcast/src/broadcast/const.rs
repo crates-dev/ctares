@@ -3,3 +3,30 @@
 /// This constant specifies the initial buffer size for messages awaiting delivery
 /// to receivers in a broadcast channel.
 pub const DEFAULT_BROADCAST_SENDER_CAPACITY: usize = 1024;
+
+/// Increment applied to the lower 32 bits of `BroadcastInner::waiters` per async waiter.
+pub(crate) const ASYNC_WAITER_INC: u64 = 1;
+
+/// Mask isolating the lower 32-bit async waiter count inside `BroadcastInner::waiters`.
+pub(crate) const ASYNC_WAITER_MASK: u64 = 0xFFFF_FFFF;
+
+/// Bit shift isolating the upper 32-bit blocking waiter count inside `BroadcastInner::waiters`.
+pub(crate) const SYNC_WAITER_SHIFT: u32 = 32;
+
+/// Increment applied to the upper 32 bits of `BroadcastInner::waiters` per blocking waiter.
+pub(crate) const SYNC_WAITER_INC: u64 = 1u64 << SYNC_WAITER_SHIFT;
+
+/// Debug struct label for [`Broadcast`].
+pub(crate) const DEBUG_BROADCAST_NAME: &str = "Broadcast";
+
+/// Debug struct label for [`BroadcastReceiver`].
+pub(crate) const DEBUG_RECEIVER_NAME: &str = "BroadcastReceiver";
+
+/// Debug field name for channel capacity.
+pub(crate) const DEBUG_FIELD_CAPACITY: &str = "capacity";
+
+/// Debug field name for active receiver count.
+pub(crate) const DEBUG_FIELD_RECEIVER_COUNT: &str = "receiver_count";
+
+/// Debug field name for receiver cursor index.
+pub(crate) const DEBUG_FIELD_NEXT: &str = "next";
