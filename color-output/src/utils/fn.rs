@@ -14,6 +14,44 @@ pub(crate) fn write_two_digits(buf: &mut [u8], pos: usize, value: u64) {
     buf[pos + 1] = DIGIT_PAIRS[idx + 1];
 }
 
+/// Copies `len <= 64` bytes inline without calling libc `memcpy` for short plain runs.
+///
+/// # Arguments
+///
+/// - `*const u8` - Source byte pointer.
+/// - `*mut u8` - Non-overlapping destination byte pointer.
+/// - `usize` - Number of bytes to copy (`<= 64`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+pub(crate) unsafe fn copy_short_le64(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: Caller guarantees `len <= 64`, `src` readable for `len`, and `dst` writable for `len`.
+    unsafe {
+        if len >= 32 {
+            copy_nonoverlapping(src, dst, 32);
+            copy_nonoverlapping(src.add(len - 32), dst.add(len - 32), 32);
+        } else if len >= 16 {
+            copy_nonoverlapping(src, dst, 16);
+            copy_nonoverlapping(src.add(len - 16), dst.add(len - 16), 16);
+        } else if len >= 8 {
+            write_unaligned(dst.cast::<u64>(), read_unaligned(src.cast::<u64>()));
+            write_unaligned(
+                dst.add(len - 8).cast::<u64>(),
+                read_unaligned(src.add(len - 8).cast::<u64>()),
+            );
+        } else if len >= 4 {
+            write_unaligned(dst.cast::<u32>(), read_unaligned(src.cast::<u32>()));
+            write_unaligned(
+                dst.add(len - 4).cast::<u32>(),
+                read_unaligned(src.add(len - 4).cast::<u32>()),
+            );
+        } else {
+            *dst = *src;
+            *dst.add(len >> 1) = *src.add(len >> 1);
+            *dst.add(len - 1) = *src.add(len - 1);
+        }
+    }
+}
+
 /// Scans `bytes[start..]` for the next ASCII ESC (`0x1B`) byte using 32B/16B NEON/SSE2 SIMD.
 ///
 /// # Arguments

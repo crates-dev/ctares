@@ -33,7 +33,7 @@ impl FormField {
             let mut stack: [MaybeUninit<u8>; STACK_PERCENT_ENCODE_BUF] =
                 [MaybeUninit::uninit(); STACK_PERCENT_ENCODE_BUF];
             let stack_ptr: *mut u8 = stack.as_mut_ptr().cast::<u8>();
-            // SAFETY: `bytes.len() <= 85` produces at most 255 bytes (`<= STACK_PERCENT_ENCODE_BUF`).
+            // SAFETY: `bytes.len() <= 170` produces at most 510 bytes (`<= STACK_PERCENT_ENCODE_BUF`).
             let written: usize = unsafe { Self::percent_encode_raw(bytes, stack_ptr) };
             let mut out: Vec<u8> = Vec::with_capacity(written);
             // SAFETY: `out` has capacity `written` and `stack_ptr[..written]` is pure ASCII.
@@ -101,6 +101,38 @@ impl FormField {
         }
     }
 
+    /// Copies `1..=15` bytes inline without invoking libc `memcpy` so SIMD registers stay live.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Source pointer with at least `len` readable bytes.
+    /// - `*mut u8` - Destination pointer with at least `len` writable bytes.
+    /// - `usize` - Byte count in `1..=15`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    unsafe fn copy_short_le16(src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: Caller guarantees `1 <= len <= 15`, `src` readable, and `dst` writable for `len`.
+        unsafe {
+            if len >= 8 {
+                write_unaligned(dst.cast::<u64>(), read_unaligned(src.cast::<u64>()));
+                write_unaligned(
+                    dst.add(len - 8).cast::<u64>(),
+                    read_unaligned(src.add(len - 8).cast::<u64>()),
+                );
+            } else if len >= 4 {
+                write_unaligned(dst.cast::<u32>(), read_unaligned(src.cast::<u32>()));
+                write_unaligned(
+                    dst.add(len - 4).cast::<u32>(),
+                    read_unaligned(src.add(len - 4).cast::<u32>()),
+                );
+            } else {
+                *dst = *src;
+                *dst.add(len >> 1) = *src.add(len >> 1);
+                *dst.add(len - 1) = *src.add(len - 1);
+            }
+        }
+    }
+
     /// Percent-encodes `bytes` directly to `dst` using 16-byte SIMD and 4-byte fast chunks.
     ///
     /// # Arguments
@@ -126,45 +158,57 @@ impl FormField {
                 let mask0f: uint8x16_t = vdupq_n_u8(0x0F);
                 let vspace: uint8x16_t = vdupq_n_u8(SPACE);
                 let vplus: uint8x16_t = vdupq_n_u8(PLUS_BYTE);
-                while idx + 32 <= len {
-                    let v0_in: uint8x16_t = vld1q_u8(src.add(idx));
-                    let v1_in: uint8x16_t = vld1q_u8(src.add(idx + 16));
-                    let ok0: uint8x16_t = vtstq_u8(
-                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0_in, 4)),
-                        vqtbl1q_u8(lo_tbl, vandq_u8(v0_in, mask0f)),
-                    );
-                    let ok1: uint8x16_t = vtstq_u8(
-                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v1_in, 4)),
-                        vqtbl1q_u8(lo_tbl, vandq_u8(v1_in, mask0f)),
-                    );
-                    if vminvq_u8(vandq_u8(ok0, ok1)) == 0xFF {
-                        vst1q_u8(p, vbslq_u8(vceqq_u8(v0_in, vspace), vplus, v0_in));
-                        vst1q_u8(p.add(16), vbslq_u8(vceqq_u8(v1_in, vspace), vplus, v1_in));
-                        p = p.add(32);
-                        idx += 32;
-                        continue;
-                    }
-                    break;
-                }
+                let mut mapped_buf: MaybeUninit<[u8; 16]> = MaybeUninit::uninit();
+                let mapped_ptr: *mut u8 = mapped_buf.as_mut_ptr().cast::<u8>();
                 while idx + 16 <= len {
                     let v: uint8x16_t = vld1q_u8(src.add(idx));
                     let ok: uint8x16_t = vtstq_u8(
                         vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4)),
                         vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
                     );
-                    if vminvq_u8(ok) == 0xFF {
-                        vst1q_u8(p, vbslq_u8(vceqq_u8(v, vspace), vplus, v));
+                    let mapped_v: uint8x16_t = vbslq_u8(vceqq_u8(v, vspace), vplus, v);
+                    vst1q_u8(p, mapped_v);
+                    let mut bad_mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
+                        vshrn_n_u16::<4>(vreinterpretq_u16_u8(vmvnq_u8(ok))),
+                    ));
+                    if bad_mask == 0 {
                         p = p.add(16);
                         idx += 16;
                         continue;
                     }
-                    let chunk_end: usize = idx + 16;
-                    while idx < chunk_end {
-                        let byte: u8 = *src.add(idx);
-                        let mapped: u8 = *FORM_ENCODE_LUT.get_unchecked(byte as usize);
-                        p = Self::write_encoded_byte_raw(p, byte, mapped);
-                        idx += 1;
+                    vst1q_u8(mapped_ptr, mapped_v);
+                    let first_lane: usize = (bad_mask.trailing_zeros() as usize) >> 2;
+                    bad_mask &= !(0xFu64 << (first_lane * 4));
+                    p = p.add(first_lane);
+                    let first_byte: u8 = *src.add(idx + first_lane);
+                    let first_hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(first_byte as usize);
+                    *p = PERCENT_BYTE;
+                    *p.add(1) = first_hex[0];
+                    *p.add(2) = first_hex[1];
+                    p = p.add(3);
+                    let mut last: usize = first_lane + 1;
+                    while bad_mask != 0 {
+                        let lane: usize = (bad_mask.trailing_zeros() as usize) >> 2;
+                        bad_mask &= !(0xFu64 << (lane * 4));
+                        let clean_len: usize = lane - last;
+                        if clean_len > 0 {
+                            Self::copy_short_le16(mapped_ptr.add(last), p, clean_len);
+                            p = p.add(clean_len);
+                        }
+                        let byte: u8 = *src.add(idx + lane);
+                        let hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(byte as usize);
+                        *p = PERCENT_BYTE;
+                        *p.add(1) = hex[0];
+                        *p.add(2) = hex[1];
+                        p = p.add(3);
+                        last = lane + 1;
                     }
+                    if last < 16 {
+                        let tail_len: usize = 16 - last;
+                        Self::copy_short_le16(mapped_ptr.add(last), p, tail_len);
+                        p = p.add(tail_len);
+                    }
+                    idx += 16;
                 }
             }
             #[cfg(target_arch = "x86_64")]
@@ -180,42 +224,8 @@ impl FormField {
                 let vtilde: __m128i = _mm_set1_epi8(UNRESERVED_TILDE as i8);
                 let vspace: __m128i = _mm_set1_epi8(SPACE as i8);
                 let vspace_delta: __m128i = _mm_set1_epi8((PLUS_BYTE - SPACE) as i8);
-                while idx + 32 <= len {
-                    let v0_in: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
-                    let v1_in: __m128i = _mm_loadu_si128(src.add(idx + 16).cast::<__m128i>());
-                    let a0: __m128i =
-                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v0_in, v20), va_bias));
-                    let d0: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v0_in, v0_bias));
-                    let dd0: __m128i = _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v0_in, vdash_bias));
-                    let p0: __m128i =
-                        _mm_or_si128(_mm_cmpeq_epi8(v0_in, vunder), _mm_cmpeq_epi8(v0_in, vtilde));
-                    let s0: __m128i = _mm_cmpeq_epi8(v0_in, vspace);
-                    let ok0: __m128i = _mm_or_si128(
-                        _mm_or_si128(a0, d0),
-                        _mm_or_si128(_mm_or_si128(dd0, p0), s0),
-                    );
-                    let a1: __m128i =
-                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v1_in, v20), va_bias));
-                    let d1: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v1_in, v0_bias));
-                    let dd1: __m128i = _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v1_in, vdash_bias));
-                    let p1: __m128i =
-                        _mm_or_si128(_mm_cmpeq_epi8(v1_in, vunder), _mm_cmpeq_epi8(v1_in, vtilde));
-                    let s1: __m128i = _mm_cmpeq_epi8(v1_in, vspace);
-                    let ok1: __m128i = _mm_or_si128(
-                        _mm_or_si128(a1, d1),
-                        _mm_or_si128(_mm_or_si128(dd1, p1), s1),
-                    );
-                    if _mm_movemask_epi8(_mm_and_si128(ok0, ok1)) == 0xFFFF {
-                        let m0: __m128i = _mm_add_epi8(v0_in, _mm_and_si128(s0, vspace_delta));
-                        let m1: __m128i = _mm_add_epi8(v1_in, _mm_and_si128(s1, vspace_delta));
-                        _mm_storeu_si128(p.cast::<__m128i>(), m0);
-                        _mm_storeu_si128(p.add(16).cast::<__m128i>(), m1);
-                        p = p.add(32);
-                        idx += 32;
-                        continue;
-                    }
-                    break;
-                }
+                let mut mapped_buf: MaybeUninit<[u8; 16]> = MaybeUninit::uninit();
+                let mapped_ptr: *mut u8 = mapped_buf.as_mut_ptr().cast::<u8>();
                 while idx + 16 <= len {
                     let v: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
                     let is_alpha: __m128i =
@@ -230,21 +240,48 @@ impl FormField {
                         _mm_or_si128(is_alpha, is_digit),
                         _mm_or_si128(_mm_or_si128(is_dash_dot, is_punct), is_space),
                     );
-                    if _mm_movemask_epi8(ok) == 0xFFFF {
-                        let mapped: __m128i =
-                            _mm_add_epi8(v, _mm_and_si128(is_space, vspace_delta));
-                        _mm_storeu_si128(p.cast::<__m128i>(), mapped);
+                    let mapped: __m128i = _mm_add_epi8(v, _mm_and_si128(is_space, vspace_delta));
+                    _mm_storeu_si128(p.cast::<__m128i>(), mapped);
+                    let ok_mask: u32 = _mm_movemask_epi8(ok) as u32;
+                    let mut bad_mask: u32 = (!ok_mask) & 0xFFFF;
+                    if bad_mask == 0 {
                         p = p.add(16);
                         idx += 16;
                         continue;
                     }
-                    let chunk_end: usize = idx + 16;
-                    while idx < chunk_end {
-                        let byte: u8 = *src.add(idx);
-                        let mapped: u8 = *FORM_ENCODE_LUT.get_unchecked(byte as usize);
-                        p = Self::write_encoded_byte_raw(p, byte, mapped);
-                        idx += 1;
+                    _mm_storeu_si128(mapped_ptr.cast::<__m128i>(), mapped);
+                    let first_lane: usize = bad_mask.trailing_zeros() as usize;
+                    bad_mask &= bad_mask - 1;
+                    p = p.add(first_lane);
+                    let first_byte: u8 = *src.add(idx + first_lane);
+                    let first_hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(first_byte as usize);
+                    *p = PERCENT_BYTE;
+                    *p.add(1) = first_hex[0];
+                    *p.add(2) = first_hex[1];
+                    p = p.add(3);
+                    let mut last: usize = first_lane + 1;
+                    while bad_mask != 0 {
+                        let lane: usize = bad_mask.trailing_zeros() as usize;
+                        bad_mask &= bad_mask - 1;
+                        let clean_len: usize = lane - last;
+                        if clean_len > 0 {
+                            Self::copy_short_le16(mapped_ptr.add(last), p, clean_len);
+                            p = p.add(clean_len);
+                        }
+                        let byte: u8 = *src.add(idx + lane);
+                        let hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(byte as usize);
+                        *p = PERCENT_BYTE;
+                        *p.add(1) = hex[0];
+                        *p.add(2) = hex[1];
+                        p = p.add(3);
+                        last = lane + 1;
                     }
+                    if last < 16 {
+                        let tail_len: usize = 16 - last;
+                        Self::copy_short_le16(mapped_ptr.add(last), p, tail_len);
+                        p = p.add(tail_len);
+                    }
+                    idx += 16;
                 }
             }
             while idx + 4 <= len {
@@ -298,40 +335,15 @@ impl FormField {
                 let hi_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_HI.as_ptr());
                 let lo_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_LO.as_ptr());
                 let mask0f: uint8x16_t = vdupq_n_u8(0x0F);
-                while idx + 32 <= len {
-                    let v0_in: uint8x16_t = vld1q_u8(src.add(idx));
-                    let v1_in: uint8x16_t = vld1q_u8(src.add(idx + 16));
-                    let ok0: uint8x16_t = vtstq_u8(
-                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0_in, 4)),
-                        vqtbl1q_u8(lo_tbl, vandq_u8(v0_in, mask0f)),
-                    );
-                    let ok1: uint8x16_t = vtstq_u8(
-                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v1_in, 4)),
-                        vqtbl1q_u8(lo_tbl, vandq_u8(v1_in, mask0f)),
-                    );
-                    if vminvq_u8(vandq_u8(ok0, ok1)) == 0xFF {
-                        idx += 32;
-                        continue;
-                    }
-                    break;
-                }
+                let v_two: uint8x16_t = vdupq_n_u8(2);
                 while idx + 16 <= len {
                     let v: uint8x16_t = vld1q_u8(src.add(idx));
                     let ok: uint8x16_t = vtstq_u8(
                         vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4)),
                         vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
                     );
-                    if vminvq_u8(ok) == 0xFF {
-                        idx += 16;
-                        continue;
-                    }
-                    let chunk_end: usize = idx + 16;
-                    while idx < chunk_end {
-                        if FORM_ENCODE_LUT[bytes[idx] as usize] == 0 {
-                            extra += 2;
-                        }
-                        idx += 1;
-                    }
+                    extra += usize::from(vaddlvq_u8(vbicq_u8(v_two, ok)));
+                    idx += 16;
                 }
             }
         }
@@ -349,37 +361,6 @@ impl FormField {
                 let vunder: __m128i = _mm_set1_epi8(UNRESERVED_UNDERSCORE as i8);
                 let vtilde: __m128i = _mm_set1_epi8(UNRESERVED_TILDE as i8);
                 let vspace: __m128i = _mm_set1_epi8(SPACE as i8);
-                while idx + 32 <= len {
-                    let v0_in: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
-                    let v1_in: __m128i = _mm_loadu_si128(src.add(idx + 16).cast::<__m128i>());
-                    let a0: __m128i =
-                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v0_in, v20), va_bias));
-                    let d0: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v0_in, v0_bias));
-                    let dd0: __m128i = _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v0_in, vdash_bias));
-                    let p0: __m128i =
-                        _mm_or_si128(_mm_cmpeq_epi8(v0_in, vunder), _mm_cmpeq_epi8(v0_in, vtilde));
-                    let s0: __m128i = _mm_cmpeq_epi8(v0_in, vspace);
-                    let ok0: __m128i = _mm_or_si128(
-                        _mm_or_si128(a0, d0),
-                        _mm_or_si128(_mm_or_si128(dd0, p0), s0),
-                    );
-                    let a1: __m128i =
-                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v1_in, v20), va_bias));
-                    let d1: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v1_in, v0_bias));
-                    let dd1: __m128i = _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v1_in, vdash_bias));
-                    let p1: __m128i =
-                        _mm_or_si128(_mm_cmpeq_epi8(v1_in, vunder), _mm_cmpeq_epi8(v1_in, vtilde));
-                    let s1: __m128i = _mm_cmpeq_epi8(v1_in, vspace);
-                    let ok1: __m128i = _mm_or_si128(
-                        _mm_or_si128(a1, d1),
-                        _mm_or_si128(_mm_or_si128(dd1, p1), s1),
-                    );
-                    if _mm_movemask_epi8(_mm_and_si128(ok0, ok1)) == 0xFFFF {
-                        idx += 32;
-                        continue;
-                    }
-                    break;
-                }
                 while idx + 16 <= len {
                     let v: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
                     let is_alpha: __m128i =
@@ -394,17 +375,9 @@ impl FormField {
                         _mm_or_si128(is_alpha, is_digit),
                         _mm_or_si128(_mm_or_si128(is_dash_dot, is_punct), is_space),
                     );
-                    if _mm_movemask_epi8(ok) == 0xFFFF {
-                        idx += 16;
-                        continue;
-                    }
-                    let chunk_end: usize = idx + 16;
-                    while idx < chunk_end {
-                        if FORM_ENCODE_LUT[bytes[idx] as usize] == 0 {
-                            extra += 2;
-                        }
-                        idx += 1;
-                    }
+                    let bad_bits: u32 = (!(_mm_movemask_epi8(ok) as u32)) & 0xFFFF;
+                    extra += (bad_bits.count_ones() as usize) * 2;
+                    idx += 16;
                 }
             }
         }
@@ -416,6 +389,22 @@ impl FormField {
             idx += 1;
         }
         extra
+    }
+
+    /// Appends the percent-encoded representation of `bytes` into `out`, assuming caller already reserved sufficient capacity.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw bytes to encode.
+    /// - `&mut Vec<u8>` - Destination ASCII byte buffer with pre-reserved spare capacity.
+    #[inline(always)]
+    pub(crate) unsafe fn percent_encode_into_prealloc(bytes: &[u8], out: &mut Vec<u8>) {
+        let base: usize = out.len();
+        // SAFETY: Caller guarantees `out` has spare capacity for all encoded bytes of `bytes`.
+        unsafe {
+            let written: usize = Self::percent_encode_raw(bytes, out.as_mut_ptr().add(base));
+            out.set_len(base + written);
+        }
     }
 
     /// Appends the percent-encoded representation of `bytes` directly into `out`.
@@ -431,11 +420,8 @@ impl FormField {
             let exact_add: usize = bytes.len() + Self::encoded_extra_len(bytes);
             out.reserve(exact_add);
         }
-        let base: usize = out.len();
-        // SAFETY: `out` has spare capacity for all encoded bytes of `bytes`.
         unsafe {
-            let written: usize = Self::percent_encode_raw(bytes, out.as_mut_ptr().add(base));
-            out.set_len(base + written);
+            Self::percent_encode_into_prealloc(bytes, out);
         }
     }
 
@@ -948,6 +934,120 @@ impl FormParams {
         }
     }
 
+    /// Cold fallback appending large or many-field parameter lists into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[FormField]` - Non-empty field slice.
+    /// - `usize` - Raw unescaped total length.
+    /// - `&mut Vec<u8>` - Cleared ASCII byte destination buffer.
+    #[cold]
+    #[inline(never)]
+    fn encode_slow_into(fields: &[FormField], raw_len: usize, out: &mut Vec<u8>) {
+        out.reserve(raw_len + 24);
+        let mut sorted: Vec<&FormField> = fields.iter().collect();
+        sorted.sort_unstable_by(|left: &&FormField, right: &&FormField| {
+            left.get_key().cmp(right.get_key())
+        });
+        let mut first: bool = true;
+        for field in sorted {
+            if !first {
+                out.push(FORM_PAIR_BYTE);
+            }
+            first = false;
+            Self::write_encoded_field(field, out);
+        }
+    }
+
+    /// Encodes all fields into `out`, clearing it first and reusing its existing capacity.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn encode_into(&self, out: &mut String) {
+        out.clear();
+        let fields: &[FormField] = self.get_fields();
+        let count: usize = fields.len();
+        if count == 0 {
+            return;
+        }
+        let mut raw_kv_len: usize = 0;
+        let mut idx: usize = 0;
+        while idx < count {
+            raw_kv_len += fields[idx].get_key().len() + fields[idx].get_value().len();
+            idx += 1;
+        }
+        let sep_bytes: usize = count * 2 - 1;
+        let max_len: usize = raw_kv_len * 3 + sep_bytes;
+        // SAFETY: Only valid ASCII percent-encoded bytes are written into `buf`.
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        if count <= STACK_SORT_LIMIT {
+            buf.reserve(max_len);
+            let base: *mut u8 = buf.as_mut_ptr();
+            let mut pos: usize = 0;
+            let mut already_sorted: bool = true;
+            let mut check_i: usize = 1;
+            while check_i < count {
+                if fields[check_i - 1].get_key().as_bytes() > fields[check_i].get_key().as_bytes() {
+                    already_sorted = false;
+                    break;
+                }
+                check_i += 1;
+            }
+            // SAFETY: `buf.capacity() >= max_len` bounds all writes within `buf`.
+            unsafe {
+                if already_sorted {
+                    let mut out_idx: usize = 0;
+                    while out_idx < count {
+                        if out_idx > 0 {
+                            *base.add(pos) = FORM_PAIR_BYTE;
+                            pos += 1;
+                        }
+                        pos += Self::write_encoded_field_raw(&fields[out_idx], base.add(pos));
+                        out_idx += 1;
+                    }
+                } else {
+                    let mut order: [u8; STACK_SORT_LIMIT] = [0u8; STACK_SORT_LIMIT];
+                    let mut k: usize = 0;
+                    while k < count {
+                        order[k] = k as u8;
+                        k += 1;
+                    }
+                    let mut i: usize = 1;
+                    while i < count {
+                        let current: u8 = order[i];
+                        let current_key: &[u8] = fields[current as usize].get_key().as_bytes();
+                        let mut j: usize = i;
+                        while j > 0
+                            && fields[order[j - 1] as usize].get_key().as_bytes() > current_key
+                        {
+                            order[j] = order[j - 1];
+                            j -= 1;
+                        }
+                        order[j] = current;
+                        i += 1;
+                    }
+                    let mut out_idx: usize = 0;
+                    while out_idx < count {
+                        if out_idx > 0 {
+                            *base.add(pos) = FORM_PAIR_BYTE;
+                            pos += 1;
+                        }
+                        pos += Self::write_encoded_field_raw(
+                            &fields[order[out_idx] as usize],
+                            base.add(pos),
+                        );
+                        out_idx += 1;
+                    }
+                }
+                buf.set_len(pos);
+            }
+            return;
+        }
+        Self::encode_slow_into(fields, raw_kv_len + sep_bytes, buf);
+    }
+
     /// Cold fallback encoding large or many-field parameter lists on the heap.
     ///
     /// # Arguments
@@ -961,20 +1061,9 @@ impl FormParams {
     #[cold]
     #[inline(never)]
     fn encode_slow(fields: &[FormField], raw_len: usize) -> String {
-        let mut out: Vec<u8> = Vec::with_capacity(raw_len + 24);
-        let mut sorted: Vec<&FormField> = fields.iter().collect();
-        sorted.sort_unstable_by(|left: &&FormField, right: &&FormField| {
-            left.get_key().cmp(right.get_key())
-        });
-        let mut first: bool = true;
-        for field in sorted {
-            if !first {
-                out.push(FORM_PAIR_BYTE);
-            }
-            first = false;
-            Self::write_encoded_field(field, &mut out);
-        }
-        // SAFETY: `write_encoded_field` emits pure ASCII bytes.
+        let mut out: Vec<u8> = Vec::new();
+        Self::encode_slow_into(fields, raw_len, &mut out);
+        // SAFETY: `encode_slow_into` emits pure ASCII bytes.
         unsafe { String::from_utf8_unchecked(out) }
     }
 
@@ -1135,6 +1224,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `String` - the encoded request body.
+    #[inline]
     pub fn encode_create_refund(
         charge: &str,
         amount: Option<Money>,
@@ -1150,6 +1240,50 @@ impl FormParams {
             Some(bytes) => FORM_AMOUNT.len() + 1 + bytes.len() + 1,
             None => 0,
         };
+        let max_total: usize = amt_len
+            + FORM_CHARGE.len()
+            + 1
+            + charge_bytes.len() * 3
+            + 1
+            + FORM_REASON.len()
+            + 1
+            + reason_bytes.len();
+        if max_total <= STACK_FORM_ENCODE_BUF {
+            let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
+                [MaybeUninit::uninit(); STACK_FORM_ENCODE_BUF];
+            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let mut pos: usize = 0;
+            // SAFETY: `max_total <= STACK_FORM_ENCODE_BUF` bounds all writes within `stack`.
+            unsafe {
+                if let Some(bytes) = amt_slice {
+                    copy_nonoverlapping(FORM_AMOUNT.as_ptr(), base.add(pos), FORM_AMOUNT.len());
+                    pos += FORM_AMOUNT.len();
+                    *base.add(pos) = FORM_KEY_VALUE_BYTE;
+                    pos += 1;
+                    copy_nonoverlapping(bytes.as_ptr(), base.add(pos), bytes.len());
+                    pos += bytes.len();
+                    *base.add(pos) = FORM_PAIR_BYTE;
+                    pos += 1;
+                }
+                copy_nonoverlapping(FORM_CHARGE.as_ptr(), base.add(pos), FORM_CHARGE.len());
+                pos += FORM_CHARGE.len();
+                *base.add(pos) = FORM_KEY_VALUE_BYTE;
+                pos += 1;
+                pos += FormField::percent_encode_raw(charge_bytes, base.add(pos));
+                *base.add(pos) = FORM_PAIR_BYTE;
+                pos += 1;
+                copy_nonoverlapping(FORM_REASON.as_ptr(), base.add(pos), FORM_REASON.len());
+                pos += FORM_REASON.len();
+                *base.add(pos) = FORM_KEY_VALUE_BYTE;
+                pos += 1;
+                copy_nonoverlapping(reason_bytes.as_ptr(), base.add(pos), reason_bytes.len());
+                pos += reason_bytes.len();
+                let mut out: Vec<u8> = Vec::with_capacity(pos);
+                copy_nonoverlapping(base, out.as_mut_ptr(), pos);
+                out.set_len(pos);
+                return String::from_utf8_unchecked(out);
+            }
+        }
         let total_len: usize = amt_len
             + FORM_CHARGE.len()
             + 1
@@ -1168,7 +1302,9 @@ impl FormParams {
         }
         out.extend_from_slice(FORM_CHARGE.as_bytes());
         out.push(FORM_KEY_VALUE_BYTE);
-        FormField::percent_encode_into(charge_bytes, &mut out);
+        unsafe {
+            FormField::percent_encode_into_prealloc(charge_bytes, &mut out);
+        }
         out.push(FORM_PAIR_BYTE);
         out.extend_from_slice(FORM_REASON.as_bytes());
         out.push(FORM_KEY_VALUE_BYTE);
@@ -1187,6 +1323,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `String` - the encoded request body.
+    #[inline]
     pub fn encode_confirm_payment_intent(
         payment_intent: &str,
         payment_method: &str,
@@ -1194,6 +1331,76 @@ impl FormParams {
     ) -> String {
         let pi_bytes: &[u8] = payment_intent.as_bytes();
         let pm_bytes: &[u8] = payment_method.as_bytes();
+        let max_url_len: usize = match return_url {
+            Some(url) => 1 + FORM_RETURN_URL.len() + 1 + url.len() * 3,
+            None => 0,
+        };
+        let max_total: usize = FORM_CONFIRM.len()
+            + 1
+            + TRUE_LITERAL.len()
+            + 1
+            + FORM_PAYMENT_INTENT.len()
+            + 1
+            + pi_bytes.len() * 3
+            + 1
+            + FORM_PAYMENT_METHOD.len()
+            + 1
+            + pm_bytes.len() * 3
+            + max_url_len;
+        if max_total <= STACK_FORM_ENCODE_BUF {
+            let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
+                [MaybeUninit::uninit(); STACK_FORM_ENCODE_BUF];
+            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let mut pos: usize = 0;
+            // SAFETY: `max_total <= STACK_FORM_ENCODE_BUF` bounds all writes within `stack`.
+            unsafe {
+                copy_nonoverlapping(FORM_CONFIRM.as_ptr(), base, FORM_CONFIRM.len());
+                pos += FORM_CONFIRM.len();
+                *base.add(pos) = FORM_KEY_VALUE_BYTE;
+                pos += 1;
+                copy_nonoverlapping(TRUE_LITERAL.as_ptr(), base.add(pos), TRUE_LITERAL.len());
+                pos += TRUE_LITERAL.len();
+                *base.add(pos) = FORM_PAIR_BYTE;
+                pos += 1;
+                copy_nonoverlapping(
+                    FORM_PAYMENT_INTENT.as_ptr(),
+                    base.add(pos),
+                    FORM_PAYMENT_INTENT.len(),
+                );
+                pos += FORM_PAYMENT_INTENT.len();
+                *base.add(pos) = FORM_KEY_VALUE_BYTE;
+                pos += 1;
+                pos += FormField::percent_encode_raw(pi_bytes, base.add(pos));
+                *base.add(pos) = FORM_PAIR_BYTE;
+                pos += 1;
+                copy_nonoverlapping(
+                    FORM_PAYMENT_METHOD.as_ptr(),
+                    base.add(pos),
+                    FORM_PAYMENT_METHOD.len(),
+                );
+                pos += FORM_PAYMENT_METHOD.len();
+                *base.add(pos) = FORM_KEY_VALUE_BYTE;
+                pos += 1;
+                pos += FormField::percent_encode_raw(pm_bytes, base.add(pos));
+                if let Some(url) = return_url {
+                    *base.add(pos) = FORM_PAIR_BYTE;
+                    pos += 1;
+                    copy_nonoverlapping(
+                        FORM_RETURN_URL.as_ptr(),
+                        base.add(pos),
+                        FORM_RETURN_URL.len(),
+                    );
+                    pos += FORM_RETURN_URL.len();
+                    *base.add(pos) = FORM_KEY_VALUE_BYTE;
+                    pos += 1;
+                    pos += FormField::percent_encode_raw(url.as_bytes(), base.add(pos));
+                }
+                let mut out: Vec<u8> = Vec::with_capacity(pos);
+                copy_nonoverlapping(base, out.as_mut_ptr(), pos);
+                out.set_len(pos);
+                return String::from_utf8_unchecked(out);
+            }
+        }
         let url_len: usize = match return_url {
             Some(url) => {
                 1 + FORM_RETURN_URL.len()
@@ -1224,16 +1431,22 @@ impl FormParams {
         out.push(FORM_PAIR_BYTE);
         out.extend_from_slice(FORM_PAYMENT_INTENT.as_bytes());
         out.push(FORM_KEY_VALUE_BYTE);
-        FormField::percent_encode_into(pi_bytes, &mut out);
+        unsafe {
+            FormField::percent_encode_into_prealloc(pi_bytes, &mut out);
+        }
         out.push(FORM_PAIR_BYTE);
         out.extend_from_slice(FORM_PAYMENT_METHOD.as_bytes());
         out.push(FORM_KEY_VALUE_BYTE);
-        FormField::percent_encode_into(pm_bytes, &mut out);
+        unsafe {
+            FormField::percent_encode_into_prealloc(pm_bytes, &mut out);
+        }
         if let Some(url) = return_url {
             out.push(FORM_PAIR_BYTE);
             out.extend_from_slice(FORM_RETURN_URL.as_bytes());
             out.push(FORM_KEY_VALUE_BYTE);
-            FormField::percent_encode_into(url.as_bytes(), &mut out);
+            unsafe {
+                FormField::percent_encode_into_prealloc(url.as_bytes(), &mut out);
+            }
         }
         unsafe { String::from_utf8_unchecked(out) }
     }
@@ -1276,7 +1489,9 @@ impl FormParams {
         if let Some(text) = description {
             out.extend_from_slice(FORM_DESCRIPTION.as_bytes());
             out.push(FORM_KEY_VALUE_BYTE);
-            FormField::percent_encode_into(text.as_bytes(), &mut out);
+            unsafe {
+                FormField::percent_encode_into_prealloc(text.as_bytes(), &mut out);
+            }
         }
         if let Some(address) = email {
             if !out.is_empty() {
@@ -1284,7 +1499,9 @@ impl FormParams {
             }
             out.extend_from_slice(FORM_EMAIL.as_bytes());
             out.push(FORM_KEY_VALUE_BYTE);
-            FormField::percent_encode_into(address.as_bytes(), &mut out);
+            unsafe {
+                FormField::percent_encode_into_prealloc(address.as_bytes(), &mut out);
+            }
         }
         unsafe { String::from_utf8_unchecked(out) }
     }

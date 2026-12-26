@@ -425,6 +425,16 @@ UNQ_HI=0123456789abcdef0123 # comment_padding_0123456789abcdef0123456789\n";
     assert_eq!(hi_half_cfg.get("HI_DQ"), Some("0123456789abcdef01234567"));
     assert_eq!(hi_half_cfg.get("UNQ_LO"), Some("0123456789"));
     assert_eq!(hi_half_cfg.get("UNQ_HI"), Some("0123456789abcdef0123"));
+    let clean64_digit_key: String = format!("AA=1111\n1BAD=2222\nCC={}\n", "3".repeat(50));
+    assert!(DotenvParser::parse_view(&clean64_digit_key).is_err());
+    let clean64_empty_key: String = format!("AA=1111\n=2222\nCC={}\n", "3".repeat(55));
+    assert!(DotenvParser::parse_view(&clean64_empty_key).is_err());
+    let clean64_missing_eq: String = format!("AA=1111\nNOEQ2222\nCC={}\n", "3".repeat(52));
+    assert!(DotenvParser::parse_view(&clean64_missing_eq).is_err());
+    let dirty64_digit_key: String = format!("# c\n1BAD=2222\nCC={}\n", "3".repeat(55));
+    assert!(DotenvParser::parse_view(&dirty64_digit_key).is_err());
+    let dirty64_empty_key: String = format!("# c\n=2222\nCC={}\n", "3".repeat(60));
+    assert!(DotenvParser::parse_view(&dirty64_empty_key).is_err());
 }
 
 #[test]

@@ -326,66 +326,95 @@ impl HmacSha256Key {
                 }
                 return;
             }
-            let mut i: usize = 0;
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(target_feature = "sha")]
+            {
+                let Self {
+                    inner_state,
+                    outer_state,
+                } = self;
+                // SAFETY: Compile-time `sha` feature guarantees SHA-NI and SSE4.1 support.
+                unsafe {
+                    hmac_sha256_sign_batch_into_x86_sha(inner_state, outer_state, messages, out);
+                }
+                return;
+            }
             #[cfg(target_arch = "x86_64")]
             #[cfg(not(target_feature = "sha"))]
-            #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+            #[cfg(not(debug_assertions))]
+            if has_x86_sha() {
+                let Self {
+                    inner_state,
+                    outer_state,
+                } = self;
+                // SAFETY: Runtime detection confirmed SHA-NI and SSE4.1 support.
+                unsafe {
+                    hmac_sha256_sign_batch_into_x86_sha(inner_state, outer_state, messages, out);
+                }
+                return;
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
             {
-                let use_avx2: bool = {
-                    #[cfg(target_feature = "avx2")]
-                    {
-                        true
-                    }
-                    #[cfg(not(target_feature = "avx2"))]
-                    {
-                        !has_x86_sha() && has_x86_avx2()
-                    }
-                };
-                if use_avx2 {
-                    let Self {
-                        inner_state,
-                        outer_state,
-                    } = self;
-                    while i + 8 <= len {
-                        let oct: [[u8; SHA256_DIGEST_LEN]; 8] = unsafe {
-                            hmac_sha256_sign_batch_8_avx2(
-                                inner_state,
-                                outer_state,
-                                [
-                                    messages[i],
-                                    messages[i + 1],
-                                    messages[i + 2],
-                                    messages[i + 3],
-                                    messages[i + 4],
-                                    messages[i + 5],
-                                    messages[i + 6],
-                                    messages[i + 7],
-                                ],
-                            )
-                        };
-                        out.extend_from_slice(&oct);
-                        i += 8;
+                let mut i: usize = 0;
+                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+                {
+                    let use_avx2: bool = {
+                        #[cfg(target_feature = "avx2")]
+                        {
+                            true
+                        }
+                        #[cfg(not(target_feature = "avx2"))]
+                        {
+                            has_x86_avx2()
+                        }
+                    };
+                    if use_avx2 {
+                        let Self {
+                            inner_state,
+                            outer_state,
+                        } = self;
+                        while i + 8 <= len {
+                            let oct: [[u8; SHA256_DIGEST_LEN]; 8] = unsafe {
+                                hmac_sha256_sign_batch_8_avx2(
+                                    inner_state,
+                                    outer_state,
+                                    [
+                                        messages[i],
+                                        messages[i + 1],
+                                        messages[i + 2],
+                                        messages[i + 3],
+                                        messages[i + 4],
+                                        messages[i + 5],
+                                        messages[i + 6],
+                                        messages[i + 7],
+                                    ],
+                                )
+                            };
+                            out.extend_from_slice(&oct);
+                            i += 8;
+                        }
                     }
                 }
-            }
-            while i + 4 <= len {
-                let quad: [[u8; SHA256_DIGEST_LEN]; 4] = self.sign_batch_4([
-                    messages[i],
-                    messages[i + 1],
-                    messages[i + 2],
-                    messages[i + 3],
-                ]);
-                out.extend_from_slice(&quad);
-                i += 4;
-            }
-            if i + 2 <= len {
-                let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
-                    self.sign_batch_2([messages[i], messages[i + 1]]);
-                out.extend_from_slice(&pair);
-                i += 2;
-            }
-            if i < len {
-                out.push(self.sign(messages[i]));
+                while i + 4 <= len {
+                    let quad: [[u8; SHA256_DIGEST_LEN]; 4] = self.sign_batch_4([
+                        messages[i],
+                        messages[i + 1],
+                        messages[i + 2],
+                        messages[i + 3],
+                    ]);
+                    out.extend_from_slice(&quad);
+                    i += 4;
+                }
+                if i + 2 <= len {
+                    let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
+                        self.sign_batch_2([messages[i], messages[i + 1]]);
+                    out.extend_from_slice(&pair);
+                    i += 2;
+                }
+                if i < len {
+                    out.push(self.sign(messages[i]));
+                }
             }
         }
     }
@@ -437,61 +466,90 @@ impl HmacSha256Key {
                 }
                 return;
             }
-            let mut i: usize = 0;
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(target_feature = "sha")]
+            {
+                let Self {
+                    inner_state,
+                    outer_state,
+                } = self;
+                // SAFETY: Compile-time `sha` feature guarantees SHA-NI and SSE4.1 support.
+                unsafe {
+                    hmac_sha256_verify_batch_into_x86_sha(inner_state, outer_state, items, out);
+                }
+                return;
+            }
             #[cfg(target_arch = "x86_64")]
             #[cfg(not(target_feature = "sha"))]
-            #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+            #[cfg(not(debug_assertions))]
+            if has_x86_sha() {
+                let Self {
+                    inner_state,
+                    outer_state,
+                } = self;
+                // SAFETY: Runtime detection confirmed SHA-NI and SSE4.1 support.
+                unsafe {
+                    hmac_sha256_verify_batch_into_x86_sha(inner_state, outer_state, items, out);
+                }
+                return;
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
             {
-                let use_avx2: bool = {
-                    #[cfg(target_feature = "avx2")]
-                    {
-                        true
-                    }
-                    #[cfg(not(target_feature = "avx2"))]
-                    {
-                        !has_x86_sha() && has_x86_avx2()
-                    }
-                };
-                if use_avx2 {
-                    let Self {
-                        inner_state,
-                        outer_state,
-                    } = self;
-                    while i + 8 <= len {
-                        let oct: [[u8; SHA256_DIGEST_LEN]; 8] = unsafe {
-                            hmac_sha256_sign_batch_8_avx2(
-                                inner_state,
-                                outer_state,
-                                [
-                                    items[i].0,
-                                    items[i + 1].0,
-                                    items[i + 2].0,
-                                    items[i + 3].0,
-                                    items[i + 4].0,
-                                    items[i + 5].0,
-                                    items[i + 6].0,
-                                    items[i + 7].0,
-                                ],
-                            )
-                        };
-                        let mut lane: usize = 0;
-                        while lane < 8 {
-                            out.push(Sha256::constant_time_eq(&oct[lane], items[i + lane].1));
-                            lane += 1;
+                let mut i: usize = 0;
+                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+                {
+                    let use_avx2: bool = {
+                        #[cfg(target_feature = "avx2")]
+                        {
+                            true
                         }
-                        i += 8;
+                        #[cfg(not(target_feature = "avx2"))]
+                        {
+                            has_x86_avx2()
+                        }
+                    };
+                    if use_avx2 {
+                        let Self {
+                            inner_state,
+                            outer_state,
+                        } = self;
+                        while i + 8 <= len {
+                            let oct: [[u8; SHA256_DIGEST_LEN]; 8] = unsafe {
+                                hmac_sha256_sign_batch_8_avx2(
+                                    inner_state,
+                                    outer_state,
+                                    [
+                                        items[i].0,
+                                        items[i + 1].0,
+                                        items[i + 2].0,
+                                        items[i + 3].0,
+                                        items[i + 4].0,
+                                        items[i + 5].0,
+                                        items[i + 6].0,
+                                        items[i + 7].0,
+                                    ],
+                                )
+                            };
+                            let mut lane: usize = 0;
+                            while lane < 8 {
+                                out.push(Sha256::constant_time_eq(&oct[lane], items[i + lane].1));
+                                lane += 1;
+                            }
+                            i += 8;
+                        }
                     }
                 }
-            }
-            while i + 2 <= len {
-                let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
-                    self.sign_batch_2([items[i].0, items[i + 1].0]);
-                out.push(Sha256::constant_time_eq(&pair[0], items[i].1));
-                out.push(Sha256::constant_time_eq(&pair[1], items[i + 1].1));
-                i += 2;
-            }
-            if i < len {
-                out.push(self.verify(items[i].0, items[i].1));
+                while i + 2 <= len {
+                    let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
+                        self.sign_batch_2([items[i].0, items[i + 1].0]);
+                    out.push(Sha256::constant_time_eq(&pair[0], items[i].1));
+                    out.push(Sha256::constant_time_eq(&pair[1], items[i + 1].1));
+                    i += 2;
+                }
+                if i < len {
+                    out.push(self.verify(items[i].0, items[i].1));
+                }
             }
         }
     }

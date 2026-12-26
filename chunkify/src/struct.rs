@@ -56,3 +56,6 @@ pub struct ChunkStrategy<'a> {
     #[set(pub(crate))]
     pub(crate) total_chunks: usize,
 }
+
+/// SIMD-accelerated UTF-8 character counting, boundary alignment, and chunk splitting namespace.
+pub struct Utf8Chunker;

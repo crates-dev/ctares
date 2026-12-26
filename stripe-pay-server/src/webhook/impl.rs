@@ -396,6 +396,26 @@ impl WebhookEvent {
     fn parse_signature_header_ref<'a>(header: &'a str) -> Result<(i64, &'a str), WebhookError> {
         let bytes: &[u8] = header.as_bytes();
         let len: usize = bytes.len();
+        if len == 80
+            && ((bytes[0] == TIMESTAMP_KEY_BYTE)
+                & (bytes[1] == KEY_VALUE_SEPARATOR_BYTE)
+                & (bytes[12] == TIMESTAMP_SEPARATOR_BYTE)
+                & (bytes[13] == SCHEME_KEY_V_BYTE)
+                & (bytes[14] == SCHEME_KEY_ONE_BYTE)
+                & (bytes[15] == KEY_VALUE_SEPARATOR_BYTE))
+            && find_comma(bytes, 16) == 80
+        {
+            // SAFETY: `len == 80` guarantees 8 readable bytes at `bytes.as_ptr().add(2)`.
+            if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(2)) } {
+                let d8: u8 = bytes[10].wrapping_sub(ASCII_ZERO);
+                let d9: u8 = bytes[11].wrapping_sub(ASCII_ZERO);
+                if d8 <= 9 && d9 <= 9 {
+                    let ts: u64 = chunk8 * 100 + u64::from(d8) * 10 + u64::from(d9);
+                    return Ok((ts as i64, &header[16..80]));
+                }
+            }
+            return Err(WebhookError::MissingSignature);
+        }
         let mut timestamp: Option<i64> = None;
         let mut signature: Option<&'a str> = None;
         let mut idx: usize = 0;
@@ -505,6 +525,39 @@ impl WebhookEvent {
             Ok(value) if !value.is_empty() => Ok(value),
             _ => Err(WebhookError::EmptySecret),
         }
+    }
+
+    /// Verify a raw webhook request end to end with zero heap allocations.
+    ///
+    /// Parses the `Stripe-Signature` header, enforces timestamp tolerance,
+    /// and validates the HMAC-SHA256 digest in constant time without allocating
+    /// owned `String` copies of the payload or signature.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - the raw `Stripe-Signature` header value.
+    /// - `&str` - the exact request body Stripe signed.
+    /// - `&str` - the endpoint's webhook signing secret.
+    /// - `i64` - the current time in seconds since the epoch.
+    /// - `i64` - the accepted drift, in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<i64, WebhookError>` - the verified Unix timestamp in seconds.
+    #[inline]
+    pub fn verify_webhook_raw(
+        header: &str,
+        payload: &str,
+        secret: &str,
+        now: i64,
+        tolerance: i64,
+    ) -> Result<i64, WebhookError> {
+        let (timestamp, signature): (i64, &str) = Self::parse_signature_header_ref(header)?;
+        if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
+            return Err(WebhookError::TimestampOutOfTolerance);
+        }
+        Self::verify_signature_parts(timestamp, payload, signature, secret)?;
+        Ok(timestamp)
     }
 
     /// Verify a raw webhook request end to end.

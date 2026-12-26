@@ -45,3 +45,22 @@ pub(crate) const MSG_EMPTY_CHUNK_DATA: &str = "Empty chunk data";
 
 /// Error message for a failed file merge operation.
 pub(crate) const MSG_MERGE_FAILED: &str = "Failed to complete the file merge operation";
+
+/// Signed threshold (`-65`): bytes with `(b as i8) > -65` are UTF-8 leading bytes (not `0x80..=0xBF`).
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
+pub(crate) const UTF8_CONT_THRESHOLD: i8 = -65;
+
+/// Lane bit weights packing 16 NEON byte lanes into two 8-bit masks.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_LANE_BIT_WEIGHTS: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+/// Signed threshold (`-64`) separating UTF-8 leading bytes (`>= -64`) from continuation bytes (`< -64`).
+pub(crate) const UTF8_LEAD_MIN_I8: i8 = -64;
+
+/// Maximum 64-byte unrolled iterations accumulated per `u8` NEON lane before horizontal reduction.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const UTF8_NEON_ACC_BATCH: usize = 255 * 64;

@@ -1069,7 +1069,7 @@ pub(crate) fn bytes_eq_inline(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
-/// Locates the next `,` byte at or after `start` using NEON when available.
+/// Locates the next `,` byte at or after `idx` using 16-byte NEON/SSE2 SIMD.
 ///
 /// # Arguments
 ///
@@ -1083,22 +1083,38 @@ pub(crate) fn bytes_eq_inline(left: &[u8], right: &[u8]) -> bool {
 pub(crate) fn find_comma(bytes: &[u8], mut idx: usize) -> usize {
     let len: usize = bytes.len();
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        if len - idx >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            // SAFETY: Loop guard `idx + 16 <= len` ensures every 16-byte load is in bounds.
-            unsafe {
-                let comma_v: uint8x16_t = vdupq_n_u8(TIMESTAMP_SEPARATOR_BYTE);
-                while idx + 16 <= len {
-                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                    if vmaxvq_u8(vceqq_u8(chunk, comma_v)) != 0 {
-                        while bytes[idx] != TIMESTAMP_SEPARATOR_BYTE {
-                            idx += 1;
-                        }
-                        return idx;
-                    }
-                    idx += 16;
+    if len - idx >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: Loop guard `idx + 16 <= len` ensures every 16-byte load is in bounds.
+        unsafe {
+            let comma_v: uint8x16_t = vdupq_n_u8(TIMESTAMP_SEPARATOR_BYTE);
+            while idx + 16 <= len {
+                let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(idx)), comma_v);
+                let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(eq),
+                )));
+                if mask != 0 {
+                    return idx + ((mask.trailing_zeros() as usize) >> 2);
                 }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len - idx >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: Loop guard `idx + 16 <= len` ensures every 16-byte load is in bounds.
+        unsafe {
+            let comma_v: __m128i = _mm_set1_epi8(TIMESTAMP_SEPARATOR_BYTE as i8);
+            while idx + 16 <= len {
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(idx).cast::<__m128i>()),
+                    comma_v,
+                ));
+                if mask != 0 {
+                    return idx + (mask.trailing_zeros() as usize);
+                }
+                idx += 16;
             }
         }
     }

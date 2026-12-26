@@ -64,6 +64,9 @@ use {
 };
 
 #[cfg(test)]
-use std::net;
+use std::{net, time::Duration};
 #[cfg(test)]
-use tokio::runtime::{Builder, Runtime};
+use tokio::{
+    runtime::{Builder, Runtime},
+    time::sleep,
+};

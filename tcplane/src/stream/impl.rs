@@ -132,6 +132,25 @@ impl ArcRwLockStream {
         Ok(())
     }
 
+    /// Attempts a synchronous non-blocking vectored write if the stream lock is uncontended.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[IoSlice<'_>]` - Non-empty vectored payload slices.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Number of bytes written immediately, if lock and socket were ready.
+    #[inline(always)]
+    pub(crate) fn try_write_vectored_immediate(&self, slices: &[IoSlice<'_>]) -> Option<usize> {
+        if let Ok(guard) = self.0.try_write()
+            && let Ok(written) = guard.try_write_vectored(slices)
+        {
+            return Some(written);
+        }
+        None
+    }
+
     /// Advances `slices` starting at `*idx` by `written` bytes across partial vectored writes.
     ///
     /// # Arguments
@@ -140,7 +159,11 @@ impl ArcRwLockStream {
     /// - `&mut usize` - Index of the first non-empty remaining slice.
     /// - `usize` - Number of bytes written by the preceding `write_vectored` call.
     #[inline(always)]
-    fn advance_io_slices(slices: &mut [IoSlice<'_>], idx: &mut usize, mut written: usize) {
+    pub(crate) fn advance_io_slices(
+        slices: &mut [IoSlice<'_>],
+        idx: &mut usize,
+        mut written: usize,
+    ) {
         while *idx < slices.len() && written > 0 {
             let slice_len: usize = slices[*idx].len();
             if written < slice_len {
@@ -186,6 +209,27 @@ impl ArcRwLockStream {
         Ok(())
     }
 
+    /// Finishes writing `slices[start_idx..]` asynchronously over the TCP stream.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [IoSlice<'_>]` - Non-empty vectored slices to transmit completely.
+    /// - `usize` - Starting slice index after any immediate partial write.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - `Ok(())` on full write, or `ResponseError::WriteError`.
+    pub(crate) async fn send_io_slices_from(
+        &self,
+        slices: &mut [IoSlice<'_>],
+        start_idx: usize,
+    ) -> Result<(), ResponseError> {
+        let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
+        Self::write_vectored_all(&mut *stream, slices, start_idx)
+            .await
+            .map_err(Self::map_write_error)
+    }
+
     /// Drives an already-constructed slice of non-empty `IoSlice` buffers over the TCP stream.
     ///
     /// # Arguments
@@ -197,18 +241,13 @@ impl ArcRwLockStream {
     /// - `Result<(), ResponseError>` - `Ok(())` on full write, or `ResponseError::WriteError`.
     async fn send_io_slices(&self, slices: &mut [IoSlice<'_>]) -> Result<(), ResponseError> {
         let mut idx: usize = 0;
-        if let Ok(guard) = self.0.try_write()
-            && let Ok(written) = guard.try_write_vectored(slices)
-        {
+        if let Some(written) = self.try_write_vectored_immediate(slices) {
             Self::advance_io_slices(slices, &mut idx, written);
             if idx >= slices.len() {
                 return Ok(());
             }
         }
-        let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
-        Self::write_vectored_all(&mut *stream, slices, idx)
-            .await
-            .map_err(Self::map_write_error)
+        self.send_io_slices_from(slices, idx).await
     }
 
     /// Attempts to send multiple disjoint byte slices using vectored I/O (`writev`).

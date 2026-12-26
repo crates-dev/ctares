@@ -1397,6 +1397,32 @@ where
     }
 }
 
+/// Constructs a syntax error for a malformed non-empty line detected inside a clean 64-byte SIMD block.
+///
+/// # Arguments
+///
+/// - `usize` - 1-based line number of the malformed line.
+/// - `bool` - `true` when the line lacks an `=` separator, `false` when the leading key character is invalid.
+///
+/// # Returns
+///
+/// - `EnvError` - Formatted `InvalidSyntax` error.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_endian = "little")]
+#[cold]
+#[inline(never)]
+fn clean_line_syntax_err(line_no: usize, missing_eq: bool) -> EnvError {
+    let detail: &str = if missing_eq {
+        ERR_MISSING_EQ
+    } else {
+        ERR_INVALID_KEY
+    };
+    EnvError::InvalidSyntax {
+        line: line_no,
+        detail: detail.to_owned(),
+    }
+}
+
 /// Out-of-line growth helper keeping `Vec::reserve` out of the 64-byte SIMD hot loop.
 ///
 /// # Arguments
@@ -1648,6 +1674,106 @@ where
             #[cfg(target_arch = "x86_64")]
             let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
                 unsafe { scan_block_64(ptr.add(block_off)) };
+            if (non_clean_mask == 0) & !carry_dirty {
+                if lf_mask == 0 {
+                    if carry_eq == usize::MAX && eq_mask != 0 {
+                        carry_eq = block_off + (eq_mask.trailing_zeros() as usize);
+                    }
+                    block_off += 64;
+                    continue;
+                }
+                let mut rem_lf: u64 = lf_mask;
+                let mut rem_eq: u64 = eq_mask;
+                let rel_end0: usize = rem_lf.trailing_zeros() as usize;
+                rem_lf &= rem_lf - 1;
+                line_no += 1;
+                let line_end0: usize = block_off + rel_end0;
+                let cur_start0: usize = line_start;
+                let prev_eq0: usize = carry_eq;
+                carry_eq = usize::MAX;
+                let rel_eq0: usize = rem_eq.trailing_zeros() as usize;
+                let eq_pos0: usize = if prev_eq0 != usize::MAX {
+                    prev_eq0
+                } else if rel_eq0 < rel_end0 {
+                    block_off + rel_eq0
+                } else {
+                    usize::MAX
+                };
+                rem_eq &= (!1u64) << rel_end0;
+                if eq_pos0 != usize::MAX
+                    && eq_pos0 > cur_start0
+                    && unsafe { *ptr.add(cur_start0) } > BYTE_ASCII_NINE
+                {
+                    let cur_key: &[u8] = unsafe { bytes.get_unchecked(cur_start0..eq_pos0) };
+                    let (next_fp, next_state): (u64, u8) = cert_key_unique(
+                        bytes,
+                        base,
+                        unsafe { from_raw_parts(out_ptr, out_len) },
+                        cur_key,
+                        &mut bloom_slot,
+                        (prev_fp, dedup_state),
+                    );
+                    prev_fp = next_fp;
+                    dedup_state = next_state;
+                    unsafe {
+                        out_ptr.add(out_len).write(EnvEntry {
+                            key_start: (base + cur_start0) as u32,
+                            key_end: (base + eq_pos0) as u32,
+                            val_start: (base + eq_pos0 + 1) as u32,
+                            val_end: (base + line_end0) as u32,
+                        });
+                    }
+                    out_len += 1;
+                } else if cur_start0 < line_end0 {
+                    return Err(clean_line_syntax_err(line_no, eq_pos0 == usize::MAX));
+                }
+                let mut rel_start: usize = rel_end0 + 1;
+                while rem_lf != 0 {
+                    let r_end: usize = rem_lf.trailing_zeros() as usize;
+                    rem_lf &= rem_lf - 1;
+                    line_no += 1;
+                    let r_eq: usize = rem_eq.trailing_zeros() as usize;
+                    rem_eq &= (!1u64) << r_end;
+                    let r_start: usize = rel_start;
+                    rel_start = r_end + 1;
+                    let c_start: usize = block_off + r_start;
+                    let l_end: usize = block_off + r_end;
+                    if r_eq < r_end
+                        && r_eq > r_start
+                        && unsafe { *ptr.add(c_start) } > BYTE_ASCII_NINE
+                    {
+                        let eq_pos: usize = block_off + r_eq;
+                        let cur_key: &[u8] = unsafe { bytes.get_unchecked(c_start..eq_pos) };
+                        let (next_fp, next_state): (u64, u8) = cert_key_unique(
+                            bytes,
+                            base,
+                            unsafe { from_raw_parts(out_ptr, out_len) },
+                            cur_key,
+                            &mut bloom_slot,
+                            (prev_fp, dedup_state),
+                        );
+                        prev_fp = next_fp;
+                        dedup_state = next_state;
+                        unsafe {
+                            out_ptr.add(out_len).write(EnvEntry {
+                                key_start: (base + c_start) as u32,
+                                key_end: (base + eq_pos) as u32,
+                                val_start: (base + eq_pos + 1) as u32,
+                                val_end: (base + l_end) as u32,
+                            });
+                        }
+                        out_len += 1;
+                    } else if r_start < r_end {
+                        return Err(clean_line_syntax_err(line_no, r_eq >= r_end));
+                    }
+                }
+                line_start = block_off + rel_start;
+                if rem_eq != 0 {
+                    carry_eq = block_off + (rem_eq.trailing_zeros() as usize);
+                }
+                block_off += 64;
+                continue;
+            }
             let mut rem_lf: u64 = lf_mask;
             while rem_lf != 0 {
                 let rel_end: usize = rem_lf.trailing_zeros() as usize;

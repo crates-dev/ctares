@@ -610,7 +610,7 @@ impl Server {
                                 let conn_stream: ArcRwLockStream =
                                     ArcRwLockStream::from_stream_with_addr(stream, peer_addr);
                                 let mut ctx: Context = match cached_ctx.take() {
-                                    Some(prev) => {
+                                    Some(mut prev) => {
                                         prev.rebind_connection(conn_stream, &read_buf[..len]);
                                         prev
                                     }

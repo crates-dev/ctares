@@ -114,9 +114,20 @@ async fn test_context_socket_response_panic_errors_and_utils() {
     let mut recv_buf: [u8; 64] = [0u8; 64];
     let (n, _): (usize, SocketAddr) = receiver.recv_from(&mut recv_buf).await.unwrap();
     assert_eq!(&recv_buf[..n], b"fast-path");
+    ctx.send_slice(b"zero-copy-slice").await.unwrap();
+    let (ns, _): (usize, SocketAddr) = receiver.recv_from(&mut recv_buf).await.unwrap();
+    assert_eq!(&recv_buf[..ns], b"zero-copy-slice");
+    assert!(matches!(
+        default_ctx.send_slice(b"no-sock").await.unwrap_err(),
+        ResponseError::SocketNotAvailable
+    ));
     let oversize: Vec<u8> = vec![0u8; 70_000];
     assert!(matches!(
         ctx.send(oversize.clone()).await.unwrap_err(),
+        ResponseError::SendError(_)
+    ));
+    assert!(matches!(
+        ctx.send_slice(&oversize).await.unwrap_err(),
         ResponseError::SendError(_)
     ));
     let resp_default: Response = Response::default();

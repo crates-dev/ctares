@@ -650,5 +650,105 @@ async fn test_chunk_strategy_progress_missing_and_cancel() {
     assert_eq!(big_missing.len(), 65);
     assert!(!big_missing.contains(&65));
     assert_eq!(big_strategy.cancel_upload(), 1);
+    let offset_strategy: ChunkStrategy<'_> = ChunkStrategy::new(
+        64,
+        &dir_str,
+        "offset_missing_1",
+        "offset.bin",
+        75,
+        |id: &str, idx: usize| format!("{id}.part{idx}"),
+    )
+    .unwrap();
+    offset_strategy.save_chunk(b"x", 66).await.unwrap();
+    offset_strategy.save_chunk(b"y", 72).await.unwrap();
+    let offset_missing: Vec<usize> = offset_strategy.missing_chunks();
+    assert_eq!(offset_missing, vec![64, 65, 67, 68, 69, 70, 71, 73, 74]);
+    assert_eq!(offset_strategy.cancel_upload(), 2);
+    let exact64: ChunkStrategy<'_> = ChunkStrategy::new(
+        60,
+        &dir_str,
+        "exact64_missing",
+        "exact64.bin",
+        64,
+        |id: &str, idx: usize| format!("{id}.part{idx}"),
+    )
+    .unwrap();
+    exact64.save_chunk(b"a", 61).await.unwrap();
+    assert_eq!(exact64.missing_chunks(), vec![60, 62, 63]);
+    assert_eq!(exact64.cancel_upload(), 1);
     let _: io::Result<()> = remove_dir_all(&dir);
+}
+
+#[test]
+fn test_utf8_chunker_count_boundary_and_splits() {
+    assert_eq!(Utf8Chunker::count_chars(""), 0);
+    assert_eq!(Utf8Chunker::count_chars("hello"), 5);
+    let ascii_long: String = "abcdefghij0123456789".repeat(50);
+    assert_eq!(Utf8Chunker::count_chars(&ascii_long), ascii_long.len());
+    let mixed: String = "Hello, 世界! 🚀 Привет мир — café naïve 日本語テスト🔥✨".repeat(20);
+    assert_eq!(Utf8Chunker::count_chars(&mixed), mixed.chars().count());
+    let huge_utf8: String = "aé中🚀".repeat(2000);
+    assert_eq!(
+        Utf8Chunker::count_chars(&huge_utf8),
+        huge_utf8.chars().count()
+    );
+    assert_eq!(Utf8Chunker::count_chars("0123456789abcdef123"), 19);
+    let sample: &str = "aé中🚀z";
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 0), 0);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 1), 1);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 2), 1);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 3), 3);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 4), 3);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 5), 3);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 6), 6);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 7), 6);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 8), 6);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 9), 6);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 10), 10);
+    assert_eq!(Utf8Chunker::floor_char_boundary(sample, 99), sample.len());
+    assert!(Utf8Chunker::split_by_bytes("", 4).is_empty());
+    assert!(Utf8Chunker::split_by_bytes(sample, 0).is_empty());
+    assert_eq!(
+        Utf8Chunker::split_by_bytes(sample, 2),
+        vec!["a", "é", "中", "🚀", "z"]
+    );
+    assert_eq!(Utf8Chunker::split_by_bytes("🚀", 2), vec!["🚀"]);
+    assert_eq!(
+        Utf8Chunker::split_by_bytes(sample, 4),
+        vec!["aé", "中", "🚀", "z"]
+    );
+    assert_eq!(Utf8Chunker::split_by_bytes(sample, 64), vec![sample]);
+    let mut byte_chunks: Vec<&str> = Vec::new();
+    Utf8Chunker::split_by_bytes_into(&mixed, 17, &mut byte_chunks);
+    assert_eq!(byte_chunks.concat(), mixed);
+    for chunk in &byte_chunks {
+        assert!(!chunk.is_empty());
+    }
+    assert!(Utf8Chunker::split_by_chars("", 4).is_empty());
+    assert!(Utf8Chunker::split_by_chars(sample, 0).is_empty());
+    assert_eq!(
+        Utf8Chunker::split_by_chars(sample, 1),
+        vec!["a", "é", "中", "🚀", "z"]
+    );
+    assert_eq!(
+        Utf8Chunker::split_by_chars(sample, 2),
+        vec!["aé", "中🚀", "z"]
+    );
+    assert_eq!(Utf8Chunker::split_by_chars(sample, 10), vec![sample]);
+    let mut char_chunks: Vec<&str> = Vec::new();
+    for step in [1usize, 3, 7, 16, 17, 32, 63, 64, 100] {
+        Utf8Chunker::split_by_chars_into(&mixed, step, &mut char_chunks);
+        assert_eq!(char_chunks.concat(), mixed);
+        for (idx, chunk) in char_chunks.iter().enumerate() {
+            let c: usize = chunk.chars().count();
+            if idx + 1 < char_chunks.len() {
+                assert_eq!(c, step);
+            } else {
+                assert!(c > 0 && c <= step);
+            }
+        }
+    }
+    Utf8Chunker::split_by_chars_into(&ascii_long, 37, &mut char_chunks);
+    assert_eq!(char_chunks.concat(), ascii_long);
+    assert_eq!(char_chunks[0].len(), 37);
 }

@@ -830,13 +830,22 @@ async fn test_vectored_send_fast_partial_contended_and_errors() {
         ErrorKind::WriteZero
     );
     let empty_ctx: Context = Context::new();
+    let many_slices: [&[u8]; 18] = [b"x"; 18];
     assert!(matches!(
         empty_ctx.try_send_vectored(&[b"a"]).await.unwrap_err(),
+        ResponseError::NotFoundStream
+    ));
+    assert!(matches!(
+        empty_ctx.try_send_vectored(&many_slices).await.unwrap_err(),
         ResponseError::NotFoundStream
     ));
     empty_ctx.abort().await;
     assert!(matches!(
         empty_ctx.try_send_vectored(&[b"a"]).await.unwrap_err(),
+        ResponseError::Terminated
+    ));
+    assert!(matches!(
+        empty_ctx.try_send_vectored(&many_slices).await.unwrap_err(),
         ResponseError::Terminated
     ));
     empty_ctx.cancel_abort().await;
@@ -845,13 +854,24 @@ async fn test_vectored_send_fast_partial_contended_and_errors() {
         empty_ctx.try_send_vectored(&[b"a"]).await.unwrap_err(),
         ResponseError::Terminated
     ));
+    assert!(matches!(
+        empty_ctx.try_send_vectored(&many_slices).await.unwrap_err(),
+        ResponseError::Terminated
+    ));
     let (mut client, server): (TcpStream, TcpStream) = make_tcp_pair().await;
     let stream: ArcRwLockStream = ArcRwLockStream::from_stream(server);
     let ctx: Context = Context::from(stream.clone());
     ctx.try_send_vectored(&[b"", b""]).await.unwrap();
+    let many_empty: [&[u8]; 18] = [b""; 18];
+    ctx.try_send_vectored(&many_empty).await.unwrap();
     ctx.try_send_vectored(&[b"head:", b"", b"body"])
         .await
         .unwrap();
+    let many_nonempty: [&[u8]; 18] = [
+        b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"a", b"b", b"c", b"d", b"e",
+        b"f", b"", b"g",
+    ];
+    ctx.try_send_vectored(&many_nonempty).await.unwrap();
     let hold: ArcRwLockStream = stream.clone();
     let holder: JoinHandle<()> = tokio::spawn(async move {
         let _r: RwLockReadGuard<'_, TcpStream> = hold.read().await;
@@ -884,8 +904,8 @@ async fn test_vectored_send_fast_partial_contended_and_errors() {
         .unwrap();
     ctx.shutdown().await;
     let got: Vec<u8> = reader.await.unwrap();
-    assert_eq!(got.len(), 14 + prefill_len + big_a.len() + big_b.len());
-    assert!(got.starts_with(b"head:body:tail"));
+    assert_eq!(got.len(), 31 + prefill_len + big_a.len() + big_b.len());
+    assert!(got.starts_with(b"head:body0123456789abcdefg:tail"));
     let (mut client2, server2): (TcpStream, TcpStream) = make_tcp_pair().await;
     let ctx2: Context = Context::from(ArcRwLockStream::from_stream(server2));
     let reader2: JoinHandle<Vec<u8>> = tokio::spawn(async move {
