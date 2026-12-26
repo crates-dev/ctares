@@ -579,28 +579,26 @@ impl CronSchedule {
         Some((next_month_start + i64::from(matched_day - 1)) * 86_400 + first_hms_secs)
     }
 
-    /// Computes up to `count` subsequent matching Unix timestamps strictly greater than `after_unix_secs`.
+    /// Collects up to `count` subsequent matching Unix timestamps strictly greater than `after_unix_secs` into reusable `out`.
     ///
-    /// Uses a stateful incremental `(year, month, day, hour, minute, second)` bitset-jump cursor
-    /// to avoid repeated `civil_from_days` decompositions across consecutive occurrences.
+    /// Uses a zero-allocation stateful incremental `(year, month, day, hour, minute, second)` bitset-jump cursor
+    /// with 4-way unrolled weekday fast-skip to avoid repeated `civil_from_days` decompositions and heap allocations.
     ///
     /// # Arguments
     ///
     /// - `i64` - Exclusive lower bound Unix timestamp in seconds.
     /// - `usize` - Maximum number of occurrences to collect.
-    ///
-    /// # Returns
-    ///
-    /// - `Vec<i64>` - Chronologically ordered matching timestamps.
+    /// - `&mut Vec<i64>` - Reusable output buffer cleared and populated in ascending chronological order.
     #[inline]
-    pub fn next_n_after(&self, after_unix_secs: i64, count: usize) -> Vec<i64> {
+    pub fn next_n_after_into(&self, after_unix_secs: i64, count: usize, out: &mut Vec<i64>) {
+        out.clear();
         if count == 0 {
-            return Vec::new();
+            return;
         }
         let Some(first_ts) = self.next_after(after_unix_secs) else {
-            return Vec::new();
+            return;
         };
-        let mut out: Vec<i64> = Vec::with_capacity(count);
+        out.reserve(count);
         let dst: *mut i64 = out.as_mut_ptr();
         unsafe {
             dst.write(first_ts);
@@ -610,7 +608,7 @@ impl CronSchedule {
             unsafe {
                 out.set_len(1);
             }
-            return out;
+            return;
         }
         let Self {
             seconds,
@@ -677,10 +675,36 @@ impl CronSchedule {
         let single_hms: bool =
             single_zero_sec && (minutes.count_ones() == 1) && (hours.count_ones() == 1);
         if single_hms && simple_weekdays {
-            let hms_offset: i64 = i64::from(hour) * 3600 + i64::from(minute) * 60;
+            let mut cur_ts: i64 = day_base + i64::from(hour) * 3600 + i64::from(minute) * 60;
+            while written + 4 <= count {
+                let d0: u32 = (w14 >> (dow + 1)).trailing_zeros() + 1;
+                let t0: i64 = cur_ts + i64::from(d0) * 86_400;
+                let n0: u8 = dow + (d0 as u8);
+                let w0: u8 = if n0 >= 7 { n0 - 7 } else { n0 };
+                let d1: u32 = (w14 >> (w0 + 1)).trailing_zeros() + 1;
+                let t1: i64 = t0 + i64::from(d1) * 86_400;
+                let n1: u8 = w0 + (d1 as u8);
+                let w1: u8 = if n1 >= 7 { n1 - 7 } else { n1 };
+                let d2: u32 = (w14 >> (w1 + 1)).trailing_zeros() + 1;
+                let t2: i64 = t1 + i64::from(d2) * 86_400;
+                let n2: u8 = w1 + (d2 as u8);
+                let w2: u8 = if n2 >= 7 { n2 - 7 } else { n2 };
+                let d3: u32 = (w14 >> (w2 + 1)).trailing_zeros() + 1;
+                let t3: i64 = t2 + i64::from(d3) * 86_400;
+                let n3: u8 = w2 + (d3 as u8);
+                dow = if n3 >= 7 { n3 - 7 } else { n3 };
+                cur_ts = t3;
+                unsafe {
+                    dst.add(written).write(t0);
+                    dst.add(written + 1).write(t1);
+                    dst.add(written + 2).write(t2);
+                    dst.add(written + 3).write(t3);
+                }
+                written += 4;
+            }
             while written < count {
                 let delta: u32 = (w14 >> (dow + 1)).trailing_zeros() + 1;
-                day_base += i64::from(delta) * 86_400;
+                cur_ts += i64::from(delta) * 86_400;
                 let next_dow: u8 = dow + (delta as u8);
                 dow = if next_dow >= 7 {
                     next_dow - 7
@@ -688,14 +712,14 @@ impl CronSchedule {
                     next_dow
                 };
                 unsafe {
-                    dst.add(written).write(day_base + hms_offset);
+                    dst.add(written).write(cur_ts);
                 }
                 written += 1;
             }
             unsafe {
                 out.set_len(written);
             }
-            return out;
+            return;
         }
         loop {
             if !single_zero_sec {
@@ -805,6 +829,25 @@ impl CronSchedule {
         unsafe {
             out.set_len(written);
         }
+    }
+
+    /// Computes up to `count` subsequent matching Unix timestamps strictly greater than `after_unix_secs`.
+    ///
+    /// Uses a stateful incremental `(year, month, day, hour, minute, second)` bitset-jump cursor
+    /// to avoid repeated `civil_from_days` decompositions across consecutive occurrences.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Exclusive lower bound Unix timestamp in seconds.
+    /// - `usize` - Maximum number of occurrences to collect.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<i64>` - Chronologically ordered matching timestamps.
+    #[inline]
+    pub fn next_n_after(&self, after_unix_secs: i64, count: usize) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::with_capacity(count);
+        self.next_n_after_into(after_unix_secs, count, &mut out);
         out
     }
 

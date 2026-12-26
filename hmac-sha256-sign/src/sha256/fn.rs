@@ -406,7 +406,6 @@ pub(crate) unsafe fn sha256_block_quad_distinct_regs_aarch64(
             a3 = vsha256hq_u32(a3, e3, w3);
             e3 = vsha256h2q_u32(e3, t, w3);
             m30 = vsha256su1q_u32(vsha256su0q_u32(m30, m31), m32, m33);
-
             let k1: uint32x4_t = vld1q_u32(k_ptr.add(round_group + 4));
             let w0: uint32x4_t = vaddq_u32(m01, k1);
             let t: uint32x4_t = a0;
@@ -428,7 +427,6 @@ pub(crate) unsafe fn sha256_block_quad_distinct_regs_aarch64(
             a3 = vsha256hq_u32(a3, e3, w3);
             e3 = vsha256h2q_u32(e3, t, w3);
             m31 = vsha256su1q_u32(vsha256su0q_u32(m31, m32), m33, m30);
-
             let k2: uint32x4_t = vld1q_u32(k_ptr.add(round_group + 8));
             let w0: uint32x4_t = vaddq_u32(m02, k2);
             let t: uint32x4_t = a0;
@@ -450,7 +448,6 @@ pub(crate) unsafe fn sha256_block_quad_distinct_regs_aarch64(
             a3 = vsha256hq_u32(a3, e3, w3);
             e3 = vsha256h2q_u32(e3, t, w3);
             m32 = vsha256su1q_u32(vsha256su0q_u32(m32, m33), m30, m31);
-
             let k3: uint32x4_t = vld1q_u32(k_ptr.add(round_group + 12));
             let w0: uint32x4_t = vaddq_u32(m03, k3);
             let t: uint32x4_t = a0;
@@ -491,7 +488,6 @@ pub(crate) unsafe fn sha256_block_quad_distinct_regs_aarch64(
         let t: uint32x4_t = a3;
         a3 = vsha256hq_u32(a3, e3, w3);
         e3 = vsha256h2q_u32(e3, t, w3);
-
         let k13: uint32x4_t = vld1q_u32(k_ptr.add(52));
         let w0: uint32x4_t = vaddq_u32(m01, k13);
         let t: uint32x4_t = a0;
@@ -509,7 +505,6 @@ pub(crate) unsafe fn sha256_block_quad_distinct_regs_aarch64(
         let t: uint32x4_t = a3;
         a3 = vsha256hq_u32(a3, e3, w3);
         e3 = vsha256h2q_u32(e3, t, w3);
-
         let k14: uint32x4_t = vld1q_u32(k_ptr.add(56));
         let w0: uint32x4_t = vaddq_u32(m02, k14);
         let t: uint32x4_t = a0;
@@ -527,7 +522,6 @@ pub(crate) unsafe fn sha256_block_quad_distinct_regs_aarch64(
         let t: uint32x4_t = a3;
         a3 = vsha256hq_u32(a3, e3, w3);
         e3 = vsha256h2q_u32(e3, t, w3);
-
         let k15: uint32x4_t = vld1q_u32(k_ptr.add(60));
         let w0: uint32x4_t = vaddq_u32(m03, k15);
         let t: uint32x4_t = a0;
@@ -545,7 +539,6 @@ pub(crate) unsafe fn sha256_block_quad_distinct_regs_aarch64(
         let t: uint32x4_t = a3;
         a3 = vsha256hq_u32(a3, e3, w3);
         e3 = vsha256h2q_u32(e3, t, w3);
-
         *states = [
             (vaddq_u32(a0, init[0].0), vaddq_u32(e0, init[0].1)),
             (vaddq_u32(a1, init[1].0), vaddq_u32(e1, init[1].1)),

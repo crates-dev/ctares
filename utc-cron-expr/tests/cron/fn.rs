@@ -572,5 +572,42 @@ fn test_cron_branchless_hms_carry_borrow_and_benchmark() {
     }
     let prev_ns: f64 = start_p.elapsed().as_nanos() as f64 / iters as f64;
     black_box(acc);
-    println!("[bench utc-cron-expr] next_after={next_ns:.2}ns/op prev_before={prev_ns:.2}ns/op");
+    let weekday_daily: CronSchedule = CronSchedule::parse("0 9 * * 1-5").unwrap();
+    let mut reuse_buf: Vec<i64> = vec![1, 2, 3];
+    weekday_daily.next_n_after_into(base, 0, &mut reuse_buf);
+    assert!(reuse_buf.is_empty());
+    let impossible_cron: CronSchedule = CronSchedule::parse("0 0 31 2 *").unwrap();
+    impossible_cron.next_n_after_into(base, 5, &mut reuse_buf);
+    assert!(reuse_buf.is_empty());
+    for &n in &[1usize, 2, 3, 4, 5, 7, 8, 9, 32] {
+        weekday_daily.next_n_after_into(base, n, &mut reuse_buf);
+        assert_eq!(reuse_buf, weekday_daily.next_n_after(base, n));
+    }
+    let sun_only: CronSchedule = CronSchedule::parse("0 9 * * 0").unwrap();
+    sun_only.next_n_after_into(base, 10, &mut reuse_buf);
+    assert_eq!(reuse_buf, sun_only.next_n_after(base, 10));
+    let mut batch_buf: Vec<i64> = Vec::with_capacity(1024);
+    let start_b: Instant = Instant::now();
+    let mut b_acc: i64 = 0;
+    for _ in 0..500usize {
+        weekday_daily.next_n_after_into(black_box(base), 1024, &mut batch_buf);
+        b_acc = b_acc.wrapping_add(batch_buf[1023]);
+    }
+    let batch_ns: f64 = start_b.elapsed().as_nanos() as f64 / (500 * 1024) as f64;
+    let start_alloc: Instant = Instant::now();
+    for _ in 0..500usize {
+        let v: Vec<i64> = daily.next_n_after(black_box(base), 1024);
+        b_acc = b_acc.wrapping_add(v[1023]);
+    }
+    let daily_alloc_ns: f64 = start_alloc.elapsed().as_nanos() as f64 / (500 * 1024) as f64;
+    let start_into: Instant = Instant::now();
+    for _ in 0..500usize {
+        daily.next_n_after_into(black_box(base), 1024, &mut batch_buf);
+        b_acc = b_acc.wrapping_add(batch_buf[1023]);
+    }
+    let daily_into_ns: f64 = start_into.elapsed().as_nanos() as f64 / (500 * 1024) as f64;
+    black_box(b_acc);
+    println!(
+        "[bench utc-cron-expr] next_after={next_ns:.2}ns/op prev_before={prev_ns:.2}ns/op next_n_wd_into={batch_ns:.2}ns/op next_n_alloc={daily_alloc_ns:.2}ns/op next_n_into={daily_into_ns:.2}ns/op"
+    );
 }
