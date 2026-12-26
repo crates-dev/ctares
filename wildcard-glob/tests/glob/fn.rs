@@ -1287,3 +1287,80 @@ fn test_glob_set_dir2_and_hoisted_teddy_coverage() {
     );
     assert_eq!(batch_out, vec![true, false]);
 }
+
+#[test]
+fn test_glob_pattern_match_batch_into_and_benchmark() {
+    let p_single: GlobPattern = GlobPattern::compile("**/src/*.rs").unwrap();
+    let mut out: Vec<bool> = vec![true];
+    p_single.match_batch_into::<&str>(&[], &mut out);
+    assert!(out.is_empty());
+    let cands: [&str; 6] = [
+        "a/src/lib.rs",
+        "src/main.rs",
+        "a/src/sub/lib.rs",
+        "a/src/lib.toml",
+        "short",
+        "x/src/mod.rs",
+    ];
+    p_single.match_batch_into(&cands, &mut out);
+    let expected: Vec<bool> = cands.iter().map(|s: &&str| p_single.is_match(s)).collect();
+    assert_eq!(out, expected);
+    let p_multi: GlobPattern = GlobPattern::compile("*.{rs,toml}").unwrap();
+    let multi_cands: [&str; 5] = ["lib.rs", "Cargo.toml", "a/lib.rs", "x.md", ""];
+    p_multi.match_batch_into(&multi_cands, &mut out);
+    let expected_multi: Vec<bool> = multi_cands
+        .iter()
+        .map(|s: &&str| p_multi.is_match(s))
+        .collect();
+    assert_eq!(out, expected_multi);
+    let p_ci: GlobPattern = GlobPattern::compile_case_insensitive("src/*.RS").unwrap();
+    let long_ci: String = format!("SRC/{}.rs", "A".repeat(260));
+    let ci_cands: Vec<&str> = vec!["", "s", "SRC/Lib.Rs", "src/a.txt", "a/b/c.rs", &long_ci];
+    p_ci.match_batch_into(&ci_cands, &mut out);
+    let expected_ci: Vec<bool> = ci_cands.iter().map(|s: &&str| p_ci.is_match(s)).collect();
+    assert_eq!(out, expected_ci);
+    let p_star: GlobPattern = GlobPattern::compile("*").unwrap();
+    p_star.match_batch_into(&["", "abc", "é"], &mut out);
+    assert_eq!(out, vec![true, true, true]);
+    let p_non_ascii: GlobPattern = GlobPattern::compile("é*").unwrap();
+    p_non_ascii.match_batch_into(&["é1", "éé", "a1", ""], &mut out);
+    assert_eq!(out, vec![true, true, false, false]);
+    let p_hi_ascii: GlobPattern = GlobPattern::compile("z*z").unwrap();
+    p_hi_ascii.match_batch_into(&["z123z", "a123z", "z123a", "z1230", "0123z"], &mut out);
+    assert_eq!(out, vec![true, false, false, false, false]);
+    let bench_cands: Vec<String> = (0..128usize)
+        .map(|i: usize| {
+            if (i & 1) == 0 {
+                format!("crates/mod_{i:03}/src/impl.rs")
+            } else {
+                format!("crates/mod_{i:03}/tests/unit.txt")
+            }
+        })
+        .collect();
+    let mut b_out: Vec<bool> = Vec::with_capacity(128);
+    let iters: usize = 5_000;
+    let t0: Instant = Instant::now();
+    let mut hits: usize = 0;
+    let mut k: usize = 0;
+    while k < iters {
+        b_out.clear();
+        for c in black_box(&bench_cands) {
+            b_out.push(p_single.is_match(c));
+        }
+        hits += usize::from(b_out[0]);
+        k += 1;
+    }
+    let single_ns: f64 = t0.elapsed().as_nanos() as f64 / (iters * 128) as f64;
+    let t1: Instant = Instant::now();
+    let mut m: usize = 0;
+    while m < iters {
+        p_single.match_batch_into(black_box(&bench_cands), &mut b_out);
+        hits += usize::from(b_out[0]);
+        m += 1;
+    }
+    let batch_ns: f64 = t1.elapsed().as_nanos() as f64 / (iters * 128) as f64;
+    assert!(hits > 0);
+    println!(
+        "[bench wildcard-glob] pattern_single={single_ns:.2}ns/item pattern_batch={batch_ns:.2}ns/item"
+    );
+}

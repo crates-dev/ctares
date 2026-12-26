@@ -393,6 +393,124 @@ impl Decode {
                 let mut p_acc: __m256i = zero;
                 let mut d2_acc: __m256i = zero;
                 let mut min_nz: __m256i = all_ones;
+                while cur_pos + 256 <= chunk_end {
+                    let v0: __m256i = _mm256_loadu_si256(in_ptr.add(cur_pos).cast::<__m256i>());
+                    let v1: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 32).cast::<__m256i>());
+                    let v2: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 64).cast::<__m256i>());
+                    let v3: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 96).cast::<__m256i>());
+                    let v4: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 128).cast::<__m256i>());
+                    let v5: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 160).cast::<__m256i>());
+                    let v6: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 192).cast::<__m256i>());
+                    let v7: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 224).cast::<__m256i>());
+                    let pd0: __m256i = _mm256_or_si256(
+                        _mm256_or_si256(
+                            _mm256_xor_si256(v0, c0_pair_u32),
+                            _mm256_xor_si256(v1, c0_pair_u32),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_xor_si256(v2, c0_pair_u32),
+                            _mm256_xor_si256(v3, c0_pair_u32),
+                        ),
+                    );
+                    let pd1: __m256i = _mm256_or_si256(
+                        _mm256_or_si256(
+                            _mm256_xor_si256(v4, c0_pair_u32),
+                            _mm256_xor_si256(v5, c0_pair_u32),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_xor_si256(v6, c0_pair_u32),
+                            _mm256_xor_si256(v7, c0_pair_u32),
+                        ),
+                    );
+                    p_acc = _mm256_or_si256(p_acc, _mm256_or_si256(pd0, pd1));
+                    let p01: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v0, shuf_lo),
+                            _mm256_shuffle_epi8(v1, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let p23: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v2, shuf_lo),
+                            _mm256_shuffle_epi8(v3, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let p45: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v4, shuf_lo),
+                            _mm256_shuffle_epi8(v5, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let p67: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v6, shuf_lo),
+                            _mm256_shuffle_epi8(v7, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let c2_a: __m256i = _mm256_permute2x128_si256::<0x20>(p01, p23);
+                    let c3_a: __m256i = _mm256_permute2x128_si256::<0x31>(p01, p23);
+                    let c2_b: __m256i = _mm256_permute2x128_si256::<0x20>(p45, p67);
+                    let c3_b: __m256i = _mm256_permute2x128_si256::<0x31>(p45, p67);
+                    let d2_a: __m256i = _mm256_sub_epi8(c2_a, t0_vec);
+                    let d2_b: __m256i = _mm256_sub_epi8(c2_b, t0_vec);
+                    d2_acc = _mm256_or_si256(d2_acc, _mm256_or_si256(d2_a, d2_b));
+                    let hi2_a: __m256i = _mm256_and_si256(_mm256_slli_epi16(d2_a, 6), vc0);
+                    let hi2_b: __m256i = _mm256_and_si256(_mm256_slli_epi16(d2_b, 6), vc0);
+                    let hi3_a: __m256i = _mm256_and_si256(_mm256_srli_epi16(c3_a, 4), mask0f);
+                    let lo3_a: __m256i = _mm256_and_si256(c3_a, mask0f);
+                    let val3_a: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(valid_lo_v, lo3_a),
+                        _mm256_shuffle_epi8(hi_bit_v, hi3_a),
+                    );
+                    let idx0_a: __m256i =
+                        _mm256_add_epi8(c3_a, _mm256_shuffle_epi8(delta_hi_v, hi3_a));
+                    let idx1_a: __m256i =
+                        _mm256_blendv_epi8(idx0_a, exc0_idx_v, _mm256_cmpeq_epi8(c3_a, exc0_ch_v));
+                    let idx3_a: __m256i = if TWO_EXC {
+                        _mm256_blendv_epi8(idx1_a, exc1_idx_v, _mm256_cmpeq_epi8(c3_a, exc1_ch_v))
+                    } else {
+                        idx1_a
+                    };
+                    let hi3_b: __m256i = _mm256_and_si256(_mm256_srli_epi16(c3_b, 4), mask0f);
+                    let lo3_b: __m256i = _mm256_and_si256(c3_b, mask0f);
+                    let val3_b: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(valid_lo_v, lo3_b),
+                        _mm256_shuffle_epi8(hi_bit_v, hi3_b),
+                    );
+                    let idx0_b: __m256i =
+                        _mm256_add_epi8(c3_b, _mm256_shuffle_epi8(delta_hi_v, hi3_b));
+                    let idx1_b: __m256i =
+                        _mm256_blendv_epi8(idx0_b, exc0_idx_v, _mm256_cmpeq_epi8(c3_b, exc0_ch_v));
+                    let idx3_b: __m256i = if TWO_EXC {
+                        _mm256_blendv_epi8(idx1_b, exc1_idx_v, _mm256_cmpeq_epi8(c3_b, exc1_ch_v))
+                    } else {
+                        idx1_b
+                    };
+                    let dec_a: __m256i = _mm256_or_si256(hi2_a, idx3_a);
+                    let dec_b: __m256i = _mm256_or_si256(hi2_b, idx3_b);
+                    min_nz = _mm256_min_epu8(
+                        min_nz,
+                        _mm256_min_epu8(
+                            _mm256_min_epu8(val3_a, val3_b),
+                            _mm256_min_epu8(dec_a, dec_b),
+                        ),
+                    );
+                    _mm256_storeu_si256(out_ptr.add(cur_out).cast::<__m256i>(), dec_a);
+                    _mm256_storeu_si256(out_ptr.add(cur_out + 32).cast::<__m256i>(), dec_b);
+                    cur_out += 64;
+                    cur_pos += 256;
+                }
                 while cur_pos + 128 <= chunk_end {
                     let v0: __m256i = _mm256_loadu_si256(in_ptr.add(cur_pos).cast::<__m256i>());
                     let v1: __m256i =
@@ -814,8 +932,8 @@ impl Decode {
         }
     }
 
-    /// Decodes contiguous-`c2` charsets whose 64 symbols span `<= 80` ASCII codes using shifted
-    /// `vqtbl4q_u8` + `vqtbx1q_u8` direct LUTs and contiguous `vld1q_u8` + `vuzp` deinterleaving.
+    /// Decodes contiguous-`c2` charsets whose 64 symbols span `<= 80` ASCII codes using 4-stream
+    /// zero-spill 256B->64B `vld1q_u8` + `vuzp` deinterleaving and shifted `vqtbl4q_u8` + `vqtbx1q_u8` LUTs.
     ///
     /// # Arguments
     ///
@@ -846,59 +964,112 @@ impl Decode {
             let lut16: uint8x16_t = vld1q_u8(base_ptr.add(64));
             let c0_vec: uint8x16_t = vdupq_n_u8(cache.charset[0]);
             let min_v: uint8x16_t = vdupq_n_u8(cache.min_ch);
-            let v64: uint8x16_t = vdupq_n_u8(64);
+            let min64_v: uint8x16_t = vdupq_n_u8(cache.min_ch.wrapping_add(64));
             let mut d2_all: uint8x16_t = vdupq_n_u8(0);
             let mut pos: usize = 0;
             let mut out_len: usize = 0;
-            while pos + 128 <= len {
-                let chunk_end: usize = len.min(pos + 4096);
+            while pos + 256 <= len {
+                let chunk_end: usize = len.min(pos + 8192);
                 let mut cur_pos: usize = pos;
                 let mut cur_out: usize = out_len;
-                let mut p_acc: uint8x16_t = vdupq_n_u8(0);
-                let mut d2_acc: uint8x16_t = vdupq_n_u8(0);
-                let mut min_nz: uint8x16_t = vdupq_n_u8(0xFF);
-                while cur_pos + 128 <= chunk_end {
+                let mut p_acc0: uint8x16_t = vdupq_n_u8(0);
+                let mut p_acc1: uint8x16_t = vdupq_n_u8(0);
+                let mut d2_acc0: uint8x16_t = vdupq_n_u8(0);
+                let mut d2_acc1: uint8x16_t = vdupq_n_u8(0);
+                let mut min_nz0: uint8x16_t = vdupq_n_u8(0xFF);
+                let mut min_nz1: uint8x16_t = vdupq_n_u8(0xFF);
+                while cur_pos + 256 <= chunk_end {
                     let s: *const u8 = in_ptr.add(cur_pos);
                     let r0: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s));
                     let r1: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(16)));
                     let r2: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(32)));
                     let r3: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(48)));
-                    let r4: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(64)));
-                    let r5: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(80)));
-                    let r6: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(96)));
-                    let r7: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(112)));
                     let a0_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r0, r1));
                     let a0_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r0, r1));
                     let b0_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r2, r3));
                     let b0_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r2, r3));
+                    let p0: uint8x16_t = vorrq_u8(veorq_u8(a0_0, c0_vec), veorq_u8(b0_0, c0_vec));
+                    let c2_0: uint8x16_t = vuzp1q_u8(a0_1, b0_1);
+                    let c3_0: uint8x16_t = vuzp2q_u8(a0_1, b0_1);
+                    let d2_0: uint8x16_t = vsubq_u8(c2_0, c0_vec);
+                    let v0: uint8x16_t = vqtbx1q_u8(
+                        vqtbl4q_u8(lut64, vsubq_u8(c3_0, min_v)),
+                        lut16,
+                        vsubq_u8(c3_0, min64_v),
+                    );
+                    let r4: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(64)));
+                    let r5: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(80)));
+                    let r6: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(96)));
+                    let r7: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(112)));
                     let a1_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r4, r5));
                     let a1_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r4, r5));
                     let b1_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r6, r7));
                     let b1_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r6, r7));
-                    let p0: uint8x16_t = vorrq_u8(veorq_u8(a0_0, c0_vec), veorq_u8(b0_0, c0_vec));
                     let p1: uint8x16_t = vorrq_u8(veorq_u8(a1_0, c0_vec), veorq_u8(b1_0, c0_vec));
-                    let c2_0: uint8x16_t = vuzp1q_u8(a0_1, b0_1);
-                    let c3_0: uint8x16_t = vuzp2q_u8(a0_1, b0_1);
                     let c2_1: uint8x16_t = vuzp1q_u8(a1_1, b1_1);
                     let c3_1: uint8x16_t = vuzp2q_u8(a1_1, b1_1);
-                    let d2_0: uint8x16_t = vsubq_u8(c2_0, c0_vec);
                     let d2_1: uint8x16_t = vsubq_u8(c2_1, c0_vec);
-                    let off0: uint8x16_t = vsubq_u8(c3_0, min_v);
-                    let off1: uint8x16_t = vsubq_u8(c3_1, min_v);
-                    let v0: uint8x16_t =
-                        vqtbx1q_u8(vqtbl4q_u8(lut64, off0), lut16, vsubq_u8(off0, v64));
-                    let v1: uint8x16_t =
-                        vqtbx1q_u8(vqtbl4q_u8(lut64, off1), lut16, vsubq_u8(off1, v64));
+                    let v1: uint8x16_t = vqtbx1q_u8(
+                        vqtbl4q_u8(lut64, vsubq_u8(c3_1, min_v)),
+                        lut16,
+                        vsubq_u8(c3_1, min64_v),
+                    );
+                    let v01_min: uint8x16_t = vminq_u8(v0, v1);
                     let dec0: uint8x16_t = vsliq_n_u8::<6>(v0, d2_0);
                     let dec1: uint8x16_t = vsliq_n_u8::<6>(v1, d2_1);
                     vst1q_u8(out_ptr.add(cur_out), dec0);
                     vst1q_u8(out_ptr.add(cur_out + 16), dec1);
-                    p_acc = vorrq_u8(p_acc, vorrq_u8(p0, p1));
-                    d2_acc = vorrq_u8(d2_acc, vorrq_u8(d2_0, d2_1));
-                    min_nz = vminq_u8(min_nz, vminq_u8(vminq_u8(v0, v1), vminq_u8(dec0, dec1)));
-                    cur_out += 32;
-                    cur_pos += 128;
+                    p_acc0 = vorrq_u8(p_acc0, vorrq_u8(p0, p1));
+                    d2_acc0 = vorrq_u8(d2_acc0, vorrq_u8(d2_0, d2_1));
+                    min_nz0 = vminq_u8(min_nz0, vminq_u8(v01_min, vminq_u8(dec0, dec1)));
+                    let r8: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(128)));
+                    let r9: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(144)));
+                    let r10: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(160)));
+                    let r11: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(176)));
+                    let a2_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r8, r9));
+                    let a2_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r8, r9));
+                    let b2_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r10, r11));
+                    let b2_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r10, r11));
+                    let p2: uint8x16_t = vorrq_u8(veorq_u8(a2_0, c0_vec), veorq_u8(b2_0, c0_vec));
+                    let c2_2: uint8x16_t = vuzp1q_u8(a2_1, b2_1);
+                    let c3_2: uint8x16_t = vuzp2q_u8(a2_1, b2_1);
+                    let d2_2: uint8x16_t = vsubq_u8(c2_2, c0_vec);
+                    let v2: uint8x16_t = vqtbx1q_u8(
+                        vqtbl4q_u8(lut64, vsubq_u8(c3_2, min_v)),
+                        lut16,
+                        vsubq_u8(c3_2, min64_v),
+                    );
+                    let r12: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(192)));
+                    let r13: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(208)));
+                    let r14: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(224)));
+                    let r15: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(240)));
+                    let a3_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r12, r13));
+                    let a3_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r12, r13));
+                    let b3_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r14, r15));
+                    let b3_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r14, r15));
+                    let p3: uint8x16_t = vorrq_u8(veorq_u8(a3_0, c0_vec), veorq_u8(b3_0, c0_vec));
+                    let c2_3: uint8x16_t = vuzp1q_u8(a3_1, b3_1);
+                    let c3_3: uint8x16_t = vuzp2q_u8(a3_1, b3_1);
+                    let d2_3: uint8x16_t = vsubq_u8(c2_3, c0_vec);
+                    let v3: uint8x16_t = vqtbx1q_u8(
+                        vqtbl4q_u8(lut64, vsubq_u8(c3_3, min_v)),
+                        lut16,
+                        vsubq_u8(c3_3, min64_v),
+                    );
+                    let v23_min: uint8x16_t = vminq_u8(v2, v3);
+                    let dec2: uint8x16_t = vsliq_n_u8::<6>(v2, d2_2);
+                    let dec3: uint8x16_t = vsliq_n_u8::<6>(v3, d2_3);
+                    vst1q_u8(out_ptr.add(cur_out + 32), dec2);
+                    vst1q_u8(out_ptr.add(cur_out + 48), dec3);
+                    p_acc1 = vorrq_u8(p_acc1, vorrq_u8(p2, p3));
+                    d2_acc1 = vorrq_u8(d2_acc1, vorrq_u8(d2_2, d2_3));
+                    min_nz1 = vminq_u8(min_nz1, vminq_u8(v23_min, vminq_u8(dec2, dec3)));
+                    cur_out += 64;
+                    cur_pos += 256;
                 }
+                let p_acc: uint8x16_t = vorrq_u8(p_acc0, p_acc1);
+                let d2_acc: uint8x16_t = vorrq_u8(d2_acc0, d2_acc1);
+                let min_nz: uint8x16_t = vminq_u8(min_nz0, min_nz1);
                 if (vmaxvq_u8(p_acc) | (vmaxvq_u8(d2_acc) & 0xFC)) != 0 || vminvq_u8(min_nz) == 0 {
                     break;
                 }
@@ -920,8 +1091,11 @@ impl Decode {
                 let c2: uint8x16_t = vuzp1q_u8(a1, b1);
                 let c3: uint8x16_t = vuzp2q_u8(a1, b1);
                 let d2: uint8x16_t = vsubq_u8(c2, c0_vec);
-                let off: uint8x16_t = vsubq_u8(c3, min_v);
-                let val: uint8x16_t = vqtbx1q_u8(vqtbl4q_u8(lut64, off), lut16, vsubq_u8(off, v64));
+                let val: uint8x16_t = vqtbx1q_u8(
+                    vqtbl4q_u8(lut64, vsubq_u8(c3, min_v)),
+                    lut16,
+                    vsubq_u8(c3, min64_v),
+                );
                 let dec: uint8x16_t = vsliq_n_u8::<6>(val, d2);
                 if (vmaxvq_u8(p_diff) | (vmaxvq_u8(d2) & 0xFC)) != 0
                     || vminvq_u8(vminq_u8(val, dec)) == 0
@@ -948,8 +1122,11 @@ impl Decode {
                 let c2: uint8x16_t = vuzp1q_u8(a1, b1);
                 let c3: uint8x16_t = vuzp2q_u8(a1, b1);
                 let d2: uint8x16_t = vsubq_u8(c2, c0_vec);
-                let off: uint8x16_t = vsubq_u8(c3, min_v);
-                let val: uint8x16_t = vqtbx1q_u8(vqtbl4q_u8(lut64, off), lut16, vsubq_u8(off, v64));
+                let val: uint8x16_t = vqtbx1q_u8(
+                    vqtbl4q_u8(lut64, vsubq_u8(c3, min_v)),
+                    lut16,
+                    vsubq_u8(c3, min64_v),
+                );
                 let dec: uint8x16_t = vsliq_n_u8::<6>(val, d2);
                 if (vmaxvq_u8(p_diff) | (vmaxvq_u8(d2) & 0xFC)) == 0
                     && vminvq_u8(vminq_u8(val, dec)) != 0

@@ -1069,6 +1069,49 @@ pub(crate) fn bytes_eq_inline(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+/// Returns `true` when none of the 64 bytes starting at `ptr` equal `,`.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 64 readable bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff no `,` byte appears in `ptr[0..64]`.
+#[inline(always)]
+pub(crate) unsafe fn has_no_comma_64(ptr: *const u8) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let comma_v: uint8x16_t = vdupq_n_u8(TIMESTAMP_SEPARATOR_BYTE);
+        let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr), comma_v);
+        let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(16)), comma_v);
+        let e2: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(32)), comma_v);
+        let e3: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(48)), comma_v);
+        vmaxvq_u8(vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3))) == 0
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let comma_v: __m128i = _mm_set1_epi8(TIMESTAMP_SEPARATOR_BYTE as i8);
+        let e0: __m128i = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.cast::<__m128i>()), comma_v);
+        let e1: __m128i = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(16).cast::<__m128i>()), comma_v);
+        let e2: __m128i = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(32).cast::<__m128i>()), comma_v);
+        let e3: __m128i = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(48).cast::<__m128i>()), comma_v);
+        _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3))) == 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let mut i: usize = 0;
+        while i < 64 {
+            if unsafe { *ptr.add(i) } == TIMESTAMP_SEPARATOR_BYTE {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
 /// Locates the next `,` byte at or after `idx` using 16-byte NEON/SSE2 SIMD.
 ///
 /// # Arguments

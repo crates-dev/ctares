@@ -29,3 +29,8 @@ pub(crate) const PAYMENT_INTENT_TRANSITION_MASKS: [u8; 7] = [
     0,
     0,
 ];
+
+/// Bit weights for packing four 16-byte NEON comparison masks into a 64-bit bitmask.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const JSON_NEON_BIT_MASK: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];

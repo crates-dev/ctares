@@ -126,7 +126,9 @@ impl Encode {
         is_x86_feature_detected!("avx2")
     }
 
-    /// Vectorized 32-bytes-in -> 128-bytes-out encoder using x86_64 AVX2 `vpshufb`.
+    /// Vectorized 64-bytes-in -> 256-bytes-out encoder using x86_64 AVX2 `vpshufb`.
+    ///
+    /// Processes two 32-byte input streams per iteration with contiguous `c2` additive fast path.
     ///
     /// # Arguments
     ///
@@ -137,7 +139,12 @@ impl Encode {
     #[cfg(target_arch = "x86_64")]
     #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
     #[target_feature(enable = "avx2")]
-    unsafe fn encode_avx2(tbl_ptr: *const u8, in_ptr: *const u8, len: usize, out_ptr: *mut u8) {
+    unsafe fn encode_avx2_impl<const C2_CONTIG: bool>(
+        tbl_ptr: *const u8,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) {
         unsafe {
             let t0: __m256i =
                 _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl_ptr.cast::<__m128i>()));
@@ -155,12 +162,83 @@ impl Encode {
             let v32: __m256i = _mm256_set1_epi8(32);
             let v48: __m256i = _mm256_set1_epi8(48);
             let mut idx: usize = 0;
-            loop {
+            while idx + 64 <= len {
+                let raw0: __m256i = _mm256_loadu_si256(in_ptr.add(idx).cast::<__m256i>());
+                let raw1: __m256i = _mm256_loadu_si256(in_ptr.add(idx + 32).cast::<__m256i>());
+                let b2_idx0: __m256i = _mm256_and_si256(_mm256_srli_epi16(raw0, 6), mask3);
+                let b2_idx1: __m256i = _mm256_and_si256(_mm256_srli_epi16(raw1, 6), mask3);
+                let b3_idx0: __m256i = _mm256_and_si256(raw0, mask63);
+                let b3_idx1: __m256i = _mm256_and_si256(raw1, mask63);
+                let (b2_0, b2_1): (__m256i, __m256i) = if C2_CONTIG {
+                    (
+                        _mm256_add_epi8(b2_idx0, c0_vec),
+                        _mm256_add_epi8(b2_idx1, c0_vec),
+                    )
+                } else {
+                    (
+                        _mm256_shuffle_epi8(t0, b2_idx0),
+                        _mm256_shuffle_epi8(t0, b2_idx1),
+                    )
+                };
+                let q0_0: __m256i = _mm256_shuffle_epi8(
+                    t0,
+                    _mm256_or_si256(b3_idx0, _mm256_cmpgt_epi8(b3_idx0, v15)),
+                );
+                let i1_0: __m256i = _mm256_sub_epi8(b3_idx0, v16);
+                let q1_0: __m256i =
+                    _mm256_shuffle_epi8(t1, _mm256_or_si256(i1_0, _mm256_cmpgt_epi8(i1_0, v15)));
+                let i2_0: __m256i = _mm256_sub_epi8(b3_idx0, v32);
+                let q2_0: __m256i =
+                    _mm256_shuffle_epi8(t2, _mm256_or_si256(i2_0, _mm256_cmpgt_epi8(i2_0, v15)));
+                let q3_0: __m256i = _mm256_shuffle_epi8(t3, _mm256_sub_epi8(b3_idx0, v48));
+                let b3_0: __m256i =
+                    _mm256_or_si256(_mm256_or_si256(q0_0, q1_0), _mm256_or_si256(q2_0, q3_0));
+                let q0_1: __m256i = _mm256_shuffle_epi8(
+                    t0,
+                    _mm256_or_si256(b3_idx1, _mm256_cmpgt_epi8(b3_idx1, v15)),
+                );
+                let i1_1: __m256i = _mm256_sub_epi8(b3_idx1, v16);
+                let q1_1: __m256i =
+                    _mm256_shuffle_epi8(t1, _mm256_or_si256(i1_1, _mm256_cmpgt_epi8(i1_1, v15)));
+                let i2_1: __m256i = _mm256_sub_epi8(b3_idx1, v32);
+                let q2_1: __m256i =
+                    _mm256_shuffle_epi8(t2, _mm256_or_si256(i2_1, _mm256_cmpgt_epi8(i2_1, v15)));
+                let q3_1: __m256i = _mm256_shuffle_epi8(t3, _mm256_sub_epi8(b3_idx1, v48));
+                let b3_1: __m256i =
+                    _mm256_or_si256(_mm256_or_si256(q0_1, q1_1), _mm256_or_si256(q2_1, q3_1));
+                let dst: *mut __m256i = out_ptr.add(idx * 4).cast::<__m256i>();
+                let b23_lo0: __m256i = _mm256_unpacklo_epi8(b2_0, b3_0);
+                let b23_hi0: __m256i = _mm256_unpackhi_epi8(b2_0, b3_0);
+                let p0: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_lo0);
+                let p1: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_lo0);
+                let p2: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_hi0);
+                let p3: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_hi0);
+                _mm256_storeu_si256(dst, _mm256_permute2x128_si256::<0x20>(p0, p1));
+                _mm256_storeu_si256(dst.add(1), _mm256_permute2x128_si256::<0x20>(p2, p3));
+                _mm256_storeu_si256(dst.add(2), _mm256_permute2x128_si256::<0x31>(p0, p1));
+                _mm256_storeu_si256(dst.add(3), _mm256_permute2x128_si256::<0x31>(p2, p3));
+                let b23_lo1: __m256i = _mm256_unpacklo_epi8(b2_1, b3_1);
+                let b23_hi1: __m256i = _mm256_unpackhi_epi8(b2_1, b3_1);
+                let r0: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_lo1);
+                let r1: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_lo1);
+                let r2: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_hi1);
+                let r3: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_hi1);
+                _mm256_storeu_si256(dst.add(4), _mm256_permute2x128_si256::<0x20>(r0, r1));
+                _mm256_storeu_si256(dst.add(5), _mm256_permute2x128_si256::<0x20>(r2, r3));
+                _mm256_storeu_si256(dst.add(6), _mm256_permute2x128_si256::<0x31>(r0, r1));
+                _mm256_storeu_si256(dst.add(7), _mm256_permute2x128_si256::<0x31>(r2, r3));
+                idx += 64;
+            }
+            while idx < len {
                 let off: usize = if idx + 32 <= len { idx } else { len - 32 };
                 let raw: __m256i = _mm256_loadu_si256(in_ptr.add(off).cast::<__m256i>());
                 let b2_idx: __m256i = _mm256_and_si256(_mm256_srli_epi16(raw, 6), mask3);
                 let b3_idx: __m256i = _mm256_and_si256(raw, mask63);
-                let b2: __m256i = _mm256_shuffle_epi8(t0, b2_idx);
+                let b2: __m256i = if C2_CONTIG {
+                    _mm256_add_epi8(b2_idx, c0_vec)
+                } else {
+                    _mm256_shuffle_epi8(t0, b2_idx)
+                };
                 let q0: __m256i = _mm256_shuffle_epi8(
                     t0,
                     _mm256_or_si256(b3_idx, _mm256_cmpgt_epi8(b3_idx, v15)),
@@ -189,6 +267,34 @@ impl Encode {
                     break;
                 }
                 idx += 32;
+            }
+        }
+    }
+
+    /// Dispatches x86_64 AVX2 64B/iter encoding between contiguous-`c2` and general charsets.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache.
+    /// - `*const u8` - Input byte slice pointer.
+    /// - `usize` - Input byte length (`>= 32`).
+    /// - `*mut u8` - Output buffer pointer with capacity `>= len * 4`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn encode_avx2(
+        cache: &AsciiCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) {
+        if cache.c2_contiguous {
+            unsafe {
+                Self::encode_avx2_impl::<true>(cache.charset.as_ptr(), in_ptr, len, out_ptr);
+            }
+        } else {
+            unsafe {
+                Self::encode_avx2_impl::<false>(cache.charset.as_ptr(), in_ptr, len, out_ptr);
             }
         }
     }
@@ -292,6 +398,172 @@ impl Encode {
         Some(Ok(()))
     }
 
+    /// Vectorized NEON encoder specialized on `C2_CONTIG` using `vst2q_u16` interleaving stores.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache.
+    /// - `*const u8` - Input byte pointer.
+    /// - `usize` - Input byte length (`>= 16`).
+    /// - `*mut u8` - Output byte pointer with capacity `>= len * 4`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn encode_neon_impl<const C2_CONTIG: bool>(
+        cache: &AsciiCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) {
+        unsafe {
+            let tbl_ptr: *const u8 = cache.charset.as_ptr();
+            let tbl: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(tbl_ptr),
+                vld1q_u8(tbl_ptr.add(16)),
+                vld1q_u8(tbl_ptr.add(32)),
+                vld1q_u8(tbl_ptr.add(48)),
+            );
+            let c0_vec: uint8x16_t = vdupq_n_u8(cache.charset[0]);
+            let c0_u16: uint16x8_t = vreinterpretq_u16_u8(c0_vec);
+            let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+            let mut idx: usize = 0;
+            while idx + 64 <= len {
+                let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
+                let b2_0: uint8x16_t = if C2_CONTIG {
+                    vaddq_u8(vshrq_n_u8::<6>(raw0), c0_vec)
+                } else {
+                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw0))
+                };
+                let b2_1: uint8x16_t = if C2_CONTIG {
+                    vaddq_u8(vshrq_n_u8::<6>(raw1), c0_vec)
+                } else {
+                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw1))
+                };
+                let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
+                let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
+                let dst0: *mut u8 = out_ptr.add(idx * 4);
+                let p0_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_0, b3_0));
+                let p0_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_0, b3_0));
+                vst1q_u8(dst0, vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p0_lo)));
+                vst1q_u8(
+                    dst0.add(16),
+                    vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p0_lo)),
+                );
+                vst1q_u8(
+                    dst0.add(32),
+                    vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p0_hi)),
+                );
+                vst1q_u8(
+                    dst0.add(48),
+                    vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p0_hi)),
+                );
+                let p1_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_1, b3_1));
+                let p1_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_1, b3_1));
+                vst1q_u8(
+                    dst0.add(64),
+                    vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p1_lo)),
+                );
+                vst1q_u8(
+                    dst0.add(80),
+                    vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p1_lo)),
+                );
+                vst1q_u8(
+                    dst0.add(96),
+                    vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p1_hi)),
+                );
+                vst1q_u8(
+                    dst0.add(112),
+                    vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p1_hi)),
+                );
+                let raw2: uint8x16_t = vld1q_u8(in_ptr.add(idx + 32));
+                let raw3: uint8x16_t = vld1q_u8(in_ptr.add(idx + 48));
+                let b2_2: uint8x16_t = if C2_CONTIG {
+                    vaddq_u8(vshrq_n_u8::<6>(raw2), c0_vec)
+                } else {
+                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw2))
+                };
+                let b2_3: uint8x16_t = if C2_CONTIG {
+                    vaddq_u8(vshrq_n_u8::<6>(raw3), c0_vec)
+                } else {
+                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw3))
+                };
+                let b3_2: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw2, mask63));
+                let b3_3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw3, mask63));
+                let p2_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_2, b3_2));
+                let p2_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_2, b3_2));
+                vst1q_u8(
+                    dst0.add(128),
+                    vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p2_lo)),
+                );
+                vst1q_u8(
+                    dst0.add(144),
+                    vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p2_lo)),
+                );
+                vst1q_u8(
+                    dst0.add(160),
+                    vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p2_hi)),
+                );
+                vst1q_u8(
+                    dst0.add(176),
+                    vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p2_hi)),
+                );
+                let p3_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_3, b3_3));
+                let p3_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_3, b3_3));
+                vst1q_u8(
+                    dst0.add(192),
+                    vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p3_lo)),
+                );
+                vst1q_u8(
+                    dst0.add(208),
+                    vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p3_lo)),
+                );
+                vst1q_u8(
+                    dst0.add(224),
+                    vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p3_hi)),
+                );
+                vst1q_u8(
+                    dst0.add(240),
+                    vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p3_hi)),
+                );
+                idx += 64;
+            }
+            while idx + 16 <= len {
+                let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                let b2: uint8x16_t = if C2_CONTIG {
+                    vaddq_u8(vshrq_n_u8::<6>(raw), c0_vec)
+                } else {
+                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw))
+                };
+                let b3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw, mask63));
+                let dst0: *mut u8 = out_ptr.add(idx * 4);
+                let p_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2, b3));
+                let p_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2, b3));
+                vst1q_u8(dst0, vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p_lo)));
+                vst1q_u8(dst0.add(16), vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p_lo)));
+                vst1q_u8(dst0.add(32), vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p_hi)));
+                vst1q_u8(dst0.add(48), vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p_hi)));
+                idx += 16;
+            }
+            if idx < len {
+                let tail: usize = len - 16;
+                let raw: uint8x16_t = vld1q_u8(in_ptr.add(tail));
+                let b2: uint8x16_t = if C2_CONTIG {
+                    vaddq_u8(vshrq_n_u8::<6>(raw), c0_vec)
+                } else {
+                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw))
+                };
+                let b3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw, mask63));
+                let dst0: *mut u8 = out_ptr.add(tail * 4);
+                let p_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2, b3));
+                let p_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2, b3));
+                vst1q_u8(dst0, vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p_lo)));
+                vst1q_u8(dst0.add(16), vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p_lo)));
+                vst1q_u8(dst0.add(32), vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p_hi)));
+                vst1q_u8(dst0.add(48), vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p_hi)));
+            }
+        }
+    }
+
     /// Encodes `input` into `out` (which must have capacity `>= input.len() * 4` and len `0`) using a cached 64-byte ASCII charset.
     ///
     /// # Arguments
@@ -309,187 +581,16 @@ impl Encode {
         let in_ptr: *const u8 = input.as_ptr();
         #[cfg(target_arch = "aarch64")]
         if len >= 16 {
-            unsafe {
-                let tbl_ptr: *const u8 = cache.charset.as_ptr();
-                let tbl: uint8x16x4_t = uint8x16x4_t(
-                    vld1q_u8(tbl_ptr),
-                    vld1q_u8(tbl_ptr.add(16)),
-                    vld1q_u8(tbl_ptr.add(32)),
-                    vld1q_u8(tbl_ptr.add(48)),
-                );
-                let c0_vec: uint8x16_t = vdupq_n_u8(cache.charset[0]);
-                let c0_u16: uint16x8_t = vreinterpretq_u16_u8(c0_vec);
-                let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
-                let out_ptr: *mut u8 = out.as_mut_ptr();
-                let c2_contig: bool = cache.c2_contiguous;
-                while idx + 64 <= len {
-                    let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
-                    let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
-                    let raw2: uint8x16_t = vld1q_u8(in_ptr.add(idx + 32));
-                    let raw3: uint8x16_t = vld1q_u8(in_ptr.add(idx + 48));
-                    let (b2_0, b2_1, b2_2, b2_3): (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
-                        if c2_contig {
-                            (
-                                vaddq_u8(vshrq_n_u8::<6>(raw0), c0_vec),
-                                vaddq_u8(vshrq_n_u8::<6>(raw1), c0_vec),
-                                vaddq_u8(vshrq_n_u8::<6>(raw2), c0_vec),
-                                vaddq_u8(vshrq_n_u8::<6>(raw3), c0_vec),
-                            )
-                        } else {
-                            (
-                                vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw0)),
-                                vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw1)),
-                                vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw2)),
-                                vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw3)),
-                            )
-                        };
-                    let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
-                    let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
-                    let b3_2: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw2, mask63));
-                    let b3_3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw3, mask63));
-                    let dst0: *mut u8 = out_ptr.add(idx * 4);
-                    let p0_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_0, b3_0));
-                    let p0_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_0, b3_0));
-                    vst1q_u8(dst0, vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p0_lo)));
-                    vst1q_u8(
-                        dst0.add(16),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p0_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(32),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p0_hi)),
-                    );
-                    vst1q_u8(
-                        dst0.add(48),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p0_hi)),
-                    );
-                    let p1_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_1, b3_1));
-                    let p1_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_1, b3_1));
-                    vst1q_u8(
-                        dst0.add(64),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p1_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(80),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p1_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(96),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p1_hi)),
-                    );
-                    vst1q_u8(
-                        dst0.add(112),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p1_hi)),
-                    );
-                    let p2_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_2, b3_2));
-                    let p2_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_2, b3_2));
-                    vst1q_u8(
-                        dst0.add(128),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p2_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(144),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p2_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(160),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p2_hi)),
-                    );
-                    vst1q_u8(
-                        dst0.add(176),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p2_hi)),
-                    );
-                    let p3_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_3, b3_3));
-                    let p3_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_3, b3_3));
-                    vst1q_u8(
-                        dst0.add(192),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p3_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(208),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p3_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(224),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p3_hi)),
-                    );
-                    vst1q_u8(
-                        dst0.add(240),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p3_hi)),
-                    );
-                    idx += 64;
+            if cache.c2_contiguous {
+                unsafe {
+                    Self::encode_neon_impl::<true>(cache, in_ptr, len, out.as_mut_ptr());
                 }
-                while idx + 32 <= len {
-                    let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
-                    let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
-                    let b2_0: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw0));
-                    let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
-                    let b2_1: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw1));
-                    let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
-                    let dst0: *mut u8 = out_ptr.add(idx * 4);
-                    let p0_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_0, b3_0));
-                    let p0_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_0, b3_0));
-                    vst1q_u8(dst0, vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p0_lo)));
-                    vst1q_u8(
-                        dst0.add(16),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p0_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(32),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p0_hi)),
-                    );
-                    vst1q_u8(
-                        dst0.add(48),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p0_hi)),
-                    );
-                    let p1_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_1, b3_1));
-                    let p1_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_1, b3_1));
-                    vst1q_u8(
-                        dst0.add(64),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p1_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(80),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p1_lo)),
-                    );
-                    vst1q_u8(
-                        dst0.add(96),
-                        vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p1_hi)),
-                    );
-                    vst1q_u8(
-                        dst0.add(112),
-                        vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p1_hi)),
-                    );
-                    idx += 32;
-                }
-                while idx + 16 <= len {
-                    let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
-                    let b2: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw));
-                    let b3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw, mask63));
-                    let dst0: *mut u8 = out_ptr.add(idx * 4);
-                    let p_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2, b3));
-                    let p_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2, b3));
-                    vst1q_u8(dst0, vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p_lo)));
-                    vst1q_u8(dst0.add(16), vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p_lo)));
-                    vst1q_u8(dst0.add(32), vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p_hi)));
-                    vst1q_u8(dst0.add(48), vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p_hi)));
-                    idx += 16;
-                }
-                if idx < len {
-                    let tail: usize = len - 16;
-                    let raw: uint8x16_t = vld1q_u8(in_ptr.add(tail));
-                    let b2: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw));
-                    let b3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw, mask63));
-                    let dst0: *mut u8 = out_ptr.add(tail * 4);
-                    let p_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2, b3));
-                    let p_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2, b3));
-                    vst1q_u8(dst0, vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p_lo)));
-                    vst1q_u8(dst0.add(16), vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p_lo)));
-                    vst1q_u8(dst0.add(32), vreinterpretq_u8_u16(vzip1q_u16(c0_u16, p_hi)));
-                    vst1q_u8(dst0.add(48), vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p_hi)));
-                    idx = len;
+            } else {
+                unsafe {
+                    Self::encode_neon_impl::<false>(cache, in_ptr, len, out.as_mut_ptr());
                 }
             }
+            idx = len;
         } else if len >= 8 {
             unsafe {
                 let tbl_ptr: *const u8 = cache.charset.as_ptr();
@@ -554,7 +655,7 @@ impl Encode {
             };
             if use_avx2 {
                 unsafe {
-                    Self::encode_avx2(cache.charset.as_ptr(), in_ptr, len, out.as_mut_ptr());
+                    Self::encode_avx2(cache, in_ptr, len, out.as_mut_ptr());
                 }
                 idx = len;
             }

@@ -482,3 +482,89 @@ fn test_common_log_into_all_line_length_buckets_and_large_input() {
     assert!(crlf_lines[0].ends_with(&"a".repeat(30)));
     assert!(!crlf_lines[0].ends_with('\r'));
 }
+
+#[test]
+fn test_common_log_lines_into_and_benchmark() {
+    let mut out: String = String::from("stale");
+    FileLogger::common_log_lines_into(&[], &mut out);
+    assert!(out.is_empty());
+    let sample: [&str; 13] = [
+        "",
+        "a",
+        "ab\r",
+        "abcd",
+        "0123456789",
+        "0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789",
+        "0123456789abcdef0123456789abcdef01234567\r",
+        "0123456789abcdef0123456789abcdef01234567\r",
+        "0123456789abcdef0123456789abcdef0123456789",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_long",
+        "odd_tail_0123456789abcdef0123456789abcdef",
+    ];
+    let mut fresh: String = String::new();
+    FileLogger::common_log_lines_into(&sample, &mut fresh);
+    let fresh_lines: Vec<&str> = fresh.lines().collect();
+    assert_eq!(fresh_lines.len(), sample.len());
+    assert_eq!(fresh_lines[0].len(), 20);
+    assert!(fresh_lines[1].ends_with(" a"));
+    assert!(fresh_lines[2].ends_with(" ab"));
+    assert!(!fresh_lines[2].ends_with('\r'));
+    assert!(fresh_lines[3].ends_with(" abcd"));
+    assert!(fresh_lines[4].ends_with(" 0123456789"));
+    assert!(fresh_lines[5].ends_with(" 0123456789abcdef"));
+    assert!(!fresh_lines[7].ends_with('\r'));
+    assert!(fresh_lines[11].ends_with("_long"));
+    assert!(fresh_lines[12].ends_with("odd_tail_0123456789abcdef0123456789abcdef"));
+    let owned_lines: Vec<String> = (0..100usize)
+        .map(|i: usize| format!("request_id={i:04} status=200 latency_us=42 path=/api/v1/orders"))
+        .collect();
+    let line_refs: Vec<&str> = owned_lines.iter().map(String::as_str).collect();
+    let mut reuse: String = String::with_capacity(10_000);
+    let iters: usize = 5_000;
+    let start: Instant = Instant::now();
+    let mut total: usize = 0;
+    let mut k: usize = 0;
+    while k < iters {
+        FileLogger::common_log_lines_into(black_box(&line_refs), &mut reuse);
+        total += reuse.len();
+        k += 1;
+    }
+    let ns: f64 = start.elapsed().as_nanos() as f64 / iters as f64;
+    assert!(total > 0);
+    assert_eq!(reuse.lines().count(), 100);
+    println!("[bench color-log] common_log_lines_into_100={ns:.2}ns/op");
+}
+
+#[test]
+fn test_file_logger_write_vectored_and_rotation() {
+    let disabled: FileLogger = FileLogger::new("./logs", DISABLE_LOG_FILE_SIZE);
+    let _: &FileLogger = disabled.write_vectored(disabled.get_info_dir(), &[b"ignored\n"]);
+    let root: PathBuf = temp_dir().join(format!("color_log_vec_test_{}", process::id()));
+    let _: io::Result<()> = remove_dir_all(&root);
+    let root_str: String = root.to_string_lossy().into_owned();
+    let logger: FileLogger = FileLogger::new(&root_str, 4096);
+    let _: &FileLogger = logger.write_vectored(logger.get_info_dir(), &[]);
+    let _: &FileLogger = logger.write_vectored(logger.get_info_dir(), &[b"", b""]);
+    let chunks_small: [&[u8]; 3] = [b"alpha\n", b"", b"beta\n"];
+    let _: &FileLogger = logger.write_vectored(logger.get_info_dir(), &chunks_small);
+    let exact_64_chunks: Vec<&[u8]> = vec![b"x\n"; 64];
+    let _: &FileLogger = logger.write_vectored(logger.get_info_dir(), &exact_64_chunks);
+    let many_chunks: Vec<&[u8]> = vec![b"line\n"; 70];
+    let _: &FileLogger = logger.write_vectored(logger.get_info_dir(), &many_chunks);
+    let rot_logger: FileLogger = FileLogger::new(&root_str, 16);
+    let mut rot_mut: FileLogger = rot_logger;
+    rot_mut.set_info_dir("vec_rot");
+    let _: &FileLogger = rot_mut.write_vectored(
+        rot_mut.get_info_dir(),
+        &[b"first_chunk_exceeding_16_bytes\n"],
+    );
+    let _: &FileLogger =
+        rot_mut.write_vectored(rot_mut.get_info_dir(), &[b"second_chunk_rotated\n"]);
+    let info_dir: PathBuf = root.join("vec_rot");
+    let date_dir: PathBuf = read_dir(&info_dir).unwrap().next().unwrap().unwrap().path();
+    let file_count: usize = read_dir(&date_dir).unwrap().count();
+    assert_eq!(file_count, 2);
+    let _: io::Result<()> = remove_dir_all(&root);
+}

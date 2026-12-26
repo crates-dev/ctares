@@ -348,6 +348,42 @@ impl FileLogger {
         self.write_async(data, func, self.get_error_dir()).await
     }
 
+    /// Formats pre-split log records with timestamps directly into a reusable output buffer.
+    ///
+    /// Eliminates newline scanning and mid-loop reallocations by pre-summing exact output length
+    /// and emitting each record directly via register-resident timestamp stores.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Pre-split log records to format.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline(always)]
+    pub fn common_log_lines_into(lines: &[&str], out: &mut String) {
+        common_log_lines_into_slice(lines, out);
+    }
+
+    /// Writes multiple pre-formatted byte slices synchronously to `dir` using `IoSlice` vectored I/O.
+    ///
+    /// Acquires the sharded file handle once and flushes up to 64 slices per `writev` syscall
+    /// without concatenating records into an intermediate heap buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Subdirectory for the target log level (e.g. `self.get_info_dir()`).
+    /// - `&[&[u8]]` - Pre-formatted byte slices to flush in order.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to self for method chaining.
+    #[inline(always)]
+    pub fn write_vectored(&self, dir: &str, chunks: &[&[u8]]) -> &Self {
+        if self.is_disable() {
+            return self;
+        }
+        write_log_vectored(dir, self.get_path(), self.get_limit_file_size(), chunks);
+        self
+    }
+
     /// Formats log data with timestamp for each line directly into a reusable output buffer.
     ///
     /// Clears `out` and reuses its heap capacity to eliminate per-call allocations.

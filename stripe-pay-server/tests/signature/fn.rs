@@ -508,6 +508,41 @@ fn verify_webhook_raw_accepts_genuine_and_rejects_invalid_without_alloc() {
         ),
         Ok(1614556800)
     );
+    let mut forged_digest: String = digest.clone();
+    forged_digest.replace_range(0..1, if digest.starts_with('a') { "b" } else { "a" });
+    let forged_80: String = format!("t=1614556800,v1={forged_digest}");
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &forged_80,
+            PAYLOAD,
+            SECRET,
+            1614556800,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Err(WebhookError::SignatureMismatch)
+    );
+    let leading_zero_80: String = format!("t=0000000100,v1={digest}");
+    assert_eq!(leading_zero_80.len(), 80);
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &leading_zero_80,
+            PAYLOAD,
+            SECRET,
+            100,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Err(WebhookError::SignatureMismatch)
+    );
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &non_canonical_header,
+            PAYLOAD,
+            SECRET,
+            1614556800 + DEFAULT_TOLERANCE_SECONDS + 5,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Err(WebhookError::TimestampOutOfTolerance)
+    );
 }
 
 #[test]
@@ -536,4 +571,61 @@ fn secret_from_env_handles_missing_empty_and_present_values() {
     unsafe {
         remove_var("STRIPE_WEBHOOK_SECRET");
     }
+}
+
+#[test]
+fn test_verify_webhook_raw_benchmark_and_varying_timestamps() {
+    let mut headers: Vec<String> = Vec::with_capacity(64);
+    let base_ts: i64 = 1_700_000_000;
+    let mut i: i64 = 0;
+    while i < 64 {
+        let ts: i64 = base_ts + i;
+        let sig: String = WebhookEvent::new(String::from(PAYLOAD), ts, String::new())
+            .compute_signature(SECRET)
+            .unwrap();
+        headers.push(format!("t={ts},v1={sig}"));
+        i += 1;
+    }
+    let iters: usize = 50_000;
+    let t0: Instant = Instant::now();
+    let mut ok_fixed: usize = 0;
+    let mut k: usize = 0;
+    while k < iters {
+        if WebhookEvent::verify_webhook_raw(
+            black_box(&headers[0]),
+            black_box(PAYLOAD),
+            black_box(SECRET),
+            base_ts + 10,
+            DEFAULT_TOLERANCE_SECONDS,
+        )
+        .is_ok()
+        {
+            ok_fixed += 1;
+        }
+        k += 1;
+    }
+    let fixed_ns: f64 = t0.elapsed().as_nanos() as f64 / iters as f64;
+    let t1: Instant = Instant::now();
+    let mut ok_var: usize = 0;
+    let mut m: usize = 0;
+    while m < iters {
+        if WebhookEvent::verify_webhook_raw(
+            black_box(&headers[m & 63]),
+            black_box(PAYLOAD),
+            black_box(SECRET),
+            base_ts + 32,
+            DEFAULT_TOLERANCE_SECONDS,
+        )
+        .is_ok()
+        {
+            ok_var += 1;
+        }
+        m += 1;
+    }
+    let varying_ns: f64 = t1.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(ok_fixed, iters);
+    assert_eq!(ok_var, iters);
+    println!(
+        "[bench stripe-pay-server] verify_raw_fixed_ts={fixed_ns:.2}ns/op verify_raw_varying_ts={varying_ns:.2}ns/op"
+    );
 }

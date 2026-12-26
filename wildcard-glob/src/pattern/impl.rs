@@ -170,6 +170,130 @@ impl GlobPattern {
         self.is_match_raw(candidate)
     }
 
+    /// Evaluates a slice of candidate strings against this compiled pattern into reusable `out`.
+    ///
+    /// Hoists pattern metadata, anchor bitmasks, and single-branch dispatch outside the loop
+    /// to eliminate repeated checks and amortize case-folding stack setup across the batch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Candidate strings to test.
+    /// - `&mut Vec<bool>` - Reusable output vector cleared and populated in input order.
+    #[inline]
+    pub fn match_batch_into<S>(&self, candidates: &[S], out: &mut Vec<bool>)
+    where
+        S: AsRef<str>,
+    {
+        out.clear();
+        let len: usize = candidates.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
+        let Self {
+            path_aware,
+            case_insensitive,
+            min_len,
+            first_ascii_lo,
+            first_ascii_hi,
+            last_ascii_lo,
+            last_ascii_hi,
+            branches,
+            ..
+        } = self;
+        let pa: bool = *path_aware;
+        let min_l: usize = *min_len;
+        let f_lo: u64 = *first_ascii_lo;
+        let f_hi: u64 = *first_ascii_hi;
+        let l_lo: u64 = *last_ascii_lo;
+        let l_hi: u64 = *last_ascii_hi;
+        if *case_insensitive {
+            let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+            let stack_ptr: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let mut i: usize = 0;
+            while i < len {
+                let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
+                let bytes: &[u8] = s.as_bytes();
+                let blen: usize = bytes.len();
+                let hit: bool = if blen < min_l {
+                    false
+                } else if blen <= 256 {
+                    unsafe {
+                        ascii_lowercase_simd_into(bytes, stack_ptr);
+                        let lowered: &str =
+                            from_utf8_unchecked(from_raw_parts(stack_ptr.cast_const(), blen));
+                        self.is_match_raw(lowered)
+                    }
+                } else {
+                    let lowered: String = s.to_ascii_lowercase();
+                    self.is_match_raw(&lowered)
+                };
+                unsafe {
+                    *dst.add(i) = hit;
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        if branches.len() == 1 {
+            let branch: &CompiledBranch = unsafe { branches.get_unchecked(0) };
+            let mut i: usize = 0;
+            while i < len {
+                let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
+                let bytes: &[u8] = s.as_bytes();
+                let blen: usize = bytes.len();
+                let mut hit: bool = false;
+                if blen >= min_l {
+                    let mut anchor_ok: bool = true;
+                    if blen > 0 {
+                        let first: u8 = unsafe { *bytes.get_unchecked(0) };
+                        if first < 128 {
+                            let fw: u64 = if first < 64 { f_lo } else { f_hi };
+                            if ((fw >> (first & 63)) & 1) == 0 {
+                                anchor_ok = false;
+                            }
+                        }
+                        if anchor_ok {
+                            let last: u8 = unsafe { *bytes.get_unchecked(blen - 1) };
+                            if last < 128 {
+                                let lw: u64 = if last < 64 { l_lo } else { l_hi };
+                                if ((lw >> (last & 63)) & 1) == 0 {
+                                    anchor_ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if anchor_ok {
+                        hit = match_branch(branch, s, pa);
+                    }
+                }
+                unsafe {
+                    *dst.add(i) = hit;
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
+            unsafe {
+                *dst.add(i) = self.is_match_raw(s);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
     /// Returns whether a UTF-8 byte slice matches this compiled glob pattern (`false` on invalid UTF-8).
     ///
     /// # Arguments
