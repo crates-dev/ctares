@@ -352,4 +352,25 @@ fn test_batch_apis_and_coarse_deadline_boundaries() {
     let trip_cb: CircuitBreaker = CircuitBreaker::new(trip_cfg).unwrap();
     trip_cb.record_failure_batch_at_ns(3, 100);
     assert_eq!(trip_cb.state(), CircuitState::Open);
+    let rate_zero_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_threshold(None)
+        .with_failure_rate_bps(Some(5_000))
+        .with_minimum_calls(2)
+        .with_window_ns(10_000_000);
+    let rate_zero_cb: CircuitBreaker = CircuitBreaker::new(rate_zero_cfg).unwrap();
+    rate_zero_cb.record_failure_at_ns(0);
+    assert_eq!(rate_zero_cb.state(), CircuitState::Closed);
+    rate_zero_cb.record_failure_at_ns(0);
+    assert_eq!(rate_zero_cb.state(), CircuitState::Open);
+    let rate_mix_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_threshold(None)
+        .with_failure_rate_bps(Some(5_000))
+        .with_minimum_calls(4)
+        .with_window_ns(10_000_000);
+    let rate_mix_cb: CircuitBreaker = CircuitBreaker::new(rate_mix_cfg).unwrap();
+    rate_mix_cb.record_success_at_ns(0);
+    rate_mix_cb.record_failure_at_ns(0);
+    assert_eq!(rate_mix_cb.state(), CircuitState::Closed);
 }

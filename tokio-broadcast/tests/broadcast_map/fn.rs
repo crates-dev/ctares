@@ -637,11 +637,120 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
             .unwrap(),
         None
     );
+    let mut burst_rx: BroadcastReceiver<u64> = map.subscribe_or_insert("burst-room", 128);
+    let burst_rounds: usize = 3_125;
+    let start_burst: Instant = Instant::now();
+    let mut burst_ok: usize = 0;
+    for r in 0..burst_rounds {
+        burst_ok += map.try_send_batch(
+            (0..64usize)
+                .map(|idx: usize| (black_box("burst-room"), black_box((r * 64 + idx) as u64))),
+        );
+    }
+    let burst_ns: f64 = start_burst.elapsed().as_nanos() as f64 / (burst_rounds * 64) as f64;
+    assert_eq!(burst_ok, burst_rounds * 64);
+    let mut recv_buf: Vec<u64> = Vec::with_capacity(128);
+    let _: Result<usize, TryRecvError> = burst_rx.try_recv_batch_into(&mut recv_buf, 128);
+    drop(burst_rx);
+    assert_eq!(map.try_send_batch(Vec::<(&str, u64)>::new()), 0);
+    assert_eq!(
+        map.try_send_batch([
+            ("burst-room", 1u64),
+            ("burst-room", 2u64),
+            (key_refs[0], 3u64)
+        ]),
+        1
+    );
+    assert_eq!(
+        map.try_send_batch([
+            ("burst-room", 1u64),
+            ("burst-room", 2u64),
+            ("burst-room", 3u64)
+        ]),
+        0
+    );
+    let mut run_rx_a: BroadcastReceiver<u64> = map.subscribe_or_insert("run-a", 128);
+    let mut run_rx_b: BroadcastReceiver<u64> = map.subscribe_or_insert("run-b", 128);
+    let mut mixed_batch: Vec<(&str, u64)> = Vec::with_capacity(96);
+    for idx in 0..40u64 {
+        mixed_batch.push(("run-a", idx));
+    }
+    for idx in 0..3u64 {
+        mixed_batch.push(("burst-room", idx));
+    }
+    for idx in 0..40u64 {
+        mixed_batch.push(("run-b", idx));
+    }
+    assert_eq!(map.try_send_batch(mixed_batch.iter().copied()), 80);
+    assert_eq!(map.try_send_slice(&mixed_batch), 80);
+    let tail_run: Vec<(&str, u64)> = (0..70u64).map(|idx: u64| ("run-a", idx)).collect();
+    assert_eq!(map.try_send_slice(&tail_run), 70);
+    let exact_run: Vec<(&str, u64)> = (0..64u64).map(|idx: u64| ("run-a", idx)).collect();
+    assert_eq!(map.try_send_slice(&exact_run), 64);
+    let no_rx_run: Vec<(&str, u64)> = (0..20u64).map(|idx: u64| ("burst-room", idx)).collect();
+    assert_eq!(map.try_send_slice(&no_rx_run), 0);
+    let mut missing_run: Vec<(&str, u64)> =
+        (0..18u64).map(|idx: u64| ("no-such-room", idx)).collect();
+    missing_run.push(("run-b", 999));
+    assert_eq!(map.try_send_slice(&missing_run), 1);
+    let mut check_a: Vec<u64> = Vec::new();
+    let _: Result<usize, TryRecvError> = run_rx_a.try_recv_batch_into(&mut check_a, 128);
+    let _: Result<usize, TryRecvError> = run_rx_a.try_recv_batch_into(&mut check_a, 128);
+    assert_eq!(check_a.len(), 128);
+    let mut check_b: Vec<u64> = Vec::new();
+    let _: Result<usize, TryRecvError> = run_rx_b.try_recv_batch_into(&mut check_b, 128);
+    assert_eq!(check_b.len(), 81);
+    assert!(map.pin_topic("missing-topic").is_none());
+    let pinned: BroadcastTopic<u64> = map.pin_or_insert("pinned-topic", 128);
+    let mut pin_rx: BroadcastReceiver<u64> = pinned.subscribe();
+    let pinned_again: BroadcastTopic<u64> = map.pin_topic("pinned-topic").unwrap();
+    assert_eq!(pinned_again.receiver_count(), 1);
+    assert_eq!(pinned_again.try_send(501).unwrap(), 1);
+    assert_eq!(pinned_again.send_batch(502..505u64), 3);
+    assert_eq!(pinned_again.send_slice(&[505u64, 506u64]), 2);
+    let mut pin_out: Vec<u64> = Vec::new();
+    assert_eq!(pin_rx.try_recv_batch_into(&mut pin_out, 16), Ok(6));
+    assert_eq!(pin_out, vec![501, 502, 503, 504, 505, 506]);
+    let pin_iters: usize = 200_000;
+    let start_pin: Instant = Instant::now();
+    let mut pin_ok: usize = 0;
+    for i in 0..pin_iters {
+        if pinned.try_send(black_box(i as u64)).is_ok() {
+            pin_ok += 1;
+        }
+    }
+    let pin_ns: f64 = start_pin.elapsed().as_nanos() as f64 / pin_iters as f64;
+    assert_eq!(pin_ok, pin_iters);
+    let owned_ch: Broadcast<u64> = pinned_again.into_channel();
+    assert_eq!(owned_ch.receiver_count(), 1);
+    drop(pin_rx);
+    drop(run_rx_a);
+    drop(run_rx_b);
     drop(short_rx);
     drop(long_rx);
     drop(rxs);
     assert_eq!(map.try_send_batch([(key_refs[0], 3u64)]), 0);
+    let compact_map: BroadcastMap<u64> = BroadcastMap::new();
+    let mut compact_rxs: Vec<BroadcastReceiver<u64>> = Vec::new();
+    let mut created_keys: Vec<String> = Vec::with_capacity(832);
+    for idx in 0..832usize {
+        let k: String = format!("cmp-a-{idx:04}");
+        compact_rxs.push(compact_map.subscribe_or_insert(&k, 4));
+        created_keys.push(k);
+    }
+    for k in &created_keys {
+        let _: Option<Broadcast<u64>> = compact_map.unsubscribe(k);
+    }
+    for idx in 0..256usize {
+        let k: String = format!("cmp-b-{idx:04}");
+        compact_rxs.push(compact_map.subscribe_or_insert(&k, 4));
+    }
+    assert_eq!(
+        compact_map.send_batch([("cmp-b-0000", 7u64), ("cmp-b-0000", 8u64)]),
+        2
+    );
+    drop(compact_rxs);
     println!(
-        "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op"
+        "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op try_send_burst={burst_ns:.2}ns/op pinned_try_send={pin_ns:.2}ns/op"
     );
 }

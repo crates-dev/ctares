@@ -83,6 +83,42 @@ fn test_token_bucket_throughput_benchmark() {
     }
     let batch_ns: f64 = start_batch.elapsed().as_nanos() as f64 / (batch_iters * 1024) as f64;
     assert_eq!(batch_allowed, batch_iters * 1024);
+    let inline_keyed: KeyedRateLimiter<InlineKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 1_000_000).unwrap()),
+        4096,
+    )
+    .unwrap();
+    for &k in &key_refs {
+        let _: RateLimitDecision = inline_keyed.check_str_at_ns(k, 0);
+    }
+    let start_inline: Instant = Instant::now();
+    let mut inline_allowed: usize = 0;
+    let mut in_idx: usize = 0;
+    while in_idx < iterations {
+        let key: &str = key_refs[in_idx & 1023];
+        if inline_keyed
+            .check_str_at_ns(black_box(key), black_box(in_idx as u64))
+            .is_allowed()
+        {
+            inline_allowed += 1;
+        }
+        in_idx += 1;
+    }
+    let inline_ns: f64 = start_inline.elapsed().as_nanos() as f64 / iterations as f64;
+    assert_eq!(inline_allowed, iterations);
+    let mut inline_batch_out: Vec<RateLimitDecision> = Vec::with_capacity(1024);
+    let start_inline_batch: Instant = Instant::now();
+    let mut ib_idx: usize = 0;
+    while ib_idx < batch_iters {
+        inline_keyed.check_str_batch_at_ns_into(
+            black_box(&key_refs),
+            black_box(ib_idx as u64 + 1_000_000),
+            &mut inline_batch_out,
+        );
+        ib_idx += 1;
+    }
+    let inline_batch_ns: f64 =
+        start_inline_batch.elapsed().as_nanos() as f64 / (batch_iters * 1024) as f64;
     let shared_keyed: Arc<KeyedRateLimiter<String>> = Arc::new(
         KeyedRateLimiter::new(
             RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 1_000_000).unwrap()),
@@ -180,6 +216,6 @@ fn test_token_bucket_throughput_benchmark() {
         (threads * per_thread) as f64 * 1_000.0 / start_hot4.elapsed().as_nanos() as f64;
     assert_eq!(hot4_total, threads * per_thread);
     println!(
-        "[bench token-bucket] gcra={gcra_ns:.2}ns/op fixed_window={fw_ns:.2}ns/op token_bucket={tb_ns:.2}ns/op keyed_64shard={keyed_ns:.2}ns/op keyed_batch={batch_ns:.2}ns/op keyed_8t={mt_mops:.1}Mops/s keyed_8t_4hot={hot4_mops:.1}Mops/s"
+        "[bench token-bucket] gcra={gcra_ns:.2}ns/op fixed_window={fw_ns:.2}ns/op token_bucket={tb_ns:.2}ns/op keyed_64shard={keyed_ns:.2}ns/op keyed_batch={batch_ns:.2}ns/op keyed_inline={inline_ns:.2}ns/op keyed_inline_batch={inline_batch_ns:.2}ns/op keyed_8t={mt_mops:.1}Mops/s keyed_8t_4hot={hot4_mops:.1}Mops/s"
     );
 }

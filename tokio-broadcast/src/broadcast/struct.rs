@@ -5,11 +5,9 @@ use super::*;
 pub(crate) struct BroadcastInner<T: BroadcastTrait> {
     /// Current number of live [`BroadcastReceiver`] instances subscribed to the channel.
     pub(crate) rx_count: AtomicUsize,
-    /// Inline exclusive spinlock protecting ring writes, cloning reads, subscriptions, and waiter arming.
-    pub(crate) lock: AtomicBool,
     /// Closure flag set once all [`Broadcast`] sender handles have been dropped.
     pub(crate) closed: AtomicBool,
-    /// Packed `(tail << 1) | waiter_bit` fusing sequence publication and wakeup state.
+    /// Packed `(tail << 2) | (lock_bit << 1) | waiter_bit` fusing lock, sequence, and wakeups.
     pub(crate) tail_waiter: AtomicU64,
     /// Power-of-two ring buffer slot capacity.
     pub(crate) cap: usize,
@@ -23,16 +21,16 @@ pub(crate) struct BroadcastInner<T: BroadcastTrait> {
     pub(crate) waiters: AtomicU64,
     /// Async wakeup coordinator for pending [`BroadcastReceiver::recv`] futures.
     pub(crate) notify: Notify,
-    /// Inline spinlock protecting `parked_threads`.
-    pub(crate) park_lock: AtomicBool,
     /// Registered thread handles awaiting [`BroadcastReceiver::blocking_recv`].
     pub(crate) parked_threads: UnsafeCell<Vec<Thread>>,
 }
 
-/// Panic-safe RAII guard releasing an acquired [`AtomicBool`] spinlock on drop.
-pub(crate) struct RingLockGuard<'a> {
-    /// Target spinlock flag cleared on drop.
-    pub(crate) lock: &'a AtomicBool,
+/// Panic-safe RAII guard releasing the fused `LOCK_BIT` in `tail_waiter` with one release store.
+pub(crate) struct TailLockGuard<'a> {
+    /// Target fused `(tail << 2) | (lock_bit << 1) | waiter_bit` atomic word.
+    pub(crate) tail_waiter: &'a AtomicU64,
+    /// Unlocked word written back on drop (`LOCK_BIT` always cleared).
+    pub(crate) unlocked_word: u64,
 }
 
 /// Panic-safe fixed-capacity stack buffer staging values outside the ring lock.

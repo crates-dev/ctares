@@ -83,6 +83,10 @@ pub(crate) const DATETIME_MICROS_BUF_LEN: usize = 26;
 /// Byte length of formatted RFC 3339 microsecond `YYYY-MM-DDTHH:MM:SS.ssssssZ` buffers.
 pub(crate) const RFC3339_MICROS_BUF_LEN: usize = 27;
 
+/// Number of milliseconds in one second.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const MILLIS_PER_SEC: u64 = 1_000;
+
 /// Number of microseconds in one second.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const MICROS_PER_SEC: u64 = 1_000_000;

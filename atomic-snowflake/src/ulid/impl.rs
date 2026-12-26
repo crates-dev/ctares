@@ -120,7 +120,7 @@ impl Ulid {
         unsafe { transmute::<[u16; 13], [u8; ULID_STR_LEN]>(pairs) }
     }
 
-    /// Encodes a slice of ULIDs contiguously on ARM64 NEON with loop-hoisted LUT and shuffle constants.
+    /// Encodes a slice of ULIDs contiguously on ARM64 NEON with 2x ILP unrolling and loop-hoisted LUT constants.
     ///
     /// # Arguments
     ///
@@ -138,8 +138,48 @@ impl Ulid {
             let s0_o: int16x8_t = vld1q_s16(ULID_NEON_SHIFT0_ODD.as_ptr());
             let s1_e: int16x8_t = vld1q_s16(ULID_NEON_SHIFT1_EVEN.as_ptr());
             let s1_o: int16x8_t = vld1q_s16(ULID_NEON_SHIFT1_ODD.as_ptr());
-            for &id in ids {
-                let raw: u128 = id.as_u128();
+            let len: usize = ids.len();
+            let mut idx: usize = 0;
+            while idx + 1 < len {
+                let raw_a: u128 = ids.get_unchecked(idx).as_u128();
+                let raw_b: u128 = ids.get_unchecked(idx + 1).as_u128();
+                let va: uint8x16_t = vreinterpretq_u8_u64(vcombine_u64(
+                    vcreate_u64(((raw_a >> 64) as u64).swap_bytes()),
+                    vcreate_u64((raw_a as u64).swap_bytes()),
+                ));
+                let vb: uint8x16_t = vreinterpretq_u8_u64(vcombine_u64(
+                    vcreate_u64(((raw_b >> 64) as u64).swap_bytes()),
+                    vcreate_u64((raw_b as u64).swap_bytes()),
+                ));
+                let pa0: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(va, shuf0));
+                let pb0: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(vb, shuf0));
+                let idx_a0: uint8x16_t = vreinterpretq_u8_u16(vsliq_n_u16::<8>(
+                    vandq_u16(vshlq_u16(pa0, s0_e), mask1f),
+                    vandq_u16(vshlq_u16(pa0, s0_o), mask1f),
+                ));
+                let idx_b0: uint8x16_t = vreinterpretq_u8_u16(vsliq_n_u16::<8>(
+                    vandq_u16(vshlq_u16(pb0, s0_e), mask1f),
+                    vandq_u16(vshlq_u16(pb0, s0_o), mask1f),
+                ));
+                let pa1: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(va, shuf1));
+                let pb1: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(vb, shuf1));
+                let idx_a1: uint8x16_t = vreinterpretq_u8_u16(vsliq_n_u16::<8>(
+                    vandq_u16(vshlq_u16(pa1, s1_e), mask1f),
+                    vandq_u16(vshlq_u16(pa1, s1_o), mask1f),
+                ));
+                let idx_b1: uint8x16_t = vreinterpretq_u8_u16(vsliq_n_u16::<8>(
+                    vandq_u16(vshlq_u16(pb1, s1_e), mask1f),
+                    vandq_u16(vshlq_u16(pb1, s1_o), mask1f),
+                ));
+                vst1q_u8(dst, vqtbl2q_u8(lut, idx_a0));
+                vst1q_u8(dst.add(10), vqtbl2q_u8(lut, idx_a1));
+                vst1q_u8(dst.add(ULID_STR_LEN), vqtbl2q_u8(lut, idx_b0));
+                vst1q_u8(dst.add(ULID_STR_LEN + 10), vqtbl2q_u8(lut, idx_b1));
+                dst = dst.add(ULID_STR_LEN * 2);
+                idx += 2;
+            }
+            if idx < len {
+                let raw: u128 = ids.get_unchecked(idx).as_u128();
                 let hi_be: u64 = ((raw >> 64) as u64).swap_bytes();
                 let lo_be: u64 = (raw as u64).swap_bytes();
                 let v: uint8x16_t =
@@ -154,7 +194,6 @@ impl Ulid {
                 let idx1: uint8x16_t = vreinterpretq_u8_u16(vsliq_n_u16::<8>(e1, o1));
                 vst1q_u8(dst, vqtbl2q_u8(lut, idx0));
                 vst1q_u8(dst.add(10), vqtbl2q_u8(lut, idx1));
-                dst = dst.add(ULID_STR_LEN);
             }
         }
     }
@@ -434,6 +473,223 @@ impl Ulid {
         }
     }
 
+    /// Decodes 32 ASCII Crockford Base32 bytes (two 16-byte halves) in AVX2 into `0x80 | val_5bit` (`0` on invalid).
+    ///
+    /// # Arguments
+    ///
+    /// - `__m256i` - Two 16-byte ASCII slices packed across 128-bit lanes.
+    /// - `__m256i` - Broadcast first 16-byte Crockford lookup table (`'0'..='?'`).
+    /// - `__m256i` - Broadcast second 16-byte Crockford lookup table (`'@'..'O'`).
+    /// - `__m256i` - Broadcast third 16-byte Crockford lookup table (`'P'..'_'`).
+    ///
+    /// # Returns
+    ///
+    /// - `__m256i` - Decoded bytes with bit 7 set for valid symbols and `0` for invalid bytes.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn decode_crockford_vec_avx2(
+        v: __m256i,
+        lut0: __m256i,
+        lut1: __m256i,
+        lut2: __m256i,
+    ) -> __m256i {
+        let is_lower: __m256i = _mm256_and_si256(
+            _mm256_cmpgt_epi8(v, _mm256_set1_epi8(ULID_LOWER_MIN_M1)),
+            _mm256_cmpgt_epi8(_mm256_set1_epi8(ULID_LOWER_MAX_P1), v),
+        );
+        let upper: __m256i = _mm256_sub_epi8(v, _mm256_and_si256(is_lower, _mm256_set1_epi8(0x20)));
+        let idx: __m256i = _mm256_sub_epi8(upper, _mm256_set1_epi8(ULID_ASCII_ZERO_I8));
+        let m0: __m256i = _mm256_and_si256(
+            _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(-1)),
+            _mm256_cmpgt_epi8(_mm256_set1_epi8(16), idx),
+        );
+        let idx1: __m256i = _mm256_sub_epi8(idx, _mm256_set1_epi8(16));
+        let m1: __m256i = _mm256_and_si256(
+            _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(15)),
+            _mm256_cmpgt_epi8(_mm256_set1_epi8(32), idx),
+        );
+        let idx2: __m256i = _mm256_sub_epi8(idx, _mm256_set1_epi8(32));
+        let m2: __m256i = _mm256_and_si256(
+            _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(31)),
+            _mm256_cmpgt_epi8(_mm256_set1_epi8(48), idx),
+        );
+        let d0: __m256i = _mm256_and_si256(m0, _mm256_shuffle_epi8(lut0, idx));
+        let d1: __m256i = _mm256_and_si256(m1, _mm256_shuffle_epi8(lut1, idx1));
+        let d2: __m256i = _mm256_and_si256(m2, _mm256_shuffle_epi8(lut2, idx2));
+        _mm256_or_si256(_mm256_or_si256(d0, d1), d2)
+    }
+
+    /// Packs 8 little-endian tagged 5-bit ULID bytes (`0x80 | val`) into a 40-bit big-endian integer using branchless SWAR.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Eight packed tagged 5-bit symbol bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - 40-bit big-endian concatenated symbol bits.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn pack_8_symbols_swar(x: u64) -> u64 {
+        let p: u64 = ((x & 0x001f_001f_001f_001f) << 5) | ((x >> 8) & 0x001f_001f_001f_001f);
+        let q: u64 = ((p & 0x0000_03ff_0000_03ff) << 10) | ((p >> 16) & 0x0000_03ff_0000_03ff);
+        ((q & 0x000f_ffff) << 20) | (q >> 32)
+    }
+
+    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` on Integer ALU pipes without NEON masking.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Decoded tagged symbols `0..16` (`0x80 | val`).
+    /// - `uint8x16_t` - Decoded tagged symbols `10..26` (`0x80 | val`).
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Packed `(hi, lo)` 64-bit halves of the 128-bit ULID.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn pack_ulid_neon_swar(d0: uint8x16_t, d1: uint8x16_t) -> (u64, u64) {
+        unsafe {
+            let x0: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(d0));
+            let x1: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d0));
+            let mid: u16 = vgetq_lane_u16::<3>(vreinterpretq_u16_u8(d1));
+            let x2: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d1));
+            let w0: u64 = Self::pack_8_symbols_swar(x0);
+            let w1: u64 = Self::pack_8_symbols_swar(x1);
+            let mid10: u64 = (u64::from(mid & 0x1f) << 5) | u64::from((mid >> 8) & 0x1f);
+            let w2: u64 = Self::pack_8_symbols_swar(x2);
+            ((w0 << 26) | (w1 >> 14), (w1 << 50) | (mid10 << 40) | w2)
+        }
+    }
+
+    /// Packs 26 decoded 5-bit ULID symbols (`q0[0..4]` from `d0` and `q1[2..4]` + `p1[3]` from `d1`) into a [`Ulid`] on x86_64 AVX2.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32]` - Four 20-bit packed quads for symbols `0..16`.
+    /// - `&[u32]` - Four 20-bit packed quads for symbols `10..26`.
+    /// - `u16` - 10-bit packed pair for symbols `16..18`.
+    ///
+    /// # Returns
+    ///
+    /// - `Ulid` - Packed 128-bit ULID value.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[inline(always)]
+    fn pack_ulid_avx2_quads(q0: &[u32], q1: &[u32], mid10: u16) -> Ulid {
+        let w0: u64 = (u64::from(q0[0]) << 20) | u64::from(q0[1]);
+        let w1: u64 = (u64::from(q0[2]) << 20) | u64::from(q0[3]);
+        let w2: u64 = (u64::from(q1[2]) << 20) | u64::from(q1[3]);
+        let hi: u64 = (w0 << 26) | (w1 >> 14);
+        let lo_hi: u64 = (w1 << 50) | (u64::from(mid10) << 40);
+        let lo: u64 = lo_hi | w2;
+        Self {
+            raw: (u128::from(hi) << 64) | u128::from(lo),
+        }
+    }
+
+    /// Parses a slice of ULID strings 2-at-a-time on x86_64 AVX2 into pre-reserved `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Non-empty slice of string-like ULID inputs.
+    /// - `&mut Vec<Ulid>` - Cleared destination buffer with capacity `>= inputs.len()`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), IdError>` - `Ok(())` on success, or the first parse error in input order.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn parse_batch_avx2<S>(inputs: &[S], out: &mut Vec<Ulid>) -> Result<(), IdError>
+    where
+        S: AsRef<str>,
+    {
+        let lut_ptr: *const u8 = CROCKFORD_NEON_LUT.as_ptr();
+        let lut0: __m256i =
+            _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lut_ptr.cast::<__m128i>()) });
+        let lut1: __m256i = _mm256_broadcastsi128_si256(unsafe {
+            _mm_loadu_si128(lut_ptr.add(16).cast::<__m128i>())
+        });
+        let lut2: __m256i = _mm256_broadcastsi128_si256(unsafe {
+            _mm_loadu_si128(lut_ptr.add(32).cast::<__m128i>())
+        });
+        let mask5: __m256i = _mm256_set1_epi8(0x1f);
+        let mul_pair: __m256i = _mm256_set1_epi16(0x0120);
+        let mul_quad: __m256i = _mm256_set1_epi32(0x0001_0400);
+        let len: usize = inputs.len();
+        let dst: *mut Ulid = out.as_mut_ptr();
+        let mut idx: usize = 0;
+        while idx + 1 < len {
+            let a_str: &str = unsafe { inputs.get_unchecked(idx) }.as_ref();
+            let b_str: &str = unsafe { inputs.get_unchecked(idx + 1) }.as_ref();
+            let (Ok(a), Ok(b)): (
+                Result<&[u8; ULID_STR_LEN], _>,
+                Result<&[u8; ULID_STR_LEN], _>,
+            ) = (a_str.as_bytes().try_into(), b_str.as_bytes().try_into()) else {
+                let first: Ulid = Self::parse(a_str)?;
+                unsafe {
+                    dst.add(idx).write(first);
+                }
+                let second: Ulid = Self::parse(b_str)?;
+                unsafe {
+                    dst.add(idx + 1).write(second);
+                }
+                idx += 2;
+                continue;
+            };
+            let v0: __m256i = unsafe {
+                _mm256_set_m128i(
+                    _mm_loadu_si128(b.as_ptr().cast::<__m128i>()),
+                    _mm_loadu_si128(a.as_ptr().cast::<__m128i>()),
+                )
+            };
+            let v1: __m256i = unsafe {
+                _mm256_set_m128i(
+                    _mm_loadu_si128(b.as_ptr().add(10).cast::<__m128i>()),
+                    _mm_loadu_si128(a.as_ptr().add(10).cast::<__m128i>()),
+                )
+            };
+            let d0: __m256i = unsafe { Self::decode_crockford_vec_avx2(v0, lut0, lut1, lut2) };
+            let d1: __m256i = unsafe { Self::decode_crockford_vec_avx2(v1, lut0, lut1, lut2) };
+            let valid_mask: i32 = _mm256_movemask_epi8(_mm256_and_si256(d0, d1));
+            let first_a: u8 = (_mm_cvtsi128_si32(_mm256_castsi256_si128(d0)) & 0xff) as u8;
+            let first_b: u8 = (_mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(d0)) & 0xff) as u8;
+            let invalid: bool = (valid_mask != -1i32) | (first_a > 0x87) | (first_b > 0x87);
+            if invalid {
+                let _: Ulid = Self::parse(a_str)?;
+                let _: Ulid = Self::parse(b_str)?;
+                return Err(IdError::InvalidUlidCharacter);
+            }
+            let p0: __m256i = _mm256_maddubs_epi16(_mm256_and_si256(d0, mask5), mul_pair);
+            let p1: __m256i = _mm256_maddubs_epi16(_mm256_and_si256(d1, mask5), mul_pair);
+            let q0_vec: __m256i = _mm256_madd_epi16(p0, mul_quad);
+            let q1_vec: __m256i = _mm256_madd_epi16(p1, mul_quad);
+            let mut q0: [u32; 8] = [0u32; 8];
+            let mut q1: [u32; 8] = [0u32; 8];
+            let mut p1_arr: [u16; 16] = [0u16; 16];
+            unsafe {
+                _mm256_storeu_si256(q0.as_mut_ptr().cast::<__m256i>(), q0_vec);
+                _mm256_storeu_si256(q1.as_mut_ptr().cast::<__m256i>(), q1_vec);
+                _mm256_storeu_si256(p1_arr.as_mut_ptr().cast::<__m256i>(), p1);
+                dst.add(idx)
+                    .write(Self::pack_ulid_avx2_quads(&q0[..4], &q1[..4], p1_arr[3]));
+                dst.add(idx + 1)
+                    .write(Self::pack_ulid_avx2_quads(&q0[4..], &q1[4..], p1_arr[11]));
+            }
+            idx += 2;
+        }
+        if idx < len {
+            let tail: Ulid = Self::parse(unsafe { inputs.get_unchecked(idx) }.as_ref())?;
+            unsafe {
+                dst.add(idx).write(tail);
+            }
+        }
+        unsafe {
+            out.set_len(len);
+        }
+        Ok(())
+    }
+
     /// Parses a slice of 26-character Crockford Base32 ULID strings into `out` with hoisted SIMD LUTs.
     ///
     /// # Arguments
@@ -450,73 +706,93 @@ impl Ulid {
         S: AsRef<str>,
     {
         out.clear();
-        if inputs.is_empty() {
+        let len: usize = inputs.len();
+        if len == 0 {
             return Ok(());
         }
-        out.reserve(inputs.len());
+        out.reserve(len);
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
+            let dst: *mut Ulid = out.as_mut_ptr();
             unsafe {
-                let va: uint8x16_t = vdupq_n_u8(b'a');
                 let v30: uint8x16_t = vdupq_n_u8(b'0');
-                let v50: uint8x16_t = vdupq_n_u8(b'0' + 0x20);
-                let mask5: uint8x16_t = vdupq_n_u8(0x1f);
-                let lut: uint8x16x4_t = vld1q_u8_x4(CROCKFORD_NEON_LUT.as_ptr());
-                for item in inputs {
-                    let Ok(b): Result<&[u8; ULID_STR_LEN], _> = item.as_ref().as_bytes().try_into()
-                    else {
+                let v09: uint8x16_t = vdupq_n_u8(9);
+                let vdf: uint8x16_t = vdupq_n_u8(0xdf);
+                let v_cap_a: uint8x16_t = vdupq_n_u8(b'A');
+                let v80: uint8x16_t = vdupq_n_u8(0x80);
+                let lane0_bias: uint8x16_t = vld1q_u8(ULID_LANE0_BIAS.as_ptr());
+                let lut2: uint8x16x2_t = vld1q_u8_x2(CROCKFORD_LETTER_LUT.as_ptr());
+                let mut idx: usize = 0;
+                while idx + 1 < len {
+                    let a_str: &str = inputs.get_unchecked(idx).as_ref();
+                    let b_str: &str = inputs.get_unchecked(idx + 1).as_ref();
+                    let (Ok(ba), Ok(bb)): (
+                        Result<&[u8; ULID_STR_LEN], _>,
+                        Result<&[u8; ULID_STR_LEN], _>,
+                    ) = (a_str.as_bytes().try_into(), b_str.as_bytes().try_into()) else {
+                        let _: Ulid = Self::parse(a_str)?;
                         return Err(IdError::InvalidUlidLength);
                     };
-                    let ptr: *const u8 = b.as_ptr();
-                    let v0: uint8x16_t = vld1q_u8(ptr);
-                    let v1: uint8x16_t = vld1q_u8(ptr.add(10));
-                    let idx0: uint8x16_t = vsubq_u8(v0, vbslq_u8(vcgeq_u8(v0, va), v50, v30));
-                    let idx1: uint8x16_t = vsubq_u8(v1, vbslq_u8(vcgeq_u8(v1, va), v50, v30));
-                    let d0: uint8x16_t = vqtbl4q_u8(lut, idx0);
-                    let d1: uint8x16_t = vqtbl4q_u8(lut, idx1);
-                    let min_valid: u8 = vminvq_u8(vandq_u8(d0, d1));
-                    let first: u8 = vgetq_lane_u8::<0>(d0);
-                    if min_valid < 0x80 || first > 0x87 {
-                        if first < 0x80 {
-                            return Err(IdError::InvalidUlidCharacter);
-                        }
-                        if first > 0x87 {
-                            return Err(IdError::UlidOverflow);
-                        }
-                        return Err(IdError::InvalidUlidCharacter);
+                    let pa: *const u8 = ba.as_ptr();
+                    let pb: *const u8 = bb.as_ptr();
+                    let v0a: uint8x16_t = vld1q_u8(pa);
+                    let v1a: uint8x16_t = vld1q_u8(pa.add(10));
+                    let v0b: uint8x16_t = vld1q_u8(pb);
+                    let v1b: uint8x16_t = vld1q_u8(pb.add(10));
+                    let dig0a: uint8x16_t = vsubq_u8(v0a, v30);
+                    let dig1a: uint8x16_t = vsubq_u8(v1a, v30);
+                    let dig0b: uint8x16_t = vsubq_u8(v0b, v30);
+                    let dig1b: uint8x16_t = vsubq_u8(v1b, v30);
+                    let d0a: uint8x16_t = vbslq_u8(
+                        vcleq_u8(dig0a, v09),
+                        vorrq_u8(dig0a, v80),
+                        vqtbl2q_u8(lut2, vsubq_u8(vandq_u8(v0a, vdf), v_cap_a)),
+                    );
+                    let d1a: uint8x16_t = vbslq_u8(
+                        vcleq_u8(dig1a, v09),
+                        vorrq_u8(dig1a, v80),
+                        vqtbl2q_u8(lut2, vsubq_u8(vandq_u8(v1a, vdf), v_cap_a)),
+                    );
+                    let d0b: uint8x16_t = vbslq_u8(
+                        vcleq_u8(dig0b, v09),
+                        vorrq_u8(dig0b, v80),
+                        vqtbl2q_u8(lut2, vsubq_u8(vandq_u8(v0b, vdf), v_cap_a)),
+                    );
+                    let d1b: uint8x16_t = vbslq_u8(
+                        vcleq_u8(dig1b, v09),
+                        vorrq_u8(dig1b, v80),
+                        vqtbl2q_u8(lut2, vsubq_u8(vandq_u8(v1b, vdf), v_cap_a)),
+                    );
+                    let chk_a: uint8x16_t = vandq_u8(vaddq_u8(d0a, lane0_bias), d1a);
+                    let chk_b: uint8x16_t = vandq_u8(vaddq_u8(d0b, lane0_bias), d1b);
+                    if vminvq_u8(vandq_u8(chk_a, chk_b)) < 0x80 {
+                        let _: Ulid = Self::parse(a_str)?;
+                        return Self::parse(b_str).map(|_: Ulid| ());
                     }
-                    let s0: uint8x16_t = vandq_u8(d0, mask5);
-                    let s1: uint8x16_t = vandq_u8(d1, mask5);
-                    let e8: uint8x16_t = vuzp1q_u8(s0, s1);
-                    let o8: uint8x16_t = vuzp2q_u8(s0, s1);
-                    let p0: uint16x8_t =
-                        vaddw_u8(vshll_n_u8::<5>(vget_low_u8(e8)), vget_low_u8(o8));
-                    let p1: uint16x8_t = vaddw_high_u8(vshll_high_n_u8::<5>(e8), o8);
-                    let e16: uint16x8_t = vuzp1q_u16(p0, p1);
-                    let o16: uint16x8_t = vuzp2q_u16(p0, p1);
-                    let q0: uint32x4_t =
-                        vaddw_u16(vshll_n_u16::<10>(vget_low_u16(e16)), vget_low_u16(o16));
-                    let q1: uint32x4_t = vaddw_high_u16(vshll_high_n_u16::<10>(e16), o16);
-                    let e32: uint32x4_t = vuzp1q_u32(q0, q1);
-                    let o32: uint32x4_t = vuzp2q_u32(q0, q1);
-                    let o0: uint64x2_t =
-                        vaddw_u32(vshll_n_u32::<20>(vget_low_u32(e32)), vget_low_u32(o32));
-                    let o1: uint64x2_t = vaddw_high_u32(vshll_high_n_u32::<20>(e32), o32);
-                    let w0: u64 = vgetq_lane_u64::<0>(o0);
-                    let w1: u64 = vgetq_lane_u64::<1>(o0);
-                    let mid10: u64 = u64::from(vgetq_lane_u16::<3>(p1));
-                    let w2: u64 = vgetq_lane_u64::<1>(o1);
-                    let hi: u64 = (w0 << 26) | (w1 >> 14);
-                    let lo: u64 = (w1 << 50) | (mid10 << 40) | w2;
-                    out.push(Self {
-                        raw: (u128::from(hi) << 64) | u128::from(lo),
+                    let (hi_a, lo_a): (u64, u64) = Self::pack_ulid_neon_swar(d0a, d1a);
+                    let (hi_b, lo_b): (u64, u64) = Self::pack_ulid_neon_swar(d0b, d1b);
+                    dst.add(idx).write(Self {
+                        raw: (u128::from(hi_a) << 64) | u128::from(lo_a),
                     });
+                    dst.add(idx + 1).write(Self {
+                        raw: (u128::from(hi_b) << 64) | u128::from(lo_b),
+                    });
+                    idx += 2;
                 }
+                if idx < len {
+                    let tail: Ulid = Self::parse(inputs.get_unchecked(idx).as_ref())?;
+                    dst.add(idx).write(tail);
+                }
+                out.set_len(len);
             }
             Ok(())
         }
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if len >= 2 && is_x86_feature_detected!("avx2") {
+                return unsafe { Self::parse_batch_avx2(inputs, out) };
+            }
             for item in inputs {
                 out.push(Self::parse(item.as_ref())?);
             }
@@ -544,14 +820,24 @@ impl Ulid {
             let (hi, lo): (u64, u64) = unsafe {
                 let v0: uint8x16_t = vld1q_u8(ptr);
                 let v1: uint8x16_t = vld1q_u8(ptr.add(10));
-                let va: uint8x16_t = vdupq_n_u8(b'a');
                 let v30: uint8x16_t = vdupq_n_u8(b'0');
-                let v50: uint8x16_t = vdupq_n_u8(b'0' + 0x20);
-                let idx0: uint8x16_t = vsubq_u8(v0, vbslq_u8(vcgeq_u8(v0, va), v50, v30));
-                let idx1: uint8x16_t = vsubq_u8(v1, vbslq_u8(vcgeq_u8(v1, va), v50, v30));
-                let lut: uint8x16x4_t = vld1q_u8_x4(CROCKFORD_NEON_LUT.as_ptr());
-                let d0: uint8x16_t = vqtbl4q_u8(lut, idx0);
-                let d1: uint8x16_t = vqtbl4q_u8(lut, idx1);
+                let v09: uint8x16_t = vdupq_n_u8(9);
+                let vdf: uint8x16_t = vdupq_n_u8(0xdf);
+                let v_cap_a: uint8x16_t = vdupq_n_u8(b'A');
+                let v80: uint8x16_t = vdupq_n_u8(0x80);
+                let dig0: uint8x16_t = vsubq_u8(v0, v30);
+                let dig1: uint8x16_t = vsubq_u8(v1, v30);
+                let lut2: uint8x16x2_t = vld1q_u8_x2(CROCKFORD_LETTER_LUT.as_ptr());
+                let d0: uint8x16_t = vbslq_u8(
+                    vcleq_u8(dig0, v09),
+                    vorrq_u8(dig0, v80),
+                    vqtbl2q_u8(lut2, vsubq_u8(vandq_u8(v0, vdf), v_cap_a)),
+                );
+                let d1: uint8x16_t = vbslq_u8(
+                    vcleq_u8(dig1, v09),
+                    vorrq_u8(dig1, v80),
+                    vqtbl2q_u8(lut2, vsubq_u8(vandq_u8(v1, vdf), v_cap_a)),
+                );
                 let min_valid: u8 = vminvq_u8(vandq_u8(d0, d1));
                 let first: u8 = vgetq_lane_u8::<0>(d0);
                 if min_valid < 0x80 || first > 0x87 {
@@ -563,28 +849,7 @@ impl Ulid {
                     }
                     return Err(IdError::InvalidUlidCharacter);
                 }
-                let mask5: uint8x16_t = vdupq_n_u8(0x1f);
-                let s0: uint8x16_t = vandq_u8(d0, mask5);
-                let s1: uint8x16_t = vandq_u8(d1, mask5);
-                let e8: uint8x16_t = vuzp1q_u8(s0, s1);
-                let o8: uint8x16_t = vuzp2q_u8(s0, s1);
-                let p0: uint16x8_t = vaddw_u8(vshll_n_u8::<5>(vget_low_u8(e8)), vget_low_u8(o8));
-                let p1: uint16x8_t = vaddw_high_u8(vshll_high_n_u8::<5>(e8), o8);
-                let e16: uint16x8_t = vuzp1q_u16(p0, p1);
-                let o16: uint16x8_t = vuzp2q_u16(p0, p1);
-                let q0: uint32x4_t =
-                    vaddw_u16(vshll_n_u16::<10>(vget_low_u16(e16)), vget_low_u16(o16));
-                let q1: uint32x4_t = vaddw_high_u16(vshll_high_n_u16::<10>(e16), o16);
-                let e32: uint32x4_t = vuzp1q_u32(q0, q1);
-                let o32: uint32x4_t = vuzp2q_u32(q0, q1);
-                let o0: uint64x2_t =
-                    vaddw_u32(vshll_n_u32::<20>(vget_low_u32(e32)), vget_low_u32(o32));
-                let o1: uint64x2_t = vaddw_high_u32(vshll_high_n_u32::<20>(e32), o32);
-                let w0: u64 = vgetq_lane_u64::<0>(o0);
-                let w1: u64 = vgetq_lane_u64::<1>(o0);
-                let mid10: u64 = u64::from(vgetq_lane_u16::<3>(p1));
-                let w2: u64 = vgetq_lane_u64::<1>(o1);
-                ((w0 << 26) | (w1 >> 14), (w1 << 50) | (mid10 << 40) | w2)
+                Self::pack_ulid_neon_swar(d0, d1)
             };
             Ok(Self {
                 raw: (u128::from(hi) << 64) | u128::from(lo),

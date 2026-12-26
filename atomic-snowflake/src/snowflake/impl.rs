@@ -390,6 +390,26 @@ impl SnowflakeId {
             return Err(IdError::InvalidSnowflakeString);
         }
         let ptr: *const u8 = bytes.as_ptr();
+        if (16..=19).contains(&len) {
+            let (Some(hi8), Some(lo8)): (Option<u64>, Option<u64>) =
+                (unsafe { Self::parse_8_digits_swar(ptr) }, unsafe {
+                    Self::parse_8_digits_swar(ptr.add(8))
+                })
+            else {
+                return Err(IdError::InvalidSnowflakeString);
+            };
+            let mut acc: u64 = hi8 * POW10_8 + lo8;
+            let mut pos: usize = 16;
+            while pos < len {
+                let d: u8 = unsafe { *ptr.add(pos) }.wrapping_sub(ASCII_ZERO_BYTE);
+                if d > 9 {
+                    return Err(IdError::InvalidSnowflakeString);
+                }
+                acc = acc * 10 + u64::from(d);
+                pos += 1;
+            }
+            return Ok(Self::from_u64(acc));
+        }
         let mut acc: u64 = 0;
         let mut pos: usize = 0;
         while pos + 8 <= len {
@@ -415,7 +435,8 @@ impl SnowflakeId {
         }
         Ok(Self::from_u64(acc))
     }
-    /// Parses a slice of decimal Snowflake strings into `out` with a single allocation using SWAR parsing.
+
+    /// Parses a slice of decimal Snowflake strings into `out` with a single allocation and direct spare-capacity writes.
     ///
     /// # Arguments
     ///
@@ -431,12 +452,30 @@ impl SnowflakeId {
         S: AsRef<str>,
     {
         out.clear();
-        if inputs.is_empty() {
+        let len: usize = inputs.len();
+        if len == 0 {
             return Ok(());
         }
-        out.reserve(inputs.len());
-        for item in inputs {
-            out.push(Self::parse(item.as_ref())?);
+        out.reserve(len);
+        let dst: *mut SnowflakeId = out.as_mut_ptr();
+        let mut idx: usize = 0;
+        while idx + 1 < len {
+            let a: SnowflakeId = Self::parse(unsafe { inputs.get_unchecked(idx) }.as_ref())?;
+            let b: SnowflakeId = Self::parse(unsafe { inputs.get_unchecked(idx + 1) }.as_ref())?;
+            unsafe {
+                dst.add(idx).write(a);
+                dst.add(idx + 1).write(b);
+            }
+            idx += 2;
+        }
+        if idx < len {
+            let tail: SnowflakeId = Self::parse(unsafe { inputs.get_unchecked(idx) }.as_ref())?;
+            unsafe {
+                dst.add(idx).write(tail);
+            }
+        }
+        unsafe {
+            out.set_len(len);
         }
         Ok(())
     }

@@ -29,6 +29,7 @@ use std::{
         mpsc::{Receiver, RecvError, SendError},
     },
     thread::{self, Thread, spawn},
+    vec::IntoIter,
 };
 
 use {

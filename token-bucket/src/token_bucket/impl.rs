@@ -314,6 +314,16 @@ impl TokenBucketCell {
         &self.packed
     }
 
+    /// Returns a mutable reference to the packed atomic word for exclusive zero-atomic fast paths.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut AtomicU64` - Mutable reference to the packed state word.
+    #[inline(always)]
+    pub(crate) fn get_packed_mut(&mut self) -> &mut AtomicU64 {
+        &mut self.packed
+    }
+
     /// Resets the bucket to full capacity anchored at `now_ns`.
     ///
     /// # Arguments
@@ -380,6 +390,91 @@ impl TokenBucketCell {
         cost: u64,
     ) -> RateLimitDecision {
         Self::check_n_atomic(self.get_packed(), config, now_ns, cost)
+    }
+
+    /// Checks and consumes `cost` tokens with exclusive `&mut self` access and zero atomic RMW instructions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of tokens to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n_at_ns_mut(
+        &mut self,
+        config: &TokenBucketConfig,
+        now_ns: u64,
+        cost: u64,
+    ) -> RateLimitDecision {
+        let capacity: u64 = config.get_capacity();
+        if config.get_step_tokens() == 1 && cost != 0 && cost <= capacity {
+            let token_bits: u32 = config.get_token_bits();
+            let token_mask: u64 = config.get_token_mask();
+            let step_ns: u64 = config.get_step_ns();
+            let (cur_step_full, base_rem_ns): (u64, u64) = if step_ns == 1 {
+                (now_ns, 1)
+            } else {
+                let q: u64 = config.div_step_ns(now_ns);
+                (q, step_ns - (now_ns - q.wrapping_mul(step_ns)))
+            };
+            let cur_step_shifted: u64 = cur_step_full << token_bits;
+            let packed: &mut u64 = self.get_packed_mut().get_mut();
+            let current: u64 = *packed;
+            let step_delta: i64 = cur_step_shifted.wrapping_sub(current & !token_mask) as i64;
+            if step_delta >= 0 {
+                let forward_diff: u64 = (step_delta as u64) >> token_bits;
+                let stored_tokens: u64 = current & token_mask;
+                let is_full: bool = forward_diff >= capacity - stored_tokens;
+                let partial_avail: u64 = stored_tokens + forward_diff;
+                if is_full || partial_avail >= cost {
+                    let remaining: u64 = if is_full {
+                        capacity - cost
+                    } else {
+                        partial_avail - cost
+                    };
+                    *packed = cur_step_shifted | remaining;
+                    let reset_after_ns: u64 = base_rem_ns
+                        .saturating_add((capacity - remaining - 1).saturating_mul(step_ns));
+                    return RateLimitDecision::new(true, remaining, reset_after_ns, 0, capacity);
+                }
+                let needed: u64 = cost - partial_avail;
+                let retry_after_ns: u64 =
+                    base_rem_ns.saturating_add((needed - 1).saturating_mul(step_ns));
+                let reset_after_ns: u64 = base_rem_ns
+                    .saturating_add((capacity - partial_avail - 1).saturating_mul(step_ns));
+                return RateLimitDecision::new(
+                    false,
+                    partial_avail,
+                    reset_after_ns,
+                    retry_after_ns,
+                    capacity,
+                );
+            }
+        }
+        self.check_n_at_ns(config, now_ns, cost)
+    }
+
+    /// Checks and consumes 1 token with exclusive `&mut self` access and zero atomic RMW instructions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_at_ns_mut(
+        &mut self,
+        config: &TokenBucketConfig,
+        now_ns: u64,
+    ) -> RateLimitDecision {
+        self.check_n_at_ns_mut(config, now_ns, 1)
     }
 
     /// Atomically acquires up to `max_tokens` available tokens at `now_ns` in a single lock-free CAS.
@@ -1389,6 +1484,37 @@ impl TokenBucketLimiter {
     pub fn try_acquire_batch_at_ns(&self, now_ns: u64, max_tokens: u64) -> (u64, u64) {
         self.get_cell()
             .try_acquire_batch_at_ns(self.get_config(), now_ns, max_tokens)
+    }
+
+    /// Checks and consumes 1 token at `now_ns` with exclusive `&mut self` access and zero atomic RMW instructions.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_at_ns_mut(&mut self, now_ns: u64) -> RateLimitDecision {
+        let Self { config, cell, .. } = self;
+        cell.check_n_at_ns_mut(config, now_ns, 1)
+    }
+
+    /// Checks and consumes `cost` tokens at `now_ns` with exclusive `&mut self` access and zero atomic RMW instructions.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of tokens to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n_at_ns_mut(&mut self, now_ns: u64, cost: u64) -> RateLimitDecision {
+        let Self { config, cell, .. } = self;
+        cell.check_n_at_ns_mut(config, now_ns, cost)
     }
 
     /// Evaluates a batch of unit-cost requests at `timestamps_ns` into reusable `out` using lock-free single-CAS coalescing.

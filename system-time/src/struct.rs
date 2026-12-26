@@ -4,6 +4,13 @@ use super::*;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SystemClock;
 
+/// 8-byte aligned fixed-width ASCII byte buffer enabling non-overlapping aligned `u64` reads.
+#[repr(align(8))]
+pub(crate) struct AlignedBuf<const N: usize> {
+    /// Underlying ASCII byte array.
+    pub(crate) bytes: [u8; N],
+}
+
 /// Per-thread cache of formatted date, datetime, GMT buffers, and 1ms-calibrated clock anchor.
 pub(crate) struct TimeFormatCache {
     /// Hardware tick counter captured at last wall-clock calibration (`aarch64`/`x86_64`).
@@ -15,6 +22,12 @@ pub(crate) struct TimeFormatCache {
     /// Q32.32 fixed-point multiplier converting hardware tick deltas into nanoseconds.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) ticks_to_ns_mul: u64,
+    /// Q32.32 fixed-point multiplier converting hardware tick deltas directly into milliseconds.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) ticks_to_ms_mul: u64,
+    /// Q32.32 fixed-point sub-second millisecond anchor avoiding chained division on millisecond calls.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) anchor_subsec_ms_q32: u64,
     /// Q32.32 fixed-point multiplier converting hardware tick deltas directly into microseconds.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) ticks_to_us_mul: u64,
@@ -44,11 +57,11 @@ pub(crate) struct TimeFormatCache {
     /// Cached `(year, month, day)` triple for `anchor_sec`.
     pub(crate) ymd: (u64, u64, u64),
     /// Cached `YYYY-MM-DD` ASCII buffer for `anchor_sec`.
-    pub(crate) date_buf: [u8; DATE_BUF_LEN],
+    pub(crate) date_buf: AlignedBuf<DATE_BUF_LEN>,
     /// Cached `YYYY-MM-DD HH:MM:SS.` ASCII prefix buffer for `anchor_sec`.
-    pub(crate) datetime_dot_buf: [u8; DATETIME_DOT_BUF_LEN],
+    pub(crate) datetime_dot_buf: AlignedBuf<DATETIME_DOT_BUF_LEN>,
     /// Cached RFC 3339 UTC `YYYY-MM-DDTHH:MM:SSZ` ASCII buffer for `anchor_sec`.
-    pub(crate) rfc3339_buf: [u8; RFC3339_BUF_LEN],
+    pub(crate) rfc3339_buf: AlignedBuf<RFC3339_BUF_LEN>,
     /// Cached RFC 1123 GMT ASCII buffer for `anchor_sec`.
-    pub(crate) gmt_buf: [u8; GMT_BUF_LEN],
+    pub(crate) gmt_buf: AlignedBuf<GMT_BUF_LEN>,
 }

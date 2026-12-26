@@ -292,4 +292,22 @@ fn test_token_bucket_edge_paths_step_tokens_rewind_and_clock() {
         assert_eq!(conc_out.len(), 64);
     }
     t_writer.join().unwrap();
+    let mut mut_tb: TokenBucketLimiter =
+        TokenBucketLimiter::new(TokenBucketConfig::from_nanos(3, 1, 10).unwrap());
+    let mut mut_tb_cell: TokenBucketCell = TokenBucketCell::full(mut_tb.get_config());
+    let tb_cfg_m: TokenBucketConfig = *mut_tb.get_config();
+    assert_eq!(mut_tb_cell.check_at_ns_mut(&tb_cfg_m, 0).get_remaining(), 2);
+    assert!(mut_tb.check_at_ns_mut(0).is_allowed());
+    assert!(mut_tb.check_n_at_ns_mut(0, 2).is_allowed());
+    assert!(!mut_tb.check_at_ns_mut(0).is_allowed());
+    assert!(mut_tb.check_at_ns_mut(100).is_allowed());
+    assert!(mut_tb.check_at_ns_mut(0).is_allowed());
+    assert!(mut_tb.check_n_at_ns_mut(100, 0).is_allowed());
+    assert!(!mut_tb.check_n_at_ns_mut(100, 4).is_allowed());
+    let mut unit_tb: TokenBucketLimiter =
+        TokenBucketLimiter::new(TokenBucketConfig::from_nanos(4, 1, 1).unwrap());
+    assert!(unit_tb.check_at_ns_mut(5).is_allowed());
+    let mut ms_tb: TokenBucketLimiter =
+        TokenBucketLimiter::new(TokenBucketConfig::from_nanos(10, 4, 2).unwrap());
+    assert!(ms_tb.check_at_ns_mut(0).is_allowed());
 }

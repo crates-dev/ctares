@@ -333,7 +333,35 @@ fn test_inline_task_drop_runs_destructors_for_inline_and_boxed_tasks() {
         let _keep: (DropCounter, [u64; 8]) = (d4, big_arr);
     });
     drop(boxed_guarded);
-    assert_eq!(dropped.load(Ordering::SeqCst), 4);
+    let chunk_task: InlineTask = InlineTask::new_chunk(
+        (0..2usize)
+            .map(|_: usize| {
+                let d: DropCounter = DropCounter(Arc::clone(&dropped));
+                move || {
+                    let _keep: DropCounter = d;
+                }
+            })
+            .collect(),
+    );
+    drop(chunk_task);
+    assert_eq!(dropped.load(Ordering::SeqCst), 6);
+    let chunk_ran: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let panic_chunk: InlineTask = InlineTask::new_chunk(
+        [1usize, 10usize, 100usize]
+            .into_iter()
+            .map(|val: usize| {
+                let c: Arc<AtomicUsize> = Arc::clone(&chunk_ran);
+                move || {
+                    c.fetch_add(val, Ordering::SeqCst);
+                    if val == 10 {
+                        panic!("mid-chunk panic recovery");
+                    }
+                }
+            })
+            .collect(),
+    );
+    panic_chunk.run();
+    assert_eq!(chunk_ran.load(Ordering::SeqCst), 111);
 }
 
 #[test]
@@ -495,6 +523,7 @@ fn test_fast_ring_push_drain_wrap_steal_overflow_and_drop() {
     let det_ring: Arc<FastRing> = Arc::new(FastRing::new());
     assert!(det_ring.try_push(11, InlineTask::new_raw(|| {})).is_ok());
     acquire_flag(&det_ring.consumer.consume_lock);
+    assert!(!det_ring.drain_into(&mut rem, true));
     let det_ref: Arc<FastRing> = Arc::clone(&det_ring);
     let waiter: JoinHandle<bool> = thread::spawn(move || {
         let mut local: Vec<InlineTask> = Vec::new();

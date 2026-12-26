@@ -11,7 +11,12 @@ mod r#struct;
 
 pub use {r#enum::Lang, r#struct::SystemClock};
 
-use {r#const::*, r#fn::*, r#static::*, r#struct::TimeFormatCache};
+use {
+    r#const::*,
+    r#fn::*,
+    r#static::*,
+    r#struct::{AlignedBuf, TimeFormatCache},
+};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
@@ -27,7 +32,6 @@ use std::{
     ffi::OsString,
     fmt,
     mem::MaybeUninit,
-    ptr::copy_nonoverlapping,
     str::FromStr,
     sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},

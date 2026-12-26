@@ -6,7 +6,7 @@ use super::*;
 ///
 /// - `u64` - Monotonic hardware counter value.
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn read_hw_counter() -> u64 {
     let ticks: u64;
     unsafe {
@@ -55,6 +55,8 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
     cache.anchor_ticks = ticks;
     cache.resync_ticks = max_resync.min(ticks_to_sec);
     cache.ticks_to_ns_mul = (((NANOS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
+    cache.ticks_to_ms_mul = (((MILLIS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
+    cache.anchor_subsec_ms_q32 = (((subsec_ns as u128) << 32) / 1_000_000u128) as u64;
     cache.ticks_to_us_mul = (((MICROS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
     cache.anchor_subsec_us_q32 = (((subsec_ns as u128) << 32) / 1_000u128) as u64;
     cache.anchor_sec = sec;
@@ -120,6 +122,8 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
         cache.anchor_ticks = ticks;
         cache.resync_ticks = max_resync.min(ticks_to_sec);
         cache.ticks_to_ns_mul = (((NANOS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
+        cache.ticks_to_ms_mul = (((MILLIS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
+        cache.anchor_subsec_ms_q32 = (((subsec_ns as u128) << 32) / 1_000_000u128) as u64;
         cache.ticks_to_us_mul = (((MICROS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
         cache.anchor_subsec_us_q32 = (((subsec_ns as u128) << 32) / 1_000u128) as u64;
     } else if cache.clock_origin.is_none() {
@@ -182,6 +186,38 @@ pub(crate) fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64
     }
 }
 
+/// Returns `(total_seconds, subsec_millis)` in a single Q32.32 fused multiply-add on `aarch64`/`x86_64`.
+///
+/// # Arguments
+///
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Whole Unix seconds and sub-second milliseconds (`0..=999`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) fn cached_sec_and_subsec_ms(cache: &mut TimeFormatCache) -> (u64, u64) {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let ticks: u64 = read_hw_counter();
+        let delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
+        if delta < cache.resync_ticks {
+            let ms: u64 = cache
+                .anchor_subsec_ms_q32
+                .wrapping_add(delta.wrapping_mul(cache.ticks_to_ms_mul))
+                >> 32;
+            return (cache.anchor_sec, ms);
+        }
+        let (sec, subsec_ns): (u64, u64) = reanchor_hw_clock(cache, ticks);
+        (sec, (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (sec, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+        (sec, (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT)
+    }
+}
+
 /// Returns `(total_seconds, subsec_micros)` in a single Q32.32 fused multiply-add on `aarch64`/`x86_64`.
 ///
 /// # Arguments
@@ -223,7 +259,7 @@ pub(crate) fn cached_sec_and_subsec_us(cache: &mut TimeFormatCache) -> (u64, u64
 /// # Returns
 ///
 /// - `u64` - Whole Unix seconds since `UNIX_EPOCH`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn cached_unix_sec(cache: &mut TimeFormatCache) -> u64 {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
@@ -253,21 +289,21 @@ fn write_two_digits(buf: &mut [u8], pos: usize, value: u64) {
     buf[pos + 1] = DIGIT_PAIRS[idx + 1];
 }
 
-/// Writes a three-digit decimal integer (`000`..=`999`) to raw pointer `dst`.
+/// Writes `'.'` + three-digit decimal integer (`000`..=`999`) to raw pointer `dst` in one 32-bit store.
 ///
 /// # Arguments
 ///
-/// - `*mut u8` - Destination pointer with at least 3 writable bytes.
+/// - `*mut u8` - Destination pointer with at least 4 writable bytes.
 /// - `u64` - The value in `0..=999` to format.
-#[inline]
-pub(crate) unsafe fn write_three_digits_ptr(dst: *mut u8, value: u64) {
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn write_dot_three_digits_ptr(dst: *mut u8, value: u64) {
     let hundreds: u64 = (value * 41) >> 12;
     let rem: usize = (value - hundreds * 100) as usize;
     unsafe {
-        *dst = ASCII_ZERO + (hundreds as u8);
-        dst.add(1)
-            .cast::<u16>()
-            .write_unaligned(*DIGIT_PAIRS_U16.as_ptr().add(rem));
+        let pair: [u8; 2] = (*DIGIT_PAIRS_U16.as_ptr().add(rem)).to_ne_bytes();
+        let packed: u32 =
+            u32::from_ne_bytes([TIME_DOT, ASCII_ZERO + (hundreds as u8), pair[0], pair[1]]);
+        dst.cast::<u32>().write_unaligned(packed);
     }
 }
 
@@ -372,22 +408,154 @@ fn write_datetime_prefix(
     write_two_digits(buf, 17, second);
 }
 
-/// Allocates a `String` directly from an ASCII byte slice in one copy.
+/// Copies 10 bytes from 8-byte aligned `src` into `dst` using non-overlapping `u64` + `u16` writes.
 ///
 /// # Arguments
 ///
-/// - `*const u8` - Source ASCII bytes pointer.
-/// - `usize` - Exact byte length.
+/// - `*const u8` - 8-byte aligned source pointer (`>= 10` readable bytes).
+/// - `*mut u8` - Destination pointer (`>= 10` writable bytes).
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn copy_non_overlapping_10(src: *const u8, dst: *mut u8) {
+    unsafe {
+        let w0: u64 = src.cast::<u64>().read();
+        let w1: u16 = src.add(8).cast::<u16>().read();
+        dst.cast::<u64>().write_unaligned(w0);
+        dst.add(8).cast::<u16>().write_unaligned(w1);
+    }
+}
+
+/// Copies 19 bytes from 8-byte aligned `src` into `dst` using non-overlapping `u64` + `u64` + `u16` + `u8` writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 8-byte aligned source pointer (`>= 19` readable bytes).
+/// - `*mut u8` - Destination pointer (`>= 19` writable bytes).
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn copy_non_overlapping_19(src: *const u8, dst: *mut u8) {
+    unsafe {
+        let w0: u64 = src.cast::<u64>().read();
+        let w1: u64 = src.add(8).cast::<u64>().read();
+        let w2: u16 = src.add(16).cast::<u16>().read();
+        let w3: u8 = src.add(18).read();
+        dst.cast::<u64>().write_unaligned(w0);
+        dst.add(8).cast::<u64>().write_unaligned(w1);
+        dst.add(16).cast::<u16>().write_unaligned(w2);
+        dst.add(18).write(w3);
+    }
+}
+
+/// Copies 20 bytes from 8-byte aligned `src` into `dst` using non-overlapping `u64` + `u64` + `u32` writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 8-byte aligned source pointer (`>= 20` readable bytes).
+/// - `*mut u8` - Destination pointer (`>= 20` writable bytes).
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn copy_non_overlapping_20(src: *const u8, dst: *mut u8) {
+    unsafe {
+        let w0: u64 = src.cast::<u64>().read();
+        let w1: u64 = src.add(8).cast::<u64>().read();
+        let w2: u32 = src.add(16).cast::<u32>().read();
+        dst.cast::<u64>().write_unaligned(w0);
+        dst.add(8).cast::<u64>().write_unaligned(w1);
+        dst.add(16).cast::<u32>().write_unaligned(w2);
+    }
+}
+
+/// Copies 29 bytes from 8-byte aligned `src` into `dst` using non-overlapping `u64` x 3 + `u32` + `u8` writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 8-byte aligned source pointer (`>= 29` readable bytes).
+/// - `*mut u8` - Destination pointer (`>= 29` writable bytes).
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn copy_non_overlapping_29(src: *const u8, dst: *mut u8) {
+    unsafe {
+        let w0: u64 = src.cast::<u64>().read();
+        let w1: u64 = src.add(8).cast::<u64>().read();
+        let w2: u64 = src.add(16).cast::<u64>().read();
+        let w3: u32 = src.add(24).cast::<u32>().read();
+        let w4: u8 = src.add(28).read();
+        dst.cast::<u64>().write_unaligned(w0);
+        dst.add(8).cast::<u64>().write_unaligned(w1);
+        dst.add(16).cast::<u64>().write_unaligned(w2);
+        dst.add(24).cast::<u32>().write_unaligned(w3);
+        dst.add(28).write(w4);
+    }
+}
+
+/// Allocates a 10-byte ASCII `String` via non-overlapping aligned `u64` + `u16` spare-capacity writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 8-byte aligned source ASCII bytes pointer (`>= 10` bytes).
 ///
 /// # Returns
 ///
-/// - `String` - Newly allocated string.
-#[inline]
-pub(crate) unsafe fn alloc_ascii_string(src: *const u8, len: usize) -> String {
-    let mut vec: Vec<u8> = Vec::with_capacity(len);
+/// - `String` - Newly allocated 10-byte ASCII string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn alloc_ascii_string_10(src: *const u8) -> String {
+    let mut vec: Vec<u8> = Vec::with_capacity(DATE_BUF_LEN);
     unsafe {
-        copy_nonoverlapping(src, vec.as_mut_ptr(), len);
-        vec.set_len(len);
+        copy_non_overlapping_10(src, vec.as_mut_ptr());
+        vec.set_len(DATE_BUF_LEN);
+        String::from_utf8_unchecked(vec)
+    }
+}
+
+/// Allocates a 19-byte ASCII `String` via non-overlapping aligned `u64` + `u64` + `u16` + `u8` writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 8-byte aligned source ASCII bytes pointer (`>= 19` bytes).
+///
+/// # Returns
+///
+/// - `String` - Newly allocated 19-byte ASCII string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn alloc_ascii_string_19(src: *const u8) -> String {
+    let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_BUF_LEN);
+    unsafe {
+        copy_non_overlapping_19(src, vec.as_mut_ptr());
+        vec.set_len(DATETIME_BUF_LEN);
+        String::from_utf8_unchecked(vec)
+    }
+}
+
+/// Allocates a 20-byte ASCII `String` via non-overlapping aligned `u64` + `u64` + `u32` writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 8-byte aligned source ASCII bytes pointer (`>= 20` bytes).
+///
+/// # Returns
+///
+/// - `String` - Newly allocated 20-byte ASCII string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn alloc_ascii_string_20(src: *const u8) -> String {
+    let mut vec: Vec<u8> = Vec::with_capacity(RFC3339_BUF_LEN);
+    unsafe {
+        copy_non_overlapping_20(src, vec.as_mut_ptr());
+        vec.set_len(RFC3339_BUF_LEN);
+        String::from_utf8_unchecked(vec)
+    }
+}
+
+/// Allocates a 29-byte ASCII `String` via non-overlapping aligned `u64` x 3 + `u32` + `u8` writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 8-byte aligned source ASCII bytes pointer (`>= 29` bytes).
+///
+/// # Returns
+///
+/// - `String` - Newly allocated 29-byte ASCII string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn alloc_ascii_string_29(src: *const u8) -> String {
+    let mut vec: Vec<u8> = Vec::with_capacity(GMT_BUF_LEN);
+    unsafe {
+        copy_non_overlapping_29(src, vec.as_mut_ptr());
+        vec.set_len(GMT_BUF_LEN);
         String::from_utf8_unchecked(vec)
     }
 }
@@ -418,7 +586,7 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
     cache.minute = minute;
     cache.second = second;
     write_datetime_prefix(
-        &mut cache.datetime_dot_buf,
+        &mut cache.datetime_dot_buf.bytes,
         clamped_year,
         month,
         day,
@@ -426,12 +594,13 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
         minute,
         second,
     );
-    cache.datetime_dot_buf[DATETIME_BUF_LEN] = TIME_DOT;
+    cache.datetime_dot_buf.bytes[DATETIME_BUF_LEN] = TIME_DOT;
     cache
         .date_buf
-        .copy_from_slice(&cache.datetime_dot_buf[..DATE_BUF_LEN]);
-    let rfc_buf: &mut [u8; RFC3339_BUF_LEN] = &mut cache.rfc3339_buf;
-    rfc_buf[..DATE_BUF_LEN].copy_from_slice(&cache.date_buf);
+        .bytes
+        .copy_from_slice(&cache.datetime_dot_buf.bytes[..DATE_BUF_LEN]);
+    let rfc_buf: &mut [u8; RFC3339_BUF_LEN] = &mut cache.rfc3339_buf.bytes;
+    rfc_buf[..DATE_BUF_LEN].copy_from_slice(&cache.date_buf.bytes);
     rfc_buf[10] = RFC3339_T_SEP;
     write_two_digits(rfc_buf, 11, utc_hour);
     rfc_buf[13] = TIME_COLON;
@@ -442,7 +611,7 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
     let weekday: usize = ((days_since_epoch + 4) % 7) as usize;
     let day_name: &[u8; 3] = &DAYS[weekday];
     let month_name: &[u8; 3] = &MONTHS[month as usize - 1];
-    let gmt_buf: &mut [u8; GMT_BUF_LEN] = &mut cache.gmt_buf;
+    let gmt_buf: &mut [u8; GMT_BUF_LEN] = &mut cache.gmt_buf.bytes;
     gmt_buf[0..3].copy_from_slice(day_name);
     gmt_buf[3] = GMT_COMMA;
     gmt_buf[4] = DATE_TIME_SEP;
