@@ -181,7 +181,97 @@ fn test_chinese_id_parse_and_mask_benchmark() {
     }
     let mask_into_ns: f64 = t2.elapsed().as_nanos() as f64 / iters as f64;
     assert!(sum > 0 && mlen > 0 && ilen > 0);
+    let mut batch_strs: Vec<&str> = Vec::with_capacity(256);
+    let mut batch_fixed: Vec<[u8; 18]> = Vec::with_capacity(256);
+    let mut bi: usize = 0;
+    while bi < 256 {
+        let s: &str = ids[bi & 3];
+        batch_strs.push(s);
+        let mut arr: [u8; 18] = [0u8; 18];
+        arr.copy_from_slice(s.as_bytes());
+        batch_fixed.push(arr);
+        bi += 1;
+    }
+    let mut out_bools: Vec<bool> = Vec::with_capacity(256);
+    let b_iters: usize = 20_000;
+    let t3: Instant = Instant::now();
+    let mut b_cnt: usize = 0;
+    let mut b_i: usize = 0;
+    while b_i < b_iters {
+        ChineseIdCard::validate_batch_into(black_box(&batch_strs), &mut out_bools);
+        b_cnt += usize::from(out_bools[0]);
+        b_i += 1;
+    }
+    let batch_per_id_ns: f64 = t3.elapsed().as_nanos() as f64 / (b_iters * 256) as f64;
+    let t4: Instant = Instant::now();
+    let mut f_i: usize = 0;
+    while f_i < b_iters {
+        ChineseIdCard::validate_fixed_batch_into(black_box(&batch_fixed), &mut out_bools);
+        b_cnt += usize::from(out_bools[0]);
+        f_i += 1;
+    }
+    let fixed_per_id_ns: f64 = t4.elapsed().as_nanos() as f64 / (b_iters * 256) as f64;
+    let t5: Instant = Instant::now();
+    let mut s_i: usize = 0;
+    while s_i < b_iters {
+        out_bools.clear();
+        for &s in black_box(&batch_strs) {
+            out_bools.push(ChineseIdCard::is_valid_id_number(s));
+        }
+        b_cnt += usize::from(out_bools[0]);
+        s_i += 1;
+    }
+    let scalar_per_id_ns: f64 = t5.elapsed().as_nanos() as f64 / (b_iters * 256) as f64;
+    assert!(b_cnt > 0);
     println!(
-        "[bench chinese-id] parse={parse_ns:.2}ns/op mask={mask_ns:.2}ns/op mask_into={mask_into_ns:.2}ns/op"
+        "[bench chinese-id] parse={parse_ns:.2}ns/op mask={mask_ns:.2}ns/op mask_into={mask_into_ns:.2}ns/op single={scalar_per_id_ns:.2}ns/id batch={batch_per_id_ns:.2}ns/id fixed_batch={fixed_per_id_ns:.2}ns/id"
     );
+}
+
+#[test]
+fn test_validate_batch_and_fixed_batch_edge_cases() {
+    let mut out: Vec<bool> = vec![true, false];
+    ChineseIdCard::validate_batch_into(&[], &mut out);
+    assert!(out.is_empty());
+    ChineseIdCard::validate_fixed_batch_into(&[], &mut out);
+    assert!(out.is_empty());
+    let leap_id: String = format!(
+        "11010120240229001{}",
+        ChineseIdCard::compute_check_char("11010120240229001").unwrap()
+    );
+    let y2k_id: String = format!(
+        "11010120000229001{}",
+        ChineseIdCard::compute_check_char("11010120000229001").unwrap()
+    );
+    let mixed: [&str; 10] = [
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012171",
+        "11010a202311012176",
+        "short",
+        "1101012023110121a6",
+        &leap_id,
+        &y2k_id,
+        "110101202311012176",
+        "too_short",
+    ];
+    ChineseIdCard::validate_batch_into(&mixed, &mut out);
+    assert_eq!(
+        out,
+        vec![
+            true, true, false, false, false, false, true, true, true, false
+        ]
+    );
+    let mut leap_arr: [u8; 18] = [0u8; 18];
+    leap_arr.copy_from_slice(leap_id.as_bytes());
+    let fixed: [[u8; 18]; 6] = [
+        *b"110101202311012176",
+        *b"11010519491231002X",
+        *b"110101202311012171",
+        *b"11010a202311012176",
+        *b"1101012023110121a6",
+        leap_arr,
+    ];
+    ChineseIdCard::validate_fixed_batch_into(&fixed, &mut out);
+    assert_eq!(out, vec![true, true, false, false, false, true]);
 }

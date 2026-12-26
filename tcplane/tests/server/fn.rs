@@ -920,4 +920,8 @@ async fn test_vectored_send_fast_partial_contended_and_errors() {
     ctx2.shutdown().await;
     let got2: Vec<u8> = reader2.await.unwrap();
     assert_eq!(got2.len(), big_a.len() + big_b.len());
+    ctx2.set_request(b"zero_copy_tcp_frame".to_vec()).await;
+    let frame_len: usize = ctx2.with_request(|req: &[u8]| req.len());
+    assert_eq!(frame_len, 19);
+    assert!(ctx2.with_request(|req: &[u8]| req == b"zero_copy_tcp_frame"));
 }

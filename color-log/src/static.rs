@@ -14,8 +14,6 @@ thread_local! {
             resync_ticks: 0,
             #[cfg(target_arch = "aarch64")]
             utc_day: 0,
-            sec: u64::MAX,
-            ts_buf: [0u8; 20],
             day: u64::MAX,
             date_buf: [0u8; 10],
         })

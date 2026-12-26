@@ -314,6 +314,24 @@ impl Context {
         self.read_sync().request.clone()
     }
 
+    /// Borrows the current request byte slice under the read lock without cloning.
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Closure receiving the borrowed `&[u8]` request payload.
+    ///
+    /// # Returns
+    ///
+    /// - `R` - Value returned by `f`.
+    #[inline(always)]
+    pub fn with_request<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let guard: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
+        f(&guard.request)
+    }
+
     /// Sets the request in the context.
     ///
     /// # Arguments

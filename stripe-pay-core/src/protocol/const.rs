@@ -70,41 +70,38 @@ pub(crate) const FORM_OPEN_BRACKET: char = '[';
 /// Close bracket used in Stripe's bracketed parameter names.
 pub(crate) const FORM_CLOSE_BRACKET: char = ']';
 
-/// Form parameter carrying a PaymentIntent or Refund amount.
-pub(crate) const FORM_AMOUNT: &str = "amount";
+/// Fused form prefix for `amount=`.
+pub(crate) const FORM_AMOUNT_EQ: &[u8] = b"amount=";
 
-/// Form parameter carrying an ISO 4217 currency code.
-pub(crate) const FORM_CURRENCY: &str = "currency";
+/// Fused form separator and key for `&currency=`.
+pub(crate) const FORM_AMP_CURRENCY_EQ: &[u8] = b"&currency=";
 
-/// Form parameter carrying a Stripe customer identifier.
-pub(crate) const FORM_CUSTOMER: &str = "customer";
+/// Fused form separator and key for `&customer=`.
+pub(crate) const FORM_AMP_CUSTOMER_EQ: &[u8] = b"&customer=";
 
-/// Form parameter carrying a Stripe charge identifier.
-pub(crate) const FORM_CHARGE: &str = "charge";
+/// Fused form prefix for `charge=`.
+pub(crate) const FORM_CHARGE_EQ: &[u8] = b"charge=";
 
-/// Form parameter carrying a refund's reason.
-pub(crate) const FORM_REASON: &str = "reason";
+/// Fused form separator and key for `&reason=`.
+pub(crate) const FORM_AMP_REASON_EQ: &[u8] = b"&reason=";
 
-/// Form parameter naming the PaymentIntent being confirmed.
-pub(crate) const FORM_PAYMENT_INTENT: &str = "payment_intent";
+/// Fused form prefix for `confirm=true&payment_intent=`.
+pub(crate) const FORM_CONFIRM_PI_PREFIX: &[u8] = b"confirm=true&payment_intent=";
 
-/// Form parameter naming the payment method used to confirm.
-pub(crate) const FORM_PAYMENT_METHOD: &str = "payment_method";
+/// Fused form separator and key for `&payment_method=`.
+pub(crate) const FORM_AMP_PM_EQ: &[u8] = b"&payment_method=";
 
-/// Form parameter requesting immediate confirmation.
-pub(crate) const FORM_CONFIRM: &str = "confirm";
+/// Fused form separator and key for `&return_url=`.
+pub(crate) const FORM_AMP_RETURN_URL_EQ: &[u8] = b"&return_url=";
 
-/// Form parameter carrying the browser return URL after 3-D Secure.
-pub(crate) const FORM_RETURN_URL: &str = "return_url";
+/// Fused form prefix for `description=`.
+pub(crate) const FORM_DESCRIPTION_EQ: &[u8] = b"description=";
 
-/// Form parameter carrying a customer's email address.
-pub(crate) const FORM_EMAIL: &str = "email";
+/// Fused form prefix for `email=`.
+pub(crate) const FORM_EMAIL_EQ: &[u8] = b"email=";
 
-/// Form parameter carrying a customer's internal description.
-pub(crate) const FORM_DESCRIPTION: &str = "description";
-
-/// Wire value Stripe reads as boolean true in a form body.
-pub(crate) const TRUE_LITERAL: &str = "true";
+/// Fused form separator and key for `&email=`.
+pub(crate) const FORM_AMP_EMAIL_EQ: &[u8] = b"&email=";
 
 /// Longest metadata key Stripe accepts.
 pub(crate) const METADATA_KEY_MAX_CHARS: usize = 40;

@@ -287,4 +287,24 @@ fn test_decode_affine_and_scrambled_charset_edge_cases() {
     let scr_unaligned: String = format!("{scr_64} ");
     Decode::execute_into(scrambled, &scr_unaligned, &mut dec).unwrap();
     assert_eq!(dec, "c".repeat(20));
+    let wide_aff1: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!~";
+    let wide_aff2: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ=~";
+    for cs in [wide_aff1, wide_aff2] {
+        Encode::execute_into(cs, &payload_big, &mut enc).unwrap();
+        Decode::execute_into(cs, &enc, &mut dec).unwrap();
+        assert_eq!(dec, payload_big);
+        let mut bad_big: String = enc.clone();
+        bad_big.replace_range(300..304, "    ");
+        let _: String = Decode::execute(cs, &bad_big).unwrap();
+        let med_src: String = "0123456789abcdef01234567".to_string();
+        let med_enc: String = Encode::execute(cs, &med_src).unwrap();
+        Decode::execute_into(cs, &med_enc, &mut dec).unwrap();
+        assert_eq!(dec, med_src);
+        let mut bad_med: String = med_enc.clone();
+        bad_med.replace_range(0..4, "    ");
+        let _: String = Decode::execute(cs, &bad_med).unwrap();
+        let mut bad_med_tail: String = med_enc.clone();
+        bad_med_tail.replace_range(bad_med_tail.len() - 4..bad_med_tail.len(), "    ");
+        let _: String = Decode::execute(cs, &bad_med_tail).unwrap();
+    }
 }

@@ -346,33 +346,6 @@ fn cached_utc_day() -> u64 {
     }
 }
 
-/// Refreshes the cached `"YYYY-MM-DD HH:MM:SS "` prefix for `local_seconds` on the cold 1-second miss path.
-///
-/// # Arguments
-///
-/// - `&mut LogTimeCache` - Thread-local time cache to update.
-/// - `u64` - Current local Unix timestamp in seconds.
-#[cold]
-#[inline(never)]
-fn refresh_ts_cache(cache: &mut LogTimeCache, local_seconds: u64) {
-    let (year, month, day, hour, minute, second, _, _): (u64, u64, u64, u64, u64, u64, u64, u64) =
-        SystemClock::calculate_time();
-    let clamped_year: u64 = year.min(MAX_FOUR_DIGIT_YEAR);
-    write_four_digits(&mut cache.ts_buf, 0, clamped_year);
-    cache.ts_buf[4] = DATE_DASH;
-    write_two_digits(&mut cache.ts_buf, 5, month);
-    cache.ts_buf[7] = DATE_DASH;
-    write_two_digits(&mut cache.ts_buf, 8, day);
-    cache.ts_buf[10] = SPACE_BYTE;
-    write_two_digits(&mut cache.ts_buf, 11, hour);
-    cache.ts_buf[13] = TIME_COLON;
-    write_two_digits(&mut cache.ts_buf, 14, minute);
-    cache.ts_buf[16] = TIME_COLON;
-    write_two_digits(&mut cache.ts_buf, 17, second);
-    cache.ts_buf[19] = SPACE_BYTE;
-    cache.sec = local_seconds;
-}
-
 /// Computes a fast shard index in `0..LOG_CACHE_SHARDS` for `(dir, base_path)`.
 ///
 /// # Arguments
@@ -483,7 +456,7 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
     }
 }
 
-/// Formats a single-line log payload directly from the thread-local cached timestamp.
+/// Formats a single-line log payload directly from the cached timestamp prefix.
 ///
 /// # Arguments
 ///
@@ -494,49 +467,38 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
 /// - `String` - Formatted timestamped line ending with `\n`.
 #[inline(always)]
 fn format_single_line_fast(trimmed: &[u8]) -> String {
-    let local_seconds: u64 = SystemClock::timestamp();
-    LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
-        // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
-        let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
-        if cache.sec != local_seconds {
-            refresh_ts_cache(cache, local_seconds);
-        }
-        let msg_len: usize = trimmed.len();
-        let total_len: usize = 20 + msg_len + 1;
-        let mut out: Vec<u8> = Vec::with_capacity(total_len);
-        let dst: *mut u8 = out.as_mut_ptr();
-        // SAFETY: `out` has capacity `total_len`; all writes are valid UTF-8 within `0..total_len`.
-        unsafe {
-            copy_nonoverlapping(cache.ts_buf.as_ptr(), dst, 20);
-            copy_nonoverlapping(trimmed.as_ptr(), dst.add(20), msg_len);
-            *dst.add(20 + msg_len) = BR_BYTE;
-            out.set_len(total_len);
-            String::from_utf8_unchecked(out)
-        }
-    })
+    let ts_parts: (u128, u32) = cached_timestamp_parts();
+    let msg_len: usize = trimmed.len();
+    let total_len: usize = 20 + msg_len + 1;
+    let mut out: Vec<u8> = Vec::with_capacity(total_len);
+    let dst: *mut u8 = out.as_mut_ptr();
+    // SAFETY: `out` has capacity `total_len`; all writes are valid UTF-8 within `0..total_len`.
+    unsafe {
+        let end_dst: *mut u8 =
+            write_timestamped_line_unchecked(dst, ts_parts, (trimmed.as_ptr(), 0, msg_len));
+        out.set_len(end_dst.offset_from(dst) as usize);
+        String::from_utf8_unchecked(out)
+    }
 }
 
-/// Loads the register-resident `(u128, u32)` parts of the cached `"YYYY-MM-DD HH:MM:SS "` prefix.
+/// Loads the register-resident `(u128, u32)` parts of the cached `"YYYY-MM-DD HH:MM:SS "` prefix
+/// directly from `SystemClock::time_bytes` in a single thread-local lookup.
 ///
 /// # Returns
 ///
 /// - `(u128, u32)` - Low 16 bytes and high 4 bytes of the cached ASCII timestamp prefix.
 #[inline(always)]
 fn cached_timestamp_parts() -> (u128, u32) {
-    let local_seconds: u64 = SystemClock::timestamp();
-    LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
-        // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
-        let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
-        if cache.sec != local_seconds {
-            refresh_ts_cache(cache, local_seconds);
-        }
-        unsafe {
-            (
-                cache.ts_buf.as_ptr().cast::<u128>().read_unaligned(),
-                cache.ts_buf.as_ptr().add(16).cast::<u32>().read_unaligned(),
-            )
-        }
-    })
+    let mut ts: [u8; 20] = [SPACE_BYTE; 20];
+    // SAFETY: First 19 bytes of `ts` are a valid `&mut [u8; 19]`.
+    let head19: &mut [u8; 19] = unsafe { &mut *ts.as_mut_ptr().cast::<[u8; 19]>() };
+    SystemClock::write_time_into(head19);
+    unsafe {
+        (
+            ts.as_ptr().cast::<u128>().read_unaligned(),
+            ts.as_ptr().add(16).cast::<u32>().read_unaligned(),
+        )
+    }
 }
 
 /// Out-of-line growth helper for the single-pass speculative-reserve formatter.
@@ -754,7 +716,105 @@ fn find_newline_simd(bytes: &[u8], start: usize) -> usize {
     len
 }
 
+/// Emits one LF-only (`no \r`) line of length `<= 63` using a NEON timestamp store and four 16-byte vector copies.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination write cursor with at least `84` writable bytes.
+/// - `uint8x16_t` - Low 16 bytes of the cached timestamp prefix.
+/// - `u32` - High 4 bytes of the cached timestamp prefix.
+/// - `*const u8` - Source pointer to line start with at least `64` readable bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn copy_ts_and_64b_neon(dst: *mut u8, ts_v: uint8x16_t, ts_hi: u32, src: *const u8) {
+    unsafe {
+        let v0: uint8x16_t = vld1q_u8(src);
+        let v1: uint8x16_t = vld1q_u8(src.add(16));
+        let v2: uint8x16_t = vld1q_u8(src.add(32));
+        let v3: uint8x16_t = vld1q_u8(src.add(48));
+        vst1q_u8(dst, ts_v);
+        dst.add(16).cast::<u32>().write_unaligned(ts_hi);
+        let body: *mut u8 = dst.add(20);
+        vst1q_u8(body, v0);
+        vst1q_u8(body.add(16), v1);
+        vst1q_u8(body.add(32), v2);
+        vst1q_u8(body.add(48), v3);
+    }
+}
+
+/// Emits one LF-only (`no \r`) line of length `<= 63` using SSE2 vector loads and stores.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination write cursor with at least `84` writable bytes.
+/// - `__m128i` - Low 16 bytes of the cached timestamp prefix.
+/// - `u32` - High 4 bytes of the cached timestamp prefix.
+/// - `*const u8` - Source pointer to line start with at least `64` readable bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn copy_ts_and_64b_sse2(dst: *mut u8, ts_v: __m128i, ts_hi: u32, src: *const u8) {
+    unsafe {
+        let v0: __m128i = _mm_loadu_si128(src.cast::<__m128i>());
+        let v1: __m128i = _mm_loadu_si128(src.add(16).cast::<__m128i>());
+        let v2: __m128i = _mm_loadu_si128(src.add(32).cast::<__m128i>());
+        let v3: __m128i = _mm_loadu_si128(src.add(48).cast::<__m128i>());
+        _mm_storeu_si128(dst.cast::<__m128i>(), ts_v);
+        dst.add(16).cast::<u32>().write_unaligned(ts_hi);
+        let body: *mut u8 = dst.add(20);
+        _mm_storeu_si128(body.cast::<__m128i>(), v0);
+        _mm_storeu_si128(body.add(16).cast::<__m128i>(), v1);
+        _mm_storeu_si128(body.add(32).cast::<__m128i>(), v2);
+        _mm_storeu_si128(body.add(48).cast::<__m128i>(), v3);
+    }
+}
+
+/// Drains a general 64-byte newline mask (multi-newline, long line, CRLF, or growth) on the cold path.
+///
+/// # Arguments
+///
+/// - `&mut Vec<u8>` - Backing output byte buffer.
+/// - `(*mut u8, *mut u8, *mut u8)` - `(base_dst, dst, end_cap)` cursors.
+/// - `(u128, u32)` - Cached 20-byte timestamp prefix parts.
+/// - `(*const u8, usize, usize, usize, u64)` - `(ptr, pos, scan, total_in, mask)`.
+///
+/// # Returns
+///
+/// - `(*mut u8, *mut u8, *mut u8, usize)` - Updated `(base_dst, dst, end_cap, pos)`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_endian = "little")]
+#[cold]
+#[inline(never)]
+unsafe fn drain_mask_64_slow(
+    out: &mut Vec<u8>,
+    cursors: (*mut u8, *mut u8, *mut u8),
+    ts_parts: (u128, u32),
+    state: (*const u8, usize, usize, usize, u64),
+) -> (*mut u8, *mut u8, *mut u8, usize) {
+    let (mut base_dst, mut dst, mut end_cap): (*mut u8, *mut u8, *mut u8) = cursors;
+    let (ptr, mut pos, scan, total_in, mut rem_m): (*const u8, usize, usize, usize, u64) = state;
+    let exact_need: usize = (scan + 64 - pos) + (rem_m.count_ones() as usize) * 21;
+    if (end_cap as usize) - (dst as usize) < exact_need {
+        let (b, d, e): (*mut u8, *mut u8, *mut u8) =
+            unsafe { grow_log_buf(out, base_dst, dst, exact_need + (total_in - scan)) };
+        base_dst = b;
+        dst = d;
+        end_cap = e;
+    }
+    while rem_m != 0 {
+        let lane: usize = rem_m.trailing_zeros() as usize;
+        rem_m &= rem_m - 1;
+        let nl_pos: usize = scan + lane;
+        dst = unsafe { write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, nl_pos)) };
+        pos = nl_pos + 1;
+    }
+    (base_dst, dst, end_cap, pos)
+}
+
 /// Formats log data with timestamps directly into a reusable caller-owned `String` in one SIMD pass.
+///
+/// Uses a decoupled 64-byte SIMD newline scanner (`neon_movemask_64` on `aarch64`, 4x SSE2 on
+/// `x86_64`) starting at offset 0 without an upfront first-line pre-scan, emitting lines `<= 63`
+/// bytes via vector-register timestamp stores and fixed non-overlapping 64-byte vector copies.
 ///
 /// # Arguments
 ///
@@ -768,123 +828,135 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
     if total_in == 0 {
         return;
     }
-    let first_nl: usize = find_newline_simd(input_bytes, 0);
-    if first_nl == total_in {
-        let trimmed: &[u8] = match input_bytes.strip_suffix(CR_SUFFIX) {
-            Some(rest) => rest,
-            None => input_bytes,
-        };
-        let local_seconds: u64 = SystemClock::timestamp();
-        LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
-            // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
-            let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
-            if cache.sec != local_seconds {
-                refresh_ts_cache(cache, local_seconds);
-            }
-            let msg_len: usize = trimmed.len();
-            let total_len: usize = 20 + msg_len + 1;
-            let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+    let ts_parts: (u128, u32) = cached_timestamp_parts();
+    let (ts_lo, ts_hi): (u128, u32) = ts_parts;
+    let ptr: *const u8 = input_bytes.as_ptr();
+    let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+    if total_in < 64 {
+        let first_nl: usize = find_newline_simd(input_bytes, 0);
+        if first_nl == total_in {
+            let total_len: usize = 20 + total_in + 1;
             if out.capacity() < total_len {
                 out.reserve_exact(total_len);
             }
             let dst: *mut u8 = out.as_mut_ptr();
-            // SAFETY: `out` has capacity `>= total_len` and all written bytes form valid UTF-8.
             unsafe {
-                copy_nonoverlapping(cache.ts_buf.as_ptr(), dst, 20);
-                copy_nonoverlapping(trimmed.as_ptr(), dst.add(20), msg_len);
-                *dst.add(20 + msg_len) = BR_BYTE;
-                out.set_len(total_len);
+                let end_dst: *mut u8 =
+                    write_timestamped_line_unchecked(dst, ts_parts, (ptr, 0, total_in));
+                out.set_len(end_dst.offset_from(dst) as usize);
             }
-        });
+            return;
+        }
+        let max_tail: usize = total_in * 22 + 21;
+        if out.capacity() < max_tail {
+            out.reserve(max_tail);
+        }
+        let base_dst: *mut u8 = out.as_mut_ptr();
+        let mut dst: *mut u8 =
+            unsafe { write_timestamped_line_unchecked(base_dst, ts_parts, (ptr, 0, first_nl)) };
+        let mut pos: usize = first_nl + 1;
+        while pos < total_in {
+            let nl_pos: usize = find_newline_simd(input_bytes, pos);
+            dst = unsafe { write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, nl_pos)) };
+            pos = nl_pos + 1;
+        }
+        unsafe {
+            out.set_len(dst.offset_from(base_dst) as usize);
+        }
         return;
     }
-    let ts_parts: (u128, u32) = cached_timestamp_parts();
-    let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
-    let min_init: usize = total_in + 42;
+    let min_init: usize = total_in + 106;
     if out.capacity() < min_init {
-        let est_out: usize = total_in + ((total_in >> 4) + 2) * 21;
+        let est_out: usize = total_in + ((total_in >> 4) + 6) * 21;
         out.reserve(est_out);
     }
     let mut base_dst: *mut u8 = out.as_mut_ptr();
     let mut end_cap: *mut u8 = unsafe { base_dst.add(out.capacity()) };
-    let ptr: *const u8 = input_bytes.as_ptr();
-    let mut dst: *mut u8 =
-        unsafe { write_timestamped_line_unchecked(base_dst, ts_parts, (ptr, 0, first_nl)) };
-    let mut pos: usize = first_nl + 1;
+    let mut end_safe: *mut u8 = unsafe { end_cap.sub(84) };
+    let mut dst: *mut u8 = base_dst;
+    let mut pos: usize = 0;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[cfg(target_endian = "little")]
     {
-        let mut scan: usize = pos;
+        let mut scan: usize = 0;
+        let ts_bytes: [u8; 16] = ts_lo.to_ne_bytes();
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let (nl, bit_mask): (uint8x16_t, uint8x16_t) =
-            unsafe { (vdupq_n_u8(BR_BYTE), vld1q_u8(NEON_BIT_MASK.as_ptr())) };
+        let (nl, bit_mask, ts_v): (uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
+            (
+                vdupq_n_u8(BR_BYTE),
+                vld1q_u8(NEON_BIT_MASK.as_ptr()),
+                vld1q_u8(ts_bytes.as_ptr()),
+            )
+        };
         #[cfg(target_arch = "x86_64")]
-        let nl: __m128i = unsafe { _mm_set1_epi8(BR_BYTE as i8) };
+        let (nl, ts_v): (__m128i, __m128i) = unsafe {
+            (
+                _mm_set1_epi8(BR_BYTE as i8),
+                _mm_loadu_si128(ts_bytes.as_ptr().cast::<__m128i>()),
+            )
+        };
         while scan + 64 <= total_in {
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             let mask: u64 = unsafe {
-                let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(scan)), nl);
-                let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(scan + 16)), nl);
-                let e2: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(scan + 32)), nl);
-                let e3: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(scan + 48)), nl);
-                neon_movemask_64(e0, e1, e2, e3, bit_mask)
+                let s_ptr: *const u8 = ptr.add(scan);
+                neon_movemask_64(
+                    vceqq_u8(vld1q_u8(s_ptr), nl),
+                    vceqq_u8(vld1q_u8(s_ptr.add(16)), nl),
+                    vceqq_u8(vld1q_u8(s_ptr.add(32)), nl),
+                    vceqq_u8(vld1q_u8(s_ptr.add(48)), nl),
+                    bit_mask,
+                )
             };
             #[cfg(target_arch = "x86_64")]
             let mask: u64 = unsafe {
-                let m0: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                    _mm_loadu_si128(ptr.add(scan).cast::<__m128i>()),
-                    nl,
-                )) as u32 as u64;
+                let s_ptr: *const u8 = ptr.add(scan);
+                let m0: u64 =
+                    _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(s_ptr.cast::<__m128i>()), nl))
+                        as u32 as u64;
                 let m1: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                    _mm_loadu_si128(ptr.add(scan + 16).cast::<__m128i>()),
+                    _mm_loadu_si128(s_ptr.add(16).cast::<__m128i>()),
                     nl,
                 )) as u32 as u64;
                 let m2: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                    _mm_loadu_si128(ptr.add(scan + 32).cast::<__m128i>()),
+                    _mm_loadu_si128(s_ptr.add(32).cast::<__m128i>()),
                     nl,
                 )) as u32 as u64;
                 let m3: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                    _mm_loadu_si128(ptr.add(scan + 48).cast::<__m128i>()),
+                    _mm_loadu_si128(s_ptr.add(48).cast::<__m128i>()),
                     nl,
                 )) as u32 as u64;
                 m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)
             };
             if mask != 0 {
-                let rem_cap: usize = (end_cap as usize) - (dst as usize);
-                if (mask & (mask - 1)) == 0 {
-                    let nl_pos: usize = scan + (mask.trailing_zeros() as usize);
-                    let need: usize = (nl_pos - pos) + 21;
-                    if rem_cap < need {
-                        let (b, d, e): (*mut u8, *mut u8, *mut u8) =
-                            unsafe { grow_log_buf(out, base_dst, dst, need + (total_in - scan)) };
-                        base_dst = b;
-                        dst = d;
-                        end_cap = e;
+                let nl_pos: usize = scan + (mask.trailing_zeros() as usize);
+                let raw_len: usize = nl_pos - pos;
+                if (mask & (mask - 1)) == 0
+                    && raw_len <= 63
+                    && dst <= end_safe
+                    && (nl_pos == 0 || unsafe { *ptr.add(nl_pos - 1) } != CR_BYTE)
+                {
+                    unsafe {
+                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                        copy_ts_and_64b_neon(dst, ts_v, ts_hi, ptr.add(pos));
+                        #[cfg(target_arch = "x86_64")]
+                        copy_ts_and_64b_sse2(dst, ts_v, ts_hi, ptr.add(pos));
+                        dst = dst.add(raw_len + 21);
                     }
-                    dst = unsafe {
-                        write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, nl_pos))
-                    };
                     pos = nl_pos + 1;
                 } else {
-                    let exact_need: usize = (scan + 64 - pos) + (mask.count_ones() as usize) * 21;
-                    if rem_cap < exact_need {
-                        let (b, d, e): (*mut u8, *mut u8, *mut u8) = unsafe {
-                            grow_log_buf(out, base_dst, dst, exact_need + (total_in - scan))
-                        };
-                        base_dst = b;
-                        dst = d;
-                        end_cap = e;
-                    }
-                    let mut rem_m: u64 = mask;
-                    while rem_m != 0 {
-                        let lane: usize = rem_m.trailing_zeros() as usize;
-                        rem_m &= rem_m - 1;
-                        let nl_pos: usize = scan + lane;
-                        dst = unsafe {
-                            write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, nl_pos))
-                        };
-                        pos = nl_pos + 1;
-                    }
+                    let (b, d, e, p): (*mut u8, *mut u8, *mut u8, usize) = unsafe {
+                        drain_mask_64_slow(
+                            out,
+                            (base_dst, dst, end_cap),
+                            ts_parts,
+                            (ptr, pos, scan, total_in, mask),
+                        )
+                    };
+                    base_dst = b;
+                    dst = d;
+                    end_cap = e;
+                    end_safe = unsafe { end_cap.sub(84) };
+                    pos = p;
                 }
             }
             scan += 64;
@@ -910,6 +982,7 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
     #[cfg(not(target_arch = "x86_64"))]
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
+        let _: *mut u8 = end_safe;
         while pos < total_in {
             let nl_pos: usize = find_newline_simd(input_bytes, pos);
             let need: usize = (nl_pos - pos) + 21;

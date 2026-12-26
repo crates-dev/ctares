@@ -10,6 +10,10 @@ pub(crate) const ASCII_ZERO: u8 = b'0';
 /// Weight values used for Chinese ID card number validation.
 pub(crate) const WEIGHTS: [u8; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
 
+/// Check code ASCII bytes padded to 16 bytes for NEON `vqtbl1_u8` batch lookup.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const CHECK_CODES_16: [u8; 16] = *b"10X9876543200000";
+
 /// Check code ASCII bytes used for Chinese ID card validation.
 pub(crate) const CHECK_CODES: [u8; 11] = *b"10X98765432";
 

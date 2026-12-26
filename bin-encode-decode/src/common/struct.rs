@@ -22,8 +22,12 @@ pub(crate) struct AsciiCharsetCache {
     pub(crate) encode_lut: [u32; DECODE_LUT_LEN],
     /// Precomputed 256-byte ASCII decode lookup table for `charset`.
     pub(crate) decode_lut: [u8; DECODE_LUT_LEN],
-    /// Precomputed 128-byte NEON ASCII decode lookup table (`idx | 0x80` for valid bytes, `0` otherwise).
-    pub(crate) simd_decode_lut: [u8; 128],
+    /// Precomputed 144-byte NEON ASCII decode lookup table (`idx | 0x80` for valid bytes, `0` otherwise).
+    pub(crate) simd_decode_lut: [u8; 144],
+    /// Minimum ASCII byte value in `charset` for compact shifted-table NEON lookups.
+    pub(crate) min_ch: u8,
+    /// Whether `c2_contiguous` holds and all 64 symbols fit within an 80-byte ASCII span (`vqtbl4` + `vqtbx1`).
+    pub(crate) compact_80_ok: bool,
     /// Whether `charset[0..4]` consists of four consecutive ASCII byte values (`c0, c0+1, c0+2, c0+3`).
     pub(crate) c2_contiguous: bool,
     /// Whether `charset[0..4]` is contiguous and `delta_hi` + `<= 2` exceptions exactly decode all 64 symbols.

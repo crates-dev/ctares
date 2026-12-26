@@ -118,11 +118,19 @@ impl<'a> Charset<'a> {
         }
         cache.charset.copy_from_slice(table);
         cache.decode_lut = lut;
-        cache.simd_decode_lut = [0u8; 128];
+        cache.simd_decode_lut = [0u8; 144];
         cache.valid_lo = [0u8; 16];
+        let mut min_ch: u8 = u8::MAX;
+        let mut max_ch: u8 = 0;
         let mut s_idx: usize = 0;
         while s_idx < CHARSET_LEN {
             let ch: u8 = table[s_idx];
+            if ch < min_ch {
+                min_ch = ch;
+            }
+            if ch > max_ch {
+                max_ch = ch;
+            }
             cache.simd_decode_lut[ch as usize] = (s_idx as u8) | 0x80;
             cache.valid_lo[(ch & 0x0F) as usize] |= 1u8 << (ch >> 4);
             s_idx += 1;
@@ -130,6 +138,8 @@ impl<'a> Charset<'a> {
         let c2_contiguous: bool = table[1] == c0.wrapping_add(1)
             && table[2] == c0.wrapping_add(2)
             && table[3] == c0.wrapping_add(3);
+        cache.min_ch = min_ch;
+        cache.compact_80_ok = c2_contiguous && (max_ch - min_ch) < 80;
         cache.delta_hi = [0u8; 16];
         cache.exc0_ch = INVALID_DECODE_VAL;
         cache.exc0_idx = 0;

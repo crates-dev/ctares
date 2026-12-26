@@ -388,4 +388,10 @@ async fn test_server_run_all_paths() {
     sleep(Duration::from_millis(25)).await;
     ctrl_err.shutdown().await;
     ctrl_err.wait().await;
+    let raw_sock: UdpSocket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_local: SocketAddr = raw_sock.local_addr().unwrap();
+    let wrapped_sock: ArcRwLockUdpSocket = ArcRwLockUdpSocket::from_socket(raw_sock);
+    let ctx_zc: Context = Context::new(&wrapped_sock, b"zero_copy_udp_packet", addr_local);
+    assert_eq!(ctx_zc.with_request(|req: &[u8]| req.len()), 20);
+    assert!(ctx_zc.with_request(|req: &[u8]| req == b"zero_copy_udp_packet"));
 }
