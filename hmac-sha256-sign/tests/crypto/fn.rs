@@ -396,3 +396,28 @@ fn test_base64url_all_lengths_simd_and_invalid_lanes() {
         hmac_key.sign(&big_combined)
     );
 }
+
+#[test]
+fn test_hmac_sign_batch_2_parity_all_boundaries() {
+    let key: HmacSha256Key = HmacSha256Key::new(b"batch2-secret-key-for-dual-sha256-testing!!");
+    let lengths: [usize; 14] = [0, 1, 7, 32, 55, 56, 63, 64, 65, 119, 120, 128, 160, 200];
+    let payloads: Vec<Vec<u8>> = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, &len): (usize, &usize)| {
+            (0..len)
+                .map(|j: usize| ((i * 29 + j * 17 + 5) & 0xFF) as u8)
+                .collect::<Vec<u8>>()
+        })
+        .collect();
+    for (ia, a) in payloads.iter().enumerate() {
+        for (ib, b) in payloads.iter().enumerate() {
+            if ia == ib || ia % 3 == 0 || ib % 3 == 0 {
+                let got: [[u8; SHA256_DIGEST_LEN]; 2] =
+                    key.sign_batch_2([a.as_slice(), b.as_slice()]);
+                assert_eq!(got[0], key.sign(a));
+                assert_eq!(got[1], key.sign(b));
+            }
+        }
+    }
+}

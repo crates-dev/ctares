@@ -185,6 +185,45 @@ impl HmacSha256Key {
         }
     }
 
+    /// Computes two independent 32-byte HMAC-SHA256 authentication tags in parallel using dual-stream ARMv8 SHA-2 when available.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&[u8]; 2]` - Pair of message payload slices.
+    ///
+    /// # Returns
+    ///
+    /// - `[[u8; SHA256_DIGEST_LEN]; 2]` - Corresponding pair of 32-byte authentication tags.
+    #[inline]
+    pub fn sign_batch_2(&self, messages: [&[u8]; 2]) -> [[u8; SHA256_DIGEST_LEN]; 2] {
+        let Self {
+            inner_state,
+            outer_state,
+        } = self;
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+            unsafe { hmac_sha256_sign_batch_2_aarch64(inner_state, outer_state, messages) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
+                return unsafe {
+                    hmac_sha256_sign_batch_2_aarch64(inner_state, outer_state, messages)
+                };
+            }
+            let _: (&[u32; 8], &[u32; 8]) = (inner_state, outer_state);
+            [self.sign(messages[0]), self.sign(messages[1])]
+        }
+    }
+
     /// Computes the 32-byte HMAC-SHA256 tag over multiple disjoint byte slices without concatenating.
     ///
     /// # Arguments

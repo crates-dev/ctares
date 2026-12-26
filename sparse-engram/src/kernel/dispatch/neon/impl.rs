@@ -1,0 +1,2366 @@
+use super::*;
+
+/// ARM64 NEON SIMD vertical-adder and packed bit-plane kernels for [`BitPlaneMatrix`].
+impl BitPlaneMatrix {
+    /// Initializes a 6-plane NEON vertical accumulator from 8 loaded 128-lane bit-plane vectors using an 18-op Harley-Seal CSA tree.
+    ///
+    /// # Arguments
+    ///
+    /// - `[uint64x2_t; 8]` - Eight loaded 128-lane bit-plane vectors.
+    /// - `uint64x2_t` - Zero vector used to initialize upper planes `acc[4..6]`.
+    ///
+    /// # Returns
+    ///
+    /// - `[uint64x2_t; 6]` - Initialized 6-plane vertical accumulator holding sums in `0..=8`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa_init_8(w: [uint64x2_t; 8], zero: uint64x2_t) -> [uint64x2_t; 6] {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let (s0, c0): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w[0], w[1], w[2]);
+            let (s1, c1): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w[3], w[4], w[5]);
+            let (s2, c2): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0, s1, w[6]);
+            let a0: uint64x2_t = veorq_u64(s2, w[7]);
+            let c3: uint64x2_t = vandq_u64(s2, w[7]);
+            let (t0, d0): (uint64x2_t, uint64x2_t) = Self::neon_csa3(c0, c1, c2);
+            let a1: uint64x2_t = veorq_u64(t0, c3);
+            let d1: uint64x2_t = vandq_u64(t0, c3);
+            let a2: uint64x2_t = veorq_u64(d0, d1);
+            let a3: uint64x2_t = vandq_u64(d0, d1);
+            [a0, a1, a2, a3, zero, zero]
+        }
+    }
+
+    /// Advances a 6-plane NEON vertical accumulator by eight loaded 128-lane bit-plane vectors using an 8-input Harley-Seal CSA tree.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 6]` - 6-plane NEON vertical accumulator.
+    /// - `[uint64x2_t; 8]` - Eight loaded 128-lane bit-plane vectors.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa_add_8(acc: &mut [uint64x2_t; 6], w: [uint64x2_t; 8]) {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let (s0, c0): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[0], w[0], w[1]);
+            let (s1, c1): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w[2], w[3], w[4]);
+            let (s2, c2): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w[5], w[6], w[7]);
+            let (a0, c3): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0, s1, s2);
+            acc[0] = a0;
+            let (t0, d0): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[1], c0, c1);
+            let (a1, d1): (uint64x2_t, uint64x2_t) = Self::neon_csa3(t0, c2, c3);
+            acc[1] = a1;
+            let (a2, e0): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[2], d0, d1);
+            acc[2] = a2;
+            let k4: uint64x2_t = vandq_u64(acc[3], e0);
+            acc[3] = veorq_u64(acc[3], e0);
+            let k5: uint64x2_t = vandq_u64(acc[4], k4);
+            acc[4] = veorq_u64(acc[4], k4);
+            acc[5] = veorq_u64(acc[5], k5);
+        }
+    }
+
+    /// Accumulates a slice of query bits into two 128-doc NEON vertical accumulators using 8-input Harley-Seal CSA trees.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Base pointer to packed bit-plane words.
+    /// - `usize` - Words per bit-plane row.
+    /// - `usize` - Starting `u32` word offset for the 256-doc block pair.
+    /// - `&[u16]` - Bit-plane indices to accumulate.
+    /// - `&mut [uint64x2_t; 6]` - First 128-doc vertical accumulator.
+    /// - `&mut [uint64x2_t; 6]` - Second 128-doc vertical accumulator.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_accum_pair_bits(
+        words_ptr: *const u32,
+        wpp: usize,
+        word_off: usize,
+        bits: &[u16],
+        acc0: &mut [uint64x2_t; 6],
+        acc1: &mut [uint64x2_t; 6],
+    ) {
+        let (octets, after_oct): (&[[u16; 8]], &[u16]) = bits.as_chunks::<8>();
+        let (quads, rem): (&[[u16; 4]], &[u16]) = after_oct.as_chunks::<4>();
+        // SAFETY: Caller guarantees all bit indices and `word_off + 8 <= wpp` are in bounds.
+        unsafe {
+            for oct in octets {
+                let p0: *const u32 = words_ptr.add(usize::from(oct[0]) * wpp + word_off);
+                let p1: *const u32 = words_ptr.add(usize::from(oct[1]) * wpp + word_off);
+                let p2: *const u32 = words_ptr.add(usize::from(oct[2]) * wpp + word_off);
+                let p3: *const u32 = words_ptr.add(usize::from(oct[3]) * wpp + word_off);
+                let p4: *const u32 = words_ptr.add(usize::from(oct[4]) * wpp + word_off);
+                let p5: *const u32 = words_ptr.add(usize::from(oct[5]) * wpp + word_off);
+                let p6: *const u32 = words_ptr.add(usize::from(oct[6]) * wpp + word_off);
+                let p7: *const u32 = words_ptr.add(usize::from(oct[7]) * wpp + word_off);
+                Self::neon_csa_add_8(
+                    acc0,
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(p0)),
+                        vreinterpretq_u64_u32(vld1q_u32(p1)),
+                        vreinterpretq_u64_u32(vld1q_u32(p2)),
+                        vreinterpretq_u64_u32(vld1q_u32(p3)),
+                        vreinterpretq_u64_u32(vld1q_u32(p4)),
+                        vreinterpretq_u64_u32(vld1q_u32(p5)),
+                        vreinterpretq_u64_u32(vld1q_u32(p6)),
+                        vreinterpretq_u64_u32(vld1q_u32(p7)),
+                    ],
+                );
+                Self::neon_csa_add_8(
+                    acc1,
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(p0.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p1.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p2.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p3.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p4.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p5.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p6.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p7.add(4))),
+                    ],
+                );
+            }
+            for quad in quads {
+                let p0: *const u32 = words_ptr.add(usize::from(quad[0]) * wpp + word_off);
+                let p1: *const u32 = words_ptr.add(usize::from(quad[1]) * wpp + word_off);
+                let p2: *const u32 = words_ptr.add(usize::from(quad[2]) * wpp + word_off);
+                let p3: *const u32 = words_ptr.add(usize::from(quad[3]) * wpp + word_off);
+                Self::neon_csa_add_4(
+                    acc0,
+                    vreinterpretq_u64_u32(vld1q_u32(p0)),
+                    vreinterpretq_u64_u32(vld1q_u32(p1)),
+                    vreinterpretq_u64_u32(vld1q_u32(p2)),
+                    vreinterpretq_u64_u32(vld1q_u32(p3)),
+                );
+                Self::neon_csa_add_4(
+                    acc1,
+                    vreinterpretq_u64_u32(vld1q_u32(p0.add(4))),
+                    vreinterpretq_u64_u32(vld1q_u32(p1.add(4))),
+                    vreinterpretq_u64_u32(vld1q_u32(p2.add(4))),
+                    vreinterpretq_u64_u32(vld1q_u32(p3.add(4))),
+                );
+            }
+            for &bit in rem {
+                let p: *const u32 = words_ptr.add(usize::from(bit) * wpp + word_off);
+                Self::neon_csa_add_1(acc0, vreinterpretq_u64_u32(vld1q_u32(p)));
+                Self::neon_csa_add_1(acc1, vreinterpretq_u64_u32(vld1q_u32(p.add(4))));
+            }
+        }
+    }
+
+    /// Initializes and accumulates `bits` into two fresh 128-doc NEON vertical accumulators with zero-cost first-octet CSA init.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Base pointer to packed bit-plane words.
+    /// - `usize` - Words per bit-plane row.
+    /// - `usize` - Starting `u32` word offset for the 256-doc block pair.
+    /// - `&[u16]` - Bit-plane indices to accumulate.
+    /// - `uint64x2_t` - Zero vector.
+    ///
+    /// # Returns
+    ///
+    /// - `([uint64x2_t; 6], [uint64x2_t; 6])` - Populated pair of 128-doc vertical accumulators.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_accum_pair_bits_fresh(
+        words_ptr: *const u32,
+        wpp: usize,
+        word_off: usize,
+        bits: &[u16],
+        zero: uint64x2_t,
+    ) -> ([uint64x2_t; 6], [uint64x2_t; 6]) {
+        // SAFETY: Caller guarantees all bit indices and `word_off + 8 <= wpp` are in bounds.
+        unsafe {
+            if bits.len() >= 8 {
+                let p0: *const u32 = words_ptr.add(usize::from(bits[0]) * wpp + word_off);
+                let p1: *const u32 = words_ptr.add(usize::from(bits[1]) * wpp + word_off);
+                let p2: *const u32 = words_ptr.add(usize::from(bits[2]) * wpp + word_off);
+                let p3: *const u32 = words_ptr.add(usize::from(bits[3]) * wpp + word_off);
+                let p4: *const u32 = words_ptr.add(usize::from(bits[4]) * wpp + word_off);
+                let p5: *const u32 = words_ptr.add(usize::from(bits[5]) * wpp + word_off);
+                let p6: *const u32 = words_ptr.add(usize::from(bits[6]) * wpp + word_off);
+                let p7: *const u32 = words_ptr.add(usize::from(bits[7]) * wpp + word_off);
+                let mut acc0: [uint64x2_t; 6] = Self::neon_csa_init_8(
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(p0)),
+                        vreinterpretq_u64_u32(vld1q_u32(p1)),
+                        vreinterpretq_u64_u32(vld1q_u32(p2)),
+                        vreinterpretq_u64_u32(vld1q_u32(p3)),
+                        vreinterpretq_u64_u32(vld1q_u32(p4)),
+                        vreinterpretq_u64_u32(vld1q_u32(p5)),
+                        vreinterpretq_u64_u32(vld1q_u32(p6)),
+                        vreinterpretq_u64_u32(vld1q_u32(p7)),
+                    ],
+                    zero,
+                );
+                let mut acc1: [uint64x2_t; 6] = Self::neon_csa_init_8(
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(p0.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p1.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p2.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p3.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p4.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p5.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p6.add(4))),
+                        vreinterpretq_u64_u32(vld1q_u32(p7.add(4))),
+                    ],
+                    zero,
+                );
+                Self::neon_accum_pair_bits(
+                    words_ptr,
+                    wpp,
+                    word_off,
+                    &bits[8..],
+                    &mut acc0,
+                    &mut acc1,
+                );
+                return (acc0, acc1);
+            }
+            let mut acc0: [uint64x2_t; 6] = [zero; 6];
+            let mut acc1: [uint64x2_t; 6] = [zero; 6];
+            Self::neon_accum_pair_bits(words_ptr, wpp, word_off, bits, &mut acc0, &mut acc1);
+            (acc0, acc1)
+        }
+    }
+
+    /// Accumulates a slice of query bits into one 128-doc NEON vertical accumulator using 8-input Harley-Seal CSA trees.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Base pointer to packed bit-plane words.
+    /// - `usize` - Words per bit-plane row.
+    /// - `usize` - Starting `u32` word offset for the 128-doc block.
+    /// - `&[u16]` - Bit-plane indices to accumulate.
+    /// - `&mut [uint64x2_t; 6]` - 128-doc vertical accumulator.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_accum_single_bits(
+        words_ptr: *const u32,
+        wpp: usize,
+        word_off: usize,
+        bits: &[u16],
+        acc: &mut [uint64x2_t; 6],
+    ) {
+        let (octets, after_oct): (&[[u16; 8]], &[u16]) = bits.as_chunks::<8>();
+        let (quads, rem): (&[[u16; 4]], &[u16]) = after_oct.as_chunks::<4>();
+        // SAFETY: Caller guarantees all bit indices and `word_off + 4 <= wpp` are in bounds.
+        unsafe {
+            for oct in octets {
+                Self::neon_csa_add_8(
+                    acc,
+                    [
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add(usize::from(oct[0]) * wpp + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add(usize::from(oct[1]) * wpp + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add(usize::from(oct[2]) * wpp + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add(usize::from(oct[3]) * wpp + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add(usize::from(oct[4]) * wpp + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add(usize::from(oct[5]) * wpp + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add(usize::from(oct[6]) * wpp + word_off),
+                        )),
+                        vreinterpretq_u64_u32(vld1q_u32(
+                            words_ptr.add(usize::from(oct[7]) * wpp + word_off),
+                        )),
+                    ],
+                );
+            }
+            for quad in quads {
+                let a0: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add(usize::from(quad[0]) * wpp + word_off),
+                ));
+                let a1: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add(usize::from(quad[1]) * wpp + word_off),
+                ));
+                let a2: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add(usize::from(quad[2]) * wpp + word_off),
+                ));
+                let a3: uint64x2_t = vreinterpretq_u64_u32(vld1q_u32(
+                    words_ptr.add(usize::from(quad[3]) * wpp + word_off),
+                ));
+                Self::neon_csa_add_4(acc, a0, a1, a2, a3);
+            }
+            for &bit in rem {
+                Self::neon_csa_add_1(
+                    acc,
+                    vreinterpretq_u64_u32(vld1q_u32(
+                        words_ptr.add(usize::from(bit) * wpp + word_off),
+                    )),
+                );
+            }
+        }
+    }
+
+    /// Returns whether any lane in `acc` has a vertical count `>= (1 << shift)` (`shift` in `{2, 3}`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[uint64x2_t; 6]` - 6-plane NEON vertical accumulator.
+    /// - `u32` - Power-of-two plane shift (`2` for `>= 4`, `3` for `>= 8`).
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - Non-zero bitmask iff at least one lane reaches `1 << shift`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_ge_pow2_mask(acc: &[uint64x2_t; 6], shift: u32) -> uint64x2_t {
+        // SAFETY: Pure NEON register operations on little-endian aarch64.
+        unsafe {
+            let hi: uint64x2_t = vorrq_u64(vorrq_u64(acc[3], acc[4]), acc[5]);
+            if shift == 2 {
+                vorrq_u64(acc[2], hi)
+            } else {
+                hi
+            }
+        }
+    }
+
+    /// Computes a 3:2 carry-save adder `(sum, carry)` across three 128-lane NEON vectors using `veor3q_u64` when ARMv8.2 `sha3` is available.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint64x2_t` - First 128-lane vector.
+    /// - `uint64x2_t` - Second 128-lane vector.
+    /// - `uint64x2_t` - Third 128-lane vector.
+    ///
+    /// # Returns
+    ///
+    /// - `(uint64x2_t, uint64x2_t)` - `(a ^ b ^ c, majority(a, b, c))`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> (uint64x2_t, uint64x2_t) {
+        // SAFETY: Pure NEON (and ARMv8.2 `sha3` when enabled) register arithmetic on little-endian aarch64.
+        unsafe {
+            let sum: uint64x2_t;
+            let carry: uint64x2_t;
+            #[cfg(target_feature = "sha3")]
+            asm!(
+                "eor {carry:v}.16b, {a:v}.16b, {b:v}.16b\nbsl {carry:v}.16b, {c:v}.16b, {a:v}.16b\neor3 {sum:v}.16b, {a:v}.16b, {b:v}.16b, {c:v}.16b",
+                a = in(vreg) a,
+                b = in(vreg) b,
+                c = in(vreg) c,
+                carry = out(vreg) carry,
+                sum = lateout(vreg) sum,
+                options(pure, nomem, nostack),
+            );
+            #[cfg(not(target_feature = "sha3"))]
+            asm!(
+                "eor {carry:v}.16b, {a:v}.16b, {b:v}.16b\neor {sum:v}.16b, {carry:v}.16b, {c:v}.16b\nbsl {carry:v}.16b, {c:v}.16b, {a:v}.16b",
+                a = in(vreg) a,
+                b = in(vreg) b,
+                c = in(vreg) c,
+                carry = out(vreg) carry,
+                sum = lateout(vreg) sum,
+                options(pure, nomem, nostack),
+            );
+            (sum, carry)
+        }
+    }
+
+    /// Advances a 5-plane NEON vertical accumulator (sums `<= 31`) by four loaded 128-lane bit-plane vectors.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - First 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Second 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Third 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Fourth 128-lane bit-plane vector.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_add_4(
+        acc: &mut [uint64x2_t; 5],
+        w0: uint64x2_t,
+        w1: uint64x2_t,
+        w2: uint64x2_t,
+        w3: uint64x2_t,
+    ) {
+        // SAFETY: Pure NEON (and ARMv8.2 `sha3` when enabled) register arithmetic on little-endian aarch64.
+        unsafe {
+            let (s0, k1_a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[0], w0, w1);
+            let (a0, k1_b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0, w2, w3);
+            acc[0] = a0;
+            let (a1, k2): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[1], k1_a, k1_b);
+            acc[1] = a1;
+            let k3: uint64x2_t = vandq_u64(acc[2], k2);
+            acc[2] = veorq_u64(acc[2], k2);
+            let k4: uint64x2_t = vandq_u64(acc[3], k3);
+            acc[3] = veorq_u64(acc[3], k3);
+            acc[4] = veorq_u64(acc[4], k4);
+        }
+    }
+
+    /// Advances a 5-plane NEON vertical accumulator (sums `<= 31`) by three loaded 128-lane bit-plane vectors using a 3:2 CSA.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - First 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Second 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Third 128-lane bit-plane vector.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_add_3(
+        acc: &mut [uint64x2_t; 5],
+        w0: uint64x2_t,
+        w1: uint64x2_t,
+        w2: uint64x2_t,
+    ) {
+        // SAFETY: Pure NEON (and ARMv8.2 `sha3` when enabled) register arithmetic on little-endian aarch64.
+        unsafe {
+            let (s0, k1_a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[0], w0, w1);
+            let k1_b: uint64x2_t = vandq_u64(s0, w2);
+            acc[0] = veorq_u64(s0, w2);
+            let (a1, k2): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[1], k1_a, k1_b);
+            acc[1] = a1;
+            let k3: uint64x2_t = vandq_u64(acc[2], k2);
+            acc[2] = veorq_u64(acc[2], k2);
+            let k4: uint64x2_t = vandq_u64(acc[3], k3);
+            acc[3] = veorq_u64(acc[3], k3);
+            acc[4] = veorq_u64(acc[4], k4);
+        }
+    }
+
+    /// Advances a 5-plane NEON vertical accumulator (sums `<= 31`) by two loaded 128-lane bit-plane vectors using a 3:2 CSA.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - First 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Second 128-lane bit-plane vector.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_add_2(acc: &mut [uint64x2_t; 5], w0: uint64x2_t, w1: uint64x2_t) {
+        // SAFETY: Pure NEON (and ARMv8.2 `sha3` when enabled) register arithmetic on little-endian aarch64.
+        unsafe {
+            let (a0, k1): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[0], w0, w1);
+            acc[0] = a0;
+            let k2: uint64x2_t = vandq_u64(acc[1], k1);
+            acc[1] = veorq_u64(acc[1], k1);
+            let k3: uint64x2_t = vandq_u64(acc[2], k2);
+            acc[2] = veorq_u64(acc[2], k2);
+            let k4: uint64x2_t = vandq_u64(acc[3], k3);
+            acc[3] = veorq_u64(acc[3], k3);
+            acc[4] = veorq_u64(acc[4], k4);
+        }
+    }
+
+    /// Advances a 5-plane NEON vertical accumulator (sums `<= 31`) by one loaded 128-lane bit-plane vector.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - Loaded 128-lane bit-plane vector.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_add_1(acc: &mut [uint64x2_t; 5], w: uint64x2_t) {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let k0: uint64x2_t = vandq_u64(acc[0], w);
+            acc[0] = veorq_u64(acc[0], w);
+            let k1: uint64x2_t = vandq_u64(acc[1], k0);
+            acc[1] = veorq_u64(acc[1], k0);
+            let k2: uint64x2_t = vandq_u64(acc[2], k1);
+            acc[2] = veorq_u64(acc[2], k1);
+            let k3: uint64x2_t = vandq_u64(acc[3], k2);
+            acc[3] = veorq_u64(acc[3], k2);
+            acc[4] = veorq_u64(acc[4], k3);
+        }
+    }
+
+    /// Advances a 5-plane NEON vertical accumulator by four loaded 128-lane bit-plane vectors (final chunk up to 32 planes) and returns the bit-5 overflow plane.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - First 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Second 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Third 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Fourth 128-lane bit-plane vector.
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - Bit-5 carry plane (set iff a lane reaches `32`).
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_to_6_add_4(
+        acc: &mut [uint64x2_t; 5],
+        w0: uint64x2_t,
+        w1: uint64x2_t,
+        w2: uint64x2_t,
+        w3: uint64x2_t,
+    ) -> uint64x2_t {
+        // SAFETY: Pure NEON (and ARMv8.2 `sha3` when enabled) register arithmetic on little-endian aarch64.
+        unsafe {
+            let (s0, k1_a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[0], w0, w1);
+            let (a0, k1_b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0, w2, w3);
+            acc[0] = a0;
+            let (a1, k2): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[1], k1_a, k1_b);
+            acc[1] = a1;
+            let k3: uint64x2_t = vandq_u64(acc[2], k2);
+            acc[2] = veorq_u64(acc[2], k2);
+            let k4: uint64x2_t = vandq_u64(acc[3], k3);
+            acc[3] = veorq_u64(acc[3], k3);
+            let k5: uint64x2_t = vandq_u64(acc[4], k4);
+            acc[4] = veorq_u64(acc[4], k4);
+            k5
+        }
+    }
+
+    /// Advances a 5-plane NEON vertical accumulator by three loaded 128-lane bit-plane vectors (final chunk up to 32 planes) and returns the bit-5 overflow plane.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - First 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Second 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Third 128-lane bit-plane vector.
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - Bit-5 carry plane (set iff a lane reaches `32`).
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_to_6_add_3(
+        acc: &mut [uint64x2_t; 5],
+        w0: uint64x2_t,
+        w1: uint64x2_t,
+        w2: uint64x2_t,
+    ) -> uint64x2_t {
+        // SAFETY: Pure NEON (and ARMv8.2 `sha3` when enabled) register arithmetic on little-endian aarch64.
+        unsafe {
+            let (s0, k1_a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[0], w0, w1);
+            let k1_b: uint64x2_t = vandq_u64(s0, w2);
+            acc[0] = veorq_u64(s0, w2);
+            let (a1, k2): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[1], k1_a, k1_b);
+            acc[1] = a1;
+            let k3: uint64x2_t = vandq_u64(acc[2], k2);
+            acc[2] = veorq_u64(acc[2], k2);
+            let k4: uint64x2_t = vandq_u64(acc[3], k3);
+            acc[3] = veorq_u64(acc[3], k3);
+            let k5: uint64x2_t = vandq_u64(acc[4], k4);
+            acc[4] = veorq_u64(acc[4], k4);
+            k5
+        }
+    }
+
+    /// Advances a 5-plane NEON vertical accumulator by two loaded 128-lane bit-plane vectors (final chunk up to 32 planes) and returns the bit-5 overflow plane.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - First 128-lane bit-plane vector.
+    /// - `uint64x2_t` - Second 128-lane bit-plane vector.
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - Bit-5 carry plane (set iff a lane reaches `32`).
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_to_6_add_2(
+        acc: &mut [uint64x2_t; 5],
+        w0: uint64x2_t,
+        w1: uint64x2_t,
+    ) -> uint64x2_t {
+        // SAFETY: Pure NEON (and ARMv8.2 `sha3` when enabled) register arithmetic on little-endian aarch64.
+        unsafe {
+            let (a0, k1): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[0], w0, w1);
+            acc[0] = a0;
+            let k2: uint64x2_t = vandq_u64(acc[1], k1);
+            acc[1] = veorq_u64(acc[1], k1);
+            let k3: uint64x2_t = vandq_u64(acc[2], k2);
+            acc[2] = veorq_u64(acc[2], k2);
+            let k4: uint64x2_t = vandq_u64(acc[3], k3);
+            acc[3] = veorq_u64(acc[3], k3);
+            let k5: uint64x2_t = vandq_u64(acc[4], k4);
+            acc[4] = veorq_u64(acc[4], k4);
+            k5
+        }
+    }
+
+    /// Advances a 5-plane NEON vertical accumulator by one final bit-plane (up to 32 total planes) and returns the bit-5 overflow plane.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 5]` - 5-plane NEON vertical accumulator (sums `<= 31`).
+    /// - `uint64x2_t` - Final 32nd bit-plane vector.
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - Bit-5 carry plane (set iff a lane reaches exact overlap `32`).
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_to_6_add_1(acc: &mut [uint64x2_t; 5], w: uint64x2_t) -> uint64x2_t {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let k0: uint64x2_t = vandq_u64(acc[0], w);
+            acc[0] = veorq_u64(acc[0], w);
+            let k1: uint64x2_t = vandq_u64(acc[1], k0);
+            acc[1] = veorq_u64(acc[1], k0);
+            let k2: uint64x2_t = vandq_u64(acc[2], k1);
+            acc[2] = veorq_u64(acc[2], k1);
+            let k3: uint64x2_t = vandq_u64(acc[3], k2);
+            acc[3] = veorq_u64(acc[3], k2);
+            let k4: uint64x2_t = vandq_u64(acc[4], k3);
+            acc[4] = veorq_u64(acc[4], k3);
+            k4
+        }
+    }
+
+    /// Computes a compile-time specialized branchless NEON `>= THR` bitmask for a 5-plane accumulator plus bit-5 carry (`1 <= THR <= 8`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[uint64x2_t; 5]` - 5-plane vertical accumulator.
+    /// - `uint64x2_t` - Bit-5 overflow plane (`0` when total query bits `<= 31`).
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - 128-lane bitmask of lanes meeting or exceeding `THR`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_threshold_ge_const<const THR: u32>(
+        acc: &[uint64x2_t; 5],
+        a5: uint64x2_t,
+    ) -> uint64x2_t {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let hi3: uint64x2_t = vorrq_u64(vorrq_u64(acc[3], acc[4]), a5);
+            match THR {
+                1 => vorrq_u64(vorrq_u64(vorrq_u64(acc[0], acc[1]), acc[2]), hi3),
+                2 => vorrq_u64(vorrq_u64(acc[1], acc[2]), hi3),
+                3 => vorrq_u64(vorrq_u64(vandq_u64(acc[0], acc[1]), acc[2]), hi3),
+                4 => vorrq_u64(acc[2], hi3),
+                5 => vorrq_u64(vandq_u64(vorrq_u64(acc[0], acc[1]), acc[2]), hi3),
+                6 => vorrq_u64(vandq_u64(acc[1], acc[2]), hi3),
+                _ => vorrq_u64(vandq_u64(vandq_u64(acc[0], acc[1]), acc[2]), hi3),
+            }
+        }
+    }
+
+    /// Computes a specialized branchless NEON `>= thr` mask in 2-5 ops for common small thresholds `1..=8`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[uint64x2_t; 6]` - 6-plane vertical accumulator.
+    /// - `u32` - Effective inclusive overlap threshold (`1..=63`).
+    /// - `&[u64; 6]` - Precomputed bit-replicated threshold masks used when `thr > 8`.
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - 128-lane bitmask of lanes meeting or exceeding `thr`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_threshold_ge_fast(
+        acc: &[uint64x2_t; 6],
+        thr: u32,
+        masks: &[u64; 6],
+    ) -> uint64x2_t {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let hi3: uint64x2_t = vorrq_u64(vorrq_u64(acc[3], acc[4]), acc[5]);
+            match thr {
+                1 => vorrq_u64(vorrq_u64(vorrq_u64(acc[0], acc[1]), acc[2]), hi3),
+                2 => vorrq_u64(vorrq_u64(acc[1], acc[2]), hi3),
+                3 => vorrq_u64(vorrq_u64(vandq_u64(acc[0], acc[1]), acc[2]), hi3),
+                4 => vorrq_u64(acc[2], hi3),
+                5 => vorrq_u64(vandq_u64(vorrq_u64(acc[0], acc[1]), acc[2]), hi3),
+                6 => vorrq_u64(vandq_u64(acc[1], acc[2]), hi3),
+                7 => vorrq_u64(vandq_u64(vandq_u64(acc[0], acc[1]), acc[2]), hi3),
+                8 => hi3,
+                _ => {
+                    let ones: uint64x2_t = vdupq_n_u64(u64::MAX);
+                    let vmasks: [uint64x2_t; 6] = [
+                        vdupq_n_u64(masks[0]),
+                        vdupq_n_u64(masks[1]),
+                        vdupq_n_u64(masks[2]),
+                        vdupq_n_u64(masks[3]),
+                        vdupq_n_u64(masks[4]),
+                        vdupq_n_u64(masks[5]),
+                    ];
+                    Self::neon_threshold_ge(acc, &vmasks, ones)
+                }
+            }
+        }
+    }
+
+    /// Loads two contiguous 128-lane bit-plane vectors (`32B` = `256` docs) from a `32B`-per-plane L1D sub-tile by plane index (`ldp qN, qM, [x0]`).
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
+    /// - `usize` - Compact plane index (`0..=active_count`, scaled by `32` bytes).
+    ///
+    /// # Returns
+    ///
+    /// - `(uint64x2_t, uint64x2_t)` - Pair of 128-lane bit-plane vectors for consecutive blocks `(b0, b1)`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_load_packed32(base: *const u8, plane_idx: usize) -> (uint64x2_t, uint64x2_t) {
+        // SAFETY: Caller guarantees `(plane_idx + 1) * 32` stays within the packed `32B`-per-plane sub-tile.
+        unsafe {
+            let p: *const u32 = base.add(plane_idx << 5).cast::<u32>();
+            (
+                vreinterpretq_u64_u32(vld1q_u32(p)),
+                vreinterpretq_u64_u32(vld1q_u32(p.add(4))),
+            )
+        }
+    }
+
+    /// Initializes two 3-plane NEON vertical accumulators (`sums <= 7`) from `2..=7` shared planes in a `32B`-per-plane sub-tile.
+    ///
+    /// Keeps the shared prefix in just 6 NEON registers (`base0[3], base1[3]`), leaving 26 NEON registers free for zero-spill 2-block evaluation.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
+    /// - `&[u16]` - Pre-scaled `u16` byte offsets (`2 <= len <= 7`).
+    /// - `uint64x2_t` - Zero vector.
+    ///
+    /// # Returns
+    ///
+    /// - `([uint64x2_t; 3], [uint64x2_t; 3])` - Populated 3-plane vertical accumulators for blocks `(b0, b1)`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_init_pair3_packed32_u16(
+        base: *const u8,
+        offs: &[u16],
+        zero: uint64x2_t,
+    ) -> ([uint64x2_t; 3], [uint64x2_t; 3]) {
+        let len: usize = offs.len();
+        // SAFETY: Caller guarantees `2 <= len <= 7` and every `off + 32` stays in bounds.
+        unsafe {
+            let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(offs[0]));
+            let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(offs[1]));
+            if len == 2 {
+                return (
+                    [veorq_u64(w0a, w1a), vandq_u64(w0a, w1a), zero],
+                    [veorq_u64(w0b, w1b), vandq_u64(w0b, w1b), zero],
+                );
+            }
+            let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(offs[2]));
+            let (mut a0, mut a1): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w0a, w1a, w2a);
+            let mut a2: uint64x2_t = zero;
+            let (mut b0, mut b1): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w0b, w1b, w2b);
+            let mut b2: uint64x2_t = zero;
+            if len == 3 {
+                return ([a0, a1, zero], [b0, b1, zero]);
+            }
+            let mut idx: usize = 3;
+            while idx + 2 <= len {
+                let (xa, xb): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(offs[idx]));
+                let (ya, yb): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(offs[idx + 1]));
+                let (na0, ca): (uint64x2_t, uint64x2_t) = Self::neon_csa3(a0, xa, ya);
+                a0 = na0;
+                let ka: uint64x2_t = vandq_u64(a1, ca);
+                a1 = veorq_u64(a1, ca);
+                a2 = veorq_u64(a2, ka);
+                let (nb0, cb): (uint64x2_t, uint64x2_t) = Self::neon_csa3(b0, xb, yb);
+                b0 = nb0;
+                let kb: uint64x2_t = vandq_u64(b1, cb);
+                b1 = veorq_u64(b1, cb);
+                b2 = veorq_u64(b2, kb);
+                idx += 2;
+            }
+            if idx < len {
+                let (xa, xb): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(offs[idx]));
+                let ca: uint64x2_t = vandq_u64(a0, xa);
+                a0 = veorq_u64(a0, xa);
+                let ka: uint64x2_t = vandq_u64(a1, ca);
+                a1 = veorq_u64(a1, ca);
+                a2 = veorq_u64(a2, ka);
+                let cb: uint64x2_t = vandq_u64(b0, xb);
+                b0 = veorq_u64(b0, xb);
+                let kb: uint64x2_t = vandq_u64(b1, cb);
+                b1 = veorq_u64(b1, cb);
+                b2 = veorq_u64(b2, kb);
+            }
+            ([a0, a1, a2], [b0, b1, b2])
+        }
+    }
+
+    /// Accumulates eight pre-scaled `u16` byte offsets into a pair of 5-plane NEON accumulators using streaming `ldp` + Harley-Seal 8-input CSA.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
+    /// - `&[u16; 8]` - Eight pre-scaled `u16` byte offsets (`compact_idx << 5`).
+    /// - `&mut [uint64x2_t; 5]` - First 128-doc 5-plane accumulator.
+    /// - `&mut [uint64x2_t; 5]` - Second 128-doc 5-plane accumulator.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_pair_add_8_packed32_u16(
+        base: *const u8,
+        oct: &[u16; 8],
+        acc0: &mut [uint64x2_t; 5],
+        acc1: &mut [uint64x2_t; 5],
+    ) {
+        // SAFETY: Caller guarantees every `off + 32` stays in bounds of `base`.
+        unsafe {
+            let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[0]));
+            let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[1]));
+            let (s0a, c0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[0], w0a, w1a);
+            let (s0b, c0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc1[0], w0b, w1b);
+            let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[2]));
+            let (w3a, w3b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[3]));
+            let (w4a, w4b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[4]));
+            let (s1a, c1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w2a, w3a, w4a);
+            let (s1b, c1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w2b, w3b, w4b);
+            let (t0a, d0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[1], c0a, c1a);
+            let (t0b, d0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc1[1], c0b, c1b);
+            let (w5a, w5b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[5]));
+            let (w6a, w6b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[6]));
+            let (w7a, w7b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[7]));
+            let (s2a, c2a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w5a, w6a, w7a);
+            let (s2b, c2b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w5b, w6b, w7b);
+            let (a0, c3a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0a, s1a, s2a);
+            acc0[0] = a0;
+            let (a1, d1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(t0a, c2a, c3a);
+            acc0[1] = a1;
+            let (a2, e0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[2], d0a, d1a);
+            acc0[2] = a2;
+            let k4a: uint64x2_t = vandq_u64(acc0[3], e0a);
+            acc0[3] = veorq_u64(acc0[3], e0a);
+            acc0[4] = veorq_u64(acc0[4], k4a);
+            let (b0, c3b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0b, s1b, s2b);
+            acc1[0] = b0;
+            let (b1, d1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(t0b, c2b, c3b);
+            acc1[1] = b1;
+            let (b2, e0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc1[2], d0b, d1b);
+            acc1[2] = b2;
+            let k4b: uint64x2_t = vandq_u64(acc1[3], e0b);
+            acc1[3] = veorq_u64(acc1[3], e0b);
+            acc1[4] = veorq_u64(acc1[4], k4b);
+        }
+    }
+
+    /// Reduces eight pre-scaled `u16` byte offsets into lanes `acc[0..2]` of two 5-plane NEON accumulators and returns the two bit-2 carries per block.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
+    /// - `&[u16; 8]` - Eight pre-scaled `u16` byte offsets (`compact_idx << 5`).
+    /// - `&mut [uint64x2_t; 5]` - First 128-doc 5-plane accumulator.
+    /// - `&mut [uint64x2_t; 5]` - Second 128-doc 5-plane accumulator.
+    ///
+    /// # Returns
+    ///
+    /// - `((uint64x2_t, uint64x2_t), (uint64x2_t, uint64x2_t))` - Bit-2 carry pairs `((d0a, d1a), (d0b, d1b))`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_pair_stage8_packed32_u16(
+        base: *const u8,
+        oct: &[u16; 8],
+        acc0: &mut [uint64x2_t; 5],
+        acc1: &mut [uint64x2_t; 5],
+    ) -> ((uint64x2_t, uint64x2_t), (uint64x2_t, uint64x2_t)) {
+        // SAFETY: Caller guarantees every `off + 32` stays in bounds of `base`.
+        unsafe {
+            let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[0]));
+            let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[1]));
+            let (s0a, c0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[0], w0a, w1a);
+            let (s0b, c0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc1[0], w0b, w1b);
+            let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[2]));
+            let (w3a, w3b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[3]));
+            let (w4a, w4b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[4]));
+            let (s1a, c1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w2a, w3a, w4a);
+            let (s1b, c1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w2b, w3b, w4b);
+            let (t0a, d0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[1], c0a, c1a);
+            let (t0b, d0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc1[1], c0b, c1b);
+            let (w5a, w5b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[5]));
+            let (w6a, w6b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[6]));
+            let (w7a, w7b): (uint64x2_t, uint64x2_t) =
+                Self::neon_load_packed32(base, usize::from(oct[7]));
+            let (s2a, c2a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w5a, w6a, w7a);
+            let (s2b, c2b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w5b, w6b, w7b);
+            let (a0, c3a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0a, s1a, s2a);
+            acc0[0] = a0;
+            let (a1, d1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(t0a, c2a, c3a);
+            acc0[1] = a1;
+            let (b0, c3b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0b, s1b, s2b);
+            acc1[0] = b0;
+            let (b1, d1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(t0b, c2b, c3b);
+            acc1[1] = b1;
+            ((d0a, d1a), (d0b, d1b))
+        }
+    }
+
+    /// Accumulates sixteen pre-scaled `u16` byte offsets into a pair of 5-plane NEON accumulators using a two-stage Harley-Seal 16-input CSA tree.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
+    /// - `&[u16; 16]` - Sixteen pre-scaled `u16` byte offsets (`compact_idx << 5`).
+    /// - `&mut [uint64x2_t; 5]` - First 128-doc 5-plane accumulator.
+    /// - `&mut [uint64x2_t; 5]` - Second 128-doc 5-plane accumulator.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa5_pair_add_16_packed32_u16(
+        base: *const u8,
+        hex: &[u16; 16],
+        acc0: &mut [uint64x2_t; 5],
+        acc1: &mut [uint64x2_t; 5],
+    ) {
+        // SAFETY: Caller guarantees every `off + 32` stays in bounds of `base`.
+        unsafe {
+            let lo8: &[u16; 8] = &*(hex.as_ptr().cast::<[u16; 8]>());
+            let hi8: &[u16; 8] = &*(hex.as_ptr().add(8).cast::<[u16; 8]>());
+            let ((d0a, d1a), (d0b, d1b)): ((uint64x2_t, uint64x2_t), (uint64x2_t, uint64x2_t)) =
+                Self::neon_csa5_pair_stage8_packed32_u16(base, lo8, acc0, acc1);
+            let ((d2a, d3a), (d2b, d3b)): ((uint64x2_t, uint64x2_t), (uint64x2_t, uint64x2_t)) =
+                Self::neon_csa5_pair_stage8_packed32_u16(base, hi8, acc0, acc1);
+            let (t2a, e0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[2], d0a, d1a);
+            let (a2, e1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(t2a, d2a, d3a);
+            acc0[2] = a2;
+            let (a3, f0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[3], e0a, e1a);
+            acc0[3] = a3;
+            acc0[4] = veorq_u64(acc0[4], f0a);
+            let (t2b, e0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc1[2], d0b, d1b);
+            let (b2, e1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(t2b, d2b, d3b);
+            acc1[2] = b2;
+            let (b3, f0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc1[3], e0b, e1b);
+            acc1[3] = b3;
+            acc1[4] = veorq_u64(acc1[4], f0b);
+        }
+    }
+
+    /// Accumulates compact plane indices (final total `<= 32`, `len >= 1`) into a pair of 5-plane NEON accumulators and returns the exact bit-5 overflow planes.
+    ///
+    /// Uses 16-input + 8-input Harley-Seal CSA for the bulk prefix and folds the final `1..=4` planes with bit-5 carry capture, avoiding wasted zero-plane loads.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
+    /// - `&[u16]` - Compact plane indices (`total sum <= 32`, `len >= 1`).
+    /// - `&mut [uint64x2_t; 5]` - First 128-doc 5-plane accumulator.
+    /// - `&mut [uint64x2_t; 5]` - Second 128-doc 5-plane accumulator.
+    ///
+    /// # Returns
+    ///
+    /// - `(uint64x2_t, uint64x2_t)` - Bit-5 overflow planes `(a5_0, a5_1)`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_accum_pair5_to_6_exact_u16(
+        base: *const u8,
+        offs: &[u16],
+        acc0: &mut [uint64x2_t; 5],
+        acc1: &mut [uint64x2_t; 5],
+    ) -> (uint64x2_t, uint64x2_t) {
+        let mut rest: &[u16] = offs;
+        // SAFETY: Caller guarantees `total sum <= 32`, `offs.len() >= 1`, and every index is in bounds of `base`.
+        unsafe {
+            if rest.len() > 16 {
+                let hex: &[u16; 16] = &*(rest.as_ptr().cast::<[u16; 16]>());
+                Self::neon_csa5_pair_add_16_packed32_u16(base, hex, acc0, acc1);
+                rest = rest.get_unchecked(16..);
+            }
+            if rest.len() > 8 {
+                let oct: &[u16; 8] = &*(rest.as_ptr().cast::<[u16; 8]>());
+                Self::neon_csa5_pair_add_8_packed32_u16(base, oct, acc0, acc1);
+                rest = rest.get_unchecked(8..);
+            }
+            if rest.len() > 4 {
+                let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(0)));
+                let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(1)));
+                let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(2)));
+                let (w3a, w3b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(3)));
+                Self::neon_csa5_add_4(acc0, w0a, w1a, w2a, w3a);
+                Self::neon_csa5_add_4(acc1, w0b, w1b, w2b, w3b);
+                rest = rest.get_unchecked(4..);
+            }
+            match rest.len() {
+                4 => {
+                    let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(0)));
+                    let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(1)));
+                    let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(2)));
+                    let (w3a, w3b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(3)));
+                    (
+                        Self::neon_csa5_to_6_add_4(acc0, w0a, w1a, w2a, w3a),
+                        Self::neon_csa5_to_6_add_4(acc1, w0b, w1b, w2b, w3b),
+                    )
+                }
+                3 => {
+                    let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(0)));
+                    let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(1)));
+                    let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(2)));
+                    (
+                        Self::neon_csa5_to_6_add_3(acc0, w0a, w1a, w2a),
+                        Self::neon_csa5_to_6_add_3(acc1, w0b, w1b, w2b),
+                    )
+                }
+                2 => {
+                    let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(0)));
+                    let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(1)));
+                    (
+                        Self::neon_csa5_to_6_add_2(acc0, w0a, w1a),
+                        Self::neon_csa5_to_6_add_2(acc1, w0b, w1b),
+                    )
+                }
+                _ => {
+                    let (wa, wb): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(*rest.get_unchecked(0)));
+                    (
+                        Self::neon_csa5_to_6_add_1(acc0, wa),
+                        Self::neon_csa5_to_6_add_1(acc1, wb),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Accumulates pre-scaled `u16` byte offsets into a pair of 5-plane NEON accumulators (`sums <= 31`) from a `32B`-per-plane sub-tile.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
+    /// - `&[u16]` - Pre-scaled `u16` byte offsets.
+    /// - `&mut [uint64x2_t; 5]` - First 128-doc 5-plane accumulator.
+    /// - `&mut [uint64x2_t; 5]` - Second 128-doc 5-plane accumulator.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_accum_pair5_packed32_u16(
+        base: *const u8,
+        offs: &[u16],
+        acc0: &mut [uint64x2_t; 5],
+        acc1: &mut [uint64x2_t; 5],
+    ) {
+        let (octets, after_oct): (&[[u16; 8]], &[u16]) = offs.as_chunks::<8>();
+        let (quads, rem): (&[[u16; 4]], &[u16]) = after_oct.as_chunks::<4>();
+        // SAFETY: Caller guarantees every `off + 32` stays in bounds of `base`.
+        unsafe {
+            for oct in octets {
+                Self::neon_csa5_pair_add_8_packed32_u16(base, oct, acc0, acc1);
+            }
+            for quad in quads {
+                let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(quad[0]));
+                let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(quad[1]));
+                let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(quad[2]));
+                let (w3a, w3b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(quad[3]));
+                Self::neon_csa5_add_4(acc0, w0a, w1a, w2a, w3a);
+                Self::neon_csa5_add_4(acc1, w0b, w1b, w2b, w3b);
+            }
+            match rem.len() {
+                3 => {
+                    let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(rem[0]));
+                    let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(rem[1]));
+                    let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(rem[2]));
+                    Self::neon_csa5_add_3(acc0, w0a, w1a, w2a);
+                    Self::neon_csa5_add_3(acc1, w0b, w1b, w2b);
+                }
+                2 => {
+                    let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(rem[0]));
+                    let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(rem[1]));
+                    Self::neon_csa5_add_2(acc0, w0a, w1a);
+                    Self::neon_csa5_add_2(acc1, w0b, w1b);
+                }
+                1 => {
+                    let (wa, wb): (uint64x2_t, uint64x2_t) =
+                        Self::neon_load_packed32(base, usize::from(rem[0]));
+                    Self::neon_csa5_add_1(acc0, wa);
+                    Self::neon_csa5_add_1(acc1, wb);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Accumulates pre-scaled `u16` byte offsets into a pair of 6-plane NEON accumulators from a `32B`-per-plane sub-tile.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
+    /// - `&[u16]` - Pre-scaled `u16` byte offsets.
+    /// - `&mut [uint64x2_t; 6]` - First 128-doc 6-plane accumulator.
+    /// - `&mut [uint64x2_t; 6]` - Second 128-doc 6-plane accumulator.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_accum_pair6_packed32_u16(
+        base: *const u8,
+        offs: &[u16],
+        acc0: &mut [uint64x2_t; 6],
+        acc1: &mut [uint64x2_t; 6],
+    ) {
+        let (quads, rem): (&[[u16; 4]], &[u16]) = offs.as_chunks::<4>();
+        // SAFETY: Caller guarantees every `off + 32` stays in bounds of `base`.
+        unsafe {
+            for quad in quads {
+                let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(quad[0]));
+                let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(quad[1]));
+                let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(quad[2]));
+                let (w3a, w3b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(quad[3]));
+                Self::neon_csa_add_4(acc0, w0a, w1a, w2a, w3a);
+                Self::neon_csa_add_4(acc1, w0b, w1b, w2b, w3b);
+            }
+            for &off in rem {
+                let (wa, wb): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(off));
+                Self::neon_csa_add_1(acc0, wa);
+                Self::neon_csa_add_1(acc1, wb);
+            }
+        }
+    }
+
+    /// Cold hit-emission wrapper for a pair of consecutive 128-doc NEON blocks keeping hit extraction out of hot loop register allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Base document identifier for block 0.
+    /// - `usize` - Total matrix item capacity for masking trailing lanes.
+    /// - `(uint64x2_t, uint64x2_t)` - Threshold hit bitmasks `(ge0, ge1)` for both 128-doc blocks.
+    /// - `(&[uint64x2_t; 6], &[uint64x2_t; 6])` - 6-plane vertical accumulators `(acc0, acc1)`.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cold]
+    #[inline(never)]
+    unsafe fn neon_emit_pair_hits_cold(
+        base_doc: usize,
+        cap: usize,
+        ge: (uint64x2_t, uint64x2_t),
+        accs: (&[uint64x2_t; 6], &[uint64x2_t; 6]),
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        // SAFETY: Pure NEON lane extractions on little-endian aarch64.
+        unsafe {
+            Self::neon_emit_block_hits(base_doc, cap, ge.0, accs.0, hits, max_ov);
+            Self::neon_emit_block_hits(base_doc + 128, cap, ge.1, accs.1, hits, max_ov);
+        }
+    }
+
+    /// Evaluates one Jaccard-paired query `(q_a, q_b)` over TWO consecutive 128-doc blocks (`256` docs) using pre-scaled `u16` byte offsets (`active_count <= 2048`), `ldp` loads, and a 6-register 3-plane shared prefix.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer (`active_count <= 2048`).
+    /// - `(usize, usize)` - `(base_doc, item_capacity)` for the 256-doc pair.
+    /// - `(&[u16], &[u16], &[u16])` - Pre-scaled `u16` byte offsets `(shared, unique_a, unique_b)` with `shared.len() <= 31`.
+    /// - `(QueryThrMask<'_>, QueryThrMask<'_>)` - Threshold and mask pairs for `(q_a, q_b)`.
+    /// - `(&mut Vec<BitOverlap>, &mut u32)` - Hit collector and running max overlap for `q_a`.
+    /// - `(&mut Vec<BitOverlap>, &mut u32)` - Hit collector and running max overlap for `q_b`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(never)]
+    unsafe fn eval_swar_2q_pair5_packed32_u16_neon(
+        base: *const u8,
+        doc_cap: (usize, usize),
+        bit_offs: (&[u16], &[u16], &[u16]),
+        thrs: (QueryThrMask<'_>, QueryThrMask<'_>),
+        out_a: (&mut Vec<BitOverlap>, &mut u32),
+        out_b: (&mut Vec<BitOverlap>, &mut u32),
+    ) {
+        let (base_doc, cap): (usize, usize) = doc_cap;
+        let (shared, ua, ub): (&[u16], &[u16], &[u16]) = bit_offs;
+        let ((thr_a, masks_a), (thr_b, masks_b)): (QueryThrMask<'_>, QueryThrMask<'_>) = thrs;
+        let (hits_a, max_a): (&mut Vec<BitOverlap>, &mut u32) = out_a;
+        let (hits_b, max_b): (&mut Vec<BitOverlap>, &mut u32) = out_b;
+        let s_len: usize = shared.len();
+        let safe_a: usize = (31usize - s_len).min(ua.len());
+        let safe_b: usize = (31usize - s_len).min(ub.len());
+        let oct_a: usize = (safe_a / 8) * 8;
+        let oct_b: usize = (safe_b / 8) * 8;
+        // SAFETY: NEON is baseline on little-endian aarch64 and every pre-scaled `u16` offset stays within `base`.
+        unsafe {
+            let zero: uint64x2_t = vdupq_n_u64(0);
+            let (mut a0, mut a1, b0_init, b1_init): (
+                [uint64x2_t; 5],
+                [uint64x2_t; 5],
+                [uint64x2_t; 5],
+                [uint64x2_t; 5],
+            ) = if s_len <= 7 {
+                let (s0, s1): ([uint64x2_t; 3], [uint64x2_t; 3]) =
+                    Self::neon_init_pair3_packed32_u16(base, shared, zero);
+                let init0: [uint64x2_t; 5] = [s0[0], s0[1], s0[2], zero, zero];
+                let init1: [uint64x2_t; 5] = [s1[0], s1[1], s1[2], zero, zero];
+                (init0, init1, init0, init1)
+            } else {
+                let mut s0: [uint64x2_t; 5] = [zero; 5];
+                let mut s1: [uint64x2_t; 5] = [zero; 5];
+                Self::neon_accum_pair5_packed32_u16(base, shared, &mut s0, &mut s1);
+                (s0, s1, s0, s1)
+            };
+            let (acc_a0, acc_a1): ([uint64x2_t; 6], [uint64x2_t; 6]) = if s_len + ua.len() <= 31 {
+                Self::neon_accum_pair5_packed32_u16(base, ua, &mut a0, &mut a1);
+                (
+                    [a0[0], a0[1], a0[2], a0[3], a0[4], zero],
+                    [a1[0], a1[1], a1[2], a1[3], a1[4], zero],
+                )
+            } else if s_len + ua.len() == 32 {
+                let last_idx: usize = ua.len() - 1;
+                Self::neon_accum_pair5_packed32_u16(base, &ua[..last_idx], &mut a0, &mut a1);
+                let (wa, wb): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(ua[last_idx]));
+                let a5_0: uint64x2_t = Self::neon_csa5_to_6_add_1(&mut a0, wa);
+                let a5_1: uint64x2_t = Self::neon_csa5_to_6_add_1(&mut a1, wb);
+                (
+                    [a0[0], a0[1], a0[2], a0[3], a0[4], a5_0],
+                    [a1[0], a1[1], a1[2], a1[3], a1[4], a5_1],
+                )
+            } else {
+                Self::neon_accum_pair5_packed32_u16(base, &ua[..oct_a], &mut a0, &mut a1);
+                let mut f0: [uint64x2_t; 6] = [a0[0], a0[1], a0[2], a0[3], a0[4], zero];
+                let mut f1: [uint64x2_t; 6] = [a1[0], a1[1], a1[2], a1[3], a1[4], zero];
+                Self::neon_accum_pair6_packed32_u16(base, &ua[oct_a..], &mut f0, &mut f1);
+                (f0, f1)
+            };
+            let ge_a0: uint64x2_t = Self::neon_threshold_ge_fast(&acc_a0, thr_a, masks_a);
+            let ge_a1: uint64x2_t = Self::neon_threshold_ge_fast(&acc_a1, thr_a, masks_a);
+            let any_a: uint64x2_t = vorrq_u64(ge_a0, ge_a1);
+            if (vgetq_lane_u64(any_a, 0) | vgetq_lane_u64(any_a, 1)) != 0 {
+                Self::neon_emit_pair_hits_cold(
+                    base_doc,
+                    cap,
+                    (ge_a0, ge_a1),
+                    (&acc_a0, &acc_a1),
+                    hits_a,
+                    max_a,
+                );
+            }
+            let mut b0: [uint64x2_t; 5] = b0_init;
+            let mut b1: [uint64x2_t; 5] = b1_init;
+            let (acc_b0, acc_b1): ([uint64x2_t; 6], [uint64x2_t; 6]) = if s_len + ub.len() <= 31 {
+                Self::neon_accum_pair5_packed32_u16(base, ub, &mut b0, &mut b1);
+                (
+                    [b0[0], b0[1], b0[2], b0[3], b0[4], zero],
+                    [b1[0], b1[1], b1[2], b1[3], b1[4], zero],
+                )
+            } else if s_len + ub.len() == 32 {
+                let last_idx: usize = ub.len() - 1;
+                Self::neon_accum_pair5_packed32_u16(base, &ub[..last_idx], &mut b0, &mut b1);
+                let (wa, wb): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, usize::from(ub[last_idx]));
+                let b5_0: uint64x2_t = Self::neon_csa5_to_6_add_1(&mut b0, wa);
+                let b5_1: uint64x2_t = Self::neon_csa5_to_6_add_1(&mut b1, wb);
+                (
+                    [b0[0], b0[1], b0[2], b0[3], b0[4], b5_0],
+                    [b1[0], b1[1], b1[2], b1[3], b1[4], b5_1],
+                )
+            } else {
+                Self::neon_accum_pair5_packed32_u16(base, &ub[..oct_b], &mut b0, &mut b1);
+                let mut f0: [uint64x2_t; 6] = [b0[0], b0[1], b0[2], b0[3], b0[4], zero];
+                let mut f1: [uint64x2_t; 6] = [b1[0], b1[1], b1[2], b1[3], b1[4], zero];
+                Self::neon_accum_pair6_packed32_u16(base, &ub[oct_b..], &mut f0, &mut f1);
+                (f0, f1)
+            };
+            let ge_b0: uint64x2_t = Self::neon_threshold_ge_fast(&acc_b0, thr_b, masks_b);
+            let ge_b1: uint64x2_t = Self::neon_threshold_ge_fast(&acc_b1, thr_b, masks_b);
+            let any_b: uint64x2_t = vorrq_u64(ge_b0, ge_b1);
+            if (vgetq_lane_u64(any_b, 0) | vgetq_lane_u64(any_b, 1)) != 0 {
+                Self::neon_emit_pair_hits_cold(
+                    base_doc,
+                    cap,
+                    (ge_b0, ge_b1),
+                    (&acc_b0, &acc_b1),
+                    hits_b,
+                    max_b,
+                );
+            }
+        }
+    }
+
+    /// Evaluates a specialized zero-branch batch of `<= 32`-bit Jaccard pairs over packed `32B`-per-plane sub-tiles at a compile-time constant threshold `THR` (`1..=8`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(*const u8, usize)]` - Packed `32B`-per-plane sub-tile `(base_ptr, base_doc)` descriptors.
+    /// - `usize` - Total matrix item capacity for masking trailing lanes.
+    /// - `&[u16]` - Flat pre-scaled `u16` byte offsets (`compact_idx << 5`).
+    /// - `&[JaccardPairDesc]` - Pre-filtered pairs guaranteed to have `slot_b != usize::MAX`, `2 <= s_len <= 7`, `s_len + ua_len <= 32`, and `s_len + ub_len <= 32`.
+    /// - `&[usize]` - Slot-to-query index mapping.
+    /// - `&mut [Vec<BitOverlap>]` - Destination hit lists indexed by query index.
+    /// - `&mut [u32]` - Running per-slot maximum overlap slice.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(never)]
+    unsafe fn eval_swar_packed32_uniform_pairs_neon<const THR: u32>(
+        sub_tiles: &[(*const u8, usize)],
+        cap: usize,
+        pair_offs_u16: &[u16],
+        fast_pairs: &[JaccardPairDesc],
+        q_indices: &[usize],
+        out: &mut [Vec<BitOverlap>],
+        max_ovs: &mut [u32],
+    ) {
+        let out_ptr: *mut Vec<BitOverlap> = out.as_mut_ptr();
+        let max_ptr: *mut u32 = max_ovs.as_mut_ptr();
+        // SAFETY: NEON is baseline on little-endian aarch64; `fast_pairs` guarantees `2 <= s_len <= 7`, `s_len + u_len <= 32`, disjoint `q_idx_a != q_idx_b`, and all offsets in bounds.
+        unsafe {
+            let zero: uint64x2_t = vdupq_n_u64(0);
+            for &(planes_base, base_doc) in sub_tiles {
+                for &(slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len) in fast_pairs {
+                    let shared: &[u16] = pair_offs_u16.get_unchecked(s_off..s_off + s_len);
+                    let ua: &[u16] = pair_offs_u16.get_unchecked(ua_off..ua_off + ua_len);
+                    let ub: &[u16] = pair_offs_u16.get_unchecked(ub_off..ub_off + ub_len);
+                    let (s0, s1): ([uint64x2_t; 3], [uint64x2_t; 3]) =
+                        Self::neon_init_pair3_packed32_u16(planes_base, shared, zero);
+                    let mut a0: [uint64x2_t; 5] = [s0[0], s0[1], s0[2], zero, zero];
+                    let mut a1: [uint64x2_t; 5] = [s1[0], s1[1], s1[2], zero, zero];
+                    let (a5_0, a5_1): (uint64x2_t, uint64x2_t) =
+                        Self::neon_accum_pair5_to_6_exact_u16(planes_base, ua, &mut a0, &mut a1);
+                    let ge_a0: uint64x2_t = Self::neon_threshold_ge_const::<THR>(&a0, a5_0);
+                    let ge_a1: uint64x2_t = Self::neon_threshold_ge_const::<THR>(&a1, a5_1);
+                    let any_a: uint64x2_t = vorrq_u64(ge_a0, ge_a1);
+                    if vmaxvq_u32(vreinterpretq_u32_u64(any_a)) != 0 {
+                        let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
+                        let acc_a0: [uint64x2_t; 6] = [a0[0], a0[1], a0[2], a0[3], a0[4], a5_0];
+                        let acc_a1: [uint64x2_t; 6] = [a1[0], a1[1], a1[2], a1[3], a1[4], a5_1];
+                        Self::neon_emit_pair_hits_cold(
+                            base_doc,
+                            cap,
+                            (ge_a0, ge_a1),
+                            (&acc_a0, &acc_a1),
+                            &mut *out_ptr.add(q_idx_a),
+                            &mut *max_ptr.add(slot_a),
+                        );
+                    }
+                    let mut b0: [uint64x2_t; 5] = [s0[0], s0[1], s0[2], zero, zero];
+                    let mut b1: [uint64x2_t; 5] = [s1[0], s1[1], s1[2], zero, zero];
+                    let (b5_0, b5_1): (uint64x2_t, uint64x2_t) =
+                        Self::neon_accum_pair5_to_6_exact_u16(planes_base, ub, &mut b0, &mut b1);
+                    let ge_b0: uint64x2_t = Self::neon_threshold_ge_const::<THR>(&b0, b5_0);
+                    let ge_b1: uint64x2_t = Self::neon_threshold_ge_const::<THR>(&b1, b5_1);
+                    let any_b: uint64x2_t = vorrq_u64(ge_b0, ge_b1);
+                    if vmaxvq_u32(vreinterpretq_u32_u64(any_b)) != 0 {
+                        let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
+                        let acc_b0: [uint64x2_t; 6] = [b0[0], b0[1], b0[2], b0[3], b0[4], b5_0];
+                        let acc_b1: [uint64x2_t; 6] = [b1[0], b1[1], b1[2], b1[3], b1[4], b5_1];
+                        Self::neon_emit_pair_hits_cold(
+                            base_doc,
+                            cap,
+                            (ge_b0, ge_b1),
+                            (&acc_b0, &acc_b1),
+                            &mut *out_ptr.add(q_idx_b),
+                            &mut *max_ptr.add(slot_b),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates one single query over TWO consecutive 128-doc blocks (`256` docs) using pre-scaled `u16` byte offsets (`active_count <= 2048`) and optional upper-bound early-exit pruning.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer (`active_count <= 2048`).
+    /// - `(usize, usize)` - `(base_doc, item_capacity)` for the 256-doc pair.
+    /// - `&[u16]` - Pre-scaled `u16` byte offsets (`compact_idx << 5`).
+    /// - `(u32, &[u64; 6])` - `(eff_thr, masks)` for fast threshold evaluation.
+    /// - `(usize, u32)` - Upper-bound early-exit plan `(split_idx, pow2_shift)`.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn eval_swar_single_packed32_u16_neon(
+        base: *const u8,
+        doc_cap: (usize, usize),
+        q_offs: &[u16],
+        thr_masks: (u32, &[u64; 6]),
+        prune_plan: (usize, u32),
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        let (base_doc, cap): (usize, usize) = doc_cap;
+        let (thr, masks): (u32, &[u64; 6]) = thr_masks;
+        let (split, prune_shift): (usize, u32) = prune_plan;
+        // SAFETY: NEON is baseline on little-endian aarch64 and every pre-scaled `u16` offset stays within `base`.
+        unsafe {
+            let zero: uint64x2_t = vdupq_n_u64(0);
+            let (acc0, acc1): ([uint64x2_t; 6], [uint64x2_t; 6]) = if prune_shift != 0 {
+                let mut f0: [uint64x2_t; 6] = [zero; 6];
+                let mut f1: [uint64x2_t; 6] = [zero; 6];
+                Self::neon_accum_pair6_packed32_u16(base, &q_offs[..split], &mut f0, &mut f1);
+                let alive: uint64x2_t = vorrq_u64(
+                    Self::neon_ge_pow2_mask(&f0, prune_shift),
+                    Self::neon_ge_pow2_mask(&f1, prune_shift),
+                );
+                if (vgetq_lane_u64(alive, 0) | vgetq_lane_u64(alive, 1)) == 0 {
+                    return;
+                }
+                Self::neon_accum_pair6_packed32_u16(base, &q_offs[split..], &mut f0, &mut f1);
+                (f0, f1)
+            } else if q_offs.len() <= 31 {
+                let mut a0: [uint64x2_t; 5] = [zero; 5];
+                let mut a1: [uint64x2_t; 5] = [zero; 5];
+                Self::neon_accum_pair5_packed32_u16(base, q_offs, &mut a0, &mut a1);
+                (
+                    [a0[0], a0[1], a0[2], a0[3], a0[4], zero],
+                    [a1[0], a1[1], a1[2], a1[3], a1[4], zero],
+                )
+            } else {
+                let mut a0: [uint64x2_t; 5] = [zero; 5];
+                let mut a1: [uint64x2_t; 5] = [zero; 5];
+                Self::neon_accum_pair5_packed32_u16(base, &q_offs[..24], &mut a0, &mut a1);
+                let mut f0: [uint64x2_t; 6] = [a0[0], a0[1], a0[2], a0[3], a0[4], zero];
+                let mut f1: [uint64x2_t; 6] = [a1[0], a1[1], a1[2], a1[3], a1[4], zero];
+                Self::neon_accum_pair6_packed32_u16(base, &q_offs[24..], &mut f0, &mut f1);
+                (f0, f1)
+            };
+            let ge0: uint64x2_t = Self::neon_threshold_ge_fast(&acc0, thr, masks);
+            let ge1: uint64x2_t = Self::neon_threshold_ge_fast(&acc1, thr, masks);
+            let any_hit: uint64x2_t = vorrq_u64(ge0, ge1);
+            if (vgetq_lane_u64(any_hit, 0) | vgetq_lane_u64(any_hit, 1)) != 0 {
+                Self::neon_emit_block_hits(base_doc, cap, ge0, &acc0, hits, max_ov);
+                Self::neon_emit_block_hits(base_doc + 128, cap, ge1, &acc1, hits, max_ov);
+            }
+        }
+    }
+
+    /// Evaluates `[block_start..block_end)` 128-doc blocks from any plane buffer with zero-spill 2-block 8-input Harley-Seal CSA on little-endian ARM64.
+    ///
+    /// # Arguments
+    ///
+    /// - `(*const u32, usize, usize)` - `(words_ptr, row_stride_words, word_block_base)` addressing descriptor.
+    /// - `(usize, usize, usize)` - `(block_start, block_end, item_capacity)` for 128-doc blocks.
+    /// - `&[u16]` - Active query bit indices (`<= 63`).
+    /// - `&[u64; 6]` - Bit-replicated threshold masks for the 6-bit vertical adder.
+    /// - `(usize, u32)` - Upper-bound early-exit plan `(split_idx, pow2_shift)`.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe fn eval_swar_fast_neon_raw(
+        plane_buf: (*const u32, usize, usize),
+        block_cap: (usize, usize, usize),
+        q_bits: &[u16],
+        masks: &[u64; 6],
+        prune_plan: (usize, u32),
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        let (words_ptr, row_stride, word_block_base): (*const u32, usize, usize) = plane_buf;
+        let (block_start, block_end, cap): (usize, usize, usize) = block_cap;
+        let (split, prune_shift): (usize, u32) = prune_plan;
+        // SAFETY: NEON is baseline on little-endian aarch64 and all row offsets stay within `words_ptr`.
+        unsafe {
+            let zero: uint64x2_t = vdupq_n_u64(0);
+            let mut block_idx: usize = block_start;
+            while block_idx + 2 <= block_end {
+                let word_off: usize = (block_idx - word_block_base) * 4;
+                let base_doc: usize = block_idx * 128;
+                let (mut acc0, mut acc1): ([uint64x2_t; 6], [uint64x2_t; 6]) = if prune_shift != 0 {
+                    let (mut a0, mut a1): ([uint64x2_t; 6], [uint64x2_t; 6]) =
+                        Self::neon_accum_pair_bits_fresh(
+                            words_ptr,
+                            row_stride,
+                            word_off,
+                            &q_bits[..split],
+                            zero,
+                        );
+                    let alive: uint64x2_t = vorrq_u64(
+                        Self::neon_ge_pow2_mask(&a0, prune_shift),
+                        Self::neon_ge_pow2_mask(&a1, prune_shift),
+                    );
+                    if (vgetq_lane_u64(alive, 0) | vgetq_lane_u64(alive, 1)) == 0 {
+                        block_idx += 2;
+                        continue;
+                    }
+                    Self::neon_accum_pair_bits(
+                        words_ptr,
+                        row_stride,
+                        word_off,
+                        &q_bits[split..],
+                        &mut a0,
+                        &mut a1,
+                    );
+                    (a0, a1)
+                } else {
+                    Self::neon_accum_pair_bits_fresh(words_ptr, row_stride, word_off, q_bits, zero)
+                };
+                let ones: uint64x2_t = vdupq_n_u64(u64::MAX);
+                let vmasks: [uint64x2_t; 6] = [
+                    vdupq_n_u64(masks[0]),
+                    vdupq_n_u64(masks[1]),
+                    vdupq_n_u64(masks[2]),
+                    vdupq_n_u64(masks[3]),
+                    vdupq_n_u64(masks[4]),
+                    vdupq_n_u64(masks[5]),
+                ];
+                let ge0: uint64x2_t = Self::neon_threshold_ge(&acc0, &vmasks, ones);
+                let ge1: uint64x2_t = Self::neon_threshold_ge(&acc1, &vmasks, ones);
+                let any_hit: uint64x2_t = vorrq_u64(ge0, ge1);
+                if (vgetq_lane_u64(any_hit, 0) | vgetq_lane_u64(any_hit, 1)) != 0 {
+                    Self::neon_emit_block_hits(base_doc, cap, ge0, &acc0, hits, max_ov);
+                    Self::neon_emit_block_hits(base_doc + 128, cap, ge1, &acc1, hits, max_ov);
+                }
+                let _: &mut [uint64x2_t; 6] = &mut acc0;
+                let _: &mut [uint64x2_t; 6] = &mut acc1;
+                block_idx += 2;
+            }
+            if block_idx < block_end {
+                let word_off: usize = (block_idx - word_block_base) * 4;
+                let base_doc: usize = block_idx * 128;
+                let mut acc: [uint64x2_t; 6] = [zero; 6];
+                Self::neon_accum_single_bits(words_ptr, row_stride, word_off, q_bits, &mut acc);
+                let ones: uint64x2_t = vdupq_n_u64(u64::MAX);
+                let vmasks: [uint64x2_t; 6] = [
+                    vdupq_n_u64(masks[0]),
+                    vdupq_n_u64(masks[1]),
+                    vdupq_n_u64(masks[2]),
+                    vdupq_n_u64(masks[3]),
+                    vdupq_n_u64(masks[4]),
+                    vdupq_n_u64(masks[5]),
+                ];
+                let ge: uint64x2_t = Self::neon_threshold_ge(&acc, &vmasks, ones);
+                if (vgetq_lane_u64(ge, 0) | vgetq_lane_u64(ge, 1)) != 0 {
+                    Self::neon_emit_block_hits(base_doc, cap, ge, &acc, hits, max_ov);
+                }
+            }
+        }
+    }
+
+    /// Evaluates `[block_start..block_end)` 128-doc blocks on little-endian ARM64 using NEON Harley-Seal 3:2 CSA vertical adders.
+    ///
+    /// # Arguments
+    ///
+    /// - `(usize, usize)` - Inclusive start and exclusive end 128-doc block indices (`block_end * 4 <= wpp`).
+    /// - `&[u16]` - Active query bit indices (`<= 63`).
+    /// - `&[u64; 6]` - Bit-replicated threshold masks for the 6-bit vertical adder.
+    /// - `(usize, u32)` - Upper-bound early-exit plan `(split_idx, pow2_shift)`.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) unsafe fn eval_swar_fast_neon(
+        &self,
+        block_range: (usize, usize),
+        q_bits: &[u16],
+        masks: &[u64; 6],
+        prune_plan: (usize, u32),
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        let (block_start, block_end): (usize, usize) = block_range;
+        unsafe {
+            Self::eval_swar_fast_neon_raw(
+                (self.get_words().as_ptr(), self.get_words_per_plane(), 0),
+                (block_start, block_end, self.get_item_capacity()),
+                q_bits,
+                masks,
+                prune_plan,
+                hits,
+                max_ov,
+            );
+        }
+    }
+
+    /// Evaluates a group of `2..=16` correlated queries over `block_range` amortizing shared bit-plane loads and CSA sums in NEON registers.
+    ///
+    /// # Arguments
+    ///
+    /// - `(usize, usize)` - Inclusive start and exclusive end 128-doc block indices (`block_end * 4 <= wpp`).
+    /// - `(&[u16], *const [u16; 64], &[u8])` - Shared bit-plane slice paired with per-query residual buffer pointer and lengths.
+    /// - `&[usize]` - Query indices into `out` matching the residual buffers.
+    /// - `&[u64; 6]` - Bit-replicated threshold masks.
+    /// - `&mut [Vec<BitOverlap>]` - Destination batch hit lists.
+    /// - `&mut [u32]` - Per-query running maximum overlap slice matching `q_indices`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe fn eval_swar_fast_neon_shared(
+        &self,
+        block_range: (usize, usize),
+        bits_plan: (&[u16], *const [u16; 64], &[u8]),
+        q_indices: &[usize],
+        masks: &[u64; 6],
+        out: &mut [Vec<BitOverlap>],
+        max_ovs: &mut [u32],
+    ) {
+        let (block_start, block_end): (usize, usize) = block_range;
+        let (shared_bits, unique_ptr, unique_lens): (&[u16], *const [u16; 64], &[u8]) = bits_plan;
+        let wpp: usize = self.get_words_per_plane();
+        let cap: usize = self.get_item_capacity();
+        let words_ptr: *const u32 = self.get_words().as_ptr();
+        // SAFETY: NEON is baseline on little-endian aarch64 and all row offsets stay within `words`.
+        unsafe {
+            let vmasks: [uint64x2_t; 6] = [
+                vdupq_n_u64(masks[0]),
+                vdupq_n_u64(masks[1]),
+                vdupq_n_u64(masks[2]),
+                vdupq_n_u64(masks[3]),
+                vdupq_n_u64(masks[4]),
+                vdupq_n_u64(masks[5]),
+            ];
+            let zero: uint64x2_t = vdupq_n_u64(0);
+            let ones: uint64x2_t = vdupq_n_u64(u64::MAX);
+            let mut block_idx: usize = block_start;
+            while block_idx + 2 <= block_end {
+                let word_off: usize = block_idx * 4;
+                let base_doc: usize = block_idx * 128;
+                let (base0, base1): ([uint64x2_t; 6], [uint64x2_t; 6]) =
+                    Self::neon_accum_pair_bits_fresh(words_ptr, wpp, word_off, shared_bits, zero);
+                for (m, &q_idx) in q_indices.iter().enumerate() {
+                    let mut acc0: [uint64x2_t; 6] = base0;
+                    let mut acc1: [uint64x2_t; 6] = base1;
+                    let unique_bits: &[u16] = from_raw_parts(
+                        unique_ptr.add(m).cast::<u16>(),
+                        usize::from(unique_lens[m]),
+                    );
+                    Self::neon_accum_pair_bits(
+                        words_ptr,
+                        wpp,
+                        word_off,
+                        unique_bits,
+                        &mut acc0,
+                        &mut acc1,
+                    );
+                    let ge0: uint64x2_t = Self::neon_threshold_ge(&acc0, &vmasks, ones);
+                    let ge1: uint64x2_t = Self::neon_threshold_ge(&acc1, &vmasks, ones);
+                    let any_hit: uint64x2_t = vorrq_u64(ge0, ge1);
+                    if (vgetq_lane_u64(any_hit, 0) | vgetq_lane_u64(any_hit, 1)) != 0 {
+                        Self::neon_emit_block_hits(
+                            base_doc,
+                            cap,
+                            ge0,
+                            &acc0,
+                            &mut out[q_idx],
+                            &mut max_ovs[m],
+                        );
+                        Self::neon_emit_block_hits(
+                            base_doc + 128,
+                            cap,
+                            ge1,
+                            &acc1,
+                            &mut out[q_idx],
+                            &mut max_ovs[m],
+                        );
+                    }
+                }
+                block_idx += 2;
+            }
+            if block_idx < block_end {
+                let word_off: usize = block_idx * 4;
+                let base_doc: usize = block_idx * 128;
+                let mut base_acc: [uint64x2_t; 6] = [zero; 6];
+                Self::neon_accum_single_bits(words_ptr, wpp, word_off, shared_bits, &mut base_acc);
+                for (m, &q_idx) in q_indices.iter().enumerate() {
+                    let mut acc: [uint64x2_t; 6] = base_acc;
+                    let unique_bits: &[u16] = from_raw_parts(
+                        unique_ptr.add(m).cast::<u16>(),
+                        usize::from(unique_lens[m]),
+                    );
+                    Self::neon_accum_single_bits(words_ptr, wpp, word_off, unique_bits, &mut acc);
+                    let ge: uint64x2_t = Self::neon_threshold_ge(&acc, &vmasks, ones);
+                    if (vgetq_lane_u64(ge, 0) | vgetq_lane_u64(ge, 1)) != 0 {
+                        Self::neon_emit_block_hits(
+                            base_doc,
+                            cap,
+                            ge,
+                            &acc,
+                            &mut out[q_idx],
+                            &mut max_ovs[m],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Advances a 6-plane NEON vertical accumulator by four loaded 128-lane bit-plane vectors using a Harley-Seal 3:2 CSA.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 6]` - 6-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - First 128-lane bit-plane word.
+    /// - `uint64x2_t` - Second 128-lane bit-plane word.
+    /// - `uint64x2_t` - Third 128-lane bit-plane word.
+    /// - `uint64x2_t` - Fourth 128-lane bit-plane word.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa_add_4(
+        acc: &mut [uint64x2_t; 6],
+        w0: uint64x2_t,
+        w1: uint64x2_t,
+        w2: uint64x2_t,
+        w3: uint64x2_t,
+    ) {
+        // SAFETY: Pure NEON (and ARMv8.2 `sha3` when enabled) register arithmetic on little-endian aarch64.
+        unsafe {
+            let (s0, k1_a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[0], w0, w1);
+            let (a0, k1_b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0, w2, w3);
+            acc[0] = a0;
+            let (a1, k2): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc[1], k1_a, k1_b);
+            acc[1] = a1;
+            let k3: uint64x2_t = vandq_u64(acc[2], k2);
+            acc[2] = veorq_u64(acc[2], k2);
+            let k4: uint64x2_t = vandq_u64(acc[3], k3);
+            acc[3] = veorq_u64(acc[3], k3);
+            let k5: uint64x2_t = vandq_u64(acc[4], k4);
+            acc[4] = veorq_u64(acc[4], k4);
+            acc[5] = veorq_u64(acc[5], k5);
+        }
+    }
+
+    /// Advances a 6-plane NEON vertical accumulator by one loaded 128-lane bit-plane vector.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [uint64x2_t; 6]` - 6-plane NEON vertical accumulator.
+    /// - `uint64x2_t` - Loaded 128-lane bit-plane word.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_csa_add_1(acc: &mut [uint64x2_t; 6], w: uint64x2_t) {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            let k0: uint64x2_t = vandq_u64(acc[0], w);
+            acc[0] = veorq_u64(acc[0], w);
+            let k1: uint64x2_t = vandq_u64(acc[1], k0);
+            acc[1] = veorq_u64(acc[1], k0);
+            let k2: uint64x2_t = vandq_u64(acc[2], k1);
+            acc[2] = veorq_u64(acc[2], k1);
+            let k3: uint64x2_t = vandq_u64(acc[3], k2);
+            acc[3] = veorq_u64(acc[3], k2);
+            let k4: uint64x2_t = vandq_u64(acc[4], k3);
+            acc[4] = veorq_u64(acc[4], k3);
+            acc[5] = veorq_u64(acc[5], k4);
+        }
+    }
+
+    /// Computes the NEON 128-lane `>= threshold` bitmask for a 6-plane vertical accumulator using pre-broadcast masks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[uint64x2_t; 6]` - 6-plane vertical accumulator.
+    /// - `&[uint64x2_t; 6]` - Pre-broadcast NEON threshold masks.
+    /// - `uint64x2_t` - All-ones vector.
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - Bitmask of lanes meeting or exceeding the overlap threshold.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_threshold_ge(
+        acc: &[uint64x2_t; 6],
+        vmasks: &[uint64x2_t; 6],
+        ones: uint64x2_t,
+    ) -> uint64x2_t {
+        // SAFETY: Pure NEON register operations on little-endian aarch64.
+        unsafe {
+            let mut ge: uint64x2_t = ones;
+            ge = vbslq_u64(vmasks[0], vandq_u64(acc[0], ge), vorrq_u64(acc[0], ge));
+            ge = vbslq_u64(vmasks[1], vandq_u64(acc[1], ge), vorrq_u64(acc[1], ge));
+            ge = vbslq_u64(vmasks[2], vandq_u64(acc[2], ge), vorrq_u64(acc[2], ge));
+            ge = vbslq_u64(vmasks[3], vandq_u64(acc[3], ge), vorrq_u64(acc[3], ge));
+            ge = vbslq_u64(vmasks[4], vandq_u64(acc[4], ge), vorrq_u64(acc[4], ge));
+            vbslq_u64(vmasks[5], vandq_u64(acc[5], ge), vorrq_u64(acc[5], ge))
+        }
+    }
+
+    /// Emits hits from a 128-lane NEON vertical accumulator pair when `ge` has any matching lane.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Base document identifier for lane 0.
+    /// - `usize` - Total matrix item capacity for masking trailing lanes.
+    /// - `uint64x2_t` - 128-lane `>= threshold` bitmask.
+    /// - `&[uint64x2_t; 6]` - 6-plane vertical accumulator.
+    /// - `&mut Vec<BitOverlap>` - Output hit collector.
+    /// - `&mut u32` - Running maximum observed overlap.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_emit_block_hits(
+        base_doc: usize,
+        cap: usize,
+        ge: uint64x2_t,
+        acc: &[uint64x2_t; 6],
+        hits: &mut Vec<BitOverlap>,
+        max_ov: &mut u32,
+    ) {
+        // SAFETY: Pure NEON lane extractions on little-endian aarch64.
+        unsafe {
+            let hit_lo: u64 = vgetq_lane_u64(ge, 0);
+            if hit_lo != 0 {
+                Self::emit_fast_lane_hits(
+                    base_doc,
+                    hit_lo,
+                    [
+                        vgetq_lane_u64(acc[0], 0),
+                        vgetq_lane_u64(acc[1], 0),
+                        vgetq_lane_u64(acc[2], 0),
+                        vgetq_lane_u64(acc[3], 0),
+                        vgetq_lane_u64(acc[4], 0),
+                        vgetq_lane_u64(acc[5], 0),
+                    ],
+                    hits,
+                    max_ov,
+                );
+            }
+            let rem_hi: usize = cap.saturating_sub(base_doc + SWAR_CHUNK_BITS);
+            let valid_hi: u64 = if rem_hi >= SWAR_CHUNK_BITS {
+                u64::MAX
+            } else {
+                (1_u64 << rem_hi) - 1
+            };
+            let hit_hi: u64 = vgetq_lane_u64(ge, 1) & valid_hi;
+            if hit_hi != 0 {
+                Self::emit_fast_lane_hits(
+                    base_doc + SWAR_CHUNK_BITS,
+                    hit_hi,
+                    [
+                        vgetq_lane_u64(acc[0], 1),
+                        vgetq_lane_u64(acc[1], 1),
+                        vgetq_lane_u64(acc[2], 1),
+                        vgetq_lane_u64(acc[3], 1),
+                        vgetq_lane_u64(acc[4], 1),
+                        vgetq_lane_u64(acc[5], 1),
+                    ],
+                    hits,
+                    max_ov,
+                );
+            }
+        }
+    }
+
+    /// Evaluates L1D/L2-tiled NEON blocks for a batch of eligible fast queries in a single matrix pass.
+    ///
+    /// On large corpora (`wpp >= SWAR_PACK_MIN_WPP`) with `>= SWAR_PACK_MIN_QUERIES` queries, applies
+    /// GotoBLAS-style contiguous 2D tile packing per doc-tile with dynamic top-k threshold raising and
+    /// mathematically sound upper-bound early-exit pruning.
+    ///
+    /// # Arguments
+    ///
+    /// - `(&[&Sdr], &[usize])` - Full batch of query SDRs paired with locality-ordered eligible query indices.
+    /// - `&[u64; 6]` - Initial bit-replicated threshold masks for the 6-bit vertical adder.
+    /// - `&mut [u32]` - Per-slot dynamic effective minimum overlap thresholds.
+    /// - `Option<usize>` - Optional per-query top-k cap enabling dynamic threshold raising.
+    /// - `&mut [Vec<BitOverlap>]` - Destination hit lists aligned with `queries`.
+    /// - `&mut [u32]` - Running per-slot maximum overlap slice.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Starting 64-doc scalar SWAR chunk index after NEON-covered blocks.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) fn eval_swar_batch_neon_tiles(
+        &self,
+        batch: (&[&Sdr], &[usize]),
+        masks: &[u64; 6],
+        eff_thrs: &mut [u32],
+        top_k: Option<usize>,
+        out: &mut [Vec<BitOverlap>],
+        max_ovs: &mut [u32],
+    ) -> usize {
+        let (queries, q_indices): (&[&Sdr], &[usize]) = batch;
+        let wpp: usize = self.get_words_per_plane();
+        let neon_chunks: usize = wpp / 4;
+        if neon_chunks == 0 {
+            return 0;
+        }
+        let planes: usize = usize::from(self.get_width());
+        let tile_blocks: usize = if planes <= 1024 {
+            SWAR_NEON_TILE_BLOCKS
+        } else if planes <= 2048 {
+            SWAR_NEON_TILE_BLOCKS_WIDE
+        } else {
+            SWAR_NEON_TILE_BLOCKS_ULTRA_WIDE
+        };
+        if wpp >= SWAR_PACK_MIN_WPP && q_indices.len() >= SWAR_PACK_MIN_QUERIES {
+            let cap: usize = self.get_item_capacity();
+            let src_ptr: *const u32 = self.get_words().as_ptr();
+            let (active_planes, q_remapped, q_ranges): (Vec<u16>, Vec<u16>, Vec<(usize, usize)>) =
+                self.build_packed_query_remap(queries, q_indices);
+            let active_count: usize = active_planes.len();
+            let (pair_bits, pairs): JaccardPairPlan =
+                Self::build_packed_jaccard_pairs(active_count, &q_remapped, &q_ranges);
+            let use_packed32_u16: bool = active_count <= 2048;
+            let mut fast_pairs: Vec<JaccardPairDesc> = Vec::new();
+            let mut slow_pairs: Vec<JaccardPairDesc> = Vec::new();
+            if use_packed32_u16 {
+                fast_pairs.reserve(pairs.len());
+                for &desc in &pairs {
+                    let (_, slot_b, _, s_len, _, ua_len, _, ub_len): JaccardPairDesc = desc;
+                    let len_a: usize = s_len + ua_len;
+                    let len_b: usize = s_len + ub_len;
+                    if slot_b != usize::MAX
+                        && (2..=7).contains(&s_len)
+                        && ua_len.min(ub_len) >= 1
+                        && len_a.max(len_b) <= 32
+                    {
+                        fast_pairs.push(desc);
+                    } else {
+                        slow_pairs.push(desc);
+                    }
+                }
+                fast_pairs.sort_unstable_by_key(|d: &JaccardPairDesc| (d.3, d.5, d.7));
+            }
+            let max_tile_words: usize = tile_blocks * 4;
+            let stride_32: usize = active_count * 8 + 32;
+            let needed_words: usize = (active_count * max_tile_words).max(stride_32 * 8);
+            let mut q_masks_cache: Vec<[u64; 6]> = Vec::with_capacity(q_indices.len());
+            let mut q_prune_cache: Vec<(usize, u32)> = Vec::with_capacity(q_indices.len());
+            for (slot_idx, _) in q_indices.iter().enumerate() {
+                let (r_start, r_end): (usize, usize) = q_ranges[slot_idx];
+                let cur_thr: u32 = eff_thrs[slot_idx];
+                q_masks_cache.push(Self::make_fast_masks(cur_thr));
+                q_prune_cache.push(Self::compute_prune_plan(r_end - r_start, cur_thr));
+            }
+            let mut uniform_fast_thr: u32 = if !fast_pairs.is_empty() {
+                let first_thr: u32 = eff_thrs[0];
+                if (1..=7).contains(&first_thr) {
+                    first_thr
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            THREAD_SWAR_PACK_BUF.with(|cell: &RefCell<Vec<u32>>| {
+                let mut pack_guard: RefMut<'_, Vec<u32>> = cell.borrow_mut();
+                if pack_guard.len() < needed_words {
+                    pack_guard.resize(needed_words, 0);
+                }
+                let base_ptr: *mut u32 = pack_guard.as_mut_ptr();
+                let mut tile_start: usize = 0;
+                while tile_start < neon_chunks {
+                    if tile_start + 8 <= neon_chunks && use_packed32_u16 {
+                        let word_start: usize = tile_start * 4;
+                        let use_super8: bool = tile_start + 16 <= neon_chunks;
+                        let sub_count: usize = if use_super8 { 8 } else { 4 };
+                        let mut sub_tiles: [(*const u8, usize); 8] =
+                            [(base_ptr.cast::<u8>(), 0); 8];
+                        if use_super8 {
+                            // SAFETY: `pack_guard.len() >= 8 * stride_32`.
+                            let p0: *mut u32 = base_ptr;
+                            let p1: *mut u32 = unsafe { base_ptr.add(stride_32) };
+                            let p2: *mut u32 = unsafe { base_ptr.add(stride_32 * 2) };
+                            let p3: *mut u32 = unsafe { base_ptr.add(stride_32 * 3) };
+                            let p4: *mut u32 = unsafe { base_ptr.add(stride_32 * 4) };
+                            let p5: *mut u32 = unsafe { base_ptr.add(stride_32 * 5) };
+                            let p6: *mut u32 = unsafe { base_ptr.add(stride_32 * 6) };
+                            let p7: *mut u32 = unsafe { base_ptr.add(stride_32 * 7) };
+                            if active_count == planes {
+                                let mut row: *const u32 = unsafe { src_ptr.add(word_start) };
+                                let mut dst_off: usize = 0;
+                                for _ in 0..planes {
+                                    // SAFETY: `word_start + 64 <= wpp`; each sub-tile holds `planes * 8` `u32` words (`32B/plane`).
+                                    unsafe {
+                                        copy_nonoverlapping(row, p0.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(8), p1.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(16), p2.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(24), p3.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(32), p4.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(40), p5.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(48), p6.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(56), p7.add(dst_off), 8);
+                                        row = row.add(wpp);
+                                    }
+                                    dst_off += 8;
+                                }
+                            } else {
+                                for (compact_idx, &bit) in active_planes.iter().enumerate() {
+                                    // SAFETY: `bit < planes` and `word_start + 64 <= wpp`.
+                                    unsafe {
+                                        let row: *const u32 =
+                                            src_ptr.add(usize::from(bit) * wpp + word_start);
+                                        let dst_off: usize = compact_idx * 8;
+                                        copy_nonoverlapping(row, p0.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(8), p1.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(16), p2.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(24), p3.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(32), p4.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(40), p5.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(48), p6.add(dst_off), 8);
+                                        copy_nonoverlapping(row.add(56), p7.add(dst_off), 8);
+                                    }
+                                }
+                            }
+                            sub_tiles = [
+                                (p0.cast::<u8>(), tile_start * 128),
+                                (p1.cast::<u8>(), (tile_start + 2) * 128),
+                                (p2.cast::<u8>(), (tile_start + 4) * 128),
+                                (p3.cast::<u8>(), (tile_start + 6) * 128),
+                                (p4.cast::<u8>(), (tile_start + 8) * 128),
+                                (p5.cast::<u8>(), (tile_start + 10) * 128),
+                                (p6.cast::<u8>(), (tile_start + 12) * 128),
+                                (p7.cast::<u8>(), (tile_start + 14) * 128),
+                            ];
+                        } else {
+                            // SAFETY: `pack_guard.len() >= 4 * stride_32`.
+                            let p0: *mut u32 = base_ptr;
+                            let p1: *mut u32 = unsafe { base_ptr.add(stride_32) };
+                            let p2: *mut u32 = unsafe { base_ptr.add(stride_32 * 2) };
+                            let p3: *mut u32 = unsafe { base_ptr.add(stride_32 * 3) };
+                            for (compact_idx, &bit) in active_planes.iter().enumerate() {
+                                // SAFETY: `bit < planes` and `word_start + 32 <= wpp`.
+                                unsafe {
+                                    let row: *const u32 =
+                                        src_ptr.add(usize::from(bit) * wpp + word_start);
+                                    let dst_off: usize = compact_idx * 8;
+                                    copy_nonoverlapping(row, p0.add(dst_off), 8);
+                                    copy_nonoverlapping(row.add(8), p1.add(dst_off), 8);
+                                    copy_nonoverlapping(row.add(16), p2.add(dst_off), 8);
+                                    copy_nonoverlapping(row.add(24), p3.add(dst_off), 8);
+                                }
+                            }
+                            sub_tiles[0] = (p0.cast::<u8>(), tile_start * 128);
+                            sub_tiles[1] = (p1.cast::<u8>(), (tile_start + 2) * 128);
+                            sub_tiles[2] = (p2.cast::<u8>(), (tile_start + 4) * 128);
+                            sub_tiles[3] = (p3.cast::<u8>(), (tile_start + 6) * 128);
+                        }
+                        let active_sub_tiles: &[(*const u8, usize)] = &sub_tiles[..sub_count];
+                        let rem_pairs: &[JaccardPairDesc] = if uniform_fast_thr != 0 {
+                            // SAFETY: NEON is baseline on little-endian aarch64 and every `fast_pairs` entry satisfies the uniform fast-path preconditions.
+                            unsafe {
+                                match uniform_fast_thr {
+                                    1 => Self::eval_swar_packed32_uniform_pairs_neon::<1>(
+                                        active_sub_tiles,
+                                        cap,
+                                        &pair_bits,
+                                        &fast_pairs,
+                                        q_indices,
+                                        out,
+                                        max_ovs,
+                                    ),
+                                    2 => Self::eval_swar_packed32_uniform_pairs_neon::<2>(
+                                        active_sub_tiles,
+                                        cap,
+                                        &pair_bits,
+                                        &fast_pairs,
+                                        q_indices,
+                                        out,
+                                        max_ovs,
+                                    ),
+                                    3 => Self::eval_swar_packed32_uniform_pairs_neon::<3>(
+                                        active_sub_tiles,
+                                        cap,
+                                        &pair_bits,
+                                        &fast_pairs,
+                                        q_indices,
+                                        out,
+                                        max_ovs,
+                                    ),
+                                    4 => Self::eval_swar_packed32_uniform_pairs_neon::<4>(
+                                        active_sub_tiles,
+                                        cap,
+                                        &pair_bits,
+                                        &fast_pairs,
+                                        q_indices,
+                                        out,
+                                        max_ovs,
+                                    ),
+                                    5 => Self::eval_swar_packed32_uniform_pairs_neon::<5>(
+                                        active_sub_tiles,
+                                        cap,
+                                        &pair_bits,
+                                        &fast_pairs,
+                                        q_indices,
+                                        out,
+                                        max_ovs,
+                                    ),
+                                    6 => Self::eval_swar_packed32_uniform_pairs_neon::<6>(
+                                        active_sub_tiles,
+                                        cap,
+                                        &pair_bits,
+                                        &fast_pairs,
+                                        q_indices,
+                                        out,
+                                        max_ovs,
+                                    ),
+                                    _ => Self::eval_swar_packed32_uniform_pairs_neon::<7>(
+                                        active_sub_tiles,
+                                        cap,
+                                        &pair_bits,
+                                        &fast_pairs,
+                                        q_indices,
+                                        out,
+                                        max_ovs,
+                                    ),
+                                }
+                            }
+                            &slow_pairs
+                        } else {
+                            &pairs
+                        };
+                        for &(planes_base, base_doc) in active_sub_tiles {
+                            for &(slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len) in
+                                rem_pairs
+                            {
+                                let q_idx_a: usize = q_indices[slot_a];
+                                let cur_thr_a: u32 = eff_thrs[slot_a];
+                                let len_a: usize = s_len + ua_len;
+                                let active_a: bool = cur_thr_a <= (len_a as u32);
+                                if slot_b != usize::MAX {
+                                    let q_idx_b: usize = q_indices[slot_b];
+                                    let cur_thr_b: u32 = eff_thrs[slot_b];
+                                    let len_b: usize = s_len + ub_len;
+                                    let active_b: bool = cur_thr_b <= (len_b as u32);
+                                    if active_a
+                                        && active_b
+                                        && s_len <= 31
+                                        && q_prune_cache[slot_a].1 == 0
+                                        && q_prune_cache[slot_b].1 == 0
+                                    {
+                                        let shared_slice: &[u16] = &pair_bits[s_off..s_off + s_len];
+                                        let ua_slice: &[u16] = &pair_bits[ua_off..ua_off + ua_len];
+                                        let ub_slice: &[u16] = &pair_bits[ub_off..ub_off + ub_len];
+                                        // SAFETY: NEON is baseline on little-endian aarch64 and `q_idx_a != q_idx_b` guarantees disjoint hit vectors.
+                                        unsafe {
+                                            let out_ptr: *mut Vec<BitOverlap> = out.as_mut_ptr();
+                                            let max_ptr: *mut u32 = max_ovs.as_mut_ptr();
+                                            let hits_a: &mut Vec<BitOverlap> =
+                                                &mut *out_ptr.add(q_idx_a);
+                                            let hits_b: &mut Vec<BitOverlap> =
+                                                &mut *out_ptr.add(q_idx_b);
+                                            let max_a: &mut u32 = &mut *max_ptr.add(slot_a);
+                                            let max_b: &mut u32 = &mut *max_ptr.add(slot_b);
+                                            Self::eval_swar_2q_pair5_packed32_u16_neon(
+                                                planes_base,
+                                                (base_doc, cap),
+                                                (shared_slice, ua_slice, ub_slice),
+                                                (
+                                                    (cur_thr_a, &q_masks_cache[slot_a]),
+                                                    (cur_thr_b, &q_masks_cache[slot_b]),
+                                                ),
+                                                (hits_a, max_a),
+                                                (hits_b, max_b),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    for (slot_idx, q_idx) in [(slot_a, q_idx_a), (slot_b, q_idx_b)]
+                                    {
+                                        let (r_start, r_end): (usize, usize) = q_ranges[slot_idx];
+                                        let q_offs: &[u16] = &q_remapped[r_start..r_end];
+                                        let cur_thr: u32 = eff_thrs[slot_idx];
+                                        if cur_thr > (q_offs.len() as u32) {
+                                            continue;
+                                        }
+                                        // SAFETY: NEON is baseline on little-endian aarch64 and all pre-scaled offsets stay in bounds.
+                                        unsafe {
+                                            Self::eval_swar_single_packed32_u16_neon(
+                                                planes_base,
+                                                (base_doc, cap),
+                                                q_offs,
+                                                (cur_thr, &q_masks_cache[slot_idx]),
+                                                q_prune_cache[slot_idx],
+                                                &mut out[q_idx],
+                                                &mut max_ovs[slot_idx],
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if !active_a {
+                                    continue;
+                                }
+                                let (r_start, r_end): (usize, usize) = q_ranges[slot_a];
+                                let q_offs: &[u16] = &q_remapped[r_start..r_end];
+                                // SAFETY: NEON is baseline on little-endian aarch64 and all pre-scaled offsets stay in bounds.
+                                unsafe {
+                                    Self::eval_swar_single_packed32_u16_neon(
+                                        planes_base,
+                                        (base_doc, cap),
+                                        q_offs,
+                                        (cur_thr_a, &q_masks_cache[slot_a]),
+                                        q_prune_cache[slot_a],
+                                        &mut out[q_idx_a],
+                                        &mut max_ovs[slot_a],
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(k) = top_k {
+                            let raise_floor: usize = if uniform_fast_thr != 0 {
+                                k.saturating_mul(8)
+                            } else {
+                                k
+                            };
+                            for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
+                                if out[q_idx].len() >= raise_floor {
+                                    let cur_thr: u32 = eff_thrs[slot_idx];
+                                    let new_thr: u32 = Self::raise_top_k_threshold(
+                                        &out[q_idx],
+                                        k,
+                                        cur_thr,
+                                        max_ovs[slot_idx],
+                                    );
+                                    if new_thr != cur_thr {
+                                        let (r_start, r_end): (usize, usize) = q_ranges[slot_idx];
+                                        eff_thrs[slot_idx] = new_thr;
+                                        q_masks_cache[slot_idx] = Self::make_fast_masks(new_thr);
+                                        q_prune_cache[slot_idx] =
+                                            Self::compute_prune_plan(r_end - r_start, new_thr);
+                                        uniform_fast_thr = 0;
+                                    }
+                                }
+                            }
+                        }
+                        tile_start += sub_count * 2;
+                        continue;
+                    }
+                    let tile_end: usize = (tile_start + tile_blocks).min(neon_chunks);
+                    let tile_words: usize = (tile_end - tile_start) * 4;
+                    let word_start: usize = tile_start * 4;
+                    for (compact_idx, &bit) in active_planes.iter().enumerate() {
+                        // SAFETY: `bit < planes` and `word_start + tile_words <= wpp`; `base_ptr` holds `active_count * max_tile_words` words.
+                        unsafe {
+                            copy_nonoverlapping(
+                                src_ptr.add(usize::from(bit) * wpp + word_start),
+                                base_ptr.add(compact_idx * tile_words),
+                                tile_words,
+                            );
+                        }
+                    }
+                    for (slot_idx, &q_idx) in q_indices.iter().enumerate() {
+                        let (r_start, r_end): (usize, usize) = q_ranges[slot_idx];
+                        let q_bits: &[u16] = &q_remapped[r_start..r_end];
+                        let cur_thr: u32 = eff_thrs[slot_idx];
+                        if cur_thr > (q_bits.len() as u32) {
+                            continue;
+                        }
+                        let prev_len: usize = out[q_idx].len();
+                        // SAFETY: NEON is baseline on little-endian aarch64 and all remapped bits are `< active_count`.
+                        unsafe {
+                            Self::eval_swar_fast_neon_raw(
+                                (base_ptr, tile_words, tile_start),
+                                (tile_start, tile_end, cap),
+                                q_bits,
+                                &q_masks_cache[slot_idx],
+                                q_prune_cache[slot_idx],
+                                &mut out[q_idx],
+                                &mut max_ovs[slot_idx],
+                            );
+                        }
+                        if let Some(k) = top_k
+                            && out[q_idx].len() > prev_len
+                        {
+                            let new_thr: u32 = Self::raise_top_k_threshold(
+                                &out[q_idx],
+                                k,
+                                cur_thr,
+                                max_ovs[slot_idx],
+                            );
+                            if new_thr != cur_thr {
+                                eff_thrs[slot_idx] = new_thr;
+                                q_masks_cache[slot_idx] = Self::make_fast_masks(new_thr);
+                                q_prune_cache[slot_idx] =
+                                    Self::compute_prune_plan(q_bits.len(), new_thr);
+                            }
+                        }
+                    }
+                    tile_start = tile_end;
+                }
+            });
+            return neon_chunks * 2;
+        }
+        let mut shared_buf: Vec<[u16; 64]> = Vec::new();
+        let mut unique_buf: Vec<[u16; 64]> = Vec::new();
+        let mut unique_lens: Vec<u8> = Vec::new();
+        let mut plan: Vec<(usize, usize, usize, usize)> = Vec::new();
+        self.build_swar_shared_plan(
+            queries,
+            q_indices,
+            &mut shared_buf,
+            &mut unique_buf,
+            &mut unique_lens,
+            &mut plan,
+        );
+        let mut tile_start: usize = 0;
+        while tile_start < neon_chunks {
+            let tile_end: usize = (tile_start + tile_blocks).min(neon_chunks);
+            for &(slot_idx, cnt, s_slot, s_len) in &plan {
+                if cnt == 1 {
+                    let q_idx: usize = q_indices[slot_idx];
+                    let q_bits: &[u16] = queries[q_idx].get_bits().as_slice();
+                    let cur_thr: u32 = eff_thrs[slot_idx];
+                    if cur_thr > (q_bits.len() as u32) {
+                        continue;
+                    }
+                    let q_masks: [u64; 6] = Self::make_fast_masks(cur_thr);
+                    let prune_plan: (usize, u32) = Self::compute_prune_plan(q_bits.len(), cur_thr);
+                    let prev_len: usize = out[q_idx].len();
+                    // SAFETY: NEON is baseline on little-endian aarch64 and `tile_end * 4 <= wpp`.
+                    unsafe {
+                        Self::eval_swar_fast_neon(
+                            self,
+                            (tile_start, tile_end),
+                            q_bits,
+                            &q_masks,
+                            prune_plan,
+                            &mut out[q_idx],
+                            &mut max_ovs[slot_idx],
+                        );
+                    }
+                    if let Some(k) = top_k
+                        && out[q_idx].len() > prev_len
+                    {
+                        eff_thrs[slot_idx] =
+                            Self::raise_top_k_threshold(&out[q_idx], k, cur_thr, max_ovs[slot_idx]);
+                    }
+                } else {
+                    let shared: &[u16] = &shared_buf[s_slot][..s_len];
+                    // SAFETY: NEON is baseline on little-endian aarch64 and `tile_end * 4 <= wpp`.
+                    unsafe {
+                        Self::eval_swar_fast_neon_shared(
+                            self,
+                            (tile_start, tile_end),
+                            (
+                                shared,
+                                unique_buf[slot_idx..].as_ptr(),
+                                &unique_lens[slot_idx..slot_idx + cnt],
+                            ),
+                            &q_indices[slot_idx..slot_idx + cnt],
+                            masks,
+                            out,
+                            &mut max_ovs[slot_idx..slot_idx + cnt],
+                        );
+                    }
+                }
+            }
+            tile_start = tile_end;
+        }
+        neon_chunks * 2
+    }
+}

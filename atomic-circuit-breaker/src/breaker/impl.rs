@@ -234,6 +234,7 @@ impl CircuitBreaker {
             let generation: u32 = ((initial >> GEN_SHIFT) & GEN_MASK) as u32;
             return CircuitDecision::new(true, CircuitState::Closed, generation, 0, false);
         }
+        #[cfg(not(debug_assertions))]
         if tag == STATE_OPEN {
             fence(Ordering::Acquire);
             let generation: u32 = ((initial >> GEN_SHIFT) & GEN_MASK) as u32;

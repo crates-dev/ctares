@@ -37,6 +37,86 @@ impl Encode {
         }
     }
 
+    /// Returns whether runtime CPU detection confirms x86_64 AVX2 support.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when AVX2 is available.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_feature = "avx2"))]
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    fn has_x86_avx2() -> bool {
+        is_x86_feature_detected!("avx2")
+    }
+
+    /// Vectorized 32-bytes-in -> 128-bytes-out encoder using x86_64 AVX2 `vpshufb`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - 64-byte ASCII charset pointer.
+    /// - `*const u8` - Input byte slice pointer.
+    /// - `usize` - Input byte length (`>= 32`).
+    /// - `*mut u8` - Output buffer pointer with capacity `>= len * 4`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn encode_avx2(tbl_ptr: *const u8, in_ptr: *const u8, len: usize, out_ptr: *mut u8) {
+        unsafe {
+            let t0: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl_ptr.cast::<__m128i>()));
+            let t1: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl_ptr.add(16).cast::<__m128i>()));
+            let t2: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl_ptr.add(32).cast::<__m128i>()));
+            let t3: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl_ptr.add(48).cast::<__m128i>()));
+            let c0_vec: __m256i = _mm256_set1_epi8(*tbl_ptr as i8);
+            let mask3: __m256i = _mm256_set1_epi8(3);
+            let mask63: __m256i = _mm256_set1_epi8(SIX_BIT_MASK as i8);
+            let v15: __m256i = _mm256_set1_epi8(15);
+            let v16: __m256i = _mm256_set1_epi8(16);
+            let v32: __m256i = _mm256_set1_epi8(32);
+            let v48: __m256i = _mm256_set1_epi8(48);
+            let mut idx: usize = 0;
+            loop {
+                let off: usize = if idx + 32 <= len { idx } else { len - 32 };
+                let raw: __m256i = _mm256_loadu_si256(in_ptr.add(off).cast::<__m256i>());
+                let b2_idx: __m256i = _mm256_and_si256(_mm256_srli_epi16(raw, 6), mask3);
+                let b3_idx: __m256i = _mm256_and_si256(raw, mask63);
+                let b2: __m256i = _mm256_shuffle_epi8(t0, b2_idx);
+                let q0: __m256i = _mm256_shuffle_epi8(
+                    t0,
+                    _mm256_or_si256(b3_idx, _mm256_cmpgt_epi8(b3_idx, v15)),
+                );
+                let i1: __m256i = _mm256_sub_epi8(b3_idx, v16);
+                let q1: __m256i =
+                    _mm256_shuffle_epi8(t1, _mm256_or_si256(i1, _mm256_cmpgt_epi8(i1, v15)));
+                let i2: __m256i = _mm256_sub_epi8(b3_idx, v32);
+                let q2: __m256i =
+                    _mm256_shuffle_epi8(t2, _mm256_or_si256(i2, _mm256_cmpgt_epi8(i2, v15)));
+                let i3: __m256i = _mm256_sub_epi8(b3_idx, v48);
+                let q3: __m256i = _mm256_shuffle_epi8(t3, i3);
+                let b3: __m256i = _mm256_or_si256(_mm256_or_si256(q0, q1), _mm256_or_si256(q2, q3));
+                let b23_lo: __m256i = _mm256_unpacklo_epi8(b2, b3);
+                let b23_hi: __m256i = _mm256_unpackhi_epi8(b2, b3);
+                let p0: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_lo);
+                let p1: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_lo);
+                let p2: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_hi);
+                let p3: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_hi);
+                let dst: *mut __m256i = out_ptr.add(off * 4).cast::<__m256i>();
+                _mm256_storeu_si256(dst, _mm256_permute2x128_si256::<0x20>(p0, p1));
+                _mm256_storeu_si256(dst.add(1), _mm256_permute2x128_si256::<0x20>(p2, p3));
+                _mm256_storeu_si256(dst.add(2), _mm256_permute2x128_si256::<0x31>(p0, p1));
+                _mm256_storeu_si256(dst.add(3), _mm256_permute2x128_si256::<0x31>(p2, p3));
+                if off + 32 >= len {
+                    break;
+                }
+                idx += 32;
+            }
+        }
+    }
+
     /// Vectorized 16-bytes-in -> 64-bytes-out encoder using x86_64 SSSE3 `pshufb`.
     ///
     /// # Arguments
@@ -274,8 +354,33 @@ impl Encode {
                             idx = len;
                         }
                     }
+                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+                    if len >= 32 {
+                        let use_avx2: bool = {
+                            #[cfg(target_feature = "avx2")]
+                            {
+                                true
+                            }
+                            #[cfg(not(target_feature = "avx2"))]
+                            {
+                                Self::has_x86_avx2()
+                            }
+                        };
+                        if use_avx2 {
+                            unsafe {
+                                Self::encode_avx2(
+                                    cache.charset.as_ptr(),
+                                    in_ptr,
+                                    len,
+                                    out.as_mut_ptr(),
+                                );
+                            }
+                            idx = len;
+                        }
+                    }
                     #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
-                    if len >= 16 {
+                    if idx == 0 && len >= 16 {
                         unsafe {
                             Self::encode_ssse3(
                                 cache.charset.as_ptr(),

@@ -22,19 +22,15 @@ pub use {
     kernel::*, memory::*,
 };
 
-#[cfg(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_feature = "sha3"
-))]
-use std::arch::aarch64::veor3q_u64;
 #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
 use std::arch::aarch64::{__crc32b, __crc32d};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint64x2_t, vandq_u64, vbslq_u64, vdupq_n_u64, veorq_u64, vgetq_lane_u64, vld1q_u32, vorrq_u64,
-    vreinterpretq_u64_u32,
+    uint64x2_t, vandq_u64, vbslq_u64, vdupq_n_u64, veorq_u64, vgetq_lane_u64, vld1q_u32,
+    vmaxvq_u32, vorrq_u64, vreinterpretq_u32_u64, vreinterpretq_u64_u32,
 };
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::arch::asm;
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
 use std::arch::x86_64::{

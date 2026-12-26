@@ -5,4 +5,4 @@ pub const DEFAULT_VIRTUAL_NODES: usize = 128;
 pub(crate) const RING_BATCH_CHUNK: usize = 64;
 
 /// Lookahead distance for prefetching Eytzinger bucket roots in batch ring lookups.
-pub(crate) const RING_BATCH_BUCKET_PREFETCH: usize = 4;
+pub(crate) const RING_BATCH_BUCKET_PREFETCH: usize = 16;

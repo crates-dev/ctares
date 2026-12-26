@@ -1553,34 +1553,49 @@ fn run_rustfmt_shards(
                 }
                 idx += 1;
             }
-            loads[best_idx] = loads[best_idx].saturating_add(size.max(1));
+            loads[best_idx] =
+                loads[best_idx].saturating_add(size.saturating_add(RUSTFMT_FILE_WEIGHT_BIAS));
             shards[best_idx].push(path);
         }
+        let mut shard_order: Vec<usize> = (0..worker_count).collect();
+        shard_order
+            .sort_by(|a: &usize, b: &usize| loads[*b].cmp(&loads[*a]).then_with(|| a.cmp(b)));
         let ed_ref: &str = edition.as_str();
-        let mut children: Vec<(usize, Child)> = Vec::with_capacity(worker_count);
-        for (shard_idx, shard) in shards.iter().enumerate() {
-            let mut cmd: process::Command = process::Command::new(rustfmt_bin);
-            cmd.arg(RUSTFMT_FLAG_EDITION)
-                .arg(ed_ref)
-                .arg(RUSTFMT_FLAG_CONFIG)
-                .arg(RUSTFMT_CONFIG_SKIP_CHILDREN);
-            if check {
-                cmd.arg(CLI_FLAG_CHECK);
-            }
-            let child: Child = cmd
-                .args(shard)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-            children.push((shard_idx, child));
-        }
-        let mut failed_shards: Vec<usize> = Vec::new();
-        for (shard_idx, mut child) in children {
-            let status: ExitStatus = child.wait()?;
-            if !status.success() {
-                failed_shards.push(shard_idx);
-            }
-        }
+        let failed_shards: Vec<usize> =
+            scope(|s: &Scope<'_, '_>| -> Result<Vec<usize>, io::Error> {
+                let mut handles: Vec<ScopedJoinHandle<'_, Result<Option<usize>, io::Error>>> =
+                    Vec::with_capacity(worker_count);
+                for shard_idx in shard_order {
+                    let shard: &[PathBuf] = &shards[shard_idx];
+                    handles.push(s.spawn(move || -> Result<Option<usize>, io::Error> {
+                        let mut cmd: process::Command = process::Command::new(rustfmt_bin);
+                        cmd.arg(RUSTFMT_FLAG_EDITION)
+                            .arg(ed_ref)
+                            .arg(RUSTFMT_FLAG_CONFIG)
+                            .arg(RUSTFMT_CONFIG_SKIP_CHILDREN);
+                        if check {
+                            cmd.arg(CLI_FLAG_CHECK);
+                        }
+                        let status: ExitStatus = cmd
+                            .args(shard)
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()?;
+                        if status.success() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(shard_idx))
+                        }
+                    }));
+                }
+                let mut failed: Vec<usize> = Vec::new();
+                for handle in handles {
+                    if let Some(shard_idx) = handle.join().unwrap_or(Ok(None))? {
+                        failed.push(shard_idx);
+                    }
+                }
+                Ok(failed)
+            })?;
         if !failed_shards.is_empty() {
             for shard_idx in failed_shards {
                 let mut diag: process::Command = process::Command::new(rustfmt_bin);

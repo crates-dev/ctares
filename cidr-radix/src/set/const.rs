@@ -194,7 +194,7 @@ pub(crate) const TBM_V6_L2_START_SHIFT: u32 = 100;
 pub(crate) const TBM_V6_L3_START_SHIFT: u32 = 92;
 
 /// Minimum nibble children at depth 16 required to promote a dense IPv4 `/16` bucket into a compact 1 KiB L2 `/24` table (`DIR-24-8`).
-pub(crate) const TBM_V4_L2_MIN_CHILDREN: u32 = 3;
+pub(crate) const TBM_V4_L2_MIN_CHILDREN: u32 = 2;
 
 /// Minimum nibble children at depth 16 or depth 24 required to promote a dense IPv6 bucket into a 256-entry direct sub-table.
 pub(crate) const TBM_V6_L2_MIN_CHILDREN: u32 = 2;

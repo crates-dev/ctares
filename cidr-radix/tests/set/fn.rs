@@ -1647,3 +1647,79 @@ fn test_tbm_node_slab_pool_all_size_classes_and_recycling() {
         assert_eq!(got_mv6[idx], host_map.get_v6(Ipv6Addr::from(raw)));
     }
 }
+
+#[test]
+fn test_v4_v6_ring_buffer_batch_all_stages_and_edges() {
+    let mut flat_map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("0.0.0.0/0").unwrap(), 1);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("10.1.2.3/32").unwrap(), 32);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("::/0").unwrap(), 10);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:db8:1:2:3:4:5:6/128").unwrap(), 128);
+    let mut v4_flat_qs: Vec<u32> = Vec::with_capacity(65);
+    let mut v6_flat_qs: Vec<u128> = Vec::with_capacity(65);
+    for i in 0..65usize {
+        if i % 3 == 0 {
+            v4_flat_qs.push(u32::from(Ipv4Addr::new(10, 1, 2, 3)));
+            v6_flat_qs.push(u128::from(
+                Ipv6Addr::from_str("2001:db8:1:2:3:4:5:6").unwrap(),
+            ));
+        } else {
+            v4_flat_qs.push(u32::from(Ipv4Addr::new(192, 168, (i & 0xFF) as u8, 1)));
+            v6_flat_qs.push(u128::from(Ipv6Addr::new(
+                0x2400, i as u16, 0, 0, 0, 0, 0, 1,
+            )));
+        }
+    }
+    for n in [0usize, 1, 15, 16, 31, 32, 33, 48, 64, 65] {
+        let got4: Vec<Option<&u32>> = flat_map.lookup_v4_u32_batch(&v4_flat_qs[..n]);
+        for (idx, &raw) in v4_flat_qs[..n].iter().enumerate() {
+            assert_eq!(got4[idx], flat_map.get_v4(Ipv4Addr::from(raw)));
+        }
+        let got6: Vec<Option<&u32>> = flat_map.lookup_v6_u128_batch(&v6_flat_qs[..n]);
+        for (idx, &raw) in v6_flat_qs[..n].iter().enumerate() {
+            assert_eq!(got6[idx], flat_map.get_v6(Ipv6Addr::from(raw)));
+        }
+    }
+    let mut l2_map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("0.0.0.0/0").unwrap(), 1);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("10.0.1.0/24").unwrap(), 241);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("10.0.16.0/24").unwrap(), 242);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("10.0.1.5/32").unwrap(), 325);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("10.9.1.5/32").unwrap(), 932);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("::/0").unwrap(), 10);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("2001:1000::/24").unwrap(), 240);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("2001:2000::/24").unwrap(), 241);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("2001:1001::/32").unwrap(), 321);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("2001:1002::/32").unwrap(), 322);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("2001:1001:1:2:3:4:5:6/128").unwrap(), 1281);
+    let _: Option<u32> = l2_map.insert(IpCidr::parse("2002:1001:1:2:3:4:5:6/128").unwrap(), 1282);
+    let v4_ring: Vec<u32> = vec![
+        u32::from(Ipv4Addr::new(10, 0, 1, 5)),
+        u32::from(Ipv4Addr::new(10, 0, 16, 7)),
+        u32::from(Ipv4Addr::new(10, 9, 1, 5)),
+        u32::from(Ipv4Addr::new(192, 168, 0, 1)),
+    ]
+    .into_iter()
+    .cycle()
+    .take(70)
+    .collect();
+    let v6_ring: Vec<u128> = vec![
+        u128::from(Ipv6Addr::from_str("2001:1001:1:2:3:4:5:6").unwrap()),
+        u128::from(Ipv6Addr::from_str("2001:1002::1").unwrap()),
+        u128::from(Ipv6Addr::from_str("2001:2000::1").unwrap()),
+        u128::from(Ipv6Addr::from_str("2002:1001:1:2:3:4:5:6").unwrap()),
+        u128::from(Ipv6Addr::from_str("2400::1").unwrap()),
+    ]
+    .into_iter()
+    .cycle()
+    .take(70)
+    .collect();
+    let got_v4_ring: Vec<Option<&u32>> = l2_map.lookup_v4_u32_batch(&v4_ring);
+    for (idx, &raw) in v4_ring.iter().enumerate() {
+        assert_eq!(got_v4_ring[idx], l2_map.get_v4(Ipv4Addr::from(raw)));
+    }
+    let got_v6_ring: Vec<Option<&u32>> = l2_map.lookup_v6_u128_batch(&v6_ring);
+    for (idx, &raw) in v6_ring.iter().enumerate() {
+        assert_eq!(got_v6_ring[idx], l2_map.get_v6(Ipv6Addr::from(raw)));
+    }
+}
