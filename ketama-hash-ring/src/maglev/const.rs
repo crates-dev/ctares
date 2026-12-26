@@ -7,7 +7,7 @@ pub(crate) const MAGLEV_SEED_OFFSET: u64 = 0x517c_c1b7_2722_0a95;
 pub(crate) const MAGLEV_SEED_SKIP: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Lookahead distance for prefetching Maglev lookup slots during batch routing.
-pub(crate) const MAGLEV_BATCH_PREFETCH: usize = 4;
+pub(crate) const MAGLEV_BATCH_PREFETCH: usize = 16;
 
-/// Stack chunk size used for Maglev batch slot computation and prefetching.
-pub(crate) const MAGLEV_BATCH_CHUNK: usize = 64;
+/// Maximum Maglev table byte size resolved directly in registers without a prefetch ring.
+pub(crate) const MAGLEV_DIRECT_MAX_BYTES: usize = 131_072;

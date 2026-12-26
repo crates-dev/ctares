@@ -154,14 +154,32 @@ pub(crate) const TBM_V6_HI_DIR_SHIFT: u32 = 48;
 /// Initial nibble shift for IPv6 Tree-Bitmap traversal immediately below the flat DIR-16 root (`128 - 16 - 4`).
 pub(crate) const TBM_V6_START_SHIFT: u32 = 108;
 
-/// Tag bit on a 32-bit direct root or L2 entry indicating a 256-entry child sub-table (sign bit for single-instruction test).
-pub(crate) const TBM_DIR_L2_FLAG: u32 = 1u32 << 31;
+/// Tag bit on a 64-bit direct root or L2/L3 entry indicating a non-inline target (L2/L3 sub-table or `TbmNode`; sign bit for single-instruction test).
+pub(crate) const TBM_DIR_EXT_FLAG: u64 = 1u64 << 63;
 
-/// Tag bit on a 32-bit direct entry indicating a deeper Tree-Bitmap node walk (`entry >= TBM_DIR_NODE_FLAG` and `(entry as i32) >= 0`).
-pub(crate) const TBM_DIR_NODE_FLAG: u32 = 1u32 << 30;
+/// Secondary tag bit combined with `TBM_DIR_EXT_FLAG` indicating a multi-route Tree-Bitmap node walk (`TBM_DIR_EXT_FLAG | TBM_DIR_NODE_FLAG | node_idx`).
+pub(crate) const TBM_DIR_NODE_FLAG: u64 = 1u64 << 62;
 
-/// 30-bit payload mask extracting a sub-table index or Tree-Bitmap node index from a tagged 32-bit direct entry.
-pub(crate) const TBM_DIR_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
+/// Combined tag for a 64-bit Tree-Bitmap node entry (`bits 63..62 == 11`).
+pub(crate) const TBM_DIR_NODE_TAG: u64 = TBM_DIR_EXT_FLAG | TBM_DIR_NODE_FLAG;
+
+/// 32-bit payload mask extracting a sub-table index or Tree-Bitmap node index from a tagged 64-bit direct entry.
+pub(crate) const TBM_DIR_PAYLOAD_MASK: u64 = 0xFFFF_FFFF;
+
+/// Bit shift of the matched route handle (`val_id + 1`) inside a 64-bit inline leaf entry.
+pub(crate) const TBM_INLINE_VAL_SHIFT: u32 = 21;
+
+/// 21-bit mask extracting either `fallback_best` or `val_plus_one` from a 64-bit inline leaf entry.
+pub(crate) const TBM_INLINE_VAL_MASK: u64 = 0x1F_FFFF;
+
+/// Bit shift of the 16-bit masked sub-prefix inside a 64-bit inline leaf entry.
+pub(crate) const TBM_INLINE_NET_SHIFT: u32 = 42;
+
+/// Bit shift of the 4-bit host-bit shift (`0..=15`) inside a 64-bit inline leaf entry.
+pub(crate) const TBM_INLINE_REM_SHIFT: u32 = 58;
+
+/// Maximum additional prefix bits (`16`) compressed inline directly inside a 64-bit direct entry.
+pub(crate) const TBM_INLINE_MAX_EXTRA_BITS: u8 = 16;
 
 /// Number of entries in each 8-bit direct sub-table (`2^8 = 256` entries = 2 KiB).
 pub(crate) const TBM_V6_L2_ENTRIES: usize = 256;

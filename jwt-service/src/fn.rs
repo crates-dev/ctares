@@ -844,6 +844,307 @@ unsafe fn sha256_block_dual_regs_aarch64(
     }
 }
 
+/// Compresses two independent 64-byte SHA-256 blocks with distinct initial states in interleaved ARMv8 SHA-2 pipelines.
+///
+/// # Arguments
+///
+/// - `(uint32x4_t, uint32x4_t)` - Stream A initial `(abcd, efgh)` state.
+/// - `(uint32x4_t, uint32x4_t)` - Stream B initial `(abcd, efgh)` state.
+/// - `[uint32x4_t; 4]` - Stream A big-endian message words `[m0, m1, m2, m3]`.
+/// - `[uint32x4_t; 4]` - Stream B big-endian message words `[m0, m1, m2, m3]`.
+/// - `*const u32` - Pointer to `SHA256_K`.
+///
+/// # Returns
+///
+/// - `((uint32x4_t, uint32x4_t), (uint32x4_t, uint32x4_t))` - Updated `(stream_a, stream_b)` state pairs.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
+unsafe fn sha256_block_dual_distinct_regs_aarch64(
+    a_init: (uint32x4_t, uint32x4_t),
+    b_init: (uint32x4_t, uint32x4_t),
+    a_words: [uint32x4_t; 4],
+    b_words: [uint32x4_t; 4],
+    k_ptr: *const u32,
+) -> ((uint32x4_t, uint32x4_t), (uint32x4_t, uint32x4_t)) {
+    let (a_abcd_init, a_efgh_init): (uint32x4_t, uint32x4_t) = a_init;
+    let (b_abcd_init, b_efgh_init): (uint32x4_t, uint32x4_t) = b_init;
+    let [mut a0, mut a1, mut a2, mut a3]: [uint32x4_t; 4] = a_words;
+    let [mut b0, mut b1, mut b2, mut b3]: [uint32x4_t; 4] = b_words;
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and `k_ptr` points to 64 `u32` constants.
+    unsafe {
+        let mut a_abcd: uint32x4_t = a_abcd_init;
+        let mut a_efgh: uint32x4_t = a_efgh_init;
+        let mut b_abcd: uint32x4_t = b_abcd_init;
+        let mut b_efgh: uint32x4_t = b_efgh_init;
+        let mut round_group: usize = 0;
+        while round_group < 48 {
+            let k0: uint32x4_t = vld1q_u32(k_ptr.add(round_group));
+            let wka0: uint32x4_t = vaddq_u32(a0, k0);
+            let wkb0: uint32x4_t = vaddq_u32(b0, k0);
+            let ta0: uint32x4_t = a_abcd;
+            let tb0: uint32x4_t = b_abcd;
+            a_abcd = vsha256hq_u32(a_abcd, a_efgh, wka0);
+            b_abcd = vsha256hq_u32(b_abcd, b_efgh, wkb0);
+            a_efgh = vsha256h2q_u32(a_efgh, ta0, wka0);
+            b_efgh = vsha256h2q_u32(b_efgh, tb0, wkb0);
+            a0 = vsha256su1q_u32(vsha256su0q_u32(a0, a1), a2, a3);
+            b0 = vsha256su1q_u32(vsha256su0q_u32(b0, b1), b2, b3);
+            let k1: uint32x4_t = vld1q_u32(k_ptr.add(round_group + 4));
+            let wka1: uint32x4_t = vaddq_u32(a1, k1);
+            let wkb1: uint32x4_t = vaddq_u32(b1, k1);
+            let ta1: uint32x4_t = a_abcd;
+            let tb1: uint32x4_t = b_abcd;
+            a_abcd = vsha256hq_u32(a_abcd, a_efgh, wka1);
+            b_abcd = vsha256hq_u32(b_abcd, b_efgh, wkb1);
+            a_efgh = vsha256h2q_u32(a_efgh, ta1, wka1);
+            b_efgh = vsha256h2q_u32(b_efgh, tb1, wkb1);
+            a1 = vsha256su1q_u32(vsha256su0q_u32(a1, a2), a3, a0);
+            b1 = vsha256su1q_u32(vsha256su0q_u32(b1, b2), b3, b0);
+            let k2: uint32x4_t = vld1q_u32(k_ptr.add(round_group + 8));
+            let wka2: uint32x4_t = vaddq_u32(a2, k2);
+            let wkb2: uint32x4_t = vaddq_u32(b2, k2);
+            let ta2: uint32x4_t = a_abcd;
+            let tb2: uint32x4_t = b_abcd;
+            a_abcd = vsha256hq_u32(a_abcd, a_efgh, wka2);
+            b_abcd = vsha256hq_u32(b_abcd, b_efgh, wkb2);
+            a_efgh = vsha256h2q_u32(a_efgh, ta2, wka2);
+            b_efgh = vsha256h2q_u32(b_efgh, tb2, wkb2);
+            a2 = vsha256su1q_u32(vsha256su0q_u32(a2, a3), a0, a1);
+            b2 = vsha256su1q_u32(vsha256su0q_u32(b2, b3), b0, b1);
+            let k3: uint32x4_t = vld1q_u32(k_ptr.add(round_group + 12));
+            let wka3: uint32x4_t = vaddq_u32(a3, k3);
+            let wkb3: uint32x4_t = vaddq_u32(b3, k3);
+            let ta3: uint32x4_t = a_abcd;
+            let tb3: uint32x4_t = b_abcd;
+            a_abcd = vsha256hq_u32(a_abcd, a_efgh, wka3);
+            b_abcd = vsha256hq_u32(b_abcd, b_efgh, wkb3);
+            a_efgh = vsha256h2q_u32(a_efgh, ta3, wka3);
+            b_efgh = vsha256h2q_u32(b_efgh, tb3, wkb3);
+            a3 = vsha256su1q_u32(vsha256su0q_u32(a3, a0), a1, a2);
+            b3 = vsha256su1q_u32(vsha256su0q_u32(b3, b0), b1, b2);
+            round_group += 16;
+        }
+        let k12: uint32x4_t = vld1q_u32(k_ptr.add(48));
+        let wka12: uint32x4_t = vaddq_u32(a0, k12);
+        let wkb12: uint32x4_t = vaddq_u32(b0, k12);
+        let ta12: uint32x4_t = a_abcd;
+        let tb12: uint32x4_t = b_abcd;
+        a_abcd = vsha256hq_u32(a_abcd, a_efgh, wka12);
+        b_abcd = vsha256hq_u32(b_abcd, b_efgh, wkb12);
+        a_efgh = vsha256h2q_u32(a_efgh, ta12, wka12);
+        b_efgh = vsha256h2q_u32(b_efgh, tb12, wkb12);
+        let k13: uint32x4_t = vld1q_u32(k_ptr.add(52));
+        let wka13: uint32x4_t = vaddq_u32(a1, k13);
+        let wkb13: uint32x4_t = vaddq_u32(b1, k13);
+        let ta13: uint32x4_t = a_abcd;
+        let tb13: uint32x4_t = b_abcd;
+        a_abcd = vsha256hq_u32(a_abcd, a_efgh, wka13);
+        b_abcd = vsha256hq_u32(b_abcd, b_efgh, wkb13);
+        a_efgh = vsha256h2q_u32(a_efgh, ta13, wka13);
+        b_efgh = vsha256h2q_u32(b_efgh, tb13, wkb13);
+        let k14: uint32x4_t = vld1q_u32(k_ptr.add(56));
+        let wka14: uint32x4_t = vaddq_u32(a2, k14);
+        let wkb14: uint32x4_t = vaddq_u32(b2, k14);
+        let ta14: uint32x4_t = a_abcd;
+        let tb14: uint32x4_t = b_abcd;
+        a_abcd = vsha256hq_u32(a_abcd, a_efgh, wka14);
+        b_abcd = vsha256hq_u32(b_abcd, b_efgh, wkb14);
+        a_efgh = vsha256h2q_u32(a_efgh, ta14, wka14);
+        b_efgh = vsha256h2q_u32(b_efgh, tb14, wkb14);
+        let k15: uint32x4_t = vld1q_u32(k_ptr.add(60));
+        let wka15: uint32x4_t = vaddq_u32(a3, k15);
+        let wkb15: uint32x4_t = vaddq_u32(b3, k15);
+        let ta15: uint32x4_t = a_abcd;
+        let tb15: uint32x4_t = b_abcd;
+        a_abcd = vsha256hq_u32(a_abcd, a_efgh, wka15);
+        b_abcd = vsha256hq_u32(b_abcd, b_efgh, wkb15);
+        a_efgh = vsha256h2q_u32(a_efgh, ta15, wka15);
+        b_efgh = vsha256h2q_u32(b_efgh, tb15, wkb15);
+        (
+            (
+                vaddq_u32(a_abcd, a_abcd_init),
+                vaddq_u32(a_efgh, a_efgh_init),
+            ),
+            (
+                vaddq_u32(b_abcd, b_abcd_init),
+                vaddq_u32(b_efgh, b_efgh_init),
+            ),
+        )
+    }
+}
+
+/// Absorbs remaining full blocks and final SHA-256 padding for one ARMv8 SHA-2 stream.
+///
+/// # Arguments
+///
+/// - `uint32x4_t` - Current `[a, b, c, d]` state vector.
+/// - `uint32x4_t` - Current `[e, f, g, h]` state vector.
+/// - `u64` - Total message length in bits (including 64-byte HMAC ipad prefix).
+/// - `&[u8]` - Remaining tail bytes not yet absorbed.
+/// - `*const u32` - Pointer to `SHA256_K`.
+///
+/// # Returns
+///
+/// - `(uint32x4_t, uint32x4_t)` - Finalized inner SHA-256 `(abcd, efgh)` words.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
+unsafe fn sha256_absorb_tail_aarch64(
+    mut abcd: uint32x4_t,
+    mut efgh: uint32x4_t,
+    total_bits: u64,
+    tail: &[u8],
+    k_ptr: *const u32,
+) -> (uint32x4_t, uint32x4_t) {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and `k_ptr` points to 64 `u32` constants.
+    unsafe {
+        let (chunks, rem): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            tail.as_chunks::<SHA256_BLOCK_LEN>();
+        for block in chunks {
+            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, block.as_ptr(), k_ptr);
+        }
+        let rem_len: usize = rem.len();
+        let mut buf: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+        copy_short_le64(rem.as_ptr(), buf.as_mut_ptr(), rem_len);
+        buf[rem_len] = 0x80;
+        if rem_len >= 56 {
+            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), k_ptr);
+            let zero: uint32x4_t = vdupq_n_u32(0);
+            let p3: uint32x4_t = vsetq_lane_u32(
+                total_bits as u32,
+                vsetq_lane_u32((total_bits >> 32) as u32, zero, 2),
+                3,
+            );
+            sha256_block_regs_aarch64(abcd, efgh, zero, zero, zero, p3, k_ptr)
+        } else {
+            write_unaligned(buf.as_mut_ptr().add(56).cast::<u64>(), total_bits.to_be());
+            sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), k_ptr)
+        }
+    }
+}
+
+/// Verifies two independent 43-byte Base64URL HS256 signatures in parallel via interleaved ARMv8 SHA-2 pipelines.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `[&[u8]; 2]` - Pair of signing inputs (`header_b64.payload_b64`).
+/// - `[&[u8; HS256_SIGNATURE_B64_LEN]; 2]` - Pair of candidate 43-byte Base64URL signatures.
+///
+/// # Returns
+///
+/// - `[bool; 2]` - Per-token constant-time signature verification flags.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[inline]
+unsafe fn hmac_sha256_verify_b64_batch_2_aarch64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    messages: [&[u8]; 2],
+    sigs: [&[u8; HS256_SIGNATURE_B64_LEN]; 2],
+) -> [bool; 2] {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support; midstates hold 8 words and signatures hold 43 bytes.
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
+        let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
+        let (chunks_a, rem_a): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            messages[0].as_chunks::<SHA256_BLOCK_LEN>();
+        let (chunks_b, rem_b): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            messages[1].as_chunks::<SHA256_BLOCK_LEN>();
+        let common: usize = chunks_a.len().min(chunks_b.len());
+        let mut a_abcd: uint32x4_t = in_abcd;
+        let mut a_efgh: uint32x4_t = in_efgh;
+        let mut b_abcd: uint32x4_t = in_abcd;
+        let mut b_efgh: uint32x4_t = in_efgh;
+        let mut idx: usize = 0;
+        while idx < common {
+            let pa: *const u8 = chunks_a[idx].as_ptr();
+            let pb: *const u8 = chunks_b[idx].as_ptr();
+            let wa: [uint32x4_t; 4] = [
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pa))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pa.add(16)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pa.add(32)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pa.add(48)))),
+            ];
+            let wb: [uint32x4_t; 4] = [
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pb))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pb.add(16)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pb.add(32)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pb.add(48)))),
+            ];
+            ((a_abcd, a_efgh), (b_abcd, b_efgh)) = sha256_block_dual_distinct_regs_aarch64(
+                (a_abcd, a_efgh),
+                (b_abcd, b_efgh),
+                wa,
+                wb,
+                k_ptr,
+            );
+            idx += 1;
+        }
+        let bits_a: u64 = ((SHA256_BLOCK_LEN + messages[0].len()) as u64).wrapping_mul(8);
+        let bits_b: u64 = ((SHA256_BLOCK_LEN + messages[1].len()) as u64).wrapping_mul(8);
+        if chunks_a.len() == common
+            && chunks_b.len() == common
+            && rem_a.len() < 56
+            && rem_b.len() < 56
+        {
+            let mut ba: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            copy_short_le64(rem_a.as_ptr(), ba.as_mut_ptr(), rem_a.len());
+            ba[rem_a.len()] = 0x80;
+            write_unaligned(ba.as_mut_ptr().add(56).cast::<u64>(), bits_a.to_be());
+            let mut bb: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            copy_short_le64(rem_b.as_ptr(), bb.as_mut_ptr(), rem_b.len());
+            bb[rem_b.len()] = 0x80;
+            write_unaligned(bb.as_mut_ptr().add(56).cast::<u64>(), bits_b.to_be());
+            let pa: *const u8 = ba.as_ptr();
+            let pb: *const u8 = bb.as_ptr();
+            let wa: [uint32x4_t; 4] = [
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pa))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pa.add(16)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pa.add(32)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pa.add(48)))),
+            ];
+            let wb: [uint32x4_t; 4] = [
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pb))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pb.add(16)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pb.add(32)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(pb.add(48)))),
+            ];
+            ((a_abcd, a_efgh), (b_abcd, b_efgh)) = sha256_block_dual_distinct_regs_aarch64(
+                (a_abcd, a_efgh),
+                (b_abcd, b_efgh),
+                wa,
+                wb,
+                k_ptr,
+            );
+        } else {
+            let tail_off: usize = common * SHA256_BLOCK_LEN;
+            (a_abcd, a_efgh) =
+                sha256_absorb_tail_aarch64(a_abcd, a_efgh, bits_a, &messages[0][tail_off..], k_ptr);
+            (b_abcd, b_efgh) =
+                sha256_absorb_tail_aarch64(b_abcd, b_efgh, bits_b, &messages[1][tail_off..], k_ptr);
+        }
+        let out_abcd: uint32x4_t = vld1q_u32(outer_state.as_ptr());
+        let out_efgh: uint32x4_t = vld1q_u32(outer_state.as_ptr().add(4));
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+        let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
+        let ((fa_abcd, fa_efgh), (fb_abcd, fb_efgh)): (
+            (uint32x4_t, uint32x4_t),
+            (uint32x4_t, uint32x4_t),
+        ) = sha256_block_dual_regs_aarch64(
+            (out_abcd, out_efgh),
+            [a_abcd, a_efgh, pad2, pad3],
+            [b_abcd, b_efgh, pad2, pad3],
+            k_ptr,
+        );
+        b64url_verify_sig_pair_regs_aarch64((fa_abcd, fa_efgh), (fb_abcd, fb_efgh), sigs)
+    }
+}
+
 /// Computes precomputed HMAC-SHA256 inner and outer midstates via dual-stream ARMv8 SHA-2.
 ///
 /// # Arguments
@@ -1151,6 +1452,85 @@ unsafe fn b64url_verify_sig_regs_aarch64(
     }
 }
 
+/// Compares two finalized NEON `(abcd, efgh)` digests against two 43-byte Base64URL signatures in constant time, sharing all NEON lookup tables.
+///
+/// # Arguments
+///
+/// - `(uint32x4_t, uint32x4_t)` - First finalized `(abcd, efgh)` state pair.
+/// - `(uint32x4_t, uint32x4_t)` - Second finalized `(abcd, efgh)` state pair.
+/// - `[&[u8; HS256_SIGNATURE_B64_LEN]; 2]` - Pair of candidate 43-byte Base64URL signatures.
+///
+/// # Returns
+///
+/// - `[bool; 2]` - Per-signature constant-time verification flags.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn b64url_verify_sig_pair_regs_aarch64(
+    a: (uint32x4_t, uint32x4_t),
+    b: (uint32x4_t, uint32x4_t),
+    sigs: [&[u8; HS256_SIGNATURE_B64_LEN]; 2],
+) -> [bool; 2] {
+    // SAFETY: Constant NEON tables have 16/64 readable bytes and both signatures have exact length 43.
+    unsafe {
+        let zero: uint8x16_t = vdupq_n_u8(0);
+        let shuf: uint8x16_t = vld1q_u8(B64URL_SIG_SHUF.as_ptr());
+        let mask_even: uint32x4_t = vdupq_n_u32(0x0FC0_FC00);
+        let mask_odd: uint32x4_t = vdupq_n_u32(0x003F_03F0);
+        let shift_even: int16x8_t = vld1q_s16(B64URL_SIG_SHIFT_EVEN.as_ptr());
+        let shift_odd: int16x8_t = vld1q_s16(B64URL_SIG_SHIFT_ODD.as_ptr());
+        let tbl_ptr: *const u8 = B64URL_ENCODE_TABLE.as_ptr();
+        let tbl: uint8x16x4_t = uint8x16x4_t(
+            vld1q_u8(tbl_ptr),
+            vld1q_u8(tbl_ptr.add(16)),
+            vld1q_u8(tbl_ptr.add(32)),
+            vld1q_u8(tbl_ptr.add(48)),
+        );
+        let a_b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(a.0));
+        let a_b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(a.1));
+        let a_c1: uint8x16_t = vextq_u8(a_b0, a_b1, 12);
+        let a_c2: uint8x16_t = vextq_u8(a_b1, zero, 8);
+        let b_b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(b.0));
+        let b_b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(b.1));
+        let b_c1: uint8x16_t = vextq_u8(b_b0, b_b1, 12);
+        let b_c2: uint8x16_t = vextq_u8(b_b1, zero, 8);
+        let ae0: uint8x16_t =
+            b64url_encode_12_aarch64(a_b0, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+        let ae1: uint8x16_t =
+            b64url_encode_12_aarch64(a_c1, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+        let ae2: uint8x16_t =
+            b64url_encode_12_aarch64(a_c2, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+        let be0: uint8x16_t =
+            b64url_encode_12_aarch64(b_b0, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+        let be1: uint8x16_t =
+            b64url_encode_12_aarch64(b_c1, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+        let be2: uint8x16_t =
+            b64url_encode_12_aarch64(b_c2, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+        let pa: *const u8 = sigs[0].as_ptr();
+        let pb: *const u8 = sigs[1].as_ptr();
+        let da: uint8x16_t = vorrq_u8(
+            vorrq_u8(
+                veorq_u8(ae0, vld1q_u8(pa)),
+                veorq_u8(ae1, vld1q_u8(pa.add(16))),
+            ),
+            veorq_u8(
+                vextq_u8(ae1, ae2, 11),
+                vld1q_u8(pa.add(HS256_SIGNATURE_B64_LEN - 16)),
+            ),
+        );
+        let db: uint8x16_t = vorrq_u8(
+            vorrq_u8(
+                veorq_u8(be0, vld1q_u8(pb)),
+                veorq_u8(be1, vld1q_u8(pb.add(16))),
+            ),
+            veorq_u8(
+                vextq_u8(be1, be2, 11),
+                vld1q_u8(pb.add(HS256_SIGNATURE_B64_LEN - 16)),
+            ),
+        );
+        [black_box(vmaxvq_u8(da)) == 0, black_box(vmaxvq_u8(db)) == 0]
+    }
+}
+
 /// Fused x86_64 Intel SHA-NI inner+outer HMAC-SHA256 keeping state resident in XMM registers.
 ///
 /// # Arguments
@@ -1361,6 +1741,51 @@ pub(crate) unsafe fn hmac_sha256_b64_into(
         unsafe {
             b64url_encode_raw(&digest, out_ptr);
         }
+    }
+}
+
+/// Verifies two 43-byte Base64URL HS256 signatures in parallel against precomputed midstates in constant time.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `[&[u8]; 2]` - Pair of signing inputs (`header_b64.payload_b64`).
+/// - `[&[u8; HS256_SIGNATURE_B64_LEN]; 2]` - Pair of candidate 43-byte Base64URL signature arrays.
+///
+/// # Returns
+///
+/// - `[bool; 2]` - Per-token constant-time verification flags.
+#[inline]
+pub(crate) fn hmac_sha256_verify_b64_batch_2(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    messages: [&[u8]; 2],
+    sigs: [&[u8; HS256_SIGNATURE_B64_LEN]; 2],
+) -> [bool; 2] {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+    {
+        // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+        unsafe { hmac_sha256_verify_b64_batch_2_aarch64(inner_state, outer_state, messages, sigs) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(not(debug_assertions))]
+        if has_aarch64_sha2() {
+            // SAFETY: Runtime check confirmed ARMv8 `sha2` support.
+            return unsafe {
+                hmac_sha256_verify_b64_batch_2_aarch64(inner_state, outer_state, messages, sigs)
+            };
+        }
+        [
+            hmac_sha256_verify_b64(inner_state, outer_state, messages[0], sigs[0]),
+            hmac_sha256_verify_b64(inner_state, outer_state, messages[1], sigs[1]),
+        ]
     }
 }
 

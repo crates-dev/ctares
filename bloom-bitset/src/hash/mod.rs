@@ -11,7 +11,7 @@ pub use r#struct::*;
 pub(crate) use r#fn::has_x86_avx2;
 pub(crate) use {
     r#const::*,
-    r#fn::{hash_one, hash_pair, mix64},
+    r#fn::{hash_one, hash_pair, hash_pair_4, mix64},
 };
 
 use super::*;

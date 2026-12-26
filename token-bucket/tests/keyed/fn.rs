@@ -1004,9 +1004,26 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
         entered: Arc::clone(&entered),
     };
     assert!(ov_det.check_at_ns(&base_key, 0).is_allowed());
+    for _ in 0..32usize {
+        let mut claimers: Vec<JoinHandle<()>> = Vec::with_capacity(16);
+        for _ in 0..16usize {
+            let l_ref: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::clone(&ov_det);
+            let probe: BlockingEqKey = BlockingEqKey {
+                id: 1,
+                hold: Arc::clone(&hold),
+                entered: Arc::clone(&entered),
+            };
+            claimers.push(thread::spawn(move || {
+                assert!(l_ref.contains_key(&probe));
+            }));
+        }
+        for h in claimers {
+            h.join().unwrap();
+        }
+    }
     hold.store(true, Ordering::Release);
-    let mut ov_readers: Vec<JoinHandle<()>> = Vec::with_capacity(68);
-    for _ in 0..68usize {
+    let mut ov_readers: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
         let l_ref: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::clone(&ov_det);
         let probe: BlockingEqKey = BlockingEqKey {
             id: 1,
@@ -1017,7 +1034,7 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
             assert!(l_ref.contains_key(&probe));
         }));
     }
-    while entered.load(Ordering::Acquire) < 68 {
+    while entered.load(Ordering::Acquire) < 8 {
         thread::yield_now();
     }
     let w_lim: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::clone(&ov_det);
@@ -1029,7 +1046,7 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
     let writer: JoinHandle<()> = thread::spawn(move || {
         assert!(!w_lim.remove(&w_key));
     });
-    thread::sleep(Duration::from_millis(5));
+    thread::sleep(Duration::from_millis(15));
     hold.store(false, Ordering::Release);
     for h in ov_readers {
         h.join().unwrap();

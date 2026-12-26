@@ -146,6 +146,99 @@ pub(crate) fn hash_pair(bytes: &[u8]) -> (u64, u64) {
     (lo ^ hi, hi ^ lo.rotate_left(32))
 }
 
+/// Computes four independent `(h1, h2)` hash pairs in parallel with hoisted length classification.
+///
+/// Produces bit-for-bit identical digests to four calls to [`hash_pair`], eliminating per-key
+/// length branches and exposing 4-way instruction-level parallelism on uniform short keys.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First key slice.
+/// - `&[u8]` - Second key slice.
+/// - `&[u8]` - Third key slice.
+/// - `&[u8]` - Fourth key slice.
+///
+/// # Returns
+///
+/// - `[(u64, u64); 4]` - Four `(h1, h2)` digest pairs matching `hash_pair`.
+#[inline(always)]
+pub(crate) fn hash_pair_4(k0: &[u8], k1: &[u8], k2: &[u8], k3: &[u8]) -> [(u64, u64); 4] {
+    let l0: usize = k0.len();
+    let l1: usize = k1.len();
+    let l2: usize = k2.len();
+    let l3: usize = k3.len();
+    if (l0.wrapping_sub(17) | l1.wrapping_sub(17) | l2.wrapping_sub(17) | l3.wrapping_sub(17)) < 16
+    {
+        let seed0: u64 = FNV_OFFSET ^ (l0 as u64);
+        let seed1: u64 = FNV_OFFSET ^ (l1 as u64);
+        let seed2: u64 = FNV_OFFSET ^ (l2 as u64);
+        let seed3: u64 = FNV_OFFSET ^ (l3 as u64);
+        let s0: u64 = wymix(read_u64_le(k0, 0) ^ MIX_M1, read_u64_le(k0, 8) ^ seed0);
+        let s1: u64 = wymix(read_u64_le(k1, 0) ^ MIX_M1, read_u64_le(k1, 8) ^ seed1);
+        let s2: u64 = wymix(read_u64_le(k2, 0) ^ MIX_M1, read_u64_le(k2, 8) ^ seed2);
+        let s3: u64 = wymix(read_u64_le(k3, 0) ^ MIX_M1, read_u64_le(k3, 8) ^ seed3);
+        let a0: u64 = read_u64_le(k0, l0 - 16) ^ s0;
+        let b0: u64 = read_u64_le(k0, l0 - 8);
+        let a1: u64 = read_u64_le(k1, l1 - 16) ^ s1;
+        let b1: u64 = read_u64_le(k1, l1 - 8);
+        let a2: u64 = read_u64_le(k2, l2 - 16) ^ s2;
+        let b2: u64 = read_u64_le(k2, l2 - 8);
+        let a3: u64 = read_u64_le(k3, l3 - 16) ^ s3;
+        let b3: u64 = read_u64_le(k3, l3 - 8);
+        let r0: u128 = ((a0 ^ MIX_M2) as u128).wrapping_mul((b0 ^ seed0) as u128);
+        let r1: u128 = ((a1 ^ MIX_M2) as u128).wrapping_mul((b1 ^ seed1) as u128);
+        let r2: u128 = ((a2 ^ MIX_M2) as u128).wrapping_mul((b2 ^ seed2) as u128);
+        let r3: u128 = ((a3 ^ MIX_M2) as u128).wrapping_mul((b3 ^ seed3) as u128);
+        let lo0: u64 = r0 as u64;
+        let hi0: u64 = (r0 >> 64) as u64;
+        let lo1: u64 = r1 as u64;
+        let hi1: u64 = (r1 >> 64) as u64;
+        let lo2: u64 = r2 as u64;
+        let hi2: u64 = (r2 >> 64) as u64;
+        let lo3: u64 = r3 as u64;
+        let hi3: u64 = (r3 >> 64) as u64;
+        return [
+            (lo0 ^ hi0, hi0 ^ lo0.rotate_left(32)),
+            (lo1 ^ hi1, hi1 ^ lo1.rotate_left(32)),
+            (lo2 ^ hi2, hi2 ^ lo2.rotate_left(32)),
+            (lo3 ^ hi3, hi3 ^ lo3.rotate_left(32)),
+        ];
+    }
+    if (l0.wrapping_sub(8) <= 8)
+        & (l1.wrapping_sub(8) <= 8)
+        & (l2.wrapping_sub(8) <= 8)
+        & (l3.wrapping_sub(8) <= 8)
+    {
+        let seed0: u64 = FNV_OFFSET ^ (l0 as u64);
+        let seed1: u64 = FNV_OFFSET ^ (l1 as u64);
+        let seed2: u64 = FNV_OFFSET ^ (l2 as u64);
+        let seed3: u64 = FNV_OFFSET ^ (l3 as u64);
+        let r0: u128 = ((read_u64_le(k0, 0) ^ MIX_M2) as u128)
+            .wrapping_mul((read_u64_le(k0, l0 - 8) ^ seed0) as u128);
+        let r1: u128 = ((read_u64_le(k1, 0) ^ MIX_M2) as u128)
+            .wrapping_mul((read_u64_le(k1, l1 - 8) ^ seed1) as u128);
+        let r2: u128 = ((read_u64_le(k2, 0) ^ MIX_M2) as u128)
+            .wrapping_mul((read_u64_le(k2, l2 - 8) ^ seed2) as u128);
+        let r3: u128 = ((read_u64_le(k3, 0) ^ MIX_M2) as u128)
+            .wrapping_mul((read_u64_le(k3, l3 - 8) ^ seed3) as u128);
+        let lo0: u64 = r0 as u64;
+        let hi0: u64 = (r0 >> 64) as u64;
+        let lo1: u64 = r1 as u64;
+        let hi1: u64 = (r1 >> 64) as u64;
+        let lo2: u64 = r2 as u64;
+        let hi2: u64 = (r2 >> 64) as u64;
+        let lo3: u64 = r3 as u64;
+        let hi3: u64 = (r3 >> 64) as u64;
+        return [
+            (lo0 ^ hi0, hi0 ^ lo0.rotate_left(32)),
+            (lo1 ^ hi1, hi1 ^ lo1.rotate_left(32)),
+            (lo2 ^ hi2, hi2 ^ lo2.rotate_left(32)),
+            (lo3 ^ hi3, hi3 ^ lo3.rotate_left(32)),
+        ];
+    }
+    [hash_pair(k0), hash_pair(k1), hash_pair(k2), hash_pair(k3)]
+}
+
 /// Returns whether the host x86_64 CPU supports AVX2 at runtime in non-debug builds.
 ///
 /// # Returns

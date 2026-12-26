@@ -251,7 +251,7 @@ pub(crate) fn is_active_text_format(kind: FileFormatKind) -> bool {
     )
 }
 
-/// Entry point collecting actively formatted non-Rust text files beneath `path` (file or directory).
+/// Entry point collecting actively formatted non-Rust text files beneath `path` with a worker cap.
 ///
 /// # Arguments
 ///
@@ -259,6 +259,7 @@ pub(crate) fn is_active_text_format(kind: FileFormatKind) -> bool {
 /// - `&Path` - Target file or root directory.
 /// - `&[PrettierIgnoreRule]` - Parsed `.prettierignore` rules from the workspace root.
 /// - `bool` - Whether any `.prettierignore` rule uses `!` negation.
+/// - `usize` - Maximum worker threads (`1` for single-threaded traversal).
 /// - `&mut Vec<(PathBuf, FileFormatKind)>` - Output accumulator.
 ///
 /// # Returns
@@ -269,6 +270,7 @@ pub(crate) fn collect_text_files(
     path: &Path,
     ignore_rules: &[PrettierIgnoreRule],
     has_negated_rules: bool,
+    max_workers: usize,
     out: &mut Vec<(PathBuf, FileFormatKind)>,
 ) -> Result<(), io::Error> {
     if path.is_file() {
@@ -281,10 +283,17 @@ pub(crate) fn collect_text_files(
     if !path.is_dir() {
         return Ok(());
     }
-    collect_text_files_root(root, path, ignore_rules, has_negated_rules, out)
+    collect_text_files_root(
+        root,
+        path,
+        ignore_rules,
+        has_negated_rules,
+        max_workers,
+        out,
+    )
 }
 
-/// Walks the root directory, fanning out top-level subdirectories across CPU cores via lock-free atomic work-stealing.
+/// Walks the root directory, fanning out top-level subdirectories across up to `max_workers` CPU cores.
 ///
 /// # Arguments
 ///
@@ -292,6 +301,7 @@ pub(crate) fn collect_text_files(
 /// - `&Path` - Root directory to scan.
 /// - `&[PrettierIgnoreRule]` - Parsed `.prettierignore` rules from the workspace root.
 /// - `bool` - Whether any `.prettierignore` rule uses `!` negation.
+/// - `usize` - Maximum worker threads (`1` for single-threaded traversal).
 /// - `&mut Vec<(PathBuf, FileFormatKind)>` - Output accumulator.
 ///
 /// # Returns
@@ -302,6 +312,7 @@ pub(crate) fn collect_text_files_root(
     dir: &Path,
     ignore_rules: &[PrettierIgnoreRule],
     has_negated_rules: bool,
+    max_workers: usize,
     out: &mut Vec<(PathBuf, FileFormatKind)>,
 ) -> Result<(), io::Error> {
     let has_ignore: bool = !ignore_rules.is_empty();
@@ -343,13 +354,10 @@ pub(crate) fn collect_text_files_root(
             out.push((child, kind));
         }
     }
-    let worker_count: usize = if subdirs.len() < FMT_PARALLEL_THRESHOLD {
+    let worker_count: usize = if max_workers <= 1 || subdirs.len() < FMT_PARALLEL_THRESHOLD {
         1
     } else {
-        available_parallelism()
-            .map(|n: NonZeroUsize| n.get())
-            .unwrap_or(1)
-            .min(subdirs.len())
+        max_workers.min(subdirs.len())
     };
     if worker_count <= 1 {
         for sub in &subdirs {
@@ -1509,22 +1517,22 @@ pub(crate) fn collect_workspace_rust_targets(
     Some(by_edition)
 }
 
-/// Executes `rustfmt` across LPT-balanced shards for all discovered edition buckets.
+/// Spawns `rustfmt` directly across LPT-balanced shards for all discovered edition buckets without waiter threads.
 ///
 /// # Arguments
 ///
-/// - `&Path` - Resolved `rustfmt` binary path to execute.
+/// - `PathBuf` - Resolved `rustfmt` binary path to execute.
 /// - `HashMap<String, Vec<(u64, PathBuf)>>` - Edition-grouped `(byte_size, path)` entries.
 /// - `bool` - Whether to pass `--check`.
 ///
 /// # Returns
 ///
-/// - `Result<(), io::Error>` - Formatting outcome across all shards.
-fn run_rustfmt_shards(
-    rustfmt_bin: &Path,
+/// - `Result<RustfmtPendingRun, io::Error>` - Spawned child handles ready for [`wait_parallel_rustfmt`].
+fn spawn_rustfmt_shards(
+    rustfmt_bin: PathBuf,
     by_edition: HashMap<String, Vec<(u64, PathBuf)>>,
     check: bool,
-) -> Result<(), io::Error> {
+) -> Result<RustfmtPendingRun, io::Error> {
     let max_workers: usize = available_parallelism()
         .map(|n: NonZeroUsize| n.get())
         .unwrap_or(1);
@@ -1532,6 +1540,7 @@ fn run_rustfmt_shards(
     editions.sort_by(
         |a: &(String, Vec<(u64, PathBuf)>), b: &(String, Vec<(u64, PathBuf)>)| a.0.cmp(&b.0),
     );
+    let mut pending_editions: Vec<RustfmtEditionBatch> = Vec::with_capacity(editions.len());
     for (edition, mut files) in editions {
         if files.is_empty() {
             continue;
@@ -1560,47 +1569,60 @@ fn run_rustfmt_shards(
         let mut shard_order: Vec<usize> = (0..worker_count).collect();
         shard_order
             .sort_by(|a: &usize, b: &usize| loads[*b].cmp(&loads[*a]).then_with(|| a.cmp(b)));
-        let ed_ref: &str = edition.as_str();
-        let failed_shards: Vec<usize> =
-            scope(|s: &Scope<'_, '_>| -> Result<Vec<usize>, io::Error> {
-                let mut handles: Vec<ScopedJoinHandle<'_, Result<Option<usize>, io::Error>>> =
-                    Vec::with_capacity(worker_count);
-                for shard_idx in shard_order {
-                    let shard: &[PathBuf] = &shards[shard_idx];
-                    handles.push(s.spawn(move || -> Result<Option<usize>, io::Error> {
-                        let mut cmd: process::Command = process::Command::new(rustfmt_bin);
-                        cmd.arg(RUSTFMT_FLAG_EDITION)
-                            .arg(ed_ref)
-                            .arg(RUSTFMT_FLAG_CONFIG)
-                            .arg(RUSTFMT_CONFIG_SKIP_CHILDREN);
-                        if check {
-                            cmd.arg(CLI_FLAG_CHECK);
-                        }
-                        let status: ExitStatus = cmd
-                            .args(shard)
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()?;
-                        if status.success() {
-                            Ok(None)
-                        } else {
-                            Ok(Some(shard_idx))
-                        }
-                    }));
-                }
-                let mut failed: Vec<usize> = Vec::new();
-                for handle in handles {
-                    if let Some(shard_idx) = handle.join().unwrap_or(Ok(None))? {
-                        failed.push(shard_idx);
-                    }
-                }
-                Ok(failed)
-            })?;
+        let mut children: Vec<(usize, Child)> = Vec::with_capacity(worker_count);
+        for shard_idx in shard_order {
+            let mut cmd: process::Command = process::Command::new(&rustfmt_bin);
+            cmd.arg(RUSTFMT_FLAG_EDITION)
+                .arg(edition.as_str())
+                .arg(RUSTFMT_FLAG_CONFIG)
+                .arg(RUSTFMT_CONFIG_SKIP_CHILDREN);
+            if check {
+                cmd.arg(CLI_FLAG_CHECK);
+            }
+            let child: Child = cmd
+                .args(&shards[shard_idx])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            children.push((shard_idx, child));
+        }
+        pending_editions.push((edition, shards, children));
+    }
+    Ok(RustfmtPendingRun {
+        rustfmt_bin,
+        check,
+        editions: pending_editions,
+    })
+}
+
+/// Waits for all spawned `rustfmt` shard processes and replays diagnostics for any failing shard.
+///
+/// # Arguments
+///
+/// - `RustfmtPendingRun` - Spawned shard handles from [`spawn_parallel_rustfmt`].
+///
+/// # Returns
+///
+/// - `Result<(), io::Error>` - Formatting outcome across all shards.
+pub(crate) fn wait_parallel_rustfmt(pending: RustfmtPendingRun) -> Result<(), io::Error> {
+    let RustfmtPendingRun {
+        rustfmt_bin,
+        check,
+        editions,
+    }: RustfmtPendingRun = pending;
+    for (edition, shards, children) in editions {
+        let mut failed_shards: Vec<usize> = Vec::new();
+        for (shard_idx, mut child) in children {
+            let status: ExitStatus = child.wait()?;
+            if !status.success() {
+                failed_shards.push(shard_idx);
+            }
+        }
         if !failed_shards.is_empty() {
             for shard_idx in failed_shards {
-                let mut diag: process::Command = process::Command::new(rustfmt_bin);
+                let mut diag: process::Command = process::Command::new(&rustfmt_bin);
                 diag.arg(RUSTFMT_FLAG_EDITION)
-                    .arg(ed_ref)
+                    .arg(edition.as_str())
                     .arg(RUSTFMT_FLAG_CONFIG)
                     .arg(RUSTFMT_CONFIG_SKIP_CHILDREN);
                 if check {
@@ -1619,6 +1641,35 @@ fn run_rustfmt_shards(
     Ok(())
 }
 
+/// Discovers Rust targets and spawns `rustfmt` shards immediately without blocking on completion.
+///
+/// Returns `None` when `rustfmt` is unavailable or workspace discovery falls back to `cargo fmt`.
+///
+/// # Arguments
+///
+/// - `&Path` - Path to root `Cargo.toml`.
+/// - `bool` - Whether to pass `--check`.
+///
+/// # Returns
+///
+/// - `Option<Result<RustfmtPendingRun, io::Error>>` - Pending run handle, or `None` for fallback.
+pub(crate) fn spawn_parallel_rustfmt(
+    manifest_path: &Path,
+    check: bool,
+) -> Option<Result<RustfmtPendingRun, io::Error>> {
+    let found: PathBuf = which(RUSTFMT).ok()?;
+    let workspace_root: &Path = manifest_path
+        .parent()
+        .filter(|p: &&Path| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let env_tc: Option<String> = var(ENV_RUSTUP_TOOLCHAIN).ok();
+    let rustfmt_bin: PathBuf =
+        WorkspaceFormatter::resolve_rustfmt_binary(&found, workspace_root, env_tc.as_deref());
+    let by_edition: HashMap<String, Vec<(u64, PathBuf)>> =
+        collect_workspace_rust_targets(manifest_path)?;
+    Some(spawn_rustfmt_shards(rustfmt_bin, by_edition, check))
+}
+
 /// Runs `rustfmt --edition <ed> --config skip_children=true` across LPT-balanced parallel shards.
 ///
 /// Returns `None` when `rustfmt` is unavailable or workspace discovery falls back to `cargo fmt`.
@@ -1635,17 +1686,9 @@ pub(crate) fn run_parallel_rustfmt(
     manifest_path: &Path,
     check: bool,
 ) -> Option<Result<(), io::Error>> {
-    let found: PathBuf = which(RUSTFMT).ok()?;
-    let workspace_root: &Path = manifest_path
-        .parent()
-        .filter(|p: &&Path| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let env_tc: Option<String> = var(ENV_RUSTUP_TOOLCHAIN).ok();
-    let rustfmt_bin: PathBuf =
-        WorkspaceFormatter::resolve_rustfmt_binary(&found, workspace_root, env_tc.as_deref());
-    let by_edition: HashMap<String, Vec<(u64, PathBuf)>> =
-        collect_workspace_rust_targets(manifest_path)?;
-    Some(run_rustfmt_shards(&rustfmt_bin, by_edition, check))
+    let spawned: Result<RustfmtPendingRun, io::Error> =
+        spawn_parallel_rustfmt(manifest_path, check)?;
+    Some(spawned.and_then(wait_parallel_rustfmt))
 }
 
 /// Runs `rustfmt` in parallel across sharded workspace files, falling back to `cargo fmt` when needed.

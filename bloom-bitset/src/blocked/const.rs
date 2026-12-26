@@ -3,4 +3,4 @@ pub const BLOCK_WORDS: usize = 8;
 /// Total bits per cache-line Bloom block (`512`).
 pub const BLOCK_BITS: usize = 512;
 /// Software prefetch lookahead distance for batched Bloom filter operations.
-pub(crate) const BLOOM_BATCH_PREFETCH: usize = 8;
+pub(crate) const BLOOM_BATCH_PREFETCH: usize = 32;

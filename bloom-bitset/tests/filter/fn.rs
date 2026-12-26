@@ -497,4 +497,41 @@ fn blocked_bloom_4way_batch_sizes_and_aliasing_parity() {
     let mut wide_out: Vec<bool> = Vec::new();
     bf_wide.contains_batch_into(&refs[..13], &mut wide_out);
     assert_eq!(wide_out, vec![true; 13]);
+    let keys_28: Vec<String> = (0..75usize)
+        .map(|i: usize| format!("bloom-twenty-eight-key-{i:05}"))
+        .collect();
+    let refs_28: Vec<&[u8]> = keys_28.iter().map(|s: &String| s.as_bytes()).collect();
+    let keys_12: Vec<String> = (0..75usize)
+        .map(|i: usize| format!("k12-idx-{i:04}"))
+        .collect();
+    let refs_12: Vec<&[u8]> = keys_12.iter().map(|s: &String| s.as_bytes()).collect();
+    let keys_mix: Vec<String> = (0..75usize)
+        .map(|i: usize| match i % 3 {
+            0 => format!("s{i}"),
+            1 => format!("medium-key-len-{i:04}"),
+            _ => format!("very-long-mixed-bloom-filter-key-exceeding-32-bytes-{i:05}"),
+        })
+        .collect();
+    let refs_mix: Vec<&[u8]> = keys_mix.iter().map(|s: &String| s.as_bytes()).collect();
+    for group in [&refs_28, &refs_12, &refs_mix] {
+        for &n in &[0usize, 1, 31, 32, 33, 35, 36, 37, 64, 67, 75] {
+            let mut bf_b: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 7);
+            let mut bf_s: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 7);
+            let a_b: usize = bf_b.insert_batch(&group[..n]);
+            let mut a_s: usize = 0;
+            for &k in &group[..n] {
+                a_s += usize::from(bf_s.insert(k));
+            }
+            assert_eq!(a_b, a_s);
+            assert_eq!(bf_b.to_bytes(), bf_s.to_bytes());
+            let got: Vec<bool> = bf_b.contains_batch(group);
+            for (idx, &k) in group.iter().enumerate() {
+                assert_eq!(got[idx], bf_s.contains(k));
+            }
+        }
+    }
+    let mut bf_wide_big: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 12);
+    assert_eq!(bf_wide_big.insert_batch(&refs_28), 75);
+    let wide_hits: Vec<bool> = bf_wide_big.contains_batch(&refs_28);
+    assert_eq!(wide_hits, vec![true; 75]);
 }

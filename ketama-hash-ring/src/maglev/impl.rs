@@ -135,7 +135,7 @@ impl<N> MaglevHash<N> {
         }
     }
 
-    /// Resolves a batch of keys against a typed Maglev lookup table using 4-ahead software prefetching.
+    /// Resolves a batch of keys against a typed Maglev lookup table using 4-way unrolled 16-ahead software prefetching.
     ///
     /// # Arguments
     ///
@@ -158,47 +158,161 @@ impl<N> MaglevHash<N> {
         T: Copy,
         F: Fn(T) -> usize,
     {
+        let len: usize = keys.len();
         let m_u128: u128 = table_size as u128;
         let tbl_ptr: *const T = table.as_ptr();
         let dst: *mut Option<&'a N> = out.as_mut_ptr();
-        let mut written: usize = 0;
-        let mut slot_buf: [usize; MAGLEV_BATCH_CHUNK] = [0usize; MAGLEV_BATCH_CHUNK];
-        for chunk in keys.chunks(MAGLEV_BATCH_CHUNK) {
-            let n: usize = chunk.len();
-            let mut idx: usize = 0;
-            while idx < n {
-                let h: u64 = KetamaHasher::hash_bytes(unsafe { chunk.get_unchecked(idx) }.as_ref());
-                slot_buf[idx] = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                idx += 1;
-            }
-            let main_end: usize = n.saturating_sub(MAGLEV_BATCH_PREFETCH);
+        if size_of_val(table) <= MAGLEV_DIRECT_MAX_BYTES {
             let mut i: usize = 0;
-            while i < main_end {
-                let pf_slot: usize = unsafe { *slot_buf.get_unchecked(i + MAGLEV_BATCH_PREFETCH) };
+            while i + 4 <= len {
+                let [h0, h1, h2, h3]: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
+                    [
+                        keys.get_unchecked(i).as_ref(),
+                        keys.get_unchecked(i + 1).as_ref(),
+                        keys.get_unchecked(i + 2).as_ref(),
+                        keys.get_unchecked(i + 3).as_ref(),
+                    ]
+                });
+                let s0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
                 unsafe {
-                    Self::prefetch_slot(tbl_ptr.add(pf_slot));
+                    let n0: usize = decode(*tbl_ptr.add(s0));
+                    let n1: usize = decode(*tbl_ptr.add(s1));
+                    let n2: usize = decode(*tbl_ptr.add(s2));
+                    let n3: usize = decode(*tbl_ptr.add(s3));
+                    dst.add(i).write(Some(values.get_unchecked(n0)));
+                    dst.add(i + 1).write(Some(values.get_unchecked(n1)));
+                    dst.add(i + 2).write(Some(values.get_unchecked(n2)));
+                    dst.add(i + 3).write(Some(values.get_unchecked(n3)));
                 }
-                let slot: usize = unsafe { *slot_buf.get_unchecked(i) };
+                i += 4;
+            }
+            while i < len {
+                let h: u64 = KetamaHasher::hash_bytes(unsafe { keys.get_unchecked(i) }.as_ref());
+                let slot: usize = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
                 let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
                 unsafe {
-                    dst.add(written + i)
-                        .write(Some(values.get_unchecked(node_idx)));
+                    dst.add(i).write(Some(values.get_unchecked(node_idx)));
                 }
                 i += 1;
             }
-            while i < n {
-                let slot: usize = unsafe { *slot_buf.get_unchecked(i) };
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        if len < MAGLEV_BATCH_PREFETCH {
+            let mut i: usize = 0;
+            while i < len {
+                let h: u64 = KetamaHasher::hash_bytes(unsafe { keys.get_unchecked(i) }.as_ref());
+                let slot: usize = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
                 let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
                 unsafe {
-                    dst.add(written + i)
-                        .write(Some(values.get_unchecked(node_idx)));
+                    dst.add(i).write(Some(values.get_unchecked(node_idx)));
                 }
                 i += 1;
             }
-            written += n;
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let mut ring: [usize; MAGLEV_BATCH_PREFETCH] = [0usize; MAGLEV_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < MAGLEV_BATCH_PREFETCH {
+            let [h0, h1, h2, h3]: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
+                [
+                    keys.get_unchecked(init).as_ref(),
+                    keys.get_unchecked(init + 1).as_ref(),
+                    keys.get_unchecked(init + 2).as_ref(),
+                    keys.get_unchecked(init + 3).as_ref(),
+                ]
+            });
+            let s0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let s1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let s2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let s3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            ring[init] = s0;
+            ring[init + 1] = s1;
+            ring[init + 2] = s2;
+            ring[init + 3] = s3;
+            unsafe {
+                Self::prefetch_slot(tbl_ptr.add(s0));
+                Self::prefetch_slot(tbl_ptr.add(s1));
+                Self::prefetch_slot(tbl_ptr.add(s2));
+                Self::prefetch_slot(tbl_ptr.add(s3));
+            }
+            init += 4;
+        }
+        let main_end: usize = len - MAGLEV_BATCH_PREFETCH;
+        let mut i: usize = 0;
+        while i + 4 <= main_end {
+            let r: usize = i & (MAGLEV_BATCH_PREFETCH - 1);
+            let slot0: usize = ring[r];
+            let slot1: usize = ring[r + 1];
+            let slot2: usize = ring[r + 2];
+            let slot3: usize = ring[r + 3];
+            let next: usize = i + MAGLEV_BATCH_PREFETCH;
+            let [nh0, nh1, nh2, nh3]: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
+                [
+                    keys.get_unchecked(next).as_ref(),
+                    keys.get_unchecked(next + 1).as_ref(),
+                    keys.get_unchecked(next + 2).as_ref(),
+                    keys.get_unchecked(next + 3).as_ref(),
+                ]
+            });
+            let ns0: usize = (((nh0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let ns1: usize = (((nh1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let ns2: usize = (((nh2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let ns3: usize = (((nh3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            ring[r] = ns0;
+            ring[r + 1] = ns1;
+            ring[r + 2] = ns2;
+            ring[r + 3] = ns3;
+            unsafe {
+                Self::prefetch_slot(tbl_ptr.add(ns0));
+                Self::prefetch_slot(tbl_ptr.add(ns1));
+                Self::prefetch_slot(tbl_ptr.add(ns2));
+                Self::prefetch_slot(tbl_ptr.add(ns3));
+                let n0: usize = decode(*tbl_ptr.add(slot0));
+                let n1: usize = decode(*tbl_ptr.add(slot1));
+                let n2: usize = decode(*tbl_ptr.add(slot2));
+                let n3: usize = decode(*tbl_ptr.add(slot3));
+                dst.add(i).write(Some(values.get_unchecked(n0)));
+                dst.add(i + 1).write(Some(values.get_unchecked(n1)));
+                dst.add(i + 2).write(Some(values.get_unchecked(n2)));
+                dst.add(i + 3).write(Some(values.get_unchecked(n3)));
+            }
+            i += 4;
+        }
+        while i < main_end {
+            let r: usize = i & (MAGLEV_BATCH_PREFETCH - 1);
+            let slot: usize = ring[r];
+            let nh: u64 = KetamaHasher::hash_bytes(
+                unsafe { keys.get_unchecked(i + MAGLEV_BATCH_PREFETCH) }.as_ref(),
+            );
+            let ns: usize = (((nh as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            ring[r] = ns;
+            unsafe {
+                Self::prefetch_slot(tbl_ptr.add(ns));
+                let node_idx: usize = decode(*tbl_ptr.add(slot));
+                dst.add(i).write(Some(values.get_unchecked(node_idx)));
+            }
+            i += 1;
+        }
+        while i < len {
+            let r: usize = i & (MAGLEV_BATCH_PREFETCH - 1);
+            let slot: usize = ring[r];
+            unsafe {
+                let node_idx: usize = decode(*tbl_ptr.add(slot));
+                dst.add(i).write(Some(values.get_unchecked(node_idx)));
+            }
+            i += 1;
         }
         unsafe {
-            out.set_len(written);
+            out.set_len(len);
         }
     }
 

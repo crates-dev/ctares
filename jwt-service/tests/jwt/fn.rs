@@ -1771,3 +1771,318 @@ fn test_validate_token_extra_borrowed_full_matrix() {
             .is_err()
     );
 }
+
+#[test]
+fn test_validate_tokens_batch_2_batch_and_extra_borrowed_matrix() {
+    let svc: JwtService = create_test_jwt_service();
+    let now: usize = now_secs();
+    let future_exp: usize = now + 3600;
+    let t0: JwtToken = svc.generate_token("u0").unwrap();
+    let t1: JwtToken = svc.generate_token("u1").unwrap();
+    let t_long_rem: JwtToken = svc.generate_token("u".repeat(52)).unwrap();
+    let t_multi_blk: JwtToken = svc.generate_token("m".repeat(140)).unwrap();
+    let t_big_stack: JwtToken = svc.generate_token("b".repeat(320)).unwrap();
+    let bad_sig: String = sign_raw_hs256_payload(
+        &format!(
+            r#"{{"sub":"bad","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now}}}"#
+        ),
+        b"wrong_secret_key",
+    );
+    let expired_tok: String = sign_raw_hs256_payload(
+        r#"{"sub":"exp","iss":"test_issuer","exp":1,"iat":1,"nbf":1}"#,
+        b"test_secret_key",
+    );
+    let future_nbf_tok: String = sign_raw_hs256_payload(
+        &format!(
+            r#"{{"sub":"nbf","iss":"test_issuer","exp":{},"iat":{now},"nbf":{}}}"#,
+            now + 7200,
+            now + 3600
+        ),
+        b"test_secret_key",
+    );
+    let bad_iss_tok: String = sign_raw_hs256_payload(
+        &format!(r#"{{"sub":"u0","iss":"other_iss","exp":{future_exp},"iat":{now},"nbf":{now}}}"#),
+        b"test_secret_key",
+    );
+    let custom_hdr_tok: String = sign_custom_header_hs256(
+        &format!(
+            r#"{{"sub":"ch","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now}}}"#
+        ),
+        b"test_secret_key",
+    );
+    let empty_res: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> =
+        svc.validate_tokens_batch::<&str>(&[]);
+    assert!(empty_res.is_empty());
+    let empty_extra: Vec<Result<usize, JwtValidationError>> = svc
+        .validate_tokens_extra_borrowed_batch::<&str, _, _>(&[], |c: &ExtraClaimsRef<'_>| {
+            c.get_sub().len()
+        });
+    assert!(empty_extra.is_empty());
+    let [p0, p1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([t0.get_token().as_str(), t1.get_token().as_str()]);
+    assert_eq!(p0.unwrap().get_sub(), "u0");
+    assert_eq!(p1.unwrap().get_sub(), "u1");
+    let [m0, m1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([
+            t_long_rem.get_token().as_str(),
+            t_multi_blk.get_token().as_str(),
+        ]);
+    assert_eq!(m0.unwrap().get_sub().len(), 52);
+    assert_eq!(m1.unwrap().get_sub().len(), 140);
+    let [e0, e1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([bad_sig.as_str(), expired_tok.as_str()]);
+    assert_eq!(e0.unwrap_err(), JwtValidationError::InvalidSignature);
+    assert_eq!(e1.unwrap_err(), JwtValidationError::Expired);
+    let [f0, f1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([t_big_stack.get_token().as_str(), custom_hdr_tok.as_str()]);
+    assert_eq!(f0.unwrap().get_sub().len(), 320);
+    assert_eq!(f1.unwrap().get_sub(), "ch");
+    let mixed: Vec<&str> = vec![
+        t0.get_token().as_str(),
+        t1.get_token().as_str(),
+        t_long_rem.get_token().as_str(),
+        t_multi_blk.get_token().as_str(),
+        bad_sig.as_str(),
+        expired_tok.as_str(),
+        bad_iss_tok.as_str(),
+        t_big_stack.get_token().as_str(),
+        custom_hdr_tok.as_str(),
+        "not.a.jwt",
+        t0.get_token().as_str(),
+    ];
+    let batch_res: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> =
+        svc.validate_tokens_batch(&mixed);
+    assert_eq!(batch_res.len(), mixed.len());
+    for (idx, &tok) in mixed.iter().enumerate() {
+        let expected: Result<JwtExtraJwtClaims, JwtValidationError> = svc.validate_token(tok);
+        assert_eq!(batch_res[idx].is_ok(), expected.is_ok());
+        if let (Ok(got_c), Ok(exp_c)) = (&batch_res[idx], &expected) {
+            assert_eq!(got_c.get_sub(), exp_c.get_sub());
+        }
+    }
+    let mut borrowed_out: Vec<Result<String, JwtValidationError>> = Vec::new();
+    svc.validate_tokens_extra_borrowed_batch_into(
+        &mixed,
+        &mut borrowed_out,
+        |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned(),
+    );
+    assert_eq!(borrowed_out.len(), mixed.len());
+    for (idx, &tok) in mixed.iter().enumerate() {
+        let expected: Result<String, JwtValidationError> =
+            svc.validate_token_extra_borrowed(tok, |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned());
+        assert_eq!(borrowed_out[idx].is_ok(), expected.is_ok());
+        if let (Ok(got_s), Ok(exp_s)) = (&borrowed_out[idx], &expected) {
+            assert_eq!(got_s, exp_s);
+        }
+    }
+    let mut nbf_sub_svc: JwtService = create_test_jwt_service();
+    let mut nbf_val: Validation = Validation::new(Algorithm::HS256);
+    nbf_val.validate_nbf = true;
+    nbf_val.sub = Some("u0".to_string());
+    nbf_val.set_issuer(&["test_issuer", "alt_issuer"]);
+    nbf_sub_svc.set_validation(nbf_val);
+    let nbf_batch: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> = nbf_sub_svc
+        .validate_tokens_batch(&[
+            t0.get_token().as_str(),
+            t1.get_token().as_str(),
+            future_nbf_tok.as_str(),
+            bad_iss_tok.as_str(),
+        ]);
+    assert!(nbf_batch[0].is_ok());
+    assert_eq!(
+        nbf_batch[1].as_ref().unwrap_err(),
+        &JwtValidationError::InvalidSubject
+    );
+    assert_eq!(
+        nbf_batch[2].as_ref().unwrap_err(),
+        &JwtValidationError::NotYetValid
+    );
+    assert_eq!(
+        nbf_batch[3].as_ref().unwrap_err(),
+        &JwtValidationError::InvalidIssuer
+    );
+    let mut no_iss_svc: JwtService = create_test_jwt_service();
+    let mut no_iss_val: Validation = Validation::new(Algorithm::HS256);
+    no_iss_val.iss = None;
+    no_iss_svc.set_validation(no_iss_val);
+    let [ni0, ni1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        no_iss_svc.validate_tokens_batch_2([t0.get_token().as_str(), bad_iss_tok.as_str()]);
+    assert!(ni0.is_ok());
+    assert!(ni1.is_ok());
+    let mut slow_svc: JwtService = create_test_jwt_service();
+    let mut slow_val: Validation = Validation::new(Algorithm::HS256);
+    slow_val.set_audience(&["aud-a"]);
+    slow_val.set_required_spec_claims(&["exp", "aud"]);
+    slow_svc.set_validation(slow_val);
+    let slow_pair: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        slow_svc.validate_tokens_batch_2([t0.get_token().as_str(), t1.get_token().as_str()]);
+    assert!(slow_pair[0].is_err());
+    assert!(slow_pair[1].is_err());
+    let slow_batch: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> =
+        slow_svc.validate_tokens_batch(&[t0.get_token().as_str(), t1.get_token().as_str()]);
+    assert_eq!(slow_batch.len(), 2);
+    let slow_extra: Vec<Result<usize, JwtValidationError>> = slow_svc
+        .validate_tokens_extra_borrowed_batch(
+            &[t0.get_token().as_str()],
+            |c: &ExtraClaimsRef<'_>| c.len(),
+        );
+    assert_eq!(slow_extra.len(), 1);
+    let mut aud_extra_map: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = aud_extra_map.insert("aud".to_string(), json!("svc"));
+    let aud_tok: JwtToken = svc
+        .generate_token_with_extra_claims("u_aud", aud_extra_map)
+        .unwrap();
+    let mut rem56_len: usize = 30;
+    let rem56_tok: String = loop {
+        let p: String = format!(
+            r#"{{"sub":"{}","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now}}}"#,
+            "x".repeat(rem56_len)
+        );
+        let tok: String = sign_raw_hs256_payload(&p, b"test_secret_key");
+        let sig_in_len: usize = tok.len() - 44;
+        if sig_in_len / 64 == 2 && sig_in_len % 64 >= 56 {
+            break tok;
+        }
+        rem56_len += 1;
+    };
+    let mut rem30_len: usize = 5;
+    let rem30_tok: String = loop {
+        let p: String = format!(
+            r#"{{"sub":"{}","iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now}}}"#,
+            "y".repeat(rem30_len)
+        );
+        let tok: String = sign_raw_hs256_payload(&p, b"test_secret_key");
+        let sig_in_len: usize = tok.len() - 44;
+        if sig_in_len / 64 == 2 && sig_in_len % 64 < 56 {
+            break tok;
+        }
+        rem30_len += 1;
+    };
+    let extra_edge: Vec<Result<usize, JwtValidationError>> = svc
+        .validate_tokens_extra_borrowed_batch(
+            &[aud_tok.get_token().as_str(), rem56_tok.as_str()],
+            |c: &ExtraClaimsRef<'_>| c.len(),
+        );
+    assert!(extra_edge[0].is_err());
+    assert!(extra_edge[1].is_ok());
+    let same_len_bad_iss: String = sign_raw_hs256_payload(
+        &format!(
+            r#"{{"sub":"u0","iss":"wrong_issue","exp":{future_exp},"iat":{now},"nbf":{now}}}"#
+        ),
+        b"test_secret_key",
+    );
+    let empty_obj_tok: String = sign_raw_hs256_payload("{}", b"test_secret_key");
+    let bad_b64_in: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.!!!";
+    let bad_b64_k: EncodingKey = EncodingKey::from_secret(b"test_secret_key").unwrap();
+    let bad_b64_s: String = sign(bad_b64_in.as_bytes(), &bad_b64_k, Algorithm::HS256).unwrap();
+    let bad_b64_tok: String = format!("{bad_b64_in}.{bad_b64_s}");
+    let [rev0, rev1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] = svc
+        .validate_tokens_batch_2([
+            t_multi_blk.get_token().as_str(),
+            t_long_rem.get_token().as_str(),
+        ]);
+    assert_eq!(rev0.unwrap().get_sub().len(), 140);
+    assert_eq!(rev1.unwrap().get_sub().len(), 52);
+    let [rem_pair0, rem_pair1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([rem56_tok.as_str(), rem30_tok.as_str()]);
+    assert!(rem_pair0.is_ok());
+    assert!(rem_pair1.is_ok());
+    let [rem_pair2, rem_pair3]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([rem30_tok.as_str(), rem56_tok.as_str()]);
+    assert!(rem_pair2.is_ok());
+    assert!(rem_pair3.is_ok());
+    let [ok_bad0, ok_bad1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([t0.get_token().as_str(), bad_sig.as_str()]);
+    assert!(ok_bad0.is_ok());
+    assert_eq!(ok_bad1.unwrap_err(), JwtValidationError::InvalidSignature);
+    let [ok_big0, ok_big1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([t0.get_token().as_str(), t_big_stack.get_token().as_str()]);
+    assert!(ok_big0.is_ok());
+    assert_eq!(ok_big1.unwrap().get_sub().len(), 320);
+    let [big_ok0, big_ok1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([t_big_stack.get_token().as_str(), t0.get_token().as_str()]);
+    assert_eq!(big_ok0.unwrap().get_sub().len(), 320);
+    assert!(big_ok1.is_ok());
+    let [ok_iss0, ok_iss1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+        svc.validate_tokens_batch_2([t0.get_token().as_str(), same_len_bad_iss.as_str()]);
+    assert!(ok_iss0.is_ok());
+    assert_eq!(ok_iss1.unwrap_err(), JwtValidationError::InvalidIssuer);
+    let slot1_batch: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> = svc
+        .validate_tokens_batch(&[
+            t0.get_token().as_str(),
+            bad_sig.as_str(),
+            t0.get_token().as_str(),
+            t_big_stack.get_token().as_str(),
+            t_big_stack.get_token().as_str(),
+            t0.get_token().as_str(),
+        ]);
+    assert!(slot1_batch[0].is_ok());
+    assert_eq!(
+        slot1_batch[1].as_ref().unwrap_err(),
+        &JwtValidationError::InvalidSignature
+    );
+    assert!(slot1_batch[2].is_ok());
+    assert!(slot1_batch[3].is_ok());
+    assert!(slot1_batch[4].is_ok());
+    assert!(slot1_batch[5].is_ok());
+    let extra_fallback: Vec<Result<usize, JwtValidationError>> = svc
+        .validate_tokens_extra_borrowed_batch(
+            &[
+                bad_b64_tok.as_str(),
+                empty_obj_tok.as_str(),
+                bad_sig.as_str(),
+                t_big_stack.get_token().as_str(),
+            ],
+            |c: &ExtraClaimsRef<'_>| c.len(),
+        );
+    assert!(extra_fallback[0].is_err());
+    assert!(extra_fallback[1].is_err());
+    assert!(extra_fallback[2].is_err());
+    assert!(extra_fallback[3].is_ok());
+    let mut no_exp_aud_svc: JwtService = create_test_jwt_service();
+    let mut no_exp_aud_val: Validation = Validation::new(Algorithm::HS256);
+    no_exp_aud_val.validate_exp = false;
+    no_exp_aud_val.validate_aud = false;
+    no_exp_aud_val.validate_nbf = false;
+    no_exp_aud_val.set_issuer(&["test_issuer"]);
+    no_exp_aud_svc.set_validation(no_exp_aud_val);
+    let no_exp_res: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> =
+        no_exp_aud_svc.validate_tokens_batch(&[expired_tok.as_str(), t0.get_token().as_str()]);
+    assert!(no_exp_res[0].is_ok());
+    assert!(no_exp_res[1].is_ok());
+    let no_aud_extra: Vec<Result<usize, JwtValidationError>> = no_exp_aud_svc
+        .validate_tokens_extra_borrowed_batch(
+            &[aud_tok.get_token().as_str(), t0.get_token().as_str()],
+            |c: &ExtraClaimsRef<'_>| c.len(),
+        );
+    assert!(no_aud_extra[0].is_ok());
+    assert!(no_aud_extra[1].is_ok());
+    let cfg: JwtConfig = JwtConfig::new("test_secret_key", 3600, "test_issuer");
+    let rsa_n_e_svc: JwtService = JwtService::new(
+        cfg.clone(),
+        EncodingKey::from_secret(b"test_secret_key").unwrap(),
+        DecodingKey::from_rsa_components("AQAB", "AQAB").unwrap(),
+        Validation::new(Algorithm::HS256),
+    );
+    let rsa_der_svc: JwtService = JwtService::new(
+        cfg,
+        EncodingKey::from_secret(b"test_secret_key").unwrap(),
+        DecodingKey::from_rsa_der(&[0u8; 4]),
+        Validation::new(Algorithm::HS256),
+    );
+    for non_hmac in [&rsa_n_e_svc, &rsa_der_svc] {
+        let [nh0, nh1]: [Result<JwtExtraJwtClaims, JwtValidationError>; 2] =
+            non_hmac.validate_tokens_batch_2([t0.get_token().as_str(), t1.get_token().as_str()]);
+        assert!(nh0.is_err());
+        assert!(nh1.is_err());
+        let nh_b: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> =
+            non_hmac.validate_tokens_batch(&[t0.get_token().as_str(), t1.get_token().as_str()]);
+        assert!(nh_b[0].is_err());
+        let nh_e: Vec<Result<usize, JwtValidationError>> = non_hmac
+            .validate_tokens_extra_borrowed_batch(
+                &[t0.get_token().as_str(), t1.get_token().as_str()],
+                |c: &ExtraClaimsRef<'_>| c.len(),
+            );
+        assert!(nh_e[0].is_err());
+    }
+}

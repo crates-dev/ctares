@@ -11,3 +11,6 @@ pub(crate) type PackageRustTargets = (String, Vec<(u64, PathBuf)>);
 
 /// Optional batch of package Rust target lists returned by one parallel discovery worker.
 pub(crate) type PackageRustTargetsBatch = Option<Vec<PackageRustTargets>>;
+
+/// Per-edition `(edition, shards, spawned_children)` batch tracked by [`RustfmtPendingRun`].
+pub(crate) type RustfmtEditionBatch = (String, Vec<Vec<PathBuf>>, Vec<(usize, Child)>);

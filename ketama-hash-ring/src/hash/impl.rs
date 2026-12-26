@@ -82,6 +82,116 @@ impl KetamaHasher {
         Self::hash_bytes_seeded(bytes, 0)
     }
 
+    /// Computes four fast zero-seed 64-bit WyHash digests in parallel with hoisted length classification.
+    ///
+    /// Produces bit-for-bit identical digests to four calls to [`Self::hash_bytes`], eliminating
+    /// per-key length branches and exposing 4-way instruction-level parallelism on uniform short keys.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&[u8]; 4]` - Four key byte slices to hash.
+    ///
+    /// # Returns
+    ///
+    /// - `[u64; 4]` - Four 64-bit digests matching [`Self::hash_bytes`].
+    #[inline(always)]
+    pub(crate) fn hash_bytes_4(keys: [&[u8]; 4]) -> [u64; 4] {
+        let [k0, k1, k2, k3]: [&[u8]; 4] = keys;
+        let l0: usize = k0.len();
+        let l1: usize = k1.len();
+        let l2: usize = k2.len();
+        let l3: usize = k3.len();
+        if (l0.wrapping_sub(17) | l1.wrapping_sub(17) | l2.wrapping_sub(17) | l3.wrapping_sub(17))
+            < 16
+        {
+            let p0: *const u8 = k0.as_ptr();
+            let p1: *const u8 = k1.as_ptr();
+            let p2: *const u8 = k2.as_ptr();
+            let p3: *const u8 = k3.as_ptr();
+            unsafe {
+                let a0: u64 = wymix(
+                    read_u64_le(p0) ^ WYHASH_S1,
+                    read_u64_le(p0.add(8)) ^ WYHASH_S0,
+                );
+                let a1: u64 = wymix(
+                    read_u64_le(p1) ^ WYHASH_S1,
+                    read_u64_le(p1.add(8)) ^ WYHASH_S0,
+                );
+                let a2: u64 = wymix(
+                    read_u64_le(p2) ^ WYHASH_S1,
+                    read_u64_le(p2.add(8)) ^ WYHASH_S0,
+                );
+                let a3: u64 = wymix(
+                    read_u64_le(p3) ^ WYHASH_S1,
+                    read_u64_le(p3.add(8)) ^ WYHASH_S0,
+                );
+                let b0: u64 = wymix(
+                    read_u64_le(p0.add(l0 - 16)) ^ WYHASH_S1,
+                    read_u64_le(p0.add(l0 - 8)) ^ WYHASH_S2,
+                );
+                let b1: u64 = wymix(
+                    read_u64_le(p1.add(l1 - 16)) ^ WYHASH_S1,
+                    read_u64_le(p1.add(l1 - 8)) ^ WYHASH_S2,
+                );
+                let b2: u64 = wymix(
+                    read_u64_le(p2.add(l2 - 16)) ^ WYHASH_S1,
+                    read_u64_le(p2.add(l2 - 8)) ^ WYHASH_S2,
+                );
+                let b3: u64 = wymix(
+                    read_u64_le(p3.add(l3 - 16)) ^ WYHASH_S1,
+                    read_u64_le(p3.add(l3 - 8)) ^ WYHASH_S2,
+                );
+                return [
+                    wymix(WYHASH_S0 ^ (l0 as u64), a0 ^ b0),
+                    wymix(WYHASH_S0 ^ (l1 as u64), a1 ^ b1),
+                    wymix(WYHASH_S0 ^ (l2 as u64), a2 ^ b2),
+                    wymix(WYHASH_S0 ^ (l3 as u64), a3 ^ b3),
+                ];
+            }
+        }
+        if (l0.wrapping_sub(8) <= 8)
+            & (l1.wrapping_sub(8) <= 8)
+            & (l2.wrapping_sub(8) <= 8)
+            & (l3.wrapping_sub(8) <= 8)
+        {
+            let p0: *const u8 = k0.as_ptr();
+            let p1: *const u8 = k1.as_ptr();
+            let p2: *const u8 = k2.as_ptr();
+            let p3: *const u8 = k3.as_ptr();
+            let s02: u64 = WYHASH_S0 ^ WYHASH_S2;
+            unsafe {
+                let m0: u64 = wymix(
+                    read_u64_le(p0) ^ WYHASH_S1,
+                    read_u64_le(p0.add(l0 - 8)) ^ s02,
+                );
+                let m1: u64 = wymix(
+                    read_u64_le(p1) ^ WYHASH_S1,
+                    read_u64_le(p1.add(l1 - 8)) ^ s02,
+                );
+                let m2: u64 = wymix(
+                    read_u64_le(p2) ^ WYHASH_S1,
+                    read_u64_le(p2.add(l2 - 8)) ^ s02,
+                );
+                let m3: u64 = wymix(
+                    read_u64_le(p3) ^ WYHASH_S1,
+                    read_u64_le(p3.add(l3 - 8)) ^ s02,
+                );
+                return [
+                    wymix(WYHASH_S0 ^ (l0 as u64), m0),
+                    wymix(WYHASH_S0 ^ (l1 as u64), m1),
+                    wymix(WYHASH_S0 ^ (l2 as u64), m2),
+                    wymix(WYHASH_S0 ^ (l3 as u64), m3),
+                ];
+            }
+        }
+        [
+            Self::hash_bytes(k0),
+            Self::hash_bytes(k1),
+            Self::hash_bytes(k2),
+            Self::hash_bytes(k3),
+        ]
+    }
+
     /// Hashes any [`Hash`] key into a 64-bit digest suitable for consistent hashing.
     ///
     /// # Arguments

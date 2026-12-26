@@ -527,3 +527,42 @@ fn test_consistent_hash_ring_and_maglev_batch_routing_parity_and_bench() {
         "[bench ketama-hash-ring] ring_262k_batch={batch_ns:.2}ns/op maglev_batch={mag_ns:.2}ns/op"
     );
 }
+
+#[test]
+fn test_maglev_and_ring_hash_bytes_4_and_large_table_prefetch_parity() {
+    let nodes: Vec<(String, usize)> = (0..32usize)
+        .map(|i: usize| (format!("node-{i:02}"), i))
+        .collect();
+    let mag_direct: MaglevHash<usize> = MaglevHash::with_table_size(nodes.clone(), 4_099);
+    let mag_large_u8: MaglevHash<usize> = MaglevHash::with_table_size(nodes.clone(), 131_101);
+    let mut ring: ConsistentHashRing<usize> = ConsistentHashRing::new(32);
+    for (id, v) in nodes {
+        ring.add_node(id, v);
+    }
+    let k28: Vec<String> = (0..45usize)
+        .map(|i: usize| format!("ketama-twenty-eight-key-{i:04}"))
+        .collect();
+    let k12: Vec<String> = (0..45usize)
+        .map(|i: usize| format!("k12-key-{i:04}"))
+        .collect();
+    let kmix: Vec<String> = (0..45usize)
+        .map(|i: usize| match i % 3 {
+            0 => format!("x{i}"),
+            1 => format!("key-len-12-{i:02}"),
+            _ => format!("very-long-ketama-key-beyond-thirty-two-bytes-{i:04}"),
+        })
+        .collect();
+    for group in [&k28, &k12, &kmix] {
+        let slices: Vec<&[u8]> = group.iter().map(|s: &String| s.as_bytes()).collect();
+        for &n in &[0usize, 1, 3, 4, 15, 16, 17, 19, 20, 21, 35, 45] {
+            let d_res: Vec<Option<&usize>> = mag_direct.get_batch(&slices[..n]);
+            let l_res: Vec<Option<&usize>> = mag_large_u8.get_batch(&slices[..n]);
+            let r_res: Vec<Option<&usize>> = ring.get_batch(&slices[..n]);
+            for (idx, &k) in slices[..n].iter().enumerate() {
+                assert_eq!(d_res[idx], mag_direct.get(k));
+                assert_eq!(l_res[idx], mag_large_u8.get(k));
+                assert_eq!(r_res[idx], ring.get(k));
+            }
+        }
+    }
+}
