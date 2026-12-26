@@ -38,6 +38,10 @@ pub(crate) const JSON_OPTIONS_MID: &[u8] = b"\",\"locale\":\"";
 /// Static suffix closing strict RFC 8259 options JSON.
 pub(crate) const JSON_OPTIONS_SUFFIX: &[u8] = b"\"}";
 
+/// Combined byte length of the static prefix, separator, and suffix in strict RFC 8259 options JSON.
+pub(crate) const JSON_OPTIONS_FIXED_LEN: usize =
+    JSON_OPTIONS_PREFIX.len() + JSON_OPTIONS_MID.len() + JSON_OPTIONS_SUFFIX.len();
+
 /// Lowercase hexadecimal digits used for JSON `\u00XX` control-character escapes.
 pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 

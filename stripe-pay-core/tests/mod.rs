@@ -6,4 +6,6 @@ mod identifier;
 mod money;
 mod payment;
 
+use std::{hint::black_box, time::Instant};
+
 use stripe_pay_core::*;

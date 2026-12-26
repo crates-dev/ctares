@@ -99,4 +99,80 @@ fn build_options_escapes_json_special_characters() {
         ctrl_secret.build_options().unwrap(),
         "{clientSecret:\"pi_clean\\n\",locale:\"\"en\"\"}"
     );
+    let long_clean: ElementConfig =
+        ElementConfig::new(String::from("pi_3Qxyz987654321_secret_abcdefgh12345678"))
+            .with_locale(String::from("en-US-standard-16"));
+    let mut out: String = String::from("stale");
+    long_clean.build_options_into(&mut out).unwrap();
+    assert_eq!(out, long_clean.build_options().unwrap());
+    long_clean.build_options_json_into(&mut out).unwrap();
+    assert_eq!(
+        out,
+        r#"{"clientSecret":"pi_3Qxyz987654321_secret_abcdefgh12345678","locale":"en-US-standard-16"}"#
+    );
+    let long_dirty_quote: ElementConfig =
+        ElementConfig::new(String::from("pi_3Qxyz987654321_secret_abc\"defgh"));
+    long_dirty_quote.build_options_json_into(&mut out).unwrap();
+    assert!(out.contains("\\\""));
+    let long_dirty_bslash: ElementConfig =
+        ElementConfig::new(String::from("pi_3Qxyz987654321_secret_abc\\defgh"));
+    long_dirty_bslash.build_options_json_into(&mut out).unwrap();
+    assert!(out.contains("\\\\"));
+    let long_dirty_ctrl: ElementConfig =
+        ElementConfig::new(String::from("pi_3Qxyz987654321_secret_abc\ndefgh"));
+    long_dirty_ctrl.build_options_json_into(&mut out).unwrap();
+    assert!(out.contains("\\n"));
+    let long_utf8_clean: ElementConfig = ElementConfig::new(String::from(
+        "pi_3Qxyz987654321_\u{4F60}\u{597D}\u{4E16}\u{754C}_secret_ok",
+    ));
+    long_utf8_clean.build_options_json_into(&mut out).unwrap();
+    assert_eq!(
+        out,
+        "{\"clientSecret\":\"pi_3Qxyz987654321_\u{4F60}\u{597D}\u{4E16}\u{754C}_secret_ok\",\"locale\":\"en\"}"
+    );
+    let short_bslash: ElementConfig = ElementConfig::new(String::from("pi_abc\\def"));
+    assert_eq!(
+        short_bslash.build_options_json().unwrap(),
+        r#"{"clientSecret":"pi_abc\\def","locale":"en"}"#
+    );
+}
+
+#[test]
+fn test_stripe_pay_client_options_benchmark() {
+    let config: ElementConfig =
+        ElementConfig::new(String::from("pi_3Qxyz987654321_secret_abcdefgh12345678"))
+            .with_locale(String::from("en-US"));
+    let mut out: String = String::with_capacity(128);
+    let iters: usize = 100_000;
+    let t0: Instant = Instant::now();
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    while i < iters {
+        let s: String = black_box(&config).build_options_json().unwrap();
+        acc += s.len();
+        i += 1;
+    }
+    let json_owned_ns: f64 = t0.elapsed().as_nanos() as f64 / iters as f64;
+    let t1: Instant = Instant::now();
+    let mut j: usize = 0;
+    while j < iters {
+        black_box(&config)
+            .build_options_json_into(&mut out)
+            .unwrap();
+        acc += out.len();
+        j += 1;
+    }
+    let json_into_ns: f64 = t1.elapsed().as_nanos() as f64 / iters as f64;
+    let t2: Instant = Instant::now();
+    let mut k: usize = 0;
+    while k < iters {
+        black_box(&config).build_options_into(&mut out).unwrap();
+        acc += out.len();
+        k += 1;
+    }
+    let opts_into_ns: f64 = t2.elapsed().as_nanos() as f64 / iters as f64;
+    assert!(acc > 0);
+    println!(
+        "[bench stripe-pay-client] json_owned={json_owned_ns:.2}ns/op json_into={json_into_ns:.2}ns/op opts_into={opts_into_ns:.2}ns/op"
+    );
 }

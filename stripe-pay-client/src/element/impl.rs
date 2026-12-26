@@ -109,6 +109,8 @@ impl ElementConfig {
 
     /// Reports whether `bytes` contains characters requiring JSON string escaping (`"`, `\`, or `< 0x20`).
     ///
+    /// Uses 16-byte NEON/SSE2 SIMD scanning for strings `>= 16` bytes before draining the scalar tail.
+    ///
     /// # Arguments
     ///
     /// - `&[u8]` - Raw UTF-8 bytes to scan.
@@ -118,9 +120,56 @@ impl ElementConfig {
     /// - `bool` - `true` if escaping is needed.
     #[inline(always)]
     fn needs_json_escape(bytes: &[u8]) -> bool {
-        bytes
-            .iter()
-            .any(|&b: &u8| b < ASCII_PRINTABLE_MIN || b == b'"' || b == b'\\')
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut i: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if len >= 16 {
+            unsafe {
+                let v_space: uint8x16_t = vdupq_n_u8(ASCII_PRINTABLE_MIN);
+                let v_quote: uint8x16_t = vdupq_n_u8(b'"');
+                let v_bslash: uint8x16_t = vdupq_n_u8(b'\\');
+                while i + 16 <= len {
+                    let v: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let hit: uint8x16_t = vorrq_u8(
+                        vcltq_u8(v, v_space),
+                        vorrq_u8(vceqq_u8(v, v_quote), vceqq_u8(v, v_bslash)),
+                    );
+                    if vmaxvq_u8(hit) != 0 {
+                        return true;
+                    }
+                    i += 16;
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
+            unsafe {
+                let v_ctrl_max: __m128i = _mm_set1_epi8((ASCII_PRINTABLE_MIN - 1) as i8);
+                let v_quote: __m128i = _mm_set1_epi8(b'"' as i8);
+                let v_bslash: __m128i = _mm_set1_epi8(b'\\' as i8);
+                while i + 16 <= len {
+                    let v: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let is_ctrl: __m128i = _mm_cmpeq_epi8(_mm_max_epu8(v, v_ctrl_max), v_ctrl_max);
+                    let hit: __m128i = _mm_or_si128(
+                        is_ctrl,
+                        _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
+                    );
+                    if _mm_movemask_epi8(hit) != 0 {
+                        return true;
+                    }
+                    i += 16;
+                }
+            }
+        }
+        while i < len {
+            let b: u8 = unsafe { *ptr.add(i) };
+            if b < ASCII_PRINTABLE_MIN || b == b'"' || b == b'\\' {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Appends `bytes` into `out` applying RFC 8259 JSON string escaping.
@@ -154,6 +203,88 @@ impl ElementConfig {
         }
     }
 
+    /// Writes `(prefix, secret, mid, locale, suffix)` into `out`, reusing its capacity with a SIMD fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    /// - `(&[u8], &[u8], &[u8], usize)` - `(prefix, mid, suffix, fixed_len)`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ElementError>` - `Ok(())` or `MissingClientSecret` when unusable.
+    #[inline(always)]
+    fn write_options_into(
+        &self,
+        out: &mut String,
+        parts: (&[u8], &[u8], &[u8], usize),
+    ) -> Result<(), ElementError> {
+        out.clear();
+        let secret_str: &str = self.get_client_secret();
+        let secret: &[u8] = secret_str.as_bytes();
+        if secret.is_empty()
+            || (secret[0].wrapping_sub(ASCII_PRINTABLE_MIN + 1)
+                >= (ASCII_MAX_BYTE - ASCII_PRINTABLE_MIN - 1)
+                && !Self::has_non_whitespace(secret_str))
+        {
+            return Err(ElementError::MissingClientSecret);
+        }
+        let (prefix, mid, suffix, fixed_len): (&[u8], &[u8], &[u8], usize) = parts;
+        let locale: &[u8] = self.effective_locale().as_bytes();
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        if Self::needs_json_escape(secret) || Self::needs_json_escape(locale) {
+            buf.reserve(fixed_len + secret.len() + locale.len() + 16);
+            buf.extend_from_slice(prefix);
+            Self::push_json_escaped(buf, secret);
+            buf.extend_from_slice(mid);
+            Self::push_json_escaped(buf, locale);
+            buf.extend_from_slice(suffix);
+            return Ok(());
+        }
+        let total: usize = fixed_len + secret.len() + locale.len();
+        buf.reserve(total);
+        let dst: *mut u8 = buf.as_mut_ptr();
+        let mut offset: usize = 0;
+        // SAFETY: `buf` has capacity `>= total` and all slices are valid UTF-8.
+        unsafe {
+            copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+            offset += prefix.len();
+            copy_nonoverlapping(secret.as_ptr(), dst.add(offset), secret.len());
+            offset += secret.len();
+            copy_nonoverlapping(mid.as_ptr(), dst.add(offset), mid.len());
+            offset += mid.len();
+            copy_nonoverlapping(locale.as_ptr(), dst.add(offset), locale.len());
+            offset += locale.len();
+            copy_nonoverlapping(suffix.as_ptr(), dst.add(offset), suffix.len());
+            buf.set_len(total);
+        }
+        Ok(())
+    }
+
+    /// Render the options object Stripe.js expects directly into a reusable `String`.
+    ///
+    /// Clears `out` and reuses its heap capacity for zero per-call heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ElementError>` - `Ok(())`, or `MissingClientSecret` when unusable.
+    #[inline(always)]
+    pub fn build_options_into(&self, out: &mut String) -> Result<(), ElementError> {
+        self.write_options_into(
+            out,
+            (
+                OPTIONS_PREFIX,
+                OPTIONS_MID,
+                OPTIONS_SUFFIX,
+                OPTIONS_FIXED_LEN,
+            ),
+        )
+    }
+
     /// Render the options object Stripe.js expects for an element.
     ///
     /// Stripe.js is called from JavaScript, so the crate passes a JSON
@@ -167,48 +298,33 @@ impl ElementConfig {
     ///   `MissingClientSecret` when the configuration is unusable.
     #[inline(always)]
     pub fn build_options(&self) -> Result<String, ElementError> {
-        let secret_str: &str = self.get_client_secret();
-        let secret: &[u8] = secret_str.as_bytes();
-        if secret.is_empty()
-            || (secret[0].wrapping_sub(ASCII_PRINTABLE_MIN + 1)
-                >= (ASCII_MAX_BYTE - ASCII_PRINTABLE_MIN - 1)
-                && !Self::has_non_whitespace(secret_str))
-        {
-            return Err(ElementError::MissingClientSecret);
-        }
-        let locale: &[u8] = self.effective_locale().as_bytes();
-        if Self::needs_json_escape(secret) || Self::needs_json_escape(locale) {
-            let mut out: Vec<u8> =
-                Vec::with_capacity(OPTIONS_FIXED_LEN + secret.len() + locale.len() + 16);
-            out.extend_from_slice(OPTIONS_PREFIX);
-            Self::push_json_escaped(&mut out, secret);
-            out.extend_from_slice(OPTIONS_MID);
-            Self::push_json_escaped(&mut out, locale);
-            out.extend_from_slice(OPTIONS_SUFFIX);
-            return Ok(unsafe { String::from_utf8_unchecked(out) });
-        }
-        let total: usize = OPTIONS_FIXED_LEN + secret.len() + locale.len();
-        let mut out: Vec<u8> = Vec::with_capacity(total);
-        let dst: *mut u8 = out.as_mut_ptr();
-        let mut offset: usize = 0;
-        // SAFETY: `out` has capacity `total` and all slices are valid UTF-8.
-        unsafe {
-            copy_nonoverlapping(OPTIONS_PREFIX.as_ptr(), dst, OPTIONS_PREFIX.len());
-            offset += OPTIONS_PREFIX.len();
-            copy_nonoverlapping(secret.as_ptr(), dst.add(offset), secret.len());
-            offset += secret.len();
-            copy_nonoverlapping(OPTIONS_MID.as_ptr(), dst.add(offset), OPTIONS_MID.len());
-            offset += OPTIONS_MID.len();
-            copy_nonoverlapping(locale.as_ptr(), dst.add(offset), locale.len());
-            offset += locale.len();
-            copy_nonoverlapping(
-                OPTIONS_SUFFIX.as_ptr(),
-                dst.add(offset),
-                OPTIONS_SUFFIX.len(),
-            );
-            out.set_len(total);
-            Ok(String::from_utf8_unchecked(out))
-        }
+        let mut out: String = String::new();
+        self.build_options_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Render a strict RFC 8259 JSON options object directly into a reusable `String`.
+    ///
+    /// Clears `out` and reuses its heap capacity with SIMD escape scanning and direct pointer writes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ElementError>` - `Ok(())`, or `MissingClientSecret` when unusable.
+    #[inline(always)]
+    pub fn build_options_json_into(&self, out: &mut String) -> Result<(), ElementError> {
+        self.write_options_into(
+            out,
+            (
+                JSON_OPTIONS_PREFIX,
+                JSON_OPTIONS_MID,
+                JSON_OPTIONS_SUFFIX,
+                JSON_OPTIONS_FIXED_LEN,
+            ),
+        )
     }
 
     /// Render a strict RFC 8259 JSON options object (`{"clientSecret":"...","locale":"..."}`) with full string escaping.
@@ -216,26 +332,11 @@ impl ElementConfig {
     /// # Returns
     ///
     /// - `Result<String, ElementError>` - Strict JSON payload, or `MissingClientSecret` when unusable.
+    #[inline(always)]
     pub fn build_options_json(&self) -> Result<String, ElementError> {
-        if !self.is_mountable() {
-            return Err(ElementError::MissingClientSecret);
-        }
-        let secret: &[u8] = self.get_client_secret().as_bytes();
-        let locale: &[u8] = self.effective_locale().as_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(
-            JSON_OPTIONS_PREFIX.len()
-                + JSON_OPTIONS_MID.len()
-                + JSON_OPTIONS_SUFFIX.len()
-                + secret.len()
-                + locale.len()
-                + 16,
-        );
-        out.extend_from_slice(JSON_OPTIONS_PREFIX);
-        Self::push_json_escaped(&mut out, secret);
-        out.extend_from_slice(JSON_OPTIONS_MID);
-        Self::push_json_escaped(&mut out, locale);
-        out.extend_from_slice(JSON_OPTIONS_SUFFIX);
-        Ok(unsafe { String::from_utf8_unchecked(out) })
+        let mut out: String = String::new();
+        self.build_options_json_into(&mut out)?;
+        Ok(out)
     }
 
     /// Return whether the page has loaded the Stripe.js global.

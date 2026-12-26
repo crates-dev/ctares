@@ -1168,6 +1168,66 @@ impl FormParams {
         FormField::percent_encode_into(field.get_value().as_bytes(), out);
     }
 
+    /// Encodes the request body for creating a PaymentIntent directly into a reusable `String`.
+    ///
+    /// Clears `out` and reuses its heap capacity for zero per-call heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `Money` - the amount to capture.
+    /// - `Option<&str>` - the customer to charge, or `None`.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn encode_create_payment_intent_into(
+        amount: Money,
+        customer: Option<&str>,
+        out: &mut String,
+    ) {
+        out.clear();
+        let mut amt_buf: [u8; 20] = [0u8; 20];
+        let amt_bytes: &[u8] = FormField::format_i64_stack(amount.get_amount(), &mut amt_buf);
+        let cur_bytes: &[u8] = amount.currency_code().as_bytes();
+        let cust_max: usize = match customer {
+            Some(cust) => FORM_AMP_CUSTOMER_EQ.len() + cust.len() * 3,
+            None => 0,
+        };
+        let max_total: usize = FORM_AMOUNT_EQ.len()
+            + amt_bytes.len()
+            + FORM_AMP_CURRENCY_EQ.len()
+            + cur_bytes.len()
+            + cust_max;
+        // SAFETY: Only valid ASCII percent-encoded bytes are written into `buf`.
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        buf.reserve(max_total);
+        let base: *mut u8 = buf.as_mut_ptr();
+        let mut pos: usize = 0;
+        // SAFETY: `buf.capacity() >= max_total` bounds all writes within `buf`.
+        unsafe {
+            copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
+            pos += FORM_AMOUNT_EQ.len();
+            copy_nonoverlapping(amt_bytes.as_ptr(), base.add(pos), amt_bytes.len());
+            pos += amt_bytes.len();
+            copy_nonoverlapping(
+                FORM_AMP_CURRENCY_EQ.as_ptr(),
+                base.add(pos),
+                FORM_AMP_CURRENCY_EQ.len(),
+            );
+            pos += FORM_AMP_CURRENCY_EQ.len();
+            copy_nonoverlapping(cur_bytes.as_ptr(), base.add(pos), cur_bytes.len());
+            pos += cur_bytes.len();
+            if let Some(cust) = customer {
+                copy_nonoverlapping(
+                    FORM_AMP_CUSTOMER_EQ.as_ptr(),
+                    base.add(pos),
+                    FORM_AMP_CUSTOMER_EQ.len(),
+                );
+                pos += FORM_AMP_CUSTOMER_EQ.len();
+                pos += FormField::percent_encode_raw(cust.as_bytes(), base.add(pos));
+            }
+            buf.set_len(pos);
+        }
+    }
+
     /// Build the request body for creating a PaymentIntent.
     ///
     /// # Arguments
@@ -1183,34 +1243,116 @@ impl FormParams {
         let mut amt_buf: [u8; 20] = [0u8; 20];
         let amt_bytes: &[u8] = FormField::format_i64_stack(amount.get_amount(), &mut amt_buf);
         let cur_bytes: &[u8] = amount.currency_code().as_bytes();
-        let cust_cap: usize = match customer.as_deref() {
-            Some(cust) => 1 + FORM_CUSTOMER.len() + 1 + cust.len() + 8,
+        let cust_ref: Option<&str> = customer.as_deref();
+        let cust_max: usize = match cust_ref {
+            Some(cust) => FORM_AMP_CUSTOMER_EQ.len() + cust.len() * 3,
             None => 0,
         };
-        let mut out: Vec<u8> = Vec::with_capacity(
-            FORM_AMOUNT.len()
-                + 1
-                + amt_bytes.len()
-                + 1
-                + FORM_CURRENCY.len()
-                + 1
-                + cur_bytes.len()
-                + cust_cap,
-        );
-        out.extend_from_slice(FORM_AMOUNT.as_bytes());
-        out.push(FORM_KEY_VALUE_BYTE);
-        out.extend_from_slice(amt_bytes);
-        out.push(FORM_PAIR_BYTE);
-        out.extend_from_slice(FORM_CURRENCY.as_bytes());
-        out.push(FORM_KEY_VALUE_BYTE);
-        out.extend_from_slice(cur_bytes);
-        if let Some(customer_id) = customer {
-            out.push(FORM_PAIR_BYTE);
-            out.extend_from_slice(FORM_CUSTOMER.as_bytes());
-            out.push(FORM_KEY_VALUE_BYTE);
-            FormField::percent_encode_into(customer_id.as_bytes(), &mut out);
+        let max_total: usize = FORM_AMOUNT_EQ.len()
+            + amt_bytes.len()
+            + FORM_AMP_CURRENCY_EQ.len()
+            + cur_bytes.len()
+            + cust_max;
+        if max_total <= STACK_FORM_ENCODE_BUF {
+            let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
+                [MaybeUninit::uninit(); STACK_FORM_ENCODE_BUF];
+            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let mut pos: usize = 0;
+            // SAFETY: `max_total <= STACK_FORM_ENCODE_BUF` bounds all writes within `stack`.
+            unsafe {
+                copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
+                pos += FORM_AMOUNT_EQ.len();
+                copy_nonoverlapping(amt_bytes.as_ptr(), base.add(pos), amt_bytes.len());
+                pos += amt_bytes.len();
+                copy_nonoverlapping(
+                    FORM_AMP_CURRENCY_EQ.as_ptr(),
+                    base.add(pos),
+                    FORM_AMP_CURRENCY_EQ.len(),
+                );
+                pos += FORM_AMP_CURRENCY_EQ.len();
+                copy_nonoverlapping(cur_bytes.as_ptr(), base.add(pos), cur_bytes.len());
+                pos += cur_bytes.len();
+                if let Some(cust) = cust_ref {
+                    copy_nonoverlapping(
+                        FORM_AMP_CUSTOMER_EQ.as_ptr(),
+                        base.add(pos),
+                        FORM_AMP_CUSTOMER_EQ.len(),
+                    );
+                    pos += FORM_AMP_CUSTOMER_EQ.len();
+                    pos += FormField::percent_encode_raw(cust.as_bytes(), base.add(pos));
+                }
+                let mut out: Vec<u8> = Vec::with_capacity(pos);
+                copy_nonoverlapping(base, out.as_mut_ptr(), pos);
+                out.set_len(pos);
+                return String::from_utf8_unchecked(out);
+            }
         }
-        unsafe { String::from_utf8_unchecked(out) }
+        let mut out: String = String::new();
+        Self::encode_create_payment_intent_into(amount, cust_ref, &mut out);
+        out
+    }
+
+    /// Encodes the request body for refunding part or all of a charge directly into a reusable `String`.
+    ///
+    /// Clears `out` and reuses its heap capacity for zero per-call heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - the charge being refunded.
+    /// - `Option<Money>` - the amount to return, or `None` for full balance.
+    /// - `RefundReason` - why the money is being returned.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn encode_create_refund_into(
+        charge: &str,
+        amount: Option<Money>,
+        reason: RefundReason,
+        out: &mut String,
+    ) {
+        out.clear();
+        let mut amt_buf: [u8; 20] = [0u8; 20];
+        let amt_slice: Option<&[u8]> = amount.map(|refund_amount: Money| {
+            FormField::format_i64_stack(refund_amount.get_amount(), &mut amt_buf)
+        });
+        let charge_bytes: &[u8] = charge.as_bytes();
+        let reason_bytes: &[u8] = reason.as_str().as_bytes();
+        let amt_len: usize = match amt_slice {
+            Some(bytes) => FORM_AMOUNT_EQ.len() + bytes.len() + 1,
+            None => 0,
+        };
+        let max_total: usize = amt_len
+            + FORM_CHARGE_EQ.len()
+            + charge_bytes.len() * 3
+            + FORM_AMP_REASON_EQ.len()
+            + reason_bytes.len();
+        // SAFETY: Only valid ASCII percent-encoded bytes are written into `buf`.
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        buf.reserve(max_total);
+        let base: *mut u8 = buf.as_mut_ptr();
+        let mut pos: usize = 0;
+        // SAFETY: `buf.capacity() >= max_total` bounds all writes within `buf`.
+        unsafe {
+            if let Some(bytes) = amt_slice {
+                copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
+                pos += FORM_AMOUNT_EQ.len();
+                copy_nonoverlapping(bytes.as_ptr(), base.add(pos), bytes.len());
+                pos += bytes.len();
+                *base.add(pos) = FORM_PAIR_BYTE;
+                pos += 1;
+            }
+            copy_nonoverlapping(FORM_CHARGE_EQ.as_ptr(), base.add(pos), FORM_CHARGE_EQ.len());
+            pos += FORM_CHARGE_EQ.len();
+            pos += FormField::percent_encode_raw(charge_bytes, base.add(pos));
+            copy_nonoverlapping(
+                FORM_AMP_REASON_EQ.as_ptr(),
+                base.add(pos),
+                FORM_AMP_REASON_EQ.len(),
+            );
+            pos += FORM_AMP_REASON_EQ.len();
+            copy_nonoverlapping(reason_bytes.as_ptr(), base.add(pos), reason_bytes.len());
+            pos += reason_bytes.len();
+            buf.set_len(pos);
+        }
     }
 
     /// Build the request body for refunding part or all of a charge.
@@ -1237,16 +1379,13 @@ impl FormParams {
         let charge_bytes: &[u8] = charge.as_bytes();
         let reason_bytes: &[u8] = reason.as_str().as_bytes();
         let amt_len: usize = match amt_slice {
-            Some(bytes) => FORM_AMOUNT.len() + 1 + bytes.len() + 1,
+            Some(bytes) => FORM_AMOUNT_EQ.len() + bytes.len() + 1,
             None => 0,
         };
         let max_total: usize = amt_len
-            + FORM_CHARGE.len()
-            + 1
+            + FORM_CHARGE_EQ.len()
             + charge_bytes.len() * 3
-            + 1
-            + FORM_REASON.len()
-            + 1
+            + FORM_AMP_REASON_EQ.len()
             + reason_bytes.len();
         if max_total <= STACK_FORM_ENCODE_BUF {
             let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
@@ -1256,26 +1395,22 @@ impl FormParams {
             // SAFETY: `max_total <= STACK_FORM_ENCODE_BUF` bounds all writes within `stack`.
             unsafe {
                 if let Some(bytes) = amt_slice {
-                    copy_nonoverlapping(FORM_AMOUNT.as_ptr(), base.add(pos), FORM_AMOUNT.len());
-                    pos += FORM_AMOUNT.len();
-                    *base.add(pos) = FORM_KEY_VALUE_BYTE;
-                    pos += 1;
+                    copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
+                    pos += FORM_AMOUNT_EQ.len();
                     copy_nonoverlapping(bytes.as_ptr(), base.add(pos), bytes.len());
                     pos += bytes.len();
                     *base.add(pos) = FORM_PAIR_BYTE;
                     pos += 1;
                 }
-                copy_nonoverlapping(FORM_CHARGE.as_ptr(), base.add(pos), FORM_CHARGE.len());
-                pos += FORM_CHARGE.len();
-                *base.add(pos) = FORM_KEY_VALUE_BYTE;
-                pos += 1;
+                copy_nonoverlapping(FORM_CHARGE_EQ.as_ptr(), base.add(pos), FORM_CHARGE_EQ.len());
+                pos += FORM_CHARGE_EQ.len();
                 pos += FormField::percent_encode_raw(charge_bytes, base.add(pos));
-                *base.add(pos) = FORM_PAIR_BYTE;
-                pos += 1;
-                copy_nonoverlapping(FORM_REASON.as_ptr(), base.add(pos), FORM_REASON.len());
-                pos += FORM_REASON.len();
-                *base.add(pos) = FORM_KEY_VALUE_BYTE;
-                pos += 1;
+                copy_nonoverlapping(
+                    FORM_AMP_REASON_EQ.as_ptr(),
+                    base.add(pos),
+                    FORM_AMP_REASON_EQ.len(),
+                );
+                pos += FORM_AMP_REASON_EQ.len();
                 copy_nonoverlapping(reason_bytes.as_ptr(), base.add(pos), reason_bytes.len());
                 pos += reason_bytes.len();
                 let mut out: Vec<u8> = Vec::with_capacity(pos);
@@ -1284,32 +1419,68 @@ impl FormParams {
                 return String::from_utf8_unchecked(out);
             }
         }
-        let total_len: usize = amt_len
-            + FORM_CHARGE.len()
-            + 1
-            + charge_bytes.len()
-            + FormField::encoded_extra_len(charge_bytes)
-            + 1
-            + FORM_REASON.len()
-            + 1
-            + reason_bytes.len();
-        let mut out: Vec<u8> = Vec::with_capacity(total_len);
-        if let Some(bytes) = amt_slice {
-            out.extend_from_slice(FORM_AMOUNT.as_bytes());
-            out.push(FORM_KEY_VALUE_BYTE);
-            out.extend_from_slice(bytes);
-            out.push(FORM_PAIR_BYTE);
-        }
-        out.extend_from_slice(FORM_CHARGE.as_bytes());
-        out.push(FORM_KEY_VALUE_BYTE);
+        let mut out: String = String::new();
+        Self::encode_create_refund_into(charge, amount, reason, &mut out);
+        out
+    }
+
+    /// Encodes the request body for confirming a PaymentIntent directly into a reusable `String`.
+    ///
+    /// Clears `out` and reuses its heap capacity for zero per-call heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - the PaymentIntent to confirm.
+    /// - `&str` - the payment method to charge.
+    /// - `Option<&str>` - the browser return URL, or `None`.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn encode_confirm_payment_intent_into(
+        payment_intent: &str,
+        payment_method: &str,
+        return_url: Option<&str>,
+        out: &mut String,
+    ) {
+        out.clear();
+        let pi_bytes: &[u8] = payment_intent.as_bytes();
+        let pm_bytes: &[u8] = payment_method.as_bytes();
+        let max_url_len: usize = match return_url {
+            Some(url) => FORM_AMP_RETURN_URL_EQ.len() + url.len() * 3,
+            None => 0,
+        };
+        let max_total: usize = FORM_CONFIRM_PI_PREFIX.len()
+            + pi_bytes.len() * 3
+            + FORM_AMP_PM_EQ.len()
+            + pm_bytes.len() * 3
+            + max_url_len;
+        // SAFETY: Only valid ASCII percent-encoded bytes are written into `buf`.
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        buf.reserve(max_total);
+        let base: *mut u8 = buf.as_mut_ptr();
+        let mut pos: usize = 0;
+        // SAFETY: `buf.capacity() >= max_total` bounds all writes within `buf`.
         unsafe {
-            FormField::percent_encode_into_prealloc(charge_bytes, &mut out);
+            copy_nonoverlapping(
+                FORM_CONFIRM_PI_PREFIX.as_ptr(),
+                base,
+                FORM_CONFIRM_PI_PREFIX.len(),
+            );
+            pos += FORM_CONFIRM_PI_PREFIX.len();
+            pos += FormField::percent_encode_raw(pi_bytes, base.add(pos));
+            copy_nonoverlapping(FORM_AMP_PM_EQ.as_ptr(), base.add(pos), FORM_AMP_PM_EQ.len());
+            pos += FORM_AMP_PM_EQ.len();
+            pos += FormField::percent_encode_raw(pm_bytes, base.add(pos));
+            if let Some(url) = return_url {
+                copy_nonoverlapping(
+                    FORM_AMP_RETURN_URL_EQ.as_ptr(),
+                    base.add(pos),
+                    FORM_AMP_RETURN_URL_EQ.len(),
+                );
+                pos += FORM_AMP_RETURN_URL_EQ.len();
+                pos += FormField::percent_encode_raw(url.as_bytes(), base.add(pos));
+            }
+            buf.set_len(pos);
         }
-        out.push(FORM_PAIR_BYTE);
-        out.extend_from_slice(FORM_REASON.as_bytes());
-        out.push(FORM_KEY_VALUE_BYTE);
-        out.extend_from_slice(reason_bytes);
-        unsafe { String::from_utf8_unchecked(out) }
     }
 
     /// Build the request body for confirming a PaymentIntent.
@@ -1332,19 +1503,12 @@ impl FormParams {
         let pi_bytes: &[u8] = payment_intent.as_bytes();
         let pm_bytes: &[u8] = payment_method.as_bytes();
         let max_url_len: usize = match return_url {
-            Some(url) => 1 + FORM_RETURN_URL.len() + 1 + url.len() * 3,
+            Some(url) => FORM_AMP_RETURN_URL_EQ.len() + url.len() * 3,
             None => 0,
         };
-        let max_total: usize = FORM_CONFIRM.len()
-            + 1
-            + TRUE_LITERAL.len()
-            + 1
-            + FORM_PAYMENT_INTENT.len()
-            + 1
+        let max_total: usize = FORM_CONFIRM_PI_PREFIX.len()
             + pi_bytes.len() * 3
-            + 1
-            + FORM_PAYMENT_METHOD.len()
-            + 1
+            + FORM_AMP_PM_EQ.len()
             + pm_bytes.len() * 3
             + max_url_len;
         if max_total <= STACK_FORM_ENCODE_BUF {
@@ -1354,45 +1518,23 @@ impl FormParams {
             let mut pos: usize = 0;
             // SAFETY: `max_total <= STACK_FORM_ENCODE_BUF` bounds all writes within `stack`.
             unsafe {
-                copy_nonoverlapping(FORM_CONFIRM.as_ptr(), base, FORM_CONFIRM.len());
-                pos += FORM_CONFIRM.len();
-                *base.add(pos) = FORM_KEY_VALUE_BYTE;
-                pos += 1;
-                copy_nonoverlapping(TRUE_LITERAL.as_ptr(), base.add(pos), TRUE_LITERAL.len());
-                pos += TRUE_LITERAL.len();
-                *base.add(pos) = FORM_PAIR_BYTE;
-                pos += 1;
                 copy_nonoverlapping(
-                    FORM_PAYMENT_INTENT.as_ptr(),
-                    base.add(pos),
-                    FORM_PAYMENT_INTENT.len(),
+                    FORM_CONFIRM_PI_PREFIX.as_ptr(),
+                    base,
+                    FORM_CONFIRM_PI_PREFIX.len(),
                 );
-                pos += FORM_PAYMENT_INTENT.len();
-                *base.add(pos) = FORM_KEY_VALUE_BYTE;
-                pos += 1;
+                pos += FORM_CONFIRM_PI_PREFIX.len();
                 pos += FormField::percent_encode_raw(pi_bytes, base.add(pos));
-                *base.add(pos) = FORM_PAIR_BYTE;
-                pos += 1;
-                copy_nonoverlapping(
-                    FORM_PAYMENT_METHOD.as_ptr(),
-                    base.add(pos),
-                    FORM_PAYMENT_METHOD.len(),
-                );
-                pos += FORM_PAYMENT_METHOD.len();
-                *base.add(pos) = FORM_KEY_VALUE_BYTE;
-                pos += 1;
+                copy_nonoverlapping(FORM_AMP_PM_EQ.as_ptr(), base.add(pos), FORM_AMP_PM_EQ.len());
+                pos += FORM_AMP_PM_EQ.len();
                 pos += FormField::percent_encode_raw(pm_bytes, base.add(pos));
                 if let Some(url) = return_url {
-                    *base.add(pos) = FORM_PAIR_BYTE;
-                    pos += 1;
                     copy_nonoverlapping(
-                        FORM_RETURN_URL.as_ptr(),
+                        FORM_AMP_RETURN_URL_EQ.as_ptr(),
                         base.add(pos),
-                        FORM_RETURN_URL.len(),
+                        FORM_AMP_RETURN_URL_EQ.len(),
                     );
-                    pos += FORM_RETURN_URL.len();
-                    *base.add(pos) = FORM_KEY_VALUE_BYTE;
-                    pos += 1;
+                    pos += FORM_AMP_RETURN_URL_EQ.len();
                     pos += FormField::percent_encode_raw(url.as_bytes(), base.add(pos));
                 }
                 let mut out: Vec<u8> = Vec::with_capacity(pos);
@@ -1401,54 +1543,75 @@ impl FormParams {
                 return String::from_utf8_unchecked(out);
             }
         }
-        let url_len: usize = match return_url {
-            Some(url) => {
-                1 + FORM_RETURN_URL.len()
-                    + 1
-                    + url.len()
-                    + FormField::encoded_extra_len(url.as_bytes())
-            }
+        let mut out: String = String::new();
+        Self::encode_confirm_payment_intent_into(
+            payment_intent,
+            payment_method,
+            return_url,
+            &mut out,
+        );
+        out
+    }
+
+    /// Encodes the request body for creating a Customer directly into a reusable `String`.
+    ///
+    /// Clears `out` and reuses its heap capacity for zero per-call heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<&str>` - the customer's email, or `None` to omit it.
+    /// - `Option<&str>` - an internal description, or `None` to omit it.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn encode_create_customer_into(
+        email: Option<&str>,
+        description: Option<&str>,
+        out: &mut String,
+    ) {
+        out.clear();
+        if email.is_none() && description.is_none() {
+            return;
+        }
+        let desc_max: usize = match description {
+            Some(text) => FORM_DESCRIPTION_EQ.len() + text.len() * 3,
             None => 0,
         };
-        let total_len: usize = FORM_CONFIRM.len()
-            + 1
-            + TRUE_LITERAL.len()
-            + 1
-            + FORM_PAYMENT_INTENT.len()
-            + 1
-            + pi_bytes.len()
-            + FormField::encoded_extra_len(pi_bytes)
-            + 1
-            + FORM_PAYMENT_METHOD.len()
-            + 1
-            + pm_bytes.len()
-            + FormField::encoded_extra_len(pm_bytes)
-            + url_len;
-        let mut out: Vec<u8> = Vec::with_capacity(total_len);
-        out.extend_from_slice(FORM_CONFIRM.as_bytes());
-        out.push(FORM_KEY_VALUE_BYTE);
-        out.extend_from_slice(TRUE_LITERAL.as_bytes());
-        out.push(FORM_PAIR_BYTE);
-        out.extend_from_slice(FORM_PAYMENT_INTENT.as_bytes());
-        out.push(FORM_KEY_VALUE_BYTE);
+        let email_max: usize = match email {
+            Some(addr) => FORM_AMP_EMAIL_EQ.len() + addr.len() * 3,
+            None => 0,
+        };
+        // SAFETY: Only valid ASCII percent-encoded bytes are written into `buf`.
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        buf.reserve(desc_max + email_max);
+        let base: *mut u8 = buf.as_mut_ptr();
+        let mut pos: usize = 0;
+        // SAFETY: `buf.capacity() >= desc_max + email_max` bounds all writes within `buf`.
         unsafe {
-            FormField::percent_encode_into_prealloc(pi_bytes, &mut out);
-        }
-        out.push(FORM_PAIR_BYTE);
-        out.extend_from_slice(FORM_PAYMENT_METHOD.as_bytes());
-        out.push(FORM_KEY_VALUE_BYTE);
-        unsafe {
-            FormField::percent_encode_into_prealloc(pm_bytes, &mut out);
-        }
-        if let Some(url) = return_url {
-            out.push(FORM_PAIR_BYTE);
-            out.extend_from_slice(FORM_RETURN_URL.as_bytes());
-            out.push(FORM_KEY_VALUE_BYTE);
-            unsafe {
-                FormField::percent_encode_into_prealloc(url.as_bytes(), &mut out);
+            if let Some(text) = description {
+                copy_nonoverlapping(
+                    FORM_DESCRIPTION_EQ.as_ptr(),
+                    base,
+                    FORM_DESCRIPTION_EQ.len(),
+                );
+                pos += FORM_DESCRIPTION_EQ.len();
+                pos += FormField::percent_encode_raw(text.as_bytes(), base.add(pos));
             }
+            if let Some(address) = email {
+                if pos > 0 {
+                    copy_nonoverlapping(
+                        FORM_AMP_EMAIL_EQ.as_ptr(),
+                        base.add(pos),
+                        FORM_AMP_EMAIL_EQ.len(),
+                    );
+                    pos += FORM_AMP_EMAIL_EQ.len();
+                } else {
+                    copy_nonoverlapping(FORM_EMAIL_EQ.as_ptr(), base, FORM_EMAIL_EQ.len());
+                    pos += FORM_EMAIL_EQ.len();
+                }
+                pos += FormField::percent_encode_raw(address.as_bytes(), base.add(pos));
+            }
+            buf.set_len(pos);
         }
-        unsafe { String::from_utf8_unchecked(out) }
     }
 
     /// Build the request body for creating a Customer.
@@ -1461,48 +1624,58 @@ impl FormParams {
     /// # Returns
     ///
     /// - `String` - the encoded request body.
+    #[inline]
     pub fn encode_create_customer(email: Option<&str>, description: Option<&str>) -> String {
         if email.is_none() && description.is_none() {
             return String::new();
         }
-        let desc_len: usize = match description {
-            Some(text) => {
-                FORM_DESCRIPTION.len()
-                    + 1
-                    + text.len()
-                    + FormField::encoded_extra_len(text.as_bytes())
-            }
+        let desc_max: usize = match description {
+            Some(text) => FORM_DESCRIPTION_EQ.len() + text.len() * 3,
             None => 0,
         };
-        let email_len: usize = match email {
-            Some(addr) => {
-                FORM_EMAIL.len() + 1 + addr.len() + FormField::encoded_extra_len(addr.as_bytes())
-            }
+        let email_max: usize = match email {
+            Some(addr) => FORM_AMP_EMAIL_EQ.len() + addr.len() * 3,
             None => 0,
         };
-        let sep_len: usize = if email.is_some() && description.is_some() {
-            1
-        } else {
-            0
-        };
-        let mut out: Vec<u8> = Vec::with_capacity(desc_len + sep_len + email_len);
-        if let Some(text) = description {
-            out.extend_from_slice(FORM_DESCRIPTION.as_bytes());
-            out.push(FORM_KEY_VALUE_BYTE);
+        let max_total: usize = desc_max + email_max;
+        if max_total <= STACK_FORM_ENCODE_BUF {
+            let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
+                [MaybeUninit::uninit(); STACK_FORM_ENCODE_BUF];
+            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let mut pos: usize = 0;
+            // SAFETY: `max_total <= STACK_FORM_ENCODE_BUF` bounds all writes within `stack`.
             unsafe {
-                FormField::percent_encode_into_prealloc(text.as_bytes(), &mut out);
+                if let Some(text) = description {
+                    copy_nonoverlapping(
+                        FORM_DESCRIPTION_EQ.as_ptr(),
+                        base,
+                        FORM_DESCRIPTION_EQ.len(),
+                    );
+                    pos += FORM_DESCRIPTION_EQ.len();
+                    pos += FormField::percent_encode_raw(text.as_bytes(), base.add(pos));
+                }
+                if let Some(address) = email {
+                    if pos > 0 {
+                        copy_nonoverlapping(
+                            FORM_AMP_EMAIL_EQ.as_ptr(),
+                            base.add(pos),
+                            FORM_AMP_EMAIL_EQ.len(),
+                        );
+                        pos += FORM_AMP_EMAIL_EQ.len();
+                    } else {
+                        copy_nonoverlapping(FORM_EMAIL_EQ.as_ptr(), base, FORM_EMAIL_EQ.len());
+                        pos += FORM_EMAIL_EQ.len();
+                    }
+                    pos += FormField::percent_encode_raw(address.as_bytes(), base.add(pos));
+                }
+                let mut out: Vec<u8> = Vec::with_capacity(pos);
+                copy_nonoverlapping(base, out.as_mut_ptr(), pos);
+                out.set_len(pos);
+                return String::from_utf8_unchecked(out);
             }
         }
-        if let Some(address) = email {
-            if !out.is_empty() {
-                out.push(FORM_PAIR_BYTE);
-            }
-            out.extend_from_slice(FORM_EMAIL.as_bytes());
-            out.push(FORM_KEY_VALUE_BYTE);
-            unsafe {
-                FormField::percent_encode_into_prealloc(address.as_bytes(), &mut out);
-            }
-        }
-        unsafe { String::from_utf8_unchecked(out) }
+        let mut out: String = String::new();
+        Self::encode_create_customer_into(email, description, &mut out);
+        out
     }
 }

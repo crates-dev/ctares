@@ -466,10 +466,19 @@ fn test_common_log_into_all_line_length_buckets_and_large_input() {
     assert!(out_lines[14].ends_with(&"y".repeat(80)));
     assert!(out_lines[out_lines.len() - 1].ends_with(" final_without_nl"));
     let single_nl_input: String = (0..10usize)
-        .map(|k: usize| format!("line_{k:02}_{}", "z".repeat(52)))
+        .map(|k: usize| format!("line_{k:02}_{}", "z".repeat(54)))
         .collect::<Vec<String>>()
         .join("\n");
-    let mut tight_buf: String = String::with_capacity(single_nl_input.len() + 50);
+    let mut tight_buf: String = String::with_capacity(single_nl_input.len() + 106);
     FileLogger::common_log_into(&single_nl_input, &mut tight_buf);
     assert_eq!(tight_buf.lines().count(), 10);
+    let leading_nl_64: String = format!("\n{}", "a".repeat(70));
+    FileLogger::common_log_into(&leading_nl_64, &mut tight_buf);
+    assert_eq!(tight_buf.lines().count(), 2);
+    let single_crlf_64: String = format!("{}\r\n{}", "a".repeat(30), "b".repeat(40));
+    FileLogger::common_log_into(&single_crlf_64, &mut tight_buf);
+    let crlf_lines: Vec<&str> = tight_buf.lines().collect();
+    assert_eq!(crlf_lines.len(), 2);
+    assert!(crlf_lines[0].ends_with(&"a".repeat(30)));
+    assert!(!crlf_lines[0].ends_with('\r'));
 }

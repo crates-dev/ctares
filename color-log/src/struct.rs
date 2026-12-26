@@ -44,10 +44,6 @@ pub(crate) struct LogTimeCache {
     /// Cached UTC day index at last wall-clock calibration (`aarch64`).
     #[cfg(target_arch = "aarch64")]
     pub(crate) utc_day: u64,
-    /// Cached UTC Unix second for `ts_buf`.
-    pub(crate) sec: u64,
-    /// Cached `"YYYY-MM-DD HH:MM:SS "` ASCII prefix.
-    pub(crate) ts_buf: [u8; 20],
     /// Cached UTC day index for `date_buf`.
     pub(crate) day: u64,
     /// Cached `"YYYY-MM-DD"` ASCII date string.

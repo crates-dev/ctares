@@ -11,12 +11,13 @@ pub use {common::*, decode::*, encode::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x8_t, uint8x8x4_t, uint8x16_t, uint8x16x4_t, uint16x8x2_t, vaddq_u8, vand_u8, vandq_u8,
+    uint8x8_t, uint8x8x4_t, uint8x16_t, uint8x16x4_t, uint16x8_t, vaddq_u8, vand_u8, vandq_u8,
     vbic_u8, vbicq_u8, vbslq_u8, vceq_u8, vceqq_u8, vdup_n_u8, vdupq_n_u8, veor_u8, veorq_u8,
-    vld1_u8, vld1q_u8, vld2q_u16, vld4_u8, vld4q_u8, vmaxv_u8, vmaxvq_u8, vminq_u8, vminvq_u8,
-    vorr_u8, vorrq_u8, vqtbl1_u8, vqtbl1q_u8, vqtbl4_u8, vqtbl4q_u8, vreinterpretq_u8_u16,
-    vshl_n_u8, vshr_n_u8, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_u8, vst4_u8, vst4q_u8, vsub_u8,
-    vsubq_u8, vuzp1q_u8, vuzp2q_u8,
+    vld1_u8, vld1q_u8, vld4_u8, vld4q_u8, vmaxv_u8, vmaxvq_u8, vminq_u8, vminvq_u8, vorr_u8,
+    vorrq_u8, vqtbl1_u8, vqtbl1q_u8, vqtbl4_u8, vqtbl4q_u8, vqtbx1q_u8, vreinterpretq_u8_u16,
+    vreinterpretq_u16_u8, vshl_n_u8, vshr_n_u8, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_u8, vst4_u8,
+    vsub_u8, vsubq_u8, vuzp1q_u8, vuzp1q_u16, vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip1q_u16,
+    vzip2q_u8, vzip2q_u16,
 };
 #[cfg(target_arch = "x86_64")]
 #[cfg(not(all(target_feature = "avx2", target_feature = "avx512vbmi")))]

@@ -314,3 +314,300 @@ fn form_params_encode_into_reuses_buffer_for_empty_sorted_unsorted_and_large() {
     many.encode_into(&mut buf);
     assert_eq!(buf, many.encode());
 }
+
+#[test]
+fn form_streaming_builders_and_json_field_scanner_cover_all_paths() {
+    let mut buf: String = String::from("stale");
+    FormParams::encode_create_payment_intent_into(
+        Money::from_minor(2_500, Currency::Usd),
+        None,
+        &mut buf,
+    );
+    assert_eq!(buf, "amount=2500&currency=USD");
+    FormParams::encode_create_payment_intent_into(
+        Money::from_minor(2_500, Currency::Eur),
+        Some("cus_alpha&beta"),
+        &mut buf,
+    );
+    assert_eq!(buf, "amount=2500&currency=EUR&customer=cus_alpha%26beta");
+    let long_cust: String = "cus_".to_owned() + &"c=".repeat(120);
+    let long_pi_body: String = FormParams::encode_create_payment_intent(
+        Money::from_minor(9_900, Currency::Usd),
+        Some(long_cust.clone()),
+    );
+    FormParams::encode_create_payment_intent_into(
+        Money::from_minor(9_900, Currency::Usd),
+        Some(&long_cust),
+        &mut buf,
+    );
+    assert_eq!(buf, long_pi_body);
+    FormParams::encode_confirm_payment_intent_into("pi_123", "pm_card_visa", None, &mut buf);
+    assert_eq!(
+        buf,
+        "confirm=true&payment_intent=pi_123&payment_method=pm_card_visa"
+    );
+    FormParams::encode_confirm_payment_intent_into(
+        "pi_123",
+        "pm_card_visa",
+        Some("https://shop.example/return?x=1"),
+        &mut buf,
+    );
+    assert_eq!(
+        buf,
+        FormParams::encode_confirm_payment_intent(
+            "pi_123",
+            "pm_card_visa",
+            Some("https://shop.example/return?x=1")
+        )
+    );
+    FormParams::encode_create_refund_into("ch_999", None, RefundReason::Duplicate, &mut buf);
+    assert_eq!(buf, "charge=ch_999&reason=duplicate");
+    FormParams::encode_create_refund_into(
+        "ch_999",
+        Some(Money::from_minor(450, Currency::Usd)),
+        RefundReason::Fraudulent,
+        &mut buf,
+    );
+    assert_eq!(buf, "amount=450&charge=ch_999&reason=fraudulent");
+    FormParams::encode_create_customer_into(None, None, &mut buf);
+    assert!(buf.is_empty());
+    FormParams::encode_create_customer_into(Some("a@b.com"), None, &mut buf);
+    assert_eq!(buf, "email=a%40b.com");
+    FormParams::encode_create_customer_into(None, Some("vip user"), &mut buf);
+    assert_eq!(buf, "description=vip+user");
+    FormParams::encode_create_customer_into(Some("a@b.com"), Some("vip user"), &mut buf);
+    assert_eq!(buf, "description=vip+user&email=a%40b.com");
+    let long_email: String = "u@".to_owned() + &"e=".repeat(120);
+    let long_desc: String = "d ".repeat(120);
+    assert_eq!(
+        FormParams::encode_create_customer(Some(&long_email), Some(&long_desc)),
+        {
+            FormParams::encode_create_customer_into(Some(&long_email), Some(&long_desc), &mut buf);
+            buf.clone()
+        }
+    );
+    assert_eq!(FormParams::encode_create_customer(None, None), "");
+    assert_eq!(
+        FormParams::encode_create_customer(Some("x@y.io"), None),
+        "email=x%40y.io"
+    );
+    assert_eq!(
+        FormParams::encode_create_customer(None, Some("desc only")),
+        "description=desc+only"
+    );
+    let sample_json: &str = r#" {
+        "metadata": {"status": "nested_ignored", "tags": ["a", "b\"c", {"k": 1}]},
+        "active": true,
+        "id": "pi_3Qxyz987654321",
+        "amount": 199900,
+        "delta": -42,
+        "currency": "usd",
+        "status": "succeeded",
+        "escaped": "line\nbreak",
+        "esc\"key": "ignored",
+        "latest_charge": null,
+        "overflow": 99999999999999999999999999
+    } "#;
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(sample_json, "id"),
+        Some("pi_3Qxyz987654321")
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(sample_json, "status"),
+        Some("succeeded")
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(sample_json, "currency"),
+        Some("usd")
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(sample_json, "escaped"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(sample_json, "latest_charge"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(sample_json, "missing"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_i64_field(sample_json, "amount"),
+        Some(199_900)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_i64_field(sample_json, "delta"),
+        Some(-42)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_i64_field(sample_json, "status"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_i64_field(sample_json, "overflow"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_i64_field(r#"{"neg":-999999999999999999999999}"#, "neg"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_i64_field(r#"{"k": -}"#, "k"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field("not_json", "id"),
+        None
+    );
+    assert_eq!(PaymentIntent::extract_json_str_field("{", "id"), None);
+    assert_eq!(PaymentIntent::extract_json_str_field("{123}", "id"), None);
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"id" "x"}"#, "id"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"id":"#, "id"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"id":"unterminated"#, "id"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"a":{"b":1,"id":"x"}"#, "id"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"a":{"b":"unterminated"#, "id"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"a":"#, "id"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_i64_field(r#"{"a":123"#, "a"),
+        Some(123)
+    );
+    assert_eq!(PaymentIntent::extract_json_i64_field(r#"{"a":"#, "a"), None);
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"a":123,"b":"ok"}"#, "b"),
+        Some("ok")
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"a":123}"#, "b"),
+        None
+    );
+    let long_esc_json: &str = r#"{"skip":"0123456789abcdef\"0123456789abcdef","target":"0123456789abcdef0123456789abcdef"}"#;
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(long_esc_json, "target"),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(
+            r#"{"target":"0123456789abcdef0123456789abcdef"#,
+            "target"
+        ),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"a":"x\\y"}"#, "a"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"a":{"b":1"#, "id"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"a":123"#, "b"),
+        None
+    );
+    assert_eq!(PaymentIntent::extract_json_str_field("", "id"), None);
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"a":1,"#, "b"),
+        None
+    );
+    assert_eq!(PaymentIntent::extract_json_str_field(r#"{"a""#, "a"), None);
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(r#"{"unterminated"#, "a"),
+        None
+    );
+    assert_eq!(PaymentIntent::extract_json_i64_field("{}", "missing"), None);
+    assert_eq!(
+        PaymentIntent::extract_json_i64_field(r#"{"max":9223372036854775808}"#, "max"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_i64_field(r#"{"min":-9223372036854775809}"#, "min"),
+        None
+    );
+}
+
+#[test]
+fn test_stripe_pay_core_serialization_and_json_benchmark() {
+    let iters: usize = 50_000;
+    let money: Money = Money::from_minor(12_990, Currency::Usd);
+    let mut buf: String = String::with_capacity(256);
+    let t0: Instant = Instant::now();
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    while i < iters {
+        let s: String = FormParams::encode_create_payment_intent(
+            black_box(money),
+            Some(String::from("cus_9Xyz45678901234")),
+        );
+        acc += s.len();
+        i += 1;
+    }
+    let create_pi_owned_ns: f64 = t0.elapsed().as_nanos() as f64 / iters as f64;
+    let t1: Instant = Instant::now();
+    let mut j: usize = 0;
+    while j < iters {
+        FormParams::encode_create_payment_intent_into(
+            black_box(money),
+            Some(black_box("cus_9Xyz45678901234")),
+            &mut buf,
+        );
+        acc += buf.len();
+        j += 1;
+    }
+    let create_pi_into_ns: f64 = t1.elapsed().as_nanos() as f64 / iters as f64;
+    let t2: Instant = Instant::now();
+    let mut k: usize = 0;
+    while k < iters {
+        FormParams::encode_confirm_payment_intent_into(
+            black_box("pi_3Qxyz98765432100"),
+            black_box("pm_card_visa_12345"),
+            Some(black_box("https://checkout.example.com/complete")),
+            &mut buf,
+        );
+        acc += buf.len();
+        k += 1;
+    }
+    let confirm_pi_into_ns: f64 = t2.elapsed().as_nanos() as f64 / iters as f64;
+    let pi_json: &str = r#"{"id":"pi_3Qxyz98765432100","object":"payment_intent","amount":12990,"currency":"USD","status":"succeeded","next_action":"none","latest_charge":"ch_3Qxyz98765432100","customer":"cus_9Xyz45678901234"}"#;
+    let t3: Instant = Instant::now();
+    let mut m: usize = 0;
+    while m < iters {
+        let parsed: PaymentIntent = serde_json::from_str(black_box(pi_json)).unwrap();
+        acc += parsed.get_id().len();
+        m += 1;
+    }
+    let serde_pi_ns: f64 = t3.elapsed().as_nanos() as f64 / iters as f64;
+    let t4: Instant = Instant::now();
+    let mut n: usize = 0;
+    while n < iters {
+        let id: &str = PaymentIntent::extract_json_str_field(black_box(pi_json), "id").unwrap();
+        let status: &str =
+            PaymentIntent::extract_json_str_field(black_box(pi_json), "status").unwrap();
+        let amt: i64 = PaymentIntent::extract_json_i64_field(black_box(pi_json), "amount").unwrap();
+        acc += id.len() + status.len() + (amt as usize & 1);
+        n += 1;
+    }
+    let scan_pi_ns: f64 = t4.elapsed().as_nanos() as f64 / iters as f64;
+    assert!(acc > 0);
+    println!(
+        "[bench stripe-pay-core] create_pi_owned={create_pi_owned_ns:.2}ns/op create_pi_into={create_pi_into_ns:.2}ns/op confirm_pi_into={confirm_pi_into_ns:.2}ns/op serde_pi={serde_pi_ns:.2}ns/op zero_copy_scan={scan_pi_ns:.2}ns/op"
+    );
+}

@@ -14,8 +14,11 @@ use {r#const::*, r#trait::*, r#type::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{
-    uint8x16_t, uint16x8_t, vaddlvq_u16, vdupq_n_u8, vget_low_u8, vld1q_u8, vmaxvq_u8,
-    vmlal_high_u8, vmull_u8, vsubq_u8,
+    uint8x8_t, uint8x16_t, uint16x8_t, vaddlvq_u8, vaddq_u16, vand_u8, vceq_u8, vdup_n_u8,
+    vdup_n_u32, vdupq_n_u8, vdupq_n_u64, vget_lane_u32, vld1q_u8, vmaxq_u8, vmaxvq_u8, vmlsq_n_u16,
+    vmovn_u16, vmulq_u8, vpaddlq_u8, vpaddq_u16, vqdmulhq_n_s16, vqtbl1_u8, vreinterpret_u8_u32,
+    vreinterpret_u32_u8, vreinterpretq_s16_u16, vreinterpretq_u16_s16, vreinterpretq_u16_u64,
+    vshlq_n_u16, vsubq_u8,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{

@@ -673,26 +673,29 @@ impl Decode {
                 let mut d2_acc: uint8x16_t = vdupq_n_u8(0);
                 let mut min_nz: uint8x16_t = vdupq_n_u8(0xFF);
                 while cur_pos + 128 <= chunk_end {
-                    let a0: uint16x8x2_t = vld2q_u16(in_ptr.add(cur_pos).cast::<u16>());
-                    let b0: uint16x8x2_t = vld2q_u16(in_ptr.add(cur_pos + 32).cast::<u16>());
-                    let a1: uint16x8x2_t = vld2q_u16(in_ptr.add(cur_pos + 64).cast::<u16>());
-                    let b1: uint16x8x2_t = vld2q_u16(in_ptr.add(cur_pos + 96).cast::<u16>());
-                    let p0: uint8x16_t = vorrq_u8(
-                        veorq_u8(vreinterpretq_u8_u16(a0.0), c0_vec),
-                        veorq_u8(vreinterpretq_u8_u16(b0.0), c0_vec),
-                    );
-                    let p1: uint8x16_t = vorrq_u8(
-                        veorq_u8(vreinterpretq_u8_u16(a1.0), c0_vec),
-                        veorq_u8(vreinterpretq_u8_u16(b1.0), c0_vec),
-                    );
-                    let c2_0: uint8x16_t =
-                        vuzp1q_u8(vreinterpretq_u8_u16(a0.1), vreinterpretq_u8_u16(b0.1));
-                    let c3_0: uint8x16_t =
-                        vuzp2q_u8(vreinterpretq_u8_u16(a0.1), vreinterpretq_u8_u16(b0.1));
-                    let c2_1: uint8x16_t =
-                        vuzp1q_u8(vreinterpretq_u8_u16(a1.1), vreinterpretq_u8_u16(b1.1));
-                    let c3_1: uint8x16_t =
-                        vuzp2q_u8(vreinterpretq_u8_u16(a1.1), vreinterpretq_u8_u16(b1.1));
+                    let s: *const u8 = in_ptr.add(cur_pos);
+                    let r0: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s));
+                    let r1: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(16)));
+                    let r2: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(32)));
+                    let r3: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(48)));
+                    let r4: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(64)));
+                    let r5: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(80)));
+                    let r6: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(96)));
+                    let r7: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(112)));
+                    let a0_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r0, r1));
+                    let a0_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r0, r1));
+                    let b0_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r2, r3));
+                    let b0_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r2, r3));
+                    let a1_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r4, r5));
+                    let a1_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r4, r5));
+                    let b1_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r6, r7));
+                    let b1_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r6, r7));
+                    let p0: uint8x16_t = vorrq_u8(veorq_u8(a0_0, c0_vec), veorq_u8(b0_0, c0_vec));
+                    let p1: uint8x16_t = vorrq_u8(veorq_u8(a1_0, c0_vec), veorq_u8(b1_0, c0_vec));
+                    let c2_0: uint8x16_t = vuzp1q_u8(a0_1, b0_1);
+                    let c3_0: uint8x16_t = vuzp2q_u8(a0_1, b0_1);
+                    let c2_1: uint8x16_t = vuzp1q_u8(a1_1, b1_1);
+                    let c3_1: uint8x16_t = vuzp2q_u8(a1_1, b1_1);
                     let d2_0: uint8x16_t = vsubq_u8(c2_0, c0_vec);
                     let d2_1: uint8x16_t = vsubq_u8(c2_1, c0_vec);
                     let hi3_0: uint8x16_t = vshrq_n_u8::<4>(c3_0);
@@ -800,6 +803,156 @@ impl Decode {
                 let dec: uint8x16_t = vsliq_n_u8::<6>(idx3, d2);
                 if (vmaxvq_u8(p_diff) | (vmaxvq_u8(d2) & 0xFC)) == 0
                     && vminvq_u8(vminq_u8(ok3, dec)) != 0
+                {
+                    d2_all = vorrq_u8(d2_all, d2);
+                    vst1q_u8(out_ptr.add(tail_pos >> 2), dec);
+                    out_len = len >> 2;
+                    pos = len;
+                }
+            }
+            (pos, out_len, (vmaxvq_u8(d2_all) & 0x02) << 6)
+        }
+    }
+
+    /// Decodes contiguous-`c2` charsets whose 64 symbols span `<= 80` ASCII codes using shifted
+    /// `vqtbl4q_u8` + `vqtbx1q_u8` direct LUTs and contiguous `vld1q_u8` + `vuzp` deinterleaving.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache with `compact_80_ok == true`.
+    /// - `*const u8` - Input encoded byte pointer.
+    /// - `usize` - Total input byte length (`>= 64`).
+    /// - `*mut u8` - Output decoded byte pointer with capacity `>= len >> 2`.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize, u8)` - `(consumed_input_bytes, written_output_bytes, ascii_or_flag)`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn decode_neon_compact80(
+        cache: &AsciiCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) -> (usize, usize, u8) {
+        unsafe {
+            let base_ptr: *const u8 = cache.simd_decode_lut.as_ptr().add(cache.min_ch as usize);
+            let lut64: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(base_ptr),
+                vld1q_u8(base_ptr.add(16)),
+                vld1q_u8(base_ptr.add(32)),
+                vld1q_u8(base_ptr.add(48)),
+            );
+            let lut16: uint8x16_t = vld1q_u8(base_ptr.add(64));
+            let c0_vec: uint8x16_t = vdupq_n_u8(cache.charset[0]);
+            let min_v: uint8x16_t = vdupq_n_u8(cache.min_ch);
+            let v64: uint8x16_t = vdupq_n_u8(64);
+            let mut d2_all: uint8x16_t = vdupq_n_u8(0);
+            let mut pos: usize = 0;
+            let mut out_len: usize = 0;
+            while pos + 128 <= len {
+                let chunk_end: usize = len.min(pos + 4096);
+                let mut cur_pos: usize = pos;
+                let mut cur_out: usize = out_len;
+                let mut p_acc: uint8x16_t = vdupq_n_u8(0);
+                let mut d2_acc: uint8x16_t = vdupq_n_u8(0);
+                let mut min_nz: uint8x16_t = vdupq_n_u8(0xFF);
+                while cur_pos + 128 <= chunk_end {
+                    let s: *const u8 = in_ptr.add(cur_pos);
+                    let r0: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s));
+                    let r1: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(16)));
+                    let r2: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(32)));
+                    let r3: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(48)));
+                    let r4: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(64)));
+                    let r5: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(80)));
+                    let r6: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(96)));
+                    let r7: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(112)));
+                    let a0_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r0, r1));
+                    let a0_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r0, r1));
+                    let b0_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r2, r3));
+                    let b0_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r2, r3));
+                    let a1_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r4, r5));
+                    let a1_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r4, r5));
+                    let b1_0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r6, r7));
+                    let b1_1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r6, r7));
+                    let p0: uint8x16_t = vorrq_u8(veorq_u8(a0_0, c0_vec), veorq_u8(b0_0, c0_vec));
+                    let p1: uint8x16_t = vorrq_u8(veorq_u8(a1_0, c0_vec), veorq_u8(b1_0, c0_vec));
+                    let c2_0: uint8x16_t = vuzp1q_u8(a0_1, b0_1);
+                    let c3_0: uint8x16_t = vuzp2q_u8(a0_1, b0_1);
+                    let c2_1: uint8x16_t = vuzp1q_u8(a1_1, b1_1);
+                    let c3_1: uint8x16_t = vuzp2q_u8(a1_1, b1_1);
+                    let d2_0: uint8x16_t = vsubq_u8(c2_0, c0_vec);
+                    let d2_1: uint8x16_t = vsubq_u8(c2_1, c0_vec);
+                    let off0: uint8x16_t = vsubq_u8(c3_0, min_v);
+                    let off1: uint8x16_t = vsubq_u8(c3_1, min_v);
+                    let v0: uint8x16_t =
+                        vqtbx1q_u8(vqtbl4q_u8(lut64, off0), lut16, vsubq_u8(off0, v64));
+                    let v1: uint8x16_t =
+                        vqtbx1q_u8(vqtbl4q_u8(lut64, off1), lut16, vsubq_u8(off1, v64));
+                    let dec0: uint8x16_t = vsliq_n_u8::<6>(v0, d2_0);
+                    let dec1: uint8x16_t = vsliq_n_u8::<6>(v1, d2_1);
+                    vst1q_u8(out_ptr.add(cur_out), dec0);
+                    vst1q_u8(out_ptr.add(cur_out + 16), dec1);
+                    p_acc = vorrq_u8(p_acc, vorrq_u8(p0, p1));
+                    d2_acc = vorrq_u8(d2_acc, vorrq_u8(d2_0, d2_1));
+                    min_nz = vminq_u8(min_nz, vminq_u8(vminq_u8(v0, v1), vminq_u8(dec0, dec1)));
+                    cur_out += 32;
+                    cur_pos += 128;
+                }
+                if (vmaxvq_u8(p_acc) | (vmaxvq_u8(d2_acc) & 0xFC)) != 0 || vminvq_u8(min_nz) == 0 {
+                    break;
+                }
+                d2_all = vorrq_u8(d2_all, d2_acc);
+                pos = cur_pos;
+                out_len = cur_out;
+            }
+            while pos + 64 <= len {
+                let s: *const u8 = in_ptr.add(pos);
+                let r0: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s));
+                let r1: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(16)));
+                let r2: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(32)));
+                let r3: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(48)));
+                let a0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r0, r1));
+                let a1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r0, r1));
+                let b0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r2, r3));
+                let b1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r2, r3));
+                let p_diff: uint8x16_t = vorrq_u8(veorq_u8(a0, c0_vec), veorq_u8(b0, c0_vec));
+                let c2: uint8x16_t = vuzp1q_u8(a1, b1);
+                let c3: uint8x16_t = vuzp2q_u8(a1, b1);
+                let d2: uint8x16_t = vsubq_u8(c2, c0_vec);
+                let off: uint8x16_t = vsubq_u8(c3, min_v);
+                let val: uint8x16_t = vqtbx1q_u8(vqtbl4q_u8(lut64, off), lut16, vsubq_u8(off, v64));
+                let dec: uint8x16_t = vsliq_n_u8::<6>(val, d2);
+                if (vmaxvq_u8(p_diff) | (vmaxvq_u8(d2) & 0xFC)) != 0
+                    || vminvq_u8(vminq_u8(val, dec)) == 0
+                {
+                    break;
+                }
+                d2_all = vorrq_u8(d2_all, d2);
+                vst1q_u8(out_ptr.add(out_len), dec);
+                out_len += 16;
+                pos += 64;
+            }
+            if pos < len && pos + 64 > len && (len & 3) == 0 {
+                let tail_pos: usize = len - 64;
+                let s: *const u8 = in_ptr.add(tail_pos);
+                let r0: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s));
+                let r1: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(16)));
+                let r2: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(32)));
+                let r3: uint16x8_t = vreinterpretq_u16_u8(vld1q_u8(s.add(48)));
+                let a0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r0, r1));
+                let a1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r0, r1));
+                let b0: uint8x16_t = vreinterpretq_u8_u16(vuzp1q_u16(r2, r3));
+                let b1: uint8x16_t = vreinterpretq_u8_u16(vuzp2q_u16(r2, r3));
+                let p_diff: uint8x16_t = vorrq_u8(veorq_u8(a0, c0_vec), veorq_u8(b0, c0_vec));
+                let c2: uint8x16_t = vuzp1q_u8(a1, b1);
+                let c3: uint8x16_t = vuzp2q_u8(a1, b1);
+                let d2: uint8x16_t = vsubq_u8(c2, c0_vec);
+                let off: uint8x16_t = vsubq_u8(c3, min_v);
+                let val: uint8x16_t = vqtbx1q_u8(vqtbl4q_u8(lut64, off), lut16, vsubq_u8(off, v64));
+                let dec: uint8x16_t = vsliq_n_u8::<6>(val, d2);
+                if (vmaxvq_u8(p_diff) | (vmaxvq_u8(d2) & 0xFC)) == 0
+                    && vminvq_u8(vminq_u8(val, dec)) != 0
                 {
                     d2_all = vorrq_u8(d2_all, d2);
                     vst1q_u8(out_ptr.add(tail_pos >> 2), dec);
@@ -959,7 +1112,13 @@ impl Decode {
         let mut out_len: usize = 0;
         let mut ascii_or: u8 = 0;
         #[cfg(target_arch = "aarch64")]
-        if len >= 64 && cache.fast_decode_ok {
+        if len >= 64 && cache.compact_80_ok {
+            let (c_pos, c_out, c_ascii): (usize, usize, u8) =
+                unsafe { Self::decode_neon_compact80(cache, in_ptr, len, out_ptr) };
+            pos = c_pos;
+            out_len = c_out;
+            ascii_or |= c_ascii;
+        } else if len >= 64 && cache.fast_decode_ok {
             let (c_pos, c_out, c_ascii): (usize, usize, u8) =
                 unsafe { Self::decode_neon_affine(cache, in_ptr, len, out_ptr) };
             pos = c_pos;

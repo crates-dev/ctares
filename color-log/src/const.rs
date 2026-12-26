@@ -67,9 +67,6 @@ pub(crate) const DATE_DASH: u8 = b'-';
 /// ASCII space separator used between formatted date and time.
 pub(crate) const SPACE_BYTE: u8 = b' ';
 
-/// ASCII colon separator used in formatted times.
-pub(crate) const TIME_COLON: u8 = b':';
-
 /// Number of seconds in one calendar day.
 pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
 
