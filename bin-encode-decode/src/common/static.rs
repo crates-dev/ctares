@@ -9,6 +9,14 @@ thread_local! {
             encode_lut: [0u32; DECODE_LUT_LEN],
             decode_lut: [INVALID_DECODE_VAL; DECODE_LUT_LEN],
             simd_decode_lut: [0u8; 128],
+            c2_contiguous: false,
+            fast_decode_ok: false,
+            valid_lo: [0u8; 16],
+            delta_hi: [0u8; 16],
+            exc0_ch: INVALID_DECODE_VAL,
+            exc0_idx: 0,
+            exc1_ch: INVALID_DECODE_VAL,
+            exc1_idx: 0,
         })
     };
 

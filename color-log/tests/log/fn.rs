@@ -439,3 +439,37 @@ fn test_common_log_into_100_lines_benchmark() {
     assert!(bytes_total > 0);
     println!("[bench color-log] common_log_into_100_lines={ns:.2}ns/op");
 }
+
+#[test]
+fn test_common_log_into_all_line_length_buckets_and_large_input() {
+    let mut input: String = String::new();
+    let lens: [usize; 14] = [0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 64, 65, 128];
+    for &n in &lens {
+        input.push_str(&"x".repeat(n));
+        input.push('\n');
+    }
+    input.push_str(&"y".repeat(80));
+    input.push_str("\r\n");
+    let mut i: usize = 0;
+    while i < 90 {
+        input.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+        i += 1;
+    }
+    input.push_str("final_without_nl");
+    let mut out: String = String::new();
+    FileLogger::common_log_into(&input, &mut out);
+    let out_lines: Vec<&str> = out.lines().collect();
+    assert_eq!(out_lines.len(), lens.len() + 1 + 90 + 1);
+    assert!(out_lines[0].len() == 20);
+    assert!(out_lines[1].ends_with(" x"));
+    assert!(out_lines[13].ends_with(&"x".repeat(128)));
+    assert!(out_lines[14].ends_with(&"y".repeat(80)));
+    assert!(out_lines[out_lines.len() - 1].ends_with(" final_without_nl"));
+    let single_nl_input: String = (0..10usize)
+        .map(|k: usize| format!("line_{k:02}_{}", "z".repeat(52)))
+        .collect::<Vec<String>>()
+        .join("\n");
+    let mut tight_buf: String = String::with_capacity(single_nl_input.len() + 50);
+    FileLogger::common_log_into(&single_nl_input, &mut tight_buf);
+    assert_eq!(tight_buf.lines().count(), 10);
+}

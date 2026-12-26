@@ -604,6 +604,10 @@ fn test_first_byte_min_len_prefilter_and_multibyte_anchor_jumps() {
     assert!(non_ascii_tok_q.is_match("a_1_β_2_c9"));
     let star_slash_tok_q: GlobPattern = GlobPattern::compile("a*/b?").unwrap();
     assert!(star_slash_tok_q.is_match("a_123/b9"));
+}
+
+#[test]
+fn test_glob_set_prefilter_and_multi_block_slash() {
     let mut set: GlobSet = GlobSet::compile([
         "*.rs",
         "*.ts",
@@ -1051,14 +1055,235 @@ fn test_glob_set_teddy_16_bucket_overflow_and_extra_summaries() {
         vec![64, 65]
     );
     let mut batch_out: Vec<bool> = Vec::new();
-    let cands: [&str; 6] = [
+    let cands: [&str; 9] = [
         "",
         "x",
         "ab",
         "exact_anchor.txt",
         "0123456789abcdef/tok_64_end/0123456789abcdef",
         "0123456789abcdef_unmatched_0123456789abcdef",
+        "dir/tok_00_end/f",
+        "p_tail",
+        "miss_tail",
     ];
     set.matches_batch_into(&cands, &mut batch_out);
-    assert_eq!(batch_out, vec![false, true, false, true, true, false]);
+    assert_eq!(
+        batch_out,
+        vec![false, true, false, true, true, false, true, true, false]
+    );
+}
+
+#[test]
+fn test_glob_set_dir_prefix_table_chaining_lengths_and_first_matches() {
+    let mut fixed_len: GlobSet = GlobSet::new();
+    fixed_len.add_str("ab/*.rs").unwrap();
+    fixed_len.add_str("ab/*.toml").unwrap();
+    fixed_len.add_str("cd/*.md").unwrap();
+    assert!(!fixed_len.is_match("a"));
+    assert!(!fixed_len.is_match("zz/file.rs"));
+    assert!(!fixed_len.is_match("ab_no_slash.rs"));
+    assert!(!fixed_len.is_match("ae/file.rs"));
+    assert!(fixed_len.is_match("ab/lib.rs"));
+    assert!(fixed_len.is_match("ab/Cargo.toml"));
+    assert!(fixed_len.is_match("cd/readme.md"));
+    assert_eq!(fixed_len.first_match("ab/Cargo.toml"), Some(1));
+    assert_eq!(fixed_len.first_match("ab/miss.txt"), None);
+    assert_eq!(fixed_len.matches("ab/lib.rs"), vec![0]);
+    let mut var_len: GlobSet = GlobSet::new();
+    var_len.add_str("exact/hit.rs").unwrap();
+    var_len.add_str("longprefix/*.rs").unwrap();
+    var_len.add_str("longprefix/*.txt").unwrap();
+    var_len.add_str("mid1/*.rs").unwrap();
+    var_len.add_str("exact/*.rs").unwrap();
+    var_len.add_str("s/*.rs").unwrap();
+    var_len.add_str("a/*.log").unwrap();
+    let mut k: usize = 0;
+    while k < 30 {
+        var_len.add_str(&format!("seg_{k:02}/*.dat")).unwrap();
+        k += 1;
+    }
+    var_len.add_str("**/*.rs").unwrap();
+    var_len.add_str("**/t16_01/**").unwrap();
+    var_len.add_str("**/t16_02/**").unwrap();
+    var_len.add_str("**/t16_03/**").unwrap();
+    var_len.add_str("**/t16_04/**").unwrap();
+    var_len.add_str("**/t16_05/**").unwrap();
+    var_len.add_str("**/t16_06/**").unwrap();
+    var_len.add_str("**/t16_07/**").unwrap();
+    var_len.add_str("**/t16_08/**").unwrap();
+    var_len.add_str("**/t16_09/**").unwrap();
+    var_len.add_str("**/t16_10/**").unwrap();
+    assert!(!var_len.is_match("l/short.txt"));
+    assert!(!var_len.is_match("longprefix_noslash"));
+    assert!(!var_len.is_match("longprefix/nope.bin"));
+    assert!(var_len.is_match("exact/hit.rs"));
+    assert_eq!(var_len.first_match("exact/hit.rs"), Some(0));
+    assert_eq!(var_len.matches("exact/hit.rs"), vec![0, 4, 37]);
+    assert_eq!(var_len.first_match("longprefix/a.rs"), Some(1));
+    assert_eq!(var_len.matches("longprefix/a.rs"), vec![1, 37]);
+    assert_eq!(var_len.first_match("longprefix/a.txt"), Some(2));
+    assert_eq!(var_len.first_match("s/x.rs"), Some(5));
+    assert_eq!(var_len.first_match("a/x.log"), Some(6));
+    assert_eq!(var_len.first_match("seg_29/f.dat"), Some(36));
+    assert!(var_len.is_match("x/t16_10/y"));
+    assert!(var_len.is_match("0123456789abcdef/t16_10/0123456789abcdef"));
+    assert!(!var_len.is_match("0123456789abcdef_no_match_0123456789abcdef"));
+    assert!(!var_len.is_match("tiny"));
+    let mut out: Vec<bool> = Vec::new();
+    let batch: [&str; 6] = [
+        "exact/hit.rs",
+        "longprefix/a.txt",
+        "s/x.rs",
+        "seg_12/item.dat",
+        "0123456789abcdef/t16_09/tail",
+        "unmatched/none.bin",
+    ];
+    var_len.matches_batch_into(&batch, &mut out);
+    assert_eq!(out, vec![true, true, true, true, true, false]);
+    let mut only_min_4: GlobSet = GlobSet::new();
+    only_min_4.add_str("abcd/*.rs").unwrap();
+    only_min_4.add_str("abcdefgh/*.rs").unwrap();
+    assert!(!only_min_4.is_match("a/short.rs"));
+    assert!(only_min_4.is_match("abcd/ok.rs"));
+    assert!(only_min_4.is_match("abcdefgh/ok.rs"));
+    let mut brace_dir: GlobSet = GlobSet::new();
+    brace_dir.add_str("dup/{*.rs,a*.rs}").unwrap();
+    brace_dir.add_pattern(GlobPattern::compile_case_insensitive("A/B*C*D").unwrap());
+    brace_dir.add_pattern(GlobPattern::compile_case_insensitive("A/B?[0-9]/C").unwrap());
+    assert_eq!(brace_dir.matches("dup/abc.rs"), vec![0]);
+    assert!(brace_dir.is_match("a/b1c2d"));
+    assert!(brace_dir.is_match("a/bx7/c"));
+    let small_t8: GlobSet = GlobSet::compile(["**/needle/**"]).unwrap();
+    assert!(small_t8.is_match("1234/needle/567890"));
+    assert!(!small_t8.is_match("0123456789abcdef01"));
+}
+
+#[test]
+fn test_glob_set_dir2_and_hoisted_teddy_coverage() {
+    let mut set: GlobSet = GlobSet::new();
+    set.add_str("ab/cd/exact.rs").unwrap();
+    set.add_str("ab/cd/*.rs").unwrap();
+    set.add_str("ab/cd/*.toml").unwrap();
+    set.add_str("abcdef/ghijkl/*.rs").unwrap();
+    set.add_str("ab/*.rs").unwrap();
+    set.add_str("a//b/*.rs").unwrap();
+    assert_eq!(set.first_match("ab/cd/exact.rs"), Some(0));
+    assert_eq!(set.first_match("ab/cd/lib.rs"), Some(1));
+    assert_eq!(set.first_match("ab/cd/Cargo.toml"), Some(2));
+    assert_eq!(set.first_match("ab/cd/miss.txt"), None);
+    assert_eq!(set.first_match("ab/top.rs"), Some(4));
+    assert_eq!(set.first_match("a//b/item.rs"), Some(5));
+    assert_eq!(set.matches("ab/cd/exact.rs"), vec![0, 1]);
+    assert_eq!(set.matches("ab/cd/lib.rs"), vec![1]);
+    assert!(set.matches("no_match_at_all").is_empty());
+    assert!(!set.is_match("ab/noslash"));
+    assert!(!set.is_match("ab//empty_seg.rs"));
+    assert!(!set.is_match("a/b/too_short.rs"));
+    assert!(!set.is_match("abcdefghijklm/no_second_slash"));
+    let mut overlap_dir: GlobSet = GlobSet::new();
+    overlap_dir.add_str("ab/cd/*.rs").unwrap();
+    overlap_dir.add_str("ab/**").unwrap();
+    assert_eq!(overlap_dir.matches("ab/cd/lib.rs"), vec![0, 1]);
+    let mut brace_dir2: GlobSet = GlobSet::new();
+    brace_dir2.add_str("ab/cd/{*.rs,a*.rs}").unwrap();
+    assert_eq!(brace_dir2.matches("ab/cd/abc.rs"), vec![0]);
+    let mut t8_only: GlobSet = GlobSet::new();
+    t8_only.add_str("ab/cd/*.rs").unwrap();
+    t8_only.add_str("ab/*.toml").unwrap();
+    t8_only.add_str("exact.txt").unwrap();
+    t8_only.add_str("**/xyz/**").unwrap();
+    t8_only.add_str("**/foo/bar/**").unwrap();
+    let mut batch_out: Vec<bool> = Vec::new();
+    let t8_cands: [&str; 9] = [
+        "ab",
+        "exact.txt",
+        "ab/cd/a.rs",
+        "ab/c.toml",
+        "0123456789abcd/xyz/012345678901",
+        "0123456789abc/xyz/0123456789012",
+        "0123456789abcdef_foo_0123456789",
+        "0123456789abcdef/foo/bar/012345",
+        "0123456789abcdef_no_hit_0123456",
+    ];
+    t8_only.matches_batch_into(&t8_cands, &mut batch_out);
+    assert_eq!(
+        batch_out,
+        vec![false, true, true, true, true, true, false, true, false]
+    );
+    let mut t16_fp: GlobSet = GlobSet::new();
+    t16_fp.add_str("**/AAA/**").unwrap();
+    t16_fp.add_str("**/B1B/**").unwrap();
+    t16_fp.add_str("**/B2B/**").unwrap();
+    t16_fp.add_str("**/B3B/**").unwrap();
+    t16_fp.add_str("**/B4B/**").unwrap();
+    t16_fp.add_str("**/B5B/**").unwrap();
+    t16_fp.add_str("**/B6B/**").unwrap();
+    t16_fp.add_str("**/B7B/**").unwrap();
+    t16_fp.add_str("**/CCZ/**").unwrap();
+    let fp_cands: [&str; 3] = [
+        "0123456789abcdefAAZ0123456789ab",
+        "0123456789abcdef/AAA/0123456789",
+        "0123456789abcdef/CCZ/0123456789",
+    ];
+    t16_fp.matches_batch_into(&fp_cands, &mut batch_out);
+    assert_eq!(batch_out, vec![false, true, true]);
+    let mut mixed: GlobSet = GlobSet::new();
+    mixed.add_str("*.rs").unwrap();
+    mixed.add_str("?").unwrap();
+    mixed.add_str("**/needle/**").unwrap();
+    let mixed_cands: [&str; 6] = [
+        "",
+        "a",
+        "foo.rs",
+        "bar.txt",
+        "0123456789abcdef/needle/tail",
+        "0123456789abcdef_needle_miss",
+    ];
+    mixed.matches_batch_into(&mixed_cands, &mut batch_out);
+    assert_eq!(batch_out, vec![false, true, true, false, true, false]);
+    let mut dir2_no_teddy: GlobSet = GlobSet::new();
+    dir2_no_teddy.add_str("exact.bin").unwrap();
+    dir2_no_teddy.add_str("p1/p2/*.rs").unwrap();
+    dir2_no_teddy.add_str("*.txt").unwrap();
+    let no_teddy_cands: [&str; 21] = [
+        "a",
+        "a",
+        "a",
+        "a",
+        "very_long_miss_0.bin",
+        "very_long_miss_1.bin",
+        "very_long_miss_2.bin",
+        "very_long_miss_3.bin",
+        "miss_len9",
+        "miss_len9",
+        "miss_len9",
+        "miss_len9",
+        "exact.bin",
+        "p1/p2/a.rs",
+        "x.txt",
+        "exact.bin",
+        "p1/p2/a.rs",
+        "exact.bin",
+        "exact.bin",
+        "p1/p2/b.rs",
+        "p1/p2/d.rs",
+    ];
+    dir2_no_teddy.matches_batch_into(&no_teddy_cands, &mut batch_out);
+    assert_eq!(
+        batch_out,
+        vec![
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            true, true, true, true, true, true, true, true, true
+        ]
+    );
+    let mut no_slash_teddy: GlobSet = GlobSet::new();
+    no_slash_teddy.add_str("**plain_tok**").unwrap();
+    no_slash_teddy.matches_batch_into(
+        &[
+            "0123456789abcdef_plain_tok_0123",
+            "0123456789abcdef_other_01234567",
+        ],
+        &mut batch_out,
+    );
+    assert_eq!(batch_out, vec![true, false]);
 }

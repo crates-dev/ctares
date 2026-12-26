@@ -516,13 +516,13 @@ fn format_single_line_fast(trimmed: &[u8]) -> String {
     })
 }
 
-/// Populates `ts_buf` with cached `"YYYY-MM-DD HH:MM:SS "` for the current Unix second.
+/// Loads the register-resident `(u128, u32)` parts of the cached `"YYYY-MM-DD HH:MM:SS "` prefix.
 ///
-/// # Arguments
+/// # Returns
 ///
-/// - `&mut [u8; 20]` - Destination 20-byte ASCII timestamp prefix buffer.
+/// - `(u128, u32)` - Low 16 bytes and high 4 bytes of the cached ASCII timestamp prefix.
 #[inline(always)]
-fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) {
+fn cached_timestamp_parts() -> (u128, u32) {
     let local_seconds: u64 = SystemClock::timestamp();
     LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
         // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
@@ -530,43 +530,141 @@ fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) {
         if cache.sec != local_seconds {
             refresh_ts_cache(cache, local_seconds);
         }
-        *ts_buf = cache.ts_buf;
-    });
+        unsafe {
+            (
+                cache.ts_buf.as_ptr().cast::<u128>().read_unaligned(),
+                cache.ts_buf.as_ptr().add(16).cast::<u32>().read_unaligned(),
+            )
+        }
+    })
 }
 
-/// Appends one timestamped log line (`ts_buf + line + '\n'`) into `out`, growing only on demand.
+/// Out-of-line growth helper for the single-pass speculative-reserve formatter.
 ///
 /// # Arguments
 ///
-/// - `&mut Vec<u8>` - Destination output byte buffer.
-/// - `&[u8; 20]` - Pre-formatted `"YYYY-MM-DD HH:MM:SS "` prefix bytes.
-/// - `&[u8]` - Full input byte slice.
-/// - `usize` - Line start offset inside `input_bytes`.
-/// - `usize` - Line newline offset (or `input_bytes.len()`).
-#[inline(always)]
-fn push_timestamped_line(
+/// - `&mut Vec<u8>` - Backing output byte buffer.
+/// - `*mut u8` - Base pointer before reallocation.
+/// - `*mut u8` - Current write cursor before reallocation.
+/// - `usize` - Minimum additional bytes required beyond `dst`.
+///
+/// # Returns
+///
+/// - `(*mut u8, *mut u8, *mut u8)` - Updated `(base_dst, dst, end_cap)` pointers.
+#[cold]
+#[inline(never)]
+unsafe fn grow_log_buf(
     out: &mut Vec<u8>,
-    ts_buf: &[u8; 20],
-    input_bytes: &[u8],
-    pos: usize,
-    nl_pos: usize,
-) {
-    let mut line_end: usize = nl_pos;
-    if line_end > pos && unsafe { *input_bytes.get_unchecked(line_end - 1) } == CR_BYTE {
-        line_end -= 1;
-    }
-    let line_len: usize = line_end - pos;
-    let need: usize = 20 + line_len + 1;
-    let cur_len: usize = out.len();
-    if out.capacity() - cur_len < need {
-        out.reserve(need);
-    }
+    base_dst: *mut u8,
+    dst: *mut u8,
+    min_extra: usize,
+) -> (*mut u8, *mut u8, *mut u8) {
+    let written: usize = unsafe { dst.offset_from(base_dst) as usize };
     unsafe {
-        let dst: *mut u8 = out.as_mut_ptr().add(cur_len);
-        copy_nonoverlapping(ts_buf.as_ptr(), dst, 20);
-        copy_nonoverlapping(input_bytes.as_ptr().add(pos), dst.add(20), line_len);
-        *dst.add(20 + line_len) = BR_BYTE;
-        out.set_len(cur_len + need);
+        out.set_len(written);
+    }
+    out.reserve(min_extra);
+    let new_base: *mut u8 = out.as_mut_ptr();
+    let new_dst: *mut u8 = unsafe { new_base.add(written) };
+    let new_end: *mut u8 = unsafe { new_base.add(out.capacity()) };
+    (new_base, new_dst, new_end)
+}
+
+/// Writes one timestamped line (`ts + line + '\n'`) directly to `dst` using inline unaligned vector copies.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination write cursor with capacity for at least `21 + (nl_pos - pos)` bytes.
+/// - `(u128, u32)` - Register-resident 20-byte `"YYYY-MM-DD HH:MM:SS "` prefix parts.
+/// - `(*const u8, usize, usize)` - `(input_ptr, line_start, nl_pos)`.
+///
+/// # Returns
+///
+/// - `*mut u8` - Advanced write cursor immediately after the appended `\n`.
+#[inline(always)]
+unsafe fn write_timestamped_line_unchecked(
+    dst: *mut u8,
+    ts_parts: (u128, u32),
+    src_span: (*const u8, usize, usize),
+) -> *mut u8 {
+    let (ts_lo, ts_hi): (u128, u32) = ts_parts;
+    let (in_ptr, pos, nl_pos): (*const u8, usize, usize) = src_span;
+    unsafe {
+        let mut line_end: usize = nl_pos;
+        if line_end > pos && *in_ptr.add(line_end - 1) == CR_BYTE {
+            line_end -= 1;
+        }
+        let line_len: usize = line_end - pos;
+        dst.cast::<u128>().write_unaligned(ts_lo);
+        dst.add(16).cast::<u32>().write_unaligned(ts_hi);
+        let body: *mut u8 = dst.add(20);
+        let src: *const u8 = in_ptr.add(pos);
+        if line_len <= 64 {
+            if line_len >= 32 {
+                let v0: u128 = src.cast::<u128>().read_unaligned();
+                let v1: u128 = src.add(16).cast::<u128>().read_unaligned();
+                let v2: u128 = src.add(line_len - 32).cast::<u128>().read_unaligned();
+                let v3: u128 = src.add(line_len - 16).cast::<u128>().read_unaligned();
+                body.cast::<u128>().write_unaligned(v0);
+                body.add(16).cast::<u128>().write_unaligned(v1);
+                body.add(line_len - 32).cast::<u128>().write_unaligned(v2);
+                body.add(line_len - 16).cast::<u128>().write_unaligned(v3);
+            } else if line_len >= 16 {
+                let v0: u128 = src.cast::<u128>().read_unaligned();
+                let v1: u128 = src.add(line_len - 16).cast::<u128>().read_unaligned();
+                body.cast::<u128>().write_unaligned(v0);
+                body.add(line_len - 16).cast::<u128>().write_unaligned(v1);
+            } else if line_len >= 8 {
+                let v0: u64 = src.cast::<u64>().read_unaligned();
+                let v1: u64 = src.add(line_len - 8).cast::<u64>().read_unaligned();
+                body.cast::<u64>().write_unaligned(v0);
+                body.add(line_len - 8).cast::<u64>().write_unaligned(v1);
+            } else if line_len >= 4 {
+                let v0: u32 = src.cast::<u32>().read_unaligned();
+                let v1: u32 = src.add(line_len - 4).cast::<u32>().read_unaligned();
+                body.cast::<u32>().write_unaligned(v0);
+                body.add(line_len - 4).cast::<u32>().write_unaligned(v1);
+            } else if line_len > 0 {
+                *body = *src;
+                *body.add(line_len >> 1) = *src.add(line_len >> 1);
+                *body.add(line_len - 1) = *src.add(line_len - 1);
+            }
+        } else {
+            copy_nonoverlapping(src, body, line_len);
+        }
+        *body.add(line_len) = BR_BYTE;
+        body.add(line_len + 1)
+    }
+}
+
+/// Packs four 16-byte NEON comparison masks (`0xFF`/`0x00`) into a single 64-bit bitmask.
+///
+/// # Arguments
+///
+/// - `uint8x16_t` - Comparison mask for bytes `0..16`.
+/// - `uint8x16_t` - Comparison mask for bytes `16..32`.
+/// - `uint8x16_t` - Comparison mask for bytes `32..48`.
+/// - `uint8x16_t` - Comparison mask for bytes `48..64`.
+/// - `uint8x16_t` - Preloaded `NEON_BIT_MASK` lane vector.
+///
+/// # Returns
+///
+/// - `u64` - Bit `k` is set iff byte `k` in the 64-byte block matched.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn neon_movemask_64(
+    e0: uint8x16_t,
+    e1: uint8x16_t,
+    e2: uint8x16_t,
+    e3: uint8x16_t,
+    bit_mask: uint8x16_t,
+) -> u64 {
+    unsafe {
+        let p0: uint8x16_t = vpaddq_u8(vandq_u8(e0, bit_mask), vandq_u8(e1, bit_mask));
+        let p1: uint8x16_t = vpaddq_u8(vandq_u8(e2, bit_mask), vandq_u8(e3, bit_mask));
+        let q0: uint8x16_t = vpaddq_u8(p0, p1);
+        let q1: uint8x16_t = vpaddq_u8(q0, q0);
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(q1))
     }
 }
 
@@ -700,117 +798,134 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
         });
         return;
     }
-    let mut ts_buf: [u8; 20] = [0u8; 20];
-    fill_cached_timestamp(&mut ts_buf);
+    let ts_parts: (u128, u32) = cached_timestamp_parts();
     let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
-    let est_cap: usize = total_in + (total_in >> 1) + 64;
-    if out.capacity() < est_cap {
-        out.reserve(est_cap);
+    let min_init: usize = total_in + 42;
+    if out.capacity() < min_init {
+        let est_out: usize = total_in + ((total_in >> 4) + 2) * 21;
+        out.reserve(est_out);
     }
-    push_timestamped_line(out, &ts_buf, input_bytes, 0, first_nl);
-    let mut pos: usize = first_nl + 1;
+    let mut base_dst: *mut u8 = out.as_mut_ptr();
+    let mut end_cap: *mut u8 = unsafe { base_dst.add(out.capacity()) };
     let ptr: *const u8 = input_bytes.as_ptr();
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let mut dst: *mut u8 =
+        unsafe { write_timestamped_line_unchecked(base_dst, ts_parts, (ptr, 0, first_nl)) };
+    let mut pos: usize = first_nl + 1;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_endian = "little")]
     {
         let mut scan: usize = pos;
-        let nl: uint8x16_t = unsafe { vdupq_n_u8(BR_BYTE) };
-        while scan + 32 <= total_in {
-            let e0: uint8x16_t = unsafe { vceqq_u8(vld1q_u8(ptr.add(scan)), nl) };
-            let e1: uint8x16_t = unsafe { vceqq_u8(vld1q_u8(ptr.add(scan + 16)), nl) };
-            if unsafe { vmaxvq_u8(vorrq_u8(e0, e1)) } != 0 {
-                let mut m0: u64 = unsafe {
-                    vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
-                        e0,
-                    ))))
-                };
-                while m0 != 0 {
-                    let lane: usize = (m0.trailing_zeros() as usize) >> 2;
-                    m0 &= !(0xfu64 << (lane << 2));
-                    let nl_pos: usize = scan + lane;
-                    push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
-                    pos = nl_pos + 1;
-                }
-                let mut m1: u64 = unsafe {
-                    vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
-                        e1,
-                    ))))
-                };
-                while m1 != 0 {
-                    let lane: usize = (m1.trailing_zeros() as usize) >> 2;
-                    m1 &= !(0xfu64 << (lane << 2));
-                    let nl_pos: usize = scan + 16 + lane;
-                    push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
-                    pos = nl_pos + 1;
-                }
-            }
-            scan += 32;
-        }
-        while scan < total_in {
-            if unsafe { *ptr.add(scan) } == BR_BYTE {
-                push_timestamped_line(out, &ts_buf, input_bytes, pos, scan);
-                pos = scan + 1;
-            }
-            scan += 1;
-        }
-        if pos < total_in {
-            push_timestamped_line(out, &ts_buf, input_bytes, pos, total_in);
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let mut scan: usize = pos;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let (nl, bit_mask): (uint8x16_t, uint8x16_t) =
+            unsafe { (vdupq_n_u8(BR_BYTE), vld1q_u8(NEON_BIT_MASK.as_ptr())) };
+        #[cfg(target_arch = "x86_64")]
         let nl: __m128i = unsafe { _mm_set1_epi8(BR_BYTE as i8) };
-        while scan + 32 <= total_in {
-            let mut m0: u32 = unsafe {
-                _mm_movemask_epi8(_mm_cmpeq_epi8(
+        while scan + 64 <= total_in {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            let mask: u64 = unsafe {
+                let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(scan)), nl);
+                let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(scan + 16)), nl);
+                let e2: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(scan + 32)), nl);
+                let e3: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(scan + 48)), nl);
+                neon_movemask_64(e0, e1, e2, e3, bit_mask)
+            };
+            #[cfg(target_arch = "x86_64")]
+            let mask: u64 = unsafe {
+                let m0: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(
                     _mm_loadu_si128(ptr.add(scan).cast::<__m128i>()),
                     nl,
-                )) as u32
-            };
-            while m0 != 0 {
-                let lane: usize = m0.trailing_zeros() as usize;
-                m0 &= m0 - 1;
-                let nl_pos: usize = scan + lane;
-                push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
-                pos = nl_pos + 1;
-            }
-            let mut m1: u32 = unsafe {
-                _mm_movemask_epi8(_mm_cmpeq_epi8(
+                )) as u32 as u64;
+                let m1: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(
                     _mm_loadu_si128(ptr.add(scan + 16).cast::<__m128i>()),
                     nl,
-                )) as u32
+                )) as u32 as u64;
+                let m2: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(scan + 32).cast::<__m128i>()),
+                    nl,
+                )) as u32 as u64;
+                let m3: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(scan + 48).cast::<__m128i>()),
+                    nl,
+                )) as u32 as u64;
+                m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)
             };
-            while m1 != 0 {
-                let lane: usize = m1.trailing_zeros() as usize;
-                m1 &= m1 - 1;
-                let nl_pos: usize = scan + 16 + lane;
-                push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
-                pos = nl_pos + 1;
+            if mask != 0 {
+                let rem_cap: usize = (end_cap as usize) - (dst as usize);
+                if (mask & (mask - 1)) == 0 {
+                    let nl_pos: usize = scan + (mask.trailing_zeros() as usize);
+                    let need: usize = (nl_pos - pos) + 21;
+                    if rem_cap < need {
+                        let (b, d, e): (*mut u8, *mut u8, *mut u8) =
+                            unsafe { grow_log_buf(out, base_dst, dst, need + (total_in - scan)) };
+                        base_dst = b;
+                        dst = d;
+                        end_cap = e;
+                    }
+                    dst = unsafe {
+                        write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, nl_pos))
+                    };
+                    pos = nl_pos + 1;
+                } else {
+                    let exact_need: usize = (scan + 64 - pos) + (mask.count_ones() as usize) * 21;
+                    if rem_cap < exact_need {
+                        let (b, d, e): (*mut u8, *mut u8, *mut u8) = unsafe {
+                            grow_log_buf(out, base_dst, dst, exact_need + (total_in - scan))
+                        };
+                        base_dst = b;
+                        dst = d;
+                        end_cap = e;
+                    }
+                    let mut rem_m: u64 = mask;
+                    while rem_m != 0 {
+                        let lane: usize = rem_m.trailing_zeros() as usize;
+                        rem_m &= rem_m - 1;
+                        let nl_pos: usize = scan + lane;
+                        dst = unsafe {
+                            write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, nl_pos))
+                        };
+                        pos = nl_pos + 1;
+                    }
+                }
             }
-            scan += 32;
+            scan += 64;
+        }
+        let tail_need: usize = (total_in - pos) + ((total_in - scan) + 1) * 21;
+        if (end_cap as usize) - (dst as usize) < tail_need {
+            let (b, d, _): (*mut u8, *mut u8, *mut u8) =
+                unsafe { grow_log_buf(out, base_dst, dst, tail_need) };
+            base_dst = b;
+            dst = d;
         }
         while scan < total_in {
             if unsafe { *ptr.add(scan) } == BR_BYTE {
-                push_timestamped_line(out, &ts_buf, input_bytes, pos, scan);
+                dst = unsafe { write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, scan)) };
                 pos = scan + 1;
             }
             scan += 1;
         }
         if pos < total_in {
-            push_timestamped_line(out, &ts_buf, input_bytes, pos, total_in);
+            dst = unsafe { write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, total_in)) };
         }
     }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
+    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
-        let _: *const u8 = ptr;
         while pos < total_in {
             let nl_pos: usize = find_newline_simd(input_bytes, pos);
-            push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
+            let need: usize = (nl_pos - pos) + 21;
+            if (end_cap as usize) - (dst as usize) < need {
+                let (b, d, e): (*mut u8, *mut u8, *mut u8) =
+                    unsafe { grow_log_buf(out, base_dst, dst, need + (total_in - pos)) };
+                base_dst = b;
+                dst = d;
+                end_cap = e;
+            }
+            dst = unsafe { write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, nl_pos)) };
             pos = nl_pos + 1;
         }
+    }
+    unsafe {
+        out.set_len(dst.offset_from(base_dst) as usize);
     }
 }
 

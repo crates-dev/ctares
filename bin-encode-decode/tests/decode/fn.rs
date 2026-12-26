@@ -199,3 +199,92 @@ fn test_bin_encode_decode_16k_benchmark() {
     assert_eq!(acc, iters * (payload.len() * 5));
     println!("[bench bin-encode-decode] enc_16k={enc_ns:.2}ns/op dec_16k={dec_ns:.2}ns/op");
 }
+
+#[test]
+fn test_decode_affine_and_scrambled_charset_edge_cases() {
+    let scrambled: &str = "Z0y1X2w3V4u5T6s7R8q9P+o/N-m_L!k@J#i$H%g^F&e*D(c)B[a]C{d}E<f>G?h~";
+    assert_eq!(scrambled.len(), 64);
+    let mut enc: String = String::new();
+    let mut dec: String = String::new();
+    let payload_big: String =
+        "The quick brown fox jumps over the lazy dog 0123456789! ".repeat(120);
+    Encode::execute_into(scrambled, &payload_big, &mut enc).unwrap();
+    Decode::execute_into(scrambled, &enc, &mut dec).unwrap();
+    assert_eq!(dec, payload_big);
+    let non_affine_c2_ok: &str = "abcdEFGHijklMNOPqrstUVWXyz0123456789ABCD-+!@#$%^&*()_=[]{}|;:,.?";
+    assert_eq!(non_affine_c2_ok.len(), 64);
+    Encode::execute_into(non_affine_c2_ok, &payload_big, &mut enc).unwrap();
+    Decode::execute_into(non_affine_c2_ok, &enc, &mut dec).unwrap();
+    assert_eq!(dec, payload_big);
+    let std_b64: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    Encode::execute_into(std_b64, &payload_big, &mut enc).unwrap();
+    Decode::execute_into(std_b64, &enc, &mut dec).unwrap();
+    assert_eq!(dec, payload_big);
+    let mut bad_in_chunk: String = enc.clone();
+    bad_in_chunk.replace_range(300..304, "!!!!");
+    let fallback_res: String = Decode::execute(std_b64, &bad_in_chunk).unwrap();
+    assert_eq!(fallback_res.len(), payload_big.len() - 1);
+    assert_eq!(&fallback_res[..75], &payload_big[..75]);
+    assert_eq!(&fallback_res[75..], &payload_big[76..]);
+    let short_payload: String = "0123456789abcdef01234567".to_string();
+    let short_enc: String = Encode::execute(std_b64, &short_payload).unwrap();
+    let mut bad_tail: String = short_enc.clone();
+    bad_tail.replace_range(bad_tail.len() - 1..bad_tail.len(), "!");
+    let _: String = Decode::execute(std_b64, &bad_tail).unwrap();
+    let mut bad_head: String = short_enc.clone();
+    bad_head.replace_range(3..4, "!");
+    let _: String = Decode::execute(std_b64, &bad_head).unwrap();
+    let two_exc: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_=";
+    Encode::execute_into(two_exc, &payload_big, &mut enc).unwrap();
+    Decode::execute_into(two_exc, &enc, &mut dec).unwrap();
+    assert_eq!(dec, payload_big);
+    let c2_partial_a: &str = "abZdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
+    let c2_partial_b: &str = "abcZefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
+    for cs in [c2_partial_a, c2_partial_b] {
+        let mut s: String = String::new();
+        for ch in cs.chars() {
+            if !s.contains(ch) {
+                s.push(ch);
+            }
+        }
+        let mut fill: u8 = b'!';
+        while s.len() < 64 {
+            let c: char = fill as char;
+            if !s.contains(c) {
+                s.push(c);
+            }
+            fill += 1;
+        }
+        Encode::execute_into(&s, "0123456789abcdef0123456789abcdef", &mut enc).unwrap();
+        Decode::execute_into(&s, &enc, &mut dec).unwrap();
+        assert_eq!(dec, "0123456789abcdef0123456789abcdef");
+    }
+    for len in [16usize, 17, 24, 32, 33, 48, 64, 65, 80, 96] {
+        let txt: String = "0123456789abcdefghijklmnopqrstuvwxyz"
+            .chars()
+            .cycle()
+            .take(len)
+            .collect();
+        Encode::execute_into(scrambled, &txt, &mut enc).unwrap();
+        Decode::execute_into(scrambled, &enc, &mut dec).unwrap();
+        assert_eq!(dec, txt);
+    }
+    let scr_256: String = Encode::execute(scrambled, &"a".repeat(80)).unwrap();
+    let mut scr_bad_256: String = scr_256.clone();
+    scr_bad_256.replace_range(0..4, "    ");
+    let _: String = Decode::execute(scrambled, &scr_bad_256).unwrap();
+    let scr_128: String = Encode::execute(scrambled, &"b".repeat(40)).unwrap();
+    let mut scr_bad_128: String = scr_128.clone();
+    scr_bad_128.replace_range(0..4, "    ");
+    let _: String = Decode::execute(scrambled, &scr_bad_128).unwrap();
+    let scr_64: String = Encode::execute(scrambled, &"c".repeat(20)).unwrap();
+    let mut scr_bad_64: String = scr_64.clone();
+    scr_bad_64.replace_range(0..4, "    ");
+    let _: String = Decode::execute(scrambled, &scr_bad_64).unwrap();
+    let mut scr_bad_tail: String = scr_64.clone();
+    scr_bad_tail.replace_range(scr_bad_tail.len() - 4..scr_bad_tail.len(), "    ");
+    let _: String = Decode::execute(scrambled, &scr_bad_tail).unwrap();
+    let scr_unaligned: String = format!("{scr_64} ");
+    Decode::execute_into(scrambled, &scr_unaligned, &mut dec).unwrap();
+    assert_eq!(dec, "c".repeat(20));
+}

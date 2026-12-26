@@ -103,6 +103,589 @@ impl Default for GlobSet {
     }
 }
 
+/// O(1) static directory-prefix dispatch operations for [`DirPrefixIndex`].
+impl DirPrefixIndex {
+    /// Creates an empty [`DirPrefixIndex`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty directory-prefix index.
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            table: Vec::new(),
+            first_bits: [0u64; 4],
+            key_count: 0,
+            min_key_len: usize::MAX,
+            max_key_len: 0,
+            branches: Vec::new(),
+        }
+    }
+
+    /// Returns whether no directory-prefix branches are indexed.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when empty.
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self { table, .. } = self;
+        table.is_empty()
+    }
+
+    /// Rehashes all directory-prefix slots into a larger power-of-two open-addressed table.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Contiguous directory-prefix key byte arena.
+    /// - `&mut Vec<DirPrefixSlot>` - Target open-addressed slot vector to replace.
+    /// - `usize` - New power-of-two capacity.
+    #[cold]
+    fn rehash(keys: &[u8], table: &mut Vec<DirPrefixSlot>, new_cap: usize) {
+        let empty_slot: DirPrefixSlot = DirPrefixSlot {
+            key_start: u32::MAX,
+            key_len: 0,
+            head: u32::MAX,
+            tail: u32::MAX,
+        };
+        let mut next: Vec<DirPrefixSlot> = vec![empty_slot; new_cap];
+        let mask: usize = new_cap - 1;
+        for &slot in table.iter() {
+            if slot.key_start == u32::MAX {
+                continue;
+            }
+            let ks: usize = slot.key_start as usize;
+            let kl: usize = slot.key_len as usize;
+            let mut idx: usize = (GlobSet::hash_prefix_bytes(&keys[ks..ks + kl]) as usize) & mask;
+            while next[idx].key_start != u32::MAX {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = slot;
+        }
+        *table = next;
+    }
+
+    /// Inserts a case-sensitive branch under `key_slice` in O(1) amortized time.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Static directory-prefix key ending in `'/'`.
+    /// - `(CompiledBranch, bool, usize)` - `(branch, path_aware, pat_idx)` entry.
+    pub(crate) fn insert(&mut self, key_slice: &[u8], item: (CompiledBranch, bool, usize)) {
+        let Self {
+            keys,
+            table,
+            first_bits,
+            key_count,
+            min_key_len,
+            max_key_len,
+            branches,
+        } = self;
+        let (branch, path_aware, pat_idx): (CompiledBranch, bool, usize) = item;
+        let key_len: usize = key_slice.len();
+        let b0: usize = key_slice[0] as usize;
+        first_bits[b0 >> 6] |= 1u64 << (b0 & 63);
+        let key_hash: u64 = GlobSet::hash_prefix_bytes(key_slice);
+        if table.is_empty() {
+            Self::rehash(keys, table, 16);
+        } else if (*key_count + 1) * 2 > table.len() {
+            Self::rehash(keys, table, table.len() * 2);
+        }
+        let branch_idx: u32 = branches.len() as u32;
+        let mask: usize = table.len() - 1;
+        let mut slot_idx: usize = (key_hash as usize) & mask;
+        loop {
+            let slot: DirPrefixSlot = table[slot_idx];
+            if slot.key_start == u32::MAX {
+                let key_start: u32 = keys.len() as u32;
+                keys.extend_from_slice(key_slice);
+                table[slot_idx] = DirPrefixSlot {
+                    key_start,
+                    key_len: key_len as u32,
+                    head: branch_idx,
+                    tail: branch_idx,
+                };
+                *key_count += 1;
+                if key_len < *min_key_len {
+                    *min_key_len = key_len;
+                }
+                if key_len > *max_key_len {
+                    *max_key_len = key_len;
+                }
+                branches.push((branch, path_aware, pat_idx, u32::MAX));
+                return;
+            }
+            if (slot.key_len as usize) == key_len {
+                let ks: usize = slot.key_start as usize;
+                if &keys[ks..ks + key_len] == key_slice {
+                    branches[slot.tail as usize].3 = branch_idx;
+                    table[slot_idx].tail = branch_idx;
+                    branches.push((branch, path_aware, pat_idx, u32::MAX));
+                    return;
+                }
+            }
+            slot_idx = (slot_idx + 1) & mask;
+        }
+    }
+
+    /// Looks up the head `branches` chain index matching `bytes`'s 1-segment or 2-segment prefix in O(1).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `bool` - When `true`, extracts a 2-segment `"seg1/seg2/"` key; otherwise 1-segment `"seg1/"`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u32>` - Head index into `self.branches` if the prefix is indexed.
+    #[inline(always)]
+    pub(crate) fn lookup_head(&self, bytes: &[u8], two_seg: bool) -> Option<u32> {
+        let Self {
+            keys,
+            table,
+            first_bits,
+            min_key_len,
+            max_key_len,
+            ..
+        } = self;
+        let len: usize = bytes.len();
+        let min_kl: usize = *min_key_len;
+        if len < min_kl {
+            return None;
+        }
+        let b0: usize = unsafe { *bytes.get_unchecked(0) } as usize;
+        if (first_bits[b0 >> 6] & (1u64 << (b0 & 63))) == 0 {
+            return None;
+        }
+        let max_kl: usize = *max_key_len;
+        let key_len: usize = if min_kl == max_kl {
+            if unsafe { *bytes.get_unchecked(min_kl - 1) } != PATH_SEP_BYTE {
+                return None;
+            }
+            min_kl
+        } else {
+            let scan_end: usize = len.min(max_kl);
+            let rel1: usize = find_slash(unsafe { bytes.get_unchecked(1..scan_end) })?;
+            let seg1_end: usize = rel1 + 2;
+            let found_len: usize = if two_seg {
+                if seg1_end >= scan_end {
+                    return None;
+                }
+                let rel2: usize = find_slash(unsafe { bytes.get_unchecked(seg1_end..scan_end) })?;
+                if rel2 == 0 {
+                    return None;
+                }
+                seg1_end + rel2 + 1
+            } else {
+                seg1_end
+            };
+            if found_len < min_kl {
+                return None;
+            }
+            found_len
+        };
+        let key: &[u8] = unsafe { bytes.get_unchecked(..key_len) };
+        let mask: usize = table.len() - 1;
+        let mut slot_idx: usize = (GlobSet::hash_prefix_bytes(key) as usize) & mask;
+        loop {
+            let slot: DirPrefixSlot = unsafe { *table.get_unchecked(slot_idx) };
+            if slot.key_start == u32::MAX {
+                return None;
+            }
+            if (slot.key_len as usize) == key_len {
+                let ks: usize = slot.key_start as usize;
+                if unsafe { keys.get_unchecked(ks..ks + key_len) } == key {
+                    return Some(slot.head);
+                }
+            }
+            slot_idx = (slot_idx + 1) & mask;
+        }
+    }
+
+    /// Tests whether any branch indexed under `candidate`'s directory prefix matches.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate string.
+    /// - `bool` - When `true`, looks up a 2-segment prefix; otherwise 1-segment.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any indexed branch matches.
+    #[inline(always)]
+    pub(crate) fn is_match(&self, candidate: &str, two_seg: bool) -> bool {
+        let Some(mut idx) = self.lookup_head(candidate.as_bytes(), two_seg) else {
+            return false;
+        };
+        let Self { branches, .. } = self;
+        while idx != u32::MAX {
+            let (branch, path_aware, _, next): &(CompiledBranch, bool, usize, u32) =
+                unsafe { branches.get_unchecked(idx as usize) };
+            if match_branch(branch, candidate, *path_aware) {
+                return true;
+            }
+            idx = *next;
+        }
+        false
+    }
+}
+
+/// Hoisted 8-bucket folded 3-byte SIMD Teddy prefilter operations for [`HoistedTeddy8`].
+impl<'a> HoistedTeddy8<'a> {
+    /// Loads the 6 folded Teddy nibble mask tables into SIMD registers once for batch reuse.
+    ///
+    /// # Arguments
+    ///
+    /// - `(&'a [u8; 16], &'a [u8; 16])` - `(lo0, hi0)` nibble tables for byte 0.
+    /// - `(&'a [u8; 16], &'a [u8; 16])` - `(lo1, hi1)` nibble tables for byte 1.
+    /// - `(&'a [u8; 16], &'a [u8; 16])` - `(lo2, hi2)` nibble tables for byte 2.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Register-hoisted 8-bucket Teddy scanner.
+    #[inline(always)]
+    pub(crate) fn load(
+        m0: (&'a [u8; 16], &'a [u8; 16]),
+        m1: (&'a [u8; 16], &'a [u8; 16]),
+        m2: (&'a [u8; 16], &'a [u8; 16]),
+    ) -> Self {
+        let (lo0, hi0): (&'a [u8; 16], &'a [u8; 16]) = m0;
+        let (lo1, hi1): (&'a [u8; 16], &'a [u8; 16]) = m1;
+        let (lo2, hi2): (&'a [u8; 16], &'a [u8; 16]) = m2;
+        Self {
+            lo0,
+            hi0,
+            lo1,
+            hi1,
+            lo2,
+            hi2,
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            vlo0: unsafe { vld1q_u8(lo0.as_ptr()) },
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            vhi0: unsafe { vld1q_u8(hi0.as_ptr()) },
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            vlo1: unsafe { vld1q_u8(lo1.as_ptr()) },
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            vhi1: unsafe { vld1q_u8(hi1.as_ptr()) },
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            vlo2: unsafe { vld1q_u8(lo2.as_ptr()) },
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            vhi2: unsafe { vld1q_u8(hi2.as_ptr()) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            vlo0_256: unsafe {
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(lo0.as_ptr().cast::<__m128i>()))
+            },
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            vhi0_256: unsafe {
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(hi0.as_ptr().cast::<__m128i>()))
+            },
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            vlo1_256: unsafe {
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(lo1.as_ptr().cast::<__m128i>()))
+            },
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            vhi1_256: unsafe {
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(hi1.as_ptr().cast::<__m128i>()))
+            },
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            vlo2_256: unsafe {
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(lo2.as_ptr().cast::<__m128i>()))
+            },
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            vhi2_256: unsafe {
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(hi2.as_ptr().cast::<__m128i>()))
+            },
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            vlo0_128: unsafe { _mm_loadu_si128(lo0.as_ptr().cast::<__m128i>()) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            vhi0_128: unsafe { _mm_loadu_si128(hi0.as_ptr().cast::<__m128i>()) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            vlo1_128: unsafe { _mm_loadu_si128(lo1.as_ptr().cast::<__m128i>()) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            vhi1_128: unsafe { _mm_loadu_si128(hi1.as_ptr().cast::<__m128i>()) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            vlo2_128: unsafe { _mm_loadu_si128(lo2.as_ptr().cast::<__m128i>()) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            vhi2_128: unsafe { _mm_loadu_si128(hi2.as_ptr().cast::<__m128i>()) },
+        }
+    }
+
+    /// Evaluates one 3-byte triple `(ptr[off], ptr[off+1], ptr[off+2])` against the scalar nibble tables.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Candidate byte pointer.
+    /// - `usize` - Starting triple offset (`off + 2 < len`).
+    ///
+    /// # Returns
+    ///
+    /// - `u8` - 8-bit bucket mask hit at `off`.
+    #[inline(always)]
+    unsafe fn scan_scalar_triple(&self, ptr: *const u8, off: usize) -> u8 {
+        let Self {
+            lo0,
+            hi0,
+            lo1,
+            hi1,
+            lo2,
+            hi2,
+            ..
+        } = self;
+        let b0: usize = unsafe { *ptr.add(off) } as usize;
+        let b1: usize = unsafe { *ptr.add(off + 1) } as usize;
+        let b2: usize = unsafe { *ptr.add(off + 2) } as usize;
+        (lo0[b0 & 0x0F] & hi0[b0 >> 4])
+            & (lo1[b1 & 0x0F] & hi1[b1 >> 4])
+            & (lo2[b2 & 0x0F] & hi2[b2 >> 4])
+    }
+
+    /// Scans `bytes` using 1-load-per-chunk `vextq_u8`/`alignr` SIMD Teddy with hoisted tables.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate byte slice (`bytes.len() >= 3`).
+    ///
+    /// # Returns
+    ///
+    /// - `u8` - 8-bit mask of folded Teddy buckets hit anywhere in `bytes`.
+    #[inline(always)]
+    pub(crate) fn scan(&self, bytes: &[u8]) -> u8 {
+        let len: usize = bytes.len();
+        if len < 3 {
+            return 0;
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if len >= 16 {
+            let Self {
+                vlo0,
+                vhi0,
+                vlo1,
+                vhi1,
+                vlo2,
+                vhi2,
+                ..
+            } = self;
+            unsafe {
+                let m0f: uint8x16_t = vdupq_n_u8(0x0F);
+                let zero: uint8x16_t = vdupq_n_u8(0);
+                let mut prev0: uint8x16_t = zero;
+                let mut prev1: uint8x16_t = zero;
+                let mut acc: uint8x16_t = zero;
+                let mut i: usize = 0;
+                while i + 16 <= len {
+                    let v: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let nlo: uint8x16_t = vandq_u8(v, m0f);
+                    let nhi: uint8x16_t = vshrq_n_u8(v, 4);
+                    let r0: uint8x16_t = vandq_u8(vqtbl1q_u8(*vlo0, nlo), vqtbl1q_u8(*vhi0, nhi));
+                    let r1: uint8x16_t = vandq_u8(vqtbl1q_u8(*vlo1, nlo), vqtbl1q_u8(*vhi1, nhi));
+                    let r2: uint8x16_t = vandq_u8(vqtbl1q_u8(*vlo2, nlo), vqtbl1q_u8(*vhi2, nhi));
+                    let s0: uint8x16_t = vextq_u8::<14>(prev0, r0);
+                    let s1: uint8x16_t = vextq_u8::<15>(prev1, r1);
+                    acc = vorrq_u8(acc, vandq_u8(vandq_u8(s0, s1), r2));
+                    prev0 = r0;
+                    prev1 = r1;
+                    i += 16;
+                }
+                let mut extra_hit: u8 = 0;
+                if i < len {
+                    let tail: usize = len - 16;
+                    if tail > i - 2 {
+                        extra_hit = self.scan_scalar_triple(ptr, i - 2);
+                    }
+                    let v: uint8x16_t = vld1q_u8(ptr.add(tail));
+                    let nlo: uint8x16_t = vandq_u8(v, m0f);
+                    let nhi: uint8x16_t = vshrq_n_u8(v, 4);
+                    let r0: uint8x16_t = vandq_u8(vqtbl1q_u8(*vlo0, nlo), vqtbl1q_u8(*vhi0, nhi));
+                    let r1: uint8x16_t = vandq_u8(vqtbl1q_u8(*vlo1, nlo), vqtbl1q_u8(*vhi1, nhi));
+                    let r2: uint8x16_t = vandq_u8(vqtbl1q_u8(*vlo2, nlo), vqtbl1q_u8(*vhi2, nhi));
+                    let s0: uint8x16_t = vextq_u8::<14>(zero, r0);
+                    let s1: uint8x16_t = vextq_u8::<15>(zero, r1);
+                    acc = vorrq_u8(acc, vandq_u8(vandq_u8(s0, s1), r2));
+                }
+                if vmaxvq_u8(acc) == 0 {
+                    return extra_hit;
+                }
+                let u64v: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(acc))
+                    | vgetq_lane_u64::<1>(vreinterpretq_u64_u8(acc));
+                let u32v: u32 = (u64v as u32) | ((u64v >> 32) as u32);
+                let u16v: u16 = (u32v as u16) | ((u32v >> 16) as u16);
+                return extra_hit | (u16v as u8) | ((u16v >> 8) as u8);
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if len >= 32 {
+            let Self {
+                vlo0_256,
+                vhi0_256,
+                vlo1_256,
+                vhi1_256,
+                vlo2_256,
+                vhi2_256,
+                ..
+            } = self;
+            unsafe {
+                let m0f: __m256i = _mm256_set1_epi8(0x0F);
+                let zero: __m256i = _mm256_set1_epi8(0);
+                let mut prev0: __m256i = zero;
+                let mut prev1: __m256i = zero;
+                let mut acc: __m256i = zero;
+                let mut i: usize = 0;
+                while i + 32 <= len {
+                    let v: __m256i = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
+                    let nlo: __m256i = _mm256_and_si256(v, m0f);
+                    let nhi: __m256i = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m0f);
+                    let r0: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(*vlo0_256, nlo),
+                        _mm256_shuffle_epi8(*vhi0_256, nhi),
+                    );
+                    let r1: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(*vlo1_256, nlo),
+                        _mm256_shuffle_epi8(*vhi1_256, nhi),
+                    );
+                    let r2: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(*vlo2_256, nlo),
+                        _mm256_shuffle_epi8(*vhi2_256, nhi),
+                    );
+                    let mid0: __m256i = _mm256_permute2x128_si256::<0x21>(prev0, r0);
+                    let mid1: __m256i = _mm256_permute2x128_si256::<0x21>(prev1, r1);
+                    let s0: __m256i = _mm256_alignr_epi8::<14>(r0, mid0);
+                    let s1: __m256i = _mm256_alignr_epi8::<15>(r1, mid1);
+                    acc = _mm256_or_si256(acc, _mm256_and_si256(_mm256_and_si256(s0, s1), r2));
+                    prev0 = r0;
+                    prev1 = r1;
+                    i += 32;
+                }
+                let mut extra_hit: u8 = 0;
+                if i < len {
+                    let tail: usize = len - 32;
+                    if tail > i - 2 {
+                        extra_hit = self.scan_scalar_triple(ptr, i - 2);
+                    }
+                    let v: __m256i = _mm256_loadu_si256(ptr.add(tail).cast::<__m256i>());
+                    let nlo: __m256i = _mm256_and_si256(v, m0f);
+                    let nhi: __m256i = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m0f);
+                    let r0: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(*vlo0_256, nlo),
+                        _mm256_shuffle_epi8(*vhi0_256, nhi),
+                    );
+                    let r1: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(*vlo1_256, nlo),
+                        _mm256_shuffle_epi8(*vhi1_256, nhi),
+                    );
+                    let r2: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(*vlo2_256, nlo),
+                        _mm256_shuffle_epi8(*vhi2_256, nhi),
+                    );
+                    let mid0: __m256i = _mm256_permute2x128_si256::<0x21>(zero, r0);
+                    let mid1: __m256i = _mm256_permute2x128_si256::<0x21>(zero, r1);
+                    let s0: __m256i = _mm256_alignr_epi8::<14>(r0, mid0);
+                    let s1: __m256i = _mm256_alignr_epi8::<15>(r1, mid1);
+                    acc = _mm256_or_si256(acc, _mm256_and_si256(_mm256_and_si256(s0, s1), r2));
+                }
+                if _mm256_testz_si256(acc, acc) != 0 {
+                    return extra_hit;
+                }
+                let mut lanes: [u8; 32] = [0u8; 32];
+                _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc);
+                let mut hit: u8 = extra_hit;
+                let mut k: usize = 0;
+                while k < 32 {
+                    hit |= lanes[k];
+                    k += 1;
+                }
+                return hit;
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+        if len >= 16 {
+            let Self {
+                vlo0_128,
+                vhi0_128,
+                vlo1_128,
+                vhi1_128,
+                vlo2_128,
+                vhi2_128,
+                ..
+            } = self;
+            unsafe {
+                let m0f: __m128i = _mm_set1_epi8(0x0F);
+                let zero: __m128i = _mm_set1_epi8(0);
+                let mut prev0: __m128i = zero;
+                let mut prev1: __m128i = zero;
+                let mut acc: __m128i = zero;
+                let mut i: usize = 0;
+                while i + 16 <= len {
+                    let v: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let nlo: __m128i = _mm_and_si128(v, m0f);
+                    let nhi: __m128i = _mm_and_si128(_mm_srli_epi16::<4>(v), m0f);
+                    let r0: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(*vlo0_128, nlo),
+                        _mm_shuffle_epi8(*vhi0_128, nhi),
+                    );
+                    let r1: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(*vlo1_128, nlo),
+                        _mm_shuffle_epi8(*vhi1_128, nhi),
+                    );
+                    let r2: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(*vlo2_128, nlo),
+                        _mm_shuffle_epi8(*vhi2_128, nhi),
+                    );
+                    let s0: __m128i = _mm_alignr_epi8::<14>(r0, prev0);
+                    let s1: __m128i = _mm_alignr_epi8::<15>(r1, prev1);
+                    acc = _mm_or_si128(acc, _mm_and_si128(_mm_and_si128(s0, s1), r2));
+                    prev0 = r0;
+                    prev1 = r1;
+                    i += 16;
+                }
+                let mut extra_hit: u8 = 0;
+                if i < len {
+                    let tail: usize = len - 16;
+                    if tail > i - 2 {
+                        extra_hit = self.scan_scalar_triple(ptr, i - 2);
+                    }
+                    let v: __m128i = _mm_loadu_si128(ptr.add(tail).cast::<__m128i>());
+                    let nlo: __m128i = _mm_and_si128(v, m0f);
+                    let nhi: __m128i = _mm_and_si128(_mm_srli_epi16::<4>(v), m0f);
+                    let r0: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(*vlo0_128, nlo),
+                        _mm_shuffle_epi8(*vhi0_128, nhi),
+                    );
+                    let r1: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(*vlo1_128, nlo),
+                        _mm_shuffle_epi8(*vhi1_128, nhi),
+                    );
+                    let r2: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(*vlo2_128, nlo),
+                        _mm_shuffle_epi8(*vhi2_128, nhi),
+                    );
+                    let s0: __m128i = _mm_alignr_epi8::<14>(r0, zero);
+                    let s1: __m128i = _mm_alignr_epi8::<15>(r1, zero);
+                    acc = _mm_or_si128(acc, _mm_and_si128(_mm_and_si128(s0, s1), r2));
+                }
+                let mut lanes: [u8; 16] = [0u8; 16];
+                _mm_storeu_si128(lanes.as_mut_ptr().cast::<__m128i>(), acc);
+                let mut hit: u8 = extra_hit;
+                let mut k: usize = 0;
+                while k < 16 {
+                    hit |= lanes[k];
+                    k += 1;
+                }
+                return hit;
+            }
+        }
+        let limit: usize = len - 2;
+        let mut hit_buckets: u8 = 0;
+        let mut i: usize = 0;
+        while i < limit {
+            hit_buckets |= unsafe { self.scan_scalar_triple(ptr, i) };
+            i += 1;
+        }
+        hit_buckets
+    }
+}
+
 /// Construction and lookup operations for [`GlobSet`].
 impl GlobSet {
     /// Creates an empty [`GlobSet`].
@@ -115,6 +698,8 @@ impl GlobSet {
             exact: HashMap::with_hasher(FastBuildHasher),
             min_exact_len: usize::MAX,
             max_exact_len: 0,
+            dir1: DirPrefixIndex::new(),
+            dir2: DirPrefixIndex::new(),
             wildcard_count: 0,
             pattern_count: 0,
             branches: Vec::new(),
@@ -134,9 +719,64 @@ impl GlobSet {
             teddy_hi1: [[0u8; 16]; 2],
             teddy_lo2: [[0u8; 16]; 2],
             teddy_hi2: [[0u8; 16]; 2],
+            teddy_fold_lo0: [0u8; 16],
+            teddy_fold_hi0: [0u8; 16],
+            teddy_fold_lo1: [0u8; 16],
+            teddy_fold_hi1: [0u8; 16],
+            teddy_fold_lo2: [0u8; 16],
+            teddy_fold_hi2: [0u8; 16],
             extra_masks: Vec::new(),
             extra_summaries: Vec::new(),
         }
+    }
+
+    /// Computes a fast 64-bit WyHash digest for a non-empty directory-prefix slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Directory prefix key bytes (`len >= 2`).
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Well-avalanched 64-bit hash digest.
+    #[inline(always)]
+    pub(crate) fn hash_prefix_bytes(bytes: &[u8]) -> u64 {
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        let (a, b): (u64, u64) = if len >= 8 {
+            let lo: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+            let hi: u64 = u64::from_le(unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() });
+            (lo, hi)
+        } else if len >= 4 {
+            let lo: u64 = u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() }) as u64;
+            let hi: u64 =
+                u32::from_le(unsafe { ptr.add(len - 4).cast::<u32>().read_unaligned() }) as u64;
+            (lo, hi)
+        } else {
+            let v: u64 = ((bytes[0] as u64) << 16)
+                | ((bytes[len >> 1] as u64) << 8)
+                | (bytes[len - 1] as u64);
+            (v, 0)
+        };
+        let prod: u128 = ((a ^ 0xa076_1d64_78bd_642f ^ (len as u64)) as u128)
+            .wrapping_mul((b ^ 0xe703_7ed1_a0b4_28db) as u128);
+        (prod as u64) ^ ((prod >> 64) as u64)
+    }
+
+    /// Tests whether any 1-segment or 2-segment directory-prefix branch matches `candidate`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate string.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any indexed directory-prefix branch matches.
+    #[inline(always)]
+    fn match_dir_prefix(&self, candidate: &str) -> bool {
+        let Self { dir1, dir2, .. } = self;
+        (!dir2.is_empty() && dir2.is_match(candidate, true))
+            || (!dir1.is_empty() && dir1.is_match(candidate, false))
     }
 
     /// Selects a representative 3-byte adjacent fingerprint from a `Contains` literal (`len >= 3`), avoiding `'/'` when possible.
@@ -169,268 +809,281 @@ impl GlobSet {
         (lit[0], lit[1], lit[2])
     }
 
-    /// Scans `bytes` against one 8-bucket 3-byte Teddy nibble mask group using NEON/AVX2/SSSE3 SIMD.
+    /// Scans `bytes` in a single SIMD pass against all 16 Teddy buckets (`0..8` and `8..16` simultaneously).
+    ///
+    /// Loads each 16/32-byte candidate chunk and splits nibbles once, saturating parallel SIMD pipes
+    /// across both 8-bucket groups instead of rescanning the candidate twice.
     ///
     /// # Arguments
     ///
     /// - `*const u8` - Candidate byte pointer.
     /// - `usize` - Number of adjacent 3-byte windows (`bytes.len() - 2`, `>= 1`).
-    /// - `(&[u8; 16], &[u8; 16])` - Low/high nibble mask tables for byte 0.
-    /// - `(&[u8; 16], &[u8; 16])` - Low/high nibble mask tables for byte 1.
-    /// - `(&[u8; 16], &[u8; 16])` - Low/high nibble mask tables for byte 2.
+    /// - `(&[[u8; 16]; 2], &[[u8; 16]; 2])` - Low/high nibble mask pairs for byte 0.
+    /// - `(&[[u8; 16]; 2], &[[u8; 16]; 2])` - Low/high nibble mask pairs for byte 1.
+    /// - `(&[[u8; 16]; 2], &[[u8; 16]; 2])` - Low/high nibble mask pairs for byte 2.
     ///
     /// # Returns
     ///
-    /// - `u8` - 8-bit mask of Teddy buckets hit anywhere in `bytes`.
-    #[inline(always)]
-    unsafe fn scan_teddy_group_8(
+    /// - `u16` - 16-bit mask of Teddy buckets hit anywhere in `bytes`.
+    #[inline]
+    unsafe fn scan_teddy_16(
         ptr: *const u8,
         limit: usize,
-        m0: (&[u8; 16], &[u8; 16]),
-        m1: (&[u8; 16], &[u8; 16]),
-        m2: (&[u8; 16], &[u8; 16]),
-    ) -> u8 {
-        let (lo0, hi0): (&[u8; 16], &[u8; 16]) = m0;
-        let (lo1, hi1): (&[u8; 16], &[u8; 16]) = m1;
-        let (lo2, hi2): (&[u8; 16], &[u8; 16]) = m2;
-        let mut hit_buckets: u8 = 0;
+        m0: (&[[u8; 16]; 2], &[[u8; 16]; 2]),
+        m1: (&[[u8; 16]; 2], &[[u8; 16]; 2]),
+        m2: (&[[u8; 16]; 2], &[[u8; 16]; 2]),
+    ) -> u16 {
+        let (lo0, hi0): (&[[u8; 16]; 2], &[[u8; 16]; 2]) = m0;
+        let (lo1, hi1): (&[[u8; 16]; 2], &[[u8; 16]; 2]) = m1;
+        let (lo2, hi2): (&[[u8; 16]; 2], &[[u8; 16]; 2]) = m2;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if limit >= 16 {
             unsafe {
-                let vlo0: uint8x16_t = vld1q_u8(lo0.as_ptr());
-                let vhi0: uint8x16_t = vld1q_u8(hi0.as_ptr());
-                let vlo1: uint8x16_t = vld1q_u8(lo1.as_ptr());
-                let vhi1: uint8x16_t = vld1q_u8(hi1.as_ptr());
-                let vlo2: uint8x16_t = vld1q_u8(lo2.as_ptr());
-                let vhi2: uint8x16_t = vld1q_u8(hi2.as_ptr());
+                let vlo0_a: uint8x16_t = vld1q_u8(lo0[0].as_ptr());
+                let vhi0_a: uint8x16_t = vld1q_u8(hi0[0].as_ptr());
+                let vlo1_a: uint8x16_t = vld1q_u8(lo1[0].as_ptr());
+                let vhi1_a: uint8x16_t = vld1q_u8(hi1[0].as_ptr());
+                let vlo2_a: uint8x16_t = vld1q_u8(lo2[0].as_ptr());
+                let vhi2_a: uint8x16_t = vld1q_u8(hi2[0].as_ptr());
+                let vlo0_b: uint8x16_t = vld1q_u8(lo0[1].as_ptr());
+                let vhi0_b: uint8x16_t = vld1q_u8(hi0[1].as_ptr());
+                let vlo1_b: uint8x16_t = vld1q_u8(lo1[1].as_ptr());
+                let vhi1_b: uint8x16_t = vld1q_u8(hi1[1].as_ptr());
+                let vlo2_b: uint8x16_t = vld1q_u8(lo2[1].as_ptr());
+                let vhi2_b: uint8x16_t = vld1q_u8(hi2[1].as_ptr());
                 let m0f: uint8x16_t = vdupq_n_u8(0x0F);
-                let mut acc: uint8x16_t = vdupq_n_u8(0);
+                let mut acc_a: uint8x16_t = vdupq_n_u8(0);
+                let mut acc_b: uint8x16_t = vdupq_n_u8(0);
                 let mut i: usize = 0;
-                while i + 16 <= limit {
-                    let v0: uint8x16_t = vld1q_u8(ptr.add(i));
-                    let v1: uint8x16_t = vld1q_u8(ptr.add(i + 1));
-                    let v2: uint8x16_t = vld1q_u8(ptr.add(i + 2));
-                    let p0: uint8x16_t = vandq_u8(
-                        vqtbl1q_u8(vlo0, vandq_u8(v0, m0f)),
-                        vqtbl1q_u8(vhi0, vshrq_n_u8(v0, 4)),
-                    );
-                    let p1: uint8x16_t = vandq_u8(
-                        vqtbl1q_u8(vlo1, vandq_u8(v1, m0f)),
-                        vqtbl1q_u8(vhi1, vshrq_n_u8(v1, 4)),
-                    );
-                    let p2: uint8x16_t = vandq_u8(
-                        vqtbl1q_u8(vlo2, vandq_u8(v2, m0f)),
-                        vqtbl1q_u8(vhi2, vshrq_n_u8(v2, 4)),
-                    );
-                    acc = vorrq_u8(acc, vandq_u8(vandq_u8(p0, p1), p2));
+                loop {
+                    let off: usize = if i + 16 <= limit { i } else { limit - 16 };
+                    let v0: uint8x16_t = vld1q_u8(ptr.add(off));
+                    let v1: uint8x16_t = vld1q_u8(ptr.add(off + 1));
+                    let v2: uint8x16_t = vld1q_u8(ptr.add(off + 2));
+                    let nlo0: uint8x16_t = vandq_u8(v0, m0f);
+                    let nhi0: uint8x16_t = vshrq_n_u8(v0, 4);
+                    let nlo1: uint8x16_t = vandq_u8(v1, m0f);
+                    let nhi1: uint8x16_t = vshrq_n_u8(v1, 4);
+                    let nlo2: uint8x16_t = vandq_u8(v2, m0f);
+                    let nhi2: uint8x16_t = vshrq_n_u8(v2, 4);
+                    let pa0: uint8x16_t =
+                        vandq_u8(vqtbl1q_u8(vlo0_a, nlo0), vqtbl1q_u8(vhi0_a, nhi0));
+                    let pa1: uint8x16_t =
+                        vandq_u8(vqtbl1q_u8(vlo1_a, nlo1), vqtbl1q_u8(vhi1_a, nhi1));
+                    let pa2: uint8x16_t =
+                        vandq_u8(vqtbl1q_u8(vlo2_a, nlo2), vqtbl1q_u8(vhi2_a, nhi2));
+                    let pb0: uint8x16_t =
+                        vandq_u8(vqtbl1q_u8(vlo0_b, nlo0), vqtbl1q_u8(vhi0_b, nhi0));
+                    let pb1: uint8x16_t =
+                        vandq_u8(vqtbl1q_u8(vlo1_b, nlo1), vqtbl1q_u8(vhi1_b, nhi1));
+                    let pb2: uint8x16_t =
+                        vandq_u8(vqtbl1q_u8(vlo2_b, nlo2), vqtbl1q_u8(vhi2_b, nhi2));
+                    acc_a = vorrq_u8(acc_a, vandq_u8(vandq_u8(pa0, pa1), pa2));
+                    acc_b = vorrq_u8(acc_b, vandq_u8(vandq_u8(pb0, pb1), pb2));
+                    if off + 16 >= limit {
+                        break;
+                    }
                     i += 16;
                 }
-                if i < limit {
-                    let tail: usize = limit - 16;
-                    let v0: uint8x16_t = vld1q_u8(ptr.add(tail));
-                    let v1: uint8x16_t = vld1q_u8(ptr.add(tail + 1));
-                    let v2: uint8x16_t = vld1q_u8(ptr.add(tail + 2));
-                    let p0: uint8x16_t = vandq_u8(
-                        vqtbl1q_u8(vlo0, vandq_u8(v0, m0f)),
-                        vqtbl1q_u8(vhi0, vshrq_n_u8(v0, 4)),
-                    );
-                    let p1: uint8x16_t = vandq_u8(
-                        vqtbl1q_u8(vlo1, vandq_u8(v1, m0f)),
-                        vqtbl1q_u8(vhi1, vshrq_n_u8(v1, 4)),
-                    );
-                    let p2: uint8x16_t = vandq_u8(
-                        vqtbl1q_u8(vlo2, vandq_u8(v2, m0f)),
-                        vqtbl1q_u8(vhi2, vshrq_n_u8(v2, 4)),
-                    );
-                    acc = vorrq_u8(acc, vandq_u8(vandq_u8(p0, p1), p2));
-                }
-                let u64v: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(acc))
-                    | vgetq_lane_u64::<1>(vreinterpretq_u64_u8(acc));
-                let u32v: u32 = (u64v as u32) | ((u64v >> 32) as u32);
-                let u16v: u16 = (u32v as u16) | ((u32v >> 16) as u16);
-                hit_buckets = (u16v as u8) | ((u16v >> 8) as u8);
-            }
-        } else {
-            let mut i: usize = 0;
-            while i < limit {
-                let b0: usize = unsafe { *ptr.add(i) } as usize;
-                let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
-                let b2: usize = unsafe { *ptr.add(i + 2) } as usize;
-                hit_buckets |= (lo0[b0 & 0x0F] & hi0[b0 >> 4])
-                    & (lo1[b1 & 0x0F] & hi1[b1 >> 4])
-                    & (lo2[b2 & 0x0F] & hi2[b2 >> 4]);
-                i += 1;
+                let ua64: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(acc_a))
+                    | vgetq_lane_u64::<1>(vreinterpretq_u64_u8(acc_a));
+                let ua32: u32 = (ua64 as u32) | ((ua64 >> 32) as u32);
+                let ua16: u16 = (ua32 as u16) | ((ua32 >> 16) as u16);
+                let hit_lo: u8 = (ua16 as u8) | ((ua16 >> 8) as u8);
+                let ub64: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(acc_b))
+                    | vgetq_lane_u64::<1>(vreinterpretq_u64_u8(acc_b));
+                let ub32: u32 = (ub64 as u32) | ((ub64 >> 32) as u32);
+                let ub16: u16 = (ub32 as u16) | ((ub32 >> 16) as u16);
+                let hit_hi: u8 = (ub16 as u8) | ((ub16 >> 8) as u8);
+                return u16::from(hit_lo) | (u16::from(hit_hi) << 8);
             }
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if limit >= 32 {
             unsafe {
-                let vlo0: __m256i =
-                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo0.as_ptr().cast::<__m128i>()));
-                let vhi0: __m256i =
-                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi0.as_ptr().cast::<__m128i>()));
-                let vlo1: __m256i =
-                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo1.as_ptr().cast::<__m128i>()));
-                let vhi1: __m256i =
-                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi1.as_ptr().cast::<__m128i>()));
-                let vlo2: __m256i =
-                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo2.as_ptr().cast::<__m128i>()));
-                let vhi2: __m256i =
-                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi2.as_ptr().cast::<__m128i>()));
+                let vlo0_a: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo0[0].as_ptr().cast::<__m128i>()));
+                let vhi0_a: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi0[0].as_ptr().cast::<__m128i>()));
+                let vlo1_a: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo1[0].as_ptr().cast::<__m128i>()));
+                let vhi1_a: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi1[0].as_ptr().cast::<__m128i>()));
+                let vlo2_a: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo2[0].as_ptr().cast::<__m128i>()));
+                let vhi2_a: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi2[0].as_ptr().cast::<__m128i>()));
+                let vlo0_b: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo0[1].as_ptr().cast::<__m128i>()));
+                let vhi0_b: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi0[1].as_ptr().cast::<__m128i>()));
+                let vlo1_b: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo1[1].as_ptr().cast::<__m128i>()));
+                let vhi1_b: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi1[1].as_ptr().cast::<__m128i>()));
+                let vlo2_b: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo2[1].as_ptr().cast::<__m128i>()));
+                let vhi2_b: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi2[1].as_ptr().cast::<__m128i>()));
                 let m0f: __m256i = _mm256_set1_epi8(0x0F);
-                let mut acc: __m256i = _mm256_set1_epi8(0);
+                let mut acc_a: __m256i = _mm256_set1_epi8(0);
+                let mut acc_b: __m256i = _mm256_set1_epi8(0);
                 let mut i: usize = 0;
-                while i + 32 <= limit {
-                    let v0: __m256i = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
-                    let v1: __m256i = _mm256_loadu_si256(ptr.add(i + 1).cast::<__m256i>());
-                    let v2: __m256i = _mm256_loadu_si256(ptr.add(i + 2).cast::<__m256i>());
-                    let p0: __m256i = _mm256_and_si256(
-                        _mm256_shuffle_epi8(vlo0, _mm256_and_si256(v0, m0f)),
-                        _mm256_shuffle_epi8(
-                            vhi0,
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(v0), m0f),
-                        ),
+                loop {
+                    let off: usize = if i + 32 <= limit { i } else { limit - 32 };
+                    let v0: __m256i = _mm256_loadu_si256(ptr.add(off).cast::<__m256i>());
+                    let v1: __m256i = _mm256_loadu_si256(ptr.add(off + 1).cast::<__m256i>());
+                    let v2: __m256i = _mm256_loadu_si256(ptr.add(off + 2).cast::<__m256i>());
+                    let nlo0: __m256i = _mm256_and_si256(v0, m0f);
+                    let nhi0: __m256i = _mm256_and_si256(_mm256_srli_epi16::<4>(v0), m0f);
+                    let nlo1: __m256i = _mm256_and_si256(v1, m0f);
+                    let nhi1: __m256i = _mm256_and_si256(_mm256_srli_epi16::<4>(v1), m0f);
+                    let nlo2: __m256i = _mm256_and_si256(v2, m0f);
+                    let nhi2: __m256i = _mm256_and_si256(_mm256_srli_epi16::<4>(v2), m0f);
+                    let pa0: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo0_a, nlo0),
+                        _mm256_shuffle_epi8(vhi0_a, nhi0),
                     );
-                    let p1: __m256i = _mm256_and_si256(
-                        _mm256_shuffle_epi8(vlo1, _mm256_and_si256(v1, m0f)),
-                        _mm256_shuffle_epi8(
-                            vhi1,
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(v1), m0f),
-                        ),
+                    let pa1: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo1_a, nlo1),
+                        _mm256_shuffle_epi8(vhi1_a, nhi1),
                     );
-                    let p2: __m256i = _mm256_and_si256(
-                        _mm256_shuffle_epi8(vlo2, _mm256_and_si256(v2, m0f)),
-                        _mm256_shuffle_epi8(
-                            vhi2,
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(v2), m0f),
-                        ),
+                    let pa2: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo2_a, nlo2),
+                        _mm256_shuffle_epi8(vhi2_a, nhi2),
                     );
-                    acc = _mm256_or_si256(acc, _mm256_and_si256(_mm256_and_si256(p0, p1), p2));
+                    let pb0: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo0_b, nlo0),
+                        _mm256_shuffle_epi8(vhi0_b, nhi0),
+                    );
+                    let pb1: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo1_b, nlo1),
+                        _mm256_shuffle_epi8(vhi1_b, nhi1),
+                    );
+                    let pb2: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo2_b, nlo2),
+                        _mm256_shuffle_epi8(vhi2_b, nhi2),
+                    );
+                    acc_a =
+                        _mm256_or_si256(acc_a, _mm256_and_si256(_mm256_and_si256(pa0, pa1), pa2));
+                    acc_b =
+                        _mm256_or_si256(acc_b, _mm256_and_si256(_mm256_and_si256(pb0, pb1), pb2));
+                    if off + 32 >= limit {
+                        break;
+                    }
                     i += 32;
                 }
-                if i < limit {
-                    let tail: usize = limit - 32;
-                    let v0: __m256i = _mm256_loadu_si256(ptr.add(tail).cast::<__m256i>());
-                    let v1: __m256i = _mm256_loadu_si256(ptr.add(tail + 1).cast::<__m256i>());
-                    let v2: __m256i = _mm256_loadu_si256(ptr.add(tail + 2).cast::<__m256i>());
-                    let p0: __m256i = _mm256_and_si256(
-                        _mm256_shuffle_epi8(vlo0, _mm256_and_si256(v0, m0f)),
-                        _mm256_shuffle_epi8(
-                            vhi0,
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(v0), m0f),
-                        ),
-                    );
-                    let p1: __m256i = _mm256_and_si256(
-                        _mm256_shuffle_epi8(vlo1, _mm256_and_si256(v1, m0f)),
-                        _mm256_shuffle_epi8(
-                            vhi1,
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(v1), m0f),
-                        ),
-                    );
-                    let p2: __m256i = _mm256_and_si256(
-                        _mm256_shuffle_epi8(vlo2, _mm256_and_si256(v2, m0f)),
-                        _mm256_shuffle_epi8(
-                            vhi2,
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(v2), m0f),
-                        ),
-                    );
-                    acc = _mm256_or_si256(acc, _mm256_and_si256(_mm256_and_si256(p0, p1), p2));
-                }
-                let mut lanes: [u8; 32] = [0u8; 32];
-                _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc);
+                let mut lanes_a: [u8; 32] = [0u8; 32];
+                let mut lanes_b: [u8; 32] = [0u8; 32];
+                _mm256_storeu_si256(lanes_a.as_mut_ptr().cast::<__m256i>(), acc_a);
+                _mm256_storeu_si256(lanes_b.as_mut_ptr().cast::<__m256i>(), acc_b);
+                let mut hit_lo: u8 = 0;
+                let mut hit_hi: u8 = 0;
                 let mut k: usize = 0;
                 while k < 32 {
-                    hit_buckets |= lanes[k];
+                    hit_lo |= lanes_a[k];
+                    hit_hi |= lanes_b[k];
                     k += 1;
                 }
+                return u16::from(hit_lo) | (u16::from(hit_hi) << 8);
             }
-            return hit_buckets;
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         if limit >= 16 {
             unsafe {
-                let vlo0: __m128i = _mm_loadu_si128(lo0.as_ptr().cast::<__m128i>());
-                let vhi0: __m128i = _mm_loadu_si128(hi0.as_ptr().cast::<__m128i>());
-                let vlo1: __m128i = _mm_loadu_si128(lo1.as_ptr().cast::<__m128i>());
-                let vhi1: __m128i = _mm_loadu_si128(hi1.as_ptr().cast::<__m128i>());
-                let vlo2: __m128i = _mm_loadu_si128(lo2.as_ptr().cast::<__m128i>());
-                let vhi2: __m128i = _mm_loadu_si128(hi2.as_ptr().cast::<__m128i>());
+                let vlo0_a: __m128i = _mm_loadu_si128(lo0[0].as_ptr().cast::<__m128i>());
+                let vhi0_a: __m128i = _mm_loadu_si128(hi0[0].as_ptr().cast::<__m128i>());
+                let vlo1_a: __m128i = _mm_loadu_si128(lo1[0].as_ptr().cast::<__m128i>());
+                let vhi1_a: __m128i = _mm_loadu_si128(hi1[0].as_ptr().cast::<__m128i>());
+                let vlo2_a: __m128i = _mm_loadu_si128(lo2[0].as_ptr().cast::<__m128i>());
+                let vhi2_a: __m128i = _mm_loadu_si128(hi2[0].as_ptr().cast::<__m128i>());
+                let vlo0_b: __m128i = _mm_loadu_si128(lo0[1].as_ptr().cast::<__m128i>());
+                let vhi0_b: __m128i = _mm_loadu_si128(hi0[1].as_ptr().cast::<__m128i>());
+                let vlo1_b: __m128i = _mm_loadu_si128(lo1[1].as_ptr().cast::<__m128i>());
+                let vhi1_b: __m128i = _mm_loadu_si128(hi1[1].as_ptr().cast::<__m128i>());
+                let vlo2_b: __m128i = _mm_loadu_si128(lo2[1].as_ptr().cast::<__m128i>());
+                let vhi2_b: __m128i = _mm_loadu_si128(hi2[1].as_ptr().cast::<__m128i>());
                 let m0f: __m128i = _mm_set1_epi8(0x0F);
-                let mut acc: __m128i = _mm_set1_epi8(0);
+                let mut acc_a: __m128i = _mm_set1_epi8(0);
+                let mut acc_b: __m128i = _mm_set1_epi8(0);
                 let mut i: usize = 0;
-                while i + 16 <= limit {
-                    let v0: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
-                    let v1: __m128i = _mm_loadu_si128(ptr.add(i + 1).cast::<__m128i>());
-                    let v2: __m128i = _mm_loadu_si128(ptr.add(i + 2).cast::<__m128i>());
-                    let p0: __m128i = _mm_and_si128(
-                        _mm_shuffle_epi8(vlo0, _mm_and_si128(v0, m0f)),
-                        _mm_shuffle_epi8(vhi0, _mm_and_si128(_mm_srli_epi16::<4>(v0), m0f)),
+                loop {
+                    let off: usize = if i + 16 <= limit { i } else { limit - 16 };
+                    let v0: __m128i = _mm_loadu_si128(ptr.add(off).cast::<__m128i>());
+                    let v1: __m128i = _mm_loadu_si128(ptr.add(off + 1).cast::<__m128i>());
+                    let v2: __m128i = _mm_loadu_si128(ptr.add(off + 2).cast::<__m128i>());
+                    let nlo0: __m128i = _mm_and_si128(v0, m0f);
+                    let nhi0: __m128i = _mm_and_si128(_mm_srli_epi16::<4>(v0), m0f);
+                    let nlo1: __m128i = _mm_and_si128(v1, m0f);
+                    let nhi1: __m128i = _mm_and_si128(_mm_srli_epi16::<4>(v1), m0f);
+                    let nlo2: __m128i = _mm_and_si128(v2, m0f);
+                    let nhi2: __m128i = _mm_and_si128(_mm_srli_epi16::<4>(v2), m0f);
+                    let pa0: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo0_a, nlo0),
+                        _mm_shuffle_epi8(vhi0_a, nhi0),
                     );
-                    let p1: __m128i = _mm_and_si128(
-                        _mm_shuffle_epi8(vlo1, _mm_and_si128(v1, m0f)),
-                        _mm_shuffle_epi8(vhi1, _mm_and_si128(_mm_srli_epi16::<4>(v1), m0f)),
+                    let pa1: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo1_a, nlo1),
+                        _mm_shuffle_epi8(vhi1_a, nhi1),
                     );
-                    let p2: __m128i = _mm_and_si128(
-                        _mm_shuffle_epi8(vlo2, _mm_and_si128(v2, m0f)),
-                        _mm_shuffle_epi8(vhi2, _mm_and_si128(_mm_srli_epi16::<4>(v2), m0f)),
+                    let pa2: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo2_a, nlo2),
+                        _mm_shuffle_epi8(vhi2_a, nhi2),
                     );
-                    acc = _mm_or_si128(acc, _mm_and_si128(_mm_and_si128(p0, p1), p2));
+                    let pb0: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo0_b, nlo0),
+                        _mm_shuffle_epi8(vhi0_b, nhi0),
+                    );
+                    let pb1: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo1_b, nlo1),
+                        _mm_shuffle_epi8(vhi1_b, nhi1),
+                    );
+                    let pb2: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo2_b, nlo2),
+                        _mm_shuffle_epi8(vhi2_b, nhi2),
+                    );
+                    acc_a = _mm_or_si128(acc_a, _mm_and_si128(_mm_and_si128(pa0, pa1), pa2));
+                    acc_b = _mm_or_si128(acc_b, _mm_and_si128(_mm_and_si128(pb0, pb1), pb2));
+                    if off + 16 >= limit {
+                        break;
+                    }
                     i += 16;
                 }
-                if i < limit {
-                    let tail: usize = limit - 16;
-                    let v0: __m128i = _mm_loadu_si128(ptr.add(tail).cast::<__m128i>());
-                    let v1: __m128i = _mm_loadu_si128(ptr.add(tail + 1).cast::<__m128i>());
-                    let v2: __m128i = _mm_loadu_si128(ptr.add(tail + 2).cast::<__m128i>());
-                    let p0: __m128i = _mm_and_si128(
-                        _mm_shuffle_epi8(vlo0, _mm_and_si128(v0, m0f)),
-                        _mm_shuffle_epi8(vhi0, _mm_and_si128(_mm_srli_epi16::<4>(v0), m0f)),
-                    );
-                    let p1: __m128i = _mm_and_si128(
-                        _mm_shuffle_epi8(vlo1, _mm_and_si128(v1, m0f)),
-                        _mm_shuffle_epi8(vhi1, _mm_and_si128(_mm_srli_epi16::<4>(v1), m0f)),
-                    );
-                    let p2: __m128i = _mm_and_si128(
-                        _mm_shuffle_epi8(vlo2, _mm_and_si128(v2, m0f)),
-                        _mm_shuffle_epi8(vhi2, _mm_and_si128(_mm_srli_epi16::<4>(v2), m0f)),
-                    );
-                    acc = _mm_or_si128(acc, _mm_and_si128(_mm_and_si128(p0, p1), p2));
-                }
-                let mut lanes: [u8; 16] = [0u8; 16];
-                _mm_storeu_si128(lanes.as_mut_ptr().cast::<__m128i>(), acc);
+                let mut lanes_a: [u8; 16] = [0u8; 16];
+                let mut lanes_b: [u8; 16] = [0u8; 16];
+                _mm_storeu_si128(lanes_a.as_mut_ptr().cast::<__m128i>(), acc_a);
+                _mm_storeu_si128(lanes_b.as_mut_ptr().cast::<__m128i>(), acc_b);
+                let mut hit_lo: u8 = 0;
+                let mut hit_hi: u8 = 0;
                 let mut k: usize = 0;
                 while k < 16 {
-                    hit_buckets |= lanes[k];
+                    hit_lo |= lanes_a[k];
+                    hit_hi |= lanes_b[k];
                     k += 1;
                 }
-            }
-        } else {
-            let mut i: usize = 0;
-            while i < limit {
-                let b0: usize = unsafe { *ptr.add(i) } as usize;
-                let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
-                let b2: usize = unsafe { *ptr.add(i + 2) } as usize;
-                hit_buckets |= (lo0[b0 & 0x0F] & hi0[b0 >> 4])
-                    & (lo1[b1 & 0x0F] & hi1[b1 >> 4])
-                    & (lo2[b2 & 0x0F] & hi2[b2 >> 4]);
-                i += 1;
+                return u16::from(hit_lo) | (u16::from(hit_hi) << 8);
             }
         }
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
-        {
-            let mut i: usize = 0;
-            while i < limit {
-                let b0: usize = unsafe { *ptr.add(i) } as usize;
-                let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
-                let b2: usize = unsafe { *ptr.add(i + 2) } as usize;
-                hit_buckets |= (lo0[b0 & 0x0F] & hi0[b0 >> 4])
-                    & (lo1[b1 & 0x0F] & hi1[b1 >> 4])
-                    & (lo2[b2 & 0x0F] & hi2[b2 >> 4]);
-                i += 1;
-            }
+        let mut hit_lo: u8 = 0;
+        let mut hit_hi: u8 = 0;
+        let mut i: usize = 0;
+        while i < limit {
+            let b0: usize = unsafe { *ptr.add(i) } as usize;
+            let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
+            let b2: usize = unsafe { *ptr.add(i + 2) } as usize;
+            let l0: usize = b0 & 0x0F;
+            let h0: usize = b0 >> 4;
+            let l1: usize = b1 & 0x0F;
+            let h1: usize = b1 >> 4;
+            let l2: usize = b2 & 0x0F;
+            let h2: usize = b2 >> 4;
+            hit_lo |=
+                (lo0[0][l0] & hi0[0][h0]) & (lo1[0][l1] & hi1[0][h1]) & (lo2[0][l2] & hi2[0][h2]);
+            hit_hi |=
+                (lo0[1][l0] & hi0[1][h0]) & (lo1[1][l1] & hi1[1][h1]) & (lo2[1][l2] & hi2[1][h2]);
+            i += 1;
         }
-        hit_buckets
+        u16::from(hit_lo) | (u16::from(hit_hi) << 8)
     }
 
     /// Scans `bytes` once against the 16-bucket 3-byte SIMD Teddy tables, caching the 16-bit bucket mask in `teddy_state`.
@@ -461,33 +1114,35 @@ impl GlobSet {
             teddy_hi1,
             teddy_lo2,
             teddy_hi2,
+            teddy_fold_lo0,
+            teddy_fold_hi0,
+            teddy_fold_lo1,
+            teddy_fold_hi1,
+            teddy_fold_lo2,
+            teddy_fold_hi2,
             ..
         } = self;
-        let ptr: *const u8 = bytes.as_ptr();
-        let limit: usize = len - 2;
-        let lo_hits: u8 = unsafe {
-            Self::scan_teddy_group_8(
-                ptr,
-                limit,
-                (&teddy_lo0[0], &teddy_hi0[0]),
-                (&teddy_lo1[0], &teddy_hi1[0]),
-                (&teddy_lo2[0], &teddy_hi2[0]),
-            )
-        };
-        let hi_hits: u8 = if *teddy_count > 8 {
+        let fold: HoistedTeddy8<'_> = HoistedTeddy8::load(
+            (teddy_fold_lo0, teddy_fold_hi0),
+            (teddy_fold_lo1, teddy_fold_hi1),
+            (teddy_fold_lo2, teddy_fold_hi2),
+        );
+        let hit8: u8 = fold.scan(bytes);
+        let combined: u16 = if hit8 == 0 {
+            0
+        } else if *teddy_count <= 8 {
+            u16::from(hit8)
+        } else {
             unsafe {
-                Self::scan_teddy_group_8(
-                    ptr,
-                    limit,
-                    (&teddy_lo0[1], &teddy_hi0[1]),
-                    (&teddy_lo1[1], &teddy_hi1[1]),
-                    (&teddy_lo2[1], &teddy_hi2[1]),
+                Self::scan_teddy_16(
+                    bytes.as_ptr(),
+                    len - 2,
+                    (teddy_lo0, teddy_hi0),
+                    (teddy_lo1, teddy_hi1),
+                    (teddy_lo2, teddy_hi2),
                 )
             }
-        } else {
-            0
         };
-        let combined: u16 = u16::from(lo_hits) | (u16::from(hi_hits) << 8);
         *teddy_state = 0x1_0000 | u32::from(combined);
         combined
     }
@@ -801,6 +1456,8 @@ impl GlobSet {
             exact,
             min_exact_len,
             max_exact_len,
+            dir1,
+            dir2,
             wildcard_count,
             pattern_count,
             branches,
@@ -820,6 +1477,12 @@ impl GlobSet {
             teddy_hi1,
             teddy_lo2,
             teddy_hi2,
+            teddy_fold_lo0,
+            teddy_fold_hi0,
+            teddy_fold_lo1,
+            teddy_fold_hi1,
+            teddy_fold_lo2,
+            teddy_fold_hi2,
             extra_masks,
             extra_summaries,
         } = self;
@@ -840,8 +1503,18 @@ impl GlobSet {
             *wildcard_count += 1;
             let (pat_branches, path_aware, case_insensitive): (Vec<CompiledBranch>, bool, bool) =
                 pattern.into_compiled_parts();
-            branches.reserve(pat_branches.len());
             for branch in pat_branches {
+                if !case_insensitive
+                    && let Some((key_slice, is_two_seg)) = branch_dir_prefix_depth(&branch)
+                {
+                    let key_owned: Vec<u8> = key_slice.to_vec();
+                    if is_two_seg {
+                        dir2.insert(&key_owned, (branch, path_aware, pat_idx));
+                    } else {
+                        dir1.insert(&key_owned, (branch, path_aware, pat_idx));
+                    }
+                    continue;
+                }
                 let idx: usize = branches.len();
                 let bit: u64 = 1u64 << (idx & 63);
                 let teddy_bucket: Option<usize> = if !case_insensitive
@@ -859,6 +1532,12 @@ impl GlobSet {
                     teddy_hi1[grp][(b1 >> 4) as usize] |= bbit;
                     teddy_lo2[grp][(b2 & 0x0F) as usize] |= bbit;
                     teddy_hi2[grp][(b2 >> 4) as usize] |= bbit;
+                    teddy_fold_lo0[(b0 & 0x0F) as usize] |= bbit;
+                    teddy_fold_hi0[(b0 >> 4) as usize] |= bbit;
+                    teddy_fold_lo1[(b1 & 0x0F) as usize] |= bbit;
+                    teddy_fold_hi1[(b1 >> 4) as usize] |= bbit;
+                    teddy_fold_lo2[(b2 & 0x0F) as usize] |= bbit;
+                    teddy_fold_hi2[(b2 >> 4) as usize] |= bbit;
                     Some(bucket)
                 } else {
                     None
@@ -978,7 +1657,7 @@ impl GlobSet {
     /// # Returns
     ///
     /// - `bool` - `true` when any member pattern matches.
-    #[inline(always)]
+    #[inline]
     fn is_match_with_scratch(
         &self,
         candidate: &str,
@@ -1006,6 +1685,9 @@ impl GlobSet {
         let bytes: &[u8] = candidate.as_bytes();
         let len: usize = bytes.len();
         if len >= *min_exact_len && len <= *max_exact_len && exact.contains_key(candidate) {
+            return true;
+        }
+        if self.match_dir_prefix(candidate) {
             return true;
         }
         if branches.is_empty() {
@@ -1108,7 +1790,7 @@ impl GlobSet {
     /// # Returns
     ///
     /// - `bool` - `true` when any member pattern matches.
-    #[inline(always)]
+    #[inline]
     pub fn is_match(&self, candidate: &str) -> bool {
         let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
         let mut heap_lower: String = String::new();
@@ -1170,23 +1852,25 @@ impl GlobSet {
         }
     }
 
-    /// Evaluates a candidate against the first 64-branch block given a precomputed non-zero `raw_mask`.
+    /// Evaluates a candidate against the first 64-branch block given a precomputed raw anchor mask and pre-scanned Teddy `hit8` mask.
     ///
     /// # Arguments
     ///
     /// - `&str` - Candidate string.
     /// - `u64` - Precomputed raw anchor mask for the first 64 branches.
+    /// - `u8` - Non-zero 8-bucket folded Teddy hit mask from a hoisted batch scan.
     /// - `&mut [MaybeUninit<u8>; 256]` - Reusable stack lowercase buffer.
     /// - `&mut String` - Reusable heap lowercase fallback buffer.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when any branch in the first 64 matches `candidate`.
-    #[inline(always)]
-    fn eval_first_block_with_mask(
+    #[cold]
+    fn eval_first_block_with_hoisted_hit(
         &self,
         candidate: &str,
         mut mask: u64,
+        hit8: u8,
         stack_buf: &mut [MaybeUninit<u8>; 256],
         heap_lower: &mut String,
     ) -> bool {
@@ -1194,13 +1878,42 @@ impl GlobSet {
             branches,
             req_slash_mask,
             teddy_mask,
+            teddy_count,
             teddy_slots,
+            teddy_lo0,
+            teddy_hi0,
+            teddy_lo1,
+            teddy_hi1,
+            teddy_lo2,
+            teddy_hi2,
             ..
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
-        let mut teddy_state: u32 = 0;
-        mask =
-            self.apply_block_teddy_filter(bytes, mask, *teddy_mask, teddy_slots, &mut teddy_state);
+        let hit_buckets: u16 = if *teddy_count <= 8 {
+            u16::from(hit8)
+        } else {
+            unsafe {
+                Self::scan_teddy_16(
+                    bytes.as_ptr(),
+                    bytes.len() - 2,
+                    (teddy_lo0, teddy_hi0),
+                    (teddy_lo1, teddy_hi1),
+                    (teddy_lo2, teddy_hi2),
+                )
+            }
+        };
+        if hit_buckets == 0 {
+            mask &= !*teddy_mask;
+        } else {
+            let mut allowed: u64 = 0;
+            let mut rem_b: u16 = hit_buckets;
+            while rem_b != 0 {
+                let bucket: usize = rem_b.trailing_zeros() as usize;
+                rem_b &= rem_b - 1;
+                allowed |= unsafe { *teddy_slots.get_unchecked(bucket) };
+            }
+            mask = (mask & !*teddy_mask) | (mask & allowed);
+        }
         if mask == 0 {
             return false;
         }
@@ -1228,10 +1941,60 @@ impl GlobSet {
         false
     }
 
-    /// Tests a batch of `candidates` for membership against the set into reusable `out` using 4-way prefetched anchor bitmask filtering.
+    /// Evaluates a candidate against the first 64-branch block given a precomputed non-zero `raw_mask`.
     ///
-    /// Software-prefetches upcoming candidate strings 4-ahead and interleaves 4-way anchor-mask filtering
-    /// so non-matching quads reject in a single branch with zero per-candidate heap allocation.
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate string.
+    /// - `u64` - Precomputed raw anchor mask for the first 64 branches.
+    /// - `&mut [MaybeUninit<u8>; 256]` - Reusable stack lowercase buffer.
+    /// - `&mut String` - Reusable heap lowercase fallback buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any branch in the first 64 matches `candidate`.
+    #[inline(always)]
+    fn eval_first_block_with_mask(
+        &self,
+        candidate: &str,
+        mut mask: u64,
+        stack_buf: &mut [MaybeUninit<u8>; 256],
+        heap_lower: &mut String,
+    ) -> bool {
+        let Self {
+            branches,
+            req_slash_mask,
+            ..
+        } = self;
+        let bytes: &[u8] = candidate.as_bytes();
+        if (mask & *req_slash_mask) != 0 && !has_byte_simd(bytes, PATH_SEP_BYTE) {
+            mask &= !*req_slash_mask;
+        }
+        let mut lower_state: u8 = 0;
+        while mask != 0 {
+            let idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (branch, path_aware, case_insensitive, _): &(CompiledBranch, bool, bool, usize) =
+                unsafe { branches.get_unchecked(idx) };
+            if Self::match_branch_cached(
+                branch,
+                candidate,
+                *path_aware,
+                *case_insensitive,
+                stack_buf,
+                heap_lower,
+                &mut lower_state,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Tests a batch of `candidates` for membership against the set into reusable `out` using hoisted SIMD Teddy and 4-way prefetched anchor filtering.
+    ///
+    /// Hoists folded 8-bucket Teddy SIMD tables once across the entire batch and software-prefetches
+    /// upcoming candidate strings 4-ahead with zero per-candidate heap allocation.
     ///
     /// # Arguments
     ///
@@ -1253,6 +2016,8 @@ impl GlobSet {
             exact,
             min_exact_len,
             max_exact_len,
+            dir1,
+            dir2,
             branches,
             first_masks,
             second_masks,
@@ -1260,11 +2025,20 @@ impl GlobSet {
             last_masks,
             len1_mask,
             empty_mask,
+            teddy_mask,
+            teddy_fold_lo0,
+            teddy_fold_hi0,
+            teddy_fold_lo1,
+            teddy_fold_hi1,
+            teddy_fold_lo2,
+            teddy_fold_hi2,
             extra_masks,
             ..
         } = self;
         if extra_masks.is_empty() && !branches.is_empty() {
             let has_exact: bool = !exact.is_empty();
+            let has_dir1: bool = !dir1.is_empty();
+            let has_dir2: bool = !dir2.is_empty();
             let min_ex: usize = *min_exact_len;
             let max_ex: usize = *max_exact_len;
             let tables: (&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256]) =
@@ -1272,6 +2046,87 @@ impl GlobSet {
             let flags: (u64, u64) = (*len1_mask, *empty_mask);
             let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
             let mut heap_lower: String = String::new();
+            let t_mask: u64 = *teddy_mask;
+            if t_mask != 0 {
+                let hoisted: HoistedTeddy8<'_> = HoistedTeddy8::load(
+                    (teddy_fold_lo0, teddy_fold_hi0),
+                    (teddy_fold_lo1, teddy_fold_hi1),
+                    (teddy_fold_lo2, teddy_fold_hi2),
+                );
+                let full_mask: u64 = u64::MAX >> (64 - branches.len());
+                let all_teddy: bool = t_mask == full_mask;
+                let mut i: usize = 0;
+                while i < len {
+                    if i + 4 < len {
+                        unsafe {
+                            Self::prefetch_l1(candidates.get_unchecked(i + 4).as_ref().as_ptr());
+                        }
+                    }
+                    let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
+                    let matched: bool = if (has_exact
+                        && s.len() >= min_ex
+                        && s.len() <= max_ex
+                        && exact.contains_key(s))
+                        || (has_dir2 && dir2.is_match(s, true))
+                        || (has_dir1 && dir1.is_match(s, false))
+                    {
+                        true
+                    } else if all_teddy {
+                        let hit8: u8 = hoisted.scan(s.as_bytes());
+                        if hit8 == 0 {
+                            false
+                        } else {
+                            self.eval_first_block_with_hoisted_hit(
+                                s,
+                                full_mask,
+                                hit8,
+                                &mut stack_buf,
+                                &mut heap_lower,
+                            )
+                        }
+                    } else {
+                        let mut m: u64 = Self::raw_anchor_mask(s.as_bytes(), tables, flags);
+                        if (m & t_mask) != 0 {
+                            let hit8: u8 = hoisted.scan(s.as_bytes());
+                            if hit8 == 0 {
+                                m &= !t_mask;
+                                m != 0
+                                    && self.eval_first_block_with_mask(
+                                        s,
+                                        m,
+                                        &mut stack_buf,
+                                        &mut heap_lower,
+                                    )
+                            } else {
+                                self.eval_first_block_with_hoisted_hit(
+                                    s,
+                                    m,
+                                    hit8,
+                                    &mut stack_buf,
+                                    &mut heap_lower,
+                                )
+                            }
+                        } else {
+                            m != 0
+                                && self.eval_first_block_with_mask(
+                                    s,
+                                    m,
+                                    &mut stack_buf,
+                                    &mut heap_lower,
+                                )
+                        }
+                    };
+                    unsafe {
+                        dst.add(i).write(matched);
+                    }
+                    i += 1;
+                }
+                unsafe {
+                    out.set_len(len);
+                }
+                return;
+            }
+            let has_dir: bool = has_dir1 || has_dir2;
             let mut i: usize = 0;
             while i + 4 <= len {
                 if i + 8 <= len {
@@ -1286,14 +2141,26 @@ impl GlobSet {
                 let s1: &str = unsafe { candidates.get_unchecked(i + 1).as_ref() };
                 let s2: &str = unsafe { candidates.get_unchecked(i + 2).as_ref() };
                 let s3: &str = unsafe { candidates.get_unchecked(i + 3).as_ref() };
-                let e0: bool =
-                    has_exact && s0.len() >= min_ex && s0.len() <= max_ex && exact.contains_key(s0);
-                let e1: bool =
-                    has_exact && s1.len() >= min_ex && s1.len() <= max_ex && exact.contains_key(s1);
-                let e2: bool =
-                    has_exact && s2.len() >= min_ex && s2.len() <= max_ex && exact.contains_key(s2);
-                let e3: bool =
-                    has_exact && s3.len() >= min_ex && s3.len() <= max_ex && exact.contains_key(s3);
+                let e0: bool = (has_exact
+                    && s0.len() >= min_ex
+                    && s0.len() <= max_ex
+                    && exact.contains_key(s0))
+                    || (has_dir && self.match_dir_prefix(s0));
+                let e1: bool = (has_exact
+                    && s1.len() >= min_ex
+                    && s1.len() <= max_ex
+                    && exact.contains_key(s1))
+                    || (has_dir && self.match_dir_prefix(s1));
+                let e2: bool = (has_exact
+                    && s2.len() >= min_ex
+                    && s2.len() <= max_ex
+                    && exact.contains_key(s2))
+                    || (has_dir && self.match_dir_prefix(s2));
+                let e3: bool = (has_exact
+                    && s3.len() >= min_ex
+                    && s3.len() <= max_ex
+                    && exact.contains_key(s3))
+                    || (has_dir && self.match_dir_prefix(s3));
                 let m0: u64 = if e0 {
                     0
                 } else {
@@ -1367,6 +2234,7 @@ impl GlobSet {
                 let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
                 let r: bool =
                     (has_exact && s.len() >= min_ex && s.len() <= max_ex && exact.contains_key(s))
+                        || (has_dir && self.match_dir_prefix(s))
                         || {
                             let m: u64 = Self::raw_anchor_mask(s.as_bytes(), tables, flags);
                             m != 0
@@ -1452,6 +2320,8 @@ impl GlobSet {
             exact,
             min_exact_len,
             max_exact_len,
+            dir1,
+            dir2,
             branches,
             first_masks,
             second_masks,
@@ -1468,11 +2338,43 @@ impl GlobSet {
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
         let len: usize = bytes.len();
-        let best: Option<usize> = if len >= *min_exact_len && len <= *max_exact_len {
+        let mut best: Option<usize> = if len >= *min_exact_len && len <= *max_exact_len {
             exact.get(candidate).copied()
         } else {
             None
         };
+        if !dir2.is_empty()
+            && let Some(mut dir_idx) = dir2.lookup_head(bytes, true)
+        {
+            while dir_idx != u32::MAX {
+                let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
+                    unsafe { dir2.branches.get_unchecked(dir_idx as usize) };
+                if best.is_some_and(|cur: usize| *pat_idx >= cur) {
+                    break;
+                }
+                if match_branch(branch, candidate, *path_aware) {
+                    best = Some(*pat_idx);
+                    break;
+                }
+                dir_idx = *next;
+            }
+        }
+        if !dir1.is_empty()
+            && let Some(mut dir_idx) = dir1.lookup_head(bytes, false)
+        {
+            while dir_idx != u32::MAX {
+                let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
+                    unsafe { dir1.branches.get_unchecked(dir_idx as usize) };
+                if best.is_some_and(|cur: usize| *pat_idx >= cur) {
+                    break;
+                }
+                if match_branch(branch, candidate, *path_aware) {
+                    best = Some(*pat_idx);
+                    break;
+                }
+                dir_idx = *next;
+            }
+        }
         if branches.is_empty() {
             return best;
         }
@@ -1581,6 +2483,8 @@ impl GlobSet {
             exact,
             min_exact_len,
             max_exact_len,
+            dir1,
+            dir2,
             branches,
             first_masks,
             second_masks,
@@ -1603,6 +2507,37 @@ impl GlobSet {
             None
         };
         let mut matched: Vec<usize> = Vec::new();
+        let mut has_dir2_matches: bool = false;
+        let mut has_dir1_matches: bool = false;
+        if !dir2.is_empty()
+            && let Some(mut dir_idx) = dir2.lookup_head(bytes, true)
+        {
+            while dir_idx != u32::MAX {
+                let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
+                    unsafe { dir2.branches.get_unchecked(dir_idx as usize) };
+                if matched.last() != Some(pat_idx) && match_branch(branch, candidate, *path_aware) {
+                    matched.push(*pat_idx);
+                    has_dir2_matches = true;
+                }
+                dir_idx = *next;
+            }
+        }
+        if !dir1.is_empty()
+            && let Some(mut dir_idx) = dir1.lookup_head(bytes, false)
+        {
+            while dir_idx != u32::MAX {
+                let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
+                    unsafe { dir1.branches.get_unchecked(dir_idx as usize) };
+                if matched.last() != Some(pat_idx) && match_branch(branch, candidate, *path_aware) {
+                    matched.push(*pat_idx);
+                    has_dir1_matches = true;
+                }
+                dir_idx = *next;
+            }
+        }
+        let dir_count: usize = matched.len();
+        let has_dir_matches: bool = has_dir1_matches || has_dir2_matches;
+        let mut needs_sort: bool = has_dir1_matches && has_dir2_matches;
         if !branches.is_empty() {
             let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
             let mut heap_lower: String = String::new();
@@ -1692,6 +2627,13 @@ impl GlobSet {
                     }
                 }
             }
+        }
+        if has_dir_matches && matched.len() > dir_count {
+            needs_sort = true;
+        }
+        if needs_sort {
+            matched.sort_unstable();
+            matched.dedup();
         }
         if let Some(eidx) = exact_idx {
             let pos: usize = matched.partition_point(|&v: &usize| v < eidx);

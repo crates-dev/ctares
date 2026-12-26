@@ -485,20 +485,19 @@ fn find_lf(bytes: &[u8], start: usize) -> usize {
 /// # Arguments
 ///
 /// - `&[u8]` - Backing byte buffer storing key slices.
-/// - `&EntryStore` - Stored entries whose key ranges index into `key_buf`.
+/// - `&[EnvEntry]` - Stored entries whose key ranges index into `key_buf`.
 /// - `&mut BucketTable` - Target bucket table replaced with the rehashed heap table.
 /// - `usize` - Requested minimum capacity.
 #[cold]
 pub(crate) fn rehash_buckets(
     key_buf: &[u8],
-    entries: &EntryStore,
+    slice: &[EnvEntry],
     buckets: &mut BucketTable,
     new_cap: usize,
 ) {
     let cap: usize = new_cap.max(INLINE_TAG_CAP * 4).next_power_of_two();
     let mask: usize = cap - 1;
     let mut next: Vec<u32> = vec![0u32; cap];
-    let slice: &[EnvEntry] = entries.as_slice();
     let mut idx: usize = 0;
     let len: usize = slice.len();
     while idx < len {
@@ -515,12 +514,268 @@ pub(crate) fn rehash_buckets(
     *buckets = BucketTable::Heap(next);
 }
 
+/// Computes a deterministic non-zero 64-bit monotonic fingerprint of a valid `.env` key slice.
+///
+/// Any strictly increasing sequence of fingerprints guarantees pairwise distinct keys with zero false negatives.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Non-empty valid `.env` key byte slice.
+///
+/// # Returns
+///
+/// - `u64` - Deterministic non-zero 64-bit fingerprint.
+#[inline(always)]
+fn key_monotonic_fp(key: &[u8]) -> u64 {
+    let len: usize = key.len();
+    let ptr: *const u8 = key.as_ptr();
+    if len >= 8 {
+        u64::from_be(unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() })
+    } else {
+        u64::from(unsafe { *ptr })
+            | (u64::from(unsafe { *ptr.add(len - 1) }) << 8)
+            | ((len as u64) << 16)
+    }
+}
+
+/// Tests and marks a key in the 512 B 1-word-blocked 3-hash stack Bloom filter.
+///
+/// Zero false negatives: identical keys always probe identical word and bit positions and return `true`.
+///
+/// # Arguments
+///
+/// - `&mut [u64; BLOOM_WORDS]` - Stack-allocated 4,096-bit blocked Bloom filter.
+/// - `&[u8]` - Non-empty key byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` if all three bits were already set (possible duplicate), `false` if guaranteed novel.
+#[inline(always)]
+fn bloom_check_and_set(bloom: &mut [u64; BLOOM_WORDS], key: &[u8]) -> bool {
+    let len: usize = key.len();
+    let ptr: *const u8 = key.as_ptr();
+    let raw: u64 = if len >= 8 {
+        let hi: u64 = unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() };
+        hi ^ (u64::from(unsafe { *ptr }) << 56) ^ (len as u64)
+    } else if len >= 4 {
+        let lo: u32 = unsafe { ptr.cast::<u32>().read_unaligned() };
+        let hi: u32 = unsafe { ptr.add(len - 4).cast::<u32>().read_unaligned() };
+        (u64::from(lo) | (u64::from(hi) << 32)) ^ (len as u64)
+    } else {
+        (u64::from(unsafe { *ptr })
+            | (u64::from(unsafe { *ptr.add(len >> 1) }) << 8)
+            | (u64::from(unsafe { *ptr.add(len - 1) }) << 16))
+            ^ (len as u64)
+    };
+    let h: u64 = raw.wrapping_mul(BLOOM_HASH_MULT);
+    let w_idx: usize = (h >> 58) as usize;
+    let mask: u64 =
+        (1u64 << ((h >> 52) & 63)) | (1u64 << ((h >> 46) & 63)) | (1u64 << ((h >> 40) & 63));
+    let slot: &mut u64 = unsafe { bloom.get_unchecked_mut(w_idx) };
+    let old: u64 = *slot;
+    *slot = old | mask;
+    (old & mask) == mask
+}
+
+/// Lazily initializes the 512 B stack Bloom filter on the first non-monotonic key and backfills prior entries.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Backing source `.env` byte slice.
+/// - `usize` - Base virtual offset of `bytes` inside `entries`.
+/// - `&[EnvEntry]` - Previously emitted unique entries to backfill.
+/// - `&mut MaybeUninit<[u64; BLOOM_WORDS]>` - Uninitialized stack Bloom storage.
+/// - `&[u8]` - Current out-of-order key bytes.
+///
+/// # Returns
+///
+/// - `u8` - Next dedup state (`2` if `cur_key` matched an existing Bloom entry, else `1`).
+#[cold]
+#[inline(never)]
+fn activate_lazy_bloom(
+    bytes: &[u8],
+    base: usize,
+    entries: &[EnvEntry],
+    bloom_slot: &mut MaybeUninit<[u64; BLOOM_WORDS]>,
+    cur_key: &[u8],
+) -> u8 {
+    let bloom: &mut [u64; BLOOM_WORDS] = bloom_slot.write([0u64; BLOOM_WORDS]);
+    for entry in entries {
+        let ks: usize = (entry.key_start as usize) - base;
+        let ke: usize = (entry.key_end as usize) - base;
+        let _: bool = bloom_check_and_set(bloom, unsafe { bytes.get_unchecked(ks..ke) });
+    }
+    if bloom_check_and_set(bloom, cur_key) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Out-of-line cold fallback for non-monotonic or Bloom-tracked uniqueness certification.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source `.env` byte buffer.
+/// - `usize` - Base virtual offset of `bytes` inside `entries`.
+/// - `&[EnvEntry]` - Previously emitted entries.
+/// - `&[u8]` - Newly observed key byte slice.
+/// - `&mut MaybeUninit<[u64; BLOOM_WORDS]>` - Stack Bloom filter storage.
+/// - `u8` - Current dedup state (`0` = monotonic, `1` = Bloom active, `2` = possible duplicate).
+///
+/// # Returns
+///
+/// - `u8` - Updated dedup state.
+#[cold]
+#[inline(never)]
+fn cert_key_unique_slow(
+    bytes: &[u8],
+    base: usize,
+    entries: &[EnvEntry],
+    cur_key: &[u8],
+    bloom_slot: &mut MaybeUninit<[u64; BLOOM_WORDS]>,
+    state: u8,
+) -> u8 {
+    if state == 0 {
+        return activate_lazy_bloom(bytes, base, entries, bloom_slot, cur_key);
+    }
+    if state == 1 {
+        let bloom: &mut [u64; BLOOM_WORDS] = unsafe { bloom_slot.assume_init_mut() };
+        if bloom_check_and_set(bloom, cur_key) {
+            return 2;
+        }
+    }
+    state
+}
+
+/// Certifies uniqueness of `cur_key` via 1-load monotonic fingerprint tracking with cold lazy Bloom fallback.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source `.env` byte buffer.
+/// - `usize` - Base virtual offset of `bytes` inside `entries`.
+/// - `&[EnvEntry]` - Previously emitted entries.
+/// - `&[u8]` - Newly observed key byte slice.
+/// - `&mut MaybeUninit<[u64; BLOOM_WORDS]>` - Stack Bloom filter storage.
+/// - `(u64, u8)` - Current `(prev_fp, dedup_state)` kept in scalar registers.
+///
+/// # Returns
+///
+/// - `(u64, u8)` - Updated `(prev_fp, dedup_state)`.
+#[inline(always)]
+fn cert_key_unique(
+    bytes: &[u8],
+    base: usize,
+    entries: &[EnvEntry],
+    cur_key: &[u8],
+    bloom_slot: &mut MaybeUninit<[u64; BLOOM_WORDS]>,
+    dedup_meta: (u64, u8),
+) -> (u64, u8) {
+    let (prev_fp, state): (u64, u8) = dedup_meta;
+    let fp: u64 = key_monotonic_fp(cur_key);
+    if fp > prev_fp {
+        return (fp, 0);
+    }
+    let next_state: u8 = cert_key_unique_slow(bytes, base, entries, cur_key, bloom_slot, state);
+    (u64::MAX, next_state)
+}
+
+/// Materializes a [`LazyIndex`] from raw parsed entries, deduplicating only when `possible_dups` is `true`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Backing byte buffer storing key slices.
+/// - `&[EnvEntry]` - Raw parsed entries.
+/// - `bool` - When `false`, keys are guaranteed pairwise distinct so key equality checks are skipped.
+///
+/// # Returns
+///
+/// - `LazyIndex` - Populated lookup table and optional deduplicated entry list.
+#[cold]
+pub(crate) fn build_lazy_index(
+    key_buf: &[u8],
+    raw_entries: &[EnvEntry],
+    possible_dups: bool,
+) -> LazyIndex {
+    let len: usize = raw_entries.len();
+    if !possible_dups {
+        if len <= INLINE_TAG_CAP {
+            let mut tags: [u8; INLINE_TAG_CAP] = [0u8; INLINE_TAG_CAP];
+            let mut idx: usize = 0;
+            while idx < len {
+                let entry: &EnvEntry = unsafe { raw_entries.get_unchecked(idx) };
+                let key_bytes: &[u8] = unsafe {
+                    key_buf.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+                };
+                unsafe {
+                    *tags.get_unchecked_mut(idx) = tag_single(key_bytes);
+                }
+                idx += 1;
+            }
+            return LazyIndex {
+                buckets: BucketTable::InlineTags(tags),
+                dedup_entries: None,
+            };
+        }
+        let cap: usize = (len * 2).next_power_of_two();
+        let mask: usize = cap - 1;
+        let mut table: Vec<u32> = vec![0u32; cap];
+        let mut idx: usize = 0;
+        while idx < len {
+            let entry: &EnvEntry = unsafe { raw_entries.get_unchecked(idx) };
+            let key_bytes: &[u8] =
+                unsafe { key_buf.get_unchecked(entry.key_start as usize..entry.key_end as usize) };
+            let mut slot: usize = (hash_key_bytes(key_bytes) as usize) & mask;
+            while unsafe { *table.get_unchecked(slot) } != 0 {
+                slot = (slot + 1) & mask;
+            }
+            unsafe {
+                *table.get_unchecked_mut(slot) = (idx as u32) + 1;
+            }
+            idx += 1;
+        }
+        return LazyIndex {
+            buckets: BucketTable::Heap(table),
+            dedup_entries: None,
+        };
+    }
+    let mut dedup: Vec<EnvEntry> = Vec::with_capacity(len);
+    let mut buckets: BucketTable = if len <= INLINE_TAG_CAP {
+        BucketTable::InlineTags([0u8; INLINE_TAG_CAP])
+    } else {
+        BucketTable::Heap(vec![0u32; (len * 2).next_power_of_two()])
+    };
+    let mut idx: usize = 0;
+    while idx < len {
+        let entry: &EnvEntry = unsafe { raw_entries.get_unchecked(idx) };
+        upsert_buckets_exact(
+            key_buf,
+            &mut dedup,
+            &mut buckets,
+            entry.key_start as usize,
+            entry.key_end as usize,
+            entry.val_start as usize,
+            entry.val_end as usize,
+        );
+        idx += 1;
+    }
+    let dedup_entries: Option<Vec<EnvEntry>> = if dedup.len() == len {
+        None
+    } else {
+        Some(dedup)
+    };
+    LazyIndex {
+        buckets,
+        dedup_entries,
+    }
+}
+
 /// Resolves the stored `(val_start, val_end)` range for an exact `key_bytes` lookup.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Backing byte buffer storing key slices.
-/// - `&EntryStore` - Stored entries.
+/// - `&[EnvEntry]` - Stored entries slice.
 /// - `&BucketTable` - Inline tag table or heap open-addressing index.
 /// - `&[u8]` - Exact key bytes to look up.
 ///
@@ -530,14 +785,10 @@ pub(crate) fn rehash_buckets(
 #[inline(always)]
 pub(crate) fn lookup_buckets_exact(
     key_buf: &[u8],
-    entries: &EntryStore,
+    slice: &[EnvEntry],
     buckets: &BucketTable,
     key_bytes: &[u8],
 ) -> Option<(usize, usize)> {
-    let slice: &[EnvEntry] = entries.as_slice();
-    if slice.is_empty() {
-        return None;
-    }
     match buckets {
         BucketTable::InlineTags(tags) => {
             let tag: u8 = tag_single(key_bytes);
@@ -572,7 +823,7 @@ pub(crate) fn lookup_buckets_exact(
 /// # Arguments
 ///
 /// - `&[u8]` - Backing byte buffer storing key slices.
-/// - `&mut EntryStore` - Entry storage to append or update.
+/// - `&mut Vec<EnvEntry>` - Entry storage to append or update.
 /// - `&mut BucketTable` - Inline tag table or heap open-addressing index.
 /// - `usize` - Key start byte offset inside `key_buf`.
 /// - `usize` - Key end byte offset inside `key_buf`.
@@ -581,7 +832,7 @@ pub(crate) fn lookup_buckets_exact(
 #[inline(always)]
 pub(crate) fn upsert_buckets_exact(
     key_buf: &[u8],
-    entries: &mut EntryStore,
+    entries: &mut Vec<EnvEntry>,
     buckets: &mut BucketTable,
     key_start: usize,
     key_end: usize,
@@ -605,7 +856,7 @@ pub(crate) fn upsert_buckets_exact(
         }
     };
     if rehash_to != 0 {
-        rehash_buckets(key_buf, entries, buckets, rehash_to);
+        rehash_buckets(key_buf, entries.as_slice(), buckets, rehash_to);
     }
     let key_bytes: &[u8] = unsafe { key_buf.get_unchecked(key_start..key_end) };
     match buckets {
@@ -665,56 +916,109 @@ pub(crate) fn upsert_buckets_exact(
     }
 }
 
-/// Scans 16 contiguous bytes in one NEON pass and packs 4 structural 16-bit masks into a single `u64`.
-///
-/// Bit layout: `bits[0..16] = '\n'`, `bits[16..32] = '='`, `bits[32..48] = '#'|'$'|'"'|'\''`,
-/// `bits[48..64] = ![A-Za-z0-9_]`.
+/// Packs two groups of four 16-byte NEON comparison masks into two 64-bit bitmasks in one final `vpaddq_u8`.
 ///
 /// # Arguments
 ///
-/// - `*const u8` - Pointer to at least 16 readable bytes.
+/// - `[uint8x16_t; 4]` - First four 16-byte masks (bytes `0..64`).
+/// - `[uint8x16_t; 4]` - Second four 16-byte masks (bytes `0..64`).
+/// - `uint8x16_t` - Per-lane bit weights `[1, 2, ..., 128, 1, 2, ..., 128]`.
 ///
 /// # Returns
 ///
-/// - `u64` - Four packed 16-bit structural bitmasks.
+/// - `(u64, u64)` - Pair of 64-bit bitmasks `(mask_a, mask_b)`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
-unsafe fn scan_block_16(ptr: *const u8) -> u64 {
+unsafe fn neon_movemask_64_pair(
+    a: [uint8x16_t; 4],
+    b: [uint8x16_t; 4],
+    weights: uint8x16_t,
+) -> (u64, u64) {
     unsafe {
-        let v: uint8x16_t = vld1q_u8(ptr);
-        let lf: uint8x16_t = vceqq_u8(v, vdupq_n_u8(BYTE_LF));
-        let eq: uint8x16_t = vceqq_u8(v, vdupq_n_u8(BYTE_EQ));
-        let spec: uint8x16_t = vorrq_u8(
-            vorrq_u8(
-                vceqq_u8(v, vdupq_n_u8(BYTE_HASH)),
-                vceqq_u8(v, vdupq_n_u8(BYTE_DOLLAR)),
-            ),
-            vorrq_u8(
-                vceqq_u8(v, vdupq_n_u8(BYTE_DQUOTE)),
-                vceqq_u8(v, vdupq_n_u8(BYTE_SQUOTE)),
-            ),
-        );
-        let is_digit: uint8x16_t =
-            vcleq_u8(vsubq_u8(v, vdupq_n_u8(BYTE_ASCII_ZERO)), vdupq_n_u8(9));
-        let lower: uint8x16_t = vorrq_u8(v, vdupq_n_u8(ASCII_CASE_BIT));
-        let is_alpha: uint8x16_t =
-            vcleq_u8(vsubq_u8(lower, vdupq_n_u8(BYTE_LOWER_A)), vdupq_n_u8(25));
-        let is_under: uint8x16_t = vceqq_u8(v, vdupq_n_u8(BYTE_UNDERSCORE));
-        let bad_key: uint8x16_t = vmvnq_u8(vorrq_u8(vorrq_u8(is_digit, is_alpha), is_under));
-        let weights: uint8x16_t = vld1q_u8(NEON_BIT_WEIGHTS.as_ptr());
-        let p0: uint8x16_t = vandq_u8(lf, weights);
-        let p1: uint8x16_t = vandq_u8(eq, weights);
-        let p2: uint8x16_t = vandq_u8(spec, weights);
-        let p3: uint8x16_t = vandq_u8(bad_key, weights);
-        let t0: uint8x16_t = vpaddq_u8(p0, p1);
-        let t1: uint8x16_t = vpaddq_u8(p2, p3);
-        let t2: uint8x16_t = vpaddq_u8(t0, t1);
-        let packed: uint8x16_t = vpaddq_u8(t2, t2);
-        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(packed))
+        let ta0: uint8x16_t = vpaddq_u8(vandq_u8(a[0], weights), vandq_u8(a[1], weights));
+        let ta1: uint8x16_t = vpaddq_u8(vandq_u8(a[2], weights), vandq_u8(a[3], weights));
+        let ta2: uint8x16_t = vpaddq_u8(ta0, ta1);
+        let tb0: uint8x16_t = vpaddq_u8(vandq_u8(b[0], weights), vandq_u8(b[1], weights));
+        let tb1: uint8x16_t = vpaddq_u8(vandq_u8(b[2], weights), vandq_u8(b[3], weights));
+        let tb2: uint8x16_t = vpaddq_u8(tb0, tb1);
+        let packed: uint8x16_t = vpaddq_u8(ta2, tb2);
+        let pair: uint64x2_t = vreinterpretq_u64_u8(packed);
+        (vgetq_lane_u64::<0>(pair), vgetq_lane_u64::<1>(pair))
     }
 }
 
-/// Scans 16 contiguous bytes in one SSE2 pass and packs 4 structural 16-bit masks into a single `u64`.
+/// Scans 64 contiguous bytes in one NEON pass into `(lf_mask, eq_mask, non_clean_mask)`.
+///
+/// `non_clean_mask` has bit `i` set iff byte `i` is outside `[A-Za-z0-9_=\n]`; when all 64 bytes
+/// are clean, `non_clean_mask` is returned as `0` without executing a third movemask.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 64 readable bytes.
+/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(v_lf, v_eq, m0f)` vectors.
+/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(v_one, clean_lo, weights)` vectors.
+///
+/// # Returns
+///
+/// - `(u64, u64, u64)` - `(lf_mask, eq_mask, non_clean_mask)`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn scan_block_64_neon(
+    ptr: *const u8,
+    delims: (uint8x16_t, uint8x16_t, uint8x16_t),
+    luts: (uint8x16_t, uint8x16_t, uint8x16_t),
+) -> (u64, u64, u64) {
+    let (v_lf, v_eq, m0f): (uint8x16_t, uint8x16_t, uint8x16_t) = delims;
+    let (v_one, clean_lo, weights): (uint8x16_t, uint8x16_t, uint8x16_t) = luts;
+    unsafe {
+        let v0: uint8x16_t = vld1q_u8(ptr);
+        let v1: uint8x16_t = vld1q_u8(ptr.add(16));
+        let v2: uint8x16_t = vld1q_u8(ptr.add(32));
+        let v3: uint8x16_t = vld1q_u8(ptr.add(48));
+        let (lf, eq): (u64, u64) = neon_movemask_64_pair(
+            [
+                vceqq_u8(v0, v_lf),
+                vceqq_u8(v1, v_lf),
+                vceqq_u8(v2, v_lf),
+                vceqq_u8(v3, v_lf),
+            ],
+            [
+                vceqq_u8(v0, v_eq),
+                vceqq_u8(v1, v_eq),
+                vceqq_u8(v2, v_eq),
+                vceqq_u8(v3, v_eq),
+            ],
+            weights,
+        );
+        let c0: uint8x16_t = vtstq_u8(
+            vqtbl1q_u8(clean_lo, vandq_u8(v0, m0f)),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8(v0, 4))),
+        );
+        let c1: uint8x16_t = vtstq_u8(
+            vqtbl1q_u8(clean_lo, vandq_u8(v1, m0f)),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8(v1, 4))),
+        );
+        let c2: uint8x16_t = vtstq_u8(
+            vqtbl1q_u8(clean_lo, vandq_u8(v2, m0f)),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8(v2, 4))),
+        );
+        let c3: uint8x16_t = vtstq_u8(
+            vqtbl1q_u8(clean_lo, vandq_u8(v3, m0f)),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8(v3, 4))),
+        );
+        let non_clean: u64 = if vminvq_u8(vandq_u8(vandq_u8(c0, c1), vandq_u8(c2, c3))) == 0xFF {
+            0
+        } else {
+            let nc0: uint8x16_t = vpaddq_u8(vbicq_u8(weights, c0), vbicq_u8(weights, c1));
+            let nc1: uint8x16_t = vpaddq_u8(vbicq_u8(weights, c2), vbicq_u8(weights, c3));
+            let nc2: uint8x16_t = vpaddq_u8(nc0, nc1);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(nc2, nc2)))
+        };
+        (lf, eq, non_clean)
+    }
+}
+
+/// Scans 16 contiguous bytes in one SSE2 pass and packs `(lf, eq, non_clean)` 16-bit masks into a `u64`.
 ///
 /// # Arguments
 ///
@@ -722,25 +1026,16 @@ unsafe fn scan_block_16(ptr: *const u8) -> u64 {
 ///
 /// # Returns
 ///
-/// - `u64` - Four packed 16-bit structural bitmasks.
+/// - `u64` - Packed `(lf | (eq << 16) | (non_clean << 32))` structural bitmasks.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn scan_block_16(ptr: *const u8) -> u64 {
     unsafe {
         let v: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
-        let lf: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_LF as i8))) as u64;
-        let eq: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_EQ as i8))) as u64;
-        let spec_v: __m128i = _mm_or_si128(
-            _mm_or_si128(
-                _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_HASH as i8)),
-                _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_DOLLAR as i8)),
-            ),
-            _mm_or_si128(
-                _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_DQUOTE as i8)),
-                _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_SQUOTE as i8)),
-            ),
-        );
-        let spec: u64 = _mm_movemask_epi8(spec_v) as u64;
+        let e_lf: __m128i = _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_LF as i8));
+        let e_eq: __m128i = _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_EQ as i8));
+        let lf: u64 = _mm_movemask_epi8(e_lf) as u64;
+        let eq: u64 = _mm_movemask_epi8(e_eq) as u64;
         let is_digit: __m128i = _mm_and_si128(
             _mm_cmpgt_epi8(v, _mm_set1_epi8(SSE2_BELOW_ZERO)),
             _mm_cmpgt_epi8(_mm_set1_epi8(SSE2_ABOVE_NINE), v),
@@ -751,14 +1046,16 @@ unsafe fn scan_block_16(ptr: *const u8) -> u64 {
             _mm_cmpgt_epi8(_mm_set1_epi8(SSE2_ABOVE_LOWER_Z), lower),
         );
         let is_under: __m128i = _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_UNDERSCORE as i8));
-        let ok_key: u64 =
-            _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(is_digit, is_alpha), is_under)) as u64;
-        let bad_key: u64 = (!ok_key) & 0xFFFF;
-        lf | (eq << 16) | (spec << 32) | (bad_key << 48)
+        let clean: u64 = _mm_movemask_epi8(_mm_or_si128(
+            _mm_or_si128(_mm_or_si128(is_digit, is_alpha), is_under),
+            _mm_or_si128(e_lf, e_eq),
+        )) as u64;
+        let non_clean: u64 = (!clean) & 0xFFFF;
+        lf | (eq << 16) | (non_clean << 32)
     }
 }
 
-/// Scans 64 contiguous bytes in one SIMD pass into four 64-bit structural bitmasks.
+/// Scans 64 contiguous bytes in one SSE2 pass into `(lf_mask, eq_mask, non_clean_mask)`.
 ///
 /// # Arguments
 ///
@@ -766,11 +1063,10 @@ unsafe fn scan_block_16(ptr: *const u8) -> u64 {
 ///
 /// # Returns
 ///
-/// - `(u64, u64, u64, u64)` - `(lf_mask, eq_mask, spec_mask, bad_key_mask)`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg(target_endian = "little")]
+/// - `(u64, u64, u64)` - `(lf_mask, eq_mask, non_clean_mask)`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn scan_block_64(ptr: *const u8) -> (u64, u64, u64, u64) {
+unsafe fn scan_block_64(ptr: *const u8) -> (u64, u64, u64) {
     unsafe {
         let w0: u64 = scan_block_16(ptr);
         let w1: u64 = scan_block_16(ptr.add(16));
@@ -782,12 +1078,11 @@ unsafe fn scan_block_64(ptr: *const u8) -> (u64, u64, u64, u64) {
             | (((w1 >> 16) & 0xFFFF) << 16)
             | (((w2 >> 16) & 0xFFFF) << 32)
             | (((w3 >> 16) & 0xFFFF) << 48);
-        let spec: u64 = ((w0 >> 32) & 0xFFFF)
+        let non_clean: u64 = ((w0 >> 32) & 0xFFFF)
             | (((w1 >> 32) & 0xFFFF) << 16)
             | (((w2 >> 32) & 0xFFFF) << 32)
             | (((w3 >> 32) & 0xFFFF) << 48);
-        let bad: u64 = (w0 >> 48) | ((w1 >> 48) << 16) | ((w2 >> 48) << 32) | ((w3 >> 48) << 48);
-        (lf, eq, spec, bad)
+        (lf, eq, non_clean)
     }
 }
 
@@ -1053,40 +1348,110 @@ fn scan_unquoted_value(val: &str) -> (usize, usize) {
     (end, first_dollar)
 }
 
-/// Parses one line whose clean bounds `[line_start..line_end)` (without `\r`/`\n`) are already known.
+/// Records one parsed entry into `sink`, bypassing hash-table probing while `sink` is unindexed.
 ///
 /// # Arguments
 ///
-/// - `&str` - Full `.env` source text.
-/// - `&[u8]` - Byte view of `content`.
-/// - `usize` - Base virtual offset of `content`.
-/// - `usize` - Start byte offset of the line.
-/// - `usize` - Exclusive end byte offset of the line (after optional `\r` strip).
-/// - `usize` - 1-based line number for error reporting.
+/// - `(&[u8], usize)` - Source `.env` byte buffer and its base virtual offset inside `sink`.
+/// - `(usize, usize)` - Key `(start, end)` byte range inside `bytes`.
+/// - `(usize, usize)` - Virtual value `(start, end)` byte range.
+/// - `bool` - Whether `sink` is already eagerly indexed.
+/// - `&mut MaybeUninit<[u64; BLOOM_WORDS]>` - Stack Bloom filter storage.
+/// - `(u64, u8)` - Current `(prev_fp, dedup_state)` metadata.
 /// - `&mut S` - Destination sink.
 ///
 /// # Returns
 ///
-/// - `Result<(), EnvError>` - `Ok(())` on success or syntax error.
-#[inline]
-fn parse_line_bounds<S>(
-    content: &str,
-    bytes: &[u8],
-    base: usize,
-    line_start: usize,
-    line_end: usize,
-    line_no: usize,
+/// - `(u64, u8)` - Updated `(prev_fp, dedup_state)` metadata.
+#[inline(always)]
+fn record_entry<S>(
+    src: (&[u8], usize),
+    key_range: (usize, usize),
+    val_range: (usize, usize),
+    indexed: bool,
+    bloom_slot: &mut MaybeUninit<[u64; BLOOM_WORDS]>,
+    dedup_meta: (u64, u8),
     sink: &mut S,
-) -> Result<(), EnvError>
+) -> (u64, u8)
 where
     S: DotenvSink,
 {
+    let (bytes, base): (&[u8], usize) = src;
+    let (key_start, key_end): (usize, usize) = key_range;
+    let (val_start, val_end): (usize, usize) = val_range;
+    if indexed {
+        sink.upsert_entry(base + key_start, base + key_end, val_start, val_end);
+        dedup_meta
+    } else {
+        let cur_key: &[u8] = unsafe { bytes.get_unchecked(key_start..key_end) };
+        let next_meta: (u64, u8) = cert_key_unique(
+            bytes,
+            base,
+            sink.entries_mut(),
+            cur_key,
+            bloom_slot,
+            dedup_meta,
+        );
+        sink.push_raw_entry(base + key_start, base + key_end, val_start, val_end);
+        next_meta
+    }
+}
+
+/// Out-of-line growth helper keeping `Vec::reserve` out of the 64-byte SIMD hot loop.
+///
+/// # Arguments
+///
+/// - `&mut Vec<EnvEntry>` - Backing entry vector to grow.
+/// - `usize` - Current initialized length tracked in registers.
+///
+/// # Returns
+///
+/// - `(*mut EnvEntry, usize)` - Updated `(data_ptr, capacity)` after reserving 64 more slots.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_endian = "little")]
+#[cold]
+#[inline(never)]
+fn reserve_entries_batch(entries: &mut Vec<EnvEntry>, out_len: usize) -> (*mut EnvEntry, usize) {
+    unsafe {
+        entries.set_len(out_len);
+    }
+    entries.reserve(64);
+    (entries.as_mut_ptr(), entries.capacity())
+}
+
+/// Parses one line whose clean bounds `[line_start..line_end)` (without `\r`/`\n`) are already known.
+///
+/// # Arguments
+///
+/// - `(&str, &[u8], usize)` - Full `.env` source text, its byte view, and base virtual offset.
+/// - `(usize, usize, usize)` - `(line_start, line_end, line_no)`.
+/// - `&mut MaybeUninit<[u64; BLOOM_WORDS]>` - Stack Bloom filter storage.
+/// - `(u64, u8)` - Current `(prev_fp, dedup_state)` metadata.
+/// - `&mut S` - Destination sink.
+///
+/// # Returns
+///
+/// - `Result<(u64, u8), EnvError>` - Updated `(prev_fp, dedup_state)` on success or syntax error.
+#[cold]
+#[inline(never)]
+fn parse_line_bounds<S>(
+    src: (&str, &[u8], usize),
+    bounds: (usize, usize, usize),
+    bloom_slot: &mut MaybeUninit<[u64; BLOOM_WORDS]>,
+    dedup_meta: (u64, u8),
+    sink: &mut S,
+) -> Result<(u64, u8), EnvError>
+where
+    S: DotenvSink,
+{
+    let (content, bytes, base): (&str, &[u8], usize) = src;
+    let (line_start, line_end, line_no): (usize, usize, usize) = bounds;
     let mut s: usize = line_start;
     while s < line_end && unsafe { *bytes.get_unchecked(s) }.is_ascii_whitespace() {
         s += 1;
     }
     if s >= line_end || unsafe { *bytes.get_unchecked(s) } == BYTE_HASH {
-        return Ok(());
+        return Ok(dedup_meta);
     }
     let rem_len: usize = line_end - s;
     if rem_len >= EXPORT_PREFIX.len()
@@ -1199,84 +1564,25 @@ where
     } else {
         (0, 0)
     };
-    sink.upsert_entry(base + key_start, base + key_end, val_start, val_end);
-    Ok(())
-}
-
-/// Emits a validated clean unquoted key-value entry from `[key_start..eq_pos)` and `[eq_pos + 1..clean_end)`.
-///
-/// # Arguments
-///
-/// - `&str` - Source `.env` text.
-/// - `*const u8` - Base byte pointer of `content`.
-/// - `usize` - Base virtual offset of `content`.
-/// - `usize` - Start offset of key.
-/// - `usize` - Offset of `=`.
-/// - `usize` - Clean end offset of line (after optional `\r` strip).
-/// - `&mut S` - Destination sink.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg(target_endian = "little")]
-#[inline(always)]
-fn emit_clean_unquoted<S>(
-    content: &str,
-    ptr: *const u8,
-    base: usize,
-    key_start: usize,
-    eq_pos: usize,
-    clean_end: usize,
-    sink: &mut S,
-) where
-    S: DotenvSink,
-{
-    let val_start: usize = eq_pos + 1;
-    let mut val_end: usize = clean_end;
-    let last_b: u8 = unsafe { *ptr.add(val_end - 1) };
-    if last_b.wrapping_sub(ASCII_PRINT_MIN) >= ASCII_PRINT_SPAN {
-        while unsafe { *ptr.add(val_end - 1) }.is_ascii_whitespace() {
-            val_end -= 1;
-        }
-        if unsafe { *ptr.add(val_end - 1) } >= BYTE_UTF8_MIN {
-            val_end = val_start
-                + unsafe { content.get_unchecked(val_start..val_end) }
-                    .trim_end()
-                    .len();
-        }
-    }
-    sink.upsert_entry(
-        base + key_start,
-        base + eq_pos,
-        base + val_start,
-        base + val_end,
+    let is_idx: bool = sink.is_indexed();
+    let next_meta: (u64, u8) = record_entry(
+        (bytes, base),
+        (key_start, key_end),
+        (val_start, val_end),
+        is_idx,
+        bloom_slot,
+        dedup_meta,
+        sink,
     );
+    Ok(next_meta)
 }
 
-/// Returns whether a non-empty line starting at `key_start` has a valid leading key byte and is not `export `.
+/// Parses `.env` content into any [`DotenvSink`] using a unified non-overlapping 64-byte NEON/SSE2 scanner.
 ///
-/// # Arguments
-///
-/// - `&[u8]` - Full input byte slice.
-/// - `usize` - Starting offset of the line.
-/// - `usize` - Clean end offset of the line.
-///
-/// # Returns
-///
-/// - `bool` - `true` when the line begins with a valid key lead byte and not `export `.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg(target_endian = "little")]
-#[inline(always)]
-fn is_direct_key_start(bytes: &[u8], key_start: usize, clean_end: usize) -> bool {
-    let first_b: u8 = unsafe { *bytes.get_unchecked(key_start) };
-    (first_b.is_ascii_alphabetic() || first_b == BYTE_UNDERSCORE)
-        && (first_b != BYTE_LOWER_E
-            || (clean_end - key_start) < EXPORT_PREFIX.len()
-            || unsafe { bytes.get_unchecked(key_start..key_start + EXPORT_PREFIX.len()) }
-                != EXPORT_PREFIX.as_bytes())
-}
-
-/// Parses `.env` content into any [`DotenvSink`] using a non-overlapping 64-byte NEON/SSE2 structural bitmask scanner.
-///
-/// Every 64-byte block is loaded into SIMD registers exactly once; lines crossing a 64-byte boundary
-/// carry their `=` offset and key/special flags across the block edge without re-scanning bytes.
+/// Every 64-byte block is loaded into SIMD registers once, yielding `(lf_mask, eq_mask, non_clean_mask)`.
+/// Any line whose bytes all belong to `[A-Za-z0-9_=]` (including lines sharing a block with `#` comments)
+/// is emitted directly via a zero-branch pointer write; only lines with quotes, spaces, escapes, or `$VAR`
+/// invoke `parse_line_bounds`.
 ///
 /// # Arguments
 ///
@@ -1287,7 +1593,7 @@ fn is_direct_key_start(bytes: &[u8], key_start: usize, clean_end: usize) -> bool
 /// # Returns
 ///
 /// - `Result<(), EnvError>` - `Ok(())` on success or syntax error.
-#[inline]
+#[inline(always)]
 pub(crate) fn parse_dotenv_into_sink<S>(
     content: &str,
     base: usize,
@@ -1298,18 +1604,49 @@ where
 {
     let bytes: &[u8] = content.as_bytes();
     let total_len: usize = bytes.len();
+    if total_len == 0 {
+        return Ok(());
+    }
     let ptr: *const u8 = bytes.as_ptr();
     let mut line_start: usize = 0;
     let mut line_no: usize = 0;
+    let mut indexed: bool = sink.is_indexed();
+    let mut bloom_slot: MaybeUninit<[u64; BLOOM_WORDS]> = MaybeUninit::uninit();
+    let mut prev_fp: u64 = 0;
+    let mut dedup_state: u8 = 0;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[cfg(target_endian = "little")]
-    {
+    if !indexed && total_len >= 64 {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let neon_delims: (uint8x16_t, uint8x16_t, uint8x16_t) =
+            unsafe { (vdupq_n_u8(BYTE_LF), vdupq_n_u8(BYTE_EQ), vdupq_n_u8(0x0F)) };
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let neon_luts: (uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
+            (
+                vdupq_n_u8(1),
+                vld1q_u8(NEON_CLEAN_LO.as_ptr()),
+                vld1q_u8(NEON_BIT_WEIGHTS.as_ptr()),
+            )
+        };
         let mut block_off: usize = 0;
         let mut carry_eq: usize = usize::MAX;
-        let mut carry_bad_key: bool = false;
-        let mut carry_spec: bool = false;
-        while block_off + 64 <= total_len {
-            let (lf_mask, eq_mask, spec_mask, bad_key_mask): (u64, u64, u64, u64) =
+        let mut carry_dirty: bool = false;
+        let entries_init: &mut Vec<EnvEntry> = sink.entries_mut();
+        let mut out_ptr: *mut EnvEntry = entries_init.as_mut_ptr();
+        let mut out_len: usize = entries_init.len();
+        let mut out_cap: usize = entries_init.capacity();
+        'simd: while block_off + 64 <= total_len {
+            if out_len + 22 > out_cap {
+                let (next_ptr, next_cap): (*mut EnvEntry, usize) =
+                    reserve_entries_batch(sink.entries_mut(), out_len);
+                out_ptr = next_ptr;
+                out_cap = next_cap;
+            }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
+                unsafe { scan_block_64_neon(ptr.add(block_off), neon_delims, neon_luts) };
+            #[cfg(target_arch = "x86_64")]
+            let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
                 unsafe { scan_block_64(ptr.add(block_off)) };
             let mut rem_lf: u64 = lf_mask;
             while rem_lf != 0 {
@@ -1317,161 +1654,100 @@ where
                 rem_lf &= rem_lf - 1;
                 line_no += 1;
                 let line_end: usize = block_off + rel_end;
-                let clean_end: usize =
-                    if line_end > line_start && unsafe { *ptr.add(line_end - 1) } == BYTE_CR {
-                        line_end - 1
-                    } else {
-                        line_end
-                    };
                 let cur_start: usize = line_start;
                 line_start = line_end + 1;
-                if cur_start == clean_end {
-                    carry_eq = usize::MAX;
-                    carry_bad_key = false;
-                    carry_spec = false;
-                    continue;
-                }
+                let prev_eq: usize = carry_eq;
+                let prev_dirty: bool = carry_dirty;
+                carry_eq = usize::MAX;
+                carry_dirty = false;
                 let first_b: u8 = unsafe { *ptr.add(cur_start) };
-                if first_b == BYTE_HASH {
-                    carry_eq = usize::MAX;
-                    carry_bad_key = false;
-                    carry_spec = false;
+                let rel: usize = cur_start.saturating_sub(block_off);
+                let line_bits: u64 = ((1u64 << rel_end) - 1) & (u64::MAX << rel);
+                let line_eq: u64 = eq_mask & line_bits;
+                let block_eq: usize = if line_eq != 0 {
+                    block_off + (line_eq.trailing_zeros() as usize)
+                } else {
+                    usize::MAX
+                };
+                let eq_pos: usize = prev_eq.min(block_eq);
+                let line_dirty: bool = prev_dirty | ((non_clean_mask & line_bits) != 0);
+                if !line_dirty
+                    && eq_pos != usize::MAX
+                    && eq_pos > cur_start
+                    && first_b > BYTE_ASCII_NINE
+                {
+                    let cur_key: &[u8] = unsafe { bytes.get_unchecked(cur_start..eq_pos) };
+                    let (next_fp, next_state): (u64, u8) = cert_key_unique(
+                        bytes,
+                        base,
+                        unsafe { from_raw_parts(out_ptr, out_len) },
+                        cur_key,
+                        &mut bloom_slot,
+                        (prev_fp, dedup_state),
+                    );
+                    prev_fp = next_fp;
+                    dedup_state = next_state;
+                    unsafe {
+                        out_ptr.add(out_len).write(EnvEntry {
+                            key_start: (base + cur_start) as u32,
+                            key_end: (base + eq_pos) as u32,
+                            val_start: (base + eq_pos + 1) as u32,
+                            val_end: (base + line_end) as u32,
+                        });
+                    }
+                    out_len += 1;
                     continue;
                 }
-                if cur_start >= block_off {
-                    let rel: usize = cur_start - block_off;
-                    let rel_clean_end: usize = clean_end - block_off;
-                    let line_bits: u64 = ((1u64 << rel_clean_end) - 1) & !((1u64 << rel) - 1);
-                    let line_eq: u64 = eq_mask & line_bits;
-                    if line_eq != 0 && is_direct_key_start(bytes, cur_start, clean_end) {
-                        let rel_eq: usize = line_eq.trailing_zeros() as usize;
-                        let key_bits: u64 = ((1u64 << rel_eq) - 1) & !((1u64 << rel) - 1);
-                        if (bad_key_mask & key_bits) == 0 {
-                            let rel_val: usize = rel_eq + 1;
-                            if rel_val < rel_clean_end {
-                                let val_bits: u64 =
-                                    ((1u64 << rel_clean_end) - 1) & !((1u64 << rel_val) - 1);
-                                if unsafe { *ptr.add(block_off + rel_val) } > BYTE_SPACE
-                                    && (spec_mask & val_bits) == 0
-                                {
-                                    emit_clean_unquoted(
-                                        content,
-                                        ptr,
-                                        base,
-                                        cur_start,
-                                        block_off + rel_eq,
-                                        clean_end,
-                                        sink,
-                                    );
-                                    continue;
-                                }
-                            } else {
-                                sink.upsert_entry(
-                                    base + cur_start,
-                                    base + block_off + rel_eq,
-                                    0,
-                                    0,
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                } else {
-                    let prev_eq: usize = carry_eq;
-                    let prev_bad: bool = carry_bad_key;
-                    let prev_spec: bool = carry_spec;
-                    carry_eq = usize::MAX;
-                    carry_bad_key = false;
-                    carry_spec = false;
-                    let head_len: usize = clean_end.saturating_sub(block_off);
-                    let head_bits: u64 = (1u64 << head_len) - 1;
-                    if prev_eq != usize::MAX {
-                        if !prev_bad
-                            && !prev_spec
-                            && (spec_mask & head_bits) == 0
-                            && is_direct_key_start(bytes, cur_start, clean_end)
-                        {
-                            let val_pos: usize = prev_eq + 1;
-                            if val_pos < clean_end {
-                                if unsafe { *ptr.add(val_pos) } > BYTE_SPACE {
-                                    emit_clean_unquoted(
-                                        content, ptr, base, cur_start, prev_eq, clean_end, sink,
-                                    );
-                                    continue;
-                                }
-                            } else {
-                                sink.upsert_entry(base + cur_start, base + prev_eq, 0, 0);
-                                continue;
-                            }
-                        }
-                    } else if !prev_bad && is_direct_key_start(bytes, cur_start, clean_end) {
-                        let head_eq: u64 = eq_mask & head_bits;
-                        if head_eq != 0 {
-                            let rel_eq: usize = head_eq.trailing_zeros() as usize;
-                            let key_head_bits: u64 = (1u64 << rel_eq) - 1;
-                            if (bad_key_mask & key_head_bits) == 0 {
-                                let eq_pos: usize = block_off + rel_eq;
-                                let rel_val: usize = rel_eq + 1;
-                                if rel_val < head_len {
-                                    let val_bits: u64 = head_bits & !((1u64 << rel_val) - 1);
-                                    if unsafe { *ptr.add(eq_pos + 1) } > BYTE_SPACE
-                                        && (spec_mask & val_bits) == 0
-                                    {
-                                        emit_clean_unquoted(
-                                            content, ptr, base, cur_start, eq_pos, clean_end, sink,
-                                        );
-                                        continue;
-                                    }
-                                } else {
-                                    sink.upsert_entry(base + cur_start, base + eq_pos, 0, 0);
-                                    continue;
-                                }
-                            }
-                        }
-                    }
+                if cur_start == line_end || first_b == BYTE_HASH {
+                    continue;
                 }
-                parse_line_bounds(content, bytes, base, cur_start, clean_end, line_no, sink)?;
+                let entries: &mut Vec<EnvEntry> = sink.entries_mut();
+                unsafe {
+                    entries.set_len(out_len);
+                }
+                let clean_end: usize = if unsafe { *ptr.add(line_end - 1) } == BYTE_CR {
+                    line_end - 1
+                } else {
+                    line_end
+                };
+                let (next_fp, next_state): (u64, u8) = parse_line_bounds(
+                    (content, bytes, base),
+                    (cur_start, clean_end, line_no),
+                    &mut bloom_slot,
+                    (prev_fp, dedup_state),
+                    sink,
+                )?;
+                prev_fp = next_fp;
+                dedup_state = next_state;
+                indexed = sink.is_indexed();
+                if indexed {
+                    break 'simd;
+                }
+                let entries_after: &mut Vec<EnvEntry> = sink.entries_mut();
+                out_ptr = entries_after.as_mut_ptr();
+                out_len = entries_after.len();
+                out_cap = entries_after.capacity();
             }
             let block_end: usize = block_off + 64;
             if line_start < block_end {
-                if line_start >= block_off {
-                    let rel: usize = line_start - block_off;
-                    let tail_bits: u64 = !((1u64 << rel) - 1);
-                    let tail_eq: u64 = eq_mask & tail_bits;
-                    if tail_eq != 0 {
-                        let rel_eq: usize = tail_eq.trailing_zeros() as usize;
-                        carry_eq = block_off + rel_eq;
-                        let key_bits: u64 = ((1u64 << rel_eq) - 1) & tail_bits;
-                        carry_bad_key = (bad_key_mask & key_bits) != 0;
-                        let val_tail_bits: u64 = if rel_eq + 1 < 64 {
-                            !((1u64 << (rel_eq + 1)) - 1)
-                        } else {
-                            0
-                        };
-                        carry_spec = (spec_mask & val_tail_bits) != 0;
-                    } else {
-                        carry_eq = usize::MAX;
-                        carry_bad_key = (bad_key_mask & tail_bits) != 0;
-                        carry_spec = false;
-                    }
-                } else if carry_eq != usize::MAX {
-                    carry_spec |= spec_mask != 0;
-                } else if eq_mask != 0 {
-                    let rel_eq: usize = eq_mask.trailing_zeros() as usize;
-                    carry_eq = block_off + rel_eq;
-                    let key_bits: u64 = (1u64 << rel_eq) - 1;
-                    carry_bad_key |= (bad_key_mask & key_bits) != 0;
-                    let val_tail_bits: u64 = if rel_eq + 1 < 64 {
-                        !((1u64 << (rel_eq + 1)) - 1)
-                    } else {
-                        0
-                    };
-                    carry_spec = (spec_mask & val_tail_bits) != 0;
+                let rel: usize = line_start.saturating_sub(block_off);
+                let tail_bits: u64 = u64::MAX << rel;
+                let tail_eq: u64 = eq_mask & tail_bits;
+                let next_eq: usize = if tail_eq != 0 {
+                    block_off + (tail_eq.trailing_zeros() as usize)
                 } else {
-                    carry_bad_key |= bad_key_mask != 0;
-                }
+                    usize::MAX
+                };
+                carry_eq = carry_eq.min(next_eq);
+                carry_dirty |= (non_clean_mask & tail_bits) != 0;
             }
             block_off = block_end;
+        }
+        if !indexed {
+            let entries: &mut Vec<EnvEntry> = sink.entries_mut();
+            unsafe {
+                entries.set_len(out_len);
+            }
         }
     }
     while line_start < total_len {
@@ -1481,8 +1757,20 @@ where
         if line_end > line_start && unsafe { *bytes.get_unchecked(line_end - 1) } == BYTE_CR {
             line_end -= 1;
         }
-        parse_line_bounds(content, bytes, base, line_start, line_end, line_no, sink)?;
+        let (next_fp, next_state): (u64, u8) = parse_line_bounds(
+            (content, bytes, base),
+            (line_start, line_end, line_no),
+            &mut bloom_slot,
+            (prev_fp, dedup_state),
+            sink,
+        )?;
+        prev_fp = next_fp;
+        dedup_state = next_state;
+        indexed = sink.is_indexed();
         line_start = next_line_start;
+    }
+    if !indexed && dedup_state == 2 {
+        sink.mark_possible_dups();
     }
     Ok(())
 }

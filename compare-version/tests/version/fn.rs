@@ -428,4 +428,29 @@ fn test_version_packed_fast_path_boundaries_and_ranges() {
     assert!(CompareVersion::matches_version_range("1.3.0-alpha", "^1.2.0-alpha").unwrap());
     assert!(!CompareVersion::matches_comparator("2.2.4", "^1.2.0").unwrap());
     assert!(!CompareVersion::matches_comparator("1.3.0", "~1.2.0").unwrap());
+    let mut wide_u16: Vec<&str> = vec!["70000.1.0", "1.2.3", "65536.0.0"];
+    CompareVersion::sort_versions(&mut wide_u16).unwrap();
+    assert_eq!(wide_u16, vec!["1.2.3", "65536.0.0", "70000.1.0"]);
+    let mut heap_packed: Vec<String> = (0..135usize)
+        .rev()
+        .map(|i: usize| format!("1.{i}.0"))
+        .collect();
+    CompareVersion::sort_versions(&mut heap_packed).unwrap();
+    assert_eq!(heap_packed[0], "1.0.0");
+    assert_eq!(heap_packed[134], "1.134.0");
+    let mut heap_mixed: Vec<String> = (0..134usize)
+        .rev()
+        .map(|i: usize| format!("2.{i}.0"))
+        .collect();
+    heap_mixed.push(String::from("2.0.0-alpha"));
+    CompareVersion::sort_versions(&mut heap_mixed).unwrap();
+    assert_eq!(heap_mixed[0], "2.0.0");
+    assert_eq!(heap_mixed[1], "2.0.0-alpha");
+    let mut huge_packed: Vec<String> = (0..1_030usize)
+        .rev()
+        .map(|i: usize| format!("3.{i}.0"))
+        .collect();
+    CompareVersion::sort_versions(&mut huge_packed).unwrap();
+    assert_eq!(huge_packed[0], "3.0.0");
+    assert_eq!(huge_packed[1_029], "3.1029.0");
 }

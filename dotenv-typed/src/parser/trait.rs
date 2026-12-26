@@ -1,5 +1,40 @@
+use super::*;
+
 /// Internal sink receiving parsed `.env` key-value byte ranges and variable expansions.
 pub(crate) trait DotenvSink {
+    /// Returns whether this sink already maintains an active lookup index.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when entries must be eagerly upserted into the lookup table.
+    fn is_indexed(&self) -> bool;
+
+    /// Returns mutable access to raw unindexed entries for batched pointer emission.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Vec<EnvEntry>` - Underlying entry vector.
+    fn entries_mut(&mut self) -> &mut Vec<EnvEntry>;
+
+    /// Appends a raw parsed key-value byte range without hash-table probing during lazy parsing.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Start offset of key bytes.
+    /// - `usize` - End offset of key bytes.
+    /// - `usize` - Start offset of value bytes.
+    /// - `usize` - End offset of value bytes.
+    fn push_raw_entry(
+        &mut self,
+        key_start: usize,
+        key_end: usize,
+        val_start: usize,
+        val_end: usize,
+    );
+
+    /// Records that the stack Bloom filter observed a potential duplicate key during lazy parsing.
+    fn mark_possible_dups(&mut self);
+
     /// Returns the current end offset for newly appended expanded values.
     ///
     /// # Returns
