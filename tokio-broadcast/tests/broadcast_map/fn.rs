@@ -573,3 +573,54 @@ fn test_broadcast_map_many_thread_reader_slots_overflow_and_len_consistency() {
     }
     assert!(det_map.unsubscribe_if_empty("room-live"));
 }
+
+#[test]
+fn test_broadcast_map_batch_and_throughput_benchmark() {
+    let map: BroadcastMap<u64> = BroadcastMap::new();
+    let mut keys: Vec<String> = Vec::with_capacity(64);
+    let mut rxs: Vec<BroadcastReceiver<u64>> = Vec::with_capacity(64);
+    for idx in 0..64usize {
+        let key: String = format!("room-{idx:03}");
+        rxs.push(map.subscribe_or_insert(&key, 64));
+        keys.push(key);
+    }
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let single_iters: usize = 200_000;
+    let start_single: Instant = Instant::now();
+    let mut single_ok: usize = 0;
+    for i in 0..single_iters {
+        let key: &str = key_refs[i & 63];
+        if matches!(
+            map.try_send(black_box(key), black_box(i as u64)),
+            Ok(Some(_))
+        ) {
+            single_ok += 1;
+        }
+    }
+    let single_ns: f64 = start_single.elapsed().as_nanos() as f64 / single_iters as f64;
+    assert_eq!(single_ok, single_iters);
+    let batch_rounds: usize = 3_125;
+    let start_batch: Instant = Instant::now();
+    let mut batch_ok: usize = 0;
+    for r in 0..batch_rounds {
+        batch_ok += map.try_send_batch(
+            key_refs
+                .iter()
+                .enumerate()
+                .map(|(idx, key): (usize, &&str)| {
+                    (black_box(*key), black_box((r * 64 + idx) as u64))
+                }),
+        );
+    }
+    let batch_ns: f64 = start_batch.elapsed().as_nanos() as f64 / (batch_rounds * 64) as f64;
+    assert_eq!(batch_ok, batch_rounds * 64);
+    assert_eq!(
+        map.try_send_batch([("missing-key", 1u64), (key_refs[0], 2u64)]),
+        1
+    );
+    drop(rxs);
+    assert_eq!(map.try_send_batch([(key_refs[0], 3u64)]), 0);
+    println!(
+        "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op"
+    );
+}

@@ -21,8 +21,8 @@ pub(crate) const DEQUE_POP_BATCH: usize = 32;
 /// Number of `spin_loop` iterations a worker performs before parking when truly idle.
 pub(crate) const WORKER_SPIN_LIMIT: u32 = 64;
 
-/// Right shift determining consecutive task batch size routed to each worker slot (`1 << 6 = 64`).
-pub(crate) const DISPATCH_BATCH_SHIFT: u32 = 6;
+/// Right shift determining consecutive task batch size routed to each worker slot (`1 << 7 = 128`).
+pub(crate) const DISPATCH_BATCH_SHIFT: u32 = 7;
 
 /// Non-zero mixing seed for per-worker xorshift64 randomized 2-choice stealing.
 pub(crate) const STEAL_RNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;

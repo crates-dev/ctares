@@ -27,3 +27,12 @@ pub(crate) const OPENED_AT_SLOTS: usize = 8;
 
 /// Bitmask indexing into `opened_at_slots`.
 pub(crate) const OPENED_AT_SLOT_MASK: usize = OPENED_AT_SLOTS - 1;
+
+/// Right-shift coarsening an `Open` deadline (`opened_at + cooldown_ns`) into 1024ns units.
+pub(crate) const COARSE_DEADLINE_SHIFT: u32 = 10;
+
+/// Bitmask extracting the 32-bit coarse open deadline packed in the lower half of `state_word`.
+pub(crate) const COARSE_DEADLINE_MASK: u64 = 0xFFFF_FFFF;
+
+/// Maximum exact nanosecond deadline representable as a 32-bit coarse deadline (`~4.398s * 1024`).
+pub(crate) const COARSE_DEADLINE_MAX_NS: u64 = COARSE_DEADLINE_MASK << COARSE_DEADLINE_SHIFT;

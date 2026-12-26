@@ -132,6 +132,20 @@ impl SystemClock {
         })
     }
 
+    /// Gets the current date and time as a zero-allocation 19-byte ASCII array (`YYYY-MM-DD HH:MM:SS`).
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 19]` - Fixed-width ASCII timestamp bytes.
+    #[inline]
+    pub fn time_bytes() -> [u8; 19] {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let _: u64 = cached_unix_sec(cache);
+            cache.datetime_buf
+        })
+    }
+
     /// Gets the current day, without the time.
     ///
     /// # Returns
@@ -143,6 +157,20 @@ impl SystemClock {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let _: u64 = cached_unix_sec(cache);
             unsafe { alloc_ascii_string(cache.date_buf.as_ptr(), DATE_BUF_LEN) }
+        })
+    }
+
+    /// Gets the current date as a zero-allocation 10-byte ASCII array (`YYYY-MM-DD`).
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 10]` - Fixed-width ASCII date bytes.
+    #[inline]
+    pub fn date_bytes() -> [u8; 10] {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let _: u64 = cached_unix_sec(cache);
+            cache.date_buf
         })
     }
 
@@ -189,6 +217,20 @@ impl SystemClock {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let _: u64 = cached_unix_sec(cache);
             unsafe { alloc_ascii_string(cache.gmt_buf.as_ptr(), GMT_BUF_LEN) }
+        })
+    }
+
+    /// Gets the current RFC 1123 GMT timestamp as a zero-allocation 29-byte ASCII array.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 29]` - Fixed-width RFC 1123 GMT ASCII bytes.
+    #[inline]
+    pub fn gmt_bytes() -> [u8; 29] {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let _: u64 = cached_unix_sec(cache);
+            cache.gmt_buf
         })
     }
 
@@ -273,7 +315,7 @@ impl SystemClock {
     pub fn millis() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            cached_sec_and_subsec_ns(cache).1 / NANOS_PER_MILLI
+            (cached_sec_and_subsec_ns(cache).1 * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT
         })
     }
 
@@ -286,7 +328,7 @@ impl SystemClock {
     pub fn micros() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            cached_sec_and_subsec_ns(cache).1 / NANOS_PER_MICRO
+            (cached_sec_and_subsec_ns(cache).1 * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT
         })
     }
 
@@ -300,8 +342,8 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let (_, nanoseconds): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            let milliseconds: u64 = nanoseconds / NANOS_PER_MILLI;
-            let microseconds: u64 = nanoseconds / NANOS_PER_MICRO;
+            let milliseconds: u64 = (nanoseconds * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT;
+            let microseconds: u64 = (nanoseconds * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
             let (year, month, day): (u64, u64, u64) = cache.ymd;
             (
                 year,
@@ -316,6 +358,28 @@ impl SystemClock {
         })
     }
 
+    /// Gets the current time with milliseconds as a zero-allocation 23-byte ASCII array (`YYYY-MM-DD HH:MM:SS.sss`).
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 23]` - Fixed-width millisecond timestamp bytes.
+    #[inline]
+    pub fn time_millis_bytes() -> [u8; 23] {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+            let millisecond: u64 = (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT;
+            let mut out: [u8; DATETIME_MILLIS_BUF_LEN] = [0u8; DATETIME_MILLIS_BUF_LEN];
+            let dst: *mut u8 = out.as_mut_ptr();
+            unsafe {
+                copy_nonoverlapping(cache.datetime_buf.as_ptr(), dst, DATETIME_BUF_LEN);
+                *dst.add(19) = TIME_DOT;
+                write_three_digits_ptr(dst.add(20), millisecond);
+            }
+            out
+        })
+    }
+
     /// Gets the current time with milliseconds, including the date and time.
     ///
     /// # Returns
@@ -323,19 +387,32 @@ impl SystemClock {
     /// - `String` - The formatted time as `YYYY-MM-DD HH:MM:SS.sss`
     #[inline]
     pub fn time_millis() -> String {
+        let out: [u8; DATETIME_MILLIS_BUF_LEN] = Self::time_millis_bytes();
+        unsafe { alloc_ascii_string(out.as_ptr(), DATETIME_MILLIS_BUF_LEN) }
+    }
+
+    /// Gets the current time with microseconds as a zero-allocation 26-byte ASCII array (`YYYY-MM-DD HH:MM:SS.ssssss`).
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 26]` - Fixed-width microsecond timestamp bytes.
+    #[inline]
+    pub fn time_micros_bytes() -> [u8; 26] {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            let millisecond: u64 = subsec_ns / NANOS_PER_MILLI;
-            let mut vec: Vec<u8> = Vec::with_capacity(23);
-            let dst: *mut u8 = vec.as_mut_ptr();
+            let microseconds: u64 = (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
+            let millis_part: u64 = (microseconds * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
+            let micros_rem: u64 = microseconds - millis_part * NANOS_PER_MICRO;
+            let mut out: [u8; DATETIME_MICROS_BUF_LEN] = [0u8; DATETIME_MICROS_BUF_LEN];
+            let dst: *mut u8 = out.as_mut_ptr();
             unsafe {
                 copy_nonoverlapping(cache.datetime_buf.as_ptr(), dst, DATETIME_BUF_LEN);
                 *dst.add(19) = TIME_DOT;
-                write_three_digits_ptr(dst.add(20), millisecond);
-                vec.set_len(23);
-                String::from_utf8_unchecked(vec)
+                write_three_digits_ptr(dst.add(20), millis_part);
+                write_three_digits_ptr(dst.add(23), micros_rem);
             }
+            out
         })
     }
 
@@ -346,23 +423,8 @@ impl SystemClock {
     /// - `String` - The formatted time as `YYYY-MM-DD HH:MM:SS.ssssss`
     #[inline]
     pub fn time_micros() -> String {
-        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
-            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            let microseconds: u64 = subsec_ns / NANOS_PER_MICRO;
-            let millis_part: u64 = microseconds / 1_000;
-            let micros_rem: u64 = microseconds - millis_part * 1_000;
-            let mut vec: Vec<u8> = Vec::with_capacity(26);
-            let dst: *mut u8 = vec.as_mut_ptr();
-            unsafe {
-                copy_nonoverlapping(cache.datetime_buf.as_ptr(), dst, DATETIME_BUF_LEN);
-                *dst.add(19) = TIME_DOT;
-                write_three_digits_ptr(dst.add(20), millis_part);
-                write_three_digits_ptr(dst.add(23), micros_rem);
-                vec.set_len(26);
-                String::from_utf8_unchecked(vec)
-            }
-        })
+        let out: [u8; DATETIME_MICROS_BUF_LEN] = Self::time_micros_bytes();
+        unsafe { alloc_ascii_string(out.as_ptr(), DATETIME_MICROS_BUF_LEN) }
     }
 
     /// Gets the current timestamp in seconds since Unix epoch.
@@ -389,7 +451,8 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let (secs, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            secs.saturating_add(cache.tz_offset) * 1_000 + (subsec_ns / NANOS_PER_MILLI)
+            let ms: u64 = (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT;
+            secs.saturating_add(cache.tz_offset) * 1_000 + ms
         })
     }
 
@@ -403,7 +466,8 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let (secs, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            secs.saturating_add(cache.tz_offset) * 1_000_000 + (subsec_ns / NANOS_PER_MICRO)
+            let us: u64 = (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
+            secs.saturating_add(cache.tz_offset) * 1_000_000 + us
         })
     }
 }

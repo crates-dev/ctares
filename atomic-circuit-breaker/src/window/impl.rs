@@ -483,6 +483,84 @@ impl SlidingWindow {
         );
     }
 
+    /// Records `count` successes for `(generation, now_ns)` in a single bucket update.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of successes to add (`>= 1`).
+    #[inline(always)]
+    pub(crate) fn record_success_batch(&self, generation: u32, now_ns: u64, count: u64) {
+        let epoch: u64 = self.epoch_of(now_ns);
+        let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
+        let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+        let group: usize = Self::current_thread_group();
+        let lane: usize = group << SUCCESS_STRIPE_SHIFT;
+        let stripe_bit: u32 = 1u32 << lane;
+        if (self.get_active_stripes().load(Ordering::Relaxed) & stripe_bit) == 0 {
+            let _: u32 = self
+                .get_active_stripes()
+                .fetch_or(stripe_bit, Ordering::Release);
+        }
+        Self::add_counter(
+            unsafe {
+                self.get_successes()
+                    .get_unchecked(lane)
+                    .get_value()
+                    .get_unchecked(slot)
+            },
+            generation,
+            cycle,
+            count,
+        );
+    }
+
+    /// Records `count` failures for `(generation, epoch)` in a single bucket update.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Precomputed bucket epoch.
+    /// - `u64` - Number of failures to add (`>= 1`).
+    #[inline(always)]
+    pub(crate) fn record_failure_batch_at_epoch(&self, generation: u32, epoch: u64, count: u64) {
+        let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
+        let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+        Self::add_counter(
+            unsafe { self.get_failures().get_unchecked(slot) },
+            generation,
+            cycle,
+            count,
+        );
+    }
+
+    /// Atomically adds `delta` to a single tagged bucket counter with saturating clamp.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Target packed atomic counter.
+    /// - `u32` - Active generation.
+    /// - `u64` - Wrapped 28-bit ring cycle.
+    /// - `u64` - Positive count delta (`>= 1`).
+    #[inline(always)]
+    fn add_counter(atomic: &AtomicU64, generation: u32, cur_cycle: u64, delta: u64) {
+        let cur_gen: u64 = (generation as u64) & BUCKET_GEN_MASK;
+        let cur_shifted_tag: u64 = (cur_gen << 54) | (cur_cycle << BUCKET_COUNT_BITS);
+        let clamped_delta: u64 = delta.min(BUCKET_COUNT_MASK);
+        let _: Result<u64, u64> =
+            atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
+                if (current >> BUCKET_COUNT_BITS) == (cur_shifted_tag >> BUCKET_COUNT_BITS) {
+                    let count: u64 = current & BUCKET_COUNT_MASK;
+                    let next_count: u64 =
+                        count.saturating_add(clamped_delta).min(BUCKET_COUNT_MASK);
+                    return Some(cur_shifted_tag | next_count);
+                }
+                Self::next_word_slow(current, cur_gen, cur_cycle, cur_shifted_tag)
+                    .map(|_: u64| cur_shifted_tag | clamped_delta)
+            });
+    }
+
     /// Sums active counts from one contiguous 16-slot atomic array at `(generation, cur_epoch)`.
     ///
     /// # Arguments

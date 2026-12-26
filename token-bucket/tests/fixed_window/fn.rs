@@ -167,4 +167,11 @@ fn test_fixed_window_edge_paths_rewind_and_contention() {
     for handle in big_handles {
         handle.join().unwrap();
     }
+    let fast_add_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(8_192, 1_000_000).unwrap();
+    let fast_add_lim: FixedWindowLimiter = FixedWindowLimiter::new(fast_add_cfg);
+    assert!(fast_add_lim.check_n_at_ns(0, 8_191).is_allowed());
+    assert!(fast_add_lim.check_at_ns(0).is_allowed());
+    let denied_fast_add: RateLimitDecision = fast_add_lim.check_at_ns(0);
+    assert!(!denied_fast_add.is_allowed());
+    assert_eq!(denied_fast_add.get_remaining(), 0);
 }

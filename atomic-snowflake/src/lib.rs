@@ -10,7 +10,9 @@ mod uuidv7;
 
 pub use {error::*, snowflake::*, ulid::*, uuidv7::*};
 
-pub(crate) use snowflake::{current_unix_ms, fast_thread_token, splitmix64, wymix64};
+pub(crate) use snowflake::{
+    NEXT_GENERATOR_ID, THREAD_UUIDV7_LEASE, current_unix_ms, fast_thread_token, splitmix64, wymix64,
+};
 pub(crate) use ulid::PaddedAtomicU64;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -27,13 +29,12 @@ use std::arch::aarch64::{
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
-#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-use std::cell::Cell;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::mem::MaybeUninit;
 #[cfg(not(target_arch = "aarch64"))]
 use std::time::Instant;
 use std::{
+    cell::Cell,
     error::Error,
     fmt,
     hint::spin_loop,

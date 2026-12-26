@@ -19,7 +19,16 @@ pub(crate) const MAP_SHARD_SHIFT: u32 = 50;
 /// Number of cache-line-isolated per-thread reader slots eliminating cross-core lock bouncing.
 pub(crate) const READER_SLOT_COUNT: usize = 64;
 
+/// Fibonacci golden-ratio multiplier distributing thread TLS pointers uniformly across `ReaderSlot`s.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) const READER_SLOT_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Right shift extracting the top 6 bits (`0..64`) from a 64-bit Fibonacci thread-slot hash.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) const READER_SLOT_HASH_SHIFT: u32 = 58;
+
 /// Bitmask mapping thread slot indices into `0..READER_SLOT_COUNT`.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 pub(crate) const READER_SLOT_MASK: usize = READER_SLOT_COUNT - 1;
 
 /// Linux `membarrier(2)` syscall number on `x86_64`.

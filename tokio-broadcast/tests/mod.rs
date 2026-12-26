@@ -5,12 +5,13 @@ use tokio_broadcast::*;
 
 use std::{
     hash::BuildHasherDefault,
+    hint::black_box,
     sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use twox_hash::XxHash3_64;

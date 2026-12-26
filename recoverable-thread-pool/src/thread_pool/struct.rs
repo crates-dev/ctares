@@ -45,17 +45,24 @@ pub(crate) struct ActiveWorkerGuard {
     pub(crate) prev: (usize, usize),
 }
 
+/// Cache-line-isolated external inbox state separating producer pushes from deque and park lines.
+#[repr(align(128))]
+pub(crate) struct PaddedInbox {
+    /// Inline spin-flag protecting the O(1)-swapped external inbox buffer.
+    pub(crate) lock: AtomicBool,
+    /// Approximate count of tasks buffered in `buf`.
+    pub(crate) len: AtomicUsize,
+    /// Contiguous external submission buffer swapped in O(1) into the worker's local batch.
+    pub(crate) buf: UnsafeCell<Vec<InlineTask>>,
+}
+
 /// Cache-line-isolated per-worker slot combining a lock-free Chase-Lev deque, O(1)-swapped inbox, and cold park state.
 #[repr(align(128))]
 pub(crate) struct WorkerSlot {
     /// Owner-local lock-free Chase-Lev work-stealing deque.
     pub(crate) deque: ChaseLevDeque,
-    /// Inline spin-flag protecting the O(1)-swapped external inbox buffer.
-    pub(crate) inbox_lock: AtomicBool,
-    /// Approximate count of tasks buffered in `inbox`.
-    pub(crate) inbox_len: AtomicUsize,
-    /// Contiguous external submission buffer swapped in O(1) into the worker's local batch.
-    pub(crate) inbox: UnsafeCell<Vec<InlineTask>>,
+    /// Cache-line-isolated O(1)-swapped external inbox buffer.
+    pub(crate) inbox: PaddedInbox,
     /// Cold spin-flag synchronizing `parker` registration, wakeup, and close transitions.
     pub(crate) park_lock: AtomicBool,
     /// Fast-path flag indicating whether this worker currently has a registered park handle.

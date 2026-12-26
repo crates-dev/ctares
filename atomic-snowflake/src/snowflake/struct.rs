@@ -38,12 +38,8 @@ pub struct SnowflakeGenerator {
     pub(crate) node_id: u16,
     /// Pre-shifted `(node_id << 12)` bitfield avoiding per-call shift/mask.
     pub(crate) shifted_node: u64,
-    /// Thread token owning the fast uncontended batch lane (`0` = unclaimed).
-    pub(crate) owner_tid: AtomicU64,
-    /// Next packed `(ts << 12) | seq` value in the owner's reserved batch.
-    pub(crate) owner_cur: AtomicU64,
-    /// Exclusive upper bound of the owner's reserved batch.
-    pub(crate) owner_end: AtomicU64,
+    /// Unique non-zero generator identity keying thread-local contention-free batch leases.
+    pub(crate) instance_id: u64,
     /// Cache-line-isolated packed `(last_relative_ms << 12) | last_sequence` atomic state.
     pub(crate) state: PaddedAtomicU64,
 }

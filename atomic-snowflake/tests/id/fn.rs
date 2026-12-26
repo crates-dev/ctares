@@ -528,8 +528,125 @@ fn test_ulid_and_uuidv7_simd_encode_exact_parity_and_benchmark() {
         acc = acc.wrapping_add(sf_buf[255].as_u64() as usize);
     }
     let sf_batch_ns: f64 = start_sf.elapsed().as_nanos() as f64 / (sf_rounds * 256) as f64;
+    let mt_sf: Arc<SnowflakeGenerator> = Arc::new(SnowflakeGenerator::new(2).unwrap());
+    let mt_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut mt_handles: Vec<JoinHandle<u64>> = Vec::with_capacity(8);
+    let mt_per_thread: usize = 200_000;
+    let start_sf_mt: Instant = Instant::now();
+    for _ in 0..8usize {
+        let g: Arc<SnowflakeGenerator> = Arc::clone(&mt_sf);
+        let b: Arc<Barrier> = Arc::clone(&mt_bar);
+        mt_handles.push(thread::spawn(move || {
+            b.wait();
+            let mut sum: u64 = 0;
+            for _ in 0..mt_per_thread {
+                sum = sum.wrapping_add(g.next_id().as_u64());
+            }
+            sum
+        }));
+    }
+    for h in mt_handles {
+        acc = acc.wrapping_add(h.join().unwrap() as usize);
+    }
+    let sf_8t_mops: f64 =
+        (8 * mt_per_thread) as f64 * 1_000.0 / start_sf_mt.elapsed().as_nanos() as f64;
+    let mt_uv: Arc<UuidV7Generator> = Arc::new(UuidV7Generator::with_seed(123));
+    let uv_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut uv_handles: Vec<JoinHandle<u64>> = Vec::with_capacity(8);
+    let start_uv_mt: Instant = Instant::now();
+    for _ in 0..8usize {
+        let g: Arc<UuidV7Generator> = Arc::clone(&mt_uv);
+        let b: Arc<Barrier> = Arc::clone(&uv_bar);
+        uv_handles.push(thread::spawn(move || {
+            b.wait();
+            let mut sum: u64 = 0;
+            for _ in 0..mt_per_thread {
+                sum = sum.wrapping_add(g.next_uuid().as_u128() as u64);
+            }
+            sum
+        }));
+    }
+    for h in uv_handles {
+        acc = acc.wrapping_add(h.join().unwrap() as usize);
+    }
+    let uv_8t_mops: f64 =
+        (8 * mt_per_thread) as f64 * 1_000.0 / start_uv_mt.elapsed().as_nanos() as f64;
     black_box(acc);
     println!(
-        "[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op batch_256={sf_batch_ns:.2}ns/id"
+        "[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op batch_256={sf_batch_ns:.2}ns/id sf_8t={sf_8t_mops:.1}M/s uuidv7_8t={uv_8t_mops:.1}M/s"
     );
+}
+
+#[test]
+fn test_snowflake_and_uuidv7_tls_lease_slots_and_batch() {
+    let sf_a: SnowflakeGenerator = SnowflakeGenerator::new(11).unwrap();
+    let sf_b: SnowflakeGenerator = SnowflakeGenerator::new(12).unwrap();
+    let sf_c: SnowflakeGenerator = SnowflakeGenerator::new(13).unwrap();
+    let ts: u64 = DEFAULT_SNOWFLAKE_EPOCH_MS + 5_000;
+    let a0: SnowflakeId = sf_a.next_id_at(ts);
+    let b0: SnowflakeId = sf_b.next_id_at(ts);
+    let a1: SnowflakeId = sf_a.next_id_at(ts);
+    assert!(a1 > a0);
+    let _: SnowflakeId = sf_b.next_id_at(ts);
+    let a2: SnowflakeId = sf_a.next_id_at(ts + 50);
+    assert!(a2 > a1);
+    let mut sf_out: Vec<SnowflakeId> = Vec::with_capacity(32);
+    sf_a.next_batch_at_into(512, ts + 50, &mut sf_out);
+    let _: SnowflakeId = sf_b.next_id_at(ts);
+    let a3: SnowflakeId = sf_a.next_id_at(ts + 50);
+    assert!(a3 > *sf_out.last().unwrap());
+    sf_b.next_batch_at_into(8, ts, &mut sf_out);
+    assert_eq!(sf_out.len(), 8);
+    assert!(sf_out[0] > b0);
+    sf_c.next_batch_at_into(4, ts, &mut sf_out);
+    assert_eq!(sf_out.len(), 4);
+    let max_sf_ts: u64 = DEFAULT_SNOWFLAKE_EPOCH_MS + ((1u64 << 41) - 10);
+    let near_max_0: SnowflakeId = sf_c.next_id_at(max_sf_ts);
+    let near_max_1: SnowflakeId = sf_c.next_id_at(max_sf_ts);
+    assert!(near_max_1 > near_max_0);
+    let sf_wrap: SnowflakeGenerator = SnowflakeGenerator::new(14).unwrap();
+    let _: Vec<SnowflakeId> = sf_wrap.next_batch_at(4_096, ts);
+    let wrapped: SnowflakeId = sf_wrap.next_id_at(ts);
+    assert_eq!(wrapped.sequence(), 0);
+    let uv_live_gen: UuidV7Generator = UuidV7Generator::with_seed(100);
+    assert!(uv_live_gen.next_batch(0).is_empty());
+    let uv_live: Vec<UuidV7> = uv_live_gen.next_batch(8);
+    assert_eq!(uv_live.len(), 8);
+    for pair in uv_live.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
+    let uv_a: UuidV7Generator = UuidV7Generator::with_seed(101);
+    let uv_b: UuidV7Generator = UuidV7Generator::with_seed(102);
+    let uv_c: UuidV7Generator = UuidV7Generator::with_seed(103);
+    let u_a0: UuidV7 = uv_a.next_uuid_at(10_000);
+    let u_b0: UuidV7 = uv_b.next_uuid_at(10_000);
+    let u_a1: UuidV7 = uv_a.next_uuid_at(10_000);
+    assert!(u_a1 > u_a0);
+    let mut uv_out: Vec<UuidV7> = Vec::with_capacity(128);
+    uv_a.next_batch_at_into(8, 10_000, &mut uv_out);
+    assert_eq!(uv_out.len(), 8);
+    assert!(uv_out[0] > u_a1);
+    uv_a.next_batch_at_into(4, 15_000, &mut uv_out);
+    assert_eq!(uv_out.len(), 4);
+    let _: UuidV7 = uv_a.next_uuid_at(15_000);
+    let _: UuidV7 = uv_b.next_uuid_at(10_000);
+    let u_a2: UuidV7 = uv_a.next_uuid_at(16_000);
+    assert!(u_a2 > *uv_out.last().unwrap());
+    uv_a.next_batch_at_into(128, 16_000, &mut uv_out);
+    assert_eq!(uv_out.len(), 128);
+    let _: UuidV7 = uv_b.next_uuid_at(10_000);
+    let u_a3: UuidV7 = uv_a.next_uuid_at(16_000);
+    assert!(u_a3 > *uv_out.last().unwrap());
+    uv_b.next_batch_at_into(8, 10_000, &mut uv_out);
+    assert_eq!(uv_out.len(), 8);
+    assert!(uv_out[0] > u_b0);
+    uv_c.next_batch_into(16, &mut uv_out);
+    assert_eq!(uv_out.len(), 16);
+    let uv_wrap: UuidV7Generator = UuidV7Generator::with_seed(104);
+    uv_wrap.next_batch_at_into(4_096, 20_000, &mut uv_out);
+    assert_eq!(uv_out.last().unwrap().sequence(), 4_095);
+    uv_wrap.next_batch_at_into(4, 20_000, &mut uv_out);
+    assert_eq!(uv_out[0].sequence(), 0);
+    let uv_after: UuidV7 = uv_wrap.next_uuid_at(20_000);
+    assert_eq!(uv_after.sequence(), 4);
 }
