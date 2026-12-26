@@ -425,6 +425,19 @@ fn test_snowflake_batch_stack_base62_and_uuidv7_compact() {
     let jump_batch: Vec<SnowflakeId> =
         owned_gen.next_batch_at(4, DEFAULT_SNOWFLAKE_EPOCH_MS + 90_000);
     assert!(jump_batch[0] > after_big);
+    let mut reuse_buf: Vec<SnowflakeId> = Vec::with_capacity(64);
+    generator.next_batch_into(0, &mut reuse_buf);
+    assert!(reuse_buf.is_empty());
+    generator.next_batch_into(32, &mut reuse_buf);
+    assert_eq!(reuse_buf.len(), 32);
+    for pair in reuse_buf.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
+    owned_gen.next_batch_at_into(5_000, DEFAULT_SNOWFLAKE_EPOCH_MS + 100_000, &mut reuse_buf);
+    assert_eq!(reuse_buf.len(), 5_000);
+    for pair in reuse_buf.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
     for sample in [0u64, 1, 61, 62, 3844, 14_776_336, u64::MAX] {
         let id: SnowflakeId = SnowflakeId::from_u64(sample);
         let (buf, len): ([u8; 11], usize) = id.encode_base62_stack();
@@ -505,6 +518,18 @@ fn test_ulid_and_uuidv7_simd_encode_exact_parity_and_benchmark() {
         acc = acc.wrapping_add(buf.as_bytes()[0] as usize);
     }
     let uuid_ns: f64 = start_v.elapsed().as_nanos() as f64 / iters as f64;
+    let sf_gen: SnowflakeGenerator = SnowflakeGenerator::new(1).unwrap();
+    let _: SnowflakeId = sf_gen.next_id_at(DEFAULT_SNOWFLAKE_EPOCH_MS + 1000);
+    let mut sf_buf: Vec<SnowflakeId> = Vec::with_capacity(256);
+    let sf_rounds: usize = 20_000;
+    let start_sf: Instant = Instant::now();
+    for _ in 0..sf_rounds {
+        sf_gen.next_batch_at_into(256, DEFAULT_SNOWFLAKE_EPOCH_MS + 1000, &mut sf_buf);
+        acc = acc.wrapping_add(sf_buf[255].as_u64() as usize);
+    }
+    let sf_batch_ns: f64 = start_sf.elapsed().as_nanos() as f64 / (sf_rounds * 256) as f64;
     black_box(acc);
-    println!("[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op");
+    println!(
+        "[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op batch_256={sf_batch_ns:.2}ns/id"
+    );
 }

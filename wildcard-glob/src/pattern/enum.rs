@@ -71,6 +71,21 @@ pub(crate) enum CompiledBranch {
         /// Trailing literal suffix.
         suffix: String,
     },
+    /// Multi-wildcard literal-anchor sequence `<prefix> (W_0 L_0 ... W_k) <suffix>` without `?` or `[...]`.
+    WildAnchors {
+        /// Mandatory leading literal prefix (empty when none).
+        prefix: String,
+        /// Mandatory trailing literal suffix (empty when none).
+        suffix: String,
+        /// Minimum candidate byte length required by all fixed literals.
+        min_len: usize,
+        /// Pre-extracted `(crosses_slash, literal, first_slash_offset)` anchor steps.
+        steps: Vec<(bool, String, Option<usize>)>,
+        /// Whether the trailing wildcard crosses `/` (`true` for `**`, `false` for `*`).
+        tail_dstar: bool,
+        /// Index of a `**` step whose literal ends with `/` followed solely by single-segment `*` non-`/` steps (`usize::MAX` when absent).
+        tail_split_idx: usize,
+    },
     /// General token sequence with pre-extracted literal prefix/suffix guards.
     Tokens {
         /// Mandatory leading literal prefix (empty when none).

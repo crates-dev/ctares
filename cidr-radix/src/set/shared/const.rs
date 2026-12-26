@@ -157,11 +157,26 @@ pub(crate) const TBM_V6_START_SHIFT: u32 = 108;
 /// Tag bit on a 64-bit direct root or L2/L3 entry indicating a non-inline target (L2/L3 sub-table or `TbmNode`; sign bit for single-instruction test).
 pub(crate) const TBM_DIR_EXT_FLAG: u64 = 1u64 << 63;
 
-/// Secondary tag bit combined with `TBM_DIR_EXT_FLAG` indicating a multi-route Tree-Bitmap node walk (`TBM_DIR_EXT_FLAG | TBM_DIR_NODE_FLAG | node_idx`).
+/// Secondary tag bit combined with `TBM_DIR_EXT_FLAG` indicating a non-subtable target (`TbmLeaf` or `TbmNode`).
 pub(crate) const TBM_DIR_NODE_FLAG: u64 = 1u64 << 62;
 
-/// Combined tag for a 64-bit Tree-Bitmap node entry (`bits 63..62 == 11`).
+/// Tertiary tag bit combined with `TBM_DIR_NODE_TAG` indicating a 64-byte compact 4-route side-leaf (`TbmLeaf`).
+pub(crate) const TBM_DIR_LEAF_FLAG: u64 = 1u64 << 61;
+
+/// Combined tag for a 64-bit Tree-Bitmap node entry (`bits 63..61 == 110`).
 pub(crate) const TBM_DIR_NODE_TAG: u64 = TBM_DIR_EXT_FLAG | TBM_DIR_NODE_FLAG;
+
+/// Combined tag for a 64-bit compact side-leaf entry (`bits 63..61 == 111`).
+pub(crate) const TBM_DIR_LEAF_TAG: u64 = TBM_DIR_NODE_TAG | TBM_DIR_LEAF_FLAG;
+
+/// Bitmask isolating the 3-bit directory entry tag (`bits 63..61`).
+pub(crate) const TBM_DIR_TAG_MASK: u64 = TBM_DIR_NODE_TAG | TBM_DIR_LEAF_FLAG;
+
+/// Maximum additional prefix bits (`32`) compressed into a single 64-byte [`TbmLeaf`] side-table entry.
+pub(crate) const TBM_LEAF_MAX_EXTRA_BITS: u8 = 32;
+
+/// Maximum number of deeper routes stored inside one 64-byte [`TbmLeaf`] side-table entry.
+pub(crate) const TBM_LEAF_MAX_ROUTES: usize = 4;
 
 /// 32-bit payload mask extracting a sub-table index or Tree-Bitmap node index from a tagged 64-bit direct entry.
 pub(crate) const TBM_DIR_PAYLOAD_MASK: u64 = 0xFFFF_FFFF;

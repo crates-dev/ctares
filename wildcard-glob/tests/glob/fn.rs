@@ -561,4 +561,47 @@ fn test_first_byte_min_len_prefilter_and_multibyte_anchor_jumps() {
             .unwrap()
             .is_match("axxxdef")
     );
+    let exact_16_star: GlobPattern = GlobPattern::compile("p*s").unwrap();
+    assert!(exact_16_star.is_match("p0123456789abcdef_s"));
+    assert!(exact_16_star.is_match("p0123456789abcde_s"));
+    assert!(!exact_16_star.is_match("p0123456789abcdef/s"));
+    let tail_hit_contains: GlobPattern = GlobPattern::compile("**xy**").unwrap();
+    assert!(tail_hit_contains.is_match("0123456789abcdef0123xy"));
+    assert!(!tail_hit_contains.is_match("0123456789abcdef0123zz"));
+    assert!(!tail_hit_contains.is_match("0123456789abcdefz"));
+    let flat_wild: GlobPattern = GlobPattern::compile_flat("a*b*c*d").unwrap();
+    assert!(flat_wild.is_match("a/b/c/d"));
+    let deep_split: GlobPattern =
+        GlobPattern::compile("{src/**/components/*button*primary*.tsx,s}").unwrap();
+    assert!(!deep_split.is_match("s_short"));
+    assert!(!deep_split.is_match("sxx/components/button_primary.tsx"));
+    assert!(!deep_split.is_match("src/components_button_primary.tsx"));
+    assert!(!deep_split.is_match("src/components/x.tsx"));
+    assert!(!deep_split.is_match("src/components/0123456789_button.tsx"));
+    assert!(!deep_split.is_match("src/a/button_0123456789_primary.tsx"));
+    assert!(!deep_split.is_match("src/other_long_dir/button_primary.tsx"));
+    let deep_multi_split: GlobPattern =
+        GlobPattern::compile("src/**/foo/**/components/*button*primary*.tsx").unwrap();
+    assert!(deep_multi_split.is_match("src/a/foo/b/components/button-primary.tsx"));
+    assert!(!deep_multi_split.is_match("src/a/bar/b/components/button-primary.tsx"));
+    let non_end_slash: GlobPattern = GlobPattern::compile("a**b/c*d*e").unwrap();
+    assert!(non_end_slash.is_match("a/x/b/c_d_e"));
+    assert!(!non_end_slash.is_match("a/x/b/c_d/e"));
+    let star_slash_mid: GlobPattern = GlobPattern::compile("a*bb/ccccc*d*e").unwrap();
+    assert!(star_slash_mid.is_match("a_xx_bb/ccccc_d_e"));
+    assert!(!star_slash_mid.is_match("a_no_slash_bb_ccccc_d_e"));
+    assert!(!star_slash_mid.is_match("a/ccccc_d_e"));
+    assert!(!star_slash_mid.is_match("a_xx_bb/ddddd_d_e"));
+    assert!(!star_slash_mid.is_match("a_0123456789_bb/ce"));
+    let dstar_short_wild: GlobPattern = GlobPattern::compile("p**alpha**0123456789*z").unwrap();
+    assert!(!dstar_short_wild.is_match("p/0123456789_alpha/01234_z"));
+    let dstar_dstar_wild: GlobPattern = GlobPattern::compile("p**alpha**beta*z").unwrap();
+    assert!(dstar_dstar_wild.is_match("p/alpha/x/beta_z"));
+    let long_tok_q: GlobPattern =
+        GlobPattern::compile("a**012345678901234567890123456789012345*?").unwrap();
+    assert!(long_tok_q.is_match("a/xx/012345678901234567890123456789012345_ok"));
+    let non_ascii_tok_q: GlobPattern = GlobPattern::compile("a*β*c?").unwrap();
+    assert!(non_ascii_tok_q.is_match("a_1_β_2_c9"));
+    let star_slash_tok_q: GlobPattern = GlobPattern::compile("a*/b?").unwrap();
+    assert!(star_slash_tok_q.is_match("a_123/b9"));
 }

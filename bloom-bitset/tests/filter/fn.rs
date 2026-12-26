@@ -379,7 +379,50 @@ fn test_prefetched_batch_filters_and_benchmark() {
     }
     let cbf_ns: f64 = start_cbf.elapsed().as_nanos() as f64 / (rounds * key_refs.len()) as f64;
     black_box(acc);
-    println!("[bench bloom-bitset] blocked_batch={bf_ns:.2}ns/op counting_batch={cbf_ns:.2}ns/op");
+    let keys_28: Vec<String> = (0..16_384usize)
+        .map(|idx: usize| format!("bloom-key-28-byte-id-{idx:07}"))
+        .collect();
+    let refs_28: Vec<&[u8]> = keys_28.iter().map(String::as_bytes).collect();
+    let mut bf_28: BlockedBloomFilter = BlockedBloomFilter::with_rate(131_072, 0.01);
+    let _: usize = bf_28.insert_batch(&refs_28);
+    let mut out_28: Vec<bool> = Vec::with_capacity(refs_28.len());
+    let rounds_28: usize = 64;
+    let start_28: Instant = Instant::now();
+    let mut hits_28: usize = 0;
+    for _ in 0..rounds_28 {
+        bf_28.contains_batch_into(black_box(&refs_28), &mut out_28);
+        hits_28 += usize::from(out_28[0]);
+    }
+    let mops_28: f64 =
+        (rounds_28 * refs_28.len()) as f64 * 1_000.0 / start_28.elapsed().as_nanos() as f64;
+    assert_eq!(hits_28, rounds_28);
+    let mut bf_k8: BlockedBloomFilter = BlockedBloomFilter::with_blocks(4_096, 8);
+    let _: usize = bf_k8.insert_batch(&refs_28[..64]);
+    bf_k8.contains_batch_into(&refs_28[..64], &mut out_28);
+    assert!(out_28.iter().all(|&b: &bool| b));
+    let mut bf_k5: BlockedBloomFilter = BlockedBloomFilter::with_blocks(4_096, 5);
+    let _: usize = bf_k5.insert_batch(&refs_28[..64]);
+    bf_k5.contains_batch_into(&refs_28[..64], &mut out_28);
+    assert!(out_28.iter().all(|&b: &bool| b));
+    let mut mixed_8: Vec<&[u8]> = Vec::with_capacity(64);
+    for (idx, item) in refs_28.iter().enumerate().take(64usize) {
+        if idx % 7 == 0 {
+            mixed_8.push(b"tiny");
+        } else {
+            mixed_8.push(*item);
+        }
+    }
+    let _: usize = bf_k8.insert_batch(&mixed_8);
+    bf_k8.contains_batch_into(&mixed_8, &mut out_28);
+    assert!(out_28.iter().all(|&b: &bool| b));
+    for c_len in [9usize, 12, 13] {
+        cbf.contains_batch_into(&key_refs[..c_len], &mut out_28);
+        assert_eq!(out_28.len(), c_len);
+        assert!(out_28.iter().all(|&b: &bool| b));
+    }
+    println!(
+        "[bench bloom-bitset] blocked_batch={bf_ns:.2}ns/op counting_batch={cbf_ns:.2}ns/op batch_28B={mops_28:.1}M/s"
+    );
 }
 
 #[test]

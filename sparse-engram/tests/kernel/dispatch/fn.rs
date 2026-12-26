@@ -1547,3 +1547,96 @@ fn worker_pool_unparks_parked_workers_deterministically() {
     assert_eq!(be2, ComputeBackend::CpuMulti);
     assert_eq!(r1, r2);
 }
+
+#[test]
+fn packed32_prefix_groups_and_sat4_init_sizes_match_scalar() {
+    let width: u16 = 256;
+    let mut rng: SeededRng = SeededRng::new(0x5A17_C105);
+    let mut idx: InvertedBitIndex = InvertedBitIndex::with_width(width);
+    for id in 0..8_448_u32 {
+        let mut bits: Vec<u16> = Vec::with_capacity(16);
+        if id % 128 == 0 {
+            for b in 0..12_u16 {
+                bits.push(b);
+            }
+            bits.push(40 + ((id / 128) % 8) as u16);
+        } else if id % 97 == 0 {
+            for b in 100..112_u16 {
+                bits.push(b);
+            }
+            bits.push(200);
+        } else {
+            let sdr: Sdr = Sdr::random_block_code(width, 32, &mut rng).unwrap();
+            idx.insert(id, &sdr);
+            continue;
+        }
+        bits.sort_unstable();
+        idx.insert(id, &Sdr::from_bits(width, bits).unwrap());
+    }
+    let mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&idx).unwrap();
+    let mut queries: Vec<Sdr> = Vec::new();
+    for q in 0..8_u16 {
+        let mut bits: Vec<u16> = (0..10_u16).collect();
+        if q < 2 {
+            bits.push(20);
+            bits.push(21);
+        } else if q < 4 {
+            bits.push(22);
+        }
+        bits.push(40 + q);
+        bits.push(60 + q);
+        bits.sort_unstable();
+        queries.push(Sdr::from_bits(width, bits).unwrap());
+    }
+    for q in 0..4_u16 {
+        let mut bits: Vec<u16> = (100..108_u16).collect();
+        bits.push(120 + q);
+        bits.sort_unstable();
+        queries.push(Sdr::from_bits(width, bits).unwrap());
+    }
+    queries.push(Sdr::from_bits(width, vec![140, 141, 142, 143, 144]).unwrap());
+    queries.push(Sdr::from_bits(width, vec![140, 141, 142, 150, 151]).unwrap());
+    queries.push(Sdr::from_bits(width, vec![140, 141, 160, 161, 162]).unwrap());
+    queries.push(Sdr::from_bits(width, vec![140, 141, 163, 164, 165]).unwrap());
+    queries.push(Sdr::from_bits(width, vec![170, 171, 172]).unwrap());
+    queries.push(Sdr::from_bits(width, vec![170, 171, 173]).unwrap());
+    queries.push(Sdr::from_bits(width, vec![180]).unwrap());
+    queries.push(Sdr::from_bits(width, vec![181, 182]).unwrap());
+    queries.push(Sdr::from_bits(width, vec![183, 184, 185]).unwrap());
+    queries.push(Sdr::from_bits(width, vec![186, 187, 188, 189]).unwrap());
+    queries.push(Sdr::from_bits(width, (190..198_u16).collect()).unwrap());
+    queries.push(Sdr::from_bits(width, (200..211_u16).collect()).unwrap());
+    for s in 0..12_u16 {
+        queries.push(Sdr::from_bits(width, vec![220 + s * 2, 221 + s * 2]).unwrap());
+    }
+    let q_refs: Vec<&Sdr> = queries.iter().collect();
+    for thr in [1_usize, 2, 3, 4, 5, 6, 7, 8, 9] {
+        let got: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&q_refs, thr, None);
+        for (qi, q) in queries.iter().enumerate() {
+            assert_eq!(got[qi], mat.query_overlaps_swar(q, thr as u32, None));
+        }
+    }
+    let got_topk: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&q_refs, 4, Some(3));
+    for (qi, q) in queries.iter().enumerate() {
+        assert_eq!(got_topk[qi], mat.query_overlaps_swar(q, 4, Some(3)));
+    }
+    let mut big_idx: InvertedBitIndex = InvertedBitIndex::with_width(512);
+    let exact_q: Sdr = Sdr::from_bits(512, (1..=10_u16).collect()).unwrap();
+    big_idx.insert(0, &exact_q);
+    for d in 1..10_000_u32 {
+        let s: Sdr = Sdr::from_bits(512, vec![((d % 400) + 20) as u16]).unwrap();
+        big_idx.insert(d, &s);
+    }
+    let big_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&big_idx).unwrap();
+    let mut big_queries: Vec<Sdr> = Vec::new();
+    big_queries.push(exact_q.clone());
+    for i in 0..8_u16 {
+        big_queries.push(Sdr::from_bits(512, (100 + i..110 + i).collect()).unwrap());
+    }
+    let big_refs: Vec<&Sdr> = big_queries.iter().collect();
+    let big_got: Vec<Vec<BitOverlap>> = big_mat.query_overlaps_batch_swar(&big_refs, 9, Some(1));
+    assert_eq!(
+        big_got[0],
+        big_mat.query_overlaps_swar(&exact_q, 9, Some(1))
+    );
+}

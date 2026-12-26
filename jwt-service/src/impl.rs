@@ -2060,6 +2060,60 @@ impl JwtService {
                     (*inner, *outer, scratch.cached_unix_sec())
                 });
             let mut idx: usize = 0;
+            while idx + 4 <= len {
+                let s0: &str = tokens[idx].as_ref();
+                let s1: &str = tokens[idx + 1].as_ref();
+                let s2: &str = tokens[idx + 2].as_ref();
+                let s3: &str = tokens[idx + 3].as_ref();
+                let b0: &[u8] = s0.as_bytes();
+                let b1: &[u8] = s1.as_bytes();
+                let b2: &[u8] = s2.as_bytes();
+                let b3: &[u8] = s3.as_bytes();
+                if let (
+                    Some((d1_0, d2_0, sig0)),
+                    Some((d1_1, d2_1, sig1)),
+                    Some((d1_2, d2_2, sig2)),
+                    Some((d1_3, d2_3, sig3)),
+                ) = (
+                    JwtTlsScratch::split_hs256_parts(b0),
+                    JwtTlsScratch::split_hs256_parts(b1),
+                    JwtTlsScratch::split_hs256_parts(b2),
+                    JwtTlsScratch::split_hs256_parts(b3),
+                ) {
+                    let ok_quad: [bool; 4] = hmac_sha256_verify_b64_batch_4(
+                        &inner_copy,
+                        &outer_copy,
+                        [&b0[..d2_0], &b1[..d2_1], &b2[..d2_2], &b3[..d2_3]],
+                        [sig0, sig1, sig2, sig3],
+                    );
+                    let items: [(&str, &[u8], bool); 4] = [
+                        (s0, &b0[d1_0 + 1..d2_0], ok_quad[0]),
+                        (s1, &b1[d1_1 + 1..d2_1], ok_quad[1]),
+                        (s2, &b2[d1_2 + 1..d2_2], ok_quad[2]),
+                        (s3, &b3[d1_3 + 1..d2_3], ok_quad[3]),
+                    ];
+                    for (tok_s, payload_b64, sig_ok) in items {
+                        let res: Result<JwtExtraJwtClaims, JwtValidationError> = if sig_ok
+                            && let Some(parsed) = Self::decode_standard_claims_stack(
+                                payload_b64,
+                                validation,
+                                now,
+                                hoisted_iss,
+                            ) {
+                            parsed
+                        } else {
+                            self.validate_token_str(tok_s)
+                        };
+                        out.push(res);
+                    }
+                } else {
+                    out.push(self.validate_token_str(s0));
+                    out.push(self.validate_token_str(s1));
+                    out.push(self.validate_token_str(s2));
+                    out.push(self.validate_token_str(s3));
+                }
+                idx += 4;
+            }
             while idx + 2 <= len {
                 let s0: &str = tokens[idx].as_ref();
                 let s1: &str = tokens[idx + 1].as_ref();
@@ -2894,20 +2948,24 @@ impl JwtService {
             let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
                 [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
             // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
-            if let Some(decoded_len) =
-                unsafe { b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>()) }
+            if let Some((decoded_len, plain_ascii)) =
+                unsafe { b64url_decode_raw_plain(payload_b64, stack_buf.as_mut_ptr().cast::<u8>()) }
             {
-                // SAFETY: `b64url_decode_raw` initialized `decoded_len` bytes at `stack_buf`.
+                // SAFETY: `b64url_decode_raw_plain` initialized `decoded_len` bytes at `stack_buf`.
                 let payload_slice: &[u8] =
                     unsafe { slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len) };
                 let mut staged: [MaybeUninit<(&str, ExtraClaimValueRef<'_>)>; EXTRA_STACK_SLOTS] =
                     [const { MaybeUninit::uninit() }; EXTRA_STACK_SLOTS];
-                if let Some((sub, iss, exp, iat, saw_aud, staged_len)) =
-                    scan_extra_claims_borrowed(payload_slice, &mut staged)
+                let scanned: Option<BorrowedExtraScan<'_>> = if plain_ascii {
+                    scan_extra_claims_borrowed::<true>(payload_slice, &mut staged)
+                } else {
+                    scan_extra_claims_borrowed::<false>(payload_slice, &mut staged)
+                };
+                if let Some((sub, iss, exp, iat, saw_aud, staged_len)) = scanned
                     && !(validation.validate_aud && saw_aud)
                 {
                     JwtTlsScratch::validate_standard_claims(validation, now, exp, None, sub, iss)?;
-                    // SAFETY: `scan_extra_claims_borrowed` initialized `staged[..staged_len]`.
+                    // SAFETY: `scan_extra_claims_borrowed*` initialized `staged[..staged_len]`.
                     let entries: &[(&str, ExtraClaimValueRef<'_>)] = unsafe {
                         slice::from_raw_parts(
                             staged.as_ptr().cast::<(&str, ExtraClaimValueRef<'_>)>(),
@@ -2926,6 +2984,85 @@ impl JwtService {
             }
         }
         self.validate_token_extra_borrowed_slow(token_str, visitor)
+    }
+
+    /// Validates a single pre-verified extra-claims token onto `out` using stack decoding and fallback.
+    ///
+    /// # Arguments
+    ///
+    /// - `(&str, &[u8], bool)` - `(raw_token, payload_b64, sig_ok)` tuple.
+    /// - `&mut [MaybeUninit<u8>; STACK_JSON_BUF_LEN]` - Reusable stack decode scratch buffer.
+    /// - `(&Validation, u64, Option<Option<&[u8]>>)` - `(validation, now, hoisted_iss)` validation context.
+    /// - `&mut Vec<Result<R, JwtValidationError>>` - Destination output vector.
+    /// - `&mut F` - User visitor callback.
+    #[inline(always)]
+    fn push_verified_extra_borrowed<R, F>(
+        &self,
+        item: (&str, &[u8], bool),
+        stack_buf: &mut [MaybeUninit<u8>; STACK_JSON_BUF_LEN],
+        ctx: (&Validation, u64, Option<Option<&[u8]>>),
+        out: &mut Vec<Result<R, JwtValidationError>>,
+        visitor: &mut F,
+    ) where
+        F: FnMut(&ExtraClaimsRef<'_>) -> R,
+    {
+        let (tok_s, payload_b64, sig_ok): (&str, &[u8], bool) = item;
+        let (validation, now, hoisted_iss): (&Validation, u64, Option<Option<&[u8]>>) = ctx;
+        let mut handled: Option<Result<R, JwtValidationError>> = None;
+        if sig_ok && payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
+            // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
+            if let Some((decoded_len, plain_ascii)) =
+                unsafe { b64url_decode_raw_plain(payload_b64, stack_buf.as_mut_ptr().cast::<u8>()) }
+            {
+                // SAFETY: `b64url_decode_raw_plain` initialized `decoded_len` bytes at `stack_buf`.
+                let payload_slice: &[u8] =
+                    unsafe { slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len) };
+                let mut staged: [MaybeUninit<(&str, ExtraClaimValueRef<'_>)>; EXTRA_STACK_SLOTS] =
+                    [const { MaybeUninit::uninit() }; EXTRA_STACK_SLOTS];
+                let scanned: Option<BorrowedExtraScan<'_>> = if plain_ascii {
+                    scan_extra_claims_borrowed::<true>(payload_slice, &mut staged)
+                } else {
+                    scan_extra_claims_borrowed::<false>(payload_slice, &mut staged)
+                };
+                if let Some((sub, iss, exp, iat, saw_aud, staged_len)) = scanned
+                    && !(validation.validate_aud && saw_aud)
+                {
+                    handled = match Self::validate_standard_claims_hoisted(
+                        validation,
+                        now,
+                        exp,
+                        None,
+                        sub,
+                        iss,
+                        hoisted_iss,
+                    ) {
+                        Ok(()) => {
+                            // SAFETY: `scan_extra_claims_borrowed` initialized `staged[..staged_len]`.
+                            let entries: &[(&str, ExtraClaimValueRef<'_>)] = unsafe {
+                                slice::from_raw_parts(
+                                    staged.as_ptr().cast::<(&str, ExtraClaimValueRef<'_>)>(),
+                                    staged_len,
+                                )
+                            };
+                            let claims_ref: ExtraClaimsRef<'_> = ExtraClaimsRef {
+                                sub,
+                                iss,
+                                exp,
+                                iat,
+                                entries,
+                            };
+                            Some(Ok(visitor(&claims_ref)))
+                        }
+                        Err(err) => Some(Err(err)),
+                    };
+                }
+            }
+        }
+        if let Some(outcome) = handled {
+            out.push(outcome);
+        } else {
+            out.push(self.validate_token_extra_borrowed(tok_s, visitor));
+        }
     }
 
     /// Validates a batch of JWT tokens in pairs into reusable `out` using dual-stream SHA-256 and zero-allocation borrowed claims.
@@ -2971,6 +3108,57 @@ impl JwtService {
                     (*inner, *outer, scratch.cached_unix_sec())
                 });
             let mut idx: usize = 0;
+            let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+            while idx + 4 <= len {
+                let s0: &str = tokens[idx].as_ref();
+                let s1: &str = tokens[idx + 1].as_ref();
+                let s2: &str = tokens[idx + 2].as_ref();
+                let s3: &str = tokens[idx + 3].as_ref();
+                let b0: &[u8] = s0.as_bytes();
+                let b1: &[u8] = s1.as_bytes();
+                let b2: &[u8] = s2.as_bytes();
+                let b3: &[u8] = s3.as_bytes();
+                if let (
+                    Some((d1_0, d2_0, sig0)),
+                    Some((d1_1, d2_1, sig1)),
+                    Some((d1_2, d2_2, sig2)),
+                    Some((d1_3, d2_3, sig3)),
+                ) = (
+                    JwtTlsScratch::split_hs256_parts(b0),
+                    JwtTlsScratch::split_hs256_parts(b1),
+                    JwtTlsScratch::split_hs256_parts(b2),
+                    JwtTlsScratch::split_hs256_parts(b3),
+                ) {
+                    let ok_quad: [bool; 4] = hmac_sha256_verify_b64_batch_4(
+                        &inner_copy,
+                        &outer_copy,
+                        [&b0[..d2_0], &b1[..d2_1], &b2[..d2_2], &b3[..d2_3]],
+                        [sig0, sig1, sig2, sig3],
+                    );
+                    let payloads: [(&str, &[u8], bool); 4] = [
+                        (s0, &b0[d1_0 + 1..d2_0], ok_quad[0]),
+                        (s1, &b1[d1_1 + 1..d2_1], ok_quad[1]),
+                        (s2, &b2[d1_2 + 1..d2_2], ok_quad[2]),
+                        (s3, &b3[d1_3 + 1..d2_3], ok_quad[3]),
+                    ];
+                    for item in payloads {
+                        self.push_verified_extra_borrowed(
+                            item,
+                            &mut stack_buf,
+                            (validation, now, hoisted_iss),
+                            out,
+                            &mut visitor,
+                        );
+                    }
+                } else {
+                    out.push(self.validate_token_extra_borrowed(s0, &mut visitor));
+                    out.push(self.validate_token_extra_borrowed(s1, &mut visitor));
+                    out.push(self.validate_token_extra_borrowed(s2, &mut visitor));
+                    out.push(self.validate_token_extra_borrowed(s3, &mut visitor));
+                }
+                idx += 4;
+            }
             while idx + 2 <= len {
                 let s0: &str = tokens[idx].as_ref();
                 let s1: &str = tokens[idx + 1].as_ref();
@@ -2990,67 +3178,14 @@ impl JwtService {
                         (s0, &b0[d1_0 + 1..d2_0], ok_pair[0]),
                         (s1, &b1[d1_1 + 1..d2_1], ok_pair[1]),
                     ];
-                    for (tok_s, payload_b64, sig_ok) in payloads {
-                        let mut handled: Option<Result<R, JwtValidationError>> = None;
-                        if sig_ok && payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
-                            let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
-                                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
-                            // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
-                            if let Some(decoded_len) = unsafe {
-                                b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>())
-                            } {
-                                // SAFETY: `b64url_decode_raw` initialized `decoded_len` bytes at `stack_buf`.
-                                let payload_slice: &[u8] = unsafe {
-                                    slice::from_raw_parts(
-                                        stack_buf.as_ptr().cast::<u8>(),
-                                        decoded_len,
-                                    )
-                                };
-                                let mut staged: [MaybeUninit<(&str, ExtraClaimValueRef<'_>)>;
-                                    EXTRA_STACK_SLOTS] =
-                                    [const { MaybeUninit::uninit() }; EXTRA_STACK_SLOTS];
-                                if let Some((sub, iss, exp, iat, saw_aud, staged_len)) =
-                                    scan_extra_claims_borrowed(payload_slice, &mut staged)
-                                    && !(validation.validate_aud && saw_aud)
-                                {
-                                    handled = match Self::validate_standard_claims_hoisted(
-                                        validation,
-                                        now,
-                                        exp,
-                                        None,
-                                        sub,
-                                        iss,
-                                        hoisted_iss,
-                                    ) {
-                                        Ok(()) => {
-                                            // SAFETY: `scan_extra_claims_borrowed` initialized `staged[..staged_len]`.
-                                            let entries: &[(&str, ExtraClaimValueRef<'_>)] = unsafe {
-                                                slice::from_raw_parts(
-                                                    staged
-                                                        .as_ptr()
-                                                        .cast::<(&str, ExtraClaimValueRef<'_>)>(),
-                                                    staged_len,
-                                                )
-                                            };
-                                            let claims_ref: ExtraClaimsRef<'_> = ExtraClaimsRef {
-                                                sub,
-                                                iss,
-                                                exp,
-                                                iat,
-                                                entries,
-                                            };
-                                            Some(Ok(visitor(&claims_ref)))
-                                        }
-                                        Err(err) => Some(Err(err)),
-                                    };
-                                }
-                            }
-                        }
-                        if let Some(outcome) = handled {
-                            out.push(outcome);
-                        } else {
-                            out.push(self.validate_token_extra_borrowed(tok_s, &mut visitor));
-                        }
+                    for item in payloads {
+                        self.push_verified_extra_borrowed(
+                            item,
+                            &mut stack_buf,
+                            (validation, now, hoisted_iss),
+                            out,
+                            &mut visitor,
+                        );
                     }
                 } else {
                     out.push(self.validate_token_extra_borrowed(s0, &mut visitor));

@@ -405,9 +405,10 @@ impl CronSchedule {
             weekday_restricted,
         } = self;
         if *seconds == 1 && *months == ALL_MONTHS_MASK && !*day_restricted && after_unix_secs >= 0 {
-            let total_mins: u64 = (after_unix_secs as u64) / 60 + 1;
-            let total_hours: u64 = total_mins / 60;
-            let start_days: u64 = total_mins / 1_440;
+            let u_next: u64 = (after_unix_secs as u64) + 60;
+            let total_mins: u64 = u_next / 60;
+            let total_hours: u64 = u_next / 3_600;
+            let start_days: u64 = u_next / 86_400;
             let w7: u64 = *weekdays;
             let dow: u8 = ((start_days + 4) % 7) as u8;
             if (w7 & (1u64 << dow)) != 0 {
@@ -422,12 +423,12 @@ impl CronSchedule {
                     let m_mask: u64 = if h == hour { m_rem } else { *minutes };
                     let m: u32 = m_mask.trailing_zeros();
                     return Some(
-                        (start_days as i64) * 86_400 + i64::from(h) * 3600 + i64::from(m) * 60,
+                        (start_days as i64) * 86_400 + i64::from(h) * 3_600 + i64::from(m) * 60,
                     );
                 }
             }
-            let first_hm_secs: i64 =
-                i64::from(hours.trailing_zeros()) * 3600 + i64::from(minutes.trailing_zeros()) * 60;
+            let first_hm_secs: i64 = i64::from(hours.trailing_zeros()) * 3_600
+                + i64::from(minutes.trailing_zeros()) * 60;
             let w14: u64 = w7 | (w7 << 7);
             let delta_days: i64 = i64::from((w14 >> (dow + 1)).trailing_zeros()) + 1;
             return Some(((start_days as i64) + delta_days) * 86_400 + first_hm_secs);
@@ -847,9 +848,10 @@ impl CronSchedule {
             weekday_restricted,
         } = self;
         if *seconds == 1 && *months == ALL_MONTHS_MASK && !*day_restricted && start_secs >= 0 {
-            let total_mins: u64 = (start_secs as u64) / 60;
-            let total_hours: u64 = total_mins / 60;
-            let start_days: u64 = total_mins / 1_440;
+            let u_start: u64 = start_secs as u64;
+            let total_mins: u64 = u_start / 60;
+            let total_hours: u64 = u_start / 3_600;
+            let start_days: u64 = u_start / 86_400;
             let w7: u64 = *weekdays;
             let dow: u8 = ((start_days + 4) % 7) as u8;
             if (w7 & (1u64 << dow)) != 0 {
@@ -864,11 +866,11 @@ impl CronSchedule {
                     let m_mask: u64 = if h == hour { m_rem } else { *minutes };
                     let m: u32 = 63 - m_mask.leading_zeros();
                     return Some(
-                        (start_days as i64) * 86_400 + i64::from(h) * 3600 + i64::from(m) * 60,
+                        (start_days as i64) * 86_400 + i64::from(h) * 3_600 + i64::from(m) * 60,
                     );
                 }
             }
-            let last_hm_secs: i64 = i64::from(63 - hours.leading_zeros()) * 3600
+            let last_hm_secs: i64 = i64::from(63 - hours.leading_zeros()) * 3_600
                 + i64::from(63 - minutes.leading_zeros()) * 60;
             let w14: u64 = w7 | (w7 << 7);
             let prev_w: u64 = w14 & ((1u64 << (dow + 7)) - 1);

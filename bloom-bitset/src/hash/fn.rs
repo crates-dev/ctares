@@ -89,10 +89,11 @@ fn extract_pair(bytes: &[u8], seed: u64) -> (u64, u64) {
             (0, 0)
         }
     } else if len <= 32 {
-        let s1: u64 = wymix(read_u64_le(bytes, 0) ^ MIX_M1, read_u64_le(bytes, 8) ^ seed);
         (
-            read_u64_le(bytes, len - 16) ^ s1,
-            read_u64_le(bytes, len - 8),
+            read_u64_le(bytes, 0).wrapping_add(read_u64_le(bytes, len - 16).rotate_left(29))
+                ^ MIX_M1,
+            read_u64_le(bytes, 8).wrapping_add(read_u64_le(bytes, len - 8).rotate_left(35))
+                ^ MIX_INC,
         )
     } else {
         let mut s: u64 = seed;
@@ -173,18 +174,22 @@ pub(crate) fn hash_pair_4(k0: &[u8], k1: &[u8], k2: &[u8], k3: &[u8]) -> [(u64, 
         let seed1: u64 = FNV_OFFSET ^ (l1 as u64);
         let seed2: u64 = FNV_OFFSET ^ (l2 as u64);
         let seed3: u64 = FNV_OFFSET ^ (l3 as u64);
-        let s0: u64 = wymix(read_u64_le(k0, 0) ^ MIX_M1, read_u64_le(k0, 8) ^ seed0);
-        let s1: u64 = wymix(read_u64_le(k1, 0) ^ MIX_M1, read_u64_le(k1, 8) ^ seed1);
-        let s2: u64 = wymix(read_u64_le(k2, 0) ^ MIX_M1, read_u64_le(k2, 8) ^ seed2);
-        let s3: u64 = wymix(read_u64_le(k3, 0) ^ MIX_M1, read_u64_le(k3, 8) ^ seed3);
-        let a0: u64 = read_u64_le(k0, l0 - 16) ^ s0;
-        let b0: u64 = read_u64_le(k0, l0 - 8);
-        let a1: u64 = read_u64_le(k1, l1 - 16) ^ s1;
-        let b1: u64 = read_u64_le(k1, l1 - 8);
-        let a2: u64 = read_u64_le(k2, l2 - 16) ^ s2;
-        let b2: u64 = read_u64_le(k2, l2 - 8);
-        let a3: u64 = read_u64_le(k3, l3 - 16) ^ s3;
-        let b3: u64 = read_u64_le(k3, l3 - 8);
+        let a0: u64 =
+            read_u64_le(k0, 0).wrapping_add(read_u64_le(k0, l0 - 16).rotate_left(29)) ^ MIX_M1;
+        let b0: u64 =
+            read_u64_le(k0, 8).wrapping_add(read_u64_le(k0, l0 - 8).rotate_left(35)) ^ MIX_INC;
+        let a1: u64 =
+            read_u64_le(k1, 0).wrapping_add(read_u64_le(k1, l1 - 16).rotate_left(29)) ^ MIX_M1;
+        let b1: u64 =
+            read_u64_le(k1, 8).wrapping_add(read_u64_le(k1, l1 - 8).rotate_left(35)) ^ MIX_INC;
+        let a2: u64 =
+            read_u64_le(k2, 0).wrapping_add(read_u64_le(k2, l2 - 16).rotate_left(29)) ^ MIX_M1;
+        let b2: u64 =
+            read_u64_le(k2, 8).wrapping_add(read_u64_le(k2, l2 - 8).rotate_left(35)) ^ MIX_INC;
+        let a3: u64 =
+            read_u64_le(k3, 0).wrapping_add(read_u64_le(k3, l3 - 16).rotate_left(29)) ^ MIX_M1;
+        let b3: u64 =
+            read_u64_le(k3, 8).wrapping_add(read_u64_le(k3, l3 - 8).rotate_left(35)) ^ MIX_INC;
         let r0: u128 = ((a0 ^ MIX_M2) as u128).wrapping_mul((b0 ^ seed0) as u128);
         let r1: u128 = ((a1 ^ MIX_M2) as u128).wrapping_mul((b1 ^ seed1) as u128);
         let r2: u128 = ((a2 ^ MIX_M2) as u128).wrapping_mul((b2 ^ seed2) as u128);

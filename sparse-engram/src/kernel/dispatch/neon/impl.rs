@@ -524,8 +524,47 @@ impl BitPlaneMatrix {
         let len: usize = offs.len();
         // SAFETY: Caller guarantees `1 <= len <= 63` and every `off * 32 + 32` stays in bounds.
         unsafe {
+            if len >= 8 {
+                let p_idx: *const u64 = offs.as_ptr().cast::<u64>();
+                let lo4: u64 = p_idx.read_unaligned();
+                let hi4: u64 = p_idx.add(1).read_unaligned();
+                let (w0a, w0b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, (lo4 & 0xFFFF) as usize);
+                let (w1a, w1b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, ((lo4 >> 16) & 0xFFFF) as usize);
+                let (w2a, w2b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, ((lo4 >> 32) & 0xFFFF) as usize);
+                let (w3a, w3b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, (lo4 >> 48) as usize);
+                let (w4a, w4b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, (hi4 & 0xFFFF) as usize);
+                let (w5a, w5b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, ((hi4 >> 16) & 0xFFFF) as usize);
+                let (w6a, w6b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, ((hi4 >> 32) & 0xFFFF) as usize);
+                let (w7a, w7b): (uint64x2_t, uint64x2_t) =
+                    Self::neon_load_packed32(base, (hi4 >> 48) as usize);
+                let init0: [uint64x2_t; 6] =
+                    Self::neon_csa_init_8([w0a, w1a, w2a, w3a, w4a, w5a, w6a, w7a], zero);
+                let init1: [uint64x2_t; 6] =
+                    Self::neon_csa_init_8([w0b, w1b, w2b, w3b, w4b, w5b, w6b, w7b], zero);
+                let mut acc0: [uint64x2_t; 4] = [init0[0], init0[1], init0[2], init0[3]];
+                let mut acc1: [uint64x2_t; 4] = [init1[0], init1[1], init1[2], init1[3]];
+                if len > 8 {
+                    Self::neon_accum_sat4_packed32_u16(
+                        base,
+                        offs.get_unchecked(8..),
+                        &mut acc0,
+                        &mut acc1,
+                    );
+                }
+                return (acc0, acc1);
+            }
             let (w0a, w0b): (uint64x2_t, uint64x2_t) =
                 Self::neon_load_packed32(base, usize::from(*offs.get_unchecked(0)));
+            if len == 1 {
+                return ([w0a, zero, zero, zero], [w0b, zero, zero, zero]);
+            }
             let (w1a, w1b): (uint64x2_t, uint64x2_t) =
                 Self::neon_load_packed32(base, usize::from(*offs.get_unchecked(1)));
             if len == 2 {
@@ -784,7 +823,7 @@ impl BitPlaneMatrix {
     ///
     /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
     /// - `(usize, usize)` - `(base_doc, item_capacity)` for the 256-doc pair.
-    /// - `(&[u16], &[u16])` - `(shared, unique)` plane indices forming the query.
+    /// - `&[u16]` - Complete query bit-plane slice.
     /// - `(uint64x2_t, uint64x2_t)` - Exact threshold hit masks `(ge0, ge1)` from the saturating 4-plane pass.
     /// - `&mut Vec<BitOverlap>` - Output hit collector.
     /// - `&mut u32` - Running maximum observed overlap.
@@ -794,20 +833,18 @@ impl BitPlaneMatrix {
     unsafe fn neon_recompute_emit_pair_hits_cold(
         base: *const u8,
         doc_cap: (usize, usize),
-        slices: (&[u16], &[u16]),
+        q_bits: &[u16],
         ge: (uint64x2_t, uint64x2_t),
         hits: &mut Vec<BitOverlap>,
         max_ov: &mut u32,
     ) {
         let (base_doc, cap): (usize, usize) = doc_cap;
-        let (shared, unique): (&[u16], &[u16]) = slices;
         // SAFETY: NEON is baseline on little-endian aarch64 and every plane index stays within `base`.
         unsafe {
             let zero: uint64x2_t = vdupq_n_u64(0);
             let mut acc0: [uint64x2_t; 6] = [zero; 6];
             let mut acc1: [uint64x2_t; 6] = [zero; 6];
-            Self::neon_accum_pair6_packed32_u16(base, shared, &mut acc0, &mut acc1);
-            Self::neon_accum_pair6_packed32_u16(base, unique, &mut acc0, &mut acc1);
+            Self::neon_accum_pair6_packed32_u16(base, q_bits, &mut acc0, &mut acc1);
             Self::neon_emit_block_hits(base_doc, cap, ge.0, &acc0, hits, max_ov);
             Self::neon_emit_block_hits(base_doc + 128, cap, ge.1, &acc1, hits, max_ov);
         }
@@ -1322,14 +1359,14 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Evaluates a specialized zero-branch batch of `<= 63`-bit Jaccard pairs and unpaired singles over packed `32B`-per-plane sub-tiles at a compile-time constant threshold `THR` (`1..=8`).
+    /// Evaluates a specialized zero-branch batch of `<= 63`-bit multi-query prefix groups, Jaccard pairs, and unpaired singles over packed `32B`-per-plane sub-tiles at a compile-time constant threshold `THR` (`1..=8`).
     ///
     /// # Arguments
     ///
     /// - `(&[(*const u8, usize)], usize)` - Packed `32B`-per-plane sub-tile `(base_ptr, base_doc)` descriptors and total matrix item capacity `cap`.
-    /// - `&[u16]` - Flat pre-scaled `u16` byte offsets (`compact_idx << 5`).
-    /// - `&[JaccardPairDesc]` - Pre-filtered pairs guaranteed to have `slot_b != usize::MAX`, `s_len >= 1`, `s_len + ua_len <= 63`, and `s_len + ub_len <= 63`.
-    /// - `(&[(usize, usize, usize)], &[u16])` - Pre-filtered unpaired single-query `(slot, flat_off, flat_len)` descriptors and backing flat query plane buffer.
+    /// - `(&[u16], &[JaccardGroupDesc], &[JaccardPairDesc])` - Multi-query group bits, group descriptors, and grouped pair members.
+    /// - `(&[u16], &[JaccardPairDesc])` - Flat pair bit-plane buffer and standalone 2-query Jaccard pairs.
+    /// - `PackedSinglesCtx<'_>` - Unpaired single-query descriptors, backing flat query plane buffer, and per-slot query ranges.
     /// - `&[usize]` - Slot-to-query index mapping.
     /// - `&mut [Vec<BitOverlap>]` - Destination hit lists indexed by query index.
     /// - `&mut [u32]` - Running per-slot maximum overlap slice.
@@ -1337,21 +1374,84 @@ impl BitPlaneMatrix {
     #[inline(never)]
     unsafe fn eval_swar_packed32_uniform_pairs_neon<const THR: u32>(
         tile_ctx: (&[(*const u8, usize)], usize),
-        pair_offs_u16: &[u16],
-        fast_pairs: &[JaccardPairDesc],
-        singles_ctx: (&[(usize, usize, usize)], &[u16]),
+        group_ctx: (&[u16], &[JaccardGroupDesc], &[JaccardPairDesc]),
+        pair_ctx: (&[u16], &[JaccardPairDesc]),
+        singles_ctx: PackedSinglesCtx<'_>,
         q_indices: &[usize],
         out: &mut [Vec<BitOverlap>],
         max_ovs: &mut [u32],
     ) {
         let (sub_tiles, cap): (&[(*const u8, usize)], usize) = tile_ctx;
-        let (fast_singles, q_flat): (&[(usize, usize, usize)], &[u16]) = singles_ctx;
+        let (group_bits, fast_groups, group_members): (
+            &[u16],
+            &[JaccardGroupDesc],
+            &[JaccardPairDesc],
+        ) = group_ctx;
+        let (pair_offs_u16, fast_pairs): (&[u16], &[JaccardPairDesc]) = pair_ctx;
+        let (fast_singles, q_flat, q_ranges): PackedSinglesCtx<'_> = singles_ctx;
         let out_ptr: *mut Vec<BitOverlap> = out.as_mut_ptr();
         let max_ptr: *mut u32 = max_ovs.as_mut_ptr();
-        // SAFETY: NEON is baseline on little-endian aarch64; `fast_pairs` guarantees `1 <= s_len`, disjoint `q_idx_a != q_idx_b`, and all plane indices stay within each sub-tile.
+        // SAFETY: NEON is baseline on little-endian aarch64; all group, pair, and single ranges stay within their flat buffers and sub-tiles.
         unsafe {
             let zero: uint64x2_t = vdupq_n_u64(0);
             for &(planes_base, base_doc) in sub_tiles {
+                for &(g_off, g_len, m_start, m_len) in fast_groups {
+                    let g_shared: &[u16] = group_bits.get_unchecked(g_off..g_off + g_len);
+                    let (g0, g1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                        Self::neon_init_sat4_packed32_u16(planes_base, g_shared, zero);
+                    let members: &[JaccardPairDesc] =
+                        group_members.get_unchecked(m_start..m_start + m_len);
+                    for &(slot_a, slot_b, se_off, se_len, ua_off, ua_len, ub_off, ub_len) in members
+                    {
+                        let (p0, p1): ([uint64x2_t; 4], [uint64x2_t; 4]) = if se_len == 0 {
+                            (g0, g1)
+                        } else {
+                            let mut t0: [uint64x2_t; 4] = g0;
+                            let mut t1: [uint64x2_t; 4] = g1;
+                            let se: &[u16] = group_bits.get_unchecked(se_off..se_off + se_len);
+                            Self::neon_accum_sat4_packed32_u16(planes_base, se, &mut t0, &mut t1);
+                            (t0, t1)
+                        };
+                        let ua: &[u16] = pair_offs_u16.get_unchecked(ua_off..ua_off + ua_len);
+                        let mut a0: [uint64x2_t; 4] = p0;
+                        let mut a1: [uint64x2_t; 4] = p1;
+                        Self::neon_accum_sat4_packed32_u16(planes_base, ua, &mut a0, &mut a1);
+                        let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
+                        let ge_a1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a1);
+                        let any_a: uint64x2_t = vorrq_u64(ge_a0, ge_a1);
+                        if vmaxvq_u32(vreinterpretq_u32_u64(any_a)) != 0 {
+                            let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
+                            let (ra_s, ra_e): (usize, usize) = *q_ranges.get_unchecked(slot_a);
+                            Self::neon_recompute_emit_pair_hits_cold(
+                                planes_base,
+                                (base_doc, cap),
+                                q_flat.get_unchecked(ra_s..ra_e),
+                                (ge_a0, ge_a1),
+                                &mut *out_ptr.add(q_idx_a),
+                                &mut *max_ptr.add(slot_a),
+                            );
+                        }
+                        let ub: &[u16] = pair_offs_u16.get_unchecked(ub_off..ub_off + ub_len);
+                        let mut b0: [uint64x2_t; 4] = p0;
+                        let mut b1: [uint64x2_t; 4] = p1;
+                        Self::neon_accum_sat4_packed32_u16(planes_base, ub, &mut b0, &mut b1);
+                        let ge_b0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b0);
+                        let ge_b1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b1);
+                        let any_b: uint64x2_t = vorrq_u64(ge_b0, ge_b1);
+                        if vmaxvq_u32(vreinterpretq_u32_u64(any_b)) != 0 {
+                            let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
+                            let (rb_s, rb_e): (usize, usize) = *q_ranges.get_unchecked(slot_b);
+                            Self::neon_recompute_emit_pair_hits_cold(
+                                planes_base,
+                                (base_doc, cap),
+                                q_flat.get_unchecked(rb_s..rb_e),
+                                (ge_b0, ge_b1),
+                                &mut *out_ptr.add(q_idx_b),
+                                &mut *max_ptr.add(slot_b),
+                            );
+                        }
+                    }
+                }
                 for &(slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len) in fast_pairs {
                     let shared: &[u16] = pair_offs_u16.get_unchecked(s_off..s_off + s_len);
                     let ua: &[u16] = pair_offs_u16.get_unchecked(ua_off..ua_off + ua_len);
@@ -1366,10 +1466,11 @@ impl BitPlaneMatrix {
                     let any_a: uint64x2_t = vorrq_u64(ge_a0, ge_a1);
                     if vmaxvq_u32(vreinterpretq_u32_u64(any_a)) != 0 {
                         let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
+                        let (ra_s, ra_e): (usize, usize) = *q_ranges.get_unchecked(slot_a);
                         Self::neon_recompute_emit_pair_hits_cold(
                             planes_base,
                             (base_doc, cap),
-                            (shared, ua),
+                            q_flat.get_unchecked(ra_s..ra_e),
                             (ge_a0, ge_a1),
                             &mut *out_ptr.add(q_idx_a),
                             &mut *max_ptr.add(slot_a),
@@ -1383,10 +1484,11 @@ impl BitPlaneMatrix {
                     let any_b: uint64x2_t = vorrq_u64(ge_b0, ge_b1);
                     if vmaxvq_u32(vreinterpretq_u32_u64(any_b)) != 0 {
                         let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
+                        let (rb_s, rb_e): (usize, usize) = *q_ranges.get_unchecked(slot_b);
                         Self::neon_recompute_emit_pair_hits_cold(
                             planes_base,
                             (base_doc, cap),
-                            (shared, ub),
+                            q_flat.get_unchecked(rb_s..rb_e),
                             (ge_b0, ge_b1),
                             &mut *out_ptr.add(q_idx_b),
                             &mut *max_ptr.add(slot_b),
@@ -1395,9 +1497,8 @@ impl BitPlaneMatrix {
                 }
                 for &(slot_a, r_start, r_end) in fast_singles {
                     let q_offs: &[u16] = q_flat.get_unchecked(r_start..r_end);
-                    let mut a0: [uint64x2_t; 4] = [zero; 4];
-                    let mut a1: [uint64x2_t; 4] = [zero; 4];
-                    Self::neon_accum_sat4_packed32_u16(planes_base, q_offs, &mut a0, &mut a1);
+                    let (a0, a1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                        Self::neon_init_sat4_packed32_u16(planes_base, q_offs, zero);
                     let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
                     let ge_a1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a1);
                     let any_a: uint64x2_t = vorrq_u64(ge_a0, ge_a1);
@@ -1406,7 +1507,7 @@ impl BitPlaneMatrix {
                         Self::neon_recompute_emit_pair_hits_cold(
                             planes_base,
                             (base_doc, cap),
-                            (q_offs, &[]),
+                            q_offs,
                             (ge_a0, ge_a1),
                             &mut *out_ptr.add(q_idx_a),
                             &mut *max_ptr.add(slot_a),
@@ -1936,17 +2037,19 @@ impl BitPlaneMatrix {
                     Self::build_direct_query_slices(queries, q_indices);
                 let (pair_bits, pairs): JaccardPairPlan =
                     Self::build_packed_jaccard_pairs(planes, &q_flat, &q_ranges);
-                let mut fast_pairs: Vec<JaccardPairDesc> = Vec::with_capacity(pairs.len());
+                let mut paired_all: Vec<JaccardPairDesc> = Vec::with_capacity(pairs.len());
                 let mut fast_singles: Vec<(usize, usize, usize)> = Vec::new();
                 for &desc in &pairs {
                     let (slot_a, slot_b, _, _, _, _, _, _): JaccardPairDesc = desc;
                     if slot_b != usize::MAX {
-                        fast_pairs.push(desc);
+                        paired_all.push(desc);
                     } else {
                         let (r_start, r_end): (usize, usize) = q_ranges[slot_a];
                         fast_singles.push((slot_a, r_start, r_end));
                     }
                 }
+                let (group_bits, fast_groups, group_members, mut fast_pairs): JaccardGroupPlan =
+                    Self::build_packed_jaccard_groups(&pair_bits, &paired_all);
                 fast_pairs.sort_unstable_by_key(|d: &JaccardPairDesc| (d.3, d.5, d.7));
                 let mut q_masks_cache: Vec<[u64; 6]> = Vec::with_capacity(q_indices.len());
                 let mut q_prune_cache: Vec<(usize, u32)> = Vec::with_capacity(q_indices.len());
@@ -1980,15 +2083,17 @@ impl BitPlaneMatrix {
                     let active_sub_tiles: &[(*const u8, usize)] = &sub_tiles[..sub_count];
                     let rem_pairs: &[JaccardPairDesc] = if uniform_fast_thr != 0 {
                         let tile_ctx: (&[(*const u8, usize)], usize) = (active_sub_tiles, cap);
-                        let singles_ctx: (&[(usize, usize, usize)], &[u16]) =
-                            (&fast_singles, &q_flat);
-                        // SAFETY: NEON is baseline on little-endian aarch64 and every `fast_pairs` / `fast_singles` entry satisfies the uniform fast-path preconditions.
+                        let group_ctx: (&[u16], &[JaccardGroupDesc], &[JaccardPairDesc]) =
+                            (&group_bits, &fast_groups, &group_members);
+                        let pair_ctx: (&[u16], &[JaccardPairDesc]) = (&pair_bits, &fast_pairs);
+                        let singles_ctx: PackedSinglesCtx<'_> = (&fast_singles, &q_flat, &q_ranges);
+                        // SAFETY: NEON is baseline on little-endian aarch64 and every group, pair, and single entry satisfies the uniform fast-path preconditions.
                         unsafe {
                             match uniform_fast_thr {
                                 1 => Self::eval_swar_packed32_uniform_pairs_neon::<1>(
                                     tile_ctx,
-                                    &pair_bits,
-                                    &fast_pairs,
+                                    group_ctx,
+                                    pair_ctx,
                                     singles_ctx,
                                     q_indices,
                                     out,
@@ -1996,8 +2101,8 @@ impl BitPlaneMatrix {
                                 ),
                                 2 => Self::eval_swar_packed32_uniform_pairs_neon::<2>(
                                     tile_ctx,
-                                    &pair_bits,
-                                    &fast_pairs,
+                                    group_ctx,
+                                    pair_ctx,
                                     singles_ctx,
                                     q_indices,
                                     out,
@@ -2005,8 +2110,8 @@ impl BitPlaneMatrix {
                                 ),
                                 3 => Self::eval_swar_packed32_uniform_pairs_neon::<3>(
                                     tile_ctx,
-                                    &pair_bits,
-                                    &fast_pairs,
+                                    group_ctx,
+                                    pair_ctx,
                                     singles_ctx,
                                     q_indices,
                                     out,
@@ -2014,8 +2119,8 @@ impl BitPlaneMatrix {
                                 ),
                                 4 => Self::eval_swar_packed32_uniform_pairs_neon::<4>(
                                     tile_ctx,
-                                    &pair_bits,
-                                    &fast_pairs,
+                                    group_ctx,
+                                    pair_ctx,
                                     singles_ctx,
                                     q_indices,
                                     out,
@@ -2023,8 +2128,8 @@ impl BitPlaneMatrix {
                                 ),
                                 5 => Self::eval_swar_packed32_uniform_pairs_neon::<5>(
                                     tile_ctx,
-                                    &pair_bits,
-                                    &fast_pairs,
+                                    group_ctx,
+                                    pair_ctx,
                                     singles_ctx,
                                     q_indices,
                                     out,
@@ -2032,8 +2137,8 @@ impl BitPlaneMatrix {
                                 ),
                                 6 => Self::eval_swar_packed32_uniform_pairs_neon::<6>(
                                     tile_ctx,
-                                    &pair_bits,
-                                    &fast_pairs,
+                                    group_ctx,
+                                    pair_ctx,
                                     singles_ctx,
                                     q_indices,
                                     out,
@@ -2041,8 +2146,8 @@ impl BitPlaneMatrix {
                                 ),
                                 7 => Self::eval_swar_packed32_uniform_pairs_neon::<7>(
                                     tile_ctx,
-                                    &pair_bits,
-                                    &fast_pairs,
+                                    group_ctx,
+                                    pair_ctx,
                                     singles_ctx,
                                     q_indices,
                                     out,
@@ -2050,8 +2155,8 @@ impl BitPlaneMatrix {
                                 ),
                                 _ => Self::eval_swar_packed32_uniform_pairs_neon::<8>(
                                     tile_ctx,
-                                    &pair_bits,
-                                    &fast_pairs,
+                                    group_ctx,
+                                    pair_ctx,
                                     singles_ctx,
                                     q_indices,
                                     out,
