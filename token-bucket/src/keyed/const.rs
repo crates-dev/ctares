@@ -66,7 +66,7 @@ pub(crate) const SLOT_OCCUPIED_BIT: u8 = 0x80;
 pub(crate) const SLOT_H2_SHIFT: u32 = 57;
 
 /// Minimum power-of-two slot capacity allocated when a shard map receives its first entry.
-pub(crate) const SHARD_MAP_MIN_CAP: usize = 8;
+pub(crate) const SHARD_MAP_MIN_CAP: usize = 16;
 
 /// Maximum shard slot capacity whose control bytes are stored inline inside `ShardMap` without heap indirection.
 pub(crate) const SHARD_INLINE_CTRL_CAP: usize = 32;
@@ -84,16 +84,43 @@ pub(crate) const EVICT_FULL_SCAN_THRESHOLD: usize = 32;
 pub(crate) const EVICT_SAMPLE_LIMIT: usize = 16;
 
 /// SWAR broadcast constant with the lowest bit set in every byte lane.
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+)))]
 pub(crate) const SWAR_LO_BYTES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast constant with the highest bit set in every byte lane.
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+)))]
 pub(crate) const SWAR_HI_BYTES: u64 = 0x8080_8080_8080_8080;
 
-/// Number of 1-byte control slots inspected in parallel per SWAR probe group.
-pub(crate) const SWAR_GROUP_WIDTH: usize = 8;
+/// Packed 16-bit lane mask mapping each NEON byte comparison lane to one unique bit in `vshrn_n_u16::<4>`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_BITMASK_16: u16 = 0x0110;
 
-/// Bitmask for aligning a slot index to an 8-byte SWAR control group boundary.
-pub(crate) const SWAR_GROUP_MASK: usize = SWAR_GROUP_WIDTH - 1;
+/// Number of 1-byte control slots inspected in parallel per SIMD/SWAR probe group.
+pub(crate) const CTRL_GROUP_WIDTH: usize = 16;
+
+/// Bitmask for aligning a slot index to a 16-byte control group boundary.
+pub(crate) const CTRL_GROUP_MASK: usize = CTRL_GROUP_WIDTH - 1;
+
+/// Bit shift converting `trailing_zeros()` of a NEON 16-lane match bitmask into a lane index (`0..16`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const CTRL_LANE_SHIFT: u32 = 2;
+
+/// Bit shift converting `trailing_zeros()` of an SSE2 16-lane match bitmask into a lane index (`0..16`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const CTRL_LANE_SHIFT: u32 = 0;
+
+/// Bit shift converting `trailing_zeros()` of a portable 16-lane SWAR match bitmask into a lane index (`0..16`).
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+)))]
+pub(crate) const CTRL_LANE_SHIFT: u32 = 3;
 
 /// Number of fully-associative thread-private lease slots stored inside each `ReaderSlot`.
 pub(crate) const LEASE_CACHE_WAYS: usize = 4;

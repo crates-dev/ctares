@@ -1143,4 +1143,14 @@ fn test_keyed_batch_hoisted_policies_and_heap_ctrl_shard() {
     }
     heap_lim.clear();
     assert!(heap_lim.is_empty());
+    for k in 0..13u32 {
+        assert!(
+            heap_lim
+                .check_at_ns(&CollidingKey(k), 1_000 + (k as u64))
+                .is_allowed()
+        );
+    }
+    assert_eq!(heap_lim.evict_older_than_ns(1_010), 10);
+    assert!(heap_lim.check_at_ns(&CollidingKey(99), 2_000).is_allowed());
+    assert_eq!(heap_lim.len(), 4);
 }

@@ -36,6 +36,38 @@ pub(crate) const BASE62_PAIRS_U16: [u16; 3844] = {
     pairs
 };
 
+/// Precomputed 2-digit decimal ASCII pairs (`00`..=`99`) packed as native-endian `u16`.
+pub(crate) const DEC_PAIRS_U16: [u16; 100] = {
+    let mut pairs: [u16; 100] = [0u16; 100];
+    let mut i: usize = 0;
+    while i < 100 {
+        pairs[i] = u16::from_ne_bytes([b'0' + (i / 10) as u8, b'0' + (i % 10) as u8]);
+        i += 1;
+    }
+    pairs
+};
+
+/// Maximum decimal string length of a `u64` value (`18446744073709551615`).
+pub(crate) const U64_MAX_DEC_LEN: usize = 20;
+
+/// SWAR constant subtracting `'0'` from all 8 packed ASCII byte lanes.
+pub(crate) const SWAR_ASCII_ZERO: u64 = 0x3030_3030_3030_3030;
+
+/// SWAR constant carrying into bit 7 for any ASCII byte strictly greater than `'9'`.
+pub(crate) const SWAR_ABOVE_NINE_BIAS: u64 = 0x4646_4646_4646_4646;
+
+/// SWAR bitmask isolating the sign bit of all 8 packed byte lanes.
+pub(crate) const SWAR_SIGN_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR bitmask isolating even byte lanes after decimal pair folding.
+pub(crate) const SWAR_PAIR_MASK: u64 = 0x00FF_00FF_00FF_00FF;
+
+/// SWAR bitmask isolating low `u16` halves of each 32-bit lane after decimal quad folding.
+pub(crate) const SWAR_QUAD_MASK: u64 = 0x0000_FFFF_0000_FFFF;
+
+/// Radix multiplier `10^8` for combining 8-digit SWAR decimal chunks.
+pub(crate) const POW10_8: u64 = 100_000_000;
+
 /// Base62 ASCII decoding table (`0xff` marks invalid bytes).
 pub(crate) const BASE62_DECODE: [u8; 256] = {
     let mut table: [u8; 256] = [0xff; 256];

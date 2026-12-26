@@ -350,22 +350,149 @@ impl<K> ShardMap<K> {
         SLOT_OCCUPIED_BIT | ((hash >> SLOT_H2_SHIFT) as u8)
     }
 
-    /// Reads an unaligned little-endian 8-byte control group word at `offset`.
+    /// Loads a 16-byte control group on ARM64 NEON at `offset`.
     ///
     /// # Arguments
     ///
     /// - `*const u8` - Control metadata base pointer.
-    /// - `usize` - 8-byte-aligned group start index.
+    /// - `usize` - 16-byte-aligned group start index.
     ///
     /// # Returns
     ///
-    /// - `u64` - Eight packed control tags in little-endian lane order.
+    /// - `uint8x16_t` - Sixteen packed control tag bytes.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
-    unsafe fn read_ctrl_group(ptr: *const u8, offset: usize) -> u64 {
-        u64::from_le(unsafe { ptr.add(offset).cast::<u64>().read_unaligned() })
+    unsafe fn load_ctrl_group(ptr: *const u8, offset: usize) -> uint8x16_t {
+        unsafe { vld1q_u8(ptr.add(offset)) }
     }
 
-    /// Returns a bitmask with bit 7 set in every byte lane equal to `0` (`SLOT_EMPTY`).
+    /// Compresses a 16-lane NEON byte equality mask into a 64-bit bitmask with one bit every 4 bits (`bit 4*i`).
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Per-lane `0xFF`/`0x00` NEON equality comparison result.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Compact 16-lane match bitmask (`trailing_zeros() >> 2` yields lane index).
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn neon_movemask_16(eq: uint8x16_t) -> u64 {
+        unsafe {
+            let masked: uint16x8_t =
+                vandq_u16(vreinterpretq_u16_u8(eq), vdupq_n_u16(NEON_BITMASK_16));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(masked)))
+        }
+    }
+
+    /// Returns a 16-lane bitmask marking every empty (`SLOT_EMPTY`) byte in `group` on ARM64 NEON.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Sixteen packed control tag bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Match bitmask with bit `4*i` set for each empty lane `i`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn match_empty_group(group: uint8x16_t) -> u64 {
+        Self::neon_movemask_16(unsafe { vceqzq_u8(group) })
+    }
+
+    /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on ARM64 NEON.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Sixteen packed control tag bytes.
+    /// - `u8` - Target control byte to match across all sixteen lanes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Match bitmask with bit `4*i` set for each matching lane `i`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn match_byte_group(group: uint8x16_t, needle: u8) -> u64 {
+        Self::neon_movemask_16(unsafe { vceqq_u8(group, vdupq_n_u8(needle)) })
+    }
+
+    /// Loads a 16-byte control group on x86_64 SSE2 at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Control metadata base pointer.
+    /// - `usize` - 16-byte-aligned group start index.
+    ///
+    /// # Returns
+    ///
+    /// - `__m128i` - Sixteen packed control tag bytes.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load_ctrl_group(ptr: *const u8, offset: usize) -> __m128i {
+        unsafe { _mm_loadu_si128(ptr.add(offset).cast::<__m128i>()) }
+    }
+
+    /// Returns a 16-lane bitmask marking every empty (`SLOT_EMPTY`) byte in `group` on x86_64 SSE2.
+    ///
+    /// # Arguments
+    ///
+    /// - `__m128i` - Sixteen packed control tag bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Match bitmask with bit `i` set for each empty lane `i`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn match_empty_group(group: __m128i) -> u32 {
+        unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(group, _mm_setzero_si128())) as u32 }
+    }
+
+    /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on x86_64 SSE2.
+    ///
+    /// # Arguments
+    ///
+    /// - `__m128i` - Sixteen packed control tag bytes.
+    /// - `u8` - Target control byte to match across all sixteen lanes.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Match bitmask with bit `i` set for each matching lane `i`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn match_byte_group(group: __m128i, needle: u8) -> u32 {
+        unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(group, _mm_set1_epi8(needle as i8))) as u32 }
+    }
+
+    /// Loads a 16-byte control group as two little-endian `u64` words on portable targets.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Control metadata base pointer.
+    /// - `usize` - 16-byte-aligned group start index.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Lower and upper 8-byte control words.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "x86_64"))]
+    /// Implements the `load_ctrl_group` operation on [`Self`].
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - A `*const u8` parameter.
+    /// - `usize` - A non-negative integer (`usize`).
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - A `(u64, u64)` value.
+    #[inline(always)]
+    unsafe fn load_ctrl_group(ptr: *const u8, offset: usize) -> (u64, u64) {
+        let lo: u64 = u64::from_le(unsafe { ptr.add(offset).cast::<u64>().read_unaligned() });
+        let hi: u64 = u64::from_le(unsafe { ptr.add(offset + 8).cast::<u64>().read_unaligned() });
+        (lo, hi)
+    }
+
+    /// Computes an 8-lane SWAR zero-byte bitmask.
     ///
     /// # Arguments
     ///
@@ -374,25 +501,74 @@ impl<K> ShardMap<K> {
     /// # Returns
     ///
     /// - `u64` - Lane mask with `0x80` set for every empty lane.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "x86_64"))]
+    /// Implements the `swar_match_zero` operation on [`Self`].
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - A `u64` parameter.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - A `u64` value.
     #[inline(always)]
     fn swar_match_zero(word: u64) -> u64 {
         word.wrapping_sub(SWAR_LO_BYTES) & !word & SWAR_HI_BYTES
     }
 
-    /// Returns a bitmask with bit 7 set in every byte lane equal to `needle`.
+    /// Returns a 16-lane bitmask marking every empty (`SLOT_EMPTY`) byte in `group` on portable targets.
     ///
     /// # Arguments
     ///
-    /// - `u64` - Eight packed control tags.
-    /// - `u8` - Target control byte to match across all eight lanes.
+    /// - `(u64, u64)` - Lower and upper 8-byte control words.
     ///
     /// # Returns
     ///
-    /// - `u64` - Lane mask with `0x80` set for every matching lane.
+    /// - `u128` - Match bitmask with bit `8*i + 7` set for each empty lane `i`.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "x86_64"))]
+    /// Implements the `match_empty_group` operation on [`Self`].
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, u64)` - A `(u64, u64)` parameter.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - A `u128` value.
     #[inline(always)]
-    fn swar_match_byte(word: u64, needle: u8) -> u64 {
-        let diff: u64 = word ^ SWAR_LO_BYTES.wrapping_mul(needle as u64);
-        Self::swar_match_zero(diff)
+    fn match_empty_group(group: (u64, u64)) -> u128 {
+        ((Self::swar_match_zero(group.1) as u128) << 64) | (Self::swar_match_zero(group.0) as u128)
+    }
+
+    /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on portable targets.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, u64)` - Lower and upper 8-byte control words.
+    /// - `u8` - Target control byte to match across all sixteen lanes.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - Match bitmask with bit `8*i + 7` set for each matching lane `i`.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "x86_64"))]
+    /// Implements the `match_byte_group` operation on [`Self`].
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, u64)` - A `(u64, u64)` parameter.
+    /// - `u8` - A `u8` parameter.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - A `u128` value.
+    #[inline(always)]
+    fn match_byte_group(group: (u64, u64), needle: u8) -> u128 {
+        let broadcast: u64 = SWAR_LO_BYTES.wrapping_mul(needle as u64);
+        ((Self::swar_match_zero(group.1 ^ broadcast) as u128) << 64)
+            | (Self::swar_match_zero(group.0 ^ broadcast) as u128)
     }
 
     /// Returns the active power-of-two slot capacity (`0` when empty).
@@ -649,16 +825,18 @@ impl<K> ShardMap<K> {
         self.evict_cursor = cursor as u32;
     }
 
-    /// Clears a single occupied slot at `idx`, avoiding tombstone creation when its 8-byte group has an empty lane.
+    /// Clears a single occupied slot at `idx`, avoiding tombstone creation when its 16-byte group has an empty lane.
     ///
     /// # Arguments
     ///
     /// - `usize` - Occupied slot index to clear.
     #[inline(always)]
     fn clear_slot_at(&mut self, idx: usize) {
-        let group: usize = idx & !SWAR_GROUP_MASK;
-        let word: u64 = unsafe { Self::read_ctrl_group(self.get_ctrl().as_ptr(), group) };
-        if Self::swar_match_zero(word) != 0 {
+        let group: usize = idx & !CTRL_GROUP_MASK;
+        let has_empty: bool = Self::match_empty_group(unsafe {
+            Self::load_ctrl_group(self.get_ctrl().as_ptr(), group)
+        }) != 0;
+        if has_empty {
             self.get_mut_ctrl_slice()[idx] = SLOT_EMPTY;
         } else {
             self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
@@ -701,7 +879,7 @@ impl<K> ShardMap<K> {
         }
     }
 
-    /// Looks up `key` using its precomputed 64-bit `hash` with 8-byte SWAR control group probing.
+    /// Looks up `key` using its precomputed 64-bit `hash` with 16-byte SIMD/SWAR control group probing.
     ///
     /// # Arguments
     ///
@@ -723,26 +901,26 @@ impl<K> ShardMap<K> {
             return None;
         }
         let mask: usize = cap - 1;
-        let group_mask: usize = mask & !SWAR_GROUP_MASK;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let keys: &[MaybeUninit<ShardKey<K>>] = self.get_keys();
         let ctrl_ptr: *const u8 = ctrl.as_ptr();
         let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let word: u64 = unsafe { Self::read_ctrl_group(ctrl_ptr, group) };
-            let mut matches: u64 = Self::swar_match_byte(word, h2);
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+            let mut matches: CtrlMask = Self::match_byte_group(group_vec, h2);
             while matches != 0 {
-                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 matches &= matches - 1;
                 let slot: &ShardKey<K> = unsafe { keys.get_unchecked(idx).assume_init_ref() };
                 if slot.get_hash() == hash && slot.get_key().borrow() == key {
                     return Some(self.entry_at(idx));
                 }
             }
-            if Self::swar_match_zero(word) != 0 {
+            if Self::match_empty_group(group_vec) != 0 {
                 return None;
             }
-            group = (group + SWAR_GROUP_WIDTH) & mask;
+            group = (group + CTRL_GROUP_WIDTH) & mask;
         }
     }
 
@@ -788,7 +966,7 @@ impl<K> ShardMap<K> {
             }
         }
         let mask: usize = new_cap - 1;
-        let group_mask: usize = mask & !SWAR_GROUP_MASK;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let old_keys: Vec<MaybeUninit<ShardKey<K>>> = mem::replace(self.get_mut_keys(), new_keys);
         let old_entries: Vec<KeyEntry> = mem::replace(self.get_mut_entries(), new_entries);
         let old_padded: Box<[PaddedKeyEntry]> =
@@ -814,17 +992,18 @@ impl<K> ShardMap<K> {
                     &mut new_ctrl_vec
                 };
                 loop {
-                    let word: u64 =
-                        unsafe { Self::read_ctrl_group(new_ctrl_slice.as_ptr(), group) };
-                    let empty_mask: u64 = Self::swar_match_zero(word);
+                    let group_vec: CtrlGroup =
+                        unsafe { Self::load_ctrl_group(new_ctrl_slice.as_ptr(), group) };
+                    let empty_mask: CtrlMask = Self::match_empty_group(group_vec);
                     if empty_mask != 0 {
-                        let idx: usize = group + ((empty_mask.trailing_zeros() >> 3) as usize);
+                        let idx: usize =
+                            group + ((empty_mask.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                         new_ctrl_slice[idx] = h2;
                         let _: &mut ShardKey<K> = self.get_mut_keys()[idx].write(slot);
                         self.write_entry_at(idx, entry);
                         break;
                     }
-                    group = (group + SWAR_GROUP_WIDTH) & mask;
+                    group = (group + CTRL_GROUP_WIDTH) & mask;
                 }
             }
         }
@@ -856,16 +1035,16 @@ impl<K> ShardMap<K> {
             cap = next_cap;
         }
         let mask: usize = cap - 1;
-        let group_mask: usize = mask & !SWAR_GROUP_MASK;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let word: u64 = unsafe { Self::read_ctrl_group(self.get_ctrl().as_ptr(), group) };
-            let tomb_mask: u64 = Self::swar_match_byte(word, SLOT_TOMBSTONE);
-            let empty_mask: u64 = Self::swar_match_zero(word);
-            let free_mask: u64 = tomb_mask | empty_mask;
+            let group_vec: CtrlGroup =
+                unsafe { Self::load_ctrl_group(self.get_ctrl().as_ptr(), group) };
+            let free_mask: CtrlMask = Self::match_byte_group(group_vec, SLOT_TOMBSTONE)
+                | Self::match_empty_group(group_vec);
             if free_mask != 0 {
-                let idx: usize = group + ((free_mask.trailing_zeros() >> 3) as usize);
+                let idx: usize = group + ((free_mask.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 if self.get_ctrl()[idx] == SLOT_TOMBSTONE {
                     let next_tombs: usize = self.get_tombstones() - 1;
                     self.set_tombstones(next_tombs);
@@ -877,7 +1056,7 @@ impl<K> ShardMap<K> {
                 self.set_len(next_len);
                 return;
             }
-            group = (group + SWAR_GROUP_WIDTH) & mask;
+            group = (group + CTRL_GROUP_WIDTH) & mask;
         }
     }
 
@@ -901,14 +1080,15 @@ impl<K> ShardMap<K> {
             return false;
         }
         let mask: usize = cap - 1;
-        let group_mask: usize = mask & !SWAR_GROUP_MASK;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let word: u64 = unsafe { Self::read_ctrl_group(self.get_ctrl().as_ptr(), group) };
-            let mut matches: u64 = Self::swar_match_byte(word, h2);
+            let group_vec: CtrlGroup =
+                unsafe { Self::load_ctrl_group(self.get_ctrl().as_ptr(), group) };
+            let mut matches: CtrlMask = Self::match_byte_group(group_vec, h2);
             while matches != 0 {
-                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 matches &= matches - 1;
                 let slot: &ShardKey<K> =
                     unsafe { self.get_keys().get_unchecked(idx).assume_init_ref() };
@@ -917,10 +1097,10 @@ impl<K> ShardMap<K> {
                     return true;
                 }
             }
-            if Self::swar_match_zero(word) != 0 {
+            if Self::match_empty_group(group_vec) != 0 {
                 return false;
             }
-            group = (group + SWAR_GROUP_WIDTH) & mask;
+            group = (group + CTRL_GROUP_WIDTH) & mask;
         }
     }
 

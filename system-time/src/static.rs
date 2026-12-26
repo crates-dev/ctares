@@ -17,6 +17,10 @@ thread_local! {
             resync_ticks: 0,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             ticks_to_ns_mul: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            ticks_to_us_mul: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            anchor_subsec_us_q32: 0,
             #[cfg(not(target_arch = "aarch64"))]
             clock_origin: None,
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]

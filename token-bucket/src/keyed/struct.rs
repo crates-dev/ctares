@@ -28,19 +28,20 @@ pub(crate) struct ShardKey<K> {
 }
 
 /// Zero-dependency SoA open-addressing shard map isolating read-only keys from mutable atomic entries.
+#[repr(C)]
 pub(crate) struct ShardMap<K> {
+    /// Active power-of-two slot capacity (`0` when empty), packed at the front of the hot cache line.
+    pub(crate) cap: u32,
     /// Inline 1-byte control metadata used directly whenever `cap <= SHARD_INLINE_CTRL_CAP`.
     pub(crate) inline_ctrl: [u8; SHARD_INLINE_CTRL_CAP],
-    /// Heap-backed 1-byte per-slot control metadata used only when `cap > SHARD_INLINE_CTRL_CAP`.
-    pub(crate) ctrl: Vec<u8>,
     /// Parallel read-only `(hash, key)` slot storage initialized iff `ctrl[idx] >= SLOT_OCCUPIED_BIT`.
     pub(crate) keys: Vec<MaybeUninit<ShardKey<K>>>,
     /// Compact 16-byte per-key atomic state storage for cold and uncontended shards.
     pub(crate) entries: Vec<KeyEntry>,
     /// Cache-line-isolated 128-byte atomic state storage allocated on demand for contended shards.
     pub(crate) padded: Box<[PaddedKeyEntry]>,
-    /// Active power-of-two slot capacity (`0` when empty).
-    pub(crate) cap: u32,
+    /// Heap-backed 1-byte per-slot control metadata used only when `cap > SHARD_INLINE_CTRL_CAP`.
+    pub(crate) ctrl: Vec<u8>,
     /// Number of live keys stored in the table.
     pub(crate) len: u32,
     /// Number of tombstone markers currently present in control metadata.
@@ -103,6 +104,7 @@ pub(crate) struct OverflowReaders {
 }
 
 /// Asymmetric reader-zero-sharing RW lock paired with limiter-wide `ReaderSlot` counters.
+#[repr(C)]
 pub(crate) struct ShardRwLock<T> {
     /// Exclusive writer flag (`0` unlocked, `1` writer active or draining readers).
     pub(crate) writer_flag: AtomicU32,
@@ -137,15 +139,15 @@ pub(crate) struct BatchReaderGuard<'a> {
 }
 
 /// Cache-line-aligned shard protecting a partition of keyed rate-limit entries.
-#[repr(align(128))]
+#[repr(C, align(128))]
 #[derive(Debug)]
 pub(crate) struct KeyedShard<K> {
+    /// Monotonic structural mutation epoch invalidating per-thread leases on shard writes.
+    pub(crate) epoch: AtomicU64,
     /// Read-mostly partition map protected by asymmetric `ShardRwLock`.
     pub(crate) map: ShardRwLock<ShardMap<K>>,
     /// Atomic live key count mirrored for O(1) empty-shard skipping during eviction and clear.
     pub(crate) count: AtomicUsize,
-    /// Monotonic structural mutation epoch invalidating per-thread leases on shard writes.
-    pub(crate) epoch: AtomicU64,
     /// Observed CAS contention counter triggering one-time 128-byte padded entry promotion.
     pub(crate) contention_count: AtomicU32,
 }

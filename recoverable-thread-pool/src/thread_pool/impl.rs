@@ -442,6 +442,7 @@ impl FastRing {
             consumer: FastRingConsumer {
                 consume_lock: AtomicBool::new(false),
                 head: AtomicUsize::new(0),
+                cached_tail: AtomicUsize::new(0),
             },
             slots: slots.into_boxed_slice(),
         }
@@ -456,6 +457,7 @@ impl FastRing {
     /// # Returns
     ///
     /// - `bool` - `true` when `tid` can push wait-free into this ring.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_available_for(&self, tid: usize) -> bool {
         let Self { owner_tid, .. } = self;
@@ -566,15 +568,27 @@ impl FastRing {
             slots,
             ..
         } = self;
-        let tail_peek: usize = producer.tail.load(Ordering::Acquire);
         let head_peek: usize = consumer.head.load(Ordering::Relaxed);
-        if tail_peek == head_peek {
+        let cached_avail: usize = consumer
+            .cached_tail
+            .load(Ordering::Relaxed)
+            .wrapping_sub(head_peek);
+        if cached_avail.wrapping_sub(1) >= FAST_RING_CAP
+            && producer.tail.load(Ordering::Relaxed) == head_peek
+        {
             return false;
         }
         acquire_flag(&consumer.consume_lock);
         let head: usize = consumer.head.load(Ordering::Relaxed);
-        let tail: usize = producer.tail.load(Ordering::Acquire);
-        let avail: usize = tail.wrapping_sub(head);
+        let mut avail: usize = consumer
+            .cached_tail
+            .load(Ordering::Relaxed)
+            .wrapping_sub(head);
+        if avail.wrapping_sub(1) >= FAST_RING_CAP {
+            let tail: usize = producer.tail.load(Ordering::Acquire);
+            consumer.cached_tail.store(tail, Ordering::Relaxed);
+            avail = tail.wrapping_sub(head);
+        }
         if avail == 0 {
             release_flag(&consumer.consume_lock);
             return false;
@@ -1331,20 +1345,22 @@ impl SharedQueue {
             }
             return;
         }
-        let chosen_idx: usize = if slot_idx != home_idx
-            && !unsafe { slots.get_unchecked(slot_idx) }
-                .ring
-                .is_available_for(tid)
-            && unsafe { slots.get_unchecked(home_idx) }
-                .ring
-                .is_available_for(tid)
+        let mut chosen_idx: usize = slot_idx;
+        let push_res: Result<(), InlineTask> = match unsafe { slots.get_unchecked(chosen_idx) }
+            .ring
+            .try_push(tid, task)
         {
-            home_idx
-        } else {
-            slot_idx
+            Ok(()) => Ok(()),
+            Err(returned) if chosen_idx != home_idx => {
+                chosen_idx = home_idx;
+                unsafe { slots.get_unchecked(chosen_idx) }
+                    .ring
+                    .try_push(tid, returned)
+            }
+            Err(returned) => Err(returned),
         };
         let slot: &WorkerSlot = unsafe { slots.get_unchecked(chosen_idx) };
-        let need_wake: bool = match slot.ring.try_push(tid, task) {
+        let need_wake: bool = match push_res {
             Ok(()) => Self::has_parked_after_ring_push(parked_atomic),
             Err(overflow_task) => {
                 if slot.push_external(overflow_task) {

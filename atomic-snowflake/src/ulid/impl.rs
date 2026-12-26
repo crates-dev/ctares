@@ -120,11 +120,103 @@ impl Ulid {
         unsafe { transmute::<[u16; 13], [u8; ULID_STR_LEN]>(pairs) }
     }
 
+    /// Encodes a slice of ULIDs contiguously on ARM64 NEON with loop-hoisted LUT and shuffle constants.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Ulid]` - Non-empty slice of ULIDs to format.
+    /// - `*mut u8` - Destination pointer with at least `ids.len() * ULID_STR_LEN` writable bytes.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn encode_batch_neon(ids: &[Ulid], mut dst: *mut u8) {
+        unsafe {
+            let mask1f: uint16x8_t = vdupq_n_u16(0x001f);
+            let lut: uint8x16x2_t = vld1q_u8_x2(CROCKFORD_ENCODE.as_ptr());
+            let shuf0: uint8x16_t = vld1q_u8(ULID_ENC_SHUF0.as_ptr());
+            let shuf1: uint8x16_t = vld1q_u8(ULID_ENC_SHUF1.as_ptr());
+            let s0_e: int16x8_t = vld1q_s16(ULID_NEON_SHIFT0_EVEN.as_ptr());
+            let s0_o: int16x8_t = vld1q_s16(ULID_NEON_SHIFT0_ODD.as_ptr());
+            let s1_e: int16x8_t = vld1q_s16(ULID_NEON_SHIFT1_EVEN.as_ptr());
+            let s1_o: int16x8_t = vld1q_s16(ULID_NEON_SHIFT1_ODD.as_ptr());
+            for &id in ids {
+                let raw: u128 = id.as_u128();
+                let hi_be: u64 = ((raw >> 64) as u64).swap_bytes();
+                let lo_be: u64 = (raw as u64).swap_bytes();
+                let v: uint8x16_t =
+                    vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(hi_be), vcreate_u64(lo_be)));
+                let p0: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(v, shuf0));
+                let e0: uint16x8_t = vandq_u16(vshlq_u16(p0, s0_e), mask1f);
+                let o0: uint16x8_t = vandq_u16(vshlq_u16(p0, s0_o), mask1f);
+                let idx0: uint8x16_t = vreinterpretq_u8_u16(vsliq_n_u16::<8>(e0, o0));
+                let p1: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(v, shuf1));
+                let e1: uint16x8_t = vandq_u16(vshlq_u16(p1, s1_e), mask1f);
+                let o1: uint16x8_t = vandq_u16(vshlq_u16(p1, s1_o), mask1f);
+                let idx1: uint8x16_t = vreinterpretq_u8_u16(vsliq_n_u16::<8>(e1, o1));
+                vst1q_u8(dst, vqtbl2q_u8(lut, idx0));
+                vst1q_u8(dst.add(10), vqtbl2q_u8(lut, idx1));
+                dst = dst.add(ULID_STR_LEN);
+            }
+        }
+    }
+
+    /// Encodes the ULID directly into a 26-byte ASCII pointer using x86_64 SSSE3 `pmulhuw`/`pmullw` + `pshufb`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Destination pointer with at least `ULID_STR_LEN` writable bytes.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[inline(always)]
+    unsafe fn encode_into_ptr(self, dst: *mut u8) {
+        let b: [u8; 16] = self.to_bytes();
+        unsafe {
+            let v: __m128i = _mm_loadu_si128(b.as_ptr().cast::<__m128i>());
+            let mask_lo: __m128i = _mm_set1_epi16(0x001f);
+            let mask_hi: __m128i = _mm_set1_epi16(0x1f00);
+            let v15: __m128i = _mm_set1_epi8(15);
+            let lut_lo: __m128i = _mm_loadu_si128(CROCKFORD_ENCODE.as_ptr().cast::<__m128i>());
+            let lut_hi: __m128i =
+                _mm_loadu_si128(CROCKFORD_ENCODE.as_ptr().add(16).cast::<__m128i>());
+            let p0: __m128i = _mm_shuffle_epi8(v, _mm_loadu_si128(ULID_ENC_SHUF0.as_ptr().cast()));
+            let e0: __m128i = _mm_and_si128(
+                _mm_mulhi_epu16(p0, _mm_loadu_si128(ULID_X86_MUL0_EVEN.as_ptr().cast())),
+                mask_lo,
+            );
+            let o0: __m128i = _mm_and_si128(
+                _mm_mullo_epi16(p0, _mm_loadu_si128(ULID_X86_MUL0_ODD.as_ptr().cast())),
+                mask_hi,
+            );
+            let idx0: __m128i = _mm_or_si128(e0, o0);
+            let is_hi0: __m128i = _mm_cmpgt_epi8(idx0, v15);
+            let out0: __m128i = _mm_or_si128(
+                _mm_andnot_si128(is_hi0, _mm_shuffle_epi8(lut_lo, idx0)),
+                _mm_and_si128(is_hi0, _mm_shuffle_epi8(lut_hi, idx0)),
+            );
+            let p1: __m128i = _mm_shuffle_epi8(v, _mm_loadu_si128(ULID_ENC_SHUF1.as_ptr().cast()));
+            let e1: __m128i = _mm_and_si128(
+                _mm_mulhi_epu16(p1, _mm_loadu_si128(ULID_X86_MUL1_EVEN.as_ptr().cast())),
+                mask_lo,
+            );
+            let o1: __m128i = _mm_and_si128(
+                _mm_mullo_epi16(p1, _mm_loadu_si128(ULID_X86_MUL1_ODD.as_ptr().cast())),
+                mask_hi,
+            );
+            let idx1: __m128i = _mm_or_si128(e1, o1);
+            let is_hi1: __m128i = _mm_cmpgt_epi8(idx1, v15);
+            let out1: __m128i = _mm_or_si128(
+                _mm_andnot_si128(is_hi1, _mm_shuffle_epi8(lut_lo, idx1)),
+                _mm_and_si128(is_hi1, _mm_shuffle_epi8(lut_hi, idx1)),
+            );
+            _mm_storeu_si128(dst.cast::<__m128i>(), out0);
+            _mm_storeu_si128(dst.add(10).cast::<__m128i>(), out1);
+        }
+    }
+
     /// Encodes the ULID directly into a 26-byte ASCII pointer using 10-bit Crockford pair lookups packed into 64-bit stores.
     ///
     /// # Arguments
     ///
     /// - `*mut u8` - Destination pointer with at least `ULID_STR_LEN` writable bytes.
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
     #[inline(always)]
     unsafe fn encode_into_ptr(self, dst: *mut u8) {
         let raw: u128 = self.as_u128();
@@ -157,6 +249,76 @@ impl Ulid {
         }
     }
 
+    /// Encodes two ULIDs simultaneously in a single 256-bit x86_64 AVX2 pass (`52` contiguous ASCII bytes).
+    ///
+    /// # Arguments
+    ///
+    /// - `Ulid` - First ULID to encode into `dst[0..26]`.
+    /// - `Ulid` - Second ULID to encode into `dst[26..52]`.
+    /// - `*mut u8` - Destination pointer with at least `52` writable bytes.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline(always)]
+    unsafe fn encode_pair_avx2(first: Ulid, second: Ulid, dst: *mut u8) {
+        let b0: [u8; 16] = first.to_bytes();
+        let b1: [u8; 16] = second.to_bytes();
+        unsafe {
+            let v: __m256i = _mm256_set_m128i(
+                _mm_loadu_si128(b1.as_ptr().cast::<__m128i>()),
+                _mm_loadu_si128(b0.as_ptr().cast::<__m128i>()),
+            );
+            let mask_lo: __m256i = _mm256_set1_epi16(0x001f);
+            let mask_hi: __m256i = _mm256_set1_epi16(0x1f00);
+            let v15: __m256i = _mm256_set1_epi8(15);
+            let lut_lo: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(CROCKFORD_ENCODE.as_ptr().cast()));
+            let lut_hi: __m256i = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                CROCKFORD_ENCODE.as_ptr().add(16).cast(),
+            ));
+            let shuf0: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(ULID_ENC_SHUF0.as_ptr().cast()));
+            let mul0_e: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(ULID_X86_MUL0_EVEN.as_ptr().cast()));
+            let mul0_o: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(ULID_X86_MUL0_ODD.as_ptr().cast()));
+            let p0: __m256i = _mm256_shuffle_epi8(v, shuf0);
+            let idx0: __m256i = _mm256_or_si256(
+                _mm256_and_si256(_mm256_mulhi_epu16(p0, mul0_e), mask_lo),
+                _mm256_and_si256(_mm256_mullo_epi16(p0, mul0_o), mask_hi),
+            );
+            let out0: __m256i = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(lut_lo, idx0),
+                _mm256_shuffle_epi8(lut_hi, idx0),
+                _mm256_cmpgt_epi8(idx0, v15),
+            );
+            let shuf1: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(ULID_ENC_SHUF1.as_ptr().cast()));
+            let mul1_e: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(ULID_X86_MUL1_EVEN.as_ptr().cast()));
+            let mul1_o: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(ULID_X86_MUL1_ODD.as_ptr().cast()));
+            let p1: __m256i = _mm256_shuffle_epi8(v, shuf1);
+            let idx1: __m256i = _mm256_or_si256(
+                _mm256_and_si256(_mm256_mulhi_epu16(p1, mul1_e), mask_lo),
+                _mm256_and_si256(_mm256_mullo_epi16(p1, mul1_o), mask_hi),
+            );
+            let out1: __m256i = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(lut_lo, idx1),
+                _mm256_shuffle_epi8(lut_hi, idx1),
+                _mm256_cmpgt_epi8(idx1, v15),
+            );
+            _mm_storeu_si128(dst.cast::<__m128i>(), _mm256_castsi256_si128(out0));
+            _mm_storeu_si128(dst.add(10).cast::<__m128i>(), _mm256_castsi256_si128(out1));
+            _mm_storeu_si128(
+                dst.add(26).cast::<__m128i>(),
+                _mm256_extracti128_si256::<1>(out0),
+            );
+            _mm_storeu_si128(
+                dst.add(36).cast::<__m128i>(),
+                _mm256_extracti128_si256::<1>(out1),
+            );
+        }
+    }
+
     /// Writes the canonical 26-byte uppercase Crockford Base32 ULID into `dst` without heap allocation.
     ///
     /// # Arguments
@@ -183,11 +345,40 @@ impl Ulid {
             return;
         }
         out.reserve(total);
-        let mut dst: *mut u8 = out.as_mut_ptr();
-        for &id in ids {
-            unsafe {
-                id.encode_into_ptr(dst);
-                dst = dst.add(ULID_STR_LEN);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            Self::encode_batch_neon(ids, out.as_mut_ptr());
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            let mut dst: *mut u8 = out.as_mut_ptr();
+            let mut idx: usize = 0;
+            while idx + 1 < ids.len() {
+                unsafe {
+                    Self::encode_pair_avx2(
+                        *ids.get_unchecked(idx),
+                        *ids.get_unchecked(idx + 1),
+                        dst,
+                    );
+                    dst = dst.add(ULID_STR_LEN * 2);
+                }
+                idx += 2;
+            }
+            if idx < ids.len() {
+                unsafe {
+                    ids.get_unchecked(idx).encode_into_ptr(dst);
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let mut dst: *mut u8 = out.as_mut_ptr();
+            for &id in ids {
+                unsafe {
+                    id.encode_into_ptr(dst);
+                    dst = dst.add(ULID_STR_LEN);
+                }
             }
         }
         unsafe {

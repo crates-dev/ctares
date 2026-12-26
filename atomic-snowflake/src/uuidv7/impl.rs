@@ -186,9 +186,12 @@ impl UuidV7 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn encode_into_ptr(self, dst: *mut u8) {
-        let b: [u8; 16] = self.to_bytes();
+        let raw: u128 = self.as_u128();
+        let hi_be: u64 = ((raw >> 64) as u64).swap_bytes();
+        let lo_be: u64 = (raw as u64).swap_bytes();
         unsafe {
-            let v: uint8x16_t = vld1q_u8(b.as_ptr());
+            let v: uint8x16_t =
+                vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(hi_be), vcreate_u64(lo_be)));
             let lut: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
             let hi_n: uint8x16_t = vshrq_n_u8::<4>(v);
             let lo_n: uint8x16_t = vandq_u8(v, vdupq_n_u8(0x0f));
@@ -264,6 +267,69 @@ impl UuidV7 {
         }
     }
 
+    /// Encodes two UUIDv7 values simultaneously in a single 256-bit x86_64 AVX2 pass (`72` contiguous ASCII bytes).
+    ///
+    /// # Arguments
+    ///
+    /// - `UuidV7` - First UUIDv7 to encode into `dst[0..36]`.
+    /// - `UuidV7` - Second UUIDv7 to encode into `dst[36..72]`.
+    /// - `*mut u8` - Destination pointer with at least `72` writable bytes.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline(always)]
+    unsafe fn encode_pair_avx2(first: UuidV7, second: UuidV7, dst: *mut u8) {
+        let b0: [u8; 16] = first.to_bytes();
+        let b1: [u8; 16] = second.to_bytes();
+        unsafe {
+            let v: __m256i = _mm256_set_m128i(
+                _mm_loadu_si128(b1.as_ptr().cast::<__m128i>()),
+                _mm_loadu_si128(b0.as_ptr().cast::<__m128i>()),
+            );
+            let mask0f: __m256i = _mm256_set1_epi8(0x0f);
+            let lut: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(HEX_LOWER_ALPHABET.as_ptr().cast()));
+            let hi_n: __m256i = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f);
+            let lo_n: __m256i = _mm256_and_si256(v, mask0f);
+            let hi_ch: __m256i = _mm256_shuffle_epi8(lut, hi_n);
+            let lo_ch: __m256i = _mm256_shuffle_epi8(lut, lo_n);
+            let hex0: __m256i = _mm256_unpacklo_epi8(hi_ch, lo_ch);
+            let hex1: __m256i = _mm256_unpackhi_epi8(hi_ch, lo_ch);
+            let shuf0: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(UUID_ENC_SHUF0.as_ptr().cast()));
+            let hyp0: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(UUID_ENC_HYPHEN0.as_ptr().cast()));
+            let out0: __m256i = _mm256_or_si256(_mm256_shuffle_epi8(hex0, shuf0), hyp0);
+            let shuf1a: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(UUID_ENC_SHUF1_A_X86.as_ptr().cast()));
+            let shuf1b: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(UUID_ENC_SHUF1_B_X86.as_ptr().cast()));
+            let hyp1: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(UUID_ENC_HYPHEN1.as_ptr().cast()));
+            let out1: __m256i = _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_shuffle_epi8(hex0, shuf1a),
+                    _mm256_shuffle_epi8(hex1, shuf1b),
+                ),
+                hyp1,
+            );
+            _mm_storeu_si128(dst.cast::<__m128i>(), _mm256_castsi256_si128(out0));
+            _mm_storeu_si128(dst.add(16).cast::<__m128i>(), _mm256_castsi256_si128(out1));
+            let tail0: u32 =
+                _mm_cvtsi128_si32(_mm_srli_si128(_mm256_castsi256_si128(hex1), 12)) as u32;
+            dst.add(32).cast::<u32>().write_unaligned(tail0);
+            _mm_storeu_si128(
+                dst.add(36).cast::<__m128i>(),
+                _mm256_extracti128_si256::<1>(out0),
+            );
+            _mm_storeu_si128(
+                dst.add(52).cast::<__m128i>(),
+                _mm256_extracti128_si256::<1>(out1),
+            );
+            let tail1: u32 =
+                _mm_cvtsi128_si32(_mm_srli_si128(_mm256_extracti128_si256::<1>(hex1), 12)) as u32;
+            dst.add(68).cast::<u32>().write_unaligned(tail1);
+        }
+    }
+
     /// Writes the canonical 36-byte lowercase hyphenated UUIDv7 into `dst` without heap allocation.
     ///
     /// # Arguments
@@ -291,10 +357,33 @@ impl UuidV7 {
         }
         out.reserve(total);
         let mut dst: *mut u8 = out.as_mut_ptr();
-        for &id in ids {
-            unsafe {
-                id.encode_into_ptr(dst);
-                dst = dst.add(UUID_STR_LEN);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            let mut idx: usize = 0;
+            while idx + 1 < ids.len() {
+                unsafe {
+                    Self::encode_pair_avx2(
+                        *ids.get_unchecked(idx),
+                        *ids.get_unchecked(idx + 1),
+                        dst,
+                    );
+                    dst = dst.add(UUID_STR_LEN * 2);
+                }
+                idx += 2;
+            }
+            if idx < ids.len() {
+                unsafe {
+                    ids.get_unchecked(idx).encode_into_ptr(dst);
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            for &id in ids {
+                unsafe {
+                    id.encode_into_ptr(dst);
+                    dst = dst.add(UUID_STR_LEN);
+                }
             }
         }
         unsafe {

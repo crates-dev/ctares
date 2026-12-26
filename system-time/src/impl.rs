@@ -332,6 +332,71 @@ impl SystemClock {
         })
     }
 
+    /// Gets the current UTC RFC 3339 timestamp with microseconds as a zero-allocation 27-byte ASCII array (`YYYY-MM-DDTHH:MM:SS.ssssssZ`).
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 27]` - Fixed-width RFC 3339 UTC microsecond ASCII bytes.
+    #[inline]
+    pub fn rfc3339_micros_bytes() -> [u8; 27] {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
+            let mut out: MaybeUninit<[u8; RFC3339_MICROS_BUF_LEN]> = MaybeUninit::uninit();
+            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+            unsafe {
+                copy_nonoverlapping(cache.rfc3339_buf.as_ptr(), dst, DATETIME_BUF_LEN);
+                *dst.add(DATETIME_BUF_LEN) = TIME_DOT;
+                write_six_digits_ptr(dst.add(DATETIME_DOT_BUF_LEN), microseconds);
+                *dst.add(RFC3339_MICROS_BUF_LEN - 1) = RFC3339_Z_SUFFIX;
+                out.assume_init()
+            }
+        })
+    }
+
+    /// Writes the current UTC RFC 3339 timestamp with microseconds (`YYYY-MM-DDTHH:MM:SS.ssssssZ`) directly into `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8; 27]` - Destination ASCII byte buffer.
+    #[inline]
+    pub fn write_rfc3339_micros_into(dst: &mut [u8; 27]) {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
+            let dst_ptr: *mut u8 = dst.as_mut_ptr();
+            unsafe {
+                copy_nonoverlapping(cache.rfc3339_buf.as_ptr(), dst_ptr, DATETIME_BUF_LEN);
+                *dst_ptr.add(DATETIME_BUF_LEN) = TIME_DOT;
+                write_six_digits_ptr(dst_ptr.add(DATETIME_DOT_BUF_LEN), microseconds);
+                *dst_ptr.add(RFC3339_MICROS_BUF_LEN - 1) = RFC3339_Z_SUFFIX;
+            }
+        })
+    }
+
+    /// Gets the current UTC RFC 3339 timestamp with microseconds (`YYYY-MM-DDTHH:MM:SS.ssssssZ`).
+    ///
+    /// # Returns
+    ///
+    /// - `String` - The formatted RFC 3339 UTC microsecond timestamp.
+    #[inline]
+    pub fn rfc3339_micros() -> String {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
+            let mut vec: Vec<u8> = Vec::with_capacity(RFC3339_MICROS_BUF_LEN);
+            let dst: *mut u8 = vec.as_mut_ptr();
+            unsafe {
+                copy_nonoverlapping(cache.rfc3339_buf.as_ptr(), dst, DATETIME_BUF_LEN);
+                *dst.add(DATETIME_BUF_LEN) = TIME_DOT;
+                write_six_digits_ptr(dst.add(DATETIME_DOT_BUF_LEN), microseconds);
+                *dst.add(RFC3339_MICROS_BUF_LEN - 1) = RFC3339_Z_SUFFIX;
+                vec.set_len(RFC3339_MICROS_BUF_LEN);
+                String::from_utf8_unchecked(vec)
+            }
+        })
+    }
+
     /// Gets the current year.
     ///
     /// # Returns
@@ -426,7 +491,7 @@ impl SystemClock {
     pub fn micros() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            (cached_sec_and_subsec_ns(cache).1 * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT
+            cached_sec_and_subsec_us(cache).1
         })
     }
 
@@ -531,8 +596,7 @@ impl SystemClock {
     pub fn time_micros_bytes() -> [u8; 26] {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            let microseconds: u64 = (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
+            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
             let mut out: MaybeUninit<[u8; DATETIME_MICROS_BUF_LEN]> = MaybeUninit::uninit();
             let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
             unsafe {
@@ -552,8 +616,7 @@ impl SystemClock {
     pub fn write_time_micros_into(dst: &mut [u8; 26]) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            let microseconds: u64 = (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
+            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
             let dst_ptr: *mut u8 = dst.as_mut_ptr();
             unsafe {
                 copy_nonoverlapping(
@@ -575,8 +638,7 @@ impl SystemClock {
     pub fn time_micros() -> String {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            let microseconds: u64 = (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
+            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
             let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_MICROS_BUF_LEN);
             let dst: *mut u8 = vec.as_mut_ptr();
             unsafe {
@@ -626,8 +688,7 @@ impl SystemClock {
     pub fn timestamp_micros() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (secs, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            let us: u64 = (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
+            let (secs, us): (u64, u64) = cached_sec_and_subsec_us(cache);
             secs.saturating_add(cache.tz_offset) * 1_000_000 + us
         })
     }
