@@ -503,35 +503,38 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Loads two contiguous 128-lane bit-plane vectors (`32B` = `256` docs) from a `32B`-per-plane L1D sub-tile by pre-scaled byte offset (`plane_idx << 5`).
+    /// Loads two 128-lane bit-plane vectors (`16B` per half-tile = `256` docs) from a 16B-striped L1D sub-tile by pre-scaled byte offset (`plane_idx << 4`).
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
-    /// - `usize` - Pre-scaled byte offset (`plane_idx << 5`).
+    /// - `(*const u8, usize)` - `(base_ptr, half_bytes)` descriptor for the 16B-striped sub-tile.
+    /// - `usize` - Pre-scaled byte offset (`plane_idx << 4`).
     ///
     /// # Returns
     ///
     /// - `(uint64x2_t, uint64x2_t)` - Pair of 128-lane bit-plane vectors for consecutive blocks `(b0, b1)`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
-    unsafe fn neon_load_packed32(base: *const u8, byte_off: usize) -> (uint64x2_t, uint64x2_t) {
-        // SAFETY: Caller guarantees `byte_off + 32` stays within the packed `32B`-per-plane sub-tile.
+    unsafe fn neon_load_packed32(
+        tile: (*const u8, usize),
+        byte_off: usize,
+    ) -> (uint64x2_t, uint64x2_t) {
+        let (base, half_bytes): (*const u8, usize) = tile;
+        // SAFETY: Caller guarantees `byte_off + 16 <= half_bytes` within the 16B-striped sub-tile.
         unsafe {
-            let p: *const u32 = base.add(byte_off).cast::<u32>();
             (
-                vreinterpretq_u64_u32(vld1q_u32(p)),
-                vreinterpretq_u64_u32(vld1q_u32(p.add(4))),
+                vreinterpretq_u64_u32(vld1q_u32(base.add(byte_off).cast::<u32>())),
+                vreinterpretq_u64_u32(vld1q_u32(base.add(half_bytes + byte_off).cast::<u32>())),
             )
         }
     }
 
-    /// Loads one 128-lane bit-plane vector (`16B` = `128` docs) from a `32B`-per-plane L1D sub-tile half-block (`planes_base` or `planes_base + 16`) by pre-scaled byte offset.
+    /// Loads one 128-lane bit-plane vector (`16B` = `128` docs) from a contiguous 16B-striped L1D half-tile by pre-scaled byte offset (`plane_idx << 4`).
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Base pointer to either half-block (`0` or `+16`) of a `32B`-per-plane L1D sub-tile.
-    /// - `usize` - Pre-scaled byte offset (`plane_idx << 5`).
+    /// - `*const u8` - Base pointer to either contiguous `16B`-per-plane half-tile (`0` or `+half_bytes`).
+    /// - `usize` - Pre-scaled byte offset (`plane_idx << 4`).
     ///
     /// # Returns
     ///
@@ -539,7 +542,7 @@ impl BitPlaneMatrix {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn neon_load_packed32_half(base: *const u8, byte_off: usize) -> uint64x2_t {
-        // SAFETY: Caller guarantees `byte_off + 16` stays within the packed `32B`-per-plane sub-tile.
+        // SAFETY: Caller guarantees `byte_off + 16` stays within the 16B-striped half-tile.
         unsafe { vreinterpretq_u64_u32(vld1q_u32(base.add(byte_off).cast::<u32>())) }
     }
 
@@ -1077,14 +1080,14 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Initializes two 3-plane NEON vertical accumulators (`sums <= 7`) from `1..=7` shared planes in a `32B`-per-plane sub-tile.
+    /// Initializes two 3-plane NEON vertical accumulators (`sums <= 7`) from `2..=7` shared planes in a 16B-striped sub-tile.
     ///
     /// Keeps the shared prefix in just 6 NEON registers (`base0[3], base1[3]`), leaving 26 NEON registers free for zero-spill 2-block evaluation.
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
-    /// - `&[u16]` - Pre-scaled `u16` byte offsets (`2 <= len <= 7`).
+    /// - `(*const u8, usize)` - `(base_ptr, half_bytes)` descriptor for the 16B-striped sub-tile.
+    /// - `&[u16]` - Pre-scaled `u16` byte offsets (`2 <= len <= 7`, `<< 4`).
     /// - `uint64x2_t` - Zero vector.
     ///
     /// # Returns
@@ -1093,17 +1096,17 @@ impl BitPlaneMatrix {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn neon_init_pair3_packed32_u16(
-        base: *const u8,
+        tile: (*const u8, usize),
         offs: &[u16],
         zero: uint64x2_t,
     ) -> ([uint64x2_t; 3], [uint64x2_t; 3]) {
         let len: usize = offs.len();
-        // SAFETY: Caller guarantees `1 <= len <= 7` and every `off * 32 + 32` stays in bounds.
+        // SAFETY: Caller guarantees `2 <= len <= 7` and every offset stays in bounds of `tile`.
         unsafe {
             let (w0a, w0b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, usize::from(offs[0]));
+                Self::neon_load_packed32(tile, usize::from(offs[0]));
             let (w1a, w1b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, usize::from(offs[1]));
+                Self::neon_load_packed32(tile, usize::from(offs[1]));
             if len == 2 {
                 return (
                     [veorq_u64(w0a, w1a), vandq_u64(w0a, w1a), zero],
@@ -1111,7 +1114,7 @@ impl BitPlaneMatrix {
                 );
             }
             let (w2a, w2b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, usize::from(offs[2]));
+                Self::neon_load_packed32(tile, usize::from(offs[2]));
             let (mut a0, mut a1): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w0a, w1a, w2a);
             let mut a2: uint64x2_t = zero;
             let (mut b0, mut b1): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w0b, w1b, w2b);
@@ -1122,9 +1125,9 @@ impl BitPlaneMatrix {
             let mut idx: usize = 3;
             while idx + 2 <= len {
                 let (xa, xb): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(offs[idx]));
+                    Self::neon_load_packed32(tile, usize::from(offs[idx]));
                 let (ya, yb): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(offs[idx + 1]));
+                    Self::neon_load_packed32(tile, usize::from(offs[idx + 1]));
                 let (na0, ca): (uint64x2_t, uint64x2_t) = Self::neon_csa3(a0, xa, ya);
                 a0 = na0;
                 let ka: uint64x2_t = vandq_u64(a1, ca);
@@ -1139,7 +1142,7 @@ impl BitPlaneMatrix {
             }
             if idx < len {
                 let (xa, xb): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(offs[idx]));
+                    Self::neon_load_packed32(tile, usize::from(offs[idx]));
                 let ca: uint64x2_t = vandq_u64(a0, xa);
                 a0 = veorq_u64(a0, xa);
                 let ka: uint64x2_t = vandq_u64(a1, ca);
@@ -1159,22 +1162,22 @@ impl BitPlaneMatrix {
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
-    /// - `&[u16; 8]` - Eight compact plane indices.
+    /// - `(*const u8, usize)` - `(base_ptr, half_bytes)` descriptor for the 16B-striped sub-tile.
+    /// - `&[u16; 8]` - Eight pre-scaled `u16` byte offsets (`<< 4`).
     /// - `&mut [uint64x2_t; 5]` - First 128-doc 5-plane accumulator.
     /// - `&mut [uint64x2_t; 5]` - Second 128-doc 5-plane accumulator.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn neon_csa5_pair_add_8_packed32_u16(
-        base: *const u8,
+        tile: (*const u8, usize),
         oct: &[u16; 8],
         acc0: &mut [uint64x2_t; 5],
         acc1: &mut [uint64x2_t; 5],
     ) {
-        // SAFETY: Caller guarantees every plane index stays in bounds of `base`.
+        // SAFETY: Caller guarantees every plane offset stays in bounds of `tile`.
         unsafe {
             let ((d0a, d1a), (d0b, d1b)): ((uint64x2_t, uint64x2_t), (uint64x2_t, uint64x2_t)) =
-                Self::neon_csa5_pair_stage8_packed32_u16(base, oct, acc0, acc1);
+                Self::neon_csa5_pair_stage8_packed32_u16(tile, oct, acc0, acc1);
             let (a2, e0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[2], d0a, d1a);
             acc0[2] = a2;
             let k4a: uint64x2_t = vandq_u64(acc0[3], e0a);
@@ -1192,8 +1195,8 @@ impl BitPlaneMatrix {
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
-    /// - `&[u16; 8]` - Eight compact plane indices.
+    /// - `(*const u8, usize)` - `(base_ptr, half_bytes)` descriptor for the 16B-striped sub-tile.
+    /// - `&[u16; 8]` - Eight pre-scaled `u16` byte offsets (`<< 4`).
     /// - `&mut [uint64x2_t; 5]` - First 128-doc 5-plane accumulator.
     /// - `&mut [uint64x2_t; 5]` - Second 128-doc 5-plane accumulator.
     ///
@@ -1203,38 +1206,38 @@ impl BitPlaneMatrix {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn neon_csa5_pair_stage8_packed32_u16(
-        base: *const u8,
+        tile: (*const u8, usize),
         oct: &[u16; 8],
         acc0: &mut [uint64x2_t; 5],
         acc1: &mut [uint64x2_t; 5],
     ) -> ((uint64x2_t, uint64x2_t), (uint64x2_t, uint64x2_t)) {
-        // SAFETY: Caller guarantees every plane index stays in bounds of `base`; `oct` holds 16 contiguous bytes.
+        // SAFETY: Caller guarantees every plane offset stays in bounds of `tile`; `oct` holds 16 contiguous bytes.
         unsafe {
             let p_idx: *const u64 = oct.as_ptr().cast::<u64>();
             let lo4: u64 = p_idx.read_unaligned();
             let hi4: u64 = p_idx.add(1).read_unaligned();
             let (w0a, w0b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, (lo4 & 0xFFFF) as usize);
+                Self::neon_load_packed32(tile, (lo4 & 0xFFFF) as usize);
             let (w1a, w1b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, ((lo4 >> 16) & 0xFFFF) as usize);
+                Self::neon_load_packed32(tile, ((lo4 >> 16) & 0xFFFF) as usize);
             let (s0a, c0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[0], w0a, w1a);
             let (s0b, c0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc1[0], w0b, w1b);
             let (w2a, w2b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, ((lo4 >> 32) & 0xFFFF) as usize);
+                Self::neon_load_packed32(tile, ((lo4 >> 32) & 0xFFFF) as usize);
             let (w3a, w3b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, (lo4 >> 48) as usize);
+                Self::neon_load_packed32(tile, (lo4 >> 48) as usize);
             let (w4a, w4b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, (hi4 & 0xFFFF) as usize);
+                Self::neon_load_packed32(tile, (hi4 & 0xFFFF) as usize);
             let (s1a, c1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w2a, w3a, w4a);
             let (t0a, d0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc0[1], c0a, c1a);
             let (s1b, c1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w2b, w3b, w4b);
             let (t0b, d0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3(acc1[1], c0b, c1b);
             let (w5a, w5b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, ((hi4 >> 16) & 0xFFFF) as usize);
+                Self::neon_load_packed32(tile, ((hi4 >> 16) & 0xFFFF) as usize);
             let (w6a, w6b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, ((hi4 >> 32) & 0xFFFF) as usize);
+                Self::neon_load_packed32(tile, ((hi4 >> 32) & 0xFFFF) as usize);
             let (w7a, w7b): (uint64x2_t, uint64x2_t) =
-                Self::neon_load_packed32(base, (hi4 >> 48) as usize);
+                Self::neon_load_packed32(tile, (hi4 >> 48) as usize);
             let (s2a, c2a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(w5a, w6a, w7a);
             let (a0, c3a): (uint64x2_t, uint64x2_t) = Self::neon_csa3(s0a, s1a, s2a);
             acc0[0] = a0;
@@ -1324,63 +1327,63 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Accumulates pre-scaled `u16` byte offsets into a pair of 5-plane NEON accumulators (`sums <= 31`) from a `32B`-per-plane sub-tile.
+    /// Accumulates pre-scaled `u16` byte offsets (`<< 4`) into a pair of 5-plane NEON accumulators (`sums <= 31`) from a 16B-striped sub-tile.
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
-    /// - `&[u16]` - Pre-scaled `u16` byte offsets.
+    /// - `(*const u8, usize)` - `(base_ptr, half_bytes)` descriptor for the 16B-striped sub-tile.
+    /// - `&[u16]` - Pre-scaled `u16` byte offsets (`<< 4`).
     /// - `&mut [uint64x2_t; 5]` - First 128-doc 5-plane accumulator.
     /// - `&mut [uint64x2_t; 5]` - Second 128-doc 5-plane accumulator.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn neon_accum_pair5_packed32_u16(
-        base: *const u8,
+        tile: (*const u8, usize),
         offs: &[u16],
         acc0: &mut [uint64x2_t; 5],
         acc1: &mut [uint64x2_t; 5],
     ) {
         let (octets, after_oct): (&[[u16; 8]], &[u16]) = offs.as_chunks::<8>();
         let (quads, rem): (&[[u16; 4]], &[u16]) = after_oct.as_chunks::<4>();
-        // SAFETY: Caller guarantees every `off + 32` stays in bounds of `base`.
+        // SAFETY: Caller guarantees every offset stays in bounds of `tile`.
         unsafe {
             for oct in octets {
-                Self::neon_csa5_pair_add_8_packed32_u16(base, oct, acc0, acc1);
+                Self::neon_csa5_pair_add_8_packed32_u16(tile, oct, acc0, acc1);
             }
             for quad in quads {
                 let (w0a, w0b): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(quad[0]));
+                    Self::neon_load_packed32(tile, usize::from(quad[0]));
                 let (w1a, w1b): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(quad[1]));
+                    Self::neon_load_packed32(tile, usize::from(quad[1]));
                 let (w2a, w2b): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(quad[2]));
+                    Self::neon_load_packed32(tile, usize::from(quad[2]));
                 let (w3a, w3b): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(quad[3]));
+                    Self::neon_load_packed32(tile, usize::from(quad[3]));
                 Self::neon_csa5_add_4(acc0, w0a, w1a, w2a, w3a);
                 Self::neon_csa5_add_4(acc1, w0b, w1b, w2b, w3b);
             }
             match rem.len() {
                 3 => {
                     let (w0a, w0b): (uint64x2_t, uint64x2_t) =
-                        Self::neon_load_packed32(base, usize::from(rem[0]));
+                        Self::neon_load_packed32(tile, usize::from(rem[0]));
                     let (w1a, w1b): (uint64x2_t, uint64x2_t) =
-                        Self::neon_load_packed32(base, usize::from(rem[1]));
+                        Self::neon_load_packed32(tile, usize::from(rem[1]));
                     let (w2a, w2b): (uint64x2_t, uint64x2_t) =
-                        Self::neon_load_packed32(base, usize::from(rem[2]));
+                        Self::neon_load_packed32(tile, usize::from(rem[2]));
                     Self::neon_csa5_add_3(acc0, w0a, w1a, w2a);
                     Self::neon_csa5_add_3(acc1, w0b, w1b, w2b);
                 }
                 2 => {
                     let (w0a, w0b): (uint64x2_t, uint64x2_t) =
-                        Self::neon_load_packed32(base, usize::from(rem[0]));
+                        Self::neon_load_packed32(tile, usize::from(rem[0]));
                     let (w1a, w1b): (uint64x2_t, uint64x2_t) =
-                        Self::neon_load_packed32(base, usize::from(rem[1]));
+                        Self::neon_load_packed32(tile, usize::from(rem[1]));
                     Self::neon_csa5_add_2(acc0, w0a, w1a);
                     Self::neon_csa5_add_2(acc1, w0b, w1b);
                 }
                 1 => {
                     let (wa, wb): (uint64x2_t, uint64x2_t) =
-                        Self::neon_load_packed32(base, usize::from(rem[0]));
+                        Self::neon_load_packed32(tile, usize::from(rem[0]));
                     Self::neon_csa5_add_1(acc0, wa);
                     Self::neon_csa5_add_1(acc1, wb);
                 }
@@ -1389,40 +1392,40 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Accumulates pre-scaled `u16` byte offsets into a pair of 6-plane NEON accumulators from a `32B`-per-plane sub-tile.
+    /// Accumulates pre-scaled `u16` byte offsets (`<< 4`) into a pair of 6-plane NEON accumulators from a 16B-striped sub-tile.
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer.
-    /// - `&[u16]` - Pre-scaled `u16` byte offsets.
+    /// - `(*const u8, usize)` - `(base_ptr, half_bytes)` descriptor for the 16B-striped sub-tile.
+    /// - `&[u16]` - Pre-scaled `u16` byte offsets (`<< 4`).
     /// - `&mut [uint64x2_t; 6]` - First 128-doc 6-plane accumulator.
     /// - `&mut [uint64x2_t; 6]` - Second 128-doc 6-plane accumulator.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn neon_accum_pair6_packed32_u16(
-        base: *const u8,
+        tile: (*const u8, usize),
         offs: &[u16],
         acc0: &mut [uint64x2_t; 6],
         acc1: &mut [uint64x2_t; 6],
     ) {
         let (quads, rem): (&[[u16; 4]], &[u16]) = offs.as_chunks::<4>();
-        // SAFETY: Caller guarantees every `off + 32` stays in bounds of `base`.
+        // SAFETY: Caller guarantees every offset stays in bounds of `tile`.
         unsafe {
             for quad in quads {
                 let (w0a, w0b): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(quad[0]));
+                    Self::neon_load_packed32(tile, usize::from(quad[0]));
                 let (w1a, w1b): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(quad[1]));
+                    Self::neon_load_packed32(tile, usize::from(quad[1]));
                 let (w2a, w2b): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(quad[2]));
+                    Self::neon_load_packed32(tile, usize::from(quad[2]));
                 let (w3a, w3b): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(quad[3]));
+                    Self::neon_load_packed32(tile, usize::from(quad[3]));
                 Self::neon_csa_add_4(acc0, w0a, w1a, w2a, w3a);
                 Self::neon_csa_add_4(acc1, w0b, w1b, w2b, w3b);
             }
             for &off in rem {
                 let (wa, wb): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(off));
+                    Self::neon_load_packed32(tile, usize::from(off));
                 Self::neon_csa_add_1(acc0, wa);
                 Self::neon_csa_add_1(acc1, wb);
             }
@@ -1457,11 +1460,11 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Evaluates one Jaccard-paired query `(q_a, q_b)` over TWO consecutive 128-doc blocks (`256` docs) using pre-scaled `u16` byte offsets (`active_count <= 2048`), `ldp` loads, and a 6-register 3-plane shared prefix.
+    /// Evaluates one Jaccard-paired query `(q_a, q_b)` over TWO consecutive 128-doc blocks (`256` docs) using pre-scaled `u16` byte offsets (`<< 4`) on a 16B-striped sub-tile and a 6-register 3-plane shared prefix.
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer (`active_count <= 2048`).
+    /// - `(*const u8, usize)` - `(base_ptr, half_bytes)` descriptor for the 16B-striped sub-tile.
     /// - `(usize, usize)` - `(base_doc, item_capacity)` for the 256-doc pair.
     /// - `(&[u16], &[u16], &[u16])` - Pre-scaled `u16` byte offsets `(shared, unique_a, unique_b)` with `shared.len() <= 31`.
     /// - `(QueryThrMask<'_>, QueryThrMask<'_>)` - Threshold and mask pairs for `(q_a, q_b)`.
@@ -1470,7 +1473,7 @@ impl BitPlaneMatrix {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(never)]
     unsafe fn eval_swar_2q_pair5_packed32_u16_neon(
-        base: *const u8,
+        tile: (*const u8, usize),
         doc_cap: (usize, usize),
         bit_offs: (&[u16], &[u16], &[u16]),
         thrs: (QueryThrMask<'_>, QueryThrMask<'_>),
@@ -1487,7 +1490,7 @@ impl BitPlaneMatrix {
         let safe_b: usize = (31usize - s_len).min(ub.len());
         let oct_a: usize = (safe_a / 8) * 8;
         let oct_b: usize = (safe_b / 8) * 8;
-        // SAFETY: NEON is baseline on little-endian aarch64 and every pre-scaled `u16` offset stays within `base`.
+        // SAFETY: NEON is baseline on little-endian aarch64 and every pre-scaled `u16` offset stays within `tile`.
         unsafe {
             let zero: uint64x2_t = vdupq_n_u64(0);
             let (mut a0, mut a1, b0_init, b1_init): (
@@ -1497,27 +1500,27 @@ impl BitPlaneMatrix {
                 [uint64x2_t; 5],
             ) = if s_len <= 7 {
                 let (s0, s1): ([uint64x2_t; 3], [uint64x2_t; 3]) =
-                    Self::neon_init_pair3_packed32_u16(base, shared, zero);
+                    Self::neon_init_pair3_packed32_u16(tile, shared, zero);
                 let init0: [uint64x2_t; 5] = [s0[0], s0[1], s0[2], zero, zero];
                 let init1: [uint64x2_t; 5] = [s1[0], s1[1], s1[2], zero, zero];
                 (init0, init1, init0, init1)
             } else {
                 let mut s0: [uint64x2_t; 5] = [zero; 5];
                 let mut s1: [uint64x2_t; 5] = [zero; 5];
-                Self::neon_accum_pair5_packed32_u16(base, shared, &mut s0, &mut s1);
+                Self::neon_accum_pair5_packed32_u16(tile, shared, &mut s0, &mut s1);
                 (s0, s1, s0, s1)
             };
             let (acc_a0, acc_a1): ([uint64x2_t; 6], [uint64x2_t; 6]) = if s_len + ua.len() <= 31 {
-                Self::neon_accum_pair5_packed32_u16(base, ua, &mut a0, &mut a1);
+                Self::neon_accum_pair5_packed32_u16(tile, ua, &mut a0, &mut a1);
                 (
                     [a0[0], a0[1], a0[2], a0[3], a0[4], zero],
                     [a1[0], a1[1], a1[2], a1[3], a1[4], zero],
                 )
             } else if s_len + ua.len() == 32 {
                 let last_idx: usize = ua.len() - 1;
-                Self::neon_accum_pair5_packed32_u16(base, &ua[..last_idx], &mut a0, &mut a1);
+                Self::neon_accum_pair5_packed32_u16(tile, &ua[..last_idx], &mut a0, &mut a1);
                 let (wa, wb): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(ua[last_idx]));
+                    Self::neon_load_packed32(tile, usize::from(ua[last_idx]));
                 let a5_0: uint64x2_t = Self::neon_csa5_to_6_add_1(&mut a0, wa);
                 let a5_1: uint64x2_t = Self::neon_csa5_to_6_add_1(&mut a1, wb);
                 (
@@ -1525,10 +1528,10 @@ impl BitPlaneMatrix {
                     [a1[0], a1[1], a1[2], a1[3], a1[4], a5_1],
                 )
             } else {
-                Self::neon_accum_pair5_packed32_u16(base, &ua[..oct_a], &mut a0, &mut a1);
+                Self::neon_accum_pair5_packed32_u16(tile, &ua[..oct_a], &mut a0, &mut a1);
                 let mut f0: [uint64x2_t; 6] = [a0[0], a0[1], a0[2], a0[3], a0[4], zero];
                 let mut f1: [uint64x2_t; 6] = [a1[0], a1[1], a1[2], a1[3], a1[4], zero];
-                Self::neon_accum_pair6_packed32_u16(base, &ua[oct_a..], &mut f0, &mut f1);
+                Self::neon_accum_pair6_packed32_u16(tile, &ua[oct_a..], &mut f0, &mut f1);
                 (f0, f1)
             };
             let ge_a0: uint64x2_t = Self::neon_threshold_ge_fast(&acc_a0, thr_a, masks_a);
@@ -1547,16 +1550,16 @@ impl BitPlaneMatrix {
             let mut b0: [uint64x2_t; 5] = b0_init;
             let mut b1: [uint64x2_t; 5] = b1_init;
             let (acc_b0, acc_b1): ([uint64x2_t; 6], [uint64x2_t; 6]) = if s_len + ub.len() <= 31 {
-                Self::neon_accum_pair5_packed32_u16(base, ub, &mut b0, &mut b1);
+                Self::neon_accum_pair5_packed32_u16(tile, ub, &mut b0, &mut b1);
                 (
                     [b0[0], b0[1], b0[2], b0[3], b0[4], zero],
                     [b1[0], b1[1], b1[2], b1[3], b1[4], zero],
                 )
             } else if s_len + ub.len() == 32 {
                 let last_idx: usize = ub.len() - 1;
-                Self::neon_accum_pair5_packed32_u16(base, &ub[..last_idx], &mut b0, &mut b1);
+                Self::neon_accum_pair5_packed32_u16(tile, &ub[..last_idx], &mut b0, &mut b1);
                 let (wa, wb): (uint64x2_t, uint64x2_t) =
-                    Self::neon_load_packed32(base, usize::from(ub[last_idx]));
+                    Self::neon_load_packed32(tile, usize::from(ub[last_idx]));
                 let b5_0: uint64x2_t = Self::neon_csa5_to_6_add_1(&mut b0, wa);
                 let b5_1: uint64x2_t = Self::neon_csa5_to_6_add_1(&mut b1, wb);
                 (
@@ -1564,10 +1567,10 @@ impl BitPlaneMatrix {
                     [b1[0], b1[1], b1[2], b1[3], b1[4], b5_1],
                 )
             } else {
-                Self::neon_accum_pair5_packed32_u16(base, &ub[..oct_b], &mut b0, &mut b1);
+                Self::neon_accum_pair5_packed32_u16(tile, &ub[..oct_b], &mut b0, &mut b1);
                 let mut f0: [uint64x2_t; 6] = [b0[0], b0[1], b0[2], b0[3], b0[4], zero];
                 let mut f1: [uint64x2_t; 6] = [b1[0], b1[1], b1[2], b1[3], b1[4], zero];
-                Self::neon_accum_pair6_packed32_u16(base, &ub[oct_b..], &mut f0, &mut f1);
+                Self::neon_accum_pair6_packed32_u16(tile, &ub[oct_b..], &mut f0, &mut f1);
                 (f0, f1)
             };
             let ge_b0: uint64x2_t = Self::neon_threshold_ge_fast(&acc_b0, thr_b, masks_b);
@@ -1639,23 +1642,26 @@ impl BitPlaneMatrix {
         let out_ptr: *mut Vec<BitOverlap> = out.as_mut_ptr();
         let max_ptr: *mut u32 = max_ovs.as_mut_ptr();
         let sub_len: usize = sub_tiles.len();
-        // SAFETY: NEON is baseline on little-endian aarch64; all group, sub-group, pair, and single ranges stay within their flat buffers and sub-tiles.
+        let half_bytes: usize = tile_bytes >> 1;
+        // SAFETY: NEON is baseline on little-endian aarch64; all group, sub-group, pair, and single ranges stay within their flat buffers and 16B-striped half-tiles.
         unsafe {
             let zero: uint64x2_t = vdupq_n_u64(0);
             for (sub_idx, &(planes_base, base_doc)) in sub_tiles.iter().enumerate() {
-                let pf_base: *const u8 = if sub_idx + 1 < sub_len {
-                    sub_tiles.get_unchecked(sub_idx + 1).0
-                } else {
-                    next_chunk_ptr
-                };
-                let mut pf_off: usize = 0;
-                for &(g_off, g_len, sg_start, sg_cnt) in fast_groups {
-                    let g_shared: &[u16] = group_bits.get_unchecked(g_off..g_off + g_len);
-                    let sgs: &[JaccardSubGroupDesc] =
-                        sub_groups.get_unchecked(sg_start..sg_start + sg_cnt);
-                    for blk in 0..2usize {
-                        let blk_base: *const u8 = planes_base.add(blk << 4);
-                        let blk_doc: usize = base_doc + (blk << 7);
+                for blk in 0..2usize {
+                    let blk_base: *const u8 = planes_base.add(blk * half_bytes);
+                    let blk_doc: usize = base_doc + (blk << 7);
+                    let pf_base: *const u8 = if blk == 0 {
+                        planes_base.add(half_bytes)
+                    } else if sub_idx + 1 < sub_len {
+                        sub_tiles.get_unchecked(sub_idx + 1).0
+                    } else {
+                        next_chunk_ptr
+                    };
+                    let mut pf_off: usize = 0;
+                    for &(g_off, g_len, sg_start, sg_cnt) in fast_groups {
+                        let g_shared: &[u16] = group_bits.get_unchecked(g_off..g_off + g_len);
+                        let sgs: &[JaccardSubGroupDesc] =
+                            sub_groups.get_unchecked(sg_start..sg_start + sg_cnt);
                         let g: [uint64x2_t; 4] = Self::neon_init_sat4_128(blk_base, g_shared, zero);
                         for &(sg_off, sg_len, m_start, m_len) in sgs {
                             let sg: [uint64x2_t; 4] = if sg_len == 0 {
@@ -1671,12 +1677,10 @@ impl BitPlaneMatrix {
                                 group_members.get_unchecked(m_start..m_start + m_len);
                             let mut mi: usize = 0;
                             while mi + 2 <= m_len {
-                                if blk == 0 && pf_off + 512 <= tile_bytes {
+                                if pf_off + 256 <= half_bytes {
                                     Self::neon_prefetch_l2(pf_base.add(pf_off));
                                     Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
-                                    Self::neon_prefetch_l2(pf_base.add(pf_off + 256));
-                                    Self::neon_prefetch_l2(pf_base.add(pf_off + 384));
-                                    pf_off += 512;
+                                    pf_off += 256;
                                 }
                                 let (sa0, sb0, se0_o, se0_l, ua0_o, ua0_l, ub0_o, ub0_l): JaccardPairDesc =
                                     *members.get_unchecked(mi);
@@ -1797,19 +1801,17 @@ impl BitPlaneMatrix {
                             }
                         }
                     }
-                }
-                for &(slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len) in fast_pairs {
-                    if pf_off + 256 <= tile_bytes {
-                        Self::neon_prefetch_l2(pf_base.add(pf_off));
-                        Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
-                        pf_off += 256;
-                    }
-                    let shared: &[u16] = pair_offs_u16.get_unchecked(s_off..s_off + s_len);
-                    let ua: &[u16] = pair_offs_u16.get_unchecked(ua_off..ua_off + ua_len);
-                    let ub: &[u16] = pair_offs_u16.get_unchecked(ub_off..ub_off + ub_len);
-                    for blk in 0..2usize {
-                        let blk_base: *const u8 = planes_base.add(blk << 4);
-                        let blk_doc: usize = base_doc + (blk << 7);
+                    for &(slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len) in
+                        fast_pairs
+                    {
+                        if pf_off + 256 <= half_bytes {
+                            Self::neon_prefetch_l2(pf_base.add(pf_off));
+                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                            pf_off += 256;
+                        }
+                        let shared: &[u16] = pair_offs_u16.get_unchecked(s_off..s_off + s_len);
+                        let ua: &[u16] = pair_offs_u16.get_unchecked(ua_off..ua_off + ua_len);
+                        let ub: &[u16] = pair_offs_u16.get_unchecked(ub_off..ub_off + ub_len);
                         let s: [uint64x2_t; 4] = Self::neon_init_sat4_128(blk_base, shared, zero);
                         let (a, b): ([uint64x2_t; 4], [uint64x2_t; 4]) =
                             Self::neon_accum_sat4_2q_128(blk_base, s, ua, ub);
@@ -1833,24 +1835,20 @@ impl BitPlaneMatrix {
                             }
                         }
                     }
-                }
-                let mut si: usize = 0;
-                let s_cnt: usize = fast_singles.len();
-                while si + 2 <= s_cnt {
-                    if pf_off + 256 <= tile_bytes {
-                        Self::neon_prefetch_l2(pf_base.add(pf_off));
-                        Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
-                        pf_off += 256;
-                    }
-                    let (slot_a, ra_s, ra_e): (usize, usize, usize) =
-                        *fast_singles.get_unchecked(si);
-                    let (slot_b, rb_s, rb_e): (usize, usize, usize) =
-                        *fast_singles.get_unchecked(si + 1);
-                    let qa: &[u16] = q_flat.get_unchecked(ra_s..ra_e);
-                    let qb: &[u16] = q_flat.get_unchecked(rb_s..rb_e);
-                    for blk in 0..2usize {
-                        let blk_base: *const u8 = planes_base.add(blk << 4);
-                        let blk_doc: usize = base_doc + (blk << 7);
+                    let mut si: usize = 0;
+                    let s_cnt: usize = fast_singles.len();
+                    while si + 2 <= s_cnt {
+                        if pf_off + 256 <= half_bytes {
+                            Self::neon_prefetch_l2(pf_base.add(pf_off));
+                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                            pf_off += 256;
+                        }
+                        let (slot_a, ra_s, ra_e): (usize, usize, usize) =
+                            *fast_singles.get_unchecked(si);
+                        let (slot_b, rb_s, rb_e): (usize, usize, usize) =
+                            *fast_singles.get_unchecked(si + 1);
+                        let qa: &[u16] = q_flat.get_unchecked(ra_s..ra_e);
+                        let qb: &[u16] = q_flat.get_unchecked(rb_s..rb_e);
                         let (a, b): ([uint64x2_t; 4], [uint64x2_t; 4]) =
                             Self::neon_init_sat4_2q_128(blk_base, qa, qb, zero);
                         let ge_a: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a);
@@ -1871,19 +1869,15 @@ impl BitPlaneMatrix {
                                 }
                             }
                         }
+                        si += 2;
                     }
-                    si += 2;
-                }
-                if si < s_cnt {
-                    if pf_off + 128 <= tile_bytes {
-                        Self::neon_prefetch_l2(pf_base.add(pf_off));
-                    }
-                    let (slot_a, r_start, r_end): (usize, usize, usize) =
-                        *fast_singles.get_unchecked(si);
-                    let q_offs: &[u16] = q_flat.get_unchecked(r_start..r_end);
-                    for blk in 0..2usize {
-                        let blk_base: *const u8 = planes_base.add(blk << 4);
-                        let blk_doc: usize = base_doc + (blk << 7);
+                    if si < s_cnt {
+                        if pf_off + 128 <= half_bytes {
+                            Self::neon_prefetch_l2(pf_base.add(pf_off));
+                        }
+                        let (slot_a, r_start, r_end): (usize, usize, usize) =
+                            *fast_singles.get_unchecked(si);
+                        let q_offs: &[u16] = q_flat.get_unchecked(r_start..r_end);
                         let a: [uint64x2_t; 4] = Self::neon_init_sat4_128(blk_base, q_offs, zero);
                         let ge_a: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a);
                         if vmaxvq_u32(vreinterpretq_u32_u64(ge_a)) != 0 {
@@ -1903,13 +1897,13 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Evaluates one single query over TWO consecutive 128-doc blocks (`256` docs) using pre-scaled `u16` byte offsets (`active_count <= 2048`) and optional upper-bound early-exit pruning.
+    /// Evaluates one single query over TWO consecutive 128-doc blocks (`256` docs) using pre-scaled `u16` byte offsets (`<< 4`) on a 16B-striped sub-tile and optional upper-bound early-exit pruning.
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base pointer (`active_count <= 2048`).
+    /// - `(*const u8, usize)` - `(base_ptr, half_bytes)` descriptor for the 16B-striped sub-tile.
     /// - `(usize, usize)` - `(base_doc, item_capacity)` for the 256-doc pair.
-    /// - `&[u16]` - Pre-scaled `u16` byte offsets (`compact_idx << 5`).
+    /// - `&[u16]` - Pre-scaled `u16` byte offsets (`compact_idx << 4`).
     /// - `(u32, &[u64; 6])` - `(eff_thr, masks)` for fast threshold evaluation.
     /// - `(usize, u32)` - Upper-bound early-exit plan `(split_idx, pow2_shift)`.
     /// - `&mut Vec<BitOverlap>` - Output hit collector.
@@ -1917,7 +1911,7 @@ impl BitPlaneMatrix {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn eval_swar_single_packed32_u16_neon(
-        base: *const u8,
+        tile: (*const u8, usize),
         doc_cap: (usize, usize),
         q_offs: &[u16],
         thr_masks: (u32, &[u64; 6]),
@@ -1928,13 +1922,13 @@ impl BitPlaneMatrix {
         let (base_doc, cap): (usize, usize) = doc_cap;
         let (thr, masks): (u32, &[u64; 6]) = thr_masks;
         let (split, prune_shift): (usize, u32) = prune_plan;
-        // SAFETY: NEON is baseline on little-endian aarch64 and every pre-scaled `u16` offset stays within `base`.
+        // SAFETY: NEON is baseline on little-endian aarch64 and every pre-scaled `u16` offset stays within `tile`.
         unsafe {
             let zero: uint64x2_t = vdupq_n_u64(0);
             let (acc0, acc1): ([uint64x2_t; 6], [uint64x2_t; 6]) = if prune_shift != 0 {
                 let mut f0: [uint64x2_t; 6] = [zero; 6];
                 let mut f1: [uint64x2_t; 6] = [zero; 6];
-                Self::neon_accum_pair6_packed32_u16(base, &q_offs[..split], &mut f0, &mut f1);
+                Self::neon_accum_pair6_packed32_u16(tile, &q_offs[..split], &mut f0, &mut f1);
                 let alive: uint64x2_t = vorrq_u64(
                     Self::neon_ge_pow2_mask(&f0, prune_shift),
                     Self::neon_ge_pow2_mask(&f1, prune_shift),
@@ -1942,12 +1936,12 @@ impl BitPlaneMatrix {
                 if (vgetq_lane_u64(alive, 0) | vgetq_lane_u64(alive, 1)) == 0 {
                     return;
                 }
-                Self::neon_accum_pair6_packed32_u16(base, &q_offs[split..], &mut f0, &mut f1);
+                Self::neon_accum_pair6_packed32_u16(tile, &q_offs[split..], &mut f0, &mut f1);
                 (f0, f1)
             } else if q_offs.len() <= 31 {
                 let mut a0: [uint64x2_t; 5] = [zero; 5];
                 let mut a1: [uint64x2_t; 5] = [zero; 5];
-                Self::neon_accum_pair5_packed32_u16(base, q_offs, &mut a0, &mut a1);
+                Self::neon_accum_pair5_packed32_u16(tile, q_offs, &mut a0, &mut a1);
                 (
                     [a0[0], a0[1], a0[2], a0[3], a0[4], zero],
                     [a1[0], a1[1], a1[2], a1[3], a1[4], zero],
@@ -1955,10 +1949,10 @@ impl BitPlaneMatrix {
             } else {
                 let mut a0: [uint64x2_t; 5] = [zero; 5];
                 let mut a1: [uint64x2_t; 5] = [zero; 5];
-                Self::neon_accum_pair5_packed32_u16(base, &q_offs[..24], &mut a0, &mut a1);
+                Self::neon_accum_pair5_packed32_u16(tile, &q_offs[..24], &mut a0, &mut a1);
                 let mut f0: [uint64x2_t; 6] = [a0[0], a0[1], a0[2], a0[3], a0[4], zero];
                 let mut f1: [uint64x2_t; 6] = [a1[0], a1[1], a1[2], a1[3], a1[4], zero];
-                Self::neon_accum_pair6_packed32_u16(base, &q_offs[24..], &mut f0, &mut f1);
+                Self::neon_accum_pair6_packed32_u16(tile, &q_offs[24..], &mut f0, &mut f1);
                 (f0, f1)
             };
             let ge0: uint64x2_t = Self::neon_threshold_ge_fast(&acc0, thr, masks);
@@ -2436,13 +2430,13 @@ impl BitPlaneMatrix {
                 let (mut group_bits, fast_groups, sub_groups, group_members, mut fast_pairs): JaccardGroupPlan =
                     Self::build_packed_jaccard_groups(&pair_bits, &paired_all);
                 for v in &mut q_flat {
-                    *v <<= 5;
+                    *v <<= 4;
                 }
                 for v in &mut pair_bits {
-                    *v <<= 5;
+                    *v <<= 4;
                 }
                 for v in &mut group_bits {
-                    *v <<= 5;
+                    *v <<= 4;
                 }
                 fast_pairs.sort_unstable_by_key(|d: &JaccardPairDesc| (d.3, d.5, d.7));
                 let mut q_masks_cache: Vec<[u64; 6]> = Vec::with_capacity(q_indices.len());
@@ -2573,6 +2567,7 @@ impl BitPlaneMatrix {
                     } else {
                         &pairs
                     };
+                    let half_bytes: usize = tile_bytes >> 1;
                     for &(planes_base, base_doc) in active_sub_tiles {
                         for &(slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len) in
                             rem_pairs
@@ -2606,7 +2601,7 @@ impl BitPlaneMatrix {
                                         let max_a: &mut u32 = &mut *max_ptr.add(slot_a);
                                         let max_b: &mut u32 = &mut *max_ptr.add(slot_b);
                                         Self::eval_swar_2q_pair5_packed32_u16_neon(
-                                            planes_base,
+                                            (planes_base, half_bytes),
                                             (base_doc, cap),
                                             (shared_slice, ua_slice, ub_slice),
                                             (
@@ -2629,7 +2624,7 @@ impl BitPlaneMatrix {
                                     // SAFETY: NEON is baseline on little-endian aarch64 and all plane indices stay in bounds.
                                     unsafe {
                                         Self::eval_swar_single_packed32_u16_neon(
-                                            planes_base,
+                                            (planes_base, half_bytes),
                                             (base_doc, cap),
                                             q_offs,
                                             (cur_thr, &q_masks_cache[slot_idx]),
@@ -2649,7 +2644,7 @@ impl BitPlaneMatrix {
                             // SAFETY: NEON is baseline on little-endian aarch64 and all plane indices stay in bounds.
                             unsafe {
                                 Self::eval_swar_single_packed32_u16_neon(
-                                    planes_base,
+                                    (planes_base, half_bytes),
                                     (base_doc, cap),
                                     q_offs,
                                     (cur_thr_a, &q_masks_cache[slot_a]),

@@ -1877,4 +1877,24 @@ fn bit_plane_matrix_two_level_prefix_tree_and_singles_parity() {
     for (qi, q) in wide_qs.iter().enumerate() {
         assert_eq!(wide_got[qi], wide_mat.query_overlaps_swar(q, 2, Some(1)));
     }
+    let mut odd_idx: InvertedBitIndex = InvertedBitIndex::with_width(128);
+    let odd_doc: Sdr = Sdr::from_bits(128, (0..9_u16).collect()).unwrap();
+    for doc_id in 0..8_400_u32 {
+        if doc_id < 8 {
+            odd_idx.insert(doc_id, &odd_doc);
+        } else {
+            odd_idx.insert(doc_id, &Sdr::from_bits(128, vec![126, 127]).unwrap());
+        }
+    }
+    let odd_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&odd_idx).unwrap();
+    let mut odd_qs: Vec<Sdr> = Vec::with_capacity(33);
+    for q in 0..33_u16 {
+        let base: u16 = q * 3;
+        odd_qs.push(Sdr::from_bits(128, (base..base + 3).collect()).unwrap());
+    }
+    let odd_refs: Vec<&Sdr> = odd_qs.iter().collect();
+    let odd_got: Vec<Vec<BitOverlap>> = odd_mat.query_overlaps_batch_swar(&odd_refs, 2, None);
+    for (qi, q) in odd_qs.iter().enumerate() {
+        assert_eq!(odd_got[qi], odd_mat.query_overlaps_swar(q, 2, None));
+    }
 }

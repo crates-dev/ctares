@@ -1863,6 +1863,247 @@ impl BitPlaneMatrix {
         }
     }
 
+    /// Reduces eight `64B`-per-plane offsets for two independent queries in lockstep via AVX-512F `vpternlogq` (`0x96`/`0xE8`).
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `64B`-per-plane L1D sub-tile base byte pointer.
+    /// - `&[u32; 8]` - Eight pre-scaled byte offsets for query A.
+    /// - `&[u32; 8]` - Eight pre-scaled byte offsets for query B.
+    /// - `&mut [__m512i; 4]` - Saturating 4-plane AVX-512F accumulator for query A.
+    /// - `&mut [__m512i; 4]` - Saturating 4-plane AVX-512F accumulator for query B.
+    ///
+    /// # Returns
+    ///
+    /// - `((__m512i, __m512i), (__m512i, __m512i))` - Bit-2 carry pairs `((d0a, d1a), (d0b, d1b))`.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn avx512_sat4_2q_stage8_packed64(
+        base: *const u8,
+        oct_a: &[u32; 8],
+        oct_b: &[u32; 8],
+        acc_a: &mut [__m512i; 4],
+        acc_b: &mut [__m512i; 4],
+    ) -> ((__m512i, __m512i), (__m512i, __m512i)) {
+        unsafe {
+            let wa0: __m512i = _mm512_loadu_si512(base.add(oct_a[0] as usize).cast::<__m512i>());
+            let wa1: __m512i = _mm512_loadu_si512(base.add(oct_a[1] as usize).cast::<__m512i>());
+            let wb0: __m512i = _mm512_loadu_si512(base.add(oct_b[0] as usize).cast::<__m512i>());
+            let wb1: __m512i = _mm512_loadu_si512(base.add(oct_b[1] as usize).cast::<__m512i>());
+            let s0a: __m512i = _mm512_ternarylogic_epi64::<0x96>(acc_a[0], wa0, wa1);
+            let c0a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_a[0], wa0, wa1);
+            let s0b: __m512i = _mm512_ternarylogic_epi64::<0x96>(acc_b[0], wb0, wb1);
+            let c0b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_b[0], wb0, wb1);
+            let wa2: __m512i = _mm512_loadu_si512(base.add(oct_a[2] as usize).cast::<__m512i>());
+            let wa3: __m512i = _mm512_loadu_si512(base.add(oct_a[3] as usize).cast::<__m512i>());
+            let wa4: __m512i = _mm512_loadu_si512(base.add(oct_a[4] as usize).cast::<__m512i>());
+            let wb2: __m512i = _mm512_loadu_si512(base.add(oct_b[2] as usize).cast::<__m512i>());
+            let wb3: __m512i = _mm512_loadu_si512(base.add(oct_b[3] as usize).cast::<__m512i>());
+            let wb4: __m512i = _mm512_loadu_si512(base.add(oct_b[4] as usize).cast::<__m512i>());
+            let s1a: __m512i = _mm512_ternarylogic_epi64::<0x96>(wa2, wa3, wa4);
+            let c1a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(wa2, wa3, wa4);
+            let s1b: __m512i = _mm512_ternarylogic_epi64::<0x96>(wb2, wb3, wb4);
+            let c1b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(wb2, wb3, wb4);
+            let t0a: __m512i = _mm512_ternarylogic_epi64::<0x96>(acc_a[1], c0a, c1a);
+            let d0a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_a[1], c0a, c1a);
+            let t0b: __m512i = _mm512_ternarylogic_epi64::<0x96>(acc_b[1], c0b, c1b);
+            let d0b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_b[1], c0b, c1b);
+            let wa5: __m512i = _mm512_loadu_si512(base.add(oct_a[5] as usize).cast::<__m512i>());
+            let wa6: __m512i = _mm512_loadu_si512(base.add(oct_a[6] as usize).cast::<__m512i>());
+            let wa7: __m512i = _mm512_loadu_si512(base.add(oct_a[7] as usize).cast::<__m512i>());
+            let wb5: __m512i = _mm512_loadu_si512(base.add(oct_b[5] as usize).cast::<__m512i>());
+            let wb6: __m512i = _mm512_loadu_si512(base.add(oct_b[6] as usize).cast::<__m512i>());
+            let wb7: __m512i = _mm512_loadu_si512(base.add(oct_b[7] as usize).cast::<__m512i>());
+            let s2a: __m512i = _mm512_ternarylogic_epi64::<0x96>(wa5, wa6, wa7);
+            let c2a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(wa5, wa6, wa7);
+            let s2b: __m512i = _mm512_ternarylogic_epi64::<0x96>(wb5, wb6, wb7);
+            let c2b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(wb5, wb6, wb7);
+            acc_a[0] = _mm512_ternarylogic_epi64::<0x96>(s0a, s1a, s2a);
+            let c3a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(s0a, s1a, s2a);
+            acc_b[0] = _mm512_ternarylogic_epi64::<0x96>(s0b, s1b, s2b);
+            let c3b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(s0b, s1b, s2b);
+            acc_a[1] = _mm512_ternarylogic_epi64::<0x96>(t0a, c2a, c3a);
+            let d1a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(t0a, c2a, c3a);
+            acc_b[1] = _mm512_ternarylogic_epi64::<0x96>(t0b, c2b, c3b);
+            let d1b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(t0b, c2b, c3b);
+            ((d0a, d1a), (d0b, d1b))
+        }
+    }
+
+    /// Accumulates two independent `64B`-per-plane offset tails from a shared saturating 4-plane AVX-512F prefix in lockstep.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `64B`-per-plane L1D sub-tile base byte pointer.
+    /// - `[__m512i; 4]` - Shared saturating 4-plane prefix accumulator.
+    /// - `&[u32]` - Pre-scaled byte offsets for query A.
+    /// - `&[u32]` - Pre-scaled byte offsets for query B.
+    ///
+    /// # Returns
+    ///
+    /// - `([__m512i; 4], [__m512i; 4])` - Completed saturating 4-plane accumulators `(acc_a, acc_b)`.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn avx512_accum_sat4_2q_packed64(
+        base: *const u8,
+        init: [__m512i; 4],
+        ua: &[u32],
+        ub: &[u32],
+    ) -> ([__m512i; 4], [__m512i; 4]) {
+        let mut acc_a: [__m512i; 4] = init;
+        let mut acc_b: [__m512i; 4] = init;
+        let mut ra: &[u32] = ua;
+        let mut rb: &[u32] = ub;
+        unsafe {
+            while ra.len() >= 16 && rb.len() >= 16 {
+                let lo_a: &[u32; 8] = &*(ra.as_ptr().cast::<[u32; 8]>());
+                let hi_a: &[u32; 8] = &*(ra.as_ptr().add(8).cast::<[u32; 8]>());
+                let lo_b: &[u32; 8] = &*(rb.as_ptr().cast::<[u32; 8]>());
+                let hi_b: &[u32; 8] = &*(rb.as_ptr().add(8).cast::<[u32; 8]>());
+                let ((d0a, d1a), (d0b, d1b)): ((__m512i, __m512i), (__m512i, __m512i)) =
+                    Self::avx512_sat4_2q_stage8_packed64(base, lo_a, lo_b, &mut acc_a, &mut acc_b);
+                let ((d2a, d3a), (d2b, d3b)): ((__m512i, __m512i), (__m512i, __m512i)) =
+                    Self::avx512_sat4_2q_stage8_packed64(base, hi_a, hi_b, &mut acc_a, &mut acc_b);
+                let t2a: __m512i = _mm512_ternarylogic_epi64::<0x96>(acc_a[2], d0a, d1a);
+                let e0a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_a[2], d0a, d1a);
+                let t2b: __m512i = _mm512_ternarylogic_epi64::<0x96>(acc_b[2], d0b, d1b);
+                let e0b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_b[2], d0b, d1b);
+                acc_a[2] = _mm512_ternarylogic_epi64::<0x96>(t2a, d2a, d3a);
+                let e1a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(t2a, d2a, d3a);
+                acc_b[2] = _mm512_ternarylogic_epi64::<0x96>(t2b, d2b, d3b);
+                let e1b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(t2b, d2b, d3b);
+                acc_a[3] = _mm512_ternarylogic_epi64::<0xFE>(acc_a[3], e0a, e1a);
+                acc_b[3] = _mm512_ternarylogic_epi64::<0xFE>(acc_b[3], e0b, e1b);
+                ra = ra.get_unchecked(16..);
+                rb = rb.get_unchecked(16..);
+            }
+            if ra.len() >= 8 && rb.len() >= 8 {
+                let oct_a: &[u32; 8] = &*(ra.as_ptr().cast::<[u32; 8]>());
+                let oct_b: &[u32; 8] = &*(rb.as_ptr().cast::<[u32; 8]>());
+                let ((d0a, d1a), (d0b, d1b)): ((__m512i, __m512i), (__m512i, __m512i)) =
+                    Self::avx512_sat4_2q_stage8_packed64(
+                        base, oct_a, oct_b, &mut acc_a, &mut acc_b,
+                    );
+                let e0a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_a[2], d0a, d1a);
+                acc_a[2] = _mm512_ternarylogic_epi64::<0x96>(acc_a[2], d0a, d1a);
+                acc_a[3] = _mm512_or_si512(acc_a[3], e0a);
+                let e0b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_b[2], d0b, d1b);
+                acc_b[2] = _mm512_ternarylogic_epi64::<0x96>(acc_b[2], d0b, d1b);
+                acc_b[3] = _mm512_or_si512(acc_b[3], e0b);
+                ra = ra.get_unchecked(8..);
+                rb = rb.get_unchecked(8..);
+            }
+            if !ra.is_empty() {
+                Self::avx512_accum_sat4_packed64(base, ra, &mut acc_a);
+            }
+            if !rb.is_empty() {
+                Self::avx512_accum_sat4_packed64(base, rb, &mut acc_b);
+            }
+        }
+        (acc_a, acc_b)
+    }
+
+    /// Initializes and evaluates two independent queries from zero in lockstep via AVX-512F `vpternlogq`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `64B`-per-plane L1D sub-tile base byte pointer.
+    /// - `&[u32]` - Pre-scaled byte offsets for query A (`1 <= len <= 63`).
+    /// - `&[u32]` - Pre-scaled byte offsets for query B (`1 <= len <= 63`).
+    /// - `__m512i` - Zero vector.
+    ///
+    /// # Returns
+    ///
+    /// - `([__m512i; 4], [__m512i; 4])` - Completed saturating 4-plane accumulators `(acc_a, acc_b)`.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn avx512_init_sat4_2q_packed64(
+        base: *const u8,
+        qa: &[u32],
+        qb: &[u32],
+        zero: __m512i,
+    ) -> ([__m512i; 4], [__m512i; 4]) {
+        unsafe {
+            if qa.len() < 3 || qb.len() < 3 {
+                return (
+                    Self::avx512_init_sat4_packed64(base, qa, zero),
+                    Self::avx512_init_sat4_packed64(base, qb, zero),
+                );
+            }
+            let wa0: __m512i =
+                _mm512_loadu_si512(base.add(*qa.get_unchecked(0) as usize).cast::<__m512i>());
+            let wa1: __m512i =
+                _mm512_loadu_si512(base.add(*qa.get_unchecked(1) as usize).cast::<__m512i>());
+            let wa2: __m512i =
+                _mm512_loadu_si512(base.add(*qa.get_unchecked(2) as usize).cast::<__m512i>());
+            let wb0: __m512i =
+                _mm512_loadu_si512(base.add(*qb.get_unchecked(0) as usize).cast::<__m512i>());
+            let wb1: __m512i =
+                _mm512_loadu_si512(base.add(*qb.get_unchecked(1) as usize).cast::<__m512i>());
+            let wb2: __m512i =
+                _mm512_loadu_si512(base.add(*qb.get_unchecked(2) as usize).cast::<__m512i>());
+            let mut acc_a: [__m512i; 4] = [
+                _mm512_ternarylogic_epi64::<0x96>(wa0, wa1, wa2),
+                _mm512_ternarylogic_epi64::<0xE8>(wa0, wa1, wa2),
+                zero,
+                zero,
+            ];
+            let mut acc_b: [__m512i; 4] = [
+                _mm512_ternarylogic_epi64::<0x96>(wb0, wb1, wb2),
+                _mm512_ternarylogic_epi64::<0xE8>(wb0, wb1, wb2),
+                zero,
+                zero,
+            ];
+            let mut ra: &[u32] = qa.get_unchecked(3..);
+            let mut rb: &[u32] = qb.get_unchecked(3..);
+            while ra.len() >= 16 && rb.len() >= 16 {
+                let lo_a: &[u32; 8] = &*(ra.as_ptr().cast::<[u32; 8]>());
+                let hi_a: &[u32; 8] = &*(ra.as_ptr().add(8).cast::<[u32; 8]>());
+                let lo_b: &[u32; 8] = &*(rb.as_ptr().cast::<[u32; 8]>());
+                let hi_b: &[u32; 8] = &*(rb.as_ptr().add(8).cast::<[u32; 8]>());
+                let ((d0a, d1a), (d0b, d1b)): ((__m512i, __m512i), (__m512i, __m512i)) =
+                    Self::avx512_sat4_2q_stage8_packed64(base, lo_a, lo_b, &mut acc_a, &mut acc_b);
+                let ((d2a, d3a), (d2b, d3b)): ((__m512i, __m512i), (__m512i, __m512i)) =
+                    Self::avx512_sat4_2q_stage8_packed64(base, hi_a, hi_b, &mut acc_a, &mut acc_b);
+                let t2a: __m512i = _mm512_ternarylogic_epi64::<0x96>(acc_a[2], d0a, d1a);
+                let e0a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_a[2], d0a, d1a);
+                let t2b: __m512i = _mm512_ternarylogic_epi64::<0x96>(acc_b[2], d0b, d1b);
+                let e0b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_b[2], d0b, d1b);
+                acc_a[2] = _mm512_ternarylogic_epi64::<0x96>(t2a, d2a, d3a);
+                let e1a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(t2a, d2a, d3a);
+                acc_b[2] = _mm512_ternarylogic_epi64::<0x96>(t2b, d2b, d3b);
+                let e1b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(t2b, d2b, d3b);
+                acc_a[3] = _mm512_ternarylogic_epi64::<0xFE>(acc_a[3], e0a, e1a);
+                acc_b[3] = _mm512_ternarylogic_epi64::<0xFE>(acc_b[3], e0b, e1b);
+                ra = ra.get_unchecked(16..);
+                rb = rb.get_unchecked(16..);
+            }
+            if ra.len() >= 8 && rb.len() >= 8 {
+                let oct_a: &[u32; 8] = &*(ra.as_ptr().cast::<[u32; 8]>());
+                let oct_b: &[u32; 8] = &*(rb.as_ptr().cast::<[u32; 8]>());
+                let ((d0a, d1a), (d0b, d1b)): ((__m512i, __m512i), (__m512i, __m512i)) =
+                    Self::avx512_sat4_2q_stage8_packed64(
+                        base, oct_a, oct_b, &mut acc_a, &mut acc_b,
+                    );
+                let e0a: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_a[2], d0a, d1a);
+                acc_a[2] = _mm512_ternarylogic_epi64::<0x96>(acc_a[2], d0a, d1a);
+                acc_a[3] = _mm512_or_si512(acc_a[3], e0a);
+                let e0b: __m512i = _mm512_ternarylogic_epi64::<0xE8>(acc_b[2], d0b, d1b);
+                acc_b[2] = _mm512_ternarylogic_epi64::<0x96>(acc_b[2], d0b, d1b);
+                acc_b[3] = _mm512_or_si512(acc_b[3], e0b);
+                ra = ra.get_unchecked(8..);
+                rb = rb.get_unchecked(8..);
+            }
+            if !ra.is_empty() {
+                Self::avx512_accum_sat4_packed64(base, ra, &mut acc_a);
+            }
+            if !rb.is_empty() {
+                Self::avx512_accum_sat4_packed64(base, rb, &mut acc_b);
+            }
+            (acc_a, acc_b)
+        }
+    }
+
     /// Computes a compile-time specialized 1-to-2 op `vpternlogq` `>= THR` bitmask for a saturating 4-plane AVX-512F accumulator (`1 <= THR <= 8`).
     ///
     /// # Arguments
@@ -2017,19 +2258,14 @@ impl BitPlaneMatrix {
                                 );
                                 t
                             };
-                            let mut a0: [__m512i; 4] = p0;
-                            Self::avx512_accum_sat4_packed64(
-                                base,
-                                pair_offs.get_unchecked(ua0_o..ua0_o + ua0_l),
-                                &mut a0,
-                            );
+                            let (a0, b0): ([__m512i; 4], [__m512i; 4]) =
+                                Self::avx512_accum_sat4_2q_packed64(
+                                    base,
+                                    p0,
+                                    pair_offs.get_unchecked(ua0_o..ua0_o + ua0_l),
+                                    pair_offs.get_unchecked(ub0_o..ub0_o + ub0_l),
+                                );
                             let ge_a0: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a0);
-                            let mut b0: [__m512i; 4] = p0;
-                            Self::avx512_accum_sat4_packed64(
-                                base,
-                                pair_offs.get_unchecked(ub0_o..ub0_o + ub0_l),
-                                &mut b0,
-                            );
                             let ge_b0: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b0);
                             let p1: [__m512i; 4] = if se1_l == 0 {
                                 sg_acc
@@ -2042,19 +2278,14 @@ impl BitPlaneMatrix {
                                 );
                                 t
                             };
-                            let mut a1: [__m512i; 4] = p1;
-                            Self::avx512_accum_sat4_packed64(
-                                base,
-                                pair_offs.get_unchecked(ua1_o..ua1_o + ua1_l),
-                                &mut a1,
-                            );
+                            let (a1, b1): ([__m512i; 4], [__m512i; 4]) =
+                                Self::avx512_accum_sat4_2q_packed64(
+                                    base,
+                                    p1,
+                                    pair_offs.get_unchecked(ua1_o..ua1_o + ua1_l),
+                                    pair_offs.get_unchecked(ub1_o..ub1_o + ub1_l),
+                                );
                             let ge_a1: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a1);
-                            let mut b1: [__m512i; 4] = p1;
-                            Self::avx512_accum_sat4_packed64(
-                                base,
-                                pair_offs.get_unchecked(ub1_o..ub1_o + ub1_l),
-                                &mut b1,
-                            );
                             let ge_b1: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b1);
                             let any4: __m512i = _mm512_or_si512(
                                 _mm512_or_si512(ge_a0, ge_b0),
@@ -2100,19 +2331,14 @@ impl BitPlaneMatrix {
                                 );
                                 t
                             };
-                            let mut a: [__m512i; 4] = p_acc;
-                            Self::avx512_accum_sat4_packed64(
-                                base,
-                                pair_offs.get_unchecked(ua_off..ua_off + ua_len),
-                                &mut a,
-                            );
+                            let (a, b): ([__m512i; 4], [__m512i; 4]) =
+                                Self::avx512_accum_sat4_2q_packed64(
+                                    base,
+                                    p_acc,
+                                    pair_offs.get_unchecked(ua_off..ua_off + ua_len),
+                                    pair_offs.get_unchecked(ub_off..ub_off + ub_len),
+                                );
                             let ge_a: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a);
-                            let mut b: [__m512i; 4] = p_acc;
-                            Self::avx512_accum_sat4_packed64(
-                                base,
-                                pair_offs.get_unchecked(ub_off..ub_off + ub_len),
-                                &mut b,
-                            );
                             let ge_b: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b);
                             let pair_any: __m512i = _mm512_or_si512(ge_a, ge_b);
                             if _mm512_test_epi64_mask(pair_any, pair_any) != 0 {
@@ -2146,50 +2372,78 @@ impl BitPlaneMatrix {
                         pair_offs.get_unchecked(s_off..s_off + s_len),
                         zero,
                     );
-                    let mut a: [__m512i; 4] = s_acc;
-                    Self::avx512_accum_sat4_packed64(
+                    let (a, b): ([__m512i; 4], [__m512i; 4]) = Self::avx512_accum_sat4_2q_packed64(
                         base,
+                        s_acc,
                         pair_offs.get_unchecked(ua_off..ua_off + ua_len),
-                        &mut a,
+                        pair_offs.get_unchecked(ub_off..ub_off + ub_len),
                     );
                     let ge_a: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a);
-                    if _mm512_test_epi64_mask(ge_a, ge_a) != 0 {
-                        let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
-                        let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_a);
-                        Self::avx512_recompute_emit_hits_cold(
-                            base,
-                            (base_doc, cap),
-                            q_remapped.get_unchecked(rs..re),
-                            ge_a,
-                            &mut *out_ptr.add(q_idx_a),
-                            &mut *max_ptr.add(slot_a),
-                        );
-                    }
-                    let mut b: [__m512i; 4] = s_acc;
-                    Self::avx512_accum_sat4_packed64(
-                        base,
-                        pair_offs.get_unchecked(ub_off..ub_off + ub_len),
-                        &mut b,
-                    );
                     let ge_b: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b);
-                    if _mm512_test_epi64_mask(ge_b, ge_b) != 0 {
-                        let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
-                        let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_b);
-                        Self::avx512_recompute_emit_hits_cold(
-                            base,
-                            (base_doc, cap),
-                            q_remapped.get_unchecked(rs..re),
-                            ge_b,
-                            &mut *out_ptr.add(q_idx_b),
-                            &mut *max_ptr.add(slot_b),
-                        );
+                    let pair_any: __m512i = _mm512_or_si512(ge_a, ge_b);
+                    if _mm512_test_epi64_mask(pair_any, pair_any) != 0 {
+                        for (slot, ge) in [(slot_a, ge_a), (slot_b, ge_b)] {
+                            if _mm512_test_epi64_mask(ge, ge) != 0 {
+                                let q_idx: usize = *q_indices.get_unchecked(slot);
+                                let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot);
+                                Self::avx512_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_remapped.get_unchecked(rs..re),
+                                    ge,
+                                    &mut *out_ptr.add(q_idx),
+                                    &mut *max_ptr.add(slot),
+                                );
+                            }
+                        }
                     }
                 }
-                for &(slot_a, r_start, r_end) in fast_singles {
+                let mut si: usize = 0;
+                let s_cnt: usize = fast_singles.len();
+                while si + 2 <= s_cnt {
+                    if pf_off + 128 <= tile_bytes {
+                        _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
+                        _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
+                        pf_off += 128;
+                    }
+                    let (slot_a, ra_s, ra_e): (usize, usize, usize) =
+                        *fast_singles.get_unchecked(si);
+                    let (slot_b, rb_s, rb_e): (usize, usize, usize) =
+                        *fast_singles.get_unchecked(si + 1);
+                    let (a, b): ([__m512i; 4], [__m512i; 4]) = Self::avx512_init_sat4_2q_packed64(
+                        base,
+                        q_offs64.get_unchecked(ra_s..ra_e),
+                        q_offs64.get_unchecked(rb_s..rb_e),
+                        zero,
+                    );
+                    let ge_a: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a);
+                    let ge_b: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b);
+                    let pair_any: __m512i = _mm512_or_si512(ge_a, ge_b);
+                    if _mm512_test_epi64_mask(pair_any, pair_any) != 0 {
+                        for (slot, ge, rs, re) in
+                            [(slot_a, ge_a, ra_s, ra_e), (slot_b, ge_b, rb_s, rb_e)]
+                        {
+                            if _mm512_test_epi64_mask(ge, ge) != 0 {
+                                let q_idx: usize = *q_indices.get_unchecked(slot);
+                                Self::avx512_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_remapped.get_unchecked(rs..re),
+                                    ge,
+                                    &mut *out_ptr.add(q_idx),
+                                    &mut *max_ptr.add(slot),
+                                );
+                            }
+                        }
+                    }
+                    si += 2;
+                }
+                if si < s_cnt {
                     if pf_off + 64 <= tile_bytes {
                         _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
-                        pf_off += 64;
                     }
+                    let (slot_a, r_start, r_end): (usize, usize, usize) =
+                        *fast_singles.get_unchecked(si);
                     let a: [__m512i; 4] = Self::avx512_init_sat4_packed64(
                         base,
                         q_offs64.get_unchecked(r_start..r_end),
@@ -2389,6 +2643,182 @@ impl BitPlaneMatrix {
         }
     }
 
+    /// Accumulates four `32B`-per-plane offsets into two independent saturating 4-plane AVX2 accumulators in lockstep within 16 YMM registers.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base byte pointer.
+    /// - `&[u32; 4]` - Four pre-scaled byte offsets for query A.
+    /// - `&[u32; 4]` - Four pre-scaled byte offsets for query B.
+    /// - `&mut [__m256i; 4]` - Saturating 4-plane AVX2 accumulator for query A.
+    /// - `&mut [__m256i; 4]` - Saturating 4-plane AVX2 accumulator for query B.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_sat4_2q_add4_packed32(
+        base: *const u8,
+        qa: &[u32; 4],
+        qb: &[u32; 4],
+        acc_a: &mut [__m256i; 4],
+        acc_b: &mut [__m256i; 4],
+    ) {
+        unsafe {
+            let wa0: __m256i = _mm256_loadu_si256(base.add(qa[0] as usize).cast::<__m256i>());
+            let wa1: __m256i = _mm256_loadu_si256(base.add(qa[1] as usize).cast::<__m256i>());
+            let wb0: __m256i = _mm256_loadu_si256(base.add(qb[0] as usize).cast::<__m256i>());
+            let wb1: __m256i = _mm256_loadu_si256(base.add(qb[1] as usize).cast::<__m256i>());
+            let aba0: __m256i = _mm256_xor_si256(acc_a[0], wa0);
+            let s0a: __m256i = _mm256_xor_si256(aba0, wa1);
+            let k1aa: __m256i =
+                _mm256_or_si256(_mm256_and_si256(acc_a[0], wa0), _mm256_and_si256(aba0, wa1));
+            let abb0: __m256i = _mm256_xor_si256(acc_b[0], wb0);
+            let s0b: __m256i = _mm256_xor_si256(abb0, wb1);
+            let k1ab: __m256i =
+                _mm256_or_si256(_mm256_and_si256(acc_b[0], wb0), _mm256_and_si256(abb0, wb1));
+            let wa2: __m256i = _mm256_loadu_si256(base.add(qa[2] as usize).cast::<__m256i>());
+            let wa3: __m256i = _mm256_loadu_si256(base.add(qa[3] as usize).cast::<__m256i>());
+            let wb2: __m256i = _mm256_loadu_si256(base.add(qb[2] as usize).cast::<__m256i>());
+            let wb3: __m256i = _mm256_loadu_si256(base.add(qb[3] as usize).cast::<__m256i>());
+            let aba1: __m256i = _mm256_xor_si256(s0a, wa2);
+            acc_a[0] = _mm256_xor_si256(aba1, wa3);
+            let k1ba: __m256i =
+                _mm256_or_si256(_mm256_and_si256(s0a, wa2), _mm256_and_si256(aba1, wa3));
+            let abb1: __m256i = _mm256_xor_si256(s0b, wb2);
+            acc_b[0] = _mm256_xor_si256(abb1, wb3);
+            let k1bb: __m256i =
+                _mm256_or_si256(_mm256_and_si256(s0b, wb2), _mm256_and_si256(abb1, wb3));
+            let aba2: __m256i = _mm256_xor_si256(acc_a[1], k1aa);
+            let k2a: __m256i = _mm256_or_si256(
+                _mm256_and_si256(acc_a[1], k1aa),
+                _mm256_and_si256(aba2, k1ba),
+            );
+            acc_a[1] = _mm256_xor_si256(aba2, k1ba);
+            let abb2: __m256i = _mm256_xor_si256(acc_b[1], k1ab);
+            let k2b: __m256i = _mm256_or_si256(
+                _mm256_and_si256(acc_b[1], k1ab),
+                _mm256_and_si256(abb2, k1bb),
+            );
+            acc_b[1] = _mm256_xor_si256(abb2, k1bb);
+            acc_a[3] = _mm256_or_si256(acc_a[3], _mm256_and_si256(acc_a[2], k2a));
+            acc_a[2] = _mm256_xor_si256(acc_a[2], k2a);
+            acc_b[3] = _mm256_or_si256(acc_b[3], _mm256_and_si256(acc_b[2], k2b));
+            acc_b[2] = _mm256_xor_si256(acc_b[2], k2b);
+        }
+    }
+
+    /// Accumulates two independent `32B`-per-plane offset tails from a shared saturating 4-plane AVX2 prefix in lockstep.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base byte pointer.
+    /// - `[__m256i; 4]` - Shared saturating 4-plane prefix accumulator.
+    /// - `&[u32]` - Pre-scaled byte offsets for query A.
+    /// - `&[u32]` - Pre-scaled byte offsets for query B.
+    ///
+    /// # Returns
+    ///
+    /// - `([__m256i; 4], [__m256i; 4])` - Completed saturating 4-plane accumulators `(acc_a, acc_b)`.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_accum_sat4_2q_packed32(
+        base: *const u8,
+        init: [__m256i; 4],
+        ua: &[u32],
+        ub: &[u32],
+    ) -> ([__m256i; 4], [__m256i; 4]) {
+        let mut acc_a: [__m256i; 4] = init;
+        let mut acc_b: [__m256i; 4] = init;
+        let mut ra: &[u32] = ua;
+        let mut rb: &[u32] = ub;
+        unsafe {
+            while ra.len() >= 4 && rb.len() >= 4 {
+                let qa: &[u32; 4] = &*(ra.as_ptr().cast::<[u32; 4]>());
+                let qb: &[u32; 4] = &*(rb.as_ptr().cast::<[u32; 4]>());
+                Self::avx2_sat4_2q_add4_packed32(base, qa, qb, &mut acc_a, &mut acc_b);
+                ra = ra.get_unchecked(4..);
+                rb = rb.get_unchecked(4..);
+            }
+            if !ra.is_empty() {
+                Self::avx2_accum_sat4_packed32(base, ra, &mut acc_a);
+            }
+            if !rb.is_empty() {
+                Self::avx2_accum_sat4_packed32(base, rb, &mut acc_b);
+            }
+        }
+        (acc_a, acc_b)
+    }
+
+    /// Initializes and evaluates two independent queries from zero in lockstep via AVX2 saturating 4-plane CSA.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Packed `32B`-per-plane L1D sub-tile base byte pointer.
+    /// - `&[u32]` - Pre-scaled byte offsets for query A (`1 <= len <= 63`).
+    /// - `&[u32]` - Pre-scaled byte offsets for query B (`1 <= len <= 63`).
+    /// - `__m256i` - Zero vector.
+    ///
+    /// # Returns
+    ///
+    /// - `([__m256i; 4], [__m256i; 4])` - Completed saturating 4-plane accumulators `(acc_a, acc_b)`.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_init_sat4_2q_packed32(
+        base: *const u8,
+        qa: &[u32],
+        qb: &[u32],
+        zero: __m256i,
+    ) -> ([__m256i; 4], [__m256i; 4]) {
+        unsafe {
+            if qa.len() < 3 || qb.len() < 3 {
+                return (
+                    Self::avx2_init_sat4_packed32(base, qa, zero),
+                    Self::avx2_init_sat4_packed32(base, qb, zero),
+                );
+            }
+            let wa0: __m256i =
+                _mm256_loadu_si256(base.add(*qa.get_unchecked(0) as usize).cast::<__m256i>());
+            let wa1: __m256i =
+                _mm256_loadu_si256(base.add(*qa.get_unchecked(1) as usize).cast::<__m256i>());
+            let wa2: __m256i =
+                _mm256_loadu_si256(base.add(*qa.get_unchecked(2) as usize).cast::<__m256i>());
+            let wb0: __m256i =
+                _mm256_loadu_si256(base.add(*qb.get_unchecked(0) as usize).cast::<__m256i>());
+            let wb1: __m256i =
+                _mm256_loadu_si256(base.add(*qb.get_unchecked(1) as usize).cast::<__m256i>());
+            let wb2: __m256i =
+                _mm256_loadu_si256(base.add(*qb.get_unchecked(2) as usize).cast::<__m256i>());
+            let aba: __m256i = _mm256_xor_si256(wa0, wa1);
+            let abb: __m256i = _mm256_xor_si256(wb0, wb1);
+            let mut acc_a: [__m256i; 4] = [
+                _mm256_xor_si256(aba, wa2),
+                _mm256_or_si256(_mm256_and_si256(wa0, wa1), _mm256_and_si256(aba, wa2)),
+                zero,
+                zero,
+            ];
+            let mut acc_b: [__m256i; 4] = [
+                _mm256_xor_si256(abb, wb2),
+                _mm256_or_si256(_mm256_and_si256(wb0, wb1), _mm256_and_si256(abb, wb2)),
+                zero,
+                zero,
+            ];
+            let mut ra: &[u32] = qa.get_unchecked(3..);
+            let mut rb: &[u32] = qb.get_unchecked(3..);
+            while ra.len() >= 4 && rb.len() >= 4 {
+                let qa4: &[u32; 4] = &*(ra.as_ptr().cast::<[u32; 4]>());
+                let qb4: &[u32; 4] = &*(rb.as_ptr().cast::<[u32; 4]>());
+                Self::avx2_sat4_2q_add4_packed32(base, qa4, qb4, &mut acc_a, &mut acc_b);
+                ra = ra.get_unchecked(4..);
+                rb = rb.get_unchecked(4..);
+            }
+            if !ra.is_empty() {
+                Self::avx2_accum_sat4_packed32(base, ra, &mut acc_a);
+            }
+            if !rb.is_empty() {
+                Self::avx2_accum_sat4_packed32(base, rb, &mut acc_b);
+            }
+            (acc_a, acc_b)
+        }
+    }
+
     /// Computes a compile-time specialized branchless AVX2 `>= THR` bitmask for a saturating 4-plane accumulator (`1 <= THR <= 8`).
     ///
     /// # Arguments
@@ -2549,19 +2979,14 @@ impl BitPlaneMatrix {
                                 );
                                 t
                             };
-                            let mut a0: [__m256i; 4] = p0;
-                            Self::avx2_accum_sat4_packed32(
-                                base,
-                                pair_offs.get_unchecked(ua0_o..ua0_o + ua0_l),
-                                &mut a0,
-                            );
+                            let (a0, b0): ([__m256i; 4], [__m256i; 4]) =
+                                Self::avx2_accum_sat4_2q_packed32(
+                                    base,
+                                    p0,
+                                    pair_offs.get_unchecked(ua0_o..ua0_o + ua0_l),
+                                    pair_offs.get_unchecked(ub0_o..ub0_o + ub0_l),
+                                );
                             let ge_a0: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a0);
-                            let mut b0: [__m256i; 4] = p0;
-                            Self::avx2_accum_sat4_packed32(
-                                base,
-                                pair_offs.get_unchecked(ub0_o..ub0_o + ub0_l),
-                                &mut b0,
-                            );
                             let ge_b0: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b0);
                             let p1: [__m256i; 4] = if se1_l == 0 {
                                 sg_acc
@@ -2574,19 +2999,14 @@ impl BitPlaneMatrix {
                                 );
                                 t
                             };
-                            let mut a1: [__m256i; 4] = p1;
-                            Self::avx2_accum_sat4_packed32(
-                                base,
-                                pair_offs.get_unchecked(ua1_o..ua1_o + ua1_l),
-                                &mut a1,
-                            );
+                            let (a1, b1): ([__m256i; 4], [__m256i; 4]) =
+                                Self::avx2_accum_sat4_2q_packed32(
+                                    base,
+                                    p1,
+                                    pair_offs.get_unchecked(ua1_o..ua1_o + ua1_l),
+                                    pair_offs.get_unchecked(ub1_o..ub1_o + ub1_l),
+                                );
                             let ge_a1: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a1);
-                            let mut b1: [__m256i; 4] = p1;
-                            Self::avx2_accum_sat4_packed32(
-                                base,
-                                pair_offs.get_unchecked(ub1_o..ub1_o + ub1_l),
-                                &mut b1,
-                            );
                             let ge_b1: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b1);
                             let any4: __m256i = _mm256_or_si256(
                                 _mm256_or_si256(ge_a0, ge_b0),
@@ -2632,19 +3052,14 @@ impl BitPlaneMatrix {
                                 );
                                 t
                             };
-                            let mut a: [__m256i; 4] = p_acc;
-                            Self::avx2_accum_sat4_packed32(
-                                base,
-                                pair_offs.get_unchecked(ua_off..ua_off + ua_len),
-                                &mut a,
-                            );
+                            let (a, b): ([__m256i; 4], [__m256i; 4]) =
+                                Self::avx2_accum_sat4_2q_packed32(
+                                    base,
+                                    p_acc,
+                                    pair_offs.get_unchecked(ua_off..ua_off + ua_len),
+                                    pair_offs.get_unchecked(ub_off..ub_off + ub_len),
+                                );
                             let ge_a: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a);
-                            let mut b: [__m256i; 4] = p_acc;
-                            Self::avx2_accum_sat4_packed32(
-                                base,
-                                pair_offs.get_unchecked(ub_off..ub_off + ub_len),
-                                &mut b,
-                            );
                             let ge_b: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b);
                             let pair_any: __m256i = _mm256_or_si256(ge_a, ge_b);
                             if _mm256_testz_si256(pair_any, pair_any) == 0 {
@@ -2678,50 +3093,78 @@ impl BitPlaneMatrix {
                         pair_offs.get_unchecked(s_off..s_off + s_len),
                         zero,
                     );
-                    let mut a: [__m256i; 4] = s_acc;
-                    Self::avx2_accum_sat4_packed32(
+                    let (a, b): ([__m256i; 4], [__m256i; 4]) = Self::avx2_accum_sat4_2q_packed32(
                         base,
+                        s_acc,
                         pair_offs.get_unchecked(ua_off..ua_off + ua_len),
-                        &mut a,
+                        pair_offs.get_unchecked(ub_off..ub_off + ub_len),
                     );
                     let ge_a: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a);
-                    if _mm256_testz_si256(ge_a, ge_a) == 0 {
-                        let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
-                        let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_a);
-                        Self::avx2_recompute_emit_hits_cold(
-                            base,
-                            (base_doc, cap),
-                            q_offs32.get_unchecked(rs..re),
-                            ge_a,
-                            &mut *out_ptr.add(q_idx_a),
-                            &mut *max_ptr.add(slot_a),
-                        );
-                    }
-                    let mut b: [__m256i; 4] = s_acc;
-                    Self::avx2_accum_sat4_packed32(
-                        base,
-                        pair_offs.get_unchecked(ub_off..ub_off + ub_len),
-                        &mut b,
-                    );
                     let ge_b: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b);
-                    if _mm256_testz_si256(ge_b, ge_b) == 0 {
-                        let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
-                        let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_b);
-                        Self::avx2_recompute_emit_hits_cold(
-                            base,
-                            (base_doc, cap),
-                            q_offs32.get_unchecked(rs..re),
-                            ge_b,
-                            &mut *out_ptr.add(q_idx_b),
-                            &mut *max_ptr.add(slot_b),
-                        );
+                    let pair_any: __m256i = _mm256_or_si256(ge_a, ge_b);
+                    if _mm256_testz_si256(pair_any, pair_any) == 0 {
+                        for (slot, ge) in [(slot_a, ge_a), (slot_b, ge_b)] {
+                            if _mm256_testz_si256(ge, ge) == 0 {
+                                let q_idx: usize = *q_indices.get_unchecked(slot);
+                                let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot);
+                                Self::avx2_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_offs32.get_unchecked(rs..re),
+                                    ge,
+                                    &mut *out_ptr.add(q_idx),
+                                    &mut *max_ptr.add(slot),
+                                );
+                            }
+                        }
                     }
                 }
-                for &(slot_a, r_start, r_end) in fast_singles {
+                let mut si: usize = 0;
+                let s_cnt: usize = fast_singles.len();
+                while si + 2 <= s_cnt {
+                    if pf_off + 128 <= tile_bytes {
+                        _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
+                        _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
+                        pf_off += 128;
+                    }
+                    let (slot_a, ra_s, ra_e): (usize, usize, usize) =
+                        *fast_singles.get_unchecked(si);
+                    let (slot_b, rb_s, rb_e): (usize, usize, usize) =
+                        *fast_singles.get_unchecked(si + 1);
+                    let (a, b): ([__m256i; 4], [__m256i; 4]) = Self::avx2_init_sat4_2q_packed32(
+                        base,
+                        q_offs32.get_unchecked(ra_s..ra_e),
+                        q_offs32.get_unchecked(rb_s..rb_e),
+                        zero,
+                    );
+                    let ge_a: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a);
+                    let ge_b: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b);
+                    let pair_any: __m256i = _mm256_or_si256(ge_a, ge_b);
+                    if _mm256_testz_si256(pair_any, pair_any) == 0 {
+                        for (slot, ge, rs, re) in
+                            [(slot_a, ge_a, ra_s, ra_e), (slot_b, ge_b, rb_s, rb_e)]
+                        {
+                            if _mm256_testz_si256(ge, ge) == 0 {
+                                let q_idx: usize = *q_indices.get_unchecked(slot);
+                                Self::avx2_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_offs32.get_unchecked(rs..re),
+                                    ge,
+                                    &mut *out_ptr.add(q_idx),
+                                    &mut *max_ptr.add(slot),
+                                );
+                            }
+                        }
+                    }
+                    si += 2;
+                }
+                if si < s_cnt {
                     if pf_off + 64 <= tile_bytes {
                         _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
-                        pf_off += 64;
                     }
+                    let (slot_a, r_start, r_end): (usize, usize, usize) =
+                        *fast_singles.get_unchecked(si);
                     let a: [__m256i; 4] = Self::avx2_init_sat4_packed32(
                         base,
                         q_offs32.get_unchecked(r_start..r_end),

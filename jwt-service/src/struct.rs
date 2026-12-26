@@ -244,6 +244,30 @@ pub(crate) struct JwtTlsScratch {
     pub(crate) ts_tail_buf: [u8; JSON_TS_TAIL_BUF_LEN],
     /// Valid byte length inside `ts_tail_buf`.
     pub(crate) ts_tail_len: usize,
+    /// Whether the cached batch prefix template and inner midstate are valid.
+    pub(crate) batch_prefix_ready: bool,
+    /// Inline issuer bytes associated with the cached batch prefix template.
+    pub(crate) batch_iss_buf: [u8; INLINE_HMAC_KEY_CAP],
+    /// Byte length of the cached batch issuer.
+    pub(crate) batch_iss_len: usize,
+    /// Cached expiration timestamp for the batch prefix template.
+    pub(crate) batch_exp: usize,
+    /// Cached issued-at / not-before timestamp for the batch prefix template.
+    pub(crate) batch_now: usize,
+    /// Cached Base64URL header+payload prefix bytes for batch token generation.
+    pub(crate) batch_b64_prefix: [u8; BATCH_B64_PREFIX_BUF_LEN],
+    /// Valid byte length inside `batch_b64_prefix`.
+    pub(crate) batch_b64_prefix_len: usize,
+    /// Cached trailing unencoded raw prefix bytes (`0..=2`).
+    pub(crate) batch_rem_raw: [u8; 2],
+    /// Number of valid trailing unencoded raw prefix bytes (`0..=2`).
+    pub(crate) batch_rem_raw_len: usize,
+    /// Number of pre-compressed prefix bytes absorbed into `batch_prefix_inner_state`.
+    pub(crate) batch_prefix_byte_off: usize,
+    /// Cached inner SHA-256 midstate after absorbing `ipad` and `batch_prefix_byte_off` prefix bytes.
+    pub(crate) batch_prefix_inner_state: [u32; 8],
+    /// Cached maximum unescaped subject byte length supported by the batch fast path.
+    pub(crate) batch_max_sub_len: usize,
     /// Reusable JSON serialization scratch buffer.
     pub(crate) json_buf: Vec<u8>,
     /// Reusable base64url-decoded payload scratch buffer.
