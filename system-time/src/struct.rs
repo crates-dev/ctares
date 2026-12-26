@@ -4,8 +4,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SystemClock;
 
-/// 8-byte aligned fixed-width ASCII byte buffer enabling non-overlapping aligned `u64` reads.
-#[repr(align(8))]
+/// 16-byte aligned fixed-width ASCII byte buffer enabling non-overlapping aligned `u128` reads.
+#[repr(align(16))]
 pub(crate) struct AlignedBuf<const N: usize> {
     /// Underlying ASCII byte array.
     pub(crate) bytes: [u8; N],

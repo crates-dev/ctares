@@ -109,11 +109,25 @@ pub(crate) struct WorkerSlot {
     pub(crate) parker: UnsafeCell<Option<Thread>>,
 }
 
+/// Cache-line-isolated zero-TLS external single-producer dispatch lane for macOS ARM64.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[repr(align(128))]
+pub(crate) struct SingleProducerLane {
+    /// Non-zero odd thread token of the unique external producer (`0` unclaimed, `2` disabled).
+    pub(crate) owner_tid: AtomicUsize,
+    /// Producer-exclusive monotonic task dispatch cursor avoiding TLS calls on `execute`.
+    pub(crate) cursor: UnsafeCell<usize>,
+}
+
 /// Sharded pool queue distributing tasks across per-worker cache-line-aligned Chase-Lev slots.
 pub(crate) struct SharedQueue {
     /// Per-worker sharded work-stealing slots.
     pub(crate) slots: Box<[WorkerSlot]>,
+    /// Zero-TLS external single-producer fast lane on macOS ARM64.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) sp_lane: SingleProducerLane,
     /// First external producer thread token observed, enabling immediate multi-producer detection on task #1.
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
     pub(crate) first_producer: AtomicUsize,
     /// Sticky flag switching external producers to home-ring affinity once multiple producers contend.
     pub(crate) multi_producer: AtomicBool,

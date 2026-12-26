@@ -685,6 +685,22 @@ fn test_thread_pool_throughput_benchmark() {
     }
     let batch_mops: f64 = batch_total as f64 * 1_000.0 / batch_start.elapsed().as_nanos() as f64;
     drop(batch_pool);
+    let non_pow2_pool: ThreadPool = ThreadPool::new(3);
+    let non_pow2_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    for _ in 0..4_200usize {
+        let d: Arc<AtomicUsize> = Arc::clone(&non_pow2_done);
+        assert!(
+            non_pow2_pool
+                .execute(move || {
+                    d.fetch_add(1, Ordering::Relaxed);
+                })
+                .is_ok()
+        );
+    }
+    while non_pow2_done.load(Ordering::Acquire) < 4_200 {
+        yield_now();
+    }
+    drop(non_pow2_pool);
     println!(
         "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s batch_4w={batch_mops:.2}M/s"
     );

@@ -1162,19 +1162,25 @@ impl<K> ShardMap<K> {
         }
     }
 
-    /// Prefetches the exact matching `keys` and `entries` cache lines for `hash` into L1.
+    /// Prefetches the exact matching `keys` and `entries` cache lines for `hash` into L1,
+    /// returning the speculatively matched slot index for O(1) Stage-3 handoff when available.
     ///
     /// For inline-control shards (`cap <= SHARD_INLINE_CTRL_CAP`), probes the already-L1-resident
-    /// `inline_ctrl` group via SIMD/SWAR to target the exact slot cache line instead of lane 0.
+    /// `inline_ctrl` group via SIMD/SWAR to target and hand off the exact slot index instead of
+    /// re-probing `inline_ctrl` during evaluation.
     ///
     /// # Arguments
     ///
     /// - `u64` - Precomputed 64-bit hash of the upcoming lookup key.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Speculative slot index (`< cap`) on inline control tag match, or `SLOT_HINT_NONE`.
     #[inline(always)]
-    pub(crate) fn prefetch_key_and_entry(&self, hash: u64) {
+    pub(crate) fn prefetch_key_and_entry(&self, hash: u64) -> usize {
         let cap: usize = self.get_cap();
         if cap == 0 {
-            return;
+            return SLOT_HINT_NONE;
         }
         let Self {
             inline_ctrl,
@@ -1185,20 +1191,22 @@ impl<K> ShardMap<K> {
             ..
         } = self;
         let group: usize = (hash as usize) & ((cap - 1) & !CTRL_GROUP_MASK);
-        let idx: usize = if cap <= SHARD_INLINE_CTRL_CAP {
+        let (idx, hint): (usize, usize) = if cap <= SHARD_INLINE_CTRL_CAP {
             let group_vec: CtrlGroup =
                 unsafe { Self::load_ctrl_group(inline_ctrl.as_ptr(), group) };
             let matches: CtrlMask = Self::match_byte_group(group_vec, Self::h2_tag(hash));
             if matches != 0 {
-                group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize)
+                let matched_idx: usize =
+                    group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                (matched_idx, matched_idx)
             } else {
-                group
+                (group, SLOT_HINT_NONE)
             }
         } else {
             unsafe {
                 Self::prefetch_l1(ctrl.as_ptr().add(group));
             }
-            group
+            (group, SLOT_HINT_NONE)
         };
         unsafe {
             Self::prefetch_l1(keys.as_ptr().add(idx));
@@ -1208,6 +1216,66 @@ impl<K> ShardMap<K> {
                 Self::prefetch_l1(padded.as_ptr().add(idx));
             }
         }
+        hint
+    }
+
+    /// Out-of-line SIMD/SWAR fallback invoked only when a Stage-2 speculative slot hint misses.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&Q` - Borrowed key reference.
+    /// - `E` - Equality predicate comparing a stored `&K` against `&Q`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&KeyEntry>` - Matching entry reference if present.
+    #[cold]
+    #[inline(never)]
+    fn get_by_hash_with_cold<Q, E>(&self, hash: u64, key: &Q, eq_key: E) -> Option<&KeyEntry>
+    where
+        Q: ?Sized,
+        E: Fn(&K, &Q) -> bool,
+    {
+        self.get_by_hash_with(hash, key, eq_key)
+    }
+
+    /// Looks up `key` starting with a Stage-2 speculative slot `hint`, falling back out-of-line on miss.
+    ///
+    /// Safe because callers hold `BatchReaderGuard` with `writer_flag == 0` across Stage 1 and Stage 2,
+    /// guaranteeing any non-sentinel `hint < cap` points to an initialized inline slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Speculative slot index from `prefetch_key_and_entry` (or `SLOT_HINT_NONE`).
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&Q` - Borrowed key reference.
+    /// - `E` - Equality predicate comparing a stored `&K` against `&Q`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&KeyEntry>` - Matching entry reference if present.
+    #[inline(always)]
+    pub(crate) fn get_by_hint_or_hash_with<Q, E>(
+        &self,
+        hint: usize,
+        hash: u64,
+        key: &Q,
+        eq_key: E,
+    ) -> Option<&KeyEntry>
+    where
+        Q: ?Sized,
+        E: Fn(&K, &Q) -> bool,
+    {
+        let cap: usize = self.get_cap();
+        if hint < cap {
+            let slot: &ShardKey<K> =
+                unsafe { self.get_keys().get_unchecked(hint).assume_init_ref() };
+            if slot.get_hash() == hash && eq_key(slot.get_key(), key) {
+                return Some(self.entry_at(hint));
+            }
+        }
+        self.get_by_hash_with_cold(hash, key, eq_key)
     }
 
     /// Looks up `key` using its precomputed 64-bit `hash` with 16-byte SIMD/SWAR control probing and a custom equality predicate.
@@ -3278,6 +3346,183 @@ where
         })
     }
 
+    /// Cold pre-lock thread-private lease lookup activated only when `lease_cache.mode() != 0`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut LeaseCache<K>` - Calling thread's private lease cache.
+    /// - `u8` - Non-zero active lease cache mode bitmask.
+    /// - `u64` - Precomputed 64-bit key hash.
+    /// - `&KeyedShard<K>` - Target shard partition.
+    /// - `&Q` - Borrowed key reference.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Configured policy limit.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RateLimitDecision>` - Fast lease-served decision if valid and non-empty.
+    #[cold]
+    #[inline(never)]
+    fn try_consume_cached_lease<Q>(
+        lease_cache: &mut LeaseCache<K>,
+        mode: u8,
+        hash: u64,
+        shard: &KeyedShard<K>,
+        key: &Q,
+        now_ns: u64,
+        limit: u64,
+    ) -> Option<RateLimitDecision>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
+        if mode != LEASE_MODE_EXT {
+            return lease_cache.try_consume_inline(hash, shard_epoch, key, now_ns, limit);
+        }
+        let ext_table: &mut [LeaseState<K>] = unsafe { lease_cache.get_mut_ext_unchecked() };
+        let set_base: usize = ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
+        let set_slice: &mut [LeaseState<K>] =
+            unsafe { ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS) };
+        LeaseCache::<K>::try_consume_in_set(set_slice, hash, shard_epoch, key, now_ns, limit)
+    }
+
+    /// Cold contended or lease-active unit-cost evaluation path under an active shard read guard.
+    ///
+    /// # Arguments
+    ///
+    /// - `&RateLimitPolicy` - Active rate-limiting policy.
+    /// - `&KeyedShard<K>` - Target shard partition.
+    /// - `&KeyEntry` - Matched key entry.
+    /// - `&mut LeaseCache<K>` - Calling thread's private lease cache.
+    /// - `(u8, bool, u64, u64)` - Tuple of `(lease_mode, shard_already_padded, key_hash, now_ns)`.
+    /// - `&Q` - Borrowed key reference.
+    /// - `M` - Owned-key constructor for lease binding.
+    ///
+    /// # Returns
+    ///
+    /// - `(RateLimitDecision, bool)` - Resolved decision and whether to promote the shard to padded storage.
+    #[cold]
+    #[inline(never)]
+    fn check_one_contended_with_lease<Q, M>(
+        policy: &RateLimitPolicy,
+        shard: &KeyedShard<K>,
+        entry: &KeyEntry,
+        lease_cache: &mut LeaseCache<K>,
+        ctx: (u8, bool, u64, u64),
+        key: &Q,
+        make_owned: M,
+    ) -> (RateLimitDecision, bool)
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+        M: Copy + Fn(&Q) -> K,
+    {
+        let (lease_mode, already_padded, hash, now_ns): (u8, bool, u64, u64) = ctx;
+        if lease_mode != 0 {
+            let entry_addr: usize = (entry as *const KeyEntry) as usize;
+            let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
+            if lease_mode != LEASE_MODE_EXT {
+                if let Some(way) = lease_cache.find_bound_way(entry_addr, shard_epoch) {
+                    let lease: &mut LeaseState<K> = lease_cache.slot_mut(way);
+                    let decision: RateLimitDecision = lease.refill_or_exact(
+                        policy,
+                        entry,
+                        (entry_addr, shard_epoch, hash),
+                        key,
+                        now_ns,
+                        make_owned,
+                    );
+                    lease_cache.sync_way_bit(way);
+                    return (decision, false);
+                }
+            } else {
+                let ext_table: &mut [LeaseState<K>] =
+                    unsafe { lease_cache.get_mut_ext_unchecked() };
+                let set_base: usize = ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
+                let set_slice: &mut [LeaseState<K>] =
+                    unsafe { ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS) };
+                if let Some(way) =
+                    LeaseCache::<K>::find_bound_in_set(set_slice, entry_addr, shard_epoch)
+                {
+                    let lease: &mut LeaseState<K> = unsafe { set_slice.get_unchecked_mut(way) };
+                    return (
+                        lease.refill_or_exact(
+                            policy,
+                            entry,
+                            (entry_addr, shard_epoch, hash),
+                            key,
+                            now_ns,
+                            make_owned,
+                        ),
+                        false,
+                    );
+                }
+                if let Some(way) = LeaseCache::<K>::find_free_in_set(set_slice, now_ns) {
+                    let lease: &mut LeaseState<K> = unsafe { set_slice.get_unchecked_mut(way) };
+                    return (
+                        lease.refill_or_exact(
+                            policy,
+                            entry,
+                            (entry_addr, shard_epoch, hash),
+                            key,
+                            now_ns,
+                            make_owned,
+                        ),
+                        false,
+                    );
+                }
+                let decision: RateLimitDecision =
+                    policy.check_n_atomic(entry.get_state(), now_ns, 1);
+                entry.touch(now_ns);
+                return (decision, false);
+            }
+            if let Some(decision) = policy.try_check_one_uncontended(entry.get_state(), now_ns) {
+                entry.touch(now_ns);
+                return (decision, false);
+            }
+        }
+        let promote_after: bool = Self::should_promote_shard(shard, already_padded);
+        if policy.limit() >= LEASE_MIN_CAPACITY {
+            let entry_addr: usize = (entry as *const KeyEntry) as usize;
+            let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
+            if let Some(way) = lease_cache.find_free_way(now_ns) {
+                let lease: &mut LeaseState<K> = lease_cache.slot_mut(way);
+                let decision: RateLimitDecision = lease.refill_or_exact(
+                    policy,
+                    entry,
+                    (entry_addr, shard_epoch, hash),
+                    key,
+                    now_ns,
+                    make_owned,
+                );
+                lease_cache.sync_way_bit(way);
+                return (decision, promote_after);
+            }
+            let ext_table: &mut [LeaseState<K>] = lease_cache.promote_ext();
+            let set_base: usize = ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
+            let set_slice: &mut [LeaseState<K>] =
+                unsafe { ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS) };
+            if let Some(way) = LeaseCache::<K>::find_free_in_set(set_slice, now_ns) {
+                let lease: &mut LeaseState<K> = unsafe { set_slice.get_unchecked_mut(way) };
+                return (
+                    lease.refill_or_exact(
+                        policy,
+                        entry,
+                        (entry_addr, shard_epoch, hash),
+                        key,
+                        now_ns,
+                        make_owned,
+                    ),
+                    promote_after,
+                );
+            }
+        }
+        let decision: RateLimitDecision = policy.check_n_atomic(entry.get_state(), now_ns, 1);
+        entry.touch(now_ns);
+        (decision, promote_after)
+    }
+
     /// Internal generic check-and-consume path accepting an explicit owned-key constructor and equality predicate.
     ///
     /// # Arguments
@@ -3315,36 +3560,19 @@ where
             let lease_cache: &mut LeaseCache<K> =
                 unsafe { &mut *reader_slot.get_lease_cache_ptr() };
             let mode: u8 = lease_cache.mode();
-            if cost == 1 && mode != 0 {
-                let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                if mode != LEASE_MODE_EXT {
-                    if let Some(decision) = lease_cache.try_consume_inline(
-                        hash,
-                        shard_epoch,
-                        key,
-                        now_ns,
-                        policy.limit(),
-                    ) {
-                        return decision;
-                    }
-                } else {
-                    let ext_table: &mut [LeaseState<K>] =
-                        unsafe { lease_cache.get_mut_ext_unchecked() };
-                    let set_base: usize = ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
-                    let set_slice: &mut [LeaseState<K>] = unsafe {
-                        ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS)
-                    };
-                    if let Some(decision) = LeaseCache::<K>::try_consume_in_set(
-                        set_slice,
-                        hash,
-                        shard_epoch,
-                        key,
-                        now_ns,
-                        policy.limit(),
-                    ) {
-                        return decision;
-                    }
-                }
+            if cost == 1
+                && mode != 0
+                && let Some(decision) = Self::try_consume_cached_lease(
+                    lease_cache,
+                    mode,
+                    hash,
+                    shard,
+                    key,
+                    now_ns,
+                    policy.limit(),
+                )
+            {
+                return decision;
             }
             mode
         } else {
@@ -3361,118 +3589,27 @@ where
             if let Some(entry) = guard.get_by_hash_with(hash, key, eq_key) {
                 if cost == 1 {
                     if guard.get_owned_prev() != GUARD_SHARED_OVERFLOW {
-                        let lease_cache: &mut LeaseCache<K> =
-                            unsafe { &mut *reader_slot.get_lease_cache_ptr() };
-                        if lease_mode != 0 {
-                            let entry_addr: usize = (entry as *const KeyEntry) as usize;
-                            let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                            if lease_mode != LEASE_MODE_EXT {
-                                if let Some(way) =
-                                    lease_cache.find_bound_way(entry_addr, shard_epoch)
-                                {
-                                    let lease: &mut LeaseState<K> = lease_cache.slot_mut(way);
-                                    let decision: RateLimitDecision = lease.refill_or_exact(
-                                        policy,
-                                        entry,
-                                        (entry_addr, shard_epoch, hash),
-                                        key,
-                                        now_ns,
-                                        make_owned,
-                                    );
-                                    lease_cache.sync_way_bit(way);
-                                    return decision;
-                                }
-                            } else {
-                                let ext_table: &mut [LeaseState<K>] =
-                                    unsafe { lease_cache.get_mut_ext_unchecked() };
-                                let set_base: usize =
-                                    ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
-                                let set_slice: &mut [LeaseState<K>] = unsafe {
-                                    ext_table
-                                        .get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS)
-                                };
-                                if let Some(way) = LeaseCache::<K>::find_bound_in_set(
-                                    set_slice,
-                                    entry_addr,
-                                    shard_epoch,
-                                ) {
-                                    let lease: &mut LeaseState<K> =
-                                        unsafe { set_slice.get_unchecked_mut(way) };
-                                    return lease.refill_or_exact(
-                                        policy,
-                                        entry,
-                                        (entry_addr, shard_epoch, hash),
-                                        key,
-                                        now_ns,
-                                        make_owned,
-                                    );
-                                }
-                                if let Some(way) =
-                                    LeaseCache::<K>::find_free_in_set(set_slice, now_ns)
-                                {
-                                    let lease: &mut LeaseState<K> =
-                                        unsafe { set_slice.get_unchecked_mut(way) };
-                                    return lease.refill_or_exact(
-                                        policy,
-                                        entry,
-                                        (entry_addr, shard_epoch, hash),
-                                        key,
-                                        now_ns,
-                                        make_owned,
-                                    );
-                                }
-                                let decision: RateLimitDecision =
-                                    policy.check_n_atomic(entry.get_state(), now_ns, 1);
-                                entry.touch(now_ns);
-                                return decision;
-                            }
-                        }
-                        if let Some(decision) =
-                            policy.try_check_one_uncontended(entry.get_state(), now_ns)
+                        if lease_mode == 0
+                            && let Some(decision) =
+                                policy.try_check_one_uncontended(entry.get_state(), now_ns)
                         {
                             entry.touch(now_ns);
                             return decision;
                         }
-                        promote_after = Self::should_promote_shard(shard, guard.is_padded());
-                        if policy.limit() >= LEASE_MIN_CAPACITY {
-                            let entry_addr: usize = (entry as *const KeyEntry) as usize;
-                            let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                            if let Some(way) = lease_cache.find_free_way(now_ns) {
-                                let lease: &mut LeaseState<K> = lease_cache.slot_mut(way);
-                                let decision: RateLimitDecision = lease.refill_or_exact(
-                                    policy,
-                                    entry,
-                                    (entry_addr, shard_epoch, hash),
-                                    key,
-                                    now_ns,
-                                    make_owned,
-                                );
-                                lease_cache.sync_way_bit(way);
-                                fast_decision = Some(decision);
-                            } else {
-                                let ext_table: &mut [LeaseState<K>] = lease_cache.promote_ext();
-                                let set_base: usize =
-                                    ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
-                                let set_slice: &mut [LeaseState<K>] = unsafe {
-                                    ext_table
-                                        .get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS)
-                                };
-                                if let Some(way) =
-                                    LeaseCache::<K>::find_free_in_set(set_slice, now_ns)
-                                {
-                                    let lease: &mut LeaseState<K> =
-                                        unsafe { set_slice.get_unchecked_mut(way) };
-                                    fast_decision = Some(lease.refill_or_exact(
-                                        policy,
-                                        entry,
-                                        (entry_addr, shard_epoch, hash),
-                                        key,
-                                        now_ns,
-                                        make_owned,
-                                    ));
-                                }
-                            }
-                        }
+                        let lease_cache: &mut LeaseCache<K> =
+                            unsafe { &mut *reader_slot.get_lease_cache_ptr() };
+                        let (decision, should_promote): (RateLimitDecision, bool) =
+                            Self::check_one_contended_with_lease(
+                                policy,
+                                shard,
+                                entry,
+                                lease_cache,
+                                (lease_mode, guard.is_padded(), hash, now_ns),
+                                key,
+                                make_owned,
+                            );
+                        promote_after = should_promote;
+                        fast_decision = Some(decision);
                     } else if let Some(decision) =
                         policy.try_check_one_uncontended(entry.get_state(), now_ns)
                     {
@@ -3754,11 +3891,49 @@ where
         self.check_batch_at_ns_into(keys, self.get_clock().now_ns(), out);
     }
 
-    /// Evaluates one batch key inside an active reader epoch, falling back on writer contention or cold miss.
+    /// Out-of-line cold fallback for batch evaluation on writer contention or cold key miss.
     ///
     /// # Arguments
     ///
-    /// - `(u64, usize)` - Precomputed `(hash, shard_idx)` pair for `key`.
+    /// - `&Q` - Borrowed lookup key.
+    /// - `(u64, bool)` - Monotonic timestamp in nanoseconds and whether to resume the reader epoch after fallback.
+    /// - `&mut BatchReaderGuard<'_>` - Active reader epoch guard paused across fallback.
+    /// - `(M, E)` - Tuple of owned-key constructor and fast key-equality predicate.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Decision for `key`.
+    #[cold]
+    #[inline(never)]
+    fn eval_batch_key_fallback<Q, M, E>(
+        &self,
+        key: &Q,
+        timing: (u64, bool),
+        batch_guard: &mut BatchReaderGuard<'_>,
+        key_ops: (M, E),
+    ) -> RateLimitDecision
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        M: Copy + Fn(&Q) -> K,
+        E: Copy + Fn(&K, &Q) -> bool,
+    {
+        let (now_ns, resume_after): (u64, bool) = timing;
+        let (make_owned, eq_key): (M, E) = key_ops;
+        batch_guard.pause();
+        let fallback: RateLimitDecision =
+            self.check_n_at_ns_with(key, now_ns, 1, make_owned, eq_key);
+        if resume_after {
+            batch_guard.resume();
+        }
+        fallback
+    }
+
+    /// Evaluates one batch key inside an active reader epoch using an optional Stage-2 speculative slot hint.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, usize, usize)` - Precomputed `(hash, shard_idx, slot_hint)` triple for `key`.
     /// - `&Q` - Borrowed lookup key.
     /// - `(u64, bool)` - Monotonic timestamp in nanoseconds and whether to resume the reader epoch after fallback.
     /// - `&mut BatchReaderGuard<'_>` - Active reader epoch guard.
@@ -3771,7 +3946,7 @@ where
     #[inline(always)]
     fn eval_batch_key<Q, F, M, E>(
         &self,
-        hash_shard: (u64, usize),
+        hash_shard_hint: (u64, usize, usize),
         key: &Q,
         timing: (u64, bool),
         batch_guard: &mut BatchReaderGuard<'_>,
@@ -3785,44 +3960,44 @@ where
         M: Copy + Fn(&Q) -> K,
         E: Copy + Fn(&K, &Q) -> bool,
     {
-        let (hash, shard_idx): (u64, usize) = hash_shard;
-        let (now_ns, resume_after): (u64, bool) = timing;
-        let (make_owned, eq_key): (M, E) = key_ops;
+        let (hash, shard_idx, slot_hint): (u64, usize, usize) = hash_shard_hint;
+        let (now_ns, _): (u64, bool) = timing;
+        let (_, eq_key): (M, E) = key_ops;
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
         let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
-        if lock.get_writer_flag().load(Ordering::Acquire) == 0 {
+        if lock.get_writer_flag().load(Ordering::Relaxed) == 0 {
             let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
-            if let Some(entry) = map_ref.get_by_hash_with(hash, key, eq_key) {
+            if let Some(entry) = map_ref.get_by_hint_or_hash_with(slot_hint, hash, key, eq_key) {
                 let decision: RateLimitDecision = check_fast(entry.get_state());
                 entry.touch(now_ns);
                 return decision;
             }
         }
-        batch_guard.pause();
-        let fallback: RateLimitDecision =
-            self.check_n_at_ns_with(key, now_ns, 1, make_owned, eq_key);
-        if resume_after {
-            batch_guard.resume();
-        }
-        fallback
+        self.eval_batch_key_fallback(key, timing, batch_guard, key_ops)
     }
 
-    /// Prefetches the upcoming `keys` and `entries` group lines for `(hash, shard_idx)` when no writer is active.
+    /// Prefetches the upcoming `keys` and `entries` lines for `(hash, shard_idx)` and returns the speculative slot hint.
     ///
     /// # Arguments
     ///
     /// - `&[KeyedShard<K>]` - Limiter shard array.
     /// - `(u64, usize)` - Precomputed `(hash, shard_idx)` pair for the upcoming key.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Speculative slot index on inline control hit, or `SLOT_HINT_NONE`.
     #[inline(always)]
-    fn prefetch_shard_entry(shards: &[KeyedShard<K>], pair: (u64, usize)) {
+    fn prefetch_shard_entry(shards: &[KeyedShard<K>], pair: (u64, usize)) -> usize {
         let (eh, es): (u64, usize) = pair;
         let lock: &ShardRwLock<ShardMap<K>> = unsafe { shards.get_unchecked(es) }.get_map();
-        if lock.get_writer_flag().load(Ordering::Acquire) == 0 {
-            unsafe { &*lock.get_data().get() }.prefetch_key_and_entry(eh);
+        if lock.get_writer_flag().load(Ordering::Relaxed) == 0 {
+            return unsafe { &*lock.get_data().get() }.prefetch_key_and_entry(eh);
         }
+        SLOT_HINT_NONE
     }
 
-    /// Evaluates `keys` with hoisted policy dispatch, direct pointer writes, and 2-stage software prefetching (`shards` -> `keys` + `entries`).
+    /// Evaluates `keys` with hoisted policy dispatch, direct pointer writes, and 2-stage software prefetching
+    /// (`shards` -> speculative `(slot_idx, keys, entries)` handoff).
     ///
     /// # Arguments
     ///
@@ -3852,45 +4027,45 @@ where
         let len: usize = keys.len();
         let dst: *mut RateLimitDecision = out.as_mut_ptr();
         if len >= BATCH_PREFETCH_MIN_LEN {
-            let mut pipe: [(u64, usize); BATCH_SHARD_PREFETCH] =
-                [(0u64, 0usize); BATCH_SHARD_PREFETCH];
+            let mut pipe: [(u64, usize, usize); BATCH_SHARD_PREFETCH] =
+                [(0u64, 0usize, SLOT_HINT_NONE); BATCH_SHARD_PREFETCH];
             let mut w: usize = 0;
             while w < BATCH_SHARD_PREFETCH {
-                let pair: (u64, usize) = self.hash_and_shard(unsafe { *keys.get_unchecked(w) });
-                pipe[w] = pair;
+                let (h, s): (u64, usize) = self.hash_and_shard(unsafe { *keys.get_unchecked(w) });
+                pipe[w] = (h, s, SLOT_HINT_NONE);
                 unsafe {
-                    ShardMap::<K>::prefetch_l1(shards.as_ptr().add(pair.1));
+                    ShardMap::<K>::prefetch_l1(shards.as_ptr().add(s));
                 }
                 w += 1;
             }
             let mut e_warm: usize = 0;
             while e_warm < BATCH_ENTRY_PREFETCH {
-                Self::prefetch_shard_entry(shards, pipe[e_warm]);
+                let (eh, es, _): (u64, usize, usize) = pipe[e_warm];
+                pipe[e_warm].2 = Self::prefetch_shard_entry(shards, (eh, es));
                 e_warm += 1;
             }
             let mut i: usize = 0;
             while i < len {
                 let slot: usize = i & (BATCH_SHARD_PREFETCH - 1);
-                let hash_shard: (u64, usize) = pipe[slot];
+                let hash_shard_hint: (u64, usize, usize) = pipe[slot];
                 let next_shard_pf: usize = i + BATCH_SHARD_PREFETCH;
                 if next_shard_pf < len {
-                    let pf_pair: (u64, usize) =
+                    let (pf_h, pf_s): (u64, usize) =
                         self.hash_and_shard(unsafe { *keys.get_unchecked(next_shard_pf) });
-                    pipe[slot] = pf_pair;
+                    pipe[slot] = (pf_h, pf_s, SLOT_HINT_NONE);
                     unsafe {
-                        ShardMap::<K>::prefetch_l1(shards.as_ptr().add(pf_pair.1));
+                        ShardMap::<K>::prefetch_l1(shards.as_ptr().add(pf_s));
                     }
                 }
                 let next_entry_pf: usize = i + BATCH_ENTRY_PREFETCH;
                 if next_entry_pf < len {
-                    Self::prefetch_shard_entry(
-                        shards,
-                        pipe[next_entry_pf & (BATCH_SHARD_PREFETCH - 1)],
-                    );
+                    let e_slot: usize = next_entry_pf & (BATCH_SHARD_PREFETCH - 1);
+                    let (eh, es, _): (u64, usize, usize) = pipe[e_slot];
+                    pipe[e_slot].2 = Self::prefetch_shard_entry(shards, (eh, es));
                 }
                 let key: &Q = unsafe { keys.get_unchecked(i) };
                 let decision: RateLimitDecision = self.eval_batch_key(
-                    hash_shard,
+                    hash_shard_hint,
                     key,
                     (now_ns, i + 1 < len),
                     batch_guard,
@@ -3906,9 +4081,9 @@ where
             let mut i: usize = 0;
             while i < len {
                 let key: &Q = unsafe { keys.get_unchecked(i) };
-                let hash_shard: (u64, usize) = self.hash_and_shard(key);
+                let (h, s): (u64, usize) = self.hash_and_shard(key);
                 let decision: RateLimitDecision = self.eval_batch_key(
-                    hash_shard,
+                    (h, s, SLOT_HINT_NONE),
                     key,
                     (now_ns, i + 1 < len),
                     batch_guard,

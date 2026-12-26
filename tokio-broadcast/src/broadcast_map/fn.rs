@@ -223,6 +223,43 @@ pub(crate) fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     fast_bytes_eq_fallback(a, b)
 }
 
+/// Returns a non-zero odd thread token unique to the calling OS thread.
+///
+/// Uses a single `mrs tpidrro_el0` register read on macOS ARM64 and the cached
+/// per-thread slot counter on all other targets.
+///
+/// # Returns
+///
+/// - `u64` - Non-zero odd thread identifier (never `0` or `2`).
+#[inline(always)]
+pub(crate) fn current_thread_token() -> u64 {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        let raw: u64;
+        unsafe {
+            asm!(
+                "mrs {}, tpidrro_el0",
+                out(reg) raw,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        (raw & !7) | 1
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let raw_id: usize = THREAD_READER_SLOT.with(|cell: &Cell<usize>| {
+            let cached: usize = cell.get();
+            if cached != READER_SLOT_UNINIT {
+                return cached;
+            }
+            let assigned: usize = NEXT_READER_SLOT.fetch_add(1, Ordering::Relaxed);
+            cell.set(assigned);
+            assigned
+        });
+        ((raw_id as u64) << 1) | 1
+    }
+}
+
 /// Registers Linux `MEMBARRIER_CMD_PRIVATE_EXPEDITED` once per process for zero-fence fast paths.
 #[inline(always)]
 pub(crate) fn ensure_membarrier_registered() {

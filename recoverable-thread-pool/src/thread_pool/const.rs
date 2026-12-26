@@ -54,6 +54,19 @@ pub(crate) const WORKER_MAX_PAUSE: u32 = 256;
 /// Right shift determining consecutive task batch size routed to each worker slot (`1 << 9 = 512`).
 pub(crate) const DISPATCH_BATCH_SHIFT: u32 = 9;
 
+/// Number of initial tasks a single producer keeps on its home ring before expanding round-robin,
+/// preventing multi-producer barrier warmup from claiming peer home rings.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) const SP_HOME_WARMUP_TASKS: usize = 4_096;
+
+/// Unclaimed sentinel for [`SingleProducerLane::owner_tid`].
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) const SP_LANE_UNCLAIMED: usize = 0;
+
+/// Permanently disabled sentinel for [`SingleProducerLane::owner_tid`] once multiple producers contend.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) const SP_LANE_DISABLED: usize = 2;
+
 /// Linux `SYS_membarrier` syscall number on x86_64.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const SYS_MEMBARRIER: isize = 324;

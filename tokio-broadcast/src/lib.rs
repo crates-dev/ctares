@@ -11,6 +11,10 @@ mod broadcast_map;
 
 pub use {broadcast::*, broadcast_map::*};
 
+pub(crate) use broadcast_map::{
+    current_thread_token, ensure_membarrier_registered, issue_asymmetric_writer_barrier,
+};
+
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
     uint8x16_t, uint16x8_t, vandq_u16, vceqq_u8, vceqzq_u8, vdupq_n_u8, vdupq_n_u16, vget_lane_u64,

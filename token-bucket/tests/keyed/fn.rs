@@ -969,6 +969,19 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
             assert!(det_ext.check_at_ns(&CollidingKey(k), 1_000).is_allowed());
         }
     }
+    let mut batch_coll_out: Vec<RateLimitDecision> = Vec::new();
+    let c0: CollidingKey = CollidingKey(0);
+    let c1: CollidingKey = CollidingKey(1);
+    let c2: CollidingKey = CollidingKey(2);
+    let c3: CollidingKey = CollidingKey(3);
+    let coll_keys: [&CollidingKey; 4] = [&c0, &c1, &c2, &c3];
+    det_ext.check_batch_at_ns_into(&coll_keys, 1_000, &mut batch_coll_out);
+    assert_eq!(batch_coll_out.len(), 4);
+    assert!(
+        batch_coll_out
+            .iter()
+            .all(|d: &RateLimitDecision| d.is_allowed())
+    );
     let tb_cfg: TokenBucketConfig = TokenBucketConfig::per_second(1_000_000, 1).unwrap();
     let tb_lim: Arc<KeyedRateLimiter<CollidingKey>> =
         Arc::new(KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(tb_cfg), 256).unwrap());

@@ -1740,7 +1740,7 @@ where
         data: T,
         guard: &mut BroadcastBatchGuard<'_>,
     ) -> usize {
-        if shard.writer_flag.load(Ordering::Acquire) == 0 {
+        if shard.writer_flag.load(Ordering::Relaxed) == 0 {
             let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
             if let Some(sender) = storage.get_by_hash(hash, key_ref)
                 && sender.send(data).is_ok()
@@ -1804,23 +1804,31 @@ where
             return 0;
         };
         let map: &BroadcastMapStorage<T> = self.get();
+        let tid: u64 = current_thread_token();
         let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
+        let (mut hash, mut shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(cur_key.as_ref());
         loop {
             let key_ref: &str = cur_key.as_ref();
-            let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
-            if shard.writer_flag.load(Ordering::Acquire) == 0 {
+            if shard.writer_flag.load(Ordering::Relaxed) == 0 {
                 let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
                 if let Some(sender) = storage.get_by_hash(hash, key_ref) {
                     match iter.next() {
                         None => {
-                            sent += usize::from(sender.send(cur_data).is_ok());
+                            sent += usize::from(sender.send_with_tid(cur_data, tid).is_ok());
                             break;
                         }
                         Some((next_key, next_data)) => {
+                            let (next_hash, next_shard): (u64, &BroadcastShard<T>) =
+                                map.hash_and_shard(next_key.as_ref());
+                            unsafe {
+                                prefetch_l1(next_shard as *const BroadcastShard<T>);
+                            }
                             if !fast_bytes_eq(key_ref.as_bytes(), next_key.as_ref().as_bytes()) {
-                                sent += usize::from(sender.send(cur_data).is_ok());
+                                sent += usize::from(sender.send_with_tid(cur_data, tid).is_ok());
                                 cur_key = next_key;
                                 cur_data = next_data;
+                                hash = next_hash;
+                                shard = next_shard;
                                 continue;
                             }
                             let mut chunk: StackChunk<T> = StackChunk::new();
@@ -1863,8 +1871,12 @@ where
                             }
                             match pending_next {
                                 Some((nk, nd)) => {
+                                    let (nh, ns): (u64, &BroadcastShard<T>) =
+                                        map.hash_and_shard(nk.as_ref());
                                     cur_key = nk;
                                     cur_data = nd;
+                                    hash = nh;
+                                    shard = ns;
                                     continue;
                                 }
                                 None => break,
@@ -1879,8 +1891,11 @@ where
             }
             match iter.next() {
                 Some((nk, nd)) => {
+                    let (nh, ns): (u64, &BroadcastShard<T>) = map.hash_and_shard(nk.as_ref());
                     cur_key = nk;
                     cur_data = nd;
+                    hash = nh;
+                    shard = ns;
                 }
                 None => break,
             }
@@ -1941,7 +1956,7 @@ where
                     key_ref.as_bytes(),
                     unsafe { items.get_unchecked(i + 1) }.0.as_ref().as_bytes(),
                 )
-                && shard.writer_flag.load(Ordering::Acquire) == 0
+                && shard.writer_flag.load(Ordering::Relaxed) == 0
             {
                 let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
                 let mut run_end: usize = i + 2;

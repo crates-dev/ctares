@@ -1031,4 +1031,72 @@ fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
         SnowflakeId::parse_batch_into(&["1234a678", "0"], &mut parsed_sf).unwrap_err(),
         IdError::InvalidSnowflakeString
     );
+    let valid_u: String = ulid_ids[1].to_string();
+    assert_eq!(
+        Ulid::parse_batch_into(
+            &[
+                valid_u.as_str(),
+                valid_u.as_str(),
+                valid_u.as_str(),
+                "SHORT"
+            ],
+            &mut parsed_ulids
+        )
+        .unwrap_err(),
+        IdError::InvalidUlidLength
+    );
+    assert_eq!(
+        Ulid::parse_batch_into(
+            &[
+                valid_u.as_str(),
+                valid_u.as_str(),
+                valid_u.as_str(),
+                "80000000000000000000000000"
+            ],
+            &mut parsed_ulids
+        )
+        .unwrap_err(),
+        IdError::UlidOverflow
+    );
+    let valid_v: String = uuid_ids[1].to_string();
+    let compact_v: String = String::from_utf8(uuid_ids[1].encode_compact_stack().to_vec()).unwrap();
+    assert!(
+        UuidV7::parse_batch_into(
+            &[
+                valid_v.as_str(),
+                valid_v.as_str(),
+                valid_v.as_str(),
+                compact_v.as_str()
+            ],
+            &mut parsed_uuids
+        )
+        .is_ok()
+    );
+    assert_eq!(parsed_uuids.len(), 4);
+    assert_eq!(
+        UuidV7::parse_batch_into(
+            &[
+                valid_v.as_str(),
+                valid_v.as_str(),
+                valid_v.as_str(),
+                "018f1234x5678-7abc-8def-0123456789ab"
+            ],
+            &mut parsed_uuids
+        )
+        .unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    assert_eq!(
+        UuidV7::parse_batch_into(
+            &[
+                valid_v.as_str(),
+                valid_v.as_str(),
+                valid_v.as_str(),
+                "018f1234-5678-7abc-8def-0123456789ag"
+            ],
+            &mut parsed_uuids
+        )
+        .unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
 }

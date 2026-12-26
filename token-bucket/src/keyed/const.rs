@@ -160,3 +160,6 @@ pub(crate) const BATCH_SHARD_PREFETCH: usize = 8;
 
 /// Stage-2 lookahead distance for prefetching upcoming `keys` and `entries` slots on large batches.
 pub(crate) const BATCH_ENTRY_PREFETCH: usize = 4;
+
+/// Sentinel indicating no speculative inline slot index was resolved during Stage-2 prefetch.
+pub(crate) const SLOT_HINT_NONE: usize = usize::MAX;

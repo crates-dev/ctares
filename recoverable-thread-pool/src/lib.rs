@@ -9,6 +9,8 @@ mod worker;
 
 pub use {thread_pool::*, worker::*};
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use std::arch::asm;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::compiler_fence;
 #[cfg(target_os = "linux")]

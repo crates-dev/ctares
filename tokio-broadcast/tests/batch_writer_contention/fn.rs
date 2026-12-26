@@ -109,3 +109,22 @@ fn test_shard_table_tombstone_compaction_reuses_capacity() {
     assert!(table.get_by_hash(0, "cmp-16").is_some());
     assert!(table.get_by_hash(0, "cmp-0").is_none());
 }
+
+#[test]
+fn test_drain_biased_owner_waits_for_active_owner_exit() {
+    let tx: Broadcast<u64> = Broadcast::new(8);
+    let _rx: BroadcastReceiver<u64> = tx.subscribe();
+    assert_eq!(tx.send(1).unwrap(), 1);
+    let inner: Arc<BroadcastInner<u64>> = Arc::clone(tx.get_inner());
+    let _: u32 = inner.enter_biased_owner();
+    let peer_inner: Arc<BroadcastInner<u64>> = Arc::clone(&inner);
+    let peer: JoinHandle<()> = thread::spawn(move || {
+        let _guard: TailLockGuard<'_> = peer_inner.lock_tail();
+    });
+    while (inner.lock_flags.load(Ordering::Acquire) & LOCK_BIT) == 0 {
+        thread::yield_now();
+    }
+    thread::sleep(Duration::from_millis(2));
+    inner.exit_biased_owner();
+    peer.join().unwrap();
+}
