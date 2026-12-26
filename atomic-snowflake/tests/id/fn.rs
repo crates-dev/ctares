@@ -729,3 +729,45 @@ fn test_ulid_tls_lease_slots_batch_and_hi_rollover() {
     }
     assert!(carried);
 }
+
+#[test]
+fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
+    let ulid_ids: [Ulid; 3] = [
+        Ulid::from_u128(0),
+        Ulid::from_u128(0x018f_1234_5678_7abc_8def_0123_4567_89ab),
+        Ulid::from_u128(u128::MAX),
+    ];
+    let mut u_arr: [u8; ULID_STR_LEN] = [0u8; ULID_STR_LEN];
+    for id in ulid_ids {
+        id.encode_into(&mut u_arr);
+        assert_eq!(u_arr, id.encode_stack());
+    }
+    let mut u_batch: Vec<u8> = Vec::new();
+    Ulid::encode_batch_into(&[], &mut u_batch);
+    assert!(u_batch.is_empty());
+    Ulid::encode_batch_into(&ulid_ids, &mut u_batch);
+    assert_eq!(u_batch.len(), ulid_ids.len() * ULID_STR_LEN);
+    for (idx, id) in ulid_ids.iter().enumerate() {
+        let slice: &[u8] = &u_batch[idx * ULID_STR_LEN..(idx + 1) * ULID_STR_LEN];
+        assert_eq!(slice, &id.encode_stack());
+    }
+    let uuid_ids: [UuidV7; 3] = [
+        UuidV7::from_u128(0),
+        UuidV7::from_u128(0x018f_1234_5678_7abc_8def_0123_4567_89ab),
+        UuidV7::from_u128(u128::MAX),
+    ];
+    let mut v_arr: [u8; UUID_STR_LEN] = [0u8; UUID_STR_LEN];
+    for id in uuid_ids {
+        id.encode_into(&mut v_arr);
+        assert_eq!(v_arr, id.encode_stack());
+    }
+    let mut v_batch: Vec<u8> = Vec::new();
+    UuidV7::encode_batch_into(&[], &mut v_batch);
+    assert!(v_batch.is_empty());
+    UuidV7::encode_batch_into(&uuid_ids, &mut v_batch);
+    assert_eq!(v_batch.len(), uuid_ids.len() * UUID_STR_LEN);
+    for (idx, id) in uuid_ids.iter().enumerate() {
+        let slice: &[u8] = &v_batch[idx * UUID_STR_LEN..(idx + 1) * UUID_STR_LEN];
+        assert_eq!(slice, &id.encode_stack());
+    }
+}

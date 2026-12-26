@@ -94,8 +94,8 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
         && let Some(prev_inst) = cache.clock_origin
     {
         let inst_ns: u64 = now_inst.duration_since(prev_inst).as_nanos() as u64;
-        let tick_delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
-        if inst_ns >= X86_TSC_CALIB_MIN_NS && tick_delta >= 1_000 {
+        if inst_ns >= X86_TSC_CALIB_MIN_NS {
+            let tick_delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
             let measured: u64 = (((tick_delta as u128) * (NANOS_PER_SEC as u128))
                 / (inst_ns as u128))
                 .max(1_000) as u64;
@@ -363,6 +363,15 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
     cache
         .date_buf
         .copy_from_slice(&cache.datetime_dot_buf[..DATE_BUF_LEN]);
+    let rfc_buf: &mut [u8; RFC3339_BUF_LEN] = &mut cache.rfc3339_buf;
+    rfc_buf[..DATE_BUF_LEN].copy_from_slice(&cache.date_buf);
+    rfc_buf[10] = RFC3339_T_SEP;
+    write_two_digits(rfc_buf, 11, utc_hour);
+    rfc_buf[13] = TIME_COLON;
+    write_two_digits(rfc_buf, 14, minute);
+    rfc_buf[16] = TIME_COLON;
+    write_two_digits(rfc_buf, 17, second);
+    rfc_buf[19] = RFC3339_Z_SUFFIX;
     let weekday: usize = ((days_since_epoch + 4) % 7) as usize;
     let day_name: &[u8; 3] = &DAYS[weekday];
     let month_name: &[u8; 3] = &MONTHS[month as usize - 1];

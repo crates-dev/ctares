@@ -120,18 +120,17 @@ impl Ulid {
         unsafe { transmute::<[u16; 13], [u8; ULID_STR_LEN]>(pairs) }
     }
 
-    /// Encodes the ULID into a 26-byte ASCII buffer using 10-bit Crockford pair lookups packed into 64-bit stores.
+    /// Encodes the ULID directly into a 26-byte ASCII pointer using 10-bit Crockford pair lookups packed into 64-bit stores.
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// - `[u8; ULID_STR_LEN]` - Canonical uppercase 26-byte Crockford Base32 array.
+    /// - `*mut u8` - Destination pointer with at least `ULID_STR_LEN` writable bytes.
     #[inline(always)]
-    fn encode_stack_fast(self) -> [u8; ULID_STR_LEN] {
+    unsafe fn encode_into_ptr(self, dst: *mut u8) {
         let raw: u128 = self.as_u128();
         let hi: u64 = (raw >> 64) as u64;
         let lo: u64 = raw as u64;
         let tbl: *const u16 = CROCKFORD_PAIRS_U16.as_ptr();
-        let mut buf: MaybeUninit<[u8; ULID_STR_LEN]> = MaybeUninit::uninit();
         unsafe {
             let p0: u64 = u64::from(*tbl.add((hi >> 56) as usize));
             let p1: u64 = u64::from(*tbl.add(((hi >> 46) & 0x3ff) as usize));
@@ -146,7 +145,6 @@ impl Ulid {
             let p10: u64 = u64::from(*tbl.add(((lo >> 20) & 0x3ff) as usize));
             let p11: u64 = u64::from(*tbl.add(((lo >> 10) & 0x3ff) as usize));
             let p12: u16 = *tbl.add((lo & 0x3ff) as usize);
-            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
             dst.cast::<u64>()
                 .write_unaligned(p0 | (p1 << 16) | (p2 << 32) | (p3 << 48));
             dst.add(8)
@@ -156,7 +154,92 @@ impl Ulid {
                 .cast::<u64>()
                 .write_unaligned(p8 | (p9 << 16) | (p10 << 32) | (p11 << 48));
             dst.add(24).cast::<u16>().write_unaligned(p12);
-            buf.assume_init()
+        }
+    }
+
+    /// Writes the canonical 26-byte uppercase Crockford Base32 ULID into `dst` without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8; ULID_STR_LEN]` - Destination fixed-size ASCII byte array.
+    #[inline(always)]
+    pub fn encode_into(self, dst: &mut [u8; ULID_STR_LEN]) {
+        unsafe {
+            self.encode_into_ptr(dst.as_mut_ptr());
+        }
+    }
+
+    /// Encodes a slice of ULIDs contiguously into `out` (`ids.len() * 26` ASCII bytes) with a single reserve.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Ulid]` - Slice of ULIDs to format.
+    /// - `&mut Vec<u8>` - Reusable byte buffer cleared and filled contiguously.
+    #[inline]
+    pub fn encode_batch_into(ids: &[Ulid], out: &mut Vec<u8>) {
+        out.clear();
+        let total: usize = ids.len() * ULID_STR_LEN;
+        if total == 0 {
+            return;
+        }
+        out.reserve(total);
+        let mut dst: *mut u8 = out.as_mut_ptr();
+        for &id in ids {
+            unsafe {
+                id.encode_into_ptr(dst);
+                dst = dst.add(ULID_STR_LEN);
+            }
+        }
+        unsafe {
+            out.set_len(total);
+        }
+    }
+
+    /// Decodes 16 ASCII Crockford Base32 bytes on x86_64 SSSE3 into `0x80 | val_5bit` (`0` on invalid).
+    ///
+    /// # Arguments
+    ///
+    /// - `__m128i` - 16 ASCII input bytes.
+    /// - `__m128i` - First 16-byte Crockford lookup table (`'0'..='?'`).
+    /// - `__m128i` - Second 16-byte Crockford lookup table (`'@'..'O'`).
+    /// - `__m128i` - Third 16-byte Crockford lookup table (`'P'..'_'`).
+    ///
+    /// # Returns
+    ///
+    /// - `__m128i` - Decoded bytes with bit 7 set for valid symbols and `0` for invalid bytes.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[inline(always)]
+    unsafe fn decode_crockford_vec_ssse3(
+        v: __m128i,
+        lut0: __m128i,
+        lut1: __m128i,
+        lut2: __m128i,
+    ) -> __m128i {
+        unsafe {
+            let is_lower: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(v, _mm_set1_epi8(ULID_LOWER_MIN_M1)),
+                _mm_cmplt_epi8(v, _mm_set1_epi8(ULID_LOWER_MAX_P1)),
+            );
+            let upper: __m128i = _mm_sub_epi8(v, _mm_and_si128(is_lower, _mm_set1_epi8(0x20)));
+            let idx: __m128i = _mm_sub_epi8(upper, _mm_set1_epi8(ULID_ASCII_ZERO_I8));
+            let m0: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(idx, _mm_set1_epi8(-1)),
+                _mm_cmplt_epi8(idx, _mm_set1_epi8(16)),
+            );
+            let idx1: __m128i = _mm_sub_epi8(idx, _mm_set1_epi8(16));
+            let m1: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(idx, _mm_set1_epi8(15)),
+                _mm_cmplt_epi8(idx, _mm_set1_epi8(32)),
+            );
+            let idx2: __m128i = _mm_sub_epi8(idx, _mm_set1_epi8(32));
+            let m2: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(idx, _mm_set1_epi8(31)),
+                _mm_cmplt_epi8(idx, _mm_set1_epi8(48)),
+            );
+            let d0: __m128i = _mm_and_si128(m0, _mm_shuffle_epi8(lut0, idx));
+            let d1: __m128i = _mm_and_si128(m1, _mm_shuffle_epi8(lut1, idx1));
+            let d2: __m128i = _mm_and_si128(m2, _mm_shuffle_epi8(lut2, idx2));
+            _mm_or_si128(_mm_or_si128(d0, d1), d2)
         }
     }
 
@@ -226,7 +309,69 @@ impl Ulid {
                 raw: (u128::from(hi) << 64) | u128::from(lo),
             })
         }
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+        {
+            let ptr: *const u8 = b.as_ptr();
+            let lut_ptr: *const u8 = CROCKFORD_NEON_LUT.as_ptr();
+            let (hi, lo): (u64, u64) = unsafe {
+                let lut0: __m128i = _mm_loadu_si128(lut_ptr.cast::<__m128i>());
+                let lut1: __m128i = _mm_loadu_si128(lut_ptr.add(16).cast::<__m128i>());
+                let lut2: __m128i = _mm_loadu_si128(lut_ptr.add(32).cast::<__m128i>());
+                let v0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+                let v1: __m128i = _mm_loadu_si128(ptr.add(10).cast::<__m128i>());
+                let d0: __m128i = Self::decode_crockford_vec_ssse3(v0, lut0, lut1, lut2);
+                let d1: __m128i = Self::decode_crockford_vec_ssse3(v1, lut0, lut1, lut2);
+                let valid_mask: i32 = _mm_movemask_epi8(_mm_and_si128(d0, d1));
+                let first: u8 = (_mm_cvtsi128_si32(d0) & 0xff) as u8;
+                if valid_mask != 0xffff || first > 0x87 {
+                    if first < 0x80 {
+                        return Err(IdError::InvalidUlidCharacter);
+                    }
+                    if first > 0x87 {
+                        return Err(IdError::UlidOverflow);
+                    }
+                    return Err(IdError::InvalidUlidCharacter);
+                }
+                let mask5: __m128i = _mm_set1_epi8(0x1f);
+                let mut s0: [u8; 16] = [0u8; 16];
+                let mut s1: [u8; 16] = [0u8; 16];
+                _mm_storeu_si128(s0.as_mut_ptr().cast::<__m128i>(), _mm_and_si128(d0, mask5));
+                _mm_storeu_si128(s1.as_mut_ptr().cast::<__m128i>(), _mm_and_si128(d1, mask5));
+                let hi: u64 = (u64::from(s0[0]) << 61)
+                    | (u64::from(s0[1]) << 56)
+                    | (u64::from(s0[2]) << 51)
+                    | (u64::from(s0[3]) << 46)
+                    | (u64::from(s0[4]) << 41)
+                    | (u64::from(s0[5]) << 36)
+                    | (u64::from(s0[6]) << 31)
+                    | (u64::from(s0[7]) << 26)
+                    | (u64::from(s0[8]) << 21)
+                    | (u64::from(s0[9]) << 16)
+                    | (u64::from(s0[10]) << 11)
+                    | (u64::from(s0[11]) << 6)
+                    | (u64::from(s0[12]) << 1)
+                    | u64::from(s0[13] >> 4);
+                let lo: u64 = (u64::from(s0[13] & 0x0f) << 60)
+                    | (u64::from(s0[14]) << 55)
+                    | (u64::from(s0[15]) << 50)
+                    | (u64::from(s1[6]) << 45)
+                    | (u64::from(s1[7]) << 40)
+                    | (u64::from(s1[8]) << 35)
+                    | (u64::from(s1[9]) << 30)
+                    | (u64::from(s1[10]) << 25)
+                    | (u64::from(s1[11]) << 20)
+                    | (u64::from(s1[12]) << 15)
+                    | (u64::from(s1[13]) << 10)
+                    | (u64::from(s1[14]) << 5)
+                    | u64::from(s1[15]);
+                (hi, lo)
+            };
+            Ok(Self {
+                raw: (u128::from(hi) << 64) | u128::from(lo),
+            })
+        }
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
         {
             let d0: u8 = CROCKFORD_DECODE[b[0] as usize];
             if d0 == 0xff {
@@ -335,8 +480,11 @@ impl fmt::Display for Ulid {
     /// - `fmt::Result` - Formatting outcome.
     #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let buf: [u8; ULID_STR_LEN] = self.encode_stack_fast();
-        let text: &str = unsafe { from_utf8_unchecked(&buf) };
+        let mut buf: MaybeUninit<[u8; ULID_STR_LEN]> = MaybeUninit::uninit();
+        let text: &str = unsafe {
+            self.encode_into_ptr(buf.as_mut_ptr().cast::<u8>());
+            from_utf8_unchecked(buf.assume_init_ref())
+        };
         f.write_str(text)
     }
 }

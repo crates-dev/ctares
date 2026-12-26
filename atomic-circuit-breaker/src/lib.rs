@@ -24,7 +24,7 @@ use std::{
     fmt,
     future::Future,
     mem,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence},
     time::{Duration, Instant},
 };
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]

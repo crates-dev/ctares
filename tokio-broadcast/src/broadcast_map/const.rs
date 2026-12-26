@@ -88,3 +88,9 @@ pub(crate) const SWAR_GROUP_WIDTH: usize = 8;
 
 /// Bitmask for aligning a slot index to an 8-byte SWAR control group boundary.
 pub(crate) const SWAR_GROUP_MASK: usize = SWAR_GROUP_WIDTH - 1;
+
+/// Minimum slice length activating 4-ahead cross-shard prefetching in `try_send_slice`.
+pub(crate) const BATCH_PREFETCH_MIN_LEN: usize = 16;
+
+/// Lookahead distance for prefetching upcoming shards in `try_send_slice`.
+pub(crate) const BATCH_SHARD_PREFETCH: usize = 4;

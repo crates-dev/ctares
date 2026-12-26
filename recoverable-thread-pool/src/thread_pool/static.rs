@@ -10,3 +10,8 @@ thread_local! {
 
 /// Global seed giving each new producer thread a distinct starting worker slot.
 pub(crate) static PRODUCER_SEED: AtomicUsize = AtomicUsize::new(0);
+
+/// One-time registration guard for Linux expedited private membarrier.
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) static LINUX_MEMBARRIER_REGISTERED: AtomicBool = AtomicBool::new(false);

@@ -324,10 +324,12 @@ impl<K> ShardMap<K> {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
+            inline_ctrl: [SLOT_EMPTY; SHARD_INLINE_CTRL_CAP],
             ctrl: Vec::new(),
             keys: Vec::new(),
             entries: Vec::new(),
             padded: Box::new([]),
+            cap: 0,
             len: 0,
             tombstones: 0,
             evict_cursor: 0,
@@ -393,24 +395,74 @@ impl<K> ShardMap<K> {
         Self::swar_match_zero(diff)
     }
 
-    /// Returns the control metadata slice.
+    /// Returns the active power-of-two slot capacity (`0` when empty).
     ///
     /// # Returns
     ///
-    /// - `&[u8]` - Control tag slice.
+    /// - `usize` - Active table slot capacity.
     #[inline(always)]
-    fn get_ctrl(&self) -> &[u8] {
-        &self.ctrl
+    fn get_cap(&self) -> usize {
+        self.cap as usize
     }
 
-    /// Returns mutable access to the control metadata vector.
+    /// Sets the active power-of-two slot capacity.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - New slot capacity.
+    #[inline(always)]
+    fn set_cap(&mut self, cap: usize) {
+        self.cap = cap as u32;
+    }
+
+    /// Returns the active control metadata slice (inline for `cap <= 32`, heap otherwise).
     ///
     /// # Returns
     ///
-    /// - `&mut Vec<u8>` - Mutable control vector.
+    /// - `&[u8]` - Control tag slice of length `self.get_cap()`.
+    #[inline(always)]
+    fn get_ctrl(&self) -> &[u8] {
+        let cap: usize = self.get_cap();
+        if cap <= SHARD_INLINE_CTRL_CAP {
+            unsafe { self.inline_ctrl.get_unchecked(..cap) }
+        } else {
+            &self.ctrl
+        }
+    }
+
+    /// Returns mutable access to the active control metadata slice (inline for `cap <= 32`, heap otherwise).
+    ///
+    /// # Returns
+    ///
+    /// - `&mut [u8]` - Mutable control tag slice of length `self.get_cap()`.
+    #[inline(always)]
+    fn get_mut_ctrl_slice(&mut self) -> &mut [u8] {
+        let cap: usize = self.get_cap();
+        if cap <= SHARD_INLINE_CTRL_CAP {
+            unsafe { self.inline_ctrl.get_unchecked_mut(..cap) }
+        } else {
+            &mut self.ctrl
+        }
+    }
+
+    /// Returns mutable access to the heap-backed control metadata vector.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Vec<u8>` - Mutable heap control vector.
     #[inline(always)]
     fn get_mut_ctrl(&mut self) -> &mut Vec<u8> {
         &mut self.ctrl
+    }
+
+    /// Returns mutable access to the inline control metadata array.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut [u8; SHARD_INLINE_CTRL_CAP]` - Mutable inline control array.
+    #[inline(always)]
+    fn get_mut_inline_ctrl(&mut self) -> &mut [u8; SHARD_INLINE_CTRL_CAP] {
+        &mut self.inline_ctrl
     }
 
     /// Returns the read-only key metadata slice.
@@ -607,9 +659,9 @@ impl<K> ShardMap<K> {
         let group: usize = idx & !SWAR_GROUP_MASK;
         let word: u64 = unsafe { Self::read_ctrl_group(self.get_ctrl().as_ptr(), group) };
         if Self::swar_match_zero(word) != 0 {
-            self.get_mut_ctrl()[idx] = SLOT_EMPTY;
+            self.get_mut_ctrl_slice()[idx] = SLOT_EMPTY;
         } else {
-            self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
+            self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
             let next_tombs: usize = self.get_tombstones() + 1;
             self.set_tombstones(next_tombs);
         }
@@ -701,7 +753,20 @@ impl<K> ShardMap<K> {
     /// - `usize` - New power-of-two slot capacity (`>= SHARD_MAP_MIN_CAP`).
     fn rehash(&mut self, new_cap: usize) {
         let padded: bool = self.is_padded();
-        let mut new_ctrl: Vec<u8> = vec![SLOT_EMPTY; new_cap];
+        let old_cap: usize = self.get_cap();
+        let old_inline: [u8; SHARD_INLINE_CTRL_CAP] = *self.get_mut_inline_ctrl();
+        let old_ctrl_vec: Vec<u8> = mem::take(self.get_mut_ctrl());
+        let old_ctrl: &[u8] = if old_cap <= SHARD_INLINE_CTRL_CAP {
+            &old_inline[..old_cap]
+        } else {
+            &old_ctrl_vec
+        };
+        let mut new_inline: [u8; SHARD_INLINE_CTRL_CAP] = [SLOT_EMPTY; SHARD_INLINE_CTRL_CAP];
+        let mut new_ctrl_vec: Vec<u8> = if new_cap <= SHARD_INLINE_CTRL_CAP {
+            Vec::new()
+        } else {
+            vec![SLOT_EMPTY; new_cap]
+        };
         let mut new_keys: Vec<MaybeUninit<ShardKey<K>>> = Vec::with_capacity(new_cap);
         let mut new_entries: Vec<KeyEntry> = Vec::new();
         let mut new_padded_vec: Vec<PaddedKeyEntry> = Vec::new();
@@ -724,12 +789,11 @@ impl<K> ShardMap<K> {
         }
         let mask: usize = new_cap - 1;
         let group_mask: usize = mask & !SWAR_GROUP_MASK;
-        let old_ctrl: Vec<u8> = mem::take(self.get_mut_ctrl());
         let old_keys: Vec<MaybeUninit<ShardKey<K>>> = mem::replace(self.get_mut_keys(), new_keys);
         let old_entries: Vec<KeyEntry> = mem::replace(self.get_mut_entries(), new_entries);
         let old_padded: Box<[PaddedKeyEntry]> =
             mem::replace(self.get_mut_padded(), new_padded_vec.into_boxed_slice());
-        for (old_idx, (tag, maybe_key)) in old_ctrl.into_iter().zip(old_keys).enumerate() {
+        for (old_idx, (&tag, maybe_key)) in old_ctrl.iter().zip(old_keys).enumerate() {
             if tag >= SLOT_OCCUPIED_BIT {
                 let prev: &KeyEntry = if padded {
                     old_padded[old_idx].get_entry()
@@ -744,12 +808,18 @@ impl<K> ShardMap<K> {
                 let hash: u64 = slot.get_hash();
                 let h2: u8 = Self::h2_tag(hash);
                 let mut group: usize = (hash as usize) & group_mask;
+                let new_ctrl_slice: &mut [u8] = if new_cap <= SHARD_INLINE_CTRL_CAP {
+                    &mut new_inline[..new_cap]
+                } else {
+                    &mut new_ctrl_vec
+                };
                 loop {
-                    let word: u64 = unsafe { Self::read_ctrl_group(new_ctrl.as_ptr(), group) };
+                    let word: u64 =
+                        unsafe { Self::read_ctrl_group(new_ctrl_slice.as_ptr(), group) };
                     let empty_mask: u64 = Self::swar_match_zero(word);
                     if empty_mask != 0 {
                         let idx: usize = group + ((empty_mask.trailing_zeros() >> 3) as usize);
-                        new_ctrl[idx] = h2;
+                        new_ctrl_slice[idx] = h2;
                         let _: &mut ShardKey<K> = self.get_mut_keys()[idx].write(slot);
                         self.write_entry_at(idx, entry);
                         break;
@@ -758,7 +828,9 @@ impl<K> ShardMap<K> {
                 }
             }
         }
-        *self.get_mut_ctrl() = new_ctrl;
+        *self.get_mut_inline_ctrl() = new_inline;
+        *self.get_mut_ctrl() = new_ctrl_vec;
+        self.set_cap(new_cap);
         self.set_tombstones(0);
     }
 
@@ -798,7 +870,7 @@ impl<K> ShardMap<K> {
                     let next_tombs: usize = self.get_tombstones() - 1;
                     self.set_tombstones(next_tombs);
                 }
-                self.get_mut_ctrl()[idx] = h2;
+                self.get_mut_ctrl_slice()[idx] = h2;
                 let _: &mut ShardKey<K> = self.get_mut_keys()[idx].write(ShardKey::new(hash, key));
                 self.write_entry_at(idx, entry);
                 let next_len: usize = self.len() + 1;
@@ -870,7 +942,7 @@ impl<K> ShardMap<K> {
             if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT
                 && policy.is_idle_atomic(self.entry_at(idx).get_state(), now_ns)
             {
-                self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
+                self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
                 unsafe {
                     self.get_mut_keys()
                         .get_unchecked_mut(idx)
@@ -884,7 +956,7 @@ impl<K> ShardMap<K> {
             let next_len: usize = self.len() - removed;
             self.set_len(next_len);
             if next_len == 0 {
-                self.get_mut_ctrl().fill(SLOT_EMPTY);
+                self.get_mut_ctrl_slice().fill(SLOT_EMPTY);
                 self.set_tombstones(0);
             } else {
                 let next_tombs: usize = self.get_tombstones() + removed;
@@ -911,7 +983,7 @@ impl<K> ShardMap<K> {
             if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT
                 && self.entry_at(idx).load_last_seen_ns() < cutoff_ns
             {
-                self.get_mut_ctrl()[idx] = SLOT_TOMBSTONE;
+                self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
                 unsafe {
                     self.get_mut_keys()
                         .get_unchecked_mut(idx)
@@ -925,7 +997,7 @@ impl<K> ShardMap<K> {
             let next_len: usize = self.len() - removed;
             self.set_len(next_len);
             if next_len == 0 {
-                self.get_mut_ctrl().fill(SLOT_EMPTY);
+                self.get_mut_ctrl_slice().fill(SLOT_EMPTY);
                 self.set_tombstones(0);
             } else {
                 let next_tombs: usize = self.get_tombstones() + removed;
@@ -979,14 +1051,14 @@ impl<K> ShardMap<K> {
         let mut idx: usize = 0;
         while idx < cap {
             if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT {
-                self.get_mut_ctrl()[idx] = SLOT_EMPTY;
+                self.get_mut_ctrl_slice()[idx] = SLOT_EMPTY;
                 unsafe {
                     self.get_mut_keys()
                         .get_unchecked_mut(idx)
                         .assume_init_drop();
                 }
             } else {
-                self.get_mut_ctrl()[idx] = SLOT_EMPTY;
+                self.get_mut_ctrl_slice()[idx] = SLOT_EMPTY;
             }
             idx += 1;
         }
@@ -1266,26 +1338,30 @@ impl<K> LeaseCache<K> {
         }
     }
 
-    /// Returns whether any of the 4 inline lease ways currently holds an active binding.
+    /// Returns the raw single-byte lease activity state (`0` = none, `1..=15` = inline mask, `LEASE_MODE_EXT` = extended).
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` when at least one inline way is active.
+    /// - `u8` - Current lease activity mode byte.
     #[inline(always)]
-    pub(crate) fn has_any_binding(&self) -> bool {
+    pub(crate) fn mode(&self) -> u8 {
         let Self { active_mask, .. } = self;
-        *active_mask != 0
+        *active_mask
     }
 
-    /// Returns mutable access to the lazily allocated extended lease table when active.
+    /// Returns mutable access to the extended lease table without checking `Option` when `mode == LEASE_MODE_EXT`.
+    ///
+    /// # Safety
+    ///
+    /// - Caller must guarantee `self.mode() == LEASE_MODE_EXT` (so `self.ext` is `Some`).
     ///
     /// # Returns
     ///
-    /// - `Option<&mut [LeaseState<K>]>` - Mutable slice of `EXT_LEASE_SLOTS` entries, or `None`.
+    /// - `&mut [LeaseState<K>]` - Mutable slice of `EXT_LEASE_SLOTS` entries.
     #[inline(always)]
-    pub(crate) fn get_mut_ext(&mut self) -> Option<&mut [LeaseState<K>]> {
+    pub(crate) unsafe fn get_mut_ext_unchecked(&mut self) -> &mut [LeaseState<K>] {
         let Self { ext, .. } = self;
-        ext.as_deref_mut()
+        unsafe { ext.as_deref_mut().unwrap_unchecked() }
     }
 
     /// Attempts a lock-free pre-shard lease hit across a 4-way set slice.
@@ -1499,7 +1575,7 @@ impl<K> LeaseCache<K> {
             table[set_base + w] = state;
             i += 1;
         }
-        *active_mask = 0;
+        *active_mask = LEASE_MODE_EXT;
         ext.insert(table)
     }
 }
@@ -1776,6 +1852,34 @@ impl<T> ShardRwLock<T> {
         {
             active.store(prev, Ordering::Release);
         }
+    }
+
+    /// Acquires a shared read guard when the caller has already verified ownership of `slot`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Target shard RW lock.
+    /// - `&'a ReaderSlot<K>` - Caller's verified owned reader slot.
+    ///
+    /// # Returns
+    ///
+    /// - `ShardReadGuard<'a, T>` - Panic-safe shared read guard.
+    #[inline(always)]
+    pub(crate) fn read_with_owned_slot<'a, K>(
+        &'a self,
+        slot: &'a ReaderSlot<K>,
+    ) -> ShardReadGuard<'a, T> {
+        let active: &AtomicU32 = slot.get_active();
+        let prev: u32 = active.load(Ordering::Relaxed);
+        let writer_clear: bool = Self::enter_owned_reader(active, prev, self.get_writer_flag());
+        if writer_clear {
+            return ShardReadGuard {
+                counter: active,
+                owned_prev: prev,
+                data: self.get_data().get() as *const T,
+            };
+        }
+        self.read_slow_owned(active, prev)
     }
 
     /// Acquires a shared read lock using the caller's owned `ReaderSlot` with zero RMW ops.
@@ -2631,97 +2735,119 @@ where
         let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
         let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
-        if cost == 1 && reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid {
+        let owns_slot: bool = reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid;
+        let lease_mode: u8 = if owns_slot {
             let lease_cache: &mut LeaseCache<K> =
                 unsafe { &mut *reader_slot.get_lease_cache_ptr() };
-            if lease_cache.has_any_binding() {
+            let mode: u8 = lease_cache.mode();
+            if cost == 1 && mode != 0 {
                 let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                if let Some(decision) =
-                    lease_cache.try_consume_inline(hash, shard_epoch, key, now_ns, policy.limit())
-                {
-                    return decision;
-                }
-            } else if let Some(ext_table) = lease_cache.get_mut_ext() {
-                let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                let set_base: usize = ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
-                let set_slice: &mut [LeaseState<K>] =
-                    unsafe { ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS) };
-                if let Some(decision) = LeaseCache::<K>::try_consume_in_set(
-                    set_slice,
-                    hash,
-                    shard_epoch,
-                    key,
-                    now_ns,
-                    policy.limit(),
-                ) {
-                    return decision;
+                if mode != LEASE_MODE_EXT {
+                    if let Some(decision) = lease_cache.try_consume_inline(
+                        hash,
+                        shard_epoch,
+                        key,
+                        now_ns,
+                        policy.limit(),
+                    ) {
+                        return decision;
+                    }
+                } else {
+                    let ext_table: &mut [LeaseState<K>] =
+                        unsafe { lease_cache.get_mut_ext_unchecked() };
+                    let set_base: usize = ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
+                    let set_slice: &mut [LeaseState<K>] = unsafe {
+                        ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS)
+                    };
+                    if let Some(decision) = LeaseCache::<K>::try_consume_in_set(
+                        set_slice,
+                        hash,
+                        shard_epoch,
+                        key,
+                        now_ns,
+                        policy.limit(),
+                    ) {
+                        return decision;
+                    }
                 }
             }
-        }
+            mode
+        } else {
+            0
+        };
         let mut promote_after: bool = false;
         let mut fast_decision: Option<RateLimitDecision> = None;
         {
-            let guard: ShardReadGuard<'_, ShardMap<K>> =
-                shard.read_map(reader_slot, self.get_overflow_readers(), tid);
+            let guard: ShardReadGuard<'_, ShardMap<K>> = if owns_slot {
+                shard.get_map().read_with_owned_slot(reader_slot)
+            } else {
+                shard.read_map(reader_slot, self.get_overflow_readers(), tid)
+            };
             if let Some(entry) = guard.get_by_hash(hash, key) {
                 if cost == 1 {
                     if guard.get_owned_prev() != GUARD_SHARED_OVERFLOW {
                         let lease_cache: &mut LeaseCache<K> =
                             unsafe { &mut *reader_slot.get_lease_cache_ptr() };
-                        if lease_cache.has_any_binding() {
+                        if lease_mode != 0 {
                             let entry_addr: usize = (entry as *const KeyEntry) as usize;
                             let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                            if let Some(way) = lease_cache.find_bound_way(entry_addr, shard_epoch) {
-                                let lease: &mut LeaseState<K> = lease_cache.slot_mut(way);
-                                let decision: RateLimitDecision = lease.refill_or_exact(
-                                    policy,
-                                    entry,
-                                    (entry_addr, shard_epoch, hash),
-                                    key,
-                                    now_ns,
-                                );
-                                lease_cache.sync_way_bit(way);
+                            if lease_mode != LEASE_MODE_EXT {
+                                if let Some(way) =
+                                    lease_cache.find_bound_way(entry_addr, shard_epoch)
+                                {
+                                    let lease: &mut LeaseState<K> = lease_cache.slot_mut(way);
+                                    let decision: RateLimitDecision = lease.refill_or_exact(
+                                        policy,
+                                        entry,
+                                        (entry_addr, shard_epoch, hash),
+                                        key,
+                                        now_ns,
+                                    );
+                                    lease_cache.sync_way_bit(way);
+                                    return decision;
+                                }
+                            } else {
+                                let ext_table: &mut [LeaseState<K>] =
+                                    unsafe { lease_cache.get_mut_ext_unchecked() };
+                                let set_base: usize =
+                                    ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
+                                let set_slice: &mut [LeaseState<K>] = unsafe {
+                                    ext_table
+                                        .get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS)
+                                };
+                                if let Some(way) = LeaseCache::<K>::find_bound_in_set(
+                                    set_slice,
+                                    entry_addr,
+                                    shard_epoch,
+                                ) {
+                                    let lease: &mut LeaseState<K> =
+                                        unsafe { set_slice.get_unchecked_mut(way) };
+                                    return lease.refill_or_exact(
+                                        policy,
+                                        entry,
+                                        (entry_addr, shard_epoch, hash),
+                                        key,
+                                        now_ns,
+                                    );
+                                }
+                                if let Some(way) =
+                                    LeaseCache::<K>::find_free_in_set(set_slice, now_ns)
+                                {
+                                    let lease: &mut LeaseState<K> =
+                                        unsafe { set_slice.get_unchecked_mut(way) };
+                                    return lease.refill_or_exact(
+                                        policy,
+                                        entry,
+                                        (entry_addr, shard_epoch, hash),
+                                        key,
+                                        now_ns,
+                                    );
+                                }
+                                let decision: RateLimitDecision =
+                                    policy.check_n_atomic(entry.get_state(), now_ns, 1);
+                                entry.touch(now_ns);
                                 return decision;
                             }
-                        } else if let Some(ext_table) = lease_cache.get_mut_ext() {
-                            let entry_addr: usize = (entry as *const KeyEntry) as usize;
-                            let shard_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
-                            let set_base: usize =
-                                ((hash as usize) & EXT_LEASE_SET_MASK) * LEASE_CACHE_WAYS;
-                            let set_slice: &mut [LeaseState<K>] = unsafe {
-                                ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS)
-                            };
-                            if let Some(way) = LeaseCache::<K>::find_bound_in_set(
-                                set_slice,
-                                entry_addr,
-                                shard_epoch,
-                            ) {
-                                let lease: &mut LeaseState<K> =
-                                    unsafe { set_slice.get_unchecked_mut(way) };
-                                return lease.refill_or_exact(
-                                    policy,
-                                    entry,
-                                    (entry_addr, shard_epoch, hash),
-                                    key,
-                                    now_ns,
-                                );
-                            }
-                            if let Some(way) = LeaseCache::<K>::find_free_in_set(set_slice, now_ns)
-                            {
-                                let lease: &mut LeaseState<K> =
-                                    unsafe { set_slice.get_unchecked_mut(way) };
-                                return lease.refill_or_exact(
-                                    policy,
-                                    entry,
-                                    (entry_addr, shard_epoch, hash),
-                                    key,
-                                    now_ns,
-                                );
-                            }
-                            let decision: RateLimitDecision =
-                                policy.check_n_atomic(entry.get_state(), now_ns, 1);
-                            entry.touch(now_ns);
-                            return decision;
                         }
                         if let Some(decision) =
                             policy.try_check_one_uncontended(entry.get_state(), now_ns)
@@ -3226,13 +3352,38 @@ where
             BatchReaderGuard::acquire(reader_slot.get_active());
         match policy {
             RateLimitPolicy::Gcra(cfg) => {
-                self.check_batch_loop_with(
-                    keys,
-                    now_ns,
-                    &mut batch_guard,
-                    out,
-                    |atomic: &AtomicU64| GcraCell::check_n_atomic(atomic, cfg, now_ns, 1),
-                );
+                let burst_offset_u128: u128 = cfg.get_burst_offset_ns();
+                if burst_offset_u128 <= u64::MAX as u128 {
+                    let burst_offset: u64 = burst_offset_u128 as u64;
+                    let increment: u64 = cfg.get_emission_interval_ns();
+                    let max_used_before: u64 = burst_offset - increment;
+                    let idle_tat: u64 = now_ns.saturating_add(increment);
+                    self.check_batch_loop_with(
+                        keys,
+                        now_ns,
+                        &mut batch_guard,
+                        out,
+                        |atomic: &AtomicU64| {
+                            GcraCell::check_one_batch_atomic(
+                                atomic,
+                                cfg,
+                                now_ns,
+                                burst_offset,
+                                increment,
+                                max_used_before,
+                                idle_tat,
+                            )
+                        },
+                    );
+                } else {
+                    self.check_batch_loop_with(
+                        keys,
+                        now_ns,
+                        &mut batch_guard,
+                        out,
+                        |atomic: &AtomicU64| GcraCell::check_n_atomic(atomic, cfg, now_ns, 1),
+                    );
+                }
             }
             RateLimitPolicy::FixedWindow(cfg) => {
                 self.check_batch_loop_with(
@@ -3244,13 +3395,41 @@ where
                 );
             }
             RateLimitPolicy::TokenBucket(cfg) => {
-                self.check_batch_loop_with(
-                    keys,
-                    now_ns,
-                    &mut batch_guard,
-                    out,
-                    |atomic: &AtomicU64| TokenBucketCell::check_n_atomic(atomic, cfg, now_ns, 1),
-                );
+                if cfg.get_step_tokens() == 1 {
+                    let step_ns: u64 = cfg.get_step_ns();
+                    let (cur_step_full, base_rem_ns): (u64, u64) = if step_ns == 1 {
+                        (now_ns, 1)
+                    } else {
+                        let q: u64 = cfg.div_step_ns(now_ns);
+                        (q, step_ns - (now_ns - q.wrapping_mul(step_ns)))
+                    };
+                    let cur_step_shifted: u64 = cur_step_full << cfg.get_token_bits();
+                    self.check_batch_loop_with(
+                        keys,
+                        now_ns,
+                        &mut batch_guard,
+                        out,
+                        |atomic: &AtomicU64| {
+                            TokenBucketCell::check_one_batch_atomic(
+                                atomic,
+                                cfg,
+                                now_ns,
+                                cur_step_shifted,
+                                base_rem_ns,
+                            )
+                        },
+                    );
+                } else {
+                    self.check_batch_loop_with(
+                        keys,
+                        now_ns,
+                        &mut batch_guard,
+                        out,
+                        |atomic: &AtomicU64| {
+                            TokenBucketCell::check_n_atomic(atomic, cfg, now_ns, 1)
+                        },
+                    );
+                }
             }
         }
     }

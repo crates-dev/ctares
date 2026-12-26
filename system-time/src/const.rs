@@ -50,6 +50,12 @@ pub(crate) const TIME_DOT: u8 = b'.';
 /// ASCII comma byte used in RFC 1123 GMT formatting.
 pub(crate) const GMT_COMMA: u8 = b',';
 
+/// ASCII `'T'` separator used in RFC 3339 UTC timestamps.
+pub(crate) const RFC3339_T_SEP: u8 = b'T';
+
+/// ASCII `'Z'` UTC designator used in RFC 3339 timestamps.
+pub(crate) const RFC3339_Z_SUFFIX: u8 = b'Z';
+
 /// Trailing GMT zone suffix in RFC 1123 formatted timestamps.
 pub(crate) const GMT_SUFFIX: [u8; 4] = *b" GMT";
 
@@ -61,6 +67,9 @@ pub(crate) const DATETIME_BUF_LEN: usize = 19;
 
 /// Byte length of pre-dotted `YYYY-MM-DD HH:MM:SS.` prefix buffers.
 pub(crate) const DATETIME_DOT_BUF_LEN: usize = 20;
+
+/// Byte length of formatted RFC 3339 UTC `YYYY-MM-DDTHH:MM:SSZ` buffers.
+pub(crate) const RFC3339_BUF_LEN: usize = 20;
 
 /// Byte length of formatted RFC 1123 GMT buffers.
 pub(crate) const GMT_BUF_LEN: usize = 29;

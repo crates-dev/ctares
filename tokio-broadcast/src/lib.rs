@@ -13,6 +13,8 @@ pub use {broadcast::*, broadcast_map::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 use std::cell::Cell;
 #[cfg(target_os = "windows")]
@@ -32,7 +34,7 @@ use std::{
     hint::spin_loop,
     mem,
     ops::{Deref, DerefMut},
-    str,
+    ptr, str,
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},

@@ -1107,7 +1107,28 @@ impl<'a> BroadcastBatchGuard<'a> {
         let prev: u32 = active.load(Ordering::Relaxed);
         active.store(prev + 1, Ordering::Relaxed);
         BroadcastShard::<()>::reader_entry_barrier();
-        Self { active, prev }
+        Self {
+            active,
+            prev,
+            held: true,
+        }
+    }
+
+    /// Temporarily releases the reader slot before falling back on writer contention.
+    #[inline(always)]
+    pub(super) fn pause(&mut self) {
+        let Self { active, prev, held } = self;
+        BroadcastShard::<()>::exit_owned_reader(active, *prev);
+        *held = false;
+    }
+
+    /// Re-acquires the reader slot after a writer-contention fallback.
+    #[inline(always)]
+    pub(super) fn resume(&mut self) {
+        let Self { active, prev, held } = self;
+        active.store(*prev + 1, Ordering::Relaxed);
+        BroadcastShard::<()>::reader_entry_barrier();
+        *held = true;
     }
 }
 
@@ -1116,8 +1137,11 @@ impl Drop for BroadcastBatchGuard<'_> {
     /// Restores the reader nesting count when the batch exits or unwinds.
     #[inline(always)]
     fn drop(&mut self) {
-        let Self { active, prev } = self;
-        BroadcastShard::<()>::exit_owned_reader(active, *prev);
+        let Self { active, prev, held } = self;
+        if *held {
+            BroadcastShard::<()>::exit_owned_reader(active, *prev);
+            *held = false;
+        }
     }
 }
 
@@ -1524,6 +1548,62 @@ where
         }
     }
 
+    /// Evaluates one batched send inside an active reader epoch, pausing on writer contention.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastShard<T>` - Target shard partition.
+    /// - `u64` - Precomputed 64-bit hash of `key_ref`.
+    /// - `&str` - Channel key slice.
+    /// - `T` - Payload message to broadcast.
+    /// - `&mut BroadcastBatchGuard<'_>` - Active amortized batch reader guard.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - `1` if delivered to at least one active receiver, otherwise `0`.
+    #[inline(always)]
+    fn eval_batch_send(
+        &self,
+        shard: &BroadcastShard<T>,
+        hash: u64,
+        key_ref: &str,
+        data: T,
+        guard: &mut BroadcastBatchGuard<'_>,
+    ) -> usize {
+        if shard.writer_flag.load(Ordering::Acquire) == 0 {
+            let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+            if let Some(sender) = storage.get_by_hash(hash, key_ref)
+                && sender.send(data).is_ok()
+            {
+                return 1;
+            }
+            return 0;
+        }
+        guard.pause();
+        let ok: usize = usize::from(matches!(self.try_send(key_ref, data), Ok(Some(_))));
+        guard.resume();
+        ok
+    }
+
+    /// Attempts to claim the calling thread's isolated reader slot for amortized batch sends.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&ReaderSlot>` - Owned reader slot when claimed, or `None` under slot collision.
+    #[inline(always)]
+    fn try_claim_batch_slot(&self) -> Option<&ReaderSlot> {
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (tid, slot): (u64, &ReaderSlot) = map.current_thread_reader();
+        let owned: bool = if slot.owner_tid.load(Ordering::Relaxed) == tid {
+            true
+        } else {
+            slot.owner_tid
+                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        };
+        owned.then_some(slot)
+    }
+
     /// Sends a batch of `(key, message)` pairs while amortizing the thread's Dekker reader fence once across the batch.
     ///
     /// # Arguments
@@ -1539,43 +1619,83 @@ where
         K: AsRef<str>,
         I: IntoIterator<Item = (K, T)>,
     {
-        let map: &BroadcastMapStorage<T> = self.get();
-        let (tid, slot): (u64, &ReaderSlot) = map.current_thread_reader();
-        let owned: bool = if slot.owner_tid.load(Ordering::Relaxed) == tid {
-            true
-        } else {
-            slot.owner_tid
-                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        };
         let mut sent: usize = 0;
-        if !owned {
+        let Some(slot) = self.try_claim_batch_slot() else {
             for (key, data) in items {
                 if matches!(self.try_send(key, data), Ok(Some(_))) {
                     sent += 1;
                 }
             }
             return sent;
-        }
-        let mut guard: Option<BroadcastBatchGuard<'_>> =
-            Some(BroadcastBatchGuard::enter(&slot.active));
+        };
+        let map: &BroadcastMapStorage<T> = self.get();
+        let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
         for (key, data) in items {
             let key_ref: &str = key.as_ref();
             let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
-            if shard.writer_flag.load(Ordering::Acquire) == 0 {
-                let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
-                if let Some(sender) = storage.get_by_hash(hash, key_ref)
-                    && sender.send(data).is_ok()
-                {
-                    sent += 1;
+            sent += self.eval_batch_send(shard, hash, key_ref, data, &mut guard);
+        }
+        sent
+    }
+
+    /// Sends a slice of `(key, message)` pairs with amortized reader fencing and 4-ahead shard prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(K, T)]` - Slice of `(key, payload)` pairs cloned into matching broadcast channels.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered to existing channels with at least one active receiver.
+    #[inline]
+    pub fn try_send_slice<K>(&self, items: &[(K, T)]) -> usize
+    where
+        K: AsRef<str>,
+    {
+        let len: usize = items.len();
+        let slot_opt: Option<&ReaderSlot> = if len >= BATCH_PREFETCH_MIN_LEN {
+            self.try_claim_batch_slot()
+        } else {
+            None
+        };
+        let Some(slot) = slot_opt else {
+            return self
+                .try_send_batch(items.iter().map(|(k, v): &(K, T)| (k.as_ref(), v.clone())));
+        };
+        let map: &BroadcastMapStorage<T> = self.get();
+        let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
+        let mut pipe: [(u64, *const BroadcastShard<T>); BATCH_SHARD_PREFETCH] =
+            [(0u64, ptr::null()); BATCH_SHARD_PREFETCH];
+        let mut w: usize = 0;
+        while w < BATCH_SHARD_PREFETCH {
+            let (h, s): (u64, &BroadcastShard<T>) =
+                map.hash_and_shard(unsafe { items.get_unchecked(w) }.0.as_ref());
+            let s_ptr: *const BroadcastShard<T> = s as *const BroadcastShard<T>;
+            pipe[w] = (h, s_ptr);
+            unsafe {
+                prefetch_l1(s_ptr);
+            }
+            w += 1;
+        }
+        let mut sent: usize = 0;
+        let mut i: usize = 0;
+        while i < len {
+            let p_idx: usize = i & (BATCH_SHARD_PREFETCH - 1);
+            let (hash, shard_ptr): (u64, *const BroadcastShard<T>) = pipe[p_idx];
+            let next_pf: usize = i + BATCH_SHARD_PREFETCH;
+            if next_pf < len {
+                let (pf_h, pf_s): (u64, &BroadcastShard<T>) =
+                    map.hash_and_shard(unsafe { items.get_unchecked(next_pf) }.0.as_ref());
+                let pf_ptr: *const BroadcastShard<T> = pf_s as *const BroadcastShard<T>;
+                pipe[p_idx] = (pf_h, pf_ptr);
+                unsafe {
+                    prefetch_l1(pf_ptr);
                 }
-                continue;
             }
-            drop(guard.take());
-            if matches!(self.try_send(key_ref, data), Ok(Some(_))) {
-                sent += 1;
-            }
-            guard = Some(BroadcastBatchGuard::enter(&slot.active));
+            let (key, data): &(K, T) = unsafe { items.get_unchecked(i) };
+            let shard: &BroadcastShard<T> = unsafe { &*shard_ptr };
+            sent += self.eval_batch_send(shard, hash, key.as_ref(), data.clone(), &mut guard);
+            i += 1;
         }
         sent
     }

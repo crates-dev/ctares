@@ -29,7 +29,9 @@ pub(crate) struct ShardKey<K> {
 
 /// Zero-dependency SoA open-addressing shard map isolating read-only keys from mutable atomic entries.
 pub(crate) struct ShardMap<K> {
-    /// 1-byte per-slot control metadata (`0` empty, `1` tombstone, `0x80|h2` occupied).
+    /// Inline 1-byte control metadata used directly whenever `cap <= SHARD_INLINE_CTRL_CAP`.
+    pub(crate) inline_ctrl: [u8; SHARD_INLINE_CTRL_CAP],
+    /// Heap-backed 1-byte per-slot control metadata used only when `cap > SHARD_INLINE_CTRL_CAP`.
     pub(crate) ctrl: Vec<u8>,
     /// Parallel read-only `(hash, key)` slot storage initialized iff `ctrl[idx] >= SLOT_OCCUPIED_BIT`.
     pub(crate) keys: Vec<MaybeUninit<ShardKey<K>>>,
@@ -37,9 +39,11 @@ pub(crate) struct ShardMap<K> {
     pub(crate) entries: Vec<KeyEntry>,
     /// Cache-line-isolated 128-byte atomic state storage allocated on demand for contended shards.
     pub(crate) padded: Box<[PaddedKeyEntry]>,
+    /// Active power-of-two slot capacity (`0` when empty).
+    pub(crate) cap: u32,
     /// Number of live keys stored in the table.
     pub(crate) len: u32,
-    /// Number of tombstone markers currently present in `ctrl`.
+    /// Number of tombstone markers currently present in control metadata.
     pub(crate) tombstones: u32,
     /// Rolling clock-sweep cursor for O(1) bounded eviction on large shards.
     pub(crate) evict_cursor: u32,

@@ -21,13 +21,20 @@ use std::arch::aarch64::{
     vaddq_u8, vaddw_high_u8, vaddw_high_u16, vaddw_high_u32, vaddw_u8, vaddw_u16, vaddw_u32,
     vandq_u8, vbslq_u8, vcgeq_u8, vcltq_u8, vdupq_n_u8, vget_low_u8, vget_low_u16, vget_low_u32,
     vgetq_lane_u8, vgetq_lane_u16, vgetq_lane_u32, vgetq_lane_u64, vld1q_u8, vld1q_u8_x4, vld2q_u8,
-    vminvq_u8, vorrq_u8, vqtbl1q_u8, vqtbl3q_u8, vqtbl4q_u8, vreinterpretq_u32_u8, vshll_high_n_u8,
-    vshll_high_n_u16, vshll_high_n_u32, vshll_n_u8, vshll_n_u16, vshll_n_u32, vshrq_n_u8,
-    vsliq_n_u8, vst1q_u8, vsubq_u8, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32, vuzp2q_u8, vuzp2q_u16,
-    vuzp2q_u32, vzipq_u8,
+    vminvq_u8, vorrq_u8, vqtbl1q_u8, vqtbl2q_u8, vqtbl3q_u8, vqtbl4q_u8, vreinterpretq_u32_u8,
+    vshll_high_n_u8, vshll_high_n_u16, vshll_high_n_u32, vshll_n_u8, vshll_n_u16, vshll_n_u32,
+    vshrq_n_u8, vsliq_n_u8, vst1q_u8, vsubq_u8, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32, vuzp2q_u8,
+    vuzp2q_u16, vuzp2q_u32, vzipq_u8,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+use std::arch::x86_64::{
+    __m128i, _mm_and_si128, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_cvtsi128_si32, _mm_loadu_si128,
+    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_slli_epi16,
+    _mm_srli_epi16, _mm_srli_si128, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8,
+    _mm_unpacklo_epi8, _mm_unpacklo_epi64,
+};
 #[cfg(not(target_arch = "aarch64"))]
 use std::time::Instant;
 use std::{

@@ -31,6 +31,7 @@ thread_local! {
             ymd: (0, 0, 0),
             date_buf: [0u8; DATE_BUF_LEN],
             datetime_dot_buf: [0u8; DATETIME_DOT_BUF_LEN],
+            rfc3339_buf: [0u8; RFC3339_BUF_LEN],
             gmt_buf: [0u8; GMT_BUF_LEN],
         })
     };

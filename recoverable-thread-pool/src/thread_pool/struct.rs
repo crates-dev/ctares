@@ -48,9 +48,7 @@ pub(crate) struct ActiveWorkerGuard {
 /// Producer-side cache line for the wait-free single-owner SPSC fast ring.
 #[repr(align(128))]
 pub(crate) struct FastRingProducer {
-    /// Non-zero producer thread token owning exclusive write access to `tail` and `cached_head`.
-    pub(crate) owner_tid: AtomicUsize,
-    /// Monotonic producer write cursor updated with `SeqCst` for Dekker wakeup visibility.
+    /// Monotonic producer write cursor updated with `SeqCst` (or `Release` under OS membarrier) for wakeup visibility.
     pub(crate) tail: AtomicUsize,
     /// Owner-private cached snapshot of consumer `head` avoiding cross-core reads until wrap.
     pub(crate) cached_head: Cell<usize>,
@@ -67,6 +65,8 @@ pub(crate) struct FastRingConsumer {
 
 /// Wait-free-producer bounded ring buffer with O(1) batch drain and peer stealing.
 pub(crate) struct FastRing {
+    /// Read-mostly producer thread token isolated from hot producer/consumer cache lines (`0` = unclaimed).
+    pub(crate) owner_tid: AtomicUsize,
     /// Producer-exclusive cache line.
     pub(crate) producer: FastRingProducer,
     /// Consumer/stealer cache line.
@@ -109,8 +109,8 @@ pub(crate) struct WorkerSlot {
 pub(crate) struct SharedQueue {
     /// Per-worker sharded work-stealing slots.
     pub(crate) slots: Box<[WorkerSlot]>,
-    /// Number of workers currently parked across all slots, avoiding peer scans when all are active.
-    pub(crate) parked_count: AtomicUsize,
+    /// Cache-line-isolated count of parked workers avoiding false sharing with `slots`.
+    pub(crate) parked_count: CachePadded<AtomicUsize>,
 }
 
 /// A thread pool that can execute tasks concurrently.

@@ -80,6 +80,8 @@ pub(super) struct BroadcastBatchGuard<'a> {
     pub(super) active: &'a AtomicU32,
     /// Previous nesting depth restored on release.
     pub(super) prev: u32,
+    /// Whether the batch guard currently holds the reader slot active.
+    pub(super) held: bool,
 }
 
 /// Fixed 64-shard concurrent map with cache-line-isolated per-thread reader slots.

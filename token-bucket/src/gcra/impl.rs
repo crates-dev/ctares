@@ -417,6 +417,59 @@ impl GcraCell {
         ))
     }
 
+    /// Executes a hoisted-constant unit-cost GCRA check for batched evaluation (`burst_offset <= u64::MAX`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic TAT storage.
+    /// - `&GcraConfig` - GCRA configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Precomputed burst offset `B * T` in nanoseconds.
+    /// - `u64` - Precomputed emission interval `T` in nanoseconds.
+    /// - `u64` - Precomputed `burst_offset - increment`.
+    /// - `u64` - Precomputed `now_ns.saturating_add(increment)`.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub(crate) fn check_one_batch_atomic(
+        tat_atomic: &AtomicU64,
+        config: &GcraConfig,
+        now_ns: u64,
+        burst_offset: u64,
+        increment: u64,
+        max_used_before: u64,
+        idle_tat: u64,
+    ) -> RateLimitDecision {
+        let burst: u64 = config.get_burst();
+        let current: u64 = tat_atomic.load(Ordering::Relaxed);
+        let is_idle: bool = current <= now_ns;
+        let used_before: u64 = current.wrapping_sub(now_ns);
+        if is_idle || used_before <= max_used_before {
+            let (new_used, next_tat): (u64, u64) = if is_idle {
+                (increment, idle_tat)
+            } else {
+                let used: u64 = used_before + increment;
+                (used, now_ns.saturating_add(used))
+            };
+            if tat_atomic
+                .compare_exchange_weak(current, next_tat, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                let remaining: u64 = if is_idle {
+                    burst - 1
+                } else if increment == 1 {
+                    burst_offset - new_used
+                } else {
+                    config.div_interval(burst_offset - new_used)
+                };
+                return RateLimitDecision::new(true, remaining, new_used, 0, burst);
+            }
+        }
+        Self::check_n_atomic_slow(tat_atomic, *config, now_ns, 1)
+    }
+
     /// Lock-free GCRA check and consumption against a raw atomic TAT storage.
     ///
     /// # Arguments

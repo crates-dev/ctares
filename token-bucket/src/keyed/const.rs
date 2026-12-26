@@ -68,6 +68,12 @@ pub(crate) const SLOT_H2_SHIFT: u32 = 57;
 /// Minimum power-of-two slot capacity allocated when a shard map receives its first entry.
 pub(crate) const SHARD_MAP_MIN_CAP: usize = 8;
 
+/// Maximum shard slot capacity whose control bytes are stored inline inside `ShardMap` without heap indirection.
+pub(crate) const SHARD_INLINE_CTRL_CAP: usize = 32;
+
+/// Sentinel bit stored in `LeaseCache::active_mask` when the lazily allocated extended lease table is active.
+pub(crate) const LEASE_MODE_EXT: u8 = 0x80;
+
 /// Timestamp coarsening threshold (`~1ms`) avoiding redundant cache-line writes in `KeyEntry::touch`.
 pub(crate) const TOUCH_COARSEN_NS: u64 = 1 << 20;
 

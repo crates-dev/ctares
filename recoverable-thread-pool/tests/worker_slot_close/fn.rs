@@ -81,6 +81,59 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
     }
     drop(drop_deque);
     assert_eq!(Arc::strong_count(&drop_cnt), 1);
+    let batch_race: Arc<ChaseLevDeque> = Arc::new(ChaseLevDeque::with_capacity(16));
+    let stop_race: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let mut steal_handles: Vec<JoinHandle<usize>> = Vec::with_capacity(2);
+    for _ in 0..2usize {
+        let dq: Arc<ChaseLevDeque> = Arc::clone(&batch_race);
+        let done: Arc<AtomicBool> = Arc::clone(&stop_race);
+        steal_handles.push(thread::spawn(move || {
+            let mut n: usize = 0;
+            while !done.load(Ordering::Relaxed) {
+                if dq.steal_top().is_some() {
+                    n += 1;
+                }
+            }
+            while dq.steal_top().is_some() {
+                n += 1;
+            }
+            n
+        }));
+    }
+    let mut local_pop: Vec<InlineTask> = Vec::with_capacity(8);
+    let mut saw_rollback: bool = false;
+    let mut popped_total: usize = 0;
+    let mut rounds: usize = 0;
+    while rounds < 20_000 && !saw_rollback {
+        for _ in 0..4usize {
+            batch_race.push_bottom(InlineTask::new_raw(|| {}));
+        }
+        if batch_race.pop_batch_into(&mut local_pop, 8, 2) {
+            if local_pop.len() == 1 {
+                saw_rollback = true;
+            }
+            popped_total += local_pop.len();
+            local_pop.clear();
+        }
+        while batch_race.pop_bottom().is_some() {
+            popped_total += 1;
+        }
+        rounds += 1;
+    }
+    stop_race.store(true, Ordering::Release);
+    let mut stolen_sum: usize = 0;
+    for h in steal_handles {
+        stolen_sum += h.join().unwrap();
+    }
+    assert_eq!(popped_total + stolen_sum, rounds * 4);
+    assert!(saw_rollback);
+    let refresh_deque: ChaseLevDeque = ChaseLevDeque::with_capacity(4);
+    for _ in 0..4usize {
+        refresh_deque.push_bottom(InlineTask::new_raw(|| {}));
+    }
+    assert!(refresh_deque.steal_top().is_some());
+    refresh_deque.push_bottom(InlineTask::new_raw(|| {}));
+    assert_eq!(refresh_deque.len_approx(), 4);
 }
 
 #[test]
@@ -132,12 +185,12 @@ fn test_close_unparks_registered_worker() {
         let _: Result<(), SendError<bool>> = result_tx.send(got_work);
     });
     wait_until_parked(&queue.slots[0]);
-    assert_eq!(queue.parked_count.load(Ordering::SeqCst), 1);
+    assert_eq!(queue.parked_count.value.load(Ordering::SeqCst), 1);
     queue.close();
     let got_work: bool = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(!got_work);
     worker.join().unwrap();
-    assert_eq!(queue.parked_count.load(Ordering::SeqCst), 0);
+    assert_eq!(queue.parked_count.value.load(Ordering::SeqCst), 0);
     assert!(queue.slots[0].closed.load(Ordering::Acquire));
     assert!(!queue.slots[0].parked.load(Ordering::Acquire));
     assert_eq!(queue.pending_count(), 0);
@@ -150,15 +203,15 @@ fn test_close_unparks_registered_worker() {
     assert!(queue.park_and_wait_batch(0, &mut batch, &me));
     batch.clear();
     let q2: SharedQueue = SharedQueue::new(2);
-    assert!(q2.slots[0].register_park(&me, &q2.parked_count));
-    assert_eq!(q2.parked_count.load(Ordering::SeqCst), 1);
-    q2.slots[0].clear_park(&q2.parked_count);
-    assert_eq!(q2.parked_count.load(Ordering::SeqCst), 0);
-    q2.slots[0].clear_park(&q2.parked_count);
+    assert!(q2.slots[0].register_park(&me, &q2.parked_count.value));
+    assert_eq!(q2.parked_count.value.load(Ordering::SeqCst), 1);
+    q2.slots[0].clear_park(&q2.parked_count.value);
+    assert_eq!(q2.parked_count.value.load(Ordering::SeqCst), 0);
+    q2.slots[0].clear_park(&q2.parked_count.value);
     q2.wake_any_parked(0);
-    assert!(q2.slots[1].register_park(&me, &q2.parked_count));
+    assert!(q2.slots[1].register_park(&me, &q2.parked_count.value));
     q2.wake_any_parked(0);
-    assert_eq!(q2.parked_count.load(Ordering::SeqCst), 0);
+    assert_eq!(q2.parked_count.value.load(Ordering::SeqCst), 0);
     q2.slots[0].push_external(InlineTask::new_raw(|| {}));
     assert!(q2.park_and_wait_batch(0, &mut batch, &me));
     batch.clear();
@@ -168,7 +221,7 @@ fn test_close_unparks_registered_worker() {
     q2.slots[1].push_external(InlineTask::new_raw(|| {}));
     assert!(q2.park_and_wait_batch(0, &mut batch, &me));
     batch.clear();
-    assert_eq!(q2.parked_count.load(Ordering::SeqCst), 0);
+    assert_eq!(q2.parked_count.value.load(Ordering::SeqCst), 0);
     let shared_q: Arc<SharedQueue> = Arc::new(SharedQueue::new(2));
     let shared_q_w: Arc<SharedQueue> = Arc::clone(&shared_q);
     let wake_handle: JoinHandle<()> = thread::spawn(move || {
@@ -184,7 +237,7 @@ fn test_close_unparks_registered_worker() {
     let wake_own_handle: JoinHandle<()> = thread::spawn(move || {
         wait_until_parked(&wake_own_w.slots[0]);
         wake_own_w.slots[0].push_external(InlineTask::new_raw(|| {}));
-        let _: bool = wake_own_w.slots[0].wake_if_parked(&wake_own_w.parked_count);
+        let _: bool = wake_own_w.slots[0].wake_if_parked(&wake_own_w.parked_count.value);
     });
     assert!(wake_own_q.park_and_wait_batch(0, &mut batch, &me));
     batch.clear();
@@ -208,9 +261,9 @@ fn test_close_unparks_registered_worker() {
     assert!(q1.slots[0].deque.pop_bottom().is_some());
     drop(guard_one);
     let guard_test: ActiveWorkerGuard = ActiveWorkerGuard::enter(ptr::from_ref(&q3), 0);
-    assert!(q3.slots[1].register_park(&me, &q3.parked_count));
+    assert!(q3.slots[1].register_park(&me, &q3.parked_count.value));
     q3.enqueue(InlineTask::new_raw(|| {}));
-    assert_eq!(q3.parked_count.load(Ordering::SeqCst), 0);
+    assert_eq!(q3.parked_count.value.load(Ordering::SeqCst), 0);
     assert!(q3.slots[0].deque.pop_bottom().is_some());
     drop(guard_test);
     let race_deque: Arc<ChaseLevDeque> = Arc::new(ChaseLevDeque::new());

@@ -1,5 +1,30 @@
 use super::*;
 
+/// Issues a non-faulting L1 cache read prefetch hint for `ptr`.
+///
+/// # Arguments
+///
+/// - `*const T` - Address of the cache line to prefetch.
+#[inline(always)]
+pub(crate) unsafe fn prefetch_l1<T>(ptr: *const T) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _: *const T = ptr;
+    }
+}
+
 /// Computes a 128-bit product of `lhs` and `rhs` folded by XORing high and low 64-bit halves.
 ///
 /// # Arguments

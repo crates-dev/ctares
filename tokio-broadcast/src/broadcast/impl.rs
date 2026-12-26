@@ -152,7 +152,12 @@ impl<T: BroadcastTrait> Broadcast<T> {
     where
         I: IntoIterator<Item = T>,
     {
-        if self.receiver_count() == 0 {
+        if self
+            .get_receiver_counter()
+            .get_count()
+            .load(Ordering::Relaxed)
+            == 0
+        {
             return 0;
         }
         let sender: &Sender<T> = self.get_sender();

@@ -41,6 +41,8 @@ pub(crate) struct TimeFormatCache {
     pub(crate) date_buf: [u8; DATE_BUF_LEN],
     /// Cached `YYYY-MM-DD HH:MM:SS.` ASCII prefix buffer for `anchor_sec`.
     pub(crate) datetime_dot_buf: [u8; DATETIME_DOT_BUF_LEN],
+    /// Cached RFC 3339 UTC `YYYY-MM-DDTHH:MM:SSZ` ASCII buffer for `anchor_sec`.
+    pub(crate) rfc3339_buf: [u8; RFC3339_BUF_LEN],
     /// Cached RFC 1123 GMT ASCII buffer for `anchor_sec`.
     pub(crate) gmt_buf: [u8; GMT_BUF_LEN],
 }
