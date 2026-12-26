@@ -2,6 +2,7 @@ use super::*;
 
 /// A 128-bit lexicographically sortable ULID (`48-bit ms timestamp | 80-bit entropy`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(transparent)]
 pub struct Ulid {
     /// Raw big-endian 128-bit ULID integer.
     pub(crate) raw: u128,

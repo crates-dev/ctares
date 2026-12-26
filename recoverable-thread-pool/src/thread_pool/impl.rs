@@ -22,6 +22,69 @@ unsafe impl Send for WorkerSlot {}
 
 unsafe impl Sync for WorkerSlot {}
 
+unsafe impl Send for SingleProducerLane {}
+
+unsafe impl Sync for SingleProducerLane {}
+
+/// Inherent implementation of [`SingleProducerLane`].
+impl SingleProducerLane {
+    /// Creates an unclaimed single-producer dispatch lane.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Unclaimed single-producer lane.
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            owner_tid: AtomicUsize::new(SP_LANE_UNCLAIMED),
+            cursor: UnsafeCell::new(1),
+            home: UnsafeCell::new(0),
+        }
+    }
+
+    /// Reads the calling thread's unique odd token from hardware TLS registers or TLS fallback.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Non-zero odd thread token (never `0` or `2`).
+    #[inline(always)]
+    pub(crate) fn current_tid() -> usize {
+        let raw: usize;
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        unsafe {
+            asm!(
+                "mrs {}, tpidrro_el0",
+                out(reg) raw,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        unsafe {
+            asm!(
+                "mrs {}, tpidr_el0",
+                out(reg) raw,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        unsafe {
+            asm!(
+                "mov {}, fs:0",
+                out(reg) raw,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        {
+            raw = THREAD_DISPATCH
+                .with(|cell: &Cell<(usize, usize, usize, usize)>| ptr::from_ref(cell) as usize);
+        }
+        (raw & !3) | 1
+    }
+}
+
 /// Alignment wrapper constructors for [`CachePadded`].
 impl<T> CachePadded<T> {
     /// Wraps `value` on its own 128-byte cache line.
@@ -1324,7 +1387,7 @@ impl SharedQueue {
         }
         Self {
             slots: slots.into_boxed_slice(),
-            first_producer: AtomicUsize::new(0),
+            sp_lane: SingleProducerLane::new(),
             multi_producer: AtomicBool::new(false),
             parked_count: CachePadded::new(AtomicUsize::new(0)),
         }
@@ -1465,76 +1528,117 @@ impl SharedQueue {
     pub(crate) fn enqueue(&self, task: InlineTask) {
         let Self {
             slots,
-            first_producer,
+            sp_lane,
             multi_producer,
             parked_count,
         } = self;
         let parked_atomic: &AtomicUsize = &parked_count.value;
-        let self_addr: usize = ptr::from_ref(self) as usize;
         let len: usize = slots.len();
-        let is_mp: bool = multi_producer.load(Ordering::Relaxed);
-        let (is_worker, tid, mut slot_idx, home_idx): (bool, usize, usize, usize) = THREAD_DISPATCH
-            .with(|cell: &Cell<(usize, usize, usize, usize)>| {
-                let (active_q, worker_idx, mut tid, mut cur): (usize, usize, usize, usize) =
-                    cell.get();
-                if active_q == self_addr {
-                    return (true, 0, worker_idx, worker_idx);
+        let fast_tid: usize = SingleProducerLane::current_tid();
+        let sp_owner: usize = sp_lane.owner_tid.load(Ordering::Relaxed);
+        let (ring_tid, slot_idx, home_idx): (usize, usize, usize) = if sp_owner == fast_tid {
+            let cur: usize = unsafe { *sp_lane.cursor.get() };
+            unsafe {
+                *sp_lane.cursor.get() = cur.wrapping_add(1);
+            }
+            let home: usize = if cur == 1 {
+                let h: usize = THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize, usize)>| {
+                    let (_, _, tid, _): (usize, usize, usize, usize) = cell.get();
+                    if len.is_power_of_two() {
+                        (tid - 1) & (len - 1)
+                    } else {
+                        (tid - 1) % len
+                    }
+                });
+                unsafe {
+                    *sp_lane.home.get() = h;
                 }
-                if tid == 0 {
-                    tid = PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1;
-                    cur = (tid - 1) << DISPATCH_BATCH_SHIFT;
-                    cell.set((active_q, worker_idx, tid, cur));
-                }
-                if len == 1 {
-                    return (false, tid, 0, 0);
-                }
-                let home: usize = if len.is_power_of_two() {
-                    (tid - 1) & (len - 1)
-                } else {
-                    (tid - 1) % len
-                };
-                if is_mp {
-                    return (false, tid, home, home);
-                }
-                cell.set((active_q, worker_idx, tid, cur.wrapping_add(1)));
-                let cursor: usize = cur >> DISPATCH_BATCH_SHIFT;
-                let target: usize = if len.is_power_of_two() {
+                h
+            } else {
+                unsafe { *sp_lane.home.get() }
+            };
+            let target: usize = if cur < SP_HOME_WARMUP_TASKS {
+                home
+            } else {
+                let cursor: usize = (cur >> DISPATCH_BATCH_SHIFT) + home;
+                if len.is_power_of_two() {
                     cursor & (len - 1)
                 } else {
                     cursor % len
-                };
-                (false, tid, target, home)
-            });
-        if is_worker {
-            let own: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
-            own.deque.push_bottom(task);
-            if len > 1 && parked_atomic.load(Ordering::Relaxed) > 0 {
-                fence(Ordering::SeqCst);
-                self.wake_any_parked(slot_idx);
+                }
+            };
+            (fast_tid, target, home)
+        } else {
+            let self_addr: usize = ptr::from_ref(self) as usize;
+            let is_mp: bool = multi_producer.load(Ordering::Relaxed);
+            let (is_worker, _tid, mut slot_idx, home_idx): (bool, usize, usize, usize) =
+                THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize, usize)>| {
+                    let (active_q, worker_idx, mut tid, mut cur): (usize, usize, usize, usize) =
+                        cell.get();
+                    if active_q == self_addr {
+                        return (true, 0, worker_idx, worker_idx);
+                    }
+                    if tid == 0 {
+                        tid = PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1;
+                        cur = (tid - 1) << DISPATCH_BATCH_SHIFT;
+                        cell.set((active_q, worker_idx, tid, cur));
+                    }
+                    if len == 1 {
+                        return (false, tid, 0, 0);
+                    }
+                    let home: usize = if len.is_power_of_two() {
+                        (tid - 1) & (len - 1)
+                    } else {
+                        (tid - 1) % len
+                    };
+                    if is_mp {
+                        return (false, tid, home, home);
+                    }
+                    cell.set((active_q, worker_idx, tid, cur.wrapping_add(1)));
+                    let cursor: usize = cur >> DISPATCH_BATCH_SHIFT;
+                    let target: usize = if len.is_power_of_two() {
+                        cursor & (len - 1)
+                    } else {
+                        cursor % len
+                    };
+                    (false, tid, target, home)
+                });
+            if is_worker {
+                let own: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
+                own.deque.push_bottom(task);
+                if len > 1 && parked_atomic.load(Ordering::Relaxed) > 0 {
+                    fence(Ordering::SeqCst);
+                    self.wake_any_parked(slot_idx);
+                }
+                return;
             }
-            return;
-        }
-        if !is_mp && len > 1 {
-            let fp: usize = first_producer.load(Ordering::Relaxed);
-            if fp == 0 {
-                let _: Result<usize, usize> =
-                    first_producer.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
-            } else if fp != tid {
-                multi_producer.store(true, Ordering::Relaxed);
-                slot_idx = home_idx;
+            if !is_mp {
+                if sp_owner == SP_LANE_UNCLAIMED {
+                    let _: Result<usize, usize> = sp_lane.owner_tid.compare_exchange(
+                        SP_LANE_UNCLAIMED,
+                        fast_tid,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                } else {
+                    sp_lane.owner_tid.store(SP_LANE_DISABLED, Ordering::Relaxed);
+                    multi_producer.store(true, Ordering::Relaxed);
+                    slot_idx = home_idx;
+                }
             }
-        }
+            (fast_tid, slot_idx, home_idx)
+        };
         let mut chosen_idx: usize = slot_idx;
         let push_res: Result<bool, InlineTask> = match unsafe { slots.get_unchecked(chosen_idx) }
             .ring
-            .try_push(tid, task)
+            .try_push(ring_tid, task)
         {
             Ok(owner_parked) => Ok(owner_parked),
             Err(returned) if chosen_idx != home_idx => {
                 chosen_idx = home_idx;
                 unsafe { slots.get_unchecked(chosen_idx) }
                     .ring
-                    .try_push(tid, returned)
+                    .try_push(ring_tid, returned)
             }
             Err(returned) => Err(returned),
         };
@@ -1605,15 +1709,7 @@ impl SharedQueue {
         } else {
             lower.div_ceil(len).clamp(1, BATCH_STREAM_CHUNK)
         };
-        let tid: usize = THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize, usize)>| {
-            let (active_q, worker_idx, mut tid, _): (usize, usize, usize, usize) = cell.get();
-            if tid == 0 {
-                tid = PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1;
-                let init_cur: usize = (tid - 1) << DISPATCH_BATCH_SHIFT;
-                cell.set((active_q, worker_idx, tid, init_cur));
-            }
-            tid
-        });
+        let tid: usize = SingleProducerLane::current_tid();
         let mut total: usize = 0;
         if chunk_size == 1 {
             let mut slot_idx: usize = 0;
@@ -1626,6 +1722,9 @@ impl SharedQueue {
                 }
             }
             return total;
+        }
+        if len == 4 {
+            return self.enqueue_batch_iter_4w(tid, chunk_size, iter);
         }
         let wave_cap: usize = chunk_size * len;
         loop {
@@ -1655,7 +1754,10 @@ impl SharedQueue {
                     break;
                 };
                 unsafe {
-                    buckets.get_unchecked_mut(slot_idx).push(next_job);
+                    let bucket: &mut Vec<F> = buckets.get_unchecked_mut(slot_idx);
+                    let b_len: usize = bucket.len();
+                    bucket.as_mut_ptr().add(b_len).write(next_job);
+                    bucket.set_len(b_len + 1);
                 }
                 wave_count += 1;
                 slot_idx += 1;
@@ -1665,6 +1767,131 @@ impl SharedQueue {
             }
             total += wave_count;
             for (idx, mut bucket) in buckets.into_iter().enumerate() {
+                let b_len: usize = bucket.len();
+                if b_len == 1 {
+                    let single: F = unsafe {
+                        let item: F = ptr::read(bucket.as_ptr());
+                        bucket.set_len(0);
+                        item
+                    };
+                    self.push_batch_task(tid, idx, InlineTask::new_raw(single));
+                } else if b_len > 1 {
+                    self.push_batch_task(tid, idx, InlineTask::new_chunk(bucket));
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        total
+    }
+
+    /// Zero-outer-alloc 4-worker unrolled raw-pointer batch packer writing 4 interleaved jobs per loop iteration.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Non-zero calling producer thread token.
+    /// - `usize` - Maximum jobs per worker chunk (`>= 2`).
+    /// - `I` - Remaining iterator of homogeneous jobs.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of jobs enqueued.
+    #[inline]
+    fn enqueue_batch_iter_4w<I, F>(&self, tid: usize, chunk_size: usize, mut iter: I) -> usize
+    where
+        I: Iterator<Item = F>,
+        F: RecoverableFunction,
+    {
+        let mut total: usize = 0;
+        loop {
+            let Some(j0) = iter.next() else {
+                break;
+            };
+            let Some(j1) = iter.next() else {
+                total += 1;
+                self.push_batch_task(tid, 0, InlineTask::new_raw(j0));
+                break;
+            };
+            let mut b0: Vec<F> = Vec::with_capacity(chunk_size);
+            let mut b1: Vec<F> = Vec::with_capacity(chunk_size);
+            let mut b2: Vec<F> = Vec::with_capacity(chunk_size);
+            let mut b3: Vec<F> = Vec::with_capacity(chunk_size);
+            let p0: *mut F = b0.as_mut_ptr();
+            let p1: *mut F = b1.as_mut_ptr();
+            let p2: *mut F = b2.as_mut_ptr();
+            let p3: *mut F = b3.as_mut_ptr();
+            unsafe {
+                p0.write(j0);
+                p1.write(j1);
+                b0.set_len(1);
+                b1.set_len(1);
+            }
+            let mut c0: usize = 1;
+            let mut c1: usize = 1;
+            let mut c2: usize = 0;
+            let mut c3: usize = 0;
+            let mut exhausted: bool = false;
+            if let Some(j2) = iter.next() {
+                unsafe {
+                    p2.write(j2);
+                    b2.set_len(1);
+                }
+                c2 = 1;
+                if let Some(j3) = iter.next() {
+                    unsafe {
+                        p3.write(j3);
+                        b3.set_len(1);
+                    }
+                    c3 = 1;
+                    while c3 < chunk_size {
+                        let Some(k0) = iter.next() else {
+                            exhausted = true;
+                            break;
+                        };
+                        unsafe {
+                            p0.add(c0).write(k0);
+                        }
+                        c0 += 1;
+                        let Some(k1) = iter.next() else {
+                            exhausted = true;
+                            break;
+                        };
+                        unsafe {
+                            p1.add(c1).write(k1);
+                        }
+                        c1 += 1;
+                        let Some(k2) = iter.next() else {
+                            exhausted = true;
+                            break;
+                        };
+                        unsafe {
+                            p2.add(c2).write(k2);
+                        }
+                        c2 += 1;
+                        let Some(k3) = iter.next() else {
+                            exhausted = true;
+                            break;
+                        };
+                        unsafe {
+                            p3.add(c3).write(k3);
+                        }
+                        c3 += 1;
+                    }
+                    unsafe {
+                        b0.set_len(c0);
+                        b1.set_len(c1);
+                        b2.set_len(c2);
+                        b3.set_len(c3);
+                    }
+                } else {
+                    exhausted = true;
+                }
+            } else {
+                exhausted = true;
+            }
+            total += c0 + c1 + c2 + c3;
+            for (idx, mut bucket) in [b0, b1, b2, b3].into_iter().enumerate() {
                 let b_len: usize = bucket.len();
                 if b_len == 1 {
                     let single: F = unsafe {
@@ -1737,17 +1964,14 @@ impl SharedQueue {
         }
         let mut spins: u32 = 0;
         let mut pause: u32 = WORKER_INIT_PAUSE;
-        loop {
-            if own.drain_inbox_swap(batch) {
-                return true;
-            }
-            if spins >= WORKER_SPIN_LIMIT {
-                break;
-            }
+        while spins < WORKER_SPIN_LIMIT {
             let mut k: u32 = 0;
             while k < pause {
                 spin_loop();
                 k += 1;
+            }
+            if own.drain_inbox_swap(batch) {
+                return true;
             }
             pause = (pause << 1).min(WORKER_MAX_PAUSE);
             spins += 1;

@@ -609,6 +609,23 @@ fn test_ulid_and_uuidv7_simd_encode_exact_parity_and_benchmark() {
         acc = acc.wrapping_add(parsed_u[63].as_u128() as usize);
     }
     let ulid_parse_ns: f64 = start_up.elapsed().as_nanos() as f64 / (batch_rounds * 64) as f64;
+    let start_u1: Instant = Instant::now();
+    for _ in 0..batch_rounds {
+        for s in &sample_ulid_strs {
+            acc = acc.wrapping_add(Ulid::parse(black_box(s.as_str())).unwrap().as_u128() as usize);
+        }
+    }
+    let ulid_parse1_ns: f64 = start_u1.elapsed().as_nanos() as f64 / (batch_rounds * 64) as f64;
+    let sample_sf_strs: Vec<String> = (0..64u64)
+        .map(|i: u64| SnowflakeId::from_u64(1_844_674_407_370_955_000u64 + i).to_string())
+        .collect();
+    let mut parsed_sf: Vec<SnowflakeId> = Vec::with_capacity(64);
+    let start_sfp: Instant = Instant::now();
+    for _ in 0..batch_rounds {
+        SnowflakeId::parse_batch_into(black_box(&sample_sf_strs), &mut parsed_sf).unwrap();
+        acc = acc.wrapping_add(parsed_sf[63].as_u64() as usize);
+    }
+    let sf_parse_ns: f64 = start_sfp.elapsed().as_nanos() as f64 / (batch_rounds * 64) as f64;
     let start_vp: Instant = Instant::now();
     for _ in 0..batch_rounds {
         UuidV7::parse_batch_into(black_box(&sample_uuid_strs), &mut parsed_v).unwrap();
@@ -629,7 +646,7 @@ fn test_ulid_and_uuidv7_simd_encode_exact_parity_and_benchmark() {
     let uuid_enc_batch_ns: f64 = start_ve.elapsed().as_nanos() as f64 / (batch_rounds * 64) as f64;
     black_box(acc);
     println!(
-        "[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op ulid_enc_b={ulid_enc_batch_ns:.2}ns/op uuidv7_enc_b={uuid_enc_batch_ns:.2}ns/op ulid_parse_b={ulid_parse_ns:.2}ns/op uuidv7_parse_b={uuid_parse_ns:.2}ns/op batch_256={sf_batch_ns:.2}ns/id sf_8t={sf_8t_mops:.1}M/s uuidv7_8t={uv_8t_mops:.1}M/s ulid_8t={ulid_8t_mops:.1}M/s"
+        "[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op ulid_enc_b={ulid_enc_batch_ns:.2}ns/op uuidv7_enc_b={uuid_enc_batch_ns:.2}ns/op ulid_parse={ulid_parse1_ns:.2}ns/op ulid_parse_b={ulid_parse_ns:.2}ns/op uuidv7_parse_b={uuid_parse_ns:.2}ns/op sf_parse_b={sf_parse_ns:.2}ns/op batch_256={sf_batch_ns:.2}ns/id sf_8t={sf_8t_mops:.1}M/s uuidv7_8t={uv_8t_mops:.1}M/s ulid_8t={ulid_8t_mops:.1}M/s"
     );
 }
 
@@ -1031,4 +1048,141 @@ fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
         SnowflakeId::parse_batch_into(&["1234a678", "0"], &mut parsed_sf).unwrap_err(),
         IdError::InvalidSnowflakeString
     );
+    let valid_u: String = ulid_ids[1].to_string();
+    assert_eq!(
+        Ulid::parse_batch_into(
+            &[
+                valid_u.as_str(),
+                valid_u.as_str(),
+                valid_u.as_str(),
+                "SHORT"
+            ],
+            &mut parsed_ulids
+        )
+        .unwrap_err(),
+        IdError::InvalidUlidLength
+    );
+    assert_eq!(
+        Ulid::parse_batch_into(
+            &[
+                valid_u.as_str(),
+                valid_u.as_str(),
+                valid_u.as_str(),
+                "80000000000000000000000000"
+            ],
+            &mut parsed_ulids
+        )
+        .unwrap_err(),
+        IdError::UlidOverflow
+    );
+    let valid_v: String = uuid_ids[1].to_string();
+    let compact_v: String = String::from_utf8(uuid_ids[1].encode_compact_stack().to_vec()).unwrap();
+    assert!(
+        UuidV7::parse_batch_into(
+            &[
+                valid_v.as_str(),
+                valid_v.as_str(),
+                valid_v.as_str(),
+                compact_v.as_str()
+            ],
+            &mut parsed_uuids
+        )
+        .is_ok()
+    );
+    assert_eq!(parsed_uuids.len(), 4);
+    assert_eq!(
+        UuidV7::parse_batch_into(
+            &[
+                valid_v.as_str(),
+                valid_v.as_str(),
+                valid_v.as_str(),
+                "018f1234x5678-7abc-8def-0123456789ab"
+            ],
+            &mut parsed_uuids
+        )
+        .unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    assert_eq!(
+        UuidV7::parse_batch_into(
+            &[
+                valid_v.as_str(),
+                valid_v.as_str(),
+                valid_v.as_str(),
+                "018f1234-5678-7abc-8def-0123456789ag"
+            ],
+            &mut parsed_uuids
+        )
+        .unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    let lower_u: String = valid_u.to_lowercase();
+    assert_eq!(Ulid::parse(&lower_u).unwrap().to_string(), valid_u);
+    assert!(
+        Ulid::parse_batch_into(
+            &[
+                valid_u.as_str(),
+                lower_u.as_str(),
+                valid_u.as_str(),
+                valid_u.as_str()
+            ],
+            &mut parsed_ulids
+        )
+        .is_ok()
+    );
+    assert_eq!(parsed_ulids.len(), 4);
+    let mut parsed_sf: Vec<SnowflakeId> = Vec::new();
+    let sf_mix: [&str; 5] = [
+        "1234567890123456",
+        "12345678901234567",
+        "123456789012345678",
+        "1234567890123456789",
+        "42",
+    ];
+    SnowflakeId::parse_batch_into(&sf_mix, &mut parsed_sf).unwrap();
+    assert_eq!(parsed_sf.len(), 5);
+    assert_eq!(parsed_sf[0].as_u64(), 1_234_567_890_123_456);
+    assert_eq!(parsed_sf[3].as_u64(), 1_234_567_890_123_456_789);
+    assert_eq!(parsed_sf[4].as_u64(), 42);
+    assert_eq!(
+        SnowflakeId::parse_batch_into(
+            &[
+                "1234567890123456789",
+                "1234567890123456789",
+                "1234567890123456789",
+                "123456789012345x789"
+            ],
+            &mut parsed_sf
+        )
+        .unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    assert_eq!(
+        SnowflakeId::parse_batch_into(
+            &[
+                "1234567890123456789",
+                "1234567890123456789",
+                "1234567890123456789",
+                "123456789012345678x"
+            ],
+            &mut parsed_sf
+        )
+        .unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    assert_eq!(
+        SnowflakeId::parse_batch_into(
+            &[
+                "1234567890123456789",
+                "1234567890123456789",
+                "1234567890123456789",
+                "18446744073709551615"
+            ],
+            &mut parsed_sf
+        ),
+        Ok(())
+    );
+    assert_eq!(parsed_sf[3].as_u64(), u64::MAX);
+    let sample_uuid: UuidV7 = UuidV7::from_u128(0x018f_1234_5678_7abc_8def_0123_4567_89ab);
+    assert_eq!(UuidV7::from_bytes(sample_uuid.to_bytes()), sample_uuid);
 }

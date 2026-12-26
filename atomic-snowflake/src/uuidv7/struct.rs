@@ -2,6 +2,7 @@ use super::*;
 
 /// An RFC 9562 time-ordered 128-bit UUIDv7 identifier.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(transparent)]
 pub struct UuidV7 {
     /// Raw big-endian 128-bit UUID value.
     pub(crate) raw: u128,

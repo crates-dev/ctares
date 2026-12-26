@@ -30,19 +30,6 @@ impl SmallKey {
         Self::Heap(key.to_owned())
     }
 
-    /// Borrows the key's underlying UTF-8 bytes without allocation.
-    ///
-    /// # Returns
-    ///
-    /// - `&[u8]` - UTF-8 byte slice of the stored key.
-    #[inline(always)]
-    pub(super) fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::Inline { len, bytes } => unsafe { bytes.get_unchecked(..(*len as usize)) },
-            Self::Heap(text) => text.as_bytes(),
-        }
-    }
-
     /// Borrows the key as a UTF-8 string slice.
     ///
     /// # Returns
@@ -57,6 +44,81 @@ impl SmallKey {
             Self::Heap(text) => text.as_str(),
         }
     }
+
+    /// Compares this key directly against `other` UTF-8 bytes without slice indirection or `memcmp`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 key bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when both byte sequences are identical.
+    #[inline(always)]
+    pub(super) fn eq_bytes(&self, other: &[u8]) -> bool {
+        match self {
+            Self::Inline { len, bytes } => {
+                let n: usize = usize::from(*len);
+                if n != other.len() {
+                    return false;
+                }
+                let a: *const u8 = bytes.as_ptr();
+                let b: *const u8 = other.as_ptr();
+                if n < 16 {
+                    if n >= 8 {
+                        unsafe {
+                            let a0: u64 = a.cast::<u64>().read_unaligned();
+                            let b0: u64 = b.cast::<u64>().read_unaligned();
+                            let a1: u64 = a.add(n - 8).cast::<u64>().read_unaligned();
+                            let b1: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
+                            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+                        }
+                    }
+                    if n >= 4 {
+                        unsafe {
+                            let a0: u32 = a.cast::<u32>().read_unaligned();
+                            let b0: u32 = b.cast::<u32>().read_unaligned();
+                            let a1: u32 = a.add(n - 4).cast::<u32>().read_unaligned();
+                            let b1: u32 = b.add(n - 4).cast::<u32>().read_unaligned();
+                            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+                        }
+                    }
+                    return unsafe { bytes.get_unchecked(..n) == other };
+                }
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                unsafe {
+                    let head_eq: bool = vminvq_u8(vceqq_u8(vld1q_u8(a), vld1q_u8(b))) != 0;
+                    let tail_a: u64 = a.add(n - 8).cast::<u64>().read_unaligned();
+                    let tail_b: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
+                    head_eq & (tail_a == tail_b)
+                }
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    let head_eq: bool = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                        _mm_loadu_si128(a.cast::<__m128i>()),
+                        _mm_loadu_si128(b.cast::<__m128i>()),
+                    )) == 0xffff;
+                    let tail_a: u64 = a.add(n - 8).cast::<u64>().read_unaligned();
+                    let tail_b: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
+                    head_eq & (tail_a == tail_b)
+                }
+                #[cfg(not(any(
+                    all(target_arch = "aarch64", target_endian = "little"),
+                    target_arch = "x86_64"
+                )))]
+                unsafe {
+                    let a0: u64 = a.cast::<u64>().read_unaligned();
+                    let b0: u64 = b.cast::<u64>().read_unaligned();
+                    let a1: u64 = a.add(8).cast::<u64>().read_unaligned();
+                    let b1: u64 = b.add(8).cast::<u64>().read_unaligned();
+                    let a2: u64 = a.add(n - 8).cast::<u64>().read_unaligned();
+                    let b2: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
+                    ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0
+                }
+            }
+            Self::Heap(text) => text.as_bytes() == other,
+        }
+    }
 }
 
 /// Open-addressing hash table operations for `BroadcastShardTable`.
@@ -64,22 +126,173 @@ impl<T> BroadcastShardTable<T>
 where
     T: BroadcastTrait,
 {
-    /// Allocates an empty open-addressing table with initial inline capacity `SHARD_TABLE_MIN_CAP`.
+    /// Creates a zero-allocation empty shard table.
     ///
     /// # Returns
     ///
-    /// - `Self` - Empty table with inline control metadata and pre-allocated `slots`.
-    fn with_min_capacity() -> Self {
-        let mut slots: Vec<Option<BroadcastSlot<T>>> = Vec::with_capacity(SHARD_TABLE_MIN_CAP);
-        slots.resize_with(SHARD_TABLE_MIN_CAP, || None);
+    /// - `Self` - Empty table with zero allocated capacity.
+    #[inline(always)]
+    pub(super) fn new() -> Self {
         Self {
-            cap: SHARD_TABLE_MIN_CAP,
-            inline_ctrl: [SLOT_EMPTY; SHARD_INLINE_CTRL_CAP],
-            ctrl: Vec::new(),
-            slots,
+            cap: 0,
             len: 0,
             tombstones: 0,
+            inline_ctrl: [SLOT_EMPTY; SHARD_INLINE_CTRL_CAP],
+            slots: Box::new([]),
+            ctrl: Box::new([]),
         }
+    }
+
+    /// Allocates an uninitialized boxed slot slice of length `cap`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of slot entries to allocate.
+    ///
+    /// # Returns
+    ///
+    /// - `Box<[MaybeUninit<BroadcastSlot<T>>]>` - Uninitialized slot buffer.
+    fn alloc_slots(cap: usize) -> Box<[MaybeUninit<BroadcastSlot<T>>]> {
+        let mut vec: Vec<MaybeUninit<BroadcastSlot<T>>> = Vec::with_capacity(cap);
+        unsafe {
+            vec.set_len(cap);
+        }
+        vec.into_boxed_slice()
+    }
+
+    /// Returns the number of live channels stored in this shard table.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of stored channels.
+    #[inline(always)]
+    pub(super) fn len(&self) -> usize {
+        let Self { len, .. } = self;
+        *len as usize
+    }
+
+    /// Drops all occupied entries and resets this table to its zero-allocation empty state.
+    pub(super) fn clear(&mut self) {
+        let Self {
+            cap,
+            len,
+            tombstones,
+            inline_ctrl,
+            slots,
+            ctrl,
+        } = self;
+        let cap_val: usize = *cap as usize;
+        let ctrl_slice: &[u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            &inline_ctrl[..cap_val]
+        } else {
+            ctrl
+        };
+        let mut idx: usize = 0;
+        while idx < cap_val {
+            if ctrl_slice[idx] >= SLOT_OCCUPIED_BIT {
+                unsafe {
+                    slots.get_unchecked_mut(idx).assume_init_drop();
+                }
+            }
+            idx += 1;
+        }
+        *cap = 0;
+        *len = 0;
+        *tombstones = 0;
+        *inline_ctrl = [SLOT_EMPTY; SHARD_INLINE_CTRL_CAP];
+        *slots = Box::new([]);
+        *ctrl = Box::new([]);
+    }
+
+    /// Appends owned copies of all live keys stored in this table to `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<String>` - Destination key list.
+    pub(super) fn push_keys(&self, out: &mut Vec<String>) {
+        let Self {
+            cap,
+            inline_ctrl,
+            ctrl,
+            slots,
+            ..
+        } = self;
+        let cap_val: usize = *cap as usize;
+        let ctrl_slice: &[u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            &inline_ctrl[..cap_val]
+        } else {
+            ctrl
+        };
+        let mut idx: usize = 0;
+        while idx < cap_val {
+            if ctrl_slice[idx] >= SLOT_OCCUPIED_BIT {
+                let slot: &BroadcastSlot<T> = unsafe { slots.get_unchecked(idx).assume_init_ref() };
+                out.push(slot.key.as_str().to_owned());
+            }
+            idx += 1;
+        }
+    }
+
+    /// Writes all live `(key, channel)` entries into a debug map formatter.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut fmt::DebugMap<'_, '_>` - Destination debug map formatter.
+    pub(super) fn fmt_entries(&self, map_dbg: &mut fmt::DebugMap<'_, '_>) {
+        let Self {
+            cap,
+            inline_ctrl,
+            ctrl,
+            slots,
+            ..
+        } = self;
+        let cap_val: usize = *cap as usize;
+        let ctrl_slice: &[u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            &inline_ctrl[..cap_val]
+        } else {
+            ctrl
+        };
+        let mut idx: usize = 0;
+        while idx < cap_val {
+            if ctrl_slice[idx] >= SLOT_OCCUPIED_BIT {
+                let slot: &BroadcastSlot<T> = unsafe { slots.get_unchecked(idx).assume_init_ref() };
+                map_dbg.entry(&slot.key.as_str(), &slot.value);
+            }
+            idx += 1;
+        }
+    }
+
+    /// Returns `true` if this table currently contains any channel with zero active receivers.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether at least one channel is eligible for pruning.
+    #[inline]
+    pub(super) fn has_empty_channels(&self) -> bool {
+        let Self {
+            cap,
+            inline_ctrl,
+            ctrl,
+            slots,
+            ..
+        } = self;
+        let cap_val: usize = *cap as usize;
+        let ctrl_slice: &[u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            &inline_ctrl[..cap_val]
+        } else {
+            ctrl
+        };
+        let mut idx: usize = 0;
+        while idx < cap_val {
+            if ctrl_slice[idx] >= SLOT_OCCUPIED_BIT {
+                let slot: &BroadcastSlot<T> = unsafe { slots.get_unchecked(idx).assume_init_ref() };
+                if slot.value.receiver_count() == 0 {
+                    return true;
+                }
+            }
+            idx += 1;
+        }
+        false
     }
 
     /// Loads a 16-byte control group on ARM64 NEON at `offset`.
@@ -267,12 +480,12 @@ where
     /// # Arguments
     ///
     /// - `&mut [u8]` - Control metadata slice of power-of-two length.
-    /// - `&mut [Option<BroadcastSlot<T>>]` - Parallel slot storage slice of identical length.
+    /// - `&mut [MaybeUninit<BroadcastSlot<T>>]` - Parallel slot storage slice of identical length.
     /// - `BroadcastSlot<T>` - Unique slot entry to place.
     #[inline(always)]
     fn place_unique(
         ctrl: &mut [u8],
-        slots: &mut [Option<BroadcastSlot<T>>],
+        slots: &mut [MaybeUninit<BroadcastSlot<T>>],
         slot: BroadcastSlot<T>,
     ) {
         let mask: usize = ctrl.len() - 1;
@@ -287,37 +500,95 @@ where
                 let idx: usize =
                     group + ((empty_mask.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 ctrl[idx] = h2;
-                slots[idx] = Some(slot);
+                slots[idx].write(slot);
                 return;
             }
             group = (group + CTRL_GROUP_WIDTH) & mask;
         }
     }
 
-    /// Creates a table initialized with two distinct slots when promoting from `ShardStorage::One`.
+    /// Prefetches the first H2-matching slot and its underlying channel ring, returning a speculative slot hint.
     ///
     /// # Arguments
     ///
-    /// - `BroadcastSlot<T>` - Existing single slot.
-    /// - `BroadcastSlot<T>` - Newly inserted distinct slot.
+    /// - `u64` - Precomputed 64-bit hash of the upcoming lookup key.
     ///
     /// # Returns
     ///
-    /// - `Self` - Populated open-addressing table holding both entries.
-    pub(super) fn from_two(first: BroadcastSlot<T>, second: BroadcastSlot<T>) -> Self {
-        let mut table: Self = Self::with_min_capacity();
-        Self::place_unique(
-            &mut table.inline_ctrl[..SHARD_TABLE_MIN_CAP],
-            &mut table.slots,
-            first,
-        );
-        Self::place_unique(
-            &mut table.inline_ctrl[..SHARD_TABLE_MIN_CAP],
-            &mut table.slots,
-            second,
-        );
-        table.len = 2;
-        table
+    /// - `usize` - Speculative slot index (`< cap`) on H2 tag match, or `SLOT_HINT_NONE`.
+    #[inline(always)]
+    pub(super) fn prefetch_slot_and_channel(&self, hash: u64) -> usize {
+        let Self {
+            cap,
+            inline_ctrl,
+            ctrl,
+            slots,
+            ..
+        } = self;
+        let cap_val: usize = *cap as usize;
+        let ctrl_ptr: *const u8 = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            inline_ctrl.as_ptr()
+        } else {
+            ctrl.as_ptr()
+        };
+        let group: usize = (hash as usize) & ((cap_val - 1) & !CTRL_GROUP_MASK);
+        let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+        let matches: CtrlMask = Self::match_byte_group(group_vec, Self::h2_tag(hash));
+        if matches != 0 {
+            let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+            unsafe {
+                let slot_ptr: *const MaybeUninit<BroadcastSlot<T>> = slots.as_ptr().add(idx);
+                prefetch_l1(slot_ptr);
+                let slot: &BroadcastSlot<T> = (*slot_ptr).assume_init_ref();
+                prefetch_l1(Arc::as_ptr(slot.value.get_inner()));
+            }
+            return idx;
+        }
+        SLOT_HINT_NONE
+    }
+
+    /// Out-of-line SIMD/SWAR fallback invoked only when a Stage-2 speculative slot hint misses.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&str` - Key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
+    #[cold]
+    #[inline(never)]
+    fn get_by_hash_cold(&self, hash: u64, key: &str) -> Option<&Broadcast<T>> {
+        self.get_by_hash(hash, key)
+    }
+
+    /// Looks up a channel starting from a Stage-2 speculative slot `hint`, falling back out-of-line on miss.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Speculative slot index from `prefetch_slot_and_channel` (or `SLOT_HINT_NONE`).
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&str` - Key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
+    #[inline(always)]
+    pub(super) fn get_by_hint_or_hash(
+        &self,
+        hint: usize,
+        hash: u64,
+        key: &str,
+    ) -> Option<&Broadcast<T>> {
+        let Self { cap, slots, .. } = self;
+        if hint < (*cap as usize) {
+            let slot: &BroadcastSlot<T> = unsafe { slots.get_unchecked(hint).assume_init_ref() };
+            if (slot.hash == hash) & slot.key.eq_bytes(key.as_bytes()) {
+                return Some(&slot.value);
+            }
+        }
+        self.get_by_hash_cold(hash, key)
     }
 
     /// Looks up a channel by precomputed `hash` and string `key` using 16-byte SIMD/SWAR control probing.
@@ -330,7 +601,7 @@ where
     /// # Returns
     ///
     /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
-    #[inline]
+    #[inline(always)]
     pub(super) fn get_by_hash(&self, hash: u64, key: &str) -> Option<&Broadcast<T>> {
         let Self {
             cap,
@@ -339,7 +610,7 @@ where
             slots,
             ..
         } = self;
-        let cap_val: usize = *cap;
+        let cap_val: usize = *cap as usize;
         let ctrl_ptr: *const u8 = if cap_val <= SHARD_INLINE_CTRL_CAP {
             inline_ctrl.as_ptr()
         } else {
@@ -356,9 +627,8 @@ where
             while matches != 0 {
                 let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 matches &= matches - 1;
-                let slot: &BroadcastSlot<T> =
-                    unsafe { slots.get_unchecked(idx).as_ref().unwrap_unchecked() };
-                if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
+                let slot: &BroadcastSlot<T> = unsafe { slots.get_unchecked(idx).assume_init_ref() };
+                if slot.hash == hash && slot.key.eq_bytes(key_bytes) {
                     return Some(&slot.value);
                 }
             }
@@ -383,24 +653,37 @@ where
             tombstones,
             ..
         } = self;
+        let old_cap: usize = *cap as usize;
         let mut new_inline: [u8; SHARD_INLINE_CTRL_CAP] = [SLOT_EMPTY; SHARD_INLINE_CTRL_CAP];
-        let mut new_ctrl: Vec<u8> = if new_cap <= SHARD_INLINE_CTRL_CAP {
-            Vec::new()
+        let mut new_ctrl: Box<[u8]> = if new_cap <= SHARD_INLINE_CTRL_CAP {
+            Box::new([])
         } else {
-            vec![SLOT_EMPTY; new_cap]
+            vec![SLOT_EMPTY; new_cap].into_boxed_slice()
         };
-        let mut new_slots: Vec<Option<BroadcastSlot<T>>> = Vec::with_capacity(new_cap);
-        new_slots.resize_with(new_cap, || None);
-        let old_slots: Vec<Option<BroadcastSlot<T>>> = mem::replace(slots, new_slots);
+        let new_slots: Box<[MaybeUninit<BroadcastSlot<T>>]> = Self::alloc_slots(new_cap);
+        let old_slots: Box<[MaybeUninit<BroadcastSlot<T>>]> = mem::replace(slots, new_slots);
         let dst_ctrl: &mut [u8] = if new_cap <= SHARD_INLINE_CTRL_CAP {
             &mut new_inline[..new_cap]
         } else {
             &mut new_ctrl
         };
-        for slot in old_slots.into_iter().flatten() {
-            Self::place_unique(dst_ctrl, slots, slot);
+        if old_cap > 0 {
+            let old_ctrl: &[u8] = if old_cap <= SHARD_INLINE_CTRL_CAP {
+                &inline_ctrl[..old_cap]
+            } else {
+                ctrl
+            };
+            let mut idx: usize = 0;
+            while idx < old_cap {
+                if old_ctrl[idx] >= SLOT_OCCUPIED_BIT {
+                    let slot: BroadcastSlot<T> =
+                        unsafe { old_slots.get_unchecked(idx).assume_init_read() };
+                    Self::place_unique(dst_ctrl, slots, slot);
+                }
+                idx += 1;
+            }
         }
-        *cap = new_cap;
+        *cap = new_cap as u32;
         *inline_ctrl = new_inline;
         *ctrl = new_ctrl;
         *tombstones = 0;
@@ -419,8 +702,12 @@ where
                 tombstones,
                 ..
             } = self;
-            (*cap, *len, *tombstones)
+            (*cap as usize, *len as usize, *tombstones as usize)
         };
+        if cap == 0 {
+            self.rehash(SHARD_TABLE_MIN_CAP);
+            return SHARD_TABLE_MIN_CAP;
+        }
         if (live + tombs + 1) * 8 >= cap * 7 {
             let next_cap: usize = if (live + 1) * 2 <= cap { cap } else { cap * 2 };
             self.rehash(next_cap);
@@ -473,8 +760,8 @@ where
                 let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 matches &= matches - 1;
                 let slot: &mut BroadcastSlot<T> =
-                    unsafe { slots.get_unchecked_mut(idx).as_mut().unwrap_unchecked() };
-                if fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
+                    unsafe { slots.get_unchecked_mut(idx).assume_init_mut() };
+                if slot.key.eq_bytes(key_bytes) {
                     return Some(mem::replace(&mut slot.value, value));
                 }
             }
@@ -495,7 +782,7 @@ where
                     None => group + ((empty_mask.trailing_zeros() >> CTRL_LANE_SHIFT) as usize),
                 };
                 ctrl[target] = h2;
-                slots[target] = Some(BroadcastSlot {
+                slots[target].write(BroadcastSlot {
                     hash,
                     key: SmallKey::from_slice(key),
                     value,
@@ -526,7 +813,7 @@ where
             len,
             tombstones,
         } = self;
-        let cap_val: usize = *cap;
+        let cap_val: usize = *cap as usize;
         let ctrl: &mut [u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
             &mut inline_ctrl[..cap_val]
         } else {
@@ -543,9 +830,8 @@ where
             while matches != 0 {
                 let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 matches &= matches - 1;
-                let slot: &BroadcastSlot<T> =
-                    unsafe { slots.get_unchecked(idx).as_ref().unwrap_unchecked() };
-                if fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
+                let slot: &BroadcastSlot<T> = unsafe { slots.get_unchecked(idx).assume_init_ref() };
+                if slot.key.eq_bytes(key_bytes) {
                     if Self::match_empty_group(group_vec) != 0 {
                         ctrl[idx] = SLOT_EMPTY;
                     } else {
@@ -553,7 +839,7 @@ where
                         *tombstones += 1;
                     }
                     let removed: BroadcastSlot<T> =
-                        unsafe { slots.get_unchecked_mut(idx).take().unwrap_unchecked() };
+                        unsafe { slots.get_unchecked(idx).assume_init_read() };
                     *len -= 1;
                     return Some(removed.value);
                 }
@@ -579,7 +865,7 @@ where
             len,
             tombstones,
         } = self;
-        let cap_val: usize = *cap;
+        let cap_val: usize = *cap as usize;
         let ctrl: &mut [u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
             &mut inline_ctrl[..cap_val]
         } else {
@@ -597,8 +883,7 @@ where
                     let is_empty: bool = unsafe {
                         slots
                             .get_unchecked(idx)
-                            .as_ref()
-                            .unwrap_unchecked()
+                            .assume_init_ref()
                             .value
                             .receiver_count()
                             == 0
@@ -610,7 +895,9 @@ where
                             ctrl[idx] = SLOT_TOMBSTONE;
                             *tombstones += 1;
                         }
-                        slots[idx] = None;
+                        unsafe {
+                            slots.get_unchecked_mut(idx).assume_init_drop();
+                        }
                         *len -= 1;
                         removed += 1;
                     }
@@ -623,37 +910,266 @@ where
     }
 }
 
-/// Inline-or-table storage operations for `ShardStorage`.
+/// Deep table clone preserving slot layout and control metadata for `BroadcastShardTable`.
+impl<T> Clone for BroadcastShardTable<T>
+where
+    T: BroadcastTrait,
+{
+    /// Clones every occupied slot into an independent table allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Independent deep clone of this shard table.
+    fn clone(&self) -> Self {
+        let Self {
+            cap,
+            len,
+            tombstones,
+            inline_ctrl,
+            slots,
+            ctrl,
+        } = self;
+        let cap_val: usize = *cap as usize;
+        let mut new_slots: Box<[MaybeUninit<BroadcastSlot<T>>]> = Self::alloc_slots(cap_val);
+        let ctrl_slice: &[u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            &inline_ctrl[..cap_val]
+        } else {
+            ctrl
+        };
+        let mut idx: usize = 0;
+        while idx < cap_val {
+            if ctrl_slice[idx] >= SLOT_OCCUPIED_BIT {
+                let cloned: BroadcastSlot<T> =
+                    unsafe { slots.get_unchecked(idx).assume_init_ref().clone() };
+                new_slots[idx].write(cloned);
+            }
+            idx += 1;
+        }
+        Self {
+            cap: *cap,
+            len: *len,
+            tombstones: *tombstones,
+            inline_ctrl: *inline_ctrl,
+            slots: new_slots,
+            ctrl: ctrl.clone(),
+        }
+    }
+}
+
+/// Drops all initialized slots inside `BroadcastShardTable`.
+impl<T> Drop for BroadcastShardTable<T>
+where
+    T: BroadcastTrait,
+{
+    /// Drops every slot marked occupied in control metadata.
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// 2-slot cache-line-inline + overflow hash table storage operations for `ShardStorage`.
 impl<T> ShardStorage<T>
 where
     T: BroadcastTrait,
 {
-    /// Looks up a channel by precomputed `hash` and string `key`.
+    /// Creates an empty zero-allocation shard storage.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty shard storage.
+    #[inline(always)]
+    pub(super) fn new() -> Self {
+        Self {
+            inline_len: 0,
+            inline_slots: [const { MaybeUninit::uninit() }; 2],
+            overflow: None,
+        }
+    }
+
+    /// Returns the total number of live channels stored in inline slots and overflow table.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total live channel count.
+    #[inline(always)]
+    pub(super) fn len(&self) -> usize {
+        let Self {
+            inline_len,
+            overflow,
+            ..
+        } = self;
+        let over: usize = match overflow {
+            Some(table) => table.len(),
+            None => 0,
+        };
+        (*inline_len as usize) + over
+    }
+
+    /// Drops all inline and overflow channels and resets this shard to empty.
+    pub(super) fn clear(&mut self) {
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let n: usize = *inline_len as usize;
+        let mut idx: usize = 0;
+        while idx < n {
+            unsafe {
+                inline_slots.get_unchecked_mut(idx).assume_init_drop();
+            }
+            idx += 1;
+        }
+        *inline_len = 0;
+        *overflow = None;
+    }
+
+    /// Prefetches the upcoming channel ring for `hash` and returns a speculative overflow slot hint.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash of the upcoming lookup key.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Speculative overflow slot index, or `SLOT_HINT_NONE`.
+    #[inline(always)]
+    pub(super) fn prefetch_slot_and_channel(&self, hash: u64) -> usize {
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let n: usize = *inline_len as usize;
+        if n >= 1 {
+            let s0: &BroadcastSlot<T> = unsafe { inline_slots.get_unchecked(0).assume_init_ref() };
+            if s0.hash == hash {
+                unsafe {
+                    prefetch_l1(Arc::as_ptr(s0.value.get_inner()));
+                }
+                return SLOT_HINT_NONE;
+            }
+            if n >= 2 {
+                let s1: &BroadcastSlot<T> =
+                    unsafe { inline_slots.get_unchecked(1).assume_init_ref() };
+                if s1.hash == hash {
+                    unsafe {
+                        prefetch_l1(Arc::as_ptr(s1.value.get_inner()));
+                    }
+                    return SLOT_HINT_NONE;
+                }
+            }
+        }
+        if let Some(table) = overflow {
+            return table.prefetch_slot_and_channel(hash);
+        }
+        SLOT_HINT_NONE
+    }
+
+    /// Out-of-line lookup in the heap overflow table when both inline shard slots miss.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a BroadcastShardTable<T>` - Shard overflow hash table.
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&str` - Key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'a Broadcast<T>>` - Matching channel reference if present.
+    #[cold]
+    #[inline(never)]
+    fn get_overflow_cold<'a>(
+        table: &'a BroadcastShardTable<T>,
+        hash: u64,
+        key: &str,
+    ) -> Option<&'a Broadcast<T>> {
+        table.get_by_hash(hash, key)
+    }
+
+    /// Looks up a channel by precomputed `hash` and string `key`, checking both inline slots first.
     ///
     /// # Arguments
     ///
     /// - `u64` - Precomputed 64-bit hash of `key`.
-    /// - `&str` - Key string slice.
+    /// - `&str` - Key slice.
     ///
     /// # Returns
     ///
     /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
     #[inline(always)]
     pub(super) fn get_by_hash(&self, hash: u64, key: &str) -> Option<&Broadcast<T>> {
-        match self {
-            Self::One(slot) => {
-                if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key.as_bytes()) {
-                    Some(&slot.value)
-                } else {
-                    None
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let key_bytes: &[u8] = key.as_bytes();
+        let n: usize = *inline_len as usize;
+        if n >= 1 {
+            let s0: &BroadcastSlot<T> = unsafe { inline_slots.get_unchecked(0).assume_init_ref() };
+            if (s0.hash == hash) & s0.key.eq_bytes(key_bytes) {
+                return Some(&s0.value);
+            }
+            if n >= 2 {
+                let s1: &BroadcastSlot<T> =
+                    unsafe { inline_slots.get_unchecked(1).assume_init_ref() };
+                if (s1.hash == hash) & s1.key.eq_bytes(key_bytes) {
+                    return Some(&s1.value);
                 }
             }
-            Self::Empty => None,
-            Self::Many(table) => table.get_by_hash(hash, key),
         }
+        if let Some(table) = overflow {
+            return Self::get_overflow_cold(table, hash, key);
+        }
+        None
     }
 
-    /// Inserts or replaces `(hash, key, value)`, promoting `One` to `Many` on distinct keys.
+    /// Looks up a channel using inline slots first and falling back to a hinted overflow table lookup.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Speculative overflow slot index from `prefetch_slot_and_channel`.
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&str` - Key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
+    #[inline(always)]
+    pub(super) fn get_by_hint_or_hash(
+        &self,
+        hint: usize,
+        hash: u64,
+        key: &str,
+    ) -> Option<&Broadcast<T>> {
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let key_bytes: &[u8] = key.as_bytes();
+        let n: usize = *inline_len as usize;
+        if n >= 1 {
+            let s0: &BroadcastSlot<T> = unsafe { inline_slots.get_unchecked(0).assume_init_ref() };
+            if (s0.hash == hash) & s0.key.eq_bytes(key_bytes) {
+                return Some(&s0.value);
+            }
+            if n >= 2 {
+                let s1: &BroadcastSlot<T> =
+                    unsafe { inline_slots.get_unchecked(1).assume_init_ref() };
+                if (s1.hash == hash) & s1.key.eq_bytes(key_bytes) {
+                    return Some(&s1.value);
+                }
+            }
+        }
+        if let Some(table) = overflow {
+            return table.get_by_hint_or_hash(hint, hash, key);
+        }
+        None
+    }
+
+    /// Inserts or replaces `(hash, key, value)`, placing the first two distinct keys inline.
     ///
     /// # Arguments
     ///
@@ -671,27 +1187,43 @@ where
         key: &str,
         value: Broadcast<T>,
     ) -> Option<Broadcast<T>> {
-        if let Self::Many(table) = self {
-            return table.insert_with_hash(hash, key, value);
-        }
-        if let Self::One(slot) = self
-            && slot.hash == hash
-            && fast_bytes_eq(slot.key.as_bytes(), key.as_bytes())
-        {
-            return Some(mem::replace(&mut slot.value, value));
-        }
-        let incoming: BroadcastSlot<T> = BroadcastSlot {
-            hash,
-            key: SmallKey::from_slice(key),
-            value,
-        };
-        *self = match mem::replace(self, Self::Empty) {
-            Self::One(existing) => {
-                Self::Many(Box::new(BroadcastShardTable::from_two(existing, incoming)))
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let key_bytes: &[u8] = key.as_bytes();
+        let n: usize = *inline_len as usize;
+        let mut idx: usize = 0;
+        while idx < n {
+            let slot: &mut BroadcastSlot<T> =
+                unsafe { inline_slots.get_unchecked_mut(idx).assume_init_mut() };
+            if (slot.hash == hash) & slot.key.eq_bytes(key_bytes) {
+                return Some(mem::replace(&mut slot.value, value));
             }
-            _ => Self::One(incoming),
-        };
-        None
+            idx += 1;
+        }
+        if n < 2 {
+            let prev: Option<Broadcast<T>> = if let Some(table) = overflow {
+                let removed: Option<Broadcast<T>> = table.remove_by_hash(hash, key);
+                if table.len() == 0 {
+                    *overflow = None;
+                }
+                removed
+            } else {
+                None
+            };
+            inline_slots[n].write(BroadcastSlot {
+                hash,
+                key: SmallKey::from_slice(key),
+                value,
+            });
+            *inline_len = (n + 1) as u8;
+            return prev;
+        }
+        let table: &mut BroadcastShardTable<T> =
+            overflow.get_or_insert_with(|| Box::new(BroadcastShardTable::new()));
+        table.insert_with_hash(hash, key, value)
     }
 
     /// Removes and returns the channel matching `(hash, key)`, if present.
@@ -706,69 +1238,118 @@ where
     /// - `Option<Broadcast<T>>` - Removed channel if present.
     #[inline]
     pub(super) fn remove_by_hash(&mut self, hash: u64, key: &str) -> Option<Broadcast<T>> {
-        if let Self::Many(table) = self {
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let key_bytes: &[u8] = key.as_bytes();
+        let n: usize = *inline_len as usize;
+        let mut idx: usize = 0;
+        while idx < n {
+            let matched: bool = {
+                let slot: &BroadcastSlot<T> =
+                    unsafe { inline_slots.get_unchecked(idx).assume_init_ref() };
+                (slot.hash == hash) & slot.key.eq_bytes(key_bytes)
+            };
+            if matched {
+                let removed: BroadcastSlot<T> =
+                    unsafe { inline_slots.get_unchecked(idx).assume_init_read() };
+                let last: usize = n - 1;
+                if idx != last {
+                    let moved: BroadcastSlot<T> =
+                        unsafe { inline_slots.get_unchecked(last).assume_init_read() };
+                    inline_slots[idx].write(moved);
+                }
+                *inline_len = last as u8;
+                return Some(removed.value);
+            }
+            idx += 1;
+        }
+        if let Some(table) = overflow {
             let removed: Option<Broadcast<T>> = table.remove_by_hash(hash, key);
-            if table.len == 0 {
-                *self = Self::Empty;
+            if table.len() == 0 {
+                *overflow = None;
             }
             return removed;
-        }
-        if let Self::One(slot) = mem::replace(self, Self::Empty) {
-            if fast_bytes_eq(slot.key.as_bytes(), key.as_bytes()) {
-                return Some(slot.value);
-            }
-            *self = Self::One(slot);
         }
         None
     }
 
-    /// Returns the number of live channels stored in this shard.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Number of stored channels.
-    #[inline(always)]
-    pub(super) fn len(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::One(_) => 1,
-            Self::Many(table) => table.len,
-        }
-    }
-
-    /// Appends owned copies of all keys stored in this shard to `out`.
+    /// Appends owned copies of all live keys stored in this shard to `out`.
     ///
     /// # Arguments
     ///
     /// - `&mut Vec<String>` - Destination key list.
     pub(super) fn push_keys(&self, out: &mut Vec<String>) {
-        match self {
-            Self::Empty => {}
-            Self::One(slot) => out.push(slot.key.as_str().to_owned()),
-            Self::Many(table) => {
-                for slot in table.slots.iter().flatten() {
-                    out.push(slot.key.as_str().to_owned());
-                }
-            }
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let n: usize = *inline_len as usize;
+        let mut idx: usize = 0;
+        while idx < n {
+            let slot: &BroadcastSlot<T> =
+                unsafe { inline_slots.get_unchecked(idx).assume_init_ref() };
+            out.push(slot.key.as_str().to_owned());
+            idx += 1;
+        }
+        if let Some(table) = overflow {
+            table.push_keys(out);
         }
     }
 
-    /// Returns `true` if a multi-entry shard table currently contains any channel with zero active receivers.
+    /// Writes all live `(key, channel)` entries in this shard into a debug map formatter.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut fmt::DebugMap<'_, '_>` - Destination debug map formatter.
+    pub(super) fn fmt_entries(&self, map_dbg: &mut fmt::DebugMap<'_, '_>) {
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let n: usize = *inline_len as usize;
+        let mut idx: usize = 0;
+        while idx < n {
+            let slot: &BroadcastSlot<T> =
+                unsafe { inline_slots.get_unchecked(idx).assume_init_ref() };
+            map_dbg.entry(&slot.key.as_str(), &slot.value);
+            idx += 1;
+        }
+        if let Some(table) = overflow {
+            table.fmt_entries(map_dbg);
+        }
+    }
+
+    /// Returns `true` if any channel in this shard has zero active receivers.
     ///
     /// # Returns
     ///
-    /// - `bool` - Whether a `Many` shard table has at least one channel eligible for pruning.
+    /// - `bool` - Whether at least one channel is eligible for pruning.
     #[inline]
-    pub(super) fn has_empty_in_many(&self) -> bool {
-        matches!(
-            self,
-            Self::Many(table)
-                if table
-                    .slots
-                    .iter()
-                    .flatten()
-                    .any(|slot: &BroadcastSlot<T>| slot.value.receiver_count() == 0)
-        )
+    pub(super) fn has_empty_channels(&self) -> bool {
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let n: usize = *inline_len as usize;
+        let mut idx: usize = 0;
+        while idx < n {
+            let slot: &BroadcastSlot<T> =
+                unsafe { inline_slots.get_unchecked(idx).assume_init_ref() };
+            if slot.value.receiver_count() == 0 {
+                return true;
+            }
+            idx += 1;
+        }
+        if let Some(table) = overflow {
+            return table.has_empty_channels();
+        }
+        false
     }
 
     /// Removes all channels with zero active receivers from this shard and returns the count removed.
@@ -777,20 +1358,88 @@ where
     ///
     /// - `usize` - Number of empty channels removed.
     pub(super) fn prune_empty(&mut self) -> usize {
-        match self {
-            Self::Many(table) => {
-                let removed: usize = table.prune_empty();
-                if table.len == 0 {
-                    *self = Self::Empty;
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let mut removed: usize = 0;
+        let mut n: usize = *inline_len as usize;
+        let mut idx: usize = 0;
+        while idx < n {
+            let is_empty: bool = unsafe {
+                inline_slots
+                    .get_unchecked(idx)
+                    .assume_init_ref()
+                    .value
+                    .receiver_count()
+                    == 0
+            };
+            if is_empty {
+                unsafe {
+                    inline_slots.get_unchecked_mut(idx).assume_init_drop();
                 }
-                removed
+                n -= 1;
+                if idx != n {
+                    let moved: BroadcastSlot<T> =
+                        unsafe { inline_slots.get_unchecked(n).assume_init_read() };
+                    inline_slots[idx].write(moved);
+                }
+                removed += 1;
+            } else {
+                idx += 1;
             }
-            Self::One(slot) if slot.value.receiver_count() == 0 => {
-                *self = Self::Empty;
-                1
-            }
-            Self::One(_) | Self::Empty => 0,
         }
+        *inline_len = n as u8;
+        if let Some(table) = overflow {
+            removed += table.prune_empty();
+            if table.len() == 0 {
+                *overflow = None;
+            }
+        }
+        removed
+    }
+}
+
+/// Deep clone preserving inline and overflow channels for `ShardStorage`.
+impl<T> Clone for ShardStorage<T>
+where
+    T: BroadcastTrait,
+{
+    /// Clones inline slots and optional overflow table independently.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Independent deep clone of this shard storage.
+    fn clone(&self) -> Self {
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let mut out: Self = Self::new();
+        let n: usize = *inline_len as usize;
+        let mut idx: usize = 0;
+        while idx < n {
+            let cloned: BroadcastSlot<T> =
+                unsafe { inline_slots.get_unchecked(idx).assume_init_ref().clone() };
+            out.inline_slots[idx].write(cloned);
+            idx += 1;
+        }
+        out.inline_len = *inline_len;
+        out.overflow = overflow.clone();
+        out
+    }
+}
+
+/// Drops all initialized inline and overflow channels in `ShardStorage`.
+impl<T> Drop for ShardStorage<T>
+where
+    T: BroadcastTrait,
+{
+    /// Drops all occupied inline slots and any overflow table.
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -836,11 +1485,11 @@ where
     ///
     /// - `Self` - Empty shard instance.
     #[inline(always)]
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             writer_flag: AtomicU32::new(0),
             count: AtomicUsize::new(0),
-            storage: UnsafeCell::new(ShardStorage::Empty),
+            storage: UnsafeCell::new(ShardStorage::new()),
         }
     }
 
@@ -1152,6 +1801,16 @@ where
     T: BroadcastTrait,
     Broadcast<T>: Send + Sync,
 {
+}
+
+/// Branchless owned-slot reader release on drop for `OwnedReadGuard`.
+impl Drop for OwnedReadGuard<'_> {
+    /// Restores the owned thread-private reader nesting depth.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { counter, prev } = self;
+        BroadcastShard::<()>::exit_owned_reader(counter, *prev);
+    }
 }
 
 /// Cold overflow release helper for `BroadcastReadGuard`.
@@ -1494,17 +2153,7 @@ where
         let mut map_dbg: fmt::DebugMap<'_, '_> = f.debug_map();
         for shard in shards.iter() {
             let guard: BroadcastReadGuard<'_, T> = self.read_shard(shard);
-            match &*guard {
-                ShardStorage::Empty => {}
-                ShardStorage::One(slot) => {
-                    map_dbg.entry(&slot.key.as_str(), &slot.value);
-                }
-                ShardStorage::Many(table) => {
-                    for slot in table.slots.iter().flatten() {
-                        map_dbg.entry(&slot.key.as_str(), &slot.value);
-                    }
-                }
-            }
+            guard.fmt_entries(&mut map_dbg);
         }
         map_dbg.finish()
     }
@@ -1711,21 +2360,67 @@ where
         let key_ref: &str = key.as_ref();
         let map: &BroadcastMapStorage<T> = self.get();
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
-        let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
+        let (tid, slot): (u64, &ReaderSlot) = map.current_thread_reader();
+        if slot.owner_tid.load(Ordering::Relaxed) == tid {
+            let prev: u32 = slot.active.load(Ordering::Relaxed);
+            if BroadcastShard::<T>::enter_owned_reader(&slot.active, prev, &shard.writer_flag) {
+                let _guard: OwnedReadGuard<'_> = OwnedReadGuard {
+                    counter: &slot.active,
+                    prev,
+                };
+                let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                return match table.get_by_hash(hash, key_ref) {
+                    Some(sender) => sender.send_with_tid(data, tid).map(Some),
+                    None => Ok(None),
+                };
+            }
+        }
+        Self::try_send_slow(map, shard, slot, tid, hash, key_ref, data)
+    }
+
+    /// Cold fallback for `try_send` on first-touch slot claim, slot overflow, or active writer contention.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastMapStorage<T>` - Owning sharded map storage.
+    /// - `&BroadcastShard<T>` - Target shard partition.
+    /// - `&ReaderSlot` - Candidate thread reader slot.
+    /// - `u64` - Calling thread token.
+    /// - `u64` - Precomputed 64-bit hash of `key_ref`.
+    /// - `&str` - Channel key slice.
+    /// - `T` - Payload message to broadcast.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<usize>, SendError<T>>` - Send result with receiver count or error.
+    #[cold]
+    #[inline(never)]
+    fn try_send_slow(
+        map: &BroadcastMapStorage<T>,
+        shard: &BroadcastShard<T>,
+        slot: &ReaderSlot,
+        tid: u64,
+        hash: u64,
+        key_ref: &str,
+        data: T,
+    ) -> Result<Option<usize>, SendError<T>> {
+        let guard: BroadcastReadGuard<'_, T> =
+            shard.read_with_slot(slot, &map.overflow_readers, tid);
         match guard.get_by_hash(hash, key_ref) {
-            Some(sender) => sender.send(data).map(Some),
+            Some(sender) => sender.send_with_tid(data, tid).map(Some),
             None => Ok(None),
         }
     }
 
-    /// Evaluates one batched send inside an active reader epoch, pausing on writer contention.
+    /// Evaluates one batched send inside an active reader epoch using a Stage-2 speculative slot hint.
     ///
     /// # Arguments
     ///
     /// - `&BroadcastShard<T>` - Target shard partition.
-    /// - `u64` - Precomputed 64-bit hash of `key_ref`.
+    /// - `(u64, usize)` - Precomputed `(hash, slot_hint)` pair for `key_ref`.
     /// - `&str` - Channel key slice.
     /// - `T` - Payload message to broadcast.
+    /// - `u64` - Hoisted calling thread token.
     /// - `&mut BroadcastBatchGuard<'_>` - Active amortized batch reader guard.
     ///
     /// # Returns
@@ -1735,15 +2430,17 @@ where
     fn eval_batch_send(
         &self,
         shard: &BroadcastShard<T>,
-        hash: u64,
+        hash_hint: (u64, usize),
         key_ref: &str,
         data: T,
+        tid: u64,
         guard: &mut BroadcastBatchGuard<'_>,
     ) -> usize {
-        if shard.writer_flag.load(Ordering::Acquire) == 0 {
-            let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
-            if let Some(sender) = storage.get_by_hash(hash, key_ref)
-                && sender.send(data).is_ok()
+        let (hash, slot_hint): (u64, usize) = hash_hint;
+        if shard.writer_flag.load(Ordering::Relaxed) == 0 {
+            let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+            if let Some(sender) = table.get_by_hint_or_hash(slot_hint, hash, key_ref)
+                && sender.send_with_tid(data, tid).is_ok()
             {
                 return 1;
             }
@@ -1759,9 +2456,9 @@ where
     ///
     /// # Returns
     ///
-    /// - `Option<&ReaderSlot>` - Owned reader slot when claimed, or `None` under slot collision.
+    /// - `Option<(u64, &ReaderSlot)>` - Calling thread token and owned reader slot, or `None` under collision.
     #[inline(always)]
-    fn try_claim_batch_slot(&self) -> Option<&ReaderSlot> {
+    fn try_claim_batch_slot(&self) -> Option<(u64, &ReaderSlot)> {
         let map: &BroadcastMapStorage<T> = self.get();
         let (tid, slot): (u64, &ReaderSlot) = map.current_thread_reader();
         let owned: bool = if slot.owner_tid.load(Ordering::Relaxed) == tid {
@@ -1771,11 +2468,11 @@ where
                 .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         };
-        owned.then_some(slot)
+        owned.then_some((tid, slot))
     }
 
     /// Sends a batch of `(key, message)` pairs while amortizing the thread's Dekker reader fence
-    /// and coalescing consecutive identical-key runs into 32-item single-lock ring commits.
+    /// and coalescing consecutive identical-key runs into 64-item single-lock ring commits.
     ///
     /// # Arguments
     ///
@@ -1791,7 +2488,7 @@ where
         I: IntoIterator<Item = (K, T)>,
     {
         let mut sent: usize = 0;
-        let Some(slot) = self.try_claim_batch_slot() else {
+        let Some((tid, slot)) = self.try_claim_batch_slot() else {
             for (key, data) in items {
                 if matches!(self.try_send(key, data), Ok(Some(_))) {
                     sent += 1;
@@ -1805,22 +2502,31 @@ where
         };
         let map: &BroadcastMapStorage<T> = self.get();
         let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
+        let (mut hash, mut shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(cur_key.as_ref());
         loop {
             let key_ref: &str = cur_key.as_ref();
-            let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
-            if shard.writer_flag.load(Ordering::Acquire) == 0 {
-                let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
-                if let Some(sender) = storage.get_by_hash(hash, key_ref) {
+            if shard.writer_flag.load(Ordering::Relaxed) == 0 {
+                let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                if let Some(sender) = table.get_by_hash(hash, key_ref) {
                     match iter.next() {
                         None => {
-                            sent += usize::from(sender.send(cur_data).is_ok());
+                            sent += usize::from(sender.send_with_tid(cur_data, tid).is_ok());
                             break;
                         }
                         Some((next_key, next_data)) => {
-                            if !fast_bytes_eq(key_ref.as_bytes(), next_key.as_ref().as_bytes()) {
-                                sent += usize::from(sender.send(cur_data).is_ok());
+                            let (next_hash, next_shard): (u64, &BroadcastShard<T>) =
+                                map.hash_and_shard(next_key.as_ref());
+                            unsafe {
+                                prefetch_l1(next_shard as *const BroadcastShard<T>);
+                            }
+                            if !((next_hash == hash)
+                                & fast_bytes_eq(key_ref.as_bytes(), next_key.as_ref().as_bytes()))
+                            {
+                                sent += usize::from(sender.send_with_tid(cur_data, tid).is_ok());
                                 cur_key = next_key;
                                 cur_data = next_data;
+                                hash = next_hash;
+                                shard = next_shard;
                                 continue;
                             }
                             let mut chunk: StackChunk<T> = StackChunk::new();
@@ -1863,8 +2569,12 @@ where
                             }
                             match pending_next {
                                 Some((nk, nd)) => {
+                                    let (nh, ns): (u64, &BroadcastShard<T>) =
+                                        map.hash_and_shard(nk.as_ref());
                                     cur_key = nk;
                                     cur_data = nd;
+                                    hash = nh;
+                                    shard = ns;
                                     continue;
                                 }
                                 None => break,
@@ -1879,8 +2589,11 @@ where
             }
             match iter.next() {
                 Some((nk, nd)) => {
+                    let (nh, ns): (u64, &BroadcastShard<T>) = map.hash_and_shard(nk.as_ref());
                     cur_key = nk;
                     cur_data = nd;
+                    hash = nh;
+                    shard = ns;
                 }
                 None => break,
             }
@@ -1888,8 +2601,28 @@ where
         sent
     }
 
-    /// Sends a slice of `(key, message)` pairs with amortized reader fencing, 4-ahead shard prefetching,
-    /// and consecutive identical-key run coalescing.
+    /// Speculatively prefetches the target channel for `(shard_ptr, hash)` when no writer is active.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const BroadcastShard<T>` - Shard pointer from Stage-1 prefetch pipe.
+    /// - `u64` - Precomputed 64-bit key hash.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Speculative overflow slot index or `SLOT_HINT_NONE`.
+    #[inline(always)]
+    fn prefetch_entry_hint(shard_ptr: *const BroadcastShard<T>, hash: u64) -> usize {
+        let es: &BroadcastShard<T> = unsafe { &*shard_ptr };
+        if es.writer_flag.load(Ordering::Relaxed) == 0 {
+            let table: &ShardStorage<T> = unsafe { &*es.storage.get() };
+            return table.prefetch_slot_and_channel(hash);
+        }
+        SLOT_HINT_NONE
+    }
+
+    /// Sends a slice of `(key, message)` pairs with amortized reader fencing, 2-stage `(hash, shard, slot_hint)`
+    /// prefetching, and consecutive identical-key run coalescing.
     ///
     /// # Arguments
     ///
@@ -1904,46 +2637,52 @@ where
         K: AsRef<str>,
     {
         let len: usize = items.len();
-        let slot_opt: Option<&ReaderSlot> = if len >= BATCH_PREFETCH_MIN_LEN {
+        let slot_opt: Option<(u64, &ReaderSlot)> = if len >= BATCH_PREFETCH_MIN_LEN {
             self.try_claim_batch_slot()
         } else {
             None
         };
-        let Some(slot) = slot_opt else {
+        let Some((tid, slot)) = slot_opt else {
             return self
                 .try_send_batch(items.iter().map(|(k, v): &(K, T)| (k.as_ref(), v.clone())));
         };
         let map: &BroadcastMapStorage<T> = self.get();
         let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
-        let mut pipe: [(u64, *const BroadcastShard<T>); BATCH_SHARD_PREFETCH] =
-            [(0u64, ptr::null()); BATCH_SHARD_PREFETCH];
+        let mut pipe: [(u64, *const BroadcastShard<T>, usize); BATCH_SHARD_PREFETCH] =
+            [(0u64, ptr::null(), SLOT_HINT_NONE); BATCH_SHARD_PREFETCH];
         let mut w: usize = 0;
         while w < BATCH_SHARD_PREFETCH {
             let (h, s): (u64, &BroadcastShard<T>) =
                 map.hash_and_shard(unsafe { items.get_unchecked(w) }.0.as_ref());
             let s_ptr: *const BroadcastShard<T> = s as *const BroadcastShard<T>;
-            pipe[w] = (h, s_ptr);
+            pipe[w] = (h, s_ptr, SLOT_HINT_NONE);
             unsafe {
                 prefetch_l1(s_ptr);
             }
             w += 1;
         }
+        let mut e_warm: usize = 0;
+        while e_warm < BATCH_ENTRY_PREFETCH {
+            let (eh, es_ptr, _): (u64, *const BroadcastShard<T>, usize) = pipe[e_warm];
+            pipe[e_warm].2 = Self::prefetch_entry_hint(es_ptr, eh);
+            e_warm += 1;
+        }
         let mut sent: usize = 0;
         let mut i: usize = 0;
         while i < len {
             let p_idx: usize = i & (BATCH_SHARD_PREFETCH - 1);
-            let (hash, shard_ptr): (u64, *const BroadcastShard<T>) = pipe[p_idx];
+            let (hash, shard_ptr, slot_hint): (u64, *const BroadcastShard<T>, usize) = pipe[p_idx];
             let (key, data): &(K, T) = unsafe { items.get_unchecked(i) };
             let key_ref: &str = key.as_ref();
             let shard: &BroadcastShard<T> = unsafe { &*shard_ptr };
-            if i + 1 < len
-                && fast_bytes_eq(
-                    key_ref.as_bytes(),
-                    unsafe { items.get_unchecked(i + 1) }.0.as_ref().as_bytes(),
-                )
-                && shard.writer_flag.load(Ordering::Acquire) == 0
-            {
-                let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+            let next_same_key: bool = i + 1 < len
+                && (pipe[(i + 1) & (BATCH_SHARD_PREFETCH - 1)].0 == hash)
+                    & fast_bytes_eq(
+                        key_ref.as_bytes(),
+                        unsafe { items.get_unchecked(i + 1) }.0.as_ref().as_bytes(),
+                    );
+            if next_same_key && shard.writer_flag.load(Ordering::Relaxed) == 0 {
+                let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
                 let mut run_end: usize = i + 2;
                 while run_end < len
                     && fast_bytes_eq(
@@ -1956,7 +2695,7 @@ where
                 {
                     run_end += 1;
                 }
-                if let Some(sender) = storage.get_by_hash(hash, key_ref)
+                if let Some(sender) = table.get_by_hint_or_hash(slot_hint, hash, key_ref)
                     && sender.has_receivers()
                 {
                     let mut chunk: StackChunk<T> = StackChunk::new();
@@ -1982,11 +2721,19 @@ where
                     let (rh, rs): (u64, &BroadcastShard<T>) =
                         map.hash_and_shard(unsafe { items.get_unchecked(i + r) }.0.as_ref());
                     let rs_ptr: *const BroadcastShard<T> = rs as *const BroadcastShard<T>;
-                    pipe[(i + r) & (BATCH_SHARD_PREFETCH - 1)] = (rh, rs_ptr);
+                    pipe[(i + r) & (BATCH_SHARD_PREFETCH - 1)] = (rh, rs_ptr, SLOT_HINT_NONE);
                     unsafe {
                         prefetch_l1(rs_ptr);
                     }
                     r += 1;
+                }
+                let e_refill: usize = BATCH_ENTRY_PREFETCH.min(refill);
+                let mut er: usize = 0;
+                while er < e_refill {
+                    let idx_e: usize = (i + er) & (BATCH_SHARD_PREFETCH - 1);
+                    let (eh, es_ptr, _): (u64, *const BroadcastShard<T>, usize) = pipe[idx_e];
+                    pipe[idx_e].2 = Self::prefetch_entry_hint(es_ptr, eh);
+                    er += 1;
                 }
                 continue;
             }
@@ -1995,12 +2742,25 @@ where
                 let (pf_h, pf_s): (u64, &BroadcastShard<T>) =
                     map.hash_and_shard(unsafe { items.get_unchecked(next_pf) }.0.as_ref());
                 let pf_ptr: *const BroadcastShard<T> = pf_s as *const BroadcastShard<T>;
-                pipe[p_idx] = (pf_h, pf_ptr);
+                pipe[p_idx] = (pf_h, pf_ptr, SLOT_HINT_NONE);
                 unsafe {
                     prefetch_l1(pf_ptr);
                 }
             }
-            sent += self.eval_batch_send(shard, hash, key_ref, data.clone(), &mut guard);
+            let next_entry_pf: usize = i + BATCH_ENTRY_PREFETCH;
+            if next_entry_pf < len {
+                let e_idx: usize = next_entry_pf & (BATCH_SHARD_PREFETCH - 1);
+                let (eh, es_ptr, _): (u64, *const BroadcastShard<T>, usize) = pipe[e_idx];
+                pipe[e_idx].2 = Self::prefetch_entry_hint(es_ptr, eh);
+            }
+            sent += self.eval_batch_send(
+                shard,
+                (hash, slot_hint),
+                key_ref,
+                data.clone(),
+                tid,
+                &mut guard,
+            );
             i += 1;
         }
         sent
@@ -2259,7 +3019,7 @@ where
             }
             let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
             let prev_len: usize = guard.len();
-            *guard = ShardStorage::Empty;
+            guard.clear();
             shard.count.store(0, Ordering::Relaxed);
             map.total_len.fetch_sub(prev_len, Ordering::Relaxed);
         }
@@ -2281,19 +3041,16 @@ where
             if shard_len == 0 {
                 continue;
             }
-            if shard_len > 1 {
-                let read_guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
-                if !read_guard.has_empty_in_many() {
-                    continue;
-                }
+            let read_guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
+            if !read_guard.has_empty_channels() {
+                continue;
             }
+            drop(read_guard);
             let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
             let evicted: usize = guard.prune_empty();
-            if evicted > 0 {
-                shard.count.store(guard.len(), Ordering::Relaxed);
-                map.total_len.fetch_sub(evicted, Ordering::Relaxed);
-                removed += evicted;
-            }
+            shard.count.store(guard.len(), Ordering::Relaxed);
+            map.total_len.fetch_sub(evicted, Ordering::Relaxed);
+            removed += evicted;
         }
         removed
     }

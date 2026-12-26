@@ -685,6 +685,73 @@ fn test_thread_pool_throughput_benchmark() {
     }
     let batch_mops: f64 = batch_total as f64 * 1_000.0 / batch_start.elapsed().as_nanos() as f64;
     drop(batch_pool);
+    let non_pow2_pool: ThreadPool = ThreadPool::new(3);
+    let non_pow2_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    for _ in 0..4_200usize {
+        let d: Arc<AtomicUsize> = Arc::clone(&non_pow2_done);
+        assert!(
+            non_pow2_pool
+                .execute(move || {
+                    d.fetch_add(1, Ordering::Relaxed);
+                })
+                .is_ok()
+        );
+    }
+    while non_pow2_done.load(Ordering::Acquire) < 4_200 {
+        yield_now();
+    }
+    drop(non_pow2_pool);
+    let partial_4w: ThreadPool = ThreadPool::new(4);
+    let partial_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected_partial: usize = 0;
+    for count in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+        let d: Arc<AtomicUsize> = Arc::clone(&partial_done);
+        let enq: usize =
+            partial_4w.execute_batch((0..count).filter(|_: &usize| true).map(|_: usize| {
+                let dc: Arc<AtomicUsize> = Arc::clone(&d);
+                move || {
+                    dc.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        assert_eq!(enq, count);
+        expected_partial += count;
+    }
+    while partial_done.load(Ordering::Acquire) < expected_partial {
+        yield_now();
+    }
+    drop(partial_4w);
+    let partial_3w: ThreadPool = ThreadPool::new(3);
+    let partial_3w_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected_3w: usize = 0;
+    for count in [0usize, 1, 2, 3, 4, 5, 7] {
+        let d: Arc<AtomicUsize> = Arc::clone(&partial_3w_done);
+        let enq: usize =
+            partial_3w.execute_batch((0..count).filter(|_: &usize| true).map(|_: usize| {
+                let dc: Arc<AtomicUsize> = Arc::clone(&d);
+                move || {
+                    dc.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        assert_eq!(enq, count);
+        expected_3w += count;
+    }
+    while partial_3w_done.load(Ordering::Acquire) < expected_3w {
+        yield_now();
+    }
+    sleep(Duration::from_millis(5));
+    let wake_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let wd: Arc<AtomicUsize> = Arc::clone(&wake_done);
+    assert!(
+        partial_3w
+            .execute(move || {
+                wd.fetch_add(1, Ordering::Release);
+            })
+            .is_ok()
+    );
+    while wake_done.load(Ordering::Acquire) < 1 {
+        yield_now();
+    }
+    drop(partial_3w);
     println!(
         "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s batch_4w={batch_mops:.2}M/s"
     );

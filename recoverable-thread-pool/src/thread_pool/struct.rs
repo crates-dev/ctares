@@ -109,12 +109,23 @@ pub(crate) struct WorkerSlot {
     pub(crate) parker: UnsafeCell<Option<Thread>>,
 }
 
+/// Cache-line-isolated external single-producer dispatch lane.
+#[repr(align(128))]
+pub(crate) struct SingleProducerLane {
+    /// Non-zero odd thread token of the unique external producer (`0` unclaimed, `2` disabled).
+    pub(crate) owner_tid: AtomicUsize,
+    /// Producer-exclusive monotonic task dispatch cursor avoiding TLS calls on `execute`.
+    pub(crate) cursor: UnsafeCell<usize>,
+    /// Producer-exclusive home worker slot index matching `THREAD_DISPATCH` on claim.
+    pub(crate) home: UnsafeCell<usize>,
+}
+
 /// Sharded pool queue distributing tasks across per-worker cache-line-aligned Chase-Lev slots.
 pub(crate) struct SharedQueue {
     /// Per-worker sharded work-stealing slots.
     pub(crate) slots: Box<[WorkerSlot]>,
-    /// First external producer thread token observed, enabling immediate multi-producer detection on task #1.
-    pub(crate) first_producer: AtomicUsize,
+    /// External single-producer fast lane avoiding TLS reads on hardware-register platforms.
+    pub(crate) sp_lane: SingleProducerLane,
     /// Sticky flag switching external producers to home-ring affinity once multiple producers contend.
     pub(crate) multi_producer: AtomicBool,
     /// Cache-line-isolated count of parked workers avoiding false sharing with `slots`.

@@ -119,6 +119,14 @@ pub(crate) struct ShardRwLock<T> {
     pub(crate) data: UnsafeCell<T>,
 }
 
+/// Panic-safe RAII branchless owned-slot read guard releasing a verified thread-private `ReaderSlot`.
+pub(crate) struct OwnedShardReadGuard<'a> {
+    /// Target owned thread-private atomic reader counter.
+    pub(crate) counter: &'a AtomicU32,
+    /// Previous nesting depth restored on drop.
+    pub(crate) prev: u32,
+}
+
 /// Panic-safe RAII shared read guard releasing its `ReaderSlot` (or `OverflowReaders`) on drop.
 pub(crate) struct ShardReadGuard<'a, T> {
     /// Target atomic reader counter released on drop.

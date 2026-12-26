@@ -79,17 +79,9 @@ fn test_try_send_batch_handles_active_writer_flag_and_overflow_fallback() {
 
 #[test]
 fn test_shard_table_tombstone_compaction_reuses_capacity() {
-    let first: BroadcastSlot<u64> = BroadcastSlot {
-        hash: 0,
-        key: SmallKey::from_slice("cmp-0"),
-        value: Broadcast::new(4),
-    };
-    let second: BroadcastSlot<u64> = BroadcastSlot {
-        hash: 0,
-        key: SmallKey::from_slice("cmp-1"),
-        value: Broadcast::new(4),
-    };
-    let mut table: BroadcastShardTable<u64> = BroadcastShardTable::from_two(first, second);
+    let mut table: BroadcastShardTable<u64> = BroadcastShardTable::new();
+    let _: Option<Broadcast<u64>> = table.insert_with_hash(0, "cmp-0", Broadcast::new(4));
+    let _: Option<Broadcast<u64>> = table.insert_with_hash(0, "cmp-1", Broadcast::new(4));
     for idx in 2..27u32 {
         let key: String = format!("cmp-{idx}");
         let _: Option<Broadcast<u64>> = table.insert_with_hash(0, &key, Broadcast::new(4));
@@ -108,4 +100,23 @@ fn test_shard_table_tombstone_compaction_reuses_capacity() {
     assert!(table.get_by_hash(0, "cmp-27").is_some());
     assert!(table.get_by_hash(0, "cmp-16").is_some());
     assert!(table.get_by_hash(0, "cmp-0").is_none());
+}
+
+#[test]
+fn test_drain_biased_owner_waits_for_active_owner_exit() {
+    let tx: Broadcast<u64> = Broadcast::new(8);
+    let _rx: BroadcastReceiver<u64> = tx.subscribe();
+    assert_eq!(tx.send(1).unwrap(), 1);
+    let inner: Arc<BroadcastInner<u64>> = Arc::clone(tx.get_inner());
+    let _: u32 = inner.enter_biased_owner();
+    let peer_inner: Arc<BroadcastInner<u64>> = Arc::clone(&inner);
+    let peer: JoinHandle<()> = thread::spawn(move || {
+        let _guard: TailLockGuard<'_> = peer_inner.lock_tail();
+    });
+    while (inner.lock_flags.load(Ordering::Acquire) & LOCK_BIT) == 0 {
+        thread::yield_now();
+    }
+    thread::sleep(Duration::from_millis(2));
+    inner.exit_biased_owner();
+    peer.join().unwrap();
 }

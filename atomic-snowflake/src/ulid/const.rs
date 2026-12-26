@@ -19,19 +19,22 @@ pub(crate) const CROCKFORD_PAIRS_U16: [u16; 1024] = {
 };
 
 /// SIMD byte-pair shuffle mask preparing big-endian `u16` lanes for ULID symbols `0..16` (`0xff` zeros lane 0 high byte).
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
-))]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 pub(crate) const ULID_ENC_SHUF0: [u8; 16] = [0, 0xff, 2, 1, 3, 2, 4, 3, 5, 4, 7, 6, 8, 7, 9, 8];
 
 /// SIMD byte-pair shuffle mask preparing big-endian `u16` lanes for ULID symbols `10..26`.
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
-))]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 pub(crate) const ULID_ENC_SHUF1: [u8; 16] =
     [7, 6, 8, 7, 9, 8, 10, 9, 12, 11, 13, 12, 14, 13, 15, 14];
+
+/// Little-endian ARM64 NEON shuffle mask loading ULID symbols `0..16` directly from `u128` memory without byte-swap.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const ULID_ENC_SHUF0_LE: [u8; 16] =
+    [15, 0xff, 13, 14, 12, 13, 11, 12, 10, 11, 8, 9, 7, 8, 6, 7];
+
+/// Little-endian ARM64 NEON shuffle mask loading ULID symbols `10..26` directly from `u128` memory without byte-swap.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const ULID_ENC_SHUF1_LE: [u8; 16] = [8, 9, 7, 8, 6, 7, 5, 6, 3, 4, 2, 3, 1, 2, 0, 1];
 
 /// NEON negative right-shift counts extracting even ULID symbols (`0, 2, ..., 14`) from `ULID_ENC_SHUF0`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -104,19 +107,19 @@ pub(crate) const CROCKFORD_NEON_LUT: [u8; 64] = {
     table[(b'L' - b'0') as usize] = 0x81;
     table
 };
-/// 32-byte ARM64 NEON letter-only Crockford Base32 LUT (`(ch & 0xdf) - b'A'`, 2-register `vqtbl2q_u8`).
+/// 48-byte ARM64 NEON unified Crockford Base32 LUT (`'0'..='Z'` folded via `vqtbl3q_u8`).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const CROCKFORD_LETTER_LUT: [u8; 32] = {
-    let mut table: [u8; 32] = [0u8; 32];
-    let mut i: usize = 10;
+pub(crate) const CROCKFORD_NEON_LUT48: [u8; 48] = {
+    let mut table: [u8; 48] = [0u8; 48];
+    let mut i: usize = 0;
     while i < 32 {
         let ch: u8 = CROCKFORD_ENCODE[i];
-        table[(ch - b'A') as usize] = (i as u8) | 0x80;
+        table[(ch - b'0') as usize] = (i as u8) | 0x80;
         i += 1;
     }
-    table[(b'O' - b'A') as usize] = 0x80;
-    table[(b'I' - b'A') as usize] = 0x81;
-    table[(b'L' - b'A') as usize] = 0x81;
+    table[(b'O' - b'0') as usize] = 0x80;
+    table[(b'I' - b'0') as usize] = 0x81;
+    table[(b'L' - b'0') as usize] = 0x81;
     table
 };
 /// Lane-0 NEON bias folding ULID leading-digit overflow (`> 7`) into the single `< 0x80` validity check.

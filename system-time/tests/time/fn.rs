@@ -303,4 +303,8 @@ fn test_unix_utc_timestamp_accessors_consistency() {
     assert_eq!(rfc_us[19], b'.');
     assert_eq!(rfc_us[26], b'Z');
     assert!(rfc_us[20..26].iter().all(|b: &u8| b.is_ascii_digit()));
+    thread::sleep(Duration::from_millis(2));
+    let nanos_calib_1: u64 = SystemClock::unix_nanos();
+    let nanos_calib_2: u64 = SystemClock::unix_nanos();
+    assert!(nanos_calib_2 >= nanos_calib_1);
 }

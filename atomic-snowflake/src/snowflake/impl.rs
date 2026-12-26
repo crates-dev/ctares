@@ -436,7 +436,87 @@ impl SnowflakeId {
         Ok(Self::from_u64(acc))
     }
 
-    /// Parses a slice of decimal Snowflake strings into `out` with a single allocation and direct spare-capacity writes.
+    /// Packs two validated 16-digit NEON digit vectors (`0..=9` per lane) into two 64-bit unsigned integers.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Sixteen validated decimal digits for the first string.
+    /// - `uint8x16_t` - Sixteen validated decimal digits for the second string.
+    /// - `uint8x16_t` - Constant vector of `10u8`.
+    /// - `uint16x8_t` - Constant vector of `100u16`.
+    /// - `uint32x4_t` - Constant vector of `10_000u32`.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Parsed 16-digit integers `(val_a, val_b)`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn pack_16_digits_pair_neon(
+        da: uint8x16_t,
+        db: uint8x16_t,
+        v10: uint8x16_t,
+        v100: uint16x8_t,
+        v10000: uint32x4_t,
+    ) -> (u64, u64) {
+        unsafe {
+            let even8: uint8x16_t = vuzp1q_u8(da, db);
+            let odd8: uint8x16_t = vuzp2q_u8(da, db);
+            let pairs_a: uint16x8_t = vmlal_u8(
+                vmovl_u8(vget_low_u8(odd8)),
+                vget_low_u8(even8),
+                vget_low_u8(v10),
+            );
+            let pairs_b: uint16x8_t = vmlal_high_u8(vmovl_high_u8(odd8), even8, v10);
+            let even16: uint16x8_t = vuzp1q_u16(pairs_a, pairs_b);
+            let odd16: uint16x8_t = vuzp2q_u16(pairs_a, pairs_b);
+            let quads_a: uint32x4_t = vmlal_u16(
+                vmovl_u16(vget_low_u16(odd16)),
+                vget_low_u16(even16),
+                vget_low_u16(v100),
+            );
+            let quads_b: uint32x4_t = vmlal_high_u16(vmovl_high_u16(odd16), even16, v100);
+            let even32: uint32x4_t = vuzp1q_u32(quads_a, quads_b);
+            let odd32: uint32x4_t = vuzp2q_u32(quads_a, quads_b);
+            let octs_a: uint64x2_t = vmlal_u32(
+                vmovl_u32(vget_low_u32(odd32)),
+                vget_low_u32(even32),
+                vget_low_u32(v10000),
+            );
+            let octs_b: uint64x2_t = vmlal_high_u32(vmovl_high_u32(odd32), even32, v10000);
+            let val_a: u64 = vgetq_lane_u64::<0>(octs_a) * POW10_8 + vgetq_lane_u64::<1>(octs_a);
+            let val_b: u64 = vgetq_lane_u64::<0>(octs_b) * POW10_8 + vgetq_lane_u64::<1>(octs_b);
+            (val_a, val_b)
+        }
+    }
+
+    /// Appends `0..=3` trailing ASCII decimal digits from `ptr[16..len]` onto `prefix16`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base string pointer with `16 <= len <= 19`.
+    /// - `usize` - Total byte length in `16..=19`.
+    /// - `u64` - Parsed value of the first 16 digits.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self>` - Parsed Snowflake ID, or `None` if any tail byte is non-decimal.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn finish_tail_16_to_19(ptr: *const u8, len: usize, prefix16: u64) -> Option<Self> {
+        let mut acc: u64 = prefix16;
+        let mut pos: usize = 16;
+        while pos < len {
+            let d: u8 = unsafe { *ptr.add(pos) }.wrapping_sub(ASCII_ZERO_BYTE);
+            if d > 9 {
+                return None;
+            }
+            acc = acc * 10 + u64::from(d);
+            pos += 1;
+        }
+        Some(Self::from_u64(acc))
+    }
+
+    /// Parses a slice of decimal Snowflake strings into `out` with 4-way NEON/SWAR vectorization and direct writes.
     ///
     /// # Arguments
     ///
@@ -459,20 +539,84 @@ impl SnowflakeId {
         out.reserve(len);
         let dst: *mut SnowflakeId = out.as_mut_ptr();
         let mut idx: usize = 0;
-        while idx + 1 < len {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let v30: uint8x16_t = vdupq_n_u8(ASCII_ZERO_BYTE);
+            let v10: uint8x16_t = vdupq_n_u8(10);
+            let v100: uint16x8_t = vdupq_n_u16(100);
+            let v10000: uint32x4_t = vdupq_n_u32(10_000);
+            while idx + 3 < len {
+                let ba: &[u8] = inputs.get_unchecked(idx).as_ref().as_bytes();
+                let bb: &[u8] = inputs.get_unchecked(idx + 1).as_ref().as_bytes();
+                let bc: &[u8] = inputs.get_unchecked(idx + 2).as_ref().as_bytes();
+                let bd: &[u8] = inputs.get_unchecked(idx + 3).as_ref().as_bytes();
+                let la: usize = ba.len();
+                let lb: usize = bb.len();
+                let lc: usize = bc.len();
+                let ld: usize = bd.len();
+                if ((la.wrapping_sub(16))
+                    | (lb.wrapping_sub(16))
+                    | (lc.wrapping_sub(16))
+                    | (ld.wrapping_sub(16)))
+                    >= 4
+                {
+                    break;
+                }
+                let pa: *const u8 = ba.as_ptr();
+                let pb: *const u8 = bb.as_ptr();
+                let pc: *const u8 = bc.as_ptr();
+                let pd: *const u8 = bd.as_ptr();
+                let da: uint8x16_t = vsubq_u8(vld1q_u8(pa), v30);
+                let db: uint8x16_t = vsubq_u8(vld1q_u8(pb), v30);
+                let dc: uint8x16_t = vsubq_u8(vld1q_u8(pc), v30);
+                let dd: uint8x16_t = vsubq_u8(vld1q_u8(pd), v30);
+                if vmaxvq_u8(vmaxq_u8(vmaxq_u8(da, db), vmaxq_u8(dc, dd))) > 9 {
+                    break;
+                }
+                let (pre_a, pre_b): (u64, u64) =
+                    Self::pack_16_digits_pair_neon(da, db, v10, v100, v10000);
+                let (pre_c, pre_d): (u64, u64) =
+                    Self::pack_16_digits_pair_neon(dc, dd, v10, v100, v10000);
+                let (Some(sa), Some(sb), Some(sc), Some(sd)): (
+                    Option<Self>,
+                    Option<Self>,
+                    Option<Self>,
+                    Option<Self>,
+                ) = (
+                    Self::finish_tail_16_to_19(pa, la, pre_a),
+                    Self::finish_tail_16_to_19(pb, lb, pre_b),
+                    Self::finish_tail_16_to_19(pc, lc, pre_c),
+                    Self::finish_tail_16_to_19(pd, ld, pre_d),
+                ) else {
+                    break;
+                };
+                dst.add(idx).write(sa);
+                dst.add(idx + 1).write(sb);
+                dst.add(idx + 2).write(sc);
+                dst.add(idx + 3).write(sd);
+                idx += 4;
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        while idx + 3 < len {
             let a: SnowflakeId = Self::parse(unsafe { inputs.get_unchecked(idx) }.as_ref())?;
             let b: SnowflakeId = Self::parse(unsafe { inputs.get_unchecked(idx + 1) }.as_ref())?;
+            let c: SnowflakeId = Self::parse(unsafe { inputs.get_unchecked(idx + 2) }.as_ref())?;
+            let d: SnowflakeId = Self::parse(unsafe { inputs.get_unchecked(idx + 3) }.as_ref())?;
             unsafe {
                 dst.add(idx).write(a);
                 dst.add(idx + 1).write(b);
+                dst.add(idx + 2).write(c);
+                dst.add(idx + 3).write(d);
             }
-            idx += 2;
+            idx += 4;
         }
-        if idx < len {
+        while idx < len {
             let tail: SnowflakeId = Self::parse(unsafe { inputs.get_unchecked(idx) }.as_ref())?;
             unsafe {
                 dst.add(idx).write(tail);
             }
+            idx += 1;
         }
         unsafe {
             out.set_len(len);
@@ -738,21 +882,18 @@ impl SnowflakeGenerator {
         let rel_now: u64 = now_unix_ms.saturating_sub(*epoch_ms) & TIMESTAMP_MASK;
         let gen_id: u64 = *instance_id;
         let tls_first: Option<u64> =
-            THREAD_SNOWFLAKE_LEASE.with(|cell: &Cell<[(u64, u64, u64); 2]>| {
-                let mut slots: [(u64, u64, u64); 2] = cell.get();
+            THREAD_SNOWFLAKE_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64); 2]>| {
+                let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut *cell.get() };
                 if slots[0].0 == gen_id {
                     let want_end: u64 = slots[0].1.saturating_add(count as u64);
                     if want_end <= slots[0].2 && rel_now <= (slots[0].1 >> SEQUENCE_BITS) {
                         let first: u64 = slots[0].1;
                         slots[0].1 = want_end;
-                        cell.set(slots);
                         return Some(first);
                     }
                     slots[0].1 = slots[0].2;
-                    cell.set(slots);
                 } else if slots[1].0 == gen_id {
                     slots[1].1 = slots[1].2;
-                    cell.set(slots);
                 }
                 None
             });
@@ -825,28 +966,28 @@ impl SnowflakeGenerator {
         } = self;
         let rel_now: u64 = now_unix_ms.saturating_sub(*epoch_ms) & TIMESTAMP_MASK;
         let gen_id: u64 = *instance_id;
-        let hit: Option<u64> = THREAD_SNOWFLAKE_LEASE.with(|cell: &Cell<[(u64, u64, u64); 2]>| {
-            let mut slots: [(u64, u64, u64); 2] = cell.get();
-            if slots[0].0 == gen_id
-                && slots[0].1 < slots[0].2
-                && rel_now <= (slots[0].1 >> SEQUENCE_BITS)
-            {
-                let cur: u64 = slots[0].1;
-                slots[0].1 = cur + 1;
-                cell.set(slots);
-                return Some(cur);
-            }
-            if slots[1].0 == gen_id
-                && slots[1].1 < slots[1].2
-                && rel_now <= (slots[1].1 >> SEQUENCE_BITS)
-            {
-                let cur: u64 = slots[1].1;
-                slots[1].1 = cur + 1;
-                cell.set([slots[1], slots[0]]);
-                return Some(cur);
-            }
-            None
-        });
+        let hit: Option<u64> =
+            THREAD_SNOWFLAKE_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64); 2]>| {
+                let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut *cell.get() };
+                if slots[0].0 == gen_id
+                    && slots[0].1 < slots[0].2
+                    && rel_now <= (slots[0].1 >> SEQUENCE_BITS)
+                {
+                    let cur: u64 = slots[0].1;
+                    slots[0].1 = cur + 1;
+                    return Some(cur);
+                }
+                if slots[1].0 == gen_id
+                    && slots[1].1 < slots[1].2
+                    && rel_now <= (slots[1].1 >> SEQUENCE_BITS)
+                {
+                    let cur: u64 = slots[1].1;
+                    slots[1].1 = cur + 1;
+                    slots.swap(0, 1);
+                    return Some(cur);
+                }
+                None
+            });
         if let Some(cur) = hit {
             let next_ts: u64 = (cur >> SEQUENCE_BITS) & TIMESTAMP_MASK;
             let next_seq: u64 = cur & SEQUENCE_MASK;
@@ -897,15 +1038,15 @@ impl SnowflakeGenerator {
                 batch_len = count;
                 Some(first + count - 1)
             });
-        THREAD_SNOWFLAKE_LEASE.with(|cell: &Cell<[(u64, u64, u64); 2]>| {
-            let slots: [(u64, u64, u64); 2] = cell.get();
+        THREAD_SNOWFLAKE_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64); 2]>| {
+            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut *cell.get() };
             let next_slot: (u64, u64, u64) = (gen_id, out_first + 1, out_first + batch_len);
             let backup: (u64, u64, u64) = if slots[0].0 == gen_id {
                 slots[1]
             } else {
                 slots[0]
             };
-            cell.set([next_slot, backup]);
+            *slots = [next_slot, backup];
         });
         let out_ts: u64 = (out_first >> SEQUENCE_BITS) & TIMESTAMP_MASK;
         let out_seq: u64 = out_first & SEQUENCE_MASK;

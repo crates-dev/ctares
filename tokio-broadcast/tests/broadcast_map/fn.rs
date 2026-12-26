@@ -750,6 +750,102 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
         2
     );
     drop(compact_rxs);
+    let ov_small: BroadcastMap<u64> = BroadcastMap::new();
+    let mut ov_small_rxs: Vec<BroadcastReceiver<u64>> = Vec::with_capacity(512);
+    for idx in 0..512usize {
+        let k: String = format!("ovs-{idx:04}");
+        ov_small_rxs.push(ov_small.subscribe_or_insert(&k, 4));
+    }
+    assert_eq!(ov_small.prune_empty(), 0);
+    for idx in 0..512usize {
+        let k: String = format!("ovs-{idx:04}");
+        assert!(ov_small.insert(&k, 4).is_some());
+    }
+    assert_eq!(ov_small.keys().len(), 512);
+    assert!(format!("{ov_small:?}").contains("ovs-0000"));
+    let ov_small_clone: BroadcastMap<u64> = ov_small.clone();
+    assert_eq!(ov_small_clone.len(), 512);
+    let ov_small_slice: Vec<(String, u64)> = (0..64usize)
+        .map(|idx: usize| (format!("ovs-{idx:04}"), idx as u64))
+        .chain((0..64usize).map(|idx: usize| (format!("ovs-miss-{idx:04}"), idx as u64)))
+        .collect();
+    let _: usize = ov_small.try_send_slice(&ov_small_slice);
+    for idx in 0..256usize {
+        let k: String = format!("ovs-{idx:04}");
+        let _: Option<Broadcast<u64>> = ov_small.unsubscribe(&k);
+    }
+    for idx in 0..128usize {
+        let k: String = format!("ovs-new-{idx:04}");
+        let _: Option<Broadcast<u64>> = ov_small.insert(&k, 4);
+    }
+    for idx in 256..512usize {
+        let k: String = format!("ovs-{idx:04}");
+        let _: Option<Broadcast<u64>> = ov_small.insert(&k, 4);
+    }
+    ov_small_rxs.truncate(128);
+    assert!(ov_small.prune_empty() > 0);
+    drop(ov_small_rxs);
+    let _: usize = ov_small.prune_empty();
+    assert_eq!(ov_small.len(), 0);
+    let ov_big: BroadcastMap<u64> = BroadcastMap::new();
+    let mut ov_big_rxs: Vec<BroadcastReceiver<u64>> = Vec::with_capacity(4_800);
+    for idx in 0..4_800usize {
+        let k: String = format!("ovb-{idx:04}");
+        ov_big_rxs.push(ov_big.subscribe_or_insert(&k, 4));
+    }
+    assert_eq!(ov_big.prune_empty(), 0);
+    assert_eq!(ov_big.keys().len(), 4_800);
+    assert!(format!("{ov_big:?}").contains("ovb-0000"));
+    let ov_big_clone: BroadcastMap<u64> = ov_big.clone();
+    assert_eq!(ov_big_clone.len(), 4_800);
+    let ov_big_slice: Vec<(String, u64)> = (0..128usize)
+        .map(|idx: usize| (format!("ovb-{idx:04}"), idx as u64))
+        .chain((0..256usize).map(|idx: usize| (format!("ovb-miss-{idx:04}"), idx as u64)))
+        .collect();
+    assert_eq!(ov_big.try_send_slice(&ov_big_slice), 128);
+    assert!(!ov_big.unsubscribe_if_empty("ovb-missing-in-populated-shard"));
+    for idx in 0..256usize {
+        let k: String = format!("ovb-{idx:04}");
+        assert!(ov_big.insert(&k, 4).is_some());
+    }
+    for idx in 0..64usize {
+        let k: String = format!("ovb-{idx:04}");
+        let _: Option<Broadcast<u64>> = ov_big.unsubscribe(&k);
+    }
+    ov_big_rxs.truncate(2_400);
+    assert!(ov_big.prune_empty() > 0);
+    drop(ov_big_rxs);
+    assert!(ov_big.prune_empty() > 0);
+    assert_eq!(ov_big.len(), 0);
+    let eq_map: BroadcastMap<u64> = BroadcastMap::new();
+    let k2: &str = "ab";
+    let k5: &str = "abcde";
+    let k10: &str = "abcdefghij";
+    let k30: &str = "012345678901234567890123456789";
+    let _rx2: BroadcastReceiver<u64> = eq_map.subscribe_or_insert(k2, 64);
+    let _rx5: BroadcastReceiver<u64> = eq_map.subscribe_or_insert(k5, 64);
+    let _rx10: BroadcastReceiver<u64> = eq_map.subscribe_or_insert(k10, 64);
+    let _rx30: BroadcastReceiver<u64> = eq_map.subscribe_or_insert(k30, 64);
+    let eq_owned: Vec<(String, u64)> = vec![
+        (k2.to_owned(), 1),
+        (k2.to_owned(), 2),
+        ("ac".to_owned(), 3),
+        (k5.to_owned(), 4),
+        (k5.to_owned(), 5),
+        ("abcdf".to_owned(), 6),
+        (k10.to_owned(), 7),
+        (k10.to_owned(), 8),
+        ("abcdefghik".to_owned(), 9),
+        (k30.to_owned(), 10),
+        (k30.to_owned(), 11),
+        ("012345678901234567890123456780".to_owned(), 12),
+        (k2.to_owned(), 13),
+        (k5.to_owned(), 14),
+        (k10.to_owned(), 15),
+        (k30.to_owned(), 16),
+    ];
+    assert_eq!(eq_map.try_send_slice(&eq_owned), 12);
+    assert_eq!(eq_map.try_send_batch(eq_owned), 12);
     println!(
         "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op try_send_burst={burst_ns:.2}ns/op pinned_try_send={pin_ns:.2}ns/op"
     );

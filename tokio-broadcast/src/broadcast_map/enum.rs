@@ -13,14 +13,3 @@ pub(crate) enum SmallKey {
     /// Heap-allocated fallback for keys longer than `SMALL_KEY_CAP` bytes.
     Heap(String),
 }
-
-/// Per-shard channel storage optimizing empty and single-entry shards without table indirection.
-#[derive(Clone, Debug)]
-pub(crate) enum ShardStorage<T: BroadcastTrait> {
-    /// No channels currently reside in this shard.
-    Empty,
-    /// Single channel stored inline inside the shard's cache line.
-    One(BroadcastSlot<T>),
-    /// Open-addressing hash table used when a shard holds multiple channels.
-    Many(Box<BroadcastShardTable<T>>),
-}
