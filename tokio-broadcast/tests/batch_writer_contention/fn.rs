@@ -47,4 +47,11 @@ fn test_try_send_batch_handles_active_writer_flag_and_overflow_fallback() {
         total += h.join().unwrap();
     }
     assert_eq!(total, 72);
+    let active_counter: AtomicU32 = AtomicU32::new(0);
+    let mut paused_guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&active_counter);
+    assert_eq!(active_counter.load(Ordering::Relaxed), 1);
+    paused_guard.pause();
+    assert_eq!(active_counter.load(Ordering::Relaxed), 0);
+    drop(paused_guard);
+    assert_eq!(active_counter.load(Ordering::Relaxed), 0);
 }

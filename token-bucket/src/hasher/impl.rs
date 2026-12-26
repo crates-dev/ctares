@@ -72,7 +72,11 @@ impl FastDivU64 {
     /// - `u64` - Exact unsigned quotient.
     #[inline(always)]
     pub(crate) fn div(&self, n: u64) -> u64 {
-        let t1: u64 = (((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64;
+        let mul: u64 = self.get_mul();
+        if mul == 0 {
+            return n >> self.get_sh2();
+        }
+        let t1: u64 = (((mul as u128).wrapping_mul(n as u128)) >> 64) as u64;
         (((n.wrapping_sub(t1)) >> self.get_sh1()).wrapping_add(t1)) >> self.get_sh2()
     }
 }

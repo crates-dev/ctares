@@ -15,14 +15,47 @@ pub(crate) const DEQUE_INITIAL_CAP: usize = 256;
 /// Initial pre-allocated capacity of each per-worker O(1)-swapped contiguous inbox buffer.
 pub(crate) const INITIAL_INBOX_CAP: usize = 256;
 
+/// Power-of-two slot capacity of each per-worker wait-free-producer SPSC fast ring.
+pub(crate) const FAST_RING_CAP: usize = 8_192;
+
+/// Bitmask for modular indexing into [`FAST_RING_CAP`].
+pub(crate) const FAST_RING_MASK: usize = FAST_RING_CAP - 1;
+
+/// Maximum number of tasks drained from a worker's fast ring per batch.
+pub(crate) const FAST_RING_DRAIN_MAX: usize = 512;
+
 /// Maximum number of tasks popped from a local Chase-Lev deque in a single fenced batch.
-pub(crate) const DEQUE_POP_BATCH: usize = 32;
+pub(crate) const DEQUE_POP_BATCH: usize = 64;
 
-/// Number of `spin_loop` iterations a worker performs before parking when truly idle.
-pub(crate) const WORKER_SPIN_LIMIT: u32 = 64;
+/// Number of exponential backoff rounds a worker performs before stealing or parking.
+pub(crate) const WORKER_SPIN_LIMIT: u32 = 32;
 
-/// Right shift determining consecutive task batch size routed to each worker slot (`1 << 7 = 128`).
-pub(crate) const DISPATCH_BATCH_SHIFT: u32 = 7;
+/// Initial spin pause iterations after an empty ring poll to coalesce producer cache-line writes.
+pub(crate) const WORKER_INIT_PAUSE: u32 = 16;
+
+/// Maximum spin pause iterations per backoff round before stealing or parking.
+pub(crate) const WORKER_MAX_PAUSE: u32 = 64;
+
+/// Right shift determining consecutive task batch size routed to each worker slot (`1 << 8 = 256`).
+pub(crate) const DISPATCH_BATCH_SHIFT: u32 = 8;
+
+/// Linux `SYS_membarrier` syscall number on x86_64.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) const SYS_MEMBARRIER: isize = 324;
+
+/// Linux `SYS_membarrier` syscall number on aarch64.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) const SYS_MEMBARRIER: isize = 283;
+
+/// Linux `membarrier` command issuing an expedited process-wide memory barrier.
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 8;
+
+/// Linux `membarrier` command registering the process for expedited private barriers.
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 16;
 
 /// Non-zero mixing seed for per-worker xorshift64 randomized 2-choice stealing.
 pub(crate) const STEAL_RNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;

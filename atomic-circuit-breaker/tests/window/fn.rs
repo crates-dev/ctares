@@ -81,4 +81,21 @@ fn test_window_power_of_two_stale_cycle_and_stale_generation() {
     assert_eq!(gen_cb.state(), CircuitState::Closed);
     gen_cb.record_failure_at_ns(0);
     assert_eq!(gen_cb.snapshot_at_ns(0).get_window_failures(), 0);
+    let mt_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(cfg).unwrap());
+    mt_cb.record_failure_at_ns(16);
+    mt_cb.record_failure_at_ns(32);
+    let peer_cb: Arc<CircuitBreaker> = Arc::clone(&mt_cb);
+    let peer: JoinHandle<()> = thread::spawn(move || {
+        peer_cb.record_failure_at_ns(16);
+        peer_cb.record_failure_at_ns(32);
+        peer_cb.record_success_at_ns(16);
+    });
+    peer.join().unwrap();
+    let mt_snap: CircuitSnapshot = mt_cb.snapshot_at_ns(32);
+    assert_eq!(mt_snap.get_window_failures(), 4);
+    assert_eq!(mt_snap.get_window_successes(), 1);
+    mt_cb.reset();
+    let cleared: CircuitSnapshot = mt_cb.snapshot_at_ns(32);
+    assert_eq!(cleared.get_window_failures(), 0);
+    assert_eq!(cleared.get_window_successes(), 0);
 }

@@ -618,6 +618,27 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
         map.try_send_batch([("missing-key", 1u64), (key_refs[0], 2u64)]),
         1
     );
+    let small_slice: [(&str, u64); 2] = [("missing-key", 10u64), (key_refs[1], 11u64)];
+    assert_eq!(map.try_send_slice(&small_slice), 1);
+    let large_slice: Vec<(&str, u64)> = key_refs
+        .iter()
+        .enumerate()
+        .map(|(idx, k): (usize, &&str)| (*k, idx as u64))
+        .collect();
+    assert_eq!(map.try_send_slice(&large_slice), 64);
+    let short_rx: BroadcastReceiver<u64> = map.subscribe_or_insert("s1", 8);
+    assert_eq!(map.try_send("s1", 42).unwrap(), Some(1));
+    assert_eq!(map.try_send("s1\0", 42).unwrap(), None);
+    let long_key: &str = "very-long-channel-name-exceeding-twenty-two-bytes";
+    let long_rx: BroadcastReceiver<u64> = map.subscribe_or_insert(long_key, 8);
+    assert_eq!(map.try_send(long_key, 99).unwrap(), Some(1));
+    assert_eq!(
+        map.try_send("very-long-channel-name-other-suffix", 99)
+            .unwrap(),
+        None
+    );
+    drop(short_rx);
+    drop(long_rx);
     drop(rxs);
     assert_eq!(map.try_send_batch([(key_refs[0], 3u64)]), 0);
     println!(

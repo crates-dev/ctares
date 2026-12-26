@@ -32,10 +32,18 @@ pub(crate) struct SlidingWindow {
     pub(crate) owner_tid: AtomicU64,
     /// Bitmask tracking which of the 32 shared success stripes have been written since last clear.
     pub(crate) active_stripes: AtomicU32,
+    /// Flag set once the single owner has recorded at least one success since last clear.
+    pub(crate) has_owner_successes: AtomicBool,
+    /// Flag set once the single owner has recorded at least one failure since last clear.
+    pub(crate) has_owner_failures: AtomicBool,
+    /// Flag set once any concurrent or batch failure has been recorded into `failures`.
+    pub(crate) has_shared_failures: AtomicBool,
     /// Cache-line-isolated 8-lane ILP success ring counters exclusively written by `owner_tid`.
     pub(crate) owner_successes: CachePadded<[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS]>,
     /// Cache-line-isolated 32-way (`8` thread groups x `4` ILP lanes) success ring counters for concurrent writers.
     pub(crate) successes: [CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES],
-    /// Cache-line-isolated failure ring counters (`16` slots).
+    /// Cache-line-isolated failure ring counters exclusively written by `owner_tid`.
+    pub(crate) owner_failures: CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>,
+    /// Cache-line-isolated shared failure ring counters (`16` slots) for concurrent and batch writers.
     pub(crate) failures: CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>,
 }

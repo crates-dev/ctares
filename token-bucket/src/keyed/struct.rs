@@ -29,7 +29,9 @@ pub(crate) struct ShardKey<K> {
 
 /// Zero-dependency SoA open-addressing shard map isolating read-only keys from mutable atomic entries.
 pub(crate) struct ShardMap<K> {
-    /// 1-byte per-slot control metadata (`0` empty, `1` tombstone, `0x80|h2` occupied).
+    /// Inline 1-byte control metadata used directly whenever `cap <= SHARD_INLINE_CTRL_CAP`.
+    pub(crate) inline_ctrl: [u8; SHARD_INLINE_CTRL_CAP],
+    /// Heap-backed 1-byte per-slot control metadata used only when `cap > SHARD_INLINE_CTRL_CAP`.
     pub(crate) ctrl: Vec<u8>,
     /// Parallel read-only `(hash, key)` slot storage initialized iff `ctrl[idx] >= SLOT_OCCUPIED_BIT`.
     pub(crate) keys: Vec<MaybeUninit<ShardKey<K>>>,
@@ -37,23 +39,26 @@ pub(crate) struct ShardMap<K> {
     pub(crate) entries: Vec<KeyEntry>,
     /// Cache-line-isolated 128-byte atomic state storage allocated on demand for contended shards.
     pub(crate) padded: Box<[PaddedKeyEntry]>,
+    /// Active power-of-two slot capacity (`0` when empty).
+    pub(crate) cap: u32,
     /// Number of live keys stored in the table.
     pub(crate) len: u32,
-    /// Number of tombstone markers currently present in `ctrl`.
+    /// Number of tombstone markers currently present in control metadata.
     pub(crate) tombstones: u32,
     /// Rolling clock-sweep cursor for O(1) bounded eviction on large shards.
     pub(crate) evict_cursor: u32,
 }
 
 /// Thread-private hot-key token lease state stored inline in its owning `ReaderSlot`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LeaseState {
-    /// Raw address of the leased `KeyEntry` (`0` = inactive).
+pub(crate) struct LeaseState<K> {
+    /// Raw address of the leased `KeyEntry` (`0` = inactive, `!= 0` => `key` is initialized).
     pub(crate) entry_addr: usize,
     /// Shard structural epoch captured when the lease was acquired.
     pub(crate) shard_epoch: u64,
-    /// Precomputed 64-bit hash of the leased key for O(1) extended table placement.
+    /// Precomputed 64-bit hash of the leased key for O(1) pre-lock validation and extended table placement.
     pub(crate) key_hash: u64,
+    /// Owned copy of the leased key initialized iff `entry_addr != 0`.
+    pub(crate) key: MaybeUninit<K>,
     /// Earliest valid monotonic timestamp in nanoseconds for this lease.
     pub(crate) anchor_ns: u64,
     /// Exclusive upper monotonic timestamp bound in nanoseconds for this lease.
@@ -69,25 +74,24 @@ pub(crate) struct LeaseState {
 }
 
 /// 4-way inline + lazily allocated 2048-slot 4-way set-associative thread-private lease cache.
-#[derive(Debug)]
-pub(crate) struct LeaseCache {
+pub(crate) struct LeaseCache<K> {
     /// Bitmask of inline ways with active bindings (`bit i` set iff `slots[i].entry_addr != 0`).
     pub(crate) active_mask: u8,
     /// Four inline fully-associative hot-key lease slots for small hot sets.
-    pub(crate) slots: [LeaseState; LEASE_CACHE_WAYS],
+    pub(crate) slots: [LeaseState<K>; LEASE_CACHE_WAYS],
     /// Lazily allocated 512-set x 4-way extended lease table activated when >4 keys contend.
-    pub(crate) ext: Option<Box<[LeaseState]>>,
+    pub(crate) ext: Option<Box<[LeaseState<K>]>>,
 }
 
 /// Cache-line-isolated per-thread reader slot eliminating cross-core RWLock bouncing and RMW ops.
 #[repr(align(128))]
-pub(crate) struct ReaderSlot {
+pub(crate) struct ReaderSlot<K> {
     /// Non-zero OS thread token owning exclusive store access to `active` and `leases` (`0` = unclaimed).
     pub(crate) owner_tid: AtomicU64,
     /// Active reentrant reader nesting count updated with plain `SeqCst`/`Release` stores by `owner_tid`.
     pub(crate) active: AtomicU32,
     /// Thread-private 4-way hot-key lease cache accessed exclusively by `owner_tid`.
-    pub(crate) leases: UnsafeCell<LeaseCache>,
+    pub(crate) leases: UnsafeCell<LeaseCache<K>>,
 }
 
 /// Cache-line-isolated shared fallback reader counter used only when >32 threads collide on a slot.
@@ -161,8 +165,8 @@ pub struct KeyedRateLimiter<K> {
     pub(crate) per_shard_capacity: usize,
     /// Atomic total live entry counter across all shards for O(1) `len` / `is_empty`.
     pub(crate) total_len: AtomicUsize,
-    /// Fixed array of 32 cache-line-isolated per-thread reader slots.
-    pub(crate) reader_slots: Box<[ReaderSlot]>,
+    /// Fixed array of 64 cache-line-isolated per-thread reader slots.
+    pub(crate) reader_slots: Box<[ReaderSlot<K>]>,
     /// Shared fallback reader counter for threads colliding past 32 active slots.
     pub(crate) overflow_readers: OverflowReaders,
     /// Fixed array of 64 cache-line-aligned shards.

@@ -1053,3 +1053,94 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
     }
     writer.join().unwrap();
 }
+
+#[test]
+fn test_keyed_batch_hoisted_policies_and_heap_ctrl_shard() {
+    let gcra_u128_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(u64::MAX / 2, 4).unwrap();
+    let gcra_u128: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(gcra_u128_cfg), 128).unwrap();
+    assert!(gcra_u128.check_at_ns("u128-a", 10).is_allowed());
+    let u128_decs: Vec<RateLimitDecision> = gcra_u128.check_batch_at_ns(&["u128-a"], 20);
+    assert_eq!(u128_decs.len(), 1);
+    assert!(u128_decs[0].is_allowed());
+    let gcra_unit: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 3).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(gcra_unit.check_at_ns("g-u", 0).is_allowed());
+    let unit_decs: Vec<RateLimitDecision> =
+        gcra_unit.check_batch_at_ns(&["g-u", "g-u", "g-u", "g-u"], 10);
+    assert!(unit_decs[0].is_allowed());
+    assert_eq!(unit_decs[0].get_remaining(), 2);
+    assert!(unit_decs[1].is_allowed());
+    assert_eq!(unit_decs[1].get_remaining(), 1);
+    assert!(unit_decs[2].is_allowed());
+    assert_eq!(unit_decs[2].get_remaining(), 0);
+    assert!(!unit_decs[3].is_allowed());
+    let gcra_step: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(10, 3).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(gcra_step.check_at_ns("g-s", 0).is_allowed());
+    let step_decs: Vec<RateLimitDecision> =
+        gcra_step.check_batch_at_ns(&["g-s", "g-s", "g-s", "g-s"], 100);
+    assert!(step_decs[0].is_allowed());
+    assert!(step_decs[1].is_allowed());
+    assert!(step_decs[2].is_allowed());
+    assert!(!step_decs[3].is_allowed());
+    let tb_unit: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(2, 1, 1).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(tb_unit.check_at_ns("tb-1", 10).is_allowed());
+    let tb1_decs: Vec<RateLimitDecision> = tb_unit.check_batch_at_ns(&["tb-1", "tb-1", "tb-1"], 10);
+    assert!(tb1_decs[0].is_allowed());
+    assert!(!tb1_decs[1].is_allowed());
+    assert!(!tb1_decs[2].is_allowed());
+    let tb1_rewind: Vec<RateLimitDecision> = tb_unit.check_batch_at_ns(&["tb-1"], 5);
+    assert!(!tb1_rewind[0].is_allowed());
+    let tb1_full: Vec<RateLimitDecision> = tb_unit.check_batch_at_ns(&["tb-1"], 100);
+    assert!(tb1_full[0].is_allowed());
+    assert_eq!(tb1_full[0].get_remaining(), 1);
+    let tb_step: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(3, 1, 10).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(tb_step.check_at_ns("tb-s", 0).is_allowed());
+    let tbs_decs: Vec<RateLimitDecision> = tb_step.check_batch_at_ns(&["tb-s", "tb-s"], 10);
+    assert!(tbs_decs[0].is_allowed());
+    assert!(tbs_decs[1].is_allowed());
+    let tb_multi: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(10, 3, 10).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(tb_multi.check_at_ns("tb-m", 0).is_allowed());
+    let tbm_decs: Vec<RateLimitDecision> = tb_multi.check_batch_at_ns(&["tb-m"], 10);
+    assert!(tbm_decs[0].is_allowed());
+    let heap_lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(10, 5).unwrap()),
+        8_192,
+    )
+    .unwrap();
+    for k in 0..48u32 {
+        assert!(
+            heap_lim
+                .check_at_ns(&CollidingKey(k), 1_000 + (k as u64))
+                .is_allowed()
+        );
+    }
+    assert!(heap_lim.contains_key(&CollidingKey(47)));
+    assert!(heap_lim.remove(&CollidingKey(47)));
+    assert!(heap_lim.evict_older_than_ns(1_010) > 0);
+    assert!(heap_lim.evict_idle_at_ns(100_000) > 0);
+    for k in 100..148u32 {
+        assert!(heap_lim.check_at_ns(&CollidingKey(k), 200_000).is_allowed());
+    }
+    heap_lim.clear();
+    assert!(heap_lim.is_empty());
+}

@@ -1,38 +1,5 @@
 use super::*;
 
-/// Returns a unique non-zero 64-bit token identifying the calling OS thread.
-///
-/// # Returns
-///
-/// - `u64` - Non-zero thread identifier.
-#[inline(always)]
-pub(crate) fn fast_thread_token() -> u64 {
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    {
-        let raw: u64;
-        unsafe {
-            asm!(
-                "mrs {}, tpidrro_el0",
-                out(reg) raw,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
-        (raw & !7) | 1
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-    {
-        FALLBACK_THREAD_TOKEN.with(|cell: &Cell<u64>| {
-            let cached: u64 = cell.get();
-            if cached != 0 {
-                return cached;
-            }
-            let next: u64 = NEXT_SNOWFLAKE_THREAD_ID.fetch_add(2, Ordering::Relaxed);
-            cell.set(next);
-            next
-        })
-    }
-}
-
 /// Reads the ARMv8 userspace virtual counter register in one instruction.
 ///
 /// # Returns

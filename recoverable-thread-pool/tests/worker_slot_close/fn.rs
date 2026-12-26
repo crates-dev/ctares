@@ -81,6 +81,59 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
     }
     drop(drop_deque);
     assert_eq!(Arc::strong_count(&drop_cnt), 1);
+    let batch_race: Arc<ChaseLevDeque> = Arc::new(ChaseLevDeque::with_capacity(16));
+    let stop_race: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let mut steal_handles: Vec<JoinHandle<usize>> = Vec::with_capacity(2);
+    for _ in 0..2usize {
+        let dq: Arc<ChaseLevDeque> = Arc::clone(&batch_race);
+        let done: Arc<AtomicBool> = Arc::clone(&stop_race);
+        steal_handles.push(thread::spawn(move || {
+            let mut n: usize = 0;
+            while !done.load(Ordering::Relaxed) {
+                if dq.steal_top().is_some() {
+                    n += 1;
+                }
+            }
+            while dq.steal_top().is_some() {
+                n += 1;
+            }
+            n
+        }));
+    }
+    let mut local_pop: Vec<InlineTask> = Vec::with_capacity(8);
+    let mut saw_rollback: bool = false;
+    let mut popped_total: usize = 0;
+    let mut rounds: usize = 0;
+    while rounds < 20_000 && !saw_rollback {
+        for _ in 0..4usize {
+            batch_race.push_bottom(InlineTask::new_raw(|| {}));
+        }
+        if batch_race.pop_batch_into(&mut local_pop, 8, 2) {
+            if local_pop.len() == 1 {
+                saw_rollback = true;
+            }
+            popped_total += local_pop.len();
+            local_pop.clear();
+        }
+        while batch_race.pop_bottom().is_some() {
+            popped_total += 1;
+        }
+        rounds += 1;
+    }
+    stop_race.store(true, Ordering::Release);
+    let mut stolen_sum: usize = 0;
+    for h in steal_handles {
+        stolen_sum += h.join().unwrap();
+    }
+    assert_eq!(popped_total + stolen_sum, rounds * 4);
+    assert!(saw_rollback);
+    let refresh_deque: ChaseLevDeque = ChaseLevDeque::with_capacity(4);
+    for _ in 0..4usize {
+        refresh_deque.push_bottom(InlineTask::new_raw(|| {}));
+    }
+    assert!(refresh_deque.steal_top().is_some());
+    refresh_deque.push_bottom(InlineTask::new_raw(|| {}));
+    assert_eq!(refresh_deque.len_approx(), 4);
 }
 
 #[test]
@@ -132,12 +185,12 @@ fn test_close_unparks_registered_worker() {
         let _: Result<(), SendError<bool>> = result_tx.send(got_work);
     });
     wait_until_parked(&queue.slots[0]);
-    assert_eq!(queue.parked_count.load(Ordering::SeqCst), 1);
+    assert_eq!(queue.parked_count.value.load(Ordering::SeqCst), 1);
     queue.close();
     let got_work: bool = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(!got_work);
     worker.join().unwrap();
-    assert_eq!(queue.parked_count.load(Ordering::SeqCst), 0);
+    assert_eq!(queue.parked_count.value.load(Ordering::SeqCst), 0);
     assert!(queue.slots[0].closed.load(Ordering::Acquire));
     assert!(!queue.slots[0].parked.load(Ordering::Acquire));
     assert_eq!(queue.pending_count(), 0);
@@ -150,15 +203,15 @@ fn test_close_unparks_registered_worker() {
     assert!(queue.park_and_wait_batch(0, &mut batch, &me));
     batch.clear();
     let q2: SharedQueue = SharedQueue::new(2);
-    assert!(q2.slots[0].register_park(&me, &q2.parked_count));
-    assert_eq!(q2.parked_count.load(Ordering::SeqCst), 1);
-    q2.slots[0].clear_park(&q2.parked_count);
-    assert_eq!(q2.parked_count.load(Ordering::SeqCst), 0);
-    q2.slots[0].clear_park(&q2.parked_count);
+    assert!(q2.slots[0].register_park(&me, &q2.parked_count.value));
+    assert_eq!(q2.parked_count.value.load(Ordering::SeqCst), 1);
+    q2.slots[0].clear_park(&q2.parked_count.value);
+    assert_eq!(q2.parked_count.value.load(Ordering::SeqCst), 0);
+    q2.slots[0].clear_park(&q2.parked_count.value);
     q2.wake_any_parked(0);
-    assert!(q2.slots[1].register_park(&me, &q2.parked_count));
+    assert!(q2.slots[1].register_park(&me, &q2.parked_count.value));
     q2.wake_any_parked(0);
-    assert_eq!(q2.parked_count.load(Ordering::SeqCst), 0);
+    assert_eq!(q2.parked_count.value.load(Ordering::SeqCst), 0);
     q2.slots[0].push_external(InlineTask::new_raw(|| {}));
     assert!(q2.park_and_wait_batch(0, &mut batch, &me));
     batch.clear();
@@ -168,7 +221,7 @@ fn test_close_unparks_registered_worker() {
     q2.slots[1].push_external(InlineTask::new_raw(|| {}));
     assert!(q2.park_and_wait_batch(0, &mut batch, &me));
     batch.clear();
-    assert_eq!(q2.parked_count.load(Ordering::SeqCst), 0);
+    assert_eq!(q2.parked_count.value.load(Ordering::SeqCst), 0);
     let shared_q: Arc<SharedQueue> = Arc::new(SharedQueue::new(2));
     let shared_q_w: Arc<SharedQueue> = Arc::clone(&shared_q);
     let wake_handle: JoinHandle<()> = thread::spawn(move || {
@@ -184,7 +237,7 @@ fn test_close_unparks_registered_worker() {
     let wake_own_handle: JoinHandle<()> = thread::spawn(move || {
         wait_until_parked(&wake_own_w.slots[0]);
         wake_own_w.slots[0].push_external(InlineTask::new_raw(|| {}));
-        let _: bool = wake_own_w.slots[0].wake_if_parked(&wake_own_w.parked_count);
+        let _: bool = wake_own_w.slots[0].wake_if_parked(&wake_own_w.parked_count.value);
     });
     assert!(wake_own_q.park_and_wait_batch(0, &mut batch, &me));
     batch.clear();
@@ -208,9 +261,9 @@ fn test_close_unparks_registered_worker() {
     assert!(q1.slots[0].deque.pop_bottom().is_some());
     drop(guard_one);
     let guard_test: ActiveWorkerGuard = ActiveWorkerGuard::enter(ptr::from_ref(&q3), 0);
-    assert!(q3.slots[1].register_park(&me, &q3.parked_count));
+    assert!(q3.slots[1].register_park(&me, &q3.parked_count.value));
     q3.enqueue(InlineTask::new_raw(|| {}));
-    assert_eq!(q3.parked_count.load(Ordering::SeqCst), 0);
+    assert_eq!(q3.parked_count.value.load(Ordering::SeqCst), 0);
     assert!(q3.slots[0].deque.pop_bottom().is_some());
     drop(guard_test);
     let race_deque: Arc<ChaseLevDeque> = Arc::new(ChaseLevDeque::new());
@@ -281,4 +334,177 @@ fn test_inline_task_drop_runs_destructors_for_inline_and_boxed_tasks() {
     });
     drop(boxed_guarded);
     assert_eq!(dropped.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn test_fast_ring_push_drain_wrap_steal_overflow_and_drop() {
+    let ring: FastRing = FastRing::new();
+    let mut batch: Vec<InlineTask> = Vec::new();
+    assert!(ring.is_available_for(1));
+    assert!(!ring.drain_into(&mut batch, false));
+    assert!(!ring.drain_into(&mut batch, true));
+    assert_eq!(ring.len_approx(), 0);
+    let ran: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    for _ in 0..FAST_RING_CAP {
+        let r: Arc<AtomicUsize> = Arc::clone(&ran);
+        assert!(
+            ring.try_push(
+                1,
+                InlineTask::new_raw(move || {
+                    r.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .is_ok()
+        );
+    }
+    assert!(ring.is_available_for(1));
+    assert!(!ring.is_available_for(2));
+    assert_eq!(ring.len_approx(), FAST_RING_CAP);
+    assert!(ring.try_push(2, InlineTask::new_raw(|| {})).is_err());
+    assert!(ring.try_push(1, InlineTask::new_raw(|| {})).is_err());
+    assert!(ring.drain_into(&mut batch, true));
+    assert_eq!(batch.len(), FAST_RING_DRAIN_MAX);
+    for task in batch.drain(..) {
+        task.run();
+    }
+    while ring.drain_into(&mut batch, false) {
+        for task in batch.drain(..) {
+            task.run();
+        }
+    }
+    assert_eq!(ran.load(Ordering::Acquire), FAST_RING_CAP);
+    for _ in 0..32usize {
+        let r: Arc<AtomicUsize> = Arc::clone(&ran);
+        assert!(
+            ring.try_push(
+                1,
+                InlineTask::new_raw(move || {
+                    r.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .is_ok()
+        );
+    }
+    assert!(ring.drain_into(&mut batch, false));
+    assert_eq!(batch.len(), 32);
+    for task in batch.drain(..) {
+        task.run();
+    }
+    assert_eq!(ran.load(Ordering::Acquire), FAST_RING_CAP + 32);
+    let wrap_ring: FastRing = FastRing::new();
+    for _ in 0..(FAST_RING_CAP - 4) {
+        assert!(wrap_ring.try_push(7, InlineTask::new_raw(|| {})).is_ok());
+    }
+    while wrap_ring.drain_into(&mut batch, false) {
+        batch.clear();
+    }
+    for _ in 0..16usize {
+        assert!(wrap_ring.try_push(7, InlineTask::new_raw(|| {})).is_ok());
+    }
+    assert!(wrap_ring.drain_into(&mut batch, false));
+    assert_eq!(batch.len(), 16);
+    batch.clear();
+    let drop_cnt: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let drop_ring: FastRing = FastRing::new();
+    for _ in 0..4usize {
+        let c: Arc<AtomicUsize> = Arc::clone(&drop_cnt);
+        assert!(
+            drop_ring
+                .try_push(
+                    3,
+                    InlineTask::new_raw(move || {
+                        let _: Arc<AtomicUsize> = c;
+                    }),
+                )
+                .is_ok()
+        );
+    }
+    drop(drop_ring);
+    assert_eq!(Arc::strong_count(&drop_cnt), 1);
+    let race_ring: Arc<FastRing> = Arc::new(FastRing::new());
+    for _ in 0..64usize {
+        assert!(race_ring.try_push(1, InlineTask::new_raw(|| {})).is_ok());
+    }
+    let rr_a: Arc<FastRing> = Arc::clone(&race_ring);
+    let rr_b: Arc<FastRing> = Arc::clone(&race_ring);
+    let h_a: JoinHandle<usize> = thread::spawn(move || {
+        let mut local: Vec<InlineTask> = Vec::new();
+        let mut n: usize = 0;
+        for _ in 0..64usize {
+            if rr_a.drain_into(&mut local, true) {
+                n += local.len();
+                local.clear();
+            }
+        }
+        n
+    });
+    let h_b: JoinHandle<usize> = thread::spawn(move || {
+        let mut local: Vec<InlineTask> = Vec::new();
+        let mut n: usize = 0;
+        for _ in 0..64usize {
+            if rr_b.drain_into(&mut local, false) {
+                n += local.len();
+                local.clear();
+            }
+        }
+        n
+    });
+    let mut rem: Vec<InlineTask> = Vec::new();
+    let mut got: usize = h_a.join().unwrap() + h_b.join().unwrap();
+    while race_ring.drain_into(&mut rem, false) {
+        got += rem.len();
+        rem.clear();
+    }
+    assert_eq!(got, 64);
+    let over_pool: Arc<ThreadPool> = Arc::new(ThreadPool::new(2));
+    let over_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut over_handles: Vec<JoinHandle<()>> = Vec::with_capacity(6);
+    for _ in 0..6usize {
+        let p: Arc<ThreadPool> = Arc::clone(&over_pool);
+        let d: Arc<AtomicUsize> = Arc::clone(&over_done);
+        over_handles.push(thread::spawn(move || {
+            for _ in 0..400usize {
+                let d_c: Arc<AtomicUsize> = Arc::clone(&d);
+                assert!(
+                    p.execute(move || {
+                        d_c.fetch_add(1, Ordering::Relaxed);
+                    })
+                    .is_ok()
+                );
+            }
+        }));
+    }
+    for h in over_handles {
+        h.join().unwrap();
+    }
+    let deadline: Instant = Instant::now() + Duration::from_secs(5);
+    while over_done.load(Ordering::Acquire) < 2_400 {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let slot_steal: WorkerSlot = WorkerSlot::new();
+    assert!(
+        slot_steal
+            .ring
+            .try_push(9, InlineTask::new_raw(|| {}))
+            .is_ok()
+    );
+    assert!(slot_steal.steal_peer_batch(&mut rem));
+    assert_eq!(rem.len(), 1);
+    rem.clear();
+    let det_ring: Arc<FastRing> = Arc::new(FastRing::new());
+    assert!(det_ring.try_push(11, InlineTask::new_raw(|| {})).is_ok());
+    acquire_flag(&det_ring.consumer.consume_lock);
+    let det_ref: Arc<FastRing> = Arc::clone(&det_ring);
+    let waiter: JoinHandle<bool> = thread::spawn(move || {
+        let mut local: Vec<InlineTask> = Vec::new();
+        det_ref.drain_into(&mut local, false)
+    });
+    thread::sleep(Duration::from_millis(5));
+    let raw_slot: &UnsafeCell<MaybeUninit<InlineTask>> = &det_ring.slots[0];
+    let consumed: InlineTask = unsafe { ptr::read(raw_slot.get()).assume_init() };
+    drop(consumed);
+    det_ring.consumer.head.store(1, Ordering::Release);
+    release_flag(&det_ring.consumer.consume_lock);
+    assert!(!waiter.join().unwrap());
 }

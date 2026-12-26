@@ -14,6 +14,10 @@ unsafe impl Send for PaddedInbox {}
 
 unsafe impl Sync for PaddedInbox {}
 
+unsafe impl Send for FastRing {}
+
+unsafe impl Sync for FastRing {}
+
 unsafe impl Send for WorkerSlot {}
 
 unsafe impl Sync for WorkerSlot {}
@@ -222,11 +226,21 @@ impl ChaseLevDeque {
             fence(Ordering::SeqCst);
             let t_now: isize = top.value.load(Ordering::Relaxed);
             if t_now + guard_margin <= new_b {
+                let take_usize: usize = take as usize;
+                let base_len: usize = dst.len();
+                dst.reserve(take_usize);
+                let mut out_ptr: *mut InlineTask = unsafe { dst.as_mut_ptr().add(base_len) };
                 let mut idx: isize = b - 1;
                 while idx >= new_b {
                     let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(idx) };
-                    dst.push(unsafe { raw.assume_init() });
+                    unsafe {
+                        out_ptr.write(raw.assume_init());
+                        out_ptr = out_ptr.add(1);
+                    }
                     idx -= 1;
+                }
+                unsafe {
+                    dst.set_len(base_len + take_usize);
                 }
                 return true;
             }
@@ -382,11 +396,12 @@ impl ActiveWorkerGuard {
     /// - `Self` - Guard restoring prior state on drop.
     #[inline(always)]
     pub(crate) fn enter(queue_ptr: *const SharedQueue, worker_idx: usize) -> Self {
-        let prev: (usize, usize) = THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize)>| {
-            let (old_q, old_idx, cursor): (usize, usize, usize) = cell.get();
-            cell.set((queue_ptr as usize, worker_idx, cursor));
-            (old_q, old_idx)
-        });
+        let prev: (usize, usize) =
+            THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize, usize)>| {
+                let (old_q, old_idx, tid, cursor): (usize, usize, usize, usize) = cell.get();
+                cell.set((queue_ptr as usize, worker_idx, tid, cursor));
+                (old_q, old_idx)
+            });
         Self { prev }
     }
 }
@@ -397,10 +412,235 @@ impl Drop for ActiveWorkerGuard {
     fn drop(&mut self) {
         let Self { prev } = self;
         let saved: (usize, usize) = *prev;
-        THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize)>| {
-            let (_, _, cursor): (usize, usize, usize) = cell.get();
-            cell.set((saved.0, saved.1, cursor));
+        THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize, usize)>| {
+            let (_, _, tid, cursor): (usize, usize, usize, usize) = cell.get();
+            cell.set((saved.0, saved.1, tid, cursor));
         });
+    }
+}
+
+/// Wait-free single-owner SPSC ring operations with lock-free consumer batch drain and peer stealing.
+impl FastRing {
+    /// Allocates an empty power-of-two [`FastRing`] with isolated producer and consumer cache lines.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized fast ring.
+    pub(crate) fn new() -> Self {
+        let mut slots: Vec<UnsafeCell<MaybeUninit<InlineTask>>> = Vec::with_capacity(FAST_RING_CAP);
+        let mut idx: usize = 0;
+        while idx < FAST_RING_CAP {
+            slots.push(UnsafeCell::new(MaybeUninit::uninit()));
+            idx += 1;
+        }
+        Self {
+            owner_tid: AtomicUsize::new(0),
+            producer: FastRingProducer {
+                tail: AtomicUsize::new(0),
+                cached_head: Cell::new(0),
+            },
+            consumer: FastRingConsumer {
+                consume_lock: AtomicBool::new(false),
+                head: AtomicUsize::new(0),
+            },
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    /// Returns `true` when this ring is unclaimed or already owned by producer `tid`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Non-zero producer thread token.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `tid` can push wait-free into this ring.
+    #[inline(always)]
+    pub(crate) fn is_available_for(&self, tid: usize) -> bool {
+        let Self { owner_tid, .. } = self;
+        let owner: usize = owner_tid.load(Ordering::Relaxed);
+        owner == 0 || owner == tid
+    }
+
+    /// Attempts one-time producer ownership claim when `owner_tid` is still `0`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Non-zero calling producer thread token.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `tid` owns this ring after the claim attempt.
+    #[cold]
+    #[inline(never)]
+    fn claim_owner(&self, tid: usize) -> bool {
+        let Self { owner_tid, .. } = self;
+        let _: Result<usize, usize> =
+            owner_tid.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
+        owner_tid.load(Ordering::Relaxed) == tid
+    }
+
+    /// Publishes `next_tail` using asymmetric barrier ordering on Linux/Windows or `SeqCst` elsewhere.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicUsize` - Producer tail cursor.
+    /// - `usize` - Next monotonic tail cursor value.
+    #[inline(always)]
+    fn publish_tail(tail_atomic: &AtomicUsize, next_tail: usize) {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            tail_atomic.store(next_tail, Ordering::Release);
+            compiler_fence(Ordering::SeqCst);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            tail_atomic.store(next_tail, Ordering::Release);
+            compiler_fence(Ordering::SeqCst);
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            tail_atomic.store(next_tail, Ordering::SeqCst);
+        }
+    }
+
+    /// Attempts a wait-free push by producer `tid`, returning `Err(task)` if owned by another thread or full.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Non-zero producer thread token.
+    /// - `InlineTask` - Task to enqueue.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), InlineTask>` - `Ok(())` when published, or `Err(task)` on fallback.
+    #[inline(always)]
+    pub(crate) fn try_push(&self, tid: usize, task: InlineTask) -> Result<(), InlineTask> {
+        let Self {
+            owner_tid,
+            producer,
+            consumer,
+            slots,
+        } = self;
+        let owner: usize = owner_tid.load(Ordering::Relaxed);
+        if owner != tid && !self.claim_owner(tid) {
+            return Err(task);
+        }
+        let tail: usize = producer.tail.load(Ordering::Relaxed);
+        let mut head: usize = producer.cached_head.get();
+        if tail.wrapping_sub(head) >= FAST_RING_CAP {
+            head = consumer.head.load(Ordering::Acquire);
+            producer.cached_head.set(head);
+            if tail.wrapping_sub(head) >= FAST_RING_CAP {
+                return Err(task);
+            }
+        }
+        let slot: &UnsafeCell<MaybeUninit<InlineTask>> =
+            unsafe { slots.get_unchecked(tail & FAST_RING_MASK) };
+        unsafe {
+            (*slot.get()).write(task);
+        }
+        Self::publish_tail(&producer.tail, tail.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Drains either up to `FAST_RING_DRAIN_MAX` tasks (owner) or half of available tasks (stealer) into `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<InlineTask>` - Destination batch buffer.
+    /// - `bool` - `true` to steal half of pending tasks, `false` to drain a full owner batch.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one task was moved into `dst`.
+    #[inline(always)]
+    pub(crate) fn drain_into(&self, dst: &mut Vec<InlineTask>, steal_half: bool) -> bool {
+        let Self {
+            producer,
+            consumer,
+            slots,
+            ..
+        } = self;
+        let tail_peek: usize = producer.tail.load(Ordering::Acquire);
+        let head_peek: usize = consumer.head.load(Ordering::Relaxed);
+        if tail_peek == head_peek {
+            return false;
+        }
+        acquire_flag(&consumer.consume_lock);
+        let head: usize = consumer.head.load(Ordering::Relaxed);
+        let tail: usize = producer.tail.load(Ordering::Acquire);
+        let avail: usize = tail.wrapping_sub(head);
+        if avail == 0 {
+            release_flag(&consumer.consume_lock);
+            return false;
+        }
+        let limit: usize = if steal_half {
+            avail.div_ceil(2).min(FAST_RING_DRAIN_MAX)
+        } else {
+            avail.min(FAST_RING_DRAIN_MAX)
+        };
+        let base_len: usize = dst.len();
+        dst.reserve(limit);
+        let dst_ptr: *mut InlineTask = unsafe { dst.as_mut_ptr().add(base_len) };
+        let start_idx: usize = head & FAST_RING_MASK;
+        let first_part: usize = limit.min(FAST_RING_CAP - start_idx);
+        let slots_ptr: *const InlineTask = slots.as_ptr().cast::<InlineTask>();
+        unsafe {
+            ptr::copy_nonoverlapping(slots_ptr.add(start_idx), dst_ptr, first_part);
+            let second_part: usize = limit - first_part;
+            if second_part > 0 {
+                ptr::copy_nonoverlapping(slots_ptr, dst_ptr.add(first_part), second_part);
+            }
+            dst.set_len(base_len + limit);
+        }
+        consumer
+            .head
+            .store(head.wrapping_add(limit), Ordering::Release);
+        release_flag(&consumer.consume_lock);
+        true
+    }
+
+    /// Returns the approximate number of queued tasks in this fast ring.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Approximate pending task count.
+    #[inline(always)]
+    pub(crate) fn len_approx(&self) -> usize {
+        let Self {
+            producer, consumer, ..
+        } = self;
+        producer
+            .tail
+            .load(Ordering::Relaxed)
+            .wrapping_sub(consumer.head.load(Ordering::Relaxed))
+    }
+}
+
+/// Drops any unexecuted tasks remaining inside [`FastRing`] upon pool teardown.
+impl Drop for FastRing {
+    /// Drains and drops all remaining initialized task slots.
+    fn drop(&mut self) {
+        let Self {
+            producer,
+            consumer,
+            slots,
+            ..
+        } = self;
+        let mut head: usize = consumer.head.load(Ordering::Relaxed);
+        let tail: usize = producer.tail.load(Ordering::Relaxed);
+        while head != tail {
+            let slot: &UnsafeCell<MaybeUninit<InlineTask>> =
+                unsafe { slots.get_unchecked(head & FAST_RING_MASK) };
+            let task: InlineTask = unsafe { ptr::read(slot.get()).assume_init() };
+            drop(task);
+            head = head.wrapping_add(1);
+        }
     }
 }
 
@@ -531,6 +771,7 @@ impl WorkerSlot {
     pub(crate) fn new() -> Self {
         Self {
             deque: ChaseLevDeque::new(),
+            ring: FastRing::new(),
             inbox: PaddedInbox::new(),
             park_lock: AtomicBool::new(false),
             parked: AtomicBool::new(false),
@@ -594,7 +835,10 @@ impl WorkerSlot {
     /// - `bool` - `true` when `dst` received at least one task.
     #[inline(always)]
     pub(crate) fn drain_inbox_swap(&self, dst: &mut Vec<InlineTask>) -> bool {
-        let Self { inbox, .. } = self;
+        let Self { ring, inbox, .. } = self;
+        if ring.drain_into(dst, false) {
+            return true;
+        }
         let PaddedInbox { lock, len, buf } = inbox;
         if len.load(Ordering::Acquire) == 0 {
             return false;
@@ -610,7 +854,7 @@ impl WorkerSlot {
         got_work
     }
 
-    /// Steals from this slot: lock-free Chase-Lev top first, then half of the inbox if non-empty.
+    /// Steals from this slot: lock-free Chase-Lev top first, then half of the fast ring or inbox.
     ///
     /// # Arguments
     ///
@@ -621,9 +865,14 @@ impl WorkerSlot {
     /// - `bool` - `true` when at least one task was stolen.
     #[inline(always)]
     pub(crate) fn steal_peer_batch(&self, dst: &mut Vec<InlineTask>) -> bool {
-        let Self { deque, inbox, .. } = self;
+        let Self {
+            deque, ring, inbox, ..
+        } = self;
         if let Some(task) = deque.steal_top() {
             dst.push(task);
+            return true;
+        }
+        if ring.drain_into(dst, true) {
             return true;
         }
         let PaddedInbox { lock, len, buf } = inbox;
@@ -649,8 +898,10 @@ impl WorkerSlot {
     /// - `usize` - Approximate pending tasks.
     #[inline(always)]
     pub(crate) fn pending_approx(&self) -> usize {
-        let Self { deque, inbox, .. } = self;
-        deque.len_approx() + inbox.len.load(Ordering::Relaxed)
+        let Self {
+            deque, ring, inbox, ..
+        } = self;
+        deque.len_approx() + ring.len_approx() + inbox.len.load(Ordering::Relaxed)
     }
 
     /// Takes any registered park handle under `park_lock` and updates `parked_count`.
@@ -728,6 +979,7 @@ impl WorkerSlot {
         parked.store(true, Ordering::Release);
         parked_count.fetch_add(1, Ordering::SeqCst);
         release_flag(park_lock);
+        SharedQueue::issue_asymmetric_park_barrier();
         true
     }
 
@@ -787,6 +1039,98 @@ impl Debug for SharedQueue {
 
 /// Internal lock-free Chase-Lev + Vyukov work-stealing queue operations for [`SharedQueue`].
 impl SharedQueue {
+    /// Ensures one-time OS registration for expedited asymmetric process-wide memory barriers.
+    #[inline(always)]
+    pub(crate) fn ensure_asymmetric_barrier_ready() {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if !LINUX_MEMBARRIER_REGISTERED.swap(true, Ordering::Relaxed) {
+            unsafe extern "C" {
+                /// Invokes the raw Linux `syscall` entry point for expedited membarrier registration.
+                ///
+                /// # Arguments
+                ///
+                /// - `isize` - Kernel syscall number.
+                /// - `...` - Variadic syscall arguments.
+                ///
+                /// # Returns
+                ///
+                /// - `isize` - Kernel return code.
+                fn syscall(num: isize, ...) -> isize;
+            }
+            let _: isize = unsafe {
+                syscall(
+                    SYS_MEMBARRIER,
+                    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+                    0i32,
+                )
+            };
+        }
+    }
+
+    /// Issues an asymmetric process-wide memory barrier on the cold worker park path.
+    #[inline(always)]
+    pub(crate) fn issue_asymmetric_park_barrier() {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            unsafe extern "C" {
+                /// Invokes the raw Linux `syscall` entry point for expedited private membarrier.
+                ///
+                /// # Arguments
+                ///
+                /// - `isize` - Kernel syscall number.
+                /// - `...` - Variadic syscall arguments.
+                ///
+                /// # Returns
+                ///
+                /// - `isize` - Kernel return code.
+                fn syscall(num: isize, ...) -> isize;
+            }
+            let _: isize =
+                unsafe { syscall(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0i32) };
+        }
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                /// Flushes write buffers across all processor cores in the current process.
+                fn FlushProcessWriteBuffers();
+            }
+            unsafe {
+                FlushProcessWriteBuffers();
+            }
+        }
+    }
+
+    /// Loads `parked_count` with platform-appropriate Dekker ordering after a fast-ring push.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicUsize` - Shared parked worker counter.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one worker is parked.
+    #[inline(always)]
+    fn has_parked_after_ring_push(parked_atomic: &AtomicUsize) -> bool {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            parked_atomic.load(Ordering::Relaxed) > 0
+        }
+        #[cfg(target_os = "windows")]
+        {
+            parked_atomic.load(Ordering::Relaxed) > 0
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            parked_atomic.load(Ordering::SeqCst) > 0
+        }
+    }
+
     /// Creates a sharded queue with one cache-line-isolated slot per worker.
     ///
     /// # Arguments
@@ -798,6 +1142,7 @@ impl SharedQueue {
     /// - `Self` - Initialized sharded queue.
     #[inline(always)]
     pub(crate) fn new(worker_count: usize) -> Self {
+        Self::ensure_asymmetric_barrier_ready();
         let mut slots: Vec<WorkerSlot> = Vec::with_capacity(worker_count);
         let mut idx: usize = 0;
         while idx < worker_count {
@@ -806,7 +1151,7 @@ impl SharedQueue {
         }
         Self {
             slots: slots.into_boxed_slice(),
-            parked_count: AtomicUsize::new(0),
+            parked_count: CachePadded::new(AtomicUsize::new(0)),
         }
     }
 
@@ -837,7 +1182,7 @@ impl SharedQueue {
         for offset in 1..len {
             let peer_idx: usize = (skip_idx + offset) % len;
             let peer: &WorkerSlot = unsafe { slots.get_unchecked(peer_idx) };
-            if peer.wake_if_parked(parked_count) {
+            if peer.wake_if_parked(&parked_count.value) {
                 return;
             }
         }
@@ -856,7 +1201,7 @@ impl SharedQueue {
             parked_count,
         } = self;
         let slot: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
-        if !slot.wake_if_parked(parked_count) {
+        if !slot.wake_if_parked(&parked_count.value) {
             self.wake_any_parked(slot_idx);
         }
     }
@@ -945,48 +1290,72 @@ impl SharedQueue {
             slots,
             parked_count,
         } = self;
+        let parked_atomic: &AtomicUsize = &parked_count.value;
         let self_addr: usize = ptr::from_ref(self) as usize;
         let len: usize = slots.len();
-        let (is_worker, slot_idx): (bool, usize) =
-            THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize)>| {
-                let (active_q, worker_idx, mut cur): (usize, usize, usize) = cell.get();
+        let (is_worker, tid, slot_idx, home_idx): (bool, usize, usize, usize) = THREAD_DISPATCH
+            .with(|cell: &Cell<(usize, usize, usize, usize)>| {
+                let (active_q, worker_idx, mut tid, mut cur): (usize, usize, usize, usize) =
+                    cell.get();
                 if active_q == self_addr {
-                    return (true, worker_idx);
+                    return (true, 0, worker_idx, worker_idx);
+                }
+                if tid == 0 {
+                    tid = PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1;
+                    cur = (tid - 1) << DISPATCH_BATCH_SHIFT;
                 }
                 if len == 1 {
-                    return (false, 0);
+                    cell.set((active_q, worker_idx, tid, cur));
+                    return (false, tid, 0, 0);
                 }
-                if cur == 0 {
-                    cur =
-                        (PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1) << DISPATCH_BATCH_SHIFT;
-                }
-                cell.set((active_q, worker_idx, cur.wrapping_add(1)));
+                let home: usize = if len.is_power_of_two() {
+                    (tid - 1) & (len - 1)
+                } else {
+                    (tid - 1) % len
+                };
+                cell.set((active_q, worker_idx, tid, cur.wrapping_add(1)));
                 let cursor: usize = cur >> DISPATCH_BATCH_SHIFT;
                 let target: usize = if len.is_power_of_two() {
                     cursor & (len - 1)
                 } else {
                     cursor % len
                 };
-                (false, target)
+                (false, tid, target, home)
             });
         if is_worker {
             let own: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
             own.deque.push_bottom(task);
-            if len > 1 && parked_count.load(Ordering::Relaxed) > 0 {
+            if len > 1 && parked_atomic.load(Ordering::Relaxed) > 0 {
                 fence(Ordering::SeqCst);
                 self.wake_any_parked(slot_idx);
             }
             return;
         }
-        let slot: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
-        let published_seq_cst: bool = slot.push_external(task);
-        let need_wake: bool = if published_seq_cst {
-            parked_count.load(Ordering::SeqCst) > 0
+        let chosen_idx: usize = if slot_idx != home_idx
+            && !unsafe { slots.get_unchecked(slot_idx) }
+                .ring
+                .is_available_for(tid)
+            && unsafe { slots.get_unchecked(home_idx) }
+                .ring
+                .is_available_for(tid)
+        {
+            home_idx
         } else {
-            parked_count.load(Ordering::Relaxed) > 0
+            slot_idx
+        };
+        let slot: &WorkerSlot = unsafe { slots.get_unchecked(chosen_idx) };
+        let need_wake: bool = match slot.ring.try_push(tid, task) {
+            Ok(()) => Self::has_parked_after_ring_push(parked_atomic),
+            Err(overflow_task) => {
+                if slot.push_external(overflow_task) {
+                    parked_atomic.load(Ordering::SeqCst) > 0
+                } else {
+                    parked_atomic.load(Ordering::Relaxed) > 0
+                }
+            }
         };
         if need_wake {
-            self.wake_for_slot(slot_idx);
+            self.wake_for_slot(chosen_idx);
         }
     }
 
@@ -1014,7 +1383,7 @@ impl SharedQueue {
             let start: usize = remaining - take;
             let slot: &WorkerSlot = unsafe { slots.get_unchecked(idx) };
             slot.push_external_batch(&mut tasks, start);
-            if parked_count.load(Ordering::SeqCst) > 0 {
+            if parked_count.value.load(Ordering::SeqCst) > 0 {
                 self.wake_for_slot(idx);
             }
             idx += 1;
@@ -1072,6 +1441,7 @@ impl SharedQueue {
             return true;
         }
         let mut spins: u32 = 0;
+        let mut pause: u32 = WORKER_INIT_PAUSE;
         loop {
             if own.drain_inbox_swap(batch) {
                 return true;
@@ -1079,7 +1449,12 @@ impl SharedQueue {
             if spins >= WORKER_SPIN_LIMIT {
                 break;
             }
-            spin_loop();
+            let mut k: u32 = 0;
+            while k < pause {
+                spin_loop();
+                k += 1;
+            }
+            pause = (pause << 1).min(WORKER_MAX_PAUSE);
             spins += 1;
         }
         if self.try_steal_two_choice_batch(worker_idx, batch, rng) {
@@ -1115,23 +1490,24 @@ impl SharedQueue {
             parked_count,
         } = self;
         let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
+        let parked_atomic: &AtomicUsize = &parked_count.value;
         loop {
-            if !own.register_park(me, parked_count) {
+            if !own.register_park(me, parked_atomic) {
                 if own.drain_inbox_swap(batch) {
                     return true;
                 }
                 return self.steal_sweep_all_batch(worker_idx, batch);
             }
             if own.drain_inbox_swap(batch) {
-                own.clear_park(parked_count);
+                own.clear_park(parked_atomic);
                 return true;
             }
             if self.steal_sweep_all_batch(worker_idx, batch) {
-                own.clear_park(parked_count);
+                own.clear_park(parked_atomic);
                 return true;
             }
             thread::park();
-            own.clear_park(parked_count);
+            own.clear_park(parked_atomic);
             if own.drain_inbox_swap(batch) {
                 return true;
             }
@@ -1175,7 +1551,7 @@ impl SharedQueue {
             parked_count,
         } = self;
         for slot in slots.iter() {
-            slot.close(parked_count);
+            slot.close(&parked_count.value);
         }
     }
 }

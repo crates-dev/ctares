@@ -15,6 +15,10 @@ use {r#const::*, r#fn::*, r#static::*, r#struct::TimeFormatCache};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::_rdtsc;
+#[cfg(target_arch = "x86_64")]
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "aarch64"))]
 use std::time::Instant;
 use std::{
@@ -22,6 +26,7 @@ use std::{
     env,
     ffi::OsString,
     fmt,
+    mem::MaybeUninit,
     ptr::copy_nonoverlapping,
     str::FromStr,
     sync::OnceLock,

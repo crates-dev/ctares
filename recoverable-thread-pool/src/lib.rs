@@ -9,6 +9,11 @@ mod worker;
 
 pub use {thread_pool::*, worker::*};
 
+#[cfg(target_os = "windows")]
+use std::sync::atomic::compiler_fence;
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use std::sync::atomic::compiler_fence;
 use std::{
     any::Any,
     cell::{Cell, OnceCell, UnsafeCell},

@@ -129,10 +129,13 @@ impl FastDivU64 {
             return ((((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64)
                 >> self.get_sh2();
         }
+        if self.get_mul() == 0 {
+            return n >> self.get_sh2();
+        }
         self.div_non_simple(n)
     }
 
-    /// Fallback exact quotient computation for power-of-two and 65-bit Granlund-Montgomery divisors.
+    /// Fallback exact quotient computation for 65-bit Granlund-Montgomery divisors.
     ///
     /// # Arguments
     ///
@@ -144,7 +147,8 @@ impl FastDivU64 {
     #[cold]
     #[inline(never)]
     fn div_non_simple(&self, n: u64) -> u64 {
-        let t1: u64 = (((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64;
+        let mul: u64 = self.get_mul();
+        let t1: u64 = (((mul as u128).wrapping_mul(n as u128)) >> 64) as u64;
         (((n.wrapping_sub(t1)) >> self.get_sh1()).wrapping_add(t1)) >> self.get_sh2()
     }
 }
@@ -259,8 +263,12 @@ impl SlidingWindow {
             bucket_ns,
             owner_tid: AtomicU64::new(0),
             active_stripes: AtomicU32::new(0),
+            has_owner_successes: AtomicBool::new(false),
+            has_owner_failures: AtomicBool::new(false),
+            has_shared_failures: AtomicBool::new(false),
             owner_successes,
             successes,
+            owner_failures: CachePadded::new(Self::new_counter_array()),
             failures: CachePadded::new(Self::new_counter_array()),
         }
     }
@@ -273,6 +281,46 @@ impl SlidingWindow {
     #[inline(always)]
     pub(crate) fn get_active_stripes(&self) -> &AtomicU32 {
         &self.active_stripes
+    }
+
+    /// Returns a reference to the owner-successes activity flag.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicBool` - Owner-successes flag reference.
+    #[inline(always)]
+    pub(crate) fn get_has_owner_successes(&self) -> &AtomicBool {
+        &self.has_owner_successes
+    }
+
+    /// Returns a reference to the owner-failures activity flag.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicBool` - Owner-failures flag reference.
+    #[inline(always)]
+    pub(crate) fn get_has_owner_failures(&self) -> &AtomicBool {
+        &self.has_owner_failures
+    }
+
+    /// Returns a reference to the shared-failures activity flag.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicBool` - Shared-failures flag reference.
+    #[inline(always)]
+    pub(crate) fn get_has_shared_failures(&self) -> &AtomicBool {
+        &self.has_shared_failures
+    }
+
+    /// Returns the owner-exclusive 16-slot atomic failure counter array.
+    ///
+    /// # Returns
+    ///
+    /// - `&[AtomicU64; SLIDING_WINDOW_BUCKETS]` - Reference to owner failure counters.
+    #[inline(always)]
+    pub(crate) fn get_owner_failures(&self) -> &[AtomicU64; SLIDING_WINDOW_BUCKETS] {
+        self.owner_failures.get_value()
     }
 
     /// Returns a reference to the sticky owner thread token atomic.
@@ -357,9 +405,11 @@ impl SlidingWindow {
     /// Explicitly clears all 16 ring buckets for both successes and failures.
     #[inline(always)]
     pub(crate) fn clear(&self) {
-        for stripe in self.get_owner_successes() {
-            for counter in stripe {
-                counter.store(0, Ordering::Release);
+        if self.get_has_owner_successes().swap(false, Ordering::AcqRel) {
+            for stripe in self.get_owner_successes() {
+                for counter in stripe {
+                    counter.store(0, Ordering::Release);
+                }
             }
         }
         let mut active_mask: u32 = self.get_active_stripes().swap(0, Ordering::AcqRel);
@@ -370,8 +420,15 @@ impl SlidingWindow {
                 counter.store(0, Ordering::Release);
             }
         }
-        for counter in self.get_failures() {
-            counter.store(0, Ordering::Release);
+        if self.get_has_owner_failures().swap(false, Ordering::AcqRel) {
+            for counter in self.get_owner_failures() {
+                counter.store(0, Ordering::Release);
+            }
+        }
+        if self.get_has_shared_failures().swap(false, Ordering::AcqRel) {
+            for counter in self.get_failures() {
+                counter.store(0, Ordering::Release);
+            }
         }
     }
 
@@ -396,7 +453,10 @@ impl SlidingWindow {
         };
         let prev: u64 = atomic.load(Ordering::Relaxed);
         let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
-        if (owner == tid) & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX) {
+        if (owner == tid)
+            & self.get_has_owner_successes().load(Ordering::Relaxed)
+            & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX)
+        {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
             return;
         }
@@ -443,6 +503,10 @@ impl SlidingWindow {
                 generation,
                 cycle,
             );
+            if !self.get_has_owner_successes().load(Ordering::Relaxed) {
+                self.get_has_owner_successes()
+                    .store(true, Ordering::Release);
+            }
             return;
         }
         let group: usize = Self::current_thread_group();
@@ -466,7 +530,7 @@ impl SlidingWindow {
         );
     }
 
-    /// Records a single failure for `(generation, epoch)` using one lock-free atomic increment.
+    /// Records a single failure for `(generation, epoch)` using the owner-exclusive fast path or shared atomic counter.
     ///
     /// # Arguments
     ///
@@ -474,13 +538,70 @@ impl SlidingWindow {
     /// - `u64` - Precomputed bucket epoch.
     #[inline(always)]
     pub(crate) fn record_failure_at_epoch(&self, generation: u32, epoch: u64) {
+        let tid: u64 = Self::current_thread_token();
+        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+        let atomic: &AtomicU64 = unsafe { self.get_owner_failures().get_unchecked(slot) };
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
+        if (owner == tid)
+            & self.get_has_owner_failures().load(Ordering::Relaxed)
+            & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX)
+        {
+            atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
+            return;
+        }
+        self.record_failure_general(generation, tid, owner, slot, cycle);
+    }
+
+    /// Cold path handling failure ownership claim, epoch rollovers, and concurrent failure writers.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Calling thread token.
+    /// - `u64` - Previously observed owner thread token.
+    /// - `usize` - Precomputed ring slot index (`0..16`).
+    /// - `u64` - Precomputed 28-bit ring wrap cycle.
+    #[cold]
+    #[inline(never)]
+    fn record_failure_general(
+        &self,
+        generation: u32,
+        tid: u64,
+        owner: u64,
+        slot: usize,
+        cycle: u64,
+    ) {
+        let actual_owner: u64 = if owner == 0 {
+            let _: Result<u64, u64> =
+                self.get_owner_tid()
+                    .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
+            self.get_owner_tid().load(Ordering::Relaxed)
+        } else {
+            owner
+        };
+        if actual_owner == tid {
+            Self::increment_owner_counter(
+                unsafe { self.get_owner_failures().get_unchecked(slot) },
+                generation,
+                cycle,
+            );
+            if !self.get_has_owner_failures().load(Ordering::Relaxed) {
+                self.get_has_owner_failures().store(true, Ordering::Release);
+            }
+            return;
+        }
         Self::increment_counter(
             unsafe { self.get_failures().get_unchecked(slot) },
             generation,
             cycle,
         );
+        if !self.get_has_shared_failures().load(Ordering::Relaxed) {
+            self.get_has_shared_failures()
+                .store(true, Ordering::Release);
+        }
     }
 
     /// Records `count` successes for `(generation, now_ns)` in a single bucket update.
@@ -533,6 +654,10 @@ impl SlidingWindow {
             cycle,
             count,
         );
+        if !self.get_has_shared_failures().load(Ordering::Relaxed) {
+            self.get_has_shared_failures()
+                .store(true, Ordering::Release);
+        }
     }
 
     /// Atomically adds `delta` to a single tagged bucket counter with saturating clamp.
@@ -620,7 +745,8 @@ impl SlidingWindow {
     #[inline(always)]
     pub(crate) fn sum_successes_at_epoch(&self, generation: u32, cur_epoch: u64) -> u64 {
         let mut total: u64 = 0;
-        if self.get_owner_tid().load(Ordering::Relaxed) != 0 {
+        if self.get_has_owner_successes().load(Ordering::Relaxed) {
+            fence(Ordering::Acquire);
             let cur_slot: usize = (cur_epoch as usize) & SLIDING_WINDOW_MASK;
             let cur_cycle: u64 = (cur_epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
             let gen_shifted: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
@@ -646,20 +772,23 @@ impl SlidingWindow {
                 idx += 1;
             }
         }
-        let mut active_mask: u32 = self.get_active_stripes().load(Ordering::Acquire);
-        while active_mask != 0 {
-            let stripe_idx: usize = active_mask.trailing_zeros() as usize;
-            active_mask &= active_mask - 1;
-            total += Self::sum_array_at_epoch(
-                unsafe { self.get_successes().get_unchecked(stripe_idx).get_value() },
-                generation,
-                cur_epoch,
-            );
+        let mut active_mask: u32 = self.get_active_stripes().load(Ordering::Relaxed);
+        if active_mask != 0 {
+            fence(Ordering::Acquire);
+            while active_mask != 0 {
+                let stripe_idx: usize = active_mask.trailing_zeros() as usize;
+                active_mask &= active_mask - 1;
+                total += Self::sum_array_at_epoch(
+                    unsafe { self.get_successes().get_unchecked(stripe_idx).get_value() },
+                    generation,
+                    cur_epoch,
+                );
+            }
         }
         total
     }
 
-    /// Sums active failures across the 16 ring buckets at `(generation, cur_epoch)`.
+    /// Sums active failures across owner and shared 16-bucket ring arrays at `(generation, cur_epoch)`.
     ///
     /// # Arguments
     ///
@@ -671,7 +800,15 @@ impl SlidingWindow {
     /// - `u64` - Total window failures.
     #[inline(always)]
     pub(crate) fn sum_failures_at_epoch(&self, generation: u32, cur_epoch: u64) -> u64 {
-        Self::sum_array_at_epoch(self.get_failures(), generation, cur_epoch)
+        let mut total: u64 = 0;
+        if self.get_has_owner_failures().load(Ordering::Relaxed) {
+            total += Self::sum_array_at_epoch(self.get_owner_failures(), generation, cur_epoch);
+        }
+        if self.get_has_shared_failures().load(Ordering::Relaxed) {
+            fence(Ordering::Acquire);
+            total += Self::sum_array_at_epoch(self.get_failures(), generation, cur_epoch);
+        }
+        total
     }
 
     /// Sums active `(successes, failures)` across the 16 ring buckets at `(generation, cur_epoch)`.

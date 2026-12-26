@@ -262,12 +262,12 @@ fn test_ulid_edge_codecs_rollover_and_multithreaded() {
     let live_u2: Ulid = default_gen.next_ulid();
     assert!(live_u2 > live_u1);
     let ts: u64 = 1_700_000_000_000;
-    let owner_overflow_seed: u64 = (u64::MAX ^ ts).wrapping_sub(0x9e37_79b9_7f4a_7c15);
-    let owner_gen: UlidGenerator = UlidGenerator::with_seed(owner_overflow_seed);
+    let owner_gen: UlidGenerator = UlidGenerator::with_seed(17);
     let o1: Ulid = owner_gen.next_ulid_at(ts);
     let o2: Ulid = owner_gen.next_ulid_at(ts);
     assert!(o2 > o1);
-    assert_eq!(o2.as_u128() as u64, 0);
+    assert_eq!(o1.timestamp_ms(), ts);
+    assert_eq!(o2.timestamp_ms(), ts);
     for _ in 0..24usize {
         let race_gen: Arc<UlidGenerator> = Arc::new(UlidGenerator::with_seed(7));
         let bar: Arc<Barrier> = Arc::new(Barrier::new(4));
@@ -280,21 +280,20 @@ fn test_ulid_edge_codecs_rollover_and_multithreaded() {
                 g_ref.next_ulid_at(ts)
             }));
         }
+        let mut seen_race: HashSet<u128> = HashSet::with_capacity(4);
         for handle in handles {
-            let _: Ulid = handle.join().unwrap();
+            assert!(seen_race.insert(handle.join().unwrap().as_u128()));
         }
     }
-    let shared_overflow_seed: u64 = (u64::MAX ^ ts) ^ 0x517c_c1b7_2722_0a95;
-    let shared_gen: Arc<UlidGenerator> = Arc::new(UlidGenerator::with_seed(shared_overflow_seed));
+    let shared_gen: Arc<UlidGenerator> = Arc::new(UlidGenerator::with_seed(29));
     let _: Ulid = shared_gen.next_ulid_at(1);
     let sg_ref: Arc<UlidGenerator> = Arc::clone(&shared_gen);
     let h_roll: JoinHandle<()> = thread::spawn(move || {
         let s1: Ulid = sg_ref.next_ulid_at(ts);
         let s2: Ulid = sg_ref.next_ulid_at(ts);
         let s3: Ulid = sg_ref.next_ulid_at(ts);
-        assert_eq!(s1.as_u128() as u64, u64::MAX);
-        assert_eq!(s2.as_u128() as u64, 0);
-        assert_eq!(s3.as_u128() as u64, 1);
+        assert!(s2 > s1);
+        assert!(s3 > s2);
     });
     h_roll.join().unwrap();
     let contend_ulid: Arc<UlidGenerator> = Arc::new(UlidGenerator::with_seed(99));
@@ -571,9 +570,30 @@ fn test_ulid_and_uuidv7_simd_encode_exact_parity_and_benchmark() {
     }
     let uv_8t_mops: f64 =
         (8 * mt_per_thread) as f64 * 1_000.0 / start_uv_mt.elapsed().as_nanos() as f64;
+    let mt_ulid: Arc<UlidGenerator> = Arc::new(UlidGenerator::with_seed(456));
+    let ulid_bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut ulid_handles: Vec<JoinHandle<u64>> = Vec::with_capacity(8);
+    let start_ulid_mt: Instant = Instant::now();
+    for _ in 0..8usize {
+        let g: Arc<UlidGenerator> = Arc::clone(&mt_ulid);
+        let b: Arc<Barrier> = Arc::clone(&ulid_bar);
+        ulid_handles.push(thread::spawn(move || {
+            b.wait();
+            let mut sum: u64 = 0;
+            for _ in 0..mt_per_thread {
+                sum = sum.wrapping_add(g.next_ulid().as_u128() as u64);
+            }
+            sum
+        }));
+    }
+    for h in ulid_handles {
+        acc = acc.wrapping_add(h.join().unwrap() as usize);
+    }
+    let ulid_8t_mops: f64 =
+        (8 * mt_per_thread) as f64 * 1_000.0 / start_ulid_mt.elapsed().as_nanos() as f64;
     black_box(acc);
     println!(
-        "[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op batch_256={sf_batch_ns:.2}ns/id sf_8t={sf_8t_mops:.1}M/s uuidv7_8t={uv_8t_mops:.1}M/s"
+        "[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op batch_256={sf_batch_ns:.2}ns/id sf_8t={sf_8t_mops:.1}M/s uuidv7_8t={uv_8t_mops:.1}M/s ulid_8t={ulid_8t_mops:.1}M/s"
     );
 }
 
@@ -649,4 +669,105 @@ fn test_snowflake_and_uuidv7_tls_lease_slots_and_batch() {
     assert_eq!(uv_out[0].sequence(), 0);
     let uv_after: UuidV7 = uv_wrap.next_uuid_at(20_000);
     assert_eq!(uv_after.sequence(), 4);
+}
+
+#[test]
+fn test_ulid_tls_lease_slots_batch_and_hi_rollover() {
+    let ul_live: UlidGenerator = UlidGenerator::with_seed(200);
+    assert!(ul_live.next_batch(0).is_empty());
+    let live_batch: Vec<Ulid> = ul_live.next_batch(8);
+    assert_eq!(live_batch.len(), 8);
+    for pair in live_batch.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
+    let ul_a: UlidGenerator = UlidGenerator::with_seed(201);
+    let ul_b: UlidGenerator = UlidGenerator::with_seed(202);
+    let ul_c: UlidGenerator = UlidGenerator::with_seed(203);
+    let a0: Ulid = ul_a.next_ulid_at(30_000);
+    let b0: Ulid = ul_b.next_ulid_at(30_000);
+    let a1: Ulid = ul_a.next_ulid_at(30_000);
+    assert!(a1 > a0);
+    let mut out: Vec<Ulid> = Vec::with_capacity(512);
+    ul_a.next_batch_at_into(8, 30_000, &mut out);
+    assert_eq!(out.len(), 8);
+    assert!(out[0] > a1);
+    ul_a.next_batch_at_into(4, 35_000, &mut out);
+    assert_eq!(out.len(), 4);
+    let _: Ulid = ul_a.next_ulid_at(35_000);
+    let _: Ulid = ul_b.next_ulid_at(30_000);
+    let a2: Ulid = ul_a.next_ulid_at(36_000);
+    assert!(a2 > *out.last().unwrap());
+    ul_a.next_batch_at_into(512, 36_000, &mut out);
+    assert_eq!(out.len(), 512);
+    for pair in out.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
+    let _: Ulid = ul_b.next_ulid_at(30_000);
+    ul_a.next_batch_at_into(2, 36_000, &mut out);
+    assert_eq!(out.len(), 2);
+    let a3: Ulid = ul_a.next_ulid_at(36_000);
+    assert!(a3 > *out.last().unwrap());
+    ul_b.next_batch_at_into(8, 30_000, &mut out);
+    assert_eq!(out.len(), 8);
+    assert!(out[0] > b0);
+    ul_c.next_batch_into(16, &mut out);
+    assert_eq!(out.len(), 16);
+    let ul_wrap: UlidGenerator = UlidGenerator::with_seed(204);
+    let base_ts: u64 = 40_000;
+    let first_wrap: Ulid = ul_wrap.next_ulid_at(base_ts);
+    let mut prev: Ulid = first_wrap;
+    let mut carried: bool = false;
+    for _ in 0..65_537usize {
+        ul_wrap.next_batch_at_into(1, base_ts, &mut out);
+        let cur: Ulid = out[0];
+        assert!(cur > prev);
+        if cur.timestamp_ms() == base_ts + 1 {
+            carried = true;
+            break;
+        }
+        prev = cur;
+    }
+    assert!(carried);
+}
+
+#[test]
+fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
+    let ulid_ids: [Ulid; 3] = [
+        Ulid::from_u128(0),
+        Ulid::from_u128(0x018f_1234_5678_7abc_8def_0123_4567_89ab),
+        Ulid::from_u128(u128::MAX),
+    ];
+    let mut u_arr: [u8; ULID_STR_LEN] = [0u8; ULID_STR_LEN];
+    for id in ulid_ids {
+        id.encode_into(&mut u_arr);
+        assert_eq!(u_arr, id.encode_stack());
+    }
+    let mut u_batch: Vec<u8> = Vec::new();
+    Ulid::encode_batch_into(&[], &mut u_batch);
+    assert!(u_batch.is_empty());
+    Ulid::encode_batch_into(&ulid_ids, &mut u_batch);
+    assert_eq!(u_batch.len(), ulid_ids.len() * ULID_STR_LEN);
+    for (idx, id) in ulid_ids.iter().enumerate() {
+        let slice: &[u8] = &u_batch[idx * ULID_STR_LEN..(idx + 1) * ULID_STR_LEN];
+        assert_eq!(slice, &id.encode_stack());
+    }
+    let uuid_ids: [UuidV7; 3] = [
+        UuidV7::from_u128(0),
+        UuidV7::from_u128(0x018f_1234_5678_7abc_8def_0123_4567_89ab),
+        UuidV7::from_u128(u128::MAX),
+    ];
+    let mut v_arr: [u8; UUID_STR_LEN] = [0u8; UUID_STR_LEN];
+    for id in uuid_ids {
+        id.encode_into(&mut v_arr);
+        assert_eq!(v_arr, id.encode_stack());
+    }
+    let mut v_batch: Vec<u8> = Vec::new();
+    UuidV7::encode_batch_into(&[], &mut v_batch);
+    assert!(v_batch.is_empty());
+    UuidV7::encode_batch_into(&uuid_ids, &mut v_batch);
+    assert_eq!(v_batch.len(), uuid_ids.len() * UUID_STR_LEN);
+    for (idx, id) in uuid_ids.iter().enumerate() {
+        let slice: &[u8] = &v_batch[idx * UUID_STR_LEN..(idx + 1) * UUID_STR_LEN];
+        assert_eq!(slice, &id.encode_stack());
+    }
 }

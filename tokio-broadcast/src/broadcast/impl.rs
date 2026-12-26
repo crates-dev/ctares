@@ -124,7 +124,12 @@ impl<T: BroadcastTrait> Broadcast<T> {
     /// - `Result<usize, SendError<T>>` - Result indicating send status.
     #[inline(always)]
     pub fn send(&self, data: T) -> Result<usize, SendError<T>> {
-        if self.receiver_count() == 0 {
+        if self
+            .get_receiver_counter()
+            .get_count()
+            .load(Ordering::Relaxed)
+            == 0
+        {
             return Err(SendError(data));
         }
         self.get_sender().send(data)
@@ -147,7 +152,12 @@ impl<T: BroadcastTrait> Broadcast<T> {
     where
         I: IntoIterator<Item = T>,
     {
-        if self.receiver_count() == 0 {
+        if self
+            .get_receiver_counter()
+            .get_count()
+            .load(Ordering::Relaxed)
+            == 0
+        {
             return 0;
         }
         let sender: &Sender<T> = self.get_sender();

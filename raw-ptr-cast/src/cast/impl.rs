@@ -443,6 +443,133 @@ impl RawCast {
         unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<T>(), len) }
     }
 
+    /// Reads an unaligned little-endian `u128` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to the byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - The decoded little-endian 128-bit integer.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for reading 16 bytes.
+    #[inline(always)]
+    pub unsafe fn read_le_u128_unaligned(base: *const u8, offset: usize) -> u128 {
+        u128::from_le(unsafe { Self::read_unaligned_at::<u128>(base, offset) })
+    }
+
+    /// Reads an unaligned big-endian `u128` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to the byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - The decoded big-endian 128-bit integer.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for reading 16 bytes.
+    #[inline(always)]
+    pub unsafe fn read_be_u128_unaligned(base: *const u8, offset: usize) -> u128 {
+        u128::from_be(unsafe { Self::read_unaligned_at::<u128>(base, offset) })
+    }
+
+    /// Writes an unaligned little-endian `u128` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Base pointer to the writable byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    /// - `u128` - Value to encode in little-endian byte order.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for writing 16 bytes.
+    #[inline(always)]
+    pub unsafe fn write_le_u128_unaligned(base: *mut u8, offset: usize, value: u128) {
+        unsafe {
+            Self::write_unaligned_at::<u128>(base, offset, value.to_le());
+        }
+    }
+
+    /// Writes an unaligned big-endian `u128` at byte `offset` from `base`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Base pointer to the writable byte buffer.
+    /// - `usize` - Byte offset from `base`.
+    /// - `u128` - Value to encode in big-endian byte order.
+    ///
+    /// # Safety
+    ///
+    /// - `base.add(offset)` must be valid for writing 16 bytes.
+    #[inline(always)]
+    pub unsafe fn write_be_u128_unaligned(base: *mut u8, offset: usize, value: u128) {
+        unsafe {
+            Self::write_unaligned_at::<u128>(base, offset, value.to_be());
+        }
+    }
+
+    /// Returns `true` when `ptr` satisfies power-of-two byte alignment `align`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const T` - Pointer whose address is inspected.
+    /// - `usize` - Power-of-two alignment in bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if `(ptr as usize) & (align - 1) == 0`.
+    #[inline(always)]
+    pub fn is_aligned_to<T>(ptr: *const T, align: usize) -> bool {
+        debug_assert!(align.is_power_of_two());
+        ((ptr as usize) & (align - 1)) == 0
+    }
+
+    /// Rounds `addr` up to the next multiple of power-of-two `align` in branchless arithmetic.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Raw byte address or offset.
+    /// - `usize` - Power-of-two alignment in bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Smallest multiple of `align` greater than or equal to `addr`.
+    #[inline(always)]
+    pub const fn align_up_addr(addr: usize, align: usize) -> usize {
+        debug_assert!(align.is_power_of_two());
+        addr.wrapping_add(align - 1) & !(align - 1)
+    }
+
+    /// Copies all `Copy` elements of `src` into the leading slots of `dst` in one bulk copy.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Source slice of initialized `Copy` elements.
+    /// - `&mut [MaybeUninit<T>]` - Destination buffer with length `>= src.len()`.
+    ///
+    /// # Safety
+    ///
+    /// - `dst.len() >= src.len()`.
+    #[inline(always)]
+    pub unsafe fn copy_slice_nonoverlapping<T>(src: &[T], dst: &mut [MaybeUninit<T>])
+    where
+        T: Copy,
+    {
+        debug_assert!(dst.len() >= src.len());
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<T>(), src.len());
+        }
+    }
+
     /// Reinterprets a mutable initialized slice `&mut [T]` as `&mut [MaybeUninit<T>]`.
     ///
     /// # Arguments

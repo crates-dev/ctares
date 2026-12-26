@@ -100,7 +100,7 @@ impl SnowflakeId {
         let mut value: u64 = self.as_u64();
         let mut out: [u8; 11] = [0u8; 11];
         if value == 0 {
-            out[0] = b'0';
+            out[0] = ASCII_ZERO_BYTE;
             return (out, 1);
         }
         let mut tmp: [u8; 11] = [0u8; 11];

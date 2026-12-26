@@ -178,16 +178,15 @@ impl UuidV7 {
         ]
     }
 
-    /// Encodes the UUIDv7 into a 36-byte ASCII buffer using ARM64 NEON table lookups and vectorized hyphen insertion.
+    /// Encodes the UUIDv7 directly into a 36-byte pointer using ARM64 NEON 1-reg/2-reg table lookups and OR hyphen insertion.
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// - `[u8; UUID_STR_LEN]` - Canonical hyphenated lowercase UUID bytes.
+    /// - `*mut u8` - Destination pointer with at least `UUID_STR_LEN` writable bytes.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
-    fn encode_stack_fast(self) -> [u8; UUID_STR_LEN] {
+    unsafe fn encode_into_ptr(self, dst: *mut u8) {
         let b: [u8; 16] = self.to_bytes();
-        let mut buf: MaybeUninit<[u8; UUID_STR_LEN]> = MaybeUninit::uninit();
         unsafe {
             let v: uint8x16_t = vld1q_u8(b.as_ptr());
             let lut: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
@@ -196,28 +195,111 @@ impl UuidV7 {
             let hi_ch: uint8x16_t = vqtbl1q_u8(lut, hi_n);
             let lo_ch: uint8x16_t = vqtbl1q_u8(lut, lo_n);
             let zipped: uint8x16x2_t = vzipq_u8(hi_ch, lo_ch);
-            let tbl: uint8x16x3_t = uint8x16x3_t(zipped.0, zipped.1, vdupq_n_u8(UUID_HYPHEN_BYTE));
-            let out0: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_ENC_SHUF0.as_ptr()));
-            let out1: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_ENC_SHUF1.as_ptr()));
-            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+            let out0: uint8x16_t = vorrq_u8(
+                vqtbl1q_u8(zipped.0, vld1q_u8(UUID_ENC_SHUF0.as_ptr())),
+                vld1q_u8(UUID_ENC_HYPHEN0.as_ptr()),
+            );
+            let out1: uint8x16_t = vorrq_u8(
+                vqtbl2q_u8(zipped, vld1q_u8(UUID_ENC_SHUF1.as_ptr())),
+                vld1q_u8(UUID_ENC_HYPHEN1.as_ptr()),
+            );
             vst1q_u8(dst, out0);
             vst1q_u8(dst.add(16), out1);
             dst.add(32)
                 .cast::<u32>()
                 .write_unaligned(vgetq_lane_u32::<3>(vreinterpretq_u32_u8(zipped.1)));
-            buf.assume_init()
         }
     }
 
-    /// Encodes the UUIDv7 into a 36-byte ASCII buffer using pair table lookups on non-NEON targets.
+    /// Encodes the UUIDv7 directly into a 36-byte pointer using x86_64 SSSE3 `pshufb` table lookups and OR hyphen insertion.
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// - `[u8; UUID_STR_LEN]` - Canonical hyphenated lowercase UUID bytes.
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    /// - `*mut u8` - Destination pointer with at least `UUID_STR_LEN` writable bytes.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     #[inline(always)]
-    fn encode_stack_fast(self) -> [u8; UUID_STR_LEN] {
-        self.encode_stack()
+    unsafe fn encode_into_ptr(self, dst: *mut u8) {
+        let b: [u8; 16] = self.to_bytes();
+        unsafe {
+            let v: __m128i = _mm_loadu_si128(b.as_ptr().cast::<__m128i>());
+            let mask0f: __m128i = _mm_set1_epi8(0x0f);
+            let lut: __m128i = _mm_loadu_si128(HEX_LOWER_ALPHABET.as_ptr().cast::<__m128i>());
+            let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask0f);
+            let lo_n: __m128i = _mm_and_si128(v, mask0f);
+            let hi_ch: __m128i = _mm_shuffle_epi8(lut, hi_n);
+            let lo_ch: __m128i = _mm_shuffle_epi8(lut, lo_n);
+            let hex0: __m128i = _mm_unpacklo_epi8(hi_ch, lo_ch);
+            let hex1: __m128i = _mm_unpackhi_epi8(hi_ch, lo_ch);
+            let out0: __m128i = _mm_or_si128(
+                _mm_shuffle_epi8(hex0, _mm_loadu_si128(UUID_ENC_SHUF0.as_ptr().cast())),
+                _mm_loadu_si128(UUID_ENC_HYPHEN0.as_ptr().cast()),
+            );
+            let part_a: __m128i =
+                _mm_shuffle_epi8(hex0, _mm_loadu_si128(UUID_ENC_SHUF1_A_X86.as_ptr().cast()));
+            let part_b: __m128i =
+                _mm_shuffle_epi8(hex1, _mm_loadu_si128(UUID_ENC_SHUF1_B_X86.as_ptr().cast()));
+            let out1: __m128i = _mm_or_si128(
+                _mm_or_si128(part_a, part_b),
+                _mm_loadu_si128(UUID_ENC_HYPHEN1.as_ptr().cast()),
+            );
+            _mm_storeu_si128(dst.cast::<__m128i>(), out0);
+            _mm_storeu_si128(dst.add(16).cast::<__m128i>(), out1);
+            let tail: u32 = _mm_cvtsi128_si32(_mm_srli_si128(hex1, 12)) as u32;
+            dst.add(32).cast::<u32>().write_unaligned(tail);
+        }
+    }
+
+    /// Encodes the UUIDv7 directly into a 36-byte pointer using scalar pair lookups on non-SIMD targets.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Destination pointer with at least `UUID_STR_LEN` writable bytes.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    #[inline(always)]
+    unsafe fn encode_into_ptr(self, dst: *mut u8) {
+        let buf: [u8; UUID_STR_LEN] = self.encode_stack();
+        unsafe {
+            copy_nonoverlapping(buf.as_ptr(), dst, UUID_STR_LEN);
+        }
+    }
+
+    /// Writes the canonical 36-byte lowercase hyphenated UUIDv7 into `dst` without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8; UUID_STR_LEN]` - Destination fixed-size ASCII byte array.
+    #[inline(always)]
+    pub fn encode_into(self, dst: &mut [u8; UUID_STR_LEN]) {
+        unsafe {
+            self.encode_into_ptr(dst.as_mut_ptr());
+        }
+    }
+
+    /// Encodes a slice of UUIDv7s contiguously into `out` (`ids.len() * 36` ASCII bytes) with a single reserve.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[UuidV7]` - Slice of UUIDv7s to format.
+    /// - `&mut Vec<u8>` - Reusable byte buffer cleared and filled contiguously.
+    #[inline]
+    pub fn encode_batch_into(ids: &[UuidV7], out: &mut Vec<u8>) {
+        out.clear();
+        let total: usize = ids.len() * UUID_STR_LEN;
+        if total == 0 {
+            return;
+        }
+        out.reserve(total);
+        let mut dst: *mut u8 = out.as_mut_ptr();
+        for &id in ids {
+            unsafe {
+                id.encode_into_ptr(dst);
+                dst = dst.add(UUID_STR_LEN);
+            }
+        }
+        unsafe {
+            out.set_len(total);
+        }
     }
 
     /// Decodes 16 high-nibble and 16 low-nibble ASCII hex characters in NEON registers into a [`UuidV7`].
@@ -263,6 +345,63 @@ impl UuidV7 {
         }
     }
 
+    /// Decodes 16 high-nibble and 16 low-nibble ASCII hex characters in SSSE3 registers into a [`UuidV7`].
+    ///
+    /// # Arguments
+    ///
+    /// - `__m128i` - 16 high-nibble ASCII hex characters.
+    /// - `__m128i` - 16 low-nibble ASCII hex characters.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IdError>` - Decoded UUIDv7 or `IdError::InvalidUuidFormat`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[inline(always)]
+    unsafe fn decode_hex_vecs_ssse3(hi_ch: __m128i, lo_ch: __m128i) -> Result<Self, IdError> {
+        unsafe {
+            let v_zero: __m128i = _mm_set1_epi8(UUID_ASCII_ZERO_I8);
+            let v_lower: __m128i = _mm_set1_epi8(0x20);
+            let v_m1_0: __m128i = _mm_set1_epi8(UUID_ASCII_ZERO_M1_I8);
+            let v_p1_9: __m128i = _mm_set1_epi8(UUID_ASCII_NINE_P1_I8);
+            let v_m1_a: __m128i = _mm_set1_epi8(UUID_ASCII_A_M1_I8);
+            let v_p1_f: __m128i = _mm_set1_epi8(UUID_ASCII_F_P1_I8);
+            let v_hex_bias: __m128i = _mm_set1_epi8(UUID_ASCII_HEX_BIAS_I8);
+            let hi_is_num: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(hi_ch, v_m1_0), _mm_cmplt_epi8(hi_ch, v_p1_9));
+            let hi_low: __m128i = _mm_or_si128(hi_ch, v_lower);
+            let hi_is_hex: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(hi_low, v_m1_a),
+                _mm_cmplt_epi8(hi_low, v_p1_f),
+            );
+            let hi_nib: __m128i = _mm_or_si128(
+                _mm_and_si128(hi_is_num, _mm_sub_epi8(hi_ch, v_zero)),
+                _mm_and_si128(hi_is_hex, _mm_sub_epi8(hi_low, v_hex_bias)),
+            );
+            let lo_is_num: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(lo_ch, v_m1_0), _mm_cmplt_epi8(lo_ch, v_p1_9));
+            let lo_low: __m128i = _mm_or_si128(lo_ch, v_lower);
+            let lo_is_hex: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(lo_low, v_m1_a),
+                _mm_cmplt_epi8(lo_low, v_p1_f),
+            );
+            let lo_nib: __m128i = _mm_or_si128(
+                _mm_and_si128(lo_is_num, _mm_sub_epi8(lo_ch, v_zero)),
+                _mm_and_si128(lo_is_hex, _mm_sub_epi8(lo_low, v_hex_bias)),
+            );
+            let valid: __m128i = _mm_and_si128(
+                _mm_or_si128(hi_is_num, hi_is_hex),
+                _mm_or_si128(lo_is_num, lo_is_hex),
+            );
+            if _mm_movemask_epi8(valid) != 0xffff {
+                return Err(IdError::InvalidUuidFormat);
+            }
+            let packed: __m128i = _mm_or_si128(_mm_slli_epi16(hi_nib, 4), lo_nib);
+            let mut out: [u8; 16] = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), packed);
+            Ok(Self::from_bytes(out))
+        }
+    }
+
     /// Decodes one pair of ASCII hex nibbles into `(byte, invalid_mask)`.
     ///
     /// # Arguments
@@ -274,6 +413,7 @@ impl UuidV7 {
     ///
     /// - `(u8, u8)` - Decoded byte and bitwise-OR error accumulator.
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
     #[inline(always)]
     fn decode_hex_pair(hi_ch: u8, lo_ch: u8) -> (u8, u8) {
         let nh: u8 = HEX_DECODE[hi_ch as usize];
@@ -314,7 +454,44 @@ impl UuidV7 {
                     Self::decode_hex_vecs_neon(hi_ch, lo_ch)
                 };
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            {
+                let ptr: *const u8 = b.as_ptr();
+                return unsafe {
+                    let c0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+                    let c1: __m128i = _mm_loadu_si128(ptr.add(16).cast::<__m128i>());
+                    let c2: __m128i = _mm_loadu_si128(ptr.add(20).cast::<__m128i>());
+                    let hi_ch: __m128i = _mm_or_si128(
+                        _mm_or_si128(
+                            _mm_shuffle_epi8(
+                                c0,
+                                _mm_loadu_si128(UUID_HI_SHUF0_X86.as_ptr().cast()),
+                            ),
+                            _mm_shuffle_epi8(
+                                c1,
+                                _mm_loadu_si128(UUID_HI_SHUF1_X86.as_ptr().cast()),
+                            ),
+                        ),
+                        _mm_shuffle_epi8(c2, _mm_loadu_si128(UUID_HI_SHUF2_X86.as_ptr().cast())),
+                    );
+                    let lo_ch: __m128i = _mm_or_si128(
+                        _mm_or_si128(
+                            _mm_shuffle_epi8(
+                                c0,
+                                _mm_loadu_si128(UUID_LO_SHUF0_X86.as_ptr().cast()),
+                            ),
+                            _mm_shuffle_epi8(
+                                c1,
+                                _mm_loadu_si128(UUID_LO_SHUF1_X86.as_ptr().cast()),
+                            ),
+                        ),
+                        _mm_shuffle_epi8(c2, _mm_loadu_si128(UUID_LO_SHUF2_X86.as_ptr().cast())),
+                    );
+                    Self::decode_hex_vecs_ssse3(hi_ch, lo_ch)
+                };
+            }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
             {
                 let (x0, e0): (u8, u8) = Self::decode_hex_pair(b[0], b[1]);
                 let (x1, e1): (u8, u8) = Self::decode_hex_pair(b[2], b[3]);
@@ -367,7 +544,25 @@ impl UuidV7 {
                 Self::decode_hex_vecs_neon(pairs.0, pairs.1)
             }
         }
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+        {
+            let ptr: *const u8 = b.as_ptr();
+            unsafe {
+                let c0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+                let c1: __m128i = _mm_loadu_si128(ptr.add(16).cast::<__m128i>());
+                let sh_even: __m128i = _mm_loadu_si128(UUID_COMPACT_EVEN_X86.as_ptr().cast());
+                let sh_odd: __m128i = _mm_loadu_si128(UUID_COMPACT_ODD_X86.as_ptr().cast());
+                let hi_ch: __m128i = _mm_unpacklo_epi64(
+                    _mm_shuffle_epi8(c0, sh_even),
+                    _mm_shuffle_epi8(c1, sh_even),
+                );
+                let lo_ch: __m128i =
+                    _mm_unpacklo_epi64(_mm_shuffle_epi8(c0, sh_odd), _mm_shuffle_epi8(c1, sh_odd));
+                Self::decode_hex_vecs_ssse3(hi_ch, lo_ch)
+            }
+        }
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
         {
             let mut out: [u8; 16] = [0u8; 16];
             let mut bad: u8 = 0;
@@ -399,8 +594,11 @@ impl fmt::Display for UuidV7 {
     /// - `fmt::Result` - Formatting outcome.
     #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let buf: [u8; UUID_STR_LEN] = self.encode_stack_fast();
-        let text: &str = unsafe { from_utf8_unchecked(&buf) };
+        let mut buf: MaybeUninit<[u8; UUID_STR_LEN]> = MaybeUninit::uninit();
+        let text: &str = unsafe {
+            self.encode_into_ptr(buf.as_mut_ptr().cast::<u8>());
+            from_utf8_unchecked(buf.assume_init_ref())
+        };
         f.write_str(text)
     }
 }
