@@ -420,8 +420,37 @@ fn test_prefetched_batch_filters_and_benchmark() {
         assert_eq!(out_28.len(), c_len);
         assert!(out_28.iter().all(|&b: &bool| b));
     }
+    let keys_28_fixed: Vec<[u8; 28]> = (0..16_384usize)
+        .map(|idx: usize| {
+            let mut buf: [u8; 28] = [0u8; 28];
+            let s: String = format!("bloom-key-28-byte-id-{idx:07}");
+            buf.copy_from_slice(s.as_bytes());
+            buf
+        })
+        .collect();
+    let start_fix: Instant = Instant::now();
+    let mut hits_fix: usize = 0;
+    for _ in 0..rounds_28 {
+        bf_28.contains_batch_fixed_len(black_box(&keys_28_fixed), &mut out_28);
+        hits_fix += usize::from(out_28[0]);
+    }
+    let mops_fix: f64 =
+        (rounds_28 * keys_28_fixed.len()) as f64 * 1_000.0 / start_fix.elapsed().as_nanos() as f64;
+    assert_eq!(hits_fix, rounds_28);
+    let mut bf_k8_fix: BlockedBloomFilter = BlockedBloomFilter::with_blocks(4_096, 8);
+    let _: usize = bf_k8_fix.insert_batch(&refs_28[..35]);
+    bf_k8_fix.contains_batch_fixed_len(&keys_28_fixed[..35], &mut out_28);
+    assert_eq!(out_28, vec![true; 35]);
+    bf_28.contains_batch_fixed_len(&keys_28_fixed[..15], &mut out_28);
+    assert_eq!(out_28, vec![true; 15]);
+    bf_28.contains_batch_fixed_len(&keys_28_fixed[..35], &mut out_28);
+    assert_eq!(out_28, vec![true; 35]);
+    let mut bf_wide_fix: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 12);
+    let _: usize = bf_wide_fix.insert_batch(&refs_28[..20]);
+    bf_wide_fix.contains_batch_fixed_len(&keys_28_fixed[..20], &mut out_28);
+    assert_eq!(out_28, vec![true; 20]);
     println!(
-        "[bench bloom-bitset] blocked_batch={bf_ns:.2}ns/op counting_batch={cbf_ns:.2}ns/op batch_28B={mops_28:.1}M/s"
+        "[bench bloom-bitset] blocked_batch={bf_ns:.2}ns/op counting_batch={cbf_ns:.2}ns/op batch_28B={mops_28:.1}M/s fixed_28B={mops_fix:.1}M/s"
     );
 }
 
@@ -631,4 +660,40 @@ fn blocked_bloom_4way_batch_sizes_and_aliasing_parity() {
     assert_eq!(bf_mix_l2.insert_batch(&mix_aes_start), 45);
     let hits_mix_l2: Vec<bool> = bf_mix_l2.contains_batch(&mix_aes_start);
     assert_eq!(hits_mix_l2, vec![true; 45]);
+    let fixed_small: Vec<[u8; 28]> = (0..8usize)
+        .map(|i: usize| {
+            let mut buf: [u8; 28] = [0u8; 28];
+            buf[..20].copy_from_slice(b"fixed-len-bloom-key-");
+            buf[20..28].copy_from_slice(&(i as u64).to_le_bytes());
+            buf
+        })
+        .collect();
+    let fixed_small_refs: Vec<&[u8]> = fixed_small
+        .iter()
+        .map(|b: &[u8; 28]| b.as_slice())
+        .collect();
+    let mut bf_small_fixed: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 7);
+    assert_eq!(bf_small_fixed.insert_batch(&fixed_small_refs), 8);
+    let mut fixed_out: Vec<bool> = Vec::new();
+    bf_small_fixed.contains_batch_fixed_len(&fixed_small, &mut fixed_out);
+    assert_eq!(fixed_out, vec![true; 8]);
+    let fixed_20: Vec<[u8; 28]> = (0..20usize)
+        .map(|i: usize| {
+            let mut buf: [u8; 28] = [0u8; 28];
+            buf[..20].copy_from_slice(b"fixed-huge-unit-key-");
+            buf[20..28].copy_from_slice(&(i as u64).to_le_bytes());
+            buf
+        })
+        .collect();
+    let fixed_20_refs: Vec<&[u8]> = fixed_20.iter().map(|b: &[u8; 28]| b.as_slice()).collect();
+    let mut bf_huge_units: BlockedBloomFilter = BlockedBloomFilter::with_blocks(9_000, 7);
+    assert_eq!(bf_huge_units.insert_batch(&fixed_20_refs), 20);
+    bf_huge_units.contains_batch_fixed_len(&fixed_20, &mut fixed_out);
+    assert_eq!(fixed_out, vec![true; 20]);
+    let fixed_8b: Vec<[u8; 8]> = (0..20u64).map(u64::to_le_bytes).collect();
+    let fixed_8b_refs: Vec<&[u8]> = fixed_8b.iter().map(|b: &[u8; 8]| b.as_slice()).collect();
+    let mut bf_8b: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 7);
+    assert_eq!(bf_8b.insert_batch(&fixed_8b_refs), 20);
+    bf_8b.contains_batch_fixed_len(&fixed_8b, &mut fixed_out);
+    assert_eq!(fixed_out, vec![true; 20]);
 }

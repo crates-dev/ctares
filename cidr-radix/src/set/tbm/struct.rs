@@ -14,7 +14,7 @@ pub(crate) struct TbmNode {
 }
 
 /// Cache-line-aligned 64-byte compact side-leaf storing up to 4 deeper routes (`<= 32` extra bits) sorted longest-prefix first.
-#[repr(align(64))]
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TbmLeaf {
     /// MSB-aligned 32-bit masked sub-prefix network addresses (`1` with mask `0` marks an unused slot).

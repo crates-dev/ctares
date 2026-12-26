@@ -6,6 +6,25 @@ pub(crate) const JUMP_SCALE: f64 = 2_147_483_648.0;
 pub(crate) const RADIX_BITS: u32 = 12;
 pub(crate) const RADIX_BUCKETS: usize = 1 << RADIX_BITS;
 pub(crate) const RADIX_SHIFT: u32 = 64 - RADIX_BITS;
-pub(crate) const EYTZINGER_MIN_BUCKET: usize = 16;
+pub(crate) const RADIX_BITS_LARGE: u32 = 15;
+pub(crate) const RADIX_BUCKETS_LARGE: usize = 1 << RADIX_BITS_LARGE;
+pub(crate) const RADIX_SHIFT_LARGE: u32 = 64 - RADIX_BITS_LARGE;
+pub(crate) const RADIX_LARGE_MIN_VNODES: usize = 65_536;
+pub(crate) const EYTZINGER_MIN_BUCKET: usize = 24;
+pub(crate) const PACKED_PAD_WORDS: usize = 16;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const LANE_ONES_16: [[u8; 16]; 17] = {
+    let mut table: [[u8; 16]; 17] = [[0u8; 16]; 17];
+    let mut m: usize = 0;
+    while m <= 16 {
+        let mut j: usize = 0;
+        while j < m {
+            table[m][j] = 1;
+            j += 1;
+        }
+        m += 1;
+    }
+    table
+};
 pub(crate) const PACKED_NODE_MASK: u64 = (1u64 << RADIX_BITS) - 1;
 pub(crate) const PACKED_NODE_LIMIT: usize = 1usize << RADIX_BITS;

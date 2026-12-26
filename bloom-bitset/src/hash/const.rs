@@ -50,6 +50,16 @@ pub(crate) const BLOOM_SALT: [u32; 16] = [
 ];
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const LANE_INDICES: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HALF_BYTE_BASE_16: [u8; 16] =
+    [0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HALF_BIT_TABLE_16: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HALF_DUP_0_8_16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HALF_LANE_0_7_16: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7];
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(

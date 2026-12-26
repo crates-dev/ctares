@@ -672,4 +672,195 @@ fn test_maglev_and_ring_hash_bytes_4_and_large_table_prefetch_parity() {
     let kb_ns: f64 = start_kb.elapsed().as_nanos() as f64 / (64 * bench_slices.len()) as f64;
     black_box(kb_acc);
     println!("[bench ketama-hash-ring] ring_262k_key_batch={kb_ns:.2}ns/op");
+    let packed_eytz_nodes: Vec<(String, usize, usize)> = (0..500usize)
+        .map(|i: usize| (format!("pe-{i:03}"), i, 1))
+        .collect();
+    let packed_eytz_ring: ConsistentHashRing<usize> =
+        ConsistentHashRing::from_nodes(128, packed_eytz_nodes);
+    let mut pe_hashes: Vec<u64> = Vec::with_capacity(128);
+    for b in 0..64u64 {
+        pe_hashes.push(b << 52);
+        pe_hashes.push((b << 52) | ((1u64 << 52) - 1));
+    }
+    let mut pe_out: Vec<Option<&usize>> = Vec::new();
+    packed_eytz_ring.get_by_hash_batch_into(&pe_hashes, &mut pe_out);
+    for (idx, &h) in pe_hashes.iter().enumerate() {
+        assert_eq!(pe_out[idx], packed_eytz_ring.get_by_hash(h));
+    }
+    let pe_keys: Vec<String> = (0..72usize)
+        .map(|i: usize| format!("packed-eytz-key-payload-{i:04}"))
+        .collect();
+    let pe_slices: Vec<&[u8]> = pe_keys.iter().map(|s: &String| s.as_bytes()).collect();
+    packed_eytz_ring.get_batch_into(&pe_slices, &mut pe_out);
+    for (idx, &k) in pe_slices.iter().enumerate() {
+        assert_eq!(pe_out[idx], packed_eytz_ring.get(k));
+        let top3: Vec<&usize> = packed_eytz_ring.get_replicas(k, 3);
+        assert_eq!(top3.len(), 3);
+    }
+    let unpacked_eytz_nodes: Vec<(String, usize, usize)> = (0..4_100usize)
+        .map(|i: usize| (format!("ue-{i:04}"), i, 1))
+        .collect();
+    let unpacked_eytz_ring: ConsistentHashRing<usize> =
+        ConsistentHashRing::from_nodes(15, unpacked_eytz_nodes);
+    let mut ue_out: Vec<Option<&usize>> = Vec::new();
+    unpacked_eytz_ring.get_by_hash_batch_into(&pe_hashes, &mut ue_out);
+    for (idx, &h) in pe_hashes.iter().enumerate() {
+        assert_eq!(ue_out[idx], unpacked_eytz_ring.get_by_hash(h));
+    }
+    unpacked_eytz_ring.get_batch_into(&pe_slices, &mut ue_out);
+    for (idx, &k) in pe_slices.iter().enumerate() {
+        assert_eq!(ue_out[idx], unpacked_eytz_ring.get(k));
+        let top2: Vec<&usize> = unpacked_eytz_ring.get_replicas(k, 2);
+        assert_eq!(top2.len(), 2);
+    }
+    let large_unpacked_nodes: Vec<(String, usize, usize)> = (0..4_100usize)
+        .map(|i: usize| (format!("lu-{i:04}"), i, 1))
+        .collect();
+    let large_unpacked_ring: ConsistentHashRing<usize> =
+        ConsistentHashRing::from_nodes(16, large_unpacked_nodes);
+    let mut lu_out: Vec<Option<&usize>> = Vec::new();
+    large_unpacked_ring.get_by_hash_batch_into(&pe_hashes, &mut lu_out);
+    for (idx, &h) in pe_hashes.iter().enumerate() {
+        assert_eq!(lu_out[idx], large_unpacked_ring.get_by_hash(h));
+    }
+    large_unpacked_ring.get_batch_into(&pe_slices, &mut lu_out);
+    for (idx, &k) in pe_slices.iter().enumerate() {
+        assert_eq!(lu_out[idx], large_unpacked_ring.get(k));
+    }
+    for &n in &[31usize, 33, 37, 45] {
+        packed_eytz_ring.get_batch_into(&pe_slices[..n], &mut pe_out);
+        for (idx, &k) in pe_slices[..n].iter().enumerate() {
+            assert_eq!(pe_out[idx], packed_eytz_ring.get(k));
+        }
+    }
+    let mut b_big: Option<u64> = None;
+    let mut b_med: Option<u64> = None;
+    let mut b_scan: u64 = 0;
+    while b_scan < 4096 && (b_big.is_none() || b_med.is_none()) {
+        let base: u64 = b_scan << 52;
+        let step: u64 = 1u64 << 44;
+        let mut prev: Option<&usize> = packed_eytz_ring.get_by_hash(base);
+        let mut transitions: usize = 0;
+        let mut s: u64 = 1;
+        while s < 256 {
+            let cur: Option<&usize> = packed_eytz_ring.get_by_hash(base + s * step);
+            if cur != prev {
+                transitions += 1;
+                prev = cur;
+            }
+            s += 1;
+        }
+        if transitions >= 32 && b_big.is_none() {
+            b_big = Some(b_scan);
+        } else if (25..=29).contains(&transitions) && b_med.is_none() {
+            b_med = Some(b_scan);
+        }
+        b_scan += 1;
+    }
+    if let (Some(big_b), Some(med_b)) = (b_big, b_med) {
+        let mut eytz4_hashes: Vec<u64> = Vec::with_capacity(80);
+        for i in 0..40u64 {
+            let off: u64 = if i % 8 >= 4 {
+                (1u64 << 52) - 1
+            } else {
+                (i * 0x0001_0000_0000_0000) & ((1u64 << 52) - 1)
+            };
+            eytz4_hashes.push((big_b << 52) | off);
+        }
+        for i in 0..40u64 {
+            let off: u64 = if i % 8 >= 4 {
+                (1u64 << 52) - 1
+            } else {
+                (i * 0x0001_0000_0000_0000) & ((1u64 << 52) - 1)
+            };
+            eytz4_hashes.push((med_b << 52) | off);
+        }
+        packed_eytz_ring.get_by_hash_batch_into(&eytz4_hashes, &mut pe_out);
+        for (idx, &h) in eytz4_hashes.iter().enumerate() {
+            assert_eq!(pe_out[idx], packed_eytz_ring.get_by_hash(h));
+        }
+        packed_eytz_ring.get_by_hash_batch_into(&eytz4_hashes[..36], &mut pe_out);
+        for (idx, &h) in eytz4_hashes[..36].iter().enumerate() {
+            assert_eq!(pe_out[idx], packed_eytz_ring.get_by_hash(h));
+        }
+        let mut wrap_key_found: bool = false;
+        let mut k_probe: usize = 0;
+        while k_probe < 500_000 && !wrap_key_found {
+            let cand: String = format!("w{k_probe}");
+            let ch: u64 = KetamaHasher::hash_bytes(cand.as_bytes());
+            if (ch >> 52) == big_b && (ch & ((1u64 << 52) - 1)) >= ((1u64 << 52) - (1u64 << 47)) {
+                let reps: Vec<&usize> = packed_eytz_ring.get_replicas(cand.as_bytes(), 3);
+                assert_eq!(reps.len(), 3);
+                wrap_key_found = true;
+            }
+            k_probe += 1;
+        }
+        assert!(wrap_key_found);
+    }
+    let mut u_big: Option<u64> = None;
+    let mut u_scan: u64 = 0;
+    while u_scan < 4096 && u_big.is_none() {
+        let base: u64 = u_scan << 52;
+        let step: u64 = 1u64 << 44;
+        let mut prev: Option<&usize> = unpacked_eytz_ring.get_by_hash(base);
+        let mut transitions: usize = 0;
+        let mut s: u64 = 1;
+        while s < 256 {
+            let cur: Option<&usize> = unpacked_eytz_ring.get_by_hash(base + s * step);
+            if cur != prev {
+                transitions += 1;
+                prev = cur;
+            }
+            s += 1;
+        }
+        if transitions >= 26 {
+            u_big = Some(u_scan);
+        }
+        u_scan += 1;
+    }
+    if let Some(ub) = u_big {
+        let wrap_h: u64 = (ub << 52) | ((1u64 << 52) - 1);
+        let u_batch: Vec<u64> = vec![wrap_h; 40];
+        unpacked_eytz_ring.get_by_hash_batch_into(&u_batch, &mut ue_out);
+        for (idx, &h) in u_batch.iter().enumerate() {
+            assert_eq!(ue_out[idx], unpacked_eytz_ring.get_by_hash(h));
+        }
+    }
+    let mut b4095_nodes: Vec<(String, usize, usize)> = Vec::with_capacity(4_130);
+    for i in 0..4_100usize {
+        b4095_nodes.push((format!("u4095-{i}"), i, 1));
+    }
+    let mut found_last: usize = 0;
+    let mut probe_last: usize = 0;
+    while found_last < 28 && probe_last < 400_000 {
+        let id: String = format!("lastb-{probe_last}");
+        if (KetamaHasher::hash_bytes_seeded(id.as_bytes(), 1) >> 52) == 4095 {
+            b4095_nodes.push((id, 4_100 + found_last, 1));
+            found_last += 1;
+        }
+        probe_last += 1;
+    }
+    assert_eq!(found_last, 28);
+    let last_bucket_ring: ConsistentHashRing<usize> =
+        ConsistentHashRing::from_nodes(1, b4095_nodes);
+    let last_wrap_batch: Vec<u64> = vec![u64::MAX; 40];
+    let mut last_out: Vec<Option<&usize>> = Vec::new();
+    last_bucket_ring.get_by_hash_batch_into(&last_wrap_batch, &mut last_out);
+    for (idx, &h) in last_wrap_batch.iter().enumerate() {
+        assert_eq!(last_out[idx], last_bucket_ring.get_by_hash(h));
+    }
+    let first_ring_node: Option<&usize> = last_bucket_ring.get_by_hash(0);
+    let mut last_key_found: bool = false;
+    let mut lk: usize = 0;
+    while lk < 2_000_000 && !last_key_found {
+        let cand: String = format!("zlast-{lk}");
+        let ch: u64 = KetamaHasher::hash_bytes(cand.as_bytes());
+        if (ch >> 52) == 4095 && last_bucket_ring.get_by_hash(ch) == first_ring_node {
+            let reps: Vec<&usize> = last_bucket_ring.get_replicas(cand.as_bytes(), 3);
+            assert_eq!(reps.len(), 3);
+            last_key_found = true;
+        }
+        lk += 1;
+    }
+    assert!(last_key_found);
 }

@@ -2548,4 +2548,84 @@ fn test_generate_tokens_batch_into_parity_and_edges() {
             .generate_token_strings_batch_into(&five_subs, &mut flat_buf, &mut flat_ranges)
             .is_err()
     );
+    let jwt_service: JwtService = create_test_jwt_service();
+    let now: usize = now_secs();
+    let future_exp: usize = now + 3600;
+    let iss_first_edges: Vec<String> = vec![
+        format!(r#"{{"iss":"test_issuer","x":1,"iat":{now},"nbf":{now},"sub":"u"}}"#),
+        format!(r#"{{"iss":"test_issuer","exp":{future_exp},"x":1,"nbf":{now},"sub":"u"}}"#),
+        format!(r#"{{"iss":"test_issuer","exp":{future_exp},"iat":{now},"x":1,"sub":"u"}}"#),
+        format!(r#"{{"iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now},"x":"u"}}"#),
+        format!(
+            r#"{{"iss":"test_issuer","exp":{future_exp},"iat":{now},"nbf":{now},"sub":"u","extra":1}}"#
+        ),
+    ];
+    for payload in &iss_first_edges {
+        let tok: String = sign_raw_hs256_payload(payload, b"test_secret_key");
+        let _: Result<JwtExtraJwtClaims, JwtValidationError> = jwt_service.validate_token(&tok);
+    }
+    let long_sub_140: String = "s".repeat(140);
+    let long_subs: [&str; 4] = [
+        long_sub_140.as_str(),
+        long_sub_140.as_str(),
+        long_sub_140.as_str(),
+        long_sub_140.as_str(),
+    ];
+    let mut long_buf: Vec<u8> = Vec::new();
+    let mut long_ranges: Vec<Range<usize>> = Vec::new();
+    jwt_service
+        .generate_token_strings_batch_into(&long_subs, &mut long_buf, &mut long_ranges)
+        .unwrap();
+    assert_eq!(long_ranges.len(), 4);
+    for r in &long_ranges {
+        let tok: &str = from_utf8(&long_buf[r.clone()]).unwrap();
+        let claims: JwtExtraJwtClaims = jwt_service.validate_token(tok).unwrap();
+        assert_eq!(claims.get_sub(), long_sub_140.as_str());
+    }
+    let long_sub_200: String = "l".repeat(200);
+    let long_subs_200: [&str; 4] = [
+        long_sub_200.as_str(),
+        long_sub_200.as_str(),
+        long_sub_200.as_str(),
+        long_sub_200.as_str(),
+    ];
+    jwt_service
+        .generate_token_strings_batch_into(&long_subs_200, &mut long_buf, &mut long_ranges)
+        .unwrap();
+    assert_eq!(long_ranges.len(), 4);
+    for r in &long_ranges {
+        let tok: &str = from_utf8(&long_buf[r.clone()]).unwrap();
+        let claims: JwtExtraJwtClaims = jwt_service.validate_token(tok).unwrap();
+        assert_eq!(claims.get_sub(), long_sub_200.as_str());
+    }
+    let mut exact_cfg: JwtConfig = JwtConfig::default();
+    exact_cfg.set_secret("test_secret_key".to_string());
+    exact_cfg.set_issuer("i".repeat(31));
+    exact_cfg.set_expiration_seconds(3600);
+    let exact_svc: JwtService = JwtService::from(exact_cfg);
+    let mut exact_buf: Vec<u8> = Vec::new();
+    let mut exact_ranges: Vec<Range<usize>> = Vec::new();
+    for pad_len in 0..48usize {
+        let mut p_cfg: JwtConfig = JwtConfig::default();
+        p_cfg.set_secret("test_secret_key".to_string());
+        p_cfg.set_issuer("i".repeat(12 + pad_len));
+        p_cfg.set_expiration_seconds(3600);
+        let p_svc: JwtService = JwtService::from(p_cfg);
+        p_svc
+            .generate_token_strings_batch_into(
+                &["a", "b", "c", "d"],
+                &mut exact_buf,
+                &mut exact_ranges,
+            )
+            .unwrap();
+        assert_eq!(exact_ranges.len(), 4);
+    }
+    exact_svc
+        .generate_token_strings_batch_into(
+            &["u0", "u1", "u2", "u3"],
+            &mut exact_buf,
+            &mut exact_ranges,
+        )
+        .unwrap();
+    assert_eq!(exact_ranges.len(), 4);
 }

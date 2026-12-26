@@ -1993,9 +1993,97 @@ impl BitPlaneMatrix {
                         };
                         let members: &[JaccardPairDesc] =
                             group_members.get_unchecked(m_start..m_start + m_len);
-                        for &(slot_a, slot_b, se_off, se_len, ua_off, ua_len, ub_off, ub_len) in
-                            members
-                        {
+                        let mut mi: usize = 0;
+                        while mi + 2 <= m_len {
+                            if pf_off + 256 <= tile_bytes {
+                                _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
+                                _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
+                                _mm_prefetch(pf_base.add(pf_off + 128), _MM_HINT_T1);
+                                _mm_prefetch(pf_base.add(pf_off + 192), _MM_HINT_T1);
+                                pf_off += 256;
+                            }
+                            let (sa0, sb0, se0_o, se0_l, ua0_o, ua0_l, ub0_o, ub0_l): JaccardPairDesc =
+                                *members.get_unchecked(mi);
+                            let (sa1, sb1, se1_o, se1_l, ua1_o, ua1_l, ub1_o, ub1_l): JaccardPairDesc =
+                                *members.get_unchecked(mi + 1);
+                            let p0: [__m512i; 4] = if se0_l == 0 {
+                                sg_acc
+                            } else {
+                                let mut t: [__m512i; 4] = sg_acc;
+                                Self::avx512_accum_sat4_packed64(
+                                    base,
+                                    g_offs.get_unchecked(se0_o..se0_o + se0_l),
+                                    &mut t,
+                                );
+                                t
+                            };
+                            let mut a0: [__m512i; 4] = p0;
+                            Self::avx512_accum_sat4_packed64(
+                                base,
+                                pair_offs.get_unchecked(ua0_o..ua0_o + ua0_l),
+                                &mut a0,
+                            );
+                            let ge_a0: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a0);
+                            let mut b0: [__m512i; 4] = p0;
+                            Self::avx512_accum_sat4_packed64(
+                                base,
+                                pair_offs.get_unchecked(ub0_o..ub0_o + ub0_l),
+                                &mut b0,
+                            );
+                            let ge_b0: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b0);
+                            let p1: [__m512i; 4] = if se1_l == 0 {
+                                sg_acc
+                            } else {
+                                let mut t: [__m512i; 4] = sg_acc;
+                                Self::avx512_accum_sat4_packed64(
+                                    base,
+                                    g_offs.get_unchecked(se1_o..se1_o + se1_l),
+                                    &mut t,
+                                );
+                                t
+                            };
+                            let mut a1: [__m512i; 4] = p1;
+                            Self::avx512_accum_sat4_packed64(
+                                base,
+                                pair_offs.get_unchecked(ua1_o..ua1_o + ua1_l),
+                                &mut a1,
+                            );
+                            let ge_a1: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a1);
+                            let mut b1: [__m512i; 4] = p1;
+                            Self::avx512_accum_sat4_packed64(
+                                base,
+                                pair_offs.get_unchecked(ub1_o..ub1_o + ub1_l),
+                                &mut b1,
+                            );
+                            let ge_b1: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b1);
+                            let any4: __m512i = _mm512_or_si512(
+                                _mm512_or_si512(ge_a0, ge_b0),
+                                _mm512_or_si512(ge_a1, ge_b1),
+                            );
+                            if _mm512_test_epi64_mask(any4, any4) != 0 {
+                                for (slot, ge) in
+                                    [(sa0, ge_a0), (sb0, ge_b0), (sa1, ge_a1), (sb1, ge_b1)]
+                                {
+                                    if _mm512_test_epi64_mask(ge, ge) != 0 {
+                                        let q_idx: usize = *q_indices.get_unchecked(slot);
+                                        let (rs, re): (usize, usize) =
+                                            *q_ranges.get_unchecked(slot);
+                                        Self::avx512_recompute_emit_hits_cold(
+                                            base,
+                                            (base_doc, cap),
+                                            q_remapped.get_unchecked(rs..re),
+                                            ge,
+                                            &mut *out_ptr.add(q_idx),
+                                            &mut *max_ptr.add(slot),
+                                        );
+                                    }
+                                }
+                            }
+                            mi += 2;
+                        }
+                        if mi < m_len {
+                            let (slot_a, slot_b, se_off, se_len, ua_off, ua_len, ub_off, ub_len): JaccardPairDesc =
+                                *members.get_unchecked(mi);
                             if pf_off + 128 <= tile_bytes {
                                 _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
                                 _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
@@ -2028,29 +2116,20 @@ impl BitPlaneMatrix {
                             let ge_b: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b);
                             let pair_any: __m512i = _mm512_or_si512(ge_a, ge_b);
                             if _mm512_test_epi64_mask(pair_any, pair_any) != 0 {
-                                if _mm512_test_epi64_mask(ge_a, ge_a) != 0 {
-                                    let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
-                                    let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_a);
-                                    Self::avx512_recompute_emit_hits_cold(
-                                        base,
-                                        (base_doc, cap),
-                                        q_remapped.get_unchecked(rs..re),
-                                        ge_a,
-                                        &mut *out_ptr.add(q_idx_a),
-                                        &mut *max_ptr.add(slot_a),
-                                    );
-                                }
-                                if _mm512_test_epi64_mask(ge_b, ge_b) != 0 {
-                                    let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
-                                    let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_b);
-                                    Self::avx512_recompute_emit_hits_cold(
-                                        base,
-                                        (base_doc, cap),
-                                        q_remapped.get_unchecked(rs..re),
-                                        ge_b,
-                                        &mut *out_ptr.add(q_idx_b),
-                                        &mut *max_ptr.add(slot_b),
-                                    );
+                                for (slot, ge) in [(slot_a, ge_a), (slot_b, ge_b)] {
+                                    if _mm512_test_epi64_mask(ge, ge) != 0 {
+                                        let q_idx: usize = *q_indices.get_unchecked(slot);
+                                        let (rs, re): (usize, usize) =
+                                            *q_ranges.get_unchecked(slot);
+                                        Self::avx512_recompute_emit_hits_cold(
+                                            base,
+                                            (base_doc, cap),
+                                            q_remapped.get_unchecked(rs..re),
+                                            ge,
+                                            &mut *out_ptr.add(q_idx),
+                                            &mut *max_ptr.add(slot),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2446,9 +2525,97 @@ impl BitPlaneMatrix {
                         };
                         let members: &[JaccardPairDesc] =
                             group_members.get_unchecked(m_start..m_start + m_len);
-                        for &(slot_a, slot_b, se_off, se_len, ua_off, ua_len, ub_off, ub_len) in
-                            members
-                        {
+                        let mut mi: usize = 0;
+                        while mi + 2 <= m_len {
+                            if pf_off + 256 <= tile_bytes {
+                                _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
+                                _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
+                                _mm_prefetch(pf_base.add(pf_off + 128), _MM_HINT_T1);
+                                _mm_prefetch(pf_base.add(pf_off + 192), _MM_HINT_T1);
+                                pf_off += 256;
+                            }
+                            let (sa0, sb0, se0_o, se0_l, ua0_o, ua0_l, ub0_o, ub0_l): JaccardPairDesc =
+                                *members.get_unchecked(mi);
+                            let (sa1, sb1, se1_o, se1_l, ua1_o, ua1_l, ub1_o, ub1_l): JaccardPairDesc =
+                                *members.get_unchecked(mi + 1);
+                            let p0: [__m256i; 4] = if se0_l == 0 {
+                                sg_acc
+                            } else {
+                                let mut t: [__m256i; 4] = sg_acc;
+                                Self::avx2_accum_sat4_packed32(
+                                    base,
+                                    g_offs.get_unchecked(se0_o..se0_o + se0_l),
+                                    &mut t,
+                                );
+                                t
+                            };
+                            let mut a0: [__m256i; 4] = p0;
+                            Self::avx2_accum_sat4_packed32(
+                                base,
+                                pair_offs.get_unchecked(ua0_o..ua0_o + ua0_l),
+                                &mut a0,
+                            );
+                            let ge_a0: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a0);
+                            let mut b0: [__m256i; 4] = p0;
+                            Self::avx2_accum_sat4_packed32(
+                                base,
+                                pair_offs.get_unchecked(ub0_o..ub0_o + ub0_l),
+                                &mut b0,
+                            );
+                            let ge_b0: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b0);
+                            let p1: [__m256i; 4] = if se1_l == 0 {
+                                sg_acc
+                            } else {
+                                let mut t: [__m256i; 4] = sg_acc;
+                                Self::avx2_accum_sat4_packed32(
+                                    base,
+                                    g_offs.get_unchecked(se1_o..se1_o + se1_l),
+                                    &mut t,
+                                );
+                                t
+                            };
+                            let mut a1: [__m256i; 4] = p1;
+                            Self::avx2_accum_sat4_packed32(
+                                base,
+                                pair_offs.get_unchecked(ua1_o..ua1_o + ua1_l),
+                                &mut a1,
+                            );
+                            let ge_a1: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a1);
+                            let mut b1: [__m256i; 4] = p1;
+                            Self::avx2_accum_sat4_packed32(
+                                base,
+                                pair_offs.get_unchecked(ub1_o..ub1_o + ub1_l),
+                                &mut b1,
+                            );
+                            let ge_b1: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b1);
+                            let any4: __m256i = _mm256_or_si256(
+                                _mm256_or_si256(ge_a0, ge_b0),
+                                _mm256_or_si256(ge_a1, ge_b1),
+                            );
+                            if _mm256_testz_si256(any4, any4) == 0 {
+                                for (slot, ge) in
+                                    [(sa0, ge_a0), (sb0, ge_b0), (sa1, ge_a1), (sb1, ge_b1)]
+                                {
+                                    if _mm256_testz_si256(ge, ge) == 0 {
+                                        let q_idx: usize = *q_indices.get_unchecked(slot);
+                                        let (rs, re): (usize, usize) =
+                                            *q_ranges.get_unchecked(slot);
+                                        Self::avx2_recompute_emit_hits_cold(
+                                            base,
+                                            (base_doc, cap),
+                                            q_offs32.get_unchecked(rs..re),
+                                            ge,
+                                            &mut *out_ptr.add(q_idx),
+                                            &mut *max_ptr.add(slot),
+                                        );
+                                    }
+                                }
+                            }
+                            mi += 2;
+                        }
+                        if mi < m_len {
+                            let (slot_a, slot_b, se_off, se_len, ua_off, ua_len, ub_off, ub_len): JaccardPairDesc =
+                                *members.get_unchecked(mi);
                             if pf_off + 128 <= tile_bytes {
                                 _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
                                 _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
@@ -2481,29 +2648,20 @@ impl BitPlaneMatrix {
                             let ge_b: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b);
                             let pair_any: __m256i = _mm256_or_si256(ge_a, ge_b);
                             if _mm256_testz_si256(pair_any, pair_any) == 0 {
-                                if _mm256_testz_si256(ge_a, ge_a) == 0 {
-                                    let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
-                                    let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_a);
-                                    Self::avx2_recompute_emit_hits_cold(
-                                        base,
-                                        (base_doc, cap),
-                                        q_offs32.get_unchecked(rs..re),
-                                        ge_a,
-                                        &mut *out_ptr.add(q_idx_a),
-                                        &mut *max_ptr.add(slot_a),
-                                    );
-                                }
-                                if _mm256_testz_si256(ge_b, ge_b) == 0 {
-                                    let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
-                                    let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_b);
-                                    Self::avx2_recompute_emit_hits_cold(
-                                        base,
-                                        (base_doc, cap),
-                                        q_offs32.get_unchecked(rs..re),
-                                        ge_b,
-                                        &mut *out_ptr.add(q_idx_b),
-                                        &mut *max_ptr.add(slot_b),
-                                    );
+                                for (slot, ge) in [(slot_a, ge_a), (slot_b, ge_b)] {
+                                    if _mm256_testz_si256(ge, ge) == 0 {
+                                        let q_idx: usize = *q_indices.get_unchecked(slot);
+                                        let (rs, re): (usize, usize) =
+                                            *q_ranges.get_unchecked(slot);
+                                        Self::avx2_recompute_emit_hits_cold(
+                                            base,
+                                            (base_doc, cap),
+                                            q_offs32.get_unchecked(rs..re),
+                                            ge,
+                                            &mut *out_ptr.add(q_idx),
+                                            &mut *max_ptr.add(slot),
+                                        );
+                                    }
                                 }
                             }
                         }

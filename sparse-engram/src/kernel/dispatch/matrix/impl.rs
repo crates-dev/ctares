@@ -587,7 +587,74 @@ impl BitPlaneMatrix {
         (flat, ranges)
     }
 
-    /// Greedily pairs remapped queries by maximum shared bit-plane overlap and chains consecutive pairs into 4-query locality clusters using an O(Q * k) flat CSR inverted index.
+    /// Emits a merged shared/unique Jaccard pair `(slot_a, slot_b)` into `(pair_bits, pairs)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - First query slot index.
+    /// - `usize` - Second query slot index.
+    /// - `&[u16]` - Sorted active bit-plane indices of `slot_a`.
+    /// - `&[u16]` - Sorted active bit-plane indices of `slot_b`.
+    /// - `&mut Vec<u16>` - Destination flat pair bit-plane buffer.
+    /// - `&mut Vec<JaccardPairDesc>` - Destination pair descriptor vector.
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
+    #[inline(always)]
+    fn push_jaccard_pair(
+        slot_a: usize,
+        slot_b: usize,
+        a_bits: &[u16],
+        b_bits: &[u16],
+        pair_bits: &mut Vec<u16>,
+        pairs: &mut Vec<JaccardPairDesc>,
+    ) {
+        let mut s_tmp: [u16; 64] = [0; 64];
+        let mut ua_tmp: [u16; 64] = [0; 64];
+        let mut ub_tmp: [u16; 64] = [0; 64];
+        let mut s_len: usize = 0;
+        let mut ua_len: usize = 0;
+        let mut ub_len: usize = 0;
+        let mut ia: usize = 0;
+        let mut ib: usize = 0;
+        while ia < a_bits.len() && ib < b_bits.len() {
+            let va: u16 = a_bits[ia];
+            let vb: u16 = b_bits[ib];
+            if va == vb {
+                s_tmp[s_len] = va;
+                s_len += 1;
+                ia += 1;
+                ib += 1;
+            } else if va < vb {
+                ua_tmp[ua_len] = va;
+                ua_len += 1;
+                ia += 1;
+            } else {
+                ub_tmp[ub_len] = vb;
+                ub_len += 1;
+                ib += 1;
+            }
+        }
+        while ia < a_bits.len() {
+            ua_tmp[ua_len] = a_bits[ia];
+            ua_len += 1;
+            ia += 1;
+        }
+        while ib < b_bits.len() {
+            ub_tmp[ub_len] = b_bits[ib];
+            ub_len += 1;
+            ib += 1;
+        }
+        let s_off: usize = pair_bits.len();
+        pair_bits.extend_from_slice(&s_tmp[..s_len]);
+        let ua_off: usize = pair_bits.len();
+        pair_bits.extend_from_slice(&ua_tmp[..ua_len]);
+        let ub_off: usize = pair_bits.len();
+        pair_bits.extend_from_slice(&ub_tmp[..ub_len]);
+        pairs.push((slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len));
+    }
+
+    /// Pairs batch queries by exact maximum bit-plane overlap using a branchless inverted index with single-scan cluster batch-pairing.
     ///
     /// # Arguments
     ///
@@ -627,18 +694,19 @@ impl BitPlaneMatrix {
                 cursors[p] = (dst + 1) as u32;
             }
         }
-        let mut paired: Vec<bool> = vec![false; num_q];
+        let mut alive: Vec<u8> = vec![0xFF; num_q];
         let mut ov_counts: Vec<u8> = vec![0; num_q];
-        let mut touched: Vec<usize> = Vec::with_capacity(num_q);
         let mut pair_bits: Vec<u16> = Vec::with_capacity(q_remapped.len());
         let mut pairs: Vec<JaccardPairDesc> = Vec::with_capacity(num_q.div_ceil(2));
         let mut next_scan: usize = 0;
         let mut next_seed: usize = usize::MAX;
+        let mut cluster_peers: [usize; 32] = [0; 32];
+        let mut low_ov_streak: usize = 0;
         loop {
             let slot_a: usize = if next_seed != usize::MAX {
                 next_seed
             } else {
-                while next_scan < num_q && paired[next_scan] {
+                while next_scan < num_q && alive[next_scan] == 0 {
                     next_scan += 1;
                 }
                 if next_scan >= num_q {
@@ -648,90 +716,116 @@ impl BitPlaneMatrix {
                 next_scan += 1;
                 chosen
             };
-            paired[slot_a] = true;
+            alive[slot_a] = 0;
             let (a_start, a_end): (usize, usize) = q_ranges[slot_a];
             let a_bits: &[u16] = &q_remapped[a_start..a_end];
+            let postings_ptr: *const u32 = postings.as_ptr();
+            let ov_ptr: *mut u8 = ov_counts.as_mut_ptr();
             for &bit in a_bits {
                 let p: usize = usize::from(bit);
                 let p_start: usize = offsets[p] as usize;
                 let p_end: usize = offsets[p + 1] as usize;
-                for &cand_u32 in &postings[p_start..p_end] {
-                    let cand: usize = cand_u32 as usize;
-                    if !paired[cand] {
-                        let prev: u8 = ov_counts[cand];
-                        if prev == 0 {
-                            touched.push(cand);
-                        }
-                        ov_counts[cand] = prev.saturating_add(1);
+                let mut k: usize = p_start;
+                while k < p_end {
+                    // SAFETY: `k < p_end <= postings.len()` and every posting stores a valid query slot `< num_q`.
+                    unsafe {
+                        let cand: usize = *postings_ptr.add(k) as usize;
+                        let cell: *mut u8 = ov_ptr.add(cand);
+                        *cell = (*cell).wrapping_add(1);
+                    }
+                    k += 1;
+                }
+            }
+            let cluster_min: u8 = ((a_bits.len() >> 1) as u8).max(8);
+            let mut best_b: usize = usize::MAX;
+            let mut best_ov: u8 = 0;
+            let mut second_b: usize = usize::MAX;
+            let mut second_ov: u8 = 0;
+            let mut peer_cnt: usize = 0;
+            for cand in 0..num_q {
+                let raw: u8 = ov_counts[cand];
+                ov_counts[cand] = 0;
+                let c: u8 = raw & alive[cand];
+                if c != 0 {
+                    if c >= cluster_min && peer_cnt < cluster_peers.len() {
+                        cluster_peers[peer_cnt] = cand;
+                        peer_cnt += 1;
+                    }
+                    if c > best_ov {
+                        second_ov = best_ov;
+                        second_b = best_b;
+                        best_ov = c;
+                        best_b = cand;
+                    } else if c > second_ov {
+                        second_ov = c;
+                        second_b = cand;
                     }
                 }
             }
-            let mut best_b: usize = usize::MAX;
-            let mut best_ov: usize = 0;
-            let mut second_b: usize = usize::MAX;
-            let mut second_ov: usize = 0;
-            for &cand in &touched {
-                let c: usize = usize::from(ov_counts[cand]);
-                ov_counts[cand] = 0;
-                if c > best_ov || (c == best_ov && cand < best_b) {
-                    second_ov = best_ov;
-                    second_b = best_b;
-                    best_ov = c;
-                    best_b = cand;
-                } else if c > second_ov || (c == second_ov && cand < second_b) {
-                    second_ov = c;
-                    second_b = cand;
+            if peer_cnt >= 3 {
+                low_ov_streak = 0;
+                let first_b: usize = cluster_peers[0];
+                alive[first_b] = 0;
+                let (b_start, b_end): (usize, usize) = q_ranges[first_b];
+                Self::push_jaccard_pair(
+                    slot_a,
+                    first_b,
+                    a_bits,
+                    &q_remapped[b_start..b_end],
+                    &mut pair_bits,
+                    &mut pairs,
+                );
+                let mut peer_idx: usize = 1;
+                while peer_idx + 1 < peer_cnt {
+                    let pa: usize = cluster_peers[peer_idx];
+                    let pb: usize = cluster_peers[peer_idx + 1];
+                    alive[pa] = 0;
+                    alive[pb] = 0;
+                    let (pa_s, pa_e): (usize, usize) = q_ranges[pa];
+                    let (pb_s, pb_e): (usize, usize) = q_ranges[pb];
+                    Self::push_jaccard_pair(
+                        pa,
+                        pb,
+                        &q_remapped[pa_s..pa_e],
+                        &q_remapped[pb_s..pb_e],
+                        &mut pair_bits,
+                        &mut pairs,
+                    );
+                    peer_idx += 2;
                 }
-            }
-            touched.clear();
-            if best_ov >= SWAR_JACCARD_PAIR_MIN_SHARED {
-                paired[best_b] = true;
+                next_seed = if peer_idx < peer_cnt {
+                    cluster_peers[peer_idx]
+                } else {
+                    usize::MAX
+                };
+            } else if usize::from(best_ov) >= SWAR_JACCARD_PAIR_MIN_SHARED {
+                if best_ov < 6 && num_q >= 128 {
+                    low_ov_streak += 1;
+                    if low_ov_streak >= 8 {
+                        pairs.push((slot_a, usize::MAX, 0, 0, a_start, a_end - a_start, 0, 0));
+                        for rem_slot in 0..num_q {
+                            if alive[rem_slot] != 0 {
+                                alive[rem_slot] = 0;
+                                let (rs, re): (usize, usize) = q_ranges[rem_slot];
+                                pairs.push((rem_slot, usize::MAX, 0, 0, rs, re - rs, 0, 0));
+                            }
+                        }
+                        break;
+                    }
+                } else {
+                    low_ov_streak = 0;
+                }
+                alive[best_b] = 0;
                 next_seed = second_b;
                 let (b_start, b_end): (usize, usize) = q_ranges[best_b];
-                let b_bits: &[u16] = &q_remapped[b_start..b_end];
-                let mut s_tmp: [u16; 64] = [0; 64];
-                let mut ua_tmp: [u16; 64] = [0; 64];
-                let mut ub_tmp: [u16; 64] = [0; 64];
-                let mut s_len: usize = 0;
-                let mut ua_len: usize = 0;
-                let mut ub_len: usize = 0;
-                let mut ia: usize = 0;
-                let mut ib: usize = 0;
-                while ia < a_bits.len() && ib < b_bits.len() {
-                    let va: u16 = a_bits[ia];
-                    let vb: u16 = b_bits[ib];
-                    if va == vb {
-                        s_tmp[s_len] = va;
-                        s_len += 1;
-                        ia += 1;
-                        ib += 1;
-                    } else if va < vb {
-                        ua_tmp[ua_len] = va;
-                        ua_len += 1;
-                        ia += 1;
-                    } else {
-                        ub_tmp[ub_len] = vb;
-                        ub_len += 1;
-                        ib += 1;
-                    }
-                }
-                while ia < a_bits.len() {
-                    ua_tmp[ua_len] = a_bits[ia];
-                    ua_len += 1;
-                    ia += 1;
-                }
-                while ib < b_bits.len() {
-                    ub_tmp[ub_len] = b_bits[ib];
-                    ub_len += 1;
-                    ib += 1;
-                }
-                let s_off: usize = pair_bits.len();
-                pair_bits.extend_from_slice(&s_tmp[..s_len]);
-                let ua_off: usize = pair_bits.len();
-                pair_bits.extend_from_slice(&ua_tmp[..ua_len]);
-                let ub_off: usize = pair_bits.len();
-                pair_bits.extend_from_slice(&ub_tmp[..ub_len]);
-                pairs.push((slot_a, best_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len));
+                Self::push_jaccard_pair(
+                    slot_a,
+                    best_b,
+                    a_bits,
+                    &q_remapped[b_start..b_end],
+                    &mut pair_bits,
+                    &mut pairs,
+                );
             } else {
                 next_seed = best_b;
                 pairs.push((slot_a, usize::MAX, 0, 0, a_start, a_end - a_start, 0, 0));

@@ -21,6 +21,11 @@ pub(crate) const EXPECTING_JWT_CLAIMS: &str = "a JWT claims object";
 pub(crate) const EXPECTING_STRING: &str = "a string";
 pub(crate) const JSON_SUB_PREFIX: &[u8] = b"{\"sub\":\"";
 pub(crate) const JSON_ISS_PREFIX: &[u8] = b"\",\"iss\":\"";
+pub(crate) const JSON_ISS_FIRST_PREFIX: &[u8] = b"{\"iss\":\"";
+pub(crate) const JSON_SUB_LAST_PREFIX: &[u8] = b",\"sub\":\"";
+pub(crate) const JSON_SUB_LAST_SUFFIX: &[u8] = b"\"}";
+pub(crate) const BATCH_B64_PREFIX_BUF_LEN: usize =
+    HS256_HEADER_PREFIX.len() + STACK_JSON_BUF_LEN * 2;
 pub(crate) const JSON_EXP_PREFIX: &[u8] = b"\",\"exp\":";
 pub(crate) const JSON_IAT_PREFIX: &[u8] = b",\"iat\":";
 pub(crate) const JSON_NBF_PREFIX: &[u8] = b",\"nbf\":";

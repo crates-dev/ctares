@@ -214,6 +214,9 @@ pub(crate) const TBM_INLINE_NET_SHIFT: u32 = 42;
 /// Bit shift of the 4-bit host-bit shift (`0..=15`) inside a 64-bit inline leaf entry.
 pub(crate) const TBM_INLINE_REM_SHIFT: u32 = 58;
 
+/// Flag on a 64-bit inline leaf entry (`bit 63 == 0`) encoding a `17..=32`-bit deeper route whose low 16 sub-prefix bits are zero.
+pub(crate) const TBM_INLINE_WIDE32_FLAG: u64 = 1u64 << 62;
+
 /// Maximum additional prefix bits (`16`) compressed inline directly inside a 64-bit direct entry.
 pub(crate) const TBM_INLINE_MAX_EXTRA_BITS: u8 = 16;
 
@@ -259,8 +262,16 @@ pub(crate) const TBM_BITMAP_TOP_BIT: u32 = 15;
 /// Stage-1 software prefetch lookahead distance for batched CIDR lookups (`power of two`).
 pub(crate) const BATCH_PREFETCH_AHEAD: usize = 16;
 
-/// Number of independent Tree-Bitmap walks interleaved simultaneously in batch LPM lookups to saturate 16+ L2 MSHRs.
-pub(crate) const TBM_INTERLEAVE_WIDTH: usize = 16;
+/// Number of independent Tree-Bitmap walks interleaved simultaneously in batch LPM lookups to saturate L2 MSHRs.
+pub(crate) const TBM_INTERLEAVE_WIDTH: usize = 32;
+
+/// Priority tags `[4<<29, 3<<29, 2<<29, 1<<29]` enforcing longest-prefix-first selection via NEON horizontal max.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const TBM_LEAF_PRIO_TAGS: [u32; 4] = [4u32 << 29, 3u32 << 29, 2u32 << 29, 1u32 << 29];
+
+/// 29-bit mask stripping the priority tag added by [`TBM_LEAF_PRIO_TAGS`].
+#[cfg(target_arch = "aarch64")]
+pub(crate) const TBM_LEAF_VAL_MASK: u32 = 0x1FFF_FFFF;
 
 /// Precomputed internal-prefix ancestor bitmasks for each 4-bit nibble `0..=15` in a Tree-Bitmap node.
 pub(crate) const TBM_PREFIX_MASKS: [u16; 16] = {
