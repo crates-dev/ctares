@@ -737,3 +737,60 @@ fn test_cron_uniform_stride_and_prev_n_before() {
     let sec_hour_9: CronSchedule = CronSchedule::parse("*/5 * 9 * * *").unwrap();
     assert!(sec_hour_9.matches_unix_secs(9 * 3600 + 5));
 }
+
+#[test]
+fn test_cron_prev_n_before_stateful_cursor_exact_parity() {
+    let patterns: [&str; 12] = [
+        "30 9 * * 1-5",
+        "0 8 * * 0",
+        "15,45 9,17 * * 1-5",
+        "15,45 8,14 * * *",
+        "10,40 15,45 8,14 * * *",
+        "10,40 15,45 8,14 * * 1-5",
+        "0 9 31 * *",
+        "0 9 15 1,6 *",
+        "0 9 15 * 1",
+        "0 9 * 1,3,12 5",
+        "0 9 31 2,4,6 1",
+        "5,25,50 10,30 6,18 1,15 * *",
+    ];
+    let anchors: [i64; 3] = [
+        UtcDateTime::days_from_civil(2026, 3, 15) * 86_400 + 300,
+        UtcDateTime::days_from_civil(2026, 1, 1) * 86_400 + 60,
+        -86_400 * 5 - 123,
+    ];
+    for &pat in &patterns {
+        let sched: CronSchedule = CronSchedule::parse(pat).unwrap();
+        for &anchor in &anchors {
+            for &count in &[0usize, 1, 2, 3, 5, 12] {
+                let got: Vec<i64> = sched.prev_n_before(anchor, count);
+                let mut expected: Vec<i64> = Vec::with_capacity(count);
+                let mut cur: i64 = anchor;
+                let mut k: usize = 0;
+                while k < count {
+                    let Some(p) = sched.prev_before(cur) else {
+                        break;
+                    };
+                    expected.push(p);
+                    cur = p;
+                    k += 1;
+                }
+                assert_eq!(got, expected);
+            }
+        }
+    }
+    let non_uni_day: CronSchedule = CronSchedule::parse("15,45 8,14 * * *").unwrap();
+    let midnight_plus_5m: i64 = UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 300;
+    let prev_day_ts: i64 = non_uni_day.prev_before(midnight_plus_5m).unwrap();
+    assert_eq!(
+        prev_day_ts,
+        UtcDateTime::days_from_civil(2026, 6, 14) * 86_400 + 14 * 3600 + 45 * 60
+    );
+    let mid_hour_prev: i64 = non_uni_day
+        .prev_before(UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 14 * 3600 + 5 * 60)
+        .unwrap();
+    assert_eq!(
+        mid_hour_prev,
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600 + 45 * 60
+    );
+}

@@ -47,7 +47,109 @@ pub(crate) struct ExtraBlockSummary {
     pub(crate) empty: u64,
 }
 
-/// High-throughput multi-pattern glob set with O(1) exact-literal, 4-byte + SIMD slash, and 16-bucket Teddy prefiltering.
+/// Open-addressed hash slot mapping a static directory prefix (1-segment or 2-segment) to a branch chain.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirPrefixSlot {
+    /// Start byte offset inside `DirPrefixIndex::keys` (`u32::MAX` when empty).
+    pub(crate) key_start: u32,
+    /// Byte length of the key inside `DirPrefixIndex::keys`.
+    pub(crate) key_len: u32,
+    /// Head index into `DirPrefixIndex::branches` (`u32::MAX` when empty).
+    pub(crate) head: u32,
+    /// Tail index into `DirPrefixIndex::branches` for O(1) ascending-`pat_idx` append.
+    pub(crate) tail: u32,
+}
+
+/// Reusable O(1) open-addressed static directory-prefix dispatch table (1-segment or 2-segment).
+#[derive(Clone, Debug)]
+pub(crate) struct DirPrefixIndex {
+    /// Contiguous byte arena storing unique directory-prefix keys.
+    pub(crate) keys: Vec<u8>,
+    /// Open-addressed power-of-two table mapping directory prefixes to `branches` chains.
+    pub(crate) table: Vec<DirPrefixSlot>,
+    /// 256-bit prefilter of leading bytes present among keys in `table`.
+    pub(crate) first_bits: [u64; 4],
+    /// Number of distinct directory-prefix keys stored in `table`.
+    pub(crate) key_count: usize,
+    /// Minimum byte length among keys in `table` (`usize::MAX` when empty).
+    pub(crate) min_key_len: usize,
+    /// Maximum byte length among keys in `table` (`0` when empty).
+    pub(crate) max_key_len: usize,
+    /// Case-sensitive directory-prefix wildcard branches `(branch, path_aware, pattern_index, next_in_chain)`.
+    pub(crate) branches: Vec<(CompiledBranch, bool, usize, u32)>,
+}
+
+/// Hoisted 8-bucket folded 3-byte SIMD Teddy prefilter loaded once across an entire candidate batch.
+pub(crate) struct HoistedTeddy8<'a> {
+    /// Scalar low-nibble mask for fingerprint byte 0.
+    pub(crate) lo0: &'a [u8; 16],
+    /// Scalar high-nibble mask for fingerprint byte 0.
+    pub(crate) hi0: &'a [u8; 16],
+    /// Scalar low-nibble mask for fingerprint byte 1.
+    pub(crate) lo1: &'a [u8; 16],
+    /// Scalar high-nibble mask for fingerprint byte 1.
+    pub(crate) hi1: &'a [u8; 16],
+    /// Scalar low-nibble mask for fingerprint byte 2.
+    pub(crate) lo2: &'a [u8; 16],
+    /// Scalar high-nibble mask for fingerprint byte 2.
+    pub(crate) hi2: &'a [u8; 16],
+    /// Hoisted NEON low-nibble vector for byte 0.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) vlo0: uint8x16_t,
+    /// Hoisted NEON high-nibble vector for byte 0.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) vhi0: uint8x16_t,
+    /// Hoisted NEON low-nibble vector for byte 1.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) vlo1: uint8x16_t,
+    /// Hoisted NEON high-nibble vector for byte 1.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) vhi1: uint8x16_t,
+    /// Hoisted NEON low-nibble vector for byte 2.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) vlo2: uint8x16_t,
+    /// Hoisted NEON high-nibble vector for byte 2.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) vhi2: uint8x16_t,
+    /// Hoisted AVX2 low-nibble vector for byte 0.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub(crate) vlo0_256: __m256i,
+    /// Hoisted AVX2 high-nibble vector for byte 0.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub(crate) vhi0_256: __m256i,
+    /// Hoisted AVX2 low-nibble vector for byte 1.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub(crate) vlo1_256: __m256i,
+    /// Hoisted AVX2 high-nibble vector for byte 1.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub(crate) vhi1_256: __m256i,
+    /// Hoisted AVX2 low-nibble vector for byte 2.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub(crate) vlo2_256: __m256i,
+    /// Hoisted AVX2 high-nibble vector for byte 2.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub(crate) vhi2_256: __m256i,
+    /// Hoisted SSSE3 low-nibble vector for byte 0.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    pub(crate) vlo0_128: __m128i,
+    /// Hoisted SSSE3 high-nibble vector for byte 0.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    pub(crate) vhi0_128: __m128i,
+    /// Hoisted SSSE3 low-nibble vector for byte 1.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    pub(crate) vlo1_128: __m128i,
+    /// Hoisted SSSE3 high-nibble vector for byte 1.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    pub(crate) vhi1_128: __m128i,
+    /// Hoisted SSSE3 low-nibble vector for byte 2.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    pub(crate) vlo2_128: __m128i,
+    /// Hoisted SSSE3 high-nibble vector for byte 2.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    pub(crate) vhi2_128: __m128i,
+}
+
+/// High-throughput multi-pattern glob set with O(1) exact-literal, 1/2-segment directory-prefix, 4-byte + SIMD slash, and hoisted 16-bucket Teddy prefiltering.
 #[derive(Clone, Debug)]
 pub struct GlobSet {
     /// Fast exact-literal lookup table mapping wildcard-free patterns to their earliest insertion index.
@@ -56,6 +158,10 @@ pub struct GlobSet {
     pub(crate) min_exact_len: usize,
     /// Maximum byte length among exact literals (`0` when empty).
     pub(crate) max_exact_len: usize,
+    /// O(1) dispatch table for 1-segment static directory prefixes (e.g. `b"svc_042/"`).
+    pub(crate) dir1: DirPrefixIndex,
+    /// O(1) dispatch table for 2-segment static directory prefixes (e.g. `b"svc_042/api/"`).
+    pub(crate) dir2: DirPrefixIndex,
     /// Number of non-exact patterns inserted into this set.
     pub(crate) wildcard_count: usize,
     /// Total number of `add_pattern` calls made to assign stable pattern indices.
@@ -94,6 +200,18 @@ pub struct GlobSet {
     pub(crate) teddy_lo2: [[u8; 16]; 2],
     /// 3-byte Teddy high-nibble masks (`[0]` = buckets `0..8`, `[1]` = buckets `8..16`) for fingerprint byte 2.
     pub(crate) teddy_hi2: [[u8; 16]; 2],
+    /// Folded 8-bucket Teddy union (`group 0 | group 1`) low-nibble mask for byte 0.
+    pub(crate) teddy_fold_lo0: [u8; 16],
+    /// Folded 8-bucket Teddy union (`group 0 | group 1`) high-nibble mask for byte 0.
+    pub(crate) teddy_fold_hi0: [u8; 16],
+    /// Folded 8-bucket Teddy union (`group 0 | group 1`) low-nibble mask for byte 1.
+    pub(crate) teddy_fold_lo1: [u8; 16],
+    /// Folded 8-bucket Teddy union (`group 0 | group 1`) high-nibble mask for byte 1.
+    pub(crate) teddy_fold_hi1: [u8; 16],
+    /// Folded 8-bucket Teddy union (`group 0 | group 1`) low-nibble mask for byte 2.
+    pub(crate) teddy_fold_lo2: [u8; 16],
+    /// Folded 8-bucket Teddy union (`group 0 | group 1`) high-nibble mask for byte 2.
+    pub(crate) teddy_fold_hi2: [u8; 16],
     /// Overflow anchor bitmask blocks covering branches `64..` in 64-branch chunks.
     pub(crate) extra_masks: Vec<AnchorBlock>,
     /// Block-level 2-byte summary tables indexing `extra_masks` in 64-block chunks (`4,096` branches per summary).

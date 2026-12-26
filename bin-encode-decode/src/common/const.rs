@@ -32,3 +32,13 @@ pub(crate) const UNICODE_HASH_MULT: u32 = 0x9E37_79B9;
 
 /// Empty string literal used as the default unset charset.
 pub(crate) const EMPTY_STR: &str = "";
+
+/// High-nibble bit lookup table (`1 << hi` for ASCII `0..8`, `0` for non-ASCII `8..16`).
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "avx2", not(debug_assertions))
+    )
+))]
+pub(crate) const HI_BIT_LUT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];

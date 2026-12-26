@@ -167,6 +167,9 @@ impl<'a> Version<'a> {
         let mut major: u64 = u64::from(d0);
         let mut i: usize = 1;
         loop {
+            if i >= len {
+                return None;
+            }
             let b: u8 = unsafe { *ptr.add(i) };
             if b == DOT_SEP {
                 i += 1;
@@ -178,6 +181,9 @@ impl<'a> Version<'a> {
             }
             major = major * 10 + u64::from(d);
             i += 1;
+        }
+        if i >= len {
+            return None;
         }
         let m0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
         if m0 > 9 {
@@ -768,29 +774,60 @@ impl CompareVersion {
         Ok(true)
     }
 
-    /// Sorts `packed` by packed 64-bit key and applies the resulting permutation to `versions` in place without extra allocation.
+    /// Packs a `(major << 42) | (minor << 21) | patch` key and `idx` (`< 65_536`) into one sortable `u64` when all components fit in `u16`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate version string slice.
+    /// - `usize` - Original slice index (`< 65_536`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Monotonic `(major << 48) | (minor << 32) | (patch << 16) | idx`, or `None`.
+    #[inline(always)]
+    fn try_pack_u48_with_idx(version: &str, idx: usize) -> Option<u64> {
+        let key: u64 = Version::try_parse_packed_u64(version)?;
+        let maj: u64 = key >> PACKED_MAJOR_SHIFT;
+        let min: u64 = (key >> PACKED_MINOR_SHIFT) & 0x1F_FFFF;
+        let pat: u64 = key & 0x1F_FFFF;
+        let hi: u64 = (maj | pat) | min;
+        if (hi >> 16) != 0 {
+            return None;
+        }
+        Some((maj << 48) | (min << 32) | (pat << 16) | (idx as u64))
+    }
+
+    /// Sorts single-word `(key48 << 16) | idx` entries and applies the resulting permutation to `versions` in place.
     ///
     /// # Arguments
     ///
     /// - `&mut [T]` - Target slice reordered in place.
-    /// - `&mut [(u64, usize)]` - Packed `(key, original_index)` scratch slice of length `versions.len()`.
+    /// - `&mut [u64]` - Packed `(key48 << 16) | original_index` scratch slice of length `versions.len()`.
     #[inline]
-    fn sort_and_permute_packed<T>(versions: &mut [T], packed: &mut [(u64, usize)]) {
-        packed.sort_unstable_by_key(|entry: &(u64, usize)| entry.0);
+    fn sort_and_permute_u64<T>(versions: &mut [T], packed: &mut [u64]) {
+        packed.sort_unstable();
         let len: usize = versions.len();
-        for i in 0..len {
-            let mut target: usize = packed[i].1;
+        let mut i: usize = 0;
+        while i < len {
+            let mut target: usize = (unsafe { *packed.get_unchecked(i) } & 0xFFFF) as usize;
             while target < i {
-                target = packed[target].1;
+                target = (unsafe { *packed.get_unchecked(target) } & 0xFFFF) as usize;
             }
-            packed[i].1 = target;
-            versions.swap(i, target);
+            unsafe {
+                *packed.get_unchecked_mut(i) = target as u64;
+            }
+            if i != target {
+                versions.swap(i, target);
+            }
+            i += 1;
         }
     }
 
     /// Sorts a slice of version strings in ascending semantic order, parsing each version once.
     ///
-    /// Uses a stack-allocated `(u64, usize)` fast path for up to 32 numeric 3-part semver items.
+    /// Uses a zero-allocation stack `[u64; 128]` single-word `(key48 << 16) | idx` fast path for up to
+    /// 128 numeric 3-part semver items (`major/minor/patch <= 65_535`), and a single-word `Vec<u64>`
+    /// fast path up to 1,024 items.
     ///
     /// # Arguments
     ///
@@ -804,34 +841,48 @@ impl CompareVersion {
         T: AsRef<str>,
     {
         let len: usize = versions.len();
-        if len <= 32 {
-            let mut stack: [(u64, usize); 32] = [(0u64, 0usize); 32];
+        if len <= 128 {
+            let mut stack: [MaybeUninit<u64>; 128] = [MaybeUninit::uninit(); 128];
             let mut all_packed: bool = true;
-            for (idx, item) in versions.iter().enumerate() {
-                if let Some(key) = Version::try_parse_packed_u64(item.as_ref()) {
-                    stack[idx] = (key, idx);
+            let mut idx: usize = 0;
+            while idx < len {
+                if let Some(word) = Self::try_pack_u48_with_idx(
+                    unsafe { versions.get_unchecked(idx) }.as_ref(),
+                    idx,
+                ) {
+                    unsafe {
+                        stack.get_unchecked_mut(idx).write(word);
+                    }
+                    idx += 1;
                 } else {
                     all_packed = false;
                     break;
                 }
             }
             if all_packed {
-                Self::sort_and_permute_packed(versions, &mut stack[..len]);
+                let slice: &mut [u64] =
+                    unsafe { from_raw_parts_mut(stack.as_mut_ptr().cast::<u64>(), len) };
+                Self::sort_and_permute_u64(versions, slice);
                 return Ok(());
             }
-        } else {
-            let mut packed: Vec<(u64, usize)> = Vec::with_capacity(len);
+        } else if len <= 1_024 {
+            let mut packed: Vec<u64> = Vec::with_capacity(len);
             let mut all_packed: bool = true;
-            for (idx, item) in versions.iter().enumerate() {
-                if let Some(key) = Version::try_parse_packed_u64(item.as_ref()) {
-                    packed.push((key, idx));
+            let mut idx: usize = 0;
+            while idx < len {
+                if let Some(word) = Self::try_pack_u48_with_idx(
+                    unsafe { versions.get_unchecked(idx) }.as_ref(),
+                    idx,
+                ) {
+                    packed.push(word);
+                    idx += 1;
                 } else {
                     all_packed = false;
                     break;
                 }
             }
             if all_packed {
-                Self::sort_and_permute_packed(versions, &mut packed);
+                Self::sort_and_permute_u64(versions, &mut packed);
                 return Ok(());
             }
         }

@@ -80,6 +80,11 @@ pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
 /// Maximum year formatted in the fixed 4-digit stack buffer path.
 pub(crate) const MAX_FOUR_DIGIT_YEAR: u64 = 9999;
 
+/// Per-lane bitmask used to pack 64 NEON comparison bytes into one 64-bit bitmask.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_BIT_MASK: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
 /// Precomputed two-digit ASCII decimal pairs from `00` to `99`.
 pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

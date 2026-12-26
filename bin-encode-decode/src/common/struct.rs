@@ -24,6 +24,22 @@ pub(crate) struct AsciiCharsetCache {
     pub(crate) decode_lut: [u8; DECODE_LUT_LEN],
     /// Precomputed 128-byte NEON ASCII decode lookup table (`idx | 0x80` for valid bytes, `0` otherwise).
     pub(crate) simd_decode_lut: [u8; 128],
+    /// Whether `charset[0..4]` consists of four consecutive ASCII byte values (`c0, c0+1, c0+2, c0+3`).
+    pub(crate) c2_contiguous: bool,
+    /// Whether `charset[0..4]` is contiguous and `delta_hi` + `<= 2` exceptions exactly decode all 64 symbols.
+    pub(crate) fast_decode_ok: bool,
+    /// 16-byte low-nibble ASCII membership bitmask (`bit h` set iff `(h << 4) | lo` is in `charset`).
+    pub(crate) valid_lo: [u8; 16],
+    /// 16-byte per-high-nibble additive offset (`byte.wrapping_add(delta_hi[byte >> 4]) == idx`).
+    pub(crate) delta_hi: [u8; 16],
+    /// First affine exception byte (`0xFF` when unused) and its decoded 6-bit index.
+    pub(crate) exc0_ch: u8,
+    /// Decoded 6-bit index for `exc0_ch`.
+    pub(crate) exc0_idx: u8,
+    /// Second affine exception byte (`0xFF` when unused) and its decoded 6-bit index.
+    pub(crate) exc1_ch: u8,
+    /// Decoded 6-bit index for `exc1_ch`.
+    pub(crate) exc1_idx: u8,
 }
 
 /// Cached Unicode charset encode prefixes and open-addressed decode table.

@@ -16,11 +16,11 @@ pub(crate) const WYHASH_S0: u64 = 0xa076_1d64_78bd_642f;
 /// WyHash 64-bit mixing secret 1.
 pub(crate) const WYHASH_S1: u64 = 0xe703_7ed1_a0b4_28db;
 
-/// Printable ASCII lower bound (`'!'` = 33) used for single-compare non-space ASCII checks.
-pub(crate) const ASCII_PRINT_MIN: u8 = 0x21;
+/// Number of `u64` words in the 1-word-blocked stack Bloom uniqueness certifier (`4,096` bits = 512 B).
+pub(crate) const BLOOM_WORDS: usize = 64;
 
-/// Printable ASCII span (`0x7F - 0x21 = 94`) for single-compare `0x21..=0x7E` checks.
-pub(crate) const ASCII_PRINT_SPAN: u8 = 0x5E;
+/// Fibonacci multiplicative constant for fast stack Bloom key hashing.
+pub(crate) const BLOOM_HASH_MULT: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// SWAR broadcast mask for ASCII newline (`\n`).
 pub(crate) const SWAR_LF: u64 = 0x0a0a_0a0a_0a0a_0a0a;
@@ -91,20 +91,29 @@ pub(crate) const BYTE_UNDERSCORE: u8 = b'_';
 /// ASCII lowercase `e` first byte of `export `.
 pub(crate) const BYTE_LOWER_E: u8 = b'e';
 
-/// ASCII digit `'0'` byte for SIMD key classification.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const BYTE_ASCII_ZERO: u8 = b'0';
-
-/// ASCII lowercase `'a'` byte for SIMD key classification.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const BYTE_LOWER_A: u8 = b'a';
+/// ASCII digit `'9'` upper bound for single-compare leading-key validation (`> '9'` within `[A-Za-z0-9_]`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const BYTE_ASCII_NINE: u8 = b'9';
 
 /// ASCII case-folding bit (`0x20`).
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
-))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const ASCII_CASE_BIT: u8 = 0x20;
+
+/// Low-nibble bitset LUT matching clean-block bytes `[A-Za-z0-9_=\n]` across all 128 ASCII bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_CLEAN_LO: [u8; 16] = {
+    let mut lut: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        let ch: u8 = b as u8;
+        if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'=' || ch == b'\n' {
+            lut[b & 0x0F] |= 1u8 << (b >> 4);
+        }
+        b += 1;
+    }
+    lut
+};
 
 /// Minimum non-ASCII UTF-8 leading byte (`0x80`).
 pub(crate) const BYTE_UTF8_MIN: u8 = 0x80;

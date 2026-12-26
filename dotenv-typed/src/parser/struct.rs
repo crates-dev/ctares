@@ -11,8 +11,10 @@ pub struct EnvView<'a> {
     pub(crate) source: &'a str,
     /// Lazy overflow storage populated only for escaped or interpolated values.
     pub(crate) expanded: String,
-    /// Unique parsed entries indexing into `source` (`< source.len()`) or `expanded` (`>= source.len()`).
-    pub(crate) entries: EntryStore,
-    /// Compact SIMD tag table (`<= 32` entries) or open-addressing heap hash index.
-    pub(crate) buckets: BucketTable,
+    /// Stored parsed entries indexing into `source` (`< source.len()`) or `expanded` (`>= source.len()`).
+    pub(crate) entries: Vec<EnvEntry>,
+    /// Lazily materialized lookup index built on first lookup or `$VAR` interpolation.
+    pub(crate) index: OnceLock<Box<LazyIndex>>,
+    /// `true` when lazy parsing observed a potential duplicate key requiring deduplication.
+    pub(crate) possible_dups: bool,
 }

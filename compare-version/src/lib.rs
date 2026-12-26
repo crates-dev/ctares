@@ -12,4 +12,4 @@ pub use {r#enum::*, r#struct::*};
 
 use r#const::*;
 
-use std::{cmp::Ordering, fmt, num::ParseIntError};
+use std::{cmp::Ordering, fmt, mem::MaybeUninit, num::ParseIntError, slice::from_raw_parts_mut};

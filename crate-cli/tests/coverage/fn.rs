@@ -10,6 +10,17 @@ async fn make_cov_temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[cfg(unix)]
+fn write_exec_script(path: &Path, content: &str) {
+    let tmp: PathBuf = path.with_extension("sh.tmp");
+    let mut file: File = File::create(&tmp).unwrap();
+    file.write_all(content.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    set_permissions(&tmp, Permissions::from_mode(0o755)).unwrap();
+    rename(&tmp, path).unwrap();
+}
+
 fn sample_export_json(src_file: &str, test_file: &str, excluded_file: &str) -> String {
     serde_json::json!({
         "type": "llvm.coverage.json.export",
@@ -541,8 +552,12 @@ async fn test_execute_coverage_invokes_cargo_llvm_cov_and_handles_missing_tool()
         canon_src.display(),
         canon_src.display()
     );
-    write(&stub_ok, script_ok).await.unwrap();
-    set_permissions(&stub_ok, Permissions::from_mode(0o755)).unwrap();
+    write_exec_script(&stub_ok, &script_ok);
+    let stub_missing: PathBuf = root.join("fake_cargo_missing.sh");
+    write_exec_script(
+        &stub_missing,
+        "#!/bin/sh\necho 'error: no such command: `llvm-cov`' >&2\nexit 101\n",
+    );
     let custom_target: PathBuf = root.join("iso_target");
     let mut opts: CoverageOptions = CoverageOptions::default();
     opts.set_manifest_path(manifest.to_string_lossy().into_owned());
@@ -563,14 +578,6 @@ async fn test_execute_coverage_invokes_cargo_llvm_cov_and_handles_missing_tool()
     assert!(recorded.contains(&format!("LLVM_TARGET={}", custom_target.display())));
     assert!(recorded.contains("--locked"));
     assert!(recorded.contains("--nocapture"));
-    let stub_missing: PathBuf = root.join("fake_cargo_missing.sh");
-    write(
-        &stub_missing,
-        "#!/bin/sh\necho 'error: no such command: `llvm-cov`' >&2\nexit 101\n",
-    )
-    .await
-    .unwrap();
-    set_permissions(&stub_missing, Permissions::from_mode(0o755)).unwrap();
     opts.set_cargo_bin(stub_missing.to_string_lossy().into_owned());
     let err: CoverageError = CoverageRunner::execute_coverage(&opts).await.unwrap_err();
     assert!(matches!(err, CoverageError::MissingCoverageTool(_)));
@@ -853,32 +860,27 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
             "#!/bin/sh\nOUT=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output-path\" ]; then\n    shift\n    OUT=\"$1\"\n  fi\n  shift\ndone\ncat <<'EOF' > \"$OUT\"\n{{\"data\":[{{\"files\":[{{\"filename\":\"{}\",\"segments\":[[1,1,1,true,true,false],[2,1,0,false,false,false]],\"branches\":[]}}],\"functions\":[]}}]}}\nEOF\n",
             canon_src.display()
         );
-        write(&fake_ok, ok_script).await.unwrap();
-        set_permissions(&fake_ok, Permissions::from_mode(0o755)).unwrap();
+        write_exec_script(&fake_ok, &ok_script);
         let fake_git_ok: PathBuf = root.join("git_ok.sh");
-        write(
+        write_exec_script(
             &fake_git_ok,
             "#!/bin/sh\nprintf '+++ b/src/lib.rs\\n@@ -1,0 +1,1 @@\\n'\nexit 0\n",
-        )
-        .await
-        .unwrap();
-        set_permissions(&fake_git_ok, Permissions::from_mode(0o755)).unwrap();
+        );
         let fake_git_fail: PathBuf = root.join("git_fail.sh");
-        write(
+        write_exec_script(
             &fake_git_fail,
             "#!/bin/sh\necho 'git broke' >&2\nexit 128\n",
-        )
-        .await
-        .unwrap();
-        set_permissions(&fake_git_fail, Permissions::from_mode(0o755)).unwrap();
+        );
         let fake_stdout_err: PathBuf = root.join("cargo_stdout_err.sh");
-        write(
+        write_exec_script(
             &fake_stdout_err,
             "#!/bin/sh\necho 'no such command: other'\nexit 1\n",
-        )
-        .await
-        .unwrap();
-        set_permissions(&fake_stdout_err, Permissions::from_mode(0o755)).unwrap();
+        );
+        let fake_generic_err: PathBuf = root.join("cargo_generic_err.sh");
+        write_exec_script(
+            &fake_generic_err,
+            "#!/bin/sh\necho 'build failed' >&2\nexit 1\n",
+        );
         let mut exec_opts: CoverageOptions = CoverageOptions::default();
         exec_opts.set_manifest_path(manifest.to_string_lossy().into_owned());
         exec_opts.set_cargo_bin(fake_ok.to_string_lossy().into_owned());
@@ -897,14 +899,6 @@ async fn test_coverage_error_display_diff_segments_args_and_git_branches() {
         let _: CoverageError = CoverageRunner::execute_coverage(&exec_opts)
             .await
             .unwrap_err();
-        let fake_generic_err: PathBuf = root.join("cargo_generic_err.sh");
-        write(
-            &fake_generic_err,
-            "#!/bin/sh\necho 'build failed' >&2\nexit 1\n",
-        )
-        .await
-        .unwrap();
-        set_permissions(&fake_generic_err, Permissions::from_mode(0o755)).unwrap();
         exec_opts.set_cargo_bin(fake_generic_err.to_string_lossy().into_owned());
         assert!(matches!(
             CoverageRunner::execute_coverage(&exec_opts)
@@ -1055,8 +1049,7 @@ async fn test_execute_coverage_passthrough_output_path_reads_and_preserves_file(
         "#!/bin/sh\nOUT=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output-path)\n      shift\n      OUT=\"$1\"\n      ;;\n    --output-path=*)\n      OUT=\"${{1#--output-path=}}\"\n      ;;\n  esac\n  shift\ndone\ncat <<'EOF' > \"$OUT\"\n{{\"data\":[{{\"files\":[{{\"filename\":\"{}\",\"segments\":[[1,1,1,true,true,false],[2,1,0,false,false,false]],\"branches\":[]}}],\"functions\":[]}}]}}\nEOF\n",
         canon_src.display()
     );
-    write(&stub, script).await.unwrap();
-    set_permissions(&stub, Permissions::from_mode(0o755)).unwrap();
+    write_exec_script(&stub, &script);
     let out_spaced: PathBuf = root.join("out_spaced/custom.json");
     let mut opts_spaced: CoverageOptions = CoverageOptions::default();
     opts_spaced.set_manifest_path(manifest.to_string_lossy().into_owned());

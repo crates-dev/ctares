@@ -287,23 +287,7 @@ impl Encode {
             let Some(lut) = Charset::build_ascii_decode_lut_exact(table) else {
                 return Some(Err(EncodeError::CharsetError));
             };
-            let c0: u8 = table[0];
-            let mut b: usize = 0;
-            while b < DECODE_LUT_LEN {
-                let b2: u8 = table[b >> 6];
-                let b3: u8 = table[b & (SIX_BIT_MASK as usize)];
-                cache.encode_lut[b] = u32::from_ne_bytes([c0, c0, b2, b3]);
-                b += 1;
-            }
-            cache.charset.copy_from_slice(table);
-            cache.decode_lut = lut;
-            cache.simd_decode_lut = [0u8; 128];
-            let mut s_idx: usize = 0;
-            while s_idx < CHARSET_LEN {
-                cache.simd_decode_lut[table[s_idx] as usize] = (s_idx as u8) | 0x80;
-                s_idx += 1;
-            }
-            cache.valid = true;
+            Charset::populate_ascii_cache(cache, table, lut);
         }
         Some(Ok(()))
     }

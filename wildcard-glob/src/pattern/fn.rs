@@ -430,7 +430,7 @@ fn find_byte_or_slash(bytes: &[u8], needle: u8) -> Option<(usize, bool)> {
 ///
 /// - `Option<usize>` - First index of `b'/'`, or `None`.
 #[inline(always)]
-fn find_slash(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn find_slash(bytes: &[u8]) -> Option<usize> {
     find_byte(bytes, PATH_SEP_BYTE)
 }
 
@@ -1034,6 +1034,48 @@ fn literal_suffix_2(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
         if len >= 2 { Some(bytes[len - 2]) } else { None },
         bytes.last().copied(),
     )
+}
+
+/// Extracts a mandatory 1-segment or 2-segment static directory prefix (`"seg/"` or `"seg1/seg2/"`) of a branch if present.
+///
+/// # Arguments
+///
+/// - `&CompiledBranch` - Compiled case-sensitive wildcard branch.
+///
+/// # Returns
+///
+/// - `Option<(&[u8], bool)>` - `(prefix_slice, is_two_segment)` ending in `'/'`, or `None`.
+#[inline]
+pub(crate) fn branch_dir_prefix_depth(branch: &CompiledBranch) -> Option<(&[u8], bool)> {
+    let prefix: &str = match branch {
+        CompiledBranch::Prefix(p)
+        | CompiledBranch::StarPrefix(p)
+        | CompiledBranch::PrefixStarSuffix { prefix: p, .. }
+        | CompiledBranch::PrefixDoubleStarSuffix { prefix: p, .. }
+        | CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix: p, .. }
+        | CompiledBranch::PrefixStarSlashMidStarSuffix { prefix: p, .. }
+        | CompiledBranch::WildAnchors { prefix: p, .. }
+        | CompiledBranch::Tokens { prefix: p, .. } => p.as_str(),
+        CompiledBranch::Exact(_)
+        | CompiledBranch::Suffix(_)
+        | CompiledBranch::StarSuffix(_)
+        | CompiledBranch::Contains(_)
+        | CompiledBranch::DoubleStarSlashStarSuffix(_)
+        | CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { .. } => return None,
+    };
+    let bytes: &[u8] = prefix.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let rel1: usize = find_slash(&bytes[1..])?;
+    let seg1_end: usize = rel1 + 2;
+    if seg1_end < bytes.len()
+        && let Some(rel2) = find_slash(&bytes[seg1_end..])
+        && rel2 > 0
+    {
+        return Some((&bytes[..seg1_end + rel2 + 1], true));
+    }
+    Some((&bytes[..seg1_end], false))
 }
 
 /// Extracts 4-position literal anchor constraints `(first, second, penult, last, allows_len1, requires_slash)` for a compiled branch.

@@ -15,12 +15,11 @@ impl Decode {
         is_x86_feature_detected!("avx512vbmi") && is_x86_feature_detected!("avx512bw")
     }
 
-    /// Vectorized 256-bytes-in -> 64-bytes-out decoder using x86_64 AVX-512 VBMI `vpermi2b` single-op 128B LUT.
+    /// Vectorized 256-bytes-in -> 64-bytes-out decoder using x86_64 AVX-512 VBMI `vpermi2b` with 4 KiB chunked error reduction.
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - 128-byte `simd_decode_lut` pointer.
-    /// - `*const u8` - 64-byte ASCII charset pointer.
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache.
     /// - `*const u8` - Input encoded byte pointer.
     /// - `usize` - Total input byte length (`>= 256`).
     /// - `*mut u8` - Output decoded byte pointer with capacity `>= len >> 2`.
@@ -31,14 +30,15 @@ impl Decode {
     #[cfg(target_arch = "x86_64")]
     #[cfg(any(target_feature = "avx512vbmi", not(debug_assertions)))]
     #[target_feature(enable = "avx512vbmi,avx512bw,avx2")]
-    unsafe fn decode_avx512vbmi(
-        simd_ptr: *const u8,
-        charset_ptr: *const u8,
+    unsafe fn decode_avx512vbmi_impl<const CONTIG_C2: bool>(
+        cache: &AsciiCharsetCache,
         in_ptr: *const u8,
         len: usize,
         out_ptr: *mut u8,
     ) -> (usize, usize, u8) {
         unsafe {
+            let simd_ptr: *const u8 = cache.simd_decode_lut.as_ptr();
+            let charset_ptr: *const u8 = cache.charset.as_ptr();
             let c0: u8 = *charset_ptr;
             let t0_vec: __m256i = _mm256_set1_epi8(c0 as i8);
             let t1_vec: __m256i = _mm256_set1_epi8(*charset_ptr.add(1) as i8);
@@ -60,126 +60,213 @@ impl Decode {
             let perm_ord: __m256i = _mm256_setr_epi32(0, 4, 2, 6, 1, 5, 3, 7);
             let v40: __m256i = _mm256_set1_epi8(0x40);
             let v80: __m256i = _mm256_set1_epi8(0x80u8 as i8);
+            let vfc: __m256i = _mm256_set1_epi8(0xFCu8 as i8);
+            let vc0: __m256i = _mm256_set1_epi8(0xC0u8 as i8);
             let mask63: __m256i = _mm256_set1_epi8(SIX_BIT_MASK as i8);
             let zero: __m256i = _mm256_setzero_si256();
+            let all_ones: __m256i = _mm256_set1_epi8(-1);
             let mut ascii_vec: __m256i = zero;
             let mut pos: usize = 0;
             let mut out_len: usize = 0;
             while pos + 256 <= len {
-                let v0: __m256i = _mm256_loadu_si256(in_ptr.add(pos).cast::<__m256i>());
-                let v1: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 32).cast::<__m256i>());
-                let v2: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 64).cast::<__m256i>());
-                let v3: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 96).cast::<__m256i>());
-                let v4: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 128).cast::<__m256i>());
-                let v5: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 160).cast::<__m256i>());
-                let v6: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 192).cast::<__m256i>());
-                let v7: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 224).cast::<__m256i>());
-                let pd0: __m256i = _mm256_or_si256(
-                    _mm256_or_si256(
-                        _mm256_xor_si256(v0, c0_pair_u32),
-                        _mm256_xor_si256(v1, c0_pair_u32),
-                    ),
-                    _mm256_or_si256(
-                        _mm256_xor_si256(v2, c0_pair_u32),
-                        _mm256_xor_si256(v3, c0_pair_u32),
-                    ),
-                );
-                let pd1: __m256i = _mm256_or_si256(
-                    _mm256_or_si256(
-                        _mm256_xor_si256(v4, c0_pair_u32),
-                        _mm256_xor_si256(v5, c0_pair_u32),
-                    ),
-                    _mm256_or_si256(
-                        _mm256_xor_si256(v6, c0_pair_u32),
-                        _mm256_xor_si256(v7, c0_pair_u32),
-                    ),
-                );
-                let p_diff: __m256i = _mm256_and_si256(_mm256_or_si256(pd0, pd1), c0_mask_u32);
-                let p01: __m256i = _mm256_permutevar8x32_epi32(
-                    _mm256_or_si256(
-                        _mm256_shuffle_epi8(v0, shuf_lo),
-                        _mm256_shuffle_epi8(v1, shuf_hi),
-                    ),
-                    perm_ord,
-                );
-                let p23: __m256i = _mm256_permutevar8x32_epi32(
-                    _mm256_or_si256(
-                        _mm256_shuffle_epi8(v2, shuf_lo),
-                        _mm256_shuffle_epi8(v3, shuf_hi),
-                    ),
-                    perm_ord,
-                );
-                let p45: __m256i = _mm256_permutevar8x32_epi32(
-                    _mm256_or_si256(
-                        _mm256_shuffle_epi8(v4, shuf_lo),
-                        _mm256_shuffle_epi8(v5, shuf_hi),
-                    ),
-                    perm_ord,
-                );
-                let p67: __m256i = _mm256_permutevar8x32_epi32(
-                    _mm256_or_si256(
-                        _mm256_shuffle_epi8(v6, shuf_lo),
-                        _mm256_shuffle_epi8(v7, shuf_hi),
-                    ),
-                    perm_ord,
-                );
-                let c2_lo: __m256i = _mm256_permute2x128_si256::<0x20>(p01, p23);
-                let c3_lo: __m256i = _mm256_permute2x128_si256::<0x31>(p01, p23);
-                let c2_hi: __m256i = _mm256_permute2x128_si256::<0x20>(p45, p67);
-                let c3_hi: __m256i = _mm256_permute2x128_si256::<0x31>(p45, p67);
-                let c3_512: __m512i = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(c3_lo), c3_hi);
-                let r3_512: __m512i = _mm512_permutex2var_epi8(lut_lo, c3_512, lut_hi);
-                let r3_lo: __m256i = _mm512_castsi512_si256(r3_512);
-                let r3_hi: __m256i = _mm512_extracti64x4_epi64::<1>(r3_512);
-                let q0_a: __m256i = _mm256_cmpeq_epi8(c2_lo, t0_vec);
-                let q1_a: __m256i = _mm256_cmpeq_epi8(c2_lo, t1_vec);
-                let q2_a: __m256i = _mm256_cmpeq_epi8(c2_lo, t2_vec);
-                let q3_a: __m256i = _mm256_cmpeq_epi8(c2_lo, t3_vec);
-                let valid2_a: __m256i =
-                    _mm256_or_si256(_mm256_or_si256(q0_a, q1_a), _mm256_or_si256(q2_a, q3_a));
-                let hi2_a: __m256i = _mm256_or_si256(
-                    _mm256_and_si256(_mm256_or_si256(q1_a, q3_a), v40),
-                    _mm256_and_si256(_mm256_or_si256(q2_a, q3_a), v80),
-                );
-                let dec_lo: __m256i = _mm256_or_si256(hi2_a, _mm256_and_si256(r3_lo, mask63));
-                let q0_b: __m256i = _mm256_cmpeq_epi8(c2_hi, t0_vec);
-                let q1_b: __m256i = _mm256_cmpeq_epi8(c2_hi, t1_vec);
-                let q2_b: __m256i = _mm256_cmpeq_epi8(c2_hi, t2_vec);
-                let q3_b: __m256i = _mm256_cmpeq_epi8(c2_hi, t3_vec);
-                let valid2_b: __m256i =
-                    _mm256_or_si256(_mm256_or_si256(q0_b, q1_b), _mm256_or_si256(q2_b, q3_b));
-                let hi2_b: __m256i = _mm256_or_si256(
-                    _mm256_and_si256(_mm256_or_si256(q1_b, q3_b), v40),
-                    _mm256_and_si256(_mm256_or_si256(q2_b, q3_b), v80),
-                );
-                let dec_hi: __m256i = _mm256_or_si256(hi2_b, _mm256_and_si256(r3_hi, mask63));
-                let non_ascii: __m256i = _mm256_and_si256(_mm256_or_si256(c3_lo, c3_hi), v80);
-                let r2_err: __m256i =
-                    _mm256_andnot_si256(_mm256_and_si256(valid2_a, valid2_b), v80);
-                let r3_err: __m256i = _mm256_andnot_si256(_mm256_and_si256(r3_lo, r3_hi), v80);
-                let zero_err: __m256i = _mm256_or_si256(
-                    _mm256_cmpeq_epi8(dec_lo, zero),
-                    _mm256_cmpeq_epi8(dec_hi, zero),
-                );
+                let chunk_end: usize = len.min(pos + 4096);
+                let mut cur_pos: usize = pos;
+                let mut cur_out: usize = out_len;
+                let mut p_acc: __m256i = zero;
+                let mut c3_or: __m256i = zero;
+                let mut r3_and: __m256i = all_ones;
+                let mut d2_acc: __m256i = zero;
+                let mut v2_and: __m256i = all_ones;
+                let mut min_dec: __m256i = all_ones;
+                let mut chunk_ascii: __m256i = zero;
+                while cur_pos + 256 <= chunk_end {
+                    let v0: __m256i = _mm256_loadu_si256(in_ptr.add(cur_pos).cast::<__m256i>());
+                    let v1: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 32).cast::<__m256i>());
+                    let v2: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 64).cast::<__m256i>());
+                    let v3: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 96).cast::<__m256i>());
+                    let v4: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 128).cast::<__m256i>());
+                    let v5: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 160).cast::<__m256i>());
+                    let v6: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 192).cast::<__m256i>());
+                    let v7: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 224).cast::<__m256i>());
+                    let pd0: __m256i = _mm256_or_si256(
+                        _mm256_or_si256(
+                            _mm256_xor_si256(v0, c0_pair_u32),
+                            _mm256_xor_si256(v1, c0_pair_u32),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_xor_si256(v2, c0_pair_u32),
+                            _mm256_xor_si256(v3, c0_pair_u32),
+                        ),
+                    );
+                    let pd1: __m256i = _mm256_or_si256(
+                        _mm256_or_si256(
+                            _mm256_xor_si256(v4, c0_pair_u32),
+                            _mm256_xor_si256(v5, c0_pair_u32),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_xor_si256(v6, c0_pair_u32),
+                            _mm256_xor_si256(v7, c0_pair_u32),
+                        ),
+                    );
+                    p_acc = _mm256_or_si256(p_acc, _mm256_or_si256(pd0, pd1));
+                    let p01: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v0, shuf_lo),
+                            _mm256_shuffle_epi8(v1, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let p23: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v2, shuf_lo),
+                            _mm256_shuffle_epi8(v3, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let p45: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v4, shuf_lo),
+                            _mm256_shuffle_epi8(v5, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let p67: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v6, shuf_lo),
+                            _mm256_shuffle_epi8(v7, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let c2_lo: __m256i = _mm256_permute2x128_si256::<0x20>(p01, p23);
+                    let c3_lo: __m256i = _mm256_permute2x128_si256::<0x31>(p01, p23);
+                    let c2_hi: __m256i = _mm256_permute2x128_si256::<0x20>(p45, p67);
+                    let c3_hi: __m256i = _mm256_permute2x128_si256::<0x31>(p45, p67);
+                    c3_or = _mm256_or_si256(c3_or, _mm256_or_si256(c3_lo, c3_hi));
+                    let c3_512: __m512i =
+                        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(c3_lo), c3_hi);
+                    let r3_512: __m512i = _mm512_permutex2var_epi8(lut_lo, c3_512, lut_hi);
+                    let r3_lo: __m256i = _mm512_castsi512_si256(r3_512);
+                    let r3_hi: __m256i = _mm512_extracti64x4_epi64::<1>(r3_512);
+                    r3_and = _mm256_and_si256(r3_and, _mm256_and_si256(r3_lo, r3_hi));
+                    let (dec_lo, dec_hi): (__m256i, __m256i) = if CONTIG_C2 {
+                        let d2_a: __m256i = _mm256_sub_epi8(c2_lo, t0_vec);
+                        let d2_b: __m256i = _mm256_sub_epi8(c2_hi, t0_vec);
+                        d2_acc = _mm256_or_si256(d2_acc, _mm256_or_si256(d2_a, d2_b));
+                        let hi2_a: __m256i = _mm256_and_si256(_mm256_slli_epi16(d2_a, 6), vc0);
+                        let hi2_b: __m256i = _mm256_and_si256(_mm256_slli_epi16(d2_b, 6), vc0);
+                        (
+                            _mm256_or_si256(hi2_a, _mm256_and_si256(r3_lo, mask63)),
+                            _mm256_or_si256(hi2_b, _mm256_and_si256(r3_hi, mask63)),
+                        )
+                    } else {
+                        let q0_a: __m256i = _mm256_cmpeq_epi8(c2_lo, t0_vec);
+                        let q1_a: __m256i = _mm256_cmpeq_epi8(c2_lo, t1_vec);
+                        let q2_a: __m256i = _mm256_cmpeq_epi8(c2_lo, t2_vec);
+                        let q3_a: __m256i = _mm256_cmpeq_epi8(c2_lo, t3_vec);
+                        let valid2_a: __m256i = _mm256_or_si256(
+                            _mm256_or_si256(q0_a, q1_a),
+                            _mm256_or_si256(q2_a, q3_a),
+                        );
+                        let hi2_a: __m256i = _mm256_or_si256(
+                            _mm256_and_si256(_mm256_or_si256(q1_a, q3_a), v40),
+                            _mm256_and_si256(_mm256_or_si256(q2_a, q3_a), v80),
+                        );
+                        let q0_b: __m256i = _mm256_cmpeq_epi8(c2_hi, t0_vec);
+                        let q1_b: __m256i = _mm256_cmpeq_epi8(c2_hi, t1_vec);
+                        let q2_b: __m256i = _mm256_cmpeq_epi8(c2_hi, t2_vec);
+                        let q3_b: __m256i = _mm256_cmpeq_epi8(c2_hi, t3_vec);
+                        let valid2_b: __m256i = _mm256_or_si256(
+                            _mm256_or_si256(q0_b, q1_b),
+                            _mm256_or_si256(q2_b, q3_b),
+                        );
+                        let hi2_b: __m256i = _mm256_or_si256(
+                            _mm256_and_si256(_mm256_or_si256(q1_b, q3_b), v40),
+                            _mm256_and_si256(_mm256_or_si256(q2_b, q3_b), v80),
+                        );
+                        v2_and = _mm256_and_si256(v2_and, _mm256_and_si256(valid2_a, valid2_b));
+                        let dl: __m256i = _mm256_or_si256(hi2_a, _mm256_and_si256(r3_lo, mask63));
+                        let dh: __m256i = _mm256_or_si256(hi2_b, _mm256_and_si256(r3_hi, mask63));
+                        chunk_ascii = _mm256_or_si256(chunk_ascii, _mm256_or_si256(dl, dh));
+                        (dl, dh)
+                    };
+                    min_dec = _mm256_min_epu8(min_dec, _mm256_min_epu8(dec_lo, dec_hi));
+                    _mm256_storeu_si256(out_ptr.add(cur_out).cast::<__m256i>(), dec_lo);
+                    _mm256_storeu_si256(out_ptr.add(cur_out + 32).cast::<__m256i>(), dec_hi);
+                    cur_out += 64;
+                    cur_pos += 256;
+                }
+                let p_err: __m256i = _mm256_and_si256(p_acc, c0_mask_u32);
+                let non_ascii: __m256i = _mm256_and_si256(c3_or, v80);
+                let r2_err: __m256i = if CONTIG_C2 {
+                    _mm256_and_si256(d2_acc, vfc)
+                } else {
+                    _mm256_andnot_si256(v2_and, v80)
+                };
+                let r3_err: __m256i = _mm256_andnot_si256(r3_and, v80);
+                let zero_err: __m256i = _mm256_cmpeq_epi8(min_dec, zero);
                 let err: __m256i = _mm256_or_si256(
-                    _mm256_or_si256(p_diff, non_ascii),
+                    _mm256_or_si256(p_err, non_ascii),
                     _mm256_or_si256(_mm256_or_si256(r2_err, r3_err), zero_err),
                 );
                 if _mm256_movemask_epi8(_mm256_cmpeq_epi8(err, zero)) != -1i32 {
                     break;
                 }
-                ascii_vec = _mm256_or_si256(ascii_vec, _mm256_or_si256(dec_lo, dec_hi));
-                _mm256_storeu_si256(out_ptr.add(out_len).cast::<__m256i>(), dec_lo);
-                _mm256_storeu_si256(out_ptr.add(out_len + 32).cast::<__m256i>(), dec_hi);
-                out_len += 64;
-                pos += 256;
+                if CONTIG_C2 {
+                    ascii_vec = _mm256_or_si256(ascii_vec, d2_acc);
+                } else {
+                    ascii_vec = _mm256_or_si256(ascii_vec, chunk_ascii);
+                }
+                pos = cur_pos;
+                out_len = cur_out;
             }
-            let ascii_flag: u8 = if _mm256_movemask_epi8(ascii_vec) != 0 {
+            let ascii_flag: u8 = if CONTIG_C2 {
+                let hi_bit: __m256i = _mm256_and_si256(ascii_vec, _mm256_set1_epi8(0x02));
+                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(hi_bit, zero)) != -1i32 {
+                    0x80
+                } else {
+                    0
+                }
+            } else if _mm256_movemask_epi8(ascii_vec) != 0 {
                 0x80
             } else {
                 0
             };
             (pos, out_len, ascii_flag)
+        }
+    }
+
+    /// Dispatches AVX-512 VBMI decoding between contiguous `c2` extraction and general 4-way `c2` matching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache.
+    /// - `*const u8` - Input encoded byte pointer.
+    /// - `usize` - Total input byte length (`>= 256`).
+    /// - `*mut u8` - Output decoded byte pointer with capacity `>= len >> 2`.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize, u8)` - `(consumed_input_bytes, written_output_bytes, ascii_or_flag)`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx512vbmi", not(debug_assertions)))]
+    #[target_feature(enable = "avx512vbmi,avx512bw,avx2")]
+    unsafe fn decode_avx512vbmi(
+        cache: &AsciiCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) -> (usize, usize, u8) {
+        if cache.c2_contiguous {
+            unsafe { Self::decode_avx512vbmi_impl::<true>(cache, in_ptr, len, out_ptr) }
+        } else {
+            unsafe { Self::decode_avx512vbmi_impl::<false>(cache, in_ptr, len, out_ptr) }
         }
     }
 
@@ -237,6 +324,180 @@ impl Decode {
         let lo: __m256i = _mm256_or_si256(_mm256_or_si256(r0, r1), _mm256_or_si256(r2, r3));
         let hi: __m256i = _mm256_or_si256(_mm256_or_si256(r4, r5), _mm256_or_si256(r6, r7));
         _mm256_or_si256(lo, hi)
+    }
+
+    /// Vectorized 128-bytes-in -> 32-bytes-out affine decoder using x86_64 AVX2 3-`vpshufb` nibble LUTs.
+    ///
+    /// Specializes the inner loop via `TWO_EXC` to skip the second exception blend for 1-exception
+    /// charsets (Standard Base64 / Base64URL), hoists mask checks out of the 4 KiB inner loop,
+    /// merges zero/validity checks with `vpminub`, and derives ASCII status directly from `d2_all`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache with `fast_decode_ok == true`.
+    /// - `*const u8` - Input encoded byte pointer.
+    /// - `usize` - Total input byte length (`>= 128`).
+    /// - `*mut u8` - Output decoded byte pointer with capacity `>= len >> 2`.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize, u8)` - `(consumed_input_bytes, written_output_bytes, ascii_or_flag)`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn decode_avx2_affine_impl<const TWO_EXC: bool>(
+        cache: &AsciiCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) -> (usize, usize, u8) {
+        unsafe {
+            let c0: u8 = cache.charset[0];
+            let t0_vec: __m256i = _mm256_set1_epi8(c0 as i8);
+            let valid_lo_v: __m256i = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                cache.valid_lo.as_ptr().cast::<__m128i>(),
+            ));
+            let hi_bit_v: __m256i =
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(HI_BIT_LUT.as_ptr().cast::<__m128i>()));
+            let delta_hi_v: __m256i = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                cache.delta_hi.as_ptr().cast::<__m128i>(),
+            ));
+            let exc0_ch_v: __m256i = _mm256_set1_epi8(cache.exc0_ch as i8);
+            let exc0_idx_v: __m256i = _mm256_set1_epi8(cache.exc0_idx as i8);
+            let exc1_ch_v: __m256i = _mm256_set1_epi8(cache.exc1_ch as i8);
+            let exc1_idx_v: __m256i = _mm256_set1_epi8(cache.exc1_idx as i8);
+            let c0_pair_u32: __m256i = _mm256_set1_epi32(u32::from_ne_bytes([c0, c0, 0, 0]) as i32);
+            let c0_mask_u32: __m256i =
+                _mm256_set1_epi32(u32::from_ne_bytes([0xFF, 0xFF, 0, 0]) as i32);
+            let shuf_lo: __m256i = _mm256_setr_epi8(
+                2, 6, 10, 14, 3, 7, 11, 15, -1, -1, -1, -1, -1, -1, -1, -1, 2, 6, 10, 14, 3, 7, 11,
+                15, -1, -1, -1, -1, -1, -1, -1, -1,
+            );
+            let shuf_hi: __m256i = _mm256_setr_epi8(
+                -1, -1, -1, -1, -1, -1, -1, -1, 2, 6, 10, 14, 3, 7, 11, 15, -1, -1, -1, -1, -1, -1,
+                -1, -1, 2, 6, 10, 14, 3, 7, 11, 15,
+            );
+            let perm_ord: __m256i = _mm256_setr_epi32(0, 4, 2, 6, 1, 5, 3, 7);
+            let vfc: __m256i = _mm256_set1_epi8(0xFCu8 as i8);
+            let vc0: __m256i = _mm256_set1_epi8(0xC0u8 as i8);
+            let mask0f: __m256i = _mm256_set1_epi8(0x0F);
+            let zero: __m256i = _mm256_setzero_si256();
+            let all_ones: __m256i = _mm256_set1_epi8(-1);
+            let mut d2_all: __m256i = zero;
+            let mut pos: usize = 0;
+            let mut out_len: usize = 0;
+            while pos + 128 <= len {
+                let chunk_end: usize = len.min(pos + 4096);
+                let mut cur_pos: usize = pos;
+                let mut cur_out: usize = out_len;
+                let mut p_acc: __m256i = zero;
+                let mut d2_acc: __m256i = zero;
+                let mut min_nz: __m256i = all_ones;
+                while cur_pos + 128 <= chunk_end {
+                    let v0: __m256i = _mm256_loadu_si256(in_ptr.add(cur_pos).cast::<__m256i>());
+                    let v1: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 32).cast::<__m256i>());
+                    let v2: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 64).cast::<__m256i>());
+                    let v3: __m256i =
+                        _mm256_loadu_si256(in_ptr.add(cur_pos + 96).cast::<__m256i>());
+                    let d0: __m256i = _mm256_xor_si256(v0, c0_pair_u32);
+                    let d1: __m256i = _mm256_xor_si256(v1, c0_pair_u32);
+                    let d2_p: __m256i = _mm256_xor_si256(v2, c0_pair_u32);
+                    let d3: __m256i = _mm256_xor_si256(v3, c0_pair_u32);
+                    p_acc = _mm256_or_si256(
+                        p_acc,
+                        _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2_p, d3)),
+                    );
+                    let p01: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v0, shuf_lo),
+                            _mm256_shuffle_epi8(v1, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let p23: __m256i = _mm256_permutevar8x32_epi32(
+                        _mm256_or_si256(
+                            _mm256_shuffle_epi8(v2, shuf_lo),
+                            _mm256_shuffle_epi8(v3, shuf_hi),
+                        ),
+                        perm_ord,
+                    );
+                    let c2: __m256i = _mm256_permute2x128_si256::<0x20>(p01, p23);
+                    let c3: __m256i = _mm256_permute2x128_si256::<0x31>(p01, p23);
+                    let d2: __m256i = _mm256_sub_epi8(c2, t0_vec);
+                    d2_acc = _mm256_or_si256(d2_acc, d2);
+                    let hi2: __m256i = _mm256_and_si256(_mm256_slli_epi16(d2, 6), vc0);
+                    let hi3: __m256i = _mm256_and_si256(_mm256_srli_epi16(c3, 4), mask0f);
+                    let lo3: __m256i = _mm256_and_si256(c3, mask0f);
+                    let val3: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(valid_lo_v, lo3),
+                        _mm256_shuffle_epi8(hi_bit_v, hi3),
+                    );
+                    let idx0: __m256i = _mm256_add_epi8(c3, _mm256_shuffle_epi8(delta_hi_v, hi3));
+                    let idx1: __m256i =
+                        _mm256_blendv_epi8(idx0, exc0_idx_v, _mm256_cmpeq_epi8(c3, exc0_ch_v));
+                    let idx3: __m256i = if TWO_EXC {
+                        _mm256_blendv_epi8(idx1, exc1_idx_v, _mm256_cmpeq_epi8(c3, exc1_ch_v))
+                    } else {
+                        idx1
+                    };
+                    let dec: __m256i = _mm256_or_si256(hi2, idx3);
+                    min_nz = _mm256_min_epu8(min_nz, _mm256_min_epu8(val3, dec));
+                    _mm256_storeu_si256(out_ptr.add(cur_out).cast::<__m256i>(), dec);
+                    cur_out += 32;
+                    cur_pos += 128;
+                }
+                let err_acc: __m256i = _mm256_or_si256(
+                    _mm256_or_si256(
+                        _mm256_and_si256(p_acc, c0_mask_u32),
+                        _mm256_and_si256(d2_acc, vfc),
+                    ),
+                    _mm256_cmpeq_epi8(min_nz, zero),
+                );
+                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(err_acc, zero)) != -1i32 {
+                    break;
+                }
+                d2_all = _mm256_or_si256(d2_all, d2_acc);
+                pos = cur_pos;
+                out_len = cur_out;
+            }
+            let hi_bit: __m256i = _mm256_and_si256(d2_all, _mm256_set1_epi8(0x02));
+            let ascii_flag: u8 = if _mm256_movemask_epi8(_mm256_cmpeq_epi8(hi_bit, zero)) != -1i32 {
+                0x80
+            } else {
+                0
+            };
+            (pos, out_len, ascii_flag)
+        }
+    }
+
+    /// Dispatches AVX2 affine decoding between 1-exception and 2-exception specializations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache with `fast_decode_ok == true`.
+    /// - `*const u8` - Input encoded byte pointer.
+    /// - `usize` - Total input byte length (`>= 128`).
+    /// - `*mut u8` - Output decoded byte pointer with capacity `>= len >> 2`.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize, u8)` - `(consumed_input_bytes, written_output_bytes, ascii_or_flag)`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn decode_avx2_affine(
+        cache: &AsciiCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) -> (usize, usize, u8) {
+        if cache.exc1_ch == INVALID_DECODE_VAL {
+            unsafe { Self::decode_avx2_affine_impl::<false>(cache, in_ptr, len, out_ptr) }
+        } else {
+            unsafe { Self::decode_avx2_affine_impl::<true>(cache, in_ptr, len, out_ptr) }
+        }
     }
 
     /// Vectorized 128-bytes-in -> 32-bytes-out decoder using x86_64 AVX2 `vpshufb`.
@@ -367,6 +628,216 @@ impl Decode {
         }
     }
 
+    /// Vectorized 128-bytes-in -> 32-bytes-out affine decoder using aarch64 NEON 1-register `vqtbl1q_u8` and `vsliq_n_u8::<6>`.
+    ///
+    /// Specializes via `TWO_EXC` to skip the second exception blend for 1-exception charsets
+    /// (Standard Base64 / Base64URL), hoists `0xFC` validation out of the 4 KiB loop, uses `vminq_u8`
+    /// NUL detection, and derives ASCII status directly from `d2_all`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache with `fast_decode_ok == true`.
+    /// - `*const u8` - Input encoded byte pointer.
+    /// - `usize` - Total input byte length (`>= 64`).
+    /// - `*mut u8` - Output decoded byte pointer with capacity `>= len >> 2`.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize, u8)` - `(consumed_input_bytes, written_output_bytes, ascii_or_flag)`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn decode_neon_affine_impl<const TWO_EXC: bool>(
+        cache: &AsciiCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) -> (usize, usize, u8) {
+        unsafe {
+            let c0_vec: uint8x16_t = vdupq_n_u8(cache.charset[0]);
+            let valid_lo_v: uint8x16_t = vld1q_u8(cache.valid_lo.as_ptr());
+            let hi_bit_v: uint8x16_t = vld1q_u8(HI_BIT_LUT.as_ptr());
+            let delta_hi_v: uint8x16_t = vld1q_u8(cache.delta_hi.as_ptr());
+            let exc0_ch_v: uint8x16_t = vdupq_n_u8(cache.exc0_ch);
+            let exc0_idx_v: uint8x16_t = vdupq_n_u8(cache.exc0_idx);
+            let exc1_ch_v: uint8x16_t = vdupq_n_u8(cache.exc1_ch);
+            let exc1_idx_v: uint8x16_t = vdupq_n_u8(cache.exc1_idx);
+            let mask0f: uint8x16_t = vdupq_n_u8(0x0F);
+            let mut d2_all: uint8x16_t = vdupq_n_u8(0);
+            let mut pos: usize = 0;
+            let mut out_len: usize = 0;
+            while pos + 128 <= len {
+                let chunk_end: usize = len.min(pos + 4096);
+                let mut cur_pos: usize = pos;
+                let mut cur_out: usize = out_len;
+                let mut p_acc: uint8x16_t = vdupq_n_u8(0);
+                let mut d2_acc: uint8x16_t = vdupq_n_u8(0);
+                let mut min_nz: uint8x16_t = vdupq_n_u8(0xFF);
+                while cur_pos + 128 <= chunk_end {
+                    let a0: uint16x8x2_t = vld2q_u16(in_ptr.add(cur_pos).cast::<u16>());
+                    let b0: uint16x8x2_t = vld2q_u16(in_ptr.add(cur_pos + 32).cast::<u16>());
+                    let a1: uint16x8x2_t = vld2q_u16(in_ptr.add(cur_pos + 64).cast::<u16>());
+                    let b1: uint16x8x2_t = vld2q_u16(in_ptr.add(cur_pos + 96).cast::<u16>());
+                    let p0: uint8x16_t = vorrq_u8(
+                        veorq_u8(vreinterpretq_u8_u16(a0.0), c0_vec),
+                        veorq_u8(vreinterpretq_u8_u16(b0.0), c0_vec),
+                    );
+                    let p1: uint8x16_t = vorrq_u8(
+                        veorq_u8(vreinterpretq_u8_u16(a1.0), c0_vec),
+                        veorq_u8(vreinterpretq_u8_u16(b1.0), c0_vec),
+                    );
+                    let c2_0: uint8x16_t =
+                        vuzp1q_u8(vreinterpretq_u8_u16(a0.1), vreinterpretq_u8_u16(b0.1));
+                    let c3_0: uint8x16_t =
+                        vuzp2q_u8(vreinterpretq_u8_u16(a0.1), vreinterpretq_u8_u16(b0.1));
+                    let c2_1: uint8x16_t =
+                        vuzp1q_u8(vreinterpretq_u8_u16(a1.1), vreinterpretq_u8_u16(b1.1));
+                    let c3_1: uint8x16_t =
+                        vuzp2q_u8(vreinterpretq_u8_u16(a1.1), vreinterpretq_u8_u16(b1.1));
+                    let d2_0: uint8x16_t = vsubq_u8(c2_0, c0_vec);
+                    let d2_1: uint8x16_t = vsubq_u8(c2_1, c0_vec);
+                    let hi3_0: uint8x16_t = vshrq_n_u8::<4>(c3_0);
+                    let hi3_1: uint8x16_t = vshrq_n_u8::<4>(c3_1);
+                    let ok3_0: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(valid_lo_v, vandq_u8(c3_0, mask0f)),
+                        vqtbl1q_u8(hi_bit_v, hi3_0),
+                    );
+                    let ok3_1: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(valid_lo_v, vandq_u8(c3_1, mask0f)),
+                        vqtbl1q_u8(hi_bit_v, hi3_1),
+                    );
+                    let i0_base: uint8x16_t = vbslq_u8(
+                        vceqq_u8(c3_0, exc0_ch_v),
+                        exc0_idx_v,
+                        vaddq_u8(c3_0, vqtbl1q_u8(delta_hi_v, hi3_0)),
+                    );
+                    let i1_base: uint8x16_t = vbslq_u8(
+                        vceqq_u8(c3_1, exc0_ch_v),
+                        exc0_idx_v,
+                        vaddq_u8(c3_1, vqtbl1q_u8(delta_hi_v, hi3_1)),
+                    );
+                    let i0: uint8x16_t = if TWO_EXC {
+                        vbslq_u8(vceqq_u8(c3_0, exc1_ch_v), exc1_idx_v, i0_base)
+                    } else {
+                        i0_base
+                    };
+                    let i1: uint8x16_t = if TWO_EXC {
+                        vbslq_u8(vceqq_u8(c3_1, exc1_ch_v), exc1_idx_v, i1_base)
+                    } else {
+                        i1_base
+                    };
+                    let dec0: uint8x16_t = vsliq_n_u8::<6>(i0, d2_0);
+                    let dec1: uint8x16_t = vsliq_n_u8::<6>(i1, d2_1);
+                    vst1q_u8(out_ptr.add(cur_out), dec0);
+                    vst1q_u8(out_ptr.add(cur_out + 16), dec1);
+                    p_acc = vorrq_u8(p_acc, vorrq_u8(p0, p1));
+                    d2_acc = vorrq_u8(d2_acc, vorrq_u8(d2_0, d2_1));
+                    min_nz = vminq_u8(
+                        min_nz,
+                        vminq_u8(vminq_u8(ok3_0, ok3_1), vminq_u8(dec0, dec1)),
+                    );
+                    cur_out += 32;
+                    cur_pos += 128;
+                }
+                if (vmaxvq_u8(p_acc) | (vmaxvq_u8(d2_acc) & 0xFC)) != 0 || vminvq_u8(min_nz) == 0 {
+                    break;
+                }
+                d2_all = vorrq_u8(d2_all, d2_acc);
+                pos = cur_pos;
+                out_len = cur_out;
+            }
+            while pos + 64 <= len {
+                let chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(pos));
+                let p_diff: uint8x16_t =
+                    vorrq_u8(veorq_u8(chunk.0, c0_vec), veorq_u8(chunk.1, c0_vec));
+                let d2: uint8x16_t = vsubq_u8(chunk.2, c0_vec);
+                let hi3: uint8x16_t = vshrq_n_u8::<4>(chunk.3);
+                let ok3: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(valid_lo_v, vandq_u8(chunk.3, mask0f)),
+                    vqtbl1q_u8(hi_bit_v, hi3),
+                );
+                let idx3_base: uint8x16_t = vbslq_u8(
+                    vceqq_u8(chunk.3, exc0_ch_v),
+                    exc0_idx_v,
+                    vaddq_u8(chunk.3, vqtbl1q_u8(delta_hi_v, hi3)),
+                );
+                let idx3: uint8x16_t = if TWO_EXC {
+                    vbslq_u8(vceqq_u8(chunk.3, exc1_ch_v), exc1_idx_v, idx3_base)
+                } else {
+                    idx3_base
+                };
+                let dec: uint8x16_t = vsliq_n_u8::<6>(idx3, d2);
+                if (vmaxvq_u8(p_diff) | (vmaxvq_u8(d2) & 0xFC)) != 0
+                    || vminvq_u8(vminq_u8(ok3, dec)) == 0
+                {
+                    break;
+                }
+                d2_all = vorrq_u8(d2_all, d2);
+                vst1q_u8(out_ptr.add(out_len), dec);
+                out_len += 16;
+                pos += 64;
+            }
+            if pos < len && pos + 64 > len && (len & 3) == 0 {
+                let tail_pos: usize = len - 64;
+                let chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(tail_pos));
+                let p_diff: uint8x16_t =
+                    vorrq_u8(veorq_u8(chunk.0, c0_vec), veorq_u8(chunk.1, c0_vec));
+                let d2: uint8x16_t = vsubq_u8(chunk.2, c0_vec);
+                let hi3: uint8x16_t = vshrq_n_u8::<4>(chunk.3);
+                let ok3: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(valid_lo_v, vandq_u8(chunk.3, mask0f)),
+                    vqtbl1q_u8(hi_bit_v, hi3),
+                );
+                let idx3_base: uint8x16_t = vbslq_u8(
+                    vceqq_u8(chunk.3, exc0_ch_v),
+                    exc0_idx_v,
+                    vaddq_u8(chunk.3, vqtbl1q_u8(delta_hi_v, hi3)),
+                );
+                let idx3: uint8x16_t = if TWO_EXC {
+                    vbslq_u8(vceqq_u8(chunk.3, exc1_ch_v), exc1_idx_v, idx3_base)
+                } else {
+                    idx3_base
+                };
+                let dec: uint8x16_t = vsliq_n_u8::<6>(idx3, d2);
+                if (vmaxvq_u8(p_diff) | (vmaxvq_u8(d2) & 0xFC)) == 0
+                    && vminvq_u8(vminq_u8(ok3, dec)) != 0
+                {
+                    d2_all = vorrq_u8(d2_all, d2);
+                    vst1q_u8(out_ptr.add(tail_pos >> 2), dec);
+                    out_len = len >> 2;
+                    pos = len;
+                }
+            }
+            (pos, out_len, (vmaxvq_u8(d2_all) & 0x02) << 6)
+        }
+    }
+
+    /// Dispatches aarch64 NEON affine decoding between 1-exception and 2-exception specializations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache with `fast_decode_ok == true`.
+    /// - `*const u8` - Input encoded byte pointer.
+    /// - `usize` - Total input byte length (`>= 64`).
+    /// - `*mut u8` - Output decoded byte pointer with capacity `>= len >> 2`.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize, u8)` - `(consumed_input_bytes, written_output_bytes, ascii_or_flag)`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn decode_neon_affine(
+        cache: &AsciiCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) -> (usize, usize, u8) {
+        if cache.exc1_ch == INVALID_DECODE_VAL {
+            unsafe { Self::decode_neon_affine_impl::<false>(cache, in_ptr, len, out_ptr) }
+        } else {
+            unsafe { Self::decode_neon_affine_impl::<true>(cache, in_ptr, len, out_ptr) }
+        }
+    }
+
     /// Emits up to 3 decoded non-zero bytes from four charset symbol indices.
     ///
     /// # Arguments
@@ -463,23 +934,7 @@ impl Decode {
             let Some(lut) = Charset::build_ascii_decode_lut_exact(charset_bytes) else {
                 return Some(Err(DecodeError::CharsetError));
             };
-            let c0: u8 = charset_bytes[0];
-            let mut b: usize = 0;
-            while b < DECODE_LUT_LEN {
-                let b2: u8 = charset_bytes[b >> 6];
-                let b3: u8 = charset_bytes[b & (SIX_BIT_MASK as usize)];
-                cache.encode_lut[b] = u32::from_ne_bytes([c0, c0, b2, b3]);
-                b += 1;
-            }
-            cache.charset.copy_from_slice(charset_bytes);
-            cache.decode_lut = lut;
-            cache.simd_decode_lut = [0u8; 128];
-            let mut s_idx: usize = 0;
-            while s_idx < CHARSET_LEN {
-                cache.simd_decode_lut[charset_bytes[s_idx] as usize] = (s_idx as u8) | 0x80;
-                s_idx += 1;
-            }
-            cache.valid = true;
+            Charset::populate_ascii_cache(cache, charset_bytes, lut);
         }
         Some(Ok(()))
     }
@@ -504,7 +959,13 @@ impl Decode {
         let mut out_len: usize = 0;
         let mut ascii_or: u8 = 0;
         #[cfg(target_arch = "aarch64")]
-        if len >= 64 {
+        if len >= 64 && cache.fast_decode_ok {
+            let (c_pos, c_out, c_ascii): (usize, usize, u8) =
+                unsafe { Self::decode_neon_affine(cache, in_ptr, len, out_ptr) };
+            pos = c_pos;
+            out_len = c_out;
+            ascii_or |= c_ascii;
+        } else if len >= 64 {
             unsafe {
                 let simd_ptr: *const u8 = cache.simd_decode_lut.as_ptr();
                 let lut_lo: uint8x16x4_t = uint8x16x4_t(
@@ -823,15 +1284,8 @@ impl Decode {
                 }
             };
             if use_vbmi {
-                let (c_pos, c_out, c_ascii): (usize, usize, u8) = unsafe {
-                    Self::decode_avx512vbmi(
-                        cache.simd_decode_lut.as_ptr(),
-                        cache.charset.as_ptr(),
-                        in_ptr,
-                        len,
-                        out_ptr,
-                    )
-                };
+                let (c_pos, c_out, c_ascii): (usize, usize, u8) =
+                    unsafe { Self::decode_avx512vbmi(cache, in_ptr, len, out_ptr) };
                 pos = c_pos;
                 out_len = c_out;
                 ascii_or |= c_ascii;
@@ -851,14 +1305,25 @@ impl Decode {
                 }
             };
             if use_avx2 {
-                let (c_pos, c_out, c_ascii): (usize, usize, u8) = unsafe {
-                    Self::decode_avx2(
-                        cache.simd_decode_lut.as_ptr(),
-                        cache.charset.as_ptr(),
-                        in_ptr.add(pos),
-                        len - pos,
-                        out_ptr.add(out_len),
-                    )
+                let (c_pos, c_out, c_ascii): (usize, usize, u8) = if cache.fast_decode_ok {
+                    unsafe {
+                        Self::decode_avx2_affine(
+                            cache,
+                            in_ptr.add(pos),
+                            len - pos,
+                            out_ptr.add(out_len),
+                        )
+                    }
+                } else {
+                    unsafe {
+                        Self::decode_avx2(
+                            cache.simd_decode_lut.as_ptr(),
+                            cache.charset.as_ptr(),
+                            in_ptr.add(pos),
+                            len - pos,
+                            out_ptr.add(out_len),
+                        )
+                    }
                 };
                 pos += c_pos;
                 out_len += c_out;

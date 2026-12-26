@@ -7,7 +7,6 @@ pub(crate) const BOOL_YES_U32: u32 = u32::from_le_bytes(*b"yes\0");
 pub(crate) const BOOL_OFF_U32: u32 = u32::from_le_bytes(*b"off\0");
 pub(crate) const BOOL_TRUE_U32: u32 = u32::from_le_bytes(*b"true");
 pub(crate) const BOOL_FALS_U32: u32 = u32::from_le_bytes(*b"fals");
-pub(crate) const INLINE_ENTRY_CAP: usize = 12;
 pub(crate) const INLINE_TAG_CAP: usize = 32;
 pub(crate) const INLINE_PREFIX_CAP: usize = 24;
 pub(crate) const STACK_KEY_BUF_CAP: usize = 64;
