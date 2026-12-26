@@ -366,18 +366,15 @@ impl<N> ConsistentHashRing<N> {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             let m: usize = hi - lo;
-            let vt: uint64x2_t = unsafe { vdupq_n_u64(target) };
             if PADDED_16 && m <= 4 {
                 let p: *const u64 = unsafe { hashes_ptr.add(lo) };
-                let c0: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p), vt) };
-                let c1: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p.add(2)), vt) };
-                let w01: uint32x4_t =
-                    unsafe { vuzp1q_u32(vreinterpretq_u32_u64(c0), vreinterpretq_u32_u64(c1)) };
-                let ones: uint32x4_t =
-                    unsafe { vld1q_u32(LANE_ONES_U32_4.get_unchecked(m).as_ptr()) };
-                let lt_count: usize = unsafe { vaddvq_u32(vandq_u32(w01, ones)) } as usize;
-                return lo + lt_count;
+                let c0: usize = usize::from(unsafe { *p } < target) & usize::from(m > 0);
+                let c1: usize = usize::from(unsafe { *p.add(1) } < target) & usize::from(m > 1);
+                let c2: usize = usize::from(unsafe { *p.add(2) } < target) & usize::from(m > 2);
+                let c3: usize = usize::from(unsafe { *p.add(3) } < target) & usize::from(m > 3);
+                return lo + (c0 + c1) + (c2 + c3);
             }
+            let vt: uint64x2_t = unsafe { vdupq_n_u64(target) };
             if PADDED_16 && m <= 8 {
                 let p: *const u64 = unsafe { hashes_ptr.add(lo) };
                 let c0: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p), vt) };

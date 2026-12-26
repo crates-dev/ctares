@@ -43,8 +43,8 @@ use std::arch::aarch64::{
     vqtbl2_u8, vreinterpret_u8_u64, vreinterpretq_s32_u32, vreinterpretq_u8_u16,
     vreinterpretq_u8_u64, vreinterpretq_u16_u32, vreinterpretq_u32_u8, vreinterpretq_u32_u64,
     vreinterpretq_u64_u8, vshl_n_u8, vshlq_n_u32, vshlq_u32, vshr_n_u8, vshrq_n_u8, vshrq_n_u32,
-    vst1q_u8, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u32, vtstq_u32, vuzp1q_u8, vuzp1q_u16,
-    vuzp1q_u32, vuzp2q_u64,
+    vsriq_n_u8, vst1q_u8, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u32, vtstq_u32, vuzp1q_u8,
+    vuzp1q_u16, vuzp1q_u32, vuzp2q_u64,
 };
 #[cfg(target_arch = "aarch64")]
 #[cfg(any(target_feature = "aes", target_os = "macos"))]

@@ -179,7 +179,7 @@ impl BlockedBloomFilter {
         consts: &[uint8x16_t; 6],
     ) -> uint64x2_t {
         unsafe {
-            let byte_idx: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(h2_01), consts[0]);
+            let byte_idx: uint8x16_t = vsriq_n_u8::<6>(consts[0], h2_01);
             let raw_bits: uint8x16_t = vqtbl1q_u8(consts[1], vandq_u8(h2_01, consts[2]));
             let active_bits: uint8x16_t = if K_MODE == 8 {
                 raw_bits
@@ -209,7 +209,6 @@ impl BlockedBloomFilter {
     /// - `uint64x2_t` - Miss masks for keys 2 and 3.
     /// - `uint64x2_t` - Miss masks for keys 4 and 5.
     /// - `uint64x2_t` - Miss masks for keys 6 and 7.
-    /// - `uint8x16_t` - Constant vector filled with `1u8`.
     ///
     /// # Returns
     ///
@@ -221,7 +220,6 @@ impl BlockedBloomFilter {
         miss_23: uint64x2_t,
         miss_45: uint64x2_t,
         miss_67: uint64x2_t,
-        vone_u8: uint8x16_t,
     ) -> u64 {
         unsafe {
             let h0123: uint32x4_t = vuzp1q_u32(
@@ -234,10 +232,10 @@ impl BlockedBloomFilter {
             );
             let p16: uint16x8_t =
                 vuzp1q_u16(vreinterpretq_u16_u32(h0123), vreinterpretq_u16_u32(h4567));
-            let p8: uint8x16_t = vandq_u8(
-                vuzp1q_u8(vreinterpretq_u8_u16(p16), vreinterpretq_u8_u16(p16)),
-                vone_u8,
-            );
+            let p8: uint8x16_t = vshrq_n_u8::<7>(vuzp1q_u8(
+                vreinterpretq_u8_u16(p16),
+                vreinterpretq_u8_u16(p16),
+            ));
             vgetq_lane_u64(vreinterpretq_u64_u8(p8), 0)
         }
     }
@@ -248,18 +246,13 @@ impl BlockedBloomFilter {
     ///
     /// - `uint64x2_t` - Miss masks for keys 0 and 1.
     /// - `uint64x2_t` - Miss masks for keys 2 and 3.
-    /// - `uint8x16_t` - Constant vector filled with `1u8`.
     ///
     /// # Returns
     ///
     /// - `u32` - Four packed `0`/`1` membership bytes ready for unaligned 4-byte store.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
-    unsafe fn pack_4_hits_neon(
-        miss_01: uint64x2_t,
-        miss_23: uint64x2_t,
-        vone_u8: uint8x16_t,
-    ) -> u32 {
+    unsafe fn pack_4_hits_neon(miss_01: uint64x2_t, miss_23: uint64x2_t) -> u32 {
         unsafe {
             let h0123: uint32x4_t = vuzp1q_u32(
                 vreinterpretq_u32_u64(vceqzq_u64(miss_01)),
@@ -267,10 +260,10 @@ impl BlockedBloomFilter {
             );
             let p16: uint16x8_t =
                 vuzp1q_u16(vreinterpretq_u16_u32(h0123), vreinterpretq_u16_u32(h0123));
-            let p8: uint8x16_t = vandq_u8(
-                vuzp1q_u8(vreinterpretq_u8_u16(p16), vreinterpretq_u8_u16(p16)),
-                vone_u8,
-            );
+            let p8: uint8x16_t = vshrq_n_u8::<7>(vuzp1q_u8(
+                vreinterpretq_u8_u16(p16),
+                vreinterpretq_u8_u16(p16),
+            ));
             vgetq_lane_u32(vreinterpretq_u32_u8(p8), 0)
         }
     }
@@ -1333,7 +1326,6 @@ impl BlockedBloomFilter {
         let units_u128: u128 = units as u128;
         unsafe {
             let zero64: uint64x2_t = vdupq_n_u64(0);
-            let vone_u8: uint8x16_t = vdupq_n_u8(1);
             let consts: [uint8x16_t; 6] = Self::half_probe_consts_neon::<K_MODE>(k);
             let spec_len: usize = items.get_unchecked(0).len();
             let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
@@ -1390,43 +1382,49 @@ impl BlockedBloomFilter {
                     << 5,
             );
             let mut i: usize = 0;
+            let mut cur_items: *const &[u8] = items.as_ptr().add(8);
+            let mut cur_dst: *mut u64 = dst.cast::<u64>();
             while i + 16 <= len {
+                let s0_slice: &[u8] = *cur_items;
+                let s1_slice: &[u8] = *cur_items.add(1);
+                let s2_slice: &[u8] = *cur_items.add(2);
+                let s3_slice: &[u8] = *cur_items.add(3);
+                let s4_slice: &[u8] = *cur_items.add(4);
+                let s5_slice: &[u8] = *cur_items.add(5);
+                let s6_slice: &[u8] = *cur_items.add(6);
+                let s7_slice: &[u8] = *cur_items.add(7);
+                if ((s0_slice.len() ^ spec_len)
+                    | (s1_slice.len() ^ spec_len)
+                    | (s2_slice.len() ^ spec_len)
+                    | (s3_slice.len() ^ spec_len)
+                    | (s4_slice.len() ^ spec_len)
+                    | (s5_slice.len() ^ spec_len)
+                    | (s6_slice.len() ^ spec_len)
+                    | (s7_slice.len() ^ spec_len))
+                    != 0
+                {
+                    break;
+                }
                 let miss_01: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
                 let miss_23: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
-                let n0: usize = i + 8;
-                let k0: &[u8] = items.get_unchecked(n0);
-                let k1: &[u8] = items.get_unchecked(n0 + 1);
-                let k2: &[u8] = items.get_unchecked(n0 + 2);
-                let k3: &[u8] = items.get_unchecked(n0 + 3);
-                let [cur0, cur1, cur2, cur3]: [uint64x2_t; 4] = if ((k0.len() ^ spec_len)
-                    | (k1.len() ^ spec_len)
-                    | (k2.len() ^ spec_len)
-                    | (k3.len() ^ spec_len))
-                    == 0
-                {
-                    let kp0: *const u8 = k0.as_ptr();
-                    let kp1: *const u8 = k1.as_ptr();
-                    let kp2: *const u8 = k2.as_ptr();
-                    let kp3: *const u8 = k3.as_ptr();
-                    let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0), spec_rk));
-                    let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0.add(spec_off)), key1));
-                    let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1), spec_rk));
-                    let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1.add(spec_off)), key1));
-                    let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2), spec_rk));
-                    let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2.add(spec_off)), key1));
-                    let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3), spec_rk));
-                    let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3.add(spec_off)), key1));
-                    [
-                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))),
-                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))),
-                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))),
-                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))),
-                    ]
-                } else {
-                    Self::hash_pair_4_regs_cold(k0, k1, k2, k3)
-                };
+                let kp0: *const u8 = s0_slice.as_ptr();
+                let kp1: *const u8 = s1_slice.as_ptr();
+                let kp2: *const u8 = s2_slice.as_ptr();
+                let kp3: *const u8 = s3_slice.as_ptr();
+                let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0), spec_rk));
+                let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0.add(spec_off)), key1));
+                let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1), spec_rk));
+                let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1.add(spec_off)), key1));
+                let cur0: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0)));
+                let cur1: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1)));
+                let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2), spec_rk));
+                let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2.add(spec_off)), key1));
+                let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3), spec_rk));
+                let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3.add(spec_off)), key1));
+                let cur2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2)));
+                let cur3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3)));
                 h2_01 = vreinterpretq_u8_u64(vuzp2q_u64(cur0, cur1));
                 h2_23 = vreinterpretq_u8_u64(vuzp2q_u64(cur2, cur3));
                 p0 = base_u8.add(
@@ -1449,43 +1447,26 @@ impl BlockedBloomFilter {
                     Self::probe_half_pair_neon::<K_MODE>(mp0, mp1, h2_45, &consts);
                 let mmiss_23: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(mp2, mp3, h2_67, &consts);
-                dst.add(i)
-                    .cast::<u64>()
-                    .write_unaligned(Self::pack_8_hits_neon(
-                        miss_01, miss_23, mmiss_01, mmiss_23, vone_u8,
-                    ));
-                let n1: usize = i + 12;
-                let k4: &[u8] = items.get_unchecked(n1);
-                let k5: &[u8] = items.get_unchecked(n1 + 1);
-                let k6: &[u8] = items.get_unchecked(n1 + 2);
-                let k7: &[u8] = items.get_unchecked(n1 + 3);
-                let [mid0, mid1, mid2, mid3]: [uint64x2_t; 4] = if ((k4.len() ^ spec_len)
-                    | (k5.len() ^ spec_len)
-                    | (k6.len() ^ spec_len)
-                    | (k7.len() ^ spec_len))
-                    == 0
-                {
-                    let kp0: *const u8 = k4.as_ptr();
-                    let kp1: *const u8 = k5.as_ptr();
-                    let kp2: *const u8 = k6.as_ptr();
-                    let kp3: *const u8 = k7.as_ptr();
-                    let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0), spec_rk));
-                    let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0.add(spec_off)), key1));
-                    let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1), spec_rk));
-                    let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1.add(spec_off)), key1));
-                    let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2), spec_rk));
-                    let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2.add(spec_off)), key1));
-                    let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3), spec_rk));
-                    let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3.add(spec_off)), key1));
-                    [
-                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))),
-                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))),
-                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))),
-                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))),
-                    ]
-                } else {
-                    Self::hash_pair_4_regs_cold(k4, k5, k6, k7)
-                };
+                cur_dst
+                    .write_unaligned(Self::pack_8_hits_neon(miss_01, miss_23, mmiss_01, mmiss_23));
+                let kp4: *const u8 = (*cur_items.add(4)).as_ptr();
+                let kp5: *const u8 = (*cur_items.add(5)).as_ptr();
+                let kp6: *const u8 = (*cur_items.add(6)).as_ptr();
+                let kp7: *const u8 = (*cur_items.add(7)).as_ptr();
+                cur_items = cur_items.add(8);
+                cur_dst = cur_dst.add(1);
+                let a4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp4), spec_rk));
+                let b4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp4.add(spec_off)), key1));
+                let a5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp5), spec_rk));
+                let b5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp5.add(spec_off)), key1));
+                let mid0: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a4, b4)));
+                let mid1: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a5, b5)));
+                let a6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp6), spec_rk));
+                let b6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp6.add(spec_off)), key1));
+                let a7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp7), spec_rk));
+                let b7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp7.add(spec_off)), key1));
+                let mid2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a6, b6)));
+                let mid3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a7, b7)));
                 h2_45 = vreinterpretq_u8_u64(vuzp2q_u64(mid0, mid1));
                 h2_67 = vreinterpretq_u8_u64(vuzp2q_u64(mid2, mid3));
                 mp0 = base_u8.add(
@@ -1512,12 +1493,48 @@ impl BlockedBloomFilter {
                 Self::probe_half_pair_neon::<K_MODE>(mp0, mp1, h2_45, &consts);
             let miss_67: uint64x2_t =
                 Self::probe_half_pair_neon::<K_MODE>(mp2, mp3, h2_67, &consts);
-            dst.add(i)
-                .cast::<u64>()
-                .write_unaligned(Self::pack_8_hits_neon(
-                    miss_01, miss_23, miss_45, miss_67, vone_u8,
-                ));
+            cur_dst.write_unaligned(Self::pack_8_hits_neon(miss_01, miss_23, miss_45, miss_67));
             i += 8;
+            while i + 4 <= len {
+                let [r0, r1, r2, r3]: [uint64x2_t; 4] = Self::hash_pair_4_regs_cold(
+                    items.get_unchecked(i),
+                    items.get_unchecked(i + 1),
+                    items.get_unchecked(i + 2),
+                    items.get_unchecked(i + 3),
+                );
+                let q0: *const u8 = base_u8.add(
+                    ((((vgetq_lane_u64(r0, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                        << 5,
+                );
+                let q1: *const u8 = base_u8.add(
+                    ((((vgetq_lane_u64(r1, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                        << 5,
+                );
+                let q2: *const u8 = base_u8.add(
+                    ((((vgetq_lane_u64(r2, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                        << 5,
+                );
+                let q3: *const u8 = base_u8.add(
+                    ((((vgetq_lane_u64(r3, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                        << 5,
+                );
+                let m01: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(
+                    q0,
+                    q1,
+                    vreinterpretq_u8_u64(vuzp2q_u64(r0, r1)),
+                    &consts,
+                );
+                let m23: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(
+                    q2,
+                    q3,
+                    vreinterpretq_u8_u64(vuzp2q_u64(r2, r3)),
+                    &consts,
+                );
+                dst.add(i)
+                    .cast::<u32>()
+                    .write_unaligned(Self::pack_4_hits_neon(m01, m23));
+                i += 4;
+            }
             while i < len {
                 let (h1, h2): (u64, u64) = hash_pair(items.get_unchecked(i));
                 let ptr: *const u8 =
@@ -1555,7 +1572,6 @@ impl BlockedBloomFilter {
         let base_u8: *const u8 = base_ptr.cast::<u8>();
         let units_u128: u128 = units as u128;
         unsafe {
-            let vone_u8: uint8x16_t = vdupq_n_u8(1);
             let consts: [uint8x16_t; 6] = Self::half_probe_consts_neon::<K_MODE>(k);
             let spec_len: usize = if EXACT_8 {
                 8
@@ -1603,66 +1619,71 @@ impl BlockedBloomFilter {
             let mut mp3: *const u8 =
                 base_u8.add(((((h1_7 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
             let mut i: usize = 0;
+            let mut cur_items: *const &[u8] = items.as_ptr().add(8);
+            let mut cur_dst: *mut u64 = dst.cast::<u64>();
             while i + 16 <= len {
+                let s0_slice: &[u8] = *cur_items;
+                let s1_slice: &[u8] = *cur_items.add(1);
+                let s2_slice: &[u8] = *cur_items.add(2);
+                let s3_slice: &[u8] = *cur_items.add(3);
+                let s4_slice: &[u8] = *cur_items.add(4);
+                let s5_slice: &[u8] = *cur_items.add(5);
+                let s6_slice: &[u8] = *cur_items.add(6);
+                let s7_slice: &[u8] = *cur_items.add(7);
+                if ((s0_slice.len() ^ spec_len)
+                    | (s1_slice.len() ^ spec_len)
+                    | (s2_slice.len() ^ spec_len)
+                    | (s3_slice.len() ^ spec_len)
+                    | (s4_slice.len() ^ spec_len)
+                    | (s5_slice.len() ^ spec_len)
+                    | (s6_slice.len() ^ spec_len)
+                    | (s7_slice.len() ^ spec_len))
+                    != 0
+                {
+                    break;
+                }
                 let miss_01: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
                 let miss_23: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
-                let n0: usize = i + 8;
-                let k0: &[u8] = items.get_unchecked(n0);
-                let k1: &[u8] = items.get_unchecked(n0 + 1);
-                let k2: &[u8] = items.get_unchecked(n0 + 2);
-                let k3: &[u8] = items.get_unchecked(n0 + 3);
-                let [
-                    (nh1_0, nh2_0),
-                    (nh1_1, nh2_1),
-                    (nh1_2, nh2_2),
-                    (nh1_3, nh2_3),
-                ]: [(u64, u64); 4] = if ((k0.len() ^ spec_len)
-                    | (k1.len() ^ spec_len)
-                    | (k2.len() ^ spec_len)
-                    | (k3.len() ^ spec_len))
-                    == 0
-                {
-                    let kp0: *const u8 = k0.as_ptr();
-                    let kp1: *const u8 = k1.as_ptr();
-                    let kp2: *const u8 = k2.as_ptr();
-                    let kp3: *const u8 = k3.as_ptr();
-                    let w0a: u64 = u64::from_le(kp0.cast::<u64>().read_unaligned());
-                    let w1a: u64 = u64::from_le(kp1.cast::<u64>().read_unaligned());
-                    let w2a: u64 = u64::from_le(kp2.cast::<u64>().read_unaligned());
-                    let w3a: u64 = u64::from_le(kp3.cast::<u64>().read_unaligned());
-                    let (w0b, w1b, w2b, w3b): (u64, u64, u64, u64) = if EXACT_8 {
-                        (w0a, w1a, w2a, w3a)
-                    } else {
-                        (
-                            u64::from_le(kp0.add(spec_off).cast::<u64>().read_unaligned()),
-                            u64::from_le(kp1.add(spec_off).cast::<u64>().read_unaligned()),
-                            u64::from_le(kp2.add(spec_off).cast::<u64>().read_unaligned()),
-                            u64::from_le(kp3.add(spec_off).cast::<u64>().read_unaligned()),
-                        )
-                    };
-                    let r0: u128 = ((w0a ^ MIX_M2) as u128).wrapping_mul((w0b ^ spec_seed) as u128);
-                    let r1: u128 = ((w1a ^ MIX_M2) as u128).wrapping_mul((w1b ^ spec_seed) as u128);
-                    let r2: u128 = ((w2a ^ MIX_M2) as u128).wrapping_mul((w2b ^ spec_seed) as u128);
-                    let r3: u128 = ((w3a ^ MIX_M2) as u128).wrapping_mul((w3b ^ spec_seed) as u128);
-                    let lo0: u64 = r0 as u64;
-                    let hi0: u64 = (r0 >> 64) as u64;
-                    let lo1: u64 = r1 as u64;
-                    let hi1: u64 = (r1 >> 64) as u64;
-                    let lo2: u64 = r2 as u64;
-                    let hi2: u64 = (r2 >> 64) as u64;
-                    let lo3: u64 = r3 as u64;
-                    let hi3: u64 = (r3 >> 64) as u64;
-                    [
-                        (lo0 ^ hi0, hi0 ^ lo0.rotate_left(32)),
-                        (lo1 ^ hi1, hi1 ^ lo1.rotate_left(32)),
-                        (lo2 ^ hi2, hi2 ^ lo2.rotate_left(32)),
-                        (lo3 ^ hi3, hi3 ^ lo3.rotate_left(32)),
-                    ]
+                let kp0: *const u8 = s0_slice.as_ptr();
+                let kp1: *const u8 = s1_slice.as_ptr();
+                let kp2: *const u8 = s2_slice.as_ptr();
+                let kp3: *const u8 = s3_slice.as_ptr();
+                let w0a: u64 = u64::from_le(kp0.cast::<u64>().read_unaligned());
+                let w1a: u64 = u64::from_le(kp1.cast::<u64>().read_unaligned());
+                let w2a: u64 = u64::from_le(kp2.cast::<u64>().read_unaligned());
+                let w3a: u64 = u64::from_le(kp3.cast::<u64>().read_unaligned());
+                let (w0b, w1b, w2b, w3b): (u64, u64, u64, u64) = if EXACT_8 {
+                    (w0a, w1a, w2a, w3a)
                 } else {
-                    hash_pair_4(k0, k1, k2, k3)
+                    (
+                        u64::from_le(kp0.add(spec_off).cast::<u64>().read_unaligned()),
+                        u64::from_le(kp1.add(spec_off).cast::<u64>().read_unaligned()),
+                        u64::from_le(kp2.add(spec_off).cast::<u64>().read_unaligned()),
+                        u64::from_le(kp3.add(spec_off).cast::<u64>().read_unaligned()),
+                    )
                 };
+                let r0: u128 = ((w0a ^ MIX_M2) as u128).wrapping_mul((w0b ^ spec_seed) as u128);
+                let r1: u128 = ((w1a ^ MIX_M2) as u128).wrapping_mul((w1b ^ spec_seed) as u128);
+                let r2: u128 = ((w2a ^ MIX_M2) as u128).wrapping_mul((w2b ^ spec_seed) as u128);
+                let r3: u128 = ((w3a ^ MIX_M2) as u128).wrapping_mul((w3b ^ spec_seed) as u128);
+                let lo0: u64 = r0 as u64;
+                let hi0: u64 = (r0 >> 64) as u64;
+                let lo1: u64 = r1 as u64;
+                let hi1: u64 = (r1 >> 64) as u64;
+                let lo2: u64 = r2 as u64;
+                let hi2: u64 = (r2 >> 64) as u64;
+                let lo3: u64 = r3 as u64;
+                let hi3: u64 = (r3 >> 64) as u64;
+                let nh1_0: u64 = lo0 ^ hi0;
+                let nh2_0: u64 = hi0 ^ lo0.rotate_left(32);
+                let nh1_1: u64 = lo1 ^ hi1;
+                let nh2_1: u64 = hi1 ^ lo1.rotate_left(32);
+                let nh1_2: u64 = lo2 ^ hi2;
+                let nh2_2: u64 = hi2 ^ lo2.rotate_left(32);
+                let nh1_3: u64 = lo3 ^ hi3;
+                let nh2_3: u64 = hi3 ^ lo3.rotate_left(32);
                 h2_01 = vreinterpretq_u8_u64(vsetq_lane_u64(nh2_1, vdupq_n_u64(nh2_0), 1));
                 h2_23 = vreinterpretq_u8_u64(vsetq_lane_u64(nh2_3, vdupq_n_u64(nh2_2), 1));
                 p0 =
@@ -1677,66 +1698,48 @@ impl BlockedBloomFilter {
                     Self::probe_half_pair_neon::<K_MODE>(mp0, mp1, h2_45, &consts);
                 let mmiss_23: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(mp2, mp3, h2_67, &consts);
-                dst.add(i)
-                    .cast::<u64>()
-                    .write_unaligned(Self::pack_8_hits_neon(
-                        miss_01, miss_23, mmiss_01, mmiss_23, vone_u8,
-                    ));
-                let n1: usize = i + 12;
-                let k4: &[u8] = items.get_unchecked(n1);
-                let k5: &[u8] = items.get_unchecked(n1 + 1);
-                let k6: &[u8] = items.get_unchecked(n1 + 2);
-                let k7: &[u8] = items.get_unchecked(n1 + 3);
-                let [
-                    (mh1_0, mh2_0),
-                    (mh1_1, mh2_1),
-                    (mh1_2, mh2_2),
-                    (mh1_3, mh2_3),
-                ]: [(u64, u64); 4] = if ((k4.len() ^ spec_len)
-                    | (k5.len() ^ spec_len)
-                    | (k6.len() ^ spec_len)
-                    | (k7.len() ^ spec_len))
-                    == 0
-                {
-                    let kp0: *const u8 = k4.as_ptr();
-                    let kp1: *const u8 = k5.as_ptr();
-                    let kp2: *const u8 = k6.as_ptr();
-                    let kp3: *const u8 = k7.as_ptr();
-                    let w0a: u64 = u64::from_le(kp0.cast::<u64>().read_unaligned());
-                    let w1a: u64 = u64::from_le(kp1.cast::<u64>().read_unaligned());
-                    let w2a: u64 = u64::from_le(kp2.cast::<u64>().read_unaligned());
-                    let w3a: u64 = u64::from_le(kp3.cast::<u64>().read_unaligned());
-                    let (w0b, w1b, w2b, w3b): (u64, u64, u64, u64) = if EXACT_8 {
-                        (w0a, w1a, w2a, w3a)
-                    } else {
-                        (
-                            u64::from_le(kp0.add(spec_off).cast::<u64>().read_unaligned()),
-                            u64::from_le(kp1.add(spec_off).cast::<u64>().read_unaligned()),
-                            u64::from_le(kp2.add(spec_off).cast::<u64>().read_unaligned()),
-                            u64::from_le(kp3.add(spec_off).cast::<u64>().read_unaligned()),
-                        )
-                    };
-                    let r0: u128 = ((w0a ^ MIX_M2) as u128).wrapping_mul((w0b ^ spec_seed) as u128);
-                    let r1: u128 = ((w1a ^ MIX_M2) as u128).wrapping_mul((w1b ^ spec_seed) as u128);
-                    let r2: u128 = ((w2a ^ MIX_M2) as u128).wrapping_mul((w2b ^ spec_seed) as u128);
-                    let r3: u128 = ((w3a ^ MIX_M2) as u128).wrapping_mul((w3b ^ spec_seed) as u128);
-                    let lo0: u64 = r0 as u64;
-                    let hi0: u64 = (r0 >> 64) as u64;
-                    let lo1: u64 = r1 as u64;
-                    let hi1: u64 = (r1 >> 64) as u64;
-                    let lo2: u64 = r2 as u64;
-                    let hi2: u64 = (r2 >> 64) as u64;
-                    let lo3: u64 = r3 as u64;
-                    let hi3: u64 = (r3 >> 64) as u64;
-                    [
-                        (lo0 ^ hi0, hi0 ^ lo0.rotate_left(32)),
-                        (lo1 ^ hi1, hi1 ^ lo1.rotate_left(32)),
-                        (lo2 ^ hi2, hi2 ^ lo2.rotate_left(32)),
-                        (lo3 ^ hi3, hi3 ^ lo3.rotate_left(32)),
-                    ]
+                cur_dst
+                    .write_unaligned(Self::pack_8_hits_neon(miss_01, miss_23, mmiss_01, mmiss_23));
+                let kp4: *const u8 = (*cur_items.add(4)).as_ptr();
+                let kp5: *const u8 = (*cur_items.add(5)).as_ptr();
+                let kp6: *const u8 = (*cur_items.add(6)).as_ptr();
+                let kp7: *const u8 = (*cur_items.add(7)).as_ptr();
+                cur_items = cur_items.add(8);
+                cur_dst = cur_dst.add(1);
+                let w4a: u64 = u64::from_le(kp4.cast::<u64>().read_unaligned());
+                let w5a: u64 = u64::from_le(kp5.cast::<u64>().read_unaligned());
+                let w6a: u64 = u64::from_le(kp6.cast::<u64>().read_unaligned());
+                let w7a: u64 = u64::from_le(kp7.cast::<u64>().read_unaligned());
+                let (w4b, w5b, w6b, w7b): (u64, u64, u64, u64) = if EXACT_8 {
+                    (w4a, w5a, w6a, w7a)
                 } else {
-                    hash_pair_4(k4, k5, k6, k7)
+                    (
+                        u64::from_le(kp4.add(spec_off).cast::<u64>().read_unaligned()),
+                        u64::from_le(kp5.add(spec_off).cast::<u64>().read_unaligned()),
+                        u64::from_le(kp6.add(spec_off).cast::<u64>().read_unaligned()),
+                        u64::from_le(kp7.add(spec_off).cast::<u64>().read_unaligned()),
+                    )
                 };
+                let r4: u128 = ((w4a ^ MIX_M2) as u128).wrapping_mul((w4b ^ spec_seed) as u128);
+                let r5: u128 = ((w5a ^ MIX_M2) as u128).wrapping_mul((w5b ^ spec_seed) as u128);
+                let r6: u128 = ((w6a ^ MIX_M2) as u128).wrapping_mul((w6b ^ spec_seed) as u128);
+                let r7: u128 = ((w7a ^ MIX_M2) as u128).wrapping_mul((w7b ^ spec_seed) as u128);
+                let lo4: u64 = r4 as u64;
+                let hi4: u64 = (r4 >> 64) as u64;
+                let lo5: u64 = r5 as u64;
+                let hi5: u64 = (r5 >> 64) as u64;
+                let lo6: u64 = r6 as u64;
+                let hi6: u64 = (r6 >> 64) as u64;
+                let lo7: u64 = r7 as u64;
+                let hi7: u64 = (r7 >> 64) as u64;
+                let mh1_0: u64 = lo4 ^ hi4;
+                let mh2_0: u64 = hi4 ^ lo4.rotate_left(32);
+                let mh1_1: u64 = lo5 ^ hi5;
+                let mh2_1: u64 = hi5 ^ lo5.rotate_left(32);
+                let mh1_2: u64 = lo6 ^ hi6;
+                let mh2_2: u64 = hi6 ^ lo6.rotate_left(32);
+                let mh1_3: u64 = lo7 ^ hi7;
+                let mh2_3: u64 = hi7 ^ lo7.rotate_left(32);
                 h2_45 = vreinterpretq_u8_u64(vsetq_lane_u64(mh2_1, vdupq_n_u64(mh2_0), 1));
                 h2_67 = vreinterpretq_u8_u64(vsetq_lane_u64(mh2_3, vdupq_n_u64(mh2_2), 1));
                 mp0 =
@@ -1755,12 +1758,41 @@ impl BlockedBloomFilter {
                 Self::probe_half_pair_neon::<K_MODE>(mp0, mp1, h2_45, &consts);
             let miss_67: uint64x2_t =
                 Self::probe_half_pair_neon::<K_MODE>(mp2, mp3, h2_67, &consts);
-            dst.add(i)
-                .cast::<u64>()
-                .write_unaligned(Self::pack_8_hits_neon(
-                    miss_01, miss_23, miss_45, miss_67, vone_u8,
-                ));
+            cur_dst.write_unaligned(Self::pack_8_hits_neon(miss_01, miss_23, miss_45, miss_67));
             i += 8;
+            while i + 4 <= len {
+                let [(h1_0, h2_0), (h1_1, h2_1), (h1_2, h2_2), (h1_3, h2_3)]: [(u64, u64); 4] =
+                    hash_pair_4(
+                        items.get_unchecked(i),
+                        items.get_unchecked(i + 1),
+                        items.get_unchecked(i + 2),
+                        items.get_unchecked(i + 3),
+                    );
+                let q0: *const u8 =
+                    base_u8.add(((((h1_0 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                let q1: *const u8 =
+                    base_u8.add(((((h1_1 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                let q2: *const u8 =
+                    base_u8.add(((((h1_2 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                let q3: *const u8 =
+                    base_u8.add(((((h1_3 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                let m01: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(
+                    q0,
+                    q1,
+                    vreinterpretq_u8_u64(vsetq_lane_u64(h2_1, vdupq_n_u64(h2_0), 1)),
+                    &consts,
+                );
+                let m23: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(
+                    q2,
+                    q3,
+                    vreinterpretq_u8_u64(vsetq_lane_u64(h2_3, vdupq_n_u64(h2_2), 1)),
+                    &consts,
+                );
+                dst.add(i)
+                    .cast::<u32>()
+                    .write_unaligned(Self::pack_4_hits_neon(m01, m23));
+                i += 4;
+            }
             while i < len {
                 let (h1, h2): (u64, u64) = hash_pair(items.get_unchecked(i));
                 let ptr: *const u8 =
@@ -1804,16 +1836,15 @@ impl BlockedBloomFilter {
             let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0.add(tail_off)), key1));
             let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1), spec_rk));
             let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1.add(tail_off)), key1));
+            let r0: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0)));
+            let r1: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1)));
             let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2), spec_rk));
             let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2.add(tail_off)), key1));
             let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3), spec_rk));
             let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3.add(tail_off)), key1));
-            [
-                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))),
-                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))),
-                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))),
-                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))),
-            ]
+            let r2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2)));
+            let r3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3)));
+            [r0, r1, r2, r3]
         }
     }
 
@@ -1843,7 +1874,6 @@ impl BlockedBloomFilter {
         let items_base: *const u8 = items.as_ptr().cast::<u8>();
         unsafe {
             let zero64: uint64x2_t = vdupq_n_u64(0);
-            let vone_u8: uint8x16_t = vdupq_n_u8(1);
             let consts: [uint8x16_t; 6] = Self::half_probe_consts_neon::<K_MODE>(k);
             let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
             let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
@@ -1897,13 +1927,14 @@ impl BlockedBloomFilter {
                     << 5,
             );
             let mut i: usize = 0;
+            let mut cur_kp: *const u8 = items_base.add(8 * N);
+            let mut cur_dst: *mut u64 = dst.cast::<u64>();
             while i + 16 <= len {
                 let miss_01: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
                 let miss_23: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
-                let nxt_lo: [uint64x2_t; 4] =
-                    Self::hash_fixed_4_neon::<N>(items_base.add((i + 8) * N), spec_rk, key1);
+                let nxt_lo: [uint64x2_t; 4] = Self::hash_fixed_4_neon::<N>(cur_kp, spec_rk, key1);
                 h2_01 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_lo[0], nxt_lo[1]));
                 h2_23 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_lo[2], nxt_lo[3]));
                 p0 = base_u8.add(
@@ -1930,13 +1961,11 @@ impl BlockedBloomFilter {
                     Self::probe_half_pair_neon::<K_MODE>(p4, p5, h2_45, &consts);
                 let miss_67: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p6, p7, h2_67, &consts);
-                dst.add(i)
-                    .cast::<u64>()
-                    .write_unaligned(Self::pack_8_hits_neon(
-                        miss_01, miss_23, miss_45, miss_67, vone_u8,
-                    ));
+                cur_dst.write_unaligned(Self::pack_8_hits_neon(miss_01, miss_23, miss_45, miss_67));
                 let nxt_hi: [uint64x2_t; 4] =
-                    Self::hash_fixed_4_neon::<N>(items_base.add((i + 12) * N), spec_rk, key1);
+                    Self::hash_fixed_4_neon::<N>(cur_kp.add(4 * N), spec_rk, key1);
+                cur_kp = cur_kp.add(8 * N);
+                cur_dst = cur_dst.add(1);
                 h2_45 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_hi[0], nxt_hi[1]));
                 h2_67 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_hi[2], nxt_hi[3]));
                 p4 = base_u8.add(
@@ -1965,11 +1994,7 @@ impl BlockedBloomFilter {
             let miss_23: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
             let miss_45: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p4, p5, h2_45, &consts);
             let miss_67: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p6, p7, h2_67, &consts);
-            dst.add(i)
-                .cast::<u64>()
-                .write_unaligned(Self::pack_8_hits_neon(
-                    miss_01, miss_23, miss_45, miss_67, vone_u8,
-                ));
+            cur_dst.write_unaligned(Self::pack_8_hits_neon(miss_01, miss_23, miss_45, miss_67));
             i += 8;
             while i < len {
                 let (h1, h2): (u64, u64) = hash_pair(items.get_unchecked(i));
@@ -2051,7 +2076,6 @@ impl BlockedBloomFilter {
                     return;
                 }
             }
-            let vone_u8: uint8x16_t = vdupq_n_u8(1);
             let consts: [uint8x16_t; 6] = Self::half_probe_consts_neon::<0>(k);
             let mut ring: [(*const u32, u64); BLOOM_BATCH_PREFETCH] =
                 [(base_ptr, 0); BLOOM_BATCH_PREFETCH];
@@ -2100,7 +2124,7 @@ impl BlockedBloomFilter {
                 );
                 dst.add(i)
                     .cast::<u32>()
-                    .write_unaligned(Self::pack_4_hits_neon(miss_01, miss_23, vone_u8));
+                    .write_unaligned(Self::pack_4_hits_neon(miss_01, miss_23));
                 let next: usize = i + BLOOM_BATCH_PREFETCH;
                 let [
                     (nh1_0, nh2_0),
@@ -2490,7 +2514,7 @@ impl BlockedBloomFilter {
                         );
                         dst.add(i)
                             .cast::<u32>()
-                            .write_unaligned(Self::pack_4_hits_neon(miss_01, miss_23, vone_u8));
+                            .write_unaligned(Self::pack_4_hits_neon(miss_01, miss_23));
                         let next: usize = i + BLOOM_BATCH_PREFETCH;
                         let [
                             (nh1_0, nh2_0),

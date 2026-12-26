@@ -13,6 +13,18 @@ pub(crate) struct TbmNode {
     pub(crate) dir_best: u32,
 }
 
+/// Compact 32-byte IPv4 side-leaf storing up to 4 deeper routes (`<= 16` extra bits) sorted longest-prefix first.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TbmLeafV4 {
+    /// MSB-aligned 16-bit masked sub-prefix network addresses (`1` with mask `0` marks an unused slot).
+    pub(crate) nets: [u16; 4],
+    /// 16-bit prefix masks matching `nets` (`0` for unused slots).
+    pub(crate) masks: [u16; 4],
+    /// Priority-tagged route handles (`val_id + 1`) matching `nets` (inherited fallback lives in the 64-bit `dir` entry).
+    pub(crate) vals: [u32; 4],
+}
+
 /// Cache-line-aligned 64-byte compact side-leaf storing up to 4 deeper routes (`<= 32` extra bits) sorted longest-prefix first.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +76,10 @@ pub(crate) struct TbmTrie<V> {
     pub(crate) leaves: Vec<TbmLeaf>,
     /// Recycled compact side-leaf slot indices.
     pub(crate) free_leaves: Vec<u32>,
+    /// Compact 32-byte IPv4 3-route side-leaf arena with branchless slot-3 fallback.
+    pub(crate) leaves_v4: Vec<TbmLeafV4>,
+    /// Recycled IPv4 compact side-leaf slot indices.
+    pub(crate) free_leaves_v4: Vec<u32>,
     /// Number of active routes stored in this trie.
     pub(crate) len: usize,
 }

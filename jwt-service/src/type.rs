@@ -25,6 +25,10 @@ pub(crate) type NeonB64EncodeLuts = (
     uint8x16x4_t,
 );
 
+/// Precomputed AArch64 ARMv8 SHA-256 round-8 prefix state `(s8_abcd, s8_efgh, w1, su0(w0, w1))`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) type Sha256W01Pre = (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t);
+
 /// Dummy Base64URL decode table token on non-AArch64 targets.
 #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 pub(crate) type NeonB64DecodeLuts = u8;
