@@ -1383,6 +1383,551 @@ impl JwtTlsScratch {
         }
     }
 
+    /// Dispatches four prepared flat HS256 signing tails to the optimal ARMv8 SHA-2 quad signer (`short56`, `w012`, `w01`, or generic prefixed).
+    ///
+    /// # Arguments
+    ///
+    /// - `(&[u32; 8], &[u32; 8])` - Precomputed `(prefix_inner_state, outer_state)` HMAC midstates.
+    /// - `usize` - Shared prefix bytes already absorbed into `prefix_inner_state`.
+    /// - `&Option<Sha256W012Pre>` - Optional 48-byte block-1 prefix precomputation.
+    /// - `Option<Sha256W01Pre>` - Optional 32-byte block-1 prefix precomputation.
+    /// - `[&[u8]; 4]` - Four signing input tails after `prefix_byte_off`.
+    /// - `[*mut u8; 4]` - Four 43-byte Base64URL signature destinations.
+    /// - `NeonB64EncodeLuts` - Preloaded NEON Base64URL encode register tables.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+    #[inline]
+    unsafe fn sign_quad_flat_aarch64(
+        hmac_states: (&[u32; 8], &[u32; 8]),
+        prefix_byte_off: usize,
+        w012_pre: &Option<Sha256W012Pre>,
+        w01_pre: Option<Sha256W01Pre>,
+        tail_msgs: [&[u8]; 4],
+        sig_ptrs: [*mut u8; 4],
+        b64_enc_luts: NeonB64EncodeLuts,
+    ) {
+        let (prefix_inner_state, outer_state): (&[u32; 8], &[u32; 8]) = hmac_states;
+        let max_tail: usize = tail_msgs[0]
+            .len()
+            .max(tail_msgs[1].len())
+            .max(tail_msgs[2].len())
+            .max(tail_msgs[3].len());
+        let min_tail: usize = tail_msgs[0]
+            .len()
+            .min(tail_msgs[1].len())
+            .min(tail_msgs[2].len())
+            .min(tail_msgs[3].len());
+        // SAFETY: Caller guarantees ARMv8 `sha2` support, valid tail slices, and 43 writable bytes per signature pointer.
+        unsafe {
+            if max_tail < 56 {
+                hmac_sha256_sign_b64_batch_4_prefixed_short56_luts_aarch64(
+                    prefix_inner_state,
+                    outer_state,
+                    prefix_byte_off,
+                    tail_msgs,
+                    sig_ptrs,
+                    b64_enc_luts,
+                );
+            } else if let Some(pre12) = w012_pre
+                && min_tail >= SHA256_BLOCK_LEN
+            {
+                hmac_sha256_sign_b64_batch_4_prefixed_w012_luts_aarch64(
+                    prefix_inner_state,
+                    pre12,
+                    outer_state,
+                    prefix_byte_off,
+                    tail_msgs,
+                    sig_ptrs,
+                    b64_enc_luts,
+                );
+            } else if let Some(pre8) = w01_pre
+                && min_tail >= SHA256_BLOCK_LEN
+            {
+                hmac_sha256_sign_b64_batch_4_prefixed_w01_luts_aarch64(
+                    prefix_inner_state,
+                    pre8,
+                    outer_state,
+                    prefix_byte_off,
+                    tail_msgs,
+                    sig_ptrs,
+                    b64_enc_luts,
+                );
+            } else {
+                hmac_sha256_sign_b64_batch_4_prefixed(
+                    prefix_inner_state,
+                    outer_state,
+                    prefix_byte_off,
+                    tail_msgs,
+                    sig_ptrs,
+                );
+            }
+        }
+    }
+
+    /// Executes the hot 4-way flat HS256 batch encoding loop inside a single ARMv8 `sha2` target-feature region, keeping midstates, `w012`/`w01` prefix state, `SHA256_K`, and NEON Base64URL LUTs live in registers across all quads.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Subject slice (`len >= 4`).
+    /// - `(&str, usize, usize, &EncodingKey)` - `(iss, exp, now, key)` for rare escape fallbacks.
+    /// - `(&[u32; 8], &[u32; 8], usize, usize, usize, usize)` - `(prefix_inner_state, outer_state, prefix_byte_off, b64_prefix_len, rem_raw_len, max_sub_len)`.
+    /// - `(&[u8; BATCH_B64_PREFIX_BUF_LEN], &[u8; 2])` - Shared Base64URL prefix template and trailing raw alignment bytes.
+    /// - `&mut Vec<u8>` - Flat token output buffer.
+    /// - `&mut Vec<Range<usize>>` - Per-token byte ranges within `out_buf`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of leading subjects encoded in groups of four.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+    #[inline]
+    unsafe fn encode_standard_hs256_flat_batch_4_aarch64<S>(
+        &mut self,
+        subjects: &[S],
+        fallback_ctx: (&str, usize, usize, &EncodingKey),
+        tpl_ctx: (&[u32; 8], &[u32; 8], usize, usize, usize, usize),
+        prefix_ctx: (&[u8; BATCH_B64_PREFIX_BUF_LEN], &[u8; 2]),
+        out_buf: &mut Vec<u8>,
+        out_ranges: &mut Vec<Range<usize>>,
+    ) -> usize
+    where
+        S: AsRef<str>,
+    {
+        let (iss, exp, now, key): (&str, usize, usize, &EncodingKey) = fallback_ctx;
+        let (
+            prefix_inner_state,
+            outer_state,
+            prefix_byte_off,
+            b64_prefix_len,
+            rem_raw_len,
+            max_sub_len,
+        ): (&[u32; 8], &[u32; 8], usize, usize, usize, usize) = tpl_ctx;
+        let (b64_prefix, rem_raw): (&[u8; BATCH_B64_PREFIX_BUF_LEN], &[u8; 2]) = prefix_ctx;
+        let len: usize = subjects.len();
+        let mut tail_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+            [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+        let tail_ptr: *mut u8 = tail_chunk_buf.as_mut_ptr().cast::<u8>();
+        let mut quad_bufs: [[MaybeUninit<u8>; 40]; 4] = [[MaybeUninit::uninit(); 40]; 4];
+        // SAFETY: ARMv8 `sha2` is guaranteed on this target, `rem_raw_len <= 2 <= 40 <= STACK_JSON_BUF_LEN`.
+        unsafe {
+            let mut r: usize = 0;
+            while r < rem_raw_len {
+                *tail_ptr.add(r) = rem_raw[r];
+                r += 1;
+            }
+            let mut l: usize = 0;
+            while l < 4 {
+                let q_ptr: *mut u8 = quad_bufs[l].as_mut_ptr().cast::<u8>();
+                let mut ri: usize = 0;
+                while ri < rem_raw_len {
+                    *q_ptr.add(ri) = rem_raw[ri];
+                    ri += 1;
+                }
+                l += 1;
+            }
+            let b64_enc_luts: NeonB64EncodeLuts = load_b64url_encode_luts_aarch64();
+            let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+            let in_abcd: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr());
+            let in_efgh: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr().add(4));
+            let w012_pre: Option<Sha256W012Pre> = if b64_prefix_len >= prefix_byte_off + 48 {
+                Some(sha256_precompute_w012_aarch64(
+                    (in_abcd, in_efgh),
+                    b64_prefix.as_ptr().add(prefix_byte_off),
+                    k_ptr,
+                ))
+            } else {
+                None
+            };
+            let w01_pre: Option<Sha256W01Pre> =
+                if w012_pre.is_none() && b64_prefix_len >= prefix_byte_off + 32 {
+                    Some(sha256_precompute_w01_aarch64(
+                        (in_abcd, in_efgh),
+                        b64_prefix.as_ptr().add(prefix_byte_off),
+                        k_ptr,
+                    ))
+                } else {
+                    None
+                };
+            let mut i: usize = 0;
+            let max_fast_sub: usize = max_sub_len.min(32);
+            let mut chunk_offs: [usize; 16] = [0; 16];
+            let mut chunk_signed: [usize; 16] = [0; 16];
+            while i + 16 <= len {
+                let mut all_ok: bool = true;
+                let mut min_s: usize = usize::MAX;
+                let mut max_s: usize = 0;
+                let mut k: usize = 0;
+                while k < 16 {
+                    let sl: usize = subjects[i + k].as_ref().len();
+                    min_s = min_s.min(sl);
+                    max_s = max_s.max(sl);
+                    k += 1;
+                }
+                if max_s > max_fast_sub {
+                    all_ok = false;
+                } else if min_s >= 16 {
+                    let vq: uint8x16_t = vdupq_n_u8(JSON_QUOTE);
+                    let vb: uint8x16_t = vdupq_n_u8(JSON_BACKSLASH);
+                    let vc: uint8x16_t = vdupq_n_u8(JSON_CONTROL_LIMIT);
+                    let mut h: uint8x16_t = vdupq_n_u8(0);
+                    let mut ek: usize = 0;
+                    while ek < 16 {
+                        let sb: &[u8] = subjects[i + ek].as_ref().as_bytes();
+                        let c0: uint8x16_t = vld1q_u8(sb.as_ptr());
+                        let c1: uint8x16_t = vld1q_u8(sb.as_ptr().add(sb.len() - 16));
+                        h = vorrq_u8(
+                            h,
+                            vorrq_u8(
+                                vorrq_u8(vceqq_u8(c0, vq), vceqq_u8(c0, vb)),
+                                vcltq_u8(c0, vc),
+                            ),
+                        );
+                        h = vorrq_u8(
+                            h,
+                            vorrq_u8(
+                                vorrq_u8(vceqq_u8(c1, vq), vceqq_u8(c1, vb)),
+                                vcltq_u8(c1, vc),
+                            ),
+                        );
+                        ek += 1;
+                    }
+                    all_ok = vmaxvq_u8(h) == 0;
+                } else {
+                    let mut ek: usize = 0;
+                    while ek < 16 {
+                        if Self::needs_json_escape(subjects[i + ek].as_ref().as_bytes()) {
+                            all_ok = false;
+                            break;
+                        }
+                        ek += 1;
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+                let base_off: usize = out_buf.len();
+                let mut cur_off: usize = base_off;
+                let mut raw_lens_16: [usize; 16] = [0; 16];
+                let mut rk: usize = 0;
+                while rk < 16 {
+                    let raw_l: usize =
+                        rem_raw_len + subjects[i + rk].as_ref().len() + JSON_SUB_LAST_SUFFIX.len();
+                    let signed_l: usize = b64_prefix_len + Self::b64url_encoded_len(raw_l);
+                    raw_lens_16[rk] = raw_l;
+                    chunk_offs[rk] = cur_off;
+                    chunk_signed[rk] = signed_l;
+                    cur_off += signed_l + 1 + HS256_SIGNATURE_B64_LEN;
+                    rk += 1;
+                }
+                let base_ptr: *mut u8 = out_buf.as_mut_ptr();
+                let mut q: usize = 0;
+                while q < 16 {
+                    let p_dsts: [*mut u8; 4] = [
+                        base_ptr.add(chunk_offs[q]),
+                        base_ptr.add(chunk_offs[q + 1]),
+                        base_ptr.add(chunk_offs[q + 2]),
+                        base_ptr.add(chunk_offs[q + 3]),
+                    ];
+                    copy_prefix_bytes_4_aarch64(b64_prefix.as_ptr(), p_dsts, b64_prefix_len);
+                    let mut w_lane: usize = 0;
+                    while w_lane < 4 {
+                        let sub_b: &[u8] = subjects[i + q + w_lane].as_ref().as_bytes();
+                        let sub_len: usize = sub_b.len();
+                        let q_ptr: *mut u8 = quad_bufs[w_lane].as_mut_ptr().cast::<u8>();
+                        copy_short_bytes(sub_b.as_ptr(), q_ptr.add(rem_raw_len), sub_len);
+                        *q_ptr.add(rem_raw_len + sub_len) = JSON_SUB_LAST_SUFFIX[0];
+                        *q_ptr.add(rem_raw_len + sub_len + 1) = JSON_SUB_LAST_SUFFIX[1];
+                        write_unaligned(q_ptr.add(raw_lens_16[q + w_lane]).cast::<u32>(), 0u32);
+                        w_lane += 1;
+                    }
+                    b64url_encode_quad_short_aarch64(
+                        [
+                            quad_bufs[0].as_ptr().cast::<u8>(),
+                            quad_bufs[1].as_ptr().cast::<u8>(),
+                            quad_bufs[2].as_ptr().cast::<u8>(),
+                            quad_bufs[3].as_ptr().cast::<u8>(),
+                        ],
+                        [
+                            raw_lens_16[q],
+                            raw_lens_16[q + 1],
+                            raw_lens_16[q + 2],
+                            raw_lens_16[q + 3],
+                        ],
+                        [
+                            p_dsts[0].add(b64_prefix_len),
+                            p_dsts[1].add(b64_prefix_len),
+                            p_dsts[2].add(b64_prefix_len),
+                            p_dsts[3].add(b64_prefix_len),
+                        ],
+                        b64_enc_luts,
+                    );
+                    *base_ptr.add(chunk_offs[q] + chunk_signed[q]) = JWT_DOT_BYTE;
+                    *base_ptr.add(chunk_offs[q + 1] + chunk_signed[q + 1]) = JWT_DOT_BYTE;
+                    *base_ptr.add(chunk_offs[q + 2] + chunk_signed[q + 2]) = JWT_DOT_BYTE;
+                    *base_ptr.add(chunk_offs[q + 3] + chunk_signed[q + 3]) = JWT_DOT_BYTE;
+                    q += 4;
+                }
+                let mut sq: usize = 0;
+                while sq < 16 {
+                    let o0: usize = chunk_offs[sq];
+                    let o1: usize = chunk_offs[sq + 1];
+                    let o2: usize = chunk_offs[sq + 2];
+                    let o3: usize = chunk_offs[sq + 3];
+                    let sl0: usize = chunk_signed[sq];
+                    let sl1: usize = chunk_signed[sq + 1];
+                    let sl2: usize = chunk_signed[sq + 2];
+                    let sl3: usize = chunk_signed[sq + 3];
+                    let tail_msgs: [&[u8]; 4] = [
+                        slice::from_raw_parts(
+                            base_ptr.add(o0 + prefix_byte_off),
+                            sl0 - prefix_byte_off,
+                        ),
+                        slice::from_raw_parts(
+                            base_ptr.add(o1 + prefix_byte_off),
+                            sl1 - prefix_byte_off,
+                        ),
+                        slice::from_raw_parts(
+                            base_ptr.add(o2 + prefix_byte_off),
+                            sl2 - prefix_byte_off,
+                        ),
+                        slice::from_raw_parts(
+                            base_ptr.add(o3 + prefix_byte_off),
+                            sl3 - prefix_byte_off,
+                        ),
+                    ];
+                    let sig_ptrs: [*mut u8; 4] = [
+                        base_ptr.add(o0 + sl0 + 1),
+                        base_ptr.add(o1 + sl1 + 1),
+                        base_ptr.add(o2 + sl2 + 1),
+                        base_ptr.add(o3 + sl3 + 1),
+                    ];
+                    Self::sign_quad_flat_aarch64(
+                        (prefix_inner_state, outer_state),
+                        prefix_byte_off,
+                        &w012_pre,
+                        w01_pre,
+                        tail_msgs,
+                        sig_ptrs,
+                        b64_enc_luts,
+                    );
+                    sq += 4;
+                }
+                out_buf.set_len(cur_off);
+                let r_len: usize = out_ranges.len();
+                let r_ptr: *mut Range<usize> = out_ranges.as_mut_ptr().add(r_len);
+                let mut wk: usize = 0;
+                while wk < 15 {
+                    r_ptr.add(wk).write(chunk_offs[wk]..chunk_offs[wk + 1]);
+                    wk += 1;
+                }
+                r_ptr.add(15).write(chunk_offs[15]..cur_off);
+                out_ranges.set_len(r_len + 16);
+                i += 16;
+            }
+            while i + 4 <= len {
+                let s0: &[u8] = subjects[i].as_ref().as_bytes();
+                let s1: &[u8] = subjects[i + 1].as_ref().as_bytes();
+                let s2: &[u8] = subjects[i + 2].as_ref().as_bytes();
+                let s3: &[u8] = subjects[i + 3].as_ref().as_bytes();
+                let lens_ok: bool =
+                    s0.len().max(s1.len()).max(s2.len().max(s3.len())) <= max_sub_len;
+                let no_esc: bool = if lens_ok {
+                    let min_s: usize = s0.len().min(s1.len()).min(s2.len().min(s3.len()));
+                    let max_s: usize = s0.len().max(s1.len()).max(s2.len().max(s3.len()));
+                    if min_s >= 16 && max_s <= 32 {
+                        let vq: uint8x16_t = vdupq_n_u8(JSON_QUOTE);
+                        let vb: uint8x16_t = vdupq_n_u8(JSON_BACKSLASH);
+                        let vc: uint8x16_t = vdupq_n_u8(JSON_CONTROL_LIMIT);
+                        let mut h: uint8x16_t = vdupq_n_u8(0);
+                        for sb in [s0, s1, s2, s3] {
+                            let c0: uint8x16_t = vld1q_u8(sb.as_ptr());
+                            let c1: uint8x16_t = vld1q_u8(sb.as_ptr().add(sb.len() - 16));
+                            h = vorrq_u8(
+                                h,
+                                vorrq_u8(
+                                    vorrq_u8(vceqq_u8(c0, vq), vceqq_u8(c0, vb)),
+                                    vcltq_u8(c0, vc),
+                                ),
+                            );
+                            h = vorrq_u8(
+                                h,
+                                vorrq_u8(
+                                    vorrq_u8(vceqq_u8(c1, vq), vceqq_u8(c1, vb)),
+                                    vcltq_u8(c1, vc),
+                                ),
+                            );
+                        }
+                        vmaxvq_u8(h) == 0
+                    } else {
+                        !Self::needs_json_escape(s0)
+                            && !Self::needs_json_escape(s1)
+                            && !Self::needs_json_escape(s2)
+                            && !Self::needs_json_escape(s3)
+                    }
+                } else {
+                    false
+                };
+                if no_esc {
+                    let subs: [&[u8]; 4] = [s0, s1, s2, s3];
+                    let raw_lens: [usize; 4] = [
+                        rem_raw_len + s0.len() + JSON_SUB_LAST_SUFFIX.len(),
+                        rem_raw_len + s1.len() + JSON_SUB_LAST_SUFFIX.len(),
+                        rem_raw_len + s2.len() + JSON_SUB_LAST_SUFFIX.len(),
+                        rem_raw_len + s3.len() + JSON_SUB_LAST_SUFFIX.len(),
+                    ];
+                    let signed_lens: [usize; 4] = [
+                        b64_prefix_len + Self::b64url_encoded_len(raw_lens[0]),
+                        b64_prefix_len + Self::b64url_encoded_len(raw_lens[1]),
+                        b64_prefix_len + Self::b64url_encoded_len(raw_lens[2]),
+                        b64_prefix_len + Self::b64url_encoded_len(raw_lens[3]),
+                    ];
+                    let total_lens: [usize; 4] = [
+                        signed_lens[0] + 1 + HS256_SIGNATURE_B64_LEN,
+                        signed_lens[1] + 1 + HS256_SIGNATURE_B64_LEN,
+                        signed_lens[2] + 1 + HS256_SIGNATURE_B64_LEN,
+                        signed_lens[3] + 1 + HS256_SIGNATURE_B64_LEN,
+                    ];
+                    let group_bytes: usize =
+                        total_lens[0] + total_lens[1] + total_lens[2] + total_lens[3];
+                    let base_off: usize = out_buf.len();
+                    if out_buf.capacity() - base_off < group_bytes {
+                        out_buf.reserve(group_bytes);
+                    }
+                    let base_ptr: *mut u8 = out_buf.as_mut_ptr();
+                    let off0: usize = base_off;
+                    let off1: usize = off0 + total_lens[0];
+                    let off2: usize = off1 + total_lens[1];
+                    let off3: usize = off2 + total_lens[2];
+                    let offs: [usize; 4] = [off0, off1, off2, off3];
+                    if raw_lens[0]
+                        .max(raw_lens[1])
+                        .max(raw_lens[2])
+                        .max(raw_lens[3])
+                        <= 36
+                    {
+                        let p_dsts: [*mut u8; 4] = [
+                            base_ptr.add(off0),
+                            base_ptr.add(off1),
+                            base_ptr.add(off2),
+                            base_ptr.add(off3),
+                        ];
+                        copy_prefix_bytes_4_aarch64(b64_prefix.as_ptr(), p_dsts, b64_prefix_len);
+                        let mut w_lane: usize = 0;
+                        while w_lane < 4 {
+                            let sub_b: &[u8] = subs[w_lane];
+                            let sub_len: usize = sub_b.len();
+                            let q_ptr: *mut u8 = quad_bufs[w_lane].as_mut_ptr().cast::<u8>();
+                            copy_short_bytes(sub_b.as_ptr(), q_ptr.add(rem_raw_len), sub_len);
+                            *q_ptr.add(rem_raw_len + sub_len) = JSON_SUB_LAST_SUFFIX[0];
+                            *q_ptr.add(rem_raw_len + sub_len + 1) = JSON_SUB_LAST_SUFFIX[1];
+                            write_unaligned(q_ptr.add(raw_lens[w_lane]).cast::<u32>(), 0u32);
+                            w_lane += 1;
+                        }
+                        b64url_encode_quad_short_aarch64(
+                            [
+                                quad_bufs[0].as_ptr().cast::<u8>(),
+                                quad_bufs[1].as_ptr().cast::<u8>(),
+                                quad_bufs[2].as_ptr().cast::<u8>(),
+                                quad_bufs[3].as_ptr().cast::<u8>(),
+                            ],
+                            raw_lens,
+                            [
+                                p_dsts[0].add(b64_prefix_len),
+                                p_dsts[1].add(b64_prefix_len),
+                                p_dsts[2].add(b64_prefix_len),
+                                p_dsts[3].add(b64_prefix_len),
+                            ],
+                            b64_enc_luts,
+                        );
+                        *base_ptr.add(off0 + signed_lens[0]) = JWT_DOT_BYTE;
+                        *base_ptr.add(off1 + signed_lens[1]) = JWT_DOT_BYTE;
+                        *base_ptr.add(off2 + signed_lens[2]) = JWT_DOT_BYTE;
+                        *base_ptr.add(off3 + signed_lens[3]) = JWT_DOT_BYTE;
+                    } else {
+                        let mut w_lane: usize = 0;
+                        while w_lane < 4 {
+                            let sub_b: &[u8] = subs[w_lane];
+                            let sub_len: usize = sub_b.len();
+                            let tail_raw_len: usize = raw_lens[w_lane];
+                            copy_short_bytes(sub_b.as_ptr(), tail_ptr.add(rem_raw_len), sub_len);
+                            *tail_ptr.add(rem_raw_len + sub_len) = JSON_SUB_LAST_SUFFIX[0];
+                            *tail_ptr.add(rem_raw_len + sub_len + 1) = JSON_SUB_LAST_SUFFIX[1];
+                            let tail_raw_slice: &[u8] =
+                                slice::from_raw_parts(tail_ptr, tail_raw_len);
+                            let dst: *mut u8 = base_ptr.add(offs[w_lane]);
+                            copy_prefix_bytes_inline(b64_prefix.as_ptr(), dst, b64_prefix_len);
+                            b64url_encode_raw(tail_raw_slice, dst.add(b64_prefix_len));
+                            *dst.add(signed_lens[w_lane]) = JWT_DOT_BYTE;
+                            w_lane += 1;
+                        }
+                    }
+                    let tail_msgs: [&[u8]; 4] = [
+                        slice::from_raw_parts(
+                            base_ptr.add(off0 + prefix_byte_off),
+                            signed_lens[0] - prefix_byte_off,
+                        ),
+                        slice::from_raw_parts(
+                            base_ptr.add(off1 + prefix_byte_off),
+                            signed_lens[1] - prefix_byte_off,
+                        ),
+                        slice::from_raw_parts(
+                            base_ptr.add(off2 + prefix_byte_off),
+                            signed_lens[2] - prefix_byte_off,
+                        ),
+                        slice::from_raw_parts(
+                            base_ptr.add(off3 + prefix_byte_off),
+                            signed_lens[3] - prefix_byte_off,
+                        ),
+                    ];
+                    let sig_ptrs: [*mut u8; 4] = [
+                        base_ptr.add(off0 + signed_lens[0] + 1),
+                        base_ptr.add(off1 + signed_lens[1] + 1),
+                        base_ptr.add(off2 + signed_lens[2] + 1),
+                        base_ptr.add(off3 + signed_lens[3] + 1),
+                    ];
+                    Self::sign_quad_flat_aarch64(
+                        (prefix_inner_state, outer_state),
+                        prefix_byte_off,
+                        &w012_pre,
+                        w01_pre,
+                        tail_msgs,
+                        sig_ptrs,
+                        b64_enc_luts,
+                    );
+                    out_buf.set_len(base_off + group_bytes);
+                    let r_len: usize = out_ranges.len();
+                    let r_ptr: *mut Range<usize> = out_ranges.as_mut_ptr().add(r_len);
+                    r_ptr.write(off0..off1);
+                    r_ptr.add(1).write(off1..off2);
+                    r_ptr.add(2).write(off2..off3);
+                    r_ptr.add(3).write(off3..base_off + group_bytes);
+                    out_ranges.set_len(r_len + 4);
+                } else {
+                    let mut lane: usize = 0;
+                    while lane < 4 {
+                        let token: String = self.encode_standard_hs256(
+                            subjects[i + lane].as_ref(),
+                            iss,
+                            exp,
+                            now,
+                            key,
+                        );
+                        let start: usize = out_buf.len();
+                        out_buf.extend_from_slice(token.as_bytes());
+                        out_ranges.push(start..out_buf.len());
+                        lane += 1;
+                    }
+                }
+                i += 4;
+            }
+            i
+        }
+    }
+
     /// Encodes a batch of standard HS256 JWT token strings directly into a flat byte buffer `out_buf` and `out_ranges` with zero per-token heap allocations.
     ///
     /// # Arguments
@@ -1449,163 +1994,83 @@ impl JwtTlsScratch {
             + 1
             + HS256_SIGNATURE_B64_LEN;
         out_buf.reserve(len.saturating_mul(est_tok_len));
-        let mut tail_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
-            [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
-        let tail_ptr: *mut u8 = tail_chunk_buf.as_mut_ptr().cast::<u8>();
-        // SAFETY: `rem_raw_len <= 2 <= STACK_JSON_BUF_LEN`.
-        unsafe {
-            let mut r: usize = 0;
-            while r < rem_raw_len {
-                *tail_ptr.add(r) = rem_raw[r];
-                r += 1;
-            }
-        }
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let b64_enc_luts: NeonB64EncodeLuts = unsafe { load_b64url_encode_luts_aarch64() };
         #[cfg(target_arch = "aarch64")]
         #[cfg(target_endian = "little")]
         #[cfg(any(target_feature = "sha2", target_os = "macos"))]
-        let w01_pre: Option<Sha256W01Pre> = if b64_prefix_len >= prefix_byte_off + 32 {
-            // SAFETY: ARMv8 `sha2` is guaranteed on this target and `b64_prefix` has 32 readable bytes at `prefix_byte_off`.
-            Some(unsafe {
-                let in_abcd: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr());
-                let in_efgh: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr().add(4));
-                sha256_precompute_w01_aarch64(
-                    (in_abcd, in_efgh),
-                    b64_prefix.as_ptr().add(prefix_byte_off),
-                    black_box(SHA256_K.as_ptr()),
-                )
-            })
-        } else {
-            None
+        let mut i: usize = unsafe {
+            self.encode_standard_hs256_flat_batch_4_aarch64(
+                subjects,
+                (iss, exp, now, key),
+                (
+                    &prefix_inner_state,
+                    &outer_state,
+                    prefix_byte_off,
+                    b64_prefix_len,
+                    rem_raw_len,
+                    max_sub_len,
+                ),
+                (&b64_prefix, &rem_raw),
+                out_buf,
+                out_ranges,
+            )
         };
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let mut quad_bufs: [[MaybeUninit<u8>; 40]; 4] = [[MaybeUninit::uninit(); 40]; 4];
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        // SAFETY: `rem_raw_len <= 2 <= 40`.
-        unsafe {
-            let mut l: usize = 0;
-            while l < 4 {
-                let q_ptr: *mut u8 = quad_bufs[l].as_mut_ptr().cast::<u8>();
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        let mut i: usize = {
+            let mut tail_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+            let tail_ptr: *mut u8 = tail_chunk_buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `rem_raw_len <= 2 <= STACK_JSON_BUF_LEN`.
+            unsafe {
                 let mut r: usize = 0;
                 while r < rem_raw_len {
-                    *q_ptr.add(r) = rem_raw[r];
+                    *tail_ptr.add(r) = rem_raw[r];
                     r += 1;
                 }
-                l += 1;
             }
-        }
-        let mut i: usize = 0;
-        while i + 4 <= len {
-            let s0: &[u8] = subjects[i].as_ref().as_bytes();
-            let s1: &[u8] = subjects[i + 1].as_ref().as_bytes();
-            let s2: &[u8] = subjects[i + 2].as_ref().as_bytes();
-            let s3: &[u8] = subjects[i + 3].as_ref().as_bytes();
-            if s0.len() <= max_sub_len
-                && s1.len() <= max_sub_len
-                && s2.len() <= max_sub_len
-                && s3.len() <= max_sub_len
-                && !Self::needs_json_escape(s0)
-                && !Self::needs_json_escape(s1)
-                && !Self::needs_json_escape(s2)
-                && !Self::needs_json_escape(s3)
-            {
-                let subs: [&[u8]; 4] = [s0, s1, s2, s3];
-                let mut signed_lens: [usize; 4] = [0; 4];
-                let mut total_lens: [usize; 4] = [0; 4];
-                let mut group_bytes: usize = 0;
-                let mut lane: usize = 0;
-                while lane < 4 {
-                    let tail_raw_len: usize =
-                        rem_raw_len + subs[lane].len() + JSON_SUB_LAST_SUFFIX.len();
-                    let signed_len: usize = b64_prefix_len + Self::b64url_encoded_len(tail_raw_len);
-                    let total_len: usize = signed_len + 1 + HS256_SIGNATURE_B64_LEN;
-                    signed_lens[lane] = signed_len;
-                    total_lens[lane] = total_len;
-                    group_bytes += total_len;
-                    lane += 1;
-                }
-                let base_off: usize = out_buf.len();
-                if out_buf.capacity() - base_off < group_bytes {
-                    out_buf.reserve(group_bytes);
-                }
-                let base_ptr: *mut u8 = out_buf.as_mut_ptr();
-                let off0: usize = base_off;
-                let off1: usize = off0 + total_lens[0];
-                let off2: usize = off1 + total_lens[1];
-                let off3: usize = off2 + total_lens[2];
-                let offs: [usize; 4] = [off0, off1, off2, off3];
-                // SAFETY: `out_buf` has reserved `group_bytes` spare bytes past `base_off`, and `b64_prefix_len >= 89 >= 32`.
-                unsafe {
-                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                    {
-                        let raw_lens: [usize; 4] = [
-                            rem_raw_len + subs[0].len() + JSON_SUB_LAST_SUFFIX.len(),
-                            rem_raw_len + subs[1].len() + JSON_SUB_LAST_SUFFIX.len(),
-                            rem_raw_len + subs[2].len() + JSON_SUB_LAST_SUFFIX.len(),
-                            rem_raw_len + subs[3].len() + JSON_SUB_LAST_SUFFIX.len(),
-                        ];
-                        if raw_lens[0]
-                            .max(raw_lens[1])
-                            .max(raw_lens[2])
-                            .max(raw_lens[3])
-                            <= 36
-                        {
-                            let mut dsts: [*mut u8; 4] = [base_ptr; 4];
-                            let mut w_lane: usize = 0;
-                            while w_lane < 4 {
-                                let sub_b: &[u8] = subs[w_lane];
-                                let sub_len: usize = sub_b.len();
-                                let q_ptr: *mut u8 = quad_bufs[w_lane].as_mut_ptr().cast::<u8>();
-                                copy_short_bytes(sub_b.as_ptr(), q_ptr.add(rem_raw_len), sub_len);
-                                *q_ptr.add(rem_raw_len + sub_len) = JSON_SUB_LAST_SUFFIX[0];
-                                *q_ptr.add(rem_raw_len + sub_len + 1) = JSON_SUB_LAST_SUFFIX[1];
-                                write_unaligned(q_ptr.add(raw_lens[w_lane]).cast::<u32>(), 0u32);
-                                let dst: *mut u8 = base_ptr.add(offs[w_lane]);
-                                copy_prefix_bytes_inline(b64_prefix.as_ptr(), dst, b64_prefix_len);
-                                dsts[w_lane] = dst.add(b64_prefix_len);
-                                w_lane += 1;
-                            }
-                            b64url_encode_quad_short_aarch64(
-                                [
-                                    quad_bufs[0].as_ptr().cast::<u8>(),
-                                    quad_bufs[1].as_ptr().cast::<u8>(),
-                                    quad_bufs[2].as_ptr().cast::<u8>(),
-                                    quad_bufs[3].as_ptr().cast::<u8>(),
-                                ],
-                                raw_lens,
-                                dsts,
-                                b64_enc_luts,
-                            );
-                            *base_ptr.add(off0 + signed_lens[0]) = JWT_DOT_BYTE;
-                            *base_ptr.add(off1 + signed_lens[1]) = JWT_DOT_BYTE;
-                            *base_ptr.add(off2 + signed_lens[2]) = JWT_DOT_BYTE;
-                            *base_ptr.add(off3 + signed_lens[3]) = JWT_DOT_BYTE;
-                        } else {
-                            let mut w_lane: usize = 0;
-                            while w_lane < 4 {
-                                let sub_b: &[u8] = subs[w_lane];
-                                let sub_len: usize = sub_b.len();
-                                let tail_raw_len: usize = raw_lens[w_lane];
-                                copy_short_bytes(
-                                    sub_b.as_ptr(),
-                                    tail_ptr.add(rem_raw_len),
-                                    sub_len,
-                                );
-                                *tail_ptr.add(rem_raw_len + sub_len) = JSON_SUB_LAST_SUFFIX[0];
-                                *tail_ptr.add(rem_raw_len + sub_len + 1) = JSON_SUB_LAST_SUFFIX[1];
-                                let tail_raw_slice: &[u8] =
-                                    slice::from_raw_parts(tail_ptr, tail_raw_len);
-                                let dst: *mut u8 = base_ptr.add(offs[w_lane]);
-                                copy_prefix_bytes_inline(b64_prefix.as_ptr(), dst, b64_prefix_len);
-                                b64url_encode_raw(tail_raw_slice, dst.add(b64_prefix_len));
-                                *dst.add(signed_lens[w_lane]) = JWT_DOT_BYTE;
-                                w_lane += 1;
-                            }
-                        }
+            let mut idx: usize = 0;
+            while idx + 4 <= len {
+                let s0: &[u8] = subjects[idx].as_ref().as_bytes();
+                let s1: &[u8] = subjects[idx + 1].as_ref().as_bytes();
+                let s2: &[u8] = subjects[idx + 2].as_ref().as_bytes();
+                let s3: &[u8] = subjects[idx + 3].as_ref().as_bytes();
+                if s0.len() <= max_sub_len
+                    && s1.len() <= max_sub_len
+                    && s2.len() <= max_sub_len
+                    && s3.len() <= max_sub_len
+                    && !Self::needs_json_escape(s0)
+                    && !Self::needs_json_escape(s1)
+                    && !Self::needs_json_escape(s2)
+                    && !Self::needs_json_escape(s3)
+                {
+                    let subs: [&[u8]; 4] = [s0, s1, s2, s3];
+                    let mut signed_lens: [usize; 4] = [0; 4];
+                    let mut total_lens: [usize; 4] = [0; 4];
+                    let mut group_bytes: usize = 0;
+                    let mut lane: usize = 0;
+                    while lane < 4 {
+                        let tail_raw_len: usize =
+                            rem_raw_len + subs[lane].len() + JSON_SUB_LAST_SUFFIX.len();
+                        let signed_len: usize =
+                            b64_prefix_len + Self::b64url_encoded_len(tail_raw_len);
+                        let total_len: usize = signed_len + 1 + HS256_SIGNATURE_B64_LEN;
+                        signed_lens[lane] = signed_len;
+                        total_lens[lane] = total_len;
+                        group_bytes += total_len;
+                        lane += 1;
                     }
-                    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-                    {
+                    let base_off: usize = out_buf.len();
+                    if out_buf.capacity() - base_off < group_bytes {
+                        out_buf.reserve(group_bytes);
+                    }
+                    let base_ptr: *mut u8 = out_buf.as_mut_ptr();
+                    let off0: usize = base_off;
+                    let off1: usize = off0 + total_lens[0];
+                    let off2: usize = off1 + total_lens[1];
+                    let off3: usize = off2 + total_lens[2];
+                    let offs: [usize; 4] = [off0, off1, off2, off3];
+                    // SAFETY: `out_buf` has reserved `group_bytes` spare bytes past `base_off`, and `b64_prefix_len >= 89 >= 32`.
+                    unsafe {
                         let mut w_lane: usize = 0;
                         while w_lane < 4 {
                             let sub_b: &[u8] = subs[w_lane];
@@ -1623,52 +2088,30 @@ impl JwtTlsScratch {
                             *dst.add(signed_lens[w_lane]) = JWT_DOT_BYTE;
                             w_lane += 1;
                         }
-                    }
-                    let tail_msgs: [&[u8]; 4] = [
-                        slice::from_raw_parts(
-                            base_ptr.add(off0 + prefix_byte_off),
-                            signed_lens[0] - prefix_byte_off,
-                        ),
-                        slice::from_raw_parts(
-                            base_ptr.add(off1 + prefix_byte_off),
-                            signed_lens[1] - prefix_byte_off,
-                        ),
-                        slice::from_raw_parts(
-                            base_ptr.add(off2 + prefix_byte_off),
-                            signed_lens[2] - prefix_byte_off,
-                        ),
-                        slice::from_raw_parts(
-                            base_ptr.add(off3 + prefix_byte_off),
-                            signed_lens[3] - prefix_byte_off,
-                        ),
-                    ];
-                    let sig_ptrs: [*mut u8; 4] = [
-                        base_ptr.add(off0 + signed_lens[0] + 1),
-                        base_ptr.add(off1 + signed_lens[1] + 1),
-                        base_ptr.add(off2 + signed_lens[2] + 1),
-                        base_ptr.add(off3 + signed_lens[3] + 1),
-                    ];
-                    #[cfg(target_arch = "aarch64")]
-                    #[cfg(target_endian = "little")]
-                    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
-                    if let Some(pre) = w01_pre
-                        && tail_msgs[0]
-                            .len()
-                            .min(tail_msgs[1].len())
-                            .min(tail_msgs[2].len())
-                            .min(tail_msgs[3].len())
-                            >= SHA256_BLOCK_LEN
-                    {
-                        hmac_sha256_sign_b64_batch_4_prefixed_w01_luts_aarch64(
-                            &prefix_inner_state,
-                            pre,
-                            &outer_state,
-                            prefix_byte_off,
-                            tail_msgs,
-                            sig_ptrs,
-                            b64_enc_luts,
-                        );
-                    } else {
+                        let tail_msgs: [&[u8]; 4] = [
+                            slice::from_raw_parts(
+                                base_ptr.add(off0 + prefix_byte_off),
+                                signed_lens[0] - prefix_byte_off,
+                            ),
+                            slice::from_raw_parts(
+                                base_ptr.add(off1 + prefix_byte_off),
+                                signed_lens[1] - prefix_byte_off,
+                            ),
+                            slice::from_raw_parts(
+                                base_ptr.add(off2 + prefix_byte_off),
+                                signed_lens[2] - prefix_byte_off,
+                            ),
+                            slice::from_raw_parts(
+                                base_ptr.add(off3 + prefix_byte_off),
+                                signed_lens[3] - prefix_byte_off,
+                            ),
+                        ];
+                        let sig_ptrs: [*mut u8; 4] = [
+                            base_ptr.add(off0 + signed_lens[0] + 1),
+                            base_ptr.add(off1 + signed_lens[1] + 1),
+                            base_ptr.add(off2 + signed_lens[2] + 1),
+                            base_ptr.add(off3 + signed_lens[3] + 1),
+                        ];
                         hmac_sha256_sign_b64_batch_4_prefixed(
                             &prefix_inner_state,
                             &outer_state,
@@ -1676,38 +2119,35 @@ impl JwtTlsScratch {
                             tail_msgs,
                             sig_ptrs,
                         );
+                        out_buf.set_len(base_off + group_bytes);
+                        let r_len: usize = out_ranges.len();
+                        let r_ptr: *mut Range<usize> = out_ranges.as_mut_ptr().add(r_len);
+                        r_ptr.write(off0..off1);
+                        r_ptr.add(1).write(off1..off2);
+                        r_ptr.add(2).write(off2..off3);
+                        r_ptr.add(3).write(off3..base_off + group_bytes);
+                        out_ranges.set_len(r_len + 4);
                     }
-                    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-                    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
-                    hmac_sha256_sign_b64_batch_4_prefixed(
-                        &prefix_inner_state,
-                        &outer_state,
-                        prefix_byte_off,
-                        tail_msgs,
-                        sig_ptrs,
-                    );
-                    out_buf.set_len(base_off + group_bytes);
-                    let r_len: usize = out_ranges.len();
-                    let r_ptr: *mut Range<usize> = out_ranges.as_mut_ptr().add(r_len);
-                    r_ptr.write(off0..off1);
-                    r_ptr.add(1).write(off1..off2);
-                    r_ptr.add(2).write(off2..off3);
-                    r_ptr.add(3).write(off3..base_off + group_bytes);
-                    out_ranges.set_len(r_len + 4);
+                } else {
+                    let mut lane: usize = 0;
+                    while lane < 4 {
+                        let token: String = self.encode_standard_hs256(
+                            subjects[idx + lane].as_ref(),
+                            iss,
+                            exp,
+                            now,
+                            key,
+                        );
+                        let start: usize = out_buf.len();
+                        out_buf.extend_from_slice(token.as_bytes());
+                        out_ranges.push(start..out_buf.len());
+                        lane += 1;
+                    }
                 }
-            } else {
-                let mut lane: usize = 0;
-                while lane < 4 {
-                    let token: String =
-                        self.encode_standard_hs256(subjects[i + lane].as_ref(), iss, exp, now, key);
-                    let start: usize = out_buf.len();
-                    out_buf.extend_from_slice(token.as_bytes());
-                    out_ranges.push(start..out_buf.len());
-                    lane += 1;
-                }
+                idx += 4;
             }
-            i += 4;
-        }
+            idx
+        };
         while i < len {
             let token: String =
                 self.encode_standard_hs256(subjects[i].as_ref(), iss, exp, now, key);
@@ -4042,105 +4482,130 @@ impl JwtService {
                     JwtTlsScratch::split_hs256_parts(b3),
                 ) {
                     let min_d2: usize = d2_0.min(d2_1).min(d2_2).min(d2_3);
-                    let shared_128: bool = min_d2 >= SHA256_BLOCK_LEN * 2
-                        && unsafe {
-                            eq_128_bytes(b0.as_ptr(), b1.as_ptr())
-                                && eq_128_bytes(b0.as_ptr(), b2.as_ptr())
-                                && eq_128_bytes(b0.as_ptr(), b3.as_ptr())
-                        };
-                    let ok_quad: [bool; 4] = if shared_128 {
-                        if !(has_p128 && unsafe { eq_128_bytes(b0.as_ptr(), cached_p128.as_ptr()) })
-                        {
-                            cached_p128.copy_from_slice(&b0[..SHA256_BLOCK_LEN * 2]);
-                            let (st, _): ([u32; 8], usize) =
-                                sha256_absorb_prefix_blocks(&inner_copy, &cached_p128);
-                            cached_st128 = st;
-                            has_p128 = true;
-                        }
-                        hmac_sha256_verify_b64_batch_4_prefixed(
-                            &cached_st128,
-                            &outer_copy,
-                            SHA256_BLOCK_LEN * 2,
-                            [
-                                &b0[SHA256_BLOCK_LEN * 2..d2_0],
-                                &b1[SHA256_BLOCK_LEN * 2..d2_1],
-                                &b2[SHA256_BLOCK_LEN * 2..d2_2],
-                                &b3[SHA256_BLOCK_LEN * 2..d2_3],
-                            ],
-                            [sig0, sig1, sig2, sig3],
-                        )
-                    } else if min_d2 >= SHA256_BLOCK_LEN
+                    let shared_64: bool = min_d2 >= SHA256_BLOCK_LEN
                         && unsafe {
                             eq_64_bytes(b0.as_ptr(), b1.as_ptr())
-                                && eq_64_bytes(b0.as_ptr(), b2.as_ptr())
-                                && eq_64_bytes(b0.as_ptr(), b3.as_ptr())
-                        }
-                    {
-                        if !(has_p64 && unsafe { eq_64_bytes(b0.as_ptr(), cached_p64.as_ptr()) }) {
-                            cached_p64.copy_from_slice(&b0[..SHA256_BLOCK_LEN]);
-                            let (st, _): ([u32; 8], usize) =
-                                sha256_absorb_prefix_blocks(&inner_copy, &cached_p64);
-                            cached_st64 = st;
-                            has_p64 = true;
+                                & eq_64_bytes(b0.as_ptr(), b2.as_ptr())
+                                & eq_64_bytes(b0.as_ptr(), b3.as_ptr())
+                        };
+                    let ok_quad: [bool; 4] = if shared_64 {
+                        let shared_96: bool = min_d2 >= SHA256_BLOCK_LEN * 2
+                            && unsafe {
+                                eq_32_bytes(
+                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                    b1.as_ptr().add(SHA256_BLOCK_LEN),
+                                ) & eq_32_bytes(
+                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                    b2.as_ptr().add(SHA256_BLOCK_LEN),
+                                ) & eq_32_bytes(
+                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                    b3.as_ptr().add(SHA256_BLOCK_LEN),
+                                )
+                            };
+                        let shared_128: bool = shared_96
+                            && unsafe {
+                                eq_32_bytes(
+                                    b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                    b1.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                ) & eq_32_bytes(
+                                    b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                    b2.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                ) & eq_32_bytes(
+                                    b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                    b3.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                )
+                            };
+                        if shared_128 {
+                            if !(has_p128
+                                && unsafe { eq_128_bytes(b0.as_ptr(), cached_p128.as_ptr()) })
+                            {
+                                cached_p128.copy_from_slice(&b0[..SHA256_BLOCK_LEN * 2]);
+                                let (st, _): ([u32; 8], usize) =
+                                    sha256_absorb_prefix_blocks(&inner_copy, &cached_p128);
+                                cached_st128 = st;
+                                has_p128 = true;
+                            }
+                            hmac_sha256_verify_b64_batch_4_prefixed(
+                                &cached_st128,
+                                &outer_copy,
+                                SHA256_BLOCK_LEN * 2,
+                                [
+                                    &b0[SHA256_BLOCK_LEN * 2..d2_0],
+                                    &b1[SHA256_BLOCK_LEN * 2..d2_1],
+                                    &b2[SHA256_BLOCK_LEN * 2..d2_2],
+                                    &b3[SHA256_BLOCK_LEN * 2..d2_3],
+                                ],
+                                [sig0, sig1, sig2, sig3],
+                            )
+                        } else {
+                            if !(has_p64
+                                && unsafe { eq_64_bytes(b0.as_ptr(), cached_p64.as_ptr()) })
+                            {
+                                cached_p64.copy_from_slice(&b0[..SHA256_BLOCK_LEN]);
+                                let (st, _): ([u32; 8], usize) =
+                                    sha256_absorb_prefix_blocks(&inner_copy, &cached_p64);
+                                cached_st64 = st;
+                                has_p64 = true;
+                                #[cfg(target_arch = "aarch64")]
+                                #[cfg(target_endian = "little")]
+                                #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                                {
+                                    cached_pre64 = None;
+                                }
+                            }
                             #[cfg(target_arch = "aarch64")]
                             #[cfg(target_endian = "little")]
                             #[cfg(any(target_feature = "sha2", target_os = "macos"))]
                             {
-                                cached_pre64 = None;
-                            }
-                        }
-                        #[cfg(target_arch = "aarch64")]
-                        #[cfg(target_endian = "little")]
-                        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
-                        {
-                            if min_d2 >= SHA256_BLOCK_LEN * 2
-                                && unsafe {
-                                    eq_32_bytes(
-                                        b0.as_ptr().add(SHA256_BLOCK_LEN),
-                                        b1.as_ptr().add(SHA256_BLOCK_LEN),
-                                    ) & eq_32_bytes(
-                                        b0.as_ptr().add(SHA256_BLOCK_LEN),
-                                        b2.as_ptr().add(SHA256_BLOCK_LEN),
-                                    ) & eq_32_bytes(
-                                        b0.as_ptr().add(SHA256_BLOCK_LEN),
-                                        b3.as_ptr().add(SHA256_BLOCK_LEN),
-                                    )
-                                }
-                            {
-                                let pre: Sha256W01Pre = match cached_pre64 {
-                                    Some(p)
-                                        if unsafe {
-                                            eq_32_bytes(
-                                                b0.as_ptr().add(SHA256_BLOCK_LEN),
-                                                cached_w01.as_ptr(),
-                                            )
-                                        } =>
-                                    {
-                                        p
+                                if shared_96 {
+                                    let pre: Sha256W01Pre = match cached_pre64 {
+                                        Some(p)
+                                            if unsafe {
+                                                eq_32_bytes(
+                                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                                    cached_w01.as_ptr(),
+                                                )
+                                            } =>
+                                        {
+                                            p
+                                        }
+                                        _ => {
+                                            cached_w01.copy_from_slice(
+                                                &b0[SHA256_BLOCK_LEN..SHA256_BLOCK_LEN + 32],
+                                            );
+                                            let p: Sha256W01Pre = unsafe {
+                                                let in_abcd: uint32x4_t =
+                                                    vld1q_u32(cached_st64.as_ptr());
+                                                let in_efgh: uint32x4_t =
+                                                    vld1q_u32(cached_st64.as_ptr().add(4));
+                                                sha256_precompute_w01_aarch64(
+                                                    (in_abcd, in_efgh),
+                                                    cached_w01.as_ptr(),
+                                                    black_box(SHA256_K.as_ptr()),
+                                                )
+                                            };
+                                            cached_pre64 = Some(p);
+                                            p
+                                        }
+                                    };
+                                    unsafe {
+                                        hmac_sha256_verify_b64_batch_4_prefixed_w01_aarch64(
+                                            &cached_st64,
+                                            pre,
+                                            &outer_copy,
+                                            SHA256_BLOCK_LEN,
+                                            [
+                                                &b0[SHA256_BLOCK_LEN..d2_0],
+                                                &b1[SHA256_BLOCK_LEN..d2_1],
+                                                &b2[SHA256_BLOCK_LEN..d2_2],
+                                                &b3[SHA256_BLOCK_LEN..d2_3],
+                                            ],
+                                            [sig0, sig1, sig2, sig3],
+                                        )
                                     }
-                                    _ => {
-                                        cached_w01.copy_from_slice(
-                                            &b0[SHA256_BLOCK_LEN..SHA256_BLOCK_LEN + 32],
-                                        );
-                                        let p: Sha256W01Pre = unsafe {
-                                            let in_abcd: uint32x4_t =
-                                                vld1q_u32(cached_st64.as_ptr());
-                                            let in_efgh: uint32x4_t =
-                                                vld1q_u32(cached_st64.as_ptr().add(4));
-                                            sha256_precompute_w01_aarch64(
-                                                (in_abcd, in_efgh),
-                                                cached_w01.as_ptr(),
-                                                black_box(SHA256_K.as_ptr()),
-                                            )
-                                        };
-                                        cached_pre64 = Some(p);
-                                        p
-                                    }
-                                };
-                                unsafe {
-                                    hmac_sha256_verify_b64_batch_4_prefixed_w01_aarch64(
+                                } else {
+                                    hmac_sha256_verify_b64_batch_4_prefixed(
                                         &cached_st64,
-                                        pre,
                                         &outer_copy,
                                         SHA256_BLOCK_LEN,
                                         [
@@ -4152,35 +4617,22 @@ impl JwtService {
                                         [sig0, sig1, sig2, sig3],
                                     )
                                 }
-                            } else {
-                                hmac_sha256_verify_b64_batch_4_prefixed(
-                                    &cached_st64,
-                                    &outer_copy,
-                                    SHA256_BLOCK_LEN,
-                                    [
-                                        &b0[SHA256_BLOCK_LEN..d2_0],
-                                        &b1[SHA256_BLOCK_LEN..d2_1],
-                                        &b2[SHA256_BLOCK_LEN..d2_2],
-                                        &b3[SHA256_BLOCK_LEN..d2_3],
-                                    ],
-                                    [sig0, sig1, sig2, sig3],
-                                )
                             }
+                            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                            #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+                            hmac_sha256_verify_b64_batch_4_prefixed(
+                                &cached_st64,
+                                &outer_copy,
+                                SHA256_BLOCK_LEN,
+                                [
+                                    &b0[SHA256_BLOCK_LEN..d2_0],
+                                    &b1[SHA256_BLOCK_LEN..d2_1],
+                                    &b2[SHA256_BLOCK_LEN..d2_2],
+                                    &b3[SHA256_BLOCK_LEN..d2_3],
+                                ],
+                                [sig0, sig1, sig2, sig3],
+                            )
                         }
-                        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-                        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
-                        hmac_sha256_verify_b64_batch_4_prefixed(
-                            &cached_st64,
-                            &outer_copy,
-                            SHA256_BLOCK_LEN,
-                            [
-                                &b0[SHA256_BLOCK_LEN..d2_0],
-                                &b1[SHA256_BLOCK_LEN..d2_1],
-                                &b2[SHA256_BLOCK_LEN..d2_2],
-                                &b3[SHA256_BLOCK_LEN..d2_3],
-                            ],
-                            [sig0, sig1, sig2, sig3],
-                        )
                     } else {
                         hmac_sha256_verify_b64_batch_4(
                             &inner_copy,

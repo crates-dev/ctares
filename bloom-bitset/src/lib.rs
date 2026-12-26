@@ -79,6 +79,8 @@ use std::arch::x86_64::{
 use std::arch::x86_64::{
     _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_extract_epi64, _mm_setzero_si128, _mm_xor_si128,
 };
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+use std::arch::x86_64::{_mm_srli_si128, _mm_unpackhi_epi64};
 use std::{
     collections::hash_map::DefaultHasher,
     f64::consts::LN_2,

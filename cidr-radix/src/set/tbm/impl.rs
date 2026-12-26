@@ -2016,7 +2016,7 @@ impl<V> TbmTrie<V> {
         }
     }
 
-    /// Evaluates four unified 64-bit inline leaf entries simultaneously using NEON vector shifts on AArch64.
+    /// Evaluates four unified 64-bit inline leaf entries simultaneously in GPRs on AArch64 to avoid NEON register round-trips.
     ///
     /// # Arguments
     ///
@@ -2029,31 +2029,12 @@ impl<V> TbmTrie<V> {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn eval_inline_leaf_4(entries: [u64; 4], sub32s: [u32; 4]) -> [u32; 4] {
-        unsafe {
-            let e01: uint32x4_t = vreinterpretq_u32_u64(vld1q_u64(entries.as_ptr()));
-            let e23: uint32x4_t = vreinterpretq_u32_u64(vld1q_u64(entries.as_ptr().add(2)));
-            let lo: uint32x4_t = vuzp1q_u32(e01, e23);
-            let hi: uint32x4_t = vuzp2q_u32(e01, e23);
-            let subs: uint32x4_t = vld1q_u32(sub32s.as_ptr());
-            let eff_shift: uint32x4_t = veorq_u32(vshrq_n_u32::<26>(hi), vdupq_n_u32(16));
-            let net32: uint32x4_t = vandq_u32(vshlq_n_u32::<6>(hi), vdupq_n_u32(0xFFFF_0000));
-            let diff: uint32x4_t = veorq_u32(subs, net32);
-            let shifted: uint32x4_t = vshlq_u32(diff, vnegq_s32(vreinterpretq_s32_u32(eff_shift)));
-            let matched: uint32x4_t = vceqzq_u32(shifted);
-            let mask21: uint32x4_t = vdupq_n_u32(TBM_INLINE_VAL_MASK as u32);
-            let val: uint32x4_t = vandq_u32(
-                vorrq_u32(vshrq_n_u32::<21>(lo), vshlq_n_u32::<11>(hi)),
-                mask21,
-            );
-            let fb: uint32x4_t = vandq_u32(lo, mask21);
-            let res: uint32x4_t = vbslq_u32(matched, val, fb);
-            [
-                vgetq_lane_u32::<0>(res),
-                vgetq_lane_u32::<1>(res),
-                vgetq_lane_u32::<2>(res),
-                vgetq_lane_u32::<3>(res),
-            ]
-        }
+        [
+            Self::eval_inline_leaf(entries[0], sub32s[0]),
+            Self::eval_inline_leaf(entries[1], sub32s[1]),
+            Self::eval_inline_leaf(entries[2], sub32s[2]),
+            Self::eval_inline_leaf(entries[3], sub32s[3]),
+        ]
     }
 
     /// Evaluates four unified 64-bit inline leaf entries simultaneously using AVX2 variable vector shifts on x86_64.
@@ -2266,31 +2247,14 @@ impl<V> TbmTrie<V> {
                 let m2: uint32x4_t = vandq_u32(eq2, vld1q_u32(leaves[2].vals.as_ptr()));
                 let m3: uint32x4_t = vandq_u32(eq3, vld1q_u32(leaves[3].vals.as_ptr()));
                 let best4: uint32x4_t = vpmaxq_u32(vpmaxq_u32(m0, m1), vpmaxq_u32(m2, m3));
-                let b0: u32 = vgetq_lane_u32::<0>(best4);
-                let b1: u32 = vgetq_lane_u32::<1>(best4);
-                let b2: u32 = vgetq_lane_u32::<2>(best4);
-                let b3: u32 = vgetq_lane_u32::<3>(best4);
+                let vfb: uint32x4_t = vld1q_u32(fbs.as_ptr());
+                let vmask: uint32x4_t = vdupq_n_u32(TBM_LEAF_VAL_MASK);
+                let out4: uint32x4_t = vbslq_u32(vceqzq_u32(best4), vfb, vandq_u32(best4, vmask));
                 [
-                    if b0 != 0 {
-                        b0 & TBM_LEAF_VAL_MASK
-                    } else {
-                        fbs[0]
-                    },
-                    if b1 != 0 {
-                        b1 & TBM_LEAF_VAL_MASK
-                    } else {
-                        fbs[1]
-                    },
-                    if b2 != 0 {
-                        b2 & TBM_LEAF_VAL_MASK
-                    } else {
-                        fbs[2]
-                    },
-                    if b3 != 0 {
-                        b3 & TBM_LEAF_VAL_MASK
-                    } else {
-                        fbs[3]
-                    },
+                    vgetq_lane_u32::<0>(out4),
+                    vgetq_lane_u32::<1>(out4),
+                    vgetq_lane_u32::<2>(out4),
+                    vgetq_lane_u32::<3>(out4),
                 ]
             }
         }
@@ -3379,6 +3343,10 @@ impl<V> TbmTrie<V> {
                     let m_p1: *const u32 = r_ptr[s + 1];
                     let m_p2: *const u32 = r_ptr[s + 2];
                     let m_p3: *const u32 = r_ptr[s + 3];
+                    let cur_e0: u32 = unsafe { *m_p0 };
+                    let cur_e1: u32 = unsafe { *m_p1 };
+                    let cur_e2: u32 = unsafe { *m_p2 };
+                    let cur_e3: u32 = unsafe { *m_p3 };
                     let n_hi0: u64 =
                         (to_u128(unsafe { *items.get_unchecked(base + ring_n) }) >> 64) as u64;
                     let n_hi1: u64 =
@@ -3472,10 +3440,6 @@ impl<V> TbmTrie<V> {
                             )
                         };
                     }
-                    let cur_e0: u32 = unsafe { *m_p0 };
-                    let cur_e1: u32 = unsafe { *m_p1 };
-                    let cur_e2: u32 = unsafe { *m_p2 };
-                    let cur_e3: u32 = unsafe { *m_p3 };
                     let cur_or: u32 = (cur_e0 | cur_e1) | (cur_e2 | cur_e3);
                     if (cur_or as i32) >= 0 {
                         unsafe {

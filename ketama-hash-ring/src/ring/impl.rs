@@ -1683,11 +1683,75 @@ impl<N> ConsistentHashRing<N> {
         let main_end: usize = len.saturating_sub(RING_BATCH_BUCKET_PREFETCH);
         if is_packed && eytzinger_keys.is_empty() {
             let rad_ptr: *const u32 = radix_offsets.as_ptr();
-            let mut chunk_h: [u64; 256] = [0u64; 256];
+            let spec_len: usize = unsafe { keys.get_unchecked(0) }.as_ref().len();
+            let spec_17_32: bool = spec_len.wrapping_sub(17) < 16;
+            let off16: usize = spec_len.saturating_sub(16);
+            let off8: usize = spec_len.saturating_sub(8);
+            let len_seed: u64 = WYHASH_S0 ^ (spec_len as u64);
+            let mut chunk_h: [u64; 1024] = [0u64; 1024];
             let mut base: usize = 0;
             while base < len {
-                let take: usize = (len - base).min(256);
+                let take: usize = (len - base).min(1024);
                 let mut k: usize = 0;
+                if spec_17_32 {
+                    while k + 4 <= take {
+                        let k0: &[u8] = unsafe { keys.get_unchecked(base + k) }.as_ref();
+                        let k1: &[u8] = unsafe { keys.get_unchecked(base + k + 1) }.as_ref();
+                        let k2: &[u8] = unsafe { keys.get_unchecked(base + k + 2) }.as_ref();
+                        let k3: &[u8] = unsafe { keys.get_unchecked(base + k + 3) }.as_ref();
+                        if ((k0.len() ^ spec_len)
+                            | (k1.len() ^ spec_len)
+                            | (k2.len() ^ spec_len)
+                            | (k3.len() ^ spec_len))
+                            != 0
+                        {
+                            break;
+                        }
+                        let p0: *const u8 = k0.as_ptr();
+                        let p1: *const u8 = k1.as_ptr();
+                        let p2: *const u8 = k2.as_ptr();
+                        let p3: *const u8 = k3.as_ptr();
+                        unsafe {
+                            let a0: u64 = wymix(
+                                read_u64_le(p0) ^ WYHASH_S1,
+                                read_u64_le(p0.add(8)) ^ WYHASH_S0,
+                            );
+                            let a1: u64 = wymix(
+                                read_u64_le(p1) ^ WYHASH_S1,
+                                read_u64_le(p1.add(8)) ^ WYHASH_S0,
+                            );
+                            let a2: u64 = wymix(
+                                read_u64_le(p2) ^ WYHASH_S1,
+                                read_u64_le(p2.add(8)) ^ WYHASH_S0,
+                            );
+                            let a3: u64 = wymix(
+                                read_u64_le(p3) ^ WYHASH_S1,
+                                read_u64_le(p3.add(8)) ^ WYHASH_S0,
+                            );
+                            let b0: u64 = wymix(
+                                read_u64_le(p0.add(off16)) ^ WYHASH_S1,
+                                read_u64_le(p0.add(off8)) ^ WYHASH_S2,
+                            );
+                            let b1: u64 = wymix(
+                                read_u64_le(p1.add(off16)) ^ WYHASH_S1,
+                                read_u64_le(p1.add(off8)) ^ WYHASH_S2,
+                            );
+                            let b2: u64 = wymix(
+                                read_u64_le(p2.add(off16)) ^ WYHASH_S1,
+                                read_u64_le(p2.add(off8)) ^ WYHASH_S2,
+                            );
+                            let b3: u64 = wymix(
+                                read_u64_le(p3.add(off16)) ^ WYHASH_S1,
+                                read_u64_le(p3.add(off8)) ^ WYHASH_S2,
+                            );
+                            *chunk_h.get_unchecked_mut(k) = wymix(len_seed, a0 ^ b0);
+                            *chunk_h.get_unchecked_mut(k + 1) = wymix(len_seed, a1 ^ b1);
+                            *chunk_h.get_unchecked_mut(k + 2) = wymix(len_seed, a2 ^ b2);
+                            *chunk_h.get_unchecked_mut(k + 3) = wymix(len_seed, a3 ^ b3);
+                        }
+                        k += 4;
+                    }
+                }
                 while k + 4 <= take {
                     let hs: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
                         [
@@ -1701,26 +1765,23 @@ impl<N> ConsistentHashRing<N> {
                     chunk_h[k + 1] = hs[1];
                     chunk_h[k + 2] = hs[2];
                     chunk_h[k + 3] = hs[3];
-                    if k < RING_BATCH_STAGE_PREFETCH {
-                        unsafe {
-                            Self::prefetch_l1(rad_ptr.add((hs[0] >> rshift) as usize));
-                            Self::prefetch_l1(rad_ptr.add((hs[1] >> rshift) as usize));
-                            Self::prefetch_l1(rad_ptr.add((hs[2] >> rshift) as usize));
-                            Self::prefetch_l1(rad_ptr.add((hs[3] >> rshift) as usize));
-                        }
-                    }
                     k += 4;
                 }
                 while k < take {
                     let h: u64 =
                         KetamaHasher::hash_bytes(unsafe { keys.get_unchecked(base + k) }.as_ref());
                     chunk_h[k] = h;
-                    if k < RING_BATCH_STAGE_PREFETCH {
-                        unsafe {
-                            Self::prefetch_l1(rad_ptr.add((h >> rshift) as usize));
-                        }
-                    }
                     k += 1;
+                }
+                let pf_end: usize = take.min(RING_BATCH_STAGE_PREFETCH);
+                let mut pk: usize = 0;
+                while pk < pf_end {
+                    unsafe {
+                        Self::prefetch_l1(
+                            rad_ptr.add((*chunk_h.get_unchecked(pk) >> rshift) as usize),
+                        );
+                    }
+                    pk += 1;
                 }
                 self.append_by_hash_batch(&chunk_h[..take], out);
                 base += take;

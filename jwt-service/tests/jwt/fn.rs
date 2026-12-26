@@ -2993,3 +2993,137 @@ fn test_generate_tokens_batch_into_parity_and_edges() {
     assert_eq!(mixed_out.len(), 2);
     assert!(mixed_out.iter().all(Result::is_ok));
 }
+
+#[test]
+fn test_generate_token_strings_batch_into_w012_short56_and_chunk16_matrix() {
+    fn make_svc(iss: &str) -> JwtService {
+        let cfg: JwtConfig = JwtConfig::new(
+            "jwt_w012_short56_matrix_secret_key_0123456789".to_string(),
+            3600,
+            iss.to_string(),
+        );
+        JwtService::from(cfg)
+    }
+    fn verify_batch(svc: &JwtService, subs: &[String]) {
+        let mut flat_buf: Vec<u8> = Vec::new();
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        svc.generate_token_strings_batch_into(subs, &mut flat_buf, &mut ranges)
+            .unwrap();
+        assert_eq!(ranges.len(), subs.len());
+        for (idx, r) in ranges.iter().enumerate() {
+            let tok: &str = from_utf8(&flat_buf[r.clone()]).unwrap();
+            let claims: JwtExtraJwtClaims = svc.validate_token(tok).unwrap();
+            assert_eq!(claims.get_sub(), &subs[idx]);
+        }
+    }
+    let svc_short_iss: JwtService = make_svc("ab");
+    let svc_mid_iss: JwtService = make_svc("issuer_mid_len_01234567890123");
+    let svc_w012_iss: JwtService = make_svc("issuer_w012_len_012345678901234567890123");
+    let mut short_chunk16: Vec<String> = (0..16usize).map(|i: usize| format!("u{i:02}")).collect();
+    verify_batch(&svc_short_iss, &short_chunk16);
+    short_chunk16[15] = "u\"15".to_string();
+    verify_batch(&svc_short_iss, &short_chunk16);
+    let long_chunk16: Vec<String> = (0..16usize)
+        .map(|i: usize| format!("subject_over_32_bytes_chunk16_break_{i:02}"))
+        .collect();
+    verify_batch(&svc_short_iss, &long_chunk16);
+    let short_uniform_cases: Vec<Vec<String>> = vec![
+        (0..4usize).map(|i: usize| format!("a{i}")).collect(),
+        (0..4usize)
+            .map(|i: usize| format!("sub_len_14_{i:03}"))
+            .collect(),
+        (0..4usize)
+            .map(|i: usize| format!("sub_len_26_padded_{i:08}"))
+            .collect(),
+        (0..4usize)
+            .map(|i: usize| format!("sub_len_35_padded_012345678_{i:07}"))
+            .collect(),
+        vec![
+            "s0".to_string(),
+            "sub_medium_1".to_string(),
+            "sub_longer_00002".to_string(),
+            "s3".to_string(),
+        ],
+    ];
+    for iss in [
+        "a",
+        "ab",
+        "issuer_0123",
+        "issuer_012345678901234",
+        "issuer_0123456789012345678901234567",
+    ] {
+        let svc: JwtService = make_svc(iss);
+        for case in &short_uniform_cases {
+            verify_batch(&svc, case);
+        }
+    }
+    let w012_cases: Vec<Vec<String>> = vec![
+        (0..4usize).map(|i: usize| format!("w{i:03}")).collect(),
+        (0..4usize)
+            .map(|i: usize| format!("w012_short16_{i:02}"))
+            .collect(),
+        (0..4usize)
+            .map(|i: usize| format!("w012_short32_payload_{i:04}"))
+            .collect(),
+        vec![
+            "a0".to_string(),
+            "w012_short32_mix_0000001".to_string(),
+            "w012_short32_mix_0000002".to_string(),
+            "b3".to_string(),
+        ],
+        vec![
+            "s_len_08".to_string(),
+            "sub_length_22_chars_01".to_string(),
+            "sub_length_22_chars_02".to_string(),
+            "s_len_08".to_string(),
+        ],
+        vec![
+            "s_len_08".to_string(),
+            "w012_two_chunk_0123456789012345678901234567890123456789012345".to_string(),
+            "s_len_08".to_string(),
+            "s_len_08".to_string(),
+        ],
+        (0..4usize)
+            .map(|i: usize| format!("w012_mid_32_56_subject_payload_01234567_{i:04}"))
+            .collect(),
+        (0..4usize)
+            .map(|i: usize| format!("w012_ge56_subject_payload_012345678901234567890123456789_{i:04}"))
+            .collect(),
+        (0..4usize)
+            .map(|i: usize| {
+                format!(
+                    "w012_two_blocks_common_subject_012345678901234567890123456789012345678901234567890123456789_{i:04}"
+                )
+            })
+            .collect(),
+        vec![
+            "tiny".to_string(),
+            "w012_mixed_chunks_012345678901234567890123456789012345678901234567890123456789"
+                .to_string(),
+            "medium_subject_0123456789".to_string(),
+            "w012_mixed_chunks_tail_01234567890123456789012345678901234567890123456789".to_string(),
+        ],
+    ];
+    for svc in [&svc_short_iss, &svc_mid_iss, &svc_w012_iss] {
+        for case in &w012_cases {
+            verify_batch(svc, case);
+        }
+    }
+    let prefixed_tail_cases: Vec<Vec<String>> = vec![
+        (0..4usize)
+            .map(|i: usize| {
+                format!("prefixed_ge56_0123456789012345678901234567890123456789012345678901234567890123456789012345_{i:04}")
+            })
+            .collect(),
+        vec![
+            "p0_01234567890123456789012345678901234567890123456789012345".to_string(),
+            "p1_0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+                .to_string(),
+            "p2_01234567890123456789012345678901234567890123456789012345".to_string(),
+            "p3_01234567890123456789012345678901234567890123456789012345".to_string(),
+        ],
+    ];
+    for case in &prefixed_tail_cases {
+        verify_batch(&svc_short_iss, case);
+    }
+}
