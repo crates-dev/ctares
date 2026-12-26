@@ -624,6 +624,17 @@ impl CircuitBreaker {
         self.record_failure_internal(Some(decision.get_generation()), now_ns);
     }
 
+    /// Records `count` successful call outcomes using the embedded monotonic clock in one window update.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `u64` - Number of successful calls to record.
+    #[inline(always)]
+    pub fn record_success_batch(&self, count: u64) {
+        self.record_success_batch_at_ns(count, self.get_clock().now_ns());
+    }
+
     /// Records `count` successful call outcomes at monotonic timestamp `now_ns` in one window update.
     ///
     /// # Arguments
@@ -648,6 +659,17 @@ impl CircuitBreaker {
         if tag == STATE_HALF_OPEN {
             self.record_success_half_open_batch(None, count.min(u64::from(u16::MAX)) as u16);
         }
+    }
+
+    /// Records `count` failed call outcomes using the embedded monotonic clock in one window update.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `u64` - Number of failed calls to record.
+    #[inline(always)]
+    pub fn record_failure_batch(&self, count: u64) {
+        self.record_failure_batch_at_ns(count, self.get_clock().now_ns());
     }
 
     /// Records `count` failed call outcomes at monotonic timestamp `now_ns` in one window update.
@@ -878,9 +900,8 @@ impl CircuitBreaker {
         }
         if (current >> STATE_SHIFT) == STATE_CLOSED {
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            let window: &SlidingWindow = self.get_window();
-            window.record_success(generation, now_ns);
-            window.clear_closed_consecutive(generation);
+            self.get_window()
+                .record_success_and_clear_consec(generation, now_ns);
             return;
         }
         self.record_success_slow(expected_gen, current);
@@ -968,10 +989,10 @@ impl CircuitBreaker {
         if tag == STATE_CLOSED {
             let window: &SlidingWindow = self.get_window();
             let epoch: u64 = window.epoch_of(now_ns);
-            let (new_consec, fast_failures): (u16, Option<u64>) =
+            let (new_consec, fast_failures, has_successes): (u16, Option<u64>, bool) =
                 window.record_failure_at_epoch(generation, epoch);
             if let Some(f) = fast_failures
-                && !window.has_any_successes()
+                && !has_successes
                 && f.max(u64::from(new_consec)) < self.get_fast_no_trip_limit()
             {
                 return;

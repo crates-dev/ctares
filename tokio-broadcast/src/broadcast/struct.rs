@@ -7,8 +7,14 @@ pub(crate) struct BroadcastInner<T: BroadcastTrait> {
     pub(crate) rx_count: AtomicUsize,
     /// Closure flag set once all [`Broadcast`] sender handles have been dropped.
     pub(crate) closed: AtomicBool,
-    /// Packed `(tail << 2) | (lock_bit << 1) | waiter_bit` fusing lock, sequence, and wakeups.
-    pub(crate) tail_waiter: AtomicU64,
+    /// Active single-producer Dekker flag (`1` while biased owner is writing a slot, else `0`).
+    pub(crate) owner_active: AtomicU32,
+    /// Packed `(revoked_bit << 2) | (lock_bit << 1) | waiter_bit` control flags isolated from `tail`.
+    pub(crate) lock_flags: AtomicU32,
+    /// Thread token of the biased single producer (`0` unclaimed, odd `tid`, or `2` revoked).
+    pub(crate) owner_tid: AtomicU64,
+    /// Monotonic published sequence tail written exclusively under biased ownership or `LOCK_BIT`.
+    pub(crate) tail: AtomicU64,
     /// Power-of-two ring buffer slot capacity.
     pub(crate) cap: usize,
     /// Bitmask `cap - 1` for branchless ring indexing.
@@ -25,12 +31,12 @@ pub(crate) struct BroadcastInner<T: BroadcastTrait> {
     pub(crate) parked_threads: UnsafeCell<Vec<Thread>>,
 }
 
-/// Panic-safe RAII guard releasing the fused `LOCK_BIT` in `tail_waiter` with one release store.
+/// Panic-safe RAII guard releasing `LOCK_BIT` in `lock_flags` with one release store.
 pub(crate) struct TailLockGuard<'a> {
-    /// Target fused `(tail << 2) | (lock_bit << 1) | waiter_bit` atomic word.
-    pub(crate) tail_waiter: &'a AtomicU64,
-    /// Unlocked word written back on drop (`LOCK_BIT` always cleared).
-    pub(crate) unlocked_word: u64,
+    /// Target `lock_flags` atomic word.
+    pub(crate) lock_flags: &'a AtomicU32,
+    /// Unlocked flags written back on drop (`LOCK_BIT` always cleared).
+    pub(crate) unlocked_flags: u32,
 }
 
 /// Panic-safe fixed-capacity stack buffer staging values outside the ring lock.

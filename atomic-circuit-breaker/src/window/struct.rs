@@ -32,12 +32,8 @@ pub(crate) struct SlidingWindow {
     pub(crate) owner_tid: AtomicU64,
     /// Bitmask tracking which of the 32 shared success stripes have been written since last clear.
     pub(crate) active_stripes: AtomicU32,
-    /// Flag set once the single owner has recorded at least one success since last clear.
-    pub(crate) has_owner_successes: AtomicBool,
-    /// Flag set once the single owner has recorded at least one failure since last clear.
-    pub(crate) has_owner_failures: AtomicBool,
-    /// Flag set once any concurrent or batch failure has been recorded into `failures`.
-    pub(crate) has_shared_failures: AtomicBool,
+    /// Packed activity bitfield combining owner/shared success, failure, and explicit consecutive-streak flags.
+    pub(crate) window_flags: AtomicU32,
     /// Monotonic reset counter invalidating tagged consecutive-failure streaks on cross-thread success.
     pub(crate) consec_reset_seq: AtomicU32,
     /// Shared `(tag_32 << 32) | count_32` consecutive failure streak for concurrent and batch writers.

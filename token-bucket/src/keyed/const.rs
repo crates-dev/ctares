@@ -71,6 +71,9 @@ pub(crate) const SHARD_MAP_MIN_CAP: usize = 16;
 /// Maximum shard slot capacity whose control bytes are stored inline inside `ShardMap` without heap indirection.
 pub(crate) const SHARD_INLINE_CTRL_CAP: usize = 32;
 
+/// Number of `(key, entry)` slots stored inline on each shard cache line before touching overflow storage.
+pub(crate) const SHARD_INLINE_SLOTS: usize = 2;
+
 /// Sentinel bit stored in `LeaseCache::active_mask` when the lazily allocated extended lease table is active.
 pub(crate) const LEASE_MODE_EXT: u8 = 0x80;
 

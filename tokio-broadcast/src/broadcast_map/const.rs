@@ -8,13 +8,13 @@ pub(crate) const HASH_SECRET_1: u64 = 0x8bb8_4b93_962e_acc9;
 pub(crate) const HASH_SECRET_2: u64 = 0x4b33_a62e_d433_d4a3;
 
 /// Number of cache-line-aligned shards inside `BroadcastMap`.
-pub(crate) const MAP_SHARD_COUNT: usize = 64;
+pub(crate) const MAP_SHARD_COUNT: usize = 128;
 
 /// Bitmask mapping shifted hash bits into `0..MAP_SHARD_COUNT`.
 pub(crate) const MAP_SHARD_MASK: usize = MAP_SHARD_COUNT - 1;
 
 /// Bit shift selecting shard bits independent of table index and H2 tag bits.
-pub(crate) const MAP_SHARD_SHIFT: u32 = 50;
+pub(crate) const MAP_SHARD_SHIFT: u32 = 49;
 
 /// Number of cache-line-isolated per-thread reader slots eliminating cross-core lock bouncing.
 pub(crate) const READER_SLOT_COUNT: usize = 64;
@@ -113,8 +113,14 @@ pub(crate) const CTRL_LANE_SHIFT: u32 = 0;
 #[cfg(not(target_arch = "x86_64"))]
 pub(crate) const CTRL_LANE_SHIFT: u32 = 3;
 
-/// Minimum slice length activating 4-ahead cross-shard prefetching in `try_send_slice`.
+/// Minimum slice length activating 2-stage cross-shard prefetching in `try_send_slice`.
 pub(crate) const BATCH_PREFETCH_MIN_LEN: usize = 16;
 
-/// Lookahead distance for prefetching upcoming shards in `try_send_slice`.
-pub(crate) const BATCH_SHARD_PREFETCH: usize = 4;
+/// Stage-1 lookahead distance for prefetching upcoming shards in `try_send_slice`.
+pub(crate) const BATCH_SHARD_PREFETCH: usize = 8;
+
+/// Stage-2 lookahead distance for prefetching upcoming slot entries and channels in `try_send_slice`.
+pub(crate) const BATCH_ENTRY_PREFETCH: usize = 4;
+
+/// Sentinel indicating no speculative slot index was resolved during Stage-2 prefetch.
+pub(crate) const SLOT_HINT_NONE: usize = usize::MAX;

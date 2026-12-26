@@ -83,11 +83,14 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
     assert_eq!(Arc::strong_count(&drop_cnt), 1);
     let batch_race: Arc<ChaseLevDeque> = Arc::new(ChaseLevDeque::with_capacity(16));
     let stop_race: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let start_race: Arc<Barrier> = Arc::new(Barrier::new(3));
     let mut steal_handles: Vec<JoinHandle<usize>> = Vec::with_capacity(2);
     for _ in 0..2usize {
         let dq: Arc<ChaseLevDeque> = Arc::clone(&batch_race);
         let done: Arc<AtomicBool> = Arc::clone(&stop_race);
+        let ready: Arc<Barrier> = Arc::clone(&start_race);
         steal_handles.push(thread::spawn(move || {
+            let _: BarrierWaitResult = ready.wait();
             let mut n: usize = 0;
             while !done.load(Ordering::Relaxed) {
                 if dq.steal_top().is_some() {
@@ -100,11 +103,12 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
             n
         }));
     }
+    let _: BarrierWaitResult = start_race.wait();
     let mut local_pop: Vec<InlineTask> = Vec::with_capacity(8);
     let mut saw_rollback: bool = false;
     let mut popped_total: usize = 0;
     let mut rounds: usize = 0;
-    while rounds < 20_000 && !saw_rollback {
+    while rounds < 200_000 && !saw_rollback {
         for _ in 0..4usize {
             batch_race.push_bottom(InlineTask::new_raw(|| {}));
         }
@@ -117,6 +121,9 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
         }
         while batch_race.pop_bottom().is_some() {
             popped_total += 1;
+        }
+        if rounds & 1023 == 1023 {
+            thread::yield_now();
         }
         rounds += 1;
     }

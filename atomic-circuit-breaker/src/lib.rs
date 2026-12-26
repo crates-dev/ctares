@@ -16,15 +16,17 @@ pub use {breaker::*, clock::*, config::*, decision::*, error::*, state::*};
 
 pub(crate) use window::*;
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(target_arch = "aarch64")]
 use std::arch::asm;
+#[cfg(target_arch = "x86_64")]
+use std::{arch::x86_64::_rdtsc, cell::UnsafeCell, sync::OnceLock};
 use std::{
     array::from_fn,
     error::Error,
     fmt,
     future::Future,
     mem,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
     time::{Duration, Instant},
 };
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]

@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
     fmt::Write,
     hint::black_box,
-    str::FromStr,
+    str::{FromStr, from_utf8},
     sync::{
         Arc, Barrier,
         atomic::{AtomicU64, Ordering},

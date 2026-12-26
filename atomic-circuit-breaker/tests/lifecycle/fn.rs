@@ -373,4 +373,70 @@ fn test_batch_apis_and_coarse_deadline_boundaries() {
     rate_mix_cb.record_success_at_ns(0);
     rate_mix_cb.record_failure_at_ns(0);
     assert_eq!(rate_mix_cb.state(), CircuitState::Closed);
+    let count_min_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_threshold(Some(2))
+        .with_failure_rate_bps(None)
+        .with_minimum_calls(4)
+        .with_window_ns(10_000_000);
+    let count_min_cb: CircuitBreaker = CircuitBreaker::new(count_min_cfg).unwrap();
+    count_min_cb.record_success_at_ns(0);
+    count_min_cb.record_failure_at_ns(0);
+    count_min_cb.record_failure_at_ns(0);
+    assert_eq!(count_min_cb.state(), CircuitState::Closed);
+    count_min_cb.record_success_at_ns(0);
+    count_min_cb.record_failure_at_ns(0);
+    assert_eq!(count_min_cb.state(), CircuitState::Open);
+    let sat_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(Some(10_000))
+        .with_minimum_calls(1_000_000)
+        .with_window_ns(10_000_000_000);
+    let sat_cb: CircuitBreaker = CircuitBreaker::new(sat_cfg).unwrap();
+    sat_cb.record_success_at_ns(0);
+    for _ in 0..=u16::MAX {
+        sat_cb.record_failure_at_ns(0);
+    }
+    assert_eq!(
+        sat_cb.snapshot_at_ns(0).get_consecutive_failures(),
+        u16::MAX
+    );
+    let live_batch_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(5))
+        .with_failure_rate_bps(None)
+        .with_window_ns(10_000_000_000)
+        .with_cooldown_ns(10_000_000);
+    let live_batch_cb: CircuitBreaker = CircuitBreaker::new(live_batch_cfg).unwrap();
+    live_batch_cb.record_success_batch(0);
+    live_batch_cb.record_failure_batch(0);
+    live_batch_cb.record_success_batch(16);
+    assert_eq!(live_batch_cb.snapshot().get_window_successes(), 16);
+    assert_eq!(live_batch_cb.state(), CircuitState::Closed);
+    live_batch_cb.record_failure_batch(2);
+    assert_eq!(live_batch_cb.snapshot().get_window_failures(), 2);
+    assert_eq!(live_batch_cb.state(), CircuitState::Closed);
+    live_batch_cb.record_failure_batch(3);
+    assert_eq!(live_batch_cb.state(), CircuitState::Open);
+    let shared_fail_cb: Arc<CircuitBreaker> = Arc::new(
+        CircuitBreaker::new(
+            CircuitBreakerConfig::new()
+                .with_consecutive_failure_threshold(Some(100))
+                .with_failure_rate_bps(None)
+                .with_window_ns(10_000_000_000),
+        )
+        .unwrap(),
+    );
+    shared_fail_cb.record_success_at_ns(0);
+    shared_fail_cb.record_failure_at_ns(0);
+    let peer_cb: Arc<CircuitBreaker> = Arc::clone(&shared_fail_cb);
+    thread::spawn(move || {
+        peer_cb.record_failure_at_ns(0);
+    })
+    .join()
+    .unwrap();
+    shared_fail_cb.record_failure_at_ns(0);
+    assert_eq!(
+        shared_fail_cb.snapshot_at_ns(0).get_consecutive_failures(),
+        3
+    );
 }
