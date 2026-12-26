@@ -1508,12 +1508,50 @@ impl JwtTlsScratch {
         ): (&[u32; 8], &[u32; 8], usize, usize, usize, usize) = tpl_ctx;
         let (b64_prefix, rem_raw): (&[u8; BATCH_B64_PREFIX_BUF_LEN], &[u8; 2]) = prefix_ctx;
         let len: usize = subjects.len();
-        let mut tail_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
-            [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
-        let tail_ptr: *mut u8 = tail_chunk_buf.as_mut_ptr().cast::<u8>();
-        let mut quad_bufs: [[MaybeUninit<u8>; 40]; 4] = [[MaybeUninit::uninit(); 40]; 4];
         // SAFETY: ARMv8 `sha2` is guaranteed on this target, `rem_raw_len <= 2 <= 40 <= STACK_JSON_BUF_LEN`.
         unsafe {
+            let mut i: usize = 0;
+            let prefix_rem: usize = b64_prefix_len - prefix_byte_off;
+            if (16..32).contains(&prefix_rem) {
+                let first_sub_len: usize = subjects[0].as_ref().len();
+                let first_raw_l: usize = rem_raw_len + first_sub_len + JSON_SUB_LAST_SUFFIX.len();
+                let first_enc_len: usize = Self::b64url_encoded_len(first_raw_l);
+                if first_sub_len >= 16 && first_raw_l <= 24 && prefix_rem + first_enc_len < 56 {
+                    i = encode_sign_flat_uniform_w0_short56_aarch64(
+                        subjects,
+                        (prefix_inner_state, outer_state),
+                        (
+                            b64_prefix,
+                            rem_raw,
+                            prefix_byte_off,
+                            b64_prefix_len,
+                            rem_raw_len,
+                        ),
+                        first_sub_len,
+                        out_buf,
+                        out_ranges,
+                    );
+                    if i + 4 > len {
+                        return i;
+                    }
+                }
+            }
+            let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+            let in_abcd: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr());
+            let in_efgh: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr().add(4));
+            let w012_pre: Option<Sha256W012Pre> = if b64_prefix_len >= prefix_byte_off + 48 {
+                Some(sha256_precompute_w012_aarch64(
+                    (in_abcd, in_efgh),
+                    b64_prefix.as_ptr().add(prefix_byte_off),
+                    k_ptr,
+                ))
+            } else {
+                None
+            };
+            let mut tail_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+            let tail_ptr: *mut u8 = tail_chunk_buf.as_mut_ptr().cast::<u8>();
+            let mut quad_bufs: [[MaybeUninit<u8>; 40]; 4] = [[MaybeUninit::uninit(); 40]; 4];
             let mut r: usize = 0;
             while r < rem_raw_len {
                 *tail_ptr.add(r) = rem_raw[r];
@@ -1530,18 +1568,6 @@ impl JwtTlsScratch {
                 l += 1;
             }
             let b64_enc_luts: NeonB64EncodeLuts = load_b64url_encode_luts_aarch64();
-            let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
-            let in_abcd: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr());
-            let in_efgh: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr().add(4));
-            let w012_pre: Option<Sha256W012Pre> = if b64_prefix_len >= prefix_byte_off + 48 {
-                Some(sha256_precompute_w012_aarch64(
-                    (in_abcd, in_efgh),
-                    b64_prefix.as_ptr().add(prefix_byte_off),
-                    k_ptr,
-                ))
-            } else {
-                None
-            };
             let w01_pre: Option<Sha256W01Pre> =
                 if w012_pre.is_none() && b64_prefix_len >= prefix_byte_off + 32 {
                     Some(sha256_precompute_w01_aarch64(
@@ -1552,7 +1578,6 @@ impl JwtTlsScratch {
                 } else {
                     None
                 };
-            let mut i: usize = 0;
             let max_fast_sub: usize = max_sub_len.min(32);
             let mut chunk_offs: [usize; 16] = [0; 16];
             let mut chunk_signed: [usize; 16] = [0; 16];

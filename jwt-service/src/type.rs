@@ -25,6 +25,20 @@ pub(crate) type NeonB64EncodeLuts = (
     uint8x16x4_t,
 );
 
+/// Precomputed AArch64 ARMv8 SHA-256 round-4 prefix state `(s4_abcd, s4_efgh, w0)`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) type Sha256W0Pre = (uint32x4_t, uint32x4_t, uint32x4_t);
+
+/// Prefix descriptor tuple for uniform flat AArch64 HS256 batch encoding.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) type FlatUniformPrefixInfo<'a> = (
+    &'a [u8; BATCH_B64_PREFIX_BUF_LEN],
+    &'a [u8; 2],
+    usize,
+    usize,
+    usize,
+);
+
 /// Precomputed AArch64 ARMv8 SHA-256 round-8 prefix state `(s8_abcd, s8_efgh, w1, su0(w0, w1))`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) type Sha256W01Pre = (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t);

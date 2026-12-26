@@ -56,6 +56,8 @@ pub(crate) struct TbmTrie<V> {
     pub(crate) free_nodes: Vec<u32>,
     /// 64-bit direct root table (512 KiB) packing direct/inline single-leaf prefixes (`>= 0`), L2 sub-tables (`10`), `TbmNode` walks (`110`), or `TbmLeaf` side-leaves (`111`).
     pub(crate) dir: Vec<u64>,
+    /// 16-bit L1/L2-resident IPv4 fast-path tag table (128 KiB) storing direct-leaf handles (`< 0x8000`) or `TBM_V4_HOT_EXT_FLAG` for cold `dir` lookup.
+    pub(crate) dir_v4_hot: Vec<u16>,
     /// 64-bit 256-entry L2/L3 sub-tables (2 KiB each) packing direct/inline single-leaf prefixes, nested IPv6 L3 tables, `TbmNode` walks, or `TbmLeaf` side-leaves.
     pub(crate) dir_l2: Vec<u64>,
     /// Recycled L2/L3 sub-table slot indices.
