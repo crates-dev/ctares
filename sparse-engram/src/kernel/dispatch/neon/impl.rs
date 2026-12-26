@@ -916,6 +916,39 @@ impl BitPlaneMatrix {
                 }
                 return (acc_a, acc_b);
             }
+            if qa.len() >= 4 && qb.len() >= 4 {
+                let loa: u64 = qa.as_ptr().cast::<u64>().read_unaligned();
+                let lob: u64 = qb.as_ptr().cast::<u64>().read_unaligned();
+                let (s0a, c0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                    Self::neon_load_packed32_half(base, (loa & 0xFFFF) as usize),
+                    Self::neon_load_packed32_half(base, ((loa >> 16) & 0xFFFF) as usize),
+                    Self::neon_load_packed32_half(base, ((loa >> 32) & 0xFFFF) as usize),
+                );
+                let (s0b, c0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                    Self::neon_load_packed32_half(base, (lob & 0xFFFF) as usize),
+                    Self::neon_load_packed32_half(base, ((lob >> 16) & 0xFFFF) as usize),
+                    Self::neon_load_packed32_half(base, ((lob >> 32) & 0xFFFF) as usize),
+                );
+                let w3a: uint64x2_t = Self::neon_load_packed32_half(base, (loa >> 48) as usize);
+                let w3b: uint64x2_t = Self::neon_load_packed32_half(base, (lob >> 48) as usize);
+                let a0: uint64x2_t = veorq_u64(s0a, w3a);
+                let c1a: uint64x2_t = vandq_u64(s0a, w3a);
+                let b0: uint64x2_t = veorq_u64(s0b, w3b);
+                let c1b: uint64x2_t = vandq_u64(s0b, w3b);
+                let mut acc_a: [uint64x2_t; 4] =
+                    [a0, veorq_u64(c0a, c1a), vandq_u64(c0a, c1a), zero];
+                let mut acc_b: [uint64x2_t; 4] =
+                    [b0, veorq_u64(c0b, c1b), vandq_u64(c0b, c1b), zero];
+                let ra: &[u16] = qa.get_unchecked(4..);
+                let rb: &[u16] = qb.get_unchecked(4..);
+                if !ra.is_empty() {
+                    Self::neon_accum_sat4_128(base, ra, &mut acc_a);
+                }
+                if !rb.is_empty() {
+                    Self::neon_accum_sat4_128(base, rb, &mut acc_b);
+                }
+                return (acc_a, acc_b);
+            }
             (
                 Self::neon_init_sat4_128(base, qa, zero),
                 Self::neon_init_sat4_128(base, qb, zero),
@@ -1707,6 +1740,8 @@ impl BitPlaneMatrix {
         // SAFETY: NEON is baseline on little-endian aarch64; all group, sub-group, pair, and single ranges stay within their flat buffers and 16B-striped half-tiles.
         unsafe {
             let zero: uint64x2_t = vdupq_n_u64(0);
+            let mut g_buf: [MaybeUninit<[uint64x2_t; 4]>; 32] =
+                [const { MaybeUninit::uninit() }; 32];
             for (sub_idx, &(planes_base, base_doc)) in sub_tiles.iter().enumerate() {
                 for blk in 0..2usize {
                     let blk_base: *const u8 = planes_base.add(blk * half_bytes);
@@ -1719,137 +1754,176 @@ impl BitPlaneMatrix {
                         next_chunk_ptr
                     };
                     let mut pf_off: usize = 0;
-                    for &(g_off, g_len, sg_start, sg_cnt) in fast_groups {
-                        let g_shared: &[u16] = group_bits.get_unchecked(g_off..g_off + g_len);
-                        let sgs: &[JaccardSubGroupDesc] =
-                            sub_groups.get_unchecked(sg_start..sg_start + sg_cnt);
-                        let g: [uint64x2_t; 4] = Self::neon_init_sat4_128(blk_base, g_shared, zero);
-                        for &(sg_off, sg_len, m_start, m_len) in sgs {
-                            let sg: [uint64x2_t; 4] = if sg_len == 0 {
-                                g
-                            } else {
-                                let mut s: [uint64x2_t; 4] = g;
-                                let sg_bits: &[u16] =
-                                    group_bits.get_unchecked(sg_off..sg_off + sg_len);
-                                Self::neon_accum_sat4_128(blk_base, sg_bits, &mut s);
-                                s
-                            };
-                            let members: &[JaccardPairDesc] =
-                                group_members.get_unchecked(m_start..m_start + m_len);
-                            let mut mi: usize = 0;
-                            while mi + 2 <= m_len {
-                                if pf_off + 256 <= half_bytes {
-                                    Self::neon_prefetch_l2(pf_base.add(pf_off));
-                                    Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
-                                    pf_off += 256;
-                                }
-                                let (sa0, sb0, se0_o, se0_l, ua0_o, ua0_l, ub0_o, ub0_l): JaccardPairDesc =
-                                    *members.get_unchecked(mi);
-                                let (sa1, sb1, se1_o, se1_l, ua1_o, ua1_l, ub1_o, ub1_l): JaccardPairDesc =
-                                    *members.get_unchecked(mi + 1);
-                                let (p0, p1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                                    if se0_l == 0 && se1_l == 0 {
-                                        (sg, sg)
-                                    } else {
+                    let g_cnt: usize = fast_groups.len();
+                    let mut g_base: usize = 0;
+                    while g_base < g_cnt {
+                        let g_take: usize = (g_cnt - g_base).min(32);
+                        let mut k: usize = 0;
+                        while k + 2 <= g_take {
+                            let (g0_off, g0_len, _, _): JaccardGroupDesc =
+                                *fast_groups.get_unchecked(g_base + k);
+                            let (g1_off, g1_len, _, _): JaccardGroupDesc =
+                                *fast_groups.get_unchecked(g_base + k + 1);
+                            let (g0, g1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                                Self::neon_init_sat4_2q_128(
+                                    blk_base,
+                                    group_bits.get_unchecked(g0_off..g0_off + g0_len),
+                                    group_bits.get_unchecked(g1_off..g1_off + g1_len),
+                                    zero,
+                                );
+                            g_buf.get_unchecked_mut(k).write(g0);
+                            g_buf.get_unchecked_mut(k + 1).write(g1);
+                            k += 2;
+                        }
+                        if k < g_take {
+                            let (g_off, g_len, _, _): JaccardGroupDesc =
+                                *fast_groups.get_unchecked(g_base + k);
+                            g_buf.get_unchecked_mut(k).write(Self::neon_init_sat4_128(
+                                blk_base,
+                                group_bits.get_unchecked(g_off..g_off + g_len),
+                                zero,
+                            ));
+                        }
+                        let mut gk: usize = 0;
+                        while gk < g_take {
+                            let (_, _, sg_start, sg_cnt): JaccardGroupDesc =
+                                *fast_groups.get_unchecked(g_base + gk);
+                            let g: [uint64x2_t; 4] = g_buf.get_unchecked(gk).assume_init();
+                            let sgs: &[JaccardSubGroupDesc] =
+                                sub_groups.get_unchecked(sg_start..sg_start + sg_cnt);
+                            for &(sg_off, sg_len, m_start, m_len) in sgs {
+                                let sg: [uint64x2_t; 4] = if sg_len == 0 {
+                                    g
+                                } else {
+                                    let mut s: [uint64x2_t; 4] = g;
+                                    let sg_bits: &[u16] =
+                                        group_bits.get_unchecked(sg_off..sg_off + sg_len);
+                                    Self::neon_accum_sat4_128(blk_base, sg_bits, &mut s);
+                                    s
+                                };
+                                let members: &[JaccardPairDesc] =
+                                    group_members.get_unchecked(m_start..m_start + m_len);
+                                let mut mi: usize = 0;
+                                while mi + 2 <= m_len {
+                                    if pf_off + 256 <= half_bytes {
+                                        Self::neon_prefetch_l2(pf_base.add(pf_off));
+                                        Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                                        pf_off += 256;
+                                    }
+                                    let (sa0, sb0, se0_o, se0_l, ua0_o, ua0_l, ub0_o, ub0_l):
+                                        JaccardPairDesc = *members.get_unchecked(mi);
+                                    let (sa1, sb1, se1_o, se1_l, ua1_o, ua1_l, ub1_o, ub1_l):
+                                        JaccardPairDesc = *members.get_unchecked(mi + 1);
+                                    let (p0, p1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                                        if se0_l == 0 && se1_l == 0 {
+                                            (sg, sg)
+                                        } else {
+                                            Self::neon_accum_sat4_2q_128(
+                                                blk_base,
+                                                sg,
+                                                group_bits.get_unchecked(se0_o..se0_o + se0_l),
+                                                group_bits.get_unchecked(se1_o..se1_o + se1_l),
+                                            )
+                                        };
+                                    let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
                                         Self::neon_accum_sat4_2q_128(
                                             blk_base,
-                                            sg,
-                                            group_bits.get_unchecked(se0_o..se0_o + se0_l),
-                                            group_bits.get_unchecked(se1_o..se1_o + se1_l),
-                                        )
+                                            p0,
+                                            pair_offs_u16.get_unchecked(ua0_o..ua0_o + ua0_l),
+                                            pair_offs_u16.get_unchecked(ub0_o..ub0_o + ub0_l),
+                                        );
+                                    let ge_a0: uint64x2_t =
+                                        Self::neon_threshold_ge_sat4::<THR>(&a0);
+                                    let ge_b0: uint64x2_t =
+                                        Self::neon_threshold_ge_sat4::<THR>(&b0);
+                                    let (a1, b1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                                        Self::neon_accum_sat4_2q_128(
+                                            blk_base,
+                                            p1,
+                                            pair_offs_u16.get_unchecked(ua1_o..ua1_o + ua1_l),
+                                            pair_offs_u16.get_unchecked(ub1_o..ub1_o + ub1_l),
+                                        );
+                                    let ge_a1: uint64x2_t =
+                                        Self::neon_threshold_ge_sat4::<THR>(&a1);
+                                    let ge_b1: uint64x2_t =
+                                        Self::neon_threshold_ge_sat4::<THR>(&b1);
+                                    let any4: uint64x2_t =
+                                        vorrq_u64(vorrq_u64(ge_a0, ge_b0), vorrq_u64(ge_a1, ge_b1));
+                                    if vmaxvq_u32(vreinterpretq_u32_u64(any4)) != 0 {
+                                        for (slot, ge) in
+                                            [(sa0, ge_a0), (sb0, ge_b0), (sa1, ge_a1), (sb1, ge_b1)]
+                                        {
+                                            if vmaxvq_u32(vreinterpretq_u32_u64(ge)) != 0 {
+                                                let q_idx: usize = *q_indices.get_unchecked(slot);
+                                                let (rs, re): (usize, usize) =
+                                                    *q_ranges.get_unchecked(slot);
+                                                Self::neon_recompute_emit_half_hits_cold(
+                                                    blk_base,
+                                                    (blk_doc, cap),
+                                                    q_flat.get_unchecked(rs..re),
+                                                    ge,
+                                                    &mut *out_ptr.add(q_idx),
+                                                    &mut *max_ptr.add(slot),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    mi += 2;
+                                }
+                                if mi < m_len {
+                                    let (
+                                        slot_a,
+                                        slot_b,
+                                        se_off,
+                                        se_len,
+                                        ua_off,
+                                        ua_len,
+                                        ub_off,
+                                        ub_len,
+                                    ): JaccardPairDesc = *members.get_unchecked(mi);
+                                    let p: [uint64x2_t; 4] = if se_len == 0 {
+                                        sg
+                                    } else {
+                                        let mut t: [uint64x2_t; 4] = sg;
+                                        Self::neon_accum_sat4_128(
+                                            blk_base,
+                                            group_bits.get_unchecked(se_off..se_off + se_len),
+                                            &mut t,
+                                        );
+                                        t
                                     };
-                                let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                                    Self::neon_accum_sat4_2q_128(
-                                        blk_base,
-                                        p0,
-                                        pair_offs_u16.get_unchecked(ua0_o..ua0_o + ua0_l),
-                                        pair_offs_u16.get_unchecked(ub0_o..ub0_o + ub0_l),
-                                    );
-                                let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
-                                let ge_b0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b0);
-                                let (a1, b1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                                    Self::neon_accum_sat4_2q_128(
-                                        blk_base,
-                                        p1,
-                                        pair_offs_u16.get_unchecked(ua1_o..ua1_o + ua1_l),
-                                        pair_offs_u16.get_unchecked(ub1_o..ub1_o + ub1_l),
-                                    );
-                                let ge_a1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a1);
-                                let ge_b1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b1);
-                                let any4: uint64x2_t =
-                                    vorrq_u64(vorrq_u64(ge_a0, ge_b0), vorrq_u64(ge_a1, ge_b1));
-                                if vmaxvq_u32(vreinterpretq_u32_u64(any4)) != 0 {
-                                    for (slot, ge) in
-                                        [(sa0, ge_a0), (sb0, ge_b0), (sa1, ge_a1), (sb1, ge_b1)]
-                                    {
-                                        if vmaxvq_u32(vreinterpretq_u32_u64(ge)) != 0 {
-                                            let q_idx: usize = *q_indices.get_unchecked(slot);
-                                            let (rs, re): (usize, usize) =
-                                                *q_ranges.get_unchecked(slot);
-                                            Self::neon_recompute_emit_half_hits_cold(
-                                                blk_base,
-                                                (blk_doc, cap),
-                                                q_flat.get_unchecked(rs..re),
-                                                ge,
-                                                &mut *out_ptr.add(q_idx),
-                                                &mut *max_ptr.add(slot),
-                                            );
-                                        }
-                                    }
-                                }
-                                mi += 2;
-                            }
-                            if mi < m_len {
-                                let (
-                                    slot_a,
-                                    slot_b,
-                                    se_off,
-                                    se_len,
-                                    ua_off,
-                                    ua_len,
-                                    ub_off,
-                                    ub_len,
-                                ): JaccardPairDesc = *members.get_unchecked(mi);
-                                let p: [uint64x2_t; 4] = if se_len == 0 {
-                                    sg
-                                } else {
-                                    let mut t: [uint64x2_t; 4] = sg;
-                                    Self::neon_accum_sat4_128(
-                                        blk_base,
-                                        group_bits.get_unchecked(se_off..se_off + se_len),
-                                        &mut t,
-                                    );
-                                    t
-                                };
-                                let (a, b): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                                    Self::neon_accum_sat4_2q_128(
-                                        blk_base,
-                                        p,
-                                        pair_offs_u16.get_unchecked(ua_off..ua_off + ua_len),
-                                        pair_offs_u16.get_unchecked(ub_off..ub_off + ub_len),
-                                    );
-                                let ge_a: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a);
-                                let ge_b: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b);
-                                let pair_any: uint64x2_t = vorrq_u64(ge_a, ge_b);
-                                if vmaxvq_u32(vreinterpretq_u32_u64(pair_any)) != 0 {
-                                    for (slot, ge) in [(slot_a, ge_a), (slot_b, ge_b)] {
-                                        if vmaxvq_u32(vreinterpretq_u32_u64(ge)) != 0 {
-                                            let q_idx: usize = *q_indices.get_unchecked(slot);
-                                            let (rs, re): (usize, usize) =
-                                                *q_ranges.get_unchecked(slot);
-                                            Self::neon_recompute_emit_half_hits_cold(
-                                                blk_base,
-                                                (blk_doc, cap),
-                                                q_flat.get_unchecked(rs..re),
-                                                ge,
-                                                &mut *out_ptr.add(q_idx),
-                                                &mut *max_ptr.add(slot),
-                                            );
+                                    let (a, b): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                                        Self::neon_accum_sat4_2q_128(
+                                            blk_base,
+                                            p,
+                                            pair_offs_u16.get_unchecked(ua_off..ua_off + ua_len),
+                                            pair_offs_u16.get_unchecked(ub_off..ub_off + ub_len),
+                                        );
+                                    let ge_a: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a);
+                                    let ge_b: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b);
+                                    let pair_any: uint64x2_t = vorrq_u64(ge_a, ge_b);
+                                    if vmaxvq_u32(vreinterpretq_u32_u64(pair_any)) != 0 {
+                                        for (slot, ge) in [(slot_a, ge_a), (slot_b, ge_b)] {
+                                            if vmaxvq_u32(vreinterpretq_u32_u64(ge)) != 0 {
+                                                let q_idx: usize = *q_indices.get_unchecked(slot);
+                                                let (rs, re): (usize, usize) =
+                                                    *q_ranges.get_unchecked(slot);
+                                                Self::neon_recompute_emit_half_hits_cold(
+                                                    blk_base,
+                                                    (blk_doc, cap),
+                                                    q_flat.get_unchecked(rs..re),
+                                                    ge,
+                                                    &mut *out_ptr.add(q_idx),
+                                                    &mut *max_ptr.add(slot),
+                                                );
+                                            }
                                         }
                                     }
                                 }
                             }
+                            gk += 1;
                         }
+                        g_base += g_take;
                     }
                     let mut pi: usize = 0;
                     let p_cnt: usize = fast_pairs.len();

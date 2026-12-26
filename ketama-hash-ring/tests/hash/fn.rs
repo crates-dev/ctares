@@ -909,4 +909,19 @@ fn test_maglev_and_ring_hash_bytes_4_and_large_table_prefetch_parity() {
     for (idx, &k) in mixed_mag_keys.iter().enumerate() {
         assert_eq!(mixed_mag_res[idx], mixed_mag.get(k));
     }
+    let mixed_mag_keys_9: [&[u8]; 9] = [
+        b"uniform-key-len-22-000",
+        b"uniform-key-len-22-001",
+        b"uniform-key-len-22-002",
+        b"uniform-key-len-22-003",
+        b"uniform-key-len-22-004",
+        b"short",
+        b"uniform-key-len-22-006",
+        b"uniform-key-len-22-007",
+        b"uniform-key-len-22-008",
+    ];
+    let mixed_mag_res_9: Vec<Option<&usize>> = mixed_mag.get_batch(&mixed_mag_keys_9);
+    for (idx, &k) in mixed_mag_keys_9.iter().enumerate() {
+        assert_eq!(mixed_mag_res_9[idx], mixed_mag.get(k));
+    }
 }

@@ -204,6 +204,37 @@ pub(crate) const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 /// SWAR broadcast of ASCII `"` (`0x22`) across all 8 lanes.
 pub(crate) const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
 
+/// Precomputed `vqtbl1q_u8` shuffle indices folding big-endian `vrev32q_u8` for packing `0..=15` trailing bytes from the last 16 bytes of a slice.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const SHA256_TAIL_SHUF_16: [[u8; 16]; 16] = {
+    let mut tbl: [[u8; 16]; 16] = [[0x80u8; 16]; 16];
+    let mut rem: usize = 0;
+    while rem < 16 {
+        let mut b: usize = 0;
+        while b < 16 {
+            let orig: usize = b ^ 3;
+            if orig < rem {
+                tbl[rem][b] = (16 - rem + orig) as u8;
+            }
+            b += 1;
+        }
+        rem += 1;
+    }
+    tbl
+};
+
+/// Precomputed `0x80` SHA-256 padding byte masks aligned to `vrev32q_u8` word order for `0..=15` trailing bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const SHA256_TAIL_PAD80_16: [[u8; 16]; 16] = {
+    let mut tbl: [[u8; 16]; 16] = [[0u8; 16]; 16];
+    let mut rem: usize = 0;
+    while rem < 16 {
+        tbl[rem][rem ^ 3] = 0x80u8;
+        rem += 1;
+    }
+    tbl
+};
+
 /// Precomputed two-digit ASCII decimal pairs from `00` to `99`.
 pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\
