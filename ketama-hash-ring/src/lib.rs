@@ -9,8 +9,24 @@ mod ring;
 
 pub use {hash::*, maglev::*, ring::*};
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::arch::aarch64::{
+    uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vaddq_u64, vaddvq_u8, vandq_u8, vcltq_u64,
+    vdupq_n_u64, vgetq_lane_u64, vld1q_u8, vld1q_u64, vreinterpretq_u8_u16, vreinterpretq_u16_u32,
+    vreinterpretq_u32_u64, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32,
+};
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(debug_assertions))]
+use std::arch::is_x86_feature_detected;
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+use std::arch::x86_64::{
+    __m256i, _mm256_add_epi64, _mm256_cmpgt_epi64, _mm256_loadu_si256, _mm256_set1_epi64x,
+    _mm256_storeu_si256, _mm256_xor_si256,
+};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::{

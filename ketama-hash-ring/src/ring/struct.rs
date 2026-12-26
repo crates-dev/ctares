@@ -32,6 +32,8 @@ pub struct ConsistentHashRing<N> {
     pub(crate) eytzinger_nodes: Vec<u32>,
     /// Original sorted ring slot index parallel to `eytzinger_keys` for clockwise replica walks.
     pub(crate) eytzinger_slots: Vec<u32>,
-    /// 4097-entry L1-resident prefix offset table narrowing searches by `target >> 52`.
+    /// Adaptive L1-resident prefix offset table (`4097` or `16385` entries) narrowing searches by `target >> radix_shift`.
     pub(crate) radix_offsets: Vec<u32>,
+    /// Right-shift bit count (`52` for 12-bit radix, `50` for 14-bit radix on large rings).
+    pub(crate) radix_shift: u32,
 }
