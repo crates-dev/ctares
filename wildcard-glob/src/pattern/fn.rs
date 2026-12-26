@@ -434,6 +434,63 @@ fn find_slash(bytes: &[u8]) -> Option<usize> {
     find_byte(bytes, PATH_SEP_BYTE)
 }
 
+/// Returns the byte offset of the last `/` in `bytes`, or `None` if absent.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Byte slice to scan from the end.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Last index of `b'/'`, or `None`.
+#[inline(always)]
+fn rfind_slash(bytes: &[u8]) -> Option<usize> {
+    let mut i: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is baseline on little-endian aarch64 and `i >= 16` keeps `i - 16..i` in bounds.
+        unsafe {
+            let vslash: uint8x16_t = vdupq_n_u8(PATH_SEP_BYTE);
+            while i >= 16 {
+                let start: usize = i - 16;
+                let mask: u64 = neon_byte_mask(vceqq_u8(vld1q_u8(ptr.add(start)), vslash));
+                if mask != 0 {
+                    let lane: usize = 15 - ((mask.leading_zeros() as usize) >> 2);
+                    return Some(start + lane);
+                }
+                i = start;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"` and `i >= 16` keeps `i - 16..i` in bounds.
+        unsafe {
+            let vslash: __m128i = _mm_set1_epi8(PATH_SEP_BYTE as i8);
+            while i >= 16 {
+                let start: usize = i - 16;
+                let mask: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(start).cast::<__m128i>()),
+                    vslash,
+                )) as u32;
+                if mask != 0 {
+                    let lane: usize = 31 - (mask.leading_zeros() as usize);
+                    return Some(start + lane);
+                }
+                i = start;
+            }
+        }
+    }
+    while i > 0 {
+        i -= 1;
+        if unsafe { *ptr.add(i) } == PATH_SEP_BYTE {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Returns whether `bytes` contains at least one `/` byte.
 ///
 /// # Arguments
@@ -445,6 +502,28 @@ fn find_slash(bytes: &[u8]) -> Option<usize> {
 /// - `bool` - `true` when `b'/'` appears in `bytes`.
 #[inline(always)]
 fn contains_slash(bytes: &[u8]) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let len: usize = bytes.len();
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is baseline on little-endian aarch64 and all 16-byte loads stay within `0..len`.
+            unsafe {
+                let vslash: uint8x16_t = vdupq_n_u8(PATH_SEP_BYTE);
+                let mut i: usize = 0;
+                while i + 16 <= len {
+                    if vmaxvq_u8(vceqq_u8(vld1q_u8(ptr.add(i)), vslash)) != 0 {
+                        return true;
+                    }
+                    i += 16;
+                }
+                if i < len {
+                    return vmaxvq_u8(vceqq_u8(vld1q_u8(ptr.add(len - 16)), vslash)) != 0;
+                }
+            }
+            return false;
+        }
+    }
     find_slash(bytes).is_some()
 }
 
@@ -486,6 +565,20 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                     hits &= hits - 1;
                 }
                 i += 16;
+            }
+            if i <= limit && limit + 1 >= 16 {
+                let tail_i: usize = limit + 1 - 16;
+                let c0: uint8x16_t = vceqq_u8(vld1q_u8(hptr.add(tail_i)), vfirst);
+                let c1: uint8x16_t = vceqq_u8(vld1q_u8(hptr.add(tail_i + last_idx)), vlast);
+                let mut hits: u64 = neon_byte_mask(vandq_u8(c0, c1));
+                while hits != 0 {
+                    let off: usize = tail_i + ((hits.trailing_zeros() as usize) >> 2);
+                    if haystack.get_unchecked(off..off + nlen) == needle {
+                        return Some(off);
+                    }
+                    hits &= hits - 1;
+                }
+                return None;
             }
         }
     }
@@ -644,6 +737,58 @@ fn build_tokens_branch(
             mid,
             slash_offset,
             suffix,
+        };
+    }
+    let mut pure_wild_lit: bool = true;
+    for tok in &mid_tokens {
+        if matches!(tok, GlobToken::AnyChar | GlobToken::Class(_)) {
+            pure_wild_lit = false;
+            break;
+        }
+    }
+    if pure_wild_lit {
+        let mut steps: Vec<(bool, String, Option<usize>)> = Vec::new();
+        let mut k: usize = 0;
+        let mut min_mid: usize = 0;
+        let tail_dstar: bool = loop {
+            let is_dstar: bool = mid_tokens[k] == GlobToken::DoubleStar;
+            k += 1;
+            if k == mlen {
+                break is_dstar;
+            }
+            let mut lit: String = String::new();
+            while let GlobToken::Literal(ch) = mid_tokens[k] {
+                lit.push(ch);
+                k += 1;
+            }
+            min_mid += lit.len();
+            let slash_off: Option<usize> = find_slash(lit.as_bytes());
+            steps.push((is_dstar, lit, slash_off));
+        };
+        let mut tail_split_idx: usize = usize::MAX;
+        if path_aware && !tail_dstar {
+            let mut idx_s: usize = steps.len();
+            while idx_s > 0 {
+                idx_s -= 1;
+                let (is_ds, lit, slash_off): &(bool, String, Option<usize>) = &steps[idx_s];
+                if slash_off.is_some() {
+                    if *is_ds && lit.as_bytes().ends_with(&[PATH_SEP_BYTE]) {
+                        tail_split_idx = idx_s;
+                    }
+                    break;
+                }
+                if *is_ds {
+                    break;
+                }
+            }
+        }
+        return CompiledBranch::WildAnchors {
+            min_len: prefix.len() + suffix.len() + min_mid,
+            prefix,
+            suffix,
+            steps,
+            tail_dstar,
+            tail_split_idx,
         };
     }
     let mut min_mid_bytes: usize = 0;
@@ -853,7 +998,9 @@ pub(crate) fn branch_min_len(branch: &CompiledBranch) -> usize {
             suffix,
             ..
         } => prefix.len() + mid.len() + suffix.len(),
-        CompiledBranch::Tokens { min_len, .. } => *min_len,
+        CompiledBranch::WildAnchors { min_len, .. } | CompiledBranch::Tokens { min_len, .. } => {
+            *min_len
+        }
     }
 }
 
@@ -886,7 +1033,8 @@ pub(crate) fn branch_anchor_bytes(branch: &CompiledBranch) -> (Option<u8>, Optio
             suffix.as_bytes().last().copied(),
         ),
         CompiledBranch::Contains(_) => (None, None),
-        CompiledBranch::Tokens { prefix, suffix, .. } => (
+        CompiledBranch::WildAnchors { prefix, suffix, .. }
+        | CompiledBranch::Tokens { prefix, suffix, .. } => (
             prefix.as_bytes().first().copied(),
             suffix.as_bytes().last().copied(),
         ),
@@ -988,6 +1136,23 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
                 && &body[pos..pos + m_len] == mid.as_bytes()
                 && !contains_slash(&body[pos + m_len..])
         }
+        CompiledBranch::WildAnchors {
+            prefix,
+            suffix,
+            min_len,
+            steps,
+            tail_dstar,
+            tail_split_idx,
+        } => {
+            if candidate.len() < *min_len
+                || !candidate.starts_with(prefix.as_str())
+                || !candidate.ends_with(suffix.as_str())
+            {
+                return false;
+            }
+            let body: &[u8] = &candidate.as_bytes()[prefix.len()..candidate.len() - suffix.len()];
+            match_wild_anchors(steps, *tail_dstar, *tail_split_idx, body)
+        }
         CompiledBranch::Tokens {
             prefix,
             suffix,
@@ -1004,6 +1169,133 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
             let mid: &str = &candidate[prefix.len()..candidate.len() - suffix.len()];
             match_tokens(tokens, classes, mid, path_aware)
         }
+    }
+}
+
+/// Evaluates a pre-extracted multi-wildcard literal-anchor sequence against `body` with SIMD anchor jumps and O(1) tail-slash split.
+///
+/// # Arguments
+///
+/// - `&[(bool, String, Option<usize>)]` - Pre-extracted `(crosses_slash, literal, first_slash_offset)` steps.
+/// - `bool` - Whether the trailing wildcard crosses `/` (`true` for `**`, `false` for `*`).
+/// - `usize` - Precomputed tail-slash split step index (`usize::MAX` when unavailable).
+/// - `&[u8]` - Candidate body bytes after stripping prefix and suffix.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `body` matches all anchor steps.
+#[inline(always)]
+fn match_wild_anchors(
+    steps: &[(bool, String, Option<usize>)],
+    tail_dstar: bool,
+    tail_split_idx: usize,
+    body: &[u8],
+) -> bool {
+    if tail_split_idx < steps.len() {
+        let Some(ls) = rfind_slash(body) else {
+            return false;
+        };
+        let mut seg_pos: usize = ls + 1;
+        let mut j: usize = tail_split_idx + 1;
+        while j < steps.len() {
+            let lit: &[u8] = steps[j].1.as_bytes();
+            let rem: &[u8] = &body[seg_pos..];
+            if rem.len() < lit.len() {
+                return false;
+            }
+            let Some(off) = find_bytes(rem, lit) else {
+                return false;
+            };
+            seg_pos += off + lit.len();
+            j += 1;
+        }
+        let split_lit: &[u8] = steps[tail_split_idx].1.as_bytes();
+        let head_end: usize = ls + 1;
+        if head_end < split_lit.len() || &body[head_end - split_lit.len()..head_end] != split_lit {
+            return false;
+        }
+        if tail_split_idx == 0 {
+            return true;
+        }
+        return match_wild_anchors_linear(
+            &steps[..tail_split_idx],
+            true,
+            &body[..head_end - split_lit.len()],
+        );
+    }
+    match_wild_anchors_linear(steps, tail_dstar, body)
+}
+
+/// Linear-time single-`DoubleStar`-backtrack matcher for pre-extracted literal-anchor steps.
+///
+/// # Arguments
+///
+/// - `&[(bool, String, Option<usize>)]` - Anchor steps `(crosses_slash, literal, first_slash_offset)`.
+/// - `bool` - Whether the trailing wildcard crosses `/`.
+/// - `&[u8]` - Candidate body bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `body` matches the anchor sequence.
+#[inline]
+fn match_wild_anchors_linear(
+    steps: &[(bool, String, Option<usize>)],
+    tail_dstar: bool,
+    body: &[u8],
+) -> bool {
+    let slen: usize = steps.len();
+    let blen: usize = body.len();
+    let mut si: usize = 0;
+    let mut bi: usize = 0;
+    let mut bt: Option<(usize, usize)> = None;
+    loop {
+        if si == slen {
+            if tail_dstar || !contains_slash(&body[bi..]) {
+                return true;
+            }
+        } else {
+            let (is_dstar, lit_str, slash_opt): &(bool, String, Option<usize>) = &steps[si];
+            let lit: &[u8] = lit_str.as_bytes();
+            if *is_dstar {
+                if blen - bi < lit.len() {
+                    return false;
+                }
+                let Some(off) = find_bytes(&body[bi..], lit) else {
+                    return false;
+                };
+                let hit: usize = bi + off;
+                bt = Some((si, hit + 1));
+                bi = hit + lit.len();
+                si += 1;
+                continue;
+            }
+            if let Some(slash_off) = *slash_opt {
+                if let Some(fs) = find_slash(&body[bi..])
+                    && fs >= slash_off
+                {
+                    let hit: usize = bi + fs - slash_off;
+                    if hit + lit.len() <= blen && &body[hit..hit + lit.len()] == lit {
+                        bi = hit + lit.len();
+                        si += 1;
+                        continue;
+                    }
+                }
+            } else {
+                let seg_end: usize = find_slash(&body[bi..]).map_or(blen, |s: usize| bi + s);
+                if seg_end - bi >= lit.len()
+                    && let Some(off) = find_bytes(&body[bi..seg_end], lit)
+                {
+                    bi += off + lit.len();
+                    si += 1;
+                    continue;
+                }
+            }
+        }
+        let Some((bt_si, bt_from)) = bt else {
+            return false;
+        };
+        si = bt_si;
+        bi = bt_from;
     }
 }
 

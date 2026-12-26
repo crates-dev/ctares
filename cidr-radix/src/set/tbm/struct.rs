@@ -13,7 +13,21 @@ pub(crate) struct TbmNode {
     pub(crate) dir_best: u32,
 }
 
-/// Arena-backed 4-bit stride Tree-Bitmap with a 64-bit inline-leaf DIR-16 root and L2/L3 sub-tables.
+/// Cache-line-aligned 64-byte compact side-leaf storing up to 4 deeper routes (`<= 32` extra bits) sorted longest-prefix first.
+#[repr(align(64))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TbmLeaf {
+    /// MSB-aligned 32-bit masked sub-prefix network addresses (`1` with mask `0` marks an unused slot).
+    pub(crate) nets: [u32; 4],
+    /// 32-bit prefix masks matching `nets` (`0` for unused slots).
+    pub(crate) masks: [u32; 4],
+    /// Route handles (`val_id + 1`) matching `nets`.
+    pub(crate) vals: [u32; 4],
+    /// Inherited covering route handle (`val_id + 1`, or `0`) when none of the 4 routes match.
+    pub(crate) fallback: u32,
+}
+
+/// Arena-backed 4-bit stride Tree-Bitmap with a 64-bit inline-leaf DIR-16 root, compact side-leaves, and L2/L3 sub-tables.
 #[derive(Clone, Debug)]
 pub(crate) struct TbmTrie<V> {
     /// Compact 16-byte Tree-Bitmap node arena (index `0` is always the root when non-empty).
@@ -28,12 +42,16 @@ pub(crate) struct TbmTrie<V> {
     pub(crate) free_values: Vec<u32>,
     /// Recycled pruned node indices.
     pub(crate) free_nodes: Vec<u32>,
-    /// 64-bit direct root table (512 KiB) packing direct/inline single-leaf prefixes (`>= 0`), L2 sub-tables (`bit 63`), or `TbmNode` walks (`bits 63..62`).
+    /// 64-bit direct root table (512 KiB) packing direct/inline single-leaf prefixes (`>= 0`), L2 sub-tables (`10`), `TbmNode` walks (`110`), or `TbmLeaf` side-leaves (`111`).
     pub(crate) dir: Vec<u64>,
-    /// 64-bit 256-entry L2/L3 sub-tables (2 KiB each) packing direct/inline single-leaf prefixes, nested IPv6 L3 tables, or `TbmNode` walks.
+    /// 64-bit 256-entry L2/L3 sub-tables (2 KiB each) packing direct/inline single-leaf prefixes, nested IPv6 L3 tables, `TbmNode` walks, or `TbmLeaf` side-leaves.
     pub(crate) dir_l2: Vec<u64>,
     /// Recycled L2/L3 sub-table slot indices.
     pub(crate) free_l2: Vec<u32>,
+    /// Cache-line-aligned 64-byte compact 4-route side-leaf arena eliminating L2 bloat and multi-hop pointer chases.
+    pub(crate) leaves: Vec<TbmLeaf>,
+    /// Recycled compact side-leaf slot indices.
+    pub(crate) free_leaves: Vec<u32>,
     /// Number of active routes stored in this trie.
     pub(crate) len: usize,
 }

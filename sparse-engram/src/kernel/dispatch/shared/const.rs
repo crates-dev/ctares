@@ -129,6 +129,12 @@ pub(crate) const SWAR_PRUNE_MIN_REM: usize = 4;
 #[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
 pub(crate) const SWAR_JACCARD_PAIR_MIN_SHARED: usize = 2;
 
+/// Minimum common shared bits required to fuse consecutive Jaccard pairs into a multi-query prefix group.
+#[cfg(target_endian = "little")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
+pub(crate) const SWAR_JACCARD_QUAD_MIN_SHARED: usize = 2;
+
 /// Minimum words-per-plane row stride (`256 * 4 = 1024B`) before GotoBLAS 2D tile packing activates to eliminate cache-set aliasing and DTLB thrashing.
 pub(crate) const SWAR_PACK_MIN_WPP: usize = 256;
 

@@ -740,6 +740,98 @@ impl BitPlaneMatrix {
         (pair_bits, pairs)
     }
 
+    /// Fuses consecutive locality-chained Jaccard pairs into 4+-query shared-prefix groups using an exact plane-load cost model.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u16]` - Flat bit-plane buffer backing `fast_pairs`.
+    /// - `&[JaccardPairDesc]` - Paired queries (`slot_b != usize::MAX`) in locality-chained order.
+    ///
+    /// # Returns
+    ///
+    /// - `JaccardGroupPlan` - `(group_bits, groups, group_members, solo_pairs)` where `group_members` store pair-extra shared offsets into `group_bits` and unique offsets into `pair_bits`.
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
+    pub(crate) fn build_packed_jaccard_groups(
+        pair_bits: &[u16],
+        fast_pairs: &[JaccardPairDesc],
+    ) -> JaccardGroupPlan {
+        let mut group_bits: Vec<u16> = Vec::new();
+        let mut groups: Vec<JaccardGroupDesc> = Vec::new();
+        let mut group_members: Vec<JaccardPairDesc> = Vec::new();
+        let mut solo_pairs: Vec<JaccardPairDesc> = Vec::with_capacity(fast_pairs.len());
+        let mut g_cur: [u16; 64] = [0; 64];
+        let mut g_next: [u16; 64] = [0; 64];
+        let mut extra_tmp: [u16; 64] = [0; 64];
+        let total: usize = fast_pairs.len();
+        let mut idx: usize = 0;
+        while idx < total {
+            let p0: JaccardPairDesc = fast_pairs[idx];
+            let s0: &[u16] = &pair_bits[p0.2..p0.2 + p0.3];
+            let mut g_len: usize = s0.len();
+            g_cur[..g_len].copy_from_slice(s0);
+            let mut end: usize = idx + 1;
+            while end < total {
+                let pk: JaccardPairDesc = fast_pairs[end];
+                let sk: &[u16] = &pair_bits[pk.2..pk.2 + pk.3];
+                let mut n_len: usize = 0;
+                let mut ia: usize = 0;
+                let mut ib: usize = 0;
+                while ia < g_len && ib < sk.len() {
+                    let va: u16 = g_cur[ia];
+                    let vb: u16 = sk[ib];
+                    if va == vb {
+                        g_next[n_len] = va;
+                        n_len += 1;
+                        ia += 1;
+                        ib += 1;
+                    } else if va < vb {
+                        ia += 1;
+                    } else {
+                        ib += 1;
+                    }
+                }
+                let m: usize = end - idx;
+                if n_len < SWAR_JACCARD_QUAD_MIN_SHARED || m * n_len <= (m - 1) * g_len {
+                    break;
+                }
+                g_cur[..n_len].copy_from_slice(&g_next[..n_len]);
+                g_len = n_len;
+                end += 1;
+            }
+            if end - idx >= 2 {
+                let g_off: usize = group_bits.len();
+                group_bits.extend_from_slice(&g_cur[..g_len]);
+                let m_start: usize = group_members.len();
+                for &p in &fast_pairs[idx..end] {
+                    let ps: &[u16] = &pair_bits[p.2..p.2 + p.3];
+                    let mut e_len: usize = 0;
+                    let mut ip: usize = 0;
+                    let mut ig: usize = 0;
+                    while ip < ps.len() {
+                        let vp: u16 = ps[ip];
+                        if ig < g_len && g_cur[ig] == vp {
+                            ig += 1;
+                        } else {
+                            extra_tmp[e_len] = vp;
+                            e_len += 1;
+                        }
+                        ip += 1;
+                    }
+                    let se_off: usize = group_bits.len();
+                    group_bits.extend_from_slice(&extra_tmp[..e_len]);
+                    group_members.push((p.0, p.1, se_off, e_len, p.4, p.5, p.6, p.7));
+                }
+                groups.push((g_off, g_len, m_start, end - idx));
+            } else {
+                solo_pairs.push(p0);
+            }
+            idx = end;
+        }
+        (group_bits, groups, group_members, solo_pairs)
+    }
+
     /// Accumulates `bits` into the 6-plane scalar SWAR vertical adder `(c0..c5)`.
     ///
     /// # Arguments

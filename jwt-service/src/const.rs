@@ -185,6 +185,15 @@ pub(crate) const B64URL_SIG_SHIFT_EVEN: [i16; 8] = [-10, -6, -10, -6, -10, -6, -
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const B64URL_SIG_SHIFT_ODD: [i16; 8] = [4, 8, 4, 8, 4, 8, 4, 8];
 
+/// SWAR broadcast constant `0x0101_0101_0101_0101` for zero-byte detection.
+pub(crate) const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR high-bit mask `0x8080_8080_8080_8080` for zero-byte detection.
+pub(crate) const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast of ASCII `"` (`0x22`) across all 8 lanes.
+pub(crate) const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
+
 /// Precomputed two-digit ASCII decimal pairs from `00` to `99`.
 pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

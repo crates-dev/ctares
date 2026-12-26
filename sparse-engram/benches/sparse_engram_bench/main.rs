@@ -212,4 +212,45 @@ fn bench_ultra_large_uncorrelated_swar() {
         "[swar_64k_2048x512] total_rows={} elapsed={:?} throughput={:.1}q/s",
         total_hits, elapsed, qps
     );
+    let mut clustered: Vec<Sdr> = Vec::with_capacity(BENCH_SWAR_LARGE_QUERIES);
+    let mut centroids: Vec<Vec<u16>> = Vec::with_capacity(32);
+    for _ in 0..32usize {
+        let Ok(base) =
+            Sdr::random_block_code(BENCH_SWAR_LARGE_WIDTH, BENCH_SWAR_LARGE_ACTIVE, &mut rng)
+        else {
+            return;
+        };
+        centroids.push(base.get_bits()[..24].to_vec());
+    }
+    for q_idx in 0..BENCH_SWAR_LARGE_QUERIES {
+        let mut bits: Vec<u16> = centroids[q_idx & 31].clone();
+        let mut extra: usize = 0;
+        while extra < 8 {
+            let candidate: u16 =
+                ((rng.next_u64() as usize) % usize::from(BENCH_SWAR_LARGE_WIDTH)) as u16;
+            if !bits.contains(&candidate) {
+                bits.push(candidate);
+                extra += 1;
+            }
+        }
+        bits.sort_unstable();
+        let Ok(sdr) = Sdr::from_bits(BENCH_SWAR_LARGE_WIDTH, bits) else {
+            return;
+        };
+        clustered.push(sdr);
+    }
+    let c_refs: Vec<&Sdr> = clustered.iter().collect();
+    let start_c: Instant = Instant::now();
+    let mut c_hits: usize = 0;
+    for _ in 0..3usize {
+        let rows: Vec<Vec<BitOverlap>> =
+            matrix.query_overlaps_batch_swar(black_box(&c_refs), 5, Some(10));
+        c_hits += black_box(rows.len());
+    }
+    let c_elapsed: Duration = start_c.elapsed();
+    let c_qps: f64 = (3 * BENCH_SWAR_LARGE_QUERIES) as f64 / c_elapsed.as_secs_f64();
+    println!(
+        "[swar_64k_2048x512_clustered] total_rows={} elapsed={:?} throughput={:.1}q/s",
+        c_hits, c_elapsed, c_qps
+    );
 }

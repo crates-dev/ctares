@@ -212,4 +212,80 @@ fn b64url_decode_raw_simd_exhaustive_alphabet_and_rejects() {
             .unwrap_err(),
         JwtValidationError::Expired
     );
+    let mut plain_out: [u8; 96] = [0u8; 96];
+    assert_eq!(
+        unsafe { b64url_decode_raw_plain(b"A", plain_out.as_mut_ptr()) },
+        None
+    );
+    assert_eq!(
+        unsafe { b64url_decode_raw_plain(b"A!", plain_out.as_mut_ptr()) },
+        None
+    );
+    assert_eq!(
+        unsafe { b64url_decode_raw_plain(b"AB", plain_out.as_mut_ptr()) },
+        None
+    );
+    assert_eq!(
+        unsafe { b64url_decode_raw_plain(b"AA!", plain_out.as_mut_ptr()) },
+        None
+    );
+    assert_eq!(
+        unsafe { b64url_decode_raw_plain(b"AAB", plain_out.as_mut_ptr()) },
+        None
+    );
+    assert_eq!(
+        unsafe { b64url_decode_raw_plain(b"AAA!", plain_out.as_mut_ptr()) },
+        None
+    );
+    for raw_in in [
+        b"\\ab".as_slice(),
+        b"a\\b".as_slice(),
+        b"ab\\".as_slice(),
+        b"a\x01b".as_slice(),
+        b"ab\x01".as_slice(),
+        b"\\".as_slice(),
+        b"\x01".as_slice(),
+        b"\\a".as_slice(),
+        b"a\\".as_slice(),
+        b"a\x01".as_slice(),
+        b"abc".as_slice(),
+        b"ab".as_slice(),
+        b"a".as_slice(),
+    ] {
+        let mut enc: Vec<u8> = vec![0u8; JwtTlsScratch::b64url_encoded_len(raw_in.len())];
+        unsafe {
+            b64url_encode_raw(raw_in, enc.as_mut_ptr());
+        }
+        let dec: (usize, bool) =
+            unsafe { b64url_decode_raw_plain(&enc, plain_out.as_mut_ptr()) }.unwrap();
+        assert_eq!(dec.0, raw_in.len());
+        assert_eq!(&plain_out[..dec.0], raw_in);
+    }
+    assert_eq!(scan_ascii_quote_swar(b"no_quote_here", 0), None);
+    let short_msg: &[u8] = b"short_msg_under_64_bytes";
+    let exact64_msg: [u8; 64] = [b'x'; 64];
+    let mut s_short: [u8; HS256_SIGNATURE_B64_LEN] = [0u8; HS256_SIGNATURE_B64_LEN];
+    let mut s_exact: [u8; HS256_SIGNATURE_B64_LEN] = [0u8; HS256_SIGNATURE_B64_LEN];
+    unsafe {
+        hmac_sha256_b64_into(&inner, &outer, short_msg, s_short.as_mut_ptr());
+        hmac_sha256_b64_into(&inner, &outer, &exact64_msg, s_exact.as_mut_ptr());
+    }
+    assert_eq!(
+        hmac_sha256_verify_b64_batch_4(
+            &inner,
+            &outer,
+            [short_msg, short_msg, short_msg, short_msg],
+            [&s_short, &s_short, &s_short, &s_short],
+        ),
+        [true, true, true, true]
+    );
+    assert_eq!(
+        hmac_sha256_verify_b64_batch_4(
+            &inner,
+            &outer,
+            [&exact64_msg, &exact64_msg, &exact64_msg, &exact64_msg],
+            [&s_exact, &s_exact, &s_exact, &s_exact],
+        ),
+        [true, true, true, true]
+    );
 }

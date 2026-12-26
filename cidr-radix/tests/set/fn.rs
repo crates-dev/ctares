@@ -1813,3 +1813,130 @@ fn test_inline_single_leaf_v4_v6_all_depths_and_fallback_edges() {
         Some(&3)
     );
 }
+
+#[test]
+fn test_tbm_compact_leaf_multi_route_and_reclaim() {
+    let mut map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = map.insert(IpCidr::parse("0.0.0.0/0").unwrap(), 1);
+    let _: Option<u32> = map.insert(IpCidr::parse("10.10.0.0/20").unwrap(), 20);
+    let _: Option<u32> = map.insert(IpCidr::parse("10.10.1.0/24").unwrap(), 24);
+    let _: Option<u32> = map.insert(IpCidr::parse("10.10.1.128/25").unwrap(), 25);
+    let _: Option<u32> = map.insert(IpCidr::parse("10.10.1.192/26").unwrap(), 26);
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 10, 1, 200)), Some(&26));
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 10, 1, 130)), Some(&25));
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 10, 1, 10)), Some(&24));
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 10, 2, 10)), Some(&20));
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 10, 200, 1)), Some(&1));
+    let _: Option<u32> = map.insert(IpCidr::parse("10.10.128.0/24").unwrap(), 128);
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 10, 128, 5)), Some(&128));
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 10, 1, 200)), Some(&26));
+    assert_eq!(
+        map.remove(IpCidr::parse("10.10.128.0/24").unwrap()),
+        Some(128)
+    );
+    assert_eq!(map.get_v4(Ipv4Addr::new(10, 10, 1, 200)), Some(&26));
+    let _: Option<u32> = map.insert(IpCidr::parse("::/0").unwrap(), 100);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:db8:1234:5678::/64").unwrap(), 64);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:db8:1234:5600::/56").unwrap(), 56);
+    assert_eq!(
+        map.get_v6(Ipv6Addr::from_str("2001:db8:1234:5678::1").unwrap()),
+        Some(&64)
+    );
+    assert_eq!(
+        map.get_v6(Ipv6Addr::from_str("2001:db8:1234:5601::1").unwrap()),
+        Some(&56)
+    );
+    assert_eq!(
+        map.get_v6(Ipv6Addr::from_str("2001:db8:1234:9999::1").unwrap()),
+        Some(&100)
+    );
+    for k in 0..8u16 {
+        let cidr: String = format!("2001:db8:{:x}:1000::/64", k * 16);
+        let _: Option<u32> = map.insert(IpCidr::parse(&cidr).unwrap(), 500 + u32::from(k));
+    }
+    let v6_batch: Vec<u128> = (0..64u16)
+        .map(|k: u16| {
+            u128::from(Ipv6Addr::from_str(&format!("2001:db8:{:x}:1000::1", (k & 7) * 16)).unwrap())
+        })
+        .collect();
+    let res6: Vec<Option<&u32>> = map.lookup_v6_u128_batch(&v6_batch);
+    for (idx, &raw) in v6_batch.iter().enumerate() {
+        assert_eq!(res6[idx], map.get_v6(Ipv6Addr::from(raw)));
+    }
+    let mut dense: IpCidrMap<u32> = IpCidrMap::new();
+    for k in 0..8u8 {
+        let _: Option<u32> = dense.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 50, k * 16, 0), 24).unwrap()),
+            100 + u32::from(k),
+        );
+    }
+    for k in 0..6u8 {
+        let _: Option<u32> = dense.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 50, 0, k * 16), 30).unwrap()),
+            200 + u32::from(k),
+        );
+    }
+    for k in 0..6u8 {
+        let _: Option<u32> = dense.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 51, k, 0), 32).unwrap()),
+            300 + u32::from(k),
+        );
+    }
+    let v4_q: Vec<u32> = (0..64u8)
+        .map(|i: u8| match i % 3 {
+            0 => u32::from(Ipv4Addr::new(10, 50, (i % 8) * 16, (i % 6) * 16)),
+            1 => u32::from(Ipv4Addr::new(10, 51, i % 6, 0)),
+            _ => u32::from(Ipv4Addr::new(10, 50, 16, 1)),
+        })
+        .collect();
+    let v4_got: Vec<Option<&u32>> = dense.lookup_v4_u32_batch(&v4_q);
+    for (idx, &raw) in v4_q.iter().enumerate() {
+        assert_eq!(v4_got[idx], dense.get_v4(Ipv4Addr::from(raw)));
+    }
+    for sub in 0..6u16 {
+        let _: Option<u32> = dense.insert(
+            IpCidr::parse(&format!("2006:{:x}::/28", 0x1000 + sub * 0x10)).unwrap(),
+            400 + u32::from(sub),
+        );
+    }
+    for sub in 0..6u16 {
+        let _: Option<u32> = dense.insert(
+            IpCidr::parse(&format!("2006:{:x}::/28", 0x2000 + sub * 0x10)).unwrap(),
+            450 + u32::from(sub),
+        );
+    }
+    for sub in 0..6u16 {
+        let _: Option<u32> = dense.insert(
+            IpCidr::parse(&format!("2006:1000:1:{:x}::/64", sub * 0x1000)).unwrap(),
+            500 + u32::from(sub),
+        );
+    }
+    let _: Option<u32> = dense.insert(IpCidr::parse("2006:1010:2:3::/64").unwrap(), 599);
+    let v6_q: Vec<u128> = (0..64u16)
+        .map(|i: u16| {
+            u128::from(
+                Ipv6Addr::from_str(&format!("2006:1000:1:{:x}::1", (i % 6) * 0x1000)).unwrap(),
+            )
+        })
+        .collect();
+    let v6_got: Vec<Option<&u32>> = dense.lookup_v6_u128_batch(&v6_q);
+    for (idx, &raw) in v6_q.iter().enumerate() {
+        assert_eq!(v6_got[idx], dense.get_v6(Ipv6Addr::from(raw)));
+    }
+    for sub in 0..6u16 {
+        let _: Option<u32> =
+            dense.remove(IpCidr::parse(&format!("2006:{:x}::/28", 0x2000 + sub * 0x10)).unwrap());
+    }
+    for sub in 0..6u16 {
+        let _: Option<u32> =
+            dense.remove(IpCidr::parse(&format!("2006:{:x}::/28", 0x1000 + sub * 0x10)).unwrap());
+    }
+    for sub in 0..6u16 {
+        let _: Option<u32> =
+            dense.remove(IpCidr::parse(&format!("2006:1000:1:{:x}::/64", sub * 0x1000)).unwrap());
+    }
+    assert_eq!(
+        dense.get_v6(Ipv6Addr::from_str("2006:1010:2:3::1").unwrap()),
+        Some(&599)
+    );
+}
