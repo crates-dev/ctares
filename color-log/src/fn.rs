@@ -372,15 +372,20 @@ fn shard_index_for(dir: &str, base_path: &str) -> usize {
     ((h ^ (h >> 32)) as usize) & (LOG_CACHE_SHARDS - 1)
 }
 
-/// Opens (creating parent directories lazily on `NotFound`) and appends log bytes to disk.
+/// Acquires the sharded cached log file handle (rotating lazily when `file_size > limit_file_size`)
+/// and invokes `writer` to append `byte_len` bytes.
 ///
 /// # Arguments
 ///
 /// - `&str` - Subdirectory for the log level.
 /// - `&str` - Base log directory path.
 /// - `usize` - Maximum file size limit in bytes.
-/// - `&[u8]` - Pre-formatted log bytes to append.
-pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize, out: &[u8]) {
+/// - `usize` - Number of bytes `writer` will append.
+/// - `F` - Closure writing the payload into the opened `&mut File`.
+fn with_log_file<F>(dir: &str, base_path: &str, limit_file_size: usize, byte_len: usize, writer: F)
+where
+    F: FnOnce(&mut File),
+{
     let day_num: u64 = cached_utc_day();
     let shards: &[LogFileCacheShard; LOG_CACHE_SHARDS] = LOG_FILE_CACHE.get_or_init(|| {
         Box::new(array::from_fn(|_: usize| LogFileCacheShard {
@@ -401,8 +406,8 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
         }
         let entry: &mut CachedLogFile = &mut cache[0];
         if entry.file_size <= limit_file_size {
-            let _: Result<(), Error> = Write::write_all(&mut entry.file, out);
-            entry.file_size = entry.file_size.saturating_add(out.len());
+            writer(&mut entry.file);
+            entry.file_size = entry.file_size.saturating_add(byte_len);
             return;
         }
         let mut date_buf: [u8; 10] = [0u8; 10];
@@ -412,19 +417,19 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
         let (next_path, next_dir_len): (String, usize) =
             build_log_file_path(dir, base_path, date_str, next_idx);
         if let Ok(mut file) = open_append_file(&next_path, &next_path[..next_dir_len]) {
-            let _: Result<(), Error> = Write::write_all(&mut file, out);
+            writer(&mut file);
             entry.idx = next_idx;
-            entry.file_size = out.len();
+            entry.file_size = byte_len;
             entry.file = file;
             return;
         }
         let (path, dir_len, idx, file_size): (String, usize, usize, usize) =
             resolve_log_path_and_meta(dir, base_path, date_str, limit_file_size);
         if let Ok(mut file) = open_append_file(&path, &path[..dir_len]) {
-            let _: Result<(), Error> = Write::write_all(&mut file, out);
+            writer(&mut file);
             entry.day = day_num;
             entry.idx = idx;
-            entry.file_size = file_size.saturating_add(out.len());
+            entry.file_size = file_size.saturating_add(byte_len);
             entry.file = file;
         } else {
             let _: CachedLogFile = cache.swap_remove(0);
@@ -437,7 +442,7 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
     let (path, dir_len, idx, file_size): (String, usize, usize, usize) =
         resolve_log_path_and_meta(dir, base_path, date_str, limit_file_size);
     if let Ok(mut file) = open_append_file(&path, &path[..dir_len]) {
-        let _: Result<(), Error> = Write::write_all(&mut file, out);
+        writer(&mut file);
         if cache.len() >= MAX_SHARD_LOG_FILES {
             let _: Option<CachedLogFile> = cache.pop();
         }
@@ -447,13 +452,83 @@ pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize
             dir: dir.to_owned(),
             day: day_num,
             idx,
-            file_size: file_size.saturating_add(out.len()),
+            file_size: file_size.saturating_add(byte_len),
             file,
         });
         if new_idx > 0 {
             cache.swap(0, new_idx);
         }
     }
+}
+
+/// Opens (creating parent directories lazily on `NotFound`) and appends log bytes to disk.
+///
+/// # Arguments
+///
+/// - `&str` - Subdirectory for the log level.
+/// - `&str` - Base log directory path.
+/// - `usize` - Maximum file size limit in bytes.
+/// - `&[u8]` - Pre-formatted log bytes to append.
+pub(crate) fn write_log_bytes(dir: &str, base_path: &str, limit_file_size: usize, out: &[u8]) {
+    with_log_file(
+        dir,
+        base_path,
+        limit_file_size,
+        out.len(),
+        |file: &mut File| {
+            let _: Result<(), Error> = Write::write_all(file, out);
+        },
+    );
+}
+
+/// Appends multiple pre-formatted byte slices to disk using stack-backed `IoSlice` vectored writes.
+///
+/// Acquires the sharded file cache once and issues batched `writev` calls with up to 64 `IoSlice`
+/// descriptors per syscall, avoiding intermediate concatenation buffers.
+///
+/// # Arguments
+///
+/// - `&str` - Subdirectory for the log level.
+/// - `&str` - Base log directory path.
+/// - `usize` - Maximum file size limit in bytes.
+/// - `&[&[u8]]` - Slice of pre-formatted byte buffers to flush in order.
+pub(crate) fn write_log_vectored(
+    dir: &str,
+    base_path: &str,
+    limit_file_size: usize,
+    chunks: &[&[u8]],
+) {
+    let mut total_len: usize = 0;
+    for &chunk in chunks {
+        total_len += chunk.len();
+    }
+    if total_len == 0 {
+        return;
+    }
+    with_log_file(
+        dir,
+        base_path,
+        limit_file_size,
+        total_len,
+        |file: &mut File| {
+            let mut slices: [IoSlice<'_>; 64] = [IoSlice::new(&[]); 64];
+            let mut cnt: usize = 0;
+            for &chunk in chunks {
+                if chunk.is_empty() {
+                    continue;
+                }
+                slices[cnt] = IoSlice::new(chunk);
+                cnt += 1;
+                if cnt == 64 {
+                    let _: Result<usize, Error> = Write::write_vectored(file, &slices[..cnt]);
+                    cnt = 0;
+                }
+            }
+            if cnt > 0 {
+                let _: Result<usize, Error> = Write::write_vectored(file, &slices[..cnt]);
+            }
+        },
+    );
 }
 
 /// Formats a single-line log payload directly from the cached timestamp prefix.
@@ -1027,4 +1102,202 @@ pub(crate) fn common_log_str(input: &str) -> String {
     let mut out: String = String::new();
     common_log_into_str(input, &mut out);
     out
+}
+
+/// Writes one pre-split line using NEON hoisted timestamp vector and fused newline `vextq_u8` stores.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination write cursor with capacity for at least `21 + raw_len` bytes.
+/// - `uint8x16_t` - Hoisted low 16 bytes of the cached timestamp prefix.
+/// - `u32` - High 4 bytes of the cached timestamp prefix.
+/// - `uint8x16_t` - Hoisted broadcast `'\n'` vector for fused tail stores.
+/// - `*const u8` - Source pointer to line start.
+/// - `usize` - Line byte length.
+///
+/// # Returns
+///
+/// - `*mut u8` - Advanced write cursor immediately after the appended `\n`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn write_presplit_line_neon(
+    dst: *mut u8,
+    ts_v: uint8x16_t,
+    ts_hi: u32,
+    v_nl: uint8x16_t,
+    src: *const u8,
+    raw_len: usize,
+) -> *mut u8 {
+    unsafe {
+        if raw_len.wrapping_sub(32) <= 31 && *src.add(raw_len - 1) != CR_BYTE {
+            let v0: uint8x16_t = vld1q_u8(src);
+            let v1: uint8x16_t = vld1q_u8(src.add(16));
+            let v2: uint8x16_t = vld1q_u8(src.add(raw_len - 32));
+            let v3: uint8x16_t = vld1q_u8(src.add(raw_len - 16));
+            let q_tail0: uint8x16_t = vextq_u8::<1>(v2, v3);
+            let q_tail1: uint8x16_t = vextq_u8::<1>(v3, v_nl);
+            vst1q_u8(dst, ts_v);
+            dst.add(16).cast::<u32>().write_unaligned(ts_hi);
+            let body: *mut u8 = dst.add(20);
+            vst1q_u8(body, v0);
+            vst1q_u8(body.add(16), v1);
+            vst1q_u8(body.add(raw_len - 31), q_tail0);
+            vst1q_u8(body.add(raw_len - 15), q_tail1);
+            return body.add(raw_len + 1);
+        }
+        let mut line_len: usize = raw_len;
+        if line_len > 0 && *src.add(line_len - 1) == CR_BYTE {
+            line_len -= 1;
+        }
+        vst1q_u8(dst, ts_v);
+        dst.add(16).cast::<u32>().write_unaligned(ts_hi);
+        let body: *mut u8 = dst.add(20);
+        if line_len <= 64 {
+            if line_len >= 32 {
+                let v0: uint8x16_t = vld1q_u8(src);
+                let v1: uint8x16_t = vld1q_u8(src.add(16));
+                let v2: uint8x16_t = vld1q_u8(src.add(line_len - 32));
+                let v3: uint8x16_t = vld1q_u8(src.add(line_len - 16));
+                vst1q_u8(body, v0);
+                vst1q_u8(body.add(16), v1);
+                vst1q_u8(body.add(line_len - 32), v2);
+                vst1q_u8(body.add(line_len - 16), v3);
+            } else if line_len >= 16 {
+                let v0: uint8x16_t = vld1q_u8(src);
+                let v1: uint8x16_t = vld1q_u8(src.add(line_len - 16));
+                vst1q_u8(body, v0);
+                vst1q_u8(body.add(line_len - 16), v1);
+            } else if line_len >= 8 {
+                body.cast::<u64>()
+                    .write_unaligned(src.cast::<u64>().read_unaligned());
+                body.add(line_len - 8)
+                    .cast::<u64>()
+                    .write_unaligned(src.add(line_len - 8).cast::<u64>().read_unaligned());
+            } else if line_len >= 4 {
+                body.cast::<u32>()
+                    .write_unaligned(src.cast::<u32>().read_unaligned());
+                body.add(line_len - 4)
+                    .cast::<u32>()
+                    .write_unaligned(src.add(line_len - 4).cast::<u32>().read_unaligned());
+            } else if line_len > 0 {
+                *body = *src;
+                *body.add(line_len >> 1) = *src.add(line_len >> 1);
+                *body.add(line_len - 1) = *src.add(line_len - 1);
+            }
+        } else {
+            copy_nonoverlapping(src, body, line_len);
+        }
+        *body.add(line_len) = BR_BYTE;
+        body.add(line_len + 1)
+    }
+}
+
+/// Formats pre-split log lines directly into `out_str` with exact pre-sizing and zero newline scanning.
+///
+/// # Arguments
+///
+/// - `&[&str]` - Pre-split log records without embedded newlines.
+/// - `&mut String` - Reusable destination buffer cleared before writing.
+#[inline(always)]
+pub(crate) fn common_log_lines_into_slice(lines: &[&str], out_str: &mut String) {
+    out_str.clear();
+    let count: usize = lines.len();
+    if count == 0 {
+        return;
+    }
+    let ts_parts: (u128, u32) = cached_timestamp_parts();
+    let mut total_out: usize = count * 21;
+    let mut i: usize = 0;
+    while i + 4 <= count {
+        total_out += unsafe { lines.get_unchecked(i) }.len()
+            + unsafe { lines.get_unchecked(i + 1) }.len()
+            + unsafe { lines.get_unchecked(i + 2) }.len()
+            + unsafe { lines.get_unchecked(i + 3) }.len();
+        i += 4;
+    }
+    while i < count {
+        total_out += unsafe { lines.get_unchecked(i) }.len();
+        i += 1;
+    }
+    let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+    if out.capacity() < total_out {
+        out.reserve(total_out);
+    }
+    let base_dst: *mut u8 = out.as_mut_ptr();
+    let mut dst: *mut u8 = base_dst;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let (ts_lo, ts_hi): (u128, u32) = ts_parts;
+        let ts_bytes: [u8; 16] = ts_lo.to_ne_bytes();
+        let ts_v: uint8x16_t = unsafe { vld1q_u8(ts_bytes.as_ptr()) };
+        let v_nl: uint8x16_t = unsafe { vdupq_n_u8(BR_BYTE) };
+        let mut j: usize = 0;
+        while j + 2 <= count {
+            let line0: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            let line1: &[u8] = unsafe { lines.get_unchecked(j + 1) }.as_bytes();
+            let l0: usize = line0.len();
+            let l1: usize = line1.len();
+            let p0: *const u8 = line0.as_ptr();
+            let p1: *const u8 = line1.as_ptr();
+            if (l0.wrapping_sub(32) <= 31) & (l1.wrapping_sub(32) <= 31)
+                && unsafe { *p0.add(l0 - 1) } != CR_BYTE
+                && unsafe { *p1.add(l1 - 1) } != CR_BYTE
+            {
+                unsafe {
+                    let dst1: *mut u8 = dst.add(l0 + 21);
+                    let tail_src0: *const u8 = p0.add(l0 - 32);
+                    let tail_src1: *const u8 = p1.add(l1 - 32);
+                    let a0: uint8x16_t = vld1q_u8(p0);
+                    let a1: uint8x16_t = vld1q_u8(p0.add(16));
+                    let a2: uint8x16_t = vld1q_u8(tail_src0);
+                    let a3: uint8x16_t = vld1q_u8(tail_src0.add(16));
+                    let b0: uint8x16_t = vld1q_u8(p1);
+                    let b1: uint8x16_t = vld1q_u8(p1.add(16));
+                    let b2: uint8x16_t = vld1q_u8(tail_src1);
+                    let b3: uint8x16_t = vld1q_u8(tail_src1.add(16));
+                    let body0: *mut u8 = dst.add(20);
+                    let tail_dst0: *mut u8 = body0.add(l0 - 31);
+                    vst1q_u8(dst, ts_v);
+                    dst.add(16).cast::<u32>().write_unaligned(ts_hi);
+                    vst1q_u8(body0, a0);
+                    vst1q_u8(body0.add(16), a1);
+                    vst1q_u8(tail_dst0, vextq_u8::<1>(a2, a3));
+                    vst1q_u8(tail_dst0.add(16), vextq_u8::<1>(a3, v_nl));
+                    let body1: *mut u8 = dst1.add(20);
+                    let tail_dst1: *mut u8 = body1.add(l1 - 31);
+                    vst1q_u8(dst1, ts_v);
+                    dst1.add(16).cast::<u32>().write_unaligned(ts_hi);
+                    vst1q_u8(body1, b0);
+                    vst1q_u8(body1.add(16), b1);
+                    vst1q_u8(tail_dst1, vextq_u8::<1>(b2, b3));
+                    vst1q_u8(tail_dst1.add(16), vextq_u8::<1>(b3, v_nl));
+                    dst = dst1.add(l1 + 21);
+                }
+            } else {
+                dst = unsafe { write_presplit_line_neon(dst, ts_v, ts_hi, v_nl, p0, l0) };
+                dst = unsafe { write_presplit_line_neon(dst, ts_v, ts_hi, v_nl, p1, l1) };
+            }
+            j += 2;
+        }
+        if j < count {
+            let line: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            dst = unsafe {
+                write_presplit_line_neon(dst, ts_v, ts_hi, v_nl, line.as_ptr(), line.len())
+            };
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let mut j: usize = 0;
+        while j < count {
+            let line: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            dst = unsafe {
+                write_timestamped_line_unchecked(dst, ts_parts, (line.as_ptr(), 0, line.len()))
+            };
+            j += 1;
+        }
+    }
+    unsafe {
+        out.set_len(dst.offset_from(base_dst) as usize);
+    }
 }

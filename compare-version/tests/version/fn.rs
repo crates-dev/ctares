@@ -454,3 +454,78 @@ fn test_version_packed_fast_path_boundaries_and_ranges() {
     assert_eq!(huge_packed[0], "3.0.0");
     assert_eq!(huge_packed[1_029], "3.1029.0");
 }
+
+#[test]
+fn test_matches_range_batch_into_and_benchmark() {
+    let mut out: Vec<bool> = vec![true];
+    CompareVersion::matches_range_batch_into::<&str>(&[], "^1.2.0", &mut out).unwrap();
+    assert!(out.is_empty());
+    assert_eq!(
+        CompareVersion::matches_range_batch_into(&["1.2.3"], "", &mut out).unwrap_err(),
+        VersionError::InvalidRangeFormat
+    );
+    assert_eq!(
+        CompareVersion::matches_range_batch_into(&["1.2.3"], "=1.2.3", &mut out).unwrap_err(),
+        VersionError::InvalidRangeFormat
+    );
+    assert_eq!(
+        CompareVersion::matches_range_batch_into(&["1.2.3"], "^1.bad.0", &mut out).unwrap_err(),
+        VersionError::MinorVersionError
+    );
+    assert_eq!(
+        CompareVersion::matches_range_batch_into(&["bad.2.3"], "^1.2.0", &mut out).unwrap_err(),
+        VersionError::MajorVersionError
+    );
+    let versions: [&str; 7] = [
+        "1.2.0",
+        "1.2.5",
+        "1.3.0",
+        "2.0.0",
+        "1.1.9",
+        "1.2.3-alpha",
+        "1.3.0-beta",
+    ];
+    CompareVersion::matches_range_batch_into(&versions, "^1.2.0", &mut out).unwrap();
+    assert_eq!(out, vec![true, true, true, false, false, true, true]);
+    CompareVersion::matches_range_batch_into(&versions, "~1.2.0", &mut out).unwrap();
+    assert_eq!(out, vec![true, true, false, false, false, true, false]);
+    CompareVersion::matches_range_batch_into(&versions, "^1.2.0-alpha", &mut out).unwrap();
+    assert_eq!(out, vec![false, true, true, false, false, true, true]);
+    CompareVersion::matches_range_batch_into(&versions, "~1.2.3-alpha", &mut out).unwrap();
+    assert_eq!(out, vec![false, true, false, false, false, true, false]);
+    assert_eq!(
+        CompareVersion::matches_range_batch_into(&["1.2.bad"], "^1.2.0-alpha", &mut out)
+            .unwrap_err(),
+        VersionError::PatchVersionError
+    );
+    let bench_vers: Vec<String> = (0..128usize)
+        .map(|i: usize| format!("{}.{}.{}", 1 + (i & 1), i % 10, i % 20))
+        .collect();
+    let mut b_out: Vec<bool> = Vec::with_capacity(128);
+    let iters: usize = 10_000;
+    let t0: Instant = Instant::now();
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    while i < iters {
+        b_out.clear();
+        for v in black_box(&bench_vers) {
+            b_out.push(CompareVersion::matches_version_range(v, "^1.2.0").unwrap());
+        }
+        acc += usize::from(b_out[0]);
+        i += 1;
+    }
+    let single_ns: f64 = t0.elapsed().as_nanos() as f64 / (iters * 128) as f64;
+    let t1: Instant = Instant::now();
+    let mut j: usize = 0;
+    while j < iters {
+        CompareVersion::matches_range_batch_into(black_box(&bench_vers), "^1.2.0", &mut b_out)
+            .unwrap();
+        acc += usize::from(b_out[0]);
+        j += 1;
+    }
+    let batch_ns: f64 = t1.elapsed().as_nanos() as f64 / (iters * 128) as f64;
+    assert!(acc < usize::MAX);
+    println!(
+        "[bench compare-version] range_single={single_ns:.2}ns/item range_batch={batch_ns:.2}ns/item"
+    );
+}

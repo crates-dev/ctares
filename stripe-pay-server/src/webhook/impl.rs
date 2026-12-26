@@ -76,6 +76,33 @@ impl WebhookHmacCache {
         *has_ts = true;
     }
 
+    /// Ensures cached HMAC midstates match `secret_bytes` and returns `(inner_state, outer_state)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Webhook signing secret bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `(&[u32; 8], &[u32; 8])` - Cached `(inner_state, outer_state)`.
+    #[inline(always)]
+    pub(crate) fn get_key_states(&mut self, secret_bytes: &[u8]) -> (&[u32; 8], &[u32; 8]) {
+        let len: usize = secret_bytes.len();
+        let key_hit: bool = if self.has_key && self.secret_len == len {
+            if len <= INLINE_SECRET_CAP {
+                bytes_eq_inline(&self.secret_inline[..len], secret_bytes)
+            } else {
+                self.secret_heap.as_slice() == secret_bytes
+            }
+        } else {
+            false
+        };
+        if !key_hit {
+            self.set_states_slow(secret_bytes);
+        }
+        (&self.inner_state, &self.outer_state)
+    }
+
     /// Ensures cached midstates and timestamp prefix match `(secret_bytes, timestamp)` and returns references.
     ///
     /// # Arguments
@@ -92,19 +119,7 @@ impl WebhookHmacCache {
         secret_bytes: &[u8],
         timestamp: i64,
     ) -> (&[u32; 8], &[u32; 8], &[u8]) {
-        let len: usize = secret_bytes.len();
-        let key_hit: bool = if self.has_key && self.secret_len == len {
-            if len <= INLINE_SECRET_CAP {
-                bytes_eq_inline(&self.secret_inline[..len], secret_bytes)
-            } else {
-                self.secret_heap.as_slice() == secret_bytes
-            }
-        } else {
-            false
-        };
-        if !key_hit {
-            self.set_states_slow(secret_bytes);
-        }
+        let _: (&[u32; 8], &[u32; 8]) = self.get_key_states(secret_bytes);
         if !self.has_ts || self.last_ts != timestamp {
             self.set_ts_prefix_slow(timestamp);
         }
@@ -306,6 +321,40 @@ impl WebhookEvent {
         Self::is_timestamp_within_tolerance(self.get_timestamp(), now, tolerance)
     }
 
+    /// Verifies a signature using a pre-formatted `"{timestamp}."` stack prefix with zero allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Canonical `"{timestamp}."` ASCII prefix bytes.
+    /// - `&str` - Exact request payload.
+    /// - `&[u8; DIGEST_HEX_CHARS]` - Caller-supplied 64-byte hex digest.
+    /// - `&str` - Webhook signing secret.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), WebhookError>` - `Ok(())` when the digest matches.
+    #[inline(always)]
+    fn verify_signature_with_ts_prefix(
+        ts_prefix: &[u8],
+        payload: &str,
+        sig_bytes: &[u8; DIGEST_HEX_CHARS],
+        secret: &str,
+    ) -> Result<(), WebhookError> {
+        if secret.is_empty() {
+            return Err(WebhookError::EmptySecret);
+        }
+        let matched: bool = WEBHOOK_HMAC_CACHE.with(|cell: &UnsafeCell<WebhookHmacCache>| {
+            // SAFETY: `WEBHOOK_HMAC_CACHE` is thread-local and never re-entrantly borrowed.
+            let cache: &mut WebhookHmacCache = unsafe { &mut *cell.get() };
+            let (inner, outer): (&[u32; 8], &[u32; 8]) = cache.get_key_states(secret.as_bytes());
+            hmac_sha256_two_parts_verify(inner, outer, ts_prefix, payload.as_bytes(), sig_bytes)
+        });
+        if matched {
+            return Ok(());
+        }
+        Err(WebhookError::SignatureMismatch)
+    }
+
     /// Verifies a signature against `(timestamp, payload, secret)` with zero heap allocations.
     ///
     /// # Arguments
@@ -403,7 +452,7 @@ impl WebhookEvent {
                 & (bytes[13] == SCHEME_KEY_V_BYTE)
                 & (bytes[14] == SCHEME_KEY_ONE_BYTE)
                 & (bytes[15] == KEY_VALUE_SEPARATOR_BYTE))
-            && find_comma(bytes, 16) == 80
+            && unsafe { has_no_comma_64(bytes.as_ptr().add(16)) }
         {
             // SAFETY: `len == 80` guarantees 8 readable bytes at `bytes.as_ptr().add(2)`.
             if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(2)) } {
@@ -552,6 +601,35 @@ impl WebhookEvent {
         now: i64,
         tolerance: i64,
     ) -> Result<i64, WebhookError> {
+        let bytes: &[u8] = header.as_bytes();
+        if bytes.len() == 80
+            && ((bytes[0] == TIMESTAMP_KEY_BYTE)
+                & (bytes[1] == KEY_VALUE_SEPARATOR_BYTE)
+                & (bytes[2] != ASCII_ZERO)
+                & (bytes[12] == TIMESTAMP_SEPARATOR_BYTE)
+                & (bytes[13] == SCHEME_KEY_V_BYTE)
+                & (bytes[14] == SCHEME_KEY_ONE_BYTE)
+                & (bytes[15] == KEY_VALUE_SEPARATOR_BYTE))
+            && unsafe { has_no_comma_64(bytes.as_ptr().add(16)) }
+        {
+            if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(2)) } {
+                let d8: u8 = bytes[10].wrapping_sub(ASCII_ZERO);
+                let d9: u8 = bytes[11].wrapping_sub(ASCII_ZERO);
+                if d8 <= 9 && d9 <= 9 {
+                    let timestamp: i64 = (chunk8 * 100 + u64::from(d8) * 10 + u64::from(d9)) as i64;
+                    if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
+                        return Err(WebhookError::TimestampOutOfTolerance);
+                    }
+                    let mut ts_prefix: [u8; 11] = [SIGNED_PAYLOAD_DOT; 11];
+                    ts_prefix[..10].copy_from_slice(&bytes[2..12]);
+                    let sig_bytes: &[u8; DIGEST_HEX_CHARS] =
+                        unsafe { &*bytes.as_ptr().add(16).cast::<[u8; DIGEST_HEX_CHARS]>() };
+                    Self::verify_signature_with_ts_prefix(&ts_prefix, payload, sig_bytes, secret)?;
+                    return Ok(timestamp);
+                }
+            }
+            return Err(WebhookError::MissingSignature);
+        }
         let (timestamp, signature): (i64, &str) = Self::parse_signature_header_ref(header)?;
         if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
             return Err(WebhookError::TimestampOutOfTolerance);

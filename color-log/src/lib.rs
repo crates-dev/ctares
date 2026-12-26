@@ -24,9 +24,9 @@ use {r#fn::*, r#static::*};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vget_lane_u64, vgetq_lane_u64, vld1q_u8, vmaxvq_u8,
-    vorrq_u8, vpaddq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vreinterpretq_u64_u8,
-    vshrn_n_u16, vst1q_u8,
+    uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vextq_u8, vget_lane_u64, vgetq_lane_u64, vld1q_u8,
+    vmaxvq_u8, vorrq_u8, vpaddq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
+    vreinterpretq_u64_u8, vshrn_n_u16, vst1q_u8,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
@@ -39,7 +39,7 @@ use std::{
     cell::UnsafeCell,
     ffi::OsString,
     fs::{File, Metadata, OpenOptions, create_dir_all, metadata, read_dir},
-    io::{Error, ErrorKind, Write},
+    io::{Error, ErrorKind, IoSlice, Write},
     ptr::copy_nonoverlapping,
     str::from_utf8_unchecked,
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},

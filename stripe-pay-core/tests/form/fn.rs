@@ -606,8 +606,303 @@ fn test_stripe_pay_core_serialization_and_json_benchmark() {
         n += 1;
     }
     let scan_pi_ns: f64 = t4.elapsed().as_nanos() as f64 / iters as f64;
+    let t5: Instant = Instant::now();
+    let mut p: usize = 0;
+    while p < iters {
+        let (id_opt, status_opt, amt_opt): (Option<&str>, Option<&str>, Option<&str>) =
+            PaymentIntent::extract_json_fields_3(black_box(pi_json), "id", "status", "amount");
+        let id: &str = id_opt.unwrap();
+        let status: &str = status_opt.unwrap();
+        let amt: &str = amt_opt.unwrap();
+        acc += id.len() + status.len() + amt.len();
+        p += 1;
+    }
+    let single_pass_3_ns: f64 = t5.elapsed().as_nanos() as f64 / iters as f64;
     assert!(acc > 0);
     println!(
-        "[bench stripe-pay-core] create_pi_owned={create_pi_owned_ns:.2}ns/op create_pi_into={create_pi_into_ns:.2}ns/op confirm_pi_into={confirm_pi_into_ns:.2}ns/op serde_pi={serde_pi_ns:.2}ns/op zero_copy_scan={scan_pi_ns:.2}ns/op"
+        "[bench stripe-pay-core] create_pi_owned={create_pi_owned_ns:.2}ns/op create_pi_into={create_pi_into_ns:.2}ns/op confirm_pi_into={confirm_pi_into_ns:.2}ns/op serde_pi={serde_pi_ns:.2}ns/op zero_copy_scan={scan_pi_ns:.2}ns/op single_pass_3={single_pass_3_ns:.2}ns/op"
+    );
+}
+
+#[test]
+fn test_extract_json_fields_2_and_3_comprehensive() {
+    let pi_json: &str = r#"{"id":"pi_3Qxyz98765432100","object":"payment_intent","amount":12990,"currency":"USD","status":"succeeded","meta":{"nested":"val"},"arr":[1,2,3],"flag":true,"empty":null,"esc":"a\"b"}"#;
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(pi_json, "id", "status"),
+        (Some("pi_3Qxyz98765432100"), Some("succeeded"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(pi_json, "status", "id"),
+        (Some("succeeded"), Some("pi_3Qxyz98765432100"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(pi_json, "amount", "missing"),
+        (Some("12990"), None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(pi_json, "missing", "currency"),
+        (None, Some("USD"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(pi_json, "esc", "meta"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(pi_json, "arr", "flag"),
+        (None, Some("true"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(pi_json, "empty", "id"),
+        (Some("null"), Some("pi_3Qxyz98765432100"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(pi_json, "id", "status", "amount"),
+        (
+            Some("pi_3Qxyz98765432100"),
+            Some("succeeded"),
+            Some("12990")
+        )
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(pi_json, "currency", "id", "flag"),
+        (Some("USD"), Some("pi_3Qxyz98765432100"), Some("true"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(pi_json, "missing", "esc", "status"),
+        (None, None, Some("succeeded"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(pi_json, "meta", "arr", "amount"),
+        (None, None, Some("12990"))
+    );
+    let spaced: &str = "  { \n \"a\" : \"0123456789abcdef0123456789abcdef0123456789abcdef\" , \"b\" : -42 , \"c\" : \"ok\" } ";
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(spaced, "a", "b", "c"),
+        (
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef"),
+            Some("-42"),
+            Some("ok")
+        )
+    );
+    let dup: &str = r#"{"k":"first","k":"second","m":"v"}"#;
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(dup, "k", "m"),
+        (Some("first"), Some("v"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(dup, "k", "k", "m"),
+        (Some("first"), Some("second"), Some("v"))
+    );
+    let long_esc: &str = r#"{"skip":"0123456789abcdef0123456789abcdef\"0123456789abcdef0123456789abcdef","k1":"v1","k2":"v2"}"#;
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(long_esc, "k1", "k2"),
+        (Some("v1"), Some("v2"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2("", "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2("[]", "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2("{}", "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2("{123}", "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a" "x"}"#, "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a":"#, "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a":"unterm"#, "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"x":{"a":1"#, "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a":1,"#, "a", "b"),
+        (Some("1"), None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a":1,"b":"#, "a", "b"),
+        (Some("1"), None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a":1,"b":"u"#, "a", "b"),
+        (Some("1"), None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a":"x\"y","b":"ok"}"#, "a", "b"),
+        (None, Some("ok"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a\"b":"1","c":"2"}"#, "a\"b", "c"),
+        (None, Some("2"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3("", "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":"1","b":"2"#, "a", "b", "c"),
+        (Some("1"), None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":1,"b":2,"c":"#, "a", "b", "c"),
+        (Some("1"), Some("2"), None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":1,"b":"2","c":"ok"}"#, "a", "b", "c"),
+        (Some("1"), Some("2"), Some("ok"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":1,"b":"2","c":"x\"y"}"#, "a", "b", "c"),
+        (Some("1"), Some("2"), None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":1,"b":"2","c":{}}"#, "a", "b", "c"),
+        (Some("1"), Some("2"), None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":1,"b":{},"c":"ok"}"#, "a", "b", "c"),
+        (Some("1"), None, Some("ok"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":"u"#, "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"x":"u"#, "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":{},"b":"2","c":"3"}"#, "a", "b", "c"),
+        (None, Some("2"), Some("3"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":"x","b":"y","c":"z"}"#, "z", "y", "a"),
+        (None, None, Some("x"))
+    );
+    let key_lens: &str = r#"{"":"e","a":"1","bc":"2","def":"3","ghij":"4","klmno":"5","pqrstuvw":"8","0123456789abcdef":"16","0123456789abcdef01234567":"24"}"#;
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(key_lens, "", "a", "bc"),
+        (Some("e"), Some("1"), Some("2"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(key_lens, "def", "ghij", "klmno"),
+        (Some("3"), Some("4"), Some("5"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(
+            key_lens,
+            "pqrstuvw",
+            "0123456789abcdef",
+            "0123456789abcdef01234567"
+        ),
+        (Some("8"), Some("16"), Some("24"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(
+            key_lens,
+            "0123456789abcdef0123456X",
+            "0123456789abcdeX01234567",
+            "X123456789abcdef01234567"
+        ),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(key_lens, "bX", "ghXX", "deX"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a":"1","b":"2"}"#, "x", "b"),
+        (None, Some("2"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a":123"#, "a", "b"),
+        (Some("123"), None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"unterm"#, "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"a""#, "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"x":"#, "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":123"#, "a", "b", "c"),
+        (Some("123"), None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":1,"#, "a", "b", "c"),
+        (Some("1"), None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3("{123}", "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"unterm"#, "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a""#, "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a" 1}"#, "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":"#, "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"b":"2","c":"3","a":"1"}"#, "a", "b", "c"),
+        (Some("1"), Some("2"), Some("3"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":"1","c":"3","b":"2"}"#, "a", "b", "c"),
+        (Some("1"), Some("2"), Some("3"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a":1,"b":"#, "a", "b", "c"),
+        (Some("1"), None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"x":"#, "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(r#"{"x":"unterm"#, "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3("[]", "a", "b", "c"),
+        (None, None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"a\"b":"1","c":"2"}"#, "a\"b", "x", "c"),
+        (None, None, Some("2"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(r#"{"x":{"y":1"#, "a", "b", "c"),
+        (None, None, None)
     );
 }

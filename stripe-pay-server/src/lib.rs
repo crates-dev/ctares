@@ -33,7 +33,7 @@ use std::arch::is_aarch64_feature_detected;
 use std::arch::is_x86_feature_detected;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
 };
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "sha", not(debug_assertions)))]

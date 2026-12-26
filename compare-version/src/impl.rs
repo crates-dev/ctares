@@ -510,6 +510,43 @@ impl CompareVersion {
         }
     }
 
+    /// Compares a pre-parsed `target` version against a pre-parsed `base` range bound.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Version<'_>` - Pre-parsed candidate version.
+    /// - `&Version<'_>` - Pre-parsed range base version.
+    /// - `bool` - `true` for caret (`^`) semantics, `false` for tilde (`~`) semantics.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `target` satisfies the range bound.
+    #[inline(always)]
+    fn matches_parsed_against_base(
+        target: &Version<'_>,
+        base: &Version<'_>,
+        is_caret: bool,
+    ) -> bool {
+        let t_mm: u64 = target.get_maj_min();
+        let b_mm: u64 = base.get_maj_min();
+        if is_caret {
+            if (t_mm >> 32) != (b_mm >> 32) {
+                return false;
+            }
+            if t_mm != b_mm {
+                return t_mm > b_mm;
+            }
+        } else if t_mm != b_mm {
+            return false;
+        }
+        let tp: u32 = target.get_patch();
+        let bp: u32 = base.get_patch();
+        if tp != bp {
+            return tp > bp;
+        }
+        target.get_pre_release() >= base.get_pre_release()
+    }
+
     /// Checks whether a pre-parsed `Version` satisfies a `^` or `~` range expression.
     ///
     /// # Arguments
@@ -531,24 +568,11 @@ impl CompareVersion {
             Ok(v) => v,
             Err(tag) => return Err(Version::tag_to_error(tag)),
         };
-        let t_mm: u64 = target.get_maj_min();
-        let b_mm: u64 = base.get_maj_min();
-        if first_byte == CARET_BYTE {
-            if (t_mm >> 32) != (b_mm >> 32) {
-                return Ok(false);
-            }
-            if t_mm != b_mm {
-                return Ok(t_mm > b_mm);
-            }
-        } else if t_mm != b_mm {
-            return Ok(false);
-        }
-        let tp: u32 = target.get_patch();
-        let bp: u32 = base.get_patch();
-        if tp != bp {
-            return Ok(tp > bp);
-        }
-        Ok(target.get_pre_release() >= base.get_pre_release())
+        Ok(Self::matches_parsed_against_base(
+            target,
+            &base,
+            first_byte == CARET_BYTE,
+        ))
     }
 
     /// Checks whether a pre-parsed `Version` satisfies a single comparator expression.
@@ -637,6 +661,90 @@ impl CompareVersion {
             Err(tag) => return Err(Version::tag_to_error(tag)),
         };
         Self::matches_version_range_parsed(&target, range)
+    }
+
+    /// Evaluates a slice of version strings against a `^` or `~` range into reusable `out`, parsing `range` once.
+    ///
+    /// Uses a single-word packed 64-bit numeric fast path for standard 3-part versions and falls back
+    /// seamlessly to full `Version` parsing for pre-release or non-standard versions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Candidate version strings to evaluate.
+    /// - `&str` - Version range expression starting with `^` or `~`.
+    /// - `&mut Vec<bool>` - Reusable destination vector cleared and populated in input order.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), VersionError>` - `Ok(())` when `range` and all candidate versions are valid.
+    #[inline]
+    pub fn matches_range_batch_into<S>(
+        versions: &[S],
+        range: &str,
+        out: &mut Vec<bool>,
+    ) -> Result<(), VersionError>
+    where
+        S: AsRef<str>,
+    {
+        out.clear();
+        let range_bytes: &[u8] = range.as_bytes();
+        if range_bytes.is_empty() {
+            return Err(VersionError::InvalidRangeFormat);
+        }
+        let first_byte: u8 = unsafe { *range_bytes.get_unchecked(0) };
+        if first_byte != CARET_BYTE && first_byte != TILDE_BYTE {
+            return Err(VersionError::InvalidRangeFormat);
+        }
+        let is_caret: bool = first_byte == CARET_BYTE;
+        let range_body: &str = unsafe { range.get_unchecked(1..) };
+        let base_packed: Option<u64> = Version::try_parse_packed_u64(range_body);
+        let base_parsed: Version<'_> =
+            Version::parse_fast(range_body).map_err(Version::tag_to_error)?;
+        let len: usize = versions.len();
+        if len == 0 {
+            return Ok(());
+        }
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
+        if let Some(b) = base_packed {
+            let shift: u32 = if is_caret {
+                PACKED_MAJOR_SHIFT
+            } else {
+                PACKED_MINOR_SHIFT
+            };
+            let b_prefix: u64 = b >> shift;
+            let mut i: usize = 0;
+            while i < len {
+                let ver: &str = unsafe { versions.get_unchecked(i) }.as_ref();
+                let matched: bool = if let Some(t) = Version::try_parse_packed_u64(ver) {
+                    (t >> shift) == b_prefix && t >= b
+                } else {
+                    let target: Version<'_> =
+                        Version::parse_fast(ver).map_err(Version::tag_to_error)?;
+                    Self::matches_parsed_against_base(&target, &base_parsed, is_caret)
+                };
+                unsafe {
+                    *dst.add(i) = matched;
+                }
+                i += 1;
+            }
+        } else {
+            let mut i: usize = 0;
+            while i < len {
+                let ver: &str = unsafe { versions.get_unchecked(i) }.as_ref();
+                let target: Version<'_> =
+                    Version::parse_fast(ver).map_err(Version::tag_to_error)?;
+                unsafe {
+                    *dst.add(i) =
+                        Self::matches_parsed_against_base(&target, &base_parsed, is_caret);
+                }
+                i += 1;
+            }
+        }
+        unsafe {
+            out.set_len(len);
+        }
+        Ok(())
     }
 
     /// Evaluates a single comparator against a packed 64-bit numeric semver key when RHS also fits in packed form.

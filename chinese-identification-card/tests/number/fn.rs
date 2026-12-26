@@ -222,9 +222,26 @@ fn test_chinese_id_parse_and_mask_benchmark() {
         s_i += 1;
     }
     let scalar_per_id_ns: f64 = t5.elapsed().as_nanos() as f64 / (b_iters * 256) as f64;
+    let mut out_parsed: Vec<Option<ChineseIdInfo>> = Vec::with_capacity(256);
+    let t6: Instant = Instant::now();
+    let mut p_i: usize = 0;
+    while p_i < b_iters {
+        ChineseIdCard::parse_batch_into(black_box(&batch_strs), &mut out_parsed);
+        b_cnt += usize::from(out_parsed[0].is_some());
+        p_i += 1;
+    }
+    let parse_batch_per_id_ns: f64 = t6.elapsed().as_nanos() as f64 / (b_iters * 256) as f64;
+    let t7: Instant = Instant::now();
+    let mut pf_i: usize = 0;
+    while pf_i < b_iters {
+        ChineseIdCard::parse_fixed_batch_into(black_box(&batch_fixed), &mut out_parsed);
+        b_cnt += usize::from(out_parsed[0].is_some());
+        pf_i += 1;
+    }
+    let parse_fixed_per_id_ns: f64 = t7.elapsed().as_nanos() as f64 / (b_iters * 256) as f64;
     assert!(b_cnt > 0);
     println!(
-        "[bench chinese-id] parse={parse_ns:.2}ns/op mask={mask_ns:.2}ns/op mask_into={mask_into_ns:.2}ns/op single={scalar_per_id_ns:.2}ns/id batch={batch_per_id_ns:.2}ns/id fixed_batch={fixed_per_id_ns:.2}ns/id"
+        "[bench chinese-id] parse={parse_ns:.2}ns/op mask={mask_ns:.2}ns/op mask_into={mask_into_ns:.2}ns/op single={scalar_per_id_ns:.2}ns/id batch={batch_per_id_ns:.2}ns/id fixed_batch={fixed_per_id_ns:.2}ns/id parse_batch={parse_batch_per_id_ns:.2}ns/id parse_fixed={parse_fixed_per_id_ns:.2}ns/id"
     );
 }
 
@@ -274,4 +291,119 @@ fn test_validate_batch_and_fixed_batch_edge_cases() {
     ];
     ChineseIdCard::validate_fixed_batch_into(&fixed, &mut out);
     assert_eq!(out, vec![true, true, false, false, false, true]);
+}
+
+#[test]
+fn test_parse_batch_and_fixed_batch_comprehensive() {
+    let mut out: Vec<Option<ChineseIdInfo>> = vec![ChineseIdCard::parse("110101202311012176")];
+    ChineseIdCard::parse_batch_into(&[], &mut out);
+    assert!(out.is_empty());
+    ChineseIdCard::parse_fixed_batch_into(&[], &mut out);
+    assert!(out.is_empty());
+    fn make_id(prefix: &str) -> String {
+        let chk: char = ChineseIdCard::compute_check_char(prefix).unwrap();
+        format!("{prefix}{chk}")
+    }
+    let leap_2024: String = make_id("11010120240229001");
+    let leap_2000: String = make_id("11010120000229002");
+    let nonleap_2023: String = make_id("11010120230229001");
+    let nonleap_1900: String = make_id("11010119000229001");
+    let nonleap_2100: String = make_id("11010121000229001");
+    let bad_mon_0: String = make_id("11010120230001001");
+    let bad_mon_13: String = make_id("11010120231301001");
+    let bad_day_0: String = make_id("11010120230500001");
+    let bad_yr_low: String = make_id("11010118990101001");
+    let bad_yr_hi: String = make_id("11010121010101001");
+    let candidates: [&str; 17] = [
+        "110101202311012176",
+        "11010519491231002X",
+        &leap_2024,
+        &leap_2000,
+        &nonleap_2023,
+        &nonleap_1900,
+        &nonleap_2100,
+        &bad_mon_0,
+        &bad_mon_13,
+        &bad_day_0,
+        &bad_yr_low,
+        &bad_yr_hi,
+        "110101202311012171",
+        "11010a202311012176",
+        "1101012023110121a6",
+        "short",
+        "110101202311012176",
+    ];
+    ChineseIdCard::parse_batch_into(&candidates, &mut out);
+    assert_eq!(out.len(), candidates.len());
+    for (idx, &cand) in candidates.iter().enumerate() {
+        assert_eq!(out[idx], ChineseIdCard::parse(cand));
+    }
+    let mut fixed: Vec<[u8; 18]> = Vec::new();
+    for &cand in &candidates {
+        if cand.len() == 18 {
+            let mut arr: [u8; 18] = [0u8; 18];
+            arr.copy_from_slice(cand.as_bytes());
+            fixed.push(arr);
+        }
+    }
+    ChineseIdCard::parse_fixed_batch_into(&fixed, &mut out);
+    assert_eq!(out.len(), fixed.len());
+    for (idx, arr) in fixed.iter().enumerate() {
+        let s: &str = from_utf8(arr).unwrap();
+        assert_eq!(out[idx], ChineseIdCard::parse(s));
+    }
+    let fixed_short: [[u8; 18]; 5] = [
+        *b"110101202311012176",
+        *b"11010519491231002X",
+        *b"110101202311012176",
+        *b"11010519491231002X",
+        *b"110101202311012171",
+    ];
+    ChineseIdCard::parse_fixed_batch_into(&fixed_short, &mut out);
+    assert_eq!(out[0], ChineseIdCard::parse("110101202311012176"));
+    assert_eq!(out[1], ChineseIdCard::parse("11010519491231002X"));
+    assert_eq!(out[4], None);
+    let dbg_str: String = format!("{:?}", out[0].unwrap());
+    assert!(dbg_str.contains("region_code"));
+    assert!(dbg_str.contains("birth_year"));
+    let pos0_short: [&str; 4] = [
+        "s",
+        "110101202311012176",
+        "110101202311012176",
+        "110101202311012176",
+    ];
+    let pos1_short: [&str; 4] = [
+        "110101202311012176",
+        "s",
+        "110101202311012176",
+        "110101202311012176",
+    ];
+    let pos2_short: [&str; 4] = [
+        "110101202311012176",
+        "110101202311012176",
+        "s",
+        "110101202311012176",
+    ];
+    let pos3_short: [&str; 4] = [
+        "110101202311012176",
+        "110101202311012176",
+        "110101202311012176",
+        "s",
+    ];
+    let tail_edges: [&str; 3] = [&bad_mon_0, &bad_day_0, "short"];
+    let slow_edges: [&str; 4] = ["11010a202311012176", &bad_mon_0, &bad_day_0, &bad_yr_low];
+    for grp in [
+        &pos0_short[..],
+        &pos1_short[..],
+        &pos2_short[..],
+        &pos3_short[..],
+        &tail_edges[..],
+        &slow_edges[..],
+    ] {
+        ChineseIdCard::parse_batch_into(grp, &mut out);
+        assert_eq!(out.len(), grp.len());
+        for (idx, &cand) in grp.iter().enumerate() {
+            assert_eq!(out[idx], ChineseIdCard::parse(cand));
+        }
+    }
 }

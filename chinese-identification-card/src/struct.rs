@@ -1,3 +1,5 @@
+use super::*;
+
 /// Represents a Chinese ID card number and provides validation functionality.
 ///
 /// This structure encapsulates the logic for validating Chinese ID card numbers
@@ -6,16 +8,14 @@
 pub struct ChineseIdCard;
 
 /// Parsed demographic metadata extracted from a valid 18-digit Chinese ID card number.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+///
+/// Bit-packed into a [`NonZeroU64`] (`region_code: u32` in bits `0..32`, `birth_year: u16` in
+/// bits `32..48`, `birth_month: u8` in bits `48..56`, `birth_day: u7` in bits `56..63`, and
+/// `is_male: bool` in bit `63`) so `Option<ChineseIdInfo>` matches `u64` layout (`None == 0`)
+/// and supports branchless 4-way SIMD stores.
+#[repr(transparent)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct ChineseIdInfo {
-    /// Six-digit administrative division code (digits `0..6`).
-    pub(crate) region_code: u32,
-    /// Four-digit birth year (digits `6..10`).
-    pub(crate) birth_year: u16,
-    /// Two-digit birth month (`1..=12`, digits `10..12`).
-    pub(crate) birth_month: u8,
-    /// Two-digit birth day (`1..=31`, digits `12..14`).
-    pub(crate) birth_day: u8,
-    /// Whether the 17th sequence digit is odd (male).
-    pub(crate) is_male: bool,
+    /// Non-zero packed bit representation of all demographic fields.
+    pub(crate) packed: NonZeroU64,
 }
