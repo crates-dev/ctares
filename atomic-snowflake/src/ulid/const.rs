@@ -89,7 +89,8 @@ pub(crate) const CROCKFORD_DECODE: [u8; 256] = {
 };
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
+    all(target_arch = "x86_64", target_feature = "ssse3"),
+    all(target_arch = "x86_64", not(debug_assertions))
 ))]
 pub(crate) const CROCKFORD_NEON_LUT: [u8; 64] = {
     let mut table: [u8; 64] = [0u8; 64];
@@ -110,9 +111,18 @@ pub(crate) const ULID_HI_INIT_MASK: u64 = 0x7fff;
 pub(crate) const ULID_LO_BASE_MASK: u64 = (1u64 << 63) - 1;
 pub(crate) const ULID_LEASE_BATCH: u32 = 4_096;
 pub(crate) const ULID_MIX_SALT: u64 = 0xbf58_476d_1ce4_e5b9;
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const ULID_LOWER_MIN_M1: i8 = (b'a' - 1) as i8;
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const ULID_LOWER_MAX_P1: i8 = (b'z' + 1) as i8;
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const ULID_ASCII_ZERO_I8: i8 = b'0' as i8;

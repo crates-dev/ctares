@@ -365,6 +365,73 @@ fn test_worker_count_pending_batch_and_small_burst_parallelism() {
     while stolen_done.load(Ordering::SeqCst) < 1 {
         yield_now();
     }
+    let overflow_pool: Arc<ThreadPool> = Arc::new(ThreadPool::new(1));
+    let gate_enter: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let gate_release: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let ge_clone: Arc<Barrier> = Arc::clone(&gate_enter);
+    let gr_clone: Arc<Barrier> = Arc::clone(&gate_release);
+    assert!(
+        overflow_pool
+            .execute(move || {
+                let _: BarrierWaitResult = ge_clone.wait();
+                let _: BarrierWaitResult = gr_clone.wait();
+            })
+            .is_ok()
+    );
+    let _: BarrierWaitResult = gate_enter.wait();
+    let overflow_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let od1: Arc<AtomicUsize> = Arc::clone(&overflow_done);
+    assert_eq!(
+        overflow_pool.execute_batch((0..8_500usize).map(move |_: usize| {
+            let c: Arc<AtomicUsize> = Arc::clone(&od1);
+            move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
+        8_500
+    );
+    let od_zero: Arc<AtomicUsize> = Arc::clone(&overflow_done);
+    assert_eq!(
+        overflow_pool.execute_batch((0..4usize).map(move |_: usize| {
+            let c: Arc<AtomicUsize> = Arc::clone(&od_zero);
+            move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
+        4
+    );
+    let other_pool: Arc<ThreadPool> = Arc::clone(&overflow_pool);
+    let od2: Arc<AtomicUsize> = Arc::clone(&overflow_done);
+    let other_handle: JoinHandle<()> = spawn(move || {
+        assert_eq!(
+            other_pool.execute_batch((0..16usize).map(move |_: usize| {
+                let c: Arc<AtomicUsize> = Arc::clone(&od2);
+                move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            16
+        );
+    });
+    let _: BarrierWaitResult = gate_release.wait();
+    assert!(other_handle.join().is_ok());
+    while overflow_done.load(Ordering::Acquire) < 8_520 {
+        yield_now();
+    }
+    let od3: Arc<AtomicUsize> = Arc::clone(&overflow_done);
+    assert_eq!(
+        overflow_pool.execute_batch((0..200usize).map(move |_: usize| {
+            let c: Arc<AtomicUsize> = Arc::clone(&od3);
+            move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
+        200
+    );
+    while overflow_done.load(Ordering::Acquire) < 8_720 {
+        yield_now();
+    }
+    drop(overflow_pool);
     drop(wake_pool);
     drop(pool);
 }
@@ -482,7 +549,26 @@ fn test_thread_pool_throughput_benchmark() {
     }
     let fj_mops: f64 = fj_total as f64 * 1_000.0 / fj_start.elapsed().as_nanos() as f64;
     drop(fj_pool);
+    let batch_pool: ThreadPool = ThreadPool::new(4);
+    let batch_rounds: usize = 200;
+    let batch_chunk: usize = 2_048;
+    let batch_total: usize = batch_rounds * batch_chunk;
+    reset_counters(&SP_COUNTERS);
+    let batch_start: Instant = Instant::now();
+    for _ in 0..batch_rounds {
+        let _: usize = batch_pool.execute_batch((0..batch_chunk).map(|i: usize| {
+            let stripe: usize = i & 15;
+            move || {
+                SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+    while sum_counters(&SP_COUNTERS) < batch_total {
+        yield_now();
+    }
+    let batch_mops: f64 = batch_total as f64 * 1_000.0 / batch_start.elapsed().as_nanos() as f64;
+    drop(batch_pool);
     println!(
-        "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s"
+        "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s batch_4w={batch_mops:.2}M/s"
     );
 }

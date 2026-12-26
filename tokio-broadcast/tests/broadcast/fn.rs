@@ -254,4 +254,24 @@ fn test_broadcast_send_batch_and_try_recv_batch_into() {
         assert_eq!(dout[15].val, 49);
     }
     assert_eq!(drop_count.load(Ordering::Relaxed), 66);
+    let wrap_tx: Broadcast<u64> = Broadcast::new(64);
+    let mut wrap_rx: BroadcastReceiver<u64> = wrap_tx.subscribe();
+    assert_eq!(wrap_tx.send_batch(0..48u64), 48);
+    let mut wrap_out: Vec<u64> = Vec::new();
+    assert_eq!(wrap_rx.try_recv_batch_into(&mut wrap_out, 48), Ok(48));
+    assert_eq!(wrap_tx.send_batch(48..88u64), 40);
+    wrap_out.clear();
+    assert_eq!(wrap_rx.try_recv_batch_into(&mut wrap_out, 40), Ok(40));
+    assert_eq!(wrap_out[0], 48);
+    assert_eq!(wrap_out[39], 87);
+    let tiny_tx: Broadcast<u64> = Broadcast::new(8);
+    let mut tiny_rx: BroadcastReceiver<u64> = tiny_tx.subscribe();
+    assert_eq!(tiny_tx.send_batch(0..32u64), 32);
+    wrap_out.clear();
+    assert_eq!(
+        tiny_rx.try_recv_batch_into(&mut wrap_out, 8),
+        Err(TryRecvError::Lagged(24))
+    );
+    assert_eq!(tiny_rx.try_recv_batch_into(&mut wrap_out, 8), Ok(8));
+    assert_eq!(wrap_out, vec![24, 25, 26, 27, 28, 29, 30, 31]);
 }

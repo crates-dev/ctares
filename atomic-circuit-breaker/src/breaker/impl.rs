@@ -626,11 +626,7 @@ impl CircuitBreaker {
             return;
         }
         if tag == STATE_HALF_OPEN {
-            let mut remaining: u64 = count;
-            while remaining > 0 {
-                self.record_success_half_open(None);
-                remaining -= 1;
-            }
+            self.record_success_half_open_batch(None, count.min(u64::from(u16::MAX)) as u16);
         }
     }
 
@@ -914,15 +910,16 @@ impl CircuitBreaker {
         );
     }
 
-    /// Cold path advancing `HalfOpen` probe successes toward `Closed`.
+    /// Cold path advancing `HalfOpen` probe successes by `delta` in a single atomic CAS.
     ///
     /// # Arguments
     ///
     /// - `&Self` - The circuit breaker.
     /// - `Option<u32>` - Optional generation guard from a `CircuitDecision`.
+    /// - `u16` - Positive number of successful probes to record.
     #[cold]
     #[inline(never)]
-    fn record_success_half_open(&self, expected_gen: Option<u32>) {
+    fn record_success_half_open_batch(&self, expected_gen: Option<u32>, delta: u16) {
         let state_atomic: &AtomicU64 = self.get_state_word();
         let success_threshold: u16 = self.get_config().get_half_open_success_threshold();
         let _: Result<u64, u64> =
@@ -939,7 +936,7 @@ impl CircuitBreaker {
                 }
                 let dispatched: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
                 let succeeded: u16 = (current & AUX_MASK) as u16;
-                let next_succeeded: u16 = succeeded.saturating_add(1);
+                let next_succeeded: u16 = succeeded.saturating_add(delta);
                 let next_word: u64 = if next_succeeded >= success_threshold {
                     Self::pack_state(STATE_CLOSED, Self::next_generation(generation), 0, 0)
                 } else {
@@ -947,6 +944,18 @@ impl CircuitBreaker {
                 };
                 Some(next_word)
             });
+    }
+
+    /// Cold path advancing `HalfOpen` probe successes toward `Closed`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `Option<u32>` - Optional generation guard from a `CircuitDecision`.
+    #[cold]
+    #[inline(never)]
+    fn record_success_half_open(&self, expected_gen: Option<u32>) {
+        self.record_success_half_open_batch(expected_gen, 1);
     }
 
     /// Internal lock-free failure recording and threshold evaluation with optional generation matching.
@@ -1116,7 +1125,8 @@ impl CircuitBreaker {
     /// - `&Self` - The circuit breaker.
     /// - `u32` - Expected current generation.
     /// - `u64` - Monotonic open timestamp in nanoseconds.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn try_trip_to_open(&self, target_gen: u32, now_ns: u64) {
         let next_gen: u32 = Self::next_generation(target_gen);
         let open_word: u64 =

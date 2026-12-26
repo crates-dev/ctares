@@ -30,20 +30,33 @@ use std::arch::aarch64::{
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+use std::arch::is_x86_feature_detected;
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "ssse3", not(debug_assertions)))]
+use std::arch::x86_64::{__m128i, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_storeu_si128};
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+use std::arch::x86_64::{
+    __m256i, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi256_si128,
+    _mm256_cmpgt_epi8, _mm256_extracti128_si256, _mm256_or_si256, _mm256_set_m128i,
+    _mm256_set1_epi8, _mm256_shuffle_epi8,
+};
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 use std::arch::x86_64::{
-    __m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_cvtsi128_si32,
-    _mm_loadu_si128, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128,
-    _mm_set1_epi8, _mm_set1_epi16, _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_epi16,
-    _mm_srli_si128, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
-    _mm_unpacklo_epi64,
+    _mm_and_si128, _mm_andnot_si128, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_movemask_epi8,
+    _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128, _mm_set1_epi8, _mm_set1_epi16,
+    _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_sub_epi8,
+    _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm_unpacklo_epi64,
 };
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use std::arch::x86_64::{
-    __m256i, _mm256_and_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
-    _mm256_castsi256_si128, _mm256_cmpgt_epi8, _mm256_extracti128_si256, _mm256_mulhi_epu16,
-    _mm256_mullo_epi16, _mm256_or_si256, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16,
-    _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    _mm256_blendv_epi8, _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_set1_epi16,
+    _mm256_srli_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+};
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+use std::arch::x86_64::{
+    _mm256_movemask_epi8, _mm256_slli_epi16, _mm256_storeu_si256, _mm256_sub_epi8,
 };
 #[cfg(not(target_arch = "aarch64"))]
 use std::time::Instant;

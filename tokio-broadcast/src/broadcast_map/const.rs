@@ -72,25 +72,46 @@ pub(crate) const SLOT_OCCUPIED_BIT: u8 = 0x80;
 pub(crate) const SLOT_H2_SHIFT: u32 = 57;
 
 /// Minimum power-of-two capacity allocated when a shard receives its first entry.
-pub(crate) const SHARD_TABLE_MIN_CAP: usize = 8;
+pub(crate) const SHARD_TABLE_MIN_CAP: usize = 16;
 
 /// Maximum shard table capacity whose control bytes live inline without a separate heap allocation.
-pub(crate) const SHARD_INLINE_CTRL_CAP: usize = 16;
+pub(crate) const SHARD_INLINE_CTRL_CAP: usize = 32;
 
 /// Maximum UTF-8 byte length stored inline inside `SmallKey` without heap allocation.
 pub(crate) const SMALL_KEY_CAP: usize = 22;
 
 /// SWAR broadcast constant with the lowest bit set in every byte lane.
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+#[cfg(not(target_arch = "x86_64"))]
 pub(crate) const SWAR_LO_BYTES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast constant with the highest bit set in every byte lane.
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+#[cfg(not(target_arch = "x86_64"))]
 pub(crate) const SWAR_HI_BYTES: u64 = 0x8080_8080_8080_8080;
 
-/// Number of 1-byte control slots inspected in parallel per SWAR probe group.
-pub(crate) const SWAR_GROUP_WIDTH: usize = 8;
+/// Number of 1-byte control slots inspected in parallel per SIMD/SWAR probe group.
+pub(crate) const CTRL_GROUP_WIDTH: usize = 16;
 
-/// Bitmask for aligning a slot index to an 8-byte SWAR control group boundary.
-pub(crate) const SWAR_GROUP_MASK: usize = SWAR_GROUP_WIDTH - 1;
+/// Bitmask for aligning a slot index to a 16-byte SIMD/SWAR control group boundary.
+pub(crate) const CTRL_GROUP_MASK: usize = CTRL_GROUP_WIDTH - 1;
+
+/// NEON 16-bit lane bitmask compressing 16 byte-equality flags into 1 bit per nibble.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_BITMASK_16: u16 = 0x0110;
+
+/// Right shift converting `trailing_zeros()` of `CtrlMask` into a lane offset `0..16`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const CTRL_LANE_SHIFT: u32 = 2;
+
+/// Right shift converting `trailing_zeros()` of `CtrlMask` into a lane offset `0..16`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const CTRL_LANE_SHIFT: u32 = 0;
+
+/// Right shift converting `trailing_zeros()` of `CtrlMask` into a lane offset `0..16`.
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) const CTRL_LANE_SHIFT: u32 = 3;
 
 /// Minimum slice length activating 4-ahead cross-shard prefetching in `try_send_slice`.
 pub(crate) const BATCH_PREFETCH_MIN_LEN: usize = 16;

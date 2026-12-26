@@ -15,6 +15,12 @@ pub(crate) struct TimeFormatCache {
     /// Q32.32 fixed-point multiplier converting hardware tick deltas into nanoseconds.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) ticks_to_ns_mul: u64,
+    /// Q32.32 fixed-point multiplier converting hardware tick deltas directly into milliseconds.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) ticks_to_ms_mul: u64,
+    /// Q32.32 fixed-point sub-second millisecond anchor avoiding chained division on millisecond calls.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) anchor_subsec_ms_q32: u64,
     /// Q32.32 fixed-point multiplier converting hardware tick deltas directly into microseconds.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) ticks_to_us_mul: u64,

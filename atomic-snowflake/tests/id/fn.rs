@@ -591,9 +591,45 @@ fn test_ulid_and_uuidv7_simd_encode_exact_parity_and_benchmark() {
     }
     let ulid_8t_mops: f64 =
         (8 * mt_per_thread) as f64 * 1_000.0 / start_ulid_mt.elapsed().as_nanos() as f64;
+    let sample_ulids: Vec<Ulid> = (0..64u128)
+        .map(|i: u128| Ulid::from_u128(sample_ulid.as_u128().wrapping_add(i)))
+        .collect();
+    let sample_uuids: Vec<UuidV7> = (0..64u128)
+        .map(|i: u128| UuidV7::from_u128(sample_uuid.as_u128().wrapping_add(i)))
+        .collect();
+    let sample_ulid_strs: Vec<String> = sample_ulids.iter().map(Ulid::to_string).collect();
+    let sample_uuid_strs: Vec<String> = sample_uuids.iter().map(UuidV7::to_string).collect();
+    let mut enc_buf: Vec<u8> = Vec::with_capacity(64 * 36);
+    let mut parsed_u: Vec<Ulid> = Vec::with_capacity(64);
+    let mut parsed_v: Vec<UuidV7> = Vec::with_capacity(64);
+    let batch_rounds: usize = 10_000;
+    let start_up: Instant = Instant::now();
+    for _ in 0..batch_rounds {
+        Ulid::parse_batch_into(black_box(&sample_ulid_strs), &mut parsed_u).unwrap();
+        acc = acc.wrapping_add(parsed_u[63].as_u128() as usize);
+    }
+    let ulid_parse_ns: f64 = start_up.elapsed().as_nanos() as f64 / (batch_rounds * 64) as f64;
+    let start_vp: Instant = Instant::now();
+    for _ in 0..batch_rounds {
+        UuidV7::parse_batch_into(black_box(&sample_uuid_strs), &mut parsed_v).unwrap();
+        acc = acc.wrapping_add(parsed_v[63].as_u128() as usize);
+    }
+    let uuid_parse_ns: f64 = start_vp.elapsed().as_nanos() as f64 / (batch_rounds * 64) as f64;
+    let start_ue: Instant = Instant::now();
+    for _ in 0..batch_rounds {
+        Ulid::encode_batch_into(black_box(&sample_ulids), &mut enc_buf);
+        acc = acc.wrapping_add(enc_buf[0] as usize);
+    }
+    let ulid_enc_batch_ns: f64 = start_ue.elapsed().as_nanos() as f64 / (batch_rounds * 64) as f64;
+    let start_ve: Instant = Instant::now();
+    for _ in 0..batch_rounds {
+        UuidV7::encode_batch_into(black_box(&sample_uuids), &mut enc_buf);
+        acc = acc.wrapping_add(enc_buf[0] as usize);
+    }
+    let uuid_enc_batch_ns: f64 = start_ve.elapsed().as_nanos() as f64 / (batch_rounds * 64) as f64;
     black_box(acc);
     println!(
-        "[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op batch_256={sf_batch_ns:.2}ns/id sf_8t={sf_8t_mops:.1}M/s uuidv7_8t={uv_8t_mops:.1}M/s ulid_8t={ulid_8t_mops:.1}M/s"
+        "[bench atomic-snowflake] ulid_fmt={ulid_ns:.2}ns/op uuidv7_fmt={uuid_ns:.2}ns/op ulid_enc_b={ulid_enc_batch_ns:.2}ns/op uuidv7_enc_b={uuid_enc_batch_ns:.2}ns/op ulid_parse_b={ulid_parse_ns:.2}ns/op uuidv7_parse_b={uuid_parse_ns:.2}ns/op batch_256={sf_batch_ns:.2}ns/id sf_8t={sf_8t_mops:.1}M/s uuidv7_8t={uv_8t_mops:.1}M/s ulid_8t={ulid_8t_mops:.1}M/s"
     );
 }
 
@@ -859,6 +895,21 @@ fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
         UuidV7::parse_batch_into(&["not-a-uuid"], &mut parsed_uuids).unwrap_err(),
         IdError::InvalidUuidFormat
     );
+    assert_eq!(
+        UuidV7::parse_batch_into(&["018f1234x5678-7abc-8def-0123456789ab"], &mut parsed_uuids)
+            .unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    assert_eq!(
+        UuidV7::parse_batch_into(&["018f1234-5678-7abc-8def-0123456789ag"], &mut parsed_uuids)
+            .unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    let mut even_enc: Vec<u8> = Vec::new();
+    Ulid::encode_batch_into(&ulid_ids[..2], &mut even_enc);
+    assert_eq!(even_enc.len(), ULID_STR_LEN * 2);
+    UuidV7::encode_batch_into(&uuid_ids[..2], &mut even_enc);
+    assert_eq!(even_enc.len(), UUID_STR_LEN * 2);
     let sf_strs: [&str; 3] = ["0", "123456789012345678", "18446744073709551615"];
     let mut parsed_sf: Vec<SnowflakeId> = Vec::new();
     assert!(SnowflakeId::parse_batch_into(&Vec::<&str>::new(), &mut parsed_sf).is_ok());

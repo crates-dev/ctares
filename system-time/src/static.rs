@@ -18,6 +18,10 @@ thread_local! {
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             ticks_to_ns_mul: 0,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            ticks_to_ms_mul: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            anchor_subsec_ms_q32: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             ticks_to_us_mul: 0,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             anchor_subsec_us_q32: 0,

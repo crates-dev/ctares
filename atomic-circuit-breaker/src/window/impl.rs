@@ -752,10 +752,15 @@ impl SlidingWindow {
         let tag_prev: u64 = gen_shifted | prev_cycle;
         let mut total: u64 = 0;
         let mut idx: usize = 0;
+        while idx <= cur_slot {
+            let word: u64 = unsafe { counters.get_unchecked(idx) }.load(Ordering::Relaxed);
+            let mask: u64 = u64::from((word >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
+            total += (word & BUCKET_COUNT_MASK) & mask;
+            idx += 1;
+        }
         while idx < SLIDING_WINDOW_BUCKETS {
-            let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
-            let word: u64 = counters[idx].load(Ordering::Relaxed);
-            let mask: u64 = u64::from((word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
+            let word: u64 = unsafe { counters.get_unchecked(idx) }.load(Ordering::Relaxed);
+            let mask: u64 = u64::from((word >> BUCKET_COUNT_BITS) == tag_prev).wrapping_neg();
             total += (word & BUCKET_COUNT_MASK) & mask;
             idx += 1;
         }

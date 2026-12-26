@@ -443,6 +443,26 @@ impl<T: BroadcastTrait> Broadcast<T> {
         Ok(rx)
     }
 
+    /// Returns `true` when at least one receiver is currently subscribed to this channel.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether `rx_count > 0`.
+    #[inline(always)]
+    pub(crate) fn has_receivers(&self) -> bool {
+        self.get_inner().rx_count.load(Ordering::Relaxed) > 0
+    }
+
+    /// Commits a non-empty staged stack chunk into this channel under a single ring lock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut StackChunk<T>` - Non-empty staged chunk drained into the ring.
+    #[inline(always)]
+    pub(crate) fn commit_staged_chunk(&self, chunk: &mut StackChunk<T>) {
+        Self::commit_send_chunk(self.get_inner(), chunk);
+    }
+
     /// Publishes a staged chunk of `1..=SEND_BATCH_CHUNK` messages under a single ring lock.
     ///
     /// # Arguments
@@ -459,22 +479,38 @@ impl<T: BroadcastTrait> Broadcast<T> {
             let tw: u64 = inner.tail_waiter.load(Ordering::Relaxed);
             let mut pos: u64 = tw >> TAIL_SHIFT;
             let mask: usize = inner.mask;
-            let cap_u64: u64 = inner.cap as u64;
-            let mut idx: usize = 0;
-            while idx < count {
-                let item: T = unsafe { chunk.buf.get_unchecked(idx).assume_init_read() };
-                let slot_ptr: *mut MaybeUninit<T> =
-                    unsafe { inner.slots.get_unchecked((pos as usize) & mask).get() };
-                if mem::needs_drop::<T>() && pos >= cap_u64 {
-                    unsafe {
-                        displaced.push_unchecked(ptr::read(slot_ptr).assume_init());
+            let cap: usize = inner.cap;
+            if !mem::needs_drop::<T>() && count <= cap {
+                let start_idx: usize = (pos as usize) & mask;
+                let first: usize = count.min(cap - start_idx);
+                let src_ptr: *const T = chunk.buf.as_ptr().cast::<T>();
+                let slots_ptr: *mut T = inner.slots.as_ptr().cast::<T>().cast_mut();
+                unsafe {
+                    ptr::copy_nonoverlapping(src_ptr, slots_ptr.add(start_idx), first);
+                    let second: usize = count - first;
+                    if second > 0 {
+                        ptr::copy_nonoverlapping(src_ptr.add(first), slots_ptr, second);
                     }
                 }
-                unsafe {
-                    (*slot_ptr).write(item);
+                pos += count as u64;
+            } else {
+                let cap_u64: u64 = cap as u64;
+                let mut idx: usize = 0;
+                while idx < count {
+                    let item: T = unsafe { chunk.buf.get_unchecked(idx).assume_init_read() };
+                    let slot_ptr: *mut MaybeUninit<T> =
+                        unsafe { inner.slots.get_unchecked((pos as usize) & mask).get() };
+                    if mem::needs_drop::<T>() && pos >= cap_u64 {
+                        unsafe {
+                            displaced.push_unchecked(ptr::read(slot_ptr).assume_init());
+                        }
+                    }
+                    unsafe {
+                        (*slot_ptr).write(item);
+                    }
+                    pos += 1;
+                    idx += 1;
                 }
-                pos += 1;
-                idx += 1;
             }
             inner
                 .tail_waiter
@@ -727,18 +763,21 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
         }
         let take: usize = ((tail - *next) as usize).min(max);
         out.reserve(take);
-        let mask: usize = inner.mask;
-        let mut count: usize = 0;
-        while count < take {
-            let pos: u64 = *next;
-            let slot_ptr: *const MaybeUninit<T> =
-                unsafe { inner.slots.get_unchecked((pos as usize) & mask).get() };
-            let item: T = unsafe { (*slot_ptr).assume_init_ref().clone() };
-            out.push(item);
-            *next = pos + 1;
-            count += 1;
+        let cap: usize = inner.cap;
+        let start_idx: usize = (*next as usize) & inner.mask;
+        let first_len: usize = take.min(cap - start_idx);
+        let second_len: usize = take - first_len;
+        let base_ptr: *const T = inner.slots.as_ptr().cast::<T>();
+        let first_slice: &[T] =
+            unsafe { slice::from_raw_parts(base_ptr.add(start_idx), first_len) };
+        out.extend_from_slice(first_slice);
+        *next += first_len as u64;
+        if second_len > 0 {
+            let second_slice: &[T] = unsafe { slice::from_raw_parts(base_ptr, second_len) };
+            out.extend_from_slice(second_slice);
+            *next += second_len as u64;
         }
-        Ok(count)
+        Ok(take)
     }
 
     /// Receives the next value for this receiver, blocking the current thread until available.

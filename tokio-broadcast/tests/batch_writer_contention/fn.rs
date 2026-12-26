@@ -30,6 +30,27 @@ fn test_try_send_batch_handles_active_writer_flag_and_overflow_fallback() {
     bar2.wait();
     assert_eq!(map.try_send_batch([("k-empty", 3u64)]), 0);
     writer2.join().unwrap();
+    let bar3: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let m_w3: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+    let b_w3: Arc<Barrier> = Arc::clone(&bar3);
+    let writer3: JoinHandle<()> = thread::spawn(move || {
+        let (_, shard): (u64, &BroadcastShard<u64>) = m_w3.0.hash_and_shard("k-busy");
+        let _guard: BroadcastWriteGuard<'_, u64> = m_w3.0.write_shard(shard);
+        b_w3.wait();
+        thread::sleep(Duration::from_millis(50));
+    });
+    bar3.wait();
+    let mut slice_items: Vec<(&str, u64)> = Vec::with_capacity(20);
+    slice_items.push(("k-busy", 10u64));
+    slice_items.push(("k-busy", 11u64));
+    slice_items.push(("k-empty", 12u64));
+    slice_items.push(("k-missing", 13u64));
+    for idx in 0..16u64 {
+        let key: &str = if (idx & 1) == 0 { "k-busy" } else { "k-empty" };
+        slice_items.push((key, 100 + idx));
+    }
+    assert_eq!(map.try_send_slice(&slice_items), 10);
+    writer3.join().unwrap();
     let m_ov: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
     let _rx_ov: BroadcastReceiver<u64> = m_ov.subscribe_or_insert("k-ov", 128);
     let ov_bar: Arc<Barrier> = Arc::new(Barrier::new(72));

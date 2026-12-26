@@ -149,8 +149,14 @@ pub(crate) const LEASE_BATCH_SIZE: u64 = 64;
 /// Maximum forward timestamp drift (`1ms`) permitted while serving a cached TokenBucket or GCRA lease.
 pub(crate) const LEASE_MAX_DRIFT_NS: u64 = 1_000_000;
 
-/// Minimum batch length required to enable 4-ahead cross-shard software prefetching.
+/// Maximum UTF-8 byte length stored inline inside `InlineKey` without heap allocation.
+pub(crate) const INLINE_KEY_CAP: usize = 22;
+
+/// Minimum batch length required to enable 2-stage cross-shard software prefetching.
 pub(crate) const BATCH_PREFETCH_MIN_LEN: usize = 32;
 
-/// Lookahead distance for prefetching upcoming shards on large batches.
-pub(crate) const BATCH_SHARD_PREFETCH: usize = 4;
+/// Stage-1 lookahead distance for prefetching upcoming `KeyedShard` headers on large batches.
+pub(crate) const BATCH_SHARD_PREFETCH: usize = 8;
+
+/// Stage-2 lookahead distance for prefetching upcoming `keys` and `entries` slots on large batches.
+pub(crate) const BATCH_ENTRY_PREFETCH: usize = 4;
