@@ -41,6 +41,9 @@ pub(crate) type NeonGroupCtx<'a> = (
     &'a [JaccardGroupDesc],
     &'a [JaccardSubGroupDesc],
     &'a [JaccardPairDesc],
+    &'a [(usize, usize)],
+    &'a [[u16; 32]],
+    &'a [[usize; 4]],
 );
 
 /// Borrowed 2-level shared-prefix group context for x86_64 AVX-512F and AVX2 uniform evaluation.
@@ -58,7 +61,12 @@ pub(crate) type X86GroupCtx<'a> = (
 #[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
 pub(crate) type QueryThrMask<'a> = (u32, &'a [u64; 6]);
 
-/// Borrowed single-query context `(fast_singles, q_flat, q_ranges)` for NEON packed32 uniform evaluation.
+/// Borrowed single-query context `(singles32_pairs, singles32_slots, rem_singles, q_flat, q_ranges)` for NEON packed32 uniform evaluation.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) type PackedSinglesCtx<'a> =
-    (&'a [(usize, usize, usize)], &'a [u16], &'a [(usize, usize)]);
+pub(crate) type PackedSinglesCtx<'a> = (
+    &'a [[u16; 64]],
+    &'a [(usize, usize)],
+    &'a [(usize, usize, usize)],
+    &'a [u16],
+    &'a [(usize, usize)],
+);

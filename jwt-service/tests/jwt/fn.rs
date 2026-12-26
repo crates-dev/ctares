@@ -3127,3 +3127,179 @@ fn test_generate_token_strings_batch_into_w012_short56_and_chunk16_matrix() {
         verify_batch(&svc_short_iss, case);
     }
 }
+
+#[test]
+fn test_round36_w0_short56_and_extra_borrowed_edge_coverage() {
+    fn sign_b64(payload_b64: &str) -> String {
+        let key: EncodingKey = EncodingKey::from_secret(b"r36_cov_secret_key_0123456789").unwrap();
+        let signing_input: String = format!("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.{payload_b64}");
+        let sig: String = sign(signing_input.as_bytes(), &key, Algorithm::HS256).unwrap();
+        format!("{signing_input}.{sig}")
+    }
+    let secret: &str = "r36_cov_secret_key_0123456789";
+    let mut flat_buf: Vec<u8> = Vec::new();
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for iss_len in 0..24usize {
+        let cfg: JwtConfig = JwtConfig::new(secret.to_string(), 3600, "a".repeat(iss_len));
+        let svc: JwtService = JwtService::from(cfg);
+        for sub_len in 16..=22usize {
+            let subs: Vec<String> = (0..4usize)
+                .map(|idx: usize| format!("{}{idx}", "s".repeat(sub_len - 1)))
+                .collect();
+            svc.generate_token_strings_batch_into(&subs, &mut flat_buf, &mut ranges)
+                .unwrap();
+            assert_eq!(ranges.len(), 4);
+            for (idx, r) in ranges.iter().enumerate() {
+                let tok: &str = from_utf8(&flat_buf[r.clone()]).unwrap();
+                let claims: JwtExtraJwtClaims = svc.validate_token(tok).unwrap();
+                assert_eq!(claims.get_sub(), &subs[idx]);
+            }
+        }
+    }
+    let mut diff_len_subs: Vec<String> = (0..8usize)
+        .map(|idx: usize| format!("user_sub_len18_00{idx}"))
+        .collect();
+    diff_len_subs[4] = "user_sub_len19_0004".to_string();
+    let mut esc_subs: Vec<String> = (0..8usize)
+        .map(|idx: usize| format!("user_sub_len18_00{idx}"))
+        .collect();
+    esc_subs[4] = "user_sub\"len18_004".to_string();
+    for iss_len in 14..22usize {
+        let cfg: JwtConfig = JwtConfig::new(secret.to_string(), 3600, "a".repeat(iss_len));
+        let svc: JwtService = JwtService::from(cfg);
+        svc.generate_token_strings_batch_into(&diff_len_subs, &mut flat_buf, &mut ranges)
+            .unwrap();
+        assert_eq!(ranges.len(), 8);
+        svc.generate_token_strings_batch_into(&esc_subs, &mut flat_buf, &mut ranges)
+            .unwrap();
+        assert_eq!(ranges.len(), 8);
+    }
+    let w0_cfg: JwtConfig = JwtConfig::new(secret.to_string(), 3600, "test_issuer".to_string());
+    let w0_svc: JwtService = JwtService::from(w0_cfg);
+    let mut chunk16_ge16: Vec<String> = (0..16usize)
+        .map(|idx: usize| format!("chunk16_subject_len_25_{idx:02}"))
+        .collect();
+    w0_svc
+        .generate_token_strings_batch_into(&chunk16_ge16, &mut flat_buf, &mut ranges)
+        .unwrap();
+    assert_eq!(ranges.len(), 16);
+    chunk16_ge16[15] = "chunk16_subject\"len_25_15".to_string();
+    w0_svc
+        .generate_token_strings_batch_into(&chunk16_ge16, &mut flat_buf, &mut ranges)
+        .unwrap();
+    assert_eq!(ranges.len(), 16);
+    let short14_subs: Vec<String> = (0..16usize)
+        .map(|idx: usize| format!("sub_len14_{idx:04}"))
+        .collect();
+    w0_svc
+        .generate_token_strings_batch_into(&short14_subs, &mut flat_buf, &mut ranges)
+        .unwrap();
+    assert_eq!(ranges.len(), 16);
+    let mut val_cfg: JwtConfig = JwtConfig::new(secret.to_string(), 3600, "b".to_string());
+    val_cfg.set_expiration_seconds(3600);
+    let mut val_svc: JwtService = JwtService::from(val_cfg);
+    let mut val: Validation = Validation::new(Algorithm::HS256);
+    val.validate_exp = false;
+    val.validate_aud = false;
+    val.set_issuer(&["b"]);
+    val_svc.set_validation(val);
+    let p48: String = encode_test_b64url(br#"{"iss":"b","iat":1,"sub":"a00","exp":9999999999}"#);
+    let p49: String = encode_test_b64url(br#"{"iss":"b","iat":1,"sub":"b000","exp":9999999999}"#);
+    let p50: String = encode_test_b64url(br#"{"iss":"b","iat":1,"sub":"c0000","exp":9999999999}"#);
+    let p51: String = encode_test_b64url(br#"{"iss":"b","iat":1,"sub":"d00000","exp":9999999999}"#);
+    assert_eq!(p48.len(), 64);
+    assert_eq!(p49.len(), 66);
+    assert_eq!(p50.len(), 67);
+    assert_eq!(p51.len(), 68);
+    let quad_valid: [String; 4] = [
+        sign_b64(&p48),
+        sign_b64(&p49),
+        sign_b64(&p50),
+        sign_b64(&p51),
+    ];
+    let mut out: Vec<Result<usize, JwtValidationError>> = Vec::new();
+    val_svc.validate_tokens_extra_borrowed_batch_into(
+        &quad_valid,
+        &mut out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(out.len(), 4);
+    assert!(out.iter().all(Result::is_ok));
+    let mut p68_bad: Vec<u8> = p51.as_bytes().to_vec();
+    p68_bad[67] = b'!';
+    let mut p66_bad_char: Vec<u8> = p49.as_bytes().to_vec();
+    p66_bad_char[65] = b'!';
+    let mut p66_bad_bits: Vec<u8> = p49.as_bytes().to_vec();
+    p66_bad_bits[65] = b'B';
+    let quad_err1: [String; 4] = [
+        sign_b64(&format!("{p48}A")),
+        sign_b64(from_utf8(&p68_bad).unwrap()),
+        sign_b64(from_utf8(&p66_bad_char).unwrap()),
+        sign_b64(from_utf8(&p66_bad_bits).unwrap()),
+    ];
+    val_svc.validate_tokens_extra_borrowed_batch_into(
+        &quad_err1,
+        &mut out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(out.len(), 4);
+    assert!(out.iter().all(Result::is_err));
+    let mut p67_bad_char: Vec<u8> = p50.as_bytes().to_vec();
+    p67_bad_char[66] = b'!';
+    let mut p67_bad_bits: Vec<u8> = p50.as_bytes().to_vec();
+    p67_bad_bits[66] = b'B';
+    let mut bad_sig_tok: String = sign_b64(&p48);
+    let last_byte: u8 = bad_sig_tok.pop().unwrap() as u8;
+    bad_sig_tok.push(if last_byte == b'A' { 'B' } else { 'A' });
+    let short_payload: String = encode_test_b64url(br#"{"iss":"b","iat":1,"sub":"z","exp":1}"#);
+    assert!(short_payload.len() < 64);
+    let quad_err2: [String; 4] = [
+        sign_b64(from_utf8(&p67_bad_char).unwrap()),
+        sign_b64(from_utf8(&p67_bad_bits).unwrap()),
+        bad_sig_tok,
+        sign_b64(&short_payload),
+    ];
+    val_svc.validate_tokens_extra_borrowed_batch_into(
+        &quad_err2,
+        &mut out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(out.len(), 4);
+    assert!(out[0].is_err());
+    assert!(out[1].is_err());
+    assert!(out[2].is_err());
+    assert!(out[3].is_ok());
+    let mut raw49_bs: Vec<u8> = br#"{"iss":"b","iat":1,"sub":"e000","exp":9999999999}"#.to_vec();
+    raw49_bs[48] = b'\\';
+    let mut raw49_ctrl: Vec<u8> = br#"{"iss":"b","iat":1,"sub":"f000","exp":9999999999}"#.to_vec();
+    raw49_ctrl[48] = 0x01;
+    let mut raw50_bs: Vec<u8> = br#"{"iss":"b","iat":1,"sub":"g0000","exp":9999999999}"#.to_vec();
+    raw50_bs[48] = b'\\';
+    raw50_bs[49] = b'\\';
+    let mut raw50_ctrl: Vec<u8> = br#"{"iss":"b","iat":1,"sub":"h0000","exp":9999999999}"#.to_vec();
+    raw50_ctrl[48] = 0x01;
+    raw50_ctrl[49] = 0x01;
+    let quad_non_plain: [String; 4] = [
+        sign_b64(&encode_test_b64url(&raw49_bs)),
+        sign_b64(&encode_test_b64url(&raw49_ctrl)),
+        sign_b64(&encode_test_b64url(&raw50_bs)),
+        sign_b64(&encode_test_b64url(&raw50_ctrl)),
+    ];
+    val_svc.validate_tokens_extra_borrowed_batch_into(
+        &quad_non_plain,
+        &mut out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(out.len(), 4);
+    assert!(out.iter().all(Result::is_err));
+    for bad_lit in [
+        r#"{"sub":"u","iss":"b","exp":9999999999,"a":txxx}"#,
+        r#"{"sub":"u","iss":"b","exp":9999999999,"a":fxxx}"#,
+        r#"{"sub":"u","iss":"b","exp":9999999999,"a":nxxx}"#,
+    ] {
+        let tok: String = sign_b64(&encode_test_b64url(bad_lit.as_bytes()));
+        let res: Result<usize, JwtValidationError> =
+            val_svc.validate_token_extra_borrowed(&tok, |c: &ExtraClaimsRef<'_>| c.len());
+        assert!(res.is_err());
+    }
+}

@@ -1930,3 +1930,91 @@ fn bit_plane_matrix_two_level_prefix_tree_and_singles_parity() {
         assert_eq!(pair4_got[qi], pair4_mat.query_overlaps_swar(q, 3, None));
     }
 }
+
+#[test]
+fn test_neon_packed_singles32_and_sg_quad_prefetch_coverage() {
+    let mut idx: InvertedBitIndex = InvertedBitIndex::with_width(512);
+    let doc0: Sdr = Sdr::from_bits(512, (96..104_u16).collect()).unwrap();
+    let doc1_bits: Vec<u16> = (0..8_u16).map(|b: u16| b * 16 + ((b * 3) % 16)).collect();
+    let doc1: Sdr = Sdr::from_bits(512, doc1_bits).unwrap();
+    let bg_doc: Sdr = Sdr::from_bits(512, vec![508, 509]).unwrap();
+    for doc_id in 0..8_400_u32 {
+        if doc_id == 0 {
+            idx.insert(doc_id, &doc0);
+        } else if doc_id == 1 {
+            idx.insert(doc_id, &doc1);
+        } else {
+            idx.insert(doc_id, &bg_doc);
+        }
+    }
+    let mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&idx).unwrap();
+    let mut cluster_qs: Vec<Sdr> = Vec::with_capacity(164);
+    for g in 0..4_u16 {
+        let g_base: u16 = g * 16;
+        let sg_base: u16 = 64 + g * 8;
+        for q in 0..40_u16 {
+            let mut bits: Vec<u16> = Vec::with_capacity(32);
+            bits.extend(g_base..g_base + 16);
+            bits.extend(sg_base..sg_base + 8);
+            let u_base: u16 = 96 + q * 8;
+            bits.extend(u_base..u_base + 8);
+            bits.sort_unstable();
+            cluster_qs.push(Sdr::from_bits(512, bits).unwrap());
+        }
+    }
+    for q in 0..4_u16 {
+        let mut bits: Vec<u16> = (0..16_u16).collect();
+        bits.extend(420..428_u16);
+        let u_len: u16 = if q == 3 { 7 } else { 8 };
+        let u_base: u16 = 428 + q * 8;
+        bits.extend(u_base..u_base + u_len);
+        bits.sort_unstable();
+        cluster_qs.push(Sdr::from_bits(512, bits).unwrap());
+    }
+    for q in 0..4_u16 {
+        let mut bits: Vec<u16> = (16..32_u16).collect();
+        bits.extend(420..428_u16);
+        let u_len: u16 = if q == 3 { 9 } else { 8 };
+        let u_base: u16 = 460 + q * 9;
+        bits.extend(u_base..u_base + u_len);
+        bits.sort_unstable();
+        cluster_qs.push(Sdr::from_bits(512, bits).unwrap());
+    }
+    let cluster_refs: Vec<&Sdr> = cluster_qs.iter().collect();
+    let cluster_got: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&cluster_refs, 8, None);
+    assert_eq!(
+        cluster_got[0],
+        mat.query_overlaps_swar(&cluster_qs[0], 8, None)
+    );
+    assert!(!cluster_got[0].is_empty());
+    assert!(cluster_got[1].is_empty());
+    let mut idx_s: InvertedBitIndex = InvertedBitIndex::with_width(1_024);
+    let doc_s0_bits: Vec<u16> = (0..8_u16).map(|b: u16| b * 31).collect();
+    let doc_s0: Sdr = Sdr::from_bits(1_024, doc_s0_bits).unwrap();
+    let bg_s: Sdr = Sdr::from_bits(1_024, vec![1020, 1021]).unwrap();
+    for doc_id in 0..8_400_u32 {
+        if doc_id == 0 {
+            idx_s.insert(doc_id, &doc_s0);
+        } else {
+            idx_s.insert(doc_id, &bg_s);
+        }
+    }
+    let mat_s: BitPlaneMatrix = BitPlaneMatrix::from_index(&idx_s).unwrap();
+    let mut singles_qs: Vec<Sdr> = Vec::with_capacity(160);
+    for i in 0..160_u16 {
+        let a: u16 = i / 31;
+        let c: u16 = i % 31;
+        let mut bits: Vec<u16> = (0..31_u16)
+            .map(|b: u16| b * 31 + ((a * b + c) % 31))
+            .collect();
+        bits.push(992 + (i % 32));
+        singles_qs.push(Sdr::from_bits(1_024, bits).unwrap());
+    }
+    let singles_refs: Vec<&Sdr> = singles_qs.iter().collect();
+    let singles_got: Vec<Vec<BitOverlap>> = mat_s.query_overlaps_batch_swar(&singles_refs, 8, None);
+    assert_eq!(
+        singles_got[0],
+        mat_s.query_overlaps_swar(&singles_qs[0], 8, None)
+    );
+    assert!(!singles_got[0].is_empty());
+}

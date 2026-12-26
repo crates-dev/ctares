@@ -133,6 +133,9 @@ pub(crate) const TBM_NIBBLE_MASK: u128 = 0xF;
 /// Direct root lookup prefix length for IPv4 `IpCidrMap` (`2^16 = 65536` entries = 512 KB flat DIR-16 root).
 pub(crate) const TBM_V4_DIR_BITS: u8 = 16;
 
+/// High-bit tag in the 128 KiB L1-resident IPv4 hot prefix table (`dir_v4_hot`) indicating cold lookup in `dir`.
+pub(crate) const TBM_V4_HOT_EXT_FLAG: u16 = 0x8000;
+
 /// Direct root lookup prefix length for IPv6 `IpCidrMap` (`2^16 = 65536` entries = 512 KB flat DIR-16 root).
 pub(crate) const TBM_V6_DIR_BITS: u8 = 16;
 
