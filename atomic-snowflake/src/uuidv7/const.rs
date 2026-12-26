@@ -52,6 +52,23 @@ pub(crate) const UUID_ENC_HYPHEN0: [u8; 16] = [
     0,
 ];
 
+/// Two-register NEON `vqtbl2q_u8` lookup table mapping normalized ASCII hex (`0..=22`) to `0x80 | nibble` (`0` invalid).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HEX_NEON_LUT: [u8; 32] = {
+    let mut table: [u8; 32] = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 10 {
+        table[i] = (i as u8) | 0x80;
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 6 {
+        table[(b'A' - b'0') as usize + j] = (10 + j as u8) | 0x80;
+        j += 1;
+    }
+    table
+};
+
 /// Two-register NEON `vqtbl2q_u8` shuffle mask emitting bytes `16..32` of a hyphenated UUID (`0xff` zeros hyphen lanes).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const UUID_ENC_SHUF1: [u8; 16] = [
@@ -93,38 +110,56 @@ pub(crate) const UUID_ENC_SHUF1_A_X86: [u8; 16] = [
 pub(crate) const UUID_ENC_SHUF1_B_X86: [u8; 16] =
     [0xff, 0xff, 0xff, 0, 1, 2, 3, 0xff, 4, 5, 6, 7, 8, 9, 10, 11];
 
-/// SSSE3 `pshufb` mask extracting high-nibble hex bytes from chunk 0 (`b[0..16]`) of a 36-byte UUID.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// SSSE3/AVX2 `pshufb` mask extracting high-nibble hex bytes from chunk 0 (`b[0..16]`) of a 36-byte UUID.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_HI_SHUF0_X86: [u8; 16] = [
     0, 2, 4, 6, 9, 11, 14, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
-/// SSSE3 `pshufb` mask extracting high-nibble hex bytes from chunk 1 (`b[16..32]`) of a 36-byte UUID.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// SSSE3/AVX2 `pshufb` mask extracting high-nibble hex bytes from chunk 1 (`b[16..32]`) of a 36-byte UUID.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_HI_SHUF1_X86: [u8; 16] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 3, 5, 8, 10, 12, 14, 0xff, 0xff,
 ];
 
-/// SSSE3 `pshufb` mask extracting high-nibble hex bytes from chunk 2 (`b[20..36]`) of a 36-byte UUID.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// SSSE3/AVX2 `pshufb` mask extracting high-nibble hex bytes from chunk 2 (`b[20..36]`) of a 36-byte UUID.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_HI_SHUF2_X86: [u8; 16] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 12, 14,
 ];
 
-/// SSSE3 `pshufb` mask extracting low-nibble hex bytes from chunk 0 (`b[0..16]`) of a 36-byte UUID.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// SSSE3/AVX2 `pshufb` mask extracting low-nibble hex bytes from chunk 0 (`b[0..16]`) of a 36-byte UUID.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_LO_SHUF0_X86: [u8; 16] = [
     1, 3, 5, 7, 10, 12, 15, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
-/// SSSE3 `pshufb` mask extracting low-nibble hex bytes from chunk 1 (`b[16..32]`) of a 36-byte UUID.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// SSSE3/AVX2 `pshufb` mask extracting low-nibble hex bytes from chunk 1 (`b[16..32]`) of a 36-byte UUID.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_LO_SHUF1_X86: [u8; 16] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 4, 6, 9, 11, 13, 15, 0xff, 0xff,
 ];
 
-/// SSSE3 `pshufb` mask extracting low-nibble hex bytes from chunk 2 (`b[20..36]`) of a 36-byte UUID.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// SSSE3/AVX2 `pshufb` mask extracting low-nibble hex bytes from chunk 2 (`b[20..36]`) of a 36-byte UUID.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_LO_SHUF2_X86: [u8; 16] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 13, 15,
 ];
@@ -179,26 +214,44 @@ pub(crate) const UUID_HYPHEN_BYTE: u8 = b'-';
 /// Number of consecutive `(timestamp, sequence)` UUIDv7 slots leased per CAS into each thread's local cache.
 pub(crate) const UUID_V7_LEASE_BATCH: u64 = 64;
 
-/// ASCII `'0'` byte as `i8` for SSSE3 hex decoding.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// ASCII `'0'` byte as `i8` for SSSE3/AVX2 hex decoding.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_ASCII_ZERO_I8: i8 = b'0' as i8;
 
-/// ASCII `'0' - 1` bound as `i8` for SSSE3 decimal digit range checks.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// ASCII `'0' - 1` bound as `i8` for SSSE3/AVX2 decimal digit range checks.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_ASCII_ZERO_M1_I8: i8 = (b'0' - 1) as i8;
 
-/// ASCII `'9' + 1` bound as `i8` for SSSE3 decimal digit range checks.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// ASCII `'9' + 1` bound as `i8` for SSSE3/AVX2 decimal digit range checks.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_ASCII_NINE_P1_I8: i8 = (b'9' + 1) as i8;
 
-/// ASCII `'a' - 1` bound as `i8` for SSSE3 lowercase hex range checks.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// ASCII `'a' - 1` bound as `i8` for SSSE3/AVX2 lowercase hex range checks.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_ASCII_A_M1_I8: i8 = (b'a' - 1) as i8;
 
-/// ASCII `'f' + 1` bound as `i8` for SSSE3 lowercase hex range checks.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// ASCII `'f' + 1` bound as `i8` for SSSE3/AVX2 lowercase hex range checks.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_ASCII_F_P1_I8: i8 = (b'f' + 1) as i8;
 
-/// Subtractive bias mapping lowercase ASCII `'a'..='f'` to `10..=15` in SSSE3 hex decoding.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// Subtractive bias mapping lowercase ASCII `'a'..='f'` to `10..=15` in SSSE3/AVX2 hex decoding.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_ASCII_HEX_BIAS_I8: i8 = (b'a' - 10) as i8;

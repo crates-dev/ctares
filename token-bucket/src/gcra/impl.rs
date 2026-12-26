@@ -206,6 +206,16 @@ impl GcraCell {
         &self.tat_ns
     }
 
+    /// Returns a mutable reference to the underlying atomic TAT storage for exclusive zero-atomic fast paths.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut AtomicU64` - Mutable reference to the atomic TAT value.
+    #[inline(always)]
+    pub(crate) fn get_tat_ns_mut(&mut self) -> &mut AtomicU64 {
+        &mut self.tat_ns
+    }
+
     /// Resets the cell back to the idle state (`TAT = 0`).
     ///
     /// # Arguments
@@ -262,6 +272,71 @@ impl GcraCell {
     #[inline(always)]
     pub fn check_n_at_ns(&self, config: &GcraConfig, now_ns: u64, cost: u64) -> RateLimitDecision {
         Self::check_n_atomic(self.get_tat_ns(), config, now_ns, cost)
+    }
+
+    /// Checks and consumes `cost` units with exclusive `&mut self` access and zero atomic RMW instructions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&GcraConfig` - GCRA configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Request cost in quota units.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n_at_ns_mut(
+        &mut self,
+        config: &GcraConfig,
+        now_ns: u64,
+        cost: u64,
+    ) -> RateLimitDecision {
+        let burst_offset_u128: u128 = config.get_burst_offset_ns();
+        let burst: u64 = config.get_burst();
+        if burst_offset_u128 <= u64::MAX as u128 && cost != 0 && cost <= burst {
+            let burst_offset: u64 = burst_offset_u128 as u64;
+            let increment: u64 = cost.wrapping_mul(config.get_emission_interval_ns());
+            let max_used_before: u64 = burst_offset - increment;
+            let tat: &mut u64 = self.get_tat_ns_mut().get_mut();
+            let current: u64 = *tat;
+            let is_idle: bool = current <= now_ns;
+            let used_before: u64 = current.wrapping_sub(now_ns);
+            if is_idle || used_before <= max_used_before {
+                let (new_used, next_tat): (u64, u64) = if is_idle {
+                    (increment, now_ns.saturating_add(increment))
+                } else {
+                    let used: u64 = used_before + increment;
+                    (used, now_ns.saturating_add(used))
+                };
+                *tat = next_tat;
+                let remaining: u64 = if is_idle {
+                    burst - cost
+                } else {
+                    config.div_interval(burst_offset - new_used)
+                };
+                return RateLimitDecision::new(true, remaining, new_used, 0, burst);
+            }
+            let remaining: u64 = config.div_interval(burst_offset.saturating_sub(used_before));
+            let retry_ns: u64 = used_before - max_used_before;
+            return RateLimitDecision::new(false, remaining, used_before, retry_ns, burst);
+        }
+        self.check_n_at_ns(config, now_ns, cost)
+    }
+
+    /// Checks and consumes 1 unit with exclusive `&mut self` access and zero atomic RMW instructions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&GcraConfig` - GCRA configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_at_ns_mut(&mut self, config: &GcraConfig, now_ns: u64) -> RateLimitDecision {
+        self.check_n_at_ns_mut(config, now_ns, 1)
     }
 
     /// Checks whether a raw atomic GCRA TAT value is idle at `now_ns`.
@@ -872,6 +947,37 @@ impl GcraLimiter {
     pub fn check_n_at_ns(&self, now_ns: u64, cost: u64) -> RateLimitDecision {
         self.get_cell()
             .check_n_at_ns(self.get_config(), now_ns, cost)
+    }
+
+    /// Checks and consumes 1 unit at `now_ns` with exclusive `&mut self` access and zero atomic RMW instructions.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_at_ns_mut(&mut self, now_ns: u64) -> RateLimitDecision {
+        let Self { config, cell, .. } = self;
+        cell.check_n_at_ns_mut(config, now_ns, 1)
+    }
+
+    /// Checks and consumes `cost` units at `now_ns` with exclusive `&mut self` access and zero atomic RMW instructions.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of quota units to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n_at_ns_mut(&mut self, now_ns: u64, cost: u64) -> RateLimitDecision {
+        let Self { config, cell, .. } = self;
+        cell.check_n_at_ns_mut(config, now_ns, cost)
     }
 
     /// Inspects current availability without consuming quota.

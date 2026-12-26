@@ -815,6 +815,11 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
     for h in col_handles {
         col_allowed += h.join().unwrap();
     }
+    let col_batch_keys: Vec<CollidingKey> = (0..36u32).map(|k: u32| CollidingKey(k & 7)).collect();
+    let col_batch_refs: Vec<&CollidingKey> = col_batch_keys.iter().collect();
+    let mut col_batch_out: Vec<RateLimitDecision> = Vec::new();
+    col_lim.check_batch_at_ns_into(&col_batch_refs, 30_000, &mut col_batch_out);
+    assert_eq!(col_batch_out.len(), 36);
     assert!(col_allowed <= 8 * 3_999);
     assert!(col_allowed > 0);
     let pad_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1_000, 100).unwrap();
@@ -854,20 +859,10 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
     for k in 6..40u32 {
         let _: RateLimitDecision = pad_lim.check_at_ns(&CollidingKey(k), 6_000_000 + (k as u64));
     }
-    let batch_keys: [CollidingKey; 4] = [
-        CollidingKey(36),
-        CollidingKey(37),
-        CollidingKey(38),
-        CollidingKey(39),
-    ];
-    let batch_refs: [&CollidingKey; 4] = [
-        &batch_keys[0],
-        &batch_keys[1],
-        &batch_keys[2],
-        &batch_keys[3],
-    ];
+    let batch_keys: Vec<CollidingKey> = (20..40u32).map(CollidingKey).collect();
+    let batch_refs: Vec<&CollidingKey> = batch_keys.iter().collect();
     let batch_decs: Vec<RateLimitDecision> = pad_lim.check_batch_at_ns(&batch_refs, 8_000_000);
-    assert_eq!(batch_decs.len(), 4);
+    assert_eq!(batch_decs.len(), 20);
     assert!(pad_lim.evict_older_than_ns(6_500_000) > 0);
     assert!(pad_lim.evict_idle_at_ns(100_000_000) > 0);
     for k in 100..150u32 {
@@ -1166,4 +1161,232 @@ fn test_keyed_batch_hoisted_policies_and_heap_ctrl_shard() {
     assert!(!fw_out[1].is_allowed());
     fw_batch_lim.check_batch_at_ns_into(&["k1"], 1_200, &mut fw_out);
     assert!(fw_out[0].is_allowed());
+}
+
+#[test]
+fn test_inline_key_sso_and_two_stage_prefetch_paths() {
+    let short_a: InlineKey = InlineKey::from("10.0.1.42");
+    let short_b: InlineKey = InlineKey::from(String::from("10.0.1.42"));
+    let long_str: &str = "very-long-rate-limit-key-exceeding-twenty-two-bytes";
+    let long_a: InlineKey = InlineKey::from(long_str);
+    let long_b: InlineKey = InlineKey::from(String::from(long_str));
+    assert_eq!(short_a, short_b);
+    assert_eq!(long_a, long_b);
+    assert_ne!(short_a, long_a);
+    assert_eq!(short_a.as_ref(), "10.0.1.42");
+    assert_eq!(&*short_a, "10.0.1.42");
+    assert_eq!(long_a.as_str(), long_str);
+    assert_eq!(format!("{short_a}"), "10.0.1.42");
+    assert_eq!(format!("{long_a:?}"), format!("{long_str:?}"));
+    let lim: KeyedRateLimiter<InlineKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 1_000_000).unwrap()),
+        4096,
+    )
+    .unwrap();
+    assert!(lim.check_str("live-inline-key").is_allowed());
+    assert!(lim.check_at_ns(&short_a, 10).is_allowed());
+    assert!(lim.check_at_ns(&long_a, 15).is_allowed());
+    assert!(lim.check_str_at_ns("10.0.1.42", 10).is_allowed());
+    assert!(lim.check_str_n_at_ns(long_str, 20, 2).is_allowed());
+    assert!(lim.contains_key("10.0.1.42"));
+    assert!(lim.contains_key(long_str));
+    let mut batch_keys: Vec<String> = Vec::with_capacity(64);
+    for idx in 0..48usize {
+        batch_keys.push(format!("prefetch-key-{idx}"));
+    }
+    let batch_refs: Vec<&str> = batch_keys.iter().map(String::as_str).collect();
+    let mut out: Vec<RateLimitDecision> = Vec::new();
+    lim.check_str_batch_at_ns_into(&batch_refs, 100, &mut out);
+    assert_eq!(out.len(), 48);
+    lim.check_str_batch_at_ns_into(&batch_refs, 200, &mut out);
+    assert_eq!(out.len(), 48);
+    let big_lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 10_000).unwrap()),
+        8_192,
+    )
+    .unwrap();
+    let mut col_keys: Vec<CollidingKey> = Vec::with_capacity(48);
+    for k in 0..40u32 {
+        let ck: CollidingKey = CollidingKey(k);
+        assert!(big_lim.check_at_ns(&ck, 10).is_allowed());
+        col_keys.push(ck);
+    }
+    let col_refs: Vec<&CollidingKey> = col_keys.iter().collect();
+    let mut col_out: Vec<RateLimitDecision> = Vec::new();
+    big_lim.check_batch_at_ns_into(&col_refs, 20, &mut col_out);
+    assert_eq!(col_out.len(), 40);
+    let miss_keys: Vec<CollidingKey> = (100..136u32).map(CollidingKey).collect();
+    let miss_refs: Vec<&CollidingKey> = miss_keys.iter().collect();
+    big_lim.check_batch_at_ns_into(&miss_refs, 30, &mut col_out);
+    assert_eq!(col_out.len(), 36);
+    let pad_lim: Arc<KeyedRateLimiter<InlineKey>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 10_000_000).unwrap()),
+            512,
+        )
+        .unwrap(),
+    );
+    let pad_keys: Vec<String> = (0..40usize).map(|i: usize| format!("pad-{i}")).collect();
+    for k in &pad_keys {
+        let _: RateLimitDecision = pad_lim.check_str_at_ns(k.as_str(), 0);
+    }
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut hs: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let l: Arc<KeyedRateLimiter<InlineKey>> = Arc::clone(&pad_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar);
+        hs.push(thread::spawn(move || {
+            b.wait();
+            for step in 0..2_000u64 {
+                let _: RateLimitDecision = l.check_str_at_ns("pad-0", step);
+            }
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    let pad_refs: Vec<&str> = pad_keys.iter().map(String::as_str).collect();
+    pad_lim.check_str_batch_at_ns_into(&pad_refs, 5_000, &mut out);
+    assert_eq!(out.len(), 40);
+    let race_lim: Arc<KeyedRateLimiter<CollidingKey>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 100_000).unwrap()),
+            4_096,
+        )
+        .unwrap(),
+    );
+    let race_keys: Arc<Vec<CollidingKey>> = Arc::new((0..40u32).map(CollidingKey).collect());
+    for k in race_keys.iter() {
+        let _: RateLimitDecision = race_lim.check_at_ns(k, 10);
+    }
+    let race_bar: Arc<Barrier> = Arc::new(Barrier::new(3));
+    let mut race_handles: Vec<JoinHandle<()>> = Vec::with_capacity(3);
+    for tid in 0..3usize {
+        let rl: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&race_lim);
+        let rk: Arc<Vec<CollidingKey>> = Arc::clone(&race_keys);
+        let rb: Arc<Barrier> = Arc::clone(&race_bar);
+        race_handles.push(thread::spawn(move || {
+            rb.wait();
+            if tid == 0 {
+                for step in 0..800u32 {
+                    let dk: CollidingKey = CollidingKey(step & 31);
+                    let _: bool = rl.remove(&dk);
+                    let _: RateLimitDecision = rl.check_at_ns(&dk, 50 + (step as u64));
+                }
+            } else {
+                let refs: Vec<&CollidingKey> = rk.iter().collect();
+                let mut local_out: Vec<RateLimitDecision> = Vec::with_capacity(40);
+                for step in 0..400u64 {
+                    rl.check_batch_at_ns_into(&refs, 100 + step, &mut local_out);
+                    assert_eq!(local_out.len(), 40);
+                }
+            }
+        }));
+    }
+    for h in race_handles {
+        h.join().unwrap();
+    }
+    let compact_lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 100).unwrap()),
+        2_048,
+    )
+    .unwrap();
+    for k in 0..27u32 {
+        assert!(compact_lim.check_at_ns(&CollidingKey(k), 10).is_allowed());
+    }
+    for k in 0..16u32 {
+        assert!(compact_lim.remove(&CollidingKey(k)));
+    }
+    assert!(compact_lim.check_at_ns(&CollidingKey(27), 20).is_allowed());
+    assert_eq!(compact_lim.len(), 12);
+    let eq_lim: KeyedRateLimiter<InlineKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 100).unwrap()),
+        256,
+    )
+    .unwrap();
+    let samples: [&str; 6] = [
+        "",
+        "ab",
+        "abcd",
+        "1234567890",
+        "0123456789abcdef12",
+        "this-key-exceeds-twenty-two-bytes-heap",
+    ];
+    for s in samples {
+        assert!(eq_lim.check_str_at_ns(s, 10).is_allowed());
+        assert!(eq_lim.check_str_at_ns(s, 11).is_allowed());
+        assert_eq!(InlineKey::from_str_slice(s), InlineKey::from_str_slice(s));
+    }
+    assert_ne!(
+        InlineKey::from_str_slice("ab"),
+        InlineKey::from_str_slice("abc")
+    );
+    assert_ne!(
+        InlineKey::from_str_slice("abcd"),
+        InlineKey::from_str_slice("abce")
+    );
+    assert_ne!(
+        InlineKey::from_str_slice("1234567890"),
+        InlineKey::from_str_slice("1234567891")
+    );
+    assert_ne!(
+        InlineKey::from_str_slice("0123456789abcdef12"),
+        InlineKey::from_str_slice("0123456789abcdef13")
+    );
+    assert_ne!(
+        InlineKey::from_str_slice("this-key-exceeds-twenty-two-bytes-heap"),
+        InlineKey::from_str_slice("this-key-exceeds-twenty-two-bytes-diff")
+    );
+    let fw_batch_lim: FixedWindowLimiter =
+        FixedWindowLimiter::new(FixedWindowConfig::from_nanos(3, 1_000).unwrap());
+    let mut fw_out: Vec<RateLimitDecision> = Vec::new();
+    fw_batch_lim.check_batch_at_ns_into(&[], &mut fw_out);
+    assert!(fw_out.is_empty());
+    fw_batch_lim.check_batch_at_ns_into(&[100], &mut fw_out);
+    assert_eq!(fw_out.len(), 1);
+    assert!(fw_out[0].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[200, 300, 400], &mut fw_out);
+    assert_eq!(fw_out.len(), 3);
+    assert!(fw_out[0].is_allowed());
+    assert!(fw_out[1].is_allowed());
+    assert!(!fw_out[2].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[500, 600], &mut fw_out);
+    assert!(!fw_out[0].is_allowed());
+    assert!(!fw_out[1].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[1_500, 1_400, 1_600], &mut fw_out);
+    assert_eq!(fw_out.len(), 3);
+    assert!(fw_out[0].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[2_500, 3_500], &mut fw_out);
+    assert_eq!(fw_out.len(), 2);
+    assert!(fw_out[0].is_allowed());
+    assert!(fw_out[1].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[100, 200], &mut fw_out);
+    assert_eq!(fw_out.len(), 2);
+    fw_batch_lim.check_batch_at_ns_into(&[300, 100], &mut fw_out);
+    assert_eq!(fw_out.len(), 2);
+    fw_batch_lim.check_batch_at_ns_into(&[4_100, 4_500, 4_200], &mut fw_out);
+    assert_eq!(fw_out.len(), 3);
+    let fw_race: Arc<FixedWindowLimiter> = Arc::new(FixedWindowLimiter::new(
+        FixedWindowConfig::from_nanos(100_000, 1_000_000).unwrap(),
+    ));
+    let fw_bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut fw_hs: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let l: Arc<FixedWindowLimiter> = Arc::clone(&fw_race);
+        let b: Arc<Barrier> = Arc::clone(&fw_bar);
+        fw_hs.push(thread::spawn(move || {
+            let ts: [u64; 16] = [
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+            ];
+            let mut local_out: Vec<RateLimitDecision> = Vec::with_capacity(16);
+            b.wait();
+            for _ in 0..1_000usize {
+                l.check_batch_at_ns_into(&ts, &mut local_out);
+                assert_eq!(local_out.len(), 16);
+            }
+        }));
+    }
+    for h in fw_hs {
+        h.join().unwrap();
+    }
 }

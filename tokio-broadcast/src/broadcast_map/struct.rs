@@ -7,6 +7,16 @@ use super::*;
 #[derive(Clone, Debug)]
 pub struct BroadcastMap<T: BroadcastTrait>(pub(super) BroadcastMapStorage<T>);
 
+/// Pinned zero-probe handle to a single hot broadcast channel obtained from [`BroadcastMap`].
+///
+/// Eliminates repeated key hashing, reader-slot fencing, and shard table probing for long-lived
+/// high-frequency topics while sharing the exact underlying [`Broadcast`] ring buffer.
+#[derive(Clone, Debug)]
+pub struct BroadcastTopic<T: BroadcastTrait> {
+    /// Underlying broadcast channel handle shared with the owning map.
+    pub(super) channel: Broadcast<T>,
+}
+
 /// Single occupied entry inside a shard or open-addressing table.
 #[derive(Clone, Debug)]
 pub(crate) struct BroadcastSlot<T: BroadcastTrait> {

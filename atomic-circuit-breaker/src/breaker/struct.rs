@@ -5,6 +5,8 @@ use super::*;
 pub struct CircuitBreaker {
     /// Validated immutable circuit-breaker configuration.
     pub(crate) config: CircuitBreakerConfig,
+    /// Precomputed lower bound below which a zero-success single-slot failure cannot trip.
+    pub(crate) fast_no_trip_limit: u64,
     /// Monotonic nanosecond clock anchored at creation.
     pub(crate) clock: CircuitClock,
     /// Cache-line-isolated packed `(state_2 | generation_30 | hi_aux_16 | lo_aux_16)` state word.

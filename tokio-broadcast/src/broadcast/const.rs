@@ -7,11 +7,14 @@ pub const DEFAULT_BROADCAST_SENDER_CAPACITY: usize = 1024;
 /// Low bit in `BroadcastInner::tail_waiter` indicating at least one waiter needs wakeup.
 pub(crate) const WAITER_BIT: u64 = 1;
 
-/// Bit shift separating the 63-bit monotonic sequence tail from `WAITER_BIT`.
-pub(crate) const TAIL_SHIFT: u32 = 1;
+/// Bit 1 in `BroadcastInner::tail_waiter` serving as the inline exclusive ring spinlock.
+pub(crate) const LOCK_BIT: u64 = 2;
+
+/// Bit shift separating the 62-bit monotonic sequence tail from `LOCK_BIT` and `WAITER_BIT`.
+pub(crate) const TAIL_SHIFT: u32 = 2;
 
 /// Stack chunk size amortizing lock acquisition in [`Broadcast::send_batch`] without heap allocation.
-pub(crate) const SEND_BATCH_CHUNK: usize = 32;
+pub(crate) const SEND_BATCH_CHUNK: usize = 64;
 
 /// Increment applied to the lower 32 bits of `BroadcastInner::waiters` per async waiter.
 pub(crate) const ASYNC_WAITER_INC: u64 = 1;

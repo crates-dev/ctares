@@ -24,6 +24,21 @@ pub(crate) const FAST_RING_MASK: usize = FAST_RING_CAP - 1;
 /// Maximum number of tasks drained from a worker's fast ring per batch.
 pub(crate) const FAST_RING_DRAIN_MAX: usize = 512;
 
+/// Maximum number of tasks packed per worker ring chunk in `execute_batch`.
+pub(crate) const BATCH_STREAM_CHUNK: usize = 512;
+
+/// High bit of `FastRingProducer::tail` armed while the owning worker is parked on non-membarrier OSes.
+#[cfg(not(target_os = "windows"))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) const TAIL_PARKED_BIT: usize = 1usize << (usize::BITS - 1);
+
+/// Mask extracting the monotonic ring tail index from `FastRingProducer::tail` on non-membarrier OSes.
+#[cfg(not(target_os = "windows"))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) const TAIL_INDEX_MASK: usize = !TAIL_PARKED_BIT;
+
 /// Maximum number of tasks popped from a local Chase-Lev deque in a single fenced batch.
 pub(crate) const DEQUE_POP_BATCH: usize = 64;
 

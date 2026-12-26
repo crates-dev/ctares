@@ -174,4 +174,24 @@ fn test_fixed_window_edge_paths_rewind_and_contention() {
     let denied_fast_add: RateLimitDecision = fast_add_lim.check_at_ns(0);
     assert!(!denied_fast_add.is_allowed());
     assert_eq!(denied_fast_add.get_remaining(), 0);
+    let mut mut_fw: FixedWindowLimiter =
+        FixedWindowLimiter::new(FixedWindowConfig::from_nanos(2, 100).unwrap());
+    let mut mut_fw_cell: FixedWindowCell = FixedWindowCell::new();
+    let fw_cfg_m: FixedWindowConfig = *mut_fw.get_config();
+    assert_eq!(
+        mut_fw_cell.check_at_ns_mut(&fw_cfg_m, 10).get_remaining(),
+        1
+    );
+    assert!(mut_fw.check_at_ns_mut(10).is_allowed());
+    assert!(mut_fw.check_n_at_ns_mut(20, 1).is_allowed());
+    assert!(!mut_fw.check_at_ns_mut(30).is_allowed());
+    assert!(mut_fw.check_at_ns_mut(100).is_allowed());
+    assert!(mut_fw.check_at_ns_mut(120).is_allowed());
+    assert!(!mut_fw.check_at_ns_mut(130).is_allowed());
+    assert!(mut_fw.check_n_at_ns_mut(130, 0).is_allowed());
+    assert!(!mut_fw.check_n_at_ns_mut(130, 3).is_allowed());
+    let mut wrap_fw: FixedWindowLimiter =
+        FixedWindowLimiter::new(FixedWindowConfig::from_nanos(2, u64::MAX).unwrap());
+    assert!(wrap_fw.check_at_ns_mut(u64::MAX).is_allowed());
+    assert!(wrap_fw.check_at_ns_mut(u64::MAX).is_allowed());
 }

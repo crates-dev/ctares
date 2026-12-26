@@ -187,11 +187,30 @@ fn test_broadcast_send_batch_and_try_recv_batch_into() {
         rx.try_recv_batch_into(&mut out, 8),
         Err(TryRecvError::Empty)
     );
-    let exact_chunk: usize = tx.send_batch(0..32u64);
-    assert_eq!(exact_chunk, 32);
-    assert_eq!(rx.try_recv_batch_into(&mut out, 32), Ok(32));
-    assert_eq!(out, (0..32u64).collect::<Vec<u64>>());
+    let exact_chunk: usize = tx.send_batch(0..64u64);
+    assert_eq!(exact_chunk, 64);
+    assert_eq!(rx.try_recv_batch_into(&mut out, 64), Ok(64));
+    assert_eq!(out, (0..64u64).collect::<Vec<u64>>());
     out.clear();
+    let slice_empty: [u64; 0] = [];
+    assert_eq!(tx.send_slice(&slice_empty), 0);
+    let slice_64: Vec<u64> = (0..64u64).collect();
+    assert_eq!(tx.send_slice(&slice_64), 64);
+    assert_eq!(rx.try_recv_batch_into(&mut out, 64), Ok(64));
+    assert_eq!(out, slice_64);
+    out.clear();
+    let slice_70: Vec<u64> = (100..170u64).collect();
+    assert_eq!(tx.send_slice(&slice_70), 70);
+    assert_eq!(
+        rx.try_recv_batch_into(&mut out, 64),
+        Err(TryRecvError::Lagged(6))
+    );
+    assert_eq!(rx.try_recv_batch_into(&mut out, 64), Ok(64));
+    assert_eq!(out[0], 106);
+    assert_eq!(out[63], 169);
+    out.clear();
+    let no_rx_tx: Broadcast<u64> = Broadcast::new(8);
+    assert_eq!(no_rx_tx.send_slice(&[1u64, 2u64]), 0);
     let wake_tx: Broadcast<u64> = tx.clone();
     let batch_waker: JoinHandle<()> = thread::spawn(move || {
         thread::sleep(Duration::from_millis(10));
@@ -254,4 +273,24 @@ fn test_broadcast_send_batch_and_try_recv_batch_into() {
         assert_eq!(dout[15].val, 49);
     }
     assert_eq!(drop_count.load(Ordering::Relaxed), 66);
+    let wrap_tx: Broadcast<u64> = Broadcast::new(64);
+    let mut wrap_rx: BroadcastReceiver<u64> = wrap_tx.subscribe();
+    assert_eq!(wrap_tx.send_batch(0..48u64), 48);
+    let mut wrap_out: Vec<u64> = Vec::new();
+    assert_eq!(wrap_rx.try_recv_batch_into(&mut wrap_out, 48), Ok(48));
+    assert_eq!(wrap_tx.send_batch(48..88u64), 40);
+    wrap_out.clear();
+    assert_eq!(wrap_rx.try_recv_batch_into(&mut wrap_out, 40), Ok(40));
+    assert_eq!(wrap_out[0], 48);
+    assert_eq!(wrap_out[39], 87);
+    let tiny_tx: Broadcast<u64> = Broadcast::new(8);
+    let mut tiny_rx: BroadcastReceiver<u64> = tiny_tx.subscribe();
+    assert_eq!(tiny_tx.send_batch(0..32u64), 32);
+    wrap_out.clear();
+    assert_eq!(
+        tiny_rx.try_recv_batch_into(&mut wrap_out, 8),
+        Err(TryRecvError::Lagged(24))
+    );
+    assert_eq!(tiny_rx.try_recv_batch_into(&mut wrap_out, 8), Ok(8));
+    assert_eq!(wrap_out, vec![24, 25, 26, 27, 28, 29, 30, 31]);
 }

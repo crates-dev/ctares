@@ -38,10 +38,16 @@ pub(crate) struct SlidingWindow {
     pub(crate) has_owner_failures: AtomicBool,
     /// Flag set once any concurrent or batch failure has been recorded into `failures`.
     pub(crate) has_shared_failures: AtomicBool,
+    /// Monotonic reset counter invalidating tagged consecutive-failure streaks on cross-thread success.
+    pub(crate) consec_reset_seq: AtomicU32,
+    /// Shared `(tag_32 << 32) | count_32` consecutive failure streak for concurrent and batch writers.
+    pub(crate) shared_consec: AtomicU64,
     /// Cache-line-isolated 8-lane ILP success ring counters exclusively written by `owner_tid`.
     pub(crate) owner_successes: CachePadded<[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS]>,
     /// Cache-line-isolated 32-way (`8` thread groups x `4` ILP lanes) success ring counters for concurrent writers.
     pub(crate) successes: [CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES],
+    /// Cache-line-isolated owner-exclusive consecutive failure counter isolated from read-mostly header flags.
+    pub(crate) owner_consec: CachePadded<AtomicU64>,
     /// Cache-line-isolated failure ring counters exclusively written by `owner_tid`.
     pub(crate) owner_failures: CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>,
     /// Cache-line-isolated shared failure ring counters (`16` slots) for concurrent and batch writers.

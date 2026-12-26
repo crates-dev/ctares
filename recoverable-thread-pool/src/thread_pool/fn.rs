@@ -55,6 +55,20 @@ fn acquire_flag_slow(flag: &AtomicBool) {
     }
 }
 
+/// Attempts to acquire a boolean spin-flag once without spinning, returning `true` on success.
+///
+/// # Arguments
+///
+/// - `&AtomicBool` - Spin-flag to try acquiring.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the flag was acquired, `false` if already held.
+#[inline(always)]
+pub(crate) fn try_acquire_flag(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::Acquire)
+}
+
 /// Releases a cold boolean spin-flag with `Release` ordering.
 ///
 /// # Arguments
@@ -128,6 +142,36 @@ where
     let job: Box<F> = unsafe { Box::from_raw(raw) };
     if execute {
         (*job)();
+    }
+}
+
+/// Executes or drops a chunk of homogeneous unguarded tasks stored inline as `Vec<F>`.
+///
+/// Amortizes indirect dispatch and `catch_unwind` across the entire chunk while resuming
+/// immediately at the next task if any individual closure unwinds.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Pointer to the inline `Vec<F>` storage.
+/// - `bool` - `true` to execute all tasks in the chunk, `false` to drop them without running.
+pub(crate) unsafe fn invoke_chunk_raw<F>(storage: *mut u8, execute: bool)
+where
+    F: RecoverableFunction,
+{
+    let jobs: Vec<F> = unsafe { ptr::read(storage.cast::<Vec<F>>()) };
+    if !execute {
+        return;
+    }
+    let mut iter: IntoIter<F> = jobs.into_iter();
+    loop {
+        let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
+            for job in iter.by_ref() {
+                job();
+            }
+        }));
+        if res.is_ok() {
+            break;
+        }
     }
 }
 

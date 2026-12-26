@@ -18,6 +18,10 @@ thread_local! {
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             ticks_to_ns_mul: 0,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            ticks_to_ms_mul: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            anchor_subsec_ms_q32: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             ticks_to_us_mul: 0,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             anchor_subsec_us_q32: 0,
@@ -33,10 +37,18 @@ thread_local! {
             minute: 0,
             second: 0,
             ymd: (0, 0, 0),
-            date_buf: [0u8; DATE_BUF_LEN],
-            datetime_dot_buf: [0u8; DATETIME_DOT_BUF_LEN],
-            rfc3339_buf: [0u8; RFC3339_BUF_LEN],
-            gmt_buf: [0u8; GMT_BUF_LEN],
+            date_buf: AlignedBuf {
+                bytes: [0u8; DATE_BUF_LEN],
+            },
+            datetime_dot_buf: AlignedBuf {
+                bytes: [0u8; DATETIME_DOT_BUF_LEN],
+            },
+            rfc3339_buf: AlignedBuf {
+                bytes: [0u8; RFC3339_BUF_LEN],
+            },
+            gmt_buf: AlignedBuf {
+                bytes: [0u8; GMT_BUF_LEN],
+            },
         })
     };
 }

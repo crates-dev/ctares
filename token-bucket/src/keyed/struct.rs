@@ -18,6 +18,13 @@ pub(crate) struct PaddedKeyEntry {
     pub(crate) entry: KeyEntry,
 }
 
+/// Compact 24-byte SSO UTF-8 key storing keys `<= 22` bytes inline without heap allocation or pointer chasing.
+#[derive(Clone)]
+pub struct InlineKey {
+    /// Encapsulated inline-or-heap UTF-8 storage.
+    pub(crate) repr: InlineKeyRepr,
+}
+
 /// Read-only key metadata stored separately from mutable `KeyEntry` atomics to eliminate false sharing.
 #[derive(Debug)]
 pub(crate) struct ShardKey<K> {
@@ -32,22 +39,22 @@ pub(crate) struct ShardKey<K> {
 pub(crate) struct ShardMap<K> {
     /// Active power-of-two slot capacity (`0` when empty), packed at the front of the hot cache line.
     pub(crate) cap: u32,
-    /// Inline 1-byte control metadata used directly whenever `cap <= SHARD_INLINE_CTRL_CAP`.
-    pub(crate) inline_ctrl: [u8; SHARD_INLINE_CTRL_CAP],
-    /// Parallel read-only `(hash, key)` slot storage initialized iff `ctrl[idx] >= SLOT_OCCUPIED_BIT`.
-    pub(crate) keys: Vec<MaybeUninit<ShardKey<K>>>,
-    /// Compact 16-byte per-key atomic state storage for cold and uncontended shards.
-    pub(crate) entries: Vec<KeyEntry>,
-    /// Cache-line-isolated 128-byte atomic state storage allocated on demand for contended shards.
-    pub(crate) padded: Box<[PaddedKeyEntry]>,
-    /// Heap-backed 1-byte per-slot control metadata used only when `cap > SHARD_INLINE_CTRL_CAP`.
-    pub(crate) ctrl: Vec<u8>,
     /// Number of live keys stored in the table.
     pub(crate) len: u32,
     /// Number of tombstone markers currently present in control metadata.
     pub(crate) tombstones: u32,
     /// Rolling clock-sweep cursor for O(1) bounded eviction on large shards.
     pub(crate) evict_cursor: u32,
+    /// Inline 1-byte control metadata used directly whenever `cap <= SHARD_INLINE_CTRL_CAP`.
+    pub(crate) inline_ctrl: [u8; SHARD_INLINE_CTRL_CAP],
+    /// Parallel read-only `(hash, key)` slot storage initialized iff `ctrl[idx] >= SLOT_OCCUPIED_BIT`.
+    pub(crate) keys: Box<[MaybeUninit<ShardKey<K>>]>,
+    /// Compact 16-byte per-key atomic state storage for cold and uncontended shards.
+    pub(crate) entries: Box<[KeyEntry]>,
+    /// Cache-line-isolated 128-byte atomic state storage allocated on demand for contended shards.
+    pub(crate) padded: Box<[PaddedKeyEntry]>,
+    /// Heap-backed 1-byte per-slot control metadata used only when `cap > SHARD_INLINE_CTRL_CAP`.
+    pub(crate) ctrl: Box<[u8]>,
 }
 
 /// Thread-private hot-key token lease state stored inline in its owning `ReaderSlot`.

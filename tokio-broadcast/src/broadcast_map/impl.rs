@@ -82,24 +82,170 @@ where
         }
     }
 
-    /// Returns a shared slice over the active control metadata bytes.
+    /// Loads a 16-byte control group on ARM64 NEON at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Control metadata base pointer.
+    /// - `usize` - 16-byte-aligned group start index.
     ///
     /// # Returns
     ///
-    /// - `&[u8]` - Active control slice of length `cap`.
+    /// - `uint8x16_t` - Sixteen packed control tag bytes.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
-    fn ctrl_slice(&self) -> &[u8] {
-        let Self {
-            cap,
-            inline_ctrl,
-            ctrl,
-            ..
-        } = self;
-        if *cap <= SHARD_INLINE_CTRL_CAP {
-            unsafe { inline_ctrl.get_unchecked(..*cap) }
-        } else {
-            ctrl
+    unsafe fn load_ctrl_group(ptr: *const u8, offset: usize) -> uint8x16_t {
+        unsafe { vld1q_u8(ptr.add(offset)) }
+    }
+
+    /// Compresses a 16-lane NEON byte equality mask into a 64-bit bitmask (`bit 4*i` per lane).
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Per-lane `0xFF`/`0x00` NEON equality result.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Compact 16-lane match bitmask (`trailing_zeros() >> 2` yields lane index).
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn neon_movemask_16(eq: uint8x16_t) -> u64 {
+        unsafe {
+            let masked: uint16x8_t =
+                vandq_u16(vreinterpretq_u16_u8(eq), vdupq_n_u16(NEON_BITMASK_16));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(masked)))
         }
+    }
+
+    /// Returns a 16-lane bitmask marking every empty (`SLOT_EMPTY`) byte in `group` on ARM64 NEON.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Sixteen packed control tag bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Match bitmask with bit `4*i` set for each empty lane `i`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn match_empty_group(group: uint8x16_t) -> u64 {
+        Self::neon_movemask_16(unsafe { vceqzq_u8(group) })
+    }
+
+    /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on ARM64 NEON.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Sixteen packed control tag bytes.
+    /// - `u8` - Target control byte to match across all sixteen lanes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Match bitmask with bit `4*i` set for each matching lane `i`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn match_byte_group(group: uint8x16_t, needle: u8) -> u64 {
+        Self::neon_movemask_16(unsafe { vceqq_u8(group, vdupq_n_u8(needle)) })
+    }
+
+    /// Loads a 16-byte control group on x86_64 SSE2 at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Control metadata base pointer.
+    /// - `usize` - 16-byte-aligned group start index.
+    ///
+    /// # Returns
+    ///
+    /// - `__m128i` - Sixteen packed control tag bytes.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load_ctrl_group(ptr: *const u8, offset: usize) -> __m128i {
+        unsafe { _mm_loadu_si128(ptr.add(offset).cast::<__m128i>()) }
+    }
+
+    /// Returns a 16-lane bitmask marking every empty (`SLOT_EMPTY`) byte in `group` on x86_64 SSE2.
+    ///
+    /// # Arguments
+    ///
+    /// - `__m128i` - Sixteen packed control tag bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Match bitmask with bit `i` set for each empty lane `i`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn match_empty_group(group: __m128i) -> u32 {
+        unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(group, _mm_setzero_si128())) as u32 }
+    }
+
+    /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on x86_64 SSE2.
+    ///
+    /// # Arguments
+    ///
+    /// - `__m128i` - Sixteen packed control tag bytes.
+    /// - `u8` - Target control byte to match across all sixteen lanes.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Match bitmask with bit `i` set for each matching lane `i`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn match_byte_group(group: __m128i, needle: u8) -> u32 {
+        unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(group, _mm_set1_epi8(needle as i8))) as u32 }
+    }
+
+    /// Loads a 16-byte control group as two little-endian `u64` words on portable targets.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Control metadata base pointer.
+    /// - `usize` - 16-byte-aligned group start index.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Lower and upper 8-byte control words.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    unsafe fn load_ctrl_group(ptr: *const u8, offset: usize) -> (u64, u64) {
+        let lo: u64 = unsafe { read_u64_le_at(ptr, offset) };
+        let hi: u64 = unsafe { read_u64_le_at(ptr, offset + 8) };
+        (lo, hi)
+    }
+
+    /// Returns a 16-lane bitmask marking every empty (`SLOT_EMPTY`) byte in `group` on portable targets.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, u64)` - Lower and upper 8-byte control words.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - Match bitmask with bit `8*i + 7` set for each empty lane `i`.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn match_empty_group(group: (u64, u64)) -> u128 {
+        ((swar_match_zero(group.1) as u128) << 64) | (swar_match_zero(group.0) as u128)
+    }
+
+    /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on portable targets.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, u64)` - Lower and upper 8-byte control words.
+    /// - `u8` - Target control byte to match across all sixteen lanes.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - Match bitmask with bit `8*i + 7` set for each matching lane `i`.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn match_byte_group(group: (u64, u64), needle: u8) -> u128 {
+        ((swar_match_byte(group.1, needle) as u128) << 64)
+            | (swar_match_byte(group.0, needle) as u128)
     }
 
     /// Computes the 1-byte occupied H2 fingerprint tag from a 64-bit hash.
@@ -130,20 +276,21 @@ where
         slot: BroadcastSlot<T>,
     ) {
         let mask: usize = ctrl.len() - 1;
-        let group_mask: usize = mask & !SWAR_GROUP_MASK;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let hash: u64 = slot.hash;
         let h2: u8 = Self::h2_tag(hash);
         let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
-            let empty_mask: u64 = swar_match_zero(word);
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl.as_ptr(), group) };
+            let empty_mask: CtrlMask = Self::match_empty_group(group_vec);
             if empty_mask != 0 {
-                let idx: usize = group + ((empty_mask.trailing_zeros() >> 3) as usize);
+                let idx: usize =
+                    group + ((empty_mask.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 ctrl[idx] = h2;
                 slots[idx] = Some(slot);
                 return;
             }
-            group = (group + SWAR_GROUP_WIDTH) & mask;
+            group = (group + CTRL_GROUP_WIDTH) & mask;
         }
     }
 
@@ -173,7 +320,7 @@ where
         table
     }
 
-    /// Looks up a channel by precomputed `hash` and string `key`.
+    /// Looks up a channel by precomputed `hash` and string `key` using 16-byte SIMD/SWAR control probing.
     ///
     /// # Arguments
     ///
@@ -185,18 +332,29 @@ where
     /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
     #[inline]
     pub(super) fn get_by_hash(&self, hash: u64, key: &str) -> Option<&Broadcast<T>> {
-        let ctrl: &[u8] = self.ctrl_slice();
-        let Self { slots, .. } = self;
-        let mask: usize = ctrl.len() - 1;
-        let group_mask: usize = mask & !SWAR_GROUP_MASK;
+        let Self {
+            cap,
+            inline_ctrl,
+            ctrl,
+            slots,
+            ..
+        } = self;
+        let cap_val: usize = *cap;
+        let ctrl_ptr: *const u8 = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            inline_ctrl.as_ptr()
+        } else {
+            ctrl.as_ptr()
+        };
+        let mask: usize = cap_val - 1;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let key_bytes: &[u8] = key.as_bytes();
         let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
-            let mut matches: u64 = swar_match_byte(word, h2);
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+            let mut matches: CtrlMask = Self::match_byte_group(group_vec, h2);
             while matches != 0 {
-                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 matches &= matches - 1;
                 let slot: &BroadcastSlot<T> =
                     unsafe { slots.get_unchecked(idx).as_ref().unwrap_unchecked() };
@@ -204,10 +362,10 @@ where
                     return Some(&slot.value);
                 }
             }
-            if swar_match_zero(word) != 0 {
+            if Self::match_empty_group(group_vec) != 0 {
                 return None;
             }
-            group = (group + SWAR_GROUP_WIDTH) & mask;
+            group = (group + CTRL_GROUP_WIDTH) & mask;
         }
     }
 
@@ -303,16 +461,16 @@ where
             heap_ctrl
         };
         let mask: usize = cap - 1;
-        let group_mask: usize = mask & !SWAR_GROUP_MASK;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let key_bytes: &[u8] = key.as_bytes();
         let mut group: usize = (hash as usize) & group_mask;
         let mut first_tombstone: Option<usize> = None;
         loop {
-            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
-            let mut matches: u64 = swar_match_byte(word, h2);
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl.as_ptr(), group) };
+            let mut matches: CtrlMask = Self::match_byte_group(group_vec, h2);
             while matches != 0 {
-                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 matches &= matches - 1;
                 let slot: &mut BroadcastSlot<T> =
                     unsafe { slots.get_unchecked_mut(idx).as_mut().unwrap_unchecked() };
@@ -321,19 +479,20 @@ where
                 }
             }
             if first_tombstone.is_none() {
-                let tomb_mask: u64 = swar_match_byte(word, SLOT_TOMBSTONE);
+                let tomb_mask: CtrlMask = Self::match_byte_group(group_vec, SLOT_TOMBSTONE);
                 if tomb_mask != 0 {
-                    first_tombstone = Some(group + ((tomb_mask.trailing_zeros() >> 3) as usize));
+                    first_tombstone =
+                        Some(group + ((tomb_mask.trailing_zeros() >> CTRL_LANE_SHIFT) as usize));
                 }
             }
-            let empty_mask: u64 = swar_match_zero(word);
+            let empty_mask: CtrlMask = Self::match_empty_group(group_vec);
             if empty_mask != 0 {
                 let target: usize = match first_tombstone {
                     Some(tomb_idx) => {
                         *tombstones -= 1;
                         tomb_idx
                     }
-                    None => group + ((empty_mask.trailing_zeros() >> 3) as usize),
+                    None => group + ((empty_mask.trailing_zeros() >> CTRL_LANE_SHIFT) as usize),
                 };
                 ctrl[target] = h2;
                 slots[target] = Some(BroadcastSlot {
@@ -344,7 +503,7 @@ where
                 *len += 1;
                 return None;
             }
-            group = (group + SWAR_GROUP_WIDTH) & mask;
+            group = (group + CTRL_GROUP_WIDTH) & mask;
         }
     }
 
@@ -374,20 +533,20 @@ where
             heap_ctrl
         };
         let mask: usize = cap_val - 1;
-        let group_mask: usize = mask & !SWAR_GROUP_MASK;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let key_bytes: &[u8] = key.as_bytes();
         let mut group: usize = (hash as usize) & group_mask;
         loop {
-            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
-            let mut matches: u64 = swar_match_byte(word, h2);
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl.as_ptr(), group) };
+            let mut matches: CtrlMask = Self::match_byte_group(group_vec, h2);
             while matches != 0 {
-                let idx: usize = group + ((matches.trailing_zeros() >> 3) as usize);
+                let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 matches &= matches - 1;
                 let slot: &BroadcastSlot<T> =
                     unsafe { slots.get_unchecked(idx).as_ref().unwrap_unchecked() };
                 if fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
-                    if swar_match_zero(word) != 0 {
+                    if Self::match_empty_group(group_vec) != 0 {
                         ctrl[idx] = SLOT_EMPTY;
                     } else {
                         ctrl[idx] = SLOT_TOMBSTONE;
@@ -399,10 +558,10 @@ where
                     return Some(removed.value);
                 }
             }
-            if swar_match_zero(word) != 0 {
+            if Self::match_empty_group(group_vec) != 0 {
                 return None;
             }
-            group = (group + SWAR_GROUP_WIDTH) & mask;
+            group = (group + CTRL_GROUP_WIDTH) & mask;
         }
     }
 
@@ -429,10 +588,10 @@ where
         let mut removed: usize = 0;
         let mut group: usize = 0;
         while group < cap_val {
-            let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
-            let group_has_empty: bool = swar_match_zero(word) != 0;
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl.as_ptr(), group) };
+            let group_has_empty: bool = Self::match_empty_group(group_vec) != 0;
             let mut lane: usize = 0;
-            while lane < SWAR_GROUP_WIDTH {
+            while lane < CTRL_GROUP_WIDTH {
                 let idx: usize = group + lane;
                 if ctrl[idx] >= SLOT_OCCUPIED_BIT {
                     let is_empty: bool = unsafe {
@@ -458,7 +617,7 @@ where
                 }
                 lane += 1;
             }
-            group += SWAR_GROUP_WIDTH;
+            group += CTRL_GROUP_WIDTH;
         }
         removed
     }
@@ -1615,7 +1774,8 @@ where
         owned.then_some(slot)
     }
 
-    /// Sends a batch of `(key, message)` pairs while amortizing the thread's Dekker reader fence once across the batch.
+    /// Sends a batch of `(key, message)` pairs while amortizing the thread's Dekker reader fence
+    /// and coalescing consecutive identical-key runs into 32-item single-lock ring commits.
     ///
     /// # Arguments
     ///
@@ -1639,17 +1799,97 @@ where
             }
             return sent;
         };
+        let mut iter: I::IntoIter = items.into_iter();
+        let Some((mut cur_key, mut cur_data)) = iter.next() else {
+            return 0;
+        };
         let map: &BroadcastMapStorage<T> = self.get();
         let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
-        for (key, data) in items {
-            let key_ref: &str = key.as_ref();
+        loop {
+            let key_ref: &str = cur_key.as_ref();
             let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
-            sent += self.eval_batch_send(shard, hash, key_ref, data, &mut guard);
+            if shard.writer_flag.load(Ordering::Acquire) == 0 {
+                let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                if let Some(sender) = storage.get_by_hash(hash, key_ref) {
+                    match iter.next() {
+                        None => {
+                            sent += usize::from(sender.send(cur_data).is_ok());
+                            break;
+                        }
+                        Some((next_key, next_data)) => {
+                            if !fast_bytes_eq(key_ref.as_bytes(), next_key.as_ref().as_bytes()) {
+                                sent += usize::from(sender.send(cur_data).is_ok());
+                                cur_key = next_key;
+                                cur_data = next_data;
+                                continue;
+                            }
+                            let mut chunk: StackChunk<T> = StackChunk::new();
+                            let mut pending_next: Option<(K, T)> = None;
+                            if sender.has_receivers() {
+                                unsafe {
+                                    chunk.push_unchecked(cur_data);
+                                    chunk.push_unchecked(next_data);
+                                }
+                                sent += 2;
+                                for (run_key, run_data) in iter.by_ref() {
+                                    if !fast_bytes_eq(
+                                        key_ref.as_bytes(),
+                                        run_key.as_ref().as_bytes(),
+                                    ) {
+                                        pending_next = Some((run_key, run_data));
+                                        break;
+                                    }
+                                    unsafe {
+                                        chunk.push_unchecked(run_data);
+                                    }
+                                    sent += 1;
+                                    if chunk.len == SEND_BATCH_CHUNK {
+                                        sender.commit_staged_chunk(&mut chunk);
+                                    }
+                                }
+                                if chunk.len > 0 {
+                                    sender.commit_staged_chunk(&mut chunk);
+                                }
+                            } else {
+                                for (run_key, run_data) in iter.by_ref() {
+                                    if !fast_bytes_eq(
+                                        key_ref.as_bytes(),
+                                        run_key.as_ref().as_bytes(),
+                                    ) {
+                                        pending_next = Some((run_key, run_data));
+                                        break;
+                                    }
+                                }
+                            }
+                            match pending_next {
+                                Some((nk, nd)) => {
+                                    cur_key = nk;
+                                    cur_data = nd;
+                                    continue;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+            } else {
+                guard.pause();
+                sent += usize::from(matches!(self.try_send(key_ref, cur_data), Ok(Some(_))));
+                guard.resume();
+            }
+            match iter.next() {
+                Some((nk, nd)) => {
+                    cur_key = nk;
+                    cur_data = nd;
+                }
+                None => break,
+            }
         }
         sent
     }
 
-    /// Sends a slice of `(key, message)` pairs with amortized reader fencing and 4-ahead shard prefetching.
+    /// Sends a slice of `(key, message)` pairs with amortized reader fencing, 4-ahead shard prefetching,
+    /// and consecutive identical-key run coalescing.
     ///
     /// # Arguments
     ///
@@ -1693,6 +1933,63 @@ where
         while i < len {
             let p_idx: usize = i & (BATCH_SHARD_PREFETCH - 1);
             let (hash, shard_ptr): (u64, *const BroadcastShard<T>) = pipe[p_idx];
+            let (key, data): &(K, T) = unsafe { items.get_unchecked(i) };
+            let key_ref: &str = key.as_ref();
+            let shard: &BroadcastShard<T> = unsafe { &*shard_ptr };
+            if i + 1 < len
+                && fast_bytes_eq(
+                    key_ref.as_bytes(),
+                    unsafe { items.get_unchecked(i + 1) }.0.as_ref().as_bytes(),
+                )
+                && shard.writer_flag.load(Ordering::Acquire) == 0
+            {
+                let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                let mut run_end: usize = i + 2;
+                while run_end < len
+                    && fast_bytes_eq(
+                        key_ref.as_bytes(),
+                        unsafe { items.get_unchecked(run_end) }
+                            .0
+                            .as_ref()
+                            .as_bytes(),
+                    )
+                {
+                    run_end += 1;
+                }
+                if let Some(sender) = storage.get_by_hash(hash, key_ref)
+                    && sender.has_receivers()
+                {
+                    let mut chunk: StackChunk<T> = StackChunk::new();
+                    let mut j: usize = i;
+                    while j < run_end {
+                        unsafe {
+                            chunk.push_unchecked(items.get_unchecked(j).1.clone());
+                        }
+                        sent += 1;
+                        if chunk.len == SEND_BATCH_CHUNK {
+                            sender.commit_staged_chunk(&mut chunk);
+                        }
+                        j += 1;
+                    }
+                    if chunk.len > 0 {
+                        sender.commit_staged_chunk(&mut chunk);
+                    }
+                }
+                i = run_end;
+                let refill: usize = BATCH_SHARD_PREFETCH.min(len - i);
+                let mut r: usize = 0;
+                while r < refill {
+                    let (rh, rs): (u64, &BroadcastShard<T>) =
+                        map.hash_and_shard(unsafe { items.get_unchecked(i + r) }.0.as_ref());
+                    let rs_ptr: *const BroadcastShard<T> = rs as *const BroadcastShard<T>;
+                    pipe[(i + r) & (BATCH_SHARD_PREFETCH - 1)] = (rh, rs_ptr);
+                    unsafe {
+                        prefetch_l1(rs_ptr);
+                    }
+                    r += 1;
+                }
+                continue;
+            }
             let next_pf: usize = i + BATCH_SHARD_PREFETCH;
             if next_pf < len {
                 let (pf_h, pf_s): (u64, &BroadcastShard<T>) =
@@ -1703,9 +2000,7 @@ where
                     prefetch_l1(pf_ptr);
                 }
             }
-            let (key, data): &(K, T) = unsafe { items.get_unchecked(i) };
-            let shard: &BroadcastShard<T> = unsafe { &*shard_ptr };
-            sent += self.eval_batch_send(shard, hash, key.as_ref(), data.clone(), &mut guard);
+            sent += self.eval_batch_send(shard, hash, key_ref, data.clone(), &mut guard);
             i += 1;
         }
         sent
@@ -1731,6 +2026,24 @@ where
         K: AsRef<str>,
     {
         self.try_send(key, data).unwrap()
+    }
+
+    /// Sends a batch of `(key, message)` pairs with consecutive identical-key run coalescing across channels.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator yielding `(K, T)` channel key and message pairs.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of messages delivered to existing channels with active receivers.
+    #[inline]
+    pub fn send_batch<K, I>(&self, items: I) -> usize
+    where
+        K: AsRef<str>,
+        I: IntoIterator<Item = (K, T)>,
+    {
+        self.try_send_batch(items)
     }
 
     /// Unsubscribes and removes the broadcast channel associated with the given key from the map.
@@ -1881,6 +2194,44 @@ where
         broadcast
     }
 
+    /// Returns a pinned zero-probe [`BroadcastTopic`] handle for `key` if it currently exists.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Key convertible to `str`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<BroadcastTopic<T>>` - Pinned topic handle if present.
+    #[inline(always)]
+    pub fn pin_topic<K>(&self, key: K) -> Option<BroadcastTopic<T>>
+    where
+        K: AsRef<str>,
+    {
+        self.get_channel(key)
+            .map(|channel: Broadcast<T>| BroadcastTopic { channel })
+    }
+
+    /// Returns a pinned zero-probe [`BroadcastTopic`] handle for `key`, creating the channel if absent.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Key convertible to `str`.
+    /// - `usize` - Buffer capacity when creating a new channel.
+    ///
+    /// # Returns
+    ///
+    /// - `BroadcastTopic<T>` - Pinned topic handle referencing the existing or newly created channel.
+    #[inline(always)]
+    pub fn pin_or_insert<K>(&self, key: K, capacity: usize) -> BroadcastTopic<T>
+    where
+        K: AsRef<str>,
+    {
+        BroadcastTopic {
+            channel: self.get_or_insert(key, capacity),
+        }
+    }
+
     /// Collects a snapshot of all currently registered channel keys across all shards.
     ///
     /// # Returns
@@ -2004,6 +2355,99 @@ where
             return true;
         }
         false
+    }
+}
+
+/// Direct zero-probe publish and subscribe operations for [`BroadcastTopic`].
+impl<T> BroadcastTopic<T>
+where
+    T: BroadcastTrait,
+{
+    /// Returns a reference to the underlying [`Broadcast`] sender handle.
+    ///
+    /// # Returns
+    ///
+    /// - `&Broadcast<T>` - Borrowed channel sender handle.
+    #[inline(always)]
+    pub fn channel(&self) -> &Broadcast<T> {
+        let Self { channel } = self;
+        channel
+    }
+
+    /// Consumes this topic handle and returns the underlying [`Broadcast`] sender.
+    ///
+    /// # Returns
+    ///
+    /// - `Broadcast<T>` - Owned channel sender handle.
+    #[inline(always)]
+    pub fn into_channel(self) -> Broadcast<T> {
+        let Self { channel } = self;
+        channel
+    }
+
+    /// Sends a single message directly to the pinned channel without map lookup or shard fencing.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - Message payload to broadcast.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<usize, SendError<T>>` - Active receiver count on success or `SendError` if zero receivers.
+    #[inline(always)]
+    pub fn try_send(&self, data: T) -> Result<usize, SendError<T>> {
+        self.channel().send(data)
+    }
+
+    /// Broadcasts an iterator of messages directly to the pinned channel in 64-item lock commits.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator yielding messages to broadcast.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered to active receivers.
+    #[inline]
+    pub fn send_batch<I>(&self, items: I) -> usize
+    where
+        I: IntoIterator<Item = T>,
+    {
+        self.channel().send_batch(items)
+    }
+
+    /// Broadcasts a slice of messages directly to the pinned channel in 64-item lock commits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Slice of messages cloned into the channel ring buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered (`items.len()` if active receivers exist, else `0`).
+    #[inline]
+    pub fn send_slice(&self, items: &[T]) -> usize {
+        self.channel().send_slice(items)
+    }
+
+    /// Subscribes a new tracked receiver directly to the pinned channel.
+    ///
+    /// # Returns
+    ///
+    /// - `BroadcastReceiver<T>` - New tracked receiver handle.
+    #[inline(always)]
+    pub fn subscribe(&self) -> BroadcastReceiver<T> {
+        self.channel().subscribe()
+    }
+
+    /// Returns the number of active receivers currently subscribed to this pinned channel.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Active receiver count.
+    #[inline(always)]
+    pub fn receiver_count(&self) -> usize {
+        self.channel().receiver_count()
     }
 }
 

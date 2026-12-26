@@ -65,6 +65,8 @@ pub(crate) unsafe fn read_u64_le_at(ptr: *const u8, offset: usize) -> u64 {
 /// # Returns
 ///
 /// - `u64` - Lane mask with `0x80` set for every zero byte.
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+#[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) fn swar_match_zero(word: u64) -> u64 {
     word.wrapping_sub(SWAR_LO_BYTES) & !word & SWAR_HI_BYTES
@@ -80,6 +82,8 @@ pub(crate) fn swar_match_zero(word: u64) -> u64 {
 /// # Returns
 ///
 /// - `u64` - Lane mask with `0x80` set for every matching byte.
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+#[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) fn swar_match_byte(word: u64, needle: u8) -> u64 {
     let diff: u64 = word ^ SWAR_LO_BYTES.wrapping_mul(needle as u64);
@@ -196,6 +200,9 @@ pub(crate) fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     let len: usize = a.len();
     if len != b.len() {
         return false;
+    }
+    if ptr::eq(a.as_ptr(), b.as_ptr()) {
+        return true;
     }
     if len <= 16 {
         let a_ptr: *const u8 = a.as_ptr();

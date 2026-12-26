@@ -198,4 +198,18 @@ fn test_gcra_edge_paths_u128_fallback_and_idle_contention() {
     for handle in idle_handles {
         handle.join().unwrap();
     }
+    let mut mut_lim: GcraLimiter =
+        GcraLimiter::new(GcraConfig::from_emission_interval_ns(10, 3).unwrap());
+    let mut mut_cell: GcraCell = GcraCell::new();
+    let cfg_m: GcraConfig = *mut_lim.get_config();
+    assert_eq!(mut_cell.check_at_ns_mut(&cfg_m, 0).get_remaining(), 2);
+    assert!(mut_lim.check_at_ns_mut(0).is_allowed());
+    assert!(mut_lim.check_n_at_ns_mut(5, 2).is_allowed());
+    let mut_den: RateLimitDecision = mut_lim.check_at_ns_mut(5);
+    assert!(!mut_den.is_allowed());
+    assert!(mut_lim.check_n_at_ns_mut(5, 0).is_allowed());
+    assert!(!mut_lim.check_n_at_ns_mut(5, 4).is_allowed());
+    let mut wide_lim: GcraLimiter =
+        GcraLimiter::new(GcraConfig::from_emission_interval_ns(u64::MAX / 2, 4).unwrap());
+    assert!(wide_lim.check_at_ns_mut(0).is_allowed());
 }

@@ -88,8 +88,8 @@ pub(crate) const CROCKFORD_DECODE: [u8; 256] = {
     table
 };
 #[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
+    all(target_arch = "x86_64", target_feature = "ssse3"),
+    all(target_arch = "x86_64", not(debug_assertions))
 ))]
 pub(crate) const CROCKFORD_NEON_LUT: [u8; 64] = {
     let mut table: [u8; 64] = [0u8; 64];
@@ -104,15 +104,42 @@ pub(crate) const CROCKFORD_NEON_LUT: [u8; 64] = {
     table[(b'L' - b'0') as usize] = 0x81;
     table
 };
+/// 32-byte ARM64 NEON letter-only Crockford Base32 LUT (`(ch & 0xdf) - b'A'`, 2-register `vqtbl2q_u8`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const CROCKFORD_LETTER_LUT: [u8; 32] = {
+    let mut table: [u8; 32] = [0u8; 32];
+    let mut i: usize = 10;
+    while i < 32 {
+        let ch: u8 = CROCKFORD_ENCODE[i];
+        table[(ch - b'A') as usize] = (i as u8) | 0x80;
+        i += 1;
+    }
+    table[(b'O' - b'A') as usize] = 0x80;
+    table[(b'I' - b'A') as usize] = 0x81;
+    table[(b'L' - b'A') as usize] = 0x81;
+    table
+};
+/// Lane-0 NEON bias folding ULID leading-digit overflow (`> 7`) into the single `< 0x80` validity check.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const ULID_LANE0_BIAS: [u8; 16] = [0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 pub(crate) const ULID_TS_MASK_48: u64 = (1u64 << 48) - 1;
 pub(crate) const ULID_HI_SEQ_MASK: u64 = 0xffff;
 pub(crate) const ULID_HI_INIT_MASK: u64 = 0x7fff;
 pub(crate) const ULID_LO_BASE_MASK: u64 = (1u64 << 63) - 1;
 pub(crate) const ULID_LEASE_BATCH: u32 = 4_096;
 pub(crate) const ULID_MIX_SALT: u64 = 0xbf58_476d_1ce4_e5b9;
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const ULID_LOWER_MIN_M1: i8 = (b'a' - 1) as i8;
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const ULID_LOWER_MAX_P1: i8 = (b'z' + 1) as i8;
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const ULID_ASCII_ZERO_I8: i8 = b'0' as i8;
