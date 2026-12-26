@@ -1,125 +1,227 @@
 use super::*;
 
-/// Discover all packages in the workspace: every `[workspace.members]`
-/// entry in declaration order, with the root package (when the workspace
-/// root manifest also declares `[package]`) appended last.
+/// Scans top-level fields of a single-line TOML inline dependency table `{ ... }`.
+///
+/// Returns `(has_path, has_workspace_true, has_version)` or `None` if nested braces/escapes require full TOML parsing.
 ///
 /// # Arguments
 ///
-/// - `&Path` - Path to workspace root Cargo.toml
+/// - `&str` - Trimmed content between `{` and `}` of an inline dependency table.
 ///
 /// # Returns
 ///
-/// - `Result<(Vec<Package>, bool), PublishError>` - Packages and whether a
-///   root package was appended
-pub(crate) async fn discover_packages(
-    workspace_manifest: &Path,
-) -> Result<(Vec<Package>, bool), PublishError> {
-    let content: String = read_to_string(workspace_manifest).await?;
-    let doc: Value = toml::from_str(&content)
-        .map_err(|_error: toml::de::Error| PublishError::ManifestParseError)?;
-    let workspace_version: Option<String> = doc
-        .get(TOML_WORKSPACE)
-        .and_then(|workspace: &Value| workspace.get(TOML_PACKAGE))
-        .and_then(|package: &Value| package.get(TOML_VERSION))
-        .and_then(|version: &Value| version.as_str())
-        .map(|version: &str| version.to_string());
-    let mut packages: Vec<Package> = Vec::new();
-    if let Some(workspace) = doc.get(TOML_WORKSPACE)
-        && let Some(members) = workspace
-            .get(TOML_MEMBERS)
-            .and_then(|members_value: &Value| members_value.as_array())
-    {
-        for member in members {
-            if let Some(pattern) = member.as_str() {
-                let base_path: &Path = workspace_manifest.parent().unwrap_or(workspace_manifest);
-                expand_pattern(
-                    base_path,
-                    pattern,
-                    &mut packages,
-                    workspace_version.as_deref(),
-                )
-                .await?;
+/// - `Option<(bool, bool, bool)>` - `(has_path, has_workspace_true, has_version)` on fast-path hit.
+fn scan_inline_dep_flags(inner: &str) -> Option<(bool, bool, bool)> {
+    let bytes: &[u8] = inner.as_bytes();
+    let len: usize = bytes.len();
+    let mut has_path: bool = false;
+    let mut has_workspace: bool = false;
+    let mut has_version: bool = false;
+    let mut in_quotes: bool = false;
+    let mut bracket_depth: usize = 0;
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= len {
+        let is_end: bool = i == len;
+        let b: u8 = if is_end { TOML_BYTE_COMMA } else { bytes[i] };
+        if !is_end {
+            if b == TOML_BYTE_BACKSLASH {
+                return None;
             }
-        }
-    }
-    let has_root_package: bool = doc.get(TOML_PACKAGE).is_some();
-    if has_root_package {
-        let root_package: Package =
-            read_package_manifest(workspace_manifest, workspace_version.as_deref()).await?;
-        packages.push(root_package);
-    }
-    Ok((packages, has_root_package))
-}
-
-/// Expand glob pattern to find package directories
-///
-/// # Arguments
-///
-/// - `&Path` - Base path for expansion
-/// - `&str` - Glob pattern
-/// - `&mut Vec<Package>` - Output vector for found packages
-/// - `Option<&str>` - Workspace root version for `version.workspace = true`
-///
-/// # Returns
-///
-/// - `Result<(), PublishError>` - Success or error
-pub(crate) async fn expand_pattern(
-    base_path: &Path,
-    pattern: &str,
-    packages: &mut Vec<Package>,
-    workspace_version: Option<&str>,
-) -> Result<(), PublishError> {
-    if pattern.contains('*') {
-        let parent: &Path = Path::new(pattern).parent().unwrap_or(Path::new("."));
-        let full_parent: PathBuf = base_path.join(parent);
-        if full_parent.is_dir() {
-            let mut entries: ReadDir = read_dir(&full_parent).await?;
-            let mut dir_paths: Vec<PathBuf> = Vec::new();
-            while let Some(entry) = entries.next_entry().await? {
-                let path: PathBuf = entry.path();
-                if path.is_dir() {
-                    dir_paths.push(path);
+            if b == TOML_BYTE_DQUOTE {
+                in_quotes = !in_quotes;
+                i += 1;
+                continue;
+            }
+            if !in_quotes {
+                if b == TOML_BYTE_LBRACE || b == TOML_BYTE_RBRACE {
+                    return None;
                 }
-            }
-            dir_paths.sort();
-            for path in dir_paths {
-                let cargo_toml: PathBuf = path.join(CARGO_TOML);
-                if cargo_toml.exists() {
-                    let package: Package =
-                        read_package_manifest(&cargo_toml, workspace_version).await?;
-                    packages.push(package);
+                if b == TOML_BYTE_LBRACKET {
+                    bracket_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if b == TOML_BYTE_RBRACKET {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    i += 1;
+                    continue;
                 }
             }
         }
-    } else {
-        let cargo_toml: PathBuf = base_path.join(pattern).join(CARGO_TOML);
-        if cargo_toml.exists() {
-            let package: Package = read_package_manifest(&cargo_toml, workspace_version).await?;
-            packages.push(package);
+        if !in_quotes && bracket_depth == 0 && b == TOML_BYTE_COMMA {
+            let seg: &str = inner[start..i].trim();
+            if let Some((k, v)) = seg.split_once('=') {
+                let key: &str = k.trim();
+                let val: &str = v.trim();
+                if key == TOML_PATH {
+                    has_path = true;
+                } else if key == TOML_WORKSPACE {
+                    has_workspace = val == TOML_TRUE;
+                } else if key == TOML_VERSION {
+                    has_version = true;
+                }
+            }
+            start = i + 1;
         }
+        i += 1;
     }
-    Ok(())
+    if in_quotes || bracket_depth != 0 {
+        return None;
+    }
+    Some((has_path, has_workspace, has_version))
 }
 
-/// Read package manifest and extract information
+/// Byte-level zero-TOML-DOM fast parser extracting [`Package`] metadata from a standard `Cargo.toml`.
 ///
-/// `version.workspace = true` resolves to the workspace root version
-/// passed in `workspace_version`.
+/// Returns `None` whenever multiline strings, subtables (`[dependencies.foo]`), or non-boolean `publish`
+/// values appear so callers fall back transparently to `toml::from_str`.
 ///
 /// # Arguments
 ///
-/// - `&Path` - Path to package Cargo.toml
-/// - `Option<&str>` - Workspace root `[workspace.package].version`, if any
+/// - `&str` - Raw package `Cargo.toml` text.
+/// - `&Path` - Path to the package `Cargo.toml`.
+/// - `Option<&str>` - Workspace root `[workspace.package].version`, if any.
 ///
 /// # Returns
 ///
-/// - `Result<Package, PublishError>` - Package info or error
-pub(crate) async fn read_package_manifest(
+/// - `Option<Package>` - Parsed package metadata on fast-path hit, else `None`.
+fn fast_parse_package_manifest(
+    content: &str,
     manifest_path: &Path,
     workspace_version: Option<&str>,
-) -> Result<Package, PublishError> {
-    let content: String = read_to_string(manifest_path).await?;
+) -> Option<Package> {
+    let mut section: u8 = 0;
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut publish: bool = true;
+    let mut local_dependencies: Vec<String> = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed: &str = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if has_unclosed_multiline_quote(trimmed) {
+            return None;
+        }
+        if trimmed.starts_with('[') {
+            if trimmed == TOML_SEC_PACKAGE {
+                section = 1;
+            } else if trimmed == TOML_SEC_DEPS || trimmed == TOML_SEC_BUILD_DEPS {
+                section = 2;
+            } else if trimmed == TOML_SEC_DEV_DEPS {
+                section = 3;
+            } else if trimmed.starts_with(TOML_PREFIX_PACKAGE_SUB)
+                || trimmed.starts_with(TOML_PREFIX_DEPS_SUB)
+                || trimmed.starts_with(TOML_PREFIX_BUILD_DEPS_SUB)
+                || trimmed.starts_with(TOML_PREFIX_DEV_DEPS_SUB)
+                || trimmed.starts_with(TOML_PREFIX_TARGET_SUB)
+            {
+                return None;
+            } else {
+                section = 0;
+            }
+            continue;
+        }
+        if section == 0 {
+            continue;
+        }
+        let line: &str = strip_toml_line_comment(trimmed);
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            if section == 1 {
+                continue;
+            }
+            return None;
+        };
+        let key: &str = lhs.trim();
+        let val: &str = rhs.trim();
+        if section == 1 {
+            if key == TOML_NAME {
+                name = Some(parse_simple_toml_quoted(val)?.to_string());
+            } else if key == TOML_VERSION {
+                if let Some(lit) = parse_simple_toml_quoted(val) {
+                    version = Some(lit.to_string());
+                } else if let Some(inner) = val
+                    .strip_prefix('{')
+                    .and_then(|s: &str| s.strip_suffix('}'))
+                    && let Some((_, true, _)) = scan_inline_dep_flags(inner)
+                {
+                    version = Some(workspace_version?.to_string());
+                } else {
+                    return None;
+                }
+            } else if let Some(base_key) = key.strip_suffix(TOML_DOT_WORKSPACE)
+                && base_key.trim() == TOML_VERSION
+                && val == TOML_TRUE
+            {
+                version = Some(workspace_version?.to_string());
+            } else if key == TOML_PUBLISH_KEY {
+                if val == TOML_TRUE {
+                    publish = true;
+                } else if val == TOML_FALSE {
+                    publish = false;
+                } else {
+                    return None;
+                }
+            }
+        } else if let Some(inner) = val
+            .strip_prefix('{')
+            .and_then(|s: &str| s.strip_suffix('}'))
+        {
+            let (has_path, has_workspace, has_version): (bool, bool, bool) =
+                scan_inline_dep_flags(inner)?;
+            if (has_path || has_workspace) && (section != 3 || has_version) {
+                local_dependencies.push(key.to_string());
+            }
+        } else if let Some(dep_base) = key.strip_suffix(TOML_DOT_WORKSPACE) {
+            if val == TOML_TRUE && section != 3 {
+                local_dependencies.push(dep_base.trim().to_string());
+            }
+        } else if parse_simple_toml_quoted(val).is_none() {
+            return None;
+        }
+    }
+    let resolved_name: String = name?;
+    let resolved_version: String = match version {
+        Some(v) => v,
+        None => workspace_version?.to_string(),
+    };
+    let path: PathBuf = manifest_path
+        .parent()
+        .filter(|p: &&Path| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    Some(Package {
+        name: resolved_name,
+        version: resolved_version,
+        path,
+        local_dependencies,
+        publish,
+    })
+}
+
+/// Reads and parses a single package manifest synchronously using the byte-level fast path with `toml::from_str` fallback.
+///
+/// # Arguments
+///
+/// - `&Path` - Path to package `Cargo.toml`.
+/// - `Option<&str>` - Workspace root `[workspace.package].version`, if any.
+///
+/// # Returns
+///
+/// - `Result<Option<Package>, PublishError>` - Parsed package metadata, `None` if missing, or error.
+fn read_package_manifest_sync(
+    manifest_path: &Path,
+    workspace_version: Option<&str>,
+) -> Result<Option<Package>, PublishError> {
+    let content: String = match fs::read_to_string(manifest_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(PublishError::IoError(err)),
+    };
+    if let Some(pkg) = fast_parse_package_manifest(&content, manifest_path, workspace_version) {
+        return Ok(Some(pkg));
+    }
     let doc: Value = toml::from_str(&content)
         .map_err(|_error: toml::de::Error| PublishError::ManifestParseError)?;
     let package_table: &Value = doc
@@ -160,13 +262,122 @@ pub(crate) async fn read_package_manifest(
         .unwrap_or(Path::new("."))
         .to_path_buf();
     let local_dependencies: Vec<String> = extract_local_dependencies(&doc, manifest_path)?;
-    Ok(Package {
+    Ok(Some(Package {
         name,
         version,
         path,
         local_dependencies,
         publish,
-    })
+    }))
+}
+
+/// Collects concrete member `Cargo.toml` paths for one `[workspace.members]` pattern in deterministic order.
+///
+/// # Arguments
+///
+/// - `&Path` - Workspace base directory.
+/// - `&str` - Member path or wildcard pattern.
+/// - `&mut Vec<PathBuf>` - Output manifest path list.
+///
+/// # Returns
+///
+/// - `Result<(), PublishError>` - Discovery result.
+fn collect_pattern_manifests(
+    base_path: &Path,
+    pattern: &str,
+    manifests: &mut Vec<PathBuf>,
+) -> Result<(), PublishError> {
+    if pattern.contains('*') {
+        let parent: &Path = Path::new(pattern).parent().unwrap_or(Path::new("."));
+        let full_parent: PathBuf = base_path.join(parent);
+        if full_parent.is_dir() {
+            let mut dir_paths: Vec<PathBuf> = Vec::new();
+            for entry_res in fs::read_dir(&full_parent)? {
+                let entry: DirEntry = entry_res?;
+                let path: PathBuf = entry.path();
+                if path.is_dir() {
+                    dir_paths.push(path);
+                }
+            }
+            dir_paths.sort();
+            for path in dir_paths {
+                manifests.push(path.join(CARGO_TOML));
+            }
+        }
+    } else {
+        manifests.push(base_path.join(pattern).join(CARGO_TOML));
+    }
+    Ok(())
+}
+
+/// Discover all packages in the workspace: every `[workspace.members]`
+/// entry in declaration order, with the root package (when the workspace
+/// root manifest also declares `[package]`) appended last.
+///
+/// # Arguments
+///
+/// - `&Path` - Path to workspace root Cargo.toml
+///
+/// # Returns
+///
+/// - `Result<(Vec<Package>, bool), PublishError>` - Packages and whether a
+///   root package was appended
+pub(crate) async fn discover_packages(
+    workspace_manifest: &Path,
+) -> Result<(Vec<Package>, bool), PublishError> {
+    let content: String = fs::read_to_string(workspace_manifest)?;
+    let base_path: &Path = workspace_manifest.parent().unwrap_or(workspace_manifest);
+    let (workspace_version, member_patterns, has_root_package): (
+        Option<String>,
+        Vec<String>,
+        bool,
+    ) = if let Some(fast_root) = fast_scan_root_workspace_manifest(&content, false)
+        && (fast_root.saw_members || fast_root.has_root_package)
+    {
+        (
+            fast_root.workspace_version,
+            fast_root.members,
+            fast_root.has_root_package,
+        )
+    } else {
+        let doc: Value = toml::from_str(&content)
+            .map_err(|_error: toml::de::Error| PublishError::ManifestParseError)?;
+        let ws_ver: Option<String> = doc
+            .get(TOML_WORKSPACE)
+            .and_then(|workspace: &Value| workspace.get(TOML_PACKAGE))
+            .and_then(|package: &Value| package.get(TOML_VERSION))
+            .and_then(|version: &Value| version.as_str())
+            .map(|version: &str| version.to_string());
+        let mut patterns: Vec<String> = Vec::new();
+        if let Some(workspace) = doc.get(TOML_WORKSPACE)
+            && let Some(members) = workspace
+                .get(TOML_MEMBERS)
+                .and_then(|members_value: &Value| members_value.as_array())
+        {
+            for member in members {
+                if let Some(pattern) = member.as_str() {
+                    patterns.push(pattern.to_string());
+                }
+            }
+        }
+        let has_root: bool = doc.get(TOML_PACKAGE).is_some();
+        (ws_ver, patterns, has_root)
+    };
+    let mut manifests: Vec<PathBuf> = Vec::with_capacity(member_patterns.len() + 1);
+    for pattern in &member_patterns {
+        collect_pattern_manifests(base_path, pattern, &mut manifests)?;
+    }
+    if has_root_package {
+        manifests.push(workspace_manifest.to_path_buf());
+    }
+    let ws_ver_ref: Option<&str> = workspace_version.as_deref();
+    let mut packages: Vec<Package> = Vec::with_capacity(manifests.len());
+    for manifest in &manifests {
+        if let Some(pkg) = read_package_manifest_sync(manifest, ws_ver_ref)? {
+            packages.push(pkg);
+        }
+    }
+    Ok((packages, has_root_package))
 }
 
 /// Extract local workspace dependencies that constrain publish order

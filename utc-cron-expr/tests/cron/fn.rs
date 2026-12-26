@@ -621,3 +621,119 @@ fn test_cron_branchless_hms_carry_borrow_and_benchmark() {
         "[bench utc-cron-expr] next_after={next_ns:.2}ns/op prev_before={prev_ns:.2}ns/op next_n_wd_into={batch_ns:.2}ns/op next_n_alloc={daily_alloc_ns:.2}ns/op next_n_into={daily_into_ns:.2}ns/op"
     );
 }
+
+#[test]
+fn test_cron_uniform_stride_and_prev_n_before() {
+    let uniform_cases: [&str; 12] = [
+        "*/5 * * * *",
+        "5,20,35,50 * * * *",
+        "15 * * * *",
+        "0 */2 * * *",
+        "30 1-23/2 * * *",
+        "30 9 * * *",
+        "*/10 * * * * *",
+        "5,20,35,50 * * * * *",
+        "15 * * * * *",
+        "@hourly",
+        "@daily",
+        "* * * * * *",
+    ];
+    let non_uniform_cases: [&str; 8] = [
+        "*/7 * * * *",
+        "10,20,30,40,50 * * * *",
+        "0-30/5 * * * *",
+        "0 */5 * * *",
+        "0 4-20/4 * * *",
+        "0 0-12/4 * * *",
+        "0,30 8-18 * * *",
+        "*/7 * * * * *",
+    ];
+    let non_uniform_sec: [&str; 3] = [
+        "10,20,30,40,50 * * * * *",
+        "0-30/10 * * * * *",
+        "30 15 8 * * *",
+    ];
+    let base: i64 = UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 1234;
+    let mut buf: Vec<i64> = Vec::new();
+    for pat in uniform_cases {
+        let sched: CronSchedule = CronSchedule::parse(pat).unwrap();
+        let first_next: i64 = sched.next_after(0).unwrap();
+        assert!(sched.matches_unix_secs(first_next));
+        assert!(sched.matches_datetime(UtcDateTime::from_unix_secs(first_next)));
+        assert_eq!(sched.next_after(first_next - 1), Some(first_next));
+        assert!(!sched.matches_unix_secs(first_next + 1) || pat == "* * * * * *");
+        let early_prev: i64 = sched.prev_before(1).unwrap();
+        assert!(early_prev < 1);
+        assert!(sched.matches_datetime(UtcDateTime::from_unix_secs(early_prev)));
+        let near_max: Option<i64> = sched.next_after(i64::MAX - 1);
+        if pat == "* * * * * *" {
+            assert_eq!(near_max, Some(i64::MAX));
+        } else {
+            assert!(near_max.is_none());
+        }
+        for &n in &[0usize, 1, 2, 3, 5, 16] {
+            sched.next_n_after_into(base, n, &mut buf);
+            assert_eq!(buf.len(), n);
+            let mut cur: i64 = base;
+            for &ts in &buf {
+                assert!(ts > cur);
+                assert!(sched.matches_datetime(UtcDateTime::from_unix_secs(ts)));
+                assert!(sched.matches_unix_secs(ts));
+                cur = ts;
+            }
+            let prevs: Vec<i64> = sched.prev_n_before(base, n);
+            assert_eq!(prevs.len(), n);
+            let mut pcur: i64 = base;
+            for &ts in &prevs {
+                assert!(ts < pcur);
+                assert!(sched.matches_datetime(UtcDateTime::from_unix_secs(ts)));
+                assert!(sched.matches_unix_secs(ts));
+                pcur = ts;
+            }
+        }
+    }
+    for pat in non_uniform_cases.iter().chain(non_uniform_sec.iter()) {
+        let sched: CronSchedule = CronSchedule::parse(pat).unwrap();
+        let nexts: Vec<i64> = sched.next_n_after(base, 10);
+        assert_eq!(nexts.len(), 10);
+        let prevs: Vec<i64> = sched.prev_n_before(base, 10);
+        assert_eq!(prevs.len(), 10);
+        let mut pcur: i64 = base;
+        for &ts in &prevs {
+            assert!(ts < pcur);
+            assert!(sched.matches_unix_secs(ts));
+            pcur = ts;
+        }
+    }
+    let impossible: CronSchedule = CronSchedule::parse("0 0 31 2 *").unwrap();
+    assert!(impossible.prev_n_before(base, 4).is_empty());
+    let daily_930: CronSchedule = CronSchedule::parse("30 9 * * *").unwrap();
+    assert_eq!(daily_930.next_after(0), Some(9 * 3600 + 30 * 60));
+    assert_eq!(
+        daily_930.next_after(9 * 3600 + 30 * 60 - 1),
+        Some(9 * 3600 + 30 * 60)
+    );
+    assert_eq!(
+        daily_930.prev_before(100),
+        Some(9 * 3600 + 30 * 60 - 86_400)
+    );
+    assert_eq!(
+        daily_930.prev_before(9 * 3600 + 30 * 60 + 1),
+        Some(9 * 3600 + 30 * 60)
+    );
+    let sec15: CronSchedule = CronSchedule::parse("15 * * * * *").unwrap();
+    assert_eq!(sec15.next_after(0), Some(15));
+    assert_eq!(sec15.prev_before(10), Some(-45));
+    assert_eq!(sec15.prev_before(20), Some(15));
+    let sec_non_uniform_off: CronSchedule = CronSchedule::parse("5,10 * * * * *").unwrap();
+    assert_eq!(sec_non_uniform_off.next_after(10), Some(65));
+    let non_uniform_daily_wrap: CronSchedule = CronSchedule::parse("5,17 8,14 * * *").unwrap();
+    assert_eq!(
+        non_uniform_daily_wrap.next_after(23 * 3600 + 55 * 60),
+        Some(86_400 + 8 * 3600 + 5 * 60)
+    );
+    let every_5m: CronSchedule = CronSchedule::parse("*/5 * * * *").unwrap();
+    assert_eq!(every_5m.prev_before(0), Some(-300));
+    let sec_hour_9: CronSchedule = CronSchedule::parse("*/5 * 9 * * *").unwrap();
+    assert!(sec_hour_9.matches_unix_secs(9 * 3600 + 5));
+}

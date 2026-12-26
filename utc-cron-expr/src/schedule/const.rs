@@ -9,6 +9,9 @@ pub(crate) const ALIAS_MIDNIGHT: &str = "@midnight";
 pub(crate) const ALIAS_HOURLY: &str = "@hourly";
 pub(crate) const MAX_SEARCH_YEARS: i32 = 100;
 
+/// Full bitmask for allowed minutes (`0..=59`).
+pub(crate) const ALL_MINUTES_MASK: u64 = (1u64 << 60) - 1;
+
 /// Full bitmask for allowed hours (`0..=23`).
 pub(crate) const ALL_HOURS_MASK: u64 = (1u64 << 24) - 1;
 
@@ -31,6 +34,8 @@ pub(crate) const SCHEDULE_YEARLY: CronSchedule = CronSchedule {
     weekdays: ALL_WEEKDAYS_MASK,
     day_restricted: true,
     weekday_restricted: false,
+    uniform_step_secs: 0,
+    uniform_offset_units: 0,
 };
 
 /// Precompiled schedule for `@monthly` (`0 0 0 1 * *`).
@@ -43,6 +48,8 @@ pub(crate) const SCHEDULE_MONTHLY: CronSchedule = CronSchedule {
     weekdays: ALL_WEEKDAYS_MASK,
     day_restricted: true,
     weekday_restricted: false,
+    uniform_step_secs: 0,
+    uniform_offset_units: 0,
 };
 
 /// Precompiled schedule for `@weekly` (`0 0 0 * * 0`).
@@ -55,6 +62,8 @@ pub(crate) const SCHEDULE_WEEKLY: CronSchedule = CronSchedule {
     weekdays: 1,
     day_restricted: false,
     weekday_restricted: true,
+    uniform_step_secs: 0,
+    uniform_offset_units: 0,
 };
 
 /// Precompiled schedule for `@daily` / `@midnight` (`0 0 0 * * *`).
@@ -67,6 +76,8 @@ pub(crate) const SCHEDULE_DAILY: CronSchedule = CronSchedule {
     weekdays: ALL_WEEKDAYS_MASK,
     day_restricted: false,
     weekday_restricted: false,
+    uniform_step_secs: 86_400,
+    uniform_offset_units: 0,
 };
 
 /// ASCII `@` prefix for cron macro aliases.
@@ -247,4 +258,6 @@ pub(crate) const SCHEDULE_HOURLY: CronSchedule = CronSchedule {
     weekdays: ALL_WEEKDAYS_MASK,
     day_restricted: false,
     weekday_restricted: false,
+    uniform_step_secs: 3_600,
+    uniform_offset_units: 0,
 };

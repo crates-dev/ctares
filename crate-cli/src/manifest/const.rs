@@ -58,3 +58,57 @@ pub(crate) const TOML_EXAMPLE: &str = "example";
 /// Cargo manifest target array keys whose explicit `path` entries are formatted alongside auto-discovered files.
 pub(crate) const CARGO_ARRAY_TARGET_KEYS: &[&str] =
     &[TOML_BIN, TOML_TEST, TOML_BENCH, TOML_EXAMPLE];
+
+/// `[workspace]` section header literal.
+pub(crate) const TOML_SEC_WORKSPACE: &str = "[workspace]";
+
+/// `[workspace.package]` section header literal.
+pub(crate) const TOML_SEC_WORKSPACE_PKG: &str = "[workspace.package]";
+
+/// `[workspace.dependencies]` section header literal.
+pub(crate) const TOML_SEC_WORKSPACE_DEPS: &str = "[workspace.dependencies]";
+
+/// Prefix for `[workspace.dependencies.*]` subtable headers.
+pub(crate) const TOML_PREFIX_WORKSPACE_DEPS_SUB: &str = "[workspace.dependencies.";
+
+/// `[package]` section header literal.
+pub(crate) const TOML_SEC_PACKAGE: &str = "[package]";
+
+/// `[dependencies]` section header literal.
+pub(crate) const TOML_SEC_DEPS: &str = "[dependencies]";
+
+/// `[build-dependencies]` section header literal.
+pub(crate) const TOML_SEC_BUILD_DEPS: &str = "[build-dependencies]";
+
+/// `[dev-dependencies]` section header literal.
+pub(crate) const TOML_SEC_DEV_DEPS: &str = "[dev-dependencies]";
+
+/// Prefix for `[package.*]` subtable headers.
+pub(crate) const TOML_PREFIX_PACKAGE_SUB: &str = "[package.";
+
+/// Prefix for `[dependencies.*]` subtable headers.
+pub(crate) const TOML_PREFIX_DEPS_SUB: &str = "[dependencies.";
+
+/// Prefix for `[build-dependencies.*]` subtable headers.
+pub(crate) const TOML_PREFIX_BUILD_DEPS_SUB: &str = "[build-dependencies.";
+
+/// Prefix for `[dev-dependencies.*]` subtable headers.
+pub(crate) const TOML_PREFIX_DEV_DEPS_SUB: &str = "[dev-dependencies.";
+
+/// Prefix for `[target.*]` platform-specific dependency section headers.
+pub(crate) const TOML_PREFIX_TARGET_SUB: &str = "[target.";
+
+/// TOML triple double-quote delimiter triggering full parser fallback.
+pub(crate) const TOML_TRIPLE_DQUOTE: &str = "\"\"\"";
+
+/// TOML triple single-quote delimiter triggering full parser fallback.
+pub(crate) const TOML_TRIPLE_SQUOTE: &str = "'''";
+
+/// TOML boolean `true` literal.
+pub(crate) const TOML_TRUE: &str = "true";
+
+/// TOML boolean `false` literal.
+pub(crate) const TOML_FALSE: &str = "false";
+
+/// TOML dotted workspace inheritance suffix `.workspace`.
+pub(crate) const TOML_DOT_WORKSPACE: &str = ".workspace";

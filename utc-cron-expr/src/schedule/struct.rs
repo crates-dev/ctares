@@ -17,4 +17,8 @@ pub struct CronSchedule {
     pub(crate) day_restricted: bool,
     /// Whether day-of-week was explicitly restricted (not `*`/`?`).
     pub(crate) weekday_restricted: bool,
+    /// Constant stride in seconds (`1..=86_400`) for uniform-interval schedules, or `0` otherwise.
+    pub(crate) uniform_step_secs: u32,
+    /// Uniform schedule phase offset (`* 60` seconds when `seconds == 1`, raw seconds otherwise).
+    pub(crate) uniform_offset_units: u16,
 }

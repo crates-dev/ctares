@@ -533,3 +533,63 @@ fn test_hmac_verify_batch_into_and_ct_eq_32() {
     key.verify_batch_into(&short_quad_items, &mut results);
     assert_eq!(results, vec![true, true, false, true]);
 }
+
+#[test]
+fn test_zero_alloc_hex_base64_token_into_and_aligned_quad_batches() {
+    let key: HmacSha256Key = HmacSha256Key::new(b"zero-alloc-digest-formatting-key!");
+    let msg_64: [u8; 64] = [0x42u8; 64];
+    let msg_128: [u8; 128] = [0x5Au8; 128];
+    let quad_64: [[u8; SHA256_DIGEST_LEN]; 4] =
+        key.sign_batch_4([&msg_64, &msg_64, &msg_64, &msg_64]);
+    let expected_64: [u8; SHA256_DIGEST_LEN] = key.sign(&msg_64);
+    for tag in quad_64 {
+        assert_eq!(tag, expected_64);
+    }
+    let quad_128: [[u8; SHA256_DIGEST_LEN]; 4] =
+        key.sign_batch_4([&msg_128, &msg_128, &msg_128, &msg_128]);
+    let expected_128: [u8; SHA256_DIGEST_LEN] = key.sign(&msg_128);
+    for tag in quad_128 {
+        assert_eq!(tag, expected_128);
+    }
+    let mut hex_buf: String = String::from("stale");
+    key.sign_hex_into(b"hello-world", &mut hex_buf);
+    let expected_tag: [u8; SHA256_DIGEST_LEN] = key.sign(b"hello-world");
+    assert_eq!(hex_buf, Sha256::hex_encode(&expected_tag));
+    key.sign_hex_into(b"second-message", &mut hex_buf);
+    assert_eq!(hex_buf, Sha256::hex_encode(&key.sign(b"second-message")));
+    let mut b64_buf: String = String::from("stale");
+    key.sign_base64url_into(b"hello-world", &mut b64_buf);
+    assert_eq!(b64_buf, Base64Url::encode(&expected_tag));
+    let mut raw_buf: Vec<u8> = vec![1, 2, 3];
+    assert!(Sha256::hex_decode_into(
+        &Sha256::hex_encode(&expected_tag),
+        &mut raw_buf
+    ));
+    assert_eq!(raw_buf.as_slice(), expected_tag.as_slice());
+    assert!(Sha256::hex_decode_into(
+        &Sha256::hex_encode(&expected_tag).to_ascii_uppercase(),
+        &mut raw_buf
+    ));
+    assert_eq!(raw_buf.as_slice(), expected_tag.as_slice());
+    let mut bad_64: String = Sha256::hex_encode(&expected_tag);
+    bad_64.replace_range(60..61, "g");
+    assert!(!Sha256::hex_decode_into(&bad_64, &mut raw_buf));
+    assert!(raw_buf.is_empty());
+    let mut long_hex: String = String::new();
+    let long_raw: [u8; 40] = [0xABu8; 40];
+    Sha256::hex_encode_into(&long_raw, &mut long_hex);
+    assert_eq!(long_hex, Sha256::hex_encode(&long_raw));
+    assert!(Sha256::hex_decode_into(&long_hex, &mut raw_buf));
+    assert_eq!(raw_buf.as_slice(), long_raw.as_slice());
+    let mut bad_long_hex: String = long_hex.clone();
+    bad_long_hex.replace_range(5..6, "z");
+    assert!(!Sha256::hex_decode_into(&bad_long_hex, &mut raw_buf));
+    assert!(!Sha256::hex_decode_into("abc", &mut raw_buf));
+    assert!(!Sha256::hex_decode_into("zz", &mut raw_buf));
+    let codec: SignedTokenCodec = SignedTokenCodec::new(b"zero-alloc-digest-formatting-key!");
+    let mut tok_buf: String = String::from("old-token");
+    codec.sign_into(b"payload-data", 1_900_000_000, &mut tok_buf);
+    assert_eq!(tok_buf, codec.sign(b"payload-data", 1_900_000_000));
+    codec.sign_into(b"payload-2", 1_900_000_123, &mut tok_buf);
+    assert_eq!(tok_buf, codec.sign(b"payload-2", 1_900_000_123));
+}

@@ -63,6 +63,12 @@ pub(crate) const TOTP_MODULOS: [u32; 4] = [1_000_000, 10_000_000, 100_000_000, 1
 /// Upper bound on TOTP verification skew steps to prevent unbounded CPU loops.
 pub(crate) const MAX_TOTP_SKEW_STEPS: u64 = 3_600;
 
+/// ASCII zero digit byte `'0'`.
+pub(crate) const ASCII_ZERO_BYTE: u8 = b'0';
+
+/// ASCII dot separator byte `'.'` used between signed token fields.
+pub(crate) const TOKEN_DOT_BYTE: u8 = b'.';
+
 /// Precomputed two-digit ASCII decimal pairs from `00` to `99`.
 pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

@@ -807,3 +807,118 @@ fn test_glob_set_matches_batch_into_parity_and_benchmark() {
         "[bench wildcard-glob] globset_single={single_ns:.2}ns/op globset_batch={batch_ns:.2}ns/op"
     );
 }
+
+#[test]
+fn test_glob_set_teddy_contains_prefilter_and_mixed_batch_lanes() {
+    let teddy_set: GlobSet = GlobSet::compile([
+        "**/target/**",
+        "**/node_modules/**",
+        "**//**",
+        "**/a/**",
+        "**/p01/**",
+        "**/p02/**",
+        "**/p03/**",
+        "**/p04/**",
+        "**/p05/**",
+        "**/p06/**",
+        "exact_a.txt",
+        "exact_b.txt",
+        "exact_c.txt",
+        "exact_d.txt",
+    ])
+    .unwrap();
+    assert!(!teddy_set.is_match(""));
+    assert!(!teddy_set.is_match("x"));
+    assert!(!teddy_set.is_match("short_miss"));
+    assert!(teddy_set.is_match("a/target/b"));
+    assert!(teddy_set.is_match("0123456789abcdef/target/x"));
+    assert!(teddy_set.is_match("0123456789abcdef_exact_17_len_tail/node_modules/pkg"));
+    assert!(teddy_set.is_match("0123456789abcdef/p06/z"));
+    assert!(teddy_set.is_match("foo//bar"));
+    assert!(teddy_set.is_match("foo/a/bar"));
+    assert!(!teddy_set.is_match("0123456789abcdef_no_match_here_0123456789"));
+    assert!(!teddy_set.is_match("0123456789abcdef0"));
+    assert_eq!(teddy_set.first_match("0123456789abcdef/p05/z"), Some(8));
+    assert_eq!(teddy_set.first_match("x"), None);
+    assert_eq!(teddy_set.matches("a/target/b"), vec![0]);
+    let mut out: Vec<bool> = Vec::new();
+    let batch: [&str; 11] = [
+        "exact_a.txt",
+        "miss_lane_1",
+        "exact_b.txt",
+        "miss_lane_3",
+        "miss_lane_4",
+        "exact_c.txt",
+        "miss_lane_6",
+        "exact_d.txt",
+        "0123456789abcdef/target/file",
+        "exact_a.txt",
+        "miss_tail",
+    ];
+    teddy_set.matches_batch_into(&batch, &mut out);
+    assert_eq!(
+        out,
+        vec![
+            true, false, true, false, false, true, false, true, true, true, false
+        ]
+    );
+    let slash_pair_set: GlobSet = GlobSet::compile(["**/x/y/**", "**///z**"]).unwrap();
+    assert!(slash_pair_set.is_match("prefix_0123456789/x/y/tail"));
+    assert!(slash_pair_set.is_match("prefix///z_tail"));
+    assert!(!slash_pair_set.is_match("prefix_0123456789_no_match"));
+    let small_exact_plus_wild: GlobSet =
+        GlobSet::compile(["k1", "k2", "*.rs", "**/target/**"]).unwrap();
+    small_exact_plus_wild.matches_batch_into(
+        &[
+            "k1",
+            "k2",
+            "a.rs",
+            "miss",
+            "x",
+            "k1",
+            "src/target/b",
+            "k2",
+            "miss2",
+            "k1",
+        ],
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        vec![
+            true, true, true, false, false, true, true, true, false, true
+        ]
+    );
+    let exact_with_extra: GlobSet = {
+        let mut s: GlobSet = GlobSet::compile(["exact_hit"]).unwrap();
+        for i in 0..66usize {
+            s.add_str(&format!("m{i:02}/*.txt")).unwrap();
+        }
+        s
+    };
+    exact_with_extra.matches_batch_into(
+        &["exact_hit", "m65/a.txt", "miss", "m00/b.txt", "exact_hit"],
+        &mut out,
+    );
+    assert_eq!(out, vec![true, true, false, true, true]);
+    let edge_teddy: GlobSet =
+        GlobSet::compile(["k", "exact_hit", "**x**", "**//ab/**", "*.rs"]).unwrap();
+    assert!(edge_teddy.is_match("foo//ab/bar"));
+    assert!(edge_teddy.is_match("abcxdef"));
+    edge_teddy.matches_batch_into(
+        &[
+            "very_long_candidate_lane_0_above_limit_len",
+            "very_long_candidate_lane_1_above_limit_len",
+            "very_long_candidate_lane_2_above_limit_len",
+            "very_long_candidate_lane_3_above_limit_len",
+            "very_long_candidate_tail_above_limit_len",
+        ],
+        &mut out,
+    );
+    assert_eq!(out, vec![false, false, false, false, false]);
+    let min_ex_set: GlobSet = GlobSet::compile(["exact_hit", "*.rs"]).unwrap();
+    min_ex_set.matches_batch_into(&["a", "b", "c", "d", "e"], &mut out);
+    assert_eq!(out, vec![false, false, false, false, false]);
+    min_ex_set.matches_batch_into(&["a", "b", "c", "d", "exact_bad"], &mut out);
+    assert_eq!(out, vec![false, false, false, false, false]);
+}

@@ -971,6 +971,126 @@ pub(crate) fn has_x86_sha() -> bool {
     is_x86_feature_detected!("sha")
 }
 
+/// Returns whether runtime CPU detection confirms x86_64 AVX2 support.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `avx2` instructions are supported.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(crate) fn has_x86_avx2() -> bool {
+    is_x86_feature_detected!("avx2")
+}
+
+/// Rotates eight 32-bit lanes right by `R` bits (with `L = 32 - R`) using x86_64 AVX2 shifts.
+///
+/// # Arguments
+///
+/// - `__m256i` - 8-lane `u32` vector.
+///
+/// # Returns
+///
+/// - `__m256i` - Lane-wise right-rotated vector.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+#[target_feature(enable = "avx2")]
+unsafe fn rotr32_avx2<const R: i32, const L: i32>(x: __m256i) -> __m256i {
+    _mm256_or_si256(_mm256_srli_epi32::<R>(x), _mm256_slli_epi32::<L>(x))
+}
+
+/// Compresses eight independent 64-byte SHA-256 blocks simultaneously using 8-lane transposed x86_64 AVX2.
+///
+/// # Arguments
+///
+/// - `&mut [__m256i; 8]` - Eight transposed state vectors `[a, b, c, d, e, f, g, h]` updated in place.
+/// - `&mut [__m256i; 16]` - Sixteen transposed big-endian message schedule vectors `W[0..16]`.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn sha256_block_8way_avx2(state: &mut [__m256i; 8], w: &mut [__m256i; 16]) {
+    let mut a: __m256i = state[0];
+    let mut b: __m256i = state[1];
+    let mut c: __m256i = state[2];
+    let mut d: __m256i = state[3];
+    let mut e: __m256i = state[4];
+    let mut f: __m256i = state[5];
+    let mut g: __m256i = state[6];
+    let mut h: __m256i = state[7];
+    let mut round: usize = 0;
+    while round < 64 {
+        let w_cur: __m256i = if round < 16 {
+            w[round]
+        } else {
+            let idx: usize = round & 15;
+            let w15: __m256i = w[(round - 15) & 15];
+            let w2: __m256i = w[(round - 2) & 15];
+            let (s0, s1): (__m256i, __m256i) = unsafe {
+                (
+                    _mm256_xor_si256(
+                        _mm256_xor_si256(rotr32_avx2::<7, 25>(w15), rotr32_avx2::<18, 14>(w15)),
+                        _mm256_srli_epi32::<3>(w15),
+                    ),
+                    _mm256_xor_si256(
+                        _mm256_xor_si256(rotr32_avx2::<17, 15>(w2), rotr32_avx2::<19, 13>(w2)),
+                        _mm256_srli_epi32::<10>(w2),
+                    ),
+                )
+            };
+            let next_w: __m256i = _mm256_add_epi32(
+                _mm256_add_epi32(w[idx], s0),
+                _mm256_add_epi32(w[(round - 7) & 15], s1),
+            );
+            w[idx] = next_w;
+            next_w
+        };
+        let k_vec: __m256i = _mm256_set1_epi32(SHA256_K[round] as i32);
+        let (s1, s0): (__m256i, __m256i) = unsafe {
+            (
+                _mm256_xor_si256(
+                    _mm256_xor_si256(rotr32_avx2::<6, 26>(e), rotr32_avx2::<11, 21>(e)),
+                    rotr32_avx2::<25, 7>(e),
+                ),
+                _mm256_xor_si256(
+                    _mm256_xor_si256(rotr32_avx2::<2, 30>(a), rotr32_avx2::<13, 19>(a)),
+                    rotr32_avx2::<22, 10>(a),
+                ),
+            )
+        };
+        let ch: __m256i = _mm256_xor_si256(_mm256_and_si256(e, f), _mm256_andnot_si256(e, g));
+        let t1: __m256i = _mm256_add_epi32(
+            _mm256_add_epi32(h, s1),
+            _mm256_add_epi32(ch, _mm256_add_epi32(k_vec, w_cur)),
+        );
+        let maj: __m256i = _mm256_xor_si256(
+            _mm256_xor_si256(_mm256_and_si256(a, b), _mm256_and_si256(a, c)),
+            _mm256_and_si256(b, c),
+        );
+        let t2: __m256i = _mm256_add_epi32(s0, maj);
+        h = g;
+        g = f;
+        f = e;
+        e = _mm256_add_epi32(d, t1);
+        d = c;
+        c = b;
+        b = a;
+        a = _mm256_add_epi32(t1, t2);
+        round += 1;
+    }
+    state[0] = _mm256_add_epi32(state[0], a);
+    state[1] = _mm256_add_epi32(state[1], b);
+    state[2] = _mm256_add_epi32(state[2], c);
+    state[3] = _mm256_add_epi32(state[3], d);
+    state[4] = _mm256_add_epi32(state[4], e);
+    state[5] = _mm256_add_epi32(state[5], f);
+    state[6] = _mm256_add_epi32(state[6], g);
+    state[7] = _mm256_add_epi32(state[7], h);
+}
+
 /// Loads an 8-word SHA-256 state into Intel SHA-NI `(abef, cdgh)` XMM register layout.
 ///
 /// # Arguments

@@ -27,6 +27,14 @@ use std::arch::x86_64::{
     __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_setzero_si128,
     _mm_xor_si128,
 };
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+use std::arch::x86_64::{
+    __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_or_si256,
+    _mm256_set1_epi32, _mm256_setr_epi32, _mm256_slli_epi32, _mm256_srli_epi32,
+    _mm256_storeu_si256, _mm256_xor_si256,
+};
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 use std::arch::x86_64::{
     _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_madd_epi16, _mm_maddubs_epi16,

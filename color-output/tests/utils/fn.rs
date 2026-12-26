@@ -74,3 +74,66 @@ fn test_print_type() {
     let long_msg: String = "z".repeat(9000);
     ColorPrinter::println_text(ColorType::default(), ColorType::default(), &long_msg);
 }
+
+#[test]
+fn test_strip_ansi_simd_and_into() {
+    let plain_long: String =
+        "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_owned();
+    assert_eq!(ColorPrinter::strip_ansi(&plain_long), plain_long);
+    assert_eq!(ColorPrinter::strip_ansi("short"), "short");
+    let esc_first_half: String = format!("01234\x1b[31mred\x1b[0m{}", "a".repeat(40));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_first_half),
+        format!("01234red{}", "a".repeat(40))
+    );
+    let esc_second_half: String = format!("{}\x1b[32mgreen\x1b[0m", "b".repeat(20));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_second_half),
+        format!("{}green", "b".repeat(20))
+    );
+    let esc_mid_16: String = format!("{}\x1b[1mX\x1b[0m", "c".repeat(36));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_mid_16),
+        format!("{}X", "c".repeat(36))
+    );
+    assert_eq!(ColorPrinter::strip_ansi("\x1bXhello\x1b"), "\x1bXhello\x1b");
+    assert_eq!(ColorPrinter::strip_ansi("\x1b[31;1"), "");
+    assert_eq!(ColorPrinter::strip_ansi("\x1b[31m"), "");
+    let mut reusable: String = String::from("stale-content");
+    ColorPrinter::strip_ansi_into(&esc_second_half, &mut reusable);
+    assert_eq!(reusable, format!("{}green", "b".repeat(20)));
+    ColorPrinter::strip_ansi_into("plain-reused", &mut reusable);
+    assert_eq!(reusable, "plain-reused");
+    ColorPrinter::strip_ansi_into("", &mut reusable);
+    assert_eq!(reusable, "");
+    let long_mid_styled: String = format!(
+        "\x1b[1m{}\x1b[0m{}\x1b[33mend\x1b[0m",
+        "d".repeat(24),
+        "e".repeat(40)
+    );
+    assert_eq!(
+        ColorPrinter::strip_ansi(&long_mid_styled),
+        format!("{}{}end", "d".repeat(24), "e".repeat(40))
+    );
+    let exact_16_after_csi: String = format!("\x1b[1m{}", "f".repeat(16));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&exact_16_after_csi),
+        "f".repeat(16)
+    );
+    let exact_16_then_csi: String = format!("\x1b[1m{}\x1b[0m", "g".repeat(16));
+    assert_eq!(ColorPrinter::strip_ansi(&exact_16_then_csi), "g".repeat(16));
+    let esc_in_tail_after_16: String = format!("\x1b[1m{}\x1b[0m", "h".repeat(18));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_in_tail_after_16),
+        "h".repeat(18)
+    );
+    assert_eq!(ColorPrinter::strip_ansi("\x1b[0m\x1bX\x1b[0m"), "\x1bX");
+    let esc_in_16b_chunk: String = format!("{}\x1b[1mX\x1b[0m{}", "c".repeat(36), "z".repeat(12));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_in_16b_chunk),
+        format!("{}X{}", "c".repeat(36), "z".repeat(12))
+    );
+    let mut prealloc: String = String::with_capacity(64);
+    ColorPrinter::strip_ansi_into("\x1b[31mhi\x1b[0m", &mut prealloc);
+    assert_eq!(prealloc, "hi");
+}

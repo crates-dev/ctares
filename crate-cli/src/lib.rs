@@ -77,7 +77,7 @@ pub(crate) use {
         markdown::{Code, Heading},
     },
     tokio::{
-        fs::{ReadDir, read_dir, read_to_string, write},
+        fs::{read_to_string, write},
         process::Command,
         time::{Duration, sleep},
     },

@@ -59,6 +59,20 @@ pub struct GlobSet {
     pub(crate) empty_mask: u64,
     /// Bitmask of branches `0..64` requiring at least one `'/'` byte in the candidate.
     pub(crate) req_slash_mask: u64,
+    /// Bitmask of branches `0..64` covered by the 2-byte SIMD Teddy literal prefilter.
+    pub(crate) teddy_mask: u64,
+    /// Number of branches registered into Teddy buckets (used for round-robin bucket assignment).
+    pub(crate) teddy_count: usize,
+    /// Mapping from each of the 8 Teddy buckets (`0..8`) to its covered branch bitmask in `0..64`.
+    pub(crate) teddy_slots: [u64; 8],
+    /// 2-byte Teddy low-nibble mask for byte 0 of each bucket's 2-byte fingerprint.
+    pub(crate) teddy_lo0: [u8; 16],
+    /// 2-byte Teddy high-nibble mask for byte 0 of each bucket's 2-byte fingerprint.
+    pub(crate) teddy_hi0: [u8; 16],
+    /// 2-byte Teddy low-nibble mask for byte 1 of each bucket's 2-byte fingerprint.
+    pub(crate) teddy_lo1: [u8; 16],
+    /// 2-byte Teddy high-nibble mask for byte 1 of each bucket's 2-byte fingerprint.
+    pub(crate) teddy_hi1: [u8; 16],
     /// Overflow anchor bitmask blocks covering branches `64..` in 64-branch chunks.
     pub(crate) extra_masks: Vec<AnchorBlock>,
 }

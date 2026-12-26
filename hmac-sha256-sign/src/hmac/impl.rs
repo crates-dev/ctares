@@ -327,6 +327,47 @@ impl HmacSha256Key {
                 return;
             }
             let mut i: usize = 0;
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(not(target_feature = "sha"))]
+            #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+            {
+                let use_avx2: bool = {
+                    #[cfg(target_feature = "avx2")]
+                    {
+                        true
+                    }
+                    #[cfg(not(target_feature = "avx2"))]
+                    {
+                        !has_x86_sha() && has_x86_avx2()
+                    }
+                };
+                if use_avx2 {
+                    let Self {
+                        inner_state,
+                        outer_state,
+                    } = self;
+                    while i + 8 <= len {
+                        let oct: [[u8; SHA256_DIGEST_LEN]; 8] = unsafe {
+                            hmac_sha256_sign_batch_8_avx2(
+                                inner_state,
+                                outer_state,
+                                [
+                                    messages[i],
+                                    messages[i + 1],
+                                    messages[i + 2],
+                                    messages[i + 3],
+                                    messages[i + 4],
+                                    messages[i + 5],
+                                    messages[i + 6],
+                                    messages[i + 7],
+                                ],
+                            )
+                        };
+                        out.extend_from_slice(&oct);
+                        i += 8;
+                    }
+                }
+            }
             while i + 4 <= len {
                 let quad: [[u8; SHA256_DIGEST_LEN]; 4] = self.sign_batch_4([
                     messages[i],
@@ -397,6 +438,51 @@ impl HmacSha256Key {
                 return;
             }
             let mut i: usize = 0;
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(not(target_feature = "sha"))]
+            #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+            {
+                let use_avx2: bool = {
+                    #[cfg(target_feature = "avx2")]
+                    {
+                        true
+                    }
+                    #[cfg(not(target_feature = "avx2"))]
+                    {
+                        !has_x86_sha() && has_x86_avx2()
+                    }
+                };
+                if use_avx2 {
+                    let Self {
+                        inner_state,
+                        outer_state,
+                    } = self;
+                    while i + 8 <= len {
+                        let oct: [[u8; SHA256_DIGEST_LEN]; 8] = unsafe {
+                            hmac_sha256_sign_batch_8_avx2(
+                                inner_state,
+                                outer_state,
+                                [
+                                    items[i].0,
+                                    items[i + 1].0,
+                                    items[i + 2].0,
+                                    items[i + 3].0,
+                                    items[i + 4].0,
+                                    items[i + 5].0,
+                                    items[i + 6].0,
+                                    items[i + 7].0,
+                                ],
+                            )
+                        };
+                        let mut lane: usize = 0;
+                        while lane < 8 {
+                            out.push(Sha256::constant_time_eq(&oct[lane], items[i + lane].1));
+                            lane += 1;
+                        }
+                        i += 8;
+                    }
+                }
+            }
             while i + 2 <= len {
                 let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
                     self.sign_batch_2([items[i].0, items[i + 1].0]);
@@ -455,6 +541,35 @@ impl HmacSha256Key {
         }
         let inner_digest: [u8; SHA256_DIGEST_LEN] = inner.finalize();
         Self::finish_outer(outer_state, &inner_digest)
+    }
+
+    /// Computes the HMAC-SHA256 tag of `message` and writes its 64-char lowercase hex encoding into `out`.
+    ///
+    /// Clears `out` and reuses its heap capacity for zero-allocation formatting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Message bytes.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn sign_hex_into(&self, message: &[u8], out: &mut String) {
+        let tag: [u8; SHA256_DIGEST_LEN] = self.sign(message);
+        Sha256::hex_encode_into(&tag, out);
+    }
+
+    /// Computes the HMAC-SHA256 tag of `message` and writes its 43-char unpadded Base64URL encoding into `out`.
+    ///
+    /// Clears `out` and reuses its heap capacity for zero-allocation formatting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Message bytes.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn sign_base64url_into(&self, message: &[u8], out: &mut String) {
+        out.clear();
+        let tag: [u8; SHA256_DIGEST_LEN] = self.sign(message);
+        Base64Url::encode_into(&tag, out);
     }
 
     /// Verifies `expected_tag` against `message` in constant time.
