@@ -138,7 +138,9 @@ impl<N> ConsistentHashRing<N> {
                 eytzinger_slots.clear();
                 return;
             }
-            let (buckets, shift): (usize, u32) = if n >= RADIX_LARGE_MIN_VNODES {
+            let (buckets, shift): (usize, u32) = if n >= RADIX_XLARGE_MIN_VNODES {
+                (RADIX_BUCKETS_XLARGE, RADIX_SHIFT_XLARGE)
+            } else if n >= RADIX_LARGE_MIN_VNODES {
                 (RADIX_BUCKETS_LARGE, RADIX_SHIFT_LARGE)
             } else {
                 (RADIX_BUCKETS, RADIX_SHIFT)
@@ -365,6 +367,23 @@ impl<N> ConsistentHashRing<N> {
         {
             let m: usize = hi - lo;
             let vt: uint64x2_t = unsafe { vdupq_n_u64(target) };
+            if PADDED_16 && m <= 8 {
+                let p: *const u64 = unsafe { hashes_ptr.add(lo) };
+                let c0: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p), vt) };
+                let c1: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p.add(2)), vt) };
+                let c2: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p.add(4)), vt) };
+                let c3: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p.add(6)), vt) };
+                let w01: uint32x4_t =
+                    unsafe { vuzp1q_u32(vreinterpretq_u32_u64(c0), vreinterpretq_u32_u64(c1)) };
+                let w23: uint32x4_t =
+                    unsafe { vuzp1q_u32(vreinterpretq_u32_u64(c2), vreinterpretq_u32_u64(c3)) };
+                let h03: uint16x8_t =
+                    unsafe { vuzp1q_u16(vreinterpretq_u16_u32(w01), vreinterpretq_u16_u32(w23)) };
+                let ones: uint16x8_t =
+                    unsafe { vld1q_u16(LANE_ONES_U16_8.get_unchecked(m).as_ptr()) };
+                let lt_count: usize = unsafe { vaddvq_u16(vandq_u16(h03, ones)) } as usize;
+                return lo + lt_count;
+            }
             if PADDED_16 && m <= 16 {
                 let p: *const u64 = unsafe { hashes_ptr.add(lo) };
                 let c0: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p), vt) };
@@ -1301,15 +1320,18 @@ impl<N> ConsistentHashRing<N> {
             let packed_ptr: *const u64 = ring_packed.as_ptr();
             let rad_ptr: *const u32 = radix_offsets.as_ptr();
             let val_ptr: *const N = values.as_ptr();
-            let warm: usize = len.min(RING_BATCH_BUCKET_PREFETCH);
-            let mut bounds: [(u32, u32); RING_BATCH_BUCKET_PREFETCH] =
-                [(0u32, 0u32); RING_BATCH_BUCKET_PREFETCH];
+            let stage: usize = RING_BATCH_STAGE_PREFETCH;
+            let warm: usize = len.min(stage);
+            let mut bounds: [(u32, u32); RING_BATCH_STAGE_PREFETCH] =
+                [(0u32, 0u32); RING_BATCH_STAGE_PREFETCH];
             let mut init: usize = 0;
             while init < warm {
                 let h: u64 = unsafe { *hashes.get_unchecked(init) };
                 let b: usize = (h >> rshift) as usize;
-                let lo: u32 = unsafe { *rad_ptr.add(b) };
-                let hi: u32 = unsafe { *rad_ptr.add(b + 1) };
+                let pair: u64 =
+                    u64::from_le(unsafe { rad_ptr.add(b).cast::<u64>().read_unaligned() });
+                let lo: u32 = pair as u32;
+                let hi: u32 = (pair >> 32) as u32;
                 bounds[init] = (lo, hi);
                 unsafe {
                     Self::prefetch_l1(packed_ptr.add(lo as usize));
@@ -1317,40 +1339,65 @@ impl<N> ConsistentHashRing<N> {
                 }
                 init += 1;
             }
-            let main_end: usize = len.saturating_sub(RING_BATCH_BUCKET_PREFETCH);
+            let rad_warm: usize = len.min(stage * 2);
+            let mut r_init: usize = warm;
+            while r_init < rad_warm {
+                let b: usize = (unsafe { *hashes.get_unchecked(r_init) } >> rshift) as usize;
+                unsafe {
+                    Self::prefetch_l1(rad_ptr.add(b));
+                }
+                r_init += 1;
+            }
+            let main_end: usize = len.saturating_sub(stage);
+            let rad_end: usize = len.saturating_sub(stage * 2);
             let mut i: usize = 0;
-            while i + 4 <= main_end {
-                let s0: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+            while i + 4 <= rad_end {
+                let s0: usize = i & (RING_BATCH_STAGE_PREFETCH - 1);
                 let (lo0, hi0): (u32, u32) = bounds[s0];
                 let (lo1, hi1): (u32, u32) = bounds[s0 + 1];
                 let (lo2, hi2): (u32, u32) = bounds[s0 + 2];
                 let (lo3, hi3): (u32, u32) = bounds[s0 + 3];
-                let next: usize = i + RING_BATCH_BUCKET_PREFETCH;
+                let r_next: usize = i + stage * 2;
+                unsafe {
+                    Self::prefetch_l1(
+                        rad_ptr.add((*hashes.get_unchecked(r_next) >> rshift) as usize),
+                    );
+                    Self::prefetch_l1(
+                        rad_ptr.add((*hashes.get_unchecked(r_next + 1) >> rshift) as usize),
+                    );
+                    Self::prefetch_l1(
+                        rad_ptr.add((*hashes.get_unchecked(r_next + 2) >> rshift) as usize),
+                    );
+                    Self::prefetch_l1(
+                        rad_ptr.add((*hashes.get_unchecked(r_next + 3) >> rshift) as usize),
+                    );
+                }
+                let next: usize = i + stage;
                 let bn0: usize = (unsafe { *hashes.get_unchecked(next) } >> rshift) as usize;
                 let bn1: usize = (unsafe { *hashes.get_unchecked(next + 1) } >> rshift) as usize;
                 let bn2: usize = (unsafe { *hashes.get_unchecked(next + 2) } >> rshift) as usize;
                 let bn3: usize = (unsafe { *hashes.get_unchecked(next + 3) } >> rshift) as usize;
-                let nlo0: u32 = unsafe { *rad_ptr.add(bn0) };
-                let nhi0: u32 = unsafe { *rad_ptr.add(bn0 + 1) };
-                let nlo1: u32 = unsafe { *rad_ptr.add(bn1) };
-                let nhi1: u32 = unsafe { *rad_ptr.add(bn1 + 1) };
-                let nlo2: u32 = unsafe { *rad_ptr.add(bn2) };
-                let nhi2: u32 = unsafe { *rad_ptr.add(bn2 + 1) };
-                let nlo3: u32 = unsafe { *rad_ptr.add(bn3) };
-                let nhi3: u32 = unsafe { *rad_ptr.add(bn3 + 1) };
+                let pr0: u64 =
+                    u64::from_le(unsafe { rad_ptr.add(bn0).cast::<u64>().read_unaligned() });
+                let pr1: u64 =
+                    u64::from_le(unsafe { rad_ptr.add(bn1).cast::<u64>().read_unaligned() });
+                let pr2: u64 =
+                    u64::from_le(unsafe { rad_ptr.add(bn2).cast::<u64>().read_unaligned() });
+                let pr3: u64 =
+                    u64::from_le(unsafe { rad_ptr.add(bn3).cast::<u64>().read_unaligned() });
+                let (nlo0, nhi0): (u32, u32) = (pr0 as u32, (pr0 >> 32) as u32);
+                let (nlo1, nhi1): (u32, u32) = (pr1 as u32, (pr1 >> 32) as u32);
+                let (nlo2, nhi2): (u32, u32) = (pr2 as u32, (pr2 >> 32) as u32);
+                let (nlo3, nhi3): (u32, u32) = (pr3 as u32, (pr3 >> 32) as u32);
                 bounds[s0] = (nlo0, nhi0);
                 bounds[s0 + 1] = (nlo1, nhi1);
                 bounds[s0 + 2] = (nlo2, nhi2);
                 bounds[s0 + 3] = (nlo3, nhi3);
                 unsafe {
                     Self::prefetch_l1(packed_ptr.add(nlo0 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi0 as usize));
                     Self::prefetch_l1(packed_ptr.add(nlo1 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi1 as usize));
                     Self::prefetch_l1(packed_ptr.add(nlo2 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi2 as usize));
                     Self::prefetch_l1(packed_ptr.add(nlo3 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi3 as usize));
                     let p0: usize = Self::linear_lower_bound_branchless::<true>(
                         packed_ptr,
                         lo0 as usize,
@@ -1387,16 +1434,15 @@ impl<N> ConsistentHashRing<N> {
                 i += 4;
             }
             while i < main_end {
-                let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+                let slot: usize = i & (RING_BATCH_STAGE_PREFETCH - 1);
                 let (lo, hi): (u32, u32) = bounds[slot];
-                let bn: usize = (unsafe { *hashes.get_unchecked(i + RING_BATCH_BUCKET_PREFETCH) }
-                    >> rshift) as usize;
-                let nlo: u32 = unsafe { *rad_ptr.add(bn) };
-                let nhi: u32 = unsafe { *rad_ptr.add(bn + 1) };
+                let bn: usize = (unsafe { *hashes.get_unchecked(i + stage) } >> rshift) as usize;
+                let pr: u64 =
+                    u64::from_le(unsafe { rad_ptr.add(bn).cast::<u64>().read_unaligned() });
+                let (nlo, nhi): (u32, u32) = (pr as u32, (pr >> 32) as u32);
                 bounds[slot] = (nlo, nhi);
                 unsafe {
                     Self::prefetch_l1(packed_ptr.add(nlo as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi as usize));
                     let p: usize = Self::linear_lower_bound_branchless::<true>(
                         packed_ptr,
                         lo as usize,
@@ -1409,7 +1455,7 @@ impl<N> ConsistentHashRing<N> {
                 i += 1;
             }
             while i < len {
-                let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+                let slot: usize = i & (RING_BATCH_STAGE_PREFETCH - 1);
                 let (lo, hi): (u32, u32) = bounds[slot];
                 unsafe {
                     let p: usize = Self::linear_lower_bound_branchless::<true>(
@@ -1610,7 +1656,6 @@ impl<N> ConsistentHashRing<N> {
         out.reserve(len);
         let dst: *mut Option<&'a N> = out.as_mut_ptr();
         let Self {
-            values,
             ring_packed,
             eytzinger_keys,
             radix_offsets,
@@ -1622,179 +1667,48 @@ impl<N> ConsistentHashRing<N> {
         let warm: usize = len.min(RING_BATCH_BUCKET_PREFETCH);
         let main_end: usize = len.saturating_sub(RING_BATCH_BUCKET_PREFETCH);
         if is_packed && eytzinger_keys.is_empty() {
-            let packed_ptr: *const u64 = ring_packed.as_ptr();
             let rad_ptr: *const u32 = radix_offsets.as_ptr();
-            let val_ptr: *const N = values.as_ptr();
-            let mut ring_h: [u64; RING_BATCH_BUCKET_PREFETCH] = [0u64; RING_BATCH_BUCKET_PREFETCH];
-            let mut bounds: [(u32, u32); RING_BATCH_BUCKET_PREFETCH] =
-                [(0u32, 0u32); RING_BATCH_BUCKET_PREFETCH];
-            let mut init: usize = 0;
-            while init + 4 <= warm {
-                let hs: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
-                    [
-                        keys.get_unchecked(init).as_ref(),
-                        keys.get_unchecked(init + 1).as_ref(),
-                        keys.get_unchecked(init + 2).as_ref(),
-                        keys.get_unchecked(init + 3).as_ref(),
-                    ]
-                });
-                let mut lane: usize = 0;
-                while lane < 4 {
-                    let h: u64 = hs[lane];
-                    let b: usize = (h >> rshift) as usize;
-                    let lo: u32 = unsafe { *rad_ptr.add(b) };
-                    let hi: u32 = unsafe { *rad_ptr.add(b + 1) };
-                    ring_h[init + lane] = h << RADIX_BITS;
-                    bounds[init + lane] = (lo, hi);
-                    unsafe {
-                        Self::prefetch_l1(packed_ptr.add(lo as usize));
-                        Self::prefetch_l1(packed_ptr.add(hi as usize));
+            let mut chunk_h: [u64; 256] = [0u64; 256];
+            let mut base: usize = 0;
+            while base < len {
+                let take: usize = (len - base).min(256);
+                let mut k: usize = 0;
+                while k + 4 <= take {
+                    let hs: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
+                        [
+                            keys.get_unchecked(base + k).as_ref(),
+                            keys.get_unchecked(base + k + 1).as_ref(),
+                            keys.get_unchecked(base + k + 2).as_ref(),
+                            keys.get_unchecked(base + k + 3).as_ref(),
+                        ]
+                    });
+                    chunk_h[k] = hs[0];
+                    chunk_h[k + 1] = hs[1];
+                    chunk_h[k + 2] = hs[2];
+                    chunk_h[k + 3] = hs[3];
+                    if k < RING_BATCH_STAGE_PREFETCH {
+                        unsafe {
+                            Self::prefetch_l1(rad_ptr.add((hs[0] >> rshift) as usize));
+                            Self::prefetch_l1(rad_ptr.add((hs[1] >> rshift) as usize));
+                            Self::prefetch_l1(rad_ptr.add((hs[2] >> rshift) as usize));
+                            Self::prefetch_l1(rad_ptr.add((hs[3] >> rshift) as usize));
+                        }
                     }
-                    lane += 1;
+                    k += 4;
                 }
-                init += 4;
-            }
-            while init < warm {
-                let h: u64 = KetamaHasher::hash_bytes(unsafe { keys.get_unchecked(init) }.as_ref());
-                let b: usize = (h >> rshift) as usize;
-                let lo: u32 = unsafe { *rad_ptr.add(b) };
-                let hi: u32 = unsafe { *rad_ptr.add(b + 1) };
-                ring_h[init] = h << RADIX_BITS;
-                bounds[init] = (lo, hi);
-                unsafe {
-                    Self::prefetch_l1(packed_ptr.add(lo as usize));
-                    Self::prefetch_l1(packed_ptr.add(hi as usize));
+                while k < take {
+                    let h: u64 =
+                        KetamaHasher::hash_bytes(unsafe { keys.get_unchecked(base + k) }.as_ref());
+                    chunk_h[k] = h;
+                    if k < RING_BATCH_STAGE_PREFETCH {
+                        unsafe {
+                            Self::prefetch_l1(rad_ptr.add((h >> rshift) as usize));
+                        }
+                    }
+                    k += 1;
                 }
-                init += 1;
-            }
-            let mut i: usize = 0;
-            while i + 4 <= main_end {
-                let s0: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
-                let kh0: u64 = ring_h[s0];
-                let kh1: u64 = ring_h[s0 + 1];
-                let kh2: u64 = ring_h[s0 + 2];
-                let kh3: u64 = ring_h[s0 + 3];
-                let (lo0, hi0): (u32, u32) = bounds[s0];
-                let (lo1, hi1): (u32, u32) = bounds[s0 + 1];
-                let (lo2, hi2): (u32, u32) = bounds[s0 + 2];
-                let (lo3, hi3): (u32, u32) = bounds[s0 + 3];
-                let next: usize = i + RING_BATCH_BUCKET_PREFETCH;
-                let [hn0, hn1, hn2, hn3]: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
-                    [
-                        keys.get_unchecked(next).as_ref(),
-                        keys.get_unchecked(next + 1).as_ref(),
-                        keys.get_unchecked(next + 2).as_ref(),
-                        keys.get_unchecked(next + 3).as_ref(),
-                    ]
-                });
-                let bn0: usize = (hn0 >> rshift) as usize;
-                let bn1: usize = (hn1 >> rshift) as usize;
-                let bn2: usize = (hn2 >> rshift) as usize;
-                let bn3: usize = (hn3 >> rshift) as usize;
-                let nlo0: u32 = unsafe { *rad_ptr.add(bn0) };
-                let nhi0: u32 = unsafe { *rad_ptr.add(bn0 + 1) };
-                let nlo1: u32 = unsafe { *rad_ptr.add(bn1) };
-                let nhi1: u32 = unsafe { *rad_ptr.add(bn1 + 1) };
-                let nlo2: u32 = unsafe { *rad_ptr.add(bn2) };
-                let nhi2: u32 = unsafe { *rad_ptr.add(bn2 + 1) };
-                let nlo3: u32 = unsafe { *rad_ptr.add(bn3) };
-                let nhi3: u32 = unsafe { *rad_ptr.add(bn3 + 1) };
-                ring_h[s0] = hn0 << RADIX_BITS;
-                ring_h[s0 + 1] = hn1 << RADIX_BITS;
-                ring_h[s0 + 2] = hn2 << RADIX_BITS;
-                ring_h[s0 + 3] = hn3 << RADIX_BITS;
-                bounds[s0] = (nlo0, nhi0);
-                bounds[s0 + 1] = (nlo1, nhi1);
-                bounds[s0 + 2] = (nlo2, nhi2);
-                bounds[s0 + 3] = (nlo3, nhi3);
-                unsafe {
-                    Self::prefetch_l1(packed_ptr.add(nlo0 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi0 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nlo1 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi1 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nlo2 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi2 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nlo3 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi3 as usize));
-                    let p0: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo0 as usize,
-                        hi0 as usize,
-                        kh0,
-                    );
-                    let p1: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo1 as usize,
-                        hi1 as usize,
-                        kh1,
-                    );
-                    let p2: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo2 as usize,
-                        hi2 as usize,
-                        kh2,
-                    );
-                    let p3: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo3 as usize,
-                        hi3 as usize,
-                        kh3,
-                    );
-                    let idx0: usize = (*packed_ptr.add(p0) & PACKED_NODE_MASK) as usize;
-                    let idx1: usize = (*packed_ptr.add(p1) & PACKED_NODE_MASK) as usize;
-                    let idx2: usize = (*packed_ptr.add(p2) & PACKED_NODE_MASK) as usize;
-                    let idx3: usize = (*packed_ptr.add(p3) & PACKED_NODE_MASK) as usize;
-                    dst.add(i).write(Some(&*val_ptr.add(idx0)));
-                    dst.add(i + 1).write(Some(&*val_ptr.add(idx1)));
-                    dst.add(i + 2).write(Some(&*val_ptr.add(idx2)));
-                    dst.add(i + 3).write(Some(&*val_ptr.add(idx3)));
-                }
-                i += 4;
-            }
-            while i < main_end {
-                let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
-                let kh: u64 = ring_h[slot];
-                let (lo, hi): (u32, u32) = bounds[slot];
-                let hn: u64 = KetamaHasher::hash_bytes(
-                    unsafe { keys.get_unchecked(i + RING_BATCH_BUCKET_PREFETCH) }.as_ref(),
-                );
-                let bn: usize = (hn >> rshift) as usize;
-                let nlo: u32 = unsafe { *rad_ptr.add(bn) };
-                let nhi: u32 = unsafe { *rad_ptr.add(bn + 1) };
-                ring_h[slot] = hn << RADIX_BITS;
-                bounds[slot] = (nlo, nhi);
-                unsafe {
-                    Self::prefetch_l1(packed_ptr.add(nlo as usize));
-                    Self::prefetch_l1(packed_ptr.add(nhi as usize));
-                    let p: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo as usize,
-                        hi as usize,
-                        kh,
-                    );
-                    let node_idx: usize = (*packed_ptr.add(p) & PACKED_NODE_MASK) as usize;
-                    dst.add(i).write(Some(&*val_ptr.add(node_idx)));
-                }
-                i += 1;
-            }
-            while i < len {
-                let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
-                let kh: u64 = ring_h[slot];
-                let (lo, hi): (u32, u32) = bounds[slot];
-                unsafe {
-                    let p: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo as usize,
-                        hi as usize,
-                        kh,
-                    );
-                    let node_idx: usize = (*packed_ptr.add(p) & PACKED_NODE_MASK) as usize;
-                    dst.add(i).write(Some(&*val_ptr.add(node_idx)));
-                }
-                i += 1;
-            }
-            unsafe {
-                out.set_len(len);
+                self.append_by_hash_batch(&chunk_h[..take], out);
+                base += take;
             }
             return;
         }

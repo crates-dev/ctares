@@ -11,9 +11,10 @@ pub use {hash::*, maglev::*, ring::*};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vaddq_u64, vaddvq_u8, vandq_u8, vcltq_u64,
-    vdupq_n_u64, vgetq_lane_u64, vld1q_u8, vld1q_u64, vreinterpretq_u8_u16, vreinterpretq_u16_u32,
-    vreinterpretq_u32_u64, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32,
+    uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vaddq_u64, vaddvq_u8, vaddvq_u16, vandq_u8,
+    vandq_u16, vcltq_u64, vdupq_n_u64, vgetq_lane_u64, vld1q_u8, vld1q_u16, vld1q_u64,
+    vreinterpretq_u8_u16, vreinterpretq_u16_u32, vreinterpretq_u32_u64, vuzp1q_u8, vuzp1q_u16,
+    vuzp1q_u32,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;

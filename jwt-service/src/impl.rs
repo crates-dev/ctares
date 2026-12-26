@@ -464,6 +464,18 @@ impl JwtTlsScratch {
             ts_tail_ready: false,
             ts_tail_buf: [0u8; JSON_TS_TAIL_BUF_LEN],
             ts_tail_len: 0,
+            batch_prefix_ready: false,
+            batch_iss_buf: [0u8; INLINE_HMAC_KEY_CAP],
+            batch_iss_len: 0,
+            batch_exp: 0,
+            batch_now: 0,
+            batch_b64_prefix: [0u8; BATCH_B64_PREFIX_BUF_LEN],
+            batch_b64_prefix_len: 0,
+            batch_rem_raw: [0u8; 2],
+            batch_rem_raw_len: 0,
+            batch_prefix_byte_off: 0,
+            batch_prefix_inner_state: [0u32; 8],
+            batch_max_sub_len: 0,
             json_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
             payload_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
         }
@@ -590,6 +602,7 @@ impl JwtTlsScratch {
             hmac_ready,
             inner_state,
             outer_state,
+            batch_prefix_ready,
             ..
         } = self;
         let (inner, outer): ([u32; 8], [u32; 8]) = hmac_sha256_midstate(key_bytes);
@@ -605,6 +618,7 @@ impl JwtTlsScratch {
         *inner_state = inner;
         *outer_state = outer;
         *hmac_ready = true;
+        *batch_prefix_ready = false;
     }
 
     /// Formats a `usize` as ASCII decimal digits directly into a stack slice and returns bytes written.
@@ -1010,6 +1024,53 @@ impl JwtTlsScratch {
         b64_prefix: &mut [u8; BATCH_B64_PREFIX_BUF_LEN],
         rem_raw_out: &mut [u8; 2],
     ) -> ([u32; 8], [u32; 8], usize, usize, usize, usize) {
+        let (inner_state, outer_state): ([u32; 8], [u32; 8]) = {
+            let (inner, outer): (&[u32; 8], &[u32; 8]) =
+                self.get_or_init_hmac_states(key.as_bytes());
+            (*inner, *outer)
+        };
+        let iss_len: usize = iss_bytes.len();
+        if iss_len <= INLINE_HMAC_KEY_CAP {
+            let Self {
+                batch_prefix_ready,
+                batch_iss_buf,
+                batch_iss_len,
+                batch_exp,
+                batch_now,
+                batch_b64_prefix,
+                batch_b64_prefix_len,
+                batch_rem_raw,
+                batch_rem_raw_len,
+                batch_prefix_byte_off,
+                batch_prefix_inner_state,
+                batch_max_sub_len,
+                ..
+            } = self;
+            if *batch_prefix_ready
+                && *batch_iss_len == iss_len
+                && ((*batch_exp ^ exp) | (*batch_now ^ now)) == 0
+                && bytes_eq_inline(&batch_iss_buf[..iss_len], iss_bytes)
+            {
+                let pref_len: usize = *batch_b64_prefix_len;
+                // SAFETY: `pref_len >= 37 >= 32` and `pref_len <= BATCH_B64_PREFIX_BUF_LEN`.
+                unsafe {
+                    copy_prefix_bytes_inline(
+                        batch_b64_prefix.as_ptr(),
+                        b64_prefix.as_mut_ptr(),
+                        pref_len,
+                    );
+                }
+                *rem_raw_out = *batch_rem_raw;
+                return (
+                    *batch_prefix_inner_state,
+                    outer_state,
+                    *batch_prefix_byte_off,
+                    pref_len,
+                    *batch_rem_raw_len,
+                    *batch_max_sub_len,
+                );
+            }
+        }
         let tail_hit: bool = {
             let Self {
                 last_exp,
@@ -1074,14 +1135,38 @@ impl JwtTlsScratch {
                 b64_prefix.as_mut_ptr().add(HS256_HEADER_PREFIX.len()),
             );
         }
-        let (inner_state, outer_state): ([u32; 8], [u32; 8]) = {
-            let (inner, outer): (&[u32; 8], &[u32; 8]) =
-                self.get_or_init_hmac_states(key.as_bytes());
-            (*inner, *outer)
-        };
         let (prefix_inner_state, prefix_byte_off): ([u32; 8], usize) =
             sha256_absorb_prefix_blocks(&inner_state, &b64_prefix[..b64_prefix_len]);
         let max_sub_len: usize = STACK_JSON_BUF_LEN - raw_prefix_len - JSON_SUB_LAST_SUFFIX.len();
+        if iss_len <= INLINE_HMAC_KEY_CAP {
+            let Self {
+                batch_prefix_ready,
+                batch_iss_buf,
+                batch_iss_len,
+                batch_exp,
+                batch_now,
+                batch_b64_prefix,
+                batch_b64_prefix_len,
+                batch_rem_raw,
+                batch_rem_raw_len,
+                batch_prefix_byte_off,
+                batch_prefix_inner_state,
+                batch_max_sub_len,
+                ..
+            } = self;
+            batch_iss_buf[..iss_len].copy_from_slice(iss_bytes);
+            *batch_iss_len = iss_len;
+            *batch_exp = exp;
+            *batch_now = now;
+            batch_b64_prefix[..b64_prefix_len].copy_from_slice(&b64_prefix[..b64_prefix_len]);
+            *batch_b64_prefix_len = b64_prefix_len;
+            *batch_rem_raw = *rem_raw_out;
+            *batch_rem_raw_len = rem_raw_len;
+            *batch_prefix_byte_off = prefix_byte_off;
+            *batch_prefix_inner_state = prefix_inner_state;
+            *batch_max_sub_len = max_sub_len;
+            *batch_prefix_ready = true;
+        }
         (
             prefix_inner_state,
             outer_state,
@@ -2677,6 +2762,9 @@ impl JwtService {
                     (*inner, *outer, scratch.cached_unix_sec())
                 });
             let mut idx: usize = 0;
+            let mut cached_p64: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            let mut cached_st64: [u32; 8] = [0u32; 8];
+            let mut has_p64: bool = false;
             while idx + 4 <= len {
                 let s0: &str = tokens[idx].as_ref();
                 let s1: &str = tokens[idx + 1].as_ref();
@@ -2697,12 +2785,41 @@ impl JwtService {
                     JwtTlsScratch::split_hs256_parts(b2),
                     JwtTlsScratch::split_hs256_parts(b3),
                 ) {
-                    let ok_quad: [bool; 4] = hmac_sha256_verify_b64_batch_4(
-                        &inner_copy,
-                        &outer_copy,
-                        [&b0[..d2_0], &b1[..d2_1], &b2[..d2_2], &b3[..d2_3]],
-                        [sig0, sig1, sig2, sig3],
-                    );
+                    let min_d2: usize = d2_0.min(d2_1).min(d2_2).min(d2_3);
+                    let shared_64: bool = min_d2 >= SHA256_BLOCK_LEN
+                        && unsafe {
+                            eq_64_bytes(b0.as_ptr(), b1.as_ptr())
+                                && eq_64_bytes(b0.as_ptr(), b2.as_ptr())
+                                && eq_64_bytes(b0.as_ptr(), b3.as_ptr())
+                        };
+                    let ok_quad: [bool; 4] = if shared_64 {
+                        if !(has_p64 && unsafe { eq_64_bytes(b0.as_ptr(), cached_p64.as_ptr()) }) {
+                            cached_p64.copy_from_slice(&b0[..SHA256_BLOCK_LEN]);
+                            let (st, _): ([u32; 8], usize) =
+                                sha256_absorb_prefix_blocks(&inner_copy, &cached_p64);
+                            cached_st64 = st;
+                            has_p64 = true;
+                        }
+                        hmac_sha256_verify_b64_batch_4_prefixed(
+                            &cached_st64,
+                            &outer_copy,
+                            SHA256_BLOCK_LEN,
+                            [
+                                &b0[SHA256_BLOCK_LEN..d2_0],
+                                &b1[SHA256_BLOCK_LEN..d2_1],
+                                &b2[SHA256_BLOCK_LEN..d2_2],
+                                &b3[SHA256_BLOCK_LEN..d2_3],
+                            ],
+                            [sig0, sig1, sig2, sig3],
+                        )
+                    } else {
+                        hmac_sha256_verify_b64_batch_4(
+                            &inner_copy,
+                            &outer_copy,
+                            [&b0[..d2_0], &b1[..d2_1], &b2[..d2_2], &b3[..d2_3]],
+                            [sig0, sig1, sig2, sig3],
+                        )
+                    };
                     let items: [(&str, &[u8], bool); 4] = [
                         (s0, &b0[d1_0 + 1..d2_0], ok_quad[0]),
                         (s1, &b1[d1_1 + 1..d2_1], ok_quad[1]),
@@ -3727,6 +3844,9 @@ impl JwtService {
             let mut idx: usize = 0;
             let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
                 [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+            let mut cached_p64: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            let mut cached_st64: [u32; 8] = [0u32; 8];
+            let mut has_p64: bool = false;
             while idx + 4 <= len {
                 let s0: &str = tokens[idx].as_ref();
                 let s1: &str = tokens[idx + 1].as_ref();
@@ -3747,12 +3867,41 @@ impl JwtService {
                     JwtTlsScratch::split_hs256_parts(b2),
                     JwtTlsScratch::split_hs256_parts(b3),
                 ) {
-                    let ok_quad: [bool; 4] = hmac_sha256_verify_b64_batch_4(
-                        &inner_copy,
-                        &outer_copy,
-                        [&b0[..d2_0], &b1[..d2_1], &b2[..d2_2], &b3[..d2_3]],
-                        [sig0, sig1, sig2, sig3],
-                    );
+                    let min_d2: usize = d2_0.min(d2_1).min(d2_2).min(d2_3);
+                    let shared_64: bool = min_d2 >= SHA256_BLOCK_LEN
+                        && unsafe {
+                            eq_64_bytes(b0.as_ptr(), b1.as_ptr())
+                                && eq_64_bytes(b0.as_ptr(), b2.as_ptr())
+                                && eq_64_bytes(b0.as_ptr(), b3.as_ptr())
+                        };
+                    let ok_quad: [bool; 4] = if shared_64 {
+                        if !(has_p64 && unsafe { eq_64_bytes(b0.as_ptr(), cached_p64.as_ptr()) }) {
+                            cached_p64.copy_from_slice(&b0[..SHA256_BLOCK_LEN]);
+                            let (st, _): ([u32; 8], usize) =
+                                sha256_absorb_prefix_blocks(&inner_copy, &cached_p64);
+                            cached_st64 = st;
+                            has_p64 = true;
+                        }
+                        hmac_sha256_verify_b64_batch_4_prefixed(
+                            &cached_st64,
+                            &outer_copy,
+                            SHA256_BLOCK_LEN,
+                            [
+                                &b0[SHA256_BLOCK_LEN..d2_0],
+                                &b1[SHA256_BLOCK_LEN..d2_1],
+                                &b2[SHA256_BLOCK_LEN..d2_2],
+                                &b3[SHA256_BLOCK_LEN..d2_3],
+                            ],
+                            [sig0, sig1, sig2, sig3],
+                        )
+                    } else {
+                        hmac_sha256_verify_b64_batch_4(
+                            &inner_copy,
+                            &outer_copy,
+                            [&b0[..d2_0], &b1[..d2_1], &b2[..d2_2], &b3[..d2_3]],
+                            [sig0, sig1, sig2, sig3],
+                        )
+                    };
                     let payloads: [(&str, &[u8], bool); 4] = [
                         (s0, &b0[d1_0 + 1..d2_0], ok_quad[0]),
                         (s1, &b1[d1_1 + 1..d2_1], ok_quad[1]),

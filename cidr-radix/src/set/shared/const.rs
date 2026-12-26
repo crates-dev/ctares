@@ -229,6 +229,21 @@ pub(crate) const TBM_V6_L2_DEPTH: u8 = 24;
 /// Prefix bit depth covered by an IPv6 L3 `/32` sub-table (`16 + 8 + 8 = 32`) in DIR-16+8+8.
 pub(crate) const TBM_V6_L3_DEPTH: u8 = 32;
 
+/// Number of entries in each 8-bit IPv6 L4 `/48` direct sub-table (`2^8 = 256` entries = 2 KiB).
+pub(crate) const TBM_V6_L48_ENTRIES: usize = 256;
+
+/// Prefix bit depth covered by an IPv6 L4 `/48` sub-table (`32 + 8 + 8 = 48`).
+pub(crate) const TBM_V6_L48_DEPTH: u8 = 48;
+
+/// Right shift extracting the 8-bit `byte4` (`/40` selector, bits `32..40`) from the upper 64 bits of an IPv6 address.
+pub(crate) const TBM_V6_L40_SHIFT: u32 = 24;
+
+/// Right shift extracting the 8-bit `byte5` (`/48` index, bits `40..48`) from the upper 64 bits of an IPv6 address.
+pub(crate) const TBM_V6_L48_SHIFT: u32 = 16;
+
+/// Initial nibble shift for IPv6 Tree-Bitmap traversal immediately below an L4 `/48` sub-table (`128 - 48 - 4`).
+pub(crate) const TBM_V6_L48_START_SHIFT: u32 = 76;
+
 /// Right shift extracting the 8-bit IPv4 L2 index (bits `16..24`, third octet) from a host-order `u32`.
 pub(crate) const TBM_V4_L2_SHIFT: u32 = 8;
 

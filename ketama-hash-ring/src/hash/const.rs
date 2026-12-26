@@ -10,8 +10,26 @@ pub(crate) const RADIX_BITS_LARGE: u32 = 15;
 pub(crate) const RADIX_BUCKETS_LARGE: usize = 1 << RADIX_BITS_LARGE;
 pub(crate) const RADIX_SHIFT_LARGE: u32 = 64 - RADIX_BITS_LARGE;
 pub(crate) const RADIX_LARGE_MIN_VNODES: usize = 65_536;
+pub(crate) const RADIX_BITS_XLARGE: u32 = 16;
+pub(crate) const RADIX_BUCKETS_XLARGE: usize = 1 << RADIX_BITS_XLARGE;
+pub(crate) const RADIX_SHIFT_XLARGE: u32 = 64 - RADIX_BITS_XLARGE;
+pub(crate) const RADIX_XLARGE_MIN_VNODES: usize = 131_072;
 pub(crate) const EYTZINGER_MIN_BUCKET: usize = 24;
 pub(crate) const PACKED_PAD_WORDS: usize = 16;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const LANE_ONES_U16_8: [[u16; 8]; 9] = {
+    let mut table: [[u16; 8]; 9] = [[0u16; 8]; 9];
+    let mut m: usize = 0;
+    while m <= 8 {
+        let mut j: usize = 0;
+        while j < m {
+            table[m][j] = 1;
+            j += 1;
+        }
+        m += 1;
+    }
+    table
+};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const LANE_ONES_16: [[u8; 16]; 17] = {
     let mut table: [[u8; 16]; 17] = [[0u8; 16]; 17];
