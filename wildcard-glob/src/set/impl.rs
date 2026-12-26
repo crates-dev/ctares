@@ -125,8 +125,207 @@ impl GlobSet {
             len1_mask: 0,
             empty_mask: 0,
             req_slash_mask: 0,
+            teddy_mask: 0,
+            teddy_count: 0,
+            teddy_slots: [0u64; 8],
+            teddy_lo0: [0u8; 16],
+            teddy_hi0: [0u8; 16],
+            teddy_lo1: [0u8; 16],
+            teddy_hi1: [0u8; 16],
             extra_masks: Vec::new(),
         }
+    }
+
+    /// Selects a representative 2-byte adjacent fingerprint from a `Contains` literal, avoiding `'/'` when possible.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Non-empty literal byte slice of length `>= 2`.
+    ///
+    /// # Returns
+    ///
+    /// - `(u8, u8)` - Adjacent byte pair guaranteed to appear in every matching candidate.
+    #[inline]
+    fn pick_teddy_pair(lit: &[u8]) -> (u8, u8) {
+        let len: usize = lit.len();
+        let mid: usize = (len / 2).saturating_sub(1);
+        if lit[mid] != PATH_SEP_BYTE && lit[mid + 1] != PATH_SEP_BYTE {
+            return (lit[mid], lit[mid + 1]);
+        }
+        let mut i: usize = 0;
+        while i + 1 < len {
+            if lit[i] != PATH_SEP_BYTE && lit[i + 1] != PATH_SEP_BYTE {
+                return (lit[i], lit[i + 1]);
+            }
+            i += 1;
+        }
+        (lit[0], lit[1])
+    }
+
+    /// Scans `bytes` in a single SIMD pass against the 8-bucket 2-byte Teddy nibble masks and prunes non-matching `Contains` bits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `u64` - Current 64-branch candidate bitmask.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Pruned 64-branch candidate bitmask.
+    #[inline(always)]
+    fn apply_teddy_filter(&self, bytes: &[u8], mask: u64) -> u64 {
+        let Self {
+            teddy_mask,
+            teddy_slots,
+            teddy_lo0,
+            teddy_hi0,
+            teddy_lo1,
+            teddy_hi1,
+            ..
+        } = self;
+        if (mask & *teddy_mask) == 0 {
+            return mask;
+        }
+        let len: usize = bytes.len();
+        if len < 2 {
+            return mask & !*teddy_mask;
+        }
+        let limit: usize = len - 1;
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut hit_buckets: u8 = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if limit >= 16 {
+            unsafe {
+                let vlo0: uint8x16_t = vld1q_u8(teddy_lo0.as_ptr());
+                let vhi0: uint8x16_t = vld1q_u8(teddy_hi0.as_ptr());
+                let vlo1: uint8x16_t = vld1q_u8(teddy_lo1.as_ptr());
+                let vhi1: uint8x16_t = vld1q_u8(teddy_hi1.as_ptr());
+                let m0f: uint8x16_t = vdupq_n_u8(0x0F);
+                let mut acc: uint8x16_t = vdupq_n_u8(0);
+                let mut i: usize = 0;
+                while i + 16 <= limit {
+                    let v0: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let v1: uint8x16_t = vld1q_u8(ptr.add(i + 1));
+                    let p0: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(vlo0, vandq_u8(v0, m0f)),
+                        vqtbl1q_u8(vhi0, vshrq_n_u8(v0, 4)),
+                    );
+                    let p1: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(vlo1, vandq_u8(v1, m0f)),
+                        vqtbl1q_u8(vhi1, vshrq_n_u8(v1, 4)),
+                    );
+                    acc = vorrq_u8(acc, vandq_u8(p0, p1));
+                    i += 16;
+                }
+                if i < limit {
+                    let tail: usize = limit - 16;
+                    let v0: uint8x16_t = vld1q_u8(ptr.add(tail));
+                    let v1: uint8x16_t = vld1q_u8(ptr.add(tail + 1));
+                    let p0: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(vlo0, vandq_u8(v0, m0f)),
+                        vqtbl1q_u8(vhi0, vshrq_n_u8(v0, 4)),
+                    );
+                    let p1: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(vlo1, vandq_u8(v1, m0f)),
+                        vqtbl1q_u8(vhi1, vshrq_n_u8(v1, 4)),
+                    );
+                    acc = vorrq_u8(acc, vandq_u8(p0, p1));
+                }
+                let u64v: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(acc))
+                    | vgetq_lane_u64::<1>(vreinterpretq_u64_u8(acc));
+                let u32v: u32 = (u64v as u32) | ((u64v >> 32) as u32);
+                let u16v: u16 = (u32v as u16) | ((u32v >> 16) as u16);
+                hit_buckets = (u16v as u8) | ((u16v >> 8) as u8);
+            }
+        } else {
+            let mut i: usize = 0;
+            while i < limit {
+                let b0: usize = unsafe { *ptr.add(i) } as usize;
+                let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
+                hit_buckets |= (teddy_lo0[b0 & 0x0F] & teddy_hi0[b0 >> 4])
+                    & (teddy_lo1[b1 & 0x0F] & teddy_hi1[b1 >> 4]);
+                i += 1;
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+        if limit >= 16 {
+            unsafe {
+                let vlo0: __m128i = _mm_loadu_si128(teddy_lo0.as_ptr().cast::<__m128i>());
+                let vhi0: __m128i = _mm_loadu_si128(teddy_hi0.as_ptr().cast::<__m128i>());
+                let vlo1: __m128i = _mm_loadu_si128(teddy_lo1.as_ptr().cast::<__m128i>());
+                let vhi1: __m128i = _mm_loadu_si128(teddy_hi1.as_ptr().cast::<__m128i>());
+                let m0f: __m128i = _mm_set1_epi8(0x0F);
+                let mut acc: __m128i = _mm_set1_epi8(0);
+                let mut i: usize = 0;
+                while i + 16 <= limit {
+                    let v0: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let v1: __m128i = _mm_loadu_si128(ptr.add(i + 1).cast::<__m128i>());
+                    let p0: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo0, _mm_and_si128(v0, m0f)),
+                        _mm_shuffle_epi8(vhi0, _mm_and_si128(_mm_srli_epi16::<4>(v0), m0f)),
+                    );
+                    let p1: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo1, _mm_and_si128(v1, m0f)),
+                        _mm_shuffle_epi8(vhi1, _mm_and_si128(_mm_srli_epi16::<4>(v1), m0f)),
+                    );
+                    acc = _mm_or_si128(acc, _mm_and_si128(p0, p1));
+                    i += 16;
+                }
+                if i < limit {
+                    let tail: usize = limit - 16;
+                    let v0: __m128i = _mm_loadu_si128(ptr.add(tail).cast::<__m128i>());
+                    let v1: __m128i = _mm_loadu_si128(ptr.add(tail + 1).cast::<__m128i>());
+                    let p0: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo0, _mm_and_si128(v0, m0f)),
+                        _mm_shuffle_epi8(vhi0, _mm_and_si128(_mm_srli_epi16::<4>(v0), m0f)),
+                    );
+                    let p1: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo1, _mm_and_si128(v1, m0f)),
+                        _mm_shuffle_epi8(vhi1, _mm_and_si128(_mm_srli_epi16::<4>(v1), m0f)),
+                    );
+                    acc = _mm_or_si128(acc, _mm_and_si128(p0, p1));
+                }
+                let mut lanes: [u8; 16] = [0u8; 16];
+                _mm_storeu_si128(lanes.as_mut_ptr().cast::<__m128i>(), acc);
+                let mut k: usize = 0;
+                while k < 16 {
+                    hit_buckets |= lanes[k];
+                    k += 1;
+                }
+            }
+        } else {
+            let mut i: usize = 0;
+            while i < limit {
+                let b0: usize = unsafe { *ptr.add(i) } as usize;
+                let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
+                hit_buckets |= (teddy_lo0[b0 & 0x0F] & teddy_hi0[b0 >> 4])
+                    & (teddy_lo1[b1 & 0x0F] & teddy_hi1[b1 >> 4]);
+                i += 1;
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+        {
+            let mut i: usize = 0;
+            while i < limit {
+                let b0: usize = unsafe { *ptr.add(i) } as usize;
+                let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
+                hit_buckets |= (teddy_lo0[b0 & 0x0F] & teddy_hi0[b0 >> 4])
+                    & (teddy_lo1[b1 & 0x0F] & teddy_hi1[b1 >> 4]);
+                i += 1;
+            }
+        }
+        if hit_buckets == 0 {
+            return mask & !*teddy_mask;
+        }
+        let mut allowed: u64 = 0;
+        let mut rem_b: u8 = hit_buckets;
+        while rem_b != 0 {
+            let bucket: usize = rem_b.trailing_zeros() as usize;
+            rem_b &= rem_b - 1;
+            allowed |= unsafe { *teddy_slots.get_unchecked(bucket) };
+        }
+        (mask & !*teddy_mask) | (mask & allowed)
     }
 
     /// Compiles a path-aware pattern string and inserts it into the set.
@@ -379,6 +578,13 @@ impl GlobSet {
             len1_mask,
             empty_mask,
             req_slash_mask,
+            teddy_mask,
+            teddy_count,
+            teddy_slots,
+            teddy_lo0,
+            teddy_hi0,
+            teddy_lo1,
+            teddy_hi1,
             extra_masks,
         } = self;
         let pat_idx: usize = *pattern_count;
@@ -411,6 +617,21 @@ impl GlobSet {
                         &branch,
                         case_insensitive,
                     );
+                    if !case_insensitive
+                        && let CompiledBranch::Contains(ref lit) = branch
+                        && lit.len() >= 2
+                    {
+                        let bucket: usize = *teddy_count & 7;
+                        *teddy_count += 1;
+                        let bbit: u8 = 1u8 << bucket;
+                        let (b0, b1): (u8, u8) = Self::pick_teddy_pair(lit.as_bytes());
+                        teddy_lo0[(b0 & 0x0F) as usize] |= bbit;
+                        teddy_hi0[(b0 >> 4) as usize] |= bbit;
+                        teddy_lo1[(b1 & 0x0F) as usize] |= bbit;
+                        teddy_hi1[(b1 >> 4) as usize] |= bbit;
+                        teddy_slots[bucket] |= bit;
+                        *teddy_mask |= bit;
+                    }
                 } else {
                     let block_idx: usize = (idx >> 6) - 1;
                     if block_idx >= extra_masks.len() {
@@ -502,12 +723,24 @@ impl GlobSet {
         let mut heap_lower: String = String::new();
         let mut lower_state: u8 = 0;
         let mut slash_state: u8 = 0;
-        let mut mask: u64 = Self::prefilter_block_mask(
+        let mut mask: u64 = self.apply_teddy_filter(
             bytes,
-            (first_masks, second_masks, penult_masks, last_masks),
-            (*len1_mask, *empty_mask, *req_slash_mask),
-            &mut slash_state,
+            Self::raw_anchor_mask(
+                bytes,
+                (first_masks, second_masks, penult_masks, last_masks),
+                (*len1_mask, *empty_mask),
+            ),
         );
+        if (mask & *req_slash_mask) != 0 {
+            slash_state = if has_byte_simd(bytes, PATH_SEP_BYTE) {
+                2
+            } else {
+                1
+            };
+            if slash_state == 1 {
+                mask &= !*req_slash_mask;
+            }
+        }
         while mask != 0 {
             let idx: usize = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -639,6 +872,10 @@ impl GlobSet {
             ..
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
+        mask = self.apply_teddy_filter(bytes, mask);
+        if mask == 0 {
+            return false;
+        }
         if (mask & *req_slash_mask) != 0 && !has_byte_simd(bytes, PATH_SEP_BYTE) {
             mask &= !*req_slash_mask;
         }
@@ -686,6 +923,8 @@ impl GlobSet {
         let dst: *mut bool = out.as_mut_ptr();
         let Self {
             exact,
+            min_exact_len,
+            max_exact_len,
             branches,
             first_masks,
             second_masks,
@@ -696,7 +935,10 @@ impl GlobSet {
             extra_masks,
             ..
         } = self;
-        if exact.is_empty() && extra_masks.is_empty() && !branches.is_empty() {
+        if extra_masks.is_empty() && !branches.is_empty() {
+            let has_exact: bool = !exact.is_empty();
+            let min_ex: usize = *min_exact_len;
+            let max_ex: usize = *max_exact_len;
             let tables: (&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256]) =
                 (first_masks, second_masks, penult_masks, last_masks);
             let flags: (u64, u64) = (*len1_mask, *empty_mask);
@@ -716,26 +958,74 @@ impl GlobSet {
                 let s1: &str = unsafe { candidates.get_unchecked(i + 1).as_ref() };
                 let s2: &str = unsafe { candidates.get_unchecked(i + 2).as_ref() };
                 let s3: &str = unsafe { candidates.get_unchecked(i + 3).as_ref() };
-                let m0: u64 = Self::raw_anchor_mask(s0.as_bytes(), tables, flags);
-                let m1: u64 = Self::raw_anchor_mask(s1.as_bytes(), tables, flags);
-                let m2: u64 = Self::raw_anchor_mask(s2.as_bytes(), tables, flags);
-                let m3: u64 = Self::raw_anchor_mask(s3.as_bytes(), tables, flags);
+                let e0: bool =
+                    has_exact && s0.len() >= min_ex && s0.len() <= max_ex && exact.contains_key(s0);
+                let e1: bool =
+                    has_exact && s1.len() >= min_ex && s1.len() <= max_ex && exact.contains_key(s1);
+                let e2: bool =
+                    has_exact && s2.len() >= min_ex && s2.len() <= max_ex && exact.contains_key(s2);
+                let e3: bool =
+                    has_exact && s3.len() >= min_ex && s3.len() <= max_ex && exact.contains_key(s3);
+                let m0: u64 = if e0 {
+                    0
+                } else {
+                    Self::raw_anchor_mask(s0.as_bytes(), tables, flags)
+                };
+                let m1: u64 = if e1 {
+                    0
+                } else {
+                    Self::raw_anchor_mask(s1.as_bytes(), tables, flags)
+                };
+                let m2: u64 = if e2 {
+                    0
+                } else {
+                    Self::raw_anchor_mask(s2.as_bytes(), tables, flags)
+                };
+                let m3: u64 = if e3 {
+                    0
+                } else {
+                    Self::raw_anchor_mask(s3.as_bytes(), tables, flags)
+                };
                 if ((m0 | m1) | (m2 | m3)) == 0 {
                     unsafe {
-                        dst.add(i).write(false);
-                        dst.add(i + 1).write(false);
-                        dst.add(i + 2).write(false);
-                        dst.add(i + 3).write(false);
+                        dst.add(i).write(e0);
+                        dst.add(i + 1).write(e1);
+                        dst.add(i + 2).write(e2);
+                        dst.add(i + 3).write(e3);
                     }
                 } else {
-                    let r0: bool = m0 != 0
-                        && self.eval_first_block_with_mask(s0, m0, &mut stack_buf, &mut heap_lower);
-                    let r1: bool = m1 != 0
-                        && self.eval_first_block_with_mask(s1, m1, &mut stack_buf, &mut heap_lower);
-                    let r2: bool = m2 != 0
-                        && self.eval_first_block_with_mask(s2, m2, &mut stack_buf, &mut heap_lower);
-                    let r3: bool = m3 != 0
-                        && self.eval_first_block_with_mask(s3, m3, &mut stack_buf, &mut heap_lower);
+                    let r0: bool = e0
+                        || (m0 != 0
+                            && self.eval_first_block_with_mask(
+                                s0,
+                                m0,
+                                &mut stack_buf,
+                                &mut heap_lower,
+                            ));
+                    let r1: bool = e1
+                        || (m1 != 0
+                            && self.eval_first_block_with_mask(
+                                s1,
+                                m1,
+                                &mut stack_buf,
+                                &mut heap_lower,
+                            ));
+                    let r2: bool = e2
+                        || (m2 != 0
+                            && self.eval_first_block_with_mask(
+                                s2,
+                                m2,
+                                &mut stack_buf,
+                                &mut heap_lower,
+                            ));
+                    let r3: bool = e3
+                        || (m3 != 0
+                            && self.eval_first_block_with_mask(
+                                s3,
+                                m3,
+                                &mut stack_buf,
+                                &mut heap_lower,
+                            ));
                     unsafe {
                         dst.add(i).write(r0);
                         dst.add(i + 1).write(r1);
@@ -747,9 +1037,18 @@ impl GlobSet {
             }
             while i < len {
                 let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
-                let m: u64 = Self::raw_anchor_mask(s.as_bytes(), tables, flags);
-                let r: bool = m != 0
-                    && self.eval_first_block_with_mask(s, m, &mut stack_buf, &mut heap_lower);
+                let r: bool =
+                    (has_exact && s.len() >= min_ex && s.len() <= max_ex && exact.contains_key(s))
+                        || {
+                            let m: u64 = Self::raw_anchor_mask(s.as_bytes(), tables, flags);
+                            m != 0
+                                && self.eval_first_block_with_mask(
+                                    s,
+                                    m,
+                                    &mut stack_buf,
+                                    &mut heap_lower,
+                                )
+                        };
                 unsafe {
                     dst.add(i).write(r);
                 }

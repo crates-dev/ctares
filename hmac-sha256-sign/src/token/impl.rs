@@ -44,7 +44,7 @@ impl SignedTokenCodec {
             buf[pos + 1] = DIGIT_PAIRS[pair_idx + 1];
         } else {
             pos -= 1;
-            buf[pos] = b'0' + (value as u8);
+            buf[pos] = ASCII_ZERO_BYTE + (value as u8);
         }
         &buf[pos..]
     }
@@ -65,13 +65,54 @@ impl SignedTokenCodec {
         }
         let mut val: u64 = 0;
         for &b in bytes {
-            let d: u8 = b.wrapping_sub(b'0');
+            let d: u8 = b.wrapping_sub(ASCII_ZERO_BYTE);
             if d > 9 {
                 return None;
             }
             val = val.checked_mul(10)?.checked_add(u64::from(d))?;
         }
         Some(val)
+    }
+
+    /// Writes `<base64url(payload)>.<exp>.<base64url(hmac)>` into an empty pre-reserved byte buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Arbitrary payload bytes.
+    /// - `&[u8]` - Formatted ASCII decimal expiration timestamp bytes.
+    /// - `&mut Vec<u8>` - Empty destination buffer with sufficient capacity.
+    #[inline(always)]
+    fn write_signed_token(&self, payload: &[u8], exp_bytes: &[u8], out: &mut Vec<u8>) {
+        let Self { key } = self;
+        base64url_encode_into(payload, out);
+        out.push(TOKEN_DOT_BYTE);
+        out.extend_from_slice(exp_bytes);
+        let tag: [u8; SHA256_DIGEST_LEN] = key.sign(out);
+        out.push(TOKEN_DOT_BYTE);
+        base64url_encode_into(&tag, out);
+    }
+
+    /// Signs `payload` with an expiration Unix timestamp directly into a reusable `String` buffer.
+    ///
+    /// Clears `out` and reuses its heap capacity for zero-allocation token generation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Arbitrary payload bytes.
+    /// - `u64` - Expiration Unix timestamp in seconds.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn sign_into(&self, payload: &[u8], expires_at_secs: u64, out_str: &mut String) {
+        out_str.clear();
+        let mut exp_buf: [u8; 20] = [0u8; 20];
+        let exp_bytes: &[u8] = Self::format_u64_stack(expires_at_secs, &mut exp_buf);
+        let payload_b64_len: usize = base64url_encoded_len(payload.len());
+        let total_len: usize = payload_b64_len + 1 + exp_bytes.len() + 1 + 43;
+        let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+        if out.capacity() < total_len {
+            out.reserve_exact(total_len);
+        }
+        self.write_signed_token(payload, exp_bytes, out);
     }
 
     /// Signs `payload` with an expiration Unix timestamp in seconds (`expires_at_secs`).
@@ -84,19 +125,15 @@ impl SignedTokenCodec {
     /// # Returns
     ///
     /// - `String` - URL-safe compact signed token string.
+    #[inline]
     pub fn sign(&self, payload: &[u8], expires_at_secs: u64) -> String {
-        let Self { key } = self;
         let mut exp_buf: [u8; 20] = [0u8; 20];
         let exp_bytes: &[u8] = Self::format_u64_stack(expires_at_secs, &mut exp_buf);
         let payload_b64_len: usize = base64url_encoded_len(payload.len());
         let total_len: usize = payload_b64_len + 1 + exp_bytes.len() + 1 + 43;
         let mut out: Vec<u8> = Vec::with_capacity(total_len);
-        base64url_encode_into(payload, &mut out);
-        out.push(b'.');
-        out.extend_from_slice(exp_bytes);
-        let tag: [u8; SHA256_DIGEST_LEN] = key.sign(&out);
-        out.push(b'.');
-        base64url_encode_into(&tag, &mut out);
+        self.write_signed_token(payload, exp_bytes, &mut out);
+        // SAFETY: Base64url alphabet, ASCII decimal digits, and `.` are all valid UTF-8.
         unsafe { String::from_utf8_unchecked(out) }
     }
 
@@ -129,7 +166,7 @@ impl SignedTokenCodec {
     pub fn verify_any(keys: &[HmacSha256Key], token: &str, now_unix_secs: u64) -> Option<Vec<u8>> {
         let (signed_part, sig_b64): (&str, &str) = token.rsplit_once('.')?;
         let (payload_b64, exp_str): (&str, &str) = signed_part.split_once('.')?;
-        if exp_str.as_bytes().contains(&b'.') {
+        if exp_str.as_bytes().contains(&TOKEN_DOT_BYTE) {
             return None;
         }
         let sig_bytes: [u8; SHA256_DIGEST_LEN] = base64url_decode_32(sig_b64.as_bytes())?;

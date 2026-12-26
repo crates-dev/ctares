@@ -121,37 +121,25 @@ impl FormField {
         unsafe {
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             if len >= 16 {
-                let v20: uint8x16_t = vdupq_n_u8(0x20);
-                let va: uint8x16_t = vdupq_n_u8(b'a');
-                let v25: uint8x16_t = vdupq_n_u8(25);
-                let v0: uint8x16_t = vdupq_n_u8(ASCII_ZERO_BYTE);
-                let v9: uint8x16_t = vdupq_n_u8(9);
-                let vdash: uint8x16_t = vdupq_n_u8(UNRESERVED_DASH);
-                let v1: uint8x16_t = vdupq_n_u8(1);
-                let vunder: uint8x16_t = vdupq_n_u8(UNRESERVED_UNDERSCORE);
-                let vtilde: uint8x16_t = vdupq_n_u8(UNRESERVED_TILDE);
+                let hi_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_HI.as_ptr());
+                let lo_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_LO.as_ptr());
+                let mask0f: uint8x16_t = vdupq_n_u8(0x0F);
                 let vspace: uint8x16_t = vdupq_n_u8(SPACE);
                 let vplus: uint8x16_t = vdupq_n_u8(PLUS_BYTE);
                 while idx + 32 <= len {
                     let v0_in: uint8x16_t = vld1q_u8(src.add(idx));
                     let v1_in: uint8x16_t = vld1q_u8(src.add(idx + 16));
-                    let a0: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v0_in, v20), va), v25);
-                    let d0: uint8x16_t = vcleq_u8(vsubq_u8(v0_in, v0), v9);
-                    let dd0: uint8x16_t = vcleq_u8(vsubq_u8(v0_in, vdash), v1);
-                    let p0: uint8x16_t = vorrq_u8(vceqq_u8(v0_in, vunder), vceqq_u8(v0_in, vtilde));
-                    let s0: uint8x16_t = vceqq_u8(v0_in, vspace);
-                    let ok0: uint8x16_t =
-                        vorrq_u8(vorrq_u8(a0, d0), vorrq_u8(vorrq_u8(dd0, p0), s0));
-                    let a1: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v1_in, v20), va), v25);
-                    let d1: uint8x16_t = vcleq_u8(vsubq_u8(v1_in, v0), v9);
-                    let dd1: uint8x16_t = vcleq_u8(vsubq_u8(v1_in, vdash), v1);
-                    let p1: uint8x16_t = vorrq_u8(vceqq_u8(v1_in, vunder), vceqq_u8(v1_in, vtilde));
-                    let s1: uint8x16_t = vceqq_u8(v1_in, vspace);
-                    let ok1: uint8x16_t =
-                        vorrq_u8(vorrq_u8(a1, d1), vorrq_u8(vorrq_u8(dd1, p1), s1));
+                    let ok0: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0_in, 4)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v0_in, mask0f)),
+                    );
+                    let ok1: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v1_in, 4)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v1_in, mask0f)),
+                    );
                     if vminvq_u8(vandq_u8(ok0, ok1)) == 0xFF {
-                        vst1q_u8(p, vbslq_u8(s0, vplus, v0_in));
-                        vst1q_u8(p.add(16), vbslq_u8(s1, vplus, v1_in));
+                        vst1q_u8(p, vbslq_u8(vceqq_u8(v0_in, vspace), vplus, v0_in));
+                        vst1q_u8(p.add(16), vbslq_u8(vceqq_u8(v1_in, vspace), vplus, v1_in));
                         p = p.add(32);
                         idx += 32;
                         continue;
@@ -160,17 +148,12 @@ impl FormField {
                 }
                 while idx + 16 <= len {
                     let v: uint8x16_t = vld1q_u8(src.add(idx));
-                    let is_alpha: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v, v20), va), v25);
-                    let is_digit: uint8x16_t = vcleq_u8(vsubq_u8(v, v0), v9);
-                    let is_dash_dot: uint8x16_t = vcleq_u8(vsubq_u8(v, vdash), v1);
-                    let is_punct: uint8x16_t = vorrq_u8(vceqq_u8(v, vunder), vceqq_u8(v, vtilde));
-                    let is_space: uint8x16_t = vceqq_u8(v, vspace);
-                    let ok: uint8x16_t = vorrq_u8(
-                        vorrq_u8(is_alpha, is_digit),
-                        vorrq_u8(vorrq_u8(is_dash_dot, is_punct), is_space),
+                    let ok: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
                     );
                     if vminvq_u8(ok) == 0xFF {
-                        vst1q_u8(p, vbslq_u8(is_space, vplus, v));
+                        vst1q_u8(p, vbslq_u8(vceqq_u8(v, vspace), vplus, v));
                         p = p.add(16);
                         idx += 16;
                         continue;
@@ -312,33 +295,20 @@ impl FormField {
         if len >= 16 {
             let src: *const u8 = bytes.as_ptr();
             unsafe {
-                let v20: uint8x16_t = vdupq_n_u8(0x20);
-                let va: uint8x16_t = vdupq_n_u8(b'a');
-                let v25: uint8x16_t = vdupq_n_u8(25);
-                let v0: uint8x16_t = vdupq_n_u8(ASCII_ZERO_BYTE);
-                let v9: uint8x16_t = vdupq_n_u8(9);
-                let vdash: uint8x16_t = vdupq_n_u8(UNRESERVED_DASH);
-                let v1: uint8x16_t = vdupq_n_u8(1);
-                let vunder: uint8x16_t = vdupq_n_u8(UNRESERVED_UNDERSCORE);
-                let vtilde: uint8x16_t = vdupq_n_u8(UNRESERVED_TILDE);
-                let vspace: uint8x16_t = vdupq_n_u8(SPACE);
+                let hi_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_HI.as_ptr());
+                let lo_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_LO.as_ptr());
+                let mask0f: uint8x16_t = vdupq_n_u8(0x0F);
                 while idx + 32 <= len {
                     let v0_in: uint8x16_t = vld1q_u8(src.add(idx));
                     let v1_in: uint8x16_t = vld1q_u8(src.add(idx + 16));
-                    let a0: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v0_in, v20), va), v25);
-                    let d0: uint8x16_t = vcleq_u8(vsubq_u8(v0_in, v0), v9);
-                    let dd0: uint8x16_t = vcleq_u8(vsubq_u8(v0_in, vdash), v1);
-                    let p0: uint8x16_t = vorrq_u8(vceqq_u8(v0_in, vunder), vceqq_u8(v0_in, vtilde));
-                    let s0: uint8x16_t = vceqq_u8(v0_in, vspace);
-                    let ok0: uint8x16_t =
-                        vorrq_u8(vorrq_u8(a0, d0), vorrq_u8(vorrq_u8(dd0, p0), s0));
-                    let a1: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v1_in, v20), va), v25);
-                    let d1: uint8x16_t = vcleq_u8(vsubq_u8(v1_in, v0), v9);
-                    let dd1: uint8x16_t = vcleq_u8(vsubq_u8(v1_in, vdash), v1);
-                    let p1: uint8x16_t = vorrq_u8(vceqq_u8(v1_in, vunder), vceqq_u8(v1_in, vtilde));
-                    let s1: uint8x16_t = vceqq_u8(v1_in, vspace);
-                    let ok1: uint8x16_t =
-                        vorrq_u8(vorrq_u8(a1, d1), vorrq_u8(vorrq_u8(dd1, p1), s1));
+                    let ok0: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0_in, 4)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v0_in, mask0f)),
+                    );
+                    let ok1: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v1_in, 4)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v1_in, mask0f)),
+                    );
                     if vminvq_u8(vandq_u8(ok0, ok1)) == 0xFF {
                         idx += 32;
                         continue;
@@ -347,14 +317,9 @@ impl FormField {
                 }
                 while idx + 16 <= len {
                     let v: uint8x16_t = vld1q_u8(src.add(idx));
-                    let is_alpha: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v, v20), va), v25);
-                    let is_digit: uint8x16_t = vcleq_u8(vsubq_u8(v, v0), v9);
-                    let is_dash_dot: uint8x16_t = vcleq_u8(vsubq_u8(v, vdash), v1);
-                    let is_punct: uint8x16_t = vorrq_u8(vceqq_u8(v, vunder), vceqq_u8(v, vtilde));
-                    let is_space: uint8x16_t = vceqq_u8(v, vspace);
-                    let ok: uint8x16_t = vorrq_u8(
-                        vorrq_u8(is_alpha, is_digit),
-                        vorrq_u8(vorrq_u8(is_dash_dot, is_punct), is_space),
+                    let ok: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
                     );
                     if vminvq_u8(ok) == 0xFF {
                         idx += 16;

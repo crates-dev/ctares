@@ -628,3 +628,218 @@ async fn test_publish_discovery_errors_globs_and_date_branches() {
     assert_eq!(package_names(&ordered_root), vec!["rpkg", "child"]);
     let _: io::Result<()> = fs::remove_dir_all(&root).await;
 }
+
+#[tokio::test]
+async fn test_publish_fast_package_manifest_scanner_and_fallbacks() {
+    let root: PathBuf = temp_dir().join("crate_cli_test_fast_pkg_scanner");
+    let _: io::Result<()> = fs::remove_dir_all(&root).await;
+    fs::create_dir_all(&root).await.unwrap();
+    let ws: PathBuf = root.join("ws");
+    for member in ["a", "b", "c", "d", "e", "f", "g"] {
+        fs::create_dir_all(ws.join(member)).await.unwrap();
+    }
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"5.0.0\"\n\n[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"]\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        ws.join("a/Cargo.toml"),
+        "[package]\n# comment\nname = \"a\"\nversion = { workspace = true }\npublish = true\ndescription = \"\"\"single line\"\"\"\nexclude = [\n    \"tmp\",\n]\n\n[dependencies]\nserde = \"1.0\" # comment\n\n[dev-dependencies]\ntokio = { workspace = true, features = [\"full\"] }\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion.workspace = true\n\n[dependencies]\na.workspace = true\n\n[build-dependencies]\na = { path = \"../a\" }\n\n[dev-dependencies]\na = { path = \"../a\", version = \"5.0.0\" }\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        ws.join("c/Cargo.toml"),
+        "[package]\nname = \"c\"\nversion = \"5.0.0\"\npublish = []\n\n[dependencies]\na = { path = \"../a\" }\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        ws.join("d/Cargo.toml"),
+        "[package]\nname = \"d\"\nversion = \"5.0.0\"\n\n[dependencies.a]\npath = \"../a\"\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        ws.join("e/Cargo.toml"),
+        "[package]\nname = \"e\"\nversion = \"5.0.0\"\ndescription = \"\"\"\nmulti\nline\n\"\"\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        ws.join("f/Cargo.toml"),
+        "[package]\nname = \"f\"\nversion = \"5.0.0\"\n\n[dependencies]\na = { path = \"../a\", extra = {} }\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        ws.join("g/Cargo.toml"),
+        "[package]\nname = \"g\"\nversion = \"5.0.0\"\n\n[target.'cfg(unix)'.dependencies]\na = { path = \"../a\" }\n",
+    )
+    .await
+    .unwrap();
+    let ordered: Vec<Package> =
+        PublishRunner::resolve_publish_order(ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(ordered.len(), 7);
+    assert_eq!(ordered[0].get_name(), "a");
+    let no_fast_root: PathBuf = root.join("no_fast_root");
+    fs::create_dir_all(no_fast_root.join("m1")).await.unwrap();
+    fs::write(
+        no_fast_root.join("Cargo.toml"),
+        "[workspace]\nmembers = ['m1']\n\n[workspace.package]\nversion = \"6.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        no_fast_root.join("m1/Cargo.toml"),
+        "[package]\nname = \"m1\"\nversion = \"6.0.0\"\n\n[dependencies]\next = { path = \"../missing\", version = \"1\\u002e0\" }\n",
+    )
+    .await
+    .unwrap();
+    let fallback_pkgs: Vec<Package> =
+        PublishRunner::resolve_publish_order(no_fast_root.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(package_names(&fallback_pkgs), vec!["m1"]);
+    let edge_ws: PathBuf = root.join("edge_ws");
+    for member in ["a", "b", "p1", "p2", "p3", "p4", "p5", "p6"] {
+        fs::create_dir_all(edge_ws.join(member)).await.unwrap();
+    }
+    fs::write(
+        edge_ws.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"7.0.0\"\n\n[workspace]\nmembers = [\"a\", \"b\", \"p1\", \"p2\", \"p3\", \"p4\", \"p5\", \"p6\"]\n",
+    )
+    .await
+    .unwrap();
+    fs::write(edge_ws.join("a/Cargo.toml"), "[package]\nname = \"a\"\n")
+        .await
+        .unwrap();
+    fs::write(
+        edge_ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"7.0.0\"\n\n[dependencies]\na = { path = \"../a\", optional = true, }\n\n[dev-dependencies]\na.workspace = true\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        edge_ws.join("p1/Cargo.toml"),
+        "[package]\nname = \"p1\"\nversion = \"7.0.0\"\n\n[package.metadata]\nfoo = 1\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        edge_ws.join("p2/Cargo.toml"),
+        "[package]\nname = \"p2\"\nversion = \"7.0.0\"\n\n[build-dependencies.a]\npath = \"../a\"\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        edge_ws.join("p3/Cargo.toml"),
+        "[package]\nname = \"p3\"\nversion = \"7.0.0\"\n\n[dev-dependencies.a]\npath = \"../a\"\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        edge_ws.join("p4/Cargo.toml"),
+        "[package]\nname = \"p4\"\nversion.workspace = true\ndescription = \"\"\"\nmulti\nline\n\"\"\"\n\n[dependencies]\nserde = \"1.0\"\nlog = { version = \"0.4\" }\na = { workspace = true }\n\n[build-dependencies]\na = { path = \"../a\" }\n\n[dev-dependencies]\na = { path = \"../a\" }\nb = { path = \"../b\", version = \"7.0.0\" }\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        edge_ws.join("p5/Cargo.toml"),
+        "[package]\nname = \"p5\"\nversion = \"7.0.0\"\n\n[dependencies]\na = { path = \"../a\", workspace = false }\n",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        edge_ws.join("p6/Cargo.toml"),
+        "[package]\nname = \"p6\"\nversion = \"7.0.0\"\n\n[dependencies]\na.workspace = false\n",
+    )
+    .await
+    .unwrap();
+    let edge_ordered: Vec<Package> =
+        PublishRunner::resolve_publish_order(edge_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(edge_ordered.len(), 8);
+    let solo_fallback: PathBuf = root.join("solo_fallback");
+    fs::create_dir_all(&solo_fallback).await.unwrap();
+    fs::write(
+        solo_fallback.join("Cargo.toml"),
+        "[package]\nname = \"solo_fb\"\nversion = \"1.0.0\"\ndescription = \"\"\"\nmulti\n\"\"\"\n\n[workspace]\n",
+    )
+    .await
+    .unwrap();
+    let solo_pkgs: Vec<Package> =
+        PublishRunner::resolve_publish_order(solo_fallback.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(package_names(&solo_pkgs), vec!["solo_fb"]);
+    let solo_no_ws: PathBuf = root.join("solo_no_ws");
+    fs::create_dir_all(&solo_no_ws).await.unwrap();
+    fs::write(
+        solo_no_ws.join("Cargo.toml"),
+        "[package]\nname = \"solo_plain\"\nversion = \"1.0.0\"\ndescription = \"\"\"\nmulti\n\"\"\"\n",
+    )
+    .await
+    .unwrap();
+    let solo_plain_pkgs: Vec<Package> =
+        PublishRunner::resolve_publish_order(solo_no_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(package_names(&solo_plain_pkgs), vec!["solo_plain"]);
+    let dir_err_pub: PathBuf = root.join("dir_err_pub");
+    fs::create_dir_all(dir_err_pub.join("m/Cargo.toml"))
+        .await
+        .unwrap();
+    fs::write(
+        dir_err_pub.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m\"]\n",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        PublishRunner::resolve_publish_order(dir_err_pub.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        PublishError::IoError(_)
+    ));
+    let bad_pub_members: [&str; 8] = [
+        "[package]\nname = \"m\"\nversion = { workspace = false }\n",
+        "[package]\nname = \"m\"\nversion = \"1.0.0\"\n[dependencies]\na = {\n path = \"../a\"\n}\n",
+        "[package]\nname = \"m\"\nversion = \"1.0.0\"\n[dependencies]\na = 123\n",
+        "[package]\nname = \"m\"\nversion = \"1.0.0\"\n[dependencies]\na = { path = \"../a\" } }\n",
+        "[package]\nname = \"m\"\nversion = \"1.0.0\"\n[dependencies]\na = { path = \"../a }\n",
+        "[package]\nname = \"m\"\nversion = \"1.0.0\"\n[dependencies]\na = { features = [\"x\" }\n",
+        "[package]\nname = \"m\"\nversion = 123\n",
+        "[package]\nname = \"m\"\nversion = \"1.0.0\"\n[dependencies]\nnot_a_kv\n",
+    ];
+    for (idx, bad_mem) in bad_pub_members.iter().enumerate() {
+        let bdir: PathBuf = root.join(format!("bad_pub_{idx}"));
+        fs::create_dir_all(bdir.join("m")).await.unwrap();
+        fs::write(
+            bdir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"m\"]\n[workspace.package]\nversion = \"1.0.0\"\n",
+        )
+        .await
+        .unwrap();
+        fs::write(bdir.join("m/Cargo.toml"), bad_mem).await.unwrap();
+        let res: Result<Vec<Package>, PublishError> =
+            PublishRunner::resolve_publish_order(bdir.join("Cargo.toml").to_str().unwrap()).await;
+        if idx == 1 || idx == 2 {
+            assert!(res.is_ok(), "bad_pub_{idx}");
+        } else {
+            assert!(res.is_err(), "bad_pub_{idx}");
+        }
+    }
+    let _: io::Result<()> = fs::remove_dir_all(&root).await;
+}

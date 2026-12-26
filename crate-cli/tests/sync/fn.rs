@@ -546,3 +546,276 @@ async fn test_execute_sync_error_and_edge_branches() {
     assert!(table_rep.get_file_changed());
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
+
+#[tokio::test]
+async fn test_execute_sync_fast_scanner_and_fallback_variants() {
+    let tmp_dir: PathBuf = sync_tmp_dir("fast_scanner_variants");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+    create_dir_all(&tmp_dir).await.unwrap();
+    let noop_ws: PathBuf = tmp_dir.join("noop_ws");
+    create_dir_all(noop_ws.join("alpha")).await.unwrap();
+    create_dir_all(noop_ws.join("beta")).await.unwrap();
+    write(
+        noop_ws.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"3.0.0\" # comment\nexclude = [\n    \"target\",\n]\n\n[workspace] # header comment\nmembers = [\n    \"alpha\", # inline comment\n    \"beta\",\n] # close comment\n\n[workspace.dependencies]\nalpha = { path = \"alpha\", version = \"3.0.0\", features = [\"f1\", \"f2\"] }\nserde = \"1.0\" # ext dep\nother = { version = \"1.0\", features = [\"a\"] }\n",
+    )
+    .await
+    .unwrap();
+    write(
+        noop_ws.join("alpha/Cargo.toml"),
+        "[package]\n# comment\nname = \"alpha\" # name comment\nversion.workspace = true\ndescription = \"\"\"single line triple\"\"\"\n[dependencies]\n",
+    )
+    .await
+    .unwrap();
+    write(
+        noop_ws.join("beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion.workspace = true\n",
+    )
+    .await
+    .unwrap();
+    let noop_rep: SyncReport =
+        SyncRunner::execute_sync(noop_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert!(!noop_rep.get_file_changed());
+    assert_eq!(noop_rep.get_workspace_version(), "3.0.0");
+    let root_pkg_noop: PathBuf = tmp_dir.join("root_pkg_noop");
+    create_dir_all(root_pkg_noop.join("sub")).await.unwrap();
+    write(
+        root_pkg_noop.join("Cargo.toml"),
+        "[package]\nname = \"root_pkg\"\nversion = \"4.0.0\"\n\n[workspace]\nmembers = [\"sub\"]\n\n[workspace.dependencies]\nroot_pkg = { path = \".\", version = \"4.0.0\" }\nsub = { path = \"sub\", version = \"4.0.0\" }\n",
+    )
+    .await
+    .unwrap();
+    write(
+        root_pkg_noop.join("sub/Cargo.toml"),
+        "[package]\nname = \"sub\"\nversion = \"4.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    let root_noop_rep: SyncReport =
+        SyncRunner::execute_sync(root_pkg_noop.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert!(!root_noop_rep.get_file_changed());
+    let empty_members_ws: PathBuf = tmp_dir.join("empty_members");
+    create_dir_all(&empty_members_ws).await.unwrap();
+    write(
+        empty_members_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"1.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    let empty_rep: SyncReport =
+        SyncRunner::execute_sync(empty_members_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert!(!empty_rep.get_file_changed());
+    let missing_non_dep: PathBuf = tmp_dir.join("missing_non_dep");
+    create_dir_all(&missing_non_dep).await.unwrap();
+    write(
+        missing_non_dep.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ghost\"]\n\n[workspace.package]\nversion = \"1.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        SyncRunner::execute_sync(missing_non_dep.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        SyncError::MemberManifestMissing(_)
+    ));
+    let fallback_cases: [(&str, &str); 8] = [
+        (
+            "esc_member",
+            "[workspace]\nmembers = [\"a\\u0031\"]\n[workspace.package]\nversion = \"1.0.0\"\n",
+        ),
+        (
+            "single_quote_member",
+            "[workspace]\nmembers = ['a1']\n[workspace.package]\nversion = \"1.0.0\"\n",
+        ),
+        (
+            "multiline_desc_root",
+            "[workspace.package]\nversion = \"1.0.0\"\ndescription = \"\"\"\nline1\n\"\"\"\n[workspace]\nmembers = [\"a1\"]\n",
+        ),
+        (
+            "multiline_squote_root",
+            "[workspace.package]\nversion = \"1.0.0\"\ndescription = '''\nline1\n'''\n[workspace]\nmembers = [\"a1\"]\n",
+        ),
+        (
+            "esc_dep_inline",
+            "[workspace]\nmembers = [\"a1\"]\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\na1 = { path = \"a\\u0031\", version = \"1.0.0\" }\n",
+        ),
+        (
+            "nested_brace_dep",
+            "[workspace]\nmembers = [\"a1\"]\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\na1 = { path = \"a1\", version = \"1.0.0\", extra = {} }\n",
+        ),
+        (
+            "non_string_dep_val",
+            "[workspace]\nmembers = [\"a1\"]\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\na1 = { path = \"a1\", version = \"1.0.0\" }\nflag = true\n",
+        ),
+        (
+            "multiline_dep_table",
+            "[workspace]\nmembers = [\"a1\"]\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\na1 = { path = \"a1\", version = \"1.0.0\" }\n[workspace.dependencies.ext]\nversion = \"1.0\"\n",
+        ),
+    ];
+    for (case_name, root_toml) in fallback_cases {
+        let case_dir: PathBuf = tmp_dir.join(case_name);
+        create_dir_all(case_dir.join("a1")).await.unwrap();
+        write(case_dir.join("Cargo.toml"), root_toml).await.unwrap();
+        write(
+            case_dir.join("a1/Cargo.toml"),
+            "[package]\nname = \"a1\"\nversion = \"1.0.0\"\ndescription = \"\"\"\nmulti\nline\n\"\"\"\n",
+        )
+        .await
+        .unwrap();
+        let rep: SyncReport =
+            SyncRunner::execute_sync(case_dir.join("Cargo.toml").to_str().unwrap())
+                .await
+                .unwrap();
+        assert!(!rep.get_file_changed(), "case {case_name}");
+    }
+    let hetero_noop: PathBuf = tmp_dir.join("hetero_noop");
+    create_dir_all(hetero_noop.join("h1")).await.unwrap();
+    write(
+        hetero_noop.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"h1\"]\n\n[workspace.dependencies]\nh1 = { path = \"h1\", version = \"2.3.4\" }\n",
+    )
+    .await
+    .unwrap();
+    write(
+        hetero_noop.join("h1/Cargo.toml"),
+        "[package]\nname = \"h1\"\nversion = \"2.3.4\"\n",
+    )
+    .await
+    .unwrap();
+    let hetero_rep: SyncReport =
+        SyncRunner::execute_sync(hetero_noop.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap();
+    assert!(!hetero_rep.get_file_changed());
+    let extra_sync_ws: PathBuf = tmp_dir.join("extra_sync_ws");
+    create_dir_all(extra_sync_ws.join("m1")).await.unwrap();
+    write(
+        extra_sync_ws.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"1.0.0\"\nedition = \"2024\"\ndescription = \"hello # world\"\n\n[workspace]\nresolver = \"2\"\nmembers = [\"m1\"]\n\n[workspace.dependencies]\nm1 = { path = \"m1\", version = \"1.0.0\", optional = true, }\n",
+    )
+    .await
+    .unwrap();
+    write(
+        extra_sync_ws.join("m1/Cargo.toml"),
+        "[package]\nname = \"m1\"\nversion = \"1.0.0\"\nexclude = [\n    \"tmp\",\n]\n",
+    )
+    .await
+    .unwrap();
+    assert!(
+        !SyncRunner::execute_sync(extra_sync_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap()
+            .get_file_changed()
+    );
+    let esc_name_ws: PathBuf = tmp_dir.join("esc_name_ws");
+    create_dir_all(esc_name_ws.join("m1")).await.unwrap();
+    write(
+        esc_name_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m1\"]\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\nm1 = { path = \"m1\", version = \"1.0.0\" }\n",
+    )
+    .await
+    .unwrap();
+    write(
+        esc_name_ws.join("m1/Cargo.toml"),
+        "[package]\nname = \"m\\u0031\"\nversion = \"1.0.0\"\n",
+    )
+    .await
+    .unwrap();
+    assert!(
+        !SyncRunner::execute_sync(esc_name_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap()
+            .get_file_changed()
+    );
+    let slow_empty_ws: PathBuf = tmp_dir.join("slow_empty_ws");
+    create_dir_all(&slow_empty_ws).await.unwrap();
+    write(
+        slow_empty_ws.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"1.0.0\"\ndescription = \"\"\"\nmulti\n\"\"\"\n[workspace]\nmembers = []\n",
+    )
+    .await
+    .unwrap();
+    assert!(
+        !SyncRunner::execute_sync(slow_empty_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap()
+            .get_file_changed()
+    );
+    let slow_missing_ws: PathBuf = tmp_dir.join("slow_missing_ws");
+    create_dir_all(&slow_missing_ws).await.unwrap();
+    write(
+        slow_missing_ws.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"1.0.0\"\ndescription = \"\"\"\nmulti\n\"\"\"\n[workspace]\nmembers = [\"ghost\"]\n",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        SyncRunner::execute_sync(slow_missing_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        SyncError::MemberManifestMissing(_)
+    ));
+    let dir_err_ws: PathBuf = tmp_dir.join("dir_err_ws");
+    create_dir_all(dir_err_ws.join("m1/Cargo.toml"))
+        .await
+        .unwrap();
+    write(
+        dir_err_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m1\"]\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\nm1 = { path = \"m1\", version = \"1.0.0\" }\n",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        SyncRunner::execute_sync(dir_err_ws.join("Cargo.toml").to_str().unwrap())
+            .await
+            .unwrap_err(),
+        SyncError::IoError(_)
+    ));
+    let malformed_roots: [&str; 8] = [
+        "[workspace]\nmembers = [\"a\"] extra\n",
+        "[workspace]\nmembers = [\"a\n",
+        "[workspace]\nmembers = [\n\"a\"\n",
+        "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\na = { path = \"a\" } }\n",
+        "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\na = { path = \"a }\n",
+        "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\na = { features = [\"x\" }\n",
+        "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\na = {\n path = \"a\"\n}\n",
+        "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\nnot_a_kv\n",
+    ];
+    for (idx, bad_toml) in malformed_roots.iter().enumerate() {
+        let bad_dir: PathBuf = tmp_dir.join(format!("bad_root_{idx}"));
+        create_dir_all(&bad_dir).await.unwrap();
+        write(bad_dir.join("Cargo.toml"), bad_toml).await.unwrap();
+        let res: Result<SyncReport, SyncError> =
+            SyncRunner::execute_sync(bad_dir.join("Cargo.toml").to_str().unwrap()).await;
+        assert!(res.is_err(), "bad_root_{idx}");
+    }
+    let malformed_members: [&str; 2] =
+        ["[package]\nname = \"a\" extra\n", "[package]\nname = \"a\n"];
+    for (idx, bad_member) in malformed_members.iter().enumerate() {
+        let bad_dir: PathBuf = tmp_dir.join(format!("bad_mem_{idx}"));
+        create_dir_all(bad_dir.join("a")).await.unwrap();
+        write(
+            bad_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\"]\n[workspace.package]\nversion = \"1.0.0\"\n[workspace.dependencies]\na = { path = \"a\", version = \"1.0.0\" }\n",
+        )
+        .await
+        .unwrap();
+        write(bad_dir.join("a/Cargo.toml"), bad_member)
+            .await
+            .unwrap();
+        assert!(matches!(
+            SyncRunner::execute_sync(bad_dir.join("Cargo.toml").to_str().unwrap())
+                .await
+                .unwrap_err(),
+            SyncError::ManifestParseError
+        ));
+    }
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+}

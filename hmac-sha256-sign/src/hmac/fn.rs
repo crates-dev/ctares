@@ -886,3 +886,268 @@ pub(crate) unsafe fn hmac_sha256_sign_batch_2_x86_sha(
         [sha256_state_to_bytes(&st_a), sha256_state_to_bytes(&st_b)]
     }
 }
+
+/// Transposes eight 64-byte blocks from raw pointers into sixteen 8-lane big-endian AVX2 word vectors.
+///
+/// # Arguments
+///
+/// - `[*const u8; 8]` - Eight pointers each referencing 64 readable bytes.
+///
+/// # Returns
+///
+/// - `[__m256i; 16]` - Transposed message schedule word vectors `W[0..16]`.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+#[target_feature(enable = "avx2")]
+unsafe fn load_8way_blocks_avx2(ptrs: [*const u8; 8]) -> [__m256i; 16] {
+    let mut w: [__m256i; 16] = [_mm256_set1_epi32(0); 16];
+    let mut word_idx: usize = 0;
+    while word_idx < 16 {
+        let off: usize = word_idx * 4;
+        // SAFETY: Caller guarantees 64 readable bytes at each pointer in `ptrs`.
+        unsafe {
+            let v0: i32 = u32::from_be(ptrs[0].add(off).cast::<u32>().read_unaligned()) as i32;
+            let v1: i32 = u32::from_be(ptrs[1].add(off).cast::<u32>().read_unaligned()) as i32;
+            let v2: i32 = u32::from_be(ptrs[2].add(off).cast::<u32>().read_unaligned()) as i32;
+            let v3: i32 = u32::from_be(ptrs[3].add(off).cast::<u32>().read_unaligned()) as i32;
+            let v4: i32 = u32::from_be(ptrs[4].add(off).cast::<u32>().read_unaligned()) as i32;
+            let v5: i32 = u32::from_be(ptrs[5].add(off).cast::<u32>().read_unaligned()) as i32;
+            let v6: i32 = u32::from_be(ptrs[6].add(off).cast::<u32>().read_unaligned()) as i32;
+            let v7: i32 = u32::from_be(ptrs[7].add(off).cast::<u32>().read_unaligned()) as i32;
+            w[word_idx] = _mm256_setr_epi32(v0, v1, v2, v3, v4, v5, v6, v7);
+        }
+        word_idx += 1;
+    }
+    w
+}
+
+/// Computes eight independent HMAC-SHA256 tags in parallel using an 8-lane transposed x86_64 AVX2 kernel.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `[&[u8]; 8]` - Eight independent message slices.
+///
+/// # Returns
+///
+/// - `[[u8; SHA256_DIGEST_LEN]; 8]` - Eight finalized 32-byte HMAC-SHA256 tags.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn hmac_sha256_sign_batch_8_avx2(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    messages: [&[u8]; 8],
+) -> [[u8; SHA256_DIGEST_LEN]; 8] {
+    let mut common_blocks: usize = usize::MAX;
+    let mut all_same_blocks: bool = true;
+    let mut all_short_tail: bool = true;
+    let first_blocks: usize = messages[0].len() / SHA256_BLOCK_LEN;
+    let mut lane: usize = 0;
+    while lane < 8 {
+        let blks: usize = messages[lane].len() / SHA256_BLOCK_LEN;
+        let rem: usize = messages[lane].len() - blks * SHA256_BLOCK_LEN;
+        if blks < common_blocks {
+            common_blocks = blks;
+        }
+        if blks != first_blocks {
+            all_same_blocks = false;
+        }
+        if rem >= 56 {
+            all_short_tail = false;
+        }
+        lane += 1;
+    }
+    let mut st: [__m256i; 8] = [
+        _mm256_set1_epi32(inner_state[0] as i32),
+        _mm256_set1_epi32(inner_state[1] as i32),
+        _mm256_set1_epi32(inner_state[2] as i32),
+        _mm256_set1_epi32(inner_state[3] as i32),
+        _mm256_set1_epi32(inner_state[4] as i32),
+        _mm256_set1_epi32(inner_state[5] as i32),
+        _mm256_set1_epi32(inner_state[6] as i32),
+        _mm256_set1_epi32(inner_state[7] as i32),
+    ];
+    let mut blk_idx: usize = 0;
+    while blk_idx < common_blocks {
+        let off: usize = blk_idx * SHA256_BLOCK_LEN;
+        let ptrs: [*const u8; 8] = unsafe {
+            [
+                messages[0].as_ptr().add(off),
+                messages[1].as_ptr().add(off),
+                messages[2].as_ptr().add(off),
+                messages[3].as_ptr().add(off),
+                messages[4].as_ptr().add(off),
+                messages[5].as_ptr().add(off),
+                messages[6].as_ptr().add(off),
+                messages[7].as_ptr().add(off),
+            ]
+        };
+        let mut w: [__m256i; 16] = unsafe { load_8way_blocks_avx2(ptrs) };
+        unsafe {
+            sha256_block_8way_avx2(&mut st, &mut w);
+        }
+        blk_idx += 1;
+    }
+    let prefix_common: u64 = (SHA256_BLOCK_LEN as u64)
+        .wrapping_add((common_blocks as u64).wrapping_mul(SHA256_BLOCK_LEN as u64));
+    let mut outer_w: [__m256i; 16] = [_mm256_set1_epi32(0); 16];
+    if all_same_blocks && all_short_tail {
+        let tail_off: usize = common_blocks * SHA256_BLOCK_LEN;
+        let mut bufs: [[u8; SHA256_BLOCK_LEN]; 8] = [[0u8; SHA256_BLOCK_LEN]; 8];
+        let mut l: usize = 0;
+        while l < 8 {
+            let rem: &[u8] = &messages[l][tail_off..];
+            bufs[l][..rem.len()].copy_from_slice(rem);
+            bufs[l][rem.len()] = 0x80;
+            let bits: u64 = prefix_common.wrapping_add(rem.len() as u64).wrapping_mul(8);
+            bufs[l][56..64].copy_from_slice(&bits.to_be_bytes());
+            l += 1;
+        }
+        let ptrs: [*const u8; 8] = [
+            bufs[0].as_ptr(),
+            bufs[1].as_ptr(),
+            bufs[2].as_ptr(),
+            bufs[3].as_ptr(),
+            bufs[4].as_ptr(),
+            bufs[5].as_ptr(),
+            bufs[6].as_ptr(),
+            bufs[7].as_ptr(),
+        ];
+        let mut w: [__m256i; 16] = unsafe { load_8way_blocks_avx2(ptrs) };
+        unsafe {
+            sha256_block_8way_avx2(&mut st, &mut w);
+        }
+        outer_w[0] = st[0];
+        outer_w[1] = st[1];
+        outer_w[2] = st[2];
+        outer_w[3] = st[3];
+        outer_w[4] = st[4];
+        outer_w[5] = st[5];
+        outer_w[6] = st[6];
+        outer_w[7] = st[7];
+    } else {
+        let mut transposed: [[u32; 8]; 8] = [[0u32; 8]; 8];
+        let mut w_i: usize = 0;
+        while w_i < 8 {
+            unsafe {
+                _mm256_storeu_si256(transposed[w_i].as_mut_ptr().cast::<__m256i>(), st[w_i]);
+            }
+            w_i += 1;
+        }
+        let tail_off: usize = common_blocks * SHA256_BLOCK_LEN;
+        let mut inner_digests: [[u8; SHA256_DIGEST_LEN]; 8] = [[0u8; SHA256_DIGEST_LEN]; 8];
+        let mut l: usize = 0;
+        while l < 8 {
+            let lane_st: [u32; 8] = [
+                transposed[0][l],
+                transposed[1][l],
+                transposed[2][l],
+                transposed[3][l],
+                transposed[4][l],
+                transposed[5][l],
+                transposed[6][l],
+                transposed[7][l],
+            ];
+            inner_digests[l] =
+                sha256_oneshot_from_state(lane_st, prefix_common, &messages[l][tail_off..]);
+            l += 1;
+        }
+        let mut wi: usize = 0;
+        while wi < 8 {
+            let o: usize = wi * 4;
+            let w0: i32 = u32::from_be_bytes([
+                inner_digests[0][o],
+                inner_digests[0][o + 1],
+                inner_digests[0][o + 2],
+                inner_digests[0][o + 3],
+            ]) as i32;
+            let w1: i32 = u32::from_be_bytes([
+                inner_digests[1][o],
+                inner_digests[1][o + 1],
+                inner_digests[1][o + 2],
+                inner_digests[1][o + 3],
+            ]) as i32;
+            let w2: i32 = u32::from_be_bytes([
+                inner_digests[2][o],
+                inner_digests[2][o + 1],
+                inner_digests[2][o + 2],
+                inner_digests[2][o + 3],
+            ]) as i32;
+            let w3: i32 = u32::from_be_bytes([
+                inner_digests[3][o],
+                inner_digests[3][o + 1],
+                inner_digests[3][o + 2],
+                inner_digests[3][o + 3],
+            ]) as i32;
+            let w4: i32 = u32::from_be_bytes([
+                inner_digests[4][o],
+                inner_digests[4][o + 1],
+                inner_digests[4][o + 2],
+                inner_digests[4][o + 3],
+            ]) as i32;
+            let w5: i32 = u32::from_be_bytes([
+                inner_digests[5][o],
+                inner_digests[5][o + 1],
+                inner_digests[5][o + 2],
+                inner_digests[5][o + 3],
+            ]) as i32;
+            let w6: i32 = u32::from_be_bytes([
+                inner_digests[6][o],
+                inner_digests[6][o + 1],
+                inner_digests[6][o + 2],
+                inner_digests[6][o + 3],
+            ]) as i32;
+            let w7: i32 = u32::from_be_bytes([
+                inner_digests[7][o],
+                inner_digests[7][o + 1],
+                inner_digests[7][o + 2],
+                inner_digests[7][o + 3],
+            ]) as i32;
+            outer_w[wi] = _mm256_setr_epi32(w0, w1, w2, w3, w4, w5, w6, w7);
+            wi += 1;
+        }
+    }
+    outer_w[8] = _mm256_set1_epi32(0x8000_0000u32 as i32);
+    outer_w[15] = _mm256_set1_epi32(768);
+    let mut out_st: [__m256i; 8] = [
+        _mm256_set1_epi32(outer_state[0] as i32),
+        _mm256_set1_epi32(outer_state[1] as i32),
+        _mm256_set1_epi32(outer_state[2] as i32),
+        _mm256_set1_epi32(outer_state[3] as i32),
+        _mm256_set1_epi32(outer_state[4] as i32),
+        _mm256_set1_epi32(outer_state[5] as i32),
+        _mm256_set1_epi32(outer_state[6] as i32),
+        _mm256_set1_epi32(outer_state[7] as i32),
+    ];
+    unsafe {
+        sha256_block_8way_avx2(&mut out_st, &mut outer_w);
+    }
+    let mut out_words: [[u32; 8]; 8] = [[0u32; 8]; 8];
+    let mut wi: usize = 0;
+    while wi < 8 {
+        unsafe {
+            _mm256_storeu_si256(out_words[wi].as_mut_ptr().cast::<__m256i>(), out_st[wi]);
+        }
+        wi += 1;
+    }
+    let mut tags: [[u8; SHA256_DIGEST_LEN]; 8] = [[0u8; SHA256_DIGEST_LEN]; 8];
+    let mut l: usize = 0;
+    while l < 8 {
+        let mut wj: usize = 0;
+        while wj < 8 {
+            let b: [u8; 4] = out_words[wj][l].to_be_bytes();
+            let o: usize = wj * 4;
+            tags[l][o] = b[0];
+            tags[l][o + 1] = b[1];
+            tags[l][o + 2] = b[2];
+            tags[l][o + 3] = b[3];
+            wj += 1;
+        }
+        l += 1;
+    }
+    tags
+}

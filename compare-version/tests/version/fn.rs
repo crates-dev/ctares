@@ -258,6 +258,17 @@ fn test_version_comparators_validation_satisfies_all_and_sort() {
     assert!(CompareVersion::matches_comparator("1.2.3", ">=bad").is_err());
     assert!(CompareVersion::matches_comparator("1.2.3", "<=bad").is_err());
     assert!(CompareVersion::satisfies_all("1.5.2", &[">=1.2.0", "<2.0.0", "^1.4.0"]).unwrap());
+    assert!(CompareVersion::satisfies_all("1.5.2", &[">=1.2.0-alpha", "<2.0.0"]).unwrap());
+    assert!(!CompareVersion::satisfies_all("1.5.2", &[">=1.2.0-alpha", "<1.5.0"]).unwrap());
+    assert!(CompareVersion::satisfies_all("1.5.2-rc1", &[">=1.2.0", "<2.0.0"]).unwrap());
+    assert!(!CompareVersion::satisfies_all("1.5.2-rc1", &[">=2.0.0"]).unwrap());
+    assert!(CompareVersion::matches_comparator("1.5.2-rc1", ">=1.2.0").unwrap());
+    assert!(CompareVersion::matches_comparator("1.5.2-rc1", "<=2.0.0").unwrap());
+    assert!(CompareVersion::matches_comparator("1.5.2-rc1", ">1.5.2").unwrap());
+    assert!(CompareVersion::matches_comparator("1.5.2-rc1", "<2.0.0").unwrap());
+    assert!(CompareVersion::matches_comparator("1.5.2-rc1", "=1.5.2-rc1").unwrap());
+    assert!(CompareVersion::matches_comparator("1.5.2-rc1", "^1.5.0").unwrap());
+    assert!(CompareVersion::matches_comparator("1.5.2-rc1", "~1.5.0").unwrap());
     assert!(CompareVersion::satisfies_all("1.5.2", &[]).unwrap());
     assert!(CompareVersion::satisfies_all("1.5.2", &[""]).is_err());
     assert!(!CompareVersion::satisfies_all("2.0.0", &[">=1.2.0", "<2.0.0"]).unwrap());
@@ -413,4 +424,8 @@ fn test_version_packed_fast_path_boundaries_and_ranges() {
     assert_eq!(big_mixed[0], "2.0.0");
     assert_eq!(big_mixed[1], "2.0.0-alpha");
     assert_eq!(big_mixed[35], "2.34.0");
+    assert!(!CompareVersion::matches_version_range("2.0.0-alpha", "^1.0.0-alpha").unwrap());
+    assert!(CompareVersion::matches_version_range("1.3.0-alpha", "^1.2.0-alpha").unwrap());
+    assert!(!CompareVersion::matches_comparator("2.2.4", "^1.2.0").unwrap());
+    assert!(!CompareVersion::matches_comparator("1.3.0", "~1.2.0").unwrap());
 }

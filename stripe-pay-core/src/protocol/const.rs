@@ -191,6 +191,18 @@ pub(crate) const UNRESERVED_LUT: [bool; 256] = {
     table
 };
 
+/// High-nibble bitmask table for SIMD form-unreserved + space classification (`hi = byte >> 4`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const FORM_NIBBLE_HI: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Low-nibble bitmask table paired with [`FORM_NIBBLE_HI`] (`lo = byte & 0x0F`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const FORM_NIBBLE_LO: [u8; 16] = [
+    0x1B, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1C, 0x04, 0x04, 0x05, 0x15, 0x0C,
+];
+
 /// Single-lookup form-encoding table: unreserved -> self, `' '` -> `'+'`, escaped -> `0`.
 pub(crate) const FORM_ENCODE_LUT: [u8; 256] = {
     let mut table: [u8; 256] = [0u8; 256];

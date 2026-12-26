@@ -221,25 +221,19 @@ impl Sha256 {
         }
     }
 
-    /// Encodes a byte slice as lowercase hexadecimal text.
+    /// Encodes `bytes` as lowercase hexadecimal text directly into `dst` (`2 * bytes.len()` writable bytes).
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Raw input bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `String` - Lowercase hex string of length `2 * bytes.len()`.
-    #[inline]
-    pub fn hex_encode(bytes: &[u8]) -> String {
-        let out_len: usize = bytes.len() * 2;
-        let mut out: Vec<u8> = Vec::with_capacity(out_len);
-        let mut dst: *mut u8 = out.as_mut_ptr();
+    /// - `*mut u8` - Destination pointer with capacity `>= 2 * bytes.len()`.
+    #[inline(always)]
+    unsafe fn hex_encode_raw(bytes: &[u8], mut dst: *mut u8) {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let rem: &[u8] = {
             let (chunks, tail): (&[[u8; 16]], &[u8]) = bytes.as_chunks::<16>();
             if !chunks.is_empty() {
-                // SAFETY: `out` has capacity `2 * bytes.len()` and NEON is baseline on aarch64.
+                // SAFETY: Caller guarantees `2 * bytes.len()` writable bytes at `dst`.
                 unsafe {
                     let hex_tbl: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
                     let mask_0f: uint8x16_t = vdupq_n_u8(0x0f);
@@ -265,32 +259,124 @@ impl Sha256 {
                 dst = dst.add(2);
             }
         }
+    }
+
+    /// Encodes a byte slice as lowercase hexadecimal text directly into a reusable `String` buffer.
+    ///
+    /// Clears `out` and reuses its heap capacity for zero-allocation digest formatting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw input bytes.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn hex_encode_into(bytes: &[u8], out: &mut String) {
+        out.clear();
+        let out_len: usize = bytes.len() * 2;
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        if buf.capacity() < out_len {
+            buf.reserve_exact(out_len);
+        }
         unsafe {
+            Self::hex_encode_raw(bytes, buf.as_mut_ptr());
+            buf.set_len(out_len);
+        }
+    }
+
+    /// Encodes a byte slice as lowercase hexadecimal text.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw input bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Lowercase hex string of length `2 * bytes.len()`.
+    #[inline]
+    pub fn hex_encode(bytes: &[u8]) -> String {
+        let out_len: usize = bytes.len() * 2;
+        let mut out: Vec<u8> = Vec::with_capacity(out_len);
+        unsafe {
+            Self::hex_encode_raw(bytes, out.as_mut_ptr());
             out.set_len(out_len);
             String::from_utf8_unchecked(out)
         }
     }
 
-    /// Decodes a hexadecimal string into bytes (case-insensitive).
+    /// Decodes a hexadecimal string into a reusable byte buffer (case-insensitive).
+    ///
+    /// Clears `out` on entry and leaves it empty when decoding fails.
     ///
     /// # Arguments
     ///
     /// - `&str` - Hex string with even length.
+    /// - `&mut Vec<u8>` - Reusable destination byte buffer cleared before writing.
     ///
     /// # Returns
     ///
-    /// - `Option<Vec<u8>>` - Decoded bytes or `None` on odd length or invalid hex digit.
+    /// - `bool` - `true` when decoded successfully, `false` on odd length or invalid hex digit.
     #[inline]
-    pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    pub fn hex_decode_into(input: &str, out: &mut Vec<u8>) -> bool {
+        out.clear();
         let bytes: &[u8] = input.as_bytes();
         if !bytes.len().is_multiple_of(2) {
-            return None;
+            return false;
         }
         let out_len: usize = bytes.len() / 2;
-        let mut out: Vec<u8> = Vec::with_capacity(out_len);
+        if out.capacity() < out_len {
+            out.reserve_exact(out_len);
+        }
         let mut dst: *mut u8 = out.as_mut_ptr();
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let rem: &[u8] = {
+            if bytes.len() == SHA256_DIGEST_LEN * 2 {
+                // SAFETY: `bytes.len() == 64`, `out` has capacity `>= 32`, and NEON is baseline on aarch64.
+                unsafe {
+                    let src: *const u8 = bytes.as_ptr();
+                    let v_zero: uint8x16_t = vdupq_n_u8(b'0');
+                    let v_lower: uint8x16_t = vdupq_n_u8(0x20);
+                    let v_a: uint8x16_t = vdupq_n_u8(b'a');
+                    let v_10: uint8x16_t = vdupq_n_u8(10);
+                    let v_6: uint8x16_t = vdupq_n_u8(6);
+                    let p0: uint8x16x2_t = vld2q_u8(src);
+                    let p1: uint8x16x2_t = vld2q_u8(src.add(32));
+                    let h0_num: uint8x16_t = vsubq_u8(p0.0, v_zero);
+                    let h0_is_num: uint8x16_t = vcltq_u8(h0_num, v_10);
+                    let h0_hex: uint8x16_t = vsubq_u8(vorrq_u8(p0.0, v_lower), v_a);
+                    let h0_is_hex: uint8x16_t = vcltq_u8(h0_hex, v_6);
+                    let h0_nib: uint8x16_t = vbslq_u8(h0_is_num, h0_num, vaddq_u8(h0_hex, v_10));
+                    let l0_num: uint8x16_t = vsubq_u8(p0.1, v_zero);
+                    let l0_is_num: uint8x16_t = vcltq_u8(l0_num, v_10);
+                    let l0_hex: uint8x16_t = vsubq_u8(vorrq_u8(p0.1, v_lower), v_a);
+                    let l0_is_hex: uint8x16_t = vcltq_u8(l0_hex, v_6);
+                    let l0_nib: uint8x16_t = vbslq_u8(l0_is_num, l0_num, vaddq_u8(l0_hex, v_10));
+                    let h1_num: uint8x16_t = vsubq_u8(p1.0, v_zero);
+                    let h1_is_num: uint8x16_t = vcltq_u8(h1_num, v_10);
+                    let h1_hex: uint8x16_t = vsubq_u8(vorrq_u8(p1.0, v_lower), v_a);
+                    let h1_is_hex: uint8x16_t = vcltq_u8(h1_hex, v_6);
+                    let h1_nib: uint8x16_t = vbslq_u8(h1_is_num, h1_num, vaddq_u8(h1_hex, v_10));
+                    let l1_num: uint8x16_t = vsubq_u8(p1.1, v_zero);
+                    let l1_is_num: uint8x16_t = vcltq_u8(l1_num, v_10);
+                    let l1_hex: uint8x16_t = vsubq_u8(vorrq_u8(p1.1, v_lower), v_a);
+                    let l1_is_hex: uint8x16_t = vcltq_u8(l1_hex, v_6);
+                    let l1_nib: uint8x16_t = vbslq_u8(l1_is_num, l1_num, vaddq_u8(l1_hex, v_10));
+                    let ok0: uint8x16_t = vandq_u8(
+                        vorrq_u8(h0_is_num, h0_is_hex),
+                        vorrq_u8(l0_is_num, l0_is_hex),
+                    );
+                    let ok1: uint8x16_t = vandq_u8(
+                        vorrq_u8(h1_is_num, h1_is_hex),
+                        vorrq_u8(l1_is_num, l1_is_hex),
+                    );
+                    if vminvq_u8(vandq_u8(ok0, ok1)) == 0 {
+                        return false;
+                    }
+                    vst1q_u8(dst, vsliq_n_u8(l0_nib, h0_nib, 4));
+                    vst1q_u8(dst.add(16), vsliq_n_u8(l1_nib, h1_nib, 4));
+                    out.set_len(SHA256_DIGEST_LEN);
+                }
+                return true;
+            }
             let (chunks, tail): (&[[u8; 32]], &[u8]) = bytes.as_chunks::<32>();
             if !chunks.is_empty() {
                 // SAFETY: `out` has capacity `out_len >= chunks.len() * 16` and NEON is baseline on aarch64.
@@ -326,7 +412,7 @@ impl Sha256 {
                         dst = dst.add(16);
                     }
                     if vminvq_u8(all_valid) == 0 {
-                        return None;
+                        return false;
                     }
                 }
             }
@@ -339,7 +425,7 @@ impl Sha256 {
             let hi: u8 = HEX_DECODE[rem[i] as usize];
             let lo: u8 = HEX_DECODE[rem[i + 1] as usize];
             if (hi | lo) == 0xff {
-                return None;
+                return false;
             }
             // SAFETY: `dst` has 1 writable byte per input pair.
             unsafe {
@@ -351,6 +437,25 @@ impl Sha256 {
         unsafe {
             out.set_len(out_len);
         }
-        Some(out)
+        true
+    }
+
+    /// Decodes a hexadecimal string into bytes (case-insensitive).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Hex string with even length.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Vec<u8>>` - Decoded bytes or `None` on odd length or invalid hex digit.
+    #[inline]
+    pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::with_capacity(input.len() / 2);
+        if Self::hex_decode_into(input, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
     }
 }

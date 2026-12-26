@@ -89,6 +89,8 @@ impl CronSchedule {
         let (months, _): (u64, bool) = parse_cron_field_bytes(f3, 1, 12, CRON_MODE_MONTHS)?;
         let (weekdays, dow_wild): (u64, bool) =
             parse_cron_field_bytes(f4, 0, 6, CRON_MODE_WEEKDAYS)?;
+        let (uniform_step_secs, uniform_offset_units): (u32, u16) =
+            detect_uniform_stride(1, minutes, hours, months, weekdays, !dom_wild);
         Ok(Self {
             seconds: 1,
             minutes,
@@ -98,6 +100,8 @@ impl CronSchedule {
             weekdays,
             day_restricted: !dom_wild,
             weekday_restricted: !dow_wild,
+            uniform_step_secs,
+            uniform_offset_units,
         })
     }
 
@@ -131,6 +135,8 @@ impl CronSchedule {
         let (months, _): (u64, bool) = parse_cron_field_bytes(f4, 1, 12, CRON_MODE_MONTHS)?;
         let (weekdays, dow_wild): (u64, bool) =
             parse_cron_field_bytes(f5, 0, 6, CRON_MODE_WEEKDAYS)?;
+        let (uniform_step_secs, uniform_offset_units): (u32, u16) =
+            detect_uniform_stride(seconds, minutes, hours, months, weekdays, !dom_wild);
         Ok(Self {
             seconds,
             minutes,
@@ -140,6 +146,8 @@ impl CronSchedule {
             weekdays,
             day_restricted: !dom_wild,
             weekday_restricted: !dow_wild,
+            uniform_step_secs,
+            uniform_offset_units,
         })
     }
 
@@ -403,7 +411,25 @@ impl CronSchedule {
             weekdays,
             day_restricted,
             weekday_restricted,
+            uniform_step_secs,
+            uniform_offset_units,
         } = self;
+        if *uniform_step_secs != 0 && after_unix_secs >= 0 {
+            let step: u64 = u64::from(*uniform_step_secs);
+            let off: u64 = if *seconds == 1 {
+                u64::from(*uniform_offset_units) * 60
+            } else {
+                u64::from(*uniform_offset_units)
+            };
+            let u: u64 = start_secs as u64;
+            let next: u64 = if u <= off {
+                off
+            } else {
+                let rem: u64 = (u - off) % step;
+                if rem == 0 { u } else { u + (step - rem) }
+            };
+            return i64::try_from(next).ok();
+        }
         if *seconds == 1 && *months == ALL_MONTHS_MASK && !*day_restricted && after_unix_secs >= 0 {
             let u_next: u64 = (after_unix_secs as u64) + 60;
             let start_days: u64 = u_next / 86_400;
@@ -595,6 +621,38 @@ impl CronSchedule {
         Some((next_month_start + i64::from(matched_day - 1)) * 86_400 + first_hms_secs)
     }
 
+    /// Fills `dst[1..count]` with a constant signed stride using 4-way independent lane arithmetic.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - First already-written matching timestamp at `dst[0]`.
+    /// - `i64` - Constant step in seconds between consecutive timestamps (positive or negative).
+    /// - `usize` - Total number of entries to produce (`>= 2`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= count`.
+    #[inline(always)]
+    unsafe fn fill_uniform_stride(first_ts: i64, step: i64, count: usize, dst: *mut i64) {
+        let s2: i64 = step * 2;
+        let s3: i64 = step * 3;
+        let s4: i64 = step * 4;
+        let mut base: i64 = first_ts;
+        let mut written: usize = 1;
+        unsafe {
+            while written + 4 <= count {
+                dst.add(written).write(base + step);
+                dst.add(written + 1).write(base + s2);
+                dst.add(written + 2).write(base + s3);
+                dst.add(written + 3).write(base + s4);
+                base += s4;
+                written += 4;
+            }
+            while written < count {
+                base += step;
+                dst.add(written).write(base);
+                written += 1;
+            }
+        }
+    }
+
     /// Fills `dst[1..count]` for single-HMS schedules restricted only by weekday mask via a 7-entry step LUT.
     ///
     /// # Arguments
@@ -690,7 +748,16 @@ impl CronSchedule {
             weekdays,
             day_restricted,
             weekday_restricted,
+            uniform_step_secs,
+            ..
         } = self;
+        if *uniform_step_secs != 0 {
+            unsafe {
+                Self::fill_uniform_stride(first_ts, i64::from(*uniform_step_secs), count, dst);
+                out.set_len(count);
+            }
+            return;
+        }
         let (mut cur_days, sod): (i64, u32) = if first_ts >= 0 {
             let u: u64 = first_ts as u64;
             let d: u64 = u / 86_400;
@@ -922,7 +989,23 @@ impl CronSchedule {
             weekdays,
             day_restricted,
             weekday_restricted,
+            uniform_step_secs,
+            uniform_offset_units,
         } = self;
+        if *uniform_step_secs != 0 && start_secs >= 0 {
+            let step: u64 = u64::from(*uniform_step_secs);
+            let off: u64 = if *seconds == 1 {
+                u64::from(*uniform_offset_units) * 60
+            } else {
+                u64::from(*uniform_offset_units)
+            };
+            let u: u64 = start_secs as u64;
+            if u >= off {
+                let rem: u64 = (u - off) % step;
+                return Some((u - rem) as i64);
+            }
+            return Some((off as i64) - (step as i64));
+        }
         if *seconds == 1 && *months == ALL_MONTHS_MASK && !*day_restricted && start_secs >= 0 {
             let u_start: u64 = start_secs as u64;
             let start_days: u64 = u_start / 86_400;
@@ -1080,6 +1163,77 @@ impl CronSchedule {
             }
         }
         None
+    }
+    /// Collects up to `count` prior matching Unix timestamps strictly less than `before_unix_secs` into reusable `out`.
+    ///
+    /// Emits timestamps in descending chronological order (most recent first), using a 4-way unrolled
+    /// constant-stride fast path for uniform schedules.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Exclusive upper bound Unix timestamp in seconds.
+    /// - `usize` - Maximum number of prior occurrences to collect.
+    /// - `&mut Vec<i64>` - Reusable output buffer cleared and populated in descending chronological order.
+    #[inline]
+    pub fn prev_n_before_into(&self, before_unix_secs: i64, count: usize, out: &mut Vec<i64>) {
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        let Some(first_ts) = self.prev_before(before_unix_secs) else {
+            return;
+        };
+        out.reserve(count);
+        let dst: *mut i64 = out.as_mut_ptr();
+        unsafe {
+            dst.write(first_ts);
+        }
+        if count == 1 {
+            unsafe {
+                out.set_len(1);
+            }
+            return;
+        }
+        let Self {
+            uniform_step_secs, ..
+        } = self;
+        if *uniform_step_secs != 0 {
+            unsafe {
+                Self::fill_uniform_stride(first_ts, -i64::from(*uniform_step_secs), count, dst);
+                out.set_len(count);
+            }
+            return;
+        }
+        let mut written: usize = 1;
+        let mut cur: i64 = first_ts;
+        while written < count {
+            let prev: i64 = self.prev_before(cur).unwrap_or(cur);
+            unsafe {
+                dst.add(written).write(prev);
+            }
+            cur = prev;
+            written += 1;
+        }
+        unsafe {
+            out.set_len(written);
+        }
+    }
+
+    /// Computes up to `count` prior matching Unix timestamps strictly less than `before_unix_secs`.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Exclusive upper bound Unix timestamp in seconds.
+    /// - `usize` - Maximum number of prior occurrences to collect.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<i64>` - Descending chronologically ordered matching timestamps.
+    #[inline]
+    pub fn prev_n_before(&self, before_unix_secs: i64, count: usize) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::with_capacity(count);
+        self.prev_n_before_into(before_unix_secs, count, &mut out);
+        out
     }
 }
 

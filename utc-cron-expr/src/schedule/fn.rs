@@ -257,6 +257,83 @@ pub(crate) fn parse_cron_field_bytes(
     Ok((mask, false))
 }
 
+/// Detects whether a compiled schedule fires at a constant UTC interval dividing 86,400 seconds.
+///
+/// Returns `(step_secs, offset_units)` where `step_secs == 0` indicates a non-uniform schedule.
+/// When `seconds == 1`, `offset_units` stores minutes (`offset_secs = offset_units * 60`);
+/// otherwise `offset_units` stores raw seconds (`< 60`).
+///
+/// # Arguments
+///
+/// - `u64` - Seconds bitmask (`0..=59`).
+/// - `u64` - Minutes bitmask (`0..=59`).
+/// - `u64` - Hours bitmask (`0..=23`).
+/// - `u64` - Months bitmask (`1..=12`).
+/// - `u64` - Weekdays bitmask (`0..=6`).
+/// - `bool` - Whether day-of-month is restricted.
+///
+/// # Returns
+///
+/// - `(u32, u16)` - `(uniform_step_secs, uniform_offset_units)` or `(0, 0)` when non-uniform.
+#[inline(always)]
+pub(crate) fn detect_uniform_stride(
+    seconds: u64,
+    minutes: u64,
+    hours: u64,
+    months: u64,
+    weekdays: u64,
+    day_restricted: bool,
+) -> (u32, u16) {
+    if day_restricted || months != ALL_MONTHS_MASK || weekdays != ALL_WEEKDAYS_MASK {
+        return (0, 0);
+    }
+    if seconds == 1 {
+        if hours == ALL_HOURS_MASK {
+            let m0: u32 = minutes.trailing_zeros();
+            if minutes == (1u64 << m0) {
+                return (3_600, m0 as u16);
+            }
+            let step_m: u32 = (minutes >> (m0 + 1)).trailing_zeros() + 1;
+            if 60u32.is_multiple_of(step_m)
+                && m0 < step_m
+                && minutes == (unsafe { *STEP_MASKS_60.get_unchecked(step_m as usize) } << m0)
+            {
+                return (step_m * 60, m0 as u16);
+            }
+            return (0, 0);
+        }
+        if (minutes & (minutes - 1)) == 0 {
+            let m0: u32 = minutes.trailing_zeros();
+            let h0: u32 = hours.trailing_zeros();
+            if hours == (1u64 << h0) {
+                return (86_400, (h0 * 60 + m0) as u16);
+            }
+            let step_h: u32 = (hours >> (h0 + 1)).trailing_zeros() + 1;
+            if 24u32.is_multiple_of(step_h)
+                && h0 < step_h
+                && hours == (unsafe { *STEP_MASKS_24.get_unchecked(step_h as usize) } << h0)
+            {
+                return (step_h * 3_600, (h0 * 60 + m0) as u16);
+            }
+        }
+        return (0, 0);
+    }
+    if minutes == ALL_MINUTES_MASK && hours == ALL_HOURS_MASK {
+        let s0: u32 = seconds.trailing_zeros();
+        if seconds == (1u64 << s0) {
+            return (60, s0 as u16);
+        }
+        let step_s: u32 = (seconds >> (s0 + 1)).trailing_zeros() + 1;
+        if 60u32.is_multiple_of(step_s)
+            && s0 < step_s
+            && seconds == (unsafe { *STEP_MASKS_60.get_unchecked(step_s as usize) } << s0)
+        {
+            return (step_s, s0 as u16);
+        }
+    }
+    (0, 0)
+}
+
 /// Computes the exact bitmask of valid matching day numbers (`1..=dim`) for a month in O(1).
 ///
 /// # Arguments
