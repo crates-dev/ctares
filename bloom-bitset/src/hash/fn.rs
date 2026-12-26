@@ -128,7 +128,501 @@ pub(crate) fn hash_one(bytes: &[u8]) -> u64 {
     wymix(a ^ MIX_M2, b ^ seed)
 }
 
-/// Computes two independent 64-bit hashes `(h1, h2)` of `bytes` with parallel 128-bit avalanche mixes.
+/// Applies one FIPS-197 AES encryption round (`MixColumns(ShiftRows(SubBytes(state))) ^ key`) in portable scalar math.
+///
+/// # Arguments
+///
+/// - `[u8; 16]` - 16-byte input state block.
+/// - `[u8; 16]` - 16-byte post-MixColumns round key XORed onto the output.
+///
+/// # Returns
+///
+/// - `[u8; 16]` - Bit-exact FIPS-197 AES round output matching ARMv8 `aese+aesmc` and x86_64 `aesenc`.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "aes")))]
+#[inline]
+fn aes_enc_round_scalar(state: [u8; 16], key: [u8; 16]) -> [u8; 16] {
+    let sb: [u8; 16] = [
+        AES_SBOX[state[0] as usize],
+        AES_SBOX[state[5] as usize],
+        AES_SBOX[state[10] as usize],
+        AES_SBOX[state[15] as usize],
+        AES_SBOX[state[4] as usize],
+        AES_SBOX[state[9] as usize],
+        AES_SBOX[state[14] as usize],
+        AES_SBOX[state[3] as usize],
+        AES_SBOX[state[8] as usize],
+        AES_SBOX[state[13] as usize],
+        AES_SBOX[state[2] as usize],
+        AES_SBOX[state[7] as usize],
+        AES_SBOX[state[12] as usize],
+        AES_SBOX[state[1] as usize],
+        AES_SBOX[state[6] as usize],
+        AES_SBOX[state[11] as usize],
+    ];
+    let mut out: [u8; 16] = [0u8; 16];
+    let mut c: usize = 0;
+    while c < 4 {
+        let base: usize = c * 4;
+        let s0: u8 = sb[base];
+        let s1: u8 = sb[base + 1];
+        let s2: u8 = sb[base + 2];
+        let s3: u8 = sb[base + 3];
+        let t: u8 = s0 ^ s1 ^ s2 ^ s3;
+        let x01: u8 = s0 ^ s1;
+        let x12: u8 = s1 ^ s2;
+        let x23: u8 = s2 ^ s3;
+        let x30: u8 = s3 ^ s0;
+        let m01: u8 = (x01 << 1) ^ (0x1b & 0u8.wrapping_sub(x01 >> 7));
+        let m12: u8 = (x12 << 1) ^ (0x1b & 0u8.wrapping_sub(x12 >> 7));
+        let m23: u8 = (x23 << 1) ^ (0x1b & 0u8.wrapping_sub(x23 >> 7));
+        let m30: u8 = (x30 << 1) ^ (0x1b & 0u8.wrapping_sub(x30 >> 7));
+        out[base] = s0 ^ t ^ m01 ^ key[base];
+        out[base + 1] = s1 ^ t ^ m12 ^ key[base + 1];
+        out[base + 2] = s2 ^ t ^ m23 ^ key[base + 2];
+        out[base + 3] = s3 ^ t ^ m30 ^ key[base + 3];
+        c += 1;
+    }
+    out
+}
+
+/// Loads a 16-byte block from `bytes` at `off`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source slice with `bytes.len() >= off + 16`.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `[u8; 16]` - Copied 16-byte block.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "aes")))]
+#[inline(always)]
+fn read_block_16(bytes: &[u8], off: usize) -> [u8; 16] {
+    unsafe { bytes.as_ptr().add(off).cast::<[u8; 16]>().read_unaligned() }
+}
+
+/// Computes a 128-bit AES-mixed hash pair `(h1, h2)` for `17..=32`-byte keys using portable scalar AES rounds.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input slice with length in `17..=32`.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Two independent 64-bit digests matching hardware ARMv8 AES and x86_64 AES-NI bit-for-bit.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "aes")))]
+#[inline]
+fn hash_pair_aes_17_32_scalar(bytes: &[u8]) -> (u64, u64) {
+    let len: usize = bytes.len();
+    let mut lo: [u8; 16] = read_block_16(bytes, 0);
+    let mut hi: [u8; 16] = read_block_16(bytes, len - 16);
+    let len_le: [u8; 8] = (len as u64).to_le_bytes();
+    let mut i: usize = 0;
+    while i < 8 {
+        lo[i] ^= AES_KEY0[i] ^ len_le[i];
+        lo[i + 8] ^= AES_KEY0[i + 8];
+        hi[i] ^= AES_KEY1[i];
+        hi[i + 8] ^= AES_KEY1[i + 8];
+        i += 1;
+    }
+    let a: [u8; 16] = aes_enc_round_scalar(lo, [0u8; 16]);
+    let b: [u8; 16] = aes_enc_round_scalar(hi, [0u8; 16]);
+    let mut ab: [u8; 16] = [0u8; 16];
+    let mut j: usize = 0;
+    while j < 16 {
+        ab[j] = a[j] ^ b[j];
+        j += 1;
+    }
+    let out: [u8; 16] = aes_enc_round_scalar(ab, [0u8; 16]);
+    (
+        u64::from_le_bytes([
+            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+        ]),
+        u64::from_le_bytes([
+            out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15],
+        ]),
+    )
+}
+
+/// Computes a 128-bit AES-mixed hash pair `(h1, h2)` for `33..=64`-byte keys using portable scalar AES rounds.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input slice with length in `33..=64`.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Two independent 64-bit digests matching hardware ARMv8 AES and x86_64 AES-NI bit-for-bit.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "aes")))]
+#[inline]
+fn hash_pair_aes_33_64_scalar(bytes: &[u8]) -> (u64, u64) {
+    let len: usize = bytes.len();
+    let mut b0: [u8; 16] = read_block_16(bytes, 0);
+    let b1: [u8; 16] = read_block_16(bytes, 16);
+    let mut b2: [u8; 16] = read_block_16(bytes, len - 32);
+    let b3: [u8; 16] = read_block_16(bytes, len - 16);
+    let len_le: [u8; 8] = (len as u64).to_le_bytes();
+    let mut i: usize = 0;
+    while i < 8 {
+        b0[i] ^= AES_KEY0[i] ^ len_le[i];
+        b0[i + 8] ^= AES_KEY0[i + 8];
+        b2[i] ^= AES_KEY1[i];
+        b2[i + 8] ^= AES_KEY1[i + 8];
+        i += 1;
+    }
+    let a: [u8; 16] = aes_enc_round_scalar(b0, b1);
+    let b: [u8; 16] = aes_enc_round_scalar(b2, b3);
+    let c: [u8; 16] = aes_enc_round_scalar(a, b);
+    let out: [u8; 16] = aes_enc_round_scalar(c, AES_KEY1);
+    (
+        u64::from_le_bytes([
+            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+        ]),
+        u64::from_le_bytes([
+            out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15],
+        ]),
+    )
+}
+
+/// Computes a 128-bit hardware AES hash pair `(h1, h2)` for `17..=32`-byte keys on ARMv8 `aes`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input slice with length in `17..=32`.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Two independent 64-bit digests.
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+#[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+#[inline(always)]
+unsafe fn hash_pair_aes_17_32_aarch64(bytes: &[u8]) -> (u64, u64) {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
+        let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
+        let len_v: uint64x2_t = vsetq_lane_u64(len as u64, vdupq_n_u64(0), 0);
+        let k0: uint8x16_t = vreinterpretq_u8_u64(veorq_u64(key0, len_v));
+        let lo: uint8x16_t = vld1q_u8(ptr);
+        let hi: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+        let a: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo, k0));
+        let b: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi, key1));
+        let out: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a, b)));
+        (vgetq_lane_u64(out, 0), vgetq_lane_u64(out, 1))
+    }
+}
+
+/// Computes a 128-bit hardware AES hash pair `(h1, h2)` for `33..=64`-byte keys on ARMv8 `aes`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input slice with length in `33..=64`.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Two independent 64-bit digests.
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+#[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+#[inline(always)]
+unsafe fn hash_pair_aes_33_64_aarch64(bytes: &[u8]) -> (u64, u64) {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
+        let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
+        let len_v: uint64x2_t = vsetq_lane_u64(len as u64, vdupq_n_u64(0), 0);
+        let k0: uint8x16_t = vreinterpretq_u8_u64(veorq_u64(key0, len_v));
+        let b0: uint8x16_t = vld1q_u8(ptr);
+        let b1: uint8x16_t = vld1q_u8(ptr.add(16));
+        let b2: uint8x16_t = vld1q_u8(ptr.add(len - 32));
+        let b3: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+        let a: uint8x16_t = veorq_u8(vaesmcq_u8(vaeseq_u8(b0, k0)), b1);
+        let b: uint8x16_t = veorq_u8(vaesmcq_u8(vaeseq_u8(b2, key1)), b3);
+        let c: uint8x16_t = vaesmcq_u8(vaeseq_u8(a, vdupq_n_u8(0)));
+        let d: uint8x16_t = vaesmcq_u8(vaeseq_u8(c, b));
+        let out: uint64x2_t = vreinterpretq_u64_u8(veorq_u8(d, key1));
+        (vgetq_lane_u64(out, 0), vgetq_lane_u64(out, 1))
+    }
+}
+
+/// Computes four independent `(h1, h2)` digest pairs inside an ARMv8 `aes`-enabled caller with full inlining of 4-way AES on `17..=32`-byte keys.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First key slice.
+/// - `&[u8]` - Second key slice.
+/// - `&[u8]` - Third key slice.
+/// - `&[u8]` - Fourth key slice.
+///
+/// # Returns
+///
+/// - `[(u64, u64); 4]` - Four `(h1, h2)` digest pairs matching [`hash_pair`].
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+#[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+#[inline(always)]
+pub(crate) unsafe fn hash_pair_4_aarch64_aes(
+    k0: &[u8],
+    k1: &[u8],
+    k2: &[u8],
+    k3: &[u8],
+) -> [(u64, u64); 4] {
+    let l0: usize = k0.len();
+    let l1: usize = k1.len();
+    let l2: usize = k2.len();
+    let l3: usize = k3.len();
+    if (l0.wrapping_sub(17) | l1.wrapping_sub(17) | l2.wrapping_sub(17) | l3.wrapping_sub(17)) < 16
+    {
+        return unsafe { hash_pair_4_aes_17_32_aarch64(k0, k1, k2, k3) };
+    }
+    hash_pair_4(k0, k1, k2, k3)
+}
+
+/// Computes four independent 128-bit hardware AES hash pairs in parallel for `17..=32`-byte keys on ARMv8 `aes`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First key slice (`17..=32` bytes).
+/// - `&[u8]` - Second key slice (`17..=32` bytes).
+/// - `&[u8]` - Third key slice (`17..=32` bytes).
+/// - `&[u8]` - Fourth key slice (`17..=32` bytes).
+///
+/// # Returns
+///
+/// - `[(u64, u64); 4]` - Four `(h1, h2)` digest pairs matching [`hash_pair`].
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+#[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+#[inline(always)]
+unsafe fn hash_pair_4_aes_17_32_aarch64(
+    k0: &[u8],
+    k1: &[u8],
+    k2: &[u8],
+    k3: &[u8],
+) -> [(u64, u64); 4] {
+    let l0: usize = k0.len();
+    let l1: usize = k1.len();
+    let l2: usize = k2.len();
+    let l3: usize = k3.len();
+    unsafe {
+        let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
+        let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
+        let zero: uint64x2_t = vdupq_n_u64(0);
+        let p0: *const u8 = k0.as_ptr();
+        let p1: *const u8 = k1.as_ptr();
+        let p2: *const u8 = k2.as_ptr();
+        let p3: *const u8 = k3.as_ptr();
+        let (rk0, rk1, rk2, rk3, hi0, hi1, hi2, hi3): (
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+        ) = if ((l0 ^ l1) | (l2 ^ l3) | (l0 ^ l2)) == 0 {
+            let rk: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(l0 as u64, zero, 0)));
+            let off: usize = l0 - 16;
+            (
+                rk,
+                rk,
+                rk,
+                rk,
+                vld1q_u8(p0.add(off)),
+                vld1q_u8(p1.add(off)),
+                vld1q_u8(p2.add(off)),
+                vld1q_u8(p3.add(off)),
+            )
+        } else {
+            (
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(l0 as u64, zero, 0))),
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(l1 as u64, zero, 0))),
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(l2 as u64, zero, 0))),
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(l3 as u64, zero, 0))),
+                vld1q_u8(p0.add(l0 - 16)),
+                vld1q_u8(p1.add(l1 - 16)),
+                vld1q_u8(p2.add(l2 - 16)),
+                vld1q_u8(p3.add(l3 - 16)),
+            )
+        };
+        let lo0: uint8x16_t = vld1q_u8(p0);
+        let lo1: uint8x16_t = vld1q_u8(p1);
+        let lo2: uint8x16_t = vld1q_u8(p2);
+        let lo3: uint8x16_t = vld1q_u8(p3);
+        let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo0, rk0));
+        let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi0, key1));
+        let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo1, rk1));
+        let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi1, key1));
+        let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo2, rk2));
+        let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi2, key1));
+        let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo3, rk3));
+        let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi3, key1));
+        let o0: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0)));
+        let o1: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1)));
+        let o2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2)));
+        let o3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3)));
+        [
+            (vgetq_lane_u64(o0, 0), vgetq_lane_u64(o0, 1)),
+            (vgetq_lane_u64(o1, 0), vgetq_lane_u64(o1, 1)),
+            (vgetq_lane_u64(o2, 0), vgetq_lane_u64(o2, 1)),
+            (vgetq_lane_u64(o3, 0), vgetq_lane_u64(o3, 1)),
+        ]
+    }
+}
+
+/// Computes a 128-bit hardware AES-NI hash pair `(h1, h2)` for `17..=32`-byte keys on x86_64.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input slice with length in `17..=32`.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Two independent 64-bit digests matching ARMv8 AES and scalar fallback bit-for-bit.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "aes", not(debug_assertions)))]
+#[target_feature(enable = "aes,sse4.1")]
+unsafe fn hash_pair_aes_17_32_x86(bytes: &[u8]) -> (u64, u64) {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let key0: __m128i = _mm_loadu_si128(AES_KEY0.as_ptr().cast::<__m128i>());
+        let key1: __m128i = _mm_loadu_si128(AES_KEY1.as_ptr().cast::<__m128i>());
+        let k0: __m128i = _mm_xor_si128(key0, _mm_cvtsi64_si128(len as i64));
+        let zero: __m128i = _mm_setzero_si128();
+        let lo: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let hi: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+        let a: __m128i = _mm_aesenc_si128(_mm_xor_si128(lo, k0), zero);
+        let b: __m128i = _mm_aesenc_si128(_mm_xor_si128(hi, key1), zero);
+        let out: __m128i = _mm_aesenc_si128(_mm_xor_si128(a, b), zero);
+        (
+            _mm_cvtsi128_si64(out) as u64,
+            _mm_extract_epi64(out, 1) as u64,
+        )
+    }
+}
+
+/// Computes a 128-bit hardware AES-NI hash pair `(h1, h2)` for `33..=64`-byte keys on x86_64.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input slice with length in `33..=64`.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Two independent 64-bit digests matching ARMv8 AES and scalar fallback bit-for-bit.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "aes", not(debug_assertions)))]
+#[target_feature(enable = "aes,sse4.1")]
+unsafe fn hash_pair_aes_33_64_x86(bytes: &[u8]) -> (u64, u64) {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let key0: __m128i = _mm_loadu_si128(AES_KEY0.as_ptr().cast::<__m128i>());
+        let key1: __m128i = _mm_loadu_si128(AES_KEY1.as_ptr().cast::<__m128i>());
+        let k0: __m128i = _mm_xor_si128(key0, _mm_cvtsi64_si128(len as i64));
+        let b0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let b1: __m128i = _mm_loadu_si128(ptr.add(16).cast::<__m128i>());
+        let b2: __m128i = _mm_loadu_si128(ptr.add(len - 32).cast::<__m128i>());
+        let b3: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+        let a: __m128i = _mm_aesenc_si128(_mm_xor_si128(b0, k0), b1);
+        let b: __m128i = _mm_aesenc_si128(_mm_xor_si128(b2, key1), b3);
+        let c: __m128i = _mm_aesenc_si128(a, b);
+        let out: __m128i = _mm_aesenc_si128(c, key1);
+        (
+            _mm_cvtsi128_si64(out) as u64,
+            _mm_extract_epi64(out, 1) as u64,
+        )
+    }
+}
+
+/// Computes four independent 128-bit hardware AES-NI hash pairs in parallel for `17..=32`-byte keys on x86_64.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First key slice (`17..=32` bytes).
+/// - `&[u8]` - Second key slice (`17..=32` bytes).
+/// - `&[u8]` - Third key slice (`17..=32` bytes).
+/// - `&[u8]` - Fourth key slice (`17..=32` bytes).
+///
+/// # Returns
+///
+/// - `[(u64, u64); 4]` - Four `(h1, h2)` digest pairs matching [`hash_pair`].
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "aes", not(debug_assertions)))]
+#[target_feature(enable = "aes,sse4.1")]
+unsafe fn hash_pair_4_aes_17_32_x86(k0: &[u8], k1: &[u8], k2: &[u8], k3: &[u8]) -> [(u64, u64); 4] {
+    let l0: usize = k0.len();
+    let l1: usize = k1.len();
+    let l2: usize = k2.len();
+    let l3: usize = k3.len();
+    unsafe {
+        let key0: __m128i = _mm_loadu_si128(AES_KEY0.as_ptr().cast::<__m128i>());
+        let key1: __m128i = _mm_loadu_si128(AES_KEY1.as_ptr().cast::<__m128i>());
+        let p0: *const u8 = k0.as_ptr();
+        let p1: *const u8 = k1.as_ptr();
+        let p2: *const u8 = k2.as_ptr();
+        let p3: *const u8 = k3.as_ptr();
+        let rk0: __m128i = _mm_xor_si128(key0, _mm_cvtsi64_si128(l0 as i64));
+        let rk1: __m128i = _mm_xor_si128(key0, _mm_cvtsi64_si128(l1 as i64));
+        let rk2: __m128i = _mm_xor_si128(key0, _mm_cvtsi64_si128(l2 as i64));
+        let rk3: __m128i = _mm_xor_si128(key0, _mm_cvtsi64_si128(l3 as i64));
+        let zero: __m128i = _mm_setzero_si128();
+        let hi0: __m128i = _mm_loadu_si128(p0.add(l0 - 16).cast::<__m128i>());
+        let hi1: __m128i = _mm_loadu_si128(p1.add(l1 - 16).cast::<__m128i>());
+        let hi2: __m128i = _mm_loadu_si128(p2.add(l2 - 16).cast::<__m128i>());
+        let hi3: __m128i = _mm_loadu_si128(p3.add(l3 - 16).cast::<__m128i>());
+        let lo0: __m128i = _mm_loadu_si128(p0.cast::<__m128i>());
+        let lo1: __m128i = _mm_loadu_si128(p1.cast::<__m128i>());
+        let lo2: __m128i = _mm_loadu_si128(p2.cast::<__m128i>());
+        let lo3: __m128i = _mm_loadu_si128(p3.cast::<__m128i>());
+        let a0: __m128i = _mm_aesenc_si128(_mm_xor_si128(lo0, rk0), zero);
+        let b0: __m128i = _mm_aesenc_si128(_mm_xor_si128(hi0, key1), zero);
+        let a1: __m128i = _mm_aesenc_si128(_mm_xor_si128(lo1, rk1), zero);
+        let b1: __m128i = _mm_aesenc_si128(_mm_xor_si128(hi1, key1), zero);
+        let a2: __m128i = _mm_aesenc_si128(_mm_xor_si128(lo2, rk2), zero);
+        let b2: __m128i = _mm_aesenc_si128(_mm_xor_si128(hi2, key1), zero);
+        let a3: __m128i = _mm_aesenc_si128(_mm_xor_si128(lo3, rk3), zero);
+        let b3: __m128i = _mm_aesenc_si128(_mm_xor_si128(hi3, key1), zero);
+        let o0: __m128i = _mm_aesenc_si128(_mm_xor_si128(a0, b0), zero);
+        let o1: __m128i = _mm_aesenc_si128(_mm_xor_si128(a1, b1), zero);
+        let o2: __m128i = _mm_aesenc_si128(_mm_xor_si128(a2, b2), zero);
+        let o3: __m128i = _mm_aesenc_si128(_mm_xor_si128(a3, b3), zero);
+        [
+            (
+                _mm_cvtsi128_si64(o0) as u64,
+                _mm_extract_epi64(o0, 1) as u64,
+            ),
+            (
+                _mm_cvtsi128_si64(o1) as u64,
+                _mm_extract_epi64(o1, 1) as u64,
+            ),
+            (
+                _mm_cvtsi128_si64(o2) as u64,
+                _mm_extract_epi64(o2, 1) as u64,
+            ),
+            (
+                _mm_cvtsi128_si64(o3) as u64,
+                _mm_extract_epi64(o3, 1) as u64,
+            ),
+        ]
+    }
+}
+
+/// Computes two independent 64-bit hashes `(h1, h2)` of `bytes` with hardware AES mixing on `17..=64`-byte keys and WyHash elsewhere.
 ///
 /// # Arguments
 ///
@@ -139,7 +633,45 @@ pub(crate) fn hash_one(bytes: &[u8]) -> u64 {
 /// - `(u64, u64)` - Two independent 64-bit digests for double-hashing and block selection.
 #[inline(always)]
 pub(crate) fn hash_pair(bytes: &[u8]) -> (u64, u64) {
-    let seed: u64 = FNV_OFFSET ^ (bytes.len() as u64);
+    let len: usize = bytes.len();
+    if len.wrapping_sub(17) < 48 {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_feature = "aes", target_os = "macos"))]
+        {
+            return if len <= 32 {
+                unsafe { hash_pair_aes_17_32_aarch64(bytes) }
+            } else {
+                unsafe { hash_pair_aes_33_64_aarch64(bytes) }
+            };
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "aes"))]
+        {
+            return if len <= 32 {
+                unsafe { hash_pair_aes_17_32_x86(bytes) }
+            } else {
+                unsafe { hash_pair_aes_33_64_x86(bytes) }
+            };
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "aes")))]
+        {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if has_x86_aes() {
+                return if len <= 32 {
+                    unsafe { hash_pair_aes_17_32_x86(bytes) }
+                } else {
+                    unsafe { hash_pair_aes_33_64_x86(bytes) }
+                };
+            }
+            return if len <= 32 {
+                hash_pair_aes_17_32_scalar(bytes)
+            } else {
+                hash_pair_aes_33_64_scalar(bytes)
+            };
+        }
+    }
+    let seed: u64 = FNV_OFFSET ^ (len as u64);
     let (a, b): (u64, u64) = extract_pair(bytes, seed);
     let r: u128 = ((a ^ MIX_M2) as u128).wrapping_mul((b ^ seed) as u128);
     let lo: u64 = r as u64;
@@ -147,7 +679,7 @@ pub(crate) fn hash_pair(bytes: &[u8]) -> (u64, u64) {
     (lo ^ hi, hi ^ lo.rotate_left(32))
 }
 
-/// Computes four independent `(h1, h2)` hash pairs in parallel with hoisted length classification.
+/// Computes four independent `(h1, h2)` hash pairs in parallel with hoisted length classification and 4-way hardware AES on `17..=32`-byte keys.
 ///
 /// Produces bit-for-bit identical digests to four calls to [`hash_pair`], eliminating per-key
 /// length branches and exposing 4-way instruction-level parallelism on uniform short keys.
@@ -170,44 +702,30 @@ pub(crate) fn hash_pair_4(k0: &[u8], k1: &[u8], k2: &[u8], k3: &[u8]) -> [(u64, 
     let l3: usize = k3.len();
     if (l0.wrapping_sub(17) | l1.wrapping_sub(17) | l2.wrapping_sub(17) | l3.wrapping_sub(17)) < 16
     {
-        let seed0: u64 = FNV_OFFSET ^ (l0 as u64);
-        let seed1: u64 = FNV_OFFSET ^ (l1 as u64);
-        let seed2: u64 = FNV_OFFSET ^ (l2 as u64);
-        let seed3: u64 = FNV_OFFSET ^ (l3 as u64);
-        let a0: u64 =
-            read_u64_le(k0, 0).wrapping_add(read_u64_le(k0, l0 - 16).rotate_left(29)) ^ MIX_M1;
-        let b0: u64 =
-            read_u64_le(k0, 8).wrapping_add(read_u64_le(k0, l0 - 8).rotate_left(35)) ^ MIX_INC;
-        let a1: u64 =
-            read_u64_le(k1, 0).wrapping_add(read_u64_le(k1, l1 - 16).rotate_left(29)) ^ MIX_M1;
-        let b1: u64 =
-            read_u64_le(k1, 8).wrapping_add(read_u64_le(k1, l1 - 8).rotate_left(35)) ^ MIX_INC;
-        let a2: u64 =
-            read_u64_le(k2, 0).wrapping_add(read_u64_le(k2, l2 - 16).rotate_left(29)) ^ MIX_M1;
-        let b2: u64 =
-            read_u64_le(k2, 8).wrapping_add(read_u64_le(k2, l2 - 8).rotate_left(35)) ^ MIX_INC;
-        let a3: u64 =
-            read_u64_le(k3, 0).wrapping_add(read_u64_le(k3, l3 - 16).rotate_left(29)) ^ MIX_M1;
-        let b3: u64 =
-            read_u64_le(k3, 8).wrapping_add(read_u64_le(k3, l3 - 8).rotate_left(35)) ^ MIX_INC;
-        let r0: u128 = ((a0 ^ MIX_M2) as u128).wrapping_mul((b0 ^ seed0) as u128);
-        let r1: u128 = ((a1 ^ MIX_M2) as u128).wrapping_mul((b1 ^ seed1) as u128);
-        let r2: u128 = ((a2 ^ MIX_M2) as u128).wrapping_mul((b2 ^ seed2) as u128);
-        let r3: u128 = ((a3 ^ MIX_M2) as u128).wrapping_mul((b3 ^ seed3) as u128);
-        let lo0: u64 = r0 as u64;
-        let hi0: u64 = (r0 >> 64) as u64;
-        let lo1: u64 = r1 as u64;
-        let hi1: u64 = (r1 >> 64) as u64;
-        let lo2: u64 = r2 as u64;
-        let hi2: u64 = (r2 >> 64) as u64;
-        let lo3: u64 = r3 as u64;
-        let hi3: u64 = (r3 >> 64) as u64;
-        return [
-            (lo0 ^ hi0, hi0 ^ lo0.rotate_left(32)),
-            (lo1 ^ hi1, hi1 ^ lo1.rotate_left(32)),
-            (lo2 ^ hi2, hi2 ^ lo2.rotate_left(32)),
-            (lo3 ^ hi3, hi3 ^ lo3.rotate_left(32)),
-        ];
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_feature = "aes", target_os = "macos"))]
+        {
+            return unsafe { hash_pair_4_aes_17_32_aarch64(k0, k1, k2, k3) };
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "aes"))]
+        {
+            return unsafe { hash_pair_4_aes_17_32_x86(k0, k1, k2, k3) };
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "aes")))]
+        {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if has_x86_aes() {
+                return unsafe { hash_pair_4_aes_17_32_x86(k0, k1, k2, k3) };
+            }
+            return [
+                hash_pair_aes_17_32_scalar(k0),
+                hash_pair_aes_17_32_scalar(k1),
+                hash_pair_aes_17_32_scalar(k2),
+                hash_pair_aes_17_32_scalar(k3),
+            ];
+        }
     }
     if (l0.wrapping_sub(8) <= 8)
         & (l1.wrapping_sub(8) <= 8)
@@ -242,6 +760,19 @@ pub(crate) fn hash_pair_4(k0: &[u8], k1: &[u8], k2: &[u8], k3: &[u8]) -> [(u64, 
         ];
     }
     [hash_pair(k0), hash_pair(k1), hash_pair(k2), hash_pair(k3)]
+}
+
+/// Returns whether the host x86_64 CPU supports AES-NI + SSE4.1 at runtime in non-debug builds.
+///
+/// # Returns
+///
+/// - `bool` - `true` when AES-NI and SSE4.1 instructions are supported at runtime.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "aes"))]
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+fn has_x86_aes() -> bool {
+    is_x86_feature_detected!("aes") && is_x86_feature_detected!("sse4.1")
 }
 
 /// Returns whether the host x86_64 CPU supports AVX2 at runtime in non-debug builds.

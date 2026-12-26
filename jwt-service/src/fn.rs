@@ -2156,6 +2156,462 @@ unsafe fn b64url_verify_sig_quad_regs_aarch64(
     }
 }
 
+/// Encodes four finalized NEON `(abcd, efgh)` digests directly into `out_ptrs` (each 43 writable bytes), sharing the Base64URL shuffle and LUT registers across all four signatures.
+///
+/// # Arguments
+///
+/// - `[(uint32x4_t, uint32x4_t); 4]` - Four finalized `(abcd, efgh)` HMAC-SHA256 digests.
+/// - `[*mut u8; 4]` - Four destination pointers each holding at least 43 writable bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn b64url_encode_sig_quad_regs_into_aarch64(
+    digests: [(uint32x4_t, uint32x4_t); 4],
+    out_ptrs: [*mut u8; 4],
+) {
+    // SAFETY: Constant NEON tables have 16/64 readable bytes and each pointer has 43 writable bytes.
+    unsafe {
+        let zero: uint8x16_t = vdupq_n_u8(0);
+        let shuf: uint8x16_t = vld1q_u8(B64URL_SIG_SHUF.as_ptr());
+        let mask_even: uint32x4_t = vdupq_n_u32(0x0FC0_FC00);
+        let mask_odd: uint32x4_t = vdupq_n_u32(0x003F_03F0);
+        let shift_even: int16x8_t = vld1q_s16(B64URL_SIG_SHIFT_EVEN.as_ptr());
+        let shift_odd: int16x8_t = vld1q_s16(B64URL_SIG_SHIFT_ODD.as_ptr());
+        let tbl_ptr: *const u8 = B64URL_ENCODE_TABLE.as_ptr();
+        let tbl: uint8x16x4_t = uint8x16x4_t(
+            vld1q_u8(tbl_ptr),
+            vld1q_u8(tbl_ptr.add(16)),
+            vld1q_u8(tbl_ptr.add(32)),
+            vld1q_u8(tbl_ptr.add(48)),
+        );
+        let mut lane: usize = 0;
+        while lane < 4 {
+            let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(digests[lane].0));
+            let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(digests[lane].1));
+            let c1: uint8x16_t = vextq_u8(b0, b1, 12);
+            let c2: uint8x16_t = vextq_u8(b1, zero, 8);
+            let e0: uint8x16_t =
+                b64url_encode_12_aarch64(b0, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+            let e1: uint8x16_t =
+                b64url_encode_12_aarch64(c1, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+            let e2: uint8x16_t =
+                b64url_encode_12_aarch64(c2, shuf, mask_even, mask_odd, shift_even, shift_odd, tbl);
+            let dst: *mut u8 = out_ptrs[lane];
+            vst1q_u8(dst, e0);
+            vst1q_u8(dst.add(16), e1);
+            vst1q_u8(dst.add(HS256_SIGNATURE_B64_LEN - 16), vextq_u8(e1, e2, 11));
+            lane += 1;
+        }
+    }
+}
+
+/// Computes four 43-byte Base64URL HS256 signatures in parallel via 4-way interleaved ARMv8 SHA-2 and shared-LUT NEON Base64URL encoding.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `[&[u8]; 4]` - Four signing inputs (`header_b64.payload_b64`).
+/// - `[*mut u8; 4]` - Four destination pointers each holding at least 43 writable bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[inline]
+unsafe fn hmac_sha256_sign_b64_batch_4_aarch64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    messages: [&[u8]; 4],
+    out_ptrs: [*mut u8; 4],
+) {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support; midstates hold 8 words and each output holds 43 bytes.
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
+        let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
+        let (c0, r0): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            messages[0].as_chunks::<SHA256_BLOCK_LEN>();
+        let (c1, r1): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            messages[1].as_chunks::<SHA256_BLOCK_LEN>();
+        let (c2, r2): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            messages[2].as_chunks::<SHA256_BLOCK_LEN>();
+        let (c3, r3): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            messages[3].as_chunks::<SHA256_BLOCK_LEN>();
+        let common: usize = c0.len().min(c1.len()).min(c2.len()).min(c3.len());
+        let mut states: [(uint32x4_t, uint32x4_t); 4] = sha256_block_quad_shared_regs_aarch64(
+            (in_abcd, in_efgh),
+            [
+                sha256_load_words_aarch64(c0[0].as_ptr()),
+                sha256_load_words_aarch64(c1[0].as_ptr()),
+                sha256_load_words_aarch64(c2[0].as_ptr()),
+                sha256_load_words_aarch64(c3[0].as_ptr()),
+            ],
+            k_ptr,
+        );
+        let mut idx: usize = 1;
+        while idx < common {
+            sha256_block_quad_distinct_regs_aarch64(
+                &mut states,
+                [
+                    sha256_load_words_aarch64(c0[idx].as_ptr()),
+                    sha256_load_words_aarch64(c1[idx].as_ptr()),
+                    sha256_load_words_aarch64(c2[idx].as_ptr()),
+                    sha256_load_words_aarch64(c3[idx].as_ptr()),
+                ],
+                k_ptr,
+            );
+            idx += 1;
+        }
+        let bits: [u64; 4] = [
+            ((SHA256_BLOCK_LEN + messages[0].len()) as u64).wrapping_mul(8),
+            ((SHA256_BLOCK_LEN + messages[1].len()) as u64).wrapping_mul(8),
+            ((SHA256_BLOCK_LEN + messages[2].len()) as u64).wrapping_mul(8),
+            ((SHA256_BLOCK_LEN + messages[3].len()) as u64).wrapping_mul(8),
+        ];
+        if c0.len() == common
+            && c1.len() == common
+            && c2.len() == common
+            && c3.len() == common
+            && r0.len() < 56
+            && r1.len() < 56
+            && r2.len() < 56
+            && r3.len() < 56
+        {
+            let mut bufs: [[u8; SHA256_BLOCK_LEN]; 4] = [[0u8; SHA256_BLOCK_LEN]; 4];
+            let rems: [&[u8]; 4] = [r0, r1, r2, r3];
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let rem_s: &[u8] = rems[lane];
+                if !rem_s.is_empty() {
+                    copy_short_le64(rem_s.as_ptr(), bufs[lane].as_mut_ptr(), rem_s.len());
+                }
+                bufs[lane][rem_s.len()] = 0x80;
+                write_unaligned(
+                    bufs[lane].as_mut_ptr().add(56).cast::<u64>(),
+                    bits[lane].to_be(),
+                );
+                lane += 1;
+            }
+            sha256_block_quad_distinct_regs_aarch64(
+                &mut states,
+                [
+                    sha256_load_words_aarch64(bufs[0].as_ptr()),
+                    sha256_load_words_aarch64(bufs[1].as_ptr()),
+                    sha256_load_words_aarch64(bufs[2].as_ptr()),
+                    sha256_load_words_aarch64(bufs[3].as_ptr()),
+                ],
+                k_ptr,
+            );
+        } else {
+            let tail_off: usize = common * SHA256_BLOCK_LEN;
+            let mut lane: usize = 0;
+            while lane < 4 {
+                states[lane] = sha256_absorb_tail_aarch64(
+                    states[lane].0,
+                    states[lane].1,
+                    bits[lane],
+                    &messages[lane][tail_off..],
+                    k_ptr,
+                );
+                lane += 1;
+            }
+        }
+        let out_abcd: uint32x4_t = vld1q_u32(outer_state.as_ptr());
+        let out_efgh: uint32x4_t = vld1q_u32(outer_state.as_ptr().add(4));
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+        let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
+        let finals: [(uint32x4_t, uint32x4_t); 4] = sha256_block_quad_shared_regs_aarch64(
+            (out_abcd, out_efgh),
+            [
+                [states[0].0, states[0].1, pad2, pad3],
+                [states[1].0, states[1].1, pad2, pad3],
+                [states[2].0, states[2].1, pad2, pad3],
+                [states[3].0, states[3].1, pad2, pad3],
+            ],
+            k_ptr,
+        );
+        b64url_encode_sig_quad_regs_into_aarch64(finals, out_ptrs);
+    }
+}
+
+/// Compresses two independent 16-word SHA-256 blocks in parallel using dual-stream x86_64 Intel SHA-NI.
+///
+/// # Arguments
+///
+/// - `(__m128i, __m128i)` - First stream `(abef, cdgh)` state.
+/// - `(__m128i, __m128i)` - Second stream `(abef, cdgh)` state.
+/// - `[__m128i; 4]` - First stream 16 big-endian words.
+/// - `[__m128i; 4]` - Second stream 16 big-endian words.
+/// - `*const __m128i` - Pointer to `SHA256_K`.
+///
+/// # Returns
+///
+/// - `((__m128i, __m128i), (__m128i, __m128i))` - Updated `(abef, cdgh)` pairs for both streams.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn sha256_block_dual_words_x86_sha(
+    init_a: (__m128i, __m128i),
+    init_b: (__m128i, __m128i),
+    words_a: [__m128i; 4],
+    words_b: [__m128i; 4],
+    k_ptr: *const __m128i,
+) -> ((__m128i, __m128i), (__m128i, __m128i)) {
+    let (a0_save, a1_save): (__m128i, __m128i) = init_a;
+    let (b0_save, b1_save): (__m128i, __m128i) = init_b;
+    let [mut ma0, mut ma1, mut ma2, mut ma3]: [__m128i; 4] = words_a;
+    let [mut mb0, mut mb1, mut mb2, mut mb3]: [__m128i; 4] = words_b;
+    unsafe {
+        let mut sa0: __m128i = a0_save;
+        let mut sa1: __m128i = a1_save;
+        let mut sb0: __m128i = b0_save;
+        let mut sb1: __m128i = b1_save;
+        let mut rg: usize = 0;
+        while rg < 12 {
+            let k0: __m128i = _mm_loadu_si128(k_ptr.add(rg));
+            let mut msga0: __m128i = _mm_add_epi32(ma0, k0);
+            let mut msgb0: __m128i = _mm_add_epi32(mb0, k0);
+            sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga0);
+            sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb0);
+            msga0 = _mm_shuffle_epi32(msga0, 0x0E);
+            msgb0 = _mm_shuffle_epi32(msgb0, 0x0E);
+            sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga0);
+            sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb0);
+            ma0 = _mm_sha256msg1_epu32(ma0, ma1);
+            mb0 = _mm_sha256msg1_epu32(mb0, mb1);
+            ma0 = _mm_sha256msg2_epu32(_mm_add_epi32(ma0, _mm_alignr_epi8(ma3, ma2, 4)), ma3);
+            mb0 = _mm_sha256msg2_epu32(_mm_add_epi32(mb0, _mm_alignr_epi8(mb3, mb2, 4)), mb3);
+            let k1: __m128i = _mm_loadu_si128(k_ptr.add(rg + 1));
+            let mut msga1: __m128i = _mm_add_epi32(ma1, k1);
+            let mut msgb1: __m128i = _mm_add_epi32(mb1, k1);
+            sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga1);
+            sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb1);
+            msga1 = _mm_shuffle_epi32(msga1, 0x0E);
+            msgb1 = _mm_shuffle_epi32(msgb1, 0x0E);
+            sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga1);
+            sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb1);
+            ma1 = _mm_sha256msg1_epu32(ma1, ma2);
+            mb1 = _mm_sha256msg1_epu32(mb1, mb2);
+            ma1 = _mm_sha256msg2_epu32(_mm_add_epi32(ma1, _mm_alignr_epi8(ma0, ma3, 4)), ma0);
+            mb1 = _mm_sha256msg2_epu32(_mm_add_epi32(mb1, _mm_alignr_epi8(mb0, mb3, 4)), mb0);
+            let k2: __m128i = _mm_loadu_si128(k_ptr.add(rg + 2));
+            let mut msga2: __m128i = _mm_add_epi32(ma2, k2);
+            let mut msgb2: __m128i = _mm_add_epi32(mb2, k2);
+            sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga2);
+            sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb2);
+            msga2 = _mm_shuffle_epi32(msga2, 0x0E);
+            msgb2 = _mm_shuffle_epi32(msgb2, 0x0E);
+            sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga2);
+            sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb2);
+            ma2 = _mm_sha256msg1_epu32(ma2, ma3);
+            mb2 = _mm_sha256msg1_epu32(mb2, mb3);
+            ma2 = _mm_sha256msg2_epu32(_mm_add_epi32(ma2, _mm_alignr_epi8(ma1, ma0, 4)), ma1);
+            mb2 = _mm_sha256msg2_epu32(_mm_add_epi32(mb2, _mm_alignr_epi8(mb1, mb0, 4)), mb1);
+            let k3: __m128i = _mm_loadu_si128(k_ptr.add(rg + 3));
+            let mut msga3: __m128i = _mm_add_epi32(ma3, k3);
+            let mut msgb3: __m128i = _mm_add_epi32(mb3, k3);
+            sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga3);
+            sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb3);
+            msga3 = _mm_shuffle_epi32(msga3, 0x0E);
+            msgb3 = _mm_shuffle_epi32(msgb3, 0x0E);
+            sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga3);
+            sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb3);
+            ma3 = _mm_sha256msg1_epu32(ma3, ma0);
+            mb3 = _mm_sha256msg1_epu32(mb3, mb0);
+            ma3 = _mm_sha256msg2_epu32(_mm_add_epi32(ma3, _mm_alignr_epi8(ma2, ma1, 4)), ma2);
+            mb3 = _mm_sha256msg2_epu32(_mm_add_epi32(mb3, _mm_alignr_epi8(mb2, mb1, 4)), mb2);
+            rg += 4;
+        }
+        let k12: __m128i = _mm_loadu_si128(k_ptr.add(12));
+        let mut msga12: __m128i = _mm_add_epi32(ma0, k12);
+        let mut msgb12: __m128i = _mm_add_epi32(mb0, k12);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga12);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb12);
+        msga12 = _mm_shuffle_epi32(msga12, 0x0E);
+        msgb12 = _mm_shuffle_epi32(msgb12, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga12);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb12);
+        let k13: __m128i = _mm_loadu_si128(k_ptr.add(13));
+        let mut msga13: __m128i = _mm_add_epi32(ma1, k13);
+        let mut msgb13: __m128i = _mm_add_epi32(mb1, k13);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga13);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb13);
+        msga13 = _mm_shuffle_epi32(msga13, 0x0E);
+        msgb13 = _mm_shuffle_epi32(msgb13, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga13);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb13);
+        let k14: __m128i = _mm_loadu_si128(k_ptr.add(14));
+        let mut msga14: __m128i = _mm_add_epi32(ma2, k14);
+        let mut msgb14: __m128i = _mm_add_epi32(mb2, k14);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga14);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb14);
+        msga14 = _mm_shuffle_epi32(msga14, 0x0E);
+        msgb14 = _mm_shuffle_epi32(msgb14, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga14);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb14);
+        let k15: __m128i = _mm_loadu_si128(k_ptr.add(15));
+        let mut msga15: __m128i = _mm_add_epi32(ma3, k15);
+        let mut msgb15: __m128i = _mm_add_epi32(mb3, k15);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga15);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb15);
+        msga15 = _mm_shuffle_epi32(msga15, 0x0E);
+        msgb15 = _mm_shuffle_epi32(msgb15, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga15);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb15);
+        (
+            (_mm_add_epi32(sa0, a0_save), _mm_add_epi32(sa1, a1_save)),
+            (_mm_add_epi32(sb0, b0_save), _mm_add_epi32(sb1, b1_save)),
+        )
+    }
+}
+
+/// Verifies two 43-byte Base64URL HS256 signatures in parallel via dual-stream x86_64 Intel SHA-NI in constant time.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `[&[u8]; 2]` - Pair of signing inputs (`header_b64.payload_b64`).
+/// - `[&[u8; HS256_SIGNATURE_B64_LEN]; 2]` - Pair of candidate 43-byte Base64URL signatures.
+///
+/// # Returns
+///
+/// - `[bool; 2]` - Per-token constant-time verification flags.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn hmac_sha256_verify_b64_batch_2_x86_sha(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    messages: [&[u8]; 2],
+    sigs: [&[u8; HS256_SIGNATURE_B64_LEN]; 2],
+) -> [bool; 2] {
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let (in0, in1): (__m128i, __m128i) = sha256_load_state_x86_sha(inner_state);
+        let (ca, ra): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            messages[0].as_chunks::<SHA256_BLOCK_LEN>();
+        let (cb, rb): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+            messages[1].as_chunks::<SHA256_BLOCK_LEN>();
+        let common: usize = ca.len().min(cb.len());
+        let mut sa: (__m128i, __m128i) = (in0, in1);
+        let mut sb: (__m128i, __m128i) = (in0, in1);
+        let mut idx: usize = 0;
+        while idx < common {
+            let pa: *const __m128i = ca[idx].as_ptr().cast::<__m128i>();
+            let pb: *const __m128i = cb[idx].as_ptr().cast::<__m128i>();
+            let wa: [__m128i; 4] = [
+                _mm_shuffle_epi8(_mm_loadu_si128(pa), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pa.add(1)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pa.add(2)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pa.add(3)), shuf_mask),
+            ];
+            let wb: [__m128i; 4] = [
+                _mm_shuffle_epi8(_mm_loadu_si128(pb), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pb.add(1)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pb.add(2)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pb.add(3)), shuf_mask),
+            ];
+            (sa, sb) = sha256_block_dual_words_x86_sha(sa, sb, wa, wb, k_ptr);
+            idx += 1;
+        }
+        let bits_a: u64 = ((SHA256_BLOCK_LEN + messages[0].len()) as u64).wrapping_mul(8);
+        let bits_b: u64 = ((SHA256_BLOCK_LEN + messages[1].len()) as u64).wrapping_mul(8);
+        if ca.len() == common && cb.len() == common && ra.len() < 56 && rb.len() < 56 {
+            let mut ba: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            copy_short_bytes(ra.as_ptr(), ba.as_mut_ptr(), ra.len());
+            ba[ra.len()] = 0x80;
+            write_unaligned(ba.as_mut_ptr().add(56).cast::<u64>(), bits_a.to_be());
+            let mut bb: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            copy_short_bytes(rb.as_ptr(), bb.as_mut_ptr(), rb.len());
+            bb[rb.len()] = 0x80;
+            write_unaligned(bb.as_mut_ptr().add(56).cast::<u64>(), bits_b.to_be());
+            let pa: *const __m128i = ba.as_ptr().cast::<__m128i>();
+            let pb: *const __m128i = bb.as_ptr().cast::<__m128i>();
+            let wa: [__m128i; 4] = [
+                _mm_shuffle_epi8(_mm_loadu_si128(pa), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pa.add(1)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pa.add(2)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pa.add(3)), shuf_mask),
+            ];
+            let wb: [__m128i; 4] = [
+                _mm_shuffle_epi8(_mm_loadu_si128(pb), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pb.add(1)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pb.add(2)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pb.add(3)), shuf_mask),
+            ];
+            (sa, sb) = sha256_block_dual_words_x86_sha(sa, sb, wa, wb, k_ptr);
+        } else {
+            let tail_off: usize = common * SHA256_BLOCK_LEN;
+            for (st, msg, bits) in [
+                (&mut sa, &messages[0][tail_off..], bits_a),
+                (&mut sb, &messages[1][tail_off..], bits_b),
+            ] {
+                let (tc, tr): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+                    msg.as_chunks::<SHA256_BLOCK_LEN>();
+                for blk in tc {
+                    *st = sha256_block_regs_x86_sha(st.0, st.1, blk.as_ptr(), k_ptr, shuf_mask);
+                }
+                let mut buf: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+                copy_short_bytes(tr.as_ptr(), buf.as_mut_ptr(), tr.len());
+                buf[tr.len()] = 0x80;
+                if tr.len() >= 56 {
+                    *st = sha256_block_regs_x86_sha(st.0, st.1, buf.as_ptr(), k_ptr, shuf_mask);
+                    buf = [0u8; SHA256_BLOCK_LEN];
+                }
+                write_unaligned(buf.as_mut_ptr().add(56).cast::<u64>(), bits.to_be());
+                *st = sha256_block_regs_x86_sha(st.0, st.1, buf.as_ptr(), k_ptr, shuf_mask);
+            }
+        }
+        let m2: __m128i = _mm_set_epi32(0, 0, 0, 0x8000_0000u32 as i32);
+        let m3: __m128i = _mm_set_epi32(768, 0, 0, 0);
+        let ta_tmp: __m128i = _mm_shuffle_epi32(sa.0, 0x1B);
+        let ta_st1: __m128i = _mm_shuffle_epi32(sa.1, 0xB1);
+        let wa: [__m128i; 4] = [
+            _mm_blend_epi16(ta_tmp, ta_st1, 0xF0),
+            _mm_alignr_epi8(ta_st1, ta_tmp, 8),
+            m2,
+            m3,
+        ];
+        let tb_tmp: __m128i = _mm_shuffle_epi32(sb.0, 0x1B);
+        let tb_st1: __m128i = _mm_shuffle_epi32(sb.1, 0xB1);
+        let wb: [__m128i; 4] = [
+            _mm_blend_epi16(tb_tmp, tb_st1, 0xF0),
+            _mm_alignr_epi8(tb_st1, tb_tmp, 8),
+            m2,
+            m3,
+        ];
+        let outer: (__m128i, __m128i) = sha256_load_state_x86_sha(outer_state);
+        let ((fa0, fa1), (fb0, fb1)): ((__m128i, __m128i), (__m128i, __m128i)) =
+            sha256_block_dual_words_x86_sha(outer, outer, wa, wb, k_ptr);
+        let mut results: [bool; 2] = [false; 2];
+        for (lane, (f0, f1)) in [(fa0, fa1), (fb0, fb1)].into_iter().enumerate() {
+            let mut st_words: [u32; 8] = [0u32; 8];
+            sha256_store_state_x86_sha(f0, f1, &mut st_words);
+            let mut raw: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
+            let mut wi: usize = 0;
+            while wi < 8 {
+                let bytes: [u8; 4] = st_words[wi].to_be_bytes();
+                let off: usize = wi * 4;
+                raw[off] = bytes[0];
+                raw[off + 1] = bytes[1];
+                raw[off + 2] = bytes[2];
+                raw[off + 3] = bytes[3];
+                wi += 1;
+            }
+            let mut enc: [u8; HS256_SIGNATURE_B64_LEN] = [0u8; HS256_SIGNATURE_B64_LEN];
+            b64url_encode_raw(&raw, enc.as_mut_ptr());
+            let mut diff: u8 = 0;
+            let mut bi: usize = 0;
+            while bi < HS256_SIGNATURE_B64_LEN {
+                diff |= enc[bi] ^ sigs[lane][bi];
+                bi += 1;
+            }
+            results[lane] = black_box(diff) == 0;
+        }
+        results
+    }
+}
+
 /// Fused x86_64 Intel SHA-NI inner+outer HMAC-SHA256 keeping state resident in XMM registers.
 ///
 /// # Arguments
@@ -2369,6 +2825,54 @@ pub(crate) unsafe fn hmac_sha256_b64_into(
     }
 }
 
+/// Computes four canonical 43-byte Base64URL HS256 signatures in parallel directly into `out_ptrs`.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `[&[u8]; 4]` - Four signing inputs (`header_b64.payload_b64`).
+/// - `[*mut u8; 4]` - Four destination pointers each holding at least 43 writable bytes.
+#[inline]
+pub(crate) unsafe fn hmac_sha256_sign_b64_batch_4(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    messages: [&[u8]; 4],
+    out_ptrs: [*mut u8; 4],
+) {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+    {
+        // SAFETY: ARMv8 `sha2` is guaranteed on this target; caller guarantees 43 writable bytes per pointer.
+        unsafe {
+            hmac_sha256_sign_b64_batch_4_aarch64(inner_state, outer_state, messages, out_ptrs);
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(not(debug_assertions))]
+        if has_aarch64_sha2() {
+            // SAFETY: Runtime check confirmed ARMv8 `sha2` support.
+            unsafe {
+                hmac_sha256_sign_b64_batch_4_aarch64(inner_state, outer_state, messages, out_ptrs);
+            }
+            return;
+        }
+        let mut lane: usize = 0;
+        while lane < 4 {
+            // SAFETY: Caller guarantees 43 writable bytes at `out_ptrs[lane]`.
+            unsafe {
+                hmac_sha256_b64_into(inner_state, outer_state, messages[lane], out_ptrs[lane]);
+            }
+            lane += 1;
+        }
+    }
+}
+
 /// Verifies four 43-byte Base64URL HS256 signatures in parallel against precomputed midstates in constant time.
 ///
 /// # Arguments
@@ -2461,10 +2965,25 @@ pub(crate) fn hmac_sha256_verify_b64_batch_2(
                 hmac_sha256_verify_b64_batch_2_aarch64(inner_state, outer_state, messages, sigs)
             };
         }
-        [
-            hmac_sha256_verify_b64(inner_state, outer_state, messages[0], sigs[0]),
-            hmac_sha256_verify_b64(inner_state, outer_state, messages[1], sigs[1]),
-        ]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sha"))]
+        {
+            return unsafe {
+                hmac_sha256_verify_b64_batch_2_x86_sha(inner_state, outer_state, messages, sigs)
+            };
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
+        {
+            #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+            if has_x86_sha() {
+                return unsafe {
+                    hmac_sha256_verify_b64_batch_2_x86_sha(inner_state, outer_state, messages, sigs)
+                };
+            }
+            [
+                hmac_sha256_verify_b64(inner_state, outer_state, messages[0], sigs[0]),
+                hmac_sha256_verify_b64(inner_state, outer_state, messages[1], sigs[1]),
+            ]
+        }
     }
 }
 
@@ -3617,6 +4136,24 @@ fn scan_json_u64_delim(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
         return None;
     }
     let mut val: u64 = u64::from(d0);
+    if start + 10 < len {
+        let delim10: u8 = unsafe { *bytes.get_unchecked(start + 10) };
+        if delim10 == JSON_COMMA || delim10 == JSON_CLOSE_BRACE {
+            // SAFETY: `start + 10 < len` guarantees 10 readable bytes starting at `start`.
+            if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(start)) } {
+                let d8: u8 =
+                    unsafe { *bytes.get_unchecked(start + 8) }.wrapping_sub(ASCII_DIGIT_ZERO);
+                let d9: u8 =
+                    unsafe { *bytes.get_unchecked(start + 9) }.wrapping_sub(ASCII_DIGIT_ZERO);
+                if d8 <= 9 && d9 <= 9 {
+                    return Some((
+                        chunk8 * 100 + u64::from(d8) * 10 + u64::from(d9),
+                        start + 10,
+                    ));
+                }
+            }
+        }
+    }
     if start + 8 <= len {
         // SAFETY: `start + 8 <= len` guarantees 8 readable bytes at `bytes.as_ptr().add(start)`.
         if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(start)) } {

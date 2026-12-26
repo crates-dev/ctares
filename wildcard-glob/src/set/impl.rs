@@ -119,8 +119,12 @@ impl GlobSet {
             pattern_count: 0,
             branches: Vec::new(),
             first_masks: [0u64; 256],
+            second_masks: [0u64; 256],
+            penult_masks: [0u64; 256],
             last_masks: [0u64; 256],
+            len1_mask: 0,
             empty_mask: 0,
+            req_slash_mask: 0,
             extra_masks: Vec::new(),
         }
     }
@@ -160,57 +164,121 @@ impl GlobSet {
         Ok(set)
     }
 
-    /// Records anchor bitmask entries for one wildcard branch into a 64-branch mask block.
+    /// Marks one byte constraint in a 256-entry anchor bitmask table.
     ///
     /// # Arguments
     ///
-    /// - `&mut [u64; 256]` - First-byte anchor mask table.
-    /// - `&mut [u64; 256]` - Last-byte anchor mask table.
-    /// - `&mut u64` - Empty-candidate anchor mask.
+    /// - `&mut [u64; 256]` - Target 256-entry bitmask table.
+    /// - `Option<u8>` - Optional required byte value (`None` allows every byte).
+    /// - `u64` - Single bit identifying this branch within its 64-branch block.
+    /// - `bool` - Whether ASCII letter matching is case-insensitive.
+    #[inline]
+    fn set_byte_mask(table: &mut [u64; 256], req: Option<u8>, bit: u64, case_insensitive: bool) {
+        match req {
+            Some(byte) => {
+                table[byte as usize] |= bit;
+                if case_insensitive && byte.is_ascii_lowercase() {
+                    table[byte.to_ascii_uppercase() as usize] |= bit;
+                }
+            }
+            None => {
+                let mut b: usize = 0;
+                while b < 256 {
+                    table[b] |= bit;
+                    b += 1;
+                }
+            }
+        }
+    }
+
+    /// Computes the filtered 64-branch candidate bitmask from 4-byte edge tables and lazy SIMD slash prefiltering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate byte slice.
+    /// - `(&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256])` - `(first, second, penult, last)` mask tables.
+    /// - `(u64, u64, u64)` - `(len1_mask, empty_mask, req_slash_mask)`.
+    /// - `&mut u8` - Lazy slash-presence cache (`0` = unknown, `1` = absent, `2` = present).
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Filtered 64-branch candidate mask.
+    #[inline(always)]
+    fn prefilter_block_mask(
+        bytes: &[u8],
+        tables: (&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256]),
+        flags: (u64, u64, u64),
+        slash_state: &mut u8,
+    ) -> u64 {
+        let (first, second, penult, last): (&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256]) =
+            tables;
+        let (len1, empty, req_slash): (u64, u64, u64) = flags;
+        let len: usize = bytes.len();
+        let mut mask: u64 = if len >= 2 {
+            unsafe {
+                *first.get_unchecked(*bytes.get_unchecked(0) as usize)
+                    & *second.get_unchecked(*bytes.get_unchecked(1) as usize)
+                    & *penult.get_unchecked(*bytes.get_unchecked(len - 2) as usize)
+                    & *last.get_unchecked(*bytes.get_unchecked(len - 1) as usize)
+            }
+        } else if len == 1 {
+            let b0: usize = bytes[0] as usize;
+            first[b0] & last[b0] & len1
+        } else {
+            empty
+        };
+        if (mask & req_slash) != 0 {
+            if *slash_state == 0 {
+                *slash_state = if has_byte_simd(bytes, b'/') { 2 } else { 1 };
+            }
+            if *slash_state == 1 {
+                mask &= !req_slash;
+            }
+        }
+        mask
+    }
+
+    /// Records 4-byte and slash anchor bitmask entries for one wildcard branch into a 64-branch mask block.
+    ///
+    /// # Arguments
+    ///
+    /// - `(&mut [u64; 256], &mut [u64; 256])` - `(first, second)` leading byte mask tables.
+    /// - `(&mut [u64; 256], &mut [u64; 256])` - `(penult, last)` trailing byte mask tables.
+    /// - `(&mut u64, &mut u64, &mut u64)` - `(len1, empty, req_slash)` slots.
     /// - `u64` - Single bit identifying this branch within its 64-branch block.
     /// - `&CompiledBranch` - Compiled wildcard branch being indexed.
     /// - `bool` - Whether ASCII letter matching is case-insensitive.
     fn record_anchor_bit(
-        first_table: &mut [u64; 256],
-        last_table: &mut [u64; 256],
-        empty_slot: &mut u64,
+        head_tables: (&mut [u64; 256], &mut [u64; 256]),
+        tail_tables: (&mut [u64; 256], &mut [u64; 256]),
+        slots: (&mut u64, &mut u64, &mut u64),
         bit: u64,
         branch: &CompiledBranch,
         case_insensitive: bool,
     ) {
-        let (req_first, req_last): (Option<u8>, Option<u8>) = branch_anchor_bytes(branch);
-        match req_first {
-            Some(fb) => {
-                first_table[fb as usize] |= bit;
-                if case_insensitive && fb.is_ascii_lowercase() {
-                    first_table[fb.to_ascii_uppercase() as usize] |= bit;
-                }
-            }
-            None => {
-                let mut b: usize = 0;
-                while b < 256 {
-                    first_table[b] |= bit;
-                    b += 1;
-                }
-            }
-        }
-        match req_last {
-            Some(lb) => {
-                last_table[lb as usize] |= bit;
-                if case_insensitive && lb.is_ascii_lowercase() {
-                    last_table[lb.to_ascii_uppercase() as usize] |= bit;
-                }
-            }
-            None => {
-                let mut b: usize = 0;
-                while b < 256 {
-                    last_table[b] |= bit;
-                    b += 1;
-                }
-            }
+        let (first_table, second_table): (&mut [u64; 256], &mut [u64; 256]) = head_tables;
+        let (penult_table, last_table): (&mut [u64; 256], &mut [u64; 256]) = tail_tables;
+        let (len1_slot, empty_slot, req_slash_slot): (&mut u64, &mut u64, &mut u64) = slots;
+        let (req_first, req_second, req_penult, req_last, allows_len1, req_slash): (
+            Option<u8>,
+            Option<u8>,
+            Option<u8>,
+            Option<u8>,
+            bool,
+            bool,
+        ) = branch_anchor_profile(branch);
+        Self::set_byte_mask(first_table, req_first, bit, case_insensitive);
+        Self::set_byte_mask(second_table, req_second, bit, case_insensitive);
+        Self::set_byte_mask(penult_table, req_penult, bit, case_insensitive);
+        Self::set_byte_mask(last_table, req_last, bit, case_insensitive);
+        if allows_len1 {
+            *len1_slot |= bit;
         }
         if req_first.is_none() && req_last.is_none() {
             *empty_slot |= bit;
+        }
+        if req_slash {
+            *req_slash_slot |= bit;
         }
     }
 
@@ -311,8 +379,12 @@ impl GlobSet {
             pattern_count,
             branches,
             first_masks,
+            second_masks,
+            penult_masks,
             last_masks,
+            len1_mask,
             empty_mask,
+            req_slash_mask,
             extra_masks,
         } = self;
         let pat_idx: usize = *pattern_count;
@@ -338,9 +410,9 @@ impl GlobSet {
                 let bit: u64 = 1u64 << (idx & 63);
                 if idx < 64 {
                     Self::record_anchor_bit(
-                        first_masks,
-                        last_masks,
-                        empty_mask,
+                        (first_masks, second_masks),
+                        (penult_masks, last_masks),
+                        (len1_mask, empty_mask, req_slash_mask),
                         bit,
                         &branch,
                         case_insensitive,
@@ -350,15 +422,19 @@ impl GlobSet {
                     if block_idx >= extra_masks.len() {
                         extra_masks.push(AnchorBlock {
                             first: [0u64; 256],
+                            second: [0u64; 256],
+                            penult: [0u64; 256],
                             last: [0u64; 256],
+                            len1: 0,
                             empty: 0,
+                            req_slash: 0,
                         });
                     }
                     let block: &mut AnchorBlock = &mut extra_masks[block_idx];
                     Self::record_anchor_bit(
-                        &mut block.first,
-                        &mut block.last,
-                        &mut block.empty,
+                        (&mut block.first, &mut block.second),
+                        (&mut block.penult, &mut block.last),
+                        (&mut block.len1, &mut block.empty, &mut block.req_slash),
                         bit,
                         &branch,
                         case_insensitive,
@@ -411,8 +487,12 @@ impl GlobSet {
             max_exact_len,
             branches,
             first_masks,
+            second_masks,
+            penult_masks,
             last_masks,
+            len1_mask,
             empty_mask,
+            req_slash_mask,
             extra_masks,
             ..
         } = self;
@@ -427,11 +507,13 @@ impl GlobSet {
         let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
         let mut heap_lower: String = String::new();
         let mut lower_state: u8 = 0;
-        let mut mask: u64 = if len > 0 {
-            first_masks[bytes[0] as usize] & last_masks[bytes[len - 1] as usize]
-        } else {
-            *empty_mask
-        };
+        let mut slash_state: u8 = 0;
+        let mut mask: u64 = Self::prefilter_block_mask(
+            bytes,
+            (first_masks, second_masks, penult_masks, last_masks),
+            (*len1_mask, *empty_mask, *req_slash_mask),
+            &mut slash_state,
+        );
         while mask != 0 {
             let idx: usize = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -451,11 +533,12 @@ impl GlobSet {
         }
         for (block_idx, block) in extra_masks.iter().enumerate() {
             let base: usize = (block_idx + 1) << 6;
-            let mut extra_mask: u64 = if len > 0 {
-                block.first[bytes[0] as usize] & block.last[bytes[len - 1] as usize]
-            } else {
-                block.empty
-            };
+            let mut extra_mask: u64 = Self::prefilter_block_mask(
+                bytes,
+                (&block.first, &block.second, &block.penult, &block.last),
+                (block.len1, block.empty, block.req_slash),
+                &mut slash_state,
+            );
             while extra_mask != 0 {
                 let idx: usize = base + (extra_mask.trailing_zeros() as usize);
                 extra_mask &= extra_mask - 1;
@@ -497,8 +580,12 @@ impl GlobSet {
             max_exact_len,
             branches,
             first_masks,
+            second_masks,
+            penult_masks,
             last_masks,
+            len1_mask,
             empty_mask,
+            req_slash_mask,
             extra_masks,
             ..
         } = self;
@@ -515,11 +602,13 @@ impl GlobSet {
         let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
         let mut heap_lower: String = String::new();
         let mut lower_state: u8 = 0;
-        let mut mask: u64 = if len > 0 {
-            first_masks[bytes[0] as usize] & last_masks[bytes[len - 1] as usize]
-        } else {
-            *empty_mask
-        };
+        let mut slash_state: u8 = 0;
+        let mut mask: u64 = Self::prefilter_block_mask(
+            bytes,
+            (first_masks, second_masks, penult_masks, last_masks),
+            (*len1_mask, *empty_mask, *req_slash_mask),
+            &mut slash_state,
+        );
         while mask != 0 {
             let idx: usize = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -546,11 +635,12 @@ impl GlobSet {
         }
         for (block_idx, block) in extra_masks.iter().enumerate() {
             let base: usize = (block_idx + 1) << 6;
-            let mut extra_mask: u64 = if len > 0 {
-                block.first[bytes[0] as usize] & block.last[bytes[len - 1] as usize]
-            } else {
-                block.empty
-            };
+            let mut extra_mask: u64 = Self::prefilter_block_mask(
+                bytes,
+                (&block.first, &block.second, &block.penult, &block.last),
+                (block.len1, block.empty, block.req_slash),
+                &mut slash_state,
+            );
             while extra_mask != 0 {
                 let idx: usize = base + (extra_mask.trailing_zeros() as usize);
                 extra_mask &= extra_mask - 1;
@@ -595,8 +685,12 @@ impl GlobSet {
             max_exact_len,
             branches,
             first_masks,
+            second_masks,
+            penult_masks,
             last_masks,
+            len1_mask,
             empty_mask,
+            req_slash_mask,
             extra_masks,
             ..
         } = self;
@@ -612,11 +706,13 @@ impl GlobSet {
             let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
             let mut heap_lower: String = String::new();
             let mut lower_state: u8 = 0;
-            let mut mask: u64 = if len > 0 {
-                first_masks[bytes[0] as usize] & last_masks[bytes[len - 1] as usize]
-            } else {
-                *empty_mask
-            };
+            let mut slash_state: u8 = 0;
+            let mut mask: u64 = Self::prefilter_block_mask(
+                bytes,
+                (first_masks, second_masks, penult_masks, last_masks),
+                (*len1_mask, *empty_mask, *req_slash_mask),
+                &mut slash_state,
+            );
             while mask != 0 {
                 let idx: usize = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -643,11 +739,12 @@ impl GlobSet {
             }
             for (block_idx, block) in extra_masks.iter().enumerate() {
                 let base: usize = (block_idx + 1) << 6;
-                let mut extra_mask: u64 = if len > 0 {
-                    block.first[bytes[0] as usize] & block.last[bytes[len - 1] as usize]
-                } else {
-                    block.empty
-                };
+                let mut extra_mask: u64 = Self::prefilter_block_mask(
+                    bytes,
+                    (&block.first, &block.second, &block.penult, &block.last),
+                    (block.len1, block.empty, block.req_slash),
+                    &mut slash_state,
+                );
                 while extra_mask != 0 {
                     let idx: usize = base + (extra_mask.trailing_zeros() as usize);
                     extra_mask &= extra_mask - 1;

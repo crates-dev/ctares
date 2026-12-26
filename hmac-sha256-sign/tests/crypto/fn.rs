@@ -420,4 +420,49 @@ fn test_hmac_sign_batch_2_parity_all_boundaries() {
             }
         }
     }
+    let slice_refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+    let mut out: Vec<[u8; SHA256_DIGEST_LEN]> = Vec::new();
+    for &n in &[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14] {
+        key.sign_batch_into(&slice_refs[..n], &mut out);
+        assert_eq!(out.len(), n);
+        for (idx, msg) in slice_refs[..n].iter().enumerate() {
+            assert_eq!(out[idx], key.sign(msg));
+        }
+    }
+    let quad_same: [[u8; SHA256_DIGEST_LEN]; 4] =
+        key.sign_batch_4([b"short-a", b"short-b", b"short-c", b"short-d"]);
+    assert_eq!(quad_same[0], key.sign(b"short-a"));
+    assert_eq!(quad_same[1], key.sign(b"short-b"));
+    assert_eq!(quad_same[2], key.sign(b"short-c"));
+    assert_eq!(quad_same[3], key.sign(b"short-d"));
+    let quad_multi: [[u8; SHA256_DIGEST_LEN]; 4] =
+        key.sign_batch_4([&payloads[13], &payloads[12], &payloads[11], &payloads[10]]);
+    assert_eq!(quad_multi[0], key.sign(&payloads[13]));
+    assert_eq!(quad_multi[1], key.sign(&payloads[12]));
+    assert_eq!(quad_multi[2], key.sign(&payloads[11]));
+    assert_eq!(quad_multi[3], key.sign(&payloads[10]));
+    let quad_empty: [[u8; SHA256_DIGEST_LEN]; 4] = key.sign_batch_4([b"", b"", b"", b""]);
+    assert_eq!(quad_empty[0], key.sign(b""));
+    assert_eq!(quad_empty[3], key.sign(b""));
+    let p_150: Vec<u8> = vec![0x5Au8; 150];
+    let p_130: Vec<u8> = vec![0x3Cu8; 130];
+    let p_60: Vec<u8> = vec![0x77u8; 60];
+    let p_10: Vec<u8> = vec![0x11u8; 10];
+    let quad_cases: [[&[u8]; 4]; 9] = [
+        [&p_150, &p_150, &p_150, &p_150],
+        [&p_130, &p_10, &p_10, &p_10],
+        [&p_10, &p_130, &p_10, &p_10],
+        [&p_10, &p_10, &p_130, &p_10],
+        [&p_10, &p_10, &p_10, &p_130],
+        [&p_60, &p_10, &p_10, &p_10],
+        [&p_10, &p_60, &p_10, &p_10],
+        [&p_10, &p_10, &p_60, &p_10],
+        [&p_10, &p_10, &p_10, &p_60],
+    ];
+    for case in quad_cases {
+        let got: [[u8; SHA256_DIGEST_LEN]; 4] = key.sign_batch_4(case);
+        for lane in 0..4usize {
+            assert_eq!(got[lane], key.sign(case[lane]));
+        }
+    }
 }

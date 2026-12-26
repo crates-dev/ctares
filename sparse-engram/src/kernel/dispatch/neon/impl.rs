@@ -1359,11 +1359,29 @@ impl BitPlaneMatrix {
         }
     }
 
+    /// Issues a non-faulting L2 read prefetch hint for `ptr` on ARM64.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Address of the future cache line to prefetch into L2.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn neon_prefetch_l2(ptr: *const u8) {
+        // SAFETY: `prfm pldl2keep` is a non-faulting architectural prefetch hint on ARMv8.
+        unsafe {
+            asm!(
+                "prfm pldl2keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+    }
+
     /// Evaluates a specialized zero-branch batch of `<= 63`-bit multi-query prefix groups, Jaccard pairs, and unpaired singles over packed `32B`-per-plane sub-tiles at a compile-time constant threshold `THR` (`1..=8`).
     ///
     /// # Arguments
     ///
-    /// - `(&[(*const u8, usize)], usize)` - Packed `32B`-per-plane sub-tile `(base_ptr, base_doc)` descriptors and total matrix item capacity `cap`.
+    /// - `(&[(*const u8, usize)], usize, *const u8, usize)` - Packed `32B`-per-plane sub-tile `(base_ptr, base_doc)` descriptors, total matrix item capacity `cap`, next-chunk prefetch pointer, and sub-tile byte stride `tile_bytes`.
     /// - `(&[u16], &[JaccardGroupDesc], &[JaccardPairDesc])` - Multi-query group bits, group descriptors, and grouped pair members.
     /// - `(&[u16], &[JaccardPairDesc])` - Flat pair bit-plane buffer and standalone 2-query Jaccard pairs.
     /// - `PackedSinglesCtx<'_>` - Unpaired single-query descriptors, backing flat query plane buffer, and per-slot query ranges.
@@ -1373,7 +1391,7 @@ impl BitPlaneMatrix {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(never)]
     unsafe fn eval_swar_packed32_uniform_pairs_neon<const THR: u32>(
-        tile_ctx: (&[(*const u8, usize)], usize),
+        tile_ctx: (&[(*const u8, usize)], usize, *const u8, usize),
         group_ctx: (&[u16], &[JaccardGroupDesc], &[JaccardPairDesc]),
         pair_ctx: (&[u16], &[JaccardPairDesc]),
         singles_ctx: PackedSinglesCtx<'_>,
@@ -1381,7 +1399,12 @@ impl BitPlaneMatrix {
         out: &mut [Vec<BitOverlap>],
         max_ovs: &mut [u32],
     ) {
-        let (sub_tiles, cap): (&[(*const u8, usize)], usize) = tile_ctx;
+        let (sub_tiles, cap, next_chunk_ptr, tile_bytes): (
+            &[(*const u8, usize)],
+            usize,
+            *const u8,
+            usize,
+        ) = tile_ctx;
         let (group_bits, fast_groups, group_members): (
             &[u16],
             &[JaccardGroupDesc],
@@ -1391,10 +1414,17 @@ impl BitPlaneMatrix {
         let (fast_singles, q_flat, q_ranges): PackedSinglesCtx<'_> = singles_ctx;
         let out_ptr: *mut Vec<BitOverlap> = out.as_mut_ptr();
         let max_ptr: *mut u32 = max_ovs.as_mut_ptr();
+        let sub_len: usize = sub_tiles.len();
         // SAFETY: NEON is baseline on little-endian aarch64; all group, pair, and single ranges stay within their flat buffers and sub-tiles.
         unsafe {
             let zero: uint64x2_t = vdupq_n_u64(0);
-            for &(planes_base, base_doc) in sub_tiles {
+            for (sub_idx, &(planes_base, base_doc)) in sub_tiles.iter().enumerate() {
+                let pf_base: *const u8 = if sub_idx + 1 < sub_len {
+                    sub_tiles.get_unchecked(sub_idx + 1).0
+                } else {
+                    next_chunk_ptr
+                };
+                let mut pf_off: usize = 0;
                 for &(g_off, g_len, m_start, m_len) in fast_groups {
                     let g_shared: &[u16] = group_bits.get_unchecked(g_off..g_off + g_len);
                     let (g0, g1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
@@ -1403,6 +1433,11 @@ impl BitPlaneMatrix {
                         group_members.get_unchecked(m_start..m_start + m_len);
                     for &(slot_a, slot_b, se_off, se_len, ua_off, ua_len, ub_off, ub_len) in members
                     {
+                        if pf_off + 256 <= tile_bytes {
+                            Self::neon_prefetch_l2(pf_base.add(pf_off));
+                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                            pf_off += 256;
+                        }
                         let (p0, p1): ([uint64x2_t; 4], [uint64x2_t; 4]) = if se_len == 0 {
                             (g0, g1)
                         } else {
@@ -1453,6 +1488,11 @@ impl BitPlaneMatrix {
                     }
                 }
                 for &(slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len) in fast_pairs {
+                    if pf_off + 256 <= tile_bytes {
+                        Self::neon_prefetch_l2(pf_base.add(pf_off));
+                        Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                        pf_off += 256;
+                    }
                     let shared: &[u16] = pair_offs_u16.get_unchecked(s_off..s_off + s_len);
                     let ua: &[u16] = pair_offs_u16.get_unchecked(ua_off..ua_off + ua_len);
                     let ub: &[u16] = pair_offs_u16.get_unchecked(ub_off..ub_off + ub_len);
@@ -2081,8 +2121,19 @@ impl BitPlaneMatrix {
                         );
                     }
                     let active_sub_tiles: &[(*const u8, usize)] = &sub_tiles[..sub_count];
+                    let next_chunk_ptr: *const u8 = if tile_idx + sub_count < tiles_256 {
+                        unsafe {
+                            packed_ptr
+                                .add((tile_idx + sub_count) * tile_stride)
+                                .cast::<u8>()
+                        }
+                    } else {
+                        active_sub_tiles[sub_count - 1].0
+                    };
+                    let tile_bytes: usize = tile_stride * size_of::<u32>();
                     let rem_pairs: &[JaccardPairDesc] = if uniform_fast_thr != 0 {
-                        let tile_ctx: (&[(*const u8, usize)], usize) = (active_sub_tiles, cap);
+                        let tile_ctx: (&[(*const u8, usize)], usize, *const u8, usize) =
+                            (active_sub_tiles, cap, next_chunk_ptr, tile_bytes);
                         let group_ctx: (&[u16], &[JaccardGroupDesc], &[JaccardPairDesc]) =
                             (&group_bits, &fast_groups, &group_members);
                         let pair_ctx: (&[u16], &[JaccardPairDesc]) = (&pair_bits, &fast_pairs);

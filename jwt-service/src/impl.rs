@@ -983,6 +983,222 @@ impl JwtTlsScratch {
         self.encode_standard_hs256_slow(sub, iss, exp, now, key)
     }
 
+    /// Encodes a batch of standard HS256 JWT tokens into `out` using a shared pre-formatted issuer/timestamp template and 4-way interleaved SHA-2 + NEON Base64URL signing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of subject identifiers.
+    /// - `&JwtConfig` - JWT configuration supplying issuer and expiration duration.
+    /// - `usize` - Shared issued-at and not-before timestamp.
+    /// - `&EncodingKey` - HMAC encoding key.
+    /// - `&mut Vec<JwtToken>` - Destination vector cleared and populated in input order.
+    #[inline]
+    pub(crate) fn encode_standard_hs256_batch_into<S>(
+        &mut self,
+        subjects: &[S],
+        config: &JwtConfig,
+        now: usize,
+        key: &EncodingKey,
+        out: &mut Vec<JwtToken>,
+    ) where
+        S: AsRef<str>,
+    {
+        let expiration_seconds: u64 = config.get_expiration_seconds();
+        let exp: usize = now + expiration_seconds as usize;
+        let iss: &str = config.get_issuer().as_str();
+        let len: usize = subjects.len();
+        let iss_bytes: &[u8] = iss.as_bytes();
+        let iss_fast: bool = !Self::needs_json_escape(iss_bytes)
+            && JSON_SUB_PREFIX.len()
+                + JSON_ISS_PREFIX.len()
+                + iss_bytes.len()
+                + JSON_TS_TAIL_BUF_LEN
+                <= STACK_JSON_BUF_LEN;
+        if !iss_fast || len < 4 {
+            for subject in subjects {
+                let token: String =
+                    self.encode_standard_hs256(subject.as_ref(), iss, exp, now, key);
+                out.push(JwtToken {
+                    token,
+                    token_type: clone_short_str(BEARER),
+                    expires_in: expiration_seconds,
+                });
+            }
+            return;
+        }
+        let tail_hit: bool = {
+            let Self {
+                last_exp,
+                last_now,
+                ts_tail_ready,
+                ..
+            } = self;
+            *ts_tail_ready && ((*last_exp ^ exp) | (*last_now ^ now)) == 0
+        };
+        if !tail_hit {
+            self.set_ts_tail_slow(exp, now);
+        }
+        let mut suffix_buf: [u8; STACK_JSON_BUF_LEN] = [0u8; STACK_JSON_BUF_LEN];
+        let suffix_len: usize = {
+            let Self {
+                ts_tail_buf,
+                ts_tail_len,
+                ..
+            } = self;
+            let tail_len: usize = *ts_tail_len;
+            let mut off: usize = 0;
+            // SAFETY: `iss_fast` bounds `JSON_ISS_PREFIX.len() + iss_bytes.len() + tail_len <= STACK_JSON_BUF_LEN`.
+            unsafe {
+                let dst: *mut u8 = suffix_buf.as_mut_ptr();
+                copy_nonoverlapping(JSON_ISS_PREFIX.as_ptr(), dst, JSON_ISS_PREFIX.len());
+                off += JSON_ISS_PREFIX.len();
+                copy_short_bytes(iss_bytes.as_ptr(), dst.add(off), iss_bytes.len());
+                off += iss_bytes.len();
+                copy_short_bytes(ts_tail_buf.as_ptr(), dst.add(off), tail_len);
+                off += tail_len;
+            }
+            off
+        };
+        let max_sub_len: usize = STACK_JSON_BUF_LEN - JSON_SUB_PREFIX.len() - suffix_len;
+        let (inner_state, outer_state): ([u32; 8], [u32; 8]) = {
+            let (inner, outer): (&[u32; 8], &[u32; 8]) =
+                self.get_or_init_hmac_states(key.as_bytes());
+            (*inner, *outer)
+        };
+        let mut i: usize = 0;
+        while i + 4 <= len {
+            let s0: &[u8] = subjects[i].as_ref().as_bytes();
+            let s1: &[u8] = subjects[i + 1].as_ref().as_bytes();
+            let s2: &[u8] = subjects[i + 2].as_ref().as_bytes();
+            let s3: &[u8] = subjects[i + 3].as_ref().as_bytes();
+            if s0.len() <= max_sub_len
+                && s1.len() <= max_sub_len
+                && s2.len() <= max_sub_len
+                && s3.len() <= max_sub_len
+                && !Self::needs_json_escape(s0)
+                && !Self::needs_json_escape(s1)
+                && !Self::needs_json_escape(s2)
+                && !Self::needs_json_escape(s3)
+            {
+                let mut json_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                    [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+                let json_ptr: *mut u8 = json_buf.as_mut_ptr().cast::<u8>();
+                let subs: [&[u8]; 4] = [s0, s1, s2, s3];
+                let mut bufs: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+                let mut signed_lens: [usize; 4] = [0; 4];
+                let mut total_lens: [usize; 4] = [0; 4];
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let sub_b: &[u8] = subs[lane];
+                    let json_len: usize = JSON_SUB_PREFIX.len() + sub_b.len() + suffix_len;
+                    let payload_b64_len: usize = Self::b64url_encoded_len(json_len);
+                    let signed_len: usize = HS256_HEADER_PREFIX.len() + payload_b64_len;
+                    let total_len: usize = signed_len + 1 + HS256_SIGNATURE_B64_LEN;
+                    let mut tok_buf: Vec<u8> = Vec::with_capacity(total_len);
+                    let dst: *mut u8 = tok_buf.as_mut_ptr();
+                    // SAFETY: All bounds are verified against `STACK_JSON_BUF_LEN` and `total_len`.
+                    unsafe {
+                        copy_nonoverlapping(
+                            JSON_SUB_PREFIX.as_ptr(),
+                            json_ptr,
+                            JSON_SUB_PREFIX.len(),
+                        );
+                        copy_short_bytes(
+                            sub_b.as_ptr(),
+                            json_ptr.add(JSON_SUB_PREFIX.len()),
+                            sub_b.len(),
+                        );
+                        copy_short_bytes(
+                            suffix_buf.as_ptr(),
+                            json_ptr.add(JSON_SUB_PREFIX.len() + sub_b.len()),
+                            suffix_len,
+                        );
+                        let payload_slice: &[u8] = slice::from_raw_parts(json_ptr, json_len);
+                        copy_nonoverlapping(
+                            HS256_HEADER_PREFIX.as_ptr(),
+                            dst,
+                            HS256_HEADER_PREFIX.len(),
+                        );
+                        b64url_encode_raw(payload_slice, dst.add(HS256_HEADER_PREFIX.len()));
+                        *dst.add(signed_len) = JWT_DOT_BYTE;
+                        tok_buf.set_len(signed_len);
+                    }
+                    bufs[lane] = tok_buf;
+                    signed_lens[lane] = signed_len;
+                    total_lens[lane] = total_len;
+                    lane += 1;
+                }
+                // SAFETY: Each `bufs[lane]` holds `signed_lens[lane]` initialized bytes and has capacity `total_lens[lane] >= signed_lens[lane] + 1 + 43`.
+                unsafe {
+                    let msgs: [&[u8]; 4] = [
+                        slice::from_raw_parts(bufs[0].as_ptr(), signed_lens[0]),
+                        slice::from_raw_parts(bufs[1].as_ptr(), signed_lens[1]),
+                        slice::from_raw_parts(bufs[2].as_ptr(), signed_lens[2]),
+                        slice::from_raw_parts(bufs[3].as_ptr(), signed_lens[3]),
+                    ];
+                    let sig_ptrs: [*mut u8; 4] = [
+                        bufs[0].as_mut_ptr().add(signed_lens[0] + 1),
+                        bufs[1].as_mut_ptr().add(signed_lens[1] + 1),
+                        bufs[2].as_mut_ptr().add(signed_lens[2] + 1),
+                        bufs[3].as_mut_ptr().add(signed_lens[3] + 1),
+                    ];
+                    hmac_sha256_sign_b64_batch_4(&inner_state, &outer_state, msgs, sig_ptrs);
+                }
+                let [mut b0, mut b1, mut b2, mut b3]: [Vec<u8>; 4] = bufs;
+                // SAFETY: All bytes in `0..total_lens[lane]` are initialized valid ASCII.
+                unsafe {
+                    b0.set_len(total_lens[0]);
+                    b1.set_len(total_lens[1]);
+                    b2.set_len(total_lens[2]);
+                    b3.set_len(total_lens[3]);
+                    out.push(JwtToken {
+                        token: String::from_utf8_unchecked(b0),
+                        token_type: clone_short_str(BEARER),
+                        expires_in: expiration_seconds,
+                    });
+                    out.push(JwtToken {
+                        token: String::from_utf8_unchecked(b1),
+                        token_type: clone_short_str(BEARER),
+                        expires_in: expiration_seconds,
+                    });
+                    out.push(JwtToken {
+                        token: String::from_utf8_unchecked(b2),
+                        token_type: clone_short_str(BEARER),
+                        expires_in: expiration_seconds,
+                    });
+                    out.push(JwtToken {
+                        token: String::from_utf8_unchecked(b3),
+                        token_type: clone_short_str(BEARER),
+                        expires_in: expiration_seconds,
+                    });
+                }
+            } else {
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let token: String =
+                        self.encode_standard_hs256(subjects[i + lane].as_ref(), iss, exp, now, key);
+                    out.push(JwtToken {
+                        token,
+                        token_type: clone_short_str(BEARER),
+                        expires_in: expiration_seconds,
+                    });
+                    lane += 1;
+                }
+            }
+            i += 4;
+        }
+        while i < len {
+            let token: String =
+                self.encode_standard_hs256(subjects[i].as_ref(), iss, exp, now, key);
+            out.push(JwtToken {
+                token,
+                token_type: clone_short_str(BEARER),
+                expires_in: expiration_seconds,
+            });
+            i += 1;
+        }
+    }
+
     /// Restores a temporarily detached scratch `Vec<u8>` buffer back into `slot`,
     /// shrinking oversized buffers to avoid retaining unbounded thread-local memory.
     ///
@@ -1616,6 +1832,65 @@ impl JwtService {
         S: AsRef<str>,
     {
         self.generate_token_str(subject.as_ref())
+    }
+
+    /// Generates HS256 JWT tokens for a batch of subjects into reusable `out` using a shared template and 4-way interleaved SHA-2 + NEON Base64URL encoding.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of subject identifiers.
+    /// - `&mut Vec<JwtToken>` - Reusable output buffer cleared and populated in subject order.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - `Ok(())` when all tokens are generated, or an error on encoding failure.
+    #[inline]
+    pub fn generate_tokens_batch_into<S>(
+        &self,
+        subjects: &[S],
+        out: &mut Vec<JwtToken>,
+    ) -> Result<(), String>
+    where
+        S: AsRef<str>,
+    {
+        out.clear();
+        let len: usize = subjects.len();
+        if len == 0 {
+            return Ok(());
+        }
+        out.reserve(len);
+        let config: &JwtConfig = self.get_config();
+        let key: &EncodingKey = self.get_encoding_key();
+        if key.family() == AlgorithmFamily::Hmac {
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let now: usize = scratch.cached_unix_sec() as usize;
+                scratch.encode_standard_hs256_batch_into(subjects, config, now, key, out);
+            });
+        } else {
+            let _: JwtToken = self.generate_token_str(subjects[0].as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Generates HS256 JWT tokens for a batch of subjects using 4-way interleaved SHA-2 + NEON Base64URL encoding.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of subject identifiers.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<JwtToken>, String>` - Generated tokens in subject order, or an error on encoding failure.
+    #[inline]
+    pub fn generate_tokens_batch<S>(&self, subjects: &[S]) -> Result<Vec<JwtToken>, String>
+    where
+        S: AsRef<str>,
+    {
+        let mut out: Vec<JwtToken> = Vec::with_capacity(subjects.len());
+        self.generate_tokens_batch_into(subjects, &mut out)?;
+        Ok(out)
     }
 
     /// Cold fallback decoding standard claims via `serde_json` or heap scratch when the fast stack parser declines.

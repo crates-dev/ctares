@@ -1996,18 +1996,6 @@ impl BitPlaneMatrix {
                             &mut a,
                         );
                         let ge_a: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a);
-                        if _mm512_test_epi64_mask(ge_a, ge_a) != 0 {
-                            let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
-                            let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_a);
-                            Self::avx512_recompute_emit_hits_cold(
-                                base,
-                                (base_doc, cap),
-                                q_remapped.get_unchecked(rs..re),
-                                ge_a,
-                                &mut *out_ptr.add(q_idx_a),
-                                &mut *max_ptr.add(slot_a),
-                            );
-                        }
                         let mut b: [__m512i; 4] = p_acc;
                         Self::avx512_accum_sat4_packed64(
                             base,
@@ -2015,17 +2003,32 @@ impl BitPlaneMatrix {
                             &mut b,
                         );
                         let ge_b: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b);
-                        if _mm512_test_epi64_mask(ge_b, ge_b) != 0 {
-                            let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
-                            let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_b);
-                            Self::avx512_recompute_emit_hits_cold(
-                                base,
-                                (base_doc, cap),
-                                q_remapped.get_unchecked(rs..re),
-                                ge_b,
-                                &mut *out_ptr.add(q_idx_b),
-                                &mut *max_ptr.add(slot_b),
-                            );
+                        let pair_any: __m512i = _mm512_or_si512(ge_a, ge_b);
+                        if _mm512_test_epi64_mask(pair_any, pair_any) != 0 {
+                            if _mm512_test_epi64_mask(ge_a, ge_a) != 0 {
+                                let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
+                                let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_a);
+                                Self::avx512_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_remapped.get_unchecked(rs..re),
+                                    ge_a,
+                                    &mut *out_ptr.add(q_idx_a),
+                                    &mut *max_ptr.add(slot_a),
+                                );
+                            }
+                            if _mm512_test_epi64_mask(ge_b, ge_b) != 0 {
+                                let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
+                                let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_b);
+                                Self::avx512_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_remapped.get_unchecked(rs..re),
+                                    ge_b,
+                                    &mut *out_ptr.add(q_idx_b),
+                                    &mut *max_ptr.add(slot_b),
+                                );
+                            }
                         }
                     }
                 }
@@ -2408,18 +2411,6 @@ impl BitPlaneMatrix {
                             &mut a,
                         );
                         let ge_a: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a);
-                        if _mm256_testz_si256(ge_a, ge_a) == 0 {
-                            let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
-                            let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_a);
-                            Self::avx2_recompute_emit_hits_cold(
-                                base,
-                                (base_doc, cap),
-                                q_offs32.get_unchecked(rs..re),
-                                ge_a,
-                                &mut *out_ptr.add(q_idx_a),
-                                &mut *max_ptr.add(slot_a),
-                            );
-                        }
                         let mut b: [__m256i; 4] = p_acc;
                         Self::avx2_accum_sat4_packed32(
                             base,
@@ -2427,17 +2418,32 @@ impl BitPlaneMatrix {
                             &mut b,
                         );
                         let ge_b: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b);
-                        if _mm256_testz_si256(ge_b, ge_b) == 0 {
-                            let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
-                            let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_b);
-                            Self::avx2_recompute_emit_hits_cold(
-                                base,
-                                (base_doc, cap),
-                                q_offs32.get_unchecked(rs..re),
-                                ge_b,
-                                &mut *out_ptr.add(q_idx_b),
-                                &mut *max_ptr.add(slot_b),
-                            );
+                        let pair_any: __m256i = _mm256_or_si256(ge_a, ge_b);
+                        if _mm256_testz_si256(pair_any, pair_any) == 0 {
+                            if _mm256_testz_si256(ge_a, ge_a) == 0 {
+                                let q_idx_a: usize = *q_indices.get_unchecked(slot_a);
+                                let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_a);
+                                Self::avx2_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_offs32.get_unchecked(rs..re),
+                                    ge_a,
+                                    &mut *out_ptr.add(q_idx_a),
+                                    &mut *max_ptr.add(slot_a),
+                                );
+                            }
+                            if _mm256_testz_si256(ge_b, ge_b) == 0 {
+                                let q_idx_b: usize = *q_indices.get_unchecked(slot_b);
+                                let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot_b);
+                                Self::avx2_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_offs32.get_unchecked(rs..re),
+                                    ge_b,
+                                    &mut *out_ptr.add(q_idx_b),
+                                    &mut *max_ptr.add(slot_b),
+                                );
+                            }
                         }
                     }
                 }

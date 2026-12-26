@@ -577,4 +577,26 @@ fn blocked_bloom_4way_batch_sizes_and_aliasing_parity() {
     assert_eq!(bf_wide_big.insert_batch(&refs_28), 75);
     let wide_hits: Vec<bool> = bf_wide_big.contains_batch(&refs_28);
     assert_eq!(wide_hits, vec![true; 75]);
+    let varied_aes: Vec<Vec<u8>> = (17usize..=65)
+        .map(|len: usize| {
+            (0..len)
+                .map(|j: usize| ((len * 31 + j * 17) & 0xFF) as u8)
+                .collect()
+        })
+        .collect();
+    let varied_refs: Vec<&[u8]> = varied_aes.iter().map(Vec::as_slice).collect();
+    let mut bf_var: BlockedBloomFilter = BlockedBloomFilter::with_rate(256, 0.01);
+    assert_eq!(bf_var.insert_batch(&varied_refs), varied_refs.len());
+    let mut var_out: Vec<bool> = Vec::new();
+    bf_var.contains_batch_into(&varied_refs, &mut var_out);
+    assert_eq!(var_out, vec![true; varied_refs.len()]);
+    let mut cbf_var: CountingBloomFilter = CountingBloomFilter::with_rate(256, 0.01);
+    cbf_var.insert_batch(&varied_refs);
+    cbf_var.contains_batch_into(&varied_refs, &mut var_out);
+    assert_eq!(var_out, vec![true; varied_refs.len()]);
+    cbf_var.contains_batch_into(&varied_refs[..35], &mut var_out);
+    assert_eq!(var_out, vec![true; 35]);
+    let mut hll_24: HyperLogLog = HyperLogLog::new(10);
+    hll_24.insert(b"twenty-four-byte-hll-key");
+    assert!(hll_24.estimate() >= 1.0);
 }

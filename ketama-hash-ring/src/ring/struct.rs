@@ -24,6 +24,8 @@ pub struct ConsistentHashRing<N> {
     pub(crate) ring_hashes: Vec<u64>,
     /// Parallel compact `u32` physical node index for each virtual point.
     pub(crate) ring_nodes: Vec<u32>,
+    /// Packed `(hash << 12) | node_idx` ring entries with a trailing wrap-around sentinel (`values.len() <= 4096`).
+    pub(crate) ring_packed: Vec<u64>,
     /// Per-radix-bucket 1-indexed Eytzinger BFS keys (`(hash << 12) | node_idx` when `values.len() <= 4096`, else raw `hash`).
     pub(crate) eytzinger_keys: Vec<u64>,
     /// Fallback physical node index parallel to `eytzinger_keys` (populated only when `values.len() > 4096`).

@@ -209,4 +209,87 @@ fn test_token_bucket_edge_paths_step_tokens_rewind_and_clock() {
     for handle in fast_handles {
         handle.join().unwrap();
     }
+    let batch_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(5, 1, 100).unwrap();
+    let batch_lim: TokenBucketLimiter = TokenBucketLimiter::new(batch_cfg);
+    assert_eq!(batch_lim.try_acquire_batch_at_ns(0, 0), (0, 5));
+    assert_eq!(batch_lim.try_acquire_batch_at_ns(0, 3), (3, 2));
+    assert_eq!(batch_lim.try_acquire_batch_at_ns(0, 10), (2, 0));
+    assert_eq!(batch_lim.try_acquire_batch_at_ns(0, 1), (0, 0));
+    assert_eq!(batch_lim.try_acquire_batch_at_ns(300, 2), (2, 1));
+    let _: (u64, u64) = batch_lim.try_acquire_batch(1);
+    let ts_batch: [u64; 8] = [1000, 1000, 1000, 1000, 1000, 1000, 1100, 1100];
+    let lim_a: TokenBucketLimiter = TokenBucketLimiter::new(batch_cfg);
+    let lim_b: TokenBucketLimiter = TokenBucketLimiter::new(batch_cfg);
+    let mut out_a: Vec<RateLimitDecision> = Vec::new();
+    lim_a.check_batch_at_ns_into(&ts_batch, &mut out_a);
+    let out_b: Vec<RateLimitDecision> = ts_batch
+        .iter()
+        .map(|&t: &u64| lim_b.check_at_ns(t))
+        .collect();
+    assert_eq!(out_a, out_b);
+    let mut empty_out: Vec<RateLimitDecision> = vec![out_a[0]];
+    lim_a.check_batch_at_ns_into(&[], &mut empty_out);
+    assert!(empty_out.is_empty());
+    let non_mono: [u64; 3] = [2000, 1900, 2000];
+    lim_a.check_batch_at_ns_into(&non_mono, &mut out_a);
+    let non_mono_b: Vec<RateLimitDecision> = non_mono
+        .iter()
+        .map(|&t: &u64| lim_b.check_at_ns(t))
+        .collect();
+    assert_eq!(out_a, non_mono_b);
+    let mut deny_only: Vec<RateLimitDecision> = Vec::new();
+    let lim_empty: TokenBucketLimiter = TokenBucketLimiter::with_initial_tokens(batch_cfg, 0);
+    lim_empty.check_batch_at_ns_into(&[0, 0], &mut deny_only);
+    assert!(
+        deny_only
+            .iter()
+            .all(|d: &RateLimitDecision| !d.is_allowed())
+    );
+    let unit_ns_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(4, 1, 1).unwrap();
+    let lim_u1: TokenBucketLimiter = TokenBucketLimiter::new(unit_ns_cfg);
+    let lim_u2: TokenBucketLimiter = TokenBucketLimiter::new(unit_ns_cfg);
+    let u_ts: [u64; 6] = [0, 0, 0, 0, 0, 1];
+    lim_u1.check_batch_at_ns_into(&u_ts, &mut out_a);
+    let u_exp: Vec<RateLimitDecision> = u_ts.iter().map(|&t: &u64| lim_u2.check_at_ns(t)).collect();
+    assert_eq!(out_a, u_exp);
+    lim_u1.check_batch_at_ns_into(&[10], &mut out_a);
+    assert_eq!(out_a.len(), 1);
+    lim_u1.check_batch_at_ns_into(&[20, 15], &mut out_a);
+    assert_eq!(out_a.len(), 2);
+    let mut now_batch: Vec<RateLimitDecision> = Vec::new();
+    lim_u1.check_batch_into(3, &mut now_batch);
+    assert_eq!(now_batch.len(), 3);
+    let lim_rew_a: TokenBucketLimiter = TokenBucketLimiter::new(batch_cfg);
+    let lim_rew_b: TokenBucketLimiter = TokenBucketLimiter::new(batch_cfg);
+    let _: RateLimitDecision = lim_rew_a.check_at_ns(5_000);
+    let _: RateLimitDecision = lim_rew_b.check_at_ns(5_000);
+    lim_rew_a.check_batch_at_ns_into(&[100, 200], &mut out_a);
+    let rew_exp: Vec<RateLimitDecision> = [100u64, 200]
+        .iter()
+        .map(|&t: &u64| lim_rew_b.check_at_ns(t))
+        .collect();
+    assert_eq!(out_a, rew_exp);
+    let multi_step_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(10, 4, 2).unwrap();
+    let lim_ms: TokenBucketLimiter = TokenBucketLimiter::new(multi_step_cfg);
+    lim_ms.check_batch_at_ns_into(&[0, 1, 2], &mut out_a);
+    assert_eq!(out_a.len(), 3);
+    let conc_batch_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(1_000_000, 1, 1).unwrap();
+    let conc_batch_lim: Arc<TokenBucketLimiter> = Arc::new(TokenBucketLimiter::new(conc_batch_cfg));
+    let conc_bar: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let conc_lim_t: Arc<TokenBucketLimiter> = Arc::clone(&conc_batch_lim);
+    let conc_bar_t: Arc<Barrier> = Arc::clone(&conc_bar);
+    let t_writer: thread::JoinHandle<()> = thread::spawn(move || {
+        conc_bar_t.wait();
+        for _ in 0..16_000usize {
+            let _: RateLimitDecision = conc_lim_t.check_at_ns(100_000);
+        }
+    });
+    conc_bar.wait();
+    let mut conc_out: Vec<RateLimitDecision> = Vec::with_capacity(64);
+    let conc_ts: [u64; 64] = [100_000u64; 64];
+    for _ in 0..8_000usize {
+        conc_batch_lim.check_batch_at_ns_into(&conc_ts, &mut conc_out);
+        assert_eq!(conc_out.len(), 64);
+    }
+    t_writer.join().unwrap();
 }

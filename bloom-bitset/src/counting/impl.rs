@@ -1170,6 +1170,109 @@ impl CountingBloomFilter {
         }
     }
 
+    /// Evaluates a prefetched counting-Bloom membership batch with fully inlined ARMv8 `aes` 4-way hashing.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Total 256-bit half-block count (`blocks << 1`).
+    /// - `&[&[u8]]` - Slice of element byte slices (`len >= COUNTING_BATCH_PREFETCH`).
+    /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline]
+    unsafe fn contains_batch_half_neon_aes(
+        &self,
+        half_count: usize,
+        items: &[&[u8]],
+        dst: *mut bool,
+    ) {
+        let len: usize = items.len();
+        let Self { nibbles, .. } = self;
+        let base_ptr: *const u32 = nibbles.as_ptr();
+        let mut ring: [(usize, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
+        unsafe {
+            let mut init: usize = 0;
+            while init < COUNTING_BATCH_PREFETCH {
+                let hashes: [(u64, u64); 4] = hash_pair_4_aarch64_aes(
+                    items.get_unchecked(init),
+                    items.get_unchecked(init + 1),
+                    items.get_unchecked(init + 2),
+                    items.get_unchecked(init + 3),
+                );
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let (h1, h2): (u64, u64) = hashes[lane];
+                    let idx: usize =
+                        (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                    ring[init + lane] = (idx, h2);
+                    Self::prefetch_read(base_ptr.add(idx << 3));
+                    lane += 1;
+                }
+                init += 4;
+            }
+            let main_end: usize = len - COUNTING_BATCH_PREFETCH;
+            let mut i: usize = 0;
+            while i + 4 <= main_end {
+                let s0: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+                let (idx0, h2_0): (usize, u64) = ring[s0];
+                let (idx1, h2_1): (usize, u64) = ring[s0 + 1];
+                let (idx2, h2_2): (usize, u64) = ring[s0 + 2];
+                let (idx3, h2_3): (usize, u64) = ring[s0 + 3];
+                let next: usize = i + COUNTING_BATCH_PREFETCH;
+                let [
+                    (nh1_0, nh2_0),
+                    (nh1_1, nh2_1),
+                    (nh1_2, nh2_2),
+                    (nh1_3, nh2_3),
+                ]: [(u64, u64); 4] = hash_pair_4_aarch64_aes(
+                    items.get_unchecked(next),
+                    items.get_unchecked(next + 1),
+                    items.get_unchecked(next + 2),
+                    items.get_unchecked(next + 3),
+                );
+                let nidx0: usize =
+                    (((nh1_0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                let nidx1: usize =
+                    (((nh1_1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                let nidx2: usize =
+                    (((nh1_2 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                let nidx3: usize =
+                    (((nh1_3 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                ring[s0] = (nidx0, nh2_0);
+                ring[s0 + 1] = (nidx1, nh2_1);
+                ring[s0 + 2] = (nidx2, nh2_2);
+                ring[s0 + 3] = (nidx3, nh2_3);
+                Self::prefetch_read(base_ptr.add(nidx0 << 3));
+                Self::prefetch_read(base_ptr.add(nidx1 << 3));
+                Self::prefetch_read(base_ptr.add(nidx2 << 3));
+                Self::prefetch_read(base_ptr.add(nidx3 << 3));
+                dst.add(i).write(self.contains_half_at(idx0, h2_0));
+                dst.add(i + 1).write(self.contains_half_at(idx1, h2_1));
+                dst.add(i + 2).write(self.contains_half_at(idx2, h2_2));
+                dst.add(i + 3).write(self.contains_half_at(idx3, h2_3));
+                i += 4;
+            }
+            while i < main_end {
+                let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                let (nh1, nh2): (u64, u64) =
+                    hash_pair(items.get_unchecked(i + COUNTING_BATCH_PREFETCH));
+                let nidx: usize = (((nh1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                ring[slot] = (nidx, nh2);
+                Self::prefetch_read(base_ptr.add(nidx << 3));
+                dst.add(i).write(self.contains_half_at(idx, h2));
+                i += 1;
+            }
+            while i < len {
+                let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                dst.add(i).write(self.contains_half_at(idx, h2));
+                i += 1;
+            }
+        }
+    }
+
     /// Tests membership for a batch of elements into a reusable `out` buffer with 8-ahead software prefetching.
     ///
     /// # Arguments
@@ -1202,96 +1305,114 @@ impl CountingBloomFilter {
             return;
         }
         let half_count: usize = blocks << 1;
-        let Self { nibbles, .. } = self;
-        let base_ptr: *const u32 = nibbles.as_ptr();
-        let mut ring: [(usize, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
-        let mut init: usize = 0;
-        while init < COUNTING_BATCH_PREFETCH {
-            let hashes: [(u64, u64); 4] = unsafe {
-                hash_pair_4(
-                    items.get_unchecked(init),
-                    items.get_unchecked(init + 1),
-                    items.get_unchecked(init + 2),
-                    items.get_unchecked(init + 3),
-                )
-            };
-            let mut lane: usize = 0;
-            while lane < 4 {
-                let (h1, h2): (u64, u64) = hashes[lane];
-                let idx: usize = (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-                ring[init + lane] = (idx, h2);
-                unsafe {
-                    Self::prefetch_read(base_ptr.add(idx << 3));
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_feature = "aes", target_os = "macos"))]
+        {
+            unsafe {
+                self.contains_batch_half_neon_aes(half_count, items, dst);
+                out.set_len(len);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+        {
+            let Self { nibbles, .. } = self;
+            let base_ptr: *const u32 = nibbles.as_ptr();
+            let mut ring: [(usize, u64); COUNTING_BATCH_PREFETCH] =
+                [(0, 0); COUNTING_BATCH_PREFETCH];
+            let mut init: usize = 0;
+            while init < COUNTING_BATCH_PREFETCH {
+                let hashes: [(u64, u64); 4] = unsafe {
+                    hash_pair_4(
+                        items.get_unchecked(init),
+                        items.get_unchecked(init + 1),
+                        items.get_unchecked(init + 2),
+                        items.get_unchecked(init + 3),
+                    )
+                };
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let (h1, h2): (u64, u64) = hashes[lane];
+                    let idx: usize =
+                        (((h1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                    ring[init + lane] = (idx, h2);
+                    unsafe {
+                        Self::prefetch_read(base_ptr.add(idx << 3));
+                    }
+                    lane += 1;
                 }
-                lane += 1;
+                init += 4;
             }
-            init += 4;
-        }
-        let main_end: usize = len - COUNTING_BATCH_PREFETCH;
-        let mut i: usize = 0;
-        while i + 4 <= main_end {
-            let s0: usize = i & (COUNTING_BATCH_PREFETCH - 1);
-            let (idx0, h2_0): (usize, u64) = ring[s0];
-            let (idx1, h2_1): (usize, u64) = ring[s0 + 1];
-            let (idx2, h2_2): (usize, u64) = ring[s0 + 2];
-            let (idx3, h2_3): (usize, u64) = ring[s0 + 3];
-            let next: usize = i + COUNTING_BATCH_PREFETCH;
-            let [
-                (nh1_0, nh2_0),
-                (nh1_1, nh2_1),
-                (nh1_2, nh2_2),
-                (nh1_3, nh2_3),
-            ]: [(u64, u64); 4] = unsafe {
-                hash_pair_4(
-                    items.get_unchecked(next),
-                    items.get_unchecked(next + 1),
-                    items.get_unchecked(next + 2),
-                    items.get_unchecked(next + 3),
-                )
-            };
-            let nidx0: usize = (((nh1_0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-            let nidx1: usize = (((nh1_1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-            let nidx2: usize = (((nh1_2 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-            let nidx3: usize = (((nh1_3 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-            ring[s0] = (nidx0, nh2_0);
-            ring[s0 + 1] = (nidx1, nh2_1);
-            ring[s0 + 2] = (nidx2, nh2_2);
-            ring[s0 + 3] = (nidx3, nh2_3);
+            let main_end: usize = len - COUNTING_BATCH_PREFETCH;
+            let mut i: usize = 0;
+            while i + 4 <= main_end {
+                let s0: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+                let (idx0, h2_0): (usize, u64) = ring[s0];
+                let (idx1, h2_1): (usize, u64) = ring[s0 + 1];
+                let (idx2, h2_2): (usize, u64) = ring[s0 + 2];
+                let (idx3, h2_3): (usize, u64) = ring[s0 + 3];
+                let next: usize = i + COUNTING_BATCH_PREFETCH;
+                let [
+                    (nh1_0, nh2_0),
+                    (nh1_1, nh2_1),
+                    (nh1_2, nh2_2),
+                    (nh1_3, nh2_3),
+                ]: [(u64, u64); 4] = unsafe {
+                    hash_pair_4(
+                        items.get_unchecked(next),
+                        items.get_unchecked(next + 1),
+                        items.get_unchecked(next + 2),
+                        items.get_unchecked(next + 3),
+                    )
+                };
+                let nidx0: usize =
+                    (((nh1_0 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                let nidx1: usize =
+                    (((nh1_1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                let nidx2: usize =
+                    (((nh1_2 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                let nidx3: usize =
+                    (((nh1_3 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                ring[s0] = (nidx0, nh2_0);
+                ring[s0 + 1] = (nidx1, nh2_1);
+                ring[s0 + 2] = (nidx2, nh2_2);
+                ring[s0 + 3] = (nidx3, nh2_3);
+                unsafe {
+                    Self::prefetch_read(base_ptr.add(nidx0 << 3));
+                    Self::prefetch_read(base_ptr.add(nidx1 << 3));
+                    Self::prefetch_read(base_ptr.add(nidx2 << 3));
+                    Self::prefetch_read(base_ptr.add(nidx3 << 3));
+                    dst.add(i).write(self.contains_half_at(idx0, h2_0));
+                    dst.add(i + 1).write(self.contains_half_at(idx1, h2_1));
+                    dst.add(i + 2).write(self.contains_half_at(idx2, h2_2));
+                    dst.add(i + 3).write(self.contains_half_at(idx3, h2_3));
+                }
+                i += 4;
+            }
+            while i < main_end {
+                let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                let (nh1, nh2): (u64, u64) =
+                    hash_pair(unsafe { items.get_unchecked(i + COUNTING_BATCH_PREFETCH) });
+                let nidx: usize = (((nh1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
+                ring[slot] = (nidx, nh2);
+                unsafe {
+                    Self::prefetch_read(base_ptr.add(nidx << 3));
+                    dst.add(i).write(self.contains_half_at(idx, h2));
+                }
+                i += 1;
+            }
+            while i < len {
+                let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                unsafe {
+                    dst.add(i).write(self.contains_half_at(idx, h2));
+                }
+                i += 1;
+            }
             unsafe {
-                Self::prefetch_read(base_ptr.add(nidx0 << 3));
-                Self::prefetch_read(base_ptr.add(nidx1 << 3));
-                Self::prefetch_read(base_ptr.add(nidx2 << 3));
-                Self::prefetch_read(base_ptr.add(nidx3 << 3));
-                dst.add(i).write(self.contains_half_at(idx0, h2_0));
-                dst.add(i + 1).write(self.contains_half_at(idx1, h2_1));
-                dst.add(i + 2).write(self.contains_half_at(idx2, h2_2));
-                dst.add(i + 3).write(self.contains_half_at(idx3, h2_3));
+                out.set_len(len);
             }
-            i += 4;
-        }
-        while i < main_end {
-            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
-            let (idx, h2): (usize, u64) = ring[slot];
-            let (nh1, nh2): (u64, u64) =
-                hash_pair(unsafe { items.get_unchecked(i + COUNTING_BATCH_PREFETCH) });
-            let nidx: usize = (((nh1 as u128).wrapping_mul(half_count as u128)) >> 64) as usize;
-            ring[slot] = (nidx, nh2);
-            unsafe {
-                Self::prefetch_read(base_ptr.add(nidx << 3));
-                dst.add(i).write(self.contains_half_at(idx, h2));
-            }
-            i += 1;
-        }
-        while i < len {
-            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
-            let (idx, h2): (usize, u64) = ring[slot];
-            unsafe {
-                dst.add(i).write(self.contains_half_at(idx, h2));
-            }
-            i += 1;
-        }
-        unsafe {
-            out.set_len(len);
         }
     }
 
