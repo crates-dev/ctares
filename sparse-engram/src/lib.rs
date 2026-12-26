@@ -22,6 +22,12 @@ pub use {
     kernel::*, memory::*,
 };
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "sha3"
+))]
+use std::arch::aarch64::veor3q_u64;
 #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
 use std::arch::aarch64::{__crc32b, __crc32d};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

@@ -2137,16 +2137,101 @@ async fn test_parallel_rustfmt_editions_targets_check_write_and_glob_fallback() 
             .is_ok()
     );
     let single_root: PathBuf = root.join("single_pkg");
-    create_dir_all(single_root.join("src")).await.unwrap();
+    create_dir_all(single_root.join("src/sub")).await.unwrap();
+    create_dir_all(single_root.join("src/target"))
+        .await
+        .unwrap();
     write(
         single_root.join("Cargo.toml"),
-        "[package]\nname = \"single_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "# comment\n\n[package]\nname = \"single_pkg\"\nversion = \"0.1.0\"\nedition.workspace = true\n\n[dependencies]\nfoo = \"1\"\n",
     )
     .await
     .unwrap();
+    write(single_root.join("build.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
     write(single_root.join("src/lib.rs"), "pub fn ok() {}\n")
         .await
         .unwrap();
+    write(single_root.join("src/sub/nested.rs"), "pub fn n() {}\n")
+        .await
+        .unwrap();
+    write(single_root.join("src/sub/readme.txt"), "skip\n")
+        .await
+        .unwrap();
+    write(single_root.join("src/target/skip.rs"), "fn s(){}\n")
+        .await
+        .unwrap();
+    write(
+        single_root.join("sample.json"),
+        "{\n  \"k\": \"0123456789abcdef01234567\",\n  \"tail\": 1\n}\n",
+    )
+    .await
+    .unwrap();
+    let bad_rs_root: PathBuf = root.join("bad_rs_pkg");
+    create_dir_all(bad_rs_root.join("src")).await.unwrap();
+    write(
+        bad_rs_root.join("Cargo.toml"),
+        "[package]\nname = \"bad_rs_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = false\n",
+    )
+    .await
+    .unwrap();
+    write(bad_rs_root.join("src/lib.rs"), "pub fn bad( {\n")
+        .await
+        .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&bad_rs_root.join("Cargo.toml"), false)
+            .await
+            .is_err()
+    );
+    let edge_ed_root: PathBuf = root.join("edge_ed_pkg");
+    create_dir_all(edge_ed_root.join("src")).await.unwrap();
+    write(
+        edge_ed_root.join("Cargo.toml"),
+        "[package]\nname = \"edge_ed_pkg\"\nversion = \"0.1.0\"\nedition.workspace = false\n\n[[bin]]\nname = \"b\"\npath = \"src/lib.rs\"\n",
+    )
+    .await
+    .unwrap();
+    write(edge_ed_root.join("src/lib.rs"), "pub fn ok() {}\n")
+        .await
+        .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&edge_ed_root.join("Cargo.toml"), true)
+            .await
+            .is_ok()
+    );
+    let bin_only_root: PathBuf = root.join("bin_only_pkg");
+    create_dir_all(bin_only_root.join("src")).await.unwrap();
+    write(
+        bin_only_root.join("Cargo.toml"),
+        "[package]\nname = \"bin_only_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"b\"\npath = \"src/lib.rs\"\n",
+    )
+    .await
+    .unwrap();
+    write(bin_only_root.join("src/lib.rs"), "pub fn ok() {}\n")
+        .await
+        .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&bin_only_root.join("Cargo.toml"), true)
+            .await
+            .is_ok()
+    );
+    let lib_only_root: PathBuf = root.join("lib_only_pkg");
+    create_dir_all(lib_only_root.join("src")).await.unwrap();
+    write(
+        lib_only_root.join("Cargo.toml"),
+        "[package]\nname = \"lib_only_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+    )
+    .await
+    .unwrap();
+    write(lib_only_root.join("src/lib.rs"), "pub fn ok() {}\n")
+        .await
+        .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&lib_only_root.join("Cargo.toml"), true)
+            .await
+            .is_ok()
+    );
     assert!(
         WorkspaceFormatter::execute_unified_fmt(&single_root.join("Cargo.toml"), true)
             .await

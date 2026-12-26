@@ -196,6 +196,30 @@ impl HmacSha256Key {
     /// - `[u8; SHA256_DIGEST_LEN]` - 32-byte authentication tag.
     #[inline]
     pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; SHA256_DIGEST_LEN] {
+        if parts.len() == 1 {
+            return self.sign(parts[0]);
+        }
+        let mut total_len: usize = 0;
+        let mut overflow: bool = false;
+        for part in parts {
+            match total_len.checked_add(part.len()) {
+                Some(next) if next <= 256 => total_len = next,
+                _ => {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        if !overflow {
+            let mut stack_buf: [u8; 256] = [0u8; 256];
+            let mut off: usize = 0;
+            for part in parts {
+                let n: usize = part.len();
+                stack_buf[off..off + n].copy_from_slice(part);
+                off += n;
+            }
+            return self.sign(&stack_buf[..total_len]);
+        }
         let Self {
             inner_state,
             outer_state,

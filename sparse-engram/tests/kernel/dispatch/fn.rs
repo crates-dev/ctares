@@ -1207,6 +1207,17 @@ fn bit_plane_matrix_jaccard_paired_2q_five_plane_exact_parity() {
     }
     queries.push(Sdr::from_bits(512, (100..131_u16).collect()).unwrap());
     queries.push(Sdr::from_bits(512, (100..133_u16).collect()).unwrap());
+    for shared_cnt in [2_usize, 3, 4, 5, 6, 7] {
+        let base_off: u16 = 200 + ((shared_cnt as u16) - 2) * 40;
+        let mut qa: Vec<u16> = (0..shared_cnt as u16).map(|k: u16| base_off + k).collect();
+        let mut qb: Vec<u16> = qa.clone();
+        for j in 0..10_u16 {
+            qa.push(base_off + 10 + j);
+            qb.push(base_off + 22 + j);
+        }
+        queries.push(Sdr::from_bits(512, qa).unwrap());
+        queries.push(Sdr::from_bits(512, qb).unwrap());
+    }
     while queries.len() < 65 {
         queries.push(Sdr::random_block_code(512, 32, &mut rng).unwrap());
     }
@@ -1266,5 +1277,62 @@ fn bit_plane_matrix_jaccard_paired_2q_five_plane_exact_parity() {
     let got_sat: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&sat_refs, 8, Some(2));
     for (idx, q) in sat_qs.iter().enumerate() {
         assert_eq!(got_sat[idx], mat.query_overlaps_swar(q, 8, Some(2)));
+    }
+}
+
+#[test]
+fn bit_plane_matrix_packed_2q_prescaled_offsets_all_shared_lengths_exact() {
+    let mut rng: SeededRng = SeededRng::new(0x5A17_C0DE);
+    let mut index: InvertedBitIndex = InvertedBitIndex::with_width(2_560);
+    let mut id: u32 = 0;
+    while id < 8_400 {
+        let sdr: Sdr = Sdr::random_block_code(2_560, 32, &mut rng).unwrap();
+        index.insert(id, &sdr);
+        id += 1;
+    }
+    let wide_doc_bits: Vec<u16> = (0..44_u16).map(|i: u16| i * 55 + 1).collect();
+    let wide_doc: Sdr = Sdr::from_bits(2_560, wide_doc_bits.clone()).unwrap();
+    index.insert(42, &wide_doc);
+    index.insert(4_200, &wide_doc);
+    let mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&index).unwrap();
+    let mut queries: Vec<Sdr> = Vec::new();
+    for shared_cnt in [2_usize, 3, 4, 5, 6, 7, 8, 9, 12] {
+        let base_off: u16 = (shared_cnt as u16) * 200;
+        let mut qa: Vec<u16> = (0..shared_cnt as u16).map(|k: u16| base_off + k).collect();
+        let mut qb: Vec<u16> = qa.clone();
+        for j in 0..16_u16 {
+            qa.push(base_off + 20 + j);
+            qb.push(base_off + 40 + j);
+        }
+        queries.push(Sdr::from_bits(2_560, qa).unwrap());
+        queries.push(Sdr::from_bits(2_560, qb).unwrap());
+    }
+    let mut wide_a: Vec<u16> = wide_doc_bits[..42].to_vec();
+    let mut wide_b: Vec<u16> = wide_doc_bits[..12].to_vec();
+    for j in 0..30_u16 {
+        wide_b.push(2_100 + j * 11);
+    }
+    wide_a.sort_unstable();
+    wide_b.sort_unstable();
+    queries.push(Sdr::from_bits(2_560, wide_a).unwrap());
+    queries.push(Sdr::from_bits(2_560, wide_b).unwrap());
+    while queries.len() < 40 {
+        queries.push(Sdr::random_block_code(2_560, 32, &mut rng).unwrap());
+    }
+    for blk in 0..70u16 {
+        let bits: Vec<u16> = (blk * 32..blk * 32 + 32).collect();
+        queries.push(Sdr::from_bits(2_560, bits).unwrap());
+    }
+    let q_refs: Vec<&Sdr> = queries.iter().collect();
+    for (thr, top_k) in [
+        (3usize, Some(5usize)),
+        (5usize, None),
+        (7usize, Some(4usize)),
+    ] {
+        let got: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&q_refs, thr, top_k);
+        assert_eq!(got.len(), queries.len());
+        for (idx, q) in queries.iter().enumerate() {
+            assert_eq!(got[idx], mat.query_overlaps_swar(q, thr as u32, top_k));
+        }
     }
 }

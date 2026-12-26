@@ -277,4 +277,14 @@ fn test_call_async_and_generation_and_multithread_stripes() {
     assert_eq!(cb.state(), CircuitState::Closed);
     cb.reset();
     assert_eq!(cb.snapshot_at_ns(260).get_window_successes(), 0);
+    let short_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(1))
+        .with_cooldown_ns(1_000_000)
+        .with_half_open_max_probes(1);
+    let short_cb: CircuitBreaker = CircuitBreaker::new(short_cfg).unwrap();
+    short_cb.force_open();
+    assert!(!short_cb.allow());
+    thread::sleep(Duration::from_millis(3));
+    assert!(short_cb.allow());
+    assert!(!short_cb.allow());
 }

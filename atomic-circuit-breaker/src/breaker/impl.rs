@@ -153,11 +153,20 @@ impl CircuitBreaker {
     #[inline(always)]
     pub fn allow(&self) -> bool {
         let current: u64 = self.get_state_word().load(Ordering::Relaxed);
-        if (current >> STATE_SHIFT) == STATE_CLOSED {
+        let tag: u64 = current >> STATE_SHIFT;
+        if tag == STATE_CLOSED {
             return true;
         }
-        self.try_acquire_slow_at_ns(self.get_clock().now_ns())
-            .is_allowed()
+        let now_ns: u64 = self.get_clock().now_ns();
+        if tag == STATE_OPEN {
+            fence(Ordering::Acquire);
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            let opened_at: u64 = self.load_opened_at_relaxed(generation);
+            if now_ns.saturating_sub(opened_at) < self.get_config().get_cooldown_ns() {
+                return false;
+            }
+        }
+        self.try_acquire_slow_at_ns(now_ns).is_allowed()
     }
 
     /// Checks whether a call is permitted at monotonic timestamp `now_ns`.

@@ -91,6 +91,26 @@ pub struct ExtraJwtClaims {
     pub(super) extra: HashMap<String, Value>,
 }
 
+/// Zero-allocation borrowed view of validated JWT standard and extra claims.
+#[derive(Clone, Copy, Debug, Getter)]
+pub struct ExtraClaimsRef<'a> {
+    /// The subject (user identifier) of the token.
+    #[get(type(copy))]
+    pub(crate) sub: &'a str,
+    /// The issuer of the token.
+    #[get(type(copy))]
+    pub(crate) iss: &'a str,
+    /// Expiration time as a Unix timestamp.
+    #[get(type(copy))]
+    pub(crate) exp: usize,
+    /// Issued at time as a Unix timestamp.
+    #[get(type(copy))]
+    pub(crate) iat: usize,
+    /// Borrowed extra claim key-value pairs.
+    #[get(type(copy))]
+    pub(crate) entries: &'a [(&'a str, ExtraClaimValueRef<'a>)],
+}
+
 /// Borrowed serialization payload for standard JWT claims.
 #[derive(Serialize)]
 pub(crate) struct BorrowedStandardClaims<'a> {

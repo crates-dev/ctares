@@ -2497,6 +2497,182 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
     Some((sub_str, iss_str, exp, iat, saw_aud, extra))
 }
 
+/// Converts a flat [`FastExtraVal`] into a borrowed [`ExtraClaimValueRef`].
+///
+/// # Arguments
+///
+/// - `FastExtraVal<'a>` - Staged flat claim value.
+///
+/// # Returns
+///
+/// - `ExtraClaimValueRef<'a>` - Borrowed zero-allocation claim value.
+#[inline(always)]
+fn fast_extra_to_ref<'a>(val: FastExtraVal<'a>) -> ExtraClaimValueRef<'a> {
+    match val {
+        FastExtraVal::Str(s) => ExtraClaimValueRef::Str(s),
+        FastExtraVal::U64(n) => ExtraClaimValueRef::U64(n),
+        FastExtraVal::Bool(b) => ExtraClaimValueRef::Bool(b),
+        FastExtraVal::Null => ExtraClaimValueRef::Null,
+    }
+}
+
+/// Converts a borrowed `serde_json::Value` into a borrowed [`ExtraClaimValueRef`].
+///
+/// # Arguments
+///
+/// - `&'a Value` - Owned JSON value reference.
+///
+/// # Returns
+///
+/// - `ExtraClaimValueRef<'a>` - Equivalent borrowed claim value.
+#[inline(always)]
+pub(crate) fn value_to_extra_ref<'a>(val: &'a Value) -> ExtraClaimValueRef<'a> {
+    match val {
+        Value::String(s) => ExtraClaimValueRef::Str(s.as_str()),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                ExtraClaimValueRef::U64(u)
+            } else if let Some(i) = n.as_i64() {
+                ExtraClaimValueRef::I64(i)
+            } else {
+                ExtraClaimValueRef::F64(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::Bool(b) => ExtraClaimValueRef::Bool(*b),
+        Value::Null => ExtraClaimValueRef::Null,
+        Value::Array(_) | Value::Object(_) => ExtraClaimValueRef::Json(val),
+    }
+}
+
+/// Scans a flat unescaped extra-claims JSON payload directly into caller-owned stack slots with zero heap allocation.
+///
+/// Returns `None` on escapes, whitespace, nested containers, floats, duplicate standard fields, or more than `EXTRA_STACK_SLOTS` extra claims.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Decoded JSON payload bytes.
+/// - `&mut [MaybeUninit<(&'a str, ExtraClaimValueRef<'a>)>; EXTRA_STACK_SLOTS]` - Stack buffer receiving borrowed extra entries.
+///
+/// # Returns
+///
+/// - `Option<BorrowedExtraScan<'a>>` - `(sub, iss, exp, iat, saw_aud, entry_count)` on fast-path hit, else `None`.
+#[inline]
+pub(crate) fn scan_extra_claims_borrowed<'a>(
+    bytes: &'a [u8],
+    staged: &mut [MaybeUninit<(&'a str, ExtraClaimValueRef<'a>)>; EXTRA_STACK_SLOTS],
+) -> Option<BorrowedExtraScan<'a>> {
+    let len: usize = bytes.len();
+    if len < 2 || bytes[0] != JSON_OPEN_BRACE || bytes[len - 1] != JSON_CLOSE_BRACE {
+        return None;
+    }
+    let mut sub: Option<&'a str> = None;
+    let mut iss: Option<&'a str> = None;
+    let mut exp: usize = 0;
+    let mut iat: usize = 0;
+    let mut has_exp: bool = false;
+    let mut has_iat: bool = false;
+    let mut saw_aud: bool = false;
+    let mut staged_len: usize = 0;
+    let mut idx: usize = 1;
+    if idx == len - 1 {
+        return None;
+    }
+    if bytes.starts_with(JSON_SUB_PREFIX)
+        && let Some((s_val, sub_end)) = scan_plain_json_str(bytes, JSON_SUB_PREFIX.len())
+        && bytes[sub_end..].starts_with(JSON_ISS_PREFIX)
+        && let Some((i_val, iss_end)) = scan_plain_json_str(bytes, sub_end + JSON_ISS_PREFIX.len())
+        && bytes[iss_end..].starts_with(JSON_EXP_PREFIX)
+        && let Some((exp_u64, exp_end)) =
+            scan_json_u64_delim(bytes, iss_end + JSON_EXP_PREFIX.len())
+        && bytes[exp_end..].starts_with(JSON_IAT_PREFIX)
+        && let Some((iat_u64, iat_end)) =
+            scan_json_u64_delim(bytes, exp_end + JSON_IAT_PREFIX.len())
+    {
+        sub = Some(s_val);
+        iss = Some(i_val);
+        exp = usize::try_from(exp_u64).ok()?;
+        iat = usize::try_from(iat_u64).ok()?;
+        has_exp = true;
+        has_iat = true;
+        let sep: u8 = bytes[iat_end];
+        if sep == JSON_CLOSE_BRACE && iat_end + 1 == len {
+            return Some((s_val, i_val, exp, iat, false, 0));
+        }
+        if sep != JSON_COMMA {
+            return None;
+        }
+        idx = iat_end + 1;
+    }
+    loop {
+        if bytes[idx] != JSON_QUOTE {
+            return None;
+        }
+        let (key_str, key_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+        idx = key_end + 1;
+        if bytes[idx] != JSON_COLON {
+            return None;
+        }
+        idx += 1;
+        if key_str == CLAIM_SUB {
+            if sub.is_some() || bytes[idx] != JSON_QUOTE {
+                return None;
+            }
+            let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+            sub = Some(s);
+            idx = s_end + 1;
+        } else if key_str == CLAIM_ISS {
+            if iss.is_some() || bytes[idx] != JSON_QUOTE {
+                return None;
+            }
+            let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+            iss = Some(s);
+            idx = s_end + 1;
+        } else if key_str == CLAIM_EXP {
+            if has_exp {
+                return None;
+            }
+            let (val, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+            exp = usize::try_from(val).ok()?;
+            idx = end_idx;
+            has_exp = true;
+        } else if key_str == CLAIM_IAT {
+            if has_iat {
+                return None;
+            }
+            let (val, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+            iat = usize::try_from(val).ok()?;
+            idx = end_idx;
+            has_iat = true;
+        } else {
+            if key_str == CLAIM_AUD {
+                saw_aud = true;
+            }
+            let (parsed_val, next_idx): (FastExtraVal<'a>, usize) =
+                scan_fast_extra_val(bytes, idx)?;
+            idx = next_idx;
+            if staged_len >= EXTRA_STACK_SLOTS {
+                return None;
+            }
+            let _: &mut (&'a str, ExtraClaimValueRef<'a>) =
+                staged[staged_len].write((key_str, fast_extra_to_ref(parsed_val)));
+            staged_len += 1;
+        }
+        let sep: u8 = bytes[idx];
+        if sep == JSON_COMMA {
+            idx += 1;
+            continue;
+        }
+        if sep == JSON_CLOSE_BRACE && idx + 1 == len {
+            break;
+        }
+        return None;
+    }
+    if !has_exp || !has_iat {
+        return None;
+    }
+    Some((sub?, iss?, exp, iat, saw_aud, staged_len))
+}
+
 #[cfg(test)]
 #[path = "../tests/b64_short/mod.rs"]
 mod tests;

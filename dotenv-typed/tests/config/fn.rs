@@ -418,4 +418,7 @@ fn test_dotenv_simd_chunk_boundaries() {
     );
     assert!(DotenvParser::parse_dotenv("UNCLOSED_20=\"0123456789abcdef0123456789").is_err());
     assert!(DotenvParser::parse_dotenv("UNCLOSED_SQ20='0123456789abcdef0123456789").is_err());
+    let hi_half_doc: &str = "HI_DQ=\"0123456789abcdef01234567\" # trailing_padding_1234567890\n";
+    let hi_half_cfg: EnvConfig = EnvConfig::from_dotenv_str(hi_half_doc).unwrap();
+    assert_eq!(hi_half_cfg.get("HI_DQ"), Some("0123456789abcdef01234567"));
 }

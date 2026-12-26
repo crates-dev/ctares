@@ -193,8 +193,8 @@ pub(crate) const TBM_V6_L2_START_SHIFT: u32 = 100;
 /// Initial nibble shift for IPv6 Tree-Bitmap traversal immediately below an L3 `/32` sub-table (`128 - 32 - 4`).
 pub(crate) const TBM_V6_L3_START_SHIFT: u32 = 92;
 
-/// Minimum nibble children at depth 16 required to promote a dense IPv4 `/16` bucket into an L2 `/24` table (`DIR-24-8`) while keeping sparse tables L2-cache-compact.
-pub(crate) const TBM_V4_L2_MIN_CHILDREN: u32 = 6;
+/// Minimum nibble children at depth 16 required to promote a dense IPv4 `/16` bucket into a compact 1 KiB L2 `/24` table (`DIR-24-8`).
+pub(crate) const TBM_V4_L2_MIN_CHILDREN: u32 = 3;
 
 /// Minimum nibble children at depth 16 or depth 24 required to promote a dense IPv6 bucket into a 256-entry direct sub-table.
 pub(crate) const TBM_V6_L2_MIN_CHILDREN: u32 = 2;
@@ -203,10 +203,10 @@ pub(crate) const TBM_V6_L2_MIN_CHILDREN: u32 = 2;
 pub(crate) const TBM_BITMAP_TOP_BIT: u32 = 15;
 
 /// Stage-1 software prefetch lookahead distance for batched CIDR lookups (`power of two`).
-pub(crate) const BATCH_PREFETCH_AHEAD: usize = 8;
+pub(crate) const BATCH_PREFETCH_AHEAD: usize = 16;
 
-/// Number of independent Tree-Bitmap walks interleaved simultaneously in batch LPM lookups.
-pub(crate) const TBM_INTERLEAVE_WIDTH: usize = 8;
+/// Number of independent Tree-Bitmap walks interleaved simultaneously in batch LPM lookups to saturate 16+ L2 MSHRs.
+pub(crate) const TBM_INTERLEAVE_WIDTH: usize = 16;
 
 /// Precomputed internal-prefix ancestor bitmasks for each 4-bit nibble `0..=15` in a Tree-Bitmap node.
 pub(crate) const TBM_PREFIX_MASKS: [u16; 16] = {

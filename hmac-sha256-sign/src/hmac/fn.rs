@@ -71,25 +71,22 @@ pub(crate) unsafe fn hmac_key_regs_aarch64(
                 vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48)))),
             )
         };
-        let (in_abcd, in_efgh): (uint32x4_t, uint32x4_t) = sha256_block_regs_aarch64(
-            iv_abcd,
-            iv_efgh,
-            veorq_u32(k0, ipad_word),
-            veorq_u32(k1, ipad_word),
-            veorq_u32(k2, ipad_word),
-            veorq_u32(k3, ipad_word),
+        sha256_block_dual_regs_aarch64(
+            (iv_abcd, iv_efgh),
+            [
+                veorq_u32(k0, ipad_word),
+                veorq_u32(k1, ipad_word),
+                veorq_u32(k2, ipad_word),
+                veorq_u32(k3, ipad_word),
+            ],
+            [
+                veorq_u32(k0, opad_word),
+                veorq_u32(k1, opad_word),
+                veorq_u32(k2, opad_word),
+                veorq_u32(k3, opad_word),
+            ],
             k_ptr,
-        );
-        let (out_abcd, out_efgh): (uint32x4_t, uint32x4_t) = sha256_block_regs_aarch64(
-            iv_abcd,
-            iv_efgh,
-            veorq_u32(k0, opad_word),
-            veorq_u32(k1, opad_word),
-            veorq_u32(k2, opad_word),
-            veorq_u32(k3, opad_word),
-            k_ptr,
-        );
-        ((in_abcd, in_efgh), (out_abcd, out_efgh))
+        )
     }
 }
 

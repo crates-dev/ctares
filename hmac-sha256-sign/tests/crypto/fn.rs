@@ -377,4 +377,22 @@ fn test_base64url_all_lengths_simd_and_invalid_lanes() {
         corrupt[bad_pos] = b'+';
         assert_eq!(Base64Url::decode_bytes(&corrupt), None);
     }
+    let hmac_key: HmacSha256Key = HmacSha256Key::new(b"parts-secret-key-0123456789abcde");
+    assert_eq!(
+        hmac_key.sign_parts(&[b"single-slice-payload"]),
+        hmac_key.sign(b"single-slice-payload")
+    );
+    assert_eq!(
+        hmac_key.sign_parts(&[b"part-a-", b"part-b-", b"part-c"]),
+        hmac_key.sign(b"part-a-part-b-part-c")
+    );
+    let big_a: [u8; 200] = [b'A'; 200];
+    let big_b: [u8; 200] = [b'B'; 200];
+    let mut big_combined: Vec<u8> = Vec::with_capacity(400);
+    big_combined.extend_from_slice(&big_a);
+    big_combined.extend_from_slice(&big_b);
+    assert_eq!(
+        hmac_key.sign_parts(&[&big_a, &big_b]),
+        hmac_key.sign(&big_combined)
+    );
 }

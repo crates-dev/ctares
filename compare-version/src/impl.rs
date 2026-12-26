@@ -125,10 +125,37 @@ impl<'a> Version<'a> {
         s.parse::<u32>().map_err(|_: ParseIntError| err_tag)
     }
 
+    /// Parses `1..=4` little-endian ASCII decimal digits already offset by `'0'` from `sub`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Little-endian word whose low `count` bytes are digits in `0..=9`.
+    /// - `usize` - Number of digits to parse (`1..=4`).
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Parsed base-10 integer value.
+    #[inline(always)]
+    const fn parse_swar_1_to_4(sub: u64, count: usize) -> u64 {
+        let d0: u64 = sub & 0xFF;
+        if count == 1 {
+            return d0;
+        }
+        let v2: u64 = d0 * 10 + ((sub >> 8) & 0xFF);
+        if count == 2 {
+            return v2;
+        }
+        let v3: u64 = v2 * 10 + ((sub >> 16) & 0xFF);
+        if count == 3 {
+            return v3;
+        }
+        v3 * 10 + ((sub >> 24) & 0xFF)
+    }
+
     /// Attempts a single-pass branch-minimal parse of a numeric `major.minor.patch` string into `(major << 42) | (minor << 21) | patch`.
     ///
-    /// Returns `None` for pre-release versions, non-3-part strings, components exceeding 6 digits, or invalid syntax,
-    /// delegating cleanly to `parse_fast` / `parse_slow`.
+    /// Uses a 64-bit SWAR dot-mask and digit-range fast path for `5..=8` byte versions (`"1.2.3"` through `"12.34.56"`),
+    /// returning `None` for pre-release versions, non-3-part strings, components exceeding 6 digits, or invalid syntax.
     ///
     /// # Arguments
     ///
@@ -145,20 +172,38 @@ impl<'a> Version<'a> {
             return None;
         }
         let ptr: *const u8 = bytes.as_ptr();
-        if len == 5 {
-            let b0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO);
-            let b1: u8 = unsafe { *ptr.add(1) };
-            let b2: u8 = unsafe { *ptr.add(2) }.wrapping_sub(ASCII_ZERO);
-            let b3: u8 = unsafe { *ptr.add(3) };
-            let b4: u8 = unsafe { *ptr.add(4) }.wrapping_sub(ASCII_ZERO);
-            if (b1 == DOT_SEP) & (b3 == DOT_SEP) & (b0 <= 9) & (b2 <= 9) & (b4 <= 9) {
-                return Some(
-                    (u64::from(b0) << PACKED_MAJOR_SHIFT)
-                        | (u64::from(b2) << PACKED_MINOR_SHIFT)
-                        | u64::from(b4),
-                );
+        if len <= 8 {
+            let lo4: u32 = u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() });
+            let hi4: u32 = u32::from_le(unsafe { ptr.add(len - 4).cast::<u32>().read_unaligned() });
+            let shift: u32 = ((len - 4) as u32) * 8;
+            let pad: u64 = if len == 8 {
+                0
+            } else {
+                0x3030_3030_3030_3030u64 << (len * 8)
+            };
+            let w: u64 = ((u64::from(hi4) << shift) | u64::from(lo4)) | pad;
+            let dots_xor: u64 = w ^ 0x2E2E_2E2E_2E2E_2E2Eu64;
+            let dot_mask: u64 = dots_xor.wrapping_sub(0x0101_0101_0101_0101u64)
+                & !dots_xor
+                & 0x8080_8080_8080_8080u64;
+            if dot_mask.count_ones() != 2 {
+                return None;
             }
-            return None;
+            let w_digits: u64 = w ^ ((dot_mask >> 7) * 0x1Eu64);
+            let sub: u64 = w_digits.wrapping_sub(0x3030_3030_3030_3030u64);
+            let hi: u64 = w_digits.wrapping_add(0x4646_4646_4646_4646u64);
+            if ((sub | hi) & 0x8080_8080_8080_8080u64) != 0 {
+                return None;
+            }
+            let d1: usize = (dot_mask.trailing_zeros() >> 3) as usize;
+            let d2: usize = 7 - (dot_mask.leading_zeros() >> 3) as usize;
+            if d1 == 0 || d2 <= d1 + 1 || d2 + 1 >= len {
+                return None;
+            }
+            let major: u64 = Self::parse_swar_1_to_4(sub, d1);
+            let minor: u64 = Self::parse_swar_1_to_4(sub >> ((d1 + 1) * 8), d2 - d1 - 1);
+            let patch: u64 = Self::parse_swar_1_to_4(sub >> ((d2 + 1) * 8), len - d2 - 1);
+            return Some((major << PACKED_MAJOR_SHIFT) | (minor << PACKED_MINOR_SHIFT) | patch);
         }
         let d0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO);
         if d0 > 9 {
@@ -167,9 +212,6 @@ impl<'a> Version<'a> {
         let mut major: u64 = u64::from(d0);
         let mut i: usize = 1;
         loop {
-            if i >= len {
-                return None;
-            }
             let b: u8 = unsafe { *ptr.add(i) };
             if b == DOT_SEP {
                 i += 1;
@@ -181,9 +223,6 @@ impl<'a> Version<'a> {
             }
             major = major * 10 + u64::from(d);
             i += 1;
-        }
-        if i >= len {
-            return None;
         }
         let m0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
         if m0 > 9 {

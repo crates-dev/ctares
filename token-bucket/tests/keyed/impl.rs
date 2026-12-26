@@ -12,3 +12,26 @@ impl Hash for CollidingKey {
         }
     }
 }
+
+impl Hash for BlockingEqKey {
+    fn hash<H>(&self, state: &mut H)
+    where
+        H: Hasher,
+    {
+        state.write_u64(0);
+    }
+}
+
+impl PartialEq for BlockingEqKey {
+    fn eq(&self, other: &Self) -> bool {
+        if self.hold.load(Ordering::Acquire) {
+            let _: usize = self.entered.fetch_add(1, Ordering::AcqRel);
+            while self.hold.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+        }
+        self.id == other.id
+    }
+}
+
+impl Eq for BlockingEqKey {}

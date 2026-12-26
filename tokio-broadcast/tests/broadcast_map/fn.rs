@@ -565,4 +565,11 @@ fn test_broadcast_map_many_thread_reader_slots_overflow_and_len_consistency() {
     t1.join().unwrap();
     t2.join().unwrap();
     t3.join().unwrap();
+    let det_map: BroadcastMap<u64> = BroadcastMap::new();
+    let _: Option<Broadcast<u64>> = det_map.insert("room-live", 4);
+    for idx in 0..256usize {
+        let probe_key: String = format!("room-missing-probe-{idx}");
+        assert!(!det_map.unsubscribe_if_empty(&probe_key));
+    }
+    assert!(det_map.unsubscribe_if_empty("room-live"));
 }

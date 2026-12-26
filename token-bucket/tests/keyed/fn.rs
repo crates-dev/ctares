@@ -962,4 +962,77 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
         h.join().unwrap();
     }
     assert_eq!(ext_full.len(), 6);
+    let det_ext_fw: FixedWindowConfig =
+        FixedWindowConfig::from_nanos(500_000, 10_000_000_000).unwrap();
+    let det_ext: KeyedRateLimiter<CollidingKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(det_ext_fw), 1_024).unwrap();
+    for k in 0..16u32 {
+        assert!(det_ext.check_at_ns(&CollidingKey(k), 1_000).is_allowed());
+    }
+    for k in 0..16u32 {
+        for _ in 0..12usize {
+            assert!(det_ext.check_at_ns(&CollidingKey(k), 1_000).is_allowed());
+        }
+    }
+    let tb_cfg: TokenBucketConfig = TokenBucketConfig::per_second(1_000_000, 1).unwrap();
+    let tb_lim: Arc<KeyedRateLimiter<CollidingKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(tb_cfg), 256).unwrap());
+    assert!(tb_lim.check_at_ns(&CollidingKey(0), 0).is_allowed());
+    let tb_bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut tb_handles: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let l_ref: Arc<KeyedRateLimiter<CollidingKey>> = Arc::clone(&tb_lim);
+        let b_ref: Arc<Barrier> = Arc::clone(&tb_bar);
+        tb_handles.push(thread::spawn(move || {
+            b_ref.wait();
+            for _ in 0..25_000usize {
+                let _: RateLimitDecision = l_ref.check_at_ns(&CollidingKey(0), 0);
+            }
+        }));
+    }
+    for h in tb_handles {
+        h.join().unwrap();
+    }
+    let hold: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let entered: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let ov_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1_000, 100).unwrap();
+    let ov_det: Arc<KeyedRateLimiter<BlockingEqKey>> =
+        Arc::new(KeyedRateLimiter::new(RateLimitPolicy::Gcra(ov_cfg), 256).unwrap());
+    let base_key: BlockingEqKey = BlockingEqKey {
+        id: 1,
+        hold: Arc::clone(&hold),
+        entered: Arc::clone(&entered),
+    };
+    assert!(ov_det.check_at_ns(&base_key, 0).is_allowed());
+    hold.store(true, Ordering::Release);
+    let mut ov_readers: Vec<JoinHandle<()>> = Vec::with_capacity(68);
+    for _ in 0..68usize {
+        let l_ref: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::clone(&ov_det);
+        let probe: BlockingEqKey = BlockingEqKey {
+            id: 1,
+            hold: Arc::clone(&hold),
+            entered: Arc::clone(&entered),
+        };
+        ov_readers.push(thread::spawn(move || {
+            assert!(l_ref.contains_key(&probe));
+        }));
+    }
+    while entered.load(Ordering::Acquire) < 68 {
+        thread::yield_now();
+    }
+    let w_lim: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::clone(&ov_det);
+    let w_key: BlockingEqKey = BlockingEqKey {
+        id: 2,
+        hold: Arc::new(AtomicBool::new(false)),
+        entered: Arc::new(AtomicUsize::new(0)),
+    };
+    let writer: JoinHandle<()> = thread::spawn(move || {
+        assert!(!w_lim.remove(&w_key));
+    });
+    thread::sleep(Duration::from_millis(5));
+    hold.store(false, Ordering::Release);
+    for h in ov_readers {
+        h.join().unwrap();
+    }
+    writer.join().unwrap();
 }

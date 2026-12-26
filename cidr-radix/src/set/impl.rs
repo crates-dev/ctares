@@ -2310,43 +2310,20 @@ impl IpCidrSetBuilder {
 
 /// Construction and bitmap helpers for [`TbmNode`].
 impl TbmNode {
-    /// Creates an empty 4-bit Tree-Bitmap node.
+    /// Creates an empty 16-byte 4-bit Tree-Bitmap node.
     ///
     /// # Returns
     ///
-    /// - `Self` - Empty node with cleared bitmaps and empty vectors.
+    /// - `Self` - Empty node with cleared bitmaps and zeroed slots.
     #[inline(always)]
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             internal_bitmap: 0,
             child_bitmap: 0,
-            inline_val: 0,
-            inline_child: 0,
+            val_slot: 0,
+            child_slot: 0,
             dir_best: 0,
-            vals: Vec::new(),
-            children: Vec::new(),
         }
-    }
-
-    /// Resets a recycled node to empty while preserving heap vector capacity.
-    #[inline(always)]
-    pub(crate) fn reset(&mut self) {
-        let Self {
-            internal_bitmap,
-            child_bitmap,
-            inline_val,
-            inline_child,
-            dir_best,
-            vals,
-            children,
-        } = self;
-        *internal_bitmap = 0;
-        *child_bitmap = 0;
-        *inline_val = 0;
-        *inline_child = 0;
-        *dir_best = 0;
-        vals.clear();
-        children.clear();
     }
 
     /// Computes the bit position (`0..=14`) in `internal_bitmap` for sub-prefix `(sub_len, sub_val)`.
@@ -2368,23 +2345,23 @@ impl TbmNode {
     ///
     /// # Arguments
     ///
+    /// - `*const u32` - Base pointer to `TbmTrie::pool`.
     /// - `usize` - Zero-based rank among set bits in `internal_bitmap`.
     ///
     /// # Returns
     ///
     /// - `u32` - Stored value slot index.
     #[inline(always)]
-    pub(crate) fn val_at(&self, idx: usize) -> u32 {
+    pub(crate) unsafe fn val_at(&self, pool_ptr: *const u32, idx: usize) -> u32 {
         let Self {
             internal_bitmap,
-            inline_val,
-            vals,
+            val_slot,
             ..
         } = self;
         if (*internal_bitmap & (*internal_bitmap - 1)) == 0 {
-            *inline_val
+            *val_slot
         } else {
-            unsafe { *vals.get_unchecked(idx) }
+            unsafe { *pool_ptr.add((*val_slot as usize) + idx) }
         }
     }
 
@@ -2392,146 +2369,23 @@ impl TbmNode {
     ///
     /// # Arguments
     ///
+    /// - `*const u32` - Base pointer to `TbmTrie::pool`.
     /// - `usize` - Zero-based rank among set bits in `child_bitmap`.
     ///
     /// # Returns
     ///
     /// - `u32` - Stored child node arena index.
     #[inline(always)]
-    pub(crate) fn child_at(&self, idx: usize) -> u32 {
+    pub(crate) unsafe fn child_at(&self, pool_ptr: *const u32, idx: usize) -> u32 {
         let Self {
             child_bitmap,
-            inline_child,
-            children,
+            child_slot,
             ..
         } = self;
         if (*child_bitmap & (*child_bitmap - 1)) == 0 {
-            *inline_child
+            *child_slot
         } else {
-            unsafe { *children.get_unchecked(idx) }
-        }
-    }
-
-    /// Inserts a new internal prefix `(bit, val_id)` maintaining inline-single or sorted-vec storage.
-    ///
-    /// # Arguments
-    ///
-    /// - `u16` - Single-bit mask in `internal_bitmap` not yet set.
-    /// - `u32` - Value slot handle to associate with `bit`.
-    #[inline(always)]
-    pub(crate) fn insert_val(&mut self, bit: u16, val_id: u32) {
-        let Self {
-            internal_bitmap,
-            inline_val,
-            vals,
-            ..
-        } = self;
-        let prev: u16 = *internal_bitmap;
-        *internal_bitmap = prev | bit;
-        if prev == 0 {
-            *inline_val = val_id;
-        } else if (prev & (prev - 1)) == 0 {
-            if bit < prev {
-                vals.push(val_id);
-                vals.push(*inline_val);
-            } else {
-                vals.push(*inline_val);
-                vals.push(val_id);
-            }
-        } else {
-            let pos: usize = (prev & (bit - 1)).count_ones() as usize;
-            vals.insert(pos, val_id);
-        }
-    }
-
-    /// Removes an existing internal prefix `bit` and returns its value handle.
-    ///
-    /// # Arguments
-    ///
-    /// - `u16` - Single-bit mask currently set in `internal_bitmap`.
-    ///
-    /// # Returns
-    ///
-    /// - `u32` - Removed value slot handle.
-    #[inline(always)]
-    pub(crate) fn remove_val(&mut self, bit: u16) -> u32 {
-        let Self {
-            internal_bitmap,
-            inline_val,
-            vals,
-            ..
-        } = self;
-        let prev: u16 = *internal_bitmap;
-        let next: u16 = prev & !bit;
-        *internal_bitmap = next;
-        if next == 0 {
-            return *inline_val;
-        }
-        let pos: usize = (prev & (bit - 1)).count_ones() as usize;
-        let removed: u32 = vals.remove(pos);
-        if (next & (next - 1)) == 0 {
-            *inline_val = vals[0];
-            vals.clear();
-        }
-        removed
-    }
-
-    /// Inserts a new child `(cbit, child)` maintaining inline-single or sorted-vec storage.
-    ///
-    /// # Arguments
-    ///
-    /// - `u16` - Single-bit mask in `child_bitmap` not yet set.
-    /// - `u32` - Child node arena index.
-    #[inline(always)]
-    pub(crate) fn insert_child(&mut self, cbit: u16, child: u32) {
-        let Self {
-            child_bitmap,
-            inline_child,
-            children,
-            ..
-        } = self;
-        let prev: u16 = *child_bitmap;
-        *child_bitmap = prev | cbit;
-        if prev == 0 {
-            *inline_child = child;
-        } else if (prev & (prev - 1)) == 0 {
-            if cbit < prev {
-                children.push(child);
-                children.push(*inline_child);
-            } else {
-                children.push(*inline_child);
-                children.push(child);
-            }
-        } else {
-            let pos: usize = (prev & (cbit - 1)).count_ones() as usize;
-            children.insert(pos, child);
-        }
-    }
-
-    /// Removes an existing child `cbit`, collapsing back to inline storage when 1 child remains.
-    ///
-    /// # Arguments
-    ///
-    /// - `u16` - Single-bit mask currently set in `child_bitmap`.
-    #[inline(always)]
-    pub(crate) fn remove_child(&mut self, cbit: u16) {
-        let Self {
-            child_bitmap,
-            inline_child,
-            children,
-            ..
-        } = self;
-        let prev: u16 = *child_bitmap;
-        let next: u16 = prev & !cbit;
-        *child_bitmap = next;
-        if next == 0 {
-            return;
-        }
-        let pos: usize = (prev & (cbit - 1)).count_ones() as usize;
-        let _: u32 = children.remove(pos);
-        if (next & (next - 1)) == 0 {
-            *inline_child = children[0];
-            children.clear();
+            unsafe { *pool_ptr.add((*child_slot as usize) + idx) }
         }
     }
 
@@ -2539,17 +2393,21 @@ impl TbmNode {
     ///
     /// # Arguments
     ///
+    /// - `*const u32` - Base pointer to `TbmTrie::pool`.
     /// - `usize` - 4-bit nibble value (`0..=15`).
     ///
     /// # Returns
     ///
     /// - `u32` - `val_id + 1` of the longest internal match, or `0` when absent.
     #[inline(always)]
-    pub(crate) fn best_internal_for_nibble(&self, nibble: usize) -> u32 {
+    pub(crate) unsafe fn best_internal_for_nibble(
+        &self,
+        pool_ptr: *const u32,
+        nibble: usize,
+    ) -> u32 {
         let Self {
             internal_bitmap,
-            inline_val,
-            vals,
+            val_slot,
             ..
         } = self;
         let masked: u16 = *internal_bitmap & unsafe { *TBM_PREFIX_MASKS.get_unchecked(nibble) };
@@ -2557,28 +2415,32 @@ impl TbmNode {
             return 0;
         }
         if (*internal_bitmap & (*internal_bitmap - 1)) == 0 {
-            return *inline_val + 1;
+            return *val_slot + 1;
         }
         let bit: u32 = TBM_BITMAP_TOP_BIT - masked.leading_zeros();
         let idx: usize = (*internal_bitmap & ((1u16 << bit) - 1)).count_ones() as usize;
-        (unsafe { *vals.get_unchecked(idx) }) + 1
+        (unsafe { *pool_ptr.add((*val_slot as usize) + idx) }) + 1
     }
 
     /// Returns the child node index for `nibble`, or `None` when absent.
     ///
     /// # Arguments
     ///
+    /// - `*const u32` - Base pointer to `TbmTrie::pool`.
     /// - `usize` - 4-bit nibble value (`0..=15`).
     ///
     /// # Returns
     ///
     /// - `Option<u32>` - Arena index of the child node if present.
     #[inline(always)]
-    pub(crate) fn child_for_nibble(&self, nibble: usize) -> Option<u32> {
+    pub(crate) unsafe fn child_for_nibble(
+        &self,
+        pool_ptr: *const u32,
+        nibble: usize,
+    ) -> Option<u32> {
         let Self {
             child_bitmap,
-            inline_child,
-            children,
+            child_slot,
             ..
         } = self;
         let cbit: u16 = 1u16 << nibble;
@@ -2586,10 +2448,10 @@ impl TbmNode {
             return None;
         }
         if (*child_bitmap & (*child_bitmap - 1)) == 0 {
-            return Some(*inline_child);
+            return Some(*child_slot);
         }
         let cidx: usize = (*child_bitmap & (cbit - 1)).count_ones() as usize;
-        Some(unsafe { *children.get_unchecked(cidx) })
+        Some(unsafe { *pool_ptr.add((*child_slot as usize) + cidx) })
     }
 }
 
@@ -2604,6 +2466,8 @@ impl<V> TbmTrie<V> {
     pub(crate) fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            pool: Vec::new(),
+            free_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             values: Vec::new(),
             free_values: Vec::new(),
             free_nodes: Vec::new(),
@@ -2612,6 +2476,157 @@ impl<V> TbmTrie<V> {
             free_l2: Vec::new(),
             len: 0,
         }
+    }
+
+    /// Maps an entry count (`2..=16`) to its slab size class (`0..=3`, capacity `2 << class`).
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of stored elements (`2..=16`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Slab size class index in `0..=3`.
+    #[inline(always)]
+    const fn pool_class(count: usize) -> usize {
+        if count <= 2 {
+            0
+        } else if count <= 4 {
+            1
+        } else if count <= 8 {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Allocates a pool block of capacity `2 << cls` from `free_pool[cls]` or extends `pool`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u32>` - Flat node payload pool.
+    /// - `&mut [Vec<u32>; 4]` - Recycled offset lists per size class.
+    /// - `usize` - Size class index (`0..=3`).
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Starting offset in `pool`.
+    #[inline(always)]
+    fn alloc_pool_block(pool: &mut Vec<u32>, free_pool: &mut [Vec<u32>; 4], cls: usize) -> u32 {
+        if let Some(off) = free_pool[cls].pop() {
+            return off;
+        }
+        let off: u32 = pool.len() as u32;
+        pool.resize(pool.len() + (2usize << cls), 0);
+        off
+    }
+
+    /// Inserts `(bit, item)` into a node's `(bitmap, slot)` pair backed by the flat slab pool.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u32>` - Flat node payload pool.
+    /// - `&mut [Vec<u32>; 4]` - Recycled offset lists per size class.
+    /// - `&mut u16` - Target bitmap (`internal_bitmap` or `child_bitmap`).
+    /// - `&mut u32` - Target slot (`val_slot` or `child_slot`).
+    /// - `u16` - Single-bit mask not currently set in `bitmap`.
+    /// - `u32` - Value or child index to insert.
+    fn pool_insert(
+        pool: &mut Vec<u32>,
+        free_pool: &mut [Vec<u32>; 4],
+        bitmap: &mut u16,
+        slot: &mut u32,
+        bit: u16,
+        item: u32,
+    ) {
+        let prev: u16 = *bitmap;
+        *bitmap = prev | bit;
+        if prev == 0 {
+            *slot = item;
+            return;
+        }
+        if (prev & (prev - 1)) == 0 {
+            let off: u32 = Self::alloc_pool_block(pool, free_pool, 0);
+            let base: usize = off as usize;
+            if bit < prev {
+                pool[base] = item;
+                pool[base + 1] = *slot;
+            } else {
+                pool[base] = *slot;
+                pool[base + 1] = item;
+            }
+            *slot = off;
+            return;
+        }
+        let old_len: usize = prev.count_ones() as usize;
+        let pos: usize = (prev & (bit - 1)).count_ones() as usize;
+        let old_cls: usize = Self::pool_class(old_len);
+        let new_cls: usize = Self::pool_class(old_len + 1);
+        let old_base: usize = *slot as usize;
+        if old_cls == new_cls {
+            pool.copy_within(old_base + pos..old_base + old_len, old_base + pos + 1);
+            pool[old_base + pos] = item;
+        } else {
+            let new_off: u32 = Self::alloc_pool_block(pool, free_pool, new_cls);
+            let new_base: usize = new_off as usize;
+            pool.copy_within(old_base..old_base + pos, new_base);
+            pool[new_base + pos] = item;
+            pool.copy_within(old_base + pos..old_base + old_len, new_base + pos + 1);
+            free_pool[old_cls].push(*slot);
+            *slot = new_off;
+        }
+    }
+
+    /// Removes `bit` from a node's `(bitmap, slot)` pair, collapsing or shrinking its pool block as needed.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u32>` - Flat node payload pool.
+    /// - `&mut [Vec<u32>; 4]` - Recycled offset lists per size class.
+    /// - `&mut u16` - Target bitmap (`internal_bitmap` or `child_bitmap`).
+    /// - `&mut u32` - Target slot (`val_slot` or `child_slot`).
+    /// - `u16` - Single-bit mask currently set in `bitmap`.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Removed value or child index.
+    fn pool_remove(
+        pool: &mut Vec<u32>,
+        free_pool: &mut [Vec<u32>; 4],
+        bitmap: &mut u16,
+        slot: &mut u32,
+        bit: u16,
+    ) -> u32 {
+        let prev: u16 = *bitmap;
+        let next: u16 = prev & !bit;
+        *bitmap = next;
+        if next == 0 {
+            return *slot;
+        }
+        let old_len: usize = prev.count_ones() as usize;
+        let pos: usize = (prev & (bit - 1)).count_ones() as usize;
+        let old_base: usize = *slot as usize;
+        let removed: u32 = pool[old_base + pos];
+        let new_len: usize = old_len - 1;
+        let old_cls: usize = Self::pool_class(old_len);
+        if new_len == 1 {
+            let surviving: u32 = pool[old_base + (1 - pos)];
+            free_pool[old_cls].push(*slot);
+            *slot = surviving;
+            return removed;
+        }
+        let new_cls: usize = Self::pool_class(new_len);
+        if old_cls == new_cls {
+            pool.copy_within(old_base + pos + 1..old_base + old_len, old_base + pos);
+        } else {
+            let new_off: u32 = Self::alloc_pool_block(pool, free_pool, new_cls);
+            let new_base: usize = new_off as usize;
+            pool.copy_within(old_base..old_base + pos, new_base);
+            pool.copy_within(old_base + pos + 1..old_base + old_len, new_base + pos);
+            free_pool[old_cls].push(*slot);
+            *slot = new_off;
+        }
+        removed
     }
 
     /// Returns the number of live routes stored in this trie.
@@ -2635,7 +2650,7 @@ impl<V> TbmTrie<V> {
             nodes, free_nodes, ..
         } = self;
         if let Some(reused) = free_nodes.pop() {
-            nodes[reused as usize].reset();
+            nodes[reused as usize] = TbmNode::new();
             return reused;
         }
         let idx: u32 = nodes.len() as u32;
@@ -2699,13 +2714,14 @@ impl<V> TbmTrie<V> {
     /// - `u32` - Compact 32-bit tagged direct entry.
     #[inline(always)]
     fn pack_dir_entry(&mut self, mut best_plus_one: u32, node_opt: Option<u32>) -> u32 {
-        let Self { nodes, .. } = self;
+        let Self { nodes, pool, .. } = self;
         let Some(node_idx) = node_opt else {
             return best_plus_one;
         };
+        let pool_ptr: *const u32 = pool.as_ptr();
         let node: &mut TbmNode = &mut nodes[node_idx as usize];
         if (node.internal_bitmap & 1) != 0 {
-            best_plus_one = node.val_at(0) + 1;
+            best_plus_one = unsafe { node.val_at(pool_ptr, 0) } + 1;
         }
         let has_deeper: bool = (node.internal_bitmap > 1) || (node.child_bitmap != 0);
         if has_deeper {
@@ -2817,11 +2833,12 @@ impl<V> TbmTrie<V> {
         let mut nibble: usize = 0;
         while nibble < 16 {
             let (next_best, next_child): (u32, Option<u32>) = {
-                let Self { nodes, .. } = self;
+                let Self { nodes, pool, .. } = self;
+                let pool_ptr: *const u32 = pool.as_ptr();
                 let node: &TbmNode = &nodes[node_idx as usize];
-                let hit: u32 = node.best_internal_for_nibble(nibble);
+                let hit: u32 = unsafe { node.best_internal_for_nibble(pool_ptr, nibble) };
                 let eff_best: u32 = if hit != 0 { hit } else { best_plus_one };
-                (eff_best, node.child_for_nibble(nibble))
+                (eff_best, unsafe { node.child_for_nibble(pool_ptr, nibble) })
             };
             self.fill_subtable(
                 next_child,
@@ -2915,11 +2932,12 @@ impl<V> TbmTrie<V> {
         let mut nibble: usize = 0;
         while nibble < 16 {
             let (next_best, next_child): (u32, Option<u32>) = {
-                let Self { nodes, .. } = self;
+                let Self { nodes, pool, .. } = self;
+                let pool_ptr: *const u32 = pool.as_ptr();
                 let node: &TbmNode = &nodes[node_idx as usize];
-                let hit: u32 = node.best_internal_for_nibble(nibble);
+                let hit: u32 = unsafe { node.best_internal_for_nibble(pool_ptr, nibble) };
                 let eff_best: u32 = if hit != 0 { hit } else { best_plus_one };
-                (eff_best, node.child_for_nibble(nibble))
+                (eff_best, unsafe { node.child_for_nibble(pool_ptr, nibble) })
             };
             self.fill_dir_subtree(
                 next_child,
@@ -2951,13 +2969,14 @@ impl<V> TbmTrie<V> {
             let shift: u8 = max_bits - depth - TBM_STRIDE_BITS;
             let nibble: usize = ((net >> shift) & TBM_NIBBLE_MASK) as usize;
             if let Some(node_idx) = cur_opt {
-                let Self { nodes, .. } = self;
+                let Self { nodes, pool, .. } = self;
+                let pool_ptr: *const u32 = pool.as_ptr();
                 let node: &TbmNode = &nodes[node_idx as usize];
-                let hit: u32 = node.best_internal_for_nibble(nibble);
+                let hit: u32 = unsafe { node.best_internal_for_nibble(pool_ptr, nibble) };
                 if hit != 0 {
                     best = hit;
                 }
-                cur_opt = node.child_for_nibble(nibble);
+                cur_opt = unsafe { node.child_for_nibble(pool_ptr, nibble) };
             }
             slot_prefix = (slot_prefix << TBM_STRIDE_BITS) | nibble;
             depth += TBM_STRIDE_BITS;
@@ -2988,13 +3007,14 @@ impl<V> TbmTrie<V> {
                     let shift: u8 = max_bits - depth - TBM_STRIDE_BITS;
                     let nibble: usize = ((net >> shift) & TBM_NIBBLE_MASK) as usize;
                     if let Some(node_idx) = cur_opt {
-                        let Self { nodes, .. } = self;
+                        let Self { nodes, pool, .. } = self;
+                        let pool_ptr: *const u32 = pool.as_ptr();
                         let node: &TbmNode = &nodes[node_idx as usize];
-                        let hit: u32 = node.best_internal_for_nibble(nibble);
+                        let hit: u32 = unsafe { node.best_internal_for_nibble(pool_ptr, nibble) };
                         if hit != 0 {
                             best = hit;
                         }
-                        cur_opt = node.child_for_nibble(nibble);
+                        cur_opt = unsafe { node.child_for_nibble(pool_ptr, nibble) };
                     }
                     sub_prefix = (sub_prefix << TBM_STRIDE_BITS) | nibble;
                     depth += TBM_STRIDE_BITS;
@@ -3022,13 +3042,15 @@ impl<V> TbmTrie<V> {
                             let shift: u8 = max_bits - depth - TBM_STRIDE_BITS;
                             let nibble: usize = ((net >> shift) & TBM_NIBBLE_MASK) as usize;
                             if let Some(node_idx) = cur_opt {
-                                let Self { nodes, .. } = self;
+                                let Self { nodes, pool, .. } = self;
+                                let pool_ptr: *const u32 = pool.as_ptr();
                                 let node: &TbmNode = &nodes[node_idx as usize];
-                                let hit: u32 = node.best_internal_for_nibble(nibble);
+                                let hit: u32 =
+                                    unsafe { node.best_internal_for_nibble(pool_ptr, nibble) };
                                 if hit != 0 {
                                     best = hit;
                                 }
-                                cur_opt = node.child_for_nibble(nibble);
+                                cur_opt = unsafe { node.child_for_nibble(pool_ptr, nibble) };
                             }
                             l3_sub = (l3_sub << TBM_STRIDE_BITS) | nibble;
                             depth += TBM_STRIDE_BITS;
@@ -3095,15 +3117,28 @@ impl<V> TbmTrie<V> {
             let nibble: usize = ((net >> shift) & TBM_NIBBLE_MASK) as usize;
             let cbit: u16 = 1u16 << nibble;
             let existing: Option<u32> = {
-                let Self { nodes, .. } = self;
-                nodes[cur].child_for_nibble(nibble)
+                let Self { nodes, pool, .. } = self;
+                unsafe { nodes[cur].child_for_nibble(pool.as_ptr(), nibble) }
             };
             let next_node: u32 = match existing {
                 Some(child) => child,
                 None => {
                     let created: u32 = self.alloc_node();
-                    let Self { nodes, .. } = self;
-                    nodes[cur].insert_child(cbit, created);
+                    let Self {
+                        nodes,
+                        pool,
+                        free_pool,
+                        ..
+                    } = self;
+                    let node: &mut TbmNode = &mut nodes[cur];
+                    Self::pool_insert(
+                        pool,
+                        free_pool,
+                        &mut node.child_bitmap,
+                        &mut node.child_slot,
+                        cbit,
+                        created,
+                    );
                     created
                 }
             };
@@ -3119,10 +3154,10 @@ impl<V> TbmTrie<V> {
         let bit_pos: u32 = TbmNode::internal_bit_pos(sub_len, sub_val);
         let bit: u16 = 1u16 << bit_pos;
         let existing_val_id: Option<usize> = {
-            let Self { nodes, .. } = self;
+            let Self { nodes, pool, .. } = self;
             if (nodes[cur].internal_bitmap & bit) != 0 {
                 let v_pos: usize = (nodes[cur].internal_bitmap & (bit - 1)).count_ones() as usize;
-                Some(nodes[cur].val_at(v_pos) as usize)
+                Some(unsafe { nodes[cur].val_at(pool.as_ptr(), v_pos) } as usize)
             } else {
                 None
             }
@@ -3133,8 +3168,22 @@ impl<V> TbmTrie<V> {
         }
         let val_id: u32 = self.alloc_value(value);
         {
-            let Self { nodes, len, .. } = self;
-            nodes[cur].insert_val(bit, val_id);
+            let Self {
+                nodes,
+                pool,
+                free_pool,
+                len,
+                ..
+            } = self;
+            let node: &mut TbmNode = &mut nodes[cur];
+            Self::pool_insert(
+                pool,
+                free_pool,
+                &mut node.internal_bitmap,
+                &mut node.val_slot,
+                bit,
+                val_id,
+            );
             *len += 1;
         }
         self.refresh_dir_for_prefix(net, prefix_len, max_bits, dir_bits);
@@ -3166,6 +3215,8 @@ impl<V> TbmTrie<V> {
         let removed: Option<V> = {
             let Self {
                 nodes,
+                pool,
+                free_pool,
                 values,
                 free_values,
                 free_nodes,
@@ -3181,7 +3232,7 @@ impl<V> TbmTrie<V> {
             while depth + TBM_STRIDE_BITS <= prefix_len {
                 let shift: u8 = max_bits - depth - TBM_STRIDE_BITS;
                 let nibble: usize = ((net >> shift) & TBM_NIBBLE_MASK) as usize;
-                let next_node: u32 = nodes[cur].child_for_nibble(nibble)?;
+                let next_node: u32 = unsafe { nodes[cur].child_for_nibble(pool.as_ptr(), nibble) }?;
                 path[path_len] = (cur as u32, nibble);
                 path_len += 1;
                 cur = next_node as usize;
@@ -3198,7 +3249,14 @@ impl<V> TbmTrie<V> {
             if (nodes[cur].internal_bitmap & bit) == 0 {
                 return None;
             }
-            let val_id: u32 = nodes[cur].remove_val(bit);
+            let cur_node: &mut TbmNode = &mut nodes[cur];
+            let val_id: u32 = Self::pool_remove(
+                pool,
+                free_pool,
+                &mut cur_node.internal_bitmap,
+                &mut cur_node.val_slot,
+                bit,
+            );
             let taken: Option<V> = values[val_id as usize].take();
             free_values.push(val_id);
             *len -= 1;
@@ -3207,12 +3265,23 @@ impl<V> TbmTrie<V> {
                 path_len -= 1;
                 let (parent, nibble): (u32, usize) = path[path_len];
                 let p_idx: usize = parent as usize;
-                nodes[p_idx].remove_child(1u16 << nibble);
+                let p_node: &mut TbmNode = &mut nodes[p_idx];
+                let _: u32 = Self::pool_remove(
+                    pool,
+                    free_pool,
+                    &mut p_node.child_bitmap,
+                    &mut p_node.child_slot,
+                    1u16 << nibble,
+                );
                 free_nodes.push(dead_node);
                 cur = p_idx;
             }
             if *len == 0 {
                 nodes.clear();
+                pool.clear();
+                for fl in free_pool.iter_mut() {
+                    fl.clear();
+                }
                 values.clear();
                 free_values.clear();
                 free_nodes.clear();
@@ -3240,6 +3309,7 @@ impl<V> TbmTrie<V> {
     pub(crate) fn lookup_v4(&self, raw: u32) -> Option<&V> {
         let Self {
             nodes,
+            pool,
             values,
             dir,
             dir_l2,
@@ -3259,6 +3329,7 @@ impl<V> TbmTrie<V> {
         if entry < TBM_DIR_NODE_FLAG {
             return Self::resolve_value(values, entry);
         }
+        let pool_ptr: *const u32 = pool.as_ptr();
         let mut node_idx: usize = (entry & TBM_DIR_PAYLOAD_MASK) as usize;
         let first_node: &TbmNode = unsafe { nodes.get_unchecked(node_idx) };
         let mut best: u32 = first_node.dir_best;
@@ -3269,14 +3340,14 @@ impl<V> TbmTrie<V> {
             } else {
                 0
             };
-            let hit: u32 = node.best_internal_for_nibble(nibble);
+            let hit: u32 = unsafe { node.best_internal_for_nibble(pool_ptr, nibble) };
             if hit != 0 {
                 best = hit;
             }
             if shift >= 32 {
                 break;
             }
-            let Some(next) = node.child_for_nibble(nibble) else {
+            let Some(next) = (unsafe { node.child_for_nibble(pool_ptr, nibble) }) else {
                 break;
             };
             node_idx = next as usize;
@@ -3298,6 +3369,7 @@ impl<V> TbmTrie<V> {
     pub(crate) fn lookup_v6(&self, raw: u128) -> Option<&V> {
         let Self {
             nodes,
+            pool,
             values,
             dir,
             dir_l2,
@@ -3325,6 +3397,7 @@ impl<V> TbmTrie<V> {
         if entry < TBM_DIR_NODE_FLAG {
             return Self::resolve_value(values, entry);
         }
+        let pool_ptr: *const u32 = pool.as_ptr();
         let mut node_idx: usize = (entry & TBM_DIR_PAYLOAD_MASK) as usize;
         let first_node: &TbmNode = unsafe { nodes.get_unchecked(node_idx) };
         let mut best: u32 = first_node.dir_best;
@@ -3337,14 +3410,14 @@ impl<V> TbmTrie<V> {
             } else {
                 ((lo >> shift) & 0xF) as usize
             };
-            let hit: u32 = node.best_internal_for_nibble(nibble);
+            let hit: u32 = unsafe { node.best_internal_for_nibble(pool_ptr, nibble) };
             if hit != 0 {
                 best = hit;
             }
             if shift >= 128 {
                 break;
             }
-            let Some(next) = node.child_for_nibble(nibble) else {
+            let Some(next) = (unsafe { node.child_for_nibble(pool_ptr, nibble) }) else {
                 break;
             };
             node_idx = next as usize;
@@ -3377,6 +3450,7 @@ impl<V> TbmTrie<V> {
     /// # Arguments
     ///
     /// - `*const TbmNode` - Base pointer to the Tree-Bitmap node arena.
+    /// - `*const u32` - Base pointer to the flat slab pool.
     /// - `u32` - Host-order IPv4 address for this lane.
     /// - `u32` - Current nibble shift (`12, 8, 4, 0, wrapping`).
     /// - `&mut u32` - Running best route handle (`val_id + 1`).
@@ -3384,6 +3458,7 @@ impl<V> TbmTrie<V> {
     #[inline(always)]
     unsafe fn step_v4_lane<const FIRST: bool>(
         nodes_ptr: *const TbmNode,
+        pool_ptr: *const u32,
         raw: u32,
         shift: u32,
         best: &mut u32,
@@ -3401,7 +3476,7 @@ impl<V> TbmTrie<V> {
         } else {
             0
         };
-        let hit: u32 = node.best_internal_for_nibble(nibble);
+        let hit: u32 = unsafe { node.best_internal_for_nibble(pool_ptr, nibble) };
         if hit != 0 {
             *best = hit;
         }
@@ -3409,7 +3484,7 @@ impl<V> TbmTrie<V> {
             *node_plus_one = 0;
             return;
         }
-        if let Some(next) = node.child_for_nibble(nibble) {
+        if let Some(next) = unsafe { node.child_for_nibble(pool_ptr, nibble) } {
             *node_plus_one = next + 1;
             unsafe {
                 IpCidrSet::prefetch_l1(nodes_ptr.add(next as usize));
@@ -3419,7 +3494,7 @@ impl<V> TbmTrie<V> {
         }
     }
 
-    /// Resolves a batch of IPv4 items into `out` using compact 32-bit DIR-24-8 tables and an 8-way interleaved Tree-Bitmap walker.
+    /// Resolves a batch of IPv4 items into `out` using compact 32-bit DIR-24-8 tables and a 16-way MSHR-saturating interleaved Tree-Bitmap walker.
     ///
     /// # Arguments
     ///
@@ -3444,6 +3519,7 @@ impl<V> TbmTrie<V> {
         }
         let Self {
             nodes,
+            pool,
             values,
             dir,
             dir_l2,
@@ -3458,6 +3534,7 @@ impl<V> TbmTrie<V> {
         let dir_ptr: *const u32 = dir.as_ptr();
         let dir_l2_ptr: *const u32 = dir_l2.as_ptr();
         let nodes_ptr: *const TbmNode = nodes.as_ptr();
+        let pool_ptr: *const u32 = pool.as_ptr();
         let mut i: usize = 0;
         while i + TBM_INTERLEAVE_WIDTH <= len {
             let mut raws: [u32; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
@@ -3471,7 +3548,7 @@ impl<V> TbmTrie<V> {
                 raws[k] = to_u32(unsafe { *items.get_unchecked(i + k) });
                 k += 1;
             }
-            if i + TBM_INTERLEAVE_WIDTH + BATCH_PREFETCH_AHEAD <= len {
+            if i + (TBM_INTERLEAVE_WIDTH * 2) <= len {
                 let mut p: usize = 0;
                 while p < TBM_INTERLEAVE_WIDTH {
                     let pv: u32 =
@@ -3539,34 +3616,45 @@ impl<V> TbmTrie<V> {
                 }
                 n_idx += 1;
             }
-            let mut first_lane: usize = 0;
-            while first_lane < TBM_INTERLEAVE_WIDTH {
+            let mut first_idx: usize = 0;
+            while first_idx < TBM_INTERLEAVE_WIDTH {
                 unsafe {
                     Self::step_v4_lane::<true>(
                         nodes_ptr,
-                        raws[first_lane],
-                        shifts[first_lane],
-                        &mut bests[first_lane],
-                        &mut ns[first_lane],
+                        pool_ptr,
+                        raws[first_idx],
+                        shifts[first_idx],
+                        &mut bests[first_idx],
+                        &mut ns[first_idx],
                     );
                 }
-                shifts[first_lane] = shifts[first_lane].wrapping_sub(4);
-                first_lane += 1;
+                shifts[first_idx] = shifts[first_idx].wrapping_sub(4);
+                first_idx += 1;
             }
-            while (((ns[0] | ns[1]) | (ns[2] | ns[3])) | ((ns[4] | ns[5]) | (ns[6] | ns[7]))) != 0 {
-                let mut lane: usize = 0;
-                while lane < TBM_INTERLEAVE_WIDTH {
+            loop {
+                let mut any_active: u32 = 0;
+                let mut idx: usize = 0;
+                while idx < TBM_INTERLEAVE_WIDTH {
+                    any_active |= ns[idx];
+                    idx += 1;
+                }
+                if any_active == 0 {
+                    break;
+                }
+                let mut idx2: usize = 0;
+                while idx2 < TBM_INTERLEAVE_WIDTH {
                     unsafe {
                         Self::step_v4_lane::<false>(
                             nodes_ptr,
-                            raws[lane],
-                            shifts[lane],
-                            &mut bests[lane],
-                            &mut ns[lane],
+                            pool_ptr,
+                            raws[idx2],
+                            shifts[idx2],
+                            &mut bests[idx2],
+                            &mut ns[idx2],
                         );
                     }
-                    shifts[lane] = shifts[lane].wrapping_sub(4);
-                    lane += 1;
+                    shifts[idx2] = shifts[idx2].wrapping_sub(4);
+                    idx2 += 1;
                 }
             }
             let mut w: usize = 0;
@@ -3595,6 +3683,7 @@ impl<V> TbmTrie<V> {
     /// # Arguments
     ///
     /// - `*const TbmNode` - Base pointer to the Tree-Bitmap node arena.
+    /// - `*const u32` - Base pointer to the flat slab pool.
     /// - `u64` - Upper 64 bits of the IPv6 address.
     /// - `u64` - Lower 64 bits of the IPv6 address.
     /// - `u32` - Current nibble shift (`108, 104, ..., 0, wrapping`).
@@ -3603,15 +3692,13 @@ impl<V> TbmTrie<V> {
     #[inline(always)]
     unsafe fn step_v6_lane<const FIRST: bool>(
         nodes_ptr: *const TbmNode,
+        pool_ptr: *const u32,
         hi: u64,
         lo: u64,
         shift: u32,
         best: &mut u32,
         node_plus_one: &mut u32,
     ) {
-        if *node_plus_one == 0 {
-            return;
-        }
         let node: &TbmNode = unsafe { &*nodes_ptr.add((*node_plus_one - 1) as usize) };
         if FIRST {
             *best = node.dir_best;
@@ -3623,7 +3710,7 @@ impl<V> TbmTrie<V> {
         } else {
             ((lo >> shift) & 0xF) as usize
         };
-        let hit: u32 = node.best_internal_for_nibble(nibble);
+        let hit: u32 = unsafe { node.best_internal_for_nibble(pool_ptr, nibble) };
         if hit != 0 {
             *best = hit;
         }
@@ -3631,7 +3718,7 @@ impl<V> TbmTrie<V> {
             *node_plus_one = 0;
             return;
         }
-        if let Some(next) = node.child_for_nibble(nibble) {
+        if let Some(next) = unsafe { node.child_for_nibble(pool_ptr, nibble) } {
             *node_plus_one = next + 1;
             unsafe {
                 IpCidrSet::prefetch_l1(nodes_ptr.add(next as usize));
@@ -3641,7 +3728,7 @@ impl<V> TbmTrie<V> {
         }
     }
 
-    /// Resolves a batch of IPv6 items into `out` using compact 32-bit DIR-16+8+8 tables and an 8-way interleaved Tree-Bitmap walker.
+    /// Resolves a batch of IPv6 items into `out` using compact 32-bit DIR-16+8+8 tables and a 16-way MSHR-saturating interleaved Tree-Bitmap walker.
     ///
     /// # Arguments
     ///
@@ -3666,6 +3753,7 @@ impl<V> TbmTrie<V> {
         }
         let Self {
             nodes,
+            pool,
             values,
             dir,
             dir_l2,
@@ -3680,23 +3768,21 @@ impl<V> TbmTrie<V> {
         let dir_ptr: *const u32 = dir.as_ptr();
         let dir_l2_ptr: *const u32 = dir_l2.as_ptr();
         let nodes_ptr: *const TbmNode = nodes.as_ptr();
+        let pool_ptr: *const u32 = pool.as_ptr();
         let mut i: usize = 0;
         while i + TBM_INTERLEAVE_WIDTH <= len {
             let mut his: [u64; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
-            let mut los: [u64; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
             let mut entries: [u32; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
+            let mut sub_offs: [usize; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
             let mut shifts: [u32; TBM_INTERLEAVE_WIDTH] =
                 [TBM_V6_START_SHIFT; TBM_INTERLEAVE_WIDTH];
-            let mut bests: [u32; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
-            let mut ns: [u32; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
             let mut k: usize = 0;
             while k < TBM_INTERLEAVE_WIDTH {
                 let raw: u128 = to_u128(unsafe { *items.get_unchecked(i + k) });
                 his[k] = (raw >> 64) as u64;
-                los[k] = raw as u64;
                 k += 1;
             }
-            if i + TBM_INTERLEAVE_WIDTH + BATCH_PREFETCH_AHEAD <= len {
+            if i + (TBM_INTERLEAVE_WIDTH * 2) <= len {
                 let mut p: usize = 0;
                 while p < TBM_INTERLEAVE_WIDTH {
                     let ph: u64 =
@@ -3717,6 +3803,7 @@ impl<V> TbmTrie<V> {
                 if (e as i32) < 0 {
                     let l2_off: usize = ((e & TBM_DIR_PAYLOAD_MASK) as usize) * TBM_V6_L2_ENTRIES
                         + (((his[d] >> TBM_V6_L2_SHIFT) & TBM_V6_L2_INDEX_MASK) as usize);
+                    sub_offs[d] = l2_off;
                     unsafe {
                         IpCidrSet::prefetch_l1(dir_l2_ptr.add(l2_off));
                     }
@@ -3731,10 +3818,7 @@ impl<V> TbmTrie<V> {
                 while l < TBM_INTERLEAVE_WIDTH {
                     let mut e: u32 = entries[l];
                     if (e as i32) < 0 {
-                        let l2_off: usize = ((e & TBM_DIR_PAYLOAD_MASK) as usize)
-                            * TBM_V6_L2_ENTRIES
-                            + (((his[l] >> TBM_V6_L2_SHIFT) & TBM_V6_L2_INDEX_MASK) as usize);
-                        e = unsafe { *dir_l2_ptr.add(l2_off) };
+                        e = unsafe { *dir_l2_ptr.add(sub_offs[l]) };
                         entries[l] = e;
                         shifts[l] = TBM_V6_L2_START_SHIFT;
                         if (e as i32) < 0 {
@@ -3742,6 +3826,7 @@ impl<V> TbmTrie<V> {
                             let l3_off: usize = ((e & TBM_DIR_PAYLOAD_MASK) as usize)
                                 * TBM_V6_L2_ENTRIES
                                 + (((his[l] >> TBM_V6_L3_SHIFT) & TBM_V6_L2_INDEX_MASK) as usize);
+                            sub_offs[l] = l3_off;
                             unsafe {
                                 IpCidrSet::prefetch_l1(dir_l2_ptr.add(l3_off));
                             }
@@ -3756,10 +3841,7 @@ impl<V> TbmTrie<V> {
                     while m < TBM_INTERLEAVE_WIDTH {
                         let mut e2: u32 = entries[m];
                         if (e2 as i32) < 0 {
-                            let l3_off: usize = ((e2 & TBM_DIR_PAYLOAD_MASK) as usize)
-                                * TBM_V6_L2_ENTRIES
-                                + (((his[m] >> TBM_V6_L3_SHIFT) & TBM_V6_L2_INDEX_MASK) as usize);
-                            e2 = unsafe { *dir_l2_ptr.add(l3_off) };
+                            e2 = unsafe { *dir_l2_ptr.add(sub_offs[m]) };
                             entries[m] = e2;
                             shifts[m] = TBM_V6_L3_START_SHIFT;
                         }
@@ -3780,54 +3862,87 @@ impl<V> TbmTrie<V> {
                 i += TBM_INTERLEAVE_WIDTH;
                 continue;
             }
+            let mut active_lanes: [usize; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
+            let mut active_cnt: usize = 0;
+            let mut bests: [u32; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
+            let mut ns: [u32; TBM_INTERLEAVE_WIDTH] = [0; TBM_INTERLEAVE_WIDTH];
             let mut n_idx: usize = 0;
             while n_idx < TBM_INTERLEAVE_WIDTH {
                 let e: u32 = entries[n_idx];
-                let mask: u32 = 0u32.wrapping_sub(e >> 30);
-                let node_idx: u32 = e & TBM_DIR_PAYLOAD_MASK;
-                ns[n_idx] = (node_idx + 1) & mask;
-                bests[n_idx] = e & !mask;
-                unsafe {
-                    IpCidrSet::prefetch_l1(nodes_ptr.add((node_idx & mask) as usize));
+                if e < TBM_DIR_NODE_FLAG {
+                    unsafe {
+                        dst.add(i + n_idx).write(Self::resolve_value(values, e));
+                    }
+                } else {
+                    let node_idx: u32 = e & TBM_DIR_PAYLOAD_MASK;
+                    ns[active_cnt] = node_idx + 1;
+                    active_lanes[active_cnt] = n_idx;
+                    active_cnt += 1;
+                    unsafe {
+                        IpCidrSet::prefetch_l1(nodes_ptr.add(node_idx as usize));
+                    }
                 }
                 n_idx += 1;
             }
-            let mut first_lane: usize = 0;
-            while first_lane < TBM_INTERLEAVE_WIDTH {
+            let mut first_idx: usize = 0;
+            while first_idx < active_cnt {
+                let lane: usize = active_lanes[first_idx];
                 unsafe {
                     Self::step_v6_lane::<true>(
                         nodes_ptr,
-                        his[first_lane],
-                        los[first_lane],
-                        shifts[first_lane],
-                        &mut bests[first_lane],
-                        &mut ns[first_lane],
+                        pool_ptr,
+                        his[lane],
+                        0,
+                        shifts[lane],
+                        &mut bests[first_idx],
+                        &mut ns[first_idx],
                     );
                 }
-                shifts[first_lane] = shifts[first_lane].wrapping_sub(4);
-                first_lane += 1;
+                shifts[lane] = shifts[lane].wrapping_sub(4);
+                first_idx += 1;
             }
-            while (((ns[0] | ns[1]) | (ns[2] | ns[3])) | ((ns[4] | ns[5]) | (ns[6] | ns[7]))) != 0 {
-                let mut lane: usize = 0;
-                while lane < TBM_INTERLEAVE_WIDTH {
-                    unsafe {
-                        Self::step_v6_lane::<false>(
-                            nodes_ptr,
-                            his[lane],
-                            los[lane],
-                            shifts[lane],
-                            &mut bests[lane],
-                            &mut ns[lane],
-                        );
+            loop {
+                let mut any_active: u32 = 0;
+                let mut idx: usize = 0;
+                while idx < active_cnt {
+                    any_active |= ns[idx];
+                    idx += 1;
+                }
+                if any_active == 0 {
+                    break;
+                }
+                let mut idx2: usize = 0;
+                while idx2 < active_cnt {
+                    if ns[idx2] != 0 {
+                        let lane: usize = active_lanes[idx2];
+                        let sh: u32 = shifts[lane];
+                        let lo: u64 = if sh < 64 {
+                            to_u128(unsafe { *items.get_unchecked(i + lane) }) as u64
+                        } else {
+                            0
+                        };
+                        unsafe {
+                            Self::step_v6_lane::<false>(
+                                nodes_ptr,
+                                pool_ptr,
+                                his[lane],
+                                lo,
+                                sh,
+                                &mut bests[idx2],
+                                &mut ns[idx2],
+                            );
+                        }
+                        shifts[lane] = sh.wrapping_sub(4);
                     }
-                    shifts[lane] = shifts[lane].wrapping_sub(4);
-                    lane += 1;
+                    idx2 += 1;
                 }
             }
             let mut w: usize = 0;
-            while w < TBM_INTERLEAVE_WIDTH {
+            while w < active_cnt {
+                let lane: usize = active_lanes[w];
                 unsafe {
-                    dst.add(i + w).write(Self::resolve_value(values, bests[w]));
+                    dst.add(i + lane)
+                        .write(Self::resolve_value(values, bests[w]));
                 }
                 w += 1;
             }
@@ -3893,11 +4008,13 @@ impl<V> TbmTrie<V> {
     {
         let Self {
             nodes: a_nodes,
+            pool: a_pool,
             values: a_values,
             ..
         } = self;
         let Self {
             nodes: b_nodes,
+            pool: b_pool,
             values: b_values,
             ..
         } = other;
@@ -3906,10 +4023,14 @@ impl<V> TbmTrie<V> {
         if a.internal_bitmap != b.internal_bitmap || a.child_bitmap != b.child_bitmap {
             return false;
         }
+        let a_ptr: *const u32 = a_pool.as_ptr();
+        let b_ptr: *const u32 = b_pool.as_ptr();
         let val_cnt: usize = a.internal_bitmap.count_ones() as usize;
         let mut vi: usize = 0;
         while vi < val_cnt {
-            if a_values[a.val_at(vi) as usize] != b_values[b.val_at(vi) as usize] {
+            if a_values[unsafe { a.val_at(a_ptr, vi) } as usize]
+                != b_values[unsafe { b.val_at(b_ptr, vi) } as usize]
+            {
                 return false;
             }
             vi += 1;
@@ -3917,7 +4038,11 @@ impl<V> TbmTrie<V> {
         let child_cnt: usize = a.child_bitmap.count_ones() as usize;
         let mut ci: usize = 0;
         while ci < child_cnt {
-            if !self.subtree_eq(other, a.child_at(ci) as usize, b.child_at(ci) as usize) {
+            if !self.subtree_eq(other, unsafe { a.child_at(a_ptr, ci) } as usize, unsafe {
+                b.child_at(b_ptr, ci)
+            }
+                as usize)
+            {
                 return false;
             }
             ci += 1;

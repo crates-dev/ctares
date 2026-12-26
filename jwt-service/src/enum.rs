@@ -23,3 +23,22 @@ pub(crate) enum FastExtraVal<'a> {
     /// JSON `null` literal.
     Null,
 }
+
+/// Zero-allocation borrowed JSON value for validated extra JWT claims.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExtraClaimValueRef<'a> {
+    /// Borrowed UTF-8 string value.
+    Str(&'a str),
+    /// Non-negative 64-bit integer value.
+    U64(u64),
+    /// Signed 64-bit integer value.
+    I64(i64),
+    /// 64-bit floating-point value.
+    F64(f64),
+    /// JSON boolean value.
+    Bool(bool),
+    /// JSON `null` value.
+    Null,
+    /// Borrowed fallback `serde_json::Value` for nested containers.
+    Json(&'a Value),
+}
