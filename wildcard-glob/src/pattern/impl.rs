@@ -152,15 +152,17 @@ impl GlobPattern {
         let Self {
             case_insensitive, ..
         } = self;
-        if *case_insensitive && candidate.bytes().any(|b: u8| b.is_ascii_uppercase()) {
+        if *case_insensitive {
             let bytes: &[u8] = candidate.as_bytes();
-            if bytes.len() <= 256 {
-                let mut stack: [u8; 256] = [0u8; 256];
-                for (dst, &src) in stack.iter_mut().zip(bytes.iter()) {
-                    *dst = src.to_ascii_lowercase();
+            let len: usize = bytes.len();
+            if len <= 256 {
+                let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+                let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                unsafe {
+                    ascii_lowercase_simd_into(bytes, dst);
+                    let lowered: &str = from_utf8_unchecked(from_raw_parts(dst.cast_const(), len));
+                    return self.is_match_raw(lowered);
                 }
-                let lowered: &str = unsafe { from_utf8_unchecked(&stack[..bytes.len()]) };
-                return self.is_match_raw(lowered);
             }
             let lowered: String = candidate.to_ascii_lowercase();
             return self.is_match_raw(&lowered);

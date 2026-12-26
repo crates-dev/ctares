@@ -2387,5 +2387,28 @@ async fn test_resolve_rustfmt_binary_and_parallel_workspace_discovery() {
             .await
             .is_ok()
     );
+    let derive_ws: PathBuf = root.join("derive_edges_ws");
+    create_dir_all(derive_ws.join("src")).await.unwrap();
+    write(
+        derive_ws.join("Cargo.toml"),
+        "[package]\nname = \"derive-edges\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .await
+    .unwrap();
+    write(
+        derive_ws.join("src/lib.rs"),
+        "pub mod inner {\n    #[derive(Debug, Clone)]\r\n    pub struct S0;\n}\n// #[derive(B, A)]",
+    )
+    .await
+    .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&derive_ws.join("Cargo.toml"), false)
+            .await
+            .is_ok()
+    );
+    let formatted_derive: String = fs::read_to_string(derive_ws.join("src/lib.rs"))
+        .await
+        .unwrap();
+    assert!(formatted_derive.contains("#[derive(Clone, Debug)]"));
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }

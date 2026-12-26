@@ -76,22 +76,51 @@ impl ChineseIdInfo {
 
 /// Provides validation methods for Chinese ID card numbers.
 impl ChineseIdCard {
-    /// Converts a validated slice of ASCII decimal digits into `u32`.
+    /// Parses two validated ASCII decimal digits at `ptr` in two instructions without looping.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Validated ASCII decimal digit slice.
+    /// - `*const u8` - Pointer to at least 2 validated ASCII decimal digits.
     ///
     /// # Returns
     ///
-    /// - `u32` - Parsed unsigned integer value.
+    /// - `u8` - Parsed two-digit decimal integer (`0..=99`).
     #[inline(always)]
-    fn parse_digits_u32(bytes: &[u8]) -> u32 {
-        let mut acc: u32 = 0;
-        for &b in bytes {
-            acc = acc * 10 + u32::from(b - ASCII_ZERO);
-        }
-        acc
+    unsafe fn parse_2_digits(ptr: *const u8) -> u8 {
+        unsafe { (*ptr - ASCII_ZERO) * 10 + (*ptr.add(1) - ASCII_ZERO) }
+    }
+
+    /// Parses four validated ASCII decimal digits at `ptr` using 32-bit SWAR multiplication.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 4 validated ASCII decimal digits.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Parsed four-digit decimal integer (`0..=9999`).
+    #[inline(always)]
+    unsafe fn parse_4_digits(ptr: *const u8) -> u16 {
+        let mut v: u32 = u32::from_le(unsafe { read_unaligned(ptr.cast::<u32>()) });
+        v = v.wrapping_sub(0x3030_3030);
+        v = ((v * 10) + (v >> 8)) & 0x00FF_00FF;
+        (((v * 100) + (v >> 16)) & 0x0000_FFFF) as u16
+    }
+
+    /// Parses six validated ASCII decimal digits at `ptr` using SWAR 4-digit + 2-digit folding.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 6 validated ASCII decimal digits.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Parsed six-digit decimal integer (`0..=999_999`).
+    #[inline(always)]
+    unsafe fn parse_6_digits(ptr: *const u8) -> u32 {
+        let hi4: u32 = u32::from(unsafe { Self::parse_4_digits(ptr) });
+        let lo2: u32 = u32::from(unsafe { Self::parse_2_digits(ptr.add(4)) });
+        hi4 * 100 + lo2
     }
     /// Computes the lifetime-erased `TypeId` of `T` for compile-time monomorphized specialization.
     ///
@@ -158,7 +187,7 @@ impl ChineseIdCard {
         Some(unsafe { *CHECK_CODES.get_unchecked(rem) })
     }
 
-    /// Computes the GB 11643-1999 check byte for a 17-byte ID body using baseline x86_64 SSE2 and magic mod-11.
+    /// Computes the GB 11643-1999 check byte for a 17-byte ID body using x86_64 SSSE3/SSE2 and magic mod-11.
     ///
     /// # Arguments
     ///
@@ -179,11 +208,16 @@ impl ChineseIdCard {
             let gt_nine: __m128i = _mm_cmpgt_epi8(digits, _mm_set1_epi8(9));
             let invalid: i32 = _mm_movemask_epi8(_mm_or_si128(lt_zero, gt_nine));
             let weights: __m128i = _mm_loadu_si128(WEIGHTS.as_ptr().cast::<__m128i>());
-            let d_lo: __m128i = _mm_unpacklo_epi8(digits, zero);
-            let w_lo: __m128i = _mm_unpacklo_epi8(weights, zero);
-            let d_hi: __m128i = _mm_unpackhi_epi8(digits, zero);
-            let w_hi: __m128i = _mm_unpackhi_epi8(weights, zero);
-            let s4: __m128i = _mm_add_epi32(_mm_madd_epi16(d_lo, w_lo), _mm_madd_epi16(d_hi, w_hi));
+            #[cfg(target_feature = "ssse3")]
+            let s4: __m128i = _mm_madd_epi16(_mm_maddubs_epi16(digits, weights), _mm_set1_epi16(1));
+            #[cfg(not(target_feature = "ssse3"))]
+            let s4: __m128i = {
+                let d_lo: __m128i = _mm_unpacklo_epi8(digits, zero);
+                let w_lo: __m128i = _mm_unpacklo_epi8(weights, zero);
+                let d_hi: __m128i = _mm_unpackhi_epi8(digits, zero);
+                let w_hi: __m128i = _mm_unpackhi_epi8(weights, zero);
+                _mm_add_epi32(_mm_madd_epi16(d_lo, w_lo), _mm_madd_epi16(d_hi, w_hi))
+            };
             let s2: __m128i = _mm_add_epi32(s4, _mm_srli_si128::<8>(s4));
             let s1: __m128i = _mm_add_epi32(s2, _mm_srli_si128::<4>(s2));
             (invalid, _mm_cvtsi128_si32(s1) as u32)
@@ -382,10 +416,11 @@ impl ChineseIdCard {
         if !Self::is_valid_id_bytes(bytes) {
             return None;
         }
-        let region_code: u32 = Self::parse_digits_u32(&bytes[0..6]);
-        let birth_year: u16 = Self::parse_digits_u32(&bytes[6..10]) as u16;
-        let birth_month: u8 = Self::parse_digits_u32(&bytes[10..12]) as u8;
-        let birth_day: u8 = Self::parse_digits_u32(&bytes[12..14]) as u8;
+        let ptr: *const u8 = bytes.as_ptr();
+        let region_code: u32 = unsafe { Self::parse_6_digits(ptr) };
+        let birth_year: u16 = unsafe { Self::parse_4_digits(ptr.add(6)) };
+        let birth_month: u8 = unsafe { Self::parse_2_digits(ptr.add(10)) };
+        let birth_day: u8 = unsafe { Self::parse_2_digits(ptr.add(12)) };
         if !(MIN_BIRTH_YEAR..=MAX_BIRTH_YEAR).contains(&birth_year)
             || !(1..=12).contains(&birth_month)
         {
@@ -401,7 +436,7 @@ impl ChineseIdCard {
         if birth_day == 0 || birth_day > max_day {
             return None;
         }
-        let is_male: bool = ((bytes[16] - ASCII_ZERO) & 1) == 1;
+        let is_male: bool = ((unsafe { *ptr.add(16) } - ASCII_ZERO) & 1) == 1;
         Some(ChineseIdInfo {
             region_code,
             birth_year,
@@ -426,9 +461,20 @@ impl ChineseIdCard {
         if !Self::is_valid_id_bytes(bytes) {
             return None;
         }
-        let mut masked: [u8; ID_CARD_LEN] = [0u8; ID_CARD_LEN];
-        masked.copy_from_slice(bytes);
-        masked[MASK_START..MASK_END].fill(MASK_BYTE);
-        Some(unsafe { String::from_utf8_unchecked(masked.to_vec()) })
+        let mut out: Vec<u8> = Vec::with_capacity(ID_CARD_LEN);
+        let src: *const u8 = bytes.as_ptr();
+        let dst: *mut u8 = out.as_mut_ptr();
+        let stars: u64 = u64::from_ne_bytes([MASK_BYTE; MASK_END - MASK_START]);
+        // SAFETY: `out` has capacity `ID_CARD_LEN` (18) and `bytes` has validated ASCII length 18.
+        unsafe {
+            copy_nonoverlapping(src, dst, MASK_START);
+            write_unaligned(dst.add(MASK_START).cast::<u64>(), stars);
+            write_unaligned(
+                dst.add(MASK_END).cast::<u32>(),
+                read_unaligned(src.add(MASK_END).cast::<u32>()),
+            );
+            out.set_len(ID_CARD_LEN);
+            Some(String::from_utf8_unchecked(out))
+        }
     }
 }

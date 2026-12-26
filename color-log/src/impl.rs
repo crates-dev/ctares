@@ -348,6 +348,22 @@ impl FileLogger {
         self.write_async(data, func, self.get_error_dir()).await
     }
 
+    /// Formats log data with timestamp for each line directly into a reusable output buffer.
+    ///
+    /// Clears `out` and reuses its heap capacity to eliminate per-call allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - The data to be logged, which will be converted to string slice.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline(always)]
+    pub fn common_log_into<T>(data: T, out: &mut String)
+    where
+        T: AsRef<str>,
+    {
+        common_log_into_str(data.as_ref(), out);
+    }
+
     /// Formats log data with timestamp for each line.
     ///
     /// # Arguments

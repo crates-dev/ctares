@@ -132,6 +132,32 @@ impl FormField {
                 let vtilde: uint8x16_t = vdupq_n_u8(UNRESERVED_TILDE);
                 let vspace: uint8x16_t = vdupq_n_u8(SPACE);
                 let vplus: uint8x16_t = vdupq_n_u8(PLUS_BYTE);
+                while idx + 32 <= len {
+                    let v0_in: uint8x16_t = vld1q_u8(src.add(idx));
+                    let v1_in: uint8x16_t = vld1q_u8(src.add(idx + 16));
+                    let a0: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v0_in, v20), va), v25);
+                    let d0: uint8x16_t = vcleq_u8(vsubq_u8(v0_in, v0), v9);
+                    let dd0: uint8x16_t = vcleq_u8(vsubq_u8(v0_in, vdash), v1);
+                    let p0: uint8x16_t = vorrq_u8(vceqq_u8(v0_in, vunder), vceqq_u8(v0_in, vtilde));
+                    let s0: uint8x16_t = vceqq_u8(v0_in, vspace);
+                    let ok0: uint8x16_t =
+                        vorrq_u8(vorrq_u8(a0, d0), vorrq_u8(vorrq_u8(dd0, p0), s0));
+                    let a1: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v1_in, v20), va), v25);
+                    let d1: uint8x16_t = vcleq_u8(vsubq_u8(v1_in, v0), v9);
+                    let dd1: uint8x16_t = vcleq_u8(vsubq_u8(v1_in, vdash), v1);
+                    let p1: uint8x16_t = vorrq_u8(vceqq_u8(v1_in, vunder), vceqq_u8(v1_in, vtilde));
+                    let s1: uint8x16_t = vceqq_u8(v1_in, vspace);
+                    let ok1: uint8x16_t =
+                        vorrq_u8(vorrq_u8(a1, d1), vorrq_u8(vorrq_u8(dd1, p1), s1));
+                    if vminvq_u8(vandq_u8(ok0, ok1)) == 0xFF {
+                        vst1q_u8(p, vbslq_u8(s0, vplus, v0_in));
+                        vst1q_u8(p.add(16), vbslq_u8(s1, vplus, v1_in));
+                        p = p.add(32);
+                        idx += 32;
+                        continue;
+                    }
+                    break;
+                }
                 while idx + 16 <= len {
                     let v: uint8x16_t = vld1q_u8(src.add(idx));
                     let is_alpha: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v, v20), va), v25);
@@ -171,6 +197,42 @@ impl FormField {
                 let vtilde: __m128i = _mm_set1_epi8(UNRESERVED_TILDE as i8);
                 let vspace: __m128i = _mm_set1_epi8(SPACE as i8);
                 let vspace_delta: __m128i = _mm_set1_epi8((PLUS_BYTE - SPACE) as i8);
+                while idx + 32 <= len {
+                    let v0_in: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
+                    let v1_in: __m128i = _mm_loadu_si128(src.add(idx + 16).cast::<__m128i>());
+                    let a0: __m128i =
+                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v0_in, v20), va_bias));
+                    let d0: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v0_in, v0_bias));
+                    let dd0: __m128i = _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v0_in, vdash_bias));
+                    let p0: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(v0_in, vunder), _mm_cmpeq_epi8(v0_in, vtilde));
+                    let s0: __m128i = _mm_cmpeq_epi8(v0_in, vspace);
+                    let ok0: __m128i = _mm_or_si128(
+                        _mm_or_si128(a0, d0),
+                        _mm_or_si128(_mm_or_si128(dd0, p0), s0),
+                    );
+                    let a1: __m128i =
+                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v1_in, v20), va_bias));
+                    let d1: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v1_in, v0_bias));
+                    let dd1: __m128i = _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v1_in, vdash_bias));
+                    let p1: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(v1_in, vunder), _mm_cmpeq_epi8(v1_in, vtilde));
+                    let s1: __m128i = _mm_cmpeq_epi8(v1_in, vspace);
+                    let ok1: __m128i = _mm_or_si128(
+                        _mm_or_si128(a1, d1),
+                        _mm_or_si128(_mm_or_si128(dd1, p1), s1),
+                    );
+                    if _mm_movemask_epi8(_mm_and_si128(ok0, ok1)) == 0xFFFF {
+                        let m0: __m128i = _mm_add_epi8(v0_in, _mm_and_si128(s0, vspace_delta));
+                        let m1: __m128i = _mm_add_epi8(v1_in, _mm_and_si128(s1, vspace_delta));
+                        _mm_storeu_si128(p.cast::<__m128i>(), m0);
+                        _mm_storeu_si128(p.add(16).cast::<__m128i>(), m1);
+                        p = p.add(32);
+                        idx += 32;
+                        continue;
+                    }
+                    break;
+                }
                 while idx + 16 <= len {
                     let v: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
                     let is_alpha: __m128i =
@@ -260,6 +322,29 @@ impl FormField {
                 let vunder: uint8x16_t = vdupq_n_u8(UNRESERVED_UNDERSCORE);
                 let vtilde: uint8x16_t = vdupq_n_u8(UNRESERVED_TILDE);
                 let vspace: uint8x16_t = vdupq_n_u8(SPACE);
+                while idx + 32 <= len {
+                    let v0_in: uint8x16_t = vld1q_u8(src.add(idx));
+                    let v1_in: uint8x16_t = vld1q_u8(src.add(idx + 16));
+                    let a0: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v0_in, v20), va), v25);
+                    let d0: uint8x16_t = vcleq_u8(vsubq_u8(v0_in, v0), v9);
+                    let dd0: uint8x16_t = vcleq_u8(vsubq_u8(v0_in, vdash), v1);
+                    let p0: uint8x16_t = vorrq_u8(vceqq_u8(v0_in, vunder), vceqq_u8(v0_in, vtilde));
+                    let s0: uint8x16_t = vceqq_u8(v0_in, vspace);
+                    let ok0: uint8x16_t =
+                        vorrq_u8(vorrq_u8(a0, d0), vorrq_u8(vorrq_u8(dd0, p0), s0));
+                    let a1: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v1_in, v20), va), v25);
+                    let d1: uint8x16_t = vcleq_u8(vsubq_u8(v1_in, v0), v9);
+                    let dd1: uint8x16_t = vcleq_u8(vsubq_u8(v1_in, vdash), v1);
+                    let p1: uint8x16_t = vorrq_u8(vceqq_u8(v1_in, vunder), vceqq_u8(v1_in, vtilde));
+                    let s1: uint8x16_t = vceqq_u8(v1_in, vspace);
+                    let ok1: uint8x16_t =
+                        vorrq_u8(vorrq_u8(a1, d1), vorrq_u8(vorrq_u8(dd1, p1), s1));
+                    if vminvq_u8(vandq_u8(ok0, ok1)) == 0xFF {
+                        idx += 32;
+                        continue;
+                    }
+                    break;
+                }
                 while idx + 16 <= len {
                     let v: uint8x16_t = vld1q_u8(src.add(idx));
                     let is_alpha: uint8x16_t = vcleq_u8(vsubq_u8(vorrq_u8(v, v20), va), v25);
@@ -299,6 +384,37 @@ impl FormField {
                 let vunder: __m128i = _mm_set1_epi8(UNRESERVED_UNDERSCORE as i8);
                 let vtilde: __m128i = _mm_set1_epi8(UNRESERVED_TILDE as i8);
                 let vspace: __m128i = _mm_set1_epi8(SPACE as i8);
+                while idx + 32 <= len {
+                    let v0_in: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
+                    let v1_in: __m128i = _mm_loadu_si128(src.add(idx + 16).cast::<__m128i>());
+                    let a0: __m128i =
+                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v0_in, v20), va_bias));
+                    let d0: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v0_in, v0_bias));
+                    let dd0: __m128i = _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v0_in, vdash_bias));
+                    let p0: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(v0_in, vunder), _mm_cmpeq_epi8(v0_in, vtilde));
+                    let s0: __m128i = _mm_cmpeq_epi8(v0_in, vspace);
+                    let ok0: __m128i = _mm_or_si128(
+                        _mm_or_si128(a0, d0),
+                        _mm_or_si128(_mm_or_si128(dd0, p0), s0),
+                    );
+                    let a1: __m128i =
+                        _mm_cmpgt_epi8(va_lim, _mm_sub_epi8(_mm_or_si128(v1_in, v20), va_bias));
+                    let d1: __m128i = _mm_cmpgt_epi8(v0_lim, _mm_sub_epi8(v1_in, v0_bias));
+                    let dd1: __m128i = _mm_cmpgt_epi8(vdash_lim, _mm_sub_epi8(v1_in, vdash_bias));
+                    let p1: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(v1_in, vunder), _mm_cmpeq_epi8(v1_in, vtilde));
+                    let s1: __m128i = _mm_cmpeq_epi8(v1_in, vspace);
+                    let ok1: __m128i = _mm_or_si128(
+                        _mm_or_si128(a1, d1),
+                        _mm_or_si128(_mm_or_si128(dd1, p1), s1),
+                    );
+                    if _mm_movemask_epi8(_mm_and_si128(ok0, ok1)) == 0xFFFF {
+                        idx += 32;
+                        continue;
+                    }
+                    break;
+                }
                 while idx + 16 <= len {
                     let v: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
                     let is_alpha: __m128i =

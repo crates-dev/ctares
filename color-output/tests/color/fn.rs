@@ -341,4 +341,9 @@ fn test_color_to_ansi_string_and_strip_ansi() {
     assert_eq!(ColorPrinter::strip_ansi("a\x1bX"), "a\x1bX");
     assert_eq!(ColorPrinter::strip_ansi("a\x1b[31"), "a");
     assert_eq!(ColorPrinter::strip_ansi("a\x1b"), "a\x1b");
+    let mut reuse: String = String::from("stale");
+    seg.write_ansi_into(&mut reuse);
+    assert_eq!(reuse, rendered);
+    list.write_ansi_into(&mut reuse);
+    assert_eq!(reuse, list_ansi);
 }

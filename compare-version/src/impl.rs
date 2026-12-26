@@ -731,7 +731,29 @@ impl CompareVersion {
         Ok(true)
     }
 
+    /// Sorts `packed` by packed 64-bit key and applies the resulting permutation to `versions` in place without extra allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [T]` - Target slice reordered in place.
+    /// - `&mut [(u64, usize)]` - Packed `(key, original_index)` scratch slice of length `versions.len()`.
+    #[inline]
+    fn sort_and_permute_packed<T>(versions: &mut [T], packed: &mut [(u64, usize)]) {
+        packed.sort_by_key(|entry: &(u64, usize)| entry.0);
+        let len: usize = versions.len();
+        for i in 0..len {
+            let mut target: usize = packed[i].1;
+            while target < i {
+                target = packed[target].1;
+            }
+            packed[i].1 = target;
+            versions.swap(i, target);
+        }
+    }
+
     /// Sorts a slice of version strings in ascending semantic order, parsing each version once.
+    ///
+    /// Uses a stack-allocated `(u64, usize)` fast path for up to 32 numeric 3-part semver items.
     ///
     /// # Arguments
     ///
@@ -745,6 +767,37 @@ impl CompareVersion {
         T: AsRef<str>,
     {
         let len: usize = versions.len();
+        if len <= 32 {
+            let mut stack: [(u64, usize); 32] = [(0u64, 0usize); 32];
+            let mut all_packed: bool = true;
+            for (idx, item) in versions.iter().enumerate() {
+                if let Some(key) = Version::try_parse_packed_u64(item.as_ref()) {
+                    stack[idx] = (key, idx);
+                } else {
+                    all_packed = false;
+                    break;
+                }
+            }
+            if all_packed {
+                Self::sort_and_permute_packed(versions, &mut stack[..len]);
+                return Ok(());
+            }
+        } else {
+            let mut packed: Vec<(u64, usize)> = Vec::with_capacity(len);
+            let mut all_packed: bool = true;
+            for (idx, item) in versions.iter().enumerate() {
+                if let Some(key) = Version::try_parse_packed_u64(item.as_ref()) {
+                    packed.push((key, idx));
+                } else {
+                    all_packed = false;
+                    break;
+                }
+            }
+            if all_packed {
+                Self::sort_and_permute_packed(versions, &mut packed);
+                return Ok(());
+            }
+        }
         let mut indexed: Vec<(Version<'_>, usize)> = Vec::with_capacity(len);
         for (idx, item) in versions.iter().enumerate() {
             let parsed: Version<'_> =

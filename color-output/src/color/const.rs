@@ -52,9 +52,6 @@ pub(crate) const MAX_FOUR_DIGIT_YEAR: u64 = 9999;
 /// Maximum valid 24-bit RGB hexadecimal color code.
 pub(crate) const MAX_HEX_COLOR: u32 = 0xFFFFFF;
 
-/// Prefix for 256-color foreground SGR sequences.
-pub(crate) const COLOR256_FG_PREFIX: &str = "38;5;";
-
 /// Prefix for 24-bit RGB foreground SGR sequences.
 pub(crate) const RGB_FG_PREFIX: &str = "38;2;";
 

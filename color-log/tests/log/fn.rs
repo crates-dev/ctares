@@ -367,3 +367,43 @@ fn test_color_log_edge_paths_and_cache_eviction() {
     assert!(rotated_11_exists);
     assert!(fallback_3_exists);
 }
+
+#[test]
+fn test_common_log_into_single_and_multiline_simd() {
+    let mut out: String = String::from("stale-buffer-content");
+    FileLogger::common_log_into("", &mut out);
+    assert!(out.is_empty());
+    let mut fresh_single: String = String::new();
+    let fresh_res: String = thread::spawn(|| {
+        let mut local_buf: String = String::new();
+        FileLogger::common_log_into("plain single line", &mut local_buf);
+        assert!(local_buf.ends_with("plain single line\n"));
+        FileLogger::common_log_into("second", &mut local_buf);
+        local_buf
+    })
+    .join()
+    .unwrap();
+    assert!(fresh_res.ends_with("second\n"));
+    FileLogger::common_log_into("plain single line", &mut fresh_single);
+    assert!(fresh_single.ends_with("plain single line\n"));
+    FileLogger::common_log_into("second", &mut fresh_single);
+    assert!(fresh_single.ends_with("second\n"));
+    FileLogger::common_log_into("single line message\r", &mut out);
+    assert!(out.ends_with("single line message\n"));
+    assert_eq!(out.len(), 20 + "single line message".len() + 1);
+    let long_multi: String = (0..12usize)
+        .map(|i: usize| format!("line-{i:02}-payload-0123456789abcdef"))
+        .collect::<Vec<String>>()
+        .join("\n");
+    let mut fresh_multi: String = String::new();
+    FileLogger::common_log_into(&long_multi, &mut fresh_multi);
+    assert_eq!(fresh_multi.lines().count(), 12);
+    FileLogger::common_log_into(&long_multi, &mut fresh_multi);
+    assert_eq!(fresh_multi.lines().count(), 12);
+    let crlf_multi: &str = "alpha\r\n\nbeta\r\ngamma\r\n";
+    FileLogger::common_log_into(crlf_multi, &mut out);
+    assert_eq!(out.lines().count(), 4);
+    assert!(out.contains("alpha\n"));
+    assert!(out.contains("beta\n"));
+    assert!(out.contains("gamma\n"));
+}

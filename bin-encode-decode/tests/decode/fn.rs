@@ -51,3 +51,94 @@ fn test_encode_decode_simd_all_lengths_and_error_breaks() {
     bad_128.replace_range(4..5, "!");
     let _: String = Decode::execute(charset, &bad_128).unwrap();
 }
+
+#[test]
+fn test_execute_into_zero_alloc_and_edge_cases() {
+    let charset: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/";
+    let mut cs: Charset<'_> = Charset::new();
+    cs.charset(charset);
+    let mut enc_buf: String = String::from("stale-prefix");
+    let mut dec_buf: String = String::from("stale-decoded");
+    for len in 0..=260usize {
+        let mut text: String = String::with_capacity(len);
+        for i in 0..len {
+            text.push((b'!' + ((i % 90) as u8)) as char);
+        }
+        cs.encode_into(&text, &mut enc_buf).unwrap();
+        assert_eq!(enc_buf, Encode::execute(charset, &text).unwrap());
+        cs.decode_into(&enc_buf, &mut dec_buf).unwrap();
+        assert_eq!(dec_buf, text);
+    }
+    let med_text: &str = "0123456789ab";
+    Encode::execute_into(charset, med_text, &mut enc_buf).unwrap();
+    let mut bad_c2_med: String = enc_buf.clone();
+    bad_c2_med.replace_range(2..3, "Z");
+    Decode::execute_into(charset, &bad_c2_med, &mut dec_buf).unwrap();
+    assert_eq!(dec_buf, Decode::execute(charset, &bad_c2_med).unwrap());
+    let mut bad_c3_med: String = enc_buf.clone();
+    bad_c3_med.replace_range(3..4, "!");
+    Decode::execute_into(charset, &bad_c3_med, &mut dec_buf).unwrap();
+    assert_eq!(dec_buf, Decode::execute(charset, &bad_c3_med).unwrap());
+    let mut bad_tail_med: String = enc_buf.clone();
+    bad_tail_med.replace_range(bad_tail_med.len() - 2..bad_tail_med.len() - 1, "Z");
+    Decode::execute_into(charset, &bad_tail_med, &mut dec_buf).unwrap();
+    assert_eq!(dec_buf, Decode::execute(charset, &bad_tail_med).unwrap());
+    let wide_charset: String = format!("{charset}00");
+    let mut fresh_dec: String = String::new();
+    Encode::execute_into(&wide_charset, "hello-wide-ascii", &mut enc_buf).unwrap();
+    Decode::execute_into(&wide_charset, &enc_buf, &mut fresh_dec).unwrap();
+    assert_eq!(fresh_dec, "hello-wide-ascii");
+    Decode::execute_into(&wide_charset, &enc_buf, &mut fresh_dec).unwrap();
+    assert_eq!(fresh_dec, "hello-wide-ascii");
+    let mut uni_charset: String = String::new();
+    for i in 0..64u32 {
+        uni_charset.push(char::from_u32(0x4E00 + i).unwrap());
+    }
+    let mut fresh_uni_dec: String = String::new();
+    Encode::execute_into(&uni_charset, "hello-unicode", &mut enc_buf).unwrap();
+    Decode::execute_into(&uni_charset, &enc_buf, &mut fresh_uni_dec).unwrap();
+    assert_eq!(fresh_uni_dec, "hello-unicode");
+    Decode::execute_into(&uni_charset, &enc_buf, &mut fresh_uni_dec).unwrap();
+    assert_eq!(fresh_uni_dec, "hello-unicode");
+    let mut non_ascii_64b: String = String::new();
+    for i in 0..32u32 {
+        non_ascii_64b.push(char::from_u32(0x00C0 + i).unwrap());
+    }
+    assert_eq!(non_ascii_64b.len(), 64);
+    assert!(Encode::execute_into(&non_ascii_64b, "ab", &mut enc_buf).is_err());
+    assert!(Decode::execute_into(&non_ascii_64b, "ab", &mut dec_buf).is_err());
+    let unaligned_33: String = format!("{}!", Encode::execute(charset, "01234567").unwrap());
+    assert_eq!(unaligned_33.len(), 33);
+    Decode::execute_into(charset, &unaligned_33, &mut dec_buf).unwrap();
+    assert_eq!(dec_buf, "01234567");
+    let invalid_utf8_wide: String = format!(
+        "{}{}{}{}",
+        &wide_charset[0..1],
+        &wide_charset[0..1],
+        &wide_charset[3..4],
+        &wide_charset[63..64]
+    );
+    Decode::execute_into(&wide_charset, &invalid_utf8_wide, &mut fresh_dec).unwrap();
+    assert!(fresh_dec.is_empty());
+    let uni_chars: Vec<char> = uni_charset.chars().collect();
+    let invalid_utf8_uni: String = format!(
+        "{}{}{}{}",
+        uni_chars[0], uni_chars[0], uni_chars[3], uni_chars[63]
+    );
+    Decode::execute_into(&uni_charset, &invalid_utf8_uni, &mut fresh_uni_dec).unwrap();
+    assert!(fresh_uni_dec.is_empty());
+    let dup_ascii_64: String = "A".repeat(64);
+    assert!(Encode::execute_into(&dup_ascii_64, "ab", &mut enc_buf).is_err());
+    assert!(Decode::execute_into(&dup_ascii_64, "AAAA", &mut dec_buf).is_err());
+    let invalid_utf8_enc: String = format!(
+        "{}{}{}{}",
+        &charset[0..1],
+        &charset[0..1],
+        &charset[3..4],
+        &charset[63..64]
+    );
+    Decode::execute_into(charset, &invalid_utf8_enc, &mut dec_buf).unwrap();
+    assert!(dec_buf.is_empty());
+    assert!(Encode::execute_into("short", "abc", &mut enc_buf).is_err());
+    assert!(Decode::execute_into("short", "abcd", &mut dec_buf).is_err());
+}

@@ -21,6 +21,16 @@ use std::arch::aarch64::{
 use std::arch::x86_64::{
     __m128i, _mm_add_epi32, _mm_cmpgt_epi8, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_madd_epi16,
     _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setzero_si128, _mm_srli_si128,
-    _mm_sub_epi8, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    _mm_sub_epi8,
 };
-use std::{any::TypeId, borrow::Cow, marker::PhantomData, mem::transmute};
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+use std::arch::x86_64::{_mm_maddubs_epi16, _mm_set1_epi16};
+#[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
+use std::arch::x86_64::{_mm_unpackhi_epi8, _mm_unpacklo_epi8};
+use std::{
+    any::TypeId,
+    borrow::Cow,
+    marker::PhantomData,
+    mem::transmute,
+    ptr::{copy_nonoverlapping, read_unaligned, write_unaligned},
+};

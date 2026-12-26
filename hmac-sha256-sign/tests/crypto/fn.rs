@@ -466,3 +466,70 @@ fn test_hmac_sign_batch_2_parity_all_boundaries() {
         }
     }
 }
+
+#[test]
+fn test_hmac_verify_batch_into_and_ct_eq_32() {
+    let key: HmacSha256Key = HmacSha256Key::new(b"verify-batch-secret-key-for-simd-testing!");
+    let lengths: [usize; 14] = [0, 1, 7, 16, 32, 40, 55, 56, 63, 64, 65, 119, 128, 200];
+    let payloads: Vec<Vec<u8>> = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, &len): (usize, &usize)| {
+            (0..len)
+                .map(|j: usize| ((i * 19 + j * 13 + 3) & 0xFF) as u8)
+                .collect::<Vec<u8>>()
+        })
+        .collect();
+    let valid_tags: Vec<[u8; SHA256_DIGEST_LEN]> =
+        payloads.iter().map(|p: &Vec<u8>| key.sign(p)).collect();
+    let mut bad_first: [u8; SHA256_DIGEST_LEN] = valid_tags[1];
+    bad_first[0] ^= 1;
+    let mut bad_mid: [u8; SHA256_DIGEST_LEN] = valid_tags[5];
+    bad_mid[16] ^= 0x80;
+    let mut bad_last: [u8; SHA256_DIGEST_LEN] = valid_tags[9];
+    bad_last[31] ^= 1;
+    let short_tag: [u8; 31] = [0u8; 31];
+    let long_tag: [u8; 33] = [0u8; 33];
+    assert!(Sha256::constant_time_eq(&valid_tags[1], &valid_tags[1]));
+    assert!(!Sha256::constant_time_eq(&valid_tags[1], &bad_first));
+    assert!(!Sha256::constant_time_eq(&valid_tags[5], &bad_mid));
+    assert!(!Sha256::constant_time_eq(&valid_tags[9], &bad_last));
+    assert!(Sha256::constant_time_eq(&[0xABu8; 20], &[0xABu8; 20]));
+    assert!(!Sha256::constant_time_eq(&[0xABu8; 20], &[0xACu8; 20]));
+    let mut items: Vec<(&[u8], &[u8])> = Vec::with_capacity(14);
+    let mut expected: Vec<bool> = Vec::with_capacity(14);
+    for idx in 0..14usize {
+        let (tag_ref, ok): (&[u8], bool) = match idx {
+            1 => (&bad_first[..], false),
+            3 => (&short_tag[..], false),
+            5 => (&bad_mid[..], false),
+            7 => (&long_tag[..], false),
+            9 => (&bad_last[..], false),
+            12 => (&[][..], false),
+            _ => (&valid_tags[idx][..], true),
+        };
+        items.push((payloads[idx].as_slice(), tag_ref));
+        expected.push(ok);
+    }
+    let mut results: Vec<bool> = vec![true, false, true];
+    for &n in &[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14] {
+        key.verify_batch_into(&items[..n], &mut results);
+        assert_eq!(results, expected[..n]);
+    }
+    let short_quad_tags: [[u8; SHA256_DIGEST_LEN]; 4] = [
+        key.sign(b"a"),
+        key.sign(b"bb"),
+        key.sign(b"ccc"),
+        key.sign(b"dddd"),
+    ];
+    let mut flipped_q2: [u8; SHA256_DIGEST_LEN] = short_quad_tags[2];
+    flipped_q2[15] ^= 0x04;
+    let short_quad_items: [(&[u8], &[u8]); 4] = [
+        (b"a", &short_quad_tags[0]),
+        (b"bb", &short_quad_tags[1]),
+        (b"ccc", &flipped_q2),
+        (b"dddd", &short_quad_tags[3]),
+    ];
+    key.verify_batch_into(&short_quad_items, &mut results);
+    assert_eq!(results, vec![true, true, false, true]);
+}

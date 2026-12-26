@@ -669,6 +669,16 @@ fn test_first_byte_min_len_prefilter_and_multibyte_anchor_jumps() {
     assert!(multi_blk_slash.is_match("p00/extra_1234567890/tail"));
     assert!(multi_blk_slash.is_match("p00/x1"));
     assert!(!multi_blk_slash.is_match("p00_short"));
+    assert!(!multi_blk_slash.is_match("p00_aaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert!(!multi_blk_slash.is_match("p00_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert!(!multi_blk_slash.is_match("p00_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert!(!multi_blk_slash.is_match("p00_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert!(!multi_blk_slash.is_match("p00_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb"));
+    assert!(!multi_blk_slash.is_match("p00_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x"));
+    let long_no_slash: GlobPattern = GlobPattern::compile("*.rs").unwrap();
+    assert!(long_no_slash.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.rs"));
+    assert!(!long_no_slash.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb.rs"));
+    assert!(!long_no_slash.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x.rs"));
 }
 
 #[test]

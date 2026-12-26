@@ -261,14 +261,14 @@ pub(crate) unsafe fn hmac_sha256_sign_batch_2_aarch64(
             && rem_b.len() < 56
         {
             let mut ba: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
-            copy_nonoverlapping(rem_a.as_ptr(), ba.as_mut_ptr(), rem_a.len());
+            copy_short_le64_aarch64(rem_a.as_ptr(), ba.as_mut_ptr(), rem_a.len());
             ba[rem_a.len()] = 0x80;
             let bits_a: u64 = prefix_common
                 .wrapping_add(rem_a.len() as u64)
                 .wrapping_mul(8);
             ba[56..64].copy_from_slice(&bits_a.to_be_bytes());
             let mut bb: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
-            copy_nonoverlapping(rem_b.as_ptr(), bb.as_mut_ptr(), rem_b.len());
+            copy_short_le64_aarch64(rem_b.as_ptr(), bb.as_mut_ptr(), rem_b.len());
             bb[rem_b.len()] = 0x80;
             let bits_b: u64 = prefix_common
                 .wrapping_add(rem_b.len() as u64)
@@ -353,30 +353,32 @@ unsafe fn hmac_load_words_aarch64(ptr: *const u8) -> [uint32x4_t; 4] {
     }
 }
 
-/// Computes four independent HMAC-SHA256 tags in parallel via 4-way interleaved ARMv8 SHA-2 pipelines.
+/// Computes four HMAC-SHA256 digests directly in NEON registers from hoisted key midstates.
 ///
 /// # Arguments
 ///
-/// - `&[u32; 8]` - Precomputed inner midstate.
-/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `(uint32x4_t, uint32x4_t)` - Preloaded inner `(abcd, efgh)` midstate.
+/// - `(uint32x4_t, uint32x4_t)` - Preloaded outer `(abcd, efgh)` midstate.
+/// - `uint32x4_t` - Constant outer padding word 2 (`[0x8000_0000, 0, 0, 0]`).
+/// - `uint32x4_t` - Constant outer padding word 3 (`[0, 0, 0, 768]`).
 /// - `[&[u8]; 4]` - Four independent message slices.
+/// - `*const u32` - Pointer to `SHA256_K`.
 ///
 /// # Returns
 ///
-/// - `[[u8; SHA256_DIGEST_LEN]; 4]` - Corresponding four 32-byte HMAC-SHA256 tags.
+/// - `[(uint32x4_t, uint32x4_t); 4]` - Finalized NEON `(abcd, efgh)` tag words for all four messages.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[cfg_attr(target_feature = "sha2", inline(always))]
 #[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
-pub(crate) unsafe fn hmac_sha256_sign_batch_4_aarch64(
-    inner_state: &[u32; 8],
-    outer_state: &[u32; 8],
+unsafe fn hmac_sha256_sign_quad_regs_aarch64(
+    inner: (uint32x4_t, uint32x4_t),
+    outer: (uint32x4_t, uint32x4_t),
+    pad2: uint32x4_t,
+    pad3: uint32x4_t,
     messages: [&[u8]; 4],
-) -> [[u8; SHA256_DIGEST_LEN]; 4] {
-    // SAFETY: Caller guarantees ARMv8 `sha2` support; both midstates have 8 `u32` words.
+    k_ptr: *const u32,
+) -> [(uint32x4_t, uint32x4_t); 4] {
     unsafe {
-        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
-        let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
-        let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
         let (c0, r0): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
             messages[0].as_chunks::<SHA256_BLOCK_LEN>();
         let (c1, r1): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
@@ -388,7 +390,7 @@ pub(crate) unsafe fn hmac_sha256_sign_batch_4_aarch64(
         let common: usize = c0.len().min(c1.len()).min(c2.len()).min(c3.len());
         let mut states: [(uint32x4_t, uint32x4_t); 4] = if common > 0 {
             sha256_block_quad_shared_regs_aarch64(
-                (in_abcd, in_efgh),
+                inner,
                 [
                     hmac_load_words_aarch64(c0[0].as_ptr()),
                     hmac_load_words_aarch64(c1[0].as_ptr()),
@@ -398,7 +400,7 @@ pub(crate) unsafe fn hmac_sha256_sign_batch_4_aarch64(
                 k_ptr,
             )
         } else {
-            [(in_abcd, in_efgh); 4]
+            [inner; 4]
         };
         let mut idx: usize = 1;
         while idx < common {
@@ -430,26 +432,25 @@ pub(crate) unsafe fn hmac_sha256_sign_batch_4_aarch64(
             let mut lane: usize = 0;
             while lane < 4 {
                 let rem_s: &[u8] = rems[lane];
-                if !rem_s.is_empty() {
-                    copy_nonoverlapping(rem_s.as_ptr(), bufs[lane].as_mut_ptr(), rem_s.len());
-                }
+                copy_short_le64_aarch64(rem_s.as_ptr(), bufs[lane].as_mut_ptr(), rem_s.len());
                 bufs[lane][rem_s.len()] = 0x80;
                 let bits: u64 = prefix_common
                     .wrapping_add(rem_s.len() as u64)
                     .wrapping_mul(8);
-                bufs[lane][56..64].copy_from_slice(&bits.to_be_bytes());
+                write_unaligned(bufs[lane].as_mut_ptr().add(56).cast::<u64>(), bits.to_be());
                 lane += 1;
             }
-            sha256_block_quad_distinct_regs_aarch64(
-                &mut states,
-                [
-                    hmac_load_words_aarch64(bufs[0].as_ptr()),
-                    hmac_load_words_aarch64(bufs[1].as_ptr()),
-                    hmac_load_words_aarch64(bufs[2].as_ptr()),
-                    hmac_load_words_aarch64(bufs[3].as_ptr()),
-                ],
-                k_ptr,
-            );
+            let tail_words: [[uint32x4_t; 4]; 4] = [
+                hmac_load_words_aarch64(bufs[0].as_ptr()),
+                hmac_load_words_aarch64(bufs[1].as_ptr()),
+                hmac_load_words_aarch64(bufs[2].as_ptr()),
+                hmac_load_words_aarch64(bufs[3].as_ptr()),
+            ];
+            if common == 0 {
+                states = sha256_block_quad_shared_regs_aarch64(inner, tail_words, k_ptr);
+            } else {
+                sha256_block_quad_distinct_regs_aarch64(&mut states, tail_words, k_ptr);
+            }
         } else {
             let tail_off: usize = common * SHA256_BLOCK_LEN;
             let mut lane: usize = 0;
@@ -464,13 +465,8 @@ pub(crate) unsafe fn hmac_sha256_sign_batch_4_aarch64(
                 lane += 1;
             }
         }
-        let out_abcd: uint32x4_t = vld1q_u32(outer_state.as_ptr());
-        let out_efgh: uint32x4_t = vld1q_u32(outer_state.as_ptr().add(4));
-        let zero: uint32x4_t = vdupq_n_u32(0);
-        let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
-        let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
-        let finals: [(uint32x4_t, uint32x4_t); 4] = sha256_block_quad_shared_regs_aarch64(
-            (out_abcd, out_efgh),
+        sha256_block_quad_shared_regs_aarch64(
+            outer,
             [
                 [states[0].0, states[0].1, pad2, pad3],
                 [states[1].0, states[1].1, pad2, pad3],
@@ -478,13 +474,245 @@ pub(crate) unsafe fn hmac_sha256_sign_batch_4_aarch64(
                 [states[3].0, states[3].1, pad2, pad3],
             ],
             k_ptr,
+        )
+    }
+}
+
+/// Compares a finalized NEON `(abcd, efgh)` tag directly against a candidate slice in constant time.
+///
+/// # Arguments
+///
+/// - `uint32x4_t` - Finalized `[a, b, c, d]` tag register.
+/// - `uint32x4_t` - Finalized `[e, f, g, h]` tag register.
+/// - `&[u8]` - Candidate tag slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff `expected.len() == 32` and all 32 bytes match in constant time.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn hmac_regs_eq_tag_aarch64(abcd: uint32x4_t, efgh: uint32x4_t, expected: &[u8]) -> bool {
+    if expected.len() != SHA256_DIGEST_LEN {
+        return false;
+    }
+    // SAFETY: Length check guarantees 32 readable bytes at `expected.as_ptr()`.
+    unsafe {
+        let ptr: *const u8 = expected.as_ptr();
+        let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(abcd));
+        let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(efgh));
+        let d0: uint8x16_t = veorq_u8(b0, vld1q_u8(ptr));
+        let d1: uint8x16_t = veorq_u8(b1, vld1q_u8(ptr.add(16)));
+        black_box(vmaxvq_u8(vorrq_u8(d0, d1))) == 0
+    }
+}
+
+/// Computes four independent HMAC-SHA256 tags in parallel via 4-way interleaved ARMv8 SHA-2 pipelines.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `[&[u8]; 4]` - Four independent message slices.
+///
+/// # Returns
+///
+/// - `[[u8; SHA256_DIGEST_LEN]; 4]` - Corresponding four 32-byte HMAC-SHA256 tags.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
+pub(crate) unsafe fn hmac_sha256_sign_batch_4_aarch64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    messages: [&[u8]; 4],
+) -> [[u8; SHA256_DIGEST_LEN]; 4] {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support; both midstates have 8 `u32` words.
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let inner: (uint32x4_t, uint32x4_t) = (
+            vld1q_u32(inner_state.as_ptr()),
+            vld1q_u32(inner_state.as_ptr().add(4)),
         );
+        let outer: (uint32x4_t, uint32x4_t) = (
+            vld1q_u32(outer_state.as_ptr()),
+            vld1q_u32(outer_state.as_ptr().add(4)),
+        );
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+        let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
+        let finals: [(uint32x4_t, uint32x4_t); 4] =
+            hmac_sha256_sign_quad_regs_aarch64(inner, outer, pad2, pad3, messages, k_ptr);
         [
             sha256_regs_to_bytes_aarch64(finals[0].0, finals[0].1),
             sha256_regs_to_bytes_aarch64(finals[1].0, finals[1].1),
             sha256_regs_to_bytes_aarch64(finals[2].0, finals[2].1),
             sha256_regs_to_bytes_aarch64(finals[3].0, finals[3].1),
         ]
+    }
+}
+
+/// Signs an arbitrary slice of messages directly into `out`'s spare capacity with hoisted ARMv8 SHA-2 midstates.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `&[&[u8]]` - Slice of message payload slices.
+/// - `&mut Vec<[u8; SHA256_DIGEST_LEN]>` - Destination buffer with reserved capacity `>= messages.len()`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
+pub(crate) unsafe fn hmac_sha256_sign_batch_into_aarch64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    messages: &[&[u8]],
+    out: &mut Vec<[u8; SHA256_DIGEST_LEN]>,
+) {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and `out.capacity() >= messages.len()`.
+    unsafe {
+        let len: usize = messages.len();
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let inner: (uint32x4_t, uint32x4_t) = (
+            vld1q_u32(inner_state.as_ptr()),
+            vld1q_u32(inner_state.as_ptr().add(4)),
+        );
+        let outer: (uint32x4_t, uint32x4_t) = (
+            vld1q_u32(outer_state.as_ptr()),
+            vld1q_u32(outer_state.as_ptr().add(4)),
+        );
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+        let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let mut i: usize = 0;
+        while i + 4 <= len {
+            let finals: [(uint32x4_t, uint32x4_t); 4] = hmac_sha256_sign_quad_regs_aarch64(
+                inner,
+                outer,
+                pad2,
+                pad3,
+                [
+                    *messages.get_unchecked(i),
+                    *messages.get_unchecked(i + 1),
+                    *messages.get_unchecked(i + 2),
+                    *messages.get_unchecked(i + 3),
+                ],
+                k_ptr,
+            );
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let off: usize = (i + lane) * SHA256_DIGEST_LEN;
+                vst1q_u8(
+                    dst.add(off),
+                    vrev32q_u8(vreinterpretq_u8_u32(finals[lane].0)),
+                );
+                vst1q_u8(
+                    dst.add(off + 16),
+                    vrev32q_u8(vreinterpretq_u8_u32(finals[lane].1)),
+                );
+                lane += 1;
+            }
+            i += 4;
+        }
+        if i + 2 <= len {
+            let pair: [[u8; SHA256_DIGEST_LEN]; 2] = hmac_sha256_sign_batch_2_aarch64(
+                inner_state,
+                outer_state,
+                [*messages.get_unchecked(i), *messages.get_unchecked(i + 1)],
+            );
+            copy_nonoverlapping(
+                pair.as_ptr().cast::<u8>(),
+                dst.add(i * SHA256_DIGEST_LEN),
+                SHA256_DIGEST_LEN * 2,
+            );
+            i += 2;
+        }
+        if i < len {
+            let tag: [u8; SHA256_DIGEST_LEN] =
+                hmac_sha256_sign_aarch64(inner_state, outer_state, messages.get_unchecked(i));
+            copy_nonoverlapping(
+                tag.as_ptr(),
+                dst.add(i * SHA256_DIGEST_LEN),
+                SHA256_DIGEST_LEN,
+            );
+        }
+        out.set_len(len);
+    }
+}
+
+/// Verifies a slice of `(message, expected_tag)` pairs in parallel using register-resident ARMv8 SHA-2 constant-time SIMD comparison.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `&[(&[u8], &[u8])]` - Slice of `(message, expected_tag)` pairs.
+/// - `&mut Vec<bool>` - Destination buffer with reserved capacity `>= items.len()`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
+pub(crate) unsafe fn hmac_sha256_verify_batch_into_aarch64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    items: &[(&[u8], &[u8])],
+    out: &mut Vec<bool>,
+) {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and `out.capacity() >= items.len()`.
+    unsafe {
+        let len: usize = items.len();
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let inner: (uint32x4_t, uint32x4_t) = (
+            vld1q_u32(inner_state.as_ptr()),
+            vld1q_u32(inner_state.as_ptr().add(4)),
+        );
+        let outer: (uint32x4_t, uint32x4_t) = (
+            vld1q_u32(outer_state.as_ptr()),
+            vld1q_u32(outer_state.as_ptr().add(4)),
+        );
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+        let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
+        let dst: *mut bool = out.as_mut_ptr();
+        let mut i: usize = 0;
+        while i + 4 <= len {
+            let it0: (&[u8], &[u8]) = *items.get_unchecked(i);
+            let it1: (&[u8], &[u8]) = *items.get_unchecked(i + 1);
+            let it2: (&[u8], &[u8]) = *items.get_unchecked(i + 2);
+            let it3: (&[u8], &[u8]) = *items.get_unchecked(i + 3);
+            let finals: [(uint32x4_t, uint32x4_t); 4] = hmac_sha256_sign_quad_regs_aarch64(
+                inner,
+                outer,
+                pad2,
+                pad3,
+                [it0.0, it1.0, it2.0, it3.0],
+                k_ptr,
+            );
+            dst.add(i)
+                .write(hmac_regs_eq_tag_aarch64(finals[0].0, finals[0].1, it0.1));
+            dst.add(i + 1)
+                .write(hmac_regs_eq_tag_aarch64(finals[1].0, finals[1].1, it1.1));
+            dst.add(i + 2)
+                .write(hmac_regs_eq_tag_aarch64(finals[2].0, finals[2].1, it2.1));
+            dst.add(i + 3)
+                .write(hmac_regs_eq_tag_aarch64(finals[3].0, finals[3].1, it3.1));
+            i += 4;
+        }
+        if i + 2 <= len {
+            let it0: (&[u8], &[u8]) = *items.get_unchecked(i);
+            let it1: (&[u8], &[u8]) = *items.get_unchecked(i + 1);
+            let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
+                hmac_sha256_sign_batch_2_aarch64(inner_state, outer_state, [it0.0, it1.0]);
+            dst.add(i).write(Sha256::constant_time_eq(&pair[0], it0.1));
+            dst.add(i + 1)
+                .write(Sha256::constant_time_eq(&pair[1], it1.1));
+            i += 2;
+        }
+        if i < len {
+            let it0: (&[u8], &[u8]) = *items.get_unchecked(i);
+            let tag: [u8; SHA256_DIGEST_LEN] =
+                hmac_sha256_sign_aarch64(inner_state, outer_state, it0.0);
+            dst.add(i).write(Sha256::constant_time_eq(&tag, it0.1));
+        }
+        out.set_len(len);
     }
 }
 

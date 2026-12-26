@@ -197,13 +197,10 @@ impl Display for ColorType {
                 let red: u8 = ((code >> 16) & 0xFF) as u8;
                 let green: u8 = ((code >> 8) & 0xFF) as u8;
                 let blue: u8 = (code & 0xFF) as u8;
-                let color_index: u8 = rgb_to_256_color_index(red, green, blue) as u8;
-                let mut buf: [u8; 8] = [0u8; 8];
-                let prefix_bytes: &[u8] = COLOR256_FG_PREFIX.as_bytes();
-                let mut pos: usize = prefix_bytes.len();
-                buf[..pos].copy_from_slice(prefix_bytes);
-                pos += write_u8_to_bytes(&mut buf, pos, color_index);
-                let formatted: &str = unsafe { from_utf8_unchecked(&buf[..pos]) };
+                let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
+                let len: usize = COLOR256_STR_LEN[color_index] as usize;
+                let formatted: &str =
+                    unsafe { from_utf8_unchecked(&COLOR256_FG_BYTES[color_index][..len]) };
                 f.write_str(formatted)
             }
         }
@@ -525,6 +522,24 @@ impl<'a> ColorOutput<'a> {
         write_styled_segment_owned(text, color, bg_color, *bold, *endl)
     }
 
+    /// Renders this configured segment into a caller-provided reusable buffer without allocating when capacity suffices.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut String` - Destination buffer cleared and filled with the ANSI-styled string.
+    #[inline(always)]
+    pub fn write_ansi_into(&self, out: &mut String) {
+        out.clear();
+        let Self {
+            text,
+            color,
+            bg_color,
+            bold,
+            endl,
+        } = self;
+        write_styled_segment(out, text, color, bg_color, *bold, *endl);
+    }
+
     /// Executes the output operation with current configuration.
     ///
     /// # Returns
@@ -792,6 +807,33 @@ impl<'a> ColorOutputList<'a> {
             write_styled_segment(&mut out, text, color, bg_color, *bold, *endl);
         }
         out
+    }
+
+    /// Renders every segment in this list into a caller-provided reusable buffer without reallocating when capacity suffices.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut String` - Destination buffer cleared and filled with concatenated ANSI-styled segments.
+    #[inline]
+    pub fn write_ansi_into(&self, out: &mut String) {
+        out.clear();
+        let Self(items) = self;
+        let mut cap: usize = 0;
+        for item in items {
+            let ColorOutput { text, .. } = item;
+            cap += text.len() + 24;
+        }
+        out.reserve(cap);
+        for item in items {
+            let ColorOutput {
+                text,
+                color,
+                bg_color,
+                bold,
+                endl,
+            } = item;
+            write_styled_segment(out, text, color, bg_color, *bold, *endl);
+        }
     }
 }
 

@@ -846,46 +846,50 @@ pub(crate) fn format_derive_in_file_sync(
     let mut file: File = File::open(file_path)?;
     let _: usize = file.read_to_string(read_buf)?;
     let content: &str = read_buf.as_str();
-    if !content.contains(DERIVE_PREFIX) {
-        return Ok(false);
-    }
-    let mut new_content: Option<String> = None;
-    let mut line_start: usize = 0;
     let bytes: &[u8] = content.as_bytes();
     let total_len: usize = bytes.len();
-    while line_start < total_len {
-        let mut line_end: usize = line_start;
+    let mut new_content: Option<String> = None;
+    let mut copied_up_to: usize = 0;
+    let mut cursor: usize = 0;
+    while let Some(rel) = content[cursor..].find(DERIVE_PREFIX) {
+        let match_pos: usize = cursor + rel;
+        let mut line_start: usize = match_pos;
+        while line_start > 0 && bytes[line_start - 1] != FMT_BYTE_LF {
+            line_start -= 1;
+        }
+        let mut line_end: usize = match_pos + DERIVE_PREFIX.len();
         while line_end < total_len && bytes[line_end] != FMT_BYTE_LF {
             line_end += 1;
         }
-        let clean_end: usize = if line_end > line_start && bytes[line_end - 1] == FMT_BYTE_CR {
+        let clean_end: usize = if bytes[line_end - 1] == FMT_BYTE_CR {
             line_end - 1
         } else {
             line_end
         };
         let line: &str = &content[line_start..clean_end];
         let trimmed: &str = line.trim();
-        if trimmed.starts_with(DERIVE_PREFIX)
-            && let Some(sorted) = sort_derive_in_line(line)
-        {
-            let buf: &mut String = new_content.get_or_insert_with(|| {
-                let mut s: String = String::with_capacity(total_len + 16);
-                s.push_str(&content[..line_start]);
-                s
-            });
-            buf.push_str(&sorted);
-            buf.push(TEXT_LF);
-        } else if let Some(ref mut buf) = new_content {
-            buf.push_str(line);
-            buf.push(TEXT_LF);
-        }
-        line_start = if line_end < total_len {
+        let next_cursor: usize = if line_end < total_len {
             line_end + 1
         } else {
             total_len
         };
+        if trimmed.starts_with(DERIVE_PREFIX)
+            && let Some(sorted) = sort_derive_in_line(line)
+        {
+            let buf: &mut String =
+                new_content.get_or_insert_with(|| String::with_capacity(total_len + 16));
+            buf.push_str(&content[copied_up_to..line_start]);
+            buf.push_str(&sorted);
+            buf.push(TEXT_LF);
+            copied_up_to = next_cursor;
+        }
+        cursor = next_cursor;
     }
-    if let Some(updated) = new_content {
+    if let Some(mut updated) = new_content {
+        updated.push_str(&content[copied_up_to..]);
+        if !updated.ends_with(TEXT_LF) {
+            updated.push(TEXT_LF);
+        }
         fs::write(file_path, updated)?;
         return Ok(true);
     }
