@@ -670,3 +670,130 @@ fn test_first_byte_min_len_prefilter_and_multibyte_anchor_jumps() {
     assert!(multi_blk_slash.is_match("p00/x1"));
     assert!(!multi_blk_slash.is_match("p00_short"));
 }
+
+#[test]
+fn test_glob_set_matches_batch_into_parity_and_benchmark() {
+    let mut wild_only: GlobSet =
+        GlobSet::compile(["*.rs", "*.toml", "src/**/*.ts", "docs/*.md", "a?"]).unwrap();
+    wild_only.add_pattern(GlobPattern::compile_case_insensitive("Case/*.LOG").unwrap());
+    let mut wild_star: GlobSet = GlobSet::compile(["*", "a?"]).unwrap();
+    wild_star.add_pattern(GlobPattern::compile_case_insensitive("Case/*.LOG").unwrap());
+    let exact_only: GlobSet = GlobSet::compile(["exact.txt", "other.md"]).unwrap();
+    let cands: Vec<&str> = vec![
+        "zzz.bin",
+        "yyy.bin",
+        "xxx.bin",
+        "www.bin",
+        "src/lib.rs",
+        "Cargo.toml",
+        "src/a/b/app.ts",
+        "docs/readme.md",
+        "ab",
+        "",
+        "case/server.log",
+        "src_no_slash.ts",
+        "nope",
+        "src/main.rs",
+        "k",
+        "docs/nested/no.md",
+        "tail.rs",
+    ];
+    let mut out: Vec<bool> = vec![true; 3];
+    wild_only.matches_batch_into(&[] as &[&str], &mut out);
+    assert!(out.is_empty());
+    for &n in &[1usize, 3, 4, 8, 9, cands.len()] {
+        wild_only.matches_batch_into(&cands[..n], &mut out);
+        assert_eq!(out.len(), n);
+        for (idx, &c) in cands[..n].iter().enumerate() {
+            assert_eq!(
+                out[idx],
+                wild_only.is_match(c),
+                "wild_only mismatch at {idx}: {c}"
+            );
+        }
+        wild_star.matches_batch_into(&cands[..n], &mut out);
+        assert_eq!(out.len(), n);
+        for (idx, &c) in cands[..n].iter().enumerate() {
+            assert_eq!(
+                out[idx],
+                wild_star.is_match(c),
+                "wild_star mismatch at {idx}: {c}"
+            );
+        }
+    }
+    exact_only.matches_batch_into(
+        &["exact.txt", "miss.txt", "other.md", "x", "exact.txt"],
+        &mut out,
+    );
+    assert_eq!(out, vec![true, false, true, false, true]);
+    let mut no_exact_extra: GlobSet = GlobSet::new();
+    for i in 0..68usize {
+        no_exact_extra.add_str(&format!("d{i:02}/*.log")).unwrap();
+    }
+    no_exact_extra.matches_batch_into(&["d67/a.log", "miss.bin"], &mut out);
+    assert_eq!(out, vec![true, false]);
+    let empty_glob_set: GlobSet = GlobSet::new();
+    empty_glob_set.matches_batch_into(&["a", "b"], &mut out);
+    assert_eq!(out, vec![false, false]);
+    wild_only.matches_batch_into(&["lib.rs", "zzz.bin", "yyy.bin", "xxx.bin"], &mut out);
+    assert_eq!(out, vec![true, false, false, false]);
+    let mut mixed_set: GlobSet = GlobSet::compile(["exact.txt", "*.rs", "src/**/*.json"]).unwrap();
+    for i in 0..68usize {
+        mixed_set.add_str(&format!("b{i:02}/*.dat")).unwrap();
+    }
+    let mixed_cands: Vec<&str> = vec![
+        "exact.txt",
+        "b67/item.dat",
+        "miss.bin",
+        "src/a/c.json",
+        "a.rs",
+        "b00/x.dat",
+        "other",
+        "nope",
+        "b12/z.dat",
+    ];
+    for &n in &[0usize, 1, 4, 8, mixed_cands.len()] {
+        mixed_set.matches_batch_into(&mixed_cands[..n], &mut out);
+        assert_eq!(out.len(), n);
+        for (idx, &c) in mixed_cands[..n].iter().enumerate() {
+            assert_eq!(
+                out[idx],
+                mixed_set.is_match(c),
+                "mixed mismatch at {idx}: {c}"
+            );
+        }
+    }
+    let bench_cands: Vec<String> = (0..1024usize)
+        .map(|i: usize| {
+            if i.is_multiple_of(8) {
+                format!("src/module_{i}/component_{i}.ts")
+            } else {
+                format!("assets/blob_{i}/payload_{i}.bin")
+            }
+        })
+        .collect();
+    let bench_refs: Vec<&str> = bench_cands.iter().map(|s: &String| s.as_str()).collect();
+    let mut bench_out: Vec<bool> = Vec::with_capacity(bench_refs.len());
+    let start_b: Instant = Instant::now();
+    let mut hits: usize = 0;
+    for _ in 0..256usize {
+        wild_only.matches_batch_into(black_box(&bench_refs), &mut bench_out);
+        if bench_out[0] {
+            hits += 1;
+        }
+    }
+    let batch_ns: f64 = start_b.elapsed().as_nanos() as f64 / (256 * bench_refs.len()) as f64;
+    let start_s: Instant = Instant::now();
+    for _ in 0..256usize {
+        for &c in black_box(&bench_refs) {
+            if wild_only.is_match(c) {
+                hits += 1;
+            }
+        }
+    }
+    let single_ns: f64 = start_s.elapsed().as_nanos() as f64 / (256 * bench_refs.len()) as f64;
+    black_box(hits);
+    println!(
+        "[bench wildcard-glob] globset_single={single_ns:.2}ns/op globset_batch={batch_ns:.2}ns/op"
+    );
+}

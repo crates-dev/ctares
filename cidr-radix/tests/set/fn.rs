@@ -2082,7 +2082,7 @@ fn test_ipv6_direct_l32_flat_and_single_byte2_jump_lifecycle() {
         jump_edge.get_v6(Ipv6Addr::from_str("2001:0e00::1").unwrap()),
         None
     );
-    let jump_edge_qs: Vec<u128> = (0..40u16)
+    let jump_edge_qs: Vec<u128> = (0..64u16)
         .map(|k: u16| match k % 4 {
             0 => u128::from(Ipv6Addr::from_str("2001:0e00::1").unwrap()),
             1 => u128::from(Ipv6Addr::from_str("2001:0d00::1").unwrap()),
@@ -2138,5 +2138,76 @@ fn test_ipv6_direct_l32_flat_and_single_byte2_jump_lifecycle() {
     let v4_res: Vec<Option<&u32>> = v4_node_map.lookup_v4_u32_batch(&v4_qs);
     for (idx, &raw) in v4_qs.iter().enumerate() {
         assert_eq!(v4_res[idx], v4_node_map.get_v4(Ipv4Addr::from(raw)));
+    }
+    let mut v6_two_stage: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = v6_two_stage.insert(IpCidr::parse("::/0").unwrap(), 0);
+    for b2 in 0..20u16 {
+        let _: Option<u32> = v6_two_stage.insert(
+            IpCidr::parse(&format!("2001:{:04x}::/32", b2 << 8)).unwrap(),
+            1000 + u32::from(b2),
+        );
+        for leaf_k in 0..2u16 {
+            let _: Option<u32> = v6_two_stage.insert(
+                IpCidr::parse(&format!("2001:{:04x}:0001:{:04x}::/64", b2 << 8, leaf_k)).unwrap(),
+                2000 + u32::from(b2) * 10 + u32::from(leaf_k),
+            );
+        }
+    }
+    for sub in 0..8u16 {
+        let _: Option<u32> = v6_two_stage.insert(
+            IpCidr::parse(&format!("2001:0000:{:04x}::/48", sub * 0x100)).unwrap(),
+            3000 + u32::from(sub),
+        );
+    }
+    let _: Option<u32> = v6_two_stage.insert(IpCidr::parse("2001:0001:1234::/48").unwrap(), 4001);
+    let _: Option<u32> = v6_two_stage.insert(IpCidr::parse("2002:0000::/32").unwrap(), 5001);
+    let _: Option<u32> = v6_two_stage.insert(IpCidr::parse("2003:0000::/24").unwrap(), 6001);
+    let _: Option<u32> = v6_two_stage.insert(IpCidr::parse("2003:0100::/24").unwrap(), 6002);
+    let mut v6_two_qs: Vec<u128> = Vec::with_capacity(96);
+    for k in 0..96u32 {
+        let addr: Ipv6Addr = match k % 8 {
+            0 => Ipv6Addr::from_str("2001:0001:1234::1").unwrap(),
+            1 => Ipv6Addr::from_str("2001:0001:5678::1").unwrap(),
+            2 => Ipv6Addr::from_str("2001:0100:0001:0001::1").unwrap(),
+            3 => Ipv6Addr::from_str("2001:0000:0200::1").unwrap(),
+            4 => Ipv6Addr::from_str("2002:0000::1").unwrap(),
+            5 => Ipv6Addr::from_str("2003:0000::1").unwrap(),
+            6 => Ipv6Addr::from_str("2001:0001:5678::1").unwrap(),
+            _ => Ipv6Addr::from_str("2001:0300:0001:0000::1").unwrap(),
+        };
+        v6_two_qs.push(u128::from(addr));
+    }
+    let v6_two_res: Vec<Option<&u32>> = v6_two_stage.lookup_v6_u128_batch(&v6_two_qs);
+    for (idx, &raw) in v6_two_qs.iter().enumerate() {
+        assert_eq!(v6_two_res[idx], v6_two_stage.get_v6(Ipv6Addr::from(raw)));
+    }
+    let mut v4_mixed_map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = v4_mixed_map.insert(IpCidr::parse("0.0.0.0/0").unwrap(), 0);
+    for host in 1..=6u8 {
+        let _: Option<u32> = v4_mixed_map.insert(
+            IpCidr::parse(&format!("10.20.30.{host}/32")).unwrap(),
+            u32::from(host),
+        );
+    }
+    for o3 in 0..8u8 {
+        let _: Option<u32> = v4_mixed_map.insert(
+            IpCidr::parse(&format!("10.30.{o3}.0/24")).unwrap(),
+            100 + u32::from(o3),
+        );
+    }
+    let _: Option<u32> = v4_mixed_map.insert(IpCidr::parse("10.40.1.0/24").unwrap(), 201);
+    let _: Option<u32> = v4_mixed_map.insert(IpCidr::parse("10.40.2.0/24").unwrap(), 202);
+    let _: Option<u32> = v4_mixed_map.insert(IpCidr::parse("10.50.1.0/24").unwrap(), 301);
+    let v4_mixed_qs: Vec<u32> = (0..64u8)
+        .map(|k: u8| match k % 4 {
+            0 => u32::from(Ipv4Addr::new(10, 20, 30, (k % 6) + 1)),
+            1 => u32::from(Ipv4Addr::new(10, 30, k % 8, 5)),
+            2 => u32::from(Ipv4Addr::new(10, 40, (k % 2) + 1, 5)),
+            _ => u32::from(Ipv4Addr::new(10, 50, (k % 2) + 1, 5)),
+        })
+        .collect();
+    let v4_mixed_res: Vec<Option<&u32>> = v4_mixed_map.lookup_v4_u32_batch(&v4_mixed_qs);
+    for (idx, &raw) in v4_mixed_qs.iter().enumerate() {
+        assert_eq!(v4_mixed_res[idx], v4_mixed_map.get_v4(Ipv4Addr::from(raw)));
     }
 }

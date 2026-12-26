@@ -1144,7 +1144,413 @@ impl BlockedBloomFilter {
         added
     }
 
-    /// Evaluates a 16-ahead software-prefetched NEON Bloom membership batch with fully inlined ARMv8 `aes` 4-way hashing.
+    /// Evaluates an L2-resident 8-ahead register-only NEON + ARMv8 `aes` membership batch keeping `h1`/`h2` digests in NEON `uint64x2_t` registers.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Base pointer to the Bloom block words.
+    /// - `usize` - Total 256-bit half-block count (`bit_len >> 8`).
+    /// - `u32` - Configured hash count (`1..=8`).
+    /// - `&[&[u8]]` - Slice of element byte slices (`len >= BLOOM_BATCH_PREFETCH`, `items[0].len() in 17..=32`).
+    /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn contains_batch_half_neon_aes_l2(
+        base_ptr: *const u32,
+        units: usize,
+        k: u32,
+        items: &[&[u8]],
+        dst: *mut bool,
+    ) {
+        let len: usize = items.len();
+        unsafe {
+            let zero64: uint64x2_t = vdupq_n_u64(0);
+            let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+            let salt0: uint32x4_t = vld1q_u32(salt_ptr);
+            let salt1: uint32x4_t = vld1q_u32(salt_ptr.add(4));
+            let vone: uint32x4_t = vdupq_n_u32(1);
+            let k_table: &[[u32; 8]; 8] = ACTIVE_ONE_8.get_unchecked((k - 1) as usize);
+            let spec_len: usize = items.get_unchecked(0).len();
+            let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
+            let spec_rk: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(spec_len as u64, zero64, 0)));
+            let spec_off: usize = spec_len - 16;
+            let [mut cur0, mut cur1, mut cur2, mut cur3]: [uint64x2_t; 4] =
+                hash_pair_4_regs_aarch64_aes(
+                    items.get_unchecked(0),
+                    items.get_unchecked(1),
+                    items.get_unchecked(2),
+                    items.get_unchecked(3),
+                );
+            let mut p0: *const u32 = base_ptr.add(
+                ((((vgetq_lane_u64(cur0, 0) as u128).wrapping_mul(units as u128)) >> 64) as usize)
+                    << 3,
+            );
+            let mut p1: *const u32 = base_ptr.add(
+                ((((vgetq_lane_u64(cur1, 0) as u128).wrapping_mul(units as u128)) >> 64) as usize)
+                    << 3,
+            );
+            let mut p2: *const u32 = base_ptr.add(
+                ((((vgetq_lane_u64(cur2, 0) as u128).wrapping_mul(units as u128)) >> 64) as usize)
+                    << 3,
+            );
+            let mut p3: *const u32 = base_ptr.add(
+                ((((vgetq_lane_u64(cur3, 0) as u128).wrapping_mul(units as u128)) >> 64) as usize)
+                    << 3,
+            );
+            Self::prefetch_read(p0);
+            Self::prefetch_read(p1);
+            Self::prefetch_read(p2);
+            Self::prefetch_read(p3);
+            let [mut mid0, mut mid1, mut mid2, mut mid3]: [uint64x2_t; 4] =
+                hash_pair_4_regs_aarch64_aes(
+                    items.get_unchecked(4),
+                    items.get_unchecked(5),
+                    items.get_unchecked(6),
+                    items.get_unchecked(7),
+                );
+            let mut mp0: *const u32 = base_ptr.add(
+                ((((vgetq_lane_u64(mid0, 0) as u128).wrapping_mul(units as u128)) >> 64) as usize)
+                    << 3,
+            );
+            let mut mp1: *const u32 = base_ptr.add(
+                ((((vgetq_lane_u64(mid1, 0) as u128).wrapping_mul(units as u128)) >> 64) as usize)
+                    << 3,
+            );
+            let mut mp2: *const u32 = base_ptr.add(
+                ((((vgetq_lane_u64(mid2, 0) as u128).wrapping_mul(units as u128)) >> 64) as usize)
+                    << 3,
+            );
+            let mut mp3: *const u32 = base_ptr.add(
+                ((((vgetq_lane_u64(mid3, 0) as u128).wrapping_mul(units as u128)) >> 64) as usize)
+                    << 3,
+            );
+            Self::prefetch_read(mp0);
+            Self::prefetch_read(mp1);
+            Self::prefetch_read(mp2);
+            Self::prefetch_read(mp3);
+            let mut i: usize = 0;
+            while i + 12 <= len {
+                let b0_a: uint32x4_t = vld1q_u32(p0);
+                let b0_b: uint32x4_t = vld1q_u32(p0.add(4));
+                let b1_a: uint32x4_t = vld1q_u32(p1);
+                let b1_b: uint32x4_t = vld1q_u32(p1.add(4));
+                let b2_a: uint32x4_t = vld1q_u32(p2);
+                let b2_b: uint32x4_t = vld1q_u32(p2.add(4));
+                let b3_a: uint32x4_t = vld1q_u32(p3);
+                let b3_b: uint32x4_t = vld1q_u32(p3.add(4));
+                let u0: uint32x4_t = vreinterpretq_u32_u64(cur0);
+                let u1: uint32x4_t = vreinterpretq_u32_u64(cur1);
+                let u2: uint32x4_t = vreinterpretq_u32_u64(cur2);
+                let u3: uint32x4_t = vreinterpretq_u32_u64(cur3);
+                let o0: *const u32 = k_table
+                    .get_unchecked((vgetq_lane_u32(u0, 3) as usize) & 7)
+                    .as_ptr();
+                let o1: *const u32 = k_table
+                    .get_unchecked((vgetq_lane_u32(u1, 3) as usize) & 7)
+                    .as_ptr();
+                let o2: *const u32 = k_table
+                    .get_unchecked((vgetq_lane_u32(u2, 3) as usize) & 7)
+                    .as_ptr();
+                let o3: *const u32 = k_table
+                    .get_unchecked((vgetq_lane_u32(u3, 3) as usize) & 7)
+                    .as_ptr();
+                let v0: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o0),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt0, u0,
+                            ))),
+                        ),
+                        b0_a,
+                    ),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o0.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt1, u0,
+                            ))),
+                        ),
+                        b0_b,
+                    ),
+                );
+                let v1: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o1),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt0, u1,
+                            ))),
+                        ),
+                        b1_a,
+                    ),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o1.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt1, u1,
+                            ))),
+                        ),
+                        b1_b,
+                    ),
+                );
+                let v2: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o2),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt0, u2,
+                            ))),
+                        ),
+                        b2_a,
+                    ),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o2.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt1, u2,
+                            ))),
+                        ),
+                        b2_b,
+                    ),
+                );
+                let v3: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o3),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt0, u3,
+                            ))),
+                        ),
+                        b3_a,
+                    ),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o3.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt1, u3,
+                            ))),
+                        ),
+                        b3_b,
+                    ),
+                );
+                let p0123: uint32x4_t = vpmaxq_u32(vpmaxq_u32(v0, v1), vpmaxq_u32(v2, v3));
+                let hits: uint32x4_t = vandq_u32(vceqzq_u32(p0123), vone);
+                let n16: uint16x4_t = vmovn_u32(hits);
+                let n8: uint8x8_t = vmovn_u16(vcombine_u16(n16, n16));
+                dst.add(i)
+                    .cast::<u32>()
+                    .write_unaligned(vget_lane_u32(vreinterpret_u32_u8(n8), 0));
+                let next: usize = i + 8;
+                let k0: &[u8] = items.get_unchecked(next);
+                let k1: &[u8] = items.get_unchecked(next + 1);
+                let k2: &[u8] = items.get_unchecked(next + 2);
+                let k3: &[u8] = items.get_unchecked(next + 3);
+                let [ho0, ho1, ho2, ho3]: [uint64x2_t; 4] = if ((k0.len() ^ spec_len)
+                    | (k1.len() ^ spec_len)
+                    | (k2.len() ^ spec_len)
+                    | (k3.len() ^ spec_len))
+                    == 0
+                {
+                    let kp0: *const u8 = k0.as_ptr();
+                    let kp1: *const u8 = k1.as_ptr();
+                    let kp2: *const u8 = k2.as_ptr();
+                    let kp3: *const u8 = k3.as_ptr();
+                    let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0), spec_rk));
+                    let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0.add(spec_off)), key1));
+                    let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1), spec_rk));
+                    let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1.add(spec_off)), key1));
+                    let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2), spec_rk));
+                    let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2.add(spec_off)), key1));
+                    let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3), spec_rk));
+                    let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3.add(spec_off)), key1));
+                    [
+                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))),
+                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))),
+                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))),
+                        vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))),
+                    ]
+                } else {
+                    hash_pair_4_regs_aarch64_aes(k0, k1, k2, k3)
+                };
+                p0 = mp0;
+                p1 = mp1;
+                p2 = mp2;
+                p3 = mp3;
+                cur0 = mid0;
+                cur1 = mid1;
+                cur2 = mid2;
+                cur3 = mid3;
+                mp0 = base_ptr.add(
+                    ((((vgetq_lane_u64(ho0, 0) as u128).wrapping_mul(units as u128)) >> 64)
+                        as usize)
+                        << 3,
+                );
+                mp1 = base_ptr.add(
+                    ((((vgetq_lane_u64(ho1, 0) as u128).wrapping_mul(units as u128)) >> 64)
+                        as usize)
+                        << 3,
+                );
+                mp2 = base_ptr.add(
+                    ((((vgetq_lane_u64(ho2, 0) as u128).wrapping_mul(units as u128)) >> 64)
+                        as usize)
+                        << 3,
+                );
+                mp3 = base_ptr.add(
+                    ((((vgetq_lane_u64(ho3, 0) as u128).wrapping_mul(units as u128)) >> 64)
+                        as usize)
+                        << 3,
+                );
+                mid0 = ho0;
+                mid1 = ho1;
+                mid2 = ho2;
+                mid3 = ho3;
+                Self::prefetch_read(mp0);
+                Self::prefetch_read(mp1);
+                Self::prefetch_read(mp2);
+                Self::prefetch_read(mp3);
+                i += 4;
+            }
+            for (dp, dc) in [
+                ([p0, p1, p2, p3], [cur0, cur1, cur2, cur3]),
+                ([mp0, mp1, mp2, mp3], [mid0, mid1, mid2, mid3]),
+            ] {
+                let u0: uint32x4_t = vreinterpretq_u32_u64(dc[0]);
+                let u1: uint32x4_t = vreinterpretq_u32_u64(dc[1]);
+                let u2: uint32x4_t = vreinterpretq_u32_u64(dc[2]);
+                let u3: uint32x4_t = vreinterpretq_u32_u64(dc[3]);
+                let o0: *const u32 = k_table
+                    .get_unchecked((vgetq_lane_u32(u0, 3) as usize) & 7)
+                    .as_ptr();
+                let o1: *const u32 = k_table
+                    .get_unchecked((vgetq_lane_u32(u1, 3) as usize) & 7)
+                    .as_ptr();
+                let o2: *const u32 = k_table
+                    .get_unchecked((vgetq_lane_u32(u2, 3) as usize) & 7)
+                    .as_ptr();
+                let o3: *const u32 = k_table
+                    .get_unchecked((vgetq_lane_u32(u3, 3) as usize) & 7)
+                    .as_ptr();
+                let v0: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o0),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt0, u0,
+                            ))),
+                        ),
+                        vld1q_u32(dp[0]),
+                    ),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o0.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt1, u0,
+                            ))),
+                        ),
+                        vld1q_u32(dp[0].add(4)),
+                    ),
+                );
+                let v1: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o1),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt0, u1,
+                            ))),
+                        ),
+                        vld1q_u32(dp[1]),
+                    ),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o1.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt1, u1,
+                            ))),
+                        ),
+                        vld1q_u32(dp[1].add(4)),
+                    ),
+                );
+                let v2: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o2),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt0, u2,
+                            ))),
+                        ),
+                        vld1q_u32(dp[2]),
+                    ),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o2.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt1, u2,
+                            ))),
+                        ),
+                        vld1q_u32(dp[2].add(4)),
+                    ),
+                );
+                let v3: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o3),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt0, u3,
+                            ))),
+                        ),
+                        vld1q_u32(dp[3]),
+                    ),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o3.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_laneq_u32::<2>(
+                                salt1, u3,
+                            ))),
+                        ),
+                        vld1q_u32(dp[3].add(4)),
+                    ),
+                );
+                let p0123: uint32x4_t = vpmaxq_u32(vpmaxq_u32(v0, v1), vpmaxq_u32(v2, v3));
+                let hits: uint32x4_t = vandq_u32(vceqzq_u32(p0123), vone);
+                let n16: uint16x4_t = vmovn_u32(hits);
+                let n8: uint8x8_t = vmovn_u16(vcombine_u16(n16, n16));
+                dst.add(i)
+                    .cast::<u32>()
+                    .write_unaligned(vget_lane_u32(vreinterpret_u32_u8(n8), 0));
+                i += 4;
+            }
+            while i < len {
+                let (h1, h2): (u64, u64) = hash_pair(items.get_unchecked(i));
+                let ptr: *const u32 = base_ptr
+                    .add(((((h1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3);
+                let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
+                let one_ptr: *const u32 = k_table.get_unchecked(((h2 >> 32) as usize) & 7).as_ptr();
+                let m0: uint32x4_t = vbicq_u32(
+                    vshlq_u32(
+                        vld1q_u32(one_ptr),
+                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh, salt0))),
+                    ),
+                    vld1q_u32(ptr),
+                );
+                let m1: uint32x4_t = vbicq_u32(
+                    vshlq_u32(
+                        vld1q_u32(one_ptr.add(4)),
+                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh, salt1))),
+                    ),
+                    vld1q_u32(ptr.add(4)),
+                );
+                dst.add(i).write(vmaxvq_u32(vorrq_u32(m0, m1)) == 0);
+                i += 1;
+            }
+        }
+    }
+
+    /// Evaluates a 32-ahead software-prefetched NEON Bloom membership batch with fully inlined ARMv8 `aes` 4-way hashing.
     ///
     /// # Arguments
     ///
@@ -1165,9 +1571,18 @@ impl BlockedBloomFilter {
         dst: *mut bool,
     ) {
         let len: usize = items.len();
-        let mut ring: [(*const u32, u64); BLOOM_BATCH_PREFETCH] =
-            [(base_ptr, 0); BLOOM_BATCH_PREFETCH];
         unsafe {
+            if units <= 16_384 && items.get_unchecked(0).len().wrapping_sub(17) < 16 {
+                Self::contains_batch_half_neon_aes_l2(base_ptr, units, k, items, dst);
+                return;
+            }
+            let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
+            let salt0: uint32x4_t = vld1q_u32(salt_ptr);
+            let salt1: uint32x4_t = vld1q_u32(salt_ptr.add(4));
+            let vone: uint32x4_t = vdupq_n_u32(1);
+            let k_table: &[[u32; 8]; 8] = ACTIVE_ONE_8.get_unchecked((k - 1) as usize);
+            let mut ring: [(*const u32, u64); BLOOM_BATCH_PREFETCH] =
+                [(base_ptr, 0); BLOOM_BATCH_PREFETCH];
             let mut init: usize = 0;
             while init < BLOOM_BATCH_PREFETCH {
                 let hashes: [(u64, u64); 4] = hash_pair_4_aarch64_aes(
@@ -1179,35 +1594,30 @@ impl BlockedBloomFilter {
                 let mut lane: usize = 0;
                 while lane < 4 {
                     let (h1, h2): (u64, u64) = hashes[lane];
-                    let idx: usize = (((h1 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-                    let ptr: *const u32 = base_ptr.add(idx << 3);
+                    let ptr: *const u32 = base_ptr
+                        .add(((((h1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3);
                     ring[init + lane] = (ptr, h2);
                     Self::prefetch_read(ptr);
                     lane += 1;
                 }
                 init += 4;
             }
-            let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
-            let salt0: uint32x4_t = vld1q_u32(salt_ptr);
-            let salt1: uint32x4_t = vld1q_u32(salt_ptr.add(4));
-            let vone: uint32x4_t = vdupq_n_u32(1);
-            let k_table: &[[u32; 8]; 8] = ACTIVE_ONE_8.get_unchecked((k - 1) as usize);
             let main_end: usize = len - BLOOM_BATCH_PREFETCH;
             let mut i: usize = 0;
             while i + 4 <= main_end {
                 let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (p0, h2_0): (*const u32, u64) = ring[s0];
-                let (p1, h2_1): (*const u32, u64) = ring[s0 + 1];
-                let (p2, h2_2): (*const u32, u64) = ring[s0 + 2];
-                let (p3, h2_3): (*const u32, u64) = ring[s0 + 3];
-                let b0_a: uint32x4_t = vld1q_u32(p0);
-                let b0_b: uint32x4_t = vld1q_u32(p0.add(4));
-                let b1_a: uint32x4_t = vld1q_u32(p1);
-                let b1_b: uint32x4_t = vld1q_u32(p1.add(4));
-                let b2_a: uint32x4_t = vld1q_u32(p2);
-                let b2_b: uint32x4_t = vld1q_u32(p2.add(4));
-                let b3_a: uint32x4_t = vld1q_u32(p3);
-                let b3_b: uint32x4_t = vld1q_u32(p3.add(4));
+                let (rp0, h2_0): (*const u32, u64) = ring[s0];
+                let (rp1, h2_1): (*const u32, u64) = ring[s0 + 1];
+                let (rp2, h2_2): (*const u32, u64) = ring[s0 + 2];
+                let (rp3, h2_3): (*const u32, u64) = ring[s0 + 3];
+                let b0_a: uint32x4_t = vld1q_u32(rp0);
+                let b0_b: uint32x4_t = vld1q_u32(rp0.add(4));
+                let b1_a: uint32x4_t = vld1q_u32(rp1);
+                let b1_b: uint32x4_t = vld1q_u32(rp1.add(4));
+                let b2_a: uint32x4_t = vld1q_u32(rp2);
+                let b2_b: uint32x4_t = vld1q_u32(rp2.add(4));
+                let b3_a: uint32x4_t = vld1q_u32(rp3);
+                let b3_b: uint32x4_t = vld1q_u32(rp3.add(4));
                 let vh0: uint32x4_t = vdupq_n_u32(h2_0 as u32);
                 let vh1: uint32x4_t = vdupq_n_u32(h2_1 as u32);
                 let vh2: uint32x4_t = vdupq_n_u32(h2_2 as u32);
@@ -1216,72 +1626,77 @@ impl BlockedBloomFilter {
                 let o1: *const u32 = k_table.get_unchecked(((h2_1 >> 32) as usize) & 7).as_ptr();
                 let o2: *const u32 = k_table.get_unchecked(((h2_2 >> 32) as usize) & 7).as_ptr();
                 let o3: *const u32 = k_table.get_unchecked(((h2_3 >> 32) as usize) & 7).as_ptr();
-                let m0_a: uint32x4_t = vbicq_u32(
-                    vshlq_u32(
-                        vld1q_u32(o0),
-                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh0, salt0))),
+                let v0: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o0),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh0, salt0))),
+                        ),
+                        b0_a,
                     ),
-                    b0_a,
-                );
-                let m0_b: uint32x4_t = vbicq_u32(
-                    vshlq_u32(
-                        vld1q_u32(o0.add(4)),
-                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh0, salt1))),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o0.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh0, salt1))),
+                        ),
+                        b0_b,
                     ),
-                    b0_b,
                 );
-                let m1_a: uint32x4_t = vbicq_u32(
-                    vshlq_u32(
-                        vld1q_u32(o1),
-                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh1, salt0))),
+                let v1: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o1),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh1, salt0))),
+                        ),
+                        b1_a,
                     ),
-                    b1_a,
-                );
-                let m1_b: uint32x4_t = vbicq_u32(
-                    vshlq_u32(
-                        vld1q_u32(o1.add(4)),
-                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh1, salt1))),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o1.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh1, salt1))),
+                        ),
+                        b1_b,
                     ),
-                    b1_b,
                 );
-                let m2_a: uint32x4_t = vbicq_u32(
-                    vshlq_u32(
-                        vld1q_u32(o2),
-                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh2, salt0))),
+                let v2: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o2),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh2, salt0))),
+                        ),
+                        b2_a,
                     ),
-                    b2_a,
-                );
-                let m2_b: uint32x4_t = vbicq_u32(
-                    vshlq_u32(
-                        vld1q_u32(o2.add(4)),
-                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh2, salt1))),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o2.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh2, salt1))),
+                        ),
+                        b2_b,
                     ),
-                    b2_b,
                 );
-                let m3_a: uint32x4_t = vbicq_u32(
-                    vshlq_u32(
-                        vld1q_u32(o3),
-                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh3, salt0))),
+                let v3: uint32x4_t = vorrq_u32(
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o3),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh3, salt0))),
+                        ),
+                        b3_a,
                     ),
-                    b3_a,
-                );
-                let m3_b: uint32x4_t = vbicq_u32(
-                    vshlq_u32(
-                        vld1q_u32(o3.add(4)),
-                        vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh3, salt1))),
+                    vbicq_u32(
+                        vshlq_u32(
+                            vld1q_u32(o3.add(4)),
+                            vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh3, salt1))),
+                        ),
+                        b3_b,
                     ),
-                    b3_b,
                 );
-                let v0: uint32x4_t = vorrq_u32(m0_a, m0_b);
-                let v1: uint32x4_t = vorrq_u32(m1_a, m1_b);
-                let v2: uint32x4_t = vorrq_u32(m2_a, m2_b);
-                let v3: uint32x4_t = vorrq_u32(m3_a, m3_b);
                 let p0123: uint32x4_t = vpmaxq_u32(vpmaxq_u32(v0, v1), vpmaxq_u32(v2, v3));
                 let hits: uint32x4_t = vandq_u32(vceqzq_u32(p0123), vone);
                 let n16: uint16x4_t = vmovn_u32(hits);
                 let n8: uint8x8_t = vmovn_u16(vcombine_u16(n16, n16));
-                let packed: u32 = vget_lane_u32(vreinterpret_u32_u8(n8), 0);
-                dst.add(i).cast::<u32>().write_unaligned(packed);
+                dst.add(i)
+                    .cast::<u32>()
+                    .write_unaligned(vget_lane_u32(vreinterpret_u32_u8(n8), 0));
                 let next: usize = i + BLOOM_BATCH_PREFETCH;
                 let [
                     (nh1_0, nh2_0),
@@ -1365,6 +1780,180 @@ impl BlockedBloomFilter {
         }
     }
 
+    /// Evaluates a 32-ahead software-prefetched AVX2 + AES-NI Bloom membership batch on x86_64 release builds.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Base pointer to the Bloom block words.
+    /// - `usize` - Total 256-bit half-block count (`bit_len >> 8`).
+    /// - `u32` - Configured hash count (`1..=8`).
+    /// - `&[&[u8]]` - Slice of element byte slices (`len >= BLOOM_BATCH_PREFETCH`).
+    /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx2,aes,sse4.1")]
+    unsafe fn contains_batch_half_x86_aes_avx2(
+        base_ptr: *const u32,
+        units: usize,
+        k: u32,
+        items: &[&[u8]],
+        dst: *mut bool,
+    ) {
+        let len: usize = items.len();
+        let mut ring: [(*const u32, u64); BLOOM_BATCH_PREFETCH] =
+            [(base_ptr, 0); BLOOM_BATCH_PREFETCH];
+        unsafe {
+            let mut init: usize = 0;
+            while init < BLOOM_BATCH_PREFETCH {
+                let hashes: [(u64, u64); 4] = hash_pair_4_x86_aes(
+                    items.get_unchecked(init),
+                    items.get_unchecked(init + 1),
+                    items.get_unchecked(init + 2),
+                    items.get_unchecked(init + 3),
+                );
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let (h1, h2): (u64, u64) = hashes[lane];
+                    let ptr: *const u32 = base_ptr
+                        .add(((((h1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3);
+                    ring[init + lane] = (ptr, h2);
+                    Self::prefetch_read(ptr);
+                    lane += 1;
+                }
+                init += 4;
+            }
+            let salt: __m256i = _mm256_loadu_si256(BLOOM_SALT.as_ptr().cast::<__m256i>());
+            let k_table: &[[u32; 8]; 8] = ACTIVE_ONE_8.get_unchecked((k - 1) as usize);
+            let main_end: usize = len - BLOOM_BATCH_PREFETCH;
+            let mut i: usize = 0;
+            while i + 4 <= main_end {
+                let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (p0, h2_0): (*const u32, u64) = ring[s0];
+                let (p1, h2_1): (*const u32, u64) = ring[s0 + 1];
+                let (p2, h2_2): (*const u32, u64) = ring[s0 + 2];
+                let (p3, h2_3): (*const u32, u64) = ring[s0 + 3];
+                let o0: __m256i = _mm256_loadu_si256(
+                    k_table
+                        .get_unchecked(((h2_0 >> 32) as usize) & 7)
+                        .as_ptr()
+                        .cast::<__m256i>(),
+                );
+                let o1: __m256i = _mm256_loadu_si256(
+                    k_table
+                        .get_unchecked(((h2_1 >> 32) as usize) & 7)
+                        .as_ptr()
+                        .cast::<__m256i>(),
+                );
+                let o2: __m256i = _mm256_loadu_si256(
+                    k_table
+                        .get_unchecked(((h2_2 >> 32) as usize) & 7)
+                        .as_ptr()
+                        .cast::<__m256i>(),
+                );
+                let o3: __m256i = _mm256_loadu_si256(
+                    k_table
+                        .get_unchecked(((h2_3 >> 32) as usize) & 7)
+                        .as_ptr()
+                        .cast::<__m256i>(),
+                );
+                let m0: __m256i = _mm256_sllv_epi32(
+                    o0,
+                    _mm256_srli_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(h2_0 as i32), salt), 27),
+                );
+                let m1: __m256i = _mm256_sllv_epi32(
+                    o1,
+                    _mm256_srli_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(h2_1 as i32), salt), 27),
+                );
+                let m2: __m256i = _mm256_sllv_epi32(
+                    o2,
+                    _mm256_srli_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(h2_2 as i32), salt), 27),
+                );
+                let m3: __m256i = _mm256_sllv_epi32(
+                    o3,
+                    _mm256_srli_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(h2_3 as i32), salt), 27),
+                );
+                dst.add(i)
+                    .write(_mm256_testc_si256(_mm256_loadu_si256(p0.cast::<__m256i>()), m0) != 0);
+                dst.add(i + 1)
+                    .write(_mm256_testc_si256(_mm256_loadu_si256(p1.cast::<__m256i>()), m1) != 0);
+                dst.add(i + 2)
+                    .write(_mm256_testc_si256(_mm256_loadu_si256(p2.cast::<__m256i>()), m2) != 0);
+                dst.add(i + 3)
+                    .write(_mm256_testc_si256(_mm256_loadu_si256(p3.cast::<__m256i>()), m3) != 0);
+                let next: usize = i + BLOOM_BATCH_PREFETCH;
+                let [
+                    (nh1_0, nh2_0),
+                    (nh1_1, nh2_1),
+                    (nh1_2, nh2_2),
+                    (nh1_3, nh2_3),
+                ]: [(u64, u64); 4] = hash_pair_4_x86_aes(
+                    items.get_unchecked(next),
+                    items.get_unchecked(next + 1),
+                    items.get_unchecked(next + 2),
+                    items.get_unchecked(next + 3),
+                );
+                let np0: *const u32 = base_ptr
+                    .add(((((nh1_0 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3);
+                let np1: *const u32 = base_ptr
+                    .add(((((nh1_1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3);
+                let np2: *const u32 = base_ptr
+                    .add(((((nh1_2 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3);
+                let np3: *const u32 = base_ptr
+                    .add(((((nh1_3 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3);
+                ring[s0] = (np0, nh2_0);
+                ring[s0 + 1] = (np1, nh2_1);
+                ring[s0 + 2] = (np2, nh2_2);
+                ring[s0 + 3] = (np3, nh2_3);
+                Self::prefetch_read(np0);
+                Self::prefetch_read(np1);
+                Self::prefetch_read(np2);
+                Self::prefetch_read(np3);
+                i += 4;
+            }
+            while i < main_end {
+                let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (ptr, h2): (*const u32, u64) = ring[s];
+                let ones: __m256i = _mm256_loadu_si256(
+                    k_table
+                        .get_unchecked(((h2 >> 32) as usize) & 7)
+                        .as_ptr()
+                        .cast::<__m256i>(),
+                );
+                let mask: __m256i = _mm256_sllv_epi32(
+                    ones,
+                    _mm256_srli_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(h2 as i32), salt), 27),
+                );
+                dst.add(i).write(
+                    _mm256_testc_si256(_mm256_loadu_si256(ptr.cast::<__m256i>()), mask) != 0,
+                );
+                let (nh1, nh2): (u64, u64) =
+                    hash_pair(items.get_unchecked(i + BLOOM_BATCH_PREFETCH));
+                let np: *const u32 = base_ptr
+                    .add(((((nh1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3);
+                ring[s] = (np, nh2);
+                Self::prefetch_read(np);
+                i += 1;
+            }
+            while i < len {
+                let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (ptr, h2): (*const u32, u64) = ring[s];
+                let ones: __m256i = _mm256_loadu_si256(
+                    k_table
+                        .get_unchecked(((h2 >> 32) as usize) & 7)
+                        .as_ptr()
+                        .cast::<__m256i>(),
+                );
+                let mask: __m256i = _mm256_sllv_epi32(
+                    ones,
+                    _mm256_srli_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(h2 as i32), salt), 27),
+                );
+                dst.add(i).write(
+                    _mm256_testc_si256(_mm256_loadu_si256(ptr.cast::<__m256i>()), mask) != 0,
+                );
+                i += 1;
+            }
+        }
+    }
+
     /// Tests membership for a batch of elements into a reusable `out` buffer with 8-ahead software cache-line prefetching.
     ///
     /// # Arguments
@@ -1406,6 +1995,20 @@ impl BlockedBloomFilter {
         if is_half {
             unsafe {
                 Self::contains_batch_half_neon_ring_aes(
+                    base_ptr,
+                    units,
+                    self.hash_count(),
+                    items,
+                    dst,
+                );
+                out.set_len(len);
+            }
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+        if is_half && has_x86_aes_avx2() {
+            unsafe {
+                Self::contains_batch_half_x86_aes_avx2(
                     base_ptr,
                     units,
                     self.hash_count(),

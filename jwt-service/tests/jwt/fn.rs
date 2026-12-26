@@ -1594,6 +1594,34 @@ fn test_jwt_simd_pipeline_edge_cases_and_throughput() {
     }
     let batch_extra_borrowed_ns: f64 = start_batch_borrowed.elapsed().as_nanos() as f64
         / (batch_rounds * batch_tokens.len()) as f64;
+    let gen_subs: Vec<String> = (0..64usize)
+        .map(|i: usize| format!("user_batch_id_{i:04}"))
+        .collect();
+    let mut gen_tok_out: Vec<JwtToken> = Vec::with_capacity(64);
+    let start_batch_gen: Instant = Instant::now();
+    let mut batch_gen_cnt: usize = 0;
+    for _ in 0..batch_rounds {
+        svc.generate_tokens_batch_into(black_box(&gen_subs), &mut gen_tok_out)
+            .unwrap();
+        batch_gen_cnt = batch_gen_cnt.wrapping_add(gen_tok_out[0].get_token().len());
+    }
+    let batch_gen_ns: f64 =
+        start_batch_gen.elapsed().as_nanos() as f64 / (batch_rounds * gen_subs.len()) as f64;
+    let mut flat_buf: Vec<u8> = Vec::with_capacity(16_384);
+    let mut flat_ranges: Vec<Range<usize>> = Vec::with_capacity(64);
+    let start_batch_flat: Instant = Instant::now();
+    let mut batch_flat_cnt: usize = 0;
+    for _ in 0..batch_rounds {
+        svc.generate_token_strings_batch_into(
+            black_box(&gen_subs),
+            &mut flat_buf,
+            &mut flat_ranges,
+        )
+        .unwrap();
+        batch_flat_cnt = batch_flat_cnt.wrapping_add(flat_ranges[0].len());
+    }
+    let batch_gen_flat_ns: f64 =
+        start_batch_flat.elapsed().as_nanos() as f64 / (batch_rounds * gen_subs.len()) as f64;
     assert!(
         gen_len > 0
             && val_exp > 0
@@ -1601,9 +1629,11 @@ fn test_jwt_simd_pipeline_edge_cases_and_throughput() {
             && extra_cnt > 0
             && extra_borrowed_cnt > 0
             && batch_borrowed_cnt > 0
+            && batch_gen_cnt > 0
+            && batch_flat_cnt > 0
     );
     println!(
-        "[bench jwt-service] gen={gen_ns:.2}ns/op val={val_ns:.2}ns/op sub={sub_ns:.2}ns/op extra={extra_ns:.2}ns/op extra_borrowed={extra_borrowed_ns:.2}ns/op batch_extra_borrowed={batch_extra_borrowed_ns:.2}ns/op"
+        "[bench jwt-service] gen={gen_ns:.2}ns/op val={val_ns:.2}ns/op sub={sub_ns:.2}ns/op extra={extra_ns:.2}ns/op extra_borrowed={extra_borrowed_ns:.2}ns/op batch_extra_borrowed={batch_extra_borrowed_ns:.2}ns/op batch_gen={batch_gen_ns:.2}ns/op batch_gen_flat={batch_gen_flat_ns:.2}ns/op"
     );
 }
 
@@ -2425,5 +2455,97 @@ fn test_generate_tokens_batch_into_parity_and_edges() {
             let claims: JwtExtraJwtClaims = svc.validate_token(tok.get_token()).unwrap();
             assert_eq!(claims.get_sub(), batch[idx]);
         }
+        let mut f_buf: Vec<u8> = Vec::new();
+        let mut f_ranges: Vec<Range<usize>> = Vec::new();
+        svc.generate_token_strings_batch_into(&batch, &mut f_buf, &mut f_ranges)
+            .unwrap();
+        assert_eq!(f_ranges.len(), 4);
+        for (idx, range) in f_ranges.iter().enumerate() {
+            let tok_str: &str = from_utf8(&f_buf[range.clone()]).unwrap();
+            let claims: JwtExtraJwtClaims = svc.validate_token(tok_str).unwrap();
+            assert_eq!(claims.get_sub(), batch[idx]);
+        }
     }
+    let mut flat_buf: Vec<u8> = Vec::new();
+    let mut flat_ranges: Vec<Range<usize>> = Vec::new();
+    let empty_subs: [&str; 0] = [];
+    svc.generate_token_strings_batch_into(&empty_subs, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    assert!(flat_buf.is_empty() && flat_ranges.is_empty());
+    let short_subs: [&str; 3] = ["s0", "s1", "s2"];
+    svc.generate_token_strings_batch_into(&short_subs, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    assert_eq!(flat_ranges.len(), 3);
+    for (idx, range) in flat_ranges.iter().enumerate() {
+        let tok_str: &str = from_utf8(&flat_buf[range.clone()]).unwrap();
+        assert_eq!(
+            svc.validate_token(tok_str).unwrap().get_sub(),
+            short_subs[idx]
+        );
+    }
+    let five_subs: [&str; 5] = ["a", "ab", "abc", "abcd", "f4"];
+    svc.generate_token_strings_batch_into(&five_subs, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    assert_eq!(flat_ranges.len(), 5);
+    for (idx, range) in flat_ranges.iter().enumerate() {
+        let tok_str: &str = from_utf8(&flat_buf[range.clone()]).unwrap();
+        assert_eq!(
+            svc.validate_token(tok_str).unwrap().get_sub(),
+            five_subs[idx]
+        );
+    }
+    let mut esc_cfg: JwtConfig = JwtConfig::default();
+    esc_cfg.set_secret("test_secret_key_for_jwt_testing_1234567890".to_string());
+    esc_cfg.set_issuer("iss\"quote".to_string());
+    esc_cfg.set_expiration_seconds(3600);
+    let esc_svc: JwtService = JwtService::from(esc_cfg);
+    esc_svc
+        .generate_token_strings_batch_into(&five_subs, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    assert_eq!(flat_ranges.len(), 5);
+    let mut big_iss_cfg: JwtConfig = JwtConfig::default();
+    big_iss_cfg.set_secret("test_secret_key_for_jwt_testing_1234567890".to_string());
+    big_iss_cfg.set_issuer("i".repeat(320));
+    big_iss_cfg.set_expiration_seconds(3600);
+    let big_iss_svc: JwtService = JwtService::from(big_iss_cfg);
+    big_iss_svc
+        .generate_token_strings_batch_into(&five_subs, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    assert_eq!(flat_ranges.len(), 5);
+    let mut diff_exp_cfg: JwtConfig = JwtConfig::default();
+    diff_exp_cfg.set_secret("test_secret_key_for_jwt_testing_1234567890".to_string());
+    diff_exp_cfg.set_issuer("test_issuer".to_string());
+    diff_exp_cfg.set_expiration_seconds(7200);
+    let diff_exp_svc: JwtService = JwtService::from(diff_exp_cfg);
+    diff_exp_svc
+        .generate_token_strings_batch_into(&five_subs, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    assert_eq!(flat_ranges.len(), 5);
+    let fresh_svc: JwtService = diff_exp_svc;
+    let fresh_len: usize = thread::spawn(move || {
+        let mut t_buf: Vec<u8> = Vec::new();
+        let mut t_ranges: Vec<Range<usize>> = Vec::new();
+        fresh_svc
+            .generate_token_strings_batch_into(
+                &["fresh0", "fresh1", "fresh2", "fresh3"],
+                &mut t_buf,
+                &mut t_ranges,
+            )
+            .unwrap();
+        t_ranges.len()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(fresh_len, 4);
+    let mut bad_cfg: JwtConfig = JwtConfig::default();
+    bad_cfg.set_secret(String::new());
+    bad_cfg.set_issuer("test_issuer".to_string());
+    bad_cfg.set_expiration_seconds(3600);
+    let mut bad_svc: JwtService = JwtService::from(bad_cfg);
+    bad_svc.set_encoding_key(EncodingKey::from_rsa_der(&[0u8; 4]));
+    assert!(
+        bad_svc
+            .generate_token_strings_batch_into(&five_subs, &mut flat_buf, &mut flat_ranges)
+            .is_err()
+    );
 }

@@ -229,7 +229,11 @@ impl GlobSet {
         };
         if (mask & req_slash) != 0 {
             if *slash_state == 0 {
-                *slash_state = if has_byte_simd(bytes, b'/') { 2 } else { 1 };
+                *slash_state = if has_byte_simd(bytes, PATH_SEP_BYTE) {
+                    2
+                } else {
+                    1
+                };
             }
             if *slash_state == 1 {
                 mask &= !req_slash;
@@ -562,6 +566,242 @@ impl GlobSet {
             }
         }
         false
+    }
+
+    /// Issues a non-blocking L1 data-cache prefetch for a candidate byte pointer.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to prefetch into L1 cache.
+    #[inline(always)]
+    unsafe fn prefetch_l1(ptr: *const u8) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let _: *const u8 = ptr;
+    }
+
+    /// Computes the raw 4-byte anchor prefilter mask for `bytes` without slash checking.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `(&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256])` - `(first, second, penult, last)` anchor bitmask tables.
+    /// - `(u64, u64)` - `(len1_mask, empty_mask)`.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Candidate 64-branch anchor mask prior to slash filtering.
+    #[inline(always)]
+    fn raw_anchor_mask(
+        bytes: &[u8],
+        tables: (&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256]),
+        len_flags: (u64, u64),
+    ) -> u64 {
+        let (first, second, penult, last): (&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256]) =
+            tables;
+        let (len1, empty): (u64, u64) = len_flags;
+        let len: usize = bytes.len();
+        if len >= 2 {
+            unsafe {
+                *first.get_unchecked(*bytes.get_unchecked(0) as usize)
+                    & *second.get_unchecked(*bytes.get_unchecked(1) as usize)
+                    & *penult.get_unchecked(*bytes.get_unchecked(len - 2) as usize)
+                    & *last.get_unchecked(*bytes.get_unchecked(len - 1) as usize)
+            }
+        } else if len == 1 {
+            let b0: usize = bytes[0] as usize;
+            first[b0] & last[b0] & len1
+        } else {
+            empty
+        }
+    }
+
+    /// Evaluates a candidate against the first 64-branch block given a precomputed non-zero `raw_mask`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate string.
+    /// - `u64` - Precomputed raw anchor mask for the first 64 branches.
+    /// - `&mut [MaybeUninit<u8>; 256]` - Reusable stack lowercase buffer.
+    /// - `&mut String` - Reusable heap lowercase fallback buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any branch in the first 64 matches `candidate`.
+    #[inline(always)]
+    fn eval_first_block_with_mask(
+        &self,
+        candidate: &str,
+        mut mask: u64,
+        stack_buf: &mut [MaybeUninit<u8>; 256],
+        heap_lower: &mut String,
+    ) -> bool {
+        let Self {
+            branches,
+            req_slash_mask,
+            ..
+        } = self;
+        let bytes: &[u8] = candidate.as_bytes();
+        if (mask & *req_slash_mask) != 0 && !has_byte_simd(bytes, PATH_SEP_BYTE) {
+            mask &= !*req_slash_mask;
+        }
+        let mut lower_state: u8 = 0;
+        while mask != 0 {
+            let idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (branch, path_aware, case_insensitive, _): &(CompiledBranch, bool, bool, usize) =
+                unsafe { branches.get_unchecked(idx) };
+            if Self::match_branch_cached(
+                branch,
+                candidate,
+                *path_aware,
+                *case_insensitive,
+                stack_buf,
+                heap_lower,
+                &mut lower_state,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Tests a batch of `candidates` for membership against the set into reusable `out` using 4-way prefetched anchor bitmask filtering.
+    ///
+    /// Software-prefetches upcoming candidate strings 4-ahead and interleaves 4-way anchor-mask filtering
+    /// so non-matching quads reject in a single branch with zero per-candidate heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of candidate strings to evaluate.
+    /// - `&mut Vec<bool>` - Reusable output buffer cleared and populated in input order.
+    #[inline]
+    pub fn matches_batch_into<S>(&self, candidates: &[S], out: &mut Vec<bool>)
+    where
+        S: AsRef<str>,
+    {
+        out.clear();
+        let len: usize = candidates.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
+        let Self {
+            exact,
+            branches,
+            first_masks,
+            second_masks,
+            penult_masks,
+            last_masks,
+            len1_mask,
+            empty_mask,
+            extra_masks,
+            ..
+        } = self;
+        if exact.is_empty() && extra_masks.is_empty() && !branches.is_empty() {
+            let tables: (&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256]) =
+                (first_masks, second_masks, penult_masks, last_masks);
+            let flags: (u64, u64) = (*len1_mask, *empty_mask);
+            let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+            let mut heap_lower: String = String::new();
+            let mut i: usize = 0;
+            while i + 4 <= len {
+                if i + 8 <= len {
+                    unsafe {
+                        Self::prefetch_l1(candidates.get_unchecked(i + 4).as_ref().as_ptr());
+                        Self::prefetch_l1(candidates.get_unchecked(i + 5).as_ref().as_ptr());
+                        Self::prefetch_l1(candidates.get_unchecked(i + 6).as_ref().as_ptr());
+                        Self::prefetch_l1(candidates.get_unchecked(i + 7).as_ref().as_ptr());
+                    }
+                }
+                let s0: &str = unsafe { candidates.get_unchecked(i).as_ref() };
+                let s1: &str = unsafe { candidates.get_unchecked(i + 1).as_ref() };
+                let s2: &str = unsafe { candidates.get_unchecked(i + 2).as_ref() };
+                let s3: &str = unsafe { candidates.get_unchecked(i + 3).as_ref() };
+                let m0: u64 = Self::raw_anchor_mask(s0.as_bytes(), tables, flags);
+                let m1: u64 = Self::raw_anchor_mask(s1.as_bytes(), tables, flags);
+                let m2: u64 = Self::raw_anchor_mask(s2.as_bytes(), tables, flags);
+                let m3: u64 = Self::raw_anchor_mask(s3.as_bytes(), tables, flags);
+                if ((m0 | m1) | (m2 | m3)) == 0 {
+                    unsafe {
+                        dst.add(i).write(false);
+                        dst.add(i + 1).write(false);
+                        dst.add(i + 2).write(false);
+                        dst.add(i + 3).write(false);
+                    }
+                } else {
+                    let r0: bool = m0 != 0
+                        && self.eval_first_block_with_mask(s0, m0, &mut stack_buf, &mut heap_lower);
+                    let r1: bool = m1 != 0
+                        && self.eval_first_block_with_mask(s1, m1, &mut stack_buf, &mut heap_lower);
+                    let r2: bool = m2 != 0
+                        && self.eval_first_block_with_mask(s2, m2, &mut stack_buf, &mut heap_lower);
+                    let r3: bool = m3 != 0
+                        && self.eval_first_block_with_mask(s3, m3, &mut stack_buf, &mut heap_lower);
+                    unsafe {
+                        dst.add(i).write(r0);
+                        dst.add(i + 1).write(r1);
+                        dst.add(i + 2).write(r2);
+                        dst.add(i + 3).write(r3);
+                    }
+                }
+                i += 4;
+            }
+            while i < len {
+                let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
+                let m: u64 = Self::raw_anchor_mask(s.as_bytes(), tables, flags);
+                let r: bool = m != 0
+                    && self.eval_first_block_with_mask(s, m, &mut stack_buf, &mut heap_lower);
+                unsafe {
+                    dst.add(i).write(r);
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let mut i: usize = 0;
+        while i + 4 <= len {
+            if i + 8 <= len {
+                unsafe {
+                    Self::prefetch_l1(candidates.get_unchecked(i + 4).as_ref().as_ptr());
+                    Self::prefetch_l1(candidates.get_unchecked(i + 5).as_ref().as_ptr());
+                    Self::prefetch_l1(candidates.get_unchecked(i + 6).as_ref().as_ptr());
+                    Self::prefetch_l1(candidates.get_unchecked(i + 7).as_ref().as_ptr());
+                }
+            }
+            unsafe {
+                dst.add(i)
+                    .write(self.is_match(candidates.get_unchecked(i).as_ref()));
+                dst.add(i + 1)
+                    .write(self.is_match(candidates.get_unchecked(i + 1).as_ref()));
+                dst.add(i + 2)
+                    .write(self.is_match(candidates.get_unchecked(i + 2).as_ref()));
+                dst.add(i + 3)
+                    .write(self.is_match(candidates.get_unchecked(i + 3).as_ref()));
+            }
+            i += 4;
+        }
+        while i < len {
+            unsafe {
+                dst.add(i)
+                    .write(self.is_match(candidates.get_unchecked(i).as_ref()));
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
     }
 
     /// Returns the lowest insertion index of any pattern matching `candidate`.

@@ -740,7 +740,7 @@ impl BitPlaneMatrix {
         (pair_bits, pairs)
     }
 
-    /// Fuses consecutive locality-chained Jaccard pairs into 4+-query shared-prefix groups using an exact plane-load cost model.
+    /// Fuses consecutive locality-chained Jaccard pairs into 2-level (root -> sub-group -> pair) 4..=16-query shared-prefix trees using an exact plane-load cost model.
     ///
     /// # Arguments
     ///
@@ -749,7 +749,7 @@ impl BitPlaneMatrix {
     ///
     /// # Returns
     ///
-    /// - `JaccardGroupPlan` - `(group_bits, groups, group_members, solo_pairs)` where `group_members` store pair-extra shared offsets into `group_bits` and unique offsets into `pair_bits`.
+    /// - `JaccardGroupPlan` - `(group_bits, groups, sub_groups, group_members, solo_pairs)` encoding the 2-level shared-prefix tree and remaining standalone pairs.
     #[cfg(target_endian = "little")]
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
@@ -757,14 +757,11 @@ impl BitPlaneMatrix {
         pair_bits: &[u16],
         fast_pairs: &[JaccardPairDesc],
     ) -> JaccardGroupPlan {
-        let mut group_bits: Vec<u16> = Vec::new();
-        let mut groups: Vec<JaccardGroupDesc> = Vec::new();
-        let mut group_members: Vec<JaccardPairDesc> = Vec::new();
-        let mut solo_pairs: Vec<JaccardPairDesc> = Vec::with_capacity(fast_pairs.len());
+        let total: usize = fast_pairs.len();
+        let mut l1_bits: Vec<u16> = Vec::new();
+        let mut l1_nodes: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(total);
         let mut g_cur: [u16; 64] = [0; 64];
         let mut g_next: [u16; 64] = [0; 64];
-        let mut extra_tmp: [u16; 64] = [0; 64];
-        let total: usize = fast_pairs.len();
         let mut idx: usize = 0;
         while idx < total {
             let p0: JaccardPairDesc = fast_pairs[idx];
@@ -800,18 +797,112 @@ impl BitPlaneMatrix {
                 g_len = n_len;
                 end += 1;
             }
-            if end - idx >= 2 {
-                let g_off: usize = group_bits.len();
-                group_bits.extend_from_slice(&g_cur[..g_len]);
+            let off: usize = l1_bits.len();
+            l1_bits.extend_from_slice(&g_cur[..g_len]);
+            l1_nodes.push((off, g_len, idx, end - idx));
+            idx = end;
+        }
+        let mut group_bits: Vec<u16> = Vec::new();
+        let mut groups: Vec<JaccardGroupDesc> = Vec::new();
+        let mut sub_groups: Vec<JaccardSubGroupDesc> = Vec::new();
+        let mut group_members: Vec<JaccardPairDesc> = Vec::new();
+        let mut solo_pairs: Vec<JaccardPairDesc> = Vec::with_capacity(total);
+        let mut extra_tmp: [u16; 64] = [0; 64];
+        let mut r_cur: [u16; 64] = [0; 64];
+        let mut r_next: [u16; 64] = [0; 64];
+        let l1_total: usize = l1_nodes.len();
+        let mut ni: usize = 0;
+        while ni < l1_total {
+            let (off0, len0, p_start0, p_cnt0): (usize, usize, usize, usize) = l1_nodes[ni];
+            let mut r_len: usize = len0;
+            r_cur[..r_len].copy_from_slice(&l1_bits[off0..off0 + len0]);
+            let mut n_end: usize = ni + 1;
+            let max_end: usize = (ni + 4).min(l1_total);
+            while n_end < max_end {
+                let (offk, lenk, _, _): (usize, usize, usize, usize) = l1_nodes[n_end];
+                let sk: &[u16] = &l1_bits[offk..offk + lenk];
+                let mut n_len: usize = 0;
+                let mut ia: usize = 0;
+                let mut ib: usize = 0;
+                while ia < r_len && ib < sk.len() {
+                    let va: u16 = r_cur[ia];
+                    let vb: u16 = sk[ib];
+                    if va == vb {
+                        r_next[n_len] = va;
+                        n_len += 1;
+                        ia += 1;
+                        ib += 1;
+                    } else if va < vb {
+                        ia += 1;
+                    } else {
+                        ib += 1;
+                    }
+                }
+                let k_sub: usize = n_end - ni;
+                if n_len < SWAR_JACCARD_QUAD_MIN_SHARED || k_sub * n_len <= (k_sub - 1) * r_len {
+                    break;
+                }
+                r_cur[..n_len].copy_from_slice(&r_next[..n_len]);
+                r_len = n_len;
+                n_end += 1;
+            }
+            if n_end - ni >= 2 {
+                let r_off: usize = group_bits.len();
+                group_bits.extend_from_slice(&r_cur[..r_len]);
+                let sg_start: usize = sub_groups.len();
+                for &(sub_off, sub_len, p_start, p_cnt) in &l1_nodes[ni..n_end] {
+                    let sub_slice: &[u16] = &l1_bits[sub_off..sub_off + sub_len];
+                    let mut sg_len: usize = 0;
+                    let mut isub: usize = 0;
+                    let mut ir: usize = 0;
+                    while isub < sub_slice.len() {
+                        let vs: u16 = sub_slice[isub];
+                        if ir < r_len && r_cur[ir] == vs {
+                            ir += 1;
+                        } else {
+                            extra_tmp[sg_len] = vs;
+                            sg_len += 1;
+                        }
+                        isub += 1;
+                    }
+                    let sg_off: usize = group_bits.len();
+                    group_bits.extend_from_slice(&extra_tmp[..sg_len]);
+                    let m_start: usize = group_members.len();
+                    for &p in &fast_pairs[p_start..p_start + p_cnt] {
+                        let ps: &[u16] = &pair_bits[p.2..p.2 + p.3];
+                        let mut e_len: usize = 0;
+                        let mut ip: usize = 0;
+                        let mut ig: usize = 0;
+                        while ip < ps.len() {
+                            let vp: u16 = ps[ip];
+                            if ig < sub_slice.len() && sub_slice[ig] == vp {
+                                ig += 1;
+                            } else {
+                                extra_tmp[e_len] = vp;
+                                e_len += 1;
+                            }
+                            ip += 1;
+                        }
+                        let se_off: usize = group_bits.len();
+                        group_bits.extend_from_slice(&extra_tmp[..e_len]);
+                        group_members.push((p.0, p.1, se_off, e_len, p.4, p.5, p.6, p.7));
+                    }
+                    sub_groups.push((sg_off, sg_len, m_start, p_cnt));
+                }
+                groups.push((r_off, r_len, sg_start, n_end - ni));
+            } else if p_cnt0 >= 2 {
+                let r_off: usize = group_bits.len();
+                group_bits.extend_from_slice(&r_cur[..r_len]);
+                let sg_start: usize = sub_groups.len();
                 let m_start: usize = group_members.len();
-                for &p in &fast_pairs[idx..end] {
+                for &p in &fast_pairs[p_start0..p_start0 + p_cnt0] {
                     let ps: &[u16] = &pair_bits[p.2..p.2 + p.3];
                     let mut e_len: usize = 0;
                     let mut ip: usize = 0;
                     let mut ig: usize = 0;
                     while ip < ps.len() {
                         let vp: u16 = ps[ip];
-                        if ig < g_len && g_cur[ig] == vp {
+                        if ig < r_len && r_cur[ig] == vp {
                             ig += 1;
                         } else {
                             extra_tmp[e_len] = vp;
@@ -823,13 +914,14 @@ impl BitPlaneMatrix {
                     group_bits.extend_from_slice(&extra_tmp[..e_len]);
                     group_members.push((p.0, p.1, se_off, e_len, p.4, p.5, p.6, p.7));
                 }
-                groups.push((g_off, g_len, m_start, end - idx));
+                sub_groups.push((0, 0, m_start, p_cnt0));
+                groups.push((r_off, r_len, sg_start, 1));
             } else {
-                solo_pairs.push(p0);
+                solo_pairs.push(fast_pairs[p_start0]);
             }
-            idx = end;
+            ni = n_end;
         }
-        (group_bits, groups, group_members, solo_pairs)
+        (group_bits, groups, sub_groups, group_members, solo_pairs)
     }
 
     /// Accumulates `bits` into the 6-plane scalar SWAR vertical adder `(c0..c5)`.

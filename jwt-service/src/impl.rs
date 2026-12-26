@@ -1199,6 +1199,243 @@ impl JwtTlsScratch {
         }
     }
 
+    /// Encodes a batch of standard HS256 JWT token strings directly into a flat byte buffer `out_buf` and `out_ranges` with zero per-token heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of subject identifiers.
+    /// - `&JwtConfig` - JWT configuration supplying issuer and expiration duration.
+    /// - `usize` - Shared issued-at and not-before timestamp.
+    /// - `&EncodingKey` - HMAC encoding key.
+    /// - `&mut Vec<u8>` - Reusable flat UTF-8 byte buffer populated contiguously with all generated tokens.
+    /// - `&mut Vec<Range<usize>>` - Reusable range vector recording each token's slice within `out_buf`.
+    #[inline]
+    pub(crate) fn encode_standard_hs256_flat_batch_into<S>(
+        &mut self,
+        subjects: &[S],
+        config: &JwtConfig,
+        now: usize,
+        key: &EncodingKey,
+        out_buf: &mut Vec<u8>,
+        out_ranges: &mut Vec<Range<usize>>,
+    ) where
+        S: AsRef<str>,
+    {
+        let expiration_seconds: u64 = config.get_expiration_seconds();
+        let exp: usize = now + expiration_seconds as usize;
+        let iss: &str = config.get_issuer().as_str();
+        let len: usize = subjects.len();
+        let iss_bytes: &[u8] = iss.as_bytes();
+        let iss_fast: bool = !Self::needs_json_escape(iss_bytes)
+            && JSON_SUB_PREFIX.len()
+                + JSON_ISS_PREFIX.len()
+                + iss_bytes.len()
+                + JSON_TS_TAIL_BUF_LEN
+                <= STACK_JSON_BUF_LEN;
+        if !iss_fast || len < 4 {
+            for subject in subjects {
+                let token: String =
+                    self.encode_standard_hs256(subject.as_ref(), iss, exp, now, key);
+                let start: usize = out_buf.len();
+                out_buf.extend_from_slice(token.as_bytes());
+                out_ranges.push(start..out_buf.len());
+            }
+            return;
+        }
+        let tail_hit: bool = {
+            let Self {
+                last_exp,
+                last_now,
+                ts_tail_ready,
+                ..
+            } = self;
+            *ts_tail_ready && ((*last_exp ^ exp) | (*last_now ^ now)) == 0
+        };
+        if !tail_hit {
+            self.set_ts_tail_slow(exp, now);
+        }
+        let mut suffix_buf: [u8; STACK_JSON_BUF_LEN] = [0u8; STACK_JSON_BUF_LEN];
+        let suffix_len: usize = {
+            let Self {
+                ts_tail_buf,
+                ts_tail_len,
+                ..
+            } = self;
+            let tail_len: usize = *ts_tail_len;
+            let mut off: usize = 0;
+            // SAFETY: `iss_fast` bounds `JSON_ISS_PREFIX.len() + iss_bytes.len() + tail_len <= STACK_JSON_BUF_LEN`.
+            unsafe {
+                let dst: *mut u8 = suffix_buf.as_mut_ptr();
+                copy_nonoverlapping(JSON_ISS_PREFIX.as_ptr(), dst, JSON_ISS_PREFIX.len());
+                off += JSON_ISS_PREFIX.len();
+                copy_short_bytes(iss_bytes.as_ptr(), dst.add(off), iss_bytes.len());
+                off += iss_bytes.len();
+                copy_short_bytes(ts_tail_buf.as_ptr(), dst.add(off), tail_len);
+                off += tail_len;
+            }
+            off
+        };
+        let max_sub_len: usize = STACK_JSON_BUF_LEN - JSON_SUB_PREFIX.len() - suffix_len;
+        let est_tok_len: usize = HS256_HEADER_PREFIX.len()
+            + Self::b64url_encoded_len(JSON_SUB_PREFIX.len() + suffix_len + 32)
+            + 1
+            + HS256_SIGNATURE_B64_LEN;
+        out_buf.reserve(len.saturating_mul(est_tok_len));
+        let (inner_state, outer_state): ([u32; 8], [u32; 8]) = {
+            let (inner, outer): (&[u32; 8], &[u32; 8]) =
+                self.get_or_init_hmac_states(key.as_bytes());
+            (*inner, *outer)
+        };
+        let mut hdr_sub_prefix: [u8; 48] = [0u8; 48];
+        let hdr_sub_prefix_len: usize = HS256_HEADER_PREFIX.len() + 8;
+        // SAFETY: `HS256_HEADER_PREFIX.len() + 8 == 45 <= 48` and `JSON_SUB_PREFIX.len() == 8 >= 6`.
+        unsafe {
+            copy_nonoverlapping(
+                HS256_HEADER_PREFIX.as_ptr(),
+                hdr_sub_prefix.as_mut_ptr(),
+                HS256_HEADER_PREFIX.len(),
+            );
+            b64url_encode_raw(
+                &JSON_SUB_PREFIX[..6],
+                hdr_sub_prefix.as_mut_ptr().add(HS256_HEADER_PREFIX.len()),
+            );
+        }
+        let mut b64_suffix_ready: [bool; 3] = [false; 3];
+        let mut b64_suffix_lens: [usize; 3] = [0; 3];
+        let mut b64_suffix_bufs: [[u8; STACK_JSON_BUF_LEN * 2]; 3] =
+            [[0u8; STACK_JSON_BUF_LEN * 2]; 3];
+        let mut head_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+            [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+        let head_ptr: *mut u8 = head_chunk_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `JSON_SUB_PREFIX[6..8]` is 2 bytes (`":`).
+        unsafe {
+            *head_ptr = JSON_SUB_PREFIX[6];
+            *head_ptr.add(1) = JSON_SUB_PREFIX[7];
+        }
+        let mut i: usize = 0;
+        while i + 4 <= len {
+            let s0: &[u8] = subjects[i].as_ref().as_bytes();
+            let s1: &[u8] = subjects[i + 1].as_ref().as_bytes();
+            let s2: &[u8] = subjects[i + 2].as_ref().as_bytes();
+            let s3: &[u8] = subjects[i + 3].as_ref().as_bytes();
+            if s0.len() <= max_sub_len
+                && s1.len() <= max_sub_len
+                && s2.len() <= max_sub_len
+                && s3.len() <= max_sub_len
+                && !Self::needs_json_escape(s0)
+                && !Self::needs_json_escape(s1)
+                && !Self::needs_json_escape(s2)
+                && !Self::needs_json_escape(s3)
+            {
+                let subs: [&[u8]; 4] = [s0, s1, s2, s3];
+                let mut signed_lens: [usize; 4] = [0; 4];
+                let mut total_lens: [usize; 4] = [0; 4];
+                let mut group_bytes: usize = 0;
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let json_len: usize = JSON_SUB_PREFIX.len() + subs[lane].len() + suffix_len;
+                    let signed_len: usize =
+                        HS256_HEADER_PREFIX.len() + Self::b64url_encoded_len(json_len);
+                    let total_len: usize = signed_len + 1 + HS256_SIGNATURE_B64_LEN;
+                    signed_lens[lane] = signed_len;
+                    total_lens[lane] = total_len;
+                    group_bytes += total_len;
+                    lane += 1;
+                }
+                let base_off: usize = out_buf.len();
+                out_buf.reserve(group_bytes);
+                let base_ptr: *mut u8 = out_buf.as_mut_ptr();
+                let off0: usize = base_off;
+                let off1: usize = off0 + total_lens[0];
+                let off2: usize = off1 + total_lens[1];
+                let off3: usize = off2 + total_lens[2];
+                let offs: [usize; 4] = [off0, off1, off2, off3];
+                // SAFETY: `out_buf` has reserved `group_bytes` spare bytes past `base_off`, and `suffix_len >= 3` guarantees valid suffix alignment slices.
+                unsafe {
+                    let mut w_lane: usize = 0;
+                    while w_lane < 4 {
+                        let sub_b: &[u8] = subs[w_lane];
+                        let sub_len: usize = sub_b.len();
+                        let head_raw_len: usize = 2 + sub_len;
+                        let rem: usize = head_raw_len % 3;
+                        let take_from_suf: usize = if rem == 0 { 0 } else { 3 - rem };
+                        if !b64_suffix_ready[take_from_suf] {
+                            let tail_src: &[u8] = &suffix_buf[take_from_suf..suffix_len];
+                            let tail_b64_len: usize = Self::b64url_encoded_len(tail_src.len());
+                            b64url_encode_raw(
+                                tail_src,
+                                b64_suffix_bufs[take_from_suf].as_mut_ptr(),
+                            );
+                            b64_suffix_lens[take_from_suf] = tail_b64_len;
+                            b64_suffix_ready[take_from_suf] = true;
+                        }
+                        copy_short_bytes(sub_b.as_ptr(), head_ptr.add(2), sub_len);
+                        if take_from_suf > 0 {
+                            *head_ptr.add(head_raw_len) = suffix_buf[0];
+                            if take_from_suf == 2 {
+                                *head_ptr.add(head_raw_len + 1) = suffix_buf[1];
+                            }
+                        }
+                        let aligned_head_len: usize = head_raw_len + take_from_suf;
+                        let aligned_b64_len: usize = (aligned_head_len / 3) * 4;
+                        let head_slice: &[u8] = slice::from_raw_parts(head_ptr, aligned_head_len);
+                        let dst: *mut u8 = base_ptr.add(offs[w_lane]);
+                        copy_nonoverlapping(hdr_sub_prefix.as_ptr(), dst, hdr_sub_prefix_len);
+                        b64url_encode_raw(head_slice, dst.add(hdr_sub_prefix_len));
+                        let suf_b64_len: usize = b64_suffix_lens[take_from_suf];
+                        copy_nonoverlapping(
+                            b64_suffix_bufs[take_from_suf].as_ptr(),
+                            dst.add(hdr_sub_prefix_len + aligned_b64_len),
+                            suf_b64_len,
+                        );
+                        *dst.add(signed_lens[w_lane]) = JWT_DOT_BYTE;
+                        w_lane += 1;
+                    }
+                    let msgs: [&[u8]; 4] = [
+                        slice::from_raw_parts(base_ptr.add(off0), signed_lens[0]),
+                        slice::from_raw_parts(base_ptr.add(off1), signed_lens[1]),
+                        slice::from_raw_parts(base_ptr.add(off2), signed_lens[2]),
+                        slice::from_raw_parts(base_ptr.add(off3), signed_lens[3]),
+                    ];
+                    let sig_ptrs: [*mut u8; 4] = [
+                        base_ptr.add(off0 + signed_lens[0] + 1),
+                        base_ptr.add(off1 + signed_lens[1] + 1),
+                        base_ptr.add(off2 + signed_lens[2] + 1),
+                        base_ptr.add(off3 + signed_lens[3] + 1),
+                    ];
+                    hmac_sha256_sign_b64_batch_4(&inner_state, &outer_state, msgs, sig_ptrs);
+                    out_buf.set_len(base_off + group_bytes);
+                    let r_len: usize = out_ranges.len();
+                    let r_ptr: *mut Range<usize> = out_ranges.as_mut_ptr().add(r_len);
+                    r_ptr.write(off0..off1);
+                    r_ptr.add(1).write(off1..off2);
+                    r_ptr.add(2).write(off2..off3);
+                    r_ptr.add(3).write(off3..base_off + group_bytes);
+                    out_ranges.set_len(r_len + 4);
+                }
+            } else {
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let token: String =
+                        self.encode_standard_hs256(subjects[i + lane].as_ref(), iss, exp, now, key);
+                    let start: usize = out_buf.len();
+                    out_buf.extend_from_slice(token.as_bytes());
+                    out_ranges.push(start..out_buf.len());
+                    lane += 1;
+                }
+            }
+            i += 4;
+        }
+        while i < len {
+            let token: String =
+                self.encode_standard_hs256(subjects[i].as_ref(), iss, exp, now, key);
+            let start: usize = out_buf.len();
+            out_buf.extend_from_slice(token.as_bytes());
+            out_ranges.push(start..out_buf.len());
+            i += 1;
+        }
+    }
+
     /// Restores a temporarily detached scratch `Vec<u8>` buffer back into `slot`,
     /// shrinking oversized buffers to avoid retaining unbounded thread-local memory.
     ///
@@ -1867,6 +2104,53 @@ impl JwtService {
                 let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
                 let now: usize = scratch.cached_unix_sec() as usize;
                 scratch.encode_standard_hs256_batch_into(subjects, config, now, key, out);
+            });
+        } else {
+            let _: JwtToken = self.generate_token_str(subjects[0].as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Generates HS256 JWT token strings for a batch of subjects into a flat reusable byte buffer `out_buf` and `out_ranges` with zero per-token heap allocations.
+    ///
+    /// Every range recorded in `out_ranges` indexes valid UTF-8 ASCII JWT bytes inside `out_buf`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of subject identifiers.
+    /// - `&mut Vec<u8>` - Reusable flat output byte buffer cleared and populated contiguously.
+    /// - `&mut Vec<Range<usize>>` - Reusable range vector cleared and populated in subject order.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - `Ok(())` when all tokens are generated, or an error on encoding failure.
+    #[inline]
+    pub fn generate_token_strings_batch_into<S>(
+        &self,
+        subjects: &[S],
+        out_buf: &mut Vec<u8>,
+        out_ranges: &mut Vec<Range<usize>>,
+    ) -> Result<(), String>
+    where
+        S: AsRef<str>,
+    {
+        out_buf.clear();
+        out_ranges.clear();
+        let len: usize = subjects.len();
+        if len == 0 {
+            return Ok(());
+        }
+        out_ranges.reserve(len);
+        let config: &JwtConfig = self.get_config();
+        let key: &EncodingKey = self.get_encoding_key();
+        if key.family() == AlgorithmFamily::Hmac {
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let now: usize = scratch.cached_unix_sec() as usize;
+                scratch.encode_standard_hs256_flat_batch_into(
+                    subjects, config, now, key, out_buf, out_ranges,
+                );
             });
         } else {
             let _: JwtToken = self.generate_token_str(subjects[0].as_ref())?;

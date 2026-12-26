@@ -599,4 +599,36 @@ fn blocked_bloom_4way_batch_sizes_and_aliasing_parity() {
     let mut hll_24: HyperLogLog = HyperLogLog::new(10);
     hll_24.insert(b"twenty-four-byte-hll-key");
     assert!(hll_24.estimate() >= 1.0);
+    let keys_48: Vec<String> = (0..75usize)
+        .map(|i: usize| format!("bloom-filter-forty-eight-byte-aes-test-key-{i:05}"))
+        .collect();
+    let refs_48: Vec<&[u8]> = keys_48.iter().map(String::as_bytes).collect();
+    let mut bf_48: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 7);
+    assert_eq!(bf_48.insert_batch(&refs_48), 75);
+    let hits_48: Vec<bool> = bf_48.contains_batch(&refs_48);
+    assert_eq!(hits_48, vec![true; 75]);
+    for &n in &[35usize, 67] {
+        let mut out_n: Vec<bool> = Vec::new();
+        bf_48.contains_batch_into(&refs_48[..n], &mut out_n);
+        assert_eq!(out_n, vec![true; n]);
+    }
+    let mut bf_large: BlockedBloomFilter = BlockedBloomFilter::with_blocks(9_000, 7);
+    assert_eq!(bf_large.insert_batch(&refs_28), 75);
+    let hits_large: Vec<bool> = bf_large.contains_batch(&refs_28);
+    assert_eq!(hits_large, vec![true; 75]);
+    let short_keys: Vec<String> = (0..45usize).map(|idx: usize| format!("s{idx}")).collect();
+    let mut mix_aes_start: Vec<&[u8]> = Vec::with_capacity(45);
+    for idx in 0..45usize {
+        if idx % 5 == 4 {
+            mix_aes_start.push(short_keys[idx].as_bytes());
+        } else if idx % 5 == 3 {
+            mix_aes_start.push(refs_48[idx]);
+        } else {
+            mix_aes_start.push(refs_28[idx]);
+        }
+    }
+    let mut bf_mix_l2: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16, 7);
+    assert_eq!(bf_mix_l2.insert_batch(&mix_aes_start), 45);
+    let hits_mix_l2: Vec<bool> = bf_mix_l2.contains_batch(&mix_aes_start);
+    assert_eq!(hits_mix_l2, vec![true; 45]);
 }

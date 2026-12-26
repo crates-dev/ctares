@@ -14,37 +14,44 @@ pub use {blocked::*, counting::*, hash::*, hll::*};
 #[cfg(not(target_feature = "avx2"))]
 #[cfg(not(debug_assertions))]
 pub(crate) use hash::has_x86_avx2;
-#[cfg(target_arch = "aarch64")]
-#[cfg(any(target_feature = "aes", target_os = "macos"))]
-pub(crate) use hash::hash_pair_4_aarch64_aes;
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
 pub(crate) use hash::{ACTIVE_NIBBLE_8, ACTIVE_ONE_8};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) use hash::{ACTIVE_NIBBLE_8, ACTIVE_ONE_8, LANE_INDICES};
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+pub(crate) use hash::{AES_KEY0, AES_KEY1, hash_pair_4_aarch64_aes, hash_pair_4_regs_aarch64_aes};
 pub(crate) use hash::{BLOOM_SALT, hash_pair, hash_pair_4};
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+pub(crate) use hash::{has_x86_aes_avx2, hash_pair_4_x86_aes};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
     int32x4_t, uint8x8_t, uint8x16_t, uint16x4_t, uint32x4_t, uint64x2_t, vaddq_u8, vaddq_u32,
     vaddvq_u64, vandq_u32, vandq_u64, vbicq_u32, vceqq_u32, vceqzq_u32, vcltq_u32, vcntq_u8,
-    vcombine_u16, vdupq_n_u32, vdupq_n_u64, veorq_u32, vget_lane_u32, vld1q_u8, vld1q_u32,
-    vld1q_u64, vmaxq_u8, vmaxvq_u32, vminq_u32, vminvq_u32, vmovn_u16, vmovn_u32, vmulq_u32,
-    vmvnq_u32, vnegq_s32, vorrq_u32, vorrq_u64, vpadalq_u32, vpaddlq_u8, vpaddlq_u16, vpmaxq_u32,
-    vreinterpret_u32_u8, vreinterpretq_s32_u32, vshlq_n_u32, vshlq_u32, vshrq_n_u32, vst1q_u8,
-    vst1q_u32, vst1q_u64, vsubq_u32, vtstq_u32,
+    vcombine_u16, vdupq_n_u32, vdupq_n_u64, veorq_u32, vget_lane_u32, vgetq_lane_u32, vld1q_u8,
+    vld1q_u32, vld1q_u64, vmaxq_u8, vmaxvq_u32, vminq_u32, vminvq_u32, vmovn_u16, vmovn_u32,
+    vmulq_laneq_u32, vmulq_u32, vmvnq_u32, vnegq_s32, vorrq_u32, vorrq_u64, vpadalq_u32,
+    vpaddlq_u8, vpaddlq_u16, vpmaxq_u32, vreinterpret_u32_u8, vreinterpretq_s32_u32,
+    vreinterpretq_u32_u64, vshlq_n_u32, vshlq_u32, vshrq_n_u32, vst1q_u8, vst1q_u32, vst1q_u64,
+    vsubq_u32, vtstq_u32,
 };
 #[cfg(target_arch = "aarch64")]
 #[cfg(any(target_feature = "aes", target_os = "macos"))]
 use std::arch::aarch64::{
-    vaeseq_u8, vaesmcq_u8, vdupq_n_u8, veorq_u8, veorq_u64, vgetq_lane_u64, vreinterpretq_u8_u64,
+    vaeseq_u8, vaesmcq_u8, veorq_u8, veorq_u64, vgetq_lane_u64, vreinterpretq_u8_u64,
     vreinterpretq_u64_u8, vsetq_lane_u64,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
 #[cfg(target_arch = "x86_64")]
 #[cfg(not(debug_assertions))]
-#[cfg(any(not(target_feature = "avx2"), not(target_feature = "aes")))]
+#[cfg(any(
+    not(target_feature = "avx2"),
+    not(target_feature = "aes"),
+    not(target_feature = "sse4.1")
+))]
 use std::arch::is_x86_feature_detected;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{

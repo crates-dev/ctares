@@ -584,6 +584,14 @@ fn test_maglev_and_ring_hash_bytes_4_and_large_table_prefetch_parity() {
     for (idx, &h) in big_hashes.iter().enumerate() {
         assert_eq!(big_out[idx], big_ring.get_by_hash(h));
     }
+    let big_keys: Vec<String> = (0..24usize)
+        .map(|i: usize| format!("unpacked-ring-key-{i:04}"))
+        .collect();
+    let big_key_slices: Vec<&[u8]> = big_keys.iter().map(|s: &String| s.as_bytes()).collect();
+    big_ring.get_batch_into(&big_key_slices, &mut big_out);
+    for (idx, &k) in big_key_slices.iter().enumerate() {
+        assert_eq!(big_out[idx], big_ring.get(k));
+    }
     assert_eq!(big_ring.get_by_hash(u64::MAX), big_ring.get_by_hash(0));
     let mixed_nodes: Vec<(String, usize, usize)> = (0..512usize)
         .map(|i: usize| (format!("mx-{i:03}"), i, 1))
@@ -595,4 +603,73 @@ fn test_maglev_and_ring_hash_bytes_4_and_large_table_prefetch_parity() {
     for (idx, &h) in mixed_hashes.iter().enumerate() {
         assert_eq!(mixed_out[idx], mixed_ring.get_by_hash(h));
     }
+    let mixed_keys: Vec<String> = (0..75usize)
+        .map(|i: usize| format!("fused-ring-batch-key-{i:04}"))
+        .collect();
+    let mixed_key_slices: Vec<&[u8]> = mixed_keys.iter().map(|s: &String| s.as_bytes()).collect();
+    for &n in &[0usize, 1, 3, 4, 15, 16, 17, 19, 20, 21, 63, 75] {
+        let mut out_k: Vec<Option<&usize>> = Vec::new();
+        mixed_ring.get_batch_into(&mixed_key_slices[..n], &mut out_k);
+        for (idx, &k) in mixed_key_slices[..n].iter().enumerate() {
+            assert_eq!(out_k[idx], mixed_ring.get(k));
+        }
+    }
+    let mut big_ring_eytz: ConsistentHashRing<usize> = ConsistentHashRing::new(512);
+    for i in 0..512usize {
+        big_ring_eytz.add_node(format!("eytz-{i:03}"), i);
+    }
+    let mut eytz_keys: Vec<String> = (0..64usize)
+        .map(|i: usize| format!("eytz-fused-batch-key-{i:04}"))
+        .collect();
+    eytz_keys.push("z".to_owned());
+    let eytz_slices: Vec<&[u8]> = eytz_keys.iter().map(|s: &String| s.as_bytes()).collect();
+    for &n in &[0usize, 1, 3, 4, 15, 16, 17, 19, 20, 21, 65] {
+        let mut out_e: Vec<Option<&usize>> = Vec::new();
+        big_ring_eytz.get_batch_into(&eytz_slices[..n], &mut out_e);
+        for (idx, &k) in eytz_slices[..n].iter().enumerate() {
+            assert_eq!(out_e[idx], big_ring_eytz.get(k));
+        }
+    }
+    let mut wrap_eytz_hashes: Vec<u64> = Vec::with_capacity(28);
+    for i in 0..24u64 {
+        let b: u64 = i & 15;
+        wrap_eytz_hashes.push((b << 52) | ((1u64 << 52) - 1));
+    }
+    wrap_eytz_hashes.push(u64::MAX);
+    wrap_eytz_hashes.push(u64::MAX - 1);
+    wrap_eytz_hashes.push(0);
+    wrap_eytz_hashes.push(1);
+    let mut wrap_out: Vec<Option<&usize>> = Vec::new();
+    big_ring_eytz.get_by_hash_batch_into(&wrap_eytz_hashes, &mut wrap_out);
+    for (idx, &h) in wrap_eytz_hashes.iter().enumerate() {
+        assert_eq!(wrap_out[idx], big_ring_eytz.get_by_hash(h));
+    }
+    let mut deep_ring: ConsistentHashRing<usize> = ConsistentHashRing::new(1024);
+    for i in 0..512usize {
+        deep_ring.add_node(format!("deep-{i:03}"), i);
+    }
+    let deep_hashes: Vec<u64> = (0..32u64)
+        .map(|i: u64| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .collect();
+    let mut deep_out: Vec<Option<&usize>> = Vec::new();
+    deep_ring.get_by_hash_batch_into(&deep_hashes, &mut deep_out);
+    for (idx, &h) in deep_hashes.iter().enumerate() {
+        assert_eq!(deep_out[idx], deep_ring.get_by_hash(h));
+    }
+    let bench_keys: Vec<String> = (0..1024usize)
+        .map(|i: usize| format!("ketama-bench-key-payload-{i:04}"))
+        .collect();
+    let bench_slices: Vec<&[u8]> = bench_keys.iter().map(|s: &String| s.as_bytes()).collect();
+    let mut bench_out: Vec<Option<&usize>> = Vec::with_capacity(bench_slices.len());
+    let start_kb: Instant = Instant::now();
+    let mut kb_acc: usize = 0;
+    for _ in 0..64usize {
+        big_ring_eytz.get_batch_into(black_box(&bench_slices), &mut bench_out);
+        if let Some(&Some(&v)) = bench_out.first() {
+            kb_acc = kb_acc.wrapping_add(v);
+        }
+    }
+    let kb_ns: f64 = start_kb.elapsed().as_nanos() as f64 / (64 * bench_slices.len()) as f64;
+    black_box(kb_acc);
+    println!("[bench ketama-hash-ring] ring_262k_key_batch={kb_ns:.2}ns/op");
 }
