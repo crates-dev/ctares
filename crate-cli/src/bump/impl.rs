@@ -32,7 +32,11 @@ impl BumpRunner {
         bump_type: &BumpVersionType,
     ) -> Result<String, Box<dyn error::Error>> {
         let path: &Path = Path::new(manifest_path);
-        let content: String = read_to_string(path).await?;
+        let content: String = fs::read_to_string(path)?;
+        if let Some((version_string, updated)) = fast_bump_manifest_version(&content, bump_type) {
+            fs::write(path, updated)?;
+            return Ok(version_string);
+        }
         let mut doc: DocumentMut = parse_manifest_doc(path, &content)?;
         let has_workspace_version: bool = doc
             .get(TOML_WORKSPACE)

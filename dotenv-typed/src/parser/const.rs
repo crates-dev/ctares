@@ -16,8 +16,11 @@ pub(crate) const WYHASH_S0: u64 = 0xa076_1d64_78bd_642f;
 /// WyHash 64-bit mixing secret 1.
 pub(crate) const WYHASH_S1: u64 = 0xe703_7ed1_a0b4_28db;
 
-/// WyHash 64-bit mixing secret 2.
-pub(crate) const WYHASH_S2: u64 = 0x8ebc_6af0_9c88_c6e3;
+/// Printable ASCII lower bound (`'!'` = 33) used for single-compare non-space ASCII checks.
+pub(crate) const ASCII_PRINT_MIN: u8 = 0x21;
+
+/// Printable ASCII span (`0x7F - 0x21 = 94`) for single-compare `0x21..=0x7E` checks.
+pub(crate) const ASCII_PRINT_SPAN: u8 = 0x5E;
 
 /// SWAR broadcast mask for ASCII newline (`\n`).
 pub(crate) const SWAR_LF: u64 = 0x0a0a_0a0a_0a0a_0a0a;
@@ -87,6 +90,45 @@ pub(crate) const BYTE_UNDERSCORE: u8 = b'_';
 
 /// ASCII lowercase `e` first byte of `export `.
 pub(crate) const BYTE_LOWER_E: u8 = b'e';
+
+/// ASCII digit `'0'` byte for SIMD key classification.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const BYTE_ASCII_ZERO: u8 = b'0';
+
+/// ASCII lowercase `'a'` byte for SIMD key classification.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const BYTE_LOWER_A: u8 = b'a';
+
+/// ASCII case-folding bit (`0x20`).
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+pub(crate) const ASCII_CASE_BIT: u8 = 0x20;
+
+/// Minimum non-ASCII UTF-8 leading byte (`0x80`).
+pub(crate) const BYTE_UTF8_MIN: u8 = 0x80;
+
+/// Signed `i8` threshold immediately below `'0'` (`47`) for SSE2 range checks.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SSE2_BELOW_ZERO: i8 = 47;
+
+/// Signed `i8` threshold immediately above `'9'` (`58`) for SSE2 range checks.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SSE2_ABOVE_NINE: i8 = 58;
+
+/// Signed `i8` threshold immediately below `'a'` (`96`) for SSE2 range checks.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SSE2_BELOW_LOWER_A: i8 = 96;
+
+/// Signed `i8` threshold immediately above `'z'` (`123`) for SSE2 range checks.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SSE2_ABOVE_LOWER_Z: i8 = 123;
+
+/// Per-lane bit weights packing four 16-byte NEON masks into one `u64` via `vpaddq_u8`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_BIT_WEIGHTS: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
 /// Lookup table classifying ASCII bytes valid as non-leading env key characters (`[A-Za-z0-9_]`).
 pub(crate) const KEY_CONT_LUT: [bool; 256] = {

@@ -922,3 +922,143 @@ fn test_glob_set_teddy_contains_prefilter_and_mixed_batch_lanes() {
     min_ex_set.matches_batch_into(&["a", "b", "c", "d", "exact_bad"], &mut out);
     assert_eq!(out, vec![false, false, false, false, false]);
 }
+
+#[test]
+fn test_glob_set_large_256_patterns_benchmark() {
+    let mut big: GlobSet = GlobSet::new();
+    let mut i: usize = 0;
+    while i < 200 {
+        let pat: String = format!("svc_{i:03}/api/v1/*.json");
+        big.add_str(&pat).unwrap();
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 56 {
+        let pat: String = format!("**/mod_{j:02}_tok/**");
+        big.add_str(&pat).unwrap();
+        j += 1;
+    }
+    let cands: Vec<String> = (0..512usize)
+        .map(|k: usize| {
+            if k.is_multiple_of(16) {
+                let idx: usize = (k * 7) % 200;
+                format!("svc_{idx:03}/api/v1/item_{k}.json")
+            } else if k % 16 == 8 {
+                let idx: usize = k % 56;
+                format!("workspace/pkg/mod_{idx:02}_tok/file_{k}.rs")
+            } else {
+                format!("unmatched/dir_{k}/payload_data_item_{k}.bin")
+            }
+        })
+        .collect();
+    let refs: Vec<&str> = cands.iter().map(|s: &String| s.as_str()).collect();
+    let mut out: Vec<bool> = Vec::with_capacity(refs.len());
+    let rounds: usize = 128;
+    let t0: Instant = Instant::now();
+    let mut matched: usize = 0;
+    let mut r: usize = 0;
+    while r < rounds {
+        big.matches_batch_into(black_box(&refs), &mut out);
+        for &m in &out {
+            if m {
+                matched += 1;
+            }
+        }
+        r += 1;
+    }
+    let batch_ns: f64 = t0.elapsed().as_nanos() as f64 / (rounds * refs.len()) as f64;
+    let t1: Instant = Instant::now();
+    let mut single_matched: usize = 0;
+    let mut s_r: usize = 0;
+    while s_r < rounds {
+        for &c in black_box(&refs) {
+            if big.is_match(c) {
+                single_matched += 1;
+            }
+        }
+        s_r += 1;
+    }
+    let single_ns: f64 = t1.elapsed().as_nanos() as f64 / (rounds * refs.len()) as f64;
+    assert_eq!(matched, single_matched);
+    println!(
+        "[bench wildcard-glob] large256_single={single_ns:.2}ns/op large256_batch={batch_ns:.2}ns/op"
+    );
+}
+
+#[test]
+fn test_glob_set_teddy_16_bucket_overflow_and_extra_summaries() {
+    let mut set: GlobSet = GlobSet::new();
+    set.add_str("exact_anchor.txt").unwrap();
+    set.add_str("**/a/xyz/**").unwrap();
+    set.add_str("**/a/b/c/**").unwrap();
+    set.add_str("**xxab/c**").unwrap();
+    let mut i: usize = 0;
+    while i < 65 {
+        let pat: String = format!("**/tok_{i:02}_end/**");
+        set.add_str(&pat).unwrap();
+        i += 1;
+    }
+    set.add_str("p_*").unwrap();
+    set.add_str("?").unwrap();
+    assert!(!set.is_match(""));
+    assert!(set.is_match("x"));
+    assert!(!set.is_match("ab"));
+    assert!(set.is_match("exact_anchor.txt"));
+    assert!(set.is_match("dir/a/xyz/tail"));
+    assert!(set.is_match("dir/a/b/c/tail"));
+    assert!(set.is_match("dir/tok_00_end/f"));
+    assert!(set.is_match("dir/tok_64_end/f"));
+    assert!(set.is_match("0123456789abcdef/tok_64_end/0123456789abcdef"));
+    assert!(!set.is_match("0123456789abcdef_unmatched_0123456789abcdef"));
+    assert_eq!(set.first_match(""), None);
+    assert_eq!(set.first_match("x"), Some(70));
+    assert_eq!(set.first_match("ab"), None);
+    assert_eq!(set.first_match("exact_anchor.txt"), Some(0));
+    assert_eq!(set.first_match("dir/tok_64_end/f"), Some(68));
+    assert_eq!(
+        set.first_match("0123456789abcdef_unmatched_0123456789abcdef"),
+        None
+    );
+    assert!(set.matches("").is_empty());
+    assert_eq!(set.matches("x"), vec![70]);
+    assert!(set.matches("ab").is_empty());
+    assert_eq!(set.matches("exact_anchor.txt"), vec![0]);
+    assert_eq!(set.matches("dir/tok_64_end/f"), vec![68]);
+    assert_eq!(set.matches("dir/tok_00_end/tok_64_end/f"), vec![4, 68]);
+    let mut small_teddy_overflow: GlobSet = GlobSet::new();
+    let mut j: usize = 0;
+    while j < 64 {
+        small_teddy_overflow
+            .add_str(&format!("pfx_{j:02}/*.rs"))
+            .unwrap();
+        j += 1;
+    }
+    small_teddy_overflow.add_str("**/late_needle/**").unwrap();
+    small_teddy_overflow.add_str("**").unwrap();
+    assert!(small_teddy_overflow.is_match(""));
+    assert!(small_teddy_overflow.is_match("a"));
+    assert!(small_teddy_overflow.is_match("x/late_needle/y"));
+    assert_eq!(small_teddy_overflow.first_match(""), Some(65));
+    assert_eq!(small_teddy_overflow.first_match("a"), Some(65));
+    assert_eq!(
+        small_teddy_overflow.first_match("x/late_needle/y"),
+        Some(64)
+    );
+    assert_eq!(small_teddy_overflow.matches(""), vec![65]);
+    assert_eq!(small_teddy_overflow.matches("a"), vec![65]);
+    assert_eq!(
+        small_teddy_overflow.matches("x/late_needle/y"),
+        vec![64, 65]
+    );
+    let mut batch_out: Vec<bool> = Vec::new();
+    let cands: [&str; 6] = [
+        "",
+        "x",
+        "ab",
+        "exact_anchor.txt",
+        "0123456789abcdef/tok_64_end/0123456789abcdef",
+        "0123456789abcdef_unmatched_0123456789abcdef",
+    ];
+    set.matches_batch_into(&cands, &mut batch_out);
+    assert_eq!(batch_out, vec![false, true, false, true, true, false]);
+}

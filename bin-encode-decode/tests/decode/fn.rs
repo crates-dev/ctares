@@ -50,6 +50,31 @@ fn test_encode_decode_simd_all_lengths_and_error_breaks() {
     let mut bad_128: String = Encode::execute(charset, &long_text).unwrap();
     bad_128.replace_range(4..5, "!");
     let _: String = Decode::execute(charset, &bad_128).unwrap();
+    let big_text: String = "0123456789abcdefghijklmnopqrstuvwxyz".repeat(12);
+    let big_enc: String = Encode::execute(charset, &big_text).unwrap();
+    for offset in [0usize, 1, 2, 3] {
+        let mut bad_256: String = big_enc.clone();
+        bad_256.replace_range(offset..offset + 1, "!");
+        let _: String = Decode::execute(charset, &bad_256).unwrap();
+    }
+    let mut nul_256: String = big_enc.clone();
+    nul_256.replace_range(0..4, "0000");
+    let _: String = Decode::execute(charset, &nul_256).unwrap();
+    let enc_128_src: String = "0123456789abcdef".repeat(3);
+    let enc_128: String = Encode::execute(charset, &enc_128_src).unwrap();
+    let mut bad_128_c2: String = enc_128.clone();
+    bad_128_c2.replace_range(2..3, "!");
+    let _: String = Decode::execute(charset, &bad_128_c2).unwrap();
+    let enc_64_src: String = "0123456789abcdef".repeat(2);
+    let enc_64: String = Encode::execute(charset, &enc_64_src).unwrap();
+    let mut bad_64_c2: String = enc_64.clone();
+    bad_64_c2.replace_range(2..3, "!");
+    let _: String = Decode::execute(charset, &bad_64_c2).unwrap();
+    let enc_tail_src: String = "0123456789abcdef01234567".to_string();
+    let enc_tail: String = Encode::execute(charset, &enc_tail_src).unwrap();
+    let mut bad_tail_c2: String = enc_tail.clone();
+    bad_tail_c2.replace_range(enc_tail.len() - 2..enc_tail.len() - 1, "!");
+    let _: String = Decode::execute(charset, &bad_tail_c2).unwrap();
 }
 
 #[test]
@@ -141,4 +166,36 @@ fn test_execute_into_zero_alloc_and_edge_cases() {
     assert!(dec_buf.is_empty());
     assert!(Encode::execute_into("short", "abc", &mut enc_buf).is_err());
     assert!(Decode::execute_into("short", "abcd", &mut dec_buf).is_err());
+}
+
+#[test]
+fn test_bin_encode_decode_16k_benchmark() {
+    let charset: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/";
+    let payload: String =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!/".repeat(256);
+    let mut enc_buf: String = String::with_capacity(payload.len() * 4);
+    let mut dec_buf: String = String::with_capacity(payload.len());
+    Encode::execute_into(charset, &payload, &mut enc_buf).unwrap();
+    Decode::execute_into(charset, &enc_buf, &mut dec_buf).unwrap();
+    assert_eq!(dec_buf, payload);
+    let iters: usize = 4_000;
+    let t0: Instant = Instant::now();
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    while i < iters {
+        Encode::execute_into(charset, black_box(&payload), &mut enc_buf).unwrap();
+        acc += enc_buf.len();
+        i += 1;
+    }
+    let enc_ns: f64 = t0.elapsed().as_nanos() as f64 / iters as f64;
+    let t1: Instant = Instant::now();
+    let mut j: usize = 0;
+    while j < iters {
+        Decode::execute_into(charset, black_box(&enc_buf), &mut dec_buf).unwrap();
+        acc += dec_buf.len();
+        j += 1;
+    }
+    let dec_ns: f64 = t1.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(acc, iters * (payload.len() * 5));
+    println!("[bench bin-encode-decode] enc_16k={enc_ns:.2}ns/op dec_16k={dec_ns:.2}ns/op");
 }

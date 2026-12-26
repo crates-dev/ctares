@@ -277,6 +277,7 @@ pub(crate) fn fast_scan_root_workspace_manifest(
     let mut saw_members: bool = false;
     let mut members: Vec<String> = Vec::new();
     let mut ws_pkg_version: Option<String> = None;
+    let mut ws_pkg_edition: Option<String> = None;
     let mut pkg_version: Option<String> = None;
     let mut has_root_package: bool = false;
     let mut dep_index: HashMap<String, (String, Option<String>)> = HashMap::new();
@@ -333,6 +334,8 @@ pub(crate) fn fast_scan_root_workspace_manifest(
         } else if section == 2 {
             if key == TOML_VERSION {
                 ws_pkg_version = Some(parse_simple_toml_quoted(val)?.to_string());
+            } else if key == TOML_EDITION {
+                ws_pkg_edition = Some(parse_simple_toml_quoted(val)?.to_string());
             }
         } else if section == 3 {
             if key == TOML_VERSION {
@@ -360,6 +363,7 @@ pub(crate) fn fast_scan_root_workspace_manifest(
     }
     Some(FastWorkspaceRoot {
         workspace_version: ws_pkg_version.or(pkg_version),
+        workspace_edition: ws_pkg_edition,
         members,
         saw_members,
         has_root_package,

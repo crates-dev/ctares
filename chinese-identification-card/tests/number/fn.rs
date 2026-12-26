@@ -108,6 +108,9 @@ fn test_id_card_compute_check_char_parse_and_mask() {
     let nonleap_1900_prefix: &str = "11010119000229001";
     let nonleap_1900_chk: char = ChineseIdCard::compute_check_char(nonleap_1900_prefix).unwrap();
     assert!(ChineseIdCard::parse(&format!("{nonleap_1900_prefix}{nonleap_1900_chk}")).is_none());
+    let nonleap_2100_prefix: &str = "11010121000229001";
+    let nonleap_2100_chk: char = ChineseIdCard::compute_check_char(nonleap_2100_prefix).unwrap();
+    assert!(ChineseIdCard::parse(&format!("{nonleap_2100_prefix}{nonleap_2100_chk}")).is_none());
     let zero_day_prefix: &str = "11010120230500001";
     let zero_day_chk: char = ChineseIdCard::compute_check_char(zero_day_prefix).unwrap();
     assert!(ChineseIdCard::parse(&format!("{zero_day_prefix}{zero_day_chk}")).is_none());
@@ -122,4 +125,63 @@ fn test_id_card_compute_check_char_parse_and_mask() {
         Some("110101********2176")
     );
     assert_eq!(ChineseIdCard::mask("invalid"), None);
+    let mut mask_buf: String = String::new();
+    assert!(ChineseIdCard::mask_into(
+        "110101202311012176",
+        &mut mask_buf
+    ));
+    assert_eq!(mask_buf, "110101********2176");
+    assert!(ChineseIdCard::mask_into(
+        "11010519491231002X",
+        &mut mask_buf
+    ));
+    assert_eq!(mask_buf, "110105********002X");
+    assert!(!ChineseIdCard::mask_into("invalid", &mut mask_buf));
+    assert!(mask_buf.is_empty());
+}
+
+#[test]
+fn test_chinese_id_parse_and_mask_benchmark() {
+    let ids: [&str; 4] = [
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202402290012",
+        "110101200002290011",
+    ];
+    let iters: usize = 100_000;
+    let t0: Instant = Instant::now();
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < iters {
+        if let Some(info) = ChineseIdCard::parse(black_box(ids[i & 3])) {
+            sum += u64::from(info.region_code());
+        }
+        i += 1;
+    }
+    let parse_ns: f64 = t0.elapsed().as_nanos() as f64 / iters as f64;
+    let t1: Instant = Instant::now();
+    let mut mlen: usize = 0;
+    let mut j: usize = 0;
+    while j < iters {
+        if let Some(masked) = ChineseIdCard::mask(black_box(ids[j & 1])) {
+            mlen += masked.len();
+        }
+        j += 1;
+    }
+    let mask_ns: f64 = t1.elapsed().as_nanos() as f64 / iters as f64;
+    let mut reuse: String = String::with_capacity(18);
+    let t2: Instant = Instant::now();
+    let mut ilen: usize = 0;
+    let mut k: usize = 0;
+    while k < iters {
+        if ChineseIdCard::mask_into(black_box(ids[k & 1]), &mut reuse) {
+            ilen += reuse.len();
+        }
+        k += 1;
+    }
+    let mask_into_ns: f64 = t2.elapsed().as_nanos() as f64 / iters as f64;
+    assert!(sum > 0 && mlen > 0 && ilen > 0);
+    println!(
+        "[bench chinese-id] parse={parse_ns:.2}ns/op mask={mask_ns:.2}ns/op mask_into={mask_into_ns:.2}ns/op"
+    );
 }

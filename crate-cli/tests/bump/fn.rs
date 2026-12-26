@@ -638,3 +638,98 @@ async fn test_execute_bump_error_and_realign_edge_cases() {
     assert!(a_after.contains("version = \"1.0.1\""));
     let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
 }
+
+#[tokio::test]
+async fn test_execute_bump_workspace_benchmark() {
+    let tmp_dir: PathBuf = bump_tmp_dir("test_bump_bench");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+    create_dir_all(&tmp_dir).await.unwrap();
+    let manifest_path: PathBuf = tmp_dir.join("Cargo.toml");
+    let mut doc: String = String::from(
+        "[workspace.package]\nversion = \"17.15.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[workspace]\nresolver = \"2\"\nmembers = [\n",
+    );
+    let mut i: usize = 0;
+    while i < 36 {
+        doc.push_str(&format!("    \"crate-{i:02}\",\n"));
+        i += 1;
+    }
+    doc.push_str("]\n\n[workspace.dependencies]\n");
+    let mut j: usize = 0;
+    while j < 40 {
+        doc.push_str(&format!(
+            "dep-{j:02} = {{ version = \"1.0.{j}\", features = [\"full\"] }}\n"
+        ));
+        j += 1;
+    }
+    write(&manifest_path, &doc).await.unwrap();
+    let path_str: &str = manifest_path.to_str().unwrap();
+    let iters: usize = 100;
+    let start: Instant = Instant::now();
+    let mut last: String = String::new();
+    let mut k: usize = 0;
+    while k < iters {
+        last = BumpRunner::execute_bump(black_box(path_str), &BumpVersionType::Patch)
+            .await
+            .unwrap();
+        k += 1;
+    }
+    let us: f64 = start.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+    assert_eq!(last, "17.15.100");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+    println!("[bench crate-cli] bump_workspace_36={us:.2}us/op");
+}
+
+#[tokio::test]
+async fn test_fast_bump_manifest_edge_cases_and_fallbacks() {
+    let tmp_dir: PathBuf = bump_tmp_dir("test_fast_bump_edges");
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+    create_dir_all(&tmp_dir).await.unwrap();
+    let crlf_path: PathBuf = tmp_dir.join("crlf.toml");
+    let crlf_doc: &str = "# top\r\n[workspace] # ws\r\nresolver = \"2\"\r\nplain_no_eq\r\n[workspace.package] # wp\r\nversion = \"1.2.3\" # keep\r\n[package]\r\nname = \"demo\"\r\nversion = \"0.1.0\"\r\n";
+    write(&crlf_path, crlf_doc).await.unwrap();
+    let bumped_crlf: String =
+        BumpRunner::execute_bump(crlf_path.to_str().unwrap(), &BumpVersionType::Patch)
+            .await
+            .unwrap();
+    assert_eq!(bumped_crlf, "1.2.4");
+    let crlf_after: String = read_to_string(&crlf_path).await.unwrap();
+    assert!(crlf_after.contains("version = \"1.2.4\" # keep\r\n"));
+    let ml_path: PathBuf = tmp_dir.join("multiline.toml");
+    let ml_doc: &str = "[package]\nname = \"ml\"\ndescription = \"\"\"\nline one\nline two\n\"\"\"\nversion = \"0.5.0\"\n";
+    write(&ml_path, ml_doc).await.unwrap();
+    let bumped_ml: String =
+        BumpRunner::execute_bump(ml_path.to_str().unwrap(), &BumpVersionType::Minor)
+            .await
+            .unwrap();
+    assert_eq!(bumped_ml, "0.6.0");
+    let ml_ws_path: PathBuf = tmp_dir.join("multiline_ws.toml");
+    let ml_ws_doc: &str = "[workspace]\nmembers = []\n\n[workspace.package]\ndescription = \"\"\"\nws one\nws two\n\"\"\"\nversion = \"2.1.0\"\n";
+    write(&ml_ws_path, ml_ws_doc).await.unwrap();
+    let bumped_ml_ws: String =
+        BumpRunner::execute_bump(ml_ws_path.to_str().unwrap(), &BumpVersionType::Patch)
+            .await
+            .unwrap();
+    assert_eq!(bumped_ml_ws, "2.1.1");
+    let bad_ver_path: PathBuf = tmp_dir.join("bad_ver.toml");
+    write(&bad_ver_path, "[package]\nname = \"b\"\nversion = 123\n")
+        .await
+        .unwrap();
+    assert!(
+        BumpRunner::execute_bump(bad_ver_path.to_str().unwrap(), &BumpVersionType::Patch)
+            .await
+            .is_err()
+    );
+    let bad_sem_path: PathBuf = tmp_dir.join("bad_sem.toml");
+    write(
+        &bad_sem_path,
+        "[package]\nname = \"b\"\nversion = \"bad\"\n",
+    )
+    .await
+    .unwrap();
+    assert!(
+        BumpRunner::execute_bump(bad_sem_path.to_str().unwrap(), &BumpVersionType::Patch)
+            .await
+            .is_err()
+    );
+    let _: io::Result<()> = remove_dir_all(&tmp_dir).await;
+}

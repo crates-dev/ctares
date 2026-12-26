@@ -37,6 +37,82 @@ impl Encode {
         }
     }
 
+    /// Returns whether runtime CPU detection confirms x86_64 AVX-512 VBMI + BW support.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when AVX-512 VBMI and AVX-512 BW are available.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_feature = "avx512vbmi"))]
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    fn has_x86_avx512vbmi() -> bool {
+        is_x86_feature_detected!("avx512vbmi") && is_x86_feature_detected!("avx512bw")
+    }
+
+    /// Vectorized 64-bytes-in -> 256-bytes-out encoder using x86_64 AVX-512 VBMI `vpermb` single-op 64B LUT.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - 64-byte ASCII charset pointer.
+    /// - `*const u8` - Input byte slice pointer.
+    /// - `usize` - Input byte length (`>= 64`).
+    /// - `*mut u8` - Output buffer pointer with capacity `>= len * 4`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx512vbmi", not(debug_assertions)))]
+    #[target_feature(enable = "avx512vbmi,avx512bw,avx2")]
+    unsafe fn encode_avx512vbmi(
+        tbl_ptr: *const u8,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) {
+        unsafe {
+            let tbl: __m512i = _mm512_loadu_si512(tbl_ptr.cast::<__m512i>());
+            let c0_vec: __m256i = _mm256_set1_epi8(*tbl_ptr as i8);
+            let mask3: __m512i = _mm512_set1_epi8(3);
+            let mask63: __m512i = _mm512_set1_epi8(SIX_BIT_MASK as i8);
+            let mut idx: usize = 0;
+            loop {
+                let off: usize = if idx + 64 <= len { idx } else { len - 64 };
+                let raw: __m512i = _mm512_loadu_si512(in_ptr.add(off).cast::<__m512i>());
+                let b2_idx: __m512i = _mm512_and_si512(_mm512_srli_epi16::<6>(raw), mask3);
+                let b3_idx: __m512i = _mm512_and_si512(raw, mask63);
+                let b2_512: __m512i = _mm512_permutexvar_epi8(b2_idx, tbl);
+                let b3_512: __m512i = _mm512_permutexvar_epi8(b3_idx, tbl);
+                let b2_lo: __m256i = _mm512_castsi512_si256(b2_512);
+                let b3_lo: __m256i = _mm512_castsi512_si256(b3_512);
+                let b23_lo0: __m256i = _mm256_unpacklo_epi8(b2_lo, b3_lo);
+                let b23_hi0: __m256i = _mm256_unpackhi_epi8(b2_lo, b3_lo);
+                let p0: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_lo0);
+                let p1: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_lo0);
+                let p2: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_hi0);
+                let p3: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_hi0);
+                let dst: *mut __m256i = out_ptr.add(off * 4).cast::<__m256i>();
+                _mm256_storeu_si256(dst, _mm256_permute2x128_si256::<0x20>(p0, p1));
+                _mm256_storeu_si256(dst.add(1), _mm256_permute2x128_si256::<0x20>(p2, p3));
+                _mm256_storeu_si256(dst.add(2), _mm256_permute2x128_si256::<0x31>(p0, p1));
+                _mm256_storeu_si256(dst.add(3), _mm256_permute2x128_si256::<0x31>(p2, p3));
+                let b2_hi: __m256i = _mm512_extracti64x4_epi64::<1>(b2_512);
+                let b3_hi: __m256i = _mm512_extracti64x4_epi64::<1>(b3_512);
+                let b23_lo1: __m256i = _mm256_unpacklo_epi8(b2_hi, b3_hi);
+                let b23_hi1: __m256i = _mm256_unpackhi_epi8(b2_hi, b3_hi);
+                let q0: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_lo1);
+                let q1: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_lo1);
+                let q2: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_hi1);
+                let q3: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_hi1);
+                _mm256_storeu_si256(dst.add(4), _mm256_permute2x128_si256::<0x20>(q0, q1));
+                _mm256_storeu_si256(dst.add(5), _mm256_permute2x128_si256::<0x20>(q2, q3));
+                _mm256_storeu_si256(dst.add(6), _mm256_permute2x128_si256::<0x31>(q0, q1));
+                _mm256_storeu_si256(dst.add(7), _mm256_permute2x128_si256::<0x31>(q2, q3));
+                if off + 64 >= len {
+                    break;
+                }
+                idx += 64;
+            }
+        }
+    }
+
     /// Returns whether runtime CPU detection confirms x86_64 AVX2 support.
     ///
     /// # Returns
@@ -358,8 +434,28 @@ impl Encode {
             }
         }
         #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_feature = "avx512vbmi", not(debug_assertions)))]
+        if len >= 64 {
+            let use_vbmi: bool = {
+                #[cfg(target_feature = "avx512vbmi")]
+                {
+                    true
+                }
+                #[cfg(not(target_feature = "avx512vbmi"))]
+                {
+                    Self::has_x86_avx512vbmi()
+                }
+            };
+            if use_vbmi {
+                unsafe {
+                    Self::encode_avx512vbmi(cache.charset.as_ptr(), in_ptr, len, out.as_mut_ptr());
+                }
+                idx = len;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
         #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
-        if len >= 32 {
+        if idx == 0 && len >= 32 {
             let use_avx2: bool = {
                 #[cfg(target_feature = "avx2")]
                 {

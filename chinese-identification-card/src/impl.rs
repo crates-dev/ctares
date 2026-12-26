@@ -426,12 +426,11 @@ impl ChineseIdCard {
         {
             return None;
         }
-        let is_leap: bool = (birth_year.is_multiple_of(4) && !birth_year.is_multiple_of(100))
-            || birth_year.is_multiple_of(400);
+        let is_leap: bool = (birth_year & 3) == 0 && birth_year != 1900 && birth_year != 2100;
         let max_day: u8 = if birth_month == 2 && is_leap {
             29
         } else {
-            DAYS_IN_MONTH[(birth_month - 1) as usize]
+            unsafe { *DAYS_IN_MONTH.get_unchecked((birth_month - 1) as usize) }
         };
         if birth_day == 0 || birth_day > max_day {
             return None;
@@ -444,6 +443,45 @@ impl ChineseIdCard {
             birth_day,
             is_male,
         })
+    }
+
+    /// Validates `id_number` and writes its birth-date-redacted form (`6..14` replaced with `'*'`) into `out`.
+    ///
+    /// Clears `out` and reuses its heap capacity to avoid per-call allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - 18-character Chinese ID card number.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `id_number` is valid and masked into `out`, `false` otherwise.
+    #[inline]
+    pub fn mask_into(id_number: &str, out_str: &mut String) -> bool {
+        out_str.clear();
+        let bytes: &[u8] = id_number.as_bytes();
+        if !Self::is_valid_id_bytes(bytes) {
+            return false;
+        }
+        let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+        if out.capacity() < ID_CARD_LEN {
+            out.reserve_exact(ID_CARD_LEN);
+        }
+        let src: *const u8 = bytes.as_ptr();
+        let dst: *mut u8 = out.as_mut_ptr();
+        let stars: u64 = u64::from_ne_bytes([MASK_BYTE; MASK_END - MASK_START]);
+        // SAFETY: `out` has capacity `>= ID_CARD_LEN` (18) and `bytes` has validated ASCII length 18.
+        unsafe {
+            copy_nonoverlapping(src, dst, MASK_START);
+            write_unaligned(dst.add(MASK_START).cast::<u64>(), stars);
+            write_unaligned(
+                dst.add(MASK_END).cast::<u32>(),
+                read_unaligned(src.add(MASK_END).cast::<u32>()),
+            );
+            out.set_len(ID_CARD_LEN);
+        }
+        true
     }
 
     /// Validates `id_number` and redacts its 8 birth-date digits (`6..14`) with `'*'`.

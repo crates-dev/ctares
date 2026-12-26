@@ -112,3 +112,21 @@ pub(crate) const TOML_FALSE: &str = "false";
 
 /// TOML dotted workspace inheritance suffix `.workspace`.
 pub(crate) const TOML_DOT_WORKSPACE: &str = ".workspace";
+
+/// `[lib]` section header literal.
+pub(crate) const TOML_SEC_LIB: &str = "[lib]";
+
+/// `[[bin]]` array-of-tables header literal.
+pub(crate) const TOML_SEC_BIN: &str = "[[bin]]";
+
+/// `[[test]]` array-of-tables header literal.
+pub(crate) const TOML_SEC_TEST: &str = "[[test]]";
+
+/// `[[bench]]` array-of-tables header literal.
+pub(crate) const TOML_SEC_BENCH: &str = "[[bench]]";
+
+/// `[[example]]` array-of-tables header literal.
+pub(crate) const TOML_SEC_EXAMPLE: &str = "[[example]]";
+
+/// TOML dotted workspace inheritance assignment `.workspace = true`.
+pub(crate) const TOML_DOT_WORKSPACE_TRUE: &str = ".workspace = true";

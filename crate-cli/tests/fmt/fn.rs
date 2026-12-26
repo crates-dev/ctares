@@ -2412,3 +2412,211 @@ async fn test_resolve_rustfmt_binary_and_parallel_workspace_discovery() {
     assert!(formatted_derive.contains("#[derive(Clone, Debug)]"));
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
+
+#[tokio::test]
+async fn test_fast_rust_target_scanner_edges_and_fallbacks() {
+    let root: PathBuf = temp_dir().join("crate_cli_fast_rust_target_scanner_edges");
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+    let ws: PathBuf = root.join("ws");
+    create_dir_all(ws.join("p_direct/src/sub/target"))
+        .await
+        .unwrap();
+    create_dir_all(ws.join("p_custom/src")).await.unwrap();
+    create_dir_all(ws.join("p_custom/extra")).await.unwrap();
+    create_dir_all(ws.join("p_inline_ed/src")).await.unwrap();
+    create_dir_all(ws.join("p_ml/src")).await.unwrap();
+    create_dir_all(ws.join("p_no_ed/src")).await.unwrap();
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"p_direct\", \"p_custom\", \"p_inline_ed\", \"p_ml\", \"p_no_ed\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+    )
+    .await
+    .unwrap();
+    write(
+        ws.join("p_direct/Cargo.toml"),
+        "# comment\n\n[package]\nname = \"p_direct\"\nversion = \"0.1.0\"\nedition.workspace = true\n\n[dependencies]\n",
+    )
+    .await
+    .unwrap();
+    write(ws.join("p_direct/build.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_direct/src/lib.rs"), "pub fn a() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_direct/src/sub/mod.rs"), "pub fn b() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_direct/src/sub/notes.txt"), "ignore\n")
+        .await
+        .unwrap();
+    write(ws.join("p_direct/src/sub/target/gen.rs"), "pub fn g() {}\n")
+        .await
+        .unwrap();
+    write(
+        ws.join("p_custom/Cargo.toml"),
+        "[package]\nname = \"p_custom\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"custom_build.rs\"\n\n[lib]\npath_note = \"ok\"\npath = \"extra/lib_custom.rs\"\n\n[[bin]]\nname = \"b\"\npath = \"extra/bin_custom.rs\"\n\n[[test]]\nname = \"t\"\npath = \"extra/test_custom.rs\"\n\n[[bench]]\nname = \"bn\"\npath = \"extra/bench_custom.rs\"\n\n[[example]]\nname = \"ex\"\npath = \"extra/ex_custom.rs\"\n",
+    )
+    .await
+    .unwrap();
+    write(ws.join("p_custom/custom_build.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_custom/extra/lib_custom.rs"), "pub fn l() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_custom/extra/bin_custom.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_custom/extra/test_custom.rs"), "fn t() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_custom/extra/bench_custom.rs"), "fn bn() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_custom/extra/ex_custom.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    write(
+        ws.join("p_inline_ed/Cargo.toml"),
+        "[package]\nname = \"p_inline_ed\"\nversion = \"0.1.0\"\nbuild-info = \"x\"\nedition.custom = true\n",
+    )
+    .await
+    .unwrap();
+    write(ws.join("p_inline_ed/src/lib.rs"), "pub fn c() {}\n")
+        .await
+        .unwrap();
+    write(
+        ws.join("p_ml/Cargo.toml"),
+        "[package]\nname = \"p_ml\"\nversion = \"0.1.0\"\ndescription = \"\"\"\nmulti\nline\n\"\"\"\nedition = \"2021\"\nbuild = \"ml_build.rs\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[[bin]]\nname = \"ml_bin\"\npath = \"src/main.rs\"\n\n[[bin]]\nname = \"ml_no_path\"\n",
+    )
+    .await
+    .unwrap();
+    write(ws.join("p_ml/ml_build.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_ml/src/lib.rs"), "pub fn d() {}\n")
+        .await
+        .unwrap();
+    write(ws.join("p_ml/src/main.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    write(
+        ws.join("p_no_ed/Cargo.toml"),
+        "[package]\nname = \"p_no_ed\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+    )
+    .await
+    .unwrap();
+    write(ws.join("p_no_ed/src/lib.rs"), "pub fn e() {}\n")
+        .await
+        .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&ws.join("Cargo.toml"), true)
+            .await
+            .is_ok()
+    );
+    let ml_root: PathBuf = root.join("ml_root");
+    create_dir_all(ml_root.join("m1/src")).await.unwrap();
+    create_dir_all(ml_root.join("m2")).await.unwrap();
+    write(
+        ml_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m1\", \"m2\"]\n\n[workspace.package]\ndescription = \"\"\"\nroot\nmulti\n\"\"\"\nedition = \"2024\"\n",
+    )
+    .await
+    .unwrap();
+    write(
+        ml_root.join("m1/Cargo.toml"),
+        "[package]\nname = \"m1\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+    )
+    .await
+    .unwrap();
+    write(ml_root.join("m1/src/lib.rs"), "pub fn r() {}\n")
+        .await
+        .unwrap();
+    write(
+        ml_root.join("m2/Cargo.toml"),
+        "[package]\nname = \"m2\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"lib.rs\"\n",
+    )
+    .await
+    .unwrap();
+    write(ml_root.join("m2/lib.rs"), "pub fn m2() {}\n")
+        .await
+        .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&ml_root.join("Cargo.toml"), false)
+            .await
+            .is_ok()
+    );
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&ml_root.join("Cargo.toml"), true)
+            .await
+            .is_ok()
+    );
+    for glob_pat in ["m*", "m?", "[m]1"] {
+        write(
+            ml_root.join("Cargo.toml"),
+            format!(
+                "[workspace]\nmembers = [\"{glob_pat}\"]\n\n[workspace.package]\ndescription = \"\"\"\nroot\nmulti\n\"\"\"\nedition = \"2024\"\n"
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            WorkspaceFormatter::execute_unified_fmt(&ml_root.join("Cargo.toml"), true)
+                .await
+                .is_ok()
+        );
+    }
+    let ml_pkg_root: PathBuf = root.join("ml_pkg_root");
+    create_dir_all(ml_pkg_root.join("src")).await.unwrap();
+    write(
+        ml_pkg_root.join("Cargo.toml"),
+        "[package]\nname = \"ml_pkg_root\"\nversion = \"0.1.0\"\nedition = \"2024\"\ndescription = \"\"\"\npkg\nmulti\n\"\"\"\n",
+    )
+    .await
+    .unwrap();
+    write(ml_pkg_root.join("src/lib.rs"), "pub fn p() {}\n")
+        .await
+        .unwrap();
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&ml_pkg_root.join("Cargo.toml"), false)
+            .await
+            .is_ok()
+    );
+    assert!(
+        WorkspaceFormatter::execute_unified_fmt(&ml_pkg_root.join("Cargo.toml"), true)
+            .await
+            .is_ok()
+    );
+    let ml_no_mem: PathBuf = root.join("ml_no_mem");
+    create_dir_all(&ml_no_mem).await.unwrap();
+    write(
+        ml_no_mem.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\n\n[workspace.package]\ndescription = \"\"\"\nno\nmem\n\"\"\"\n",
+    )
+    .await
+    .unwrap();
+    let _: Result<UnifiedFmtReport, io::Error> =
+        WorkspaceFormatter::execute_unified_fmt(&ml_no_mem.join("Cargo.toml"), false).await;
+    let ml_broken: PathBuf = root.join("ml_broken");
+    create_dir_all(&ml_broken).await.unwrap();
+    write(ml_broken.join("Cargo.toml"), "[broken\ndesc = \"\"\"\n")
+        .await
+        .unwrap();
+    let _: Result<UnifiedFmtReport, io::Error> =
+        WorkspaceFormatter::execute_unified_fmt(&ml_broken.join("Cargo.toml"), false).await;
+    let no_pkg_ws: PathBuf = root.join("no_pkg_ws");
+    create_dir_all(no_pkg_ws.join("m/src")).await.unwrap();
+    write(
+        no_pkg_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"m\"]\n",
+    )
+    .await
+    .unwrap();
+    write(no_pkg_ws.join("m/Cargo.toml"), "[dependencies]\n")
+        .await
+        .unwrap();
+    let _: Result<UnifiedFmtReport, io::Error> =
+        WorkspaceFormatter::execute_unified_fmt(&no_pkg_ws.join("Cargo.toml"), true).await;
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+}

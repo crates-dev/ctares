@@ -18,10 +18,12 @@ use std::{
     error,
     ffi::OsString,
     fs::{Permissions, canonicalize, set_permissions},
+    hint::black_box,
     io::{self, Error},
     path::{Path, PathBuf},
     process::{self, Command, Output},
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 use tokio::fs::{self, create_dir_all, read_to_string, remove_dir_all, write};
