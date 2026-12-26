@@ -129,32 +129,70 @@ impl BitPlaneMatrix {
         let tiles_256: usize = wpp / SWAR_PACK_TILE_WORDS;
         let tile_stride: usize = planes * SWAR_PACK_TILE_WORDS;
         let mut packed: Vec<u32> = vec![0; tiles_256 * tile_stride];
-        let mut t: usize = 0;
-        while t + 8 <= tiles_256 {
-            let w_off: usize = t * SWAR_PACK_TILE_WORDS;
-            let base0: usize = t * tile_stride;
-            for plane in 0..planes {
-                let row: &[u32] = &words[plane * wpp + w_off..plane * wpp + w_off + 64];
-                let p_off: usize = plane * SWAR_PACK_TILE_WORDS;
-                for sub in 0..8usize {
-                    let dst_start: usize = base0 + sub * tile_stride + p_off;
-                    let src_start: usize = sub * SWAR_PACK_TILE_WORDS;
-                    packed[dst_start..dst_start + SWAR_PACK_TILE_WORDS]
-                        .copy_from_slice(&row[src_start..src_start + SWAR_PACK_TILE_WORDS]);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            let half_stride: usize = planes * 4;
+            let mut t: usize = 0;
+            while t + 8 <= tiles_256 {
+                let w_off: usize = t * SWAR_PACK_TILE_WORDS;
+                let base0: usize = t * tile_stride;
+                for plane in 0..planes {
+                    let row: &[u32] = &words[plane * wpp + w_off..plane * wpp + w_off + 64];
+                    let p_off: usize = plane * 4;
+                    for sub in 0..8usize {
+                        let dst_lo: usize = base0 + sub * tile_stride + p_off;
+                        let dst_hi: usize = dst_lo + half_stride;
+                        let src_start: usize = sub * SWAR_PACK_TILE_WORDS;
+                        packed[dst_lo..dst_lo + 4].copy_from_slice(&row[src_start..src_start + 4]);
+                        packed[dst_hi..dst_hi + 4]
+                            .copy_from_slice(&row[src_start + 4..src_start + 8]);
+                    }
                 }
+                t += 8;
             }
-            t += 8;
+            while t < tiles_256 {
+                let w_off: usize = t * SWAR_PACK_TILE_WORDS;
+                let base: usize = t * tile_stride;
+                for plane in 0..planes {
+                    let src_start: usize = plane * wpp + w_off;
+                    let dst_lo: usize = base + plane * 4;
+                    let dst_hi: usize = dst_lo + half_stride;
+                    packed[dst_lo..dst_lo + 4].copy_from_slice(&words[src_start..src_start + 4]);
+                    packed[dst_hi..dst_hi + 4]
+                        .copy_from_slice(&words[src_start + 4..src_start + 8]);
+                }
+                t += 1;
+            }
         }
-        while t < tiles_256 {
-            let w_off: usize = t * SWAR_PACK_TILE_WORDS;
-            let base: usize = t * tile_stride;
-            for plane in 0..planes {
-                let src_start: usize = plane * wpp + w_off;
-                let dst_start: usize = base + plane * SWAR_PACK_TILE_WORDS;
-                packed[dst_start..dst_start + SWAR_PACK_TILE_WORDS]
-                    .copy_from_slice(&words[src_start..src_start + SWAR_PACK_TILE_WORDS]);
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let mut t: usize = 0;
+            while t + 8 <= tiles_256 {
+                let w_off: usize = t * SWAR_PACK_TILE_WORDS;
+                let base0: usize = t * tile_stride;
+                for plane in 0..planes {
+                    let row: &[u32] = &words[plane * wpp + w_off..plane * wpp + w_off + 64];
+                    let p_off: usize = plane * SWAR_PACK_TILE_WORDS;
+                    for sub in 0..8usize {
+                        let dst_start: usize = base0 + sub * tile_stride + p_off;
+                        let src_start: usize = sub * SWAR_PACK_TILE_WORDS;
+                        packed[dst_start..dst_start + SWAR_PACK_TILE_WORDS]
+                            .copy_from_slice(&row[src_start..src_start + SWAR_PACK_TILE_WORDS]);
+                    }
+                }
+                t += 8;
             }
-            t += 1;
+            while t < tiles_256 {
+                let w_off: usize = t * SWAR_PACK_TILE_WORDS;
+                let base: usize = t * tile_stride;
+                for plane in 0..planes {
+                    let src_start: usize = plane * wpp + w_off;
+                    let dst_start: usize = base + plane * SWAR_PACK_TILE_WORDS;
+                    packed[dst_start..dst_start + SWAR_PACK_TILE_WORDS]
+                        .copy_from_slice(&words[src_start..src_start + SWAR_PACK_TILE_WORDS]);
+                }
+                t += 1;
+            }
         }
         packed
     }

@@ -184,8 +184,23 @@ pub(crate) const TBM_DIR_L32_FB_SHIFT: u32 = 31;
 /// 31-bit mask extracting the target 256-entry L3 table slot from a compressed single-`/24` `TBM_DIR_L32_TAG` entry.
 pub(crate) const TBM_DIR_L32_L3_MASK: u64 = 0x7FFF_FFFF;
 
-/// Number of entries in each flat IPv6 `/32` direct table (`2^16 = 65536` entries = 512 KiB).
+/// Number of entries in each flat IPv6 `/32` direct table (`2^16 = 65536` 32-bit entries = 256 KiB).
 pub(crate) const TBM_V6_L32_ENTRIES: usize = 65_536;
+
+/// Sign-bit tag on a 32-bit flat IPv6 `/32` table entry indicating a non-direct target (`dir_l32_ext` or [`TbmLeaf`]).
+pub(crate) const TBM_L32_EXT_TAG: u32 = 1u32 << 31;
+
+/// Secondary tag bit on a 32-bit flat IPv6 `/32` table entry selecting a compact [`TbmLeaf`] (`11`) over `dir_l32_ext` (`10`).
+pub(crate) const TBM_L32_LEAF_FLAG: u32 = 1u32 << 30;
+
+/// Combined 2-bit tag for a 32-bit flat IPv6 `/32` entry pointing to a compact [`TbmLeaf`] (`bits 31..30 == 11`).
+pub(crate) const TBM_L32_LEAF_TAG: u32 = TBM_L32_EXT_TAG | TBM_L32_LEAF_FLAG;
+
+/// 30-bit payload mask extracting a `dir_l32_ext` or [`TbmLeaf`] index from a tagged 32-bit flat IPv6 `/32` entry.
+pub(crate) const TBM_L32_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
+
+/// Sentinel 32-bit entry referenced by non-flat IPv6 batch slots to eliminate per-lane null pointer checks.
+pub(crate) const TBM_L32_FALLBACK_SENTINEL: u32 = u32::MAX;
 
 /// Minimum L3 child tables under an IPv6 `/16` L2 table required to promote directly to a flat `/32` table.
 pub(crate) const TBM_V6_L32_PROMOTE_L3_COUNT: usize = 16;
@@ -228,6 +243,21 @@ pub(crate) const TBM_V6_L2_DEPTH: u8 = 24;
 
 /// Prefix bit depth covered by an IPv6 L3 `/32` sub-table (`16 + 8 + 8 = 32`) in DIR-16+8+8.
 pub(crate) const TBM_V6_L3_DEPTH: u8 = 32;
+
+/// Number of entries in each 8-bit IPv6 L4 `/48` direct sub-table (`2^8 = 256` entries = 2 KiB).
+pub(crate) const TBM_V6_L48_ENTRIES: usize = 256;
+
+/// Prefix bit depth covered by an IPv6 L4 `/48` sub-table (`32 + 8 + 8 = 48`).
+pub(crate) const TBM_V6_L48_DEPTH: u8 = 48;
+
+/// Right shift extracting the 8-bit `byte4` (`/40` selector, bits `32..40`) from the upper 64 bits of an IPv6 address.
+pub(crate) const TBM_V6_L40_SHIFT: u32 = 24;
+
+/// Right shift extracting the 8-bit `byte5` (`/48` index, bits `40..48`) from the upper 64 bits of an IPv6 address.
+pub(crate) const TBM_V6_L48_SHIFT: u32 = 16;
+
+/// Initial nibble shift for IPv6 Tree-Bitmap traversal immediately below an L4 `/48` sub-table (`128 - 48 - 4`).
+pub(crate) const TBM_V6_L48_START_SHIFT: u32 = 76;
 
 /// Right shift extracting the 8-bit IPv4 L2 index (bits `16..24`, third octet) from a host-order `u32`.
 pub(crate) const TBM_V4_L2_SHIFT: u32 = 8;

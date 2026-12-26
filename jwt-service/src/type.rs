@@ -6,3 +6,25 @@ pub(crate) type FastExtraClaims<'a> =
 
 /// Zero-allocation scanned borrowed extra-claims tuple: `(sub, iss, exp, iat, saw_aud, entry_count)`.
 pub(crate) type BorrowedExtraScan<'a> = (&'a str, &'a str, usize, usize, bool, usize);
+
+/// Preloaded AArch64 NEON Base64URL decode and plain-ASCII validation register tables.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) type NeonB64DecodeLuts = (
+    (uint8x16_t, uint8x16_t, uint8x16_t),
+    (uint8x16_t, int8x16_t),
+);
+
+/// Preloaded AArch64 NEON Base64URL short-tail encode register tables.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) type NeonB64EncodeLuts = (
+    uint8x16_t,
+    uint32x4_t,
+    uint32x4_t,
+    int16x8_t,
+    int16x8_t,
+    uint8x16x4_t,
+);
+
+/// Dummy Base64URL decode table token on non-AArch64 targets.
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+pub(crate) type NeonB64DecodeLuts = u8;

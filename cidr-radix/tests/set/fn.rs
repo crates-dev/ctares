@@ -2364,3 +2364,252 @@ fn test_ipv6_direct_l32_flat_and_single_byte2_jump_lifecycle() {
         );
     }
 }
+
+#[test]
+fn test_ipv6_direct_l48_promotion_mismatch_reclaim_and_batch_parity() {
+    let mut map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = map.insert(IpCidr::parse("::/0").unwrap(), 1);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8::/32").unwrap(), 32);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0010::/48").unwrap(), 481);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0020::/48").unwrap(), 482);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0020:1000::/52").unwrap(), 521);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0020:2000::/52").unwrap(), 522);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0020:3000::/64").unwrap(), 641);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0020:3001::/64").unwrap(), 642);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0030::/44").unwrap(), 441);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0040::/46").unwrap(), 461);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0050:0001::/64").unwrap(), 643);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0050:0002::/64").unwrap(), 644);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0050:0003::/64").unwrap(), 645);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0050:0004::/64").unwrap(), 646);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0050:0005::/64").unwrap(), 647);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0050:0006::/64").unwrap(), 648);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0050:0007::/64").unwrap(), 649);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0050:0008::/64").unwrap(), 650);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0050:0009::/64").unwrap(), 651);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0060::/48").unwrap(), 486);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0060:abcd::/64").unwrap(), 6460);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db9:0010::/48").unwrap(), 9481);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db9:0020::/48").unwrap(), 9482);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0dba:0100::/48").unwrap(), 10481);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0dba:0200::/48").unwrap(), 10482);
+    let probes: [Ipv6Addr; 16] = [
+        Ipv6Addr::from_str("2001:0db8:0010::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0020::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0020:1000::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0020:2000::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0020:3000::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0020:3001::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:003f::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0043::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0050:0009::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0050:00ff::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0060:abcd::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0060:0000::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db8:0110::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db9:0010::1").unwrap(),
+        Ipv6Addr::from_str("2001:0db9:0210::1").unwrap(),
+        Ipv6Addr::from_str("2001:0dba:0200::1").unwrap(),
+    ];
+    let expected: [u32; 16] = [
+        481, 482, 521, 522, 641, 642, 441, 461, 651, 32, 6460, 486, 32, 9481, 1, 10482,
+    ];
+    for (ip, want) in probes.iter().zip(expected.iter()) {
+        assert_eq!(map.get_v6(*ip), Some(want));
+    }
+    let mut batch_qs: Vec<u128> = Vec::with_capacity(96);
+    for k in 0..96usize {
+        batch_qs.push(u128::from(probes[k % probes.len()]));
+    }
+    let batch_res: Vec<Option<&u32>> = map.lookup_v6_u128_batch(&batch_qs);
+    for (idx, &raw) in batch_qs.iter().enumerate() {
+        assert_eq!(batch_res[idx], map.get_v6(Ipv6Addr::from(raw)));
+    }
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:0db8:0050:0009::/64").unwrap()),
+        Some(651)
+    );
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:0db8:0060:abcd::/64").unwrap()),
+        Some(6460)
+    );
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:0db9:0010::/48").unwrap()),
+        Some(9481)
+    );
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:0db9:0020::/48").unwrap()),
+        Some(9482)
+    );
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0dbb:0010::/48").unwrap(), 11481);
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0dbb:0020::/48").unwrap(), 11482);
+    assert_eq!(
+        map.get_v6(Ipv6Addr::from_str("2001:0dbb:0010::1").unwrap()),
+        Some(&11481)
+    );
+    assert_eq!(
+        map.get_v6(Ipv6Addr::from_str("2001:0dbb:0020::1").unwrap()),
+        Some(&11482)
+    );
+    assert_eq!(
+        map.get_v6(Ipv6Addr::from_str("2001:0dbb:0110::1").unwrap()),
+        Some(&1)
+    );
+    let _: Option<u32> = map.insert(IpCidr::parse("2001:0db8:0100::/48").unwrap(), 4899);
+    assert_eq!(
+        map.get_v6(Ipv6Addr::from_str("2001:0db8:0100::1").unwrap()),
+        Some(&4899)
+    );
+    assert_eq!(
+        map.get_v6(Ipv6Addr::from_str("2001:0db8:0020:3001::1").unwrap()),
+        Some(&642)
+    );
+    for cidr_s in [
+        "::/0",
+        "2001:0db8::/32",
+        "2001:0db8:0010::/48",
+        "2001:0db8:0020::/48",
+        "2001:0db8:0020:1000::/52",
+        "2001:0db8:0020:2000::/52",
+        "2001:0db8:0020:3000::/64",
+        "2001:0db8:0020:3001::/64",
+        "2001:0db8:0030::/44",
+        "2001:0db8:0040::/46",
+        "2001:0db8:0050:0001::/64",
+        "2001:0db8:0050:0002::/64",
+        "2001:0db8:0050:0003::/64",
+        "2001:0db8:0050:0004::/64",
+        "2001:0db8:0050:0005::/64",
+        "2001:0db8:0050:0006::/64",
+        "2001:0db8:0050:0007::/64",
+        "2001:0db8:0050:0008::/64",
+        "2001:0db8:0060::/48",
+        "2001:0dba:0100::/48",
+        "2001:0dba:0200::/48",
+        "2001:0dbb:0010::/48",
+        "2001:0dbb:0020::/48",
+        "2001:0db8:0100::/48",
+    ] {
+        assert!(map.remove(IpCidr::parse(cidr_s).unwrap()).is_some());
+    }
+    assert!(map.is_empty());
+    let mut leaf_v6: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = leaf_v6.insert(IpCidr::parse("::/0").unwrap(), 1);
+    let _: Option<u32> = leaf_v6.insert(IpCidr::parse("2001:0db8:0100::/48").unwrap(), 101);
+    let _: Option<u32> = leaf_v6.insert(IpCidr::parse("2001:0db8:0200::/48").unwrap(), 102);
+    let _: Option<u32> = leaf_v6.insert(IpCidr::parse("2001:0db9::/32").unwrap(), 200);
+    let _: Option<u32> = leaf_v6.insert(IpCidr::parse("2001:0dba::/32").unwrap(), 201);
+    let _: Option<u32> = leaf_v6.insert(IpCidr::parse("2001:0dbb::/32").unwrap(), 202);
+    let leaf_ip: u128 = u128::from(Ipv6Addr::from_str("2001:0db8:0100::1").unwrap());
+    let inline_ip: u128 = u128::from(Ipv6Addr::from_str("2001:0db9::1").unwrap());
+    let mut mix_qs: Vec<u128> = Vec::with_capacity(128);
+    for _ in 0..2usize {
+        for pat in 0..16usize {
+            mix_qs.push(if (pat & 1) != 0 { leaf_ip } else { inline_ip });
+            mix_qs.push(if (pat & 2) != 0 { leaf_ip } else { inline_ip });
+            mix_qs.push(if (pat & 4) != 0 { leaf_ip } else { inline_ip });
+            mix_qs.push(if (pat & 8) != 0 { leaf_ip } else { inline_ip });
+        }
+    }
+    let mix_res: Vec<Option<&u32>> = leaf_v6.lookup_v6_u128_batch(&mix_qs);
+    for (idx, &raw) in mix_qs.iter().enumerate() {
+        assert_eq!(mix_res[idx], leaf_v6.get_v6(Ipv6Addr::from(raw)));
+    }
+    let mut flat_map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("::/0").unwrap(), 1);
+    for b2 in 0..20u16 {
+        for b3_hi in 0..5u16 {
+            let s1: u16 = (b2 << 8) | (b3_hi << 4);
+            let addr: Ipv6Addr = Ipv6Addr::new(0x2001, s1, 0, 0, 0, 0, 0, 0);
+            let _: Option<u32> = flat_map.insert(
+                IpCidr::V6(Ipv6Cidr::new(addr, 32).unwrap()),
+                100 + u32::from(b2) * 10 + u32::from(b3_hi),
+            );
+        }
+    }
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0000:1234::/48").unwrap(), 5001);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0010:0100::/48").unwrap(), 5002);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0010:0200::/48").unwrap(), 5003);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0020:0010::/48").unwrap(), 5004);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0020:0020::/48").unwrap(), 5005);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0020:0030::/48").unwrap(), 5006);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0020:0040::/48").unwrap(), 5007);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0020:0050::/48").unwrap(), 5008);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0040:0001::/48").unwrap(), 5009);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0080:1234::/48").unwrap(), 5011);
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2400::/16").unwrap(), 6000);
+    let ip_direct: u128 = u128::from(Ipv6Addr::from_str("2001:0030::1").unwrap());
+    let ip_ext_hit: u128 = u128::from(Ipv6Addr::from_str("2001:0000:1234::1").unwrap());
+    let ip_ext_miss: u128 = u128::from(Ipv6Addr::from_str("2001:0000:5678::1").unwrap());
+    let ip_leaf: u128 = u128::from(Ipv6Addr::from_str("2001:0010:0100::1").unwrap());
+    let ip_l48: u128 = u128::from(Ipv6Addr::from_str("2001:0020:0030::1").unwrap());
+    let ip_l48_miss: u128 = u128::from(Ipv6Addr::from_str("2001:0020:0130::1").unwrap());
+    let ip_fb: u128 = u128::from(Ipv6Addr::from_str("2400::1").unwrap());
+    let mut flat_qs: Vec<u128> = Vec::with_capacity(208);
+    for pat in 0..16usize {
+        flat_qs.push(if (pat & 1) != 0 {
+            ip_ext_hit
+        } else {
+            ip_direct
+        });
+        flat_qs.push(if (pat & 2) != 0 {
+            ip_ext_miss
+        } else {
+            ip_direct
+        });
+        flat_qs.push(if (pat & 4) != 0 {
+            ip_ext_hit
+        } else {
+            ip_direct
+        });
+        flat_qs.push(if (pat & 8) != 0 {
+            ip_ext_miss
+        } else {
+            ip_direct
+        });
+    }
+    for _ in 0..16usize {
+        flat_qs.push(ip_direct);
+        flat_qs.push(ip_ext_hit);
+        flat_qs.push(ip_leaf);
+        flat_qs.push(ip_l48);
+        flat_qs.push(ip_fb);
+        flat_qs.push(ip_l48_miss);
+        flat_qs.push(ip_direct);
+        flat_qs.push(ip_ext_miss);
+    }
+    let flat_res: Vec<Option<&u32>> = flat_map.lookup_v6_u128_batch(&flat_qs);
+    for (idx, &raw) in flat_qs.iter().enumerate() {
+        assert_eq!(flat_res[idx], flat_map.get_v6(Ipv6Addr::from(raw)));
+    }
+    assert_eq!(
+        flat_map.remove(IpCidr::parse("2001:0080:1234::/48").unwrap()),
+        Some(5011)
+    );
+    assert_eq!(
+        flat_map.remove(IpCidr::parse("2001:0040:0001::/48").unwrap()),
+        Some(5009)
+    );
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0040:0002::/48").unwrap(), 5010);
+    assert_eq!(
+        flat_map.get_v6(Ipv6Addr::from_str("2001:0040:0002::1").unwrap()),
+        Some(&5010)
+    );
+    assert_eq!(
+        flat_map.remove(IpCidr::parse("2001:0040:0002::/48").unwrap()),
+        Some(5010)
+    );
+    assert_eq!(
+        flat_map.remove(IpCidr::parse("2001:0010:0100::/48").unwrap()),
+        Some(5002)
+    );
+    assert_eq!(
+        flat_map.remove(IpCidr::parse("2001:0010:0200::/48").unwrap()),
+        Some(5003)
+    );
+    let _: Option<u32> = flat_map.insert(IpCidr::parse("2001:0000::/24").unwrap(), 9999);
+    assert_eq!(
+        flat_map.get_v6(Ipv6Addr::from_str("2001:0000:5678::1").unwrap()),
+        Some(&100)
+    );
+}

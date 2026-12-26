@@ -25,9 +25,9 @@ use std::arch::x86_64::{
 use std::arch::{
     aarch64::{
         uint32x4_t, vandq_u32, vbslq_u32, vceqq_u32, vceqzq_u32, vdupq_n_u32, veorq_u32,
-        vgetq_lane_u32, vld1q_u32, vld1q_u64, vmaxvq_u32, vnegq_s32, vorrq_u32, vpmaxq_u32,
-        vreinterpretq_s32_u32, vreinterpretq_u32_u64, vshlq_n_u32, vshlq_u32, vshrq_n_u32,
-        vuzp1q_u32, vuzp2q_u32,
+        vgetq_lane_u32, vld1q_u32, vld1q_u64, vmaxq_u32, vmaxvq_u32, vnegq_s32, vorrq_u32,
+        vpmaxq_u32, vreinterpretq_s32_u32, vreinterpretq_u32_u64, vshlq_n_u32, vshlq_u32,
+        vshrq_n_u32, vuzp1q_u32, vuzp2q_u32,
     },
     asm,
 };
@@ -35,6 +35,5 @@ use std::{
     error::Error,
     fmt, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    ptr::null,
     str::{self, FromStr},
 };

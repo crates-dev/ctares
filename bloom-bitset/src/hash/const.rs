@@ -60,6 +60,9 @@ pub(crate) const HALF_BIT_TABLE_16: [u8; 16] =
 pub(crate) const HALF_DUP_0_8_16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8];
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const HALF_LANE_0_7_16: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HALF_LANE_P1_SH3_16: [u8; 16] =
+    [8, 16, 24, 32, 40, 48, 56, 0, 8, 16, 24, 32, 40, 48, 56, 0];
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(

@@ -164,6 +164,51 @@ impl<N> MaglevHash<N> {
         let dst: *mut Option<&'a N> = out.as_mut_ptr();
         if size_of_val(table) <= MAGLEV_DIRECT_MAX_BYTES {
             let mut i: usize = 0;
+            while i + 8 <= len {
+                let [h0, h1, h2, h3]: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
+                    [
+                        keys.get_unchecked(i).as_ref(),
+                        keys.get_unchecked(i + 1).as_ref(),
+                        keys.get_unchecked(i + 2).as_ref(),
+                        keys.get_unchecked(i + 3).as_ref(),
+                    ]
+                });
+                let [h4, h5, h6, h7]: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
+                    [
+                        keys.get_unchecked(i + 4).as_ref(),
+                        keys.get_unchecked(i + 5).as_ref(),
+                        keys.get_unchecked(i + 6).as_ref(),
+                        keys.get_unchecked(i + 7).as_ref(),
+                    ]
+                });
+                let s0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s4: usize = (((h4 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s5: usize = (((h5 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s6: usize = (((h6 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s7: usize = (((h7 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                unsafe {
+                    let n0: usize = decode(*tbl_ptr.add(s0));
+                    let n1: usize = decode(*tbl_ptr.add(s1));
+                    let n2: usize = decode(*tbl_ptr.add(s2));
+                    let n3: usize = decode(*tbl_ptr.add(s3));
+                    let n4: usize = decode(*tbl_ptr.add(s4));
+                    let n5: usize = decode(*tbl_ptr.add(s5));
+                    let n6: usize = decode(*tbl_ptr.add(s6));
+                    let n7: usize = decode(*tbl_ptr.add(s7));
+                    dst.add(i).write(Some(values.get_unchecked(n0)));
+                    dst.add(i + 1).write(Some(values.get_unchecked(n1)));
+                    dst.add(i + 2).write(Some(values.get_unchecked(n2)));
+                    dst.add(i + 3).write(Some(values.get_unchecked(n3)));
+                    dst.add(i + 4).write(Some(values.get_unchecked(n4)));
+                    dst.add(i + 5).write(Some(values.get_unchecked(n5)));
+                    dst.add(i + 6).write(Some(values.get_unchecked(n6)));
+                    dst.add(i + 7).write(Some(values.get_unchecked(n7)));
+                }
+                i += 8;
+            }
             while i + 4 <= len {
                 let [h0, h1, h2, h3]: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
                     [

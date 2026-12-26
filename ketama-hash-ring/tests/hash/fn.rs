@@ -96,6 +96,32 @@ fn test_hash_bytes_all_length_classes_and_hash_key() {
         KetamaHasher::hash_key("consistent-key")
     );
     assert_ne!(KetamaHasher::hash_key(&1u64), KetamaHasher::hash_key(&2u64));
+    let mut mix_ring: ConsistentHashRing<usize> = ConsistentHashRing::new(16);
+    for idx in 0..8usize {
+        mix_ring.add_node(format!("mix-{idx}"), idx);
+    }
+    let mix_med: [&[u8]; 4] = [
+        b"0123456789abcdef0",
+        b"0123456789abcdef0123",
+        b"0123456789abcdef012345678",
+        b"0123456789abcdef0123456789abcdef",
+    ];
+    let mut got_med: Vec<Option<&usize>> = Vec::new();
+    mix_ring.get_batch_into(&mix_med, &mut got_med);
+    for i in 0..4usize {
+        assert_eq!(got_med[i], mix_ring.get(mix_med[i]));
+    }
+    let mix_short: [&[u8]; 4] = [
+        b"01234567",
+        b"0123456789",
+        b"0123456789abc",
+        b"0123456789abcdef",
+    ];
+    let mut got_short: Vec<Option<&usize>> = Vec::new();
+    mix_ring.get_batch_into(&mix_short, &mut got_short);
+    for i in 0..4usize {
+        assert_eq!(got_short[i], mix_ring.get(mix_short[i]));
+    }
 }
 
 #[test]
@@ -534,7 +560,7 @@ fn test_maglev_and_ring_hash_bytes_4_and_large_table_prefetch_parity() {
         .map(|i: usize| (format!("node-{i:02}"), i))
         .collect();
     let mag_direct: MaglevHash<usize> = MaglevHash::with_table_size(nodes.clone(), 4_099);
-    let mag_large_u8: MaglevHash<usize> = MaglevHash::with_table_size(nodes.clone(), 131_101);
+    let mag_large_u8: MaglevHash<usize> = MaglevHash::with_table_size(nodes.clone(), 262_147);
     let mut ring: ConsistentHashRing<usize> = ConsistentHashRing::new(32);
     for (id, v) in nodes {
         ring.add_node(id, v);

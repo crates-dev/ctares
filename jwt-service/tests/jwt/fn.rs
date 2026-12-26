@@ -2628,4 +2628,263 @@ fn test_generate_tokens_batch_into_parity_and_edges() {
         )
         .unwrap();
     assert_eq!(exact_ranges.len(), 4);
+    let mut long_iss_cfg: JwtConfig = JwtConfig::default();
+    long_iss_cfg.set_secret("test_secret_key".to_string());
+    long_iss_cfg.set_issuer("i".repeat(72));
+    long_iss_cfg.set_expiration_seconds(3600);
+    let long_iss_svc: JwtService = JwtService::from(long_iss_cfg);
+    long_iss_svc
+        .generate_token_strings_batch_into(
+            &["s0", "s1", "s2", "s3"],
+            &mut exact_buf,
+            &mut exact_ranges,
+        )
+        .unwrap();
+    assert_eq!(exact_ranges.len(), 4);
+    let mut cached_toks: Vec<String> = Vec::with_capacity(16);
+    for round in 0..2usize {
+        exact_svc
+            .generate_token_strings_batch_into(
+                &["sub_a", "sub_b", "sub_c", "sub_d"],
+                &mut exact_buf,
+                &mut exact_ranges,
+            )
+            .unwrap();
+        assert_eq!(exact_ranges.len(), 4);
+        if round == 0 {
+            for r in &exact_ranges {
+                cached_toks.push(from_utf8(&exact_buf[r.clone()]).unwrap().to_owned());
+            }
+        }
+    }
+    let mut short_sub_toks: Vec<String> = Vec::with_capacity(12);
+    for tok in cached_toks.iter().take(4) {
+        short_sub_toks.push(tok.clone());
+    }
+    for idx in 0..4usize {
+        short_sub_toks.push(
+            exact_svc
+                .generate_token(format!("s{idx}"))
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    for idx in 0..4usize {
+        short_sub_toks.push(
+            exact_svc
+                .generate_token(format!("short_diff_{idx}"))
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    let mut val_out: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> = Vec::new();
+    exact_svc.validate_tokens_batch_into(&short_sub_toks, &mut val_out);
+    assert_eq!(val_out.len(), 12);
+    assert!(val_out.iter().all(Result::is_ok));
+    let mut extra_toks: Vec<String> = Vec::with_capacity(16);
+    for idx in 0..4usize {
+        let mut m: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = m.insert("k".to_string(), json!(idx));
+        extra_toks.push(
+            exact_svc
+                .generate_token_with_extra_claims(
+                    format!("shared_prefix_subject_0123456789_{idx}"),
+                    m,
+                )
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    for idx in 0..4usize {
+        let mut m: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = m.insert("k".to_string(), json!(idx));
+        extra_toks.push(
+            exact_svc
+                .generate_token_with_extra_claims(
+                    format!("other_prefix_subject_0123456789_{idx}"),
+                    m,
+                )
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    for idx in 0..4usize {
+        let mut m: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = m.insert("k".to_string(), json!(idx));
+        extra_toks.push(
+            exact_svc
+                .generate_token_with_extra_claims(format!("d{idx}_diff"), m)
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    let mut extra_out: Vec<Result<usize, JwtValidationError>> = Vec::new();
+    exact_svc.validate_tokens_extra_borrowed_batch_into(
+        &extra_toks,
+        &mut extra_out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(extra_out.len(), 12);
+    assert!(extra_out.iter().all(Result::is_ok));
+    let mut short_v_toks: Vec<String> = Vec::with_capacity(8);
+    for s_len in [2usize, 10, 22, 34] {
+        let mut s_cfg: JwtConfig = JwtConfig::default();
+        s_cfg.set_secret("test_secret_key".to_string());
+        s_cfg.set_issuer("i".repeat(s_len));
+        s_cfg.set_expiration_seconds(3600);
+        let s_svc: JwtService = JwtService::from(s_cfg);
+        s_svc
+            .generate_token_strings_batch_into(
+                &["a", "bb", "ccc", "dddd"],
+                &mut exact_buf,
+                &mut exact_ranges,
+            )
+            .unwrap();
+        short_v_toks.clear();
+        for r in &exact_ranges {
+            short_v_toks.push(from_utf8(&exact_buf[r.clone()]).unwrap().to_owned());
+        }
+        s_svc.validate_tokens_batch_into(&short_v_toks, &mut val_out);
+        assert_eq!(val_out.len(), 4);
+        assert!(val_out.iter().all(Result::is_ok));
+    }
+    let mut alt_exp_cfg: JwtConfig = JwtConfig::default();
+    alt_exp_cfg.set_secret("test_secret_key".to_string());
+    alt_exp_cfg.set_issuer("i".repeat(31));
+    alt_exp_cfg.set_expiration_seconds(7200);
+    let alt_exp_svc: JwtService = JwtService::from(alt_exp_cfg);
+    alt_exp_svc
+        .generate_token_strings_batch_into(
+            &["e0", "e1", "e2", "e3"],
+            &mut exact_buf,
+            &mut exact_ranges,
+        )
+        .unwrap();
+    assert_eq!(exact_ranges.len(), 4);
+    let mut alt_iss_same_len_cfg: JwtConfig = JwtConfig::default();
+    alt_iss_same_len_cfg.set_secret("test_secret_key".to_string());
+    alt_iss_same_len_cfg.set_issuer("j".repeat(31));
+    alt_iss_same_len_cfg.set_expiration_seconds(7200);
+    let alt_iss_same_len_svc: JwtService = JwtService::from(alt_iss_same_len_cfg);
+    alt_iss_same_len_svc
+        .generate_token_strings_batch_into(
+            &["e0", "e1", "e2", "e3"],
+            &mut exact_buf,
+            &mut exact_ranges,
+        )
+        .unwrap();
+    assert_eq!(exact_ranges.len(), 4);
+    let tiny_tok: String = sign_raw_hs256_payload(r#"{"sub":"u"}"#, b"test_secret_key");
+    let p_a: String = exact_svc
+        .generate_token("shared_p64_alpha_0123456789_001")
+        .unwrap()
+        .get_token()
+        .to_owned();
+    let p_b: String = exact_svc
+        .generate_token("other_p64_beta_0123456789_002")
+        .unwrap()
+        .get_token()
+        .to_owned();
+    let branch_toks: Vec<String> = vec![
+        tiny_tok.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_b.clone(),
+        p_b.clone(),
+        p_b.clone(),
+        p_b.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_b.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_a.clone(),
+        p_b.clone(),
+    ];
+    exact_svc.validate_tokens_batch_into(&branch_toks, &mut val_out);
+    assert_eq!(val_out.len(), branch_toks.len());
+    exact_svc.validate_tokens_extra_borrowed_batch_into(
+        &branch_toks,
+        &mut extra_out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(extra_out.len(), branch_toks.len());
+    let long_prefix_a: String =
+        "shared_128_prefix_alpha_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789".to_string();
+    let long_prefix_b: String =
+        "shared_128_prefix_bravo_9876543210_zyxwvutsrqponmlkjihgfedcba_9876543210".to_string();
+    let mut tok_128: Vec<String> = Vec::with_capacity(16);
+    for k in 0..8usize {
+        let mut bm: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = bm.insert("uid".to_string(), json!(100 + k));
+        tok_128.push(
+            exact_svc
+                .generate_token_with_extra_claims(format!("{long_prefix_a}_{k}"), bm)
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    for k in 0..8usize {
+        let mut bm: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = bm.insert("uid".to_string(), json!(200 + k));
+        tok_128.push(
+            exact_svc
+                .generate_token_with_extra_claims(format!("{long_prefix_b}_{k}"), bm)
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    exact_svc.validate_tokens_extra_borrowed_batch_into(
+        &tok_128,
+        &mut extra_out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(extra_out.len(), 16);
+    assert!(extra_out.iter().all(Result::is_ok));
+    let quad_len_subs: [&str; 16] = [
+        "s0",
+        "s1",
+        "s2",
+        "s3",
+        "medium_sub_0001",
+        "medium_sub_0002",
+        "medium_sub_0003",
+        "medium_sub_0004",
+        "longer_subject_28_bytes_0001",
+        "longer_subject_28_bytes_0002",
+        "longer_subject_28_bytes_0003",
+        "longer_subject_28_bytes_0004",
+        "very_long_subject_exceeding_36_raw_bytes_fallback_0001",
+        "very_long_subject_exceeding_36_raw_bytes_fallback_0002",
+        "very_long_subject_exceeding_36_raw_bytes_fallback_0003",
+        "very_long_subject_exceeding_36_raw_bytes_fallback_0004",
+    ];
+    exact_svc
+        .generate_token_strings_batch_into(&quad_len_subs, &mut exact_buf, &mut exact_ranges)
+        .unwrap();
+    assert_eq!(exact_ranges.len(), 16);
+    let mut quad_len_toks: Vec<String> = Vec::with_capacity(16);
+    for r in &exact_ranges {
+        quad_len_toks.push(from_utf8(&exact_buf[r.clone()]).unwrap().to_owned());
+    }
+    exact_svc.validate_tokens_batch_into(&quad_len_toks, &mut val_out);
+    assert_eq!(val_out.len(), 16);
+    assert!(val_out.iter().all(Result::is_ok));
 }
