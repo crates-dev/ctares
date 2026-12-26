@@ -309,17 +309,9 @@ impl GlobSet {
         let bytes: &[u8] = candidate.as_bytes();
         let len: usize = bytes.len();
         if *lower_state == 0 {
-            if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
-                *lower_state = 1;
-            } else if len <= 256 {
-                let mut i: usize = 0;
-                while i < len {
-                    unsafe {
-                        stack_buf
-                            .get_unchecked_mut(i)
-                            .write(bytes.get_unchecked(i).to_ascii_lowercase());
-                    }
-                    i += 1;
+            if len <= 256 {
+                unsafe {
+                    ascii_lowercase_simd_into(bytes, stack_buf.as_mut_ptr().cast::<u8>());
                 }
                 *lower_state = 2;
             } else {
@@ -327,12 +319,10 @@ impl GlobSet {
                 *lower_state = 3;
             }
         }
-        match *lower_state {
-            1 => candidate,
-            2 => unsafe {
-                from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), len))
-            },
-            _ => heap_lower.as_str(),
+        if *lower_state == 2 {
+            unsafe { from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), len)) }
+        } else {
+            heap_lower.as_str()
         }
     }
 

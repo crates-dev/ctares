@@ -406,14 +406,30 @@ impl CronSchedule {
         } = self;
         if *seconds == 1 && *months == ALL_MONTHS_MASK && !*day_restricted && after_unix_secs >= 0 {
             let u_next: u64 = (after_unix_secs as u64) + 60;
-            let total_mins: u64 = u_next / 60;
-            let total_hours: u64 = u_next / 3_600;
             let start_days: u64 = u_next / 86_400;
+            let sod: u32 = (u_next - start_days * 86_400) as u32;
             let w7: u64 = *weekdays;
+            let hour: u32 = sod / 3_600;
+            let minute: u32 = (sod - hour * 3_600) / 60;
+            if w7 == ALL_WEEKDAYS_MASK {
+                let m_rem: u64 = *minutes & (!0u64 << minute);
+                let h_cur: u64 = *hours & (!0u64 << hour);
+                let h_nxt: u64 = *hours & (!0u64 << (hour + 1));
+                let h_rem: u64 = if m_rem != 0 { h_cur } else { h_nxt };
+                if h_rem != 0 {
+                    let h: u32 = h_rem.trailing_zeros();
+                    let m_mask: u64 = if h == hour { m_rem } else { *minutes };
+                    let m: u32 = m_mask.trailing_zeros();
+                    return Some(
+                        (start_days as i64) * 86_400 + i64::from(h) * 3_600 + i64::from(m) * 60,
+                    );
+                }
+                let first_hm_secs: i64 = i64::from(hours.trailing_zeros()) * 3_600
+                    + i64::from(minutes.trailing_zeros()) * 60;
+                return Some(((start_days as i64) + 1) * 86_400 + first_hm_secs);
+            }
             let dow: u8 = ((start_days + 4) % 7) as u8;
             if (w7 & (1u64 << dow)) != 0 {
-                let minute: u32 = (total_mins - total_hours * 60) as u32;
-                let hour: u32 = (total_hours - start_days * 24) as u32;
                 let m_rem: u64 = *minutes & (!0u64 << minute);
                 let h_cur: u64 = *hours & (!0u64 << hour);
                 let h_nxt: u64 = *hours & (!0u64 << (hour + 1));
@@ -579,6 +595,61 @@ impl CronSchedule {
         Some((next_month_start + i64::from(matched_day - 1)) * 86_400 + first_hms_secs)
     }
 
+    /// Fills `dst[1..count]` for single-HMS schedules restricted only by weekday mask via a 7-entry step LUT.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - First already-written matching timestamp at `dst[0]`.
+    /// - `u8` - Weekday index (`0..=6`) of `first_ts`.
+    /// - `u64` - Doubled 14-bit weekday mask `weekdays | (weekdays << 7)`.
+    /// - `usize` - Total number of entries to produce (`>= 2`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= count`.
+    #[inline(never)]
+    unsafe fn fill_single_hms_weekdays(
+        mut cur_ts: i64,
+        dow: u8,
+        w14: u64,
+        count: usize,
+        dst: *mut i64,
+    ) {
+        let mut step_secs: [i64; 7] = [0i64; 7];
+        let mut next_dows: [u8; 7] = [0u8; 7];
+        let mut d_idx: usize = 0;
+        while d_idx < 7 {
+            let delta: u32 = (w14 >> (d_idx + 1)).trailing_zeros() + 1;
+            step_secs[d_idx] = i64::from(delta) * 86_400;
+            let nd: usize = d_idx + (delta as usize);
+            next_dows[d_idx] = (if nd >= 7 { nd - 7 } else { nd }) as u8;
+            d_idx += 1;
+        }
+        let mut d: usize = dow as usize;
+        let mut written: usize = 1;
+        unsafe {
+            while written + 4 <= count {
+                let t0: i64 = cur_ts + *step_secs.get_unchecked(d);
+                d = *next_dows.get_unchecked(d) as usize;
+                let t1: i64 = t0 + *step_secs.get_unchecked(d);
+                d = *next_dows.get_unchecked(d) as usize;
+                let t2: i64 = t1 + *step_secs.get_unchecked(d);
+                d = *next_dows.get_unchecked(d) as usize;
+                let t3: i64 = t2 + *step_secs.get_unchecked(d);
+                d = *next_dows.get_unchecked(d) as usize;
+                cur_ts = t3;
+                dst.add(written).write(t0);
+                dst.add(written + 1).write(t1);
+                dst.add(written + 2).write(t2);
+                dst.add(written + 3).write(t3);
+                written += 4;
+            }
+            while written < count {
+                cur_ts += *step_secs.get_unchecked(d);
+                d = *next_dows.get_unchecked(d) as usize;
+                dst.add(written).write(cur_ts);
+                written += 1;
+            }
+        }
+    }
+
     /// Collects up to `count` subsequent matching Unix timestamps strictly greater than `after_unix_secs` into reusable `out`.
     ///
     /// Uses a zero-allocation stateful incremental `(year, month, day, hour, minute, second)` bitset-jump cursor
@@ -672,52 +743,14 @@ impl CronSchedule {
                 (y, m, ms, valid & (!0u64 << (d + 1)))
             };
         let single_zero_sec: bool = *seconds == 1;
-        let single_hms: bool =
-            single_zero_sec && (minutes.count_ones() == 1) && (hours.count_ones() == 1);
-        if single_hms && simple_weekdays {
-            let mut cur_ts: i64 = day_base + i64::from(hour) * 3600 + i64::from(minute) * 60;
-            while written + 4 <= count {
-                let d0: u32 = (w14 >> (dow + 1)).trailing_zeros() + 1;
-                let t0: i64 = cur_ts + i64::from(d0) * 86_400;
-                let n0: u8 = dow + (d0 as u8);
-                let w0: u8 = if n0 >= 7 { n0 - 7 } else { n0 };
-                let d1: u32 = (w14 >> (w0 + 1)).trailing_zeros() + 1;
-                let t1: i64 = t0 + i64::from(d1) * 86_400;
-                let n1: u8 = w0 + (d1 as u8);
-                let w1: u8 = if n1 >= 7 { n1 - 7 } else { n1 };
-                let d2: u32 = (w14 >> (w1 + 1)).trailing_zeros() + 1;
-                let t2: i64 = t1 + i64::from(d2) * 86_400;
-                let n2: u8 = w1 + (d2 as u8);
-                let w2: u8 = if n2 >= 7 { n2 - 7 } else { n2 };
-                let d3: u32 = (w14 >> (w2 + 1)).trailing_zeros() + 1;
-                let t3: i64 = t2 + i64::from(d3) * 86_400;
-                let n3: u8 = w2 + (d3 as u8);
-                dow = if n3 >= 7 { n3 - 7 } else { n3 };
-                cur_ts = t3;
-                unsafe {
-                    dst.add(written).write(t0);
-                    dst.add(written + 1).write(t1);
-                    dst.add(written + 2).write(t2);
-                    dst.add(written + 3).write(t3);
-                }
-                written += 4;
-            }
-            while written < count {
-                let delta: u32 = (w14 >> (dow + 1)).trailing_zeros() + 1;
-                cur_ts += i64::from(delta) * 86_400;
-                let next_dow: u8 = dow + (delta as u8);
-                dow = if next_dow >= 7 {
-                    next_dow - 7
-                } else {
-                    next_dow
-                };
-                unsafe {
-                    dst.add(written).write(cur_ts);
-                }
-                written += 1;
-            }
+        if single_zero_sec
+            && simple_weekdays
+            && (*minutes & (*minutes - 1)) == 0
+            && (*hours & (*hours - 1)) == 0
+        {
             unsafe {
-                out.set_len(written);
+                Self::fill_single_hms_weekdays(first_ts, dow, w14, count, dst);
+                out.set_len(count);
             }
             return;
         }
@@ -892,14 +925,30 @@ impl CronSchedule {
         } = self;
         if *seconds == 1 && *months == ALL_MONTHS_MASK && !*day_restricted && start_secs >= 0 {
             let u_start: u64 = start_secs as u64;
-            let total_mins: u64 = u_start / 60;
-            let total_hours: u64 = u_start / 3_600;
             let start_days: u64 = u_start / 86_400;
+            let sod: u32 = (u_start - start_days * 86_400) as u32;
             let w7: u64 = *weekdays;
+            let hour: u32 = sod / 3_600;
+            let minute: u32 = (sod - hour * 3_600) / 60;
+            if w7 == ALL_WEEKDAYS_MASK {
+                let m_rem: u64 = *minutes & (u64::MAX >> (63 - minute));
+                let h_cur: u64 = *hours & (u64::MAX >> (63 - hour));
+                let h_prv: u64 = ((*hours << 1) & (u64::MAX >> (63 - hour))) >> 1;
+                let h_rem: u64 = if m_rem != 0 { h_cur } else { h_prv };
+                if h_rem != 0 {
+                    let h: u32 = 63 - h_rem.leading_zeros();
+                    let m_mask: u64 = if h == hour { m_rem } else { *minutes };
+                    let m: u32 = 63 - m_mask.leading_zeros();
+                    return Some(
+                        (start_days as i64) * 86_400 + i64::from(h) * 3_600 + i64::from(m) * 60,
+                    );
+                }
+                let last_hm_secs: i64 = i64::from(63 - hours.leading_zeros()) * 3_600
+                    + i64::from(63 - minutes.leading_zeros()) * 60;
+                return Some(((start_days as i64) - 1) * 86_400 + last_hm_secs);
+            }
             let dow: u8 = ((start_days + 4) % 7) as u8;
             if (w7 & (1u64 << dow)) != 0 {
-                let minute: u32 = (total_mins - total_hours * 60) as u32;
-                let hour: u32 = (total_hours - start_days * 24) as u32;
                 let m_rem: u64 = *minutes & (u64::MAX >> (63 - minute));
                 let h_cur: u64 = *hours & (u64::MAX >> (63 - hour));
                 let h_prv: u64 = ((*hours << 1) & (u64::MAX >> (63 - hour))) >> 1;

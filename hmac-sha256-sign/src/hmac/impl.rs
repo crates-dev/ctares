@@ -296,25 +296,117 @@ impl HmacSha256Key {
             return;
         }
         out.reserve(len);
-        let mut i: usize = 0;
-        while i + 4 <= len {
-            let quad: [[u8; SHA256_DIGEST_LEN]; 4] = self.sign_batch_4([
-                messages[i],
-                messages[i + 1],
-                messages[i + 2],
-                messages[i + 3],
-            ]);
-            out.extend_from_slice(&quad);
-            i += 4;
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            let Self {
+                inner_state,
+                outer_state,
+            } = self;
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target and `out` has capacity `>= len`.
+            unsafe {
+                hmac_sha256_sign_batch_into_aarch64(inner_state, outer_state, messages, out);
+            }
         }
-        if i + 2 <= len {
-            let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
-                self.sign_batch_2([messages[i], messages[i + 1]]);
-            out.extend_from_slice(&pair);
-            i += 2;
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                let Self {
+                    inner_state,
+                    outer_state,
+                } = self;
+                // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
+                unsafe {
+                    hmac_sha256_sign_batch_into_aarch64(inner_state, outer_state, messages, out);
+                }
+                return;
+            }
+            let mut i: usize = 0;
+            while i + 4 <= len {
+                let quad: [[u8; SHA256_DIGEST_LEN]; 4] = self.sign_batch_4([
+                    messages[i],
+                    messages[i + 1],
+                    messages[i + 2],
+                    messages[i + 3],
+                ]);
+                out.extend_from_slice(&quad);
+                i += 4;
+            }
+            if i + 2 <= len {
+                let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
+                    self.sign_batch_2([messages[i], messages[i + 1]]);
+                out.extend_from_slice(&pair);
+                i += 2;
+            }
+            if i < len {
+                out.push(self.sign(messages[i]));
+            }
         }
-        if i < len {
-            out.push(self.sign(messages[i]));
+    }
+
+    /// Verifies an arbitrary slice of `(message, expected_tag)` pairs in constant time into reusable `out`.
+    ///
+    /// Uses 4-way register-resident ARMv8 SHA-2 constant-time SIMD tag comparison when available,
+    /// avoiding per-item stack stores and comparison call overhead.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&[u8], &[u8])]` - Slice of `(message, expected_tag)` pairs to verify.
+    /// - `&mut Vec<bool>` - Reusable output buffer cleared and populated with per-item verification results.
+    #[inline]
+    pub fn verify_batch_into(&self, items: &[(&[u8], &[u8])], out: &mut Vec<bool>) {
+        out.clear();
+        let len: usize = items.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            let Self {
+                inner_state,
+                outer_state,
+            } = self;
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target and `out` has capacity `>= len`.
+            unsafe {
+                hmac_sha256_verify_batch_into_aarch64(inner_state, outer_state, items, out);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                let Self {
+                    inner_state,
+                    outer_state,
+                } = self;
+                // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
+                unsafe {
+                    hmac_sha256_verify_batch_into_aarch64(inner_state, outer_state, items, out);
+                }
+                return;
+            }
+            let mut i: usize = 0;
+            while i + 2 <= len {
+                let pair: [[u8; SHA256_DIGEST_LEN]; 2] =
+                    self.sign_batch_2([items[i].0, items[i + 1].0]);
+                out.push(Sha256::constant_time_eq(&pair[0], items[i].1));
+                out.push(Sha256::constant_time_eq(&pair[1], items[i + 1].1));
+                i += 2;
+            }
+            if i < len {
+                out.push(self.verify(items[i].0, items[i].1));
+            }
         }
     }
 

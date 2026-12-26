@@ -226,6 +226,21 @@ impl<'a> Charset<'a> {
         Encode::execute(self.0, encode_str)
     }
 
+    /// Encodes input string using current charset directly into a reusable output buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The string to encode.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), EncodeError>` - Encoding result.
+    #[inline(always)]
+    pub fn encode_into(&self, encode_str: &str, out: &mut String) -> Result<(), EncodeError> {
+        Encode::execute_into(self.0, encode_str, out)
+    }
+
     /// Decodes input string using current charset.
     ///
     /// # Arguments
@@ -238,5 +253,20 @@ impl<'a> Charset<'a> {
     #[inline(always)]
     pub fn decode(&self, decode_str: &str) -> Result<String, DecodeError> {
         Decode::execute(self.0, decode_str)
+    }
+
+    /// Decodes input string using current charset directly into a reusable output buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The string to decode.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), DecodeError>` - Decoding result.
+    #[inline(always)]
+    pub fn decode_into(&self, decode_str: &str, out: &mut String) -> Result<(), DecodeError> {
+        Decode::execute_into(self.0, decode_str, out)
     }
 }

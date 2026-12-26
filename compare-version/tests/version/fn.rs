@@ -372,4 +372,45 @@ fn test_version_packed_fast_path_boundaries_and_ranges() {
     assert!(CompareVersion::compare_version("1234567.8.9", "1.0.0").is_ok());
     assert!(CompareVersion::compare_version("12345a.8.9", "1.0.0").is_err());
     assert!(CompareVersion::compare_version("123456.123456.7890", "1.0.0").is_ok());
+    assert!(CompareVersion::matches_comparator("12.34.56", "=12.34.56").unwrap());
+    assert!(!CompareVersion::matches_comparator("12.34.56", "=12.34.57").unwrap());
+    assert!(CompareVersion::matches_comparator("12.34.56", ">=12.34.56").unwrap());
+    assert!(CompareVersion::matches_comparator("12.34.56", ">12.34.55").unwrap());
+    assert!(!CompareVersion::matches_comparator("12.34.56", ">12.34.56").unwrap());
+    assert!(CompareVersion::matches_comparator("12.34.56", "<=12.34.56").unwrap());
+    assert!(CompareVersion::matches_comparator("12.34.56", "<12.34.57").unwrap());
+    assert!(!CompareVersion::matches_comparator("12.34.56", "<12.34.56").unwrap());
+    assert!(CompareVersion::matches_comparator("12.34.56", "^12.0.0").unwrap());
+    assert!(CompareVersion::matches_comparator("12.34.56", "~12.34.0").unwrap());
+    assert!(
+        CompareVersion::satisfies_all("12.34.56", &[">=12.0.0", "<13.0.0", "^12.34.0"]).unwrap()
+    );
+    assert!(!CompareVersion::satisfies_all("12.34.56", &[">=12.0.0", "<12.34.56"]).unwrap());
+    assert!(CompareVersion::satisfies_all("12.34.56", &[">=12.0.0", "bad"]).is_err());
+    assert!(CompareVersion::satisfies_all("12.34.56-alpha", &[">=12.0.0", "<13.0.0"]).unwrap());
+    let mut packed_vers: Vec<&str> = vec!["17.8.0", "1.2.3", "10.0.1", "17.7.12", "1.2.3"];
+    CompareVersion::sort_versions(&mut packed_vers).unwrap();
+    assert_eq!(
+        packed_vers,
+        vec!["1.2.3", "1.2.3", "10.0.1", "17.7.12", "17.8.0"]
+    );
+    let mut mixed_vers: Vec<&str> = vec!["1.2.3", "1.2.3-alpha", "1.2.2", "1.2.4"];
+    CompareVersion::sort_versions(&mut mixed_vers).unwrap();
+    assert_eq!(mixed_vers, vec!["1.2.2", "1.2.3", "1.2.3-alpha", "1.2.4"]);
+    let mut big_packed: Vec<String> = (0..36usize)
+        .rev()
+        .map(|i: usize| format!("1.{i}.0"))
+        .collect();
+    CompareVersion::sort_versions(&mut big_packed).unwrap();
+    assert_eq!(big_packed[0], "1.0.0");
+    assert_eq!(big_packed[35], "1.35.0");
+    let mut big_mixed: Vec<String> = (0..35usize)
+        .rev()
+        .map(|i: usize| format!("2.{i}.0"))
+        .collect();
+    big_mixed.push(String::from("2.0.0-alpha"));
+    CompareVersion::sort_versions(&mut big_mixed).unwrap();
+    assert_eq!(big_mixed[0], "2.0.0");
+    assert_eq!(big_mixed[1], "2.0.0-alpha");
+    assert_eq!(big_mixed[35], "2.34.0");
 }

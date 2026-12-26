@@ -1165,7 +1165,76 @@ pub(crate) fn branch_anchor_profile(
     }
 }
 
-/// Tests whether `bytes` contains `needle` using 16-byte NEON/SSE2 SIMD vector comparisons.
+/// Lowercases ASCII bytes from `src` directly into `dst` using 16-byte NEON/SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source UTF-8 byte slice.
+/// - `*mut u8` - Destination buffer pointer with capacity `>= src.len()`.
+#[inline(always)]
+pub(crate) unsafe fn ascii_lowercase_simd_into(src: &[u8], dst: *mut u8) {
+    let len: usize = src.len();
+    let ptr: *const u8 = src.as_ptr();
+    let mut i: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if len >= 16 {
+        // SAFETY: NEON is baseline on little-endian aarch64 and `len >= 16` keeps all 16B loads/stores in bounds.
+        unsafe {
+            let va: uint8x16_t = vdupq_n_u8(b'A');
+            let v25: uint8x16_t = vdupq_n_u8(25);
+            let v20: uint8x16_t = vdupq_n_u8(0x20);
+            while i + 16 <= len {
+                let v: uint8x16_t = vld1q_u8(ptr.add(i));
+                let is_up: uint8x16_t = vcleq_u8(vsubq_u8(v, va), v25);
+                vst1q_u8(dst.add(i), vorrq_u8(v, vandq_u8(is_up, v20)));
+                i += 16;
+            }
+            if i < len {
+                let tail: usize = len - 16;
+                let v: uint8x16_t = vld1q_u8(ptr.add(tail));
+                let is_up: uint8x16_t = vcleq_u8(vsubq_u8(v, va), v25);
+                vst1q_u8(dst.add(tail), vorrq_u8(v, vandq_u8(is_up, v20)));
+            }
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if len >= 16 {
+        // SAFETY: SSE2 is guaranteed and `len >= 16` keeps all 16B loads/stores in bounds.
+        unsafe {
+            let va_bias: __m128i = _mm_set1_epi8(b'A'.wrapping_add(128) as i8);
+            let v_lim: __m128i = _mm_set1_epi8(-102);
+            let v20: __m128i = _mm_set1_epi8(0x20);
+            while i + 16 <= len {
+                let v: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let is_up: __m128i = _mm_cmpgt_epi8(v_lim, _mm_sub_epi8(v, va_bias));
+                _mm_storeu_si128(
+                    dst.add(i).cast::<__m128i>(),
+                    _mm_or_si128(v, _mm_and_si128(is_up, v20)),
+                );
+                i += 16;
+            }
+            if i < len {
+                let tail: usize = len - 16;
+                let v: __m128i = _mm_loadu_si128(ptr.add(tail).cast::<__m128i>());
+                let is_up: __m128i = _mm_cmpgt_epi8(v_lim, _mm_sub_epi8(v, va_bias));
+                _mm_storeu_si128(
+                    dst.add(tail).cast::<__m128i>(),
+                    _mm_or_si128(v, _mm_and_si128(is_up, v20)),
+                );
+            }
+        }
+        return;
+    }
+    while i < len {
+        unsafe {
+            *dst.add(i) = (*ptr.add(i)).to_ascii_lowercase();
+        }
+        i += 1;
+    }
+}
+
+/// Tests whether `bytes` contains `needle` using 32-byte unrolled NEON/SSE2 SIMD vector comparisons.
 ///
 /// # Arguments
 ///
@@ -1181,26 +1250,63 @@ pub(crate) fn has_byte_simd(bytes: &[u8], needle: u8) -> bool {
     let ptr: *const u8 = bytes.as_ptr();
     let mut i: usize = 0;
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    unsafe {
-        let vneedle: uint8x16_t = vdupq_n_u8(needle);
-        while i + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
-            if vmaxvq_u8(vceqq_u8(chunk, vneedle)) != 0 {
-                return true;
+    if len >= 16 {
+        // SAFETY: NEON is baseline on little-endian aarch64 and `len >= 16` keeps all 16B loads in bounds.
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            while i + 32 <= len {
+                let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i)), vneedle);
+                let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i + 16)), vneedle);
+                if vmaxvq_u8(vorrq_u8(e0, e1)) != 0 {
+                    return true;
+                }
+                i += 32;
             }
-            i += 16;
+            if i + 16 <= len {
+                if vmaxvq_u8(vceqq_u8(vld1q_u8(ptr.add(i)), vneedle)) != 0 {
+                    return true;
+                }
+                i += 16;
+            }
+            if i < len {
+                return vmaxvq_u8(vceqq_u8(vld1q_u8(ptr.add(len - 16)), vneedle)) != 0;
+            }
         }
+        return false;
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    unsafe {
-        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
-        while i + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle)) != 0 {
-                return true;
+    if len >= 16 {
+        // SAFETY: SSE2 is guaranteed and `len >= 16` keeps all 16B loads in bounds.
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            while i + 32 <= len {
+                let e0: __m128i =
+                    _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i).cast::<__m128i>()), vneedle);
+                let e1: __m128i =
+                    _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i + 16).cast::<__m128i>()), vneedle);
+                if _mm_movemask_epi8(_mm_or_si128(e0, e1)) != 0 {
+                    return true;
+                }
+                i += 32;
             }
-            i += 16;
+            if i + 16 <= len {
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(i).cast::<__m128i>()),
+                    vneedle,
+                )) != 0
+                {
+                    return true;
+                }
+                i += 16;
+            }
+            if i < len {
+                return _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>()),
+                    vneedle,
+                )) != 0;
+            }
         }
+        return false;
     }
     let _: *const u8 = ptr;
     while i < len {

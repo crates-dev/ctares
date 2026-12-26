@@ -586,6 +586,16 @@ fn test_cron_branchless_hms_carry_borrow_and_benchmark() {
     let sun_only: CronSchedule = CronSchedule::parse("0 9 * * 0").unwrap();
     sun_only.next_n_after_into(base, 10, &mut reuse_buf);
     assert_eq!(reuse_buf, sun_only.next_n_after(base, 10));
+    let mon_before_9am: i64 = base + 8 * 3600;
+    assert_eq!(
+        weekday_daily.prev_before(mon_before_9am),
+        Some(UtcDateTime::days_from_civil(2026, 6, 12) * 86_400 + 9 * 3600)
+    );
+    let weekday_930: CronSchedule = CronSchedule::parse("30 9 * * 1-5").unwrap();
+    assert_eq!(
+        weekday_930.prev_before(base + 10 * 3600 + 15 * 60),
+        Some(base + 9 * 3600 + 30 * 60)
+    );
     let mut batch_buf: Vec<i64> = Vec::with_capacity(1024);
     let start_b: Instant = Instant::now();
     let mut b_acc: i64 = 0;

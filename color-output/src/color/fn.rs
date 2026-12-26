@@ -166,17 +166,26 @@ pub(crate) fn write_styled_segment(
     bold: bool,
     endl: bool,
 ) {
+    let text_bytes: &[u8] = text.as_bytes();
+    let text_len: usize = text_bytes.len();
+    let reset: &[u8] = SGR_RESET.as_bytes();
+    let extra_nl: usize = usize::from(endl);
     let mut prefix: MaybeUninit<[u8; 48]> = MaybeUninit::uninit();
     let prefix_ptr: *mut u8 = prefix.as_mut_ptr().cast::<u8>();
     let prefix_len: usize = unsafe { build_styled_prefix_ptr(prefix_ptr, color, bg_color, bold) };
-    let total_add: usize = prefix_len + text.len() + SGR_RESET.len() + usize::from(endl);
-    buf.reserve(total_add);
-    let prefix_str: &str = unsafe { from_utf8_unchecked(from_raw_parts(prefix_ptr, prefix_len)) };
-    buf.push_str(prefix_str);
-    buf.push_str(text);
-    buf.push_str(SGR_RESET);
-    if endl {
-        buf.push(LINE_FEED);
+    let total_add: usize = prefix_len + text_len + reset.len() + extra_nl;
+    unsafe {
+        let vec: &mut Vec<u8> = buf.as_mut_vec();
+        vec.reserve(total_add);
+        let old_len: usize = vec.len();
+        let dst: *mut u8 = vec.as_mut_ptr().add(old_len);
+        copy_nonoverlapping(prefix_ptr, dst, prefix_len);
+        copy_nonoverlapping(text_bytes.as_ptr(), dst.add(prefix_len), text_len);
+        copy_nonoverlapping(reset.as_ptr(), dst.add(prefix_len + text_len), reset.len());
+        if endl {
+            *dst.add(prefix_len + text_len + reset.len()) = LINE_FEED_BYTE;
+        }
+        vec.set_len(old_len + total_add);
     }
 }
 

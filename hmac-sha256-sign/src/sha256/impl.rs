@@ -143,6 +143,17 @@ impl Sha256 {
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
+            if a.len() == SHA256_DIGEST_LEN {
+                // SAFETY: Both slices have length 32 and NEON is baseline on aarch64.
+                let diff8: u8 = unsafe {
+                    let pa: *const u8 = a.as_ptr();
+                    let pb: *const u8 = b.as_ptr();
+                    let d0: uint8x16_t = veorq_u8(vld1q_u8(pa), vld1q_u8(pb));
+                    let d1: uint8x16_t = veorq_u8(vld1q_u8(pa.add(16)), vld1q_u8(pb.add(16)));
+                    vmaxvq_u8(vorrq_u8(d0, d1))
+                };
+                return black_box(diff8) == 0;
+            }
             let (a_chunks, a_rem): (&[[u8; 16]], &[u8]) = a.as_chunks::<16>();
             let (b_chunks, b_rem): (&[[u8; 16]], &[u8]) = b.as_chunks::<16>();
             let mut acc: uint8x16_t = unsafe { vdupq_n_u8(0) };
@@ -162,6 +173,18 @@ impl Sha256 {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            if a.len() == SHA256_DIGEST_LEN {
+                // SAFETY: Both slices have length 32 and SSE2 is baseline on x86_64.
+                let eq_mask: i32 = unsafe {
+                    let pa: *const __m128i = a.as_ptr().cast::<__m128i>();
+                    let pb: *const __m128i = b.as_ptr().cast::<__m128i>();
+                    let d0: __m128i = _mm_xor_si128(_mm_loadu_si128(pa), _mm_loadu_si128(pb));
+                    let d1: __m128i =
+                        _mm_xor_si128(_mm_loadu_si128(pa.add(1)), _mm_loadu_si128(pb.add(1)));
+                    _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(d0, d1), _mm_setzero_si128()))
+                };
+                return black_box(eq_mask ^ 0xFFFF) == 0;
+            }
             let (a_chunks, a_rem): (&[[u8; 16]], &[u8]) = a.as_chunks::<16>();
             let (b_chunks, b_rem): (&[[u8; 16]], &[u8]) = b.as_chunks::<16>();
             let mut acc: __m128i = unsafe { _mm_setzero_si128() };

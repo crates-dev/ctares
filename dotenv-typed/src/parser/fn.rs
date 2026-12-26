@@ -295,6 +295,25 @@ fn find_dq_special_simd(bytes: &[u8], start: usize) -> usize {
         let vq: __m128i = _mm_set1_epi8(BYTE_DQUOTE as i8);
         let vb: __m128i = _mm_set1_epi8(BYTE_BSLASH as i8);
         let vd: __m128i = _mm_set1_epi8(BYTE_DOLLAR as i8);
+        while scan + 32 <= len {
+            let c0: __m128i = _mm_loadu_si128(ptr.add(scan).cast::<__m128i>());
+            let m0: i32 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(c0, vq), _mm_cmpeq_epi8(c0, vb)),
+                _mm_cmpeq_epi8(c0, vd),
+            ));
+            if m0 != 0 {
+                return scan + (m0.trailing_zeros() as usize);
+            }
+            let c1: __m128i = _mm_loadu_si128(ptr.add(scan + 16).cast::<__m128i>());
+            let m1: i32 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(c1, vq), _mm_cmpeq_epi8(c1, vb)),
+                _mm_cmpeq_epi8(c1, vd),
+            ));
+            if m1 != 0 {
+                return scan + 16 + (m1.trailing_zeros() as usize);
+            }
+            scan += 32;
+        }
         while scan + 16 <= len {
             let chunk: __m128i = _mm_loadu_si128(ptr.add(scan).cast::<__m128i>());
             let hit: __m128i = _mm_or_si128(
@@ -362,6 +381,25 @@ fn skip_unquoted_plain_simd(bytes: &[u8], start: usize) -> usize {
     unsafe {
         let vh: uint8x16_t = vdupq_n_u8(BYTE_HASH);
         let vd: uint8x16_t = vdupq_n_u8(BYTE_DOLLAR);
+        while i + 32 <= len {
+            let c0: uint8x16_t = vld1q_u8(ptr.add(i));
+            let c1: uint8x16_t = vld1q_u8(ptr.add(i + 16));
+            let h0: uint8x16_t = vorrq_u8(vceqq_u8(c0, vh), vceqq_u8(c0, vd));
+            let h1: uint8x16_t = vorrq_u8(vceqq_u8(c1, vh), vceqq_u8(c1, vd));
+            if vmaxvq_u8(vorrq_u8(h0, h1)) != 0 {
+                let m0: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(h0),
+                )));
+                if m0 != 0 {
+                    return i + ((m0.trailing_zeros() as usize) >> 2);
+                }
+                let m1: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(h1),
+                )));
+                return i + 16 + ((m1.trailing_zeros() as usize) >> 2);
+            }
+            i += 32;
+        }
         while i + 16 <= len {
             let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
             let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vh), vceqq_u8(chunk, vd));
@@ -378,6 +416,21 @@ fn skip_unquoted_plain_simd(bytes: &[u8], start: usize) -> usize {
     unsafe {
         let vh: __m128i = _mm_set1_epi8(BYTE_HASH as i8);
         let vd: __m128i = _mm_set1_epi8(BYTE_DOLLAR as i8);
+        while i + 32 <= len {
+            let c0: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+            let m0: i32 =
+                _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(c0, vh), _mm_cmpeq_epi8(c0, vd)));
+            if m0 != 0 {
+                return i + (m0.trailing_zeros() as usize);
+            }
+            let c1: __m128i = _mm_loadu_si128(ptr.add(i + 16).cast::<__m128i>());
+            let m1: i32 =
+                _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(c1, vh), _mm_cmpeq_epi8(c1, vd)));
+            if m1 != 0 {
+                return i + 16 + (m1.trailing_zeros() as usize);
+            }
+            i += 32;
+        }
         while i + 16 <= len {
             let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
             let mask: i32 = _mm_movemask_epi8(_mm_or_si128(

@@ -23,6 +23,6 @@ use std::{
     mem::MaybeUninit,
     ops::Deref,
     ptr::{copy_nonoverlapping, write_unaligned},
-    slice::{Iter, from_raw_parts},
+    slice::Iter,
     str::{Lines, from_utf8_unchecked},
 };

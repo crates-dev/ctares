@@ -57,6 +57,6 @@ use std::{
         vsha256su1q_u32, vshr_n_u8, vshrq_n_u8, vsli_n_u8, vsliq_n_u8, vst1q_u8, vst1q_u32,
         vst2q_u8, vst3_u8, vst3q_u8, vst4_u8, vst4q_u8, vsub_u8, vsubq_u8,
     },
-    ptr::copy_nonoverlapping,
+    ptr::{copy_nonoverlapping, read_unaligned, write_unaligned},
 };
 use std::{hint::black_box, slice};

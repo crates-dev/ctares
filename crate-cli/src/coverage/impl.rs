@@ -153,7 +153,50 @@ impl<'a> JsonCursor<'a> {
         let start_quote: usize = *pos - 1;
         let len: usize = bytes.len();
         let mut escaped: bool = false;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let (v_quote, v_bs): (uint8x16_t, uint8x16_t) =
+            unsafe { (vdupq_n_u8(JSON_QUOTE), vdupq_n_u8(JSON_BACKSLASH)) };
+        #[cfg(target_arch = "x86_64")]
+        let (v_quote, v_bs): (__m128i, __m128i) = unsafe {
+            (
+                _mm_set1_epi8(JSON_QUOTE as i8),
+                _mm_set1_epi8(JSON_BACKSLASH as i8),
+            )
+        };
         while *pos < len {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            while *pos + 16 <= len {
+                let chunk: uint8x16_t = unsafe { vld1q_u8(bytes.as_ptr().add(*pos)) };
+                let hit: uint8x16_t =
+                    unsafe { vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs)) };
+                let mask: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                if mask == 0 {
+                    *pos += 16;
+                } else {
+                    *pos += (mask.trailing_zeros() >> 2) as usize;
+                    break;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            while *pos + 16 <= len {
+                let chunk: __m128i =
+                    unsafe { _mm_loadu_si128(bytes.as_ptr().add(*pos).cast::<__m128i>()) };
+                let hit: __m128i = unsafe {
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_bs))
+                };
+                let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+                if mask == 0 {
+                    *pos += 16;
+                } else {
+                    *pos += mask.trailing_zeros() as usize;
+                    break;
+                }
+            }
             let b: u8 = bytes[*pos];
             if b == JSON_QUOTE {
                 let end_quote: usize = *pos;
@@ -314,14 +357,26 @@ impl<'a> JsonCursor<'a> {
         let len: usize = bytes.len();
         let mut depth: usize = 1;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let (v_open, v_close, v_quote): (uint8x16_t, uint8x16_t, uint8x16_t) =
-            unsafe { (vdupq_n_u8(open), vdupq_n_u8(close), vdupq_n_u8(JSON_QUOTE)) };
+        let (v_open, v_close, v_quote, v_bs): (
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+        ) = unsafe {
+            (
+                vdupq_n_u8(open),
+                vdupq_n_u8(close),
+                vdupq_n_u8(JSON_QUOTE),
+                vdupq_n_u8(JSON_BACKSLASH),
+            )
+        };
         #[cfg(target_arch = "x86_64")]
-        let (v_open, v_close, v_quote): (__m128i, __m128i, __m128i) = unsafe {
+        let (v_open, v_close, v_quote, v_bs): (__m128i, __m128i, __m128i, __m128i) = unsafe {
             (
                 _mm_set1_epi8(open as i8),
                 _mm_set1_epi8(close as i8),
                 _mm_set1_epi8(JSON_QUOTE as i8),
+                _mm_set1_epi8(JSON_BACKSLASH as i8),
             )
         };
         while *pos < len {
@@ -334,9 +389,16 @@ impl<'a> JsonCursor<'a> {
                         vceqq_u8(chunk, v_quote),
                     )
                 };
-                if unsafe { vmaxvq_u8(hit) } == 0 {
+                let mask: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                if mask == 0 {
                     *pos += 16;
                 } else {
+                    *pos += (mask.trailing_zeros() >> 2) as usize;
                     break;
                 }
             }
@@ -365,6 +427,42 @@ impl<'a> JsonCursor<'a> {
             if b == JSON_QUOTE {
                 *pos += 1;
                 while *pos < len {
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    while *pos + 16 <= len {
+                        let chunk: uint8x16_t = unsafe { vld1q_u8(bytes.as_ptr().add(*pos)) };
+                        let hit: uint8x16_t =
+                            unsafe { vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs)) };
+                        let mask: u64 = unsafe {
+                            vget_lane_u64(
+                                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                                0,
+                            )
+                        };
+                        if mask == 0 {
+                            *pos += 16;
+                        } else {
+                            *pos += (mask.trailing_zeros() >> 2) as usize;
+                            break;
+                        }
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    while *pos + 16 <= len {
+                        let chunk: __m128i =
+                            unsafe { _mm_loadu_si128(bytes.as_ptr().add(*pos).cast::<__m128i>()) };
+                        let hit: __m128i = unsafe {
+                            _mm_or_si128(
+                                _mm_cmpeq_epi8(chunk, v_quote),
+                                _mm_cmpeq_epi8(chunk, v_bs),
+                            )
+                        };
+                        let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+                        if mask == 0 {
+                            *pos += 16;
+                        } else {
+                            *pos += mask.trailing_zeros() as usize;
+                            break;
+                        }
+                    }
                     let sb: u8 = bytes[*pos];
                     if sb == JSON_QUOTE {
                         *pos += 1;

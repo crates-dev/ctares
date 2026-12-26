@@ -602,6 +602,200 @@ fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) {
     });
 }
 
+/// Counts ASCII newline (`\n`) bytes in `bytes` using 32-byte unrolled NEON/SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice to scan.
+///
+/// # Returns
+///
+/// - `usize` - Number of `\n` bytes in `bytes`.
+#[inline(always)]
+fn count_newlines_simd(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut off: usize = 0;
+    let mut total: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
+        let one: uint8x16_t = vdupq_n_u8(1);
+        while off + 32 <= len {
+            let c0: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr.add(off)), nl), one);
+            let c1: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr.add(off + 16)), nl), one);
+            total += usize::from(vaddlvq_u8(vaddq_u8(c0, c1)));
+            off += 32;
+        }
+        while off + 16 <= len {
+            let c0: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr.add(off)), nl), one);
+            total += usize::from(vaddlvq_u8(c0));
+            off += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let nl: __m128i = _mm_set1_epi8(BR_BYTE as i8);
+        while off + 32 <= len {
+            let m0: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(off).cast::<__m128i>()),
+                nl,
+            )) as u32;
+            let m1: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(off + 16).cast::<__m128i>()),
+                nl,
+            )) as u32;
+            total += (m0.count_ones() + m1.count_ones()) as usize;
+            off += 32;
+        }
+        while off + 16 <= len {
+            let m0: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(off).cast::<__m128i>()),
+                nl,
+            )) as u32;
+            total += m0.count_ones() as usize;
+            off += 16;
+        }
+    }
+    while off < len {
+        total += usize::from(unsafe { *ptr.add(off) } == BR_BYTE);
+        off += 1;
+    }
+    total
+}
+
+/// Finds the next ASCII newline (`\n`) at or after `start` using 16-byte NEON/SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `usize` - Starting scan offset.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the next `\n`, or `bytes.len()` when none remains.
+#[inline(always)]
+fn find_newline_simd(bytes: &[u8], start: usize) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut off: usize = start;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
+        while off + 16 <= len {
+            let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(off)), nl);
+            let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(eq),
+            )));
+            if mask != 0 {
+                return off + ((mask.trailing_zeros() as usize) >> 2);
+            }
+            off += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let nl: __m128i = _mm_set1_epi8(BR_BYTE as i8);
+        while off + 16 <= len {
+            let m: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(off).cast::<__m128i>()),
+                nl,
+            ));
+            if m != 0 {
+                return off + (m.trailing_zeros() as usize);
+            }
+            off += 16;
+        }
+    }
+    while off < len {
+        if unsafe { *ptr.add(off) } == BR_BYTE {
+            return off;
+        }
+        off += 1;
+    }
+    len
+}
+
+/// Formats log data with timestamps directly into a reusable caller-owned `String`.
+///
+/// # Arguments
+///
+/// - `&str` - Input log text slice to format.
+/// - `&mut String` - Reusable destination buffer cleared before writing.
+#[inline(always)]
+pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
+    out_str.clear();
+    let input_bytes: &[u8] = input.as_bytes();
+    if input_bytes.is_empty() {
+        return;
+    }
+    if !contains_newline_fast(input_bytes) {
+        let trimmed: &[u8] = match input_bytes.strip_suffix(b"\r") {
+            Some(rest) => rest,
+            None => input_bytes,
+        };
+        let local_seconds: u64 = SystemClock::timestamp();
+        LOG_TIME_CACHE.with(|cell: &UnsafeCell<LogTimeCache>| {
+            // SAFETY: `LOG_TIME_CACHE` is thread-local and never re-entrantly borrowed.
+            let cache: &mut LogTimeCache = unsafe { &mut *cell.get() };
+            if cache.sec != local_seconds {
+                refresh_ts_cache(cache, local_seconds);
+            }
+            let msg_len: usize = trimmed.len();
+            let total_len: usize = 20 + msg_len + 1;
+            let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+            if out.capacity() < total_len {
+                out.reserve_exact(total_len);
+            }
+            let dst: *mut u8 = out.as_mut_ptr();
+            // SAFETY: `out` has capacity `>= total_len` and all written bytes form valid UTF-8.
+            unsafe {
+                copy_nonoverlapping(cache.ts_buf.as_ptr(), dst, 20);
+                copy_nonoverlapping(trimmed.as_ptr(), dst.add(20), msg_len);
+                *dst.add(20 + msg_len) = BR_BYTE;
+                out.set_len(total_len);
+            }
+        });
+        return;
+    }
+    let mut ts_buf: [u8; 20] = [0u8; 20];
+    fill_cached_timestamp(&mut ts_buf);
+    let line_count: usize = count_newlines_simd(input_bytes) + 1;
+    let max_cap: usize = input_bytes.len() + line_count * (ts_buf.len() + 1);
+    let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+    if out.capacity() < max_cap {
+        out.reserve(max_cap);
+    }
+    let dst_base: *mut u8 = out.as_mut_ptr();
+    let total_in: usize = input_bytes.len();
+    let mut written: usize = 0;
+    let mut pos: usize = 0;
+    while pos < total_in {
+        let nl_pos: usize = find_newline_simd(input_bytes, pos);
+        let mut line_end: usize = nl_pos;
+        if line_end > pos && unsafe { *input_bytes.get_unchecked(line_end - 1) } == b'\r' {
+            line_end -= 1;
+        }
+        let line_len: usize = line_end - pos;
+        unsafe {
+            copy_nonoverlapping(ts_buf.as_ptr(), dst_base.add(written), 20);
+            written += 20;
+            copy_nonoverlapping(
+                input_bytes.as_ptr().add(pos),
+                dst_base.add(written),
+                line_len,
+            );
+            written += line_len;
+            *dst_base.add(written) = BR_BYTE;
+            written += 1;
+        }
+        pos = nl_pos + 1;
+    }
+    unsafe {
+        out.set_len(written);
+    }
+}
+
 /// Non-generic core implementation for formatting log data with timestamps.
 ///
 /// # Arguments
@@ -624,31 +818,7 @@ pub(crate) fn common_log_str(input: &str) -> String {
         };
         return format_single_line_fast(trimmed);
     }
-    let mut ts_buf: [u8; 20] = [0u8; 20];
-    fill_cached_timestamp(&mut ts_buf);
-    let line_count: usize = input_bytes
-        .iter()
-        .filter(|&&byte: &&u8| byte == BR_BYTE)
-        .count()
-        + 1;
-    let max_cap: usize = input.len() + line_count * (ts_buf.len() + 1);
-    let mut out: Vec<u8> = Vec::with_capacity(max_cap);
-    let dst_base: *mut u8 = out.as_mut_ptr();
-    let mut written: usize = 0;
-    for line in input.lines() {
-        let line_bytes: &[u8] = line.as_bytes();
-        let line_len: usize = line_bytes.len();
-        unsafe {
-            copy_nonoverlapping(ts_buf.as_ptr(), dst_base.add(written), 20);
-            written += 20;
-            copy_nonoverlapping(line_bytes.as_ptr(), dst_base.add(written), line_len);
-            written += line_len;
-            *dst_base.add(written) = BR_BYTE;
-            written += 1;
-        }
-    }
-    unsafe {
-        out.set_len(written);
-        String::from_utf8_unchecked(out)
-    }
+    let mut out: String = String::new();
+    common_log_into_str(input, &mut out);
+    out
 }

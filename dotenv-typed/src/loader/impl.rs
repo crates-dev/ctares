@@ -266,6 +266,23 @@ impl EnvConfig {
                 )
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: Caller guarantees 16 readable bytes at `tags_ptr` and SSE2 is baseline on x86_64.
+            let m16: u32 = unsafe {
+                let v: __m128i = _mm_loadu_si128(tags_ptr.cast::<__m128i>());
+                _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(needle as i8))) as u32
+            };
+            let mut mask: u64 = 0;
+            let mut bits: u32 = m16;
+            while bits != 0 {
+                let lane: u32 = bits.trailing_zeros();
+                mask |= 0xfu64 << (lane * 4);
+                bits &= bits - 1;
+            }
+            mask
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         {
             let mut mask: u64 = 0;
@@ -858,7 +875,7 @@ impl EnvConfig {
         }
         let mut val: u64 = 0;
         for &b in bytes {
-            let d: u8 = b.wrapping_sub(b'0');
+            let d: u8 = b.wrapping_sub(LOADER_BYTE_ZERO);
             if d > 9 {
                 return None;
             }
@@ -959,8 +976,8 @@ impl EnvConfig {
         let b: &[u8] = Self::trim_fast(raw).as_bytes();
         let parsed: Option<bool> = match b.len() {
             0 => return Ok(default),
-            1 if b[0] == b'1' => Some(true),
-            1 if b[0] == b'0' => Some(false),
+            1 if b[0] == LOADER_BYTE_ONE => Some(true),
+            1 if b[0] == LOADER_BYTE_ZERO => Some(false),
             2 => match u16::from_le_bytes([b[0], b[1]]) | 0x2020 {
                 BOOL_ON_U16 => Some(true),
                 BOOL_NO_U16 => Some(false),
@@ -975,7 +992,7 @@ impl EnvConfig {
                 Some(true)
             }
             5 if (u32::from_le_bytes([b[0], b[1], b[2], b[3]]) | 0x2020_2020) == BOOL_FALS_U32
-                && (b[4] | 0x20) == b'e' =>
+                && (b[4] | 0x20) == LOADER_BYTE_E =>
             {
                 Some(false)
             }
@@ -1009,19 +1026,19 @@ impl EnvConfig {
             return Ok(default);
         }
         let last: u8 = unsafe { *bytes.get_unchecked(len - 1) };
-        let parsed: Option<Duration> = if last == b's' {
-            if len >= 2 && unsafe { *bytes.get_unchecked(len - 2) } == b'm' {
+        let parsed: Option<Duration> = if last == LOADER_BYTE_S {
+            if len >= 2 && unsafe { *bytes.get_unchecked(len - 2) } == LOADER_BYTE_M {
                 let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 2) });
                 Self::parse_u64_ascii(num.as_bytes()).map(Duration::from_millis)
             } else {
                 let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 1) });
                 Self::parse_u64_ascii(num.as_bytes()).map(Duration::from_secs)
             }
-        } else if last == b'm' {
+        } else if last == LOADER_BYTE_M {
             let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 1) });
             Self::parse_u64_ascii(num.as_bytes())
                 .map(|v: u64| Duration::from_secs(v.saturating_mul(60)))
-        } else if last == b'h' {
+        } else if last == LOADER_BYTE_H {
             let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 1) });
             Self::parse_u64_ascii(num.as_bytes())
                 .map(|v: u64| Duration::from_secs(v.saturating_mul(3600)))
@@ -1053,7 +1070,7 @@ impl EnvConfig {
         let mut commas: usize = 0;
         let mut idx: usize = 0;
         while idx < len {
-            if unsafe { *bytes.get_unchecked(idx) } == b',' {
+            if unsafe { *bytes.get_unchecked(idx) } == LOADER_BYTE_COMMA {
                 commas += 1;
             }
             idx += 1;
@@ -1062,7 +1079,7 @@ impl EnvConfig {
         let mut part_start: usize = 0;
         let mut p: usize = 0;
         while p <= len {
-            if p == len || unsafe { *bytes.get_unchecked(p) } == b',' {
+            if p == len || unsafe { *bytes.get_unchecked(p) } == LOADER_BYTE_COMMA {
                 let mut s: usize = part_start;
                 let mut e: usize = p;
                 while s < e && unsafe { *bytes.get_unchecked(s) }.is_ascii_whitespace() {

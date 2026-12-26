@@ -171,250 +171,281 @@ impl Encode {
         }
     }
 
-    /// Encodes input string using specified character set.
+    /// Ensures the thread-local 64-byte ASCII charset cache matches `table`.
     ///
-    /// Processes 3-byte chunks to produce 4-character encoded segments.
+    /// # Arguments
+    ///
+    /// - `&mut AsciiCharsetCache` - Thread-local cache slot.
+    /// - `&str` - Candidate 64-byte charset string.
+    /// - `&[u8]` - Raw byte view of `charset` (length `CHARSET_LEN`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<(), EncodeError>>` - `None` if `charset` is non-ASCII, `Some(Err)` if invalid, `Some(Ok(()))` when cached.
+    #[inline(always)]
+    fn ensure_ascii_cache(
+        cache: &mut AsciiCharsetCache,
+        charset: &str,
+        table: &[u8],
+    ) -> Option<Result<(), EncodeError>> {
+        #[cfg(target_arch = "aarch64")]
+        let cache_hit: bool = cache.valid
+            && unsafe {
+                let a: *const u8 = cache.charset.as_ptr();
+                let b: *const u8 = table.as_ptr();
+                let d0: uint8x16_t = veorq_u8(vld1q_u8(a), vld1q_u8(b));
+                let d1: uint8x16_t = veorq_u8(vld1q_u8(a.add(16)), vld1q_u8(b.add(16)));
+                let d2: uint8x16_t = veorq_u8(vld1q_u8(a.add(32)), vld1q_u8(b.add(32)));
+                let d3: uint8x16_t = veorq_u8(vld1q_u8(a.add(48)), vld1q_u8(b.add(48)));
+                vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) == 0
+            };
+        #[cfg(target_arch = "x86_64")]
+        let cache_hit: bool =
+            cache.valid && unsafe { Self::eq_64_sse2(cache.charset.as_ptr(), table.as_ptr()) };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let cache_hit: bool = cache.valid && cache.charset.as_slice() == table;
+        if !cache_hit {
+            if !charset.is_ascii() {
+                return None;
+            }
+            let Some(lut) = Charset::build_ascii_decode_lut_exact(table) else {
+                return Some(Err(EncodeError::CharsetError));
+            };
+            let c0: u8 = table[0];
+            let mut b: usize = 0;
+            while b < DECODE_LUT_LEN {
+                let b2: u8 = table[b >> 6];
+                let b3: u8 = table[b & (SIX_BIT_MASK as usize)];
+                cache.encode_lut[b] = u32::from_ne_bytes([c0, c0, b2, b3]);
+                b += 1;
+            }
+            cache.charset.copy_from_slice(table);
+            cache.decode_lut = lut;
+            cache.simd_decode_lut = [0u8; 128];
+            let mut s_idx: usize = 0;
+            while s_idx < CHARSET_LEN {
+                cache.simd_decode_lut[table[s_idx] as usize] = (s_idx as u8) | 0x80;
+                s_idx += 1;
+            }
+            cache.valid = true;
+        }
+        Some(Ok(()))
+    }
+
+    /// Encodes `input` into `out` (which must have capacity `>= input.len() * 4` and len `0`) using a cached 64-byte ASCII charset.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache.
+    /// - `&[u8]` - Raw input bytes to encode.
+    /// - `&mut Vec<u8>` - Empty output byte buffer with capacity `>= input.len() * 4`.
+    #[inline(always)]
+    fn encode_ascii_cached(cache: &AsciiCharsetCache, input: &[u8], out: &mut Vec<u8>) {
+        let out_len: usize = input.len() * 4;
+        let enc_lut_ptr: *const u32 = cache.encode_lut.as_ptr();
+        let out_u32: *mut u32 = out.as_mut_ptr().cast::<u32>();
+        let mut idx: usize = 0;
+        let len: usize = input.len();
+        let in_ptr: *const u8 = input.as_ptr();
+        #[cfg(target_arch = "aarch64")]
+        if len >= 16 {
+            unsafe {
+                let tbl_ptr: *const u8 = cache.charset.as_ptr();
+                let tbl: uint8x16x4_t = uint8x16x4_t(
+                    vld1q_u8(tbl_ptr),
+                    vld1q_u8(tbl_ptr.add(16)),
+                    vld1q_u8(tbl_ptr.add(32)),
+                    vld1q_u8(tbl_ptr.add(48)),
+                );
+                let c0_vec: uint8x16_t = vdupq_n_u8(cache.charset[0]);
+                let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+                let out_ptr: *mut u8 = out.as_mut_ptr();
+                while idx + 64 <= len {
+                    let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                    let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
+                    let raw2: uint8x16_t = vld1q_u8(in_ptr.add(idx + 32));
+                    let raw3: uint8x16_t = vld1q_u8(in_ptr.add(idx + 48));
+                    let b2_0: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw0, 6));
+                    let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
+                    let b2_1: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw1, 6));
+                    let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
+                    let b2_2: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw2, 6));
+                    let b3_2: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw2, mask63));
+                    let b2_3: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw3, 6));
+                    let b3_3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw3, mask63));
+                    vst4q_u8(
+                        out_ptr.add(idx * 4),
+                        uint8x16x4_t(c0_vec, c0_vec, b2_0, b3_0),
+                    );
+                    vst4q_u8(
+                        out_ptr.add((idx + 16) * 4),
+                        uint8x16x4_t(c0_vec, c0_vec, b2_1, b3_1),
+                    );
+                    vst4q_u8(
+                        out_ptr.add((idx + 32) * 4),
+                        uint8x16x4_t(c0_vec, c0_vec, b2_2, b3_2),
+                    );
+                    vst4q_u8(
+                        out_ptr.add((idx + 48) * 4),
+                        uint8x16x4_t(c0_vec, c0_vec, b2_3, b3_3),
+                    );
+                    idx += 64;
+                }
+                while idx + 32 <= len {
+                    let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                    let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
+                    let b2_0: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw0, 6));
+                    let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
+                    let b2_1: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw1, 6));
+                    let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
+                    vst4q_u8(
+                        out_ptr.add(idx * 4),
+                        uint8x16x4_t(c0_vec, c0_vec, b2_0, b3_0),
+                    );
+                    vst4q_u8(
+                        out_ptr.add((idx + 16) * 4),
+                        uint8x16x4_t(c0_vec, c0_vec, b2_1, b3_1),
+                    );
+                    idx += 32;
+                }
+                while idx + 16 <= len {
+                    let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                    let b2_idx: uint8x16_t = vshrq_n_u8(raw, 6);
+                    let b3_idx: uint8x16_t = vandq_u8(raw, mask63);
+                    let b2: uint8x16_t = vqtbl1q_u8(tbl.0, b2_idx);
+                    let b3: uint8x16_t = vqtbl4q_u8(tbl, b3_idx);
+                    vst4q_u8(out_ptr.add(idx * 4), uint8x16x4_t(c0_vec, c0_vec, b2, b3));
+                    idx += 16;
+                }
+                if idx < len {
+                    let tail: usize = len - 16;
+                    let raw: uint8x16_t = vld1q_u8(in_ptr.add(tail));
+                    let b2_idx: uint8x16_t = vshrq_n_u8(raw, 6);
+                    let b3_idx: uint8x16_t = vandq_u8(raw, mask63);
+                    let b2: uint8x16_t = vqtbl1q_u8(tbl.0, b2_idx);
+                    let b3: uint8x16_t = vqtbl4q_u8(tbl, b3_idx);
+                    vst4q_u8(out_ptr.add(tail * 4), uint8x16x4_t(c0_vec, c0_vec, b2, b3));
+                    idx = len;
+                }
+            }
+        } else if len >= 8 {
+            unsafe {
+                let tbl_ptr: *const u8 = cache.charset.as_ptr();
+                let tbl: uint8x16x4_t = uint8x16x4_t(
+                    vld1q_u8(tbl_ptr),
+                    vld1q_u8(tbl_ptr.add(16)),
+                    vld1q_u8(tbl_ptr.add(32)),
+                    vld1q_u8(tbl_ptr.add(48)),
+                );
+                let c0_vec: uint8x8_t = vdup_n_u8(cache.charset[0]);
+                let mask63: uint8x8_t = vdup_n_u8(SIX_BIT_MASK);
+                let out_ptr: *mut u8 = out.as_mut_ptr();
+                let raw0: uint8x8_t = vld1_u8(in_ptr);
+                let b2_0: uint8x8_t = vqtbl1_u8(tbl.0, vshr_n_u8(raw0, 6));
+                let b3_0: uint8x8_t = vqtbl4_u8(tbl, vand_u8(raw0, mask63));
+                vst4_u8(out_ptr, uint8x8x4_t(c0_vec, c0_vec, b2_0, b3_0));
+                if len > 8 {
+                    let tail: usize = len - 8;
+                    let raw1: uint8x8_t = vld1_u8(in_ptr.add(tail));
+                    let b2_1: uint8x8_t = vqtbl1_u8(tbl.0, vshr_n_u8(raw1, 6));
+                    let b3_1: uint8x8_t = vqtbl4_u8(tbl, vand_u8(raw1, mask63));
+                    vst4_u8(
+                        out_ptr.add(tail * 4),
+                        uint8x8x4_t(c0_vec, c0_vec, b2_1, b3_1),
+                    );
+                }
+                idx = len;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+        if len >= 32 {
+            let use_avx2: bool = {
+                #[cfg(target_feature = "avx2")]
+                {
+                    true
+                }
+                #[cfg(not(target_feature = "avx2"))]
+                {
+                    Self::has_x86_avx2()
+                }
+            };
+            if use_avx2 {
+                unsafe {
+                    Self::encode_avx2(cache.charset.as_ptr(), in_ptr, len, out.as_mut_ptr());
+                }
+                idx = len;
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+        if idx == 0 && len >= 16 {
+            unsafe {
+                Self::encode_ssse3(cache.charset.as_ptr(), in_ptr, len, out.as_mut_ptr());
+            }
+            idx = len;
+        }
+        while idx + 4 <= len {
+            unsafe {
+                let x0: usize = *in_ptr.add(idx) as usize;
+                let x1: usize = *in_ptr.add(idx + 1) as usize;
+                let x2: usize = *in_ptr.add(idx + 2) as usize;
+                let x3: usize = *in_ptr.add(idx + 3) as usize;
+                out_u32.add(idx).write_unaligned(*enc_lut_ptr.add(x0));
+                out_u32.add(idx + 1).write_unaligned(*enc_lut_ptr.add(x1));
+                out_u32.add(idx + 2).write_unaligned(*enc_lut_ptr.add(x2));
+                out_u32.add(idx + 3).write_unaligned(*enc_lut_ptr.add(x3));
+            }
+            idx += 4;
+        }
+        while idx < len {
+            unsafe {
+                let x: usize = *in_ptr.add(idx) as usize;
+                out_u32.add(idx).write_unaligned(*enc_lut_ptr.add(x));
+            }
+            idx += 1;
+        }
+        unsafe {
+            out.set_len(out_len);
+        }
+    }
+
+    /// Encodes input string using specified character set directly into a reusable output buffer.
+    ///
+    /// Clears `out` and reuses its capacity to avoid per-call heap allocations.
     ///
     /// # Arguments
     ///
     /// - `&str` - The character set used for encoding.
     /// - `&str` - String to encode.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
     ///
     /// # Returns
     ///
-    /// - `Result<String, EncodeError>` - Encoded string or error.
-    pub fn execute(charset: &str, encode_str: &str) -> Result<String, EncodeError> {
+    /// - `Result<(), EncodeError>` - `Ok(())` on success or charset validation error.
+    pub fn execute_into(
+        charset: &str,
+        encode_str: &str,
+        out_str: &mut String,
+    ) -> Result<(), EncodeError> {
+        out_str.clear();
         let table: &[u8] = charset.as_bytes();
         let input: &[u8] = encode_str.as_bytes();
         if table.len() == CHARSET_LEN {
-            let cached_res: Option<Result<String, EncodeError>> = ASCII_CHARSET_CACHE.with(
-                |cell: &UnsafeCell<AsciiCharsetCache>| -> Option<Result<String, EncodeError>> {
+            let cached_res: Option<Result<(), EncodeError>> = ASCII_CHARSET_CACHE.with(
+                |cell: &UnsafeCell<AsciiCharsetCache>| -> Option<Result<(), EncodeError>> {
                     let cache: &mut AsciiCharsetCache = unsafe { &mut *cell.get() };
-                    #[cfg(target_arch = "aarch64")]
-                    let cache_hit: bool = cache.valid
-                        && unsafe {
-                            let a: *const u8 = cache.charset.as_ptr();
-                            let b: *const u8 = table.as_ptr();
-                            let d0: uint8x16_t = veorq_u8(vld1q_u8(a), vld1q_u8(b));
-                            let d1: uint8x16_t = veorq_u8(vld1q_u8(a.add(16)), vld1q_u8(b.add(16)));
-                            let d2: uint8x16_t = veorq_u8(vld1q_u8(a.add(32)), vld1q_u8(b.add(32)));
-                            let d3: uint8x16_t = veorq_u8(vld1q_u8(a.add(48)), vld1q_u8(b.add(48)));
-                            vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) == 0
-                        };
-                    #[cfg(target_arch = "x86_64")]
-                    let cache_hit: bool = cache.valid
-                        && unsafe { Self::eq_64_sse2(cache.charset.as_ptr(), table.as_ptr()) };
-                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                    let cache_hit: bool = cache.valid && cache.charset.as_slice() == table;
-                    if !cache_hit {
-                        if !charset.is_ascii() {
-                            return None;
-                        }
-                        let Some(lut) = Charset::build_ascii_decode_lut_exact(table) else {
-                            return Some(Err(EncodeError::CharsetError));
-                        };
-                        let c0: u8 = table[0];
-                        let mut b: usize = 0;
-                        while b < DECODE_LUT_LEN {
-                            let b2: u8 = table[b >> 6];
-                            let b3: u8 = table[b & (SIX_BIT_MASK as usize)];
-                            cache.encode_lut[b] = u32::from_ne_bytes([c0, c0, b2, b3]);
-                            b += 1;
-                        }
-                        cache.charset.copy_from_slice(table);
-                        cache.decode_lut = lut;
-                        cache.simd_decode_lut = [0u8; 128];
-                        let mut s_idx: usize = 0;
-                        while s_idx < CHARSET_LEN {
-                            cache.simd_decode_lut[table[s_idx] as usize] = (s_idx as u8) | 0x80;
-                            s_idx += 1;
-                        }
-                        cache.valid = true;
+                    match Self::ensure_ascii_cache(cache, charset, table) {
+                        None => return None,
+                        Some(Err(err)) => return Some(Err(err)),
+                        Some(Ok(())) => {}
                     }
                     let out_len: usize = input.len() * 4;
-                    let mut out: Vec<u8> = Vec::with_capacity(out_len);
-                    let enc_lut_ptr: *const u32 = cache.encode_lut.as_ptr();
-                    let out_u32: *mut u32 = out.as_mut_ptr().cast::<u32>();
-                    let mut idx: usize = 0;
-                    let len: usize = input.len();
-                    let in_ptr: *const u8 = input.as_ptr();
-                    #[cfg(target_arch = "aarch64")]
-                    if len >= 16 {
-                        unsafe {
-                            let tbl_ptr: *const u8 = cache.charset.as_ptr();
-                            let tbl: uint8x16x4_t = uint8x16x4_t(
-                                vld1q_u8(tbl_ptr),
-                                vld1q_u8(tbl_ptr.add(16)),
-                                vld1q_u8(tbl_ptr.add(32)),
-                                vld1q_u8(tbl_ptr.add(48)),
-                            );
-                            let c0_vec: uint8x16_t = vdupq_n_u8(cache.charset[0]);
-                            let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
-                            let out_ptr: *mut u8 = out.as_mut_ptr();
-                            while idx + 64 <= len {
-                                let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
-                                let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
-                                let raw2: uint8x16_t = vld1q_u8(in_ptr.add(idx + 32));
-                                let raw3: uint8x16_t = vld1q_u8(in_ptr.add(idx + 48));
-                                let b2_0: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw0, 6));
-                                let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
-                                let b2_1: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw1, 6));
-                                let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
-                                let b2_2: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw2, 6));
-                                let b3_2: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw2, mask63));
-                                let b2_3: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw3, 6));
-                                let b3_3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw3, mask63));
-                                vst4q_u8(
-                                    out_ptr.add(idx * 4),
-                                    uint8x16x4_t(c0_vec, c0_vec, b2_0, b3_0),
-                                );
-                                vst4q_u8(
-                                    out_ptr.add((idx + 16) * 4),
-                                    uint8x16x4_t(c0_vec, c0_vec, b2_1, b3_1),
-                                );
-                                vst4q_u8(
-                                    out_ptr.add((idx + 32) * 4),
-                                    uint8x16x4_t(c0_vec, c0_vec, b2_2, b3_2),
-                                );
-                                vst4q_u8(
-                                    out_ptr.add((idx + 48) * 4),
-                                    uint8x16x4_t(c0_vec, c0_vec, b2_3, b3_3),
-                                );
-                                idx += 64;
-                            }
-                            while idx + 32 <= len {
-                                let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
-                                let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
-                                let b2_0: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw0, 6));
-                                let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
-                                let b2_1: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8(raw1, 6));
-                                let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
-                                vst4q_u8(
-                                    out_ptr.add(idx * 4),
-                                    uint8x16x4_t(c0_vec, c0_vec, b2_0, b3_0),
-                                );
-                                vst4q_u8(
-                                    out_ptr.add((idx + 16) * 4),
-                                    uint8x16x4_t(c0_vec, c0_vec, b2_1, b3_1),
-                                );
-                                idx += 32;
-                            }
-                            while idx + 16 <= len {
-                                let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
-                                let b2_idx: uint8x16_t = vshrq_n_u8(raw, 6);
-                                let b3_idx: uint8x16_t = vandq_u8(raw, mask63);
-                                let b2: uint8x16_t = vqtbl1q_u8(tbl.0, b2_idx);
-                                let b3: uint8x16_t = vqtbl4q_u8(tbl, b3_idx);
-                                vst4q_u8(
-                                    out_ptr.add(idx * 4),
-                                    uint8x16x4_t(c0_vec, c0_vec, b2, b3),
-                                );
-                                idx += 16;
-                            }
-                            if idx < len {
-                                let tail: usize = len - 16;
-                                let raw: uint8x16_t = vld1q_u8(in_ptr.add(tail));
-                                let b2_idx: uint8x16_t = vshrq_n_u8(raw, 6);
-                                let b3_idx: uint8x16_t = vandq_u8(raw, mask63);
-                                let b2: uint8x16_t = vqtbl1q_u8(tbl.0, b2_idx);
-                                let b3: uint8x16_t = vqtbl4q_u8(tbl, b3_idx);
-                                vst4q_u8(
-                                    out_ptr.add(tail * 4),
-                                    uint8x16x4_t(c0_vec, c0_vec, b2, b3),
-                                );
-                                idx = len;
-                            }
-                        }
-                    } else if len >= 8 {
-                        unsafe {
-                            let tbl_ptr: *const u8 = cache.charset.as_ptr();
-                            let tbl: uint8x16x4_t = uint8x16x4_t(
-                                vld1q_u8(tbl_ptr),
-                                vld1q_u8(tbl_ptr.add(16)),
-                                vld1q_u8(tbl_ptr.add(32)),
-                                vld1q_u8(tbl_ptr.add(48)),
-                            );
-                            let c0_vec: uint8x8_t = vdup_n_u8(cache.charset[0]);
-                            let mask63: uint8x8_t = vdup_n_u8(SIX_BIT_MASK);
-                            let out_ptr: *mut u8 = out.as_mut_ptr();
-                            let raw0: uint8x8_t = vld1_u8(in_ptr);
-                            let b2_0: uint8x8_t = vqtbl1_u8(tbl.0, vshr_n_u8(raw0, 6));
-                            let b3_0: uint8x8_t = vqtbl4_u8(tbl, vand_u8(raw0, mask63));
-                            vst4_u8(out_ptr, uint8x8x4_t(c0_vec, c0_vec, b2_0, b3_0));
-                            if len > 8 {
-                                let tail: usize = len - 8;
-                                let raw1: uint8x8_t = vld1_u8(in_ptr.add(tail));
-                                let b2_1: uint8x8_t = vqtbl1_u8(tbl.0, vshr_n_u8(raw1, 6));
-                                let b3_1: uint8x8_t = vqtbl4_u8(tbl, vand_u8(raw1, mask63));
-                                vst4_u8(
-                                    out_ptr.add(tail * 4),
-                                    uint8x8x4_t(c0_vec, c0_vec, b2_1, b3_1),
-                                );
-                            }
-                            idx = len;
-                        }
+                    let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+                    if out.capacity() < out_len {
+                        out.reserve_exact(out_len);
                     }
-                    #[cfg(target_arch = "x86_64")]
-                    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
-                    if len >= 32 {
-                        let use_avx2: bool = {
-                            #[cfg(target_feature = "avx2")]
-                            {
-                                true
-                            }
-                            #[cfg(not(target_feature = "avx2"))]
-                            {
-                                Self::has_x86_avx2()
-                            }
-                        };
-                        if use_avx2 {
-                            unsafe {
-                                Self::encode_avx2(
-                                    cache.charset.as_ptr(),
-                                    in_ptr,
-                                    len,
-                                    out.as_mut_ptr(),
-                                );
-                            }
-                            idx = len;
-                        }
-                    }
-                    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
-                    if idx == 0 && len >= 16 {
-                        unsafe {
-                            Self::encode_ssse3(
-                                cache.charset.as_ptr(),
-                                in_ptr,
-                                len,
-                                out.as_mut_ptr(),
-                            );
-                        }
-                        idx = len;
-                    }
-                    while idx + 4 <= len {
-                        unsafe {
-                            let x0: usize = *in_ptr.add(idx) as usize;
-                            let x1: usize = *in_ptr.add(idx + 1) as usize;
-                            let x2: usize = *in_ptr.add(idx + 2) as usize;
-                            let x3: usize = *in_ptr.add(idx + 3) as usize;
-                            out_u32.add(idx).write_unaligned(*enc_lut_ptr.add(x0));
-                            out_u32.add(idx + 1).write_unaligned(*enc_lut_ptr.add(x1));
-                            out_u32.add(idx + 2).write_unaligned(*enc_lut_ptr.add(x2));
-                            out_u32.add(idx + 3).write_unaligned(*enc_lut_ptr.add(x3));
-                        }
-                        idx += 4;
-                    }
-                    while idx < len {
-                        unsafe {
-                            let x: usize = *in_ptr.add(idx) as usize;
-                            out_u32.add(idx).write_unaligned(*enc_lut_ptr.add(x));
-                        }
-                        idx += 1;
-                    }
-                    unsafe {
-                        out.set_len(out_len);
-                        Some(Ok(String::from_utf8_unchecked(out)))
-                    }
+                    Self::encode_ascii_cached(cache, input, out);
+                    Some(Ok(()))
                 },
             );
             if let Some(res) = cached_res {
@@ -425,7 +456,10 @@ impl Encode {
                 return Err(EncodeError::CharsetError);
             }
             let out_len: usize = input.len() * 4;
-            let mut out: Vec<u8> = Vec::with_capacity(out_len);
+            let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+            if out.capacity() < out_len {
+                out.reserve_exact(out_len);
+            }
             let table_ptr: *const u8 = table.as_ptr();
             let c0: u8 = unsafe { *table_ptr };
             let out_chunks: *mut [u8; 4] = out.as_mut_ptr().cast::<[u8; 4]>();
@@ -438,11 +472,11 @@ impl Encode {
             }
             unsafe {
                 out.set_len(out_len);
-                return Ok(String::from_utf8_unchecked(out));
             }
+            return Ok(());
         }
         UNICODE_CHARSET_CACHE.with(
-            |cell: &UnsafeCell<UnicodeCharsetCache>| -> Result<String, EncodeError> {
+            |cell: &UnsafeCell<UnicodeCharsetCache>| -> Result<(), EncodeError> {
                 let cache: &mut UnicodeCharsetCache = unsafe { &mut *cell.get() };
                 if cache.raw.as_slice() != table {
                     let UnicodeTables {
@@ -474,8 +508,11 @@ impl Encode {
                     cache.raw.clear();
                     cache.raw.extend_from_slice(table);
                 }
-                let mut out: Vec<u8> =
-                    Vec::with_capacity(input.len() * cache.max_bytes_per_in + 16);
+                let need: usize = input.len() * cache.max_bytes_per_in + 16;
+                let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+                if out.capacity() < need {
+                    out.reserve(need);
+                }
                 let dst: *mut u8 = out.as_mut_ptr();
                 let mut out_len: usize = 0;
                 for &byte in input {
@@ -492,9 +529,48 @@ impl Encode {
                 }
                 unsafe {
                     out.set_len(out_len);
-                    Ok(String::from_utf8_unchecked(out))
                 }
+                Ok(())
             },
         )
+    }
+
+    /// Encodes input string using specified character set.
+    ///
+    /// Processes 3-byte chunks to produce 4-character encoded segments.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The character set used for encoding.
+    /// - `&str` - String to encode.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, EncodeError>` - Encoded string or error.
+    #[inline]
+    pub fn execute(charset: &str, encode_str: &str) -> Result<String, EncodeError> {
+        let table: &[u8] = charset.as_bytes();
+        let input: &[u8] = encode_str.as_bytes();
+        if table.len() == CHARSET_LEN {
+            let cached_res: Option<Result<String, EncodeError>> = ASCII_CHARSET_CACHE.with(
+                |cell: &UnsafeCell<AsciiCharsetCache>| -> Option<Result<String, EncodeError>> {
+                    let cache: &mut AsciiCharsetCache = unsafe { &mut *cell.get() };
+                    match Self::ensure_ascii_cache(cache, charset, table) {
+                        None => return None,
+                        Some(Err(err)) => return Some(Err(err)),
+                        Some(Ok(())) => {}
+                    }
+                    let mut out: Vec<u8> = Vec::with_capacity(input.len() * 4);
+                    Self::encode_ascii_cached(cache, input, &mut out);
+                    Some(Ok(unsafe { String::from_utf8_unchecked(out) }))
+                },
+            );
+            if let Some(res) = cached_res {
+                return res;
+            }
+        }
+        let mut out: String = String::new();
+        Self::execute_into(charset, encode_str, &mut out)?;
+        Ok(out)
     }
 }
