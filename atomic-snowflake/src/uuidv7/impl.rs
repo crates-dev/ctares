@@ -342,6 +342,45 @@ impl UuidV7 {
         }
     }
 
+    /// Encodes a slice of UUIDv7s contiguously on ARM64 NEON with loop-hoisted LUT and hyphen constants.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[UuidV7]` - Non-empty slice of UUIDv7s to format.
+    /// - `*mut u8` - Destination pointer with at least `ids.len() * UUID_STR_LEN` writable bytes.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn encode_batch_neon(ids: &[UuidV7], mut dst: *mut u8) {
+        unsafe {
+            let mask0f: uint8x16_t = vdupq_n_u8(0x0f);
+            let lut: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
+            let shuf0: uint8x16_t = vld1q_u8(UUID_ENC_SHUF0.as_ptr());
+            let hyp0: uint8x16_t = vld1q_u8(UUID_ENC_HYPHEN0.as_ptr());
+            let shuf1: uint8x16_t = vld1q_u8(UUID_ENC_SHUF1.as_ptr());
+            let hyp1: uint8x16_t = vld1q_u8(UUID_ENC_HYPHEN1.as_ptr());
+            for &id in ids {
+                let raw: u128 = id.as_u128();
+                let hi_be: u64 = ((raw >> 64) as u64).swap_bytes();
+                let lo_be: u64 = (raw as u64).swap_bytes();
+                let v: uint8x16_t =
+                    vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(hi_be), vcreate_u64(lo_be)));
+                let hi_n: uint8x16_t = vshrq_n_u8::<4>(v);
+                let lo_n: uint8x16_t = vandq_u8(v, mask0f);
+                let hi_ch: uint8x16_t = vqtbl1q_u8(lut, hi_n);
+                let lo_ch: uint8x16_t = vqtbl1q_u8(lut, lo_n);
+                let zipped: uint8x16x2_t = vzipq_u8(hi_ch, lo_ch);
+                let out0: uint8x16_t = vorrq_u8(vqtbl1q_u8(zipped.0, shuf0), hyp0);
+                let out1: uint8x16_t = vorrq_u8(vqtbl2q_u8(zipped, shuf1), hyp1);
+                vst1q_u8(dst, out0);
+                vst1q_u8(dst.add(16), out1);
+                dst.add(32)
+                    .cast::<u32>()
+                    .write_unaligned(vgetq_lane_u32::<3>(vreinterpretq_u32_u8(zipped.1)));
+                dst = dst.add(UUID_STR_LEN);
+            }
+        }
+    }
+
     /// Encodes a slice of UUIDv7s contiguously into `out` (`ids.len() * 36` ASCII bytes) with a single reserve.
     ///
     /// # Arguments
@@ -356,9 +395,13 @@ impl UuidV7 {
             return;
         }
         out.reserve(total);
-        let mut dst: *mut u8 = out.as_mut_ptr();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            Self::encode_batch_neon(ids, out.as_mut_ptr());
+        }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
+            let mut dst: *mut u8 = out.as_mut_ptr();
             let mut idx: usize = 0;
             while idx + 1 < ids.len() {
                 unsafe {
@@ -377,8 +420,10 @@ impl UuidV7 {
                 }
             }
         }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
+            let mut dst: *mut u8 = out.as_mut_ptr();
             for &id in ids {
                 unsafe {
                     id.encode_into_ptr(dst);
@@ -389,6 +434,32 @@ impl UuidV7 {
         unsafe {
             out.set_len(total);
         }
+    }
+
+    /// Parses a slice of hyphenated or compact UUID strings into `out` with a single buffer reservation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of string-like UUID inputs.
+    /// - `&mut Vec<UuidV7>` - Reusable output buffer cleared and populated in input order.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), IdError>` - `Ok(())` when every input parses cleanly, or the first parse error.
+    #[inline]
+    pub fn parse_batch_into<S>(inputs: &[S], out: &mut Vec<UuidV7>) -> Result<(), IdError>
+    where
+        S: AsRef<str>,
+    {
+        out.clear();
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        out.reserve(inputs.len());
+        for item in inputs {
+            out.push(Self::parse(item.as_ref())?);
+        }
+        Ok(())
     }
 
     /// Decodes 16 high-nibble and 16 low-nibble ASCII hex characters in NEON registers into a [`UuidV7`].

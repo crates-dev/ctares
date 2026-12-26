@@ -216,7 +216,7 @@ fn test_close_unparks_registered_worker() {
     assert!(q2.park_and_wait_batch(0, &mut batch, &me));
     batch.clear();
     q2.slots[0].deque.push_bottom(InlineTask::new_raw(|| {}));
-    q2.run_local_deque(0, &mut batch);
+    SharedQueue::run_local_deque_slot(&q2.slots[0], q2.worker_count(), &mut batch);
     batch.clear();
     q2.slots[1].push_external(InlineTask::new_raw(|| {}));
     assert!(q2.park_and_wait_batch(0, &mut batch, &me));

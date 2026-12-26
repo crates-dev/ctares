@@ -74,6 +74,9 @@ pub(crate) const SLOT_H2_SHIFT: u32 = 57;
 /// Minimum power-of-two capacity allocated when a shard receives its first entry.
 pub(crate) const SHARD_TABLE_MIN_CAP: usize = 8;
 
+/// Maximum shard table capacity whose control bytes live inline without a separate heap allocation.
+pub(crate) const SHARD_INLINE_CTRL_CAP: usize = 16;
+
 /// Maximum UTF-8 byte length stored inline inside `SmallKey` without heap allocation.
 pub(crate) const SMALL_KEY_CAP: usize = 22;
 

@@ -98,4 +98,28 @@ fn test_window_power_of_two_stale_cycle_and_stale_generation() {
     let cleared: CircuitSnapshot = mt_cb.snapshot_at_ns(32);
     assert_eq!(cleared.get_window_failures(), 0);
     assert_eq!(cleared.get_window_successes(), 0);
+    let batch_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(cfg).unwrap());
+    batch_cb.record_success_at_ns(16);
+    batch_cb.record_failure_at_ns(16);
+    batch_cb.record_success_batch_at_ns(10, 16);
+    batch_cb.record_failure_batch_at_ns(5, 16);
+    batch_cb.record_success_batch_at_ns(3, 512);
+    batch_cb.record_failure_batch_at_ns(2, 512);
+    let b_peer: Arc<CircuitBreaker> = Arc::clone(&batch_cb);
+    let bh: JoinHandle<()> = thread::spawn(move || {
+        b_peer.record_success_batch_at_ns(4, 512);
+        b_peer.record_failure_batch_at_ns(3, 512);
+    });
+    bh.join().unwrap();
+    let b_snap: CircuitSnapshot = batch_cb.snapshot_at_ns(512);
+    assert_eq!(b_snap.get_window_successes(), 7);
+    assert_eq!(b_snap.get_window_failures(), 5);
+    let fail_first_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    fail_first_cb.record_failure_at_ns(16);
+    fail_first_cb.record_success_batch_at_ns(4, 16);
+    assert_eq!(fail_first_cb.snapshot_at_ns(16).get_window_successes(), 4);
+    let ok_first_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    ok_first_cb.record_success_at_ns(16);
+    ok_first_cb.record_failure_batch_at_ns(3, 16);
+    assert_eq!(ok_first_cb.snapshot_at_ns(16).get_window_failures(), 3);
 }

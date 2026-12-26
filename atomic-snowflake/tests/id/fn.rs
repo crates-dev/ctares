@@ -823,4 +823,57 @@ fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
             IdError::InvalidSnowflakeString
         );
     }
+    let ulid_strs: Vec<String> = ulid_ids.iter().map(|u: &Ulid| u.to_string()).collect();
+    let mut parsed_ulids: Vec<Ulid> = Vec::new();
+    assert!(Ulid::parse_batch_into(&Vec::<String>::new(), &mut parsed_ulids).is_ok());
+    assert!(parsed_ulids.is_empty());
+    assert!(Ulid::parse_batch_into(&ulid_strs, &mut parsed_ulids).is_ok());
+    assert_eq!(parsed_ulids, ulid_ids);
+    assert_eq!(
+        Ulid::parse_batch_into(&["short"], &mut parsed_ulids).unwrap_err(),
+        IdError::InvalidUlidLength
+    );
+    assert_eq!(
+        Ulid::parse_batch_into(&["80000000000000000000000000"], &mut parsed_ulids).unwrap_err(),
+        IdError::UlidOverflow
+    );
+    assert_eq!(
+        Ulid::parse_batch_into(&["!0000000000000000000000000"], &mut parsed_ulids).unwrap_err(),
+        IdError::InvalidUlidCharacter
+    );
+    assert_eq!(
+        Ulid::parse_batch_into(&["0000000000000000000000000!"], &mut parsed_ulids).unwrap_err(),
+        IdError::InvalidUlidCharacter
+    );
+    let uuid_strs: Vec<String> = uuid_ids.iter().map(|u: &UuidV7| u.to_string()).collect();
+    let mut parsed_uuids: Vec<UuidV7> = Vec::new();
+    assert!(UuidV7::parse_batch_into(&Vec::<String>::new(), &mut parsed_uuids).is_ok());
+    assert!(parsed_uuids.is_empty());
+    assert!(UuidV7::parse_batch_into(&uuid_strs, &mut parsed_uuids).is_ok());
+    assert_eq!(parsed_uuids, uuid_ids);
+    let compact_uuid_str: String =
+        String::from_utf8(uuid_ids[1].encode_compact_stack().to_vec()).unwrap();
+    assert!(UuidV7::parse_batch_into(&[compact_uuid_str.as_str()], &mut parsed_uuids).is_ok());
+    assert_eq!(parsed_uuids, vec![uuid_ids[1]]);
+    assert_eq!(
+        UuidV7::parse_batch_into(&["not-a-uuid"], &mut parsed_uuids).unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    let sf_strs: [&str; 3] = ["0", "123456789012345678", "18446744073709551615"];
+    let mut parsed_sf: Vec<SnowflakeId> = Vec::new();
+    assert!(SnowflakeId::parse_batch_into(&Vec::<&str>::new(), &mut parsed_sf).is_ok());
+    assert!(parsed_sf.is_empty());
+    assert!(SnowflakeId::parse_batch_into(&sf_strs, &mut parsed_sf).is_ok());
+    assert_eq!(
+        parsed_sf,
+        vec![
+            SnowflakeId::from_u64(0),
+            SnowflakeId::from_u64(123_456_789_012_345_678),
+            SnowflakeId::from_u64(u64::MAX),
+        ]
+    );
+    assert_eq!(
+        SnowflakeId::parse_batch_into(&["1234a678"], &mut parsed_sf).unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
 }

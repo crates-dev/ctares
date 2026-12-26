@@ -346,9 +346,7 @@ impl SystemClock {
             let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
             unsafe {
                 copy_nonoverlapping(cache.rfc3339_buf.as_ptr(), dst, DATETIME_BUF_LEN);
-                *dst.add(DATETIME_BUF_LEN) = TIME_DOT;
-                write_six_digits_ptr(dst.add(DATETIME_DOT_BUF_LEN), microseconds);
-                *dst.add(RFC3339_MICROS_BUF_LEN - 1) = RFC3339_Z_SUFFIX;
+                write_rfc3339_micros_tail_ptr(dst.add(DATETIME_BUF_LEN), microseconds);
                 out.assume_init()
             }
         })
@@ -367,9 +365,7 @@ impl SystemClock {
             let dst_ptr: *mut u8 = dst.as_mut_ptr();
             unsafe {
                 copy_nonoverlapping(cache.rfc3339_buf.as_ptr(), dst_ptr, DATETIME_BUF_LEN);
-                *dst_ptr.add(DATETIME_BUF_LEN) = TIME_DOT;
-                write_six_digits_ptr(dst_ptr.add(DATETIME_DOT_BUF_LEN), microseconds);
-                *dst_ptr.add(RFC3339_MICROS_BUF_LEN - 1) = RFC3339_Z_SUFFIX;
+                write_rfc3339_micros_tail_ptr(dst_ptr.add(DATETIME_BUF_LEN), microseconds);
             }
         })
     }
@@ -388,9 +384,7 @@ impl SystemClock {
             let dst: *mut u8 = vec.as_mut_ptr();
             unsafe {
                 copy_nonoverlapping(cache.rfc3339_buf.as_ptr(), dst, DATETIME_BUF_LEN);
-                *dst.add(DATETIME_BUF_LEN) = TIME_DOT;
-                write_six_digits_ptr(dst.add(DATETIME_DOT_BUF_LEN), microseconds);
-                *dst.add(RFC3339_MICROS_BUF_LEN - 1) = RFC3339_Z_SUFFIX;
+                write_rfc3339_micros_tail_ptr(dst.add(DATETIME_BUF_LEN), microseconds);
                 vec.set_len(RFC3339_MICROS_BUF_LEN);
                 String::from_utf8_unchecked(vec)
             }
@@ -690,6 +684,61 @@ impl SystemClock {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let (secs, us): (u64, u64) = cached_sec_and_subsec_us(cache);
             secs.saturating_add(cache.tz_offset) * 1_000_000 + us
+        })
+    }
+
+    /// Gets the current UTC Unix timestamp in whole seconds using the cached hardware tick anchor.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Whole UTC seconds since `UNIX_EPOCH`.
+    #[inline]
+    pub fn unix_secs() -> u64 {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            cached_unix_sec(cache)
+        })
+    }
+
+    /// Gets the current UTC Unix timestamp in milliseconds using the cached hardware tick anchor.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - UTC milliseconds since `UNIX_EPOCH`.
+    #[inline]
+    pub fn unix_millis() -> u64 {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (secs, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+            secs * 1_000 + ((subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT)
+        })
+    }
+
+    /// Gets the current UTC Unix timestamp in microseconds using the fused Q32.32 hardware tick path.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - UTC microseconds since `UNIX_EPOCH`.
+    #[inline]
+    pub fn unix_micros() -> u64 {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (secs, us): (u64, u64) = cached_sec_and_subsec_us(cache);
+            secs * 1_000_000 + us
+        })
+    }
+
+    /// Gets the current UTC Unix timestamp in nanoseconds using the cached hardware tick anchor.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - UTC nanoseconds since `UNIX_EPOCH`.
+    #[inline]
+    pub fn unix_nanos() -> u64 {
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (secs, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+            secs * NANOS_PER_SEC + subsec_ns
         })
     }
 }

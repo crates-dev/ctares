@@ -895,16 +895,22 @@ impl<K> ShardMap<K> {
         K: Borrow<Q>,
         Q: Eq + ?Sized,
     {
-        let ctrl: &[u8] = self.get_ctrl();
-        let cap: usize = ctrl.len();
+        let cap: usize = self.get_cap();
         if cap == 0 {
             return None;
         }
+        let Self {
+            inline_ctrl, ctrl, ..
+        } = self;
+        let ctrl_ptr: *const u8 = if cap <= SHARD_INLINE_CTRL_CAP {
+            inline_ctrl.as_ptr()
+        } else {
+            ctrl.as_ptr()
+        };
         let mask: usize = cap - 1;
         let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let keys: &[MaybeUninit<ShardKey<K>>] = self.get_keys();
-        let ctrl_ptr: *const u8 = ctrl.as_ptr();
         let mut group: usize = (hash as usize) & group_mask;
         loop {
             let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
@@ -2428,7 +2434,7 @@ impl<'a> BatchReaderGuard<'a> {
     #[inline(always)]
     pub(crate) fn pause(&mut self) {
         let Self { active, prev, held } = self;
-        active.store(*prev, Ordering::Release);
+        ShardRwLock::<()>::exit_owned_reader(active, *prev);
         *held = false;
     }
 
@@ -2449,7 +2455,7 @@ impl Drop for BatchReaderGuard<'_> {
     fn drop(&mut self) {
         let Self { active, prev, held } = self;
         if *held {
-            active.store(*prev, Ordering::Release);
+            ShardRwLock::<()>::exit_owned_reader(active, *prev);
             *held = false;
         }
     }
@@ -3566,12 +3572,25 @@ where
                 }
             }
             RateLimitPolicy::FixedWindow(cfg) => {
+                let window_ns: u64 = cfg.get_window_ns();
+                let cur_win_full: u64 = cfg.div_window(now_ns);
+                let cur_win_low: u64 = cur_win_full & cfg.get_window_mask();
+                let win_prefix: u64 = cur_win_low << cfg.get_count_bits();
+                let base_rem_ns: u64 = window_ns - (now_ns - cur_win_full.wrapping_mul(window_ns));
                 self.check_batch_loop_with(
                     keys,
                     now_ns,
                     &mut batch_guard,
                     out,
-                    |atomic: &AtomicU64| FixedWindowCell::check_n_atomic(atomic, cfg, now_ns, 1),
+                    |atomic: &AtomicU64| {
+                        FixedWindowCell::check_one_batch_atomic(
+                            atomic,
+                            cfg,
+                            now_ns,
+                            win_prefix,
+                            base_rem_ns,
+                        )
+                    },
                 );
             }
             RateLimitPolicy::TokenBucket(cfg) => {

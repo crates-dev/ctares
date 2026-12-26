@@ -434,6 +434,96 @@ impl Ulid {
         }
     }
 
+    /// Parses a slice of 26-character Crockford Base32 ULID strings into `out` with hoisted SIMD LUTs.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of string-like ULID inputs.
+    /// - `&mut Vec<Ulid>` - Reusable output buffer cleared and populated in input order.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), IdError>` - `Ok(())` when every input parses cleanly, or the first parse error.
+    #[inline]
+    pub fn parse_batch_into<S>(inputs: &[S], out: &mut Vec<Ulid>) -> Result<(), IdError>
+    where
+        S: AsRef<str>,
+    {
+        out.clear();
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        out.reserve(inputs.len());
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unsafe {
+                let va: uint8x16_t = vdupq_n_u8(b'a');
+                let v30: uint8x16_t = vdupq_n_u8(b'0');
+                let v50: uint8x16_t = vdupq_n_u8(b'0' + 0x20);
+                let mask5: uint8x16_t = vdupq_n_u8(0x1f);
+                let lut: uint8x16x4_t = vld1q_u8_x4(CROCKFORD_NEON_LUT.as_ptr());
+                for item in inputs {
+                    let Ok(b): Result<&[u8; ULID_STR_LEN], _> = item.as_ref().as_bytes().try_into()
+                    else {
+                        return Err(IdError::InvalidUlidLength);
+                    };
+                    let ptr: *const u8 = b.as_ptr();
+                    let v0: uint8x16_t = vld1q_u8(ptr);
+                    let v1: uint8x16_t = vld1q_u8(ptr.add(10));
+                    let idx0: uint8x16_t = vsubq_u8(v0, vbslq_u8(vcgeq_u8(v0, va), v50, v30));
+                    let idx1: uint8x16_t = vsubq_u8(v1, vbslq_u8(vcgeq_u8(v1, va), v50, v30));
+                    let d0: uint8x16_t = vqtbl4q_u8(lut, idx0);
+                    let d1: uint8x16_t = vqtbl4q_u8(lut, idx1);
+                    let min_valid: u8 = vminvq_u8(vandq_u8(d0, d1));
+                    let first: u8 = vgetq_lane_u8::<0>(d0);
+                    if min_valid < 0x80 || first > 0x87 {
+                        if first < 0x80 {
+                            return Err(IdError::InvalidUlidCharacter);
+                        }
+                        if first > 0x87 {
+                            return Err(IdError::UlidOverflow);
+                        }
+                        return Err(IdError::InvalidUlidCharacter);
+                    }
+                    let s0: uint8x16_t = vandq_u8(d0, mask5);
+                    let s1: uint8x16_t = vandq_u8(d1, mask5);
+                    let e8: uint8x16_t = vuzp1q_u8(s0, s1);
+                    let o8: uint8x16_t = vuzp2q_u8(s0, s1);
+                    let p0: uint16x8_t =
+                        vaddw_u8(vshll_n_u8::<5>(vget_low_u8(e8)), vget_low_u8(o8));
+                    let p1: uint16x8_t = vaddw_high_u8(vshll_high_n_u8::<5>(e8), o8);
+                    let e16: uint16x8_t = vuzp1q_u16(p0, p1);
+                    let o16: uint16x8_t = vuzp2q_u16(p0, p1);
+                    let q0: uint32x4_t =
+                        vaddw_u16(vshll_n_u16::<10>(vget_low_u16(e16)), vget_low_u16(o16));
+                    let q1: uint32x4_t = vaddw_high_u16(vshll_high_n_u16::<10>(e16), o16);
+                    let e32: uint32x4_t = vuzp1q_u32(q0, q1);
+                    let o32: uint32x4_t = vuzp2q_u32(q0, q1);
+                    let o0: uint64x2_t =
+                        vaddw_u32(vshll_n_u32::<20>(vget_low_u32(e32)), vget_low_u32(o32));
+                    let o1: uint64x2_t = vaddw_high_u32(vshll_high_n_u32::<20>(e32), o32);
+                    let w0: u64 = vgetq_lane_u64::<0>(o0);
+                    let w1: u64 = vgetq_lane_u64::<1>(o0);
+                    let mid10: u64 = u64::from(vgetq_lane_u16::<3>(p1));
+                    let w2: u64 = vgetq_lane_u64::<1>(o1);
+                    let hi: u64 = (w0 << 26) | (w1 >> 14);
+                    let lo: u64 = (w1 << 50) | (mid10 << 40) | w2;
+                    out.push(Self {
+                        raw: (u128::from(hi) << 64) | u128::from(lo),
+                    });
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            for item in inputs {
+                out.push(Self::parse(item.as_ref())?);
+            }
+            Ok(())
+        }
+    }
+
     /// Parses a 26-character Crockford Base32 ULID string (case-insensitive, `I`/`L`/`O` tolerant).
     ///
     /// # Arguments

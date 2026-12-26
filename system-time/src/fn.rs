@@ -294,6 +294,37 @@ pub(crate) unsafe fn write_six_digits_ptr(dst: *mut u8, value: u64) {
     }
 }
 
+/// Writes `'.'` + 6 microsecond digits + `'Z'` (8 bytes) to raw pointer `dst` in one `u64` store.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination pointer with at least 8 writable bytes.
+/// - `u64` - Sub-second microseconds in `0..=999_999`.
+#[inline]
+pub(crate) unsafe fn write_rfc3339_micros_tail_ptr(dst: *mut u8, value: u64) {
+    let d01: u64 = (value * DIV_10000_MUL) >> DIV_10000_SHIFT;
+    let rem4: u64 = value - d01 * 10_000;
+    let d23: u64 = (rem4 * DIV_100_MUL) >> DIV_100_SHIFT;
+    let d45: u64 = rem4 - d23 * 100;
+    let pairs: *const u16 = DIGIT_PAIRS_U16.as_ptr();
+    unsafe {
+        let b01: [u8; 2] = (*pairs.add(d01 as usize)).to_ne_bytes();
+        let b23: [u8; 2] = (*pairs.add(d23 as usize)).to_ne_bytes();
+        let b45: [u8; 2] = (*pairs.add(d45 as usize)).to_ne_bytes();
+        let packed: u64 = u64::from_ne_bytes([
+            TIME_DOT,
+            b01[0],
+            b01[1],
+            b23[0],
+            b23[1],
+            b45[0],
+            b45[1],
+            RFC3339_Z_SUFFIX,
+        ]);
+        dst.cast::<u64>().write_unaligned(packed);
+    }
+}
+
 /// Writes a four-digit decimal integer (`0000`..=`9999`) into `buf` starting at `pos`.
 ///
 /// # Arguments

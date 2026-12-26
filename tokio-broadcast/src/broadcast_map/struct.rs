@@ -21,13 +21,17 @@ pub(crate) struct BroadcastSlot<T: BroadcastTrait> {
 /// Open-addressing hash table storing string-keyed broadcast channels within one shard.
 #[derive(Clone, Debug)]
 pub(crate) struct BroadcastShardTable<T: BroadcastTrait> {
-    /// 1-byte per-slot control metadata (`0` empty, `1` tombstone, `0x80|h2` occupied).
+    /// Active power-of-two slot capacity.
+    pub(super) cap: usize,
+    /// Inline 1-byte per-slot control metadata used whenever `cap <= SHARD_INLINE_CTRL_CAP`.
+    pub(super) inline_ctrl: [u8; SHARD_INLINE_CTRL_CAP],
+    /// Heap-backed 1-byte per-slot control metadata used only when `cap > SHARD_INLINE_CTRL_CAP`.
     pub(super) ctrl: Vec<u8>,
     /// Parallel slot records.
     pub(super) slots: Vec<Option<BroadcastSlot<T>>>,
     /// Number of occupied live entries.
     pub(super) len: usize,
-    /// Number of tombstones in `ctrl`.
+    /// Number of tombstones in control metadata.
     pub(super) tombstones: usize,
 }
 

@@ -54,12 +54,14 @@ impl Worker {
             let _guard: ActiveWorkerGuard = ActiveWorkerGuard::enter(Arc::as_ptr(&queue), id);
             let me: Thread = thread::current();
             let mut rng: u64 = (id as u64).wrapping_add(1).wrapping_mul(STEAL_RNG_SEED);
-            let mut local_batch: Vec<InlineTask> = Vec::with_capacity(INITIAL_INBOX_CAP);
+            let mut local_batch: Vec<InlineTask> = Vec::with_capacity(FAST_RING_DRAIN_MAX);
             let mut child_batch: Vec<InlineTask> = Vec::with_capacity(DEQUE_POP_BATCH);
+            let worker_count: usize = queue.worker_count();
+            let own: &WorkerSlot = unsafe { queue.slots.get_unchecked(id) };
             while queue.drain_next_for_worker(id, &mut local_batch, &mut rng, &me) {
                 for task in local_batch.drain(..) {
                     task.run();
-                    queue.run_local_deque(id, &mut child_batch);
+                    SharedQueue::run_local_deque_slot(own, worker_count, &mut child_batch);
                 }
             }
         });

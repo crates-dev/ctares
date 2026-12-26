@@ -273,3 +273,22 @@ fn test_zero_alloc_bytes_format_and_benchmark() {
         "[bench system-time] gmt_string={gmt_str_ns:.2}ns/op gmt_bytes={gmt_bytes_ns:.2}ns/op time_micros_string={micros_str_ns:.2}ns/op time_micros_bytes={micros_bytes_ns:.2}ns/op"
     );
 }
+
+#[test]
+fn test_unix_utc_timestamp_accessors_consistency() {
+    let secs: u64 = SystemClock::unix_secs();
+    let millis: u64 = SystemClock::unix_millis();
+    let micros: u64 = SystemClock::unix_micros();
+    let nanos: u64 = SystemClock::unix_nanos();
+    let secs_after: u64 = SystemClock::unix_secs();
+    assert!(secs > 1_500_000_000);
+    assert!(millis / 1_000 >= secs && millis / 1_000 <= secs_after + 1);
+    assert!(micros / 1_000_000 >= secs && micros / 1_000_000 <= secs_after + 1);
+    assert!(nanos / 1_000_000_000 >= secs && nanos / 1_000_000_000 <= secs_after + 1);
+    assert!(micros * 1_000 <= nanos + 100_000_000);
+    let rfc_us: [u8; 27] = SystemClock::rfc3339_micros_bytes();
+    assert_eq!(rfc_us[10], b'T');
+    assert_eq!(rfc_us[19], b'.');
+    assert_eq!(rfc_us[26], b'Z');
+    assert!(rfc_us[20..26].iter().all(|b: &u8| b.is_ascii_digit()));
+}
