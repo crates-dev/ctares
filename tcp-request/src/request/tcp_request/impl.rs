@@ -110,13 +110,9 @@ impl TcpRequest {
                 Ok(n) => filled += n,
             }
         }
-        let mut out: Vec<u8> = buf.to_vec();
-        while let Ok(n) = stream.read(buf) {
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n]);
-        }
+        let mut out: Vec<u8> = Vec::with_capacity(chunk_size * 2);
+        out.extend_from_slice(buf);
+        let _: io::Result<usize> = stream.read_to_end(&mut out);
         Ok(Box::new(InlineResponse::from_vec(out)))
     }
 

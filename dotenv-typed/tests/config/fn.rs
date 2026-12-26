@@ -426,3 +426,196 @@ UNQ_HI=0123456789abcdef0123 # comment_padding_0123456789abcdef0123456789\n";
     assert_eq!(hi_half_cfg.get("UNQ_LO"), Some("0123456789"));
     assert_eq!(hi_half_cfg.get("UNQ_HI"), Some("0123456789abcdef0123"));
 }
+
+#[test]
+fn test_dotenv_parse_100_lines_benchmark() {
+    let mut doc: String = String::with_capacity(4096);
+    let mut i: usize = 0;
+    while i < 100 {
+        if i.is_multiple_of(10) {
+            doc.push_str("# section comment line\n");
+        }
+        doc.push_str(&format!(
+            "APP_SERVICE_KEY_{i:03}=value_payload_{i:03}_alpha\n"
+        ));
+        i += 1;
+    }
+    let iters: usize = 5_000;
+    let start: Instant = Instant::now();
+    let mut count: usize = 0;
+    let mut k: usize = 0;
+    while k < iters {
+        let cfg: EnvConfig = EnvConfig::from_dotenv_str(black_box(&doc)).unwrap();
+        count += cfg.len();
+        k += 1;
+    }
+    let ns: f64 = start.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(count, iters * 100);
+    let start_view: Instant = Instant::now();
+    let mut vcount: usize = 0;
+    let mut m: usize = 0;
+    while m < iters {
+        let view: EnvView<'_> = DotenvParser::parse_view(black_box(&doc)).unwrap();
+        vcount += view.len();
+        m += 1;
+    }
+    let view_ns: f64 = start_view.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(vcount, iters * 100);
+    println!("[bench dotenv-typed] parse_100_lines={ns:.2}ns/op view_100_lines={view_ns:.2}ns/op");
+}
+
+#[test]
+fn test_dotenv_env_view_and_64b_scanner_boundaries() {
+    let empty_view: EnvView<'_> = EnvView::parse("").unwrap();
+    assert!(empty_view.is_empty());
+    assert_eq!(empty_view.len(), 0);
+    assert_eq!(empty_view.get("ANY"), None);
+    assert!(empty_view.keys().is_empty());
+    assert!(empty_view.to_btree_map().is_empty());
+    assert!(DotenvParser::parse_view("NO_EQUALS_HERE").is_err());
+    let view_doc: &str = concat!(
+        "A=one\n",
+        "A=two\n",
+        "EMPTY=\n",
+        "ESC=\"line1\\nline2\"\n",
+        "REF_RAW=${A}\n",
+        "REF_EXP=$ESC\n",
+        "DEF_NONEMPTY=${A:-fb}\n",
+        "DEF_EMPTY=${EMPTY:-fb_empty}\n",
+        "DEF_UNSET=${MISSING:-fb_unset}\n",
+        "DEF_KEEP_EMPTY=${EMPTY-fb_keep}\n",
+    );
+    let view: EnvView<'_> = DotenvParser::parse_view(view_doc).unwrap();
+    assert!(!view.is_empty());
+    assert_eq!(view.len(), 9);
+    assert_eq!(view.get("A"), Some("two"));
+    assert_eq!(view.get("ESC"), Some("line1\nline2"));
+    assert_eq!(view.get("REF_RAW"), Some("two"));
+    assert_eq!(view.get("REF_EXP"), Some("line1\nline2"));
+    assert_eq!(view.get("DEF_NONEMPTY"), Some("two"));
+    assert_eq!(view.get("DEF_EMPTY"), Some("fb_empty"));
+    assert_eq!(view.get("DEF_UNSET"), Some("fb_unset"));
+    assert_eq!(view.get("DEF_KEEP_EMPTY"), Some(""));
+    assert_eq!(view.get("NO_SUCH_KEY"), None);
+    assert_eq!(view.keys().len(), 9);
+    let map: BTreeMap<String, String> = view.to_btree_map();
+    assert_eq!(map.get("REF_EXP").map(String::as_str), Some("line1\nline2"));
+    let mut small_grow_doc: String = String::new();
+    let mut gi: usize = 0;
+    while gi < 40 {
+        small_grow_doc.push_str(&format!("G{gi:02}={gi}\n"));
+        gi += 1;
+    }
+    small_grow_doc.push_str("G05=updated\nREF_G=$G05\n");
+    let small_grow_view: EnvView<'_> = EnvView::parse(&small_grow_doc).unwrap();
+    assert_eq!(small_grow_view.get("G05"), Some("updated"));
+    assert_eq!(small_grow_view.get("REF_G"), Some("updated"));
+    assert_eq!(small_grow_view.get("G99"), None);
+    let mut big_grow_doc: String = String::new();
+    let mut bi: usize = 0;
+    while bi < 270 {
+        big_grow_doc.push_str(&format!("BIG_KEY_ENTRY_{bi:03}=payload_val_{bi:03}\n"));
+        bi += 1;
+    }
+    let big_grow_view: EnvView<'_> = EnvView::parse(&big_grow_doc).unwrap();
+    assert_eq!(big_grow_view.len(), 270);
+    assert_eq!(
+        big_grow_view.get("BIG_KEY_ENTRY_269"),
+        Some("payload_val_269")
+    );
+    let mut blocks: String = String::new();
+    blocks.push_str(
+        "\n   \n# cmt\r\nEM=\nUT=café   \nAS=hi  \nSP= sp\nA =1\nexport EX=2\nDQ=\"3\"\nPAD=",
+    );
+    while blocks.len() < 127 {
+        blocks.push('x');
+    }
+    blocks.push('\n');
+    let pad63_eq_doc: String = format!("{}=\nAFTER=ok\n{}", "K".repeat(63), "Z=1\n".repeat(16));
+    let v_eq63_empty: EnvView<'_> = EnvView::parse(&pad63_eq_doc).unwrap();
+    assert_eq!(v_eq63_empty.get(&"K".repeat(63)), Some(""));
+    assert_eq!(v_eq63_empty.get("AFTER"), Some("ok"));
+    let eq63_val_doc: String = format!("{}=val_after_64\n{}", "M".repeat(63), "Z=1\n".repeat(16));
+    let v_eq63_val: EnvView<'_> = EnvView::parse(&eq63_val_doc).unwrap();
+    assert_eq!(v_eq63_val.get(&"M".repeat(63)), Some("val_after_64"));
+    let cr_at_63: String = format!("A={}\r\n{}", "v".repeat(61), "Z=1\n".repeat(16));
+    let v_cr63: EnvView<'_> = EnvView::parse(&cr_at_63).unwrap();
+    assert_eq!(v_cr63.get("A"), Some("v".repeat(61).as_str()));
+    let cross_lines: [String; 12] = [
+        format!("P0={}", "a".repeat(70)),
+        format!("P1= {}", "b".repeat(70)),
+        format!("P2={}#c", "c".repeat(65)),
+        format!("P3={}$P0", "d".repeat(65)),
+        format!("{}=", "Q".repeat(70)),
+        format!("{}=val", "R".repeat(70)),
+        format!("{}= val", "S".repeat(70)),
+        format!("{} =val", "T".repeat(70)),
+        format!("  {}=val", "U".repeat(70)),
+        format!("LONG_V={}", "v".repeat(140)),
+        format!("{}=w", "W".repeat(127)),
+        format!("{}=x", "X".repeat(140)),
+    ];
+    let cross_cases: String = format!("{}\n", cross_lines.join("\n"));
+    let cross_doc: String = format!("{blocks}{cross_cases}{}", "TAIL=ok\n".repeat(10));
+    let cross_cfg: EnvConfig = EnvConfig::from_dotenv_str(&cross_doc).unwrap();
+    assert_eq!(cross_cfg.get("EM"), Some(""));
+    assert_eq!(cross_cfg.get("UT"), Some("café"));
+    assert_eq!(cross_cfg.get("SP"), Some("sp"));
+    assert_eq!(cross_cfg.get("A"), Some("1"));
+    assert_eq!(cross_cfg.get("EX"), Some("2"));
+    assert_eq!(cross_cfg.get("DQ"), Some("3"));
+    assert_eq!(cross_cfg.get("P0"), Some("a".repeat(70).as_str()));
+    assert_eq!(cross_cfg.get("P1"), Some("b".repeat(70).as_str()));
+    assert_eq!(
+        cross_cfg.get("P2"),
+        Some(format!("{}#c", "c".repeat(65)).as_str())
+    );
+    assert_eq!(cross_cfg.get(&"Q".repeat(70)), Some(""));
+    assert_eq!(cross_cfg.get(&"R".repeat(70)), Some("val"));
+    assert_eq!(cross_cfg.get(&"S".repeat(70)), Some("val"));
+    assert_eq!(cross_cfg.get(&"T".repeat(70)), Some("val"));
+    assert_eq!(cross_cfg.get(&"U".repeat(70)), Some("val"));
+    assert_eq!(cross_cfg.get("LONG_V"), Some("v".repeat(140).as_str()));
+    assert_eq!(cross_cfg.get(&"W".repeat(127)), Some("w"));
+    assert_eq!(cross_cfg.get(&"X".repeat(140)), Some("x"));
+    let cross_eq_after_64_special: String =
+        format!("{}=val#1\n{}", "Y".repeat(66), "Z=1\n".repeat(16));
+    let v_y: EnvView<'_> = EnvView::parse(&cross_eq_after_64_special).unwrap();
+    assert_eq!(v_y.get(&"Y".repeat(66)), Some("val#1"));
+    let cross_eq_before_64_cr_empty: String =
+        format!("{}=\r\n{}", "N".repeat(62), "Z=1\n".repeat(16));
+    let v_n: EnvView<'_> = EnvView::parse(&cross_eq_before_64_cr_empty).unwrap();
+    assert_eq!(v_n.get(&"N".repeat(62)), Some(""));
+    let multi_eq_127_no_val: String = format!("{}=\n{}", "J".repeat(127), "Z=1\n".repeat(16));
+    let v_j: EnvView<'_> = EnvView::parse(&multi_eq_127_no_val).unwrap();
+    assert_eq!(v_j.get(&"J".repeat(127)), Some(""));
+    let multi_eq_120_val: String = format!("{}=abc\n{}", "H".repeat(120), "Z=1\n".repeat(16));
+    let v_h: EnvView<'_> = EnvView::parse(&multi_eq_120_val).unwrap();
+    assert_eq!(v_h.get(&"H".repeat(120)), Some("abc"));
+    let short_tail_doc: &str = "   \n  # cmt\nexample=1\nUTF8_TAIL=café\r\n\n";
+    let short_tail_view: EnvView<'_> = EnvView::parse(short_tail_doc).unwrap();
+    assert_eq!(short_tail_view.get("example"), Some("1"));
+    assert_eq!(short_tail_view.get("UTF8_TAIL"), Some("café"));
+    let cross_bad_key_before_eq: String = format!(
+        "{} ={}\n{}",
+        "B".repeat(50),
+        "v".repeat(20),
+        "Z=1\n".repeat(16)
+    );
+    let v_bk: EnvView<'_> = EnvView::parse(&cross_bad_key_before_eq).unwrap();
+    assert_eq!(v_bk.get(&"B".repeat(50)), Some("v".repeat(20).as_str()));
+    let cross_digit_eq_before: String = format!(
+        "1{}={}\n{}",
+        "D".repeat(50),
+        "v".repeat(20),
+        "Z=1\n".repeat(16)
+    );
+    assert!(EnvView::parse(&cross_digit_eq_before).is_err());
+    let cross_digit_eq_after: String = format!("1{}=val\n{}", "D".repeat(66), "Z=1\n".repeat(16));
+    assert!(EnvView::parse(&cross_digit_eq_after).is_err());
+    let cross_no_eq: String = format!("NO_EQ_{}\n{}", "N".repeat(66), "Z=1\n".repeat(16));
+    assert!(EnvView::parse(&cross_no_eq).is_err());
+    let cross_space_after_eq64: String = format!("{}= val\n{}", "S".repeat(66), "Z=1\n".repeat(16));
+    let v_sp64: EnvView<'_> = EnvView::parse(&cross_space_after_eq64).unwrap();
+    assert_eq!(v_sp64.get(&"S".repeat(66)), Some("val"));
+}

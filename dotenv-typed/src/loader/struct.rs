@@ -13,17 +13,6 @@ pub(crate) struct EnvEntry {
     pub(crate) val_end: u32,
 }
 
-/// Compact entry list stored inline for up to 16 entries and spilled to heap above.
-#[derive(Clone, Debug)]
-pub(crate) struct EntryStore {
-    /// Fixed-size inline entry buffer active while `heap` is empty.
-    pub(crate) items: [EnvEntry; INLINE_ENTRY_CAP],
-    /// Active inline entry count (`0..=16`) when `heap` is empty.
-    pub(crate) inline_len: usize,
-    /// Dynamically grown heap vector active once entry count exceeds 16.
-    pub(crate) heap: Vec<EnvEntry>,
-}
-
 /// Layered environment configuration source combining `.env` files, explicit overrides, and OS env vars.
 #[derive(Clone, Debug, Default)]
 pub struct EnvConfig {

@@ -9,10 +9,9 @@ impl Default for EntryStore {
     /// - `Self` - Empty inline entry store.
     #[inline(always)]
     fn default() -> Self {
-        Self {
+        Self::Inline {
             items: [EnvEntry::default(); INLINE_ENTRY_CAP],
-            inline_len: 0,
-            heap: Vec::new(),
+            len: 0,
         }
     }
 }
@@ -27,18 +26,13 @@ impl EntryStore {
     ///
     /// # Returns
     ///
-    /// - `Self` - Inline store when `cap <= 16`, or preallocated heap capacity.
+    /// - `Self` - Inline store when `cap <= 12`, or preallocated heap vector without zeroing inline storage.
     #[inline(always)]
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        let heap: Vec<EnvEntry> = if cap <= INLINE_ENTRY_CAP {
-            Vec::new()
+        if cap <= INLINE_ENTRY_CAP {
+            Self::default()
         } else {
-            Vec::with_capacity(cap)
-        };
-        Self {
-            items: [EnvEntry::default(); INLINE_ENTRY_CAP],
-            inline_len: 0,
-            heap,
+            Self::Heap(Vec::with_capacity(cap))
         }
     }
 
@@ -49,13 +43,9 @@ impl EntryStore {
     /// - `usize` - Active entry count.
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
-        let Self {
-            inline_len, heap, ..
-        } = self;
-        if heap.is_empty() {
-            *inline_len
-        } else {
-            heap.len()
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(heap) => heap.len(),
         }
     }
 
@@ -66,15 +56,9 @@ impl EntryStore {
     /// - `&[EnvEntry]` - Active entry slice.
     #[inline(always)]
     pub(crate) fn as_slice(&self) -> &[EnvEntry] {
-        let Self {
-            items,
-            inline_len,
-            heap,
-        } = self;
-        if heap.is_empty() {
-            unsafe { items.get_unchecked(..*inline_len) }
-        } else {
-            heap.as_slice()
+        match self {
+            Self::Inline { items, len } => unsafe { items.get_unchecked(..*len) },
+            Self::Heap(heap) => heap.as_slice(),
         }
     }
 
@@ -89,11 +73,9 @@ impl EntryStore {
     /// - `&mut EnvEntry` - Mutable reference to the entry.
     #[inline(always)]
     pub(crate) unsafe fn get_unchecked_mut(&mut self, idx: usize) -> &mut EnvEntry {
-        let Self { items, heap, .. } = self;
-        if heap.is_empty() {
-            unsafe { items.get_unchecked_mut(idx) }
-        } else {
-            unsafe { heap.get_unchecked_mut(idx) }
+        match self {
+            Self::Inline { items, .. } => unsafe { items.get_unchecked_mut(idx) },
+            Self::Heap(heap) => unsafe { heap.get_unchecked_mut(idx) },
         }
     }
 
@@ -104,23 +86,24 @@ impl EntryStore {
     /// - `EnvEntry` - Entry to append.
     #[inline(always)]
     pub(crate) fn push(&mut self, entry: EnvEntry) {
-        let Self {
-            items,
-            inline_len,
-            heap,
-        } = self;
-        if heap.is_empty() {
-            if *inline_len < INLINE_ENTRY_CAP {
-                unsafe {
-                    *items.get_unchecked_mut(*inline_len) = entry;
+        match self {
+            Self::Inline { items, len } => {
+                if *len < INLINE_ENTRY_CAP {
+                    unsafe {
+                        *items.get_unchecked_mut(*len) = entry;
+                    }
+                    *len += 1;
+                    return;
                 }
-                *inline_len += 1;
-                return;
+                let mut heap: Vec<EnvEntry> = Vec::with_capacity(INLINE_ENTRY_CAP * 2);
+                heap.extend_from_slice(items);
+                heap.push(entry);
+                *self = Self::Heap(heap);
             }
-            heap.reserve(INLINE_ENTRY_CAP * 2);
-            heap.extend_from_slice(items);
+            Self::Heap(heap) => {
+                heap.push(entry);
+            }
         }
-        heap.push(entry);
     }
 }
 
@@ -253,7 +236,7 @@ impl EnvConfig {
     ///
     /// - `u64` - Bitmask with nibble `i` set to `0xf` iff `tags[i] == needle`.
     #[inline(always)]
-    unsafe fn match_tags_16(tags_ptr: *const u8, needle: u8) -> u64 {
+    pub(crate) unsafe fn match_tags_16(tags_ptr: *const u8, needle: u8) -> u64 {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             // SAFETY: Caller guarantees 16 readable bytes at `tags_ptr` and NEON is baseline on aarch64.
@@ -297,40 +280,6 @@ impl EnvConfig {
         }
     }
 
-    /// Rehashes all stored entries into a power-of-two heap open-addressing bucket table.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - New power-of-two bucket table length.
-    #[cold]
-    fn rehash(&mut self, new_cap: usize) {
-        let Self {
-            arena,
-            entries,
-            buckets,
-            ..
-        } = self;
-        let cap: usize = new_cap.max(INLINE_TAG_CAP * 4).next_power_of_two();
-        let mask: usize = cap - 1;
-        let mut next: Vec<u32> = vec![0u32; cap];
-        let arena_bytes: &[u8] = arena.as_bytes();
-        let slice: &[EnvEntry] = entries.as_slice();
-        let mut idx: usize = 0;
-        let len: usize = slice.len();
-        while idx < len {
-            let entry: &EnvEntry = &slice[idx];
-            let key_bytes: &[u8] = &arena_bytes[entry.key_start as usize..entry.key_end as usize];
-            let hash: u64 = hash_key_bytes(key_bytes);
-            let mut slot: usize = (hash as usize) & mask;
-            while next[slot] != 0 {
-                slot = (slot + 1) & mask;
-            }
-            next[slot] = (idx as u32) + 1;
-            idx += 1;
-        }
-        *buckets = BucketTable::Heap(next);
-    }
-
     /// Finds the entry index matching exact `key_bytes` in the 32-entry SIMD tag table.
     ///
     /// # Arguments
@@ -345,7 +294,7 @@ impl EnvConfig {
     ///
     /// - `Option<usize>` - Matching entry index if found.
     #[inline(always)]
-    fn find_in_tags_single(
+    pub(crate) fn find_in_tags_single(
         tags: &[u8; INLINE_TAG_CAP],
         entries: &[EnvEntry],
         arena_bytes: &[u8],
@@ -460,40 +409,7 @@ impl EnvConfig {
             buckets,
             ..
         } = self;
-        let slice: &[EnvEntry] = entries.as_slice();
-        if slice.is_empty() {
-            return None;
-        }
-        let arena_bytes: &[u8] = arena.as_bytes();
-        let key_bytes: &[u8] = key.as_bytes();
-        match buckets {
-            BucketTable::InlineTags(tags) => {
-                let tag: u8 = tag_single(key_bytes);
-                let idx: usize =
-                    Self::find_in_tags_single(tags, slice, arena_bytes, key_bytes, tag)?;
-                let entry: &EnvEntry = unsafe { slice.get_unchecked(idx) };
-                Some((entry.val_start as usize, entry.val_end as usize))
-            }
-            BucketTable::Heap(table) => {
-                let hash: u64 = hash_key_bytes(key_bytes);
-                let mask: usize = table.len() - 1;
-                let mut slot: usize = (hash as usize) & mask;
-                loop {
-                    let raw: u32 = unsafe { *table.get_unchecked(slot) };
-                    if raw == 0 {
-                        return None;
-                    }
-                    let entry: &EnvEntry = unsafe { slice.get_unchecked((raw - 1) as usize) };
-                    if unsafe {
-                        arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
-                    } == key_bytes
-                    {
-                        return Some((entry.val_start as usize, entry.val_end as usize));
-                    }
-                    slot = (slot + 1) & mask;
-                }
-            }
-        }
+        lookup_buckets_exact(arena.as_bytes(), entries, buckets, key.as_bytes())
     }
 
     /// Inserts or updates an entry whose key and value are already stored in `arena`.
@@ -512,94 +428,21 @@ impl EnvConfig {
         val_start: usize,
         val_end: usize,
     ) {
-        let rehash_to: usize = {
-            let Self {
-                entries, buckets, ..
-            } = self;
-            match buckets {
-                BucketTable::InlineTags(_) => {
-                    if entries.len() >= INLINE_TAG_CAP {
-                        INLINE_TAG_CAP * 4
-                    } else {
-                        0
-                    }
-                }
-                BucketTable::Heap(table) => {
-                    if (entries.len() + 1) * 2 > table.len() {
-                        table.len() * 2
-                    } else {
-                        0
-                    }
-                }
-            }
-        };
-        if rehash_to != 0 {
-            self.rehash(rehash_to);
-        }
         let Self {
             arena,
             entries,
             buckets,
             ..
         } = self;
-        let arena_bytes: &[u8] = arena.as_bytes();
-        let key_bytes: &[u8] = unsafe { arena_bytes.get_unchecked(key_start..key_end) };
-        match buckets {
-            BucketTable::InlineTags(tags) => {
-                let tag: u8 = tag_single(key_bytes);
-                let slice: &[EnvEntry] = entries.as_slice();
-                if let Some(existing_idx) =
-                    Self::find_in_tags_single(tags, slice, arena_bytes, key_bytes, tag)
-                {
-                    let entry: &mut EnvEntry = unsafe { entries.get_unchecked_mut(existing_idx) };
-                    entry.val_start = val_start as u32;
-                    entry.val_end = val_end as u32;
-                    return;
-                }
-                let idx: usize = entries.len();
-                entries.push(EnvEntry {
-                    key_start: key_start as u32,
-                    key_end: key_end as u32,
-                    val_start: val_start as u32,
-                    val_end: val_end as u32,
-                });
-                unsafe {
-                    *tags.get_unchecked_mut(idx) = tag;
-                }
-            }
-            BucketTable::Heap(table) => {
-                let key_hash: u64 = hash_key_bytes(key_bytes);
-                let mask: usize = table.len() - 1;
-                let mut slot: usize = (key_hash as usize) & mask;
-                loop {
-                    let raw: u32 = unsafe { *table.get_unchecked(slot) };
-                    if raw == 0 {
-                        let entry_idx: usize = entries.len();
-                        entries.push(EnvEntry {
-                            key_start: key_start as u32,
-                            key_end: key_end as u32,
-                            val_start: val_start as u32,
-                            val_end: val_end as u32,
-                        });
-                        unsafe {
-                            *table.get_unchecked_mut(slot) = (entry_idx as u32) + 1;
-                        }
-                        return;
-                    }
-                    let entry: &mut EnvEntry =
-                        unsafe { entries.get_unchecked_mut((raw - 1) as usize) };
-                    if unsafe {
-                        arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
-                    } == key_bytes
-                    {
-                        entry.val_start = val_start as u32;
-                        entry.val_end = val_end as u32;
-                        return;
-                    }
-                    slot = (slot + 1) & mask;
-                }
-            }
-        }
+        upsert_buckets_exact(
+            arena.as_bytes(),
+            entries,
+            buckets,
+            key_start,
+            key_end,
+            val_start,
+            val_end,
+        );
     }
 
     /// Inserts or overrides a `(key, value)` pair by appending into the arena.
@@ -621,22 +464,6 @@ impl EnvConfig {
         self.upsert_arena_entry(key_start, key_end, val_start, val_end);
     }
 
-    /// Materializes the arena entries into a newly allocated `BTreeMap<String, String>`.
-    ///
-    /// # Returns
-    ///
-    /// - `BTreeMap<String, String>` - Ordered map of all stored key-value pairs.
-    pub(crate) fn to_btree_map(&self) -> BTreeMap<String, String> {
-        let Self { arena, entries, .. } = self;
-        let mut map: BTreeMap<String, String> = BTreeMap::new();
-        for entry in entries.as_slice() {
-            let k: String = arena[entry.key_start as usize..entry.key_end as usize].to_owned();
-            let v: String = arena[entry.val_start as usize..entry.val_end as usize].to_owned();
-            map.insert(k, v);
-        }
-        map
-    }
-
     /// Creates an [`EnvConfig`] by parsing `.env` text directly.
     ///
     /// # Arguments
@@ -648,8 +475,8 @@ impl EnvConfig {
     /// - `Result<Self, EnvError>` - Populated config or syntax error.
     #[inline]
     pub fn from_dotenv_str(content: &str) -> Result<Self, EnvError> {
-        let est_entries: usize = (content.len() / 24).clamp(8, 256);
-        let arena_cap: usize = content.len() + (content.len() >> 2);
+        let est_entries: usize = (content.len() / 36).clamp(8, 256);
+        let arena_cap: usize = content.len() + 32;
         let mut cfg: Self = Self::with_capacity_hint(arena_cap, est_entries);
         parse_dotenv_into(content, &mut cfg)?;
         Ok(cfg)

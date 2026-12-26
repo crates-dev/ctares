@@ -127,85 +127,89 @@ impl GlobSet {
             req_slash_mask: 0,
             teddy_mask: 0,
             teddy_count: 0,
-            teddy_slots: [0u64; 8],
-            teddy_lo0: [0u8; 16],
-            teddy_hi0: [0u8; 16],
-            teddy_lo1: [0u8; 16],
-            teddy_hi1: [0u8; 16],
+            teddy_slots: [0u64; 16],
+            teddy_lo0: [[0u8; 16]; 2],
+            teddy_hi0: [[0u8; 16]; 2],
+            teddy_lo1: [[0u8; 16]; 2],
+            teddy_hi1: [[0u8; 16]; 2],
+            teddy_lo2: [[0u8; 16]; 2],
+            teddy_hi2: [[0u8; 16]; 2],
             extra_masks: Vec::new(),
+            extra_summaries: Vec::new(),
         }
     }
 
-    /// Selects a representative 2-byte adjacent fingerprint from a `Contains` literal, avoiding `'/'` when possible.
+    /// Selects a representative 3-byte adjacent fingerprint from a `Contains` literal (`len >= 3`), avoiding `'/'` when possible.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Non-empty literal byte slice of length `>= 2`.
+    /// - `&[u8]` - Non-empty literal byte slice of length `>= 3`.
     ///
     /// # Returns
     ///
-    /// - `(u8, u8)` - Adjacent byte pair guaranteed to appear in every matching candidate.
+    /// - `(u8, u8, u8)` - Adjacent byte triple guaranteed to appear in every matching candidate.
     #[inline]
-    fn pick_teddy_pair(lit: &[u8]) -> (u8, u8) {
+    fn pick_teddy_triple(lit: &[u8]) -> (u8, u8, u8) {
         let len: usize = lit.len();
-        let mid: usize = (len / 2).saturating_sub(1);
-        if lit[mid] != PATH_SEP_BYTE && lit[mid + 1] != PATH_SEP_BYTE {
-            return (lit[mid], lit[mid + 1]);
+        let mid: usize = (len / 2).saturating_sub(1).min(len - 3);
+        if lit[mid] != PATH_SEP_BYTE
+            && lit[mid + 1] != PATH_SEP_BYTE
+            && lit[mid + 2] != PATH_SEP_BYTE
+        {
+            return (lit[mid], lit[mid + 1], lit[mid + 2]);
         }
         let mut i: usize = 0;
-        while i + 1 < len {
-            if lit[i] != PATH_SEP_BYTE && lit[i + 1] != PATH_SEP_BYTE {
-                return (lit[i], lit[i + 1]);
+        while i + 2 < len {
+            if lit[i] != PATH_SEP_BYTE && lit[i + 1] != PATH_SEP_BYTE && lit[i + 2] != PATH_SEP_BYTE
+            {
+                return (lit[i], lit[i + 1], lit[i + 2]);
             }
             i += 1;
         }
-        (lit[0], lit[1])
+        (lit[0], lit[1], lit[2])
     }
 
-    /// Scans `bytes` in a single SIMD pass against the 8-bucket 2-byte Teddy nibble masks and prunes non-matching `Contains` bits.
+    /// Scans `bytes` against one 8-bucket 3-byte Teddy nibble mask group using NEON/AVX2/SSSE3 SIMD.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Candidate UTF-8 bytes.
-    /// - `u64` - Current 64-branch candidate bitmask.
+    /// - `*const u8` - Candidate byte pointer.
+    /// - `usize` - Number of adjacent 3-byte windows (`bytes.len() - 2`, `>= 1`).
+    /// - `(&[u8; 16], &[u8; 16])` - Low/high nibble mask tables for byte 0.
+    /// - `(&[u8; 16], &[u8; 16])` - Low/high nibble mask tables for byte 1.
+    /// - `(&[u8; 16], &[u8; 16])` - Low/high nibble mask tables for byte 2.
     ///
     /// # Returns
     ///
-    /// - `u64` - Pruned 64-branch candidate bitmask.
+    /// - `u8` - 8-bit mask of Teddy buckets hit anywhere in `bytes`.
     #[inline(always)]
-    fn apply_teddy_filter(&self, bytes: &[u8], mask: u64) -> u64 {
-        let Self {
-            teddy_mask,
-            teddy_slots,
-            teddy_lo0,
-            teddy_hi0,
-            teddy_lo1,
-            teddy_hi1,
-            ..
-        } = self;
-        if (mask & *teddy_mask) == 0 {
-            return mask;
-        }
-        let len: usize = bytes.len();
-        if len < 2 {
-            return mask & !*teddy_mask;
-        }
-        let limit: usize = len - 1;
-        let ptr: *const u8 = bytes.as_ptr();
+    unsafe fn scan_teddy_group_8(
+        ptr: *const u8,
+        limit: usize,
+        m0: (&[u8; 16], &[u8; 16]),
+        m1: (&[u8; 16], &[u8; 16]),
+        m2: (&[u8; 16], &[u8; 16]),
+    ) -> u8 {
+        let (lo0, hi0): (&[u8; 16], &[u8; 16]) = m0;
+        let (lo1, hi1): (&[u8; 16], &[u8; 16]) = m1;
+        let (lo2, hi2): (&[u8; 16], &[u8; 16]) = m2;
         let mut hit_buckets: u8 = 0;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if limit >= 16 {
             unsafe {
-                let vlo0: uint8x16_t = vld1q_u8(teddy_lo0.as_ptr());
-                let vhi0: uint8x16_t = vld1q_u8(teddy_hi0.as_ptr());
-                let vlo1: uint8x16_t = vld1q_u8(teddy_lo1.as_ptr());
-                let vhi1: uint8x16_t = vld1q_u8(teddy_hi1.as_ptr());
+                let vlo0: uint8x16_t = vld1q_u8(lo0.as_ptr());
+                let vhi0: uint8x16_t = vld1q_u8(hi0.as_ptr());
+                let vlo1: uint8x16_t = vld1q_u8(lo1.as_ptr());
+                let vhi1: uint8x16_t = vld1q_u8(hi1.as_ptr());
+                let vlo2: uint8x16_t = vld1q_u8(lo2.as_ptr());
+                let vhi2: uint8x16_t = vld1q_u8(hi2.as_ptr());
                 let m0f: uint8x16_t = vdupq_n_u8(0x0F);
                 let mut acc: uint8x16_t = vdupq_n_u8(0);
                 let mut i: usize = 0;
                 while i + 16 <= limit {
                     let v0: uint8x16_t = vld1q_u8(ptr.add(i));
                     let v1: uint8x16_t = vld1q_u8(ptr.add(i + 1));
+                    let v2: uint8x16_t = vld1q_u8(ptr.add(i + 2));
                     let p0: uint8x16_t = vandq_u8(
                         vqtbl1q_u8(vlo0, vandq_u8(v0, m0f)),
                         vqtbl1q_u8(vhi0, vshrq_n_u8(v0, 4)),
@@ -214,13 +218,18 @@ impl GlobSet {
                         vqtbl1q_u8(vlo1, vandq_u8(v1, m0f)),
                         vqtbl1q_u8(vhi1, vshrq_n_u8(v1, 4)),
                     );
-                    acc = vorrq_u8(acc, vandq_u8(p0, p1));
+                    let p2: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(vlo2, vandq_u8(v2, m0f)),
+                        vqtbl1q_u8(vhi2, vshrq_n_u8(v2, 4)),
+                    );
+                    acc = vorrq_u8(acc, vandq_u8(vandq_u8(p0, p1), p2));
                     i += 16;
                 }
                 if i < limit {
                     let tail: usize = limit - 16;
                     let v0: uint8x16_t = vld1q_u8(ptr.add(tail));
                     let v1: uint8x16_t = vld1q_u8(ptr.add(tail + 1));
+                    let v2: uint8x16_t = vld1q_u8(ptr.add(tail + 2));
                     let p0: uint8x16_t = vandq_u8(
                         vqtbl1q_u8(vlo0, vandq_u8(v0, m0f)),
                         vqtbl1q_u8(vhi0, vshrq_n_u8(v0, 4)),
@@ -229,7 +238,11 @@ impl GlobSet {
                         vqtbl1q_u8(vlo1, vandq_u8(v1, m0f)),
                         vqtbl1q_u8(vhi1, vshrq_n_u8(v1, 4)),
                     );
-                    acc = vorrq_u8(acc, vandq_u8(p0, p1));
+                    let p2: uint8x16_t = vandq_u8(
+                        vqtbl1q_u8(vlo2, vandq_u8(v2, m0f)),
+                        vqtbl1q_u8(vhi2, vshrq_n_u8(v2, 4)),
+                    );
+                    acc = vorrq_u8(acc, vandq_u8(vandq_u8(p0, p1), p2));
                 }
                 let u64v: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(acc))
                     | vgetq_lane_u64::<1>(vreinterpretq_u64_u8(acc));
@@ -242,24 +255,113 @@ impl GlobSet {
             while i < limit {
                 let b0: usize = unsafe { *ptr.add(i) } as usize;
                 let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
-                hit_buckets |= (teddy_lo0[b0 & 0x0F] & teddy_hi0[b0 >> 4])
-                    & (teddy_lo1[b1 & 0x0F] & teddy_hi1[b1 >> 4]);
+                let b2: usize = unsafe { *ptr.add(i + 2) } as usize;
+                hit_buckets |= (lo0[b0 & 0x0F] & hi0[b0 >> 4])
+                    & (lo1[b1 & 0x0F] & hi1[b1 >> 4])
+                    & (lo2[b2 & 0x0F] & hi2[b2 >> 4]);
                 i += 1;
             }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if limit >= 32 {
+            unsafe {
+                let vlo0: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo0.as_ptr().cast::<__m128i>()));
+                let vhi0: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi0.as_ptr().cast::<__m128i>()));
+                let vlo1: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo1.as_ptr().cast::<__m128i>()));
+                let vhi1: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi1.as_ptr().cast::<__m128i>()));
+                let vlo2: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(lo2.as_ptr().cast::<__m128i>()));
+                let vhi2: __m256i =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(hi2.as_ptr().cast::<__m128i>()));
+                let m0f: __m256i = _mm256_set1_epi8(0x0F);
+                let mut acc: __m256i = _mm256_set1_epi8(0);
+                let mut i: usize = 0;
+                while i + 32 <= limit {
+                    let v0: __m256i = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
+                    let v1: __m256i = _mm256_loadu_si256(ptr.add(i + 1).cast::<__m256i>());
+                    let v2: __m256i = _mm256_loadu_si256(ptr.add(i + 2).cast::<__m256i>());
+                    let p0: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo0, _mm256_and_si256(v0, m0f)),
+                        _mm256_shuffle_epi8(
+                            vhi0,
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(v0), m0f),
+                        ),
+                    );
+                    let p1: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo1, _mm256_and_si256(v1, m0f)),
+                        _mm256_shuffle_epi8(
+                            vhi1,
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(v1), m0f),
+                        ),
+                    );
+                    let p2: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo2, _mm256_and_si256(v2, m0f)),
+                        _mm256_shuffle_epi8(
+                            vhi2,
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(v2), m0f),
+                        ),
+                    );
+                    acc = _mm256_or_si256(acc, _mm256_and_si256(_mm256_and_si256(p0, p1), p2));
+                    i += 32;
+                }
+                if i < limit {
+                    let tail: usize = limit - 32;
+                    let v0: __m256i = _mm256_loadu_si256(ptr.add(tail).cast::<__m256i>());
+                    let v1: __m256i = _mm256_loadu_si256(ptr.add(tail + 1).cast::<__m256i>());
+                    let v2: __m256i = _mm256_loadu_si256(ptr.add(tail + 2).cast::<__m256i>());
+                    let p0: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo0, _mm256_and_si256(v0, m0f)),
+                        _mm256_shuffle_epi8(
+                            vhi0,
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(v0), m0f),
+                        ),
+                    );
+                    let p1: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo1, _mm256_and_si256(v1, m0f)),
+                        _mm256_shuffle_epi8(
+                            vhi1,
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(v1), m0f),
+                        ),
+                    );
+                    let p2: __m256i = _mm256_and_si256(
+                        _mm256_shuffle_epi8(vlo2, _mm256_and_si256(v2, m0f)),
+                        _mm256_shuffle_epi8(
+                            vhi2,
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(v2), m0f),
+                        ),
+                    );
+                    acc = _mm256_or_si256(acc, _mm256_and_si256(_mm256_and_si256(p0, p1), p2));
+                }
+                let mut lanes: [u8; 32] = [0u8; 32];
+                _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc);
+                let mut k: usize = 0;
+                while k < 32 {
+                    hit_buckets |= lanes[k];
+                    k += 1;
+                }
+            }
+            return hit_buckets;
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         if limit >= 16 {
             unsafe {
-                let vlo0: __m128i = _mm_loadu_si128(teddy_lo0.as_ptr().cast::<__m128i>());
-                let vhi0: __m128i = _mm_loadu_si128(teddy_hi0.as_ptr().cast::<__m128i>());
-                let vlo1: __m128i = _mm_loadu_si128(teddy_lo1.as_ptr().cast::<__m128i>());
-                let vhi1: __m128i = _mm_loadu_si128(teddy_hi1.as_ptr().cast::<__m128i>());
+                let vlo0: __m128i = _mm_loadu_si128(lo0.as_ptr().cast::<__m128i>());
+                let vhi0: __m128i = _mm_loadu_si128(hi0.as_ptr().cast::<__m128i>());
+                let vlo1: __m128i = _mm_loadu_si128(lo1.as_ptr().cast::<__m128i>());
+                let vhi1: __m128i = _mm_loadu_si128(hi1.as_ptr().cast::<__m128i>());
+                let vlo2: __m128i = _mm_loadu_si128(lo2.as_ptr().cast::<__m128i>());
+                let vhi2: __m128i = _mm_loadu_si128(hi2.as_ptr().cast::<__m128i>());
                 let m0f: __m128i = _mm_set1_epi8(0x0F);
                 let mut acc: __m128i = _mm_set1_epi8(0);
                 let mut i: usize = 0;
                 while i + 16 <= limit {
                     let v0: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
                     let v1: __m128i = _mm_loadu_si128(ptr.add(i + 1).cast::<__m128i>());
+                    let v2: __m128i = _mm_loadu_si128(ptr.add(i + 2).cast::<__m128i>());
                     let p0: __m128i = _mm_and_si128(
                         _mm_shuffle_epi8(vlo0, _mm_and_si128(v0, m0f)),
                         _mm_shuffle_epi8(vhi0, _mm_and_si128(_mm_srli_epi16::<4>(v0), m0f)),
@@ -268,13 +370,18 @@ impl GlobSet {
                         _mm_shuffle_epi8(vlo1, _mm_and_si128(v1, m0f)),
                         _mm_shuffle_epi8(vhi1, _mm_and_si128(_mm_srli_epi16::<4>(v1), m0f)),
                     );
-                    acc = _mm_or_si128(acc, _mm_and_si128(p0, p1));
+                    let p2: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo2, _mm_and_si128(v2, m0f)),
+                        _mm_shuffle_epi8(vhi2, _mm_and_si128(_mm_srli_epi16::<4>(v2), m0f)),
+                    );
+                    acc = _mm_or_si128(acc, _mm_and_si128(_mm_and_si128(p0, p1), p2));
                     i += 16;
                 }
                 if i < limit {
                     let tail: usize = limit - 16;
                     let v0: __m128i = _mm_loadu_si128(ptr.add(tail).cast::<__m128i>());
                     let v1: __m128i = _mm_loadu_si128(ptr.add(tail + 1).cast::<__m128i>());
+                    let v2: __m128i = _mm_loadu_si128(ptr.add(tail + 2).cast::<__m128i>());
                     let p0: __m128i = _mm_and_si128(
                         _mm_shuffle_epi8(vlo0, _mm_and_si128(v0, m0f)),
                         _mm_shuffle_epi8(vhi0, _mm_and_si128(_mm_srli_epi16::<4>(v0), m0f)),
@@ -283,7 +390,11 @@ impl GlobSet {
                         _mm_shuffle_epi8(vlo1, _mm_and_si128(v1, m0f)),
                         _mm_shuffle_epi8(vhi1, _mm_and_si128(_mm_srli_epi16::<4>(v1), m0f)),
                     );
-                    acc = _mm_or_si128(acc, _mm_and_si128(p0, p1));
+                    let p2: __m128i = _mm_and_si128(
+                        _mm_shuffle_epi8(vlo2, _mm_and_si128(v2, m0f)),
+                        _mm_shuffle_epi8(vhi2, _mm_and_si128(_mm_srli_epi16::<4>(v2), m0f)),
+                    );
+                    acc = _mm_or_si128(acc, _mm_and_si128(_mm_and_si128(p0, p1), p2));
                 }
                 let mut lanes: [u8; 16] = [0u8; 16];
                 _mm_storeu_si128(lanes.as_mut_ptr().cast::<__m128i>(), acc);
@@ -298,8 +409,10 @@ impl GlobSet {
             while i < limit {
                 let b0: usize = unsafe { *ptr.add(i) } as usize;
                 let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
-                hit_buckets |= (teddy_lo0[b0 & 0x0F] & teddy_hi0[b0 >> 4])
-                    & (teddy_lo1[b1 & 0x0F] & teddy_hi1[b1 >> 4]);
+                let b2: usize = unsafe { *ptr.add(i + 2) } as usize;
+                hit_buckets |= (lo0[b0 & 0x0F] & hi0[b0 >> 4])
+                    & (lo1[b1 & 0x0F] & hi1[b1 >> 4])
+                    & (lo2[b2 & 0x0F] & hi2[b2 >> 4]);
                 i += 1;
             }
         }
@@ -310,22 +423,142 @@ impl GlobSet {
             while i < limit {
                 let b0: usize = unsafe { *ptr.add(i) } as usize;
                 let b1: usize = unsafe { *ptr.add(i + 1) } as usize;
-                hit_buckets |= (teddy_lo0[b0 & 0x0F] & teddy_hi0[b0 >> 4])
-                    & (teddy_lo1[b1 & 0x0F] & teddy_hi1[b1 >> 4]);
+                let b2: usize = unsafe { *ptr.add(i + 2) } as usize;
+                hit_buckets |= (lo0[b0 & 0x0F] & hi0[b0 >> 4])
+                    & (lo1[b1 & 0x0F] & hi1[b1 >> 4])
+                    & (lo2[b2 & 0x0F] & hi2[b2 >> 4]);
                 i += 1;
             }
         }
+        hit_buckets
+    }
+
+    /// Scans `bytes` once against the 16-bucket 3-byte SIMD Teddy tables, caching the 16-bit bucket mask in `teddy_state`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `&mut u32` - Lazy Teddy cache (`0` = uncomputed, `0x1_0000 | hit_buckets` = computed).
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - 16-bit mask of active Teddy buckets hit by `bytes`.
+    #[inline(always)]
+    fn resolve_teddy_hits(&self, bytes: &[u8], teddy_state: &mut u32) -> u16 {
+        if *teddy_state != 0 {
+            return (*teddy_state & 0xFFFF) as u16;
+        }
+        let len: usize = bytes.len();
+        if len < 3 {
+            *teddy_state = 0x1_0000;
+            return 0;
+        }
+        let Self {
+            teddy_count,
+            teddy_lo0,
+            teddy_hi0,
+            teddy_lo1,
+            teddy_hi1,
+            teddy_lo2,
+            teddy_hi2,
+            ..
+        } = self;
+        let ptr: *const u8 = bytes.as_ptr();
+        let limit: usize = len - 2;
+        let lo_hits: u8 = unsafe {
+            Self::scan_teddy_group_8(
+                ptr,
+                limit,
+                (&teddy_lo0[0], &teddy_hi0[0]),
+                (&teddy_lo1[0], &teddy_hi1[0]),
+                (&teddy_lo2[0], &teddy_hi2[0]),
+            )
+        };
+        let hi_hits: u8 = if *teddy_count > 8 {
+            unsafe {
+                Self::scan_teddy_group_8(
+                    ptr,
+                    limit,
+                    (&teddy_lo0[1], &teddy_hi0[1]),
+                    (&teddy_lo1[1], &teddy_hi1[1]),
+                    (&teddy_lo2[1], &teddy_hi2[1]),
+                )
+            }
+        } else {
+            0
+        };
+        let combined: u16 = u16::from(lo_hits) | (u16::from(hi_hits) << 8);
+        *teddy_state = 0x1_0000 | u32::from(combined);
+        combined
+    }
+
+    /// Prunes a 64-branch block mask using the lazily computed 16-bucket SIMD Teddy hit mask.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `u64` - Current 64-branch candidate bitmask.
+    /// - `u64` - Bitmask of branches in this block covered by Teddy.
+    /// - `&[u64; 16]` - Per-bucket branch bitmasks for this block.
+    /// - `&mut u32` - Lazy candidate-wide Teddy hit cache.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Pruned 64-branch candidate bitmask.
+    #[inline(always)]
+    fn apply_block_teddy_filter(
+        &self,
+        bytes: &[u8],
+        mask: u64,
+        block_teddy_mask: u64,
+        block_teddy_slots: &[u64; 16],
+        teddy_state: &mut u32,
+    ) -> u64 {
+        if (mask & block_teddy_mask) == 0 {
+            return mask;
+        }
+        let hit_buckets: u16 = self.resolve_teddy_hits(bytes, teddy_state);
         if hit_buckets == 0 {
-            return mask & !*teddy_mask;
+            return mask & !block_teddy_mask;
         }
         let mut allowed: u64 = 0;
-        let mut rem_b: u8 = hit_buckets;
+        let mut rem_b: u16 = hit_buckets;
         while rem_b != 0 {
             let bucket: usize = rem_b.trailing_zeros() as usize;
             rem_b &= rem_b - 1;
-            allowed |= unsafe { *teddy_slots.get_unchecked(bucket) };
+            allowed |= unsafe { *block_teddy_slots.get_unchecked(bucket) };
         }
-        (mask & !*teddy_mask) | (mask & allowed)
+        (mask & !block_teddy_mask) | (mask & allowed)
+    }
+
+    /// Computes the active overflow-block bitmask for one 64-block summary chunk.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `&ExtraBlockSummary` - 64-block 2-byte anchor summary.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Bitmask of overflow blocks compatible with `bytes`.
+    #[inline(always)]
+    fn active_extra_blocks(bytes: &[u8], summary: &ExtraBlockSummary) -> u64 {
+        let len: usize = bytes.len();
+        if len >= 2 {
+            unsafe {
+                *summary
+                    .first
+                    .get_unchecked(*bytes.get_unchecked(0) as usize)
+                    & *summary
+                        .last
+                        .get_unchecked(*bytes.get_unchecked(len - 1) as usize)
+            }
+        } else if len == 1 {
+            let b0: usize = bytes[0] as usize;
+            summary.first[b0] & summary.last[b0] & summary.len1
+        } else {
+            summary.empty
+        }
     }
 
     /// Compiles a path-aware pattern string and inserts it into the set.
@@ -585,7 +818,10 @@ impl GlobSet {
             teddy_hi0,
             teddy_lo1,
             teddy_hi1,
+            teddy_lo2,
+            teddy_hi2,
             extra_masks,
+            extra_summaries,
         } = self;
         let pat_idx: usize = *pattern_count;
         *pattern_count += 1;
@@ -608,6 +844,25 @@ impl GlobSet {
             for branch in pat_branches {
                 let idx: usize = branches.len();
                 let bit: u64 = 1u64 << (idx & 63);
+                let teddy_bucket: Option<usize> = if !case_insensitive
+                    && let CompiledBranch::Contains(ref lit) = branch
+                    && lit.len() >= 3
+                {
+                    let bucket: usize = *teddy_count & 15;
+                    *teddy_count += 1;
+                    let grp: usize = bucket >> 3;
+                    let bbit: u8 = 1u8 << (bucket & 7);
+                    let (b0, b1, b2): (u8, u8, u8) = Self::pick_teddy_triple(lit.as_bytes());
+                    teddy_lo0[grp][(b0 & 0x0F) as usize] |= bbit;
+                    teddy_hi0[grp][(b0 >> 4) as usize] |= bbit;
+                    teddy_lo1[grp][(b1 & 0x0F) as usize] |= bbit;
+                    teddy_hi1[grp][(b1 >> 4) as usize] |= bbit;
+                    teddy_lo2[grp][(b2 & 0x0F) as usize] |= bbit;
+                    teddy_hi2[grp][(b2 >> 4) as usize] |= bbit;
+                    Some(bucket)
+                } else {
+                    None
+                };
                 if idx < 64 {
                     Self::record_anchor_bit(
                         (first_masks, second_masks),
@@ -617,18 +872,7 @@ impl GlobSet {
                         &branch,
                         case_insensitive,
                     );
-                    if !case_insensitive
-                        && let CompiledBranch::Contains(ref lit) = branch
-                        && lit.len() >= 2
-                    {
-                        let bucket: usize = *teddy_count & 7;
-                        *teddy_count += 1;
-                        let bbit: u8 = 1u8 << bucket;
-                        let (b0, b1): (u8, u8) = Self::pick_teddy_pair(lit.as_bytes());
-                        teddy_lo0[(b0 & 0x0F) as usize] |= bbit;
-                        teddy_hi0[(b0 >> 4) as usize] |= bbit;
-                        teddy_lo1[(b1 & 0x0F) as usize] |= bbit;
-                        teddy_hi1[(b1 >> 4) as usize] |= bbit;
+                    if let Some(bucket) = teddy_bucket {
                         teddy_slots[bucket] |= bit;
                         *teddy_mask |= bit;
                     }
@@ -643,6 +887,17 @@ impl GlobSet {
                             len1: 0,
                             empty: 0,
                             req_slash: 0,
+                            teddy_mask: 0,
+                            teddy_slots: [0u64; 16],
+                        });
+                    }
+                    let summary_idx: usize = block_idx >> 6;
+                    if summary_idx >= extra_summaries.len() {
+                        extra_summaries.push(ExtraBlockSummary {
+                            first: [0u64; 256],
+                            last: [0u64; 256],
+                            len1: 0,
+                            empty: 0,
                         });
                     }
                     let block: &mut AnchorBlock = &mut extra_masks[block_idx];
@@ -654,6 +909,33 @@ impl GlobSet {
                         &branch,
                         case_insensitive,
                     );
+                    if let Some(bucket) = teddy_bucket {
+                        block.teddy_slots[bucket] |= bit;
+                        block.teddy_mask |= bit;
+                    }
+                    let summary_bit: u64 = 1u64 << (block_idx & 63);
+                    let summary: &mut ExtraBlockSummary = &mut extra_summaries[summary_idx];
+                    let (req_first, _, _, req_last, allows_len1, _): (
+                        Option<u8>,
+                        Option<u8>,
+                        Option<u8>,
+                        Option<u8>,
+                        bool,
+                        bool,
+                    ) = branch_anchor_profile(&branch);
+                    Self::set_byte_mask(
+                        &mut summary.first,
+                        req_first,
+                        summary_bit,
+                        case_insensitive,
+                    );
+                    Self::set_byte_mask(&mut summary.last, req_last, summary_bit, case_insensitive);
+                    if allows_len1 {
+                        summary.len1 |= summary_bit;
+                    }
+                    if req_first.is_none() && req_last.is_none() {
+                        summary.empty |= summary_bit;
+                    }
                 }
                 branches.push((branch, path_aware, case_insensitive, pat_idx));
             }
@@ -685,17 +967,24 @@ impl GlobSet {
         self.len() == 0
     }
 
-    /// Tests whether `candidate` matches at least one pattern in the set.
+    /// Tests whether `candidate` matches at least one pattern using caller-owned lowercase scratch buffers.
     ///
     /// # Arguments
     ///
     /// - `&str` - Input string to match.
+    /// - `&mut [MaybeUninit<u8>; 256]` - Reusable stack lowercase buffer.
+    /// - `&mut String` - Reusable heap lowercase fallback buffer.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when any member pattern matches.
     #[inline(always)]
-    pub fn is_match(&self, candidate: &str) -> bool {
+    fn is_match_with_scratch(
+        &self,
+        candidate: &str,
+        stack_buf: &mut [MaybeUninit<u8>; 256],
+        heap_lower: &mut String,
+    ) -> bool {
         let Self {
             exact,
             min_exact_len,
@@ -708,7 +997,10 @@ impl GlobSet {
             len1_mask,
             empty_mask,
             req_slash_mask,
+            teddy_mask,
+            teddy_slots,
             extra_masks,
+            extra_summaries,
             ..
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
@@ -719,17 +1011,19 @@ impl GlobSet {
         if branches.is_empty() {
             return false;
         }
-        let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
-        let mut heap_lower: String = String::new();
         let mut lower_state: u8 = 0;
         let mut slash_state: u8 = 0;
-        let mut mask: u64 = self.apply_teddy_filter(
+        let mut teddy_state: u32 = 0;
+        let mut mask: u64 = self.apply_block_teddy_filter(
             bytes,
             Self::raw_anchor_mask(
                 bytes,
                 (first_masks, second_masks, penult_masks, last_masks),
                 (*len1_mask, *empty_mask),
             ),
+            *teddy_mask,
+            teddy_slots,
+            &mut teddy_state,
         );
         if (mask & *req_slash_mask) != 0 {
             slash_state = if has_byte_simd(bytes, PATH_SEP_BYTE) {
@@ -751,44 +1045,74 @@ impl GlobSet {
                 candidate,
                 *path_aware,
                 *case_insensitive,
-                &mut stack_buf,
-                &mut heap_lower,
+                stack_buf,
+                heap_lower,
                 &mut lower_state,
             ) {
                 return true;
             }
         }
-        for (block_idx, block) in extra_masks.iter().enumerate() {
-            let base: usize = (block_idx + 1) << 6;
-            let mut extra_mask: u64 = Self::prefilter_block_mask(
-                bytes,
-                (&block.first, &block.second, &block.penult, &block.last),
-                (block.len1, block.empty, block.req_slash),
-                &mut slash_state,
-            );
-            while extra_mask != 0 {
-                let idx: usize = base + (extra_mask.trailing_zeros() as usize);
-                extra_mask &= extra_mask - 1;
-                let (branch, path_aware, case_insensitive, _): &(
-                    CompiledBranch,
-                    bool,
-                    bool,
-                    usize,
-                ) = unsafe { branches.get_unchecked(idx) };
-                if Self::match_branch_cached(
-                    branch,
-                    candidate,
-                    *path_aware,
-                    *case_insensitive,
-                    &mut stack_buf,
-                    &mut heap_lower,
-                    &mut lower_state,
-                ) {
-                    return true;
+        for (sum_idx, summary) in extra_summaries.iter().enumerate() {
+            let mut active: u64 = Self::active_extra_blocks(bytes, summary);
+            let block_base: usize = sum_idx << 6;
+            while active != 0 {
+                let rel_blk: usize = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let block_idx: usize = block_base + rel_blk;
+                let block: &AnchorBlock = unsafe { extra_masks.get_unchecked(block_idx) };
+                let base: usize = (block_idx + 1) << 6;
+                let mut extra_mask: u64 = self.apply_block_teddy_filter(
+                    bytes,
+                    Self::prefilter_block_mask(
+                        bytes,
+                        (&block.first, &block.second, &block.penult, &block.last),
+                        (block.len1, block.empty, block.req_slash),
+                        &mut slash_state,
+                    ),
+                    block.teddy_mask,
+                    &block.teddy_slots,
+                    &mut teddy_state,
+                );
+                while extra_mask != 0 {
+                    let idx: usize = base + (extra_mask.trailing_zeros() as usize);
+                    extra_mask &= extra_mask - 1;
+                    let (branch, path_aware, case_insensitive, _): &(
+                        CompiledBranch,
+                        bool,
+                        bool,
+                        usize,
+                    ) = unsafe { branches.get_unchecked(idx) };
+                    if Self::match_branch_cached(
+                        branch,
+                        candidate,
+                        *path_aware,
+                        *case_insensitive,
+                        stack_buf,
+                        heap_lower,
+                        &mut lower_state,
+                    ) {
+                        return true;
+                    }
                 }
             }
         }
         false
+    }
+
+    /// Tests whether `candidate` matches at least one pattern in the set.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Input string to match.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any member pattern matches.
+    #[inline(always)]
+    pub fn is_match(&self, candidate: &str) -> bool {
+        let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+        let mut heap_lower: String = String::new();
+        self.is_match_with_scratch(candidate, &mut stack_buf, &mut heap_lower)
     }
 
     /// Issues a non-blocking L1 data-cache prefetch for a candidate byte pointer.
@@ -869,10 +1193,14 @@ impl GlobSet {
         let Self {
             branches,
             req_slash_mask,
+            teddy_mask,
+            teddy_slots,
             ..
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
-        mask = self.apply_teddy_filter(bytes, mask);
+        let mut teddy_state: u32 = 0;
+        mask =
+            self.apply_block_teddy_filter(bytes, mask, *teddy_mask, teddy_slots, &mut teddy_state);
         if mask == 0 {
             return false;
         }
@@ -1059,6 +1387,8 @@ impl GlobSet {
             }
             return;
         }
+        let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+        let mut heap_lower: String = String::new();
         let mut i: usize = 0;
         while i + 4 <= len {
             if i + 8 <= len {
@@ -1070,21 +1400,36 @@ impl GlobSet {
                 }
             }
             unsafe {
-                dst.add(i)
-                    .write(self.is_match(candidates.get_unchecked(i).as_ref()));
-                dst.add(i + 1)
-                    .write(self.is_match(candidates.get_unchecked(i + 1).as_ref()));
-                dst.add(i + 2)
-                    .write(self.is_match(candidates.get_unchecked(i + 2).as_ref()));
-                dst.add(i + 3)
-                    .write(self.is_match(candidates.get_unchecked(i + 3).as_ref()));
+                dst.add(i).write(self.is_match_with_scratch(
+                    candidates.get_unchecked(i).as_ref(),
+                    &mut stack_buf,
+                    &mut heap_lower,
+                ));
+                dst.add(i + 1).write(self.is_match_with_scratch(
+                    candidates.get_unchecked(i + 1).as_ref(),
+                    &mut stack_buf,
+                    &mut heap_lower,
+                ));
+                dst.add(i + 2).write(self.is_match_with_scratch(
+                    candidates.get_unchecked(i + 2).as_ref(),
+                    &mut stack_buf,
+                    &mut heap_lower,
+                ));
+                dst.add(i + 3).write(self.is_match_with_scratch(
+                    candidates.get_unchecked(i + 3).as_ref(),
+                    &mut stack_buf,
+                    &mut heap_lower,
+                ));
             }
             i += 4;
         }
         while i < len {
             unsafe {
-                dst.add(i)
-                    .write(self.is_match(candidates.get_unchecked(i).as_ref()));
+                dst.add(i).write(self.is_match_with_scratch(
+                    candidates.get_unchecked(i).as_ref(),
+                    &mut stack_buf,
+                    &mut heap_lower,
+                ));
             }
             i += 1;
         }
@@ -1115,7 +1460,10 @@ impl GlobSet {
             len1_mask,
             empty_mask,
             req_slash_mask,
+            teddy_mask,
+            teddy_slots,
             extra_masks,
+            extra_summaries,
             ..
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
@@ -1132,11 +1480,18 @@ impl GlobSet {
         let mut heap_lower: String = String::new();
         let mut lower_state: u8 = 0;
         let mut slash_state: u8 = 0;
-        let mut mask: u64 = Self::prefilter_block_mask(
+        let mut teddy_state: u32 = 0;
+        let mut mask: u64 = self.apply_block_teddy_filter(
             bytes,
-            (first_masks, second_masks, penult_masks, last_masks),
-            (*len1_mask, *empty_mask, *req_slash_mask),
-            &mut slash_state,
+            Self::prefilter_block_mask(
+                bytes,
+                (first_masks, second_masks, penult_masks, last_masks),
+                (*len1_mask, *empty_mask, *req_slash_mask),
+                &mut slash_state,
+            ),
+            *teddy_mask,
+            teddy_slots,
+            &mut teddy_state,
         );
         while mask != 0 {
             let idx: usize = mask.trailing_zeros() as usize;
@@ -1162,36 +1517,50 @@ impl GlobSet {
                 return Some(*pat_idx);
             }
         }
-        for (block_idx, block) in extra_masks.iter().enumerate() {
-            let base: usize = (block_idx + 1) << 6;
-            let mut extra_mask: u64 = Self::prefilter_block_mask(
-                bytes,
-                (&block.first, &block.second, &block.penult, &block.last),
-                (block.len1, block.empty, block.req_slash),
-                &mut slash_state,
-            );
-            while extra_mask != 0 {
-                let idx: usize = base + (extra_mask.trailing_zeros() as usize);
-                extra_mask &= extra_mask - 1;
-                let (branch, path_aware, case_insensitive, pat_idx): &(
-                    CompiledBranch,
-                    bool,
-                    bool,
-                    usize,
-                ) = unsafe { branches.get_unchecked(idx) };
-                if best.is_some_and(|cur: usize| *pat_idx >= cur) {
-                    return best;
-                }
-                if Self::match_branch_cached(
-                    branch,
-                    candidate,
-                    *path_aware,
-                    *case_insensitive,
-                    &mut stack_buf,
-                    &mut heap_lower,
-                    &mut lower_state,
-                ) {
-                    return Some(*pat_idx);
+        for (sum_idx, summary) in extra_summaries.iter().enumerate() {
+            let mut active: u64 = Self::active_extra_blocks(bytes, summary);
+            let block_base: usize = sum_idx << 6;
+            while active != 0 {
+                let rel_blk: usize = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let block_idx: usize = block_base + rel_blk;
+                let block: &AnchorBlock = unsafe { extra_masks.get_unchecked(block_idx) };
+                let base: usize = (block_idx + 1) << 6;
+                let mut extra_mask: u64 = self.apply_block_teddy_filter(
+                    bytes,
+                    Self::prefilter_block_mask(
+                        bytes,
+                        (&block.first, &block.second, &block.penult, &block.last),
+                        (block.len1, block.empty, block.req_slash),
+                        &mut slash_state,
+                    ),
+                    block.teddy_mask,
+                    &block.teddy_slots,
+                    &mut teddy_state,
+                );
+                while extra_mask != 0 {
+                    let idx: usize = base + (extra_mask.trailing_zeros() as usize);
+                    extra_mask &= extra_mask - 1;
+                    let (branch, path_aware, case_insensitive, pat_idx): &(
+                        CompiledBranch,
+                        bool,
+                        bool,
+                        usize,
+                    ) = unsafe { branches.get_unchecked(idx) };
+                    if best.is_some_and(|cur: usize| *pat_idx >= cur) {
+                        return best;
+                    }
+                    if Self::match_branch_cached(
+                        branch,
+                        candidate,
+                        *path_aware,
+                        *case_insensitive,
+                        &mut stack_buf,
+                        &mut heap_lower,
+                        &mut lower_state,
+                    ) {
+                        return Some(*pat_idx);
+                    }
                 }
             }
         }
@@ -1220,7 +1589,10 @@ impl GlobSet {
             len1_mask,
             empty_mask,
             req_slash_mask,
+            teddy_mask,
+            teddy_slots,
             extra_masks,
+            extra_summaries,
             ..
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
@@ -1236,11 +1608,18 @@ impl GlobSet {
             let mut heap_lower: String = String::new();
             let mut lower_state: u8 = 0;
             let mut slash_state: u8 = 0;
-            let mut mask: u64 = Self::prefilter_block_mask(
+            let mut teddy_state: u32 = 0;
+            let mut mask: u64 = self.apply_block_teddy_filter(
                 bytes,
-                (first_masks, second_masks, penult_masks, last_masks),
-                (*len1_mask, *empty_mask, *req_slash_mask),
-                &mut slash_state,
+                Self::prefilter_block_mask(
+                    bytes,
+                    (first_masks, second_masks, penult_masks, last_masks),
+                    (*len1_mask, *empty_mask, *req_slash_mask),
+                    &mut slash_state,
+                ),
+                *teddy_mask,
+                teddy_slots,
+                &mut teddy_state,
             );
             while mask != 0 {
                 let idx: usize = mask.trailing_zeros() as usize;
@@ -1266,36 +1645,50 @@ impl GlobSet {
                     matched.push(*pat_idx);
                 }
             }
-            for (block_idx, block) in extra_masks.iter().enumerate() {
-                let base: usize = (block_idx + 1) << 6;
-                let mut extra_mask: u64 = Self::prefilter_block_mask(
-                    bytes,
-                    (&block.first, &block.second, &block.penult, &block.last),
-                    (block.len1, block.empty, block.req_slash),
-                    &mut slash_state,
-                );
-                while extra_mask != 0 {
-                    let idx: usize = base + (extra_mask.trailing_zeros() as usize);
-                    extra_mask &= extra_mask - 1;
-                    let (branch, path_aware, case_insensitive, pat_idx): &(
-                        CompiledBranch,
-                        bool,
-                        bool,
-                        usize,
-                    ) = unsafe { branches.get_unchecked(idx) };
-                    if matched.last() == Some(pat_idx) {
-                        continue;
-                    }
-                    if Self::match_branch_cached(
-                        branch,
-                        candidate,
-                        *path_aware,
-                        *case_insensitive,
-                        &mut stack_buf,
-                        &mut heap_lower,
-                        &mut lower_state,
-                    ) {
-                        matched.push(*pat_idx);
+            for (sum_idx, summary) in extra_summaries.iter().enumerate() {
+                let mut active: u64 = Self::active_extra_blocks(bytes, summary);
+                let block_base: usize = sum_idx << 6;
+                while active != 0 {
+                    let rel_blk: usize = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let block_idx: usize = block_base + rel_blk;
+                    let block: &AnchorBlock = unsafe { extra_masks.get_unchecked(block_idx) };
+                    let base: usize = (block_idx + 1) << 6;
+                    let mut extra_mask: u64 = self.apply_block_teddy_filter(
+                        bytes,
+                        Self::prefilter_block_mask(
+                            bytes,
+                            (&block.first, &block.second, &block.penult, &block.last),
+                            (block.len1, block.empty, block.req_slash),
+                            &mut slash_state,
+                        ),
+                        block.teddy_mask,
+                        &block.teddy_slots,
+                        &mut teddy_state,
+                    );
+                    while extra_mask != 0 {
+                        let idx: usize = base + (extra_mask.trailing_zeros() as usize);
+                        extra_mask &= extra_mask - 1;
+                        let (branch, path_aware, case_insensitive, pat_idx): &(
+                            CompiledBranch,
+                            bool,
+                            bool,
+                            usize,
+                        ) = unsafe { branches.get_unchecked(idx) };
+                        if matched.last() == Some(pat_idx) {
+                            continue;
+                        }
+                        if Self::match_branch_cached(
+                            branch,
+                            candidate,
+                            *path_aware,
+                            *case_insensitive,
+                            &mut stack_buf,
+                            &mut heap_lower,
+                            &mut lower_state,
+                        ) {
+                            matched.push(*pat_idx);
+                        }
                     }
                 }
             }

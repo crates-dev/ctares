@@ -51,6 +51,16 @@ pub(crate) struct RustfmtPendingRun {
     pub(crate) editions: Vec<RustfmtEditionBatch>,
 }
 
+/// Fast-scanned package Rust target metadata extracted without building a TOML DOM.
+pub(crate) struct FastPackageRustTargets {
+    /// Resolved package Rust edition (`"2024"`, `"2021"`, `"2015"`, etc.).
+    pub(crate) edition: String,
+    /// Explicit `[package].build` script relative path, if declared.
+    pub(crate) custom_build: Option<String>,
+    /// Explicit `path = "..."` entries declared in `[lib]`, `[[bin]]`, `[[test]]`, `[[bench]]`, or `[[example]]`.
+    pub(crate) extra_paths: Vec<String>,
+}
+
 /// Namespace for unified workspace text and Rust formatting.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceFormatter;

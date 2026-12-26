@@ -406,4 +406,36 @@ fn test_common_log_into_single_and_multiline_simd() {
     assert!(out.contains("alpha\n"));
     assert!(out.contains("beta\n"));
     assert!(out.contains("gamma\n"));
+    let dense_short_lines: String = "a\nb\n".repeat(40);
+    let mut grow_buf: String = String::new();
+    FileLogger::common_log_into(&dense_short_lines, &mut grow_buf);
+    assert_eq!(grow_buf.lines().count(), 80);
+    let gap_and_hi_nl: String = format!("h\n{}\n0123456789abcdef0123\ntail_end", "x".repeat(40));
+    FileLogger::common_log_into(&gap_and_hi_nl, &mut grow_buf);
+    assert_eq!(grow_buf.lines().count(), 4);
+    assert!(grow_buf.ends_with("tail_end\n"));
+    let long_first_nl: String = format!("{}\n{}", "p".repeat(36), "q".repeat(16));
+    FileLogger::common_log_into(&long_first_nl, &mut grow_buf);
+    assert_eq!(grow_buf.lines().count(), 2);
+}
+
+#[test]
+fn test_common_log_into_100_lines_benchmark() {
+    let payload: String = (0..100usize)
+        .map(|i: usize| format!("request_id={i:04} status=200 latency_us=42 path=/api/v1/orders"))
+        .collect::<Vec<String>>()
+        .join("\n");
+    let mut out: String = String::with_capacity(payload.len() + 3_000);
+    let iters: usize = 5_000;
+    let start: Instant = Instant::now();
+    let mut bytes_total: usize = 0;
+    let mut i: usize = 0;
+    while i < iters {
+        FileLogger::common_log_into(black_box(&payload), &mut out);
+        bytes_total += out.len();
+        i += 1;
+    }
+    let ns: f64 = start.elapsed().as_nanos() as f64 / iters as f64;
+    assert!(bytes_total > 0);
+    println!("[bench color-log] common_log_into_100_lines={ns:.2}ns/op");
 }

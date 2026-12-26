@@ -913,7 +913,14 @@ pub(crate) fn find_rust_files_sync(manifest_path: &Path) -> Result<Vec<PathBuf>,
         dirs.push(src_dir);
     }
     let content: String = fs::read_to_string(manifest_path)?;
-    if let Ok(doc) = from_str::<Value>(&content)
+    if let Some(fast_root) = fast_scan_root_workspace_manifest(&content, false) {
+        for pattern in &fast_root.members {
+            let member_src: PathBuf = workspace_root.join(pattern).join("src");
+            if member_src.exists() {
+                dirs.push(member_src);
+            }
+        }
+    } else if let Ok(doc) = from_str::<Value>(&content)
         && let Some(workspace) = doc.get(TOML_WORKSPACE)
         && let Some(members) = workspace
             .get(TOML_MEMBERS)
@@ -1303,10 +1310,10 @@ fn collect_rust_files_sized_in_dir_direct(
     Ok(())
 }
 
-/// Fast single-pass scanner extracting `[package]` edition for simple manifests without custom targets or build overrides.
+/// Fast single-pass scanner extracting edition, optional `build` path, and explicit target paths without a TOML DOM.
 ///
-/// Returns `None` whenever custom target tables (`[lib]`, `[[bin]]`, etc.), `build =`, inline tables,
-/// or multiline strings appear so the caller falls back to full `toml::from_str`.
+/// Returns `None` whenever multiline strings, inline edition tables, or non-string `build` entries appear
+/// so the caller falls back transparently to `toml::from_str`.
 ///
 /// # Arguments
 ///
@@ -1315,44 +1322,74 @@ fn collect_rust_files_sized_in_dir_direct(
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Resolved edition string on fast-path hit, else `None`.
-fn fast_scan_package_edition(content: &str, ws_edition: Option<&str>) -> Option<String> {
-    let mut in_package: bool = false;
+/// - `Option<FastPackageRustTargets>` - Scanned package target metadata on fast-path hit, else `None`.
+fn fast_scan_package_rust_targets(
+    content: &str,
+    ws_edition: Option<&str>,
+) -> Option<FastPackageRustTargets> {
+    let mut section: u8 = 0;
+    let mut saw_package: bool = false;
     let mut edition: Option<String> = None;
+    let mut custom_build: Option<String> = None;
+    let mut extra_paths: Vec<String> = Vec::new();
     for raw_line in content.lines() {
-        let line: &str = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed: &str = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') {
-            if line == "[package]" {
-                in_package = true;
-            } else if line.starts_with("[[") || line == "[lib]" {
-                return None;
-            } else {
-                in_package = false;
-            }
-            continue;
-        }
-        if !in_package {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix(TOML_EDITION) {
-            let trimmed_rest: &str = rest.trim_start();
-            if let Some(rhs) = trimmed_rest.strip_prefix('=') {
-                let val: &str = rhs.trim();
-                let unquoted: &str = val.strip_prefix('"')?.strip_suffix('"')?;
-                edition = Some(unquoted.to_string());
-            } else if trimmed_rest == ".workspace = true" {
-                edition = Some(ws_edition.unwrap_or(RUSTFMT_DEFAULT_EDITION).to_string());
-            } else {
-                return None;
-            }
-        } else if line.starts_with(TOML_BUILD) {
+        if has_unclosed_multiline_quote(trimmed) {
             return None;
         }
+        if trimmed.starts_with('[') {
+            let header: &str = strip_toml_line_comment(trimmed);
+            if header == TOML_SEC_PACKAGE {
+                section = 1;
+                saw_package = true;
+            } else if header == TOML_SEC_LIB
+                || header == TOML_SEC_BIN
+                || header == TOML_SEC_TEST
+                || header == TOML_SEC_BENCH
+                || header == TOML_SEC_EXAMPLE
+            {
+                section = 2;
+            } else {
+                section = 0;
+            }
+            continue;
+        }
+        if section == 0 {
+            continue;
+        }
+        let line: &str = strip_toml_line_comment(trimmed);
+        if section == 1 {
+            if let Some(rest) = line.strip_prefix(TOML_EDITION) {
+                let trimmed_rest: &str = rest.trim_start();
+                if let Some(rhs) = trimmed_rest.strip_prefix('=') {
+                    edition = Some(parse_simple_toml_quoted(rhs)?.to_string());
+                } else if trimmed_rest == TOML_DOT_WORKSPACE_TRUE {
+                    edition = Some(ws_edition.unwrap_or(RUSTFMT_DEFAULT_EDITION).to_string());
+                } else {
+                    return None;
+                }
+            } else if let Some(rest) = line.strip_prefix(TOML_BUILD)
+                && let Some(rhs) = rest.trim_start().strip_prefix('=')
+            {
+                custom_build = Some(parse_simple_toml_quoted(rhs)?.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix(TOML_PATH)
+            && let Some(rhs) = rest.trim_start().strip_prefix('=')
+        {
+            extra_paths.push(parse_simple_toml_quoted(rhs)?.to_string());
+        }
     }
-    edition
+    if !saw_package {
+        return None;
+    }
+    Some(FastPackageRustTargets {
+        edition: edition.unwrap_or_else(|| RUSTFMT_LEGACY_EDITION.to_string()),
+        custom_build,
+        extra_paths,
+    })
 }
 
 /// Collects all Rust source files and resolved edition for a single package directory.
@@ -1371,19 +1408,38 @@ fn collect_package_rust_targets(
 ) -> Option<(String, Vec<(u64, PathBuf)>)> {
     let pkg_manifest: PathBuf = pkg_dir.join(CARGO_TOML);
     let pkg_content: String = fs::read_to_string(&pkg_manifest).ok()?;
-    if let Some(edition) = fast_scan_package_edition(&pkg_content, ws_edition) {
+    if let Some(fast) = fast_scan_package_rust_targets(&pkg_content, ws_edition) {
+        if fast.custom_build.is_none() && fast.extra_paths.is_empty() {
+            let mut bucket: Vec<(u64, PathBuf)> = Vec::new();
+            let default_build: PathBuf = pkg_dir.join(CARGO_BUILD_RS);
+            if let Ok(meta) = fs::metadata(&default_build) {
+                bucket.push((meta.len(), default_build));
+            }
+            for sub_dir in CARGO_TARGET_DIRS {
+                let dir_path: PathBuf = pkg_dir.join(sub_dir);
+                if dir_path.is_dir() {
+                    collect_rust_files_sized_in_dir_direct(&dir_path, &mut bucket).ok()?;
+                }
+            }
+            return Some((fast.edition, bucket));
+        }
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut bucket: Vec<(u64, PathBuf)> = Vec::new();
-        let default_build: PathBuf = pkg_dir.join(CARGO_BUILD_RS);
-        if let Ok(meta) = fs::metadata(&default_build) {
-            bucket.push((meta.len(), default_build));
+        if let Some(ref build_rel) = fast.custom_build {
+            push_single_rust_file(pkg_dir.join(build_rel), &mut seen, &mut bucket);
+        } else {
+            push_single_rust_file(pkg_dir.join(CARGO_BUILD_RS), &mut seen, &mut bucket);
+        }
+        for extra_rel in &fast.extra_paths {
+            push_single_rust_file(pkg_dir.join(extra_rel), &mut seen, &mut bucket);
         }
         for sub_dir in CARGO_TARGET_DIRS {
             let dir_path: PathBuf = pkg_dir.join(sub_dir);
             if dir_path.is_dir() {
-                collect_rust_files_sized_in_dir_direct(&dir_path, &mut bucket).ok()?;
+                collect_rust_files_sized_in_dir(&dir_path, &mut seen, &mut bucket).ok()?;
             }
         }
-        return Some((edition, bucket));
+        return Some((fast.edition, bucket));
     }
     let pkg_doc: Value = from_str::<Value>(&pkg_content).ok()?;
     let edition: String = resolve_package_edition(&pkg_doc, ws_edition);
@@ -1439,33 +1495,54 @@ pub(crate) fn collect_workspace_rust_targets(
     manifest_path: &Path,
 ) -> Option<HashMap<String, Vec<(u64, PathBuf)>>> {
     let content: String = fs::read_to_string(manifest_path).ok()?;
-    let doc: Value = from_str::<Value>(&content).ok()?;
     let workspace_root: &Path = manifest_path
         .parent()
         .filter(|p: &&Path| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let ws_edition: Option<&str> = doc
-        .get(TOML_WORKSPACE)
-        .and_then(|ws: &Value| ws.get(TOML_PACKAGE))
-        .and_then(|pkg: &Value| pkg.get(TOML_EDITION))
-        .and_then(Value::as_str);
-    let mut pkg_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(members) = doc
-        .get(TOML_WORKSPACE)
-        .and_then(|ws: &Value| ws.get(TOML_MEMBERS))
-        .and_then(Value::as_array)
+    let (ws_edition_owned, pkg_dirs): (Option<String>, Vec<PathBuf>) = if let Some(fast_root) =
+        fast_scan_root_workspace_manifest(&content, false)
+        && (fast_root.saw_members || fast_root.has_root_package)
     {
-        for member in members {
-            let member_str: &str = member.as_str()?;
+        let mut dirs: Vec<PathBuf> = Vec::with_capacity(fast_root.members.len() + 1);
+        for member_str in &fast_root.members {
             if member_str.contains('*') || member_str.contains('?') || member_str.contains('[') {
                 return None;
             }
-            pkg_dirs.push(workspace_root.join(member_str));
+            dirs.push(workspace_root.join(member_str));
         }
-    }
-    if doc.get(TOML_PACKAGE).is_some() {
-        pkg_dirs.push(workspace_root.to_path_buf());
-    }
+        if fast_root.has_root_package {
+            dirs.push(workspace_root.to_path_buf());
+        }
+        (fast_root.workspace_edition, dirs)
+    } else {
+        let doc: Value = from_str::<Value>(&content).ok()?;
+        let ws_ed: Option<String> = doc
+            .get(TOML_WORKSPACE)
+            .and_then(|ws: &Value| ws.get(TOML_PACKAGE))
+            .and_then(|pkg: &Value| pkg.get(TOML_EDITION))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(members) = doc
+            .get(TOML_WORKSPACE)
+            .and_then(|ws: &Value| ws.get(TOML_MEMBERS))
+            .and_then(Value::as_array)
+        {
+            for member in members {
+                let member_str: &str = member.as_str()?;
+                if member_str.contains('*') || member_str.contains('?') || member_str.contains('[')
+                {
+                    return None;
+                }
+                dirs.push(workspace_root.join(member_str));
+            }
+        }
+        if doc.get(TOML_PACKAGE).is_some() {
+            dirs.push(workspace_root.to_path_buf());
+        }
+        (ws_ed, dirs)
+    };
+    let ws_edition: Option<&str> = ws_edition_owned.as_deref();
     if pkg_dirs.is_empty() {
         return None;
     }

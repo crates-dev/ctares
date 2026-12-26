@@ -24,6 +24,8 @@ pub struct SyncRunner;
 pub(crate) struct FastWorkspaceRoot {
     /// Root version from `[workspace.package].version` or `[package].version`.
     pub(crate) workspace_version: Option<String>,
+    /// Workspace default edition from `[workspace.package].edition`, if defined.
+    pub(crate) workspace_edition: Option<String>,
     /// Declared `[workspace.members]` entries in order.
     pub(crate) members: Vec<String>,
     /// Whether `[workspace.members]` was present in the manifest.

@@ -346,74 +346,6 @@ fn cached_utc_day() -> u64 {
     }
 }
 
-/// Checks whether `bytes` contains an ASCII newline (`\n`), accelerated with 32B unrolled NEON/SSE2 SIMD.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Byte slice to inspect.
-///
-/// # Returns
-///
-/// - `bool` - `true` iff `\n` appears in `bytes`.
-#[inline(always)]
-fn contains_newline_fast(bytes: &[u8]) -> bool {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        let len: usize = bytes.len();
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            // SAFETY: `len >= 16` guarantees all 16-byte loads within `0..len` are in bounds.
-            unsafe {
-                let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
-                let mut acc: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(len - 16)), nl);
-                let mut off: usize = 0;
-                while off + 32 < len {
-                    let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(off)), nl);
-                    let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(off + 16)), nl);
-                    acc = vorrq_u8(acc, vorrq_u8(e0, e1));
-                    off += 32;
-                }
-                while off + 16 < len {
-                    acc = vorrq_u8(acc, vceqq_u8(vld1q_u8(ptr.add(off)), nl));
-                    off += 16;
-                }
-                return vmaxvq_u8(acc) != 0;
-            }
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let len: usize = bytes.len();
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            // SAFETY: `len >= 16` guarantees all 16-byte loads within `0..len` are in bounds.
-            unsafe {
-                let nl: __m128i = _mm_set1_epi8(BR_BYTE as i8);
-                let mut acc: __m128i =
-                    _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>()), nl);
-                let mut off: usize = 0;
-                while off + 32 < len {
-                    let e0: __m128i =
-                        _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off).cast::<__m128i>()), nl);
-                    let e1: __m128i =
-                        _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off + 16).cast::<__m128i>()), nl);
-                    acc = _mm_or_si128(acc, _mm_or_si128(e0, e1));
-                    off += 32;
-                }
-                while off + 16 < len {
-                    acc = _mm_or_si128(
-                        acc,
-                        _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off).cast::<__m128i>()), nl),
-                    );
-                    off += 16;
-                }
-                return _mm_movemask_epi8(acc) != 0;
-            }
-        }
-    }
-    bytes.contains(&BR_BYTE)
-}
-
 /// Refreshes the cached `"YYYY-MM-DD HH:MM:SS "` prefix for `local_seconds` on the cold 1-second miss path.
 ///
 /// # Arguments
@@ -602,69 +534,43 @@ fn fill_cached_timestamp(ts_buf: &mut [u8; 20]) {
     });
 }
 
-/// Counts ASCII newline (`\n`) bytes in `bytes` using 32-byte unrolled NEON/SSE2 SIMD.
+/// Appends one timestamped log line (`ts_buf + line + '\n'`) into `out`, growing only on demand.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Input byte slice to scan.
-///
-/// # Returns
-///
-/// - `usize` - Number of `\n` bytes in `bytes`.
+/// - `&mut Vec<u8>` - Destination output byte buffer.
+/// - `&[u8; 20]` - Pre-formatted `"YYYY-MM-DD HH:MM:SS "` prefix bytes.
+/// - `&[u8]` - Full input byte slice.
+/// - `usize` - Line start offset inside `input_bytes`.
+/// - `usize` - Line newline offset (or `input_bytes.len()`).
 #[inline(always)]
-fn count_newlines_simd(bytes: &[u8]) -> usize {
-    let len: usize = bytes.len();
-    let ptr: *const u8 = bytes.as_ptr();
-    let mut off: usize = 0;
-    let mut total: usize = 0;
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn push_timestamped_line(
+    out: &mut Vec<u8>,
+    ts_buf: &[u8; 20],
+    input_bytes: &[u8],
+    pos: usize,
+    nl_pos: usize,
+) {
+    let mut line_end: usize = nl_pos;
+    if line_end > pos && unsafe { *input_bytes.get_unchecked(line_end - 1) } == CR_BYTE {
+        line_end -= 1;
+    }
+    let line_len: usize = line_end - pos;
+    let need: usize = 20 + line_len + 1;
+    let cur_len: usize = out.len();
+    if out.capacity() - cur_len < need {
+        out.reserve(need);
+    }
     unsafe {
-        let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
-        let one: uint8x16_t = vdupq_n_u8(1);
-        while off + 32 <= len {
-            let c0: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr.add(off)), nl), one);
-            let c1: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr.add(off + 16)), nl), one);
-            total += usize::from(vaddlvq_u8(vaddq_u8(c0, c1)));
-            off += 32;
-        }
-        while off + 16 <= len {
-            let c0: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr.add(off)), nl), one);
-            total += usize::from(vaddlvq_u8(c0));
-            off += 16;
-        }
+        let dst: *mut u8 = out.as_mut_ptr().add(cur_len);
+        copy_nonoverlapping(ts_buf.as_ptr(), dst, 20);
+        copy_nonoverlapping(input_bytes.as_ptr().add(pos), dst.add(20), line_len);
+        *dst.add(20 + line_len) = BR_BYTE;
+        out.set_len(cur_len + need);
     }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let nl: __m128i = _mm_set1_epi8(BR_BYTE as i8);
-        while off + 32 <= len {
-            let m0: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_loadu_si128(ptr.add(off).cast::<__m128i>()),
-                nl,
-            )) as u32;
-            let m1: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_loadu_si128(ptr.add(off + 16).cast::<__m128i>()),
-                nl,
-            )) as u32;
-            total += (m0.count_ones() + m1.count_ones()) as usize;
-            off += 32;
-        }
-        while off + 16 <= len {
-            let m0: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_loadu_si128(ptr.add(off).cast::<__m128i>()),
-                nl,
-            )) as u32;
-            total += m0.count_ones() as usize;
-            off += 16;
-        }
-    }
-    while off < len {
-        total += usize::from(unsafe { *ptr.add(off) } == BR_BYTE);
-        off += 1;
-    }
-    total
 }
 
-/// Finds the next ASCII newline (`\n`) at or after `start` using 16-byte NEON/SSE2 SIMD.
+/// Finds the next ASCII newline (`\n`) at or after `start` using 32-byte unrolled NEON/SSE2 SIMD.
 ///
 /// # Arguments
 ///
@@ -682,6 +588,23 @@ fn find_newline_simd(bytes: &[u8], start: usize) -> usize {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     unsafe {
         let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
+        while off + 32 <= len {
+            let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(off)), nl);
+            let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(off + 16)), nl);
+            if vmaxvq_u8(vorrq_u8(e0, e1)) != 0 {
+                let m0: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(e0),
+                )));
+                if m0 != 0 {
+                    return off + ((m0.trailing_zeros() as usize) >> 2);
+                }
+                let m1: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(e1),
+                )));
+                return off + 16 + ((m1.trailing_zeros() as usize) >> 2);
+            }
+            off += 32;
+        }
         while off + 16 <= len {
             let eq: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(off)), nl);
             let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
@@ -696,6 +619,23 @@ fn find_newline_simd(bytes: &[u8], start: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let nl: __m128i = _mm_set1_epi8(BR_BYTE as i8);
+        while off + 32 <= len {
+            let m0: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(off).cast::<__m128i>()),
+                nl,
+            ));
+            if m0 != 0 {
+                return off + (m0.trailing_zeros() as usize);
+            }
+            let m1: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(off + 16).cast::<__m128i>()),
+                nl,
+            ));
+            if m1 != 0 {
+                return off + 16 + (m1.trailing_zeros() as usize);
+            }
+            off += 32;
+        }
         while off + 16 <= len {
             let m: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
                 _mm_loadu_si128(ptr.add(off).cast::<__m128i>()),
@@ -716,7 +656,7 @@ fn find_newline_simd(bytes: &[u8], start: usize) -> usize {
     len
 }
 
-/// Formats log data with timestamps directly into a reusable caller-owned `String`.
+/// Formats log data with timestamps directly into a reusable caller-owned `String` in one SIMD pass.
 ///
 /// # Arguments
 ///
@@ -726,11 +666,13 @@ fn find_newline_simd(bytes: &[u8], start: usize) -> usize {
 pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
     out_str.clear();
     let input_bytes: &[u8] = input.as_bytes();
-    if input_bytes.is_empty() {
+    let total_in: usize = input_bytes.len();
+    if total_in == 0 {
         return;
     }
-    if !contains_newline_fast(input_bytes) {
-        let trimmed: &[u8] = match input_bytes.strip_suffix(b"\r") {
+    let first_nl: usize = find_newline_simd(input_bytes, 0);
+    if first_nl == total_in {
+        let trimmed: &[u8] = match input_bytes.strip_suffix(CR_SUFFIX) {
             Some(rest) => rest,
             None => input_bytes,
         };
@@ -760,39 +702,115 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
     }
     let mut ts_buf: [u8; 20] = [0u8; 20];
     fill_cached_timestamp(&mut ts_buf);
-    let line_count: usize = count_newlines_simd(input_bytes) + 1;
-    let max_cap: usize = input_bytes.len() + line_count * (ts_buf.len() + 1);
     let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
-    if out.capacity() < max_cap {
-        out.reserve(max_cap);
+    let est_cap: usize = total_in + (total_in >> 1) + 64;
+    if out.capacity() < est_cap {
+        out.reserve(est_cap);
     }
-    let dst_base: *mut u8 = out.as_mut_ptr();
-    let total_in: usize = input_bytes.len();
-    let mut written: usize = 0;
-    let mut pos: usize = 0;
-    while pos < total_in {
-        let nl_pos: usize = find_newline_simd(input_bytes, pos);
-        let mut line_end: usize = nl_pos;
-        if line_end > pos && unsafe { *input_bytes.get_unchecked(line_end - 1) } == b'\r' {
-            line_end -= 1;
+    push_timestamped_line(out, &ts_buf, input_bytes, 0, first_nl);
+    let mut pos: usize = first_nl + 1;
+    let ptr: *const u8 = input_bytes.as_ptr();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let mut scan: usize = pos;
+        let nl: uint8x16_t = unsafe { vdupq_n_u8(BR_BYTE) };
+        while scan + 32 <= total_in {
+            let e0: uint8x16_t = unsafe { vceqq_u8(vld1q_u8(ptr.add(scan)), nl) };
+            let e1: uint8x16_t = unsafe { vceqq_u8(vld1q_u8(ptr.add(scan + 16)), nl) };
+            if unsafe { vmaxvq_u8(vorrq_u8(e0, e1)) } != 0 {
+                let mut m0: u64 = unsafe {
+                    vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
+                        e0,
+                    ))))
+                };
+                while m0 != 0 {
+                    let lane: usize = (m0.trailing_zeros() as usize) >> 2;
+                    m0 &= !(0xfu64 << (lane << 2));
+                    let nl_pos: usize = scan + lane;
+                    push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
+                    pos = nl_pos + 1;
+                }
+                let mut m1: u64 = unsafe {
+                    vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
+                        e1,
+                    ))))
+                };
+                while m1 != 0 {
+                    let lane: usize = (m1.trailing_zeros() as usize) >> 2;
+                    m1 &= !(0xfu64 << (lane << 2));
+                    let nl_pos: usize = scan + 16 + lane;
+                    push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
+                    pos = nl_pos + 1;
+                }
+            }
+            scan += 32;
         }
-        let line_len: usize = line_end - pos;
-        unsafe {
-            copy_nonoverlapping(ts_buf.as_ptr(), dst_base.add(written), 20);
-            written += 20;
-            copy_nonoverlapping(
-                input_bytes.as_ptr().add(pos),
-                dst_base.add(written),
-                line_len,
-            );
-            written += line_len;
-            *dst_base.add(written) = BR_BYTE;
-            written += 1;
+        while scan < total_in {
+            if unsafe { *ptr.add(scan) } == BR_BYTE {
+                push_timestamped_line(out, &ts_buf, input_bytes, pos, scan);
+                pos = scan + 1;
+            }
+            scan += 1;
         }
-        pos = nl_pos + 1;
+        if pos < total_in {
+            push_timestamped_line(out, &ts_buf, input_bytes, pos, total_in);
+        }
     }
-    unsafe {
-        out.set_len(written);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut scan: usize = pos;
+        let nl: __m128i = unsafe { _mm_set1_epi8(BR_BYTE as i8) };
+        while scan + 32 <= total_in {
+            let mut m0: u32 = unsafe {
+                _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(scan).cast::<__m128i>()),
+                    nl,
+                )) as u32
+            };
+            while m0 != 0 {
+                let lane: usize = m0.trailing_zeros() as usize;
+                m0 &= m0 - 1;
+                let nl_pos: usize = scan + lane;
+                push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
+                pos = nl_pos + 1;
+            }
+            let mut m1: u32 = unsafe {
+                _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(scan + 16).cast::<__m128i>()),
+                    nl,
+                )) as u32
+            };
+            while m1 != 0 {
+                let lane: usize = m1.trailing_zeros() as usize;
+                m1 &= m1 - 1;
+                let nl_pos: usize = scan + 16 + lane;
+                push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
+                pos = nl_pos + 1;
+            }
+            scan += 32;
+        }
+        while scan < total_in {
+            if unsafe { *ptr.add(scan) } == BR_BYTE {
+                push_timestamped_line(out, &ts_buf, input_bytes, pos, scan);
+                pos = scan + 1;
+            }
+            scan += 1;
+        }
+        if pos < total_in {
+            push_timestamped_line(out, &ts_buf, input_bytes, pos, total_in);
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
+    {
+        let _: *const u8 = ptr;
+        while pos < total_in {
+            let nl_pos: usize = find_newline_simd(input_bytes, pos);
+            push_timestamped_line(out, &ts_buf, input_bytes, pos, nl_pos);
+            pos = nl_pos + 1;
+        }
     }
 }
 
@@ -811,8 +829,8 @@ pub(crate) fn common_log_str(input: &str) -> String {
     if input_bytes.is_empty() {
         return String::new();
     }
-    if !contains_newline_fast(input_bytes) {
-        let trimmed: &[u8] = match input_bytes.strip_suffix(b"\r") {
+    if find_newline_simd(input_bytes, 0) == input_bytes.len() {
+        let trimmed: &[u8] = match input_bytes.strip_suffix(CR_SUFFIX) {
             Some(rest) => rest,
             None => input_bytes,
         };

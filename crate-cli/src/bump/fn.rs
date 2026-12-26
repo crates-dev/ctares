@@ -1,5 +1,108 @@
 use super::*;
 
+/// Byte-level surgical fast path bumping `[workspace.package].version` or `[package].version` without a TOML DOM.
+///
+/// Preserves every comment, blank line, and formatting byte outside the quoted version literal.
+/// Returns `None` for virtual workspaces, multiline strings, non-string versions, or malformed manifests
+/// so the caller falls back transparently to `toml_edit::DocumentMut`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Cargo.toml` text.
+/// - `&BumpVersionType` - Version bump strategy.
+///
+/// # Returns
+///
+/// - `Option<(String, String)>` - `(new_version, updated_manifest)` on fast-path hit, else `None`.
+pub(crate) fn fast_bump_manifest_version(
+    content: &str,
+    bump_type: &BumpVersionType,
+) -> Option<(String, String)> {
+    let bytes: &[u8] = content.as_bytes();
+    let total_len: usize = bytes.len();
+    let mut section: u8 = 0;
+    let mut has_root_package: bool = false;
+    let mut has_members: bool = false;
+    let mut ws_pkg_span: Option<(usize, usize)> = None;
+    let mut pkg_span: Option<(usize, usize)> = None;
+    let mut pos: usize = 0;
+    while pos < total_len {
+        let line_start: usize = pos;
+        while pos < total_len && bytes[pos] != TOML_BYTE_LF {
+            pos += 1;
+        }
+        let line_end: usize = if pos > line_start && bytes[pos - 1] == TOML_BYTE_CR {
+            pos - 1
+        } else {
+            pos
+        };
+        if pos < total_len {
+            pos += 1;
+        }
+        let raw_line: &str = &content[line_start..line_end];
+        let lead_ws: usize = raw_line.len() - raw_line.trim_start().len();
+        let trimmed: &str = raw_line[lead_ws..].trim_end();
+        if trimmed.is_empty() || trimmed.as_bytes()[0] == TOML_BYTE_HASH {
+            continue;
+        }
+        if has_unclosed_multiline_quote(trimmed) {
+            return None;
+        }
+        if trimmed.as_bytes()[0] == TOML_BYTE_LBRACKET {
+            let header: &str = strip_toml_line_comment(trimmed);
+            if header == TOML_SEC_WORKSPACE_PKG {
+                section = 1;
+            } else if header == TOML_SEC_PACKAGE {
+                section = 2;
+                has_root_package = true;
+            } else if header == TOML_SEC_WORKSPACE {
+                section = 3;
+            } else {
+                section = 0;
+            }
+            continue;
+        }
+        if section == 0 {
+            continue;
+        }
+        let no_comment: &str = strip_toml_line_comment(trimmed);
+        let Some(eq_rel) = no_comment.find('=') else {
+            continue;
+        };
+        let key: &str = no_comment[..eq_rel].trim();
+        let rhs: &str = &no_comment[eq_rel + 1..];
+        if section == 3 {
+            if key == TOML_MEMBERS {
+                has_members = true;
+            }
+            continue;
+        }
+        if key != TOML_VERSION {
+            continue;
+        }
+        let lit: &str = parse_simple_toml_quoted(rhs)?;
+        let rhs_ws: usize = rhs.len() - rhs.trim_start().len();
+        let val_start: usize = line_start + lead_ws + eq_rel + 1 + rhs_ws + 1;
+        let val_end: usize = val_start + lit.len();
+        if section == 1 {
+            ws_pkg_span = Some((val_start, val_end));
+        } else {
+            pkg_span = Some((val_start, val_end));
+        }
+    }
+    if ws_pkg_span.is_none() && !has_root_package && has_members {
+        return None;
+    }
+    let (val_start, val_end): (usize, usize) = ws_pkg_span.or(pkg_span)?;
+    let new_version: String = bump_version_str(&content[val_start..val_end], bump_type)?;
+    let mut updated: String =
+        String::with_capacity(content.len() - (val_end - val_start) + new_version.len());
+    updated.push_str(&content[..val_start]);
+    updated.push_str(&new_version);
+    updated.push_str(&content[val_end..]);
+    Some((new_version, updated))
+}
+
 /// Parse a version string into Version struct
 ///
 /// # Arguments
