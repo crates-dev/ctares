@@ -449,8 +449,28 @@ fn test_prefetched_batch_filters_and_benchmark() {
     let _: usize = bf_wide_fix.insert_batch(&refs_28[..20]);
     bf_wide_fix.contains_batch_fixed_len(&keys_28_fixed[..20], &mut out_28);
     assert_eq!(out_28, vec![true; 20]);
+    let mut flat_28_data: Vec<u8> = Vec::with_capacity(16_384 * 28);
+    let mut flat_28_offs: Vec<u32> = Vec::with_capacity(16_385);
+    flat_28_offs.push(0);
+    for k in &keys_28_fixed {
+        flat_28_data.extend_from_slice(k);
+        flat_28_offs.push(flat_28_data.len() as u32);
+    }
+    let start_flat: Instant = Instant::now();
+    let mut hits_flat: usize = 0;
+    for _ in 0..rounds_28 {
+        bf_28.contains_flat_batch_into(
+            black_box(&flat_28_data),
+            black_box(&flat_28_offs),
+            &mut out_28,
+        );
+        hits_flat += usize::from(out_28[0]);
+    }
+    let mops_flat: f64 =
+        (rounds_28 * keys_28_fixed.len()) as f64 * 1_000.0 / start_flat.elapsed().as_nanos() as f64;
+    assert_eq!(hits_flat, rounds_28);
     println!(
-        "[bench bloom-bitset] blocked_batch={bf_ns:.2}ns/op counting_batch={cbf_ns:.2}ns/op batch_28B={mops_28:.1}M/s fixed_28B={mops_fix:.1}M/s"
+        "[bench bloom-bitset] blocked_batch={bf_ns:.2}ns/op counting_batch={cbf_ns:.2}ns/op batch_28B={mops_28:.1}M/s fixed_28B={mops_fix:.1}M/s flat_28B={mops_flat:.1}M/s"
     );
 }
 
@@ -747,4 +767,133 @@ fn blocked_bloom_4way_batch_sizes_and_aliasing_parity() {
             assert_eq!(out_12[idx], bf_12.contains(item));
         }
     }
+}
+
+#[test]
+fn flat_batch_apis_blocked_and_counting_parity_and_edges() {
+    let mut bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+    let mut bf_k8: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 8);
+    let mut bf_k5: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 5);
+    let mut bf_wide: BlockedBloomFilter = BlockedBloomFilter::with_blocks(32, 12);
+    let mut bf_big: BlockedBloomFilter = BlockedBloomFilter::with_blocks(16_385, 7);
+    let mut cbf: CountingBloomFilter = CountingBloomFilter::with_slots(16_384, 7);
+    let mut cbf_wide: CountingBloomFilter = CountingBloomFilter::with_slots(16_384, 10);
+    assert_eq!(bf.insert_flat_batch(b"", &[]), 0);
+    assert_eq!(bf.insert_flat_batch(b"abc", &[0]), 0);
+    assert!(bf.contains_flat_batch(b"", &[]).is_empty());
+    assert!(bf.contains_flat_batch(b"abc", &[0]).is_empty());
+    cbf.insert_flat_batch(b"", &[]);
+    assert!(cbf.contains_flat_batch(b"", &[]).is_empty());
+    let mut flat_uniform: Vec<u8> = b"HDR!".to_vec();
+    let mut offs_uniform: Vec<u32> = vec![4];
+    for idx in 0..45usize {
+        let s: String = format!("flat-uniform-24-key-{idx:04}");
+        flat_uniform.extend_from_slice(s.as_bytes());
+        offs_uniform.push(flat_uniform.len() as u32);
+    }
+    assert_eq!(bf.insert_flat_batch(&flat_uniform, &offs_uniform[..11]), 10);
+    assert_eq!(bf.insert_flat_batch(&flat_uniform, &offs_uniform), 35);
+    assert_eq!(bf_k8.insert_flat_batch(&flat_uniform, &offs_uniform), 45);
+    assert_eq!(bf_k5.insert_flat_batch(&flat_uniform, &offs_uniform), 45);
+    assert_eq!(bf_wide.insert_flat_batch(&flat_uniform, &offs_uniform), 45);
+    assert_eq!(bf_big.insert_flat_batch(&flat_uniform, &offs_uniform), 45);
+    cbf.insert_flat_batch(&flat_uniform, &offs_uniform[..6]);
+    cbf.insert_flat_batch(&flat_uniform, &offs_uniform);
+    cbf_wide.insert_flat_batch(&flat_uniform, &offs_uniform);
+    assert_eq!(
+        bf.contains_flat_batch(&flat_uniform, &offs_uniform),
+        vec![true; 45]
+    );
+    assert_eq!(
+        bf_k8.contains_flat_batch(&flat_uniform, &offs_uniform),
+        vec![true; 45]
+    );
+    assert_eq!(
+        bf_k5.contains_flat_batch(&flat_uniform, &offs_uniform),
+        vec![true; 45]
+    );
+    assert_eq!(
+        bf_wide.contains_flat_batch(&flat_uniform, &offs_uniform),
+        vec![true; 45]
+    );
+    assert_eq!(
+        bf_big.contains_flat_batch(&flat_uniform, &offs_uniform),
+        vec![true; 45]
+    );
+    assert_eq!(
+        bf.contains_flat_batch(&flat_uniform, &offs_uniform[..11]),
+        vec![true; 10]
+    );
+    assert_eq!(
+        cbf.contains_flat_batch(&flat_uniform, &offs_uniform),
+        vec![true; 45]
+    );
+    assert_eq!(
+        cbf.contains_flat_batch(&flat_uniform, &offs_uniform[..6]),
+        vec![true; 5]
+    );
+    assert_eq!(
+        cbf_wide.contains_flat_batch(&flat_uniform, &offs_uniform),
+        vec![true; 45]
+    );
+    let mut flat_short: Vec<u8> = Vec::new();
+    let mut offs_short: Vec<u32> = vec![0];
+    for idx in 0..20usize {
+        let s: String = format!("k{idx:07}");
+        flat_short.extend_from_slice(s.as_bytes());
+        offs_short.push(flat_short.len() as u32);
+    }
+    assert_eq!(bf.insert_flat_batch(&flat_short, &offs_short), 20);
+    assert_eq!(
+        bf.contains_flat_batch(&flat_short, &offs_short),
+        vec![true; 20]
+    );
+    let mut cbf_small: CountingBloomFilter = CountingBloomFilter::with_slots(64, 7);
+    cbf_small.insert_flat_batch(&flat_short, &offs_short);
+    assert_eq!(
+        cbf_small.contains_flat_batch(&flat_short, &offs_short),
+        vec![true; 20]
+    );
+    let mut flat_var: Vec<u8> = Vec::new();
+    let mut offs_var: Vec<u32> = vec![0];
+    let mut var_refs: Vec<Vec<u8>> = Vec::new();
+    for idx in 0..43usize {
+        let item: Vec<u8> = match idx % 4 {
+            0 => format!("s{idx}").into_bytes(),
+            1 => format!("medium-var-key-{idx:04}").into_bytes(),
+            2 => format!("longer-variable-flat-buffer-key-number-{idx:05}").into_bytes(),
+            _ => Vec::new(),
+        };
+        flat_var.extend_from_slice(&item);
+        offs_var.push(flat_var.len() as u32);
+        var_refs.push(item);
+    }
+    let mut bf_var: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+    let mut bf_var_w: BlockedBloomFilter = BlockedBloomFilter::with_blocks(32, 11);
+    let mut cbf_var: CountingBloomFilter = CountingBloomFilter::with_slots(16_384, 6);
+    assert!(bf_var.insert_flat_batch(&flat_var, &offs_var[..38]) > 0);
+    assert!(bf_var_w.insert_flat_batch(&flat_var, &offs_var[..38]) > 0);
+    cbf_var.insert_flat_batch(&flat_var, &offs_var[..38]);
+    let hits_var: Vec<bool> = bf_var.contains_flat_batch(&flat_var, &offs_var);
+    let hits_var_w: Vec<bool> = bf_var_w.contains_flat_batch(&flat_var, &offs_var);
+    let hits_cvar: Vec<bool> = cbf_var.contains_flat_batch(&flat_var, &offs_var);
+    for (idx, item) in var_refs.iter().enumerate() {
+        assert_eq!(hits_var[idx], bf_var.contains(item));
+        assert_eq!(hits_var_w[idx], bf_var_w.contains(item));
+        assert_eq!(hits_cvar[idx], cbf_var.contains(item));
+    }
+}
+
+#[test]
+#[should_panic(expected = "non-decreasing")]
+fn flat_batch_rejects_non_monotonic_offsets() {
+    let bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(8, 5);
+    let _: Vec<bool> = bf.contains_flat_batch(b"abcdefgh", &[0, 4, 2]);
+}
+
+#[test]
+#[should_panic(expected = "exceeds backing data length")]
+fn flat_batch_rejects_out_of_bounds_offsets() {
+    let bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(8, 5);
+    let _: Vec<bool> = bf.contains_flat_batch(b"abcd", &[0, 2, 6]);
 }

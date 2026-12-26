@@ -437,6 +437,51 @@ impl<'de> Visitor<'de> for SingleFieldVisitor<'_> {
     }
 }
 
+/// In-place buffer reuse helpers for batched [`JwtToken`] generation.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+/// Inherent implementation of [`JwtToken`].
+impl JwtToken {
+    /// Prepares this token's internal string buffer to receive `len` ASCII bytes without reallocating when capacity suffices.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Exact byte length to be written into the token buffer.
+    /// - `u64` - Updated expiration duration in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `*mut u8` - Mutable pointer to at least `len` writable bytes.
+    #[inline(always)]
+    pub(crate) fn prepare_reuse_ptr(&mut self, len: usize, expires_in: u64) -> *mut u8 {
+        self.set_expires_in(expires_in);
+        if self.get_token_type().as_str() != BEARER {
+            let tt: &mut String = self.get_mut_token_type();
+            tt.clear();
+            tt.push_str(BEARER);
+        }
+        let tok: &mut String = self.get_mut_token();
+        tok.clear();
+        if tok.capacity() < len {
+            tok.reserve(len);
+        }
+        // SAFETY: Caller writes `len` valid ASCII UTF-8 bytes before calling `finish_reuse_len`.
+        unsafe { tok.as_mut_vec().as_mut_ptr() }
+    }
+
+    /// Commits `len` valid ASCII UTF-8 bytes written via [`Self::prepare_reuse_ptr`].
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of initialized ASCII bytes written to the buffer.
+    #[inline(always)]
+    pub(crate) unsafe fn finish_reuse_len(&mut self, len: usize) {
+        // SAFETY: Caller guarantees the first `len` bytes are valid ASCII UTF-8 within capacity.
+        unsafe {
+            self.get_mut_token().as_mut_vec().set_len(len);
+        }
+    }
+}
+
 /// Reusable thread-local HS256 signing, verification, and base64url helper implementation.
 impl JwtTlsScratch {
     /// Creates an empty thread-local scratch instance with pre-sized buffers.
@@ -1210,6 +1255,7 @@ impl JwtTlsScratch {
                 + JSON_SUB_LAST_SUFFIX.len()
                 <= STACK_JSON_BUF_LEN;
         if !iss_fast || len < 4 {
+            out.clear();
             for subject in subjects {
                 let token: String =
                     self.encode_standard_hs256(subject.as_ref(), iss, exp, now, key);
@@ -1250,6 +1296,36 @@ impl JwtTlsScratch {
             }
         }
         let mut i: usize = 0;
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            let prefix_rem: usize = b64_prefix_len - prefix_byte_off;
+            if (16..32).contains(&prefix_rem) {
+                let first_sub_len: usize = subjects[0].as_ref().len();
+                let first_raw_l: usize = rem_raw_len + first_sub_len + JSON_SUB_LAST_SUFFIX.len();
+                let first_enc_len: usize = Self::b64url_encoded_len(first_raw_l);
+                if first_sub_len >= 16 && first_raw_l <= 24 && prefix_rem + first_enc_len < 56 {
+                    // SAFETY: ARMv8 `sha2` is guaranteed on this target and all preconditions are verified above.
+                    i = unsafe {
+                        encode_sign_tokens_uniform_w0_short56_aarch64(
+                            subjects,
+                            (&prefix_inner_state, &outer_state),
+                            (
+                                &b64_prefix,
+                                &rem_raw,
+                                prefix_byte_off,
+                                b64_prefix_len,
+                                rem_raw_len,
+                            ),
+                            (first_sub_len, expiration_seconds),
+                            out,
+                        )
+                    };
+                }
+            }
+        }
+        out.truncate(i);
         while i + 4 <= len {
             let s0: &[u8] = subjects[i].as_ref().as_bytes();
             let s1: &[u8] = subjects[i + 1].as_ref().as_bytes();
@@ -1518,6 +1594,29 @@ impl JwtTlsScratch {
                 let first_enc_len: usize = Self::b64url_encoded_len(first_raw_l);
                 if first_sub_len >= 16 && first_raw_l <= 24 && prefix_rem + first_enc_len < 56 {
                     i = encode_sign_flat_uniform_w0_short56_aarch64(
+                        subjects,
+                        (prefix_inner_state, outer_state),
+                        (
+                            b64_prefix,
+                            rem_raw,
+                            prefix_byte_off,
+                            b64_prefix_len,
+                            rem_raw_len,
+                        ),
+                        first_sub_len,
+                        out_buf,
+                        out_ranges,
+                    );
+                    if i + 4 > len {
+                        return i;
+                    }
+                }
+            } else if (32..48).contains(&prefix_rem) {
+                let first_sub_len: usize = subjects[0].as_ref().len();
+                let first_raw_l: usize = rem_raw_len + first_sub_len + JSON_SUB_LAST_SUFFIX.len();
+                let first_enc_len: usize = Self::b64url_encoded_len(first_raw_l);
+                if first_sub_len > 0 && prefix_rem + first_enc_len < 56 {
+                    i = encode_sign_flat_uniform_w01_short56_aarch64(
                         subjects,
                         (prefix_inner_state, outer_state),
                         (
@@ -2837,15 +2936,17 @@ impl JwtService {
     where
         S: AsRef<str>,
     {
-        out.clear();
         let len: usize = subjects.len();
         if len == 0 {
+            out.clear();
             return Ok(());
         }
-        out.reserve(len);
         let config: &JwtConfig = self.get_config();
         let key: &EncodingKey = self.get_encoding_key();
         if key.family() == AlgorithmFamily::Hmac {
+            if out.capacity() < len {
+                out.reserve(len - out.len());
+            }
             JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
                 // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
                 let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
@@ -2853,6 +2954,7 @@ impl JwtService {
                 scratch.encode_standard_hs256_batch_into(subjects, config, now, key, out);
             });
         } else {
+            out.clear();
             let _: JwtToken = self.generate_token_str(subjects[0].as_ref())?;
         }
         Ok(())
@@ -4369,7 +4471,7 @@ impl JwtService {
                     cached_dec48,
                 )
             } {
-                // SAFETY: `b64url_decode_raw_plain` initialized `decoded_len` bytes at `stack_buf`.
+                // SAFETY: `b64url_decode_raw_plain_prefix_with_luts` initialized `decoded_len` bytes at `stack_buf`.
                 let payload_slice: &[u8] =
                     unsafe { slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len) };
                 if !b64_prefix_cache.2 && plain_ascii && payload_b64.len() >= 64 {

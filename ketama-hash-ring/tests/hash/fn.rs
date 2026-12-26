@@ -549,8 +549,45 @@ fn test_consistent_hash_ring_and_maglev_batch_routing_parity_and_bench() {
     }
     let mag_ns: f64 = start_mag.elapsed().as_nanos() as f64 / (rounds * key_slices.len()) as f64;
     black_box(mag_acc);
+    let mut flat_key_data: Vec<u8> = Vec::with_capacity(key_slices.len() * 24);
+    let mut flat_key_offs: Vec<u32> = Vec::with_capacity(key_slices.len() + 1);
+    flat_key_offs.push(0);
+    for &k in &key_slices {
+        flat_key_data.extend_from_slice(k);
+        flat_key_offs.push(flat_key_data.len() as u32);
+    }
+    let start_mag_flat: Instant = Instant::now();
+    let mut mag_flat_acc: usize = 0;
+    for _ in 0..rounds {
+        mag_u16.get_nodes_flat_batch_into(
+            black_box(&flat_key_data),
+            black_box(&flat_key_offs),
+            &mut mag_out,
+        );
+        if let Some(&Some(&v)) = mag_out.first() {
+            mag_flat_acc = mag_flat_acc.wrapping_add(v);
+        }
+    }
+    let mag_flat_ns: f64 =
+        start_mag_flat.elapsed().as_nanos() as f64 / (rounds * key_slices.len()) as f64;
+    black_box(mag_flat_acc);
+    let start_ring_flat: Instant = Instant::now();
+    let mut ring_flat_acc: usize = 0;
+    for _ in 0..rounds {
+        large_ring.get_nodes_flat_batch_into(
+            black_box(&flat_key_data),
+            black_box(&flat_key_offs),
+            &mut mag_out,
+        );
+        if let Some(&Some(&v)) = mag_out.first() {
+            ring_flat_acc = ring_flat_acc.wrapping_add(v);
+        }
+    }
+    let ring_flat_ns: f64 =
+        start_ring_flat.elapsed().as_nanos() as f64 / (rounds * key_slices.len()) as f64;
+    black_box(ring_flat_acc);
     println!(
-        "[bench ketama-hash-ring] ring_262k_batch={batch_ns:.2}ns/op maglev_batch={mag_ns:.2}ns/op"
+        "[bench ketama-hash-ring] ring_262k_batch={batch_ns:.2}ns/op maglev_batch={mag_ns:.2}ns/op ring_262k_flat_batch={ring_flat_ns:.2}ns/op maglev_flat_batch={mag_flat_ns:.2}ns/op"
     );
 }
 
@@ -924,4 +961,118 @@ fn test_maglev_and_ring_hash_bytes_4_and_large_table_prefetch_parity() {
     for (idx, &k) in mixed_mag_keys_9.iter().enumerate() {
         assert_eq!(mixed_mag_res_9[idx], mixed_mag.get(k));
     }
+}
+
+#[test]
+fn test_flat_batch_apis_ring_and_maglev_parity_and_edges() {
+    let empty_ring: ConsistentHashRing<usize> = ConsistentHashRing::new(16);
+    let empty_mag: MaglevHash<usize> = MaglevHash::new(Vec::new());
+    assert!(empty_ring.get_nodes_flat_batch(b"", &[]).is_empty());
+    assert!(empty_ring.get_nodes_flat_batch(b"abc", &[0]).is_empty());
+    assert_eq!(
+        empty_ring.get_nodes_flat_batch(b"ab", &[0, 1, 2]),
+        vec![None, None]
+    );
+    assert!(empty_mag.get_nodes_flat_batch(b"", &[]).is_empty());
+    assert!(empty_mag.get_nodes_flat_batch(b"abc", &[0]).is_empty());
+    assert_eq!(
+        empty_mag.get_nodes_flat_batch(b"ab", &[0, 1, 2]),
+        vec![None, None]
+    );
+    let nodes_u8: Vec<(String, usize)> = (0..16usize)
+        .map(|i: usize| (format!("u8-{i:02}"), i))
+        .collect();
+    let nodes_u16: Vec<(String, usize)> = (0..260usize)
+        .map(|i: usize| (format!("u16-{i:03}"), i))
+        .collect();
+    let nodes_u32: Vec<(String, usize)> = (0..65_600usize)
+        .map(|i: usize| (format!("u32-{i:05}"), i))
+        .collect();
+    let mag_u8_dir: MaglevHash<usize> = MaglevHash::with_table_size(nodes_u8.clone(), 4_099);
+    let mag_u8_big: MaglevHash<usize> = MaglevHash::with_table_size(nodes_u8.clone(), 262_147);
+    let mag_u16: MaglevHash<usize> = MaglevHash::with_table_size(nodes_u16, 4_099);
+    let mag_u32: MaglevHash<usize> = MaglevHash::with_table_size(nodes_u32, 65_609);
+    let mut ring: ConsistentHashRing<usize> = ConsistentHashRing::new(64);
+    for (id, v) in nodes_u8 {
+        ring.add_node(id, v);
+    }
+    let mut uniform_data: Vec<u8> = b"PRE!".to_vec();
+    let mut uniform_offs: Vec<u32> = vec![4];
+    let mut uniform_keys: Vec<Vec<u8>> = Vec::new();
+    for i in 0..45usize {
+        let k: Vec<u8> = format!("ketama-flat-24-key-{i:05}").into_bytes();
+        uniform_data.extend_from_slice(&k);
+        uniform_offs.push(uniform_data.len() as u32);
+        uniform_keys.push(k);
+    }
+    for &n in &[1usize, 3, 7, 8, 15, 16, 17, 21, 45] {
+        let offs_sub: &[u32] = &uniform_offs[..=n];
+        let r_res: Vec<Option<&usize>> = ring.get_nodes_flat_batch(&uniform_data, offs_sub);
+        let d_res: Vec<Option<&usize>> = mag_u8_dir.get_nodes_flat_batch(&uniform_data, offs_sub);
+        let b_res: Vec<Option<&usize>> = mag_u8_big.get_nodes_flat_batch(&uniform_data, offs_sub);
+        for (idx, k) in uniform_keys[..n].iter().enumerate() {
+            assert_eq!(r_res[idx], ring.get(k));
+            assert_eq!(d_res[idx], mag_u8_dir.get(k));
+            assert_eq!(b_res[idx], mag_u8_big.get(k));
+        }
+    }
+    let u16_res: Vec<Option<&usize>> =
+        mag_u16.get_nodes_flat_batch(&uniform_data, &uniform_offs[..=21]);
+    let u32_res: Vec<Option<&usize>> =
+        mag_u32.get_nodes_flat_batch(&uniform_data, &uniform_offs[..=17]);
+    for (idx, k) in uniform_keys[..21].iter().enumerate() {
+        assert_eq!(u16_res[idx], mag_u16.get(k));
+    }
+    for (idx, k) in uniform_keys[..17].iter().enumerate() {
+        assert_eq!(u32_res[idx], mag_u32.get(k));
+    }
+    let mut short_data: Vec<u8> = Vec::new();
+    let mut short_offs: Vec<u32> = vec![0];
+    let mut short_keys: Vec<Vec<u8>> = Vec::new();
+    for i in 0..12usize {
+        let k: Vec<u8> = format!("k8-{i:05}").into_bytes();
+        short_data.extend_from_slice(&k);
+        short_offs.push(short_data.len() as u32);
+        short_keys.push(k);
+    }
+    let d_short: Vec<Option<&usize>> = mag_u8_dir.get_nodes_flat_batch(&short_data, &short_offs);
+    for (idx, k) in short_keys.iter().enumerate() {
+        assert_eq!(d_short[idx], mag_u8_dir.get(k));
+    }
+    let mut var_data: Vec<u8> = Vec::new();
+    let mut var_offs: Vec<u32> = vec![0];
+    let mut var_keys: Vec<Vec<u8>> = Vec::new();
+    for i in 0..43usize {
+        let k: Vec<u8> = match i % 4 {
+            0 => format!("s{i}").into_bytes(),
+            1 => format!("med-var-key-{i:04}").into_bytes(),
+            2 => format!("very-long-ketama-flat-batch-key-exceeding-32b-{i:04}").into_bytes(),
+            _ => Vec::new(),
+        };
+        var_data.extend_from_slice(&k);
+        var_offs.push(var_data.len() as u32);
+        var_keys.push(k);
+    }
+    let r_var: Vec<Option<&usize>> = ring.get_nodes_flat_batch(&var_data, &var_offs);
+    let d_var: Vec<Option<&usize>> = mag_u8_dir.get_nodes_flat_batch(&var_data, &var_offs);
+    let b_var: Vec<Option<&usize>> = mag_u8_big.get_nodes_flat_batch(&var_data, &var_offs);
+    for (idx, k) in var_keys.iter().enumerate() {
+        assert_eq!(r_var[idx], ring.get(k));
+        assert_eq!(d_var[idx], mag_u8_dir.get(k));
+        assert_eq!(b_var[idx], mag_u8_big.get(k));
+    }
+}
+
+#[test]
+#[should_panic(expected = "non-decreasing")]
+fn test_flat_batch_rejects_non_monotonic_offsets() {
+    let ring: ConsistentHashRing<usize> = ConsistentHashRing::new(4);
+    let _: Vec<Option<&usize>> = ring.get_nodes_flat_batch(b"abcd", &[0, 3, 1]);
+}
+
+#[test]
+#[should_panic(expected = "exceeds backing data length")]
+fn test_flat_batch_rejects_out_of_bounds_offsets() {
+    let ring: ConsistentHashRing<usize> = ConsistentHashRing::new(4);
+    let _: Vec<Option<&usize>> = ring.get_nodes_flat_batch(b"abcd", &[0, 2, 9]);
 }

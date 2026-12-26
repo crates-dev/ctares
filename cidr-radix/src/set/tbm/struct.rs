@@ -84,4 +84,6 @@ pub(crate) struct TbmTrie<V> {
     pub(crate) free_leaves_v4: Vec<u32>,
     /// Number of active routes stored in this trie.
     pub(crate) len: usize,
+    /// Number of entries in `dir_v4_hot` currently marked with `TBM_V4_HOT_EXT_FLAG`.
+    pub(crate) dir_v4_hot_ext_count: u32,
 }

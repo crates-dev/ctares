@@ -3303,3 +3303,149 @@ fn test_round36_w0_short56_and_extra_borrowed_edge_coverage() {
         assert!(res.is_err());
     }
 }
+
+#[test]
+fn test_round41_w01_flat_and_tokens_reuse_coverage() {
+    let mut cfg_w01: JwtConfig = JwtConfig::default();
+    let _: &mut JwtConfig = cfg_w01.set_secret("round41_w01_secret_key_0123456789".to_string());
+    let _: &mut JwtConfig = cfg_w01.set_issuer("issuer_w01_len25_01234567".to_string());
+    let _: &mut JwtConfig = cfg_w01.set_expiration_seconds(3600);
+    let svc_w01: JwtService = JwtService::from(cfg_w01);
+    let mut flat_buf: Vec<u8> = Vec::new();
+    let mut flat_ranges: Vec<Range<usize>> = Vec::new();
+    for subs in [
+        vec!["", "", "", ""],
+        vec!["a", "b", "c", "d"],
+        vec!["u001", "u002", "u003", "u004"],
+        vec![
+            "sub_len_13_00",
+            "sub_len_13_01",
+            "sub_len_13_02",
+            "sub_len_13_03",
+        ],
+        vec![
+            "u001",
+            "u002",
+            "u003",
+            "long_diff",
+            "u005",
+            "u006",
+            "u007",
+            "u008",
+        ],
+        vec![
+            "u\"01", "u002", "u003", "u004", "u005", "u006", "u007", "u008",
+        ],
+        vec![
+            "u001", "u\\02", "u003", "u004", "u005", "u006", "u007", "u008",
+        ],
+        vec![
+            "u001", "u002", "u\"03", "u004", "u005", "u006", "u007", "u008",
+        ],
+        vec![
+            "u001", "u002", "u003", "u\x0104", "u005", "u006", "u007", "u008",
+        ],
+    ] {
+        svc_w01
+            .generate_token_strings_batch_into(&subs, &mut flat_buf, &mut flat_ranges)
+            .unwrap();
+        assert_eq!(flat_ranges.len(), subs.len());
+        for (idx, r) in flat_ranges.iter().enumerate() {
+            let tok_s: &str = from_utf8(&flat_buf[r.clone()]).unwrap();
+            assert_eq!(svc_w01.validate_token(tok_s).unwrap().get_sub(), subs[idx]);
+        }
+    }
+    let mut cfg_w0_13: JwtConfig = JwtConfig::default();
+    let _: &mut JwtConfig = cfg_w0_13.set_secret("round41_w0_secret_key_0123456789".to_string());
+    let _: &mut JwtConfig = cfg_w0_13.set_issuer("issuer_w0_l13".to_string());
+    let _: &mut JwtConfig = cfg_w0_13.set_expiration_seconds(3600);
+    let svc_w0_13: JwtService = JwtService::from(cfg_w0_13);
+    let mut tok_out: Vec<JwtToken> = Vec::new();
+    let subs_16: [&str; 4] = [
+        "sub_sixteen_0001",
+        "sub_sixteen_0002",
+        "sub_sixteen_0003",
+        "sub_sixteen_0004",
+    ];
+    svc_w0_13
+        .generate_tokens_batch_into(&subs_16, &mut tok_out)
+        .unwrap();
+    assert_eq!(tok_out.len(), 4);
+    let _: &mut JwtToken = tok_out[0].set_token_type("Custom".to_string());
+    let _: &mut JwtToken = tok_out[1].set_token(String::new());
+    svc_w0_13
+        .generate_tokens_batch_into(&subs_16, &mut tok_out)
+        .unwrap();
+    for (idx, tok) in tok_out.iter().enumerate() {
+        assert_eq!(tok.get_token_type(), "Bearer");
+        assert_eq!(
+            svc_w0_13.validate_token(tok.get_token()).unwrap().get_sub(),
+            subs_16[idx]
+        );
+    }
+    let mut cfg_w0_20: JwtConfig = JwtConfig::default();
+    let _: &mut JwtConfig = cfg_w0_20.set_secret("round41_w0_secret_key_0123456789".to_string());
+    let _: &mut JwtConfig = cfg_w0_20.set_issuer("issuer_w0_len20_0123".to_string());
+    let _: &mut JwtConfig = cfg_w0_20.set_expiration_seconds(3600);
+    let svc_w0_20: JwtService = JwtService::from(cfg_w0_20);
+    for subs in [
+        [
+            "user_batch_id_0001",
+            "user_batch_id_0002",
+            "user_batch_id_0003",
+            "user_batch_id_0004",
+        ],
+        [
+            "user_batch_id_00001",
+            "user_batch_id_00002",
+            "user_batch_id_00003",
+            "user_batch_id_00004",
+        ],
+        [
+            "user_batch_id_000001",
+            "user_batch_id_000002",
+            "user_batch_id_000003",
+            "user_batch_id_000004",
+        ],
+        [
+            "user_batch_id_00000001",
+            "user_batch_id_00000002",
+            "user_batch_id_00000003",
+            "user_batch_id_00000004",
+        ],
+        ["short", "short", "short", "short"],
+        [
+            "user_batch_id_0001",
+            "user_batch_id_0002",
+            "short",
+            "user_batch_id_0004",
+        ],
+        [
+            "user_batch_id_0001",
+            "user_batch_id_\"002",
+            "user_batch_id_0003",
+            "user_batch_id_0004",
+        ],
+    ] {
+        svc_w0_20
+            .generate_tokens_batch_into(&subs, &mut tok_out)
+            .unwrap();
+        assert_eq!(tok_out.len(), 4);
+        for (idx, tok) in tok_out.iter().enumerate() {
+            assert_eq!(
+                svc_w0_20.validate_token(tok.get_token()).unwrap().get_sub(),
+                subs[idx]
+            );
+        }
+    }
+    svc_w0_20
+        .generate_token_strings_batch_into(&subs_16, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    for (idx, r) in flat_ranges.iter().enumerate() {
+        let tok_s: &str = from_utf8(&flat_buf[r.clone()]).unwrap();
+        assert_eq!(
+            svc_w0_20.validate_token(tok_s).unwrap().get_sub(),
+            subs_16[idx]
+        );
+    }
+}

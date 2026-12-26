@@ -25,9 +25,10 @@ use std::{
 };
 #[cfg(unix)]
 use std::{
-    fs::{File, Permissions, rename, set_permissions},
+    fs::{Permissions, set_permissions},
     io::Write,
     os::unix::fs::{PermissionsExt, symlink},
+    process::{Child, ExitStatus, Stdio},
 };
 
 use tokio::fs::{self, create_dir_all, read_to_string, remove_dir_all, write};

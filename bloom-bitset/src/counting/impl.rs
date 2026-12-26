@@ -1416,6 +1416,291 @@ impl CountingBloomFilter {
         }
     }
 
+    /// Inserts a contiguous flat-buffer batch of elements described by prefix-sum `offsets` (`offsets.len() == count + 1`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Contiguous backing byte buffer containing all elements.
+    /// - `&[u32]` - Monotonic byte offsets into `data` (`item i = &data[offsets[i]..offsets[i + 1]]`).
+    pub fn insert_flat_batch(&mut self, data: &[u8], offsets: &[u32]) {
+        let (len, _): (usize, Option<(usize, usize)>) = validate_flat_offsets(data.len(), offsets);
+        if len == 0 {
+            return;
+        }
+        let data_ptr: *const u8 = data.as_ptr();
+        let off_ptr: *const u32 = offsets.as_ptr();
+        let blocks: usize = {
+            let Self { block_count, .. } = self;
+            *block_count
+        };
+        if len < COUNTING_BATCH_PREFETCH || blocks == 0 || self.hash_count() > 8 {
+            let mut i: usize = 0;
+            while i < len {
+                let item: &[u8] = unsafe {
+                    let s: usize = *off_ptr.add(i) as usize;
+                    let e: usize = *off_ptr.add(i + 1) as usize;
+                    slice::from_raw_parts(data_ptr.add(s), e - s)
+                };
+                self.insert(item);
+                i += 1;
+            }
+            return;
+        }
+        let half_count: usize = blocks << 1;
+        let hc_u128: u128 = half_count as u128;
+        let mut ring: [(usize, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < COUNTING_BATCH_PREFETCH {
+            let hashes: [(u64, u64); 4] = unsafe {
+                let o0: usize = *off_ptr.add(init) as usize;
+                let o1: usize = *off_ptr.add(init + 1) as usize;
+                let o2: usize = *off_ptr.add(init + 2) as usize;
+                let o3: usize = *off_ptr.add(init + 3) as usize;
+                let o4: usize = *off_ptr.add(init + 4) as usize;
+                hash_pair_4(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                )
+            };
+            let Self { nibbles, .. } = self;
+            let pf_base: *const u32 = nibbles.as_ptr();
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (h1, h2): (u64, u64) = hashes[lane];
+                let idx: usize = (((h1 as u128).wrapping_mul(hc_u128)) >> 64) as usize;
+                ring[init + lane] = (idx, h2);
+                unsafe {
+                    Self::prefetch_write(pf_base.add(idx << 3));
+                }
+                lane += 1;
+            }
+            init += 4;
+        }
+        let main_end: usize = len - COUNTING_BATCH_PREFETCH;
+        let mut i: usize = 0;
+        while i + 4 <= main_end {
+            let s0: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let r0: (usize, u64) = ring[s0];
+            let r1: (usize, u64) = ring[s0 + 1];
+            let r2: (usize, u64) = ring[s0 + 2];
+            let r3: (usize, u64) = ring[s0 + 3];
+            let next: usize = i + COUNTING_BATCH_PREFETCH;
+            let hashes: [(u64, u64); 4] = unsafe {
+                let o0: usize = *off_ptr.add(next) as usize;
+                let o1: usize = *off_ptr.add(next + 1) as usize;
+                let o2: usize = *off_ptr.add(next + 2) as usize;
+                let o3: usize = *off_ptr.add(next + 3) as usize;
+                let o4: usize = *off_ptr.add(next + 4) as usize;
+                hash_pair_4(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (nh1, nh2): (u64, u64) = hashes[lane];
+                let nidx: usize = (((nh1 as u128).wrapping_mul(hc_u128)) >> 64) as usize;
+                ring[s0 + lane] = (nidx, nh2);
+                let Self { nibbles, .. } = self;
+                unsafe {
+                    Self::prefetch_write(nibbles.as_ptr().add(nidx << 3));
+                }
+                lane += 1;
+            }
+            for (idx, h2) in [r0, r1, r2, r3] {
+                self.insert_half_at(idx, h2);
+            }
+            i += 4;
+        }
+        while i < main_end {
+            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            let next: usize = i + COUNTING_BATCH_PREFETCH;
+            let item: &[u8] = unsafe {
+                let s: usize = *off_ptr.add(next) as usize;
+                let e: usize = *off_ptr.add(next + 1) as usize;
+                slice::from_raw_parts(data_ptr.add(s), e - s)
+            };
+            let (nh1, nh2): (u64, u64) = hash_pair(item);
+            let nidx: usize = (((nh1 as u128).wrapping_mul(hc_u128)) >> 64) as usize;
+            ring[slot] = (nidx, nh2);
+            let Self { nibbles, .. } = self;
+            unsafe {
+                Self::prefetch_write(nibbles.as_ptr().add(nidx << 3));
+            }
+            self.insert_half_at(idx, h2);
+            i += 1;
+        }
+        while i < len {
+            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            self.insert_half_at(idx, h2);
+            i += 1;
+        }
+    }
+
+    /// Tests membership for a contiguous flat-buffer batch into reusable `out` without scattered `&[u8]` pointer chasing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Contiguous backing byte buffer containing all elements.
+    /// - `&[u32]` - Monotonic byte offsets into `data` (`offsets.len() == count + 1`).
+    /// - `&mut Vec<bool>` - Reusable output buffer cleared and populated in input order.
+    pub fn contains_flat_batch_into(&self, data: &[u8], offsets: &[u32], out: &mut Vec<bool>) {
+        out.clear();
+        let (len, _): (usize, Option<(usize, usize)>) = validate_flat_offsets(data.len(), offsets);
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
+        let data_ptr: *const u8 = data.as_ptr();
+        let off_ptr: *const u32 = offsets.as_ptr();
+        let blocks: usize = {
+            let Self { block_count, .. } = self;
+            *block_count
+        };
+        if len < COUNTING_BATCH_PREFETCH || blocks == 0 || self.hash_count() > 8 {
+            let mut i: usize = 0;
+            while i < len {
+                let item: &[u8] = unsafe {
+                    let s: usize = *off_ptr.add(i) as usize;
+                    let e: usize = *off_ptr.add(i + 1) as usize;
+                    slice::from_raw_parts(data_ptr.add(s), e - s)
+                };
+                unsafe {
+                    dst.add(i).write(self.contains(item));
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let half_count: usize = blocks << 1;
+        let hc_u128: u128 = half_count as u128;
+        let Self { nibbles, .. } = self;
+        let base_ptr: *const u32 = nibbles.as_ptr();
+        let mut ring: [(usize, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < COUNTING_BATCH_PREFETCH {
+            let hashes: [(u64, u64); 4] = unsafe {
+                let o0: usize = *off_ptr.add(init) as usize;
+                let o1: usize = *off_ptr.add(init + 1) as usize;
+                let o2: usize = *off_ptr.add(init + 2) as usize;
+                let o3: usize = *off_ptr.add(init + 3) as usize;
+                let o4: usize = *off_ptr.add(init + 4) as usize;
+                hash_pair_4(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (h1, h2): (u64, u64) = hashes[lane];
+                let idx: usize = (((h1 as u128).wrapping_mul(hc_u128)) >> 64) as usize;
+                ring[init + lane] = (idx, h2);
+                unsafe {
+                    Self::prefetch_read(base_ptr.add(idx << 3));
+                }
+                lane += 1;
+            }
+            init += 4;
+        }
+        let main_end: usize = len - COUNTING_BATCH_PREFETCH;
+        let mut i: usize = 0;
+        while i + 4 <= main_end {
+            let s0: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let r0: (usize, u64) = ring[s0];
+            let r1: (usize, u64) = ring[s0 + 1];
+            let r2: (usize, u64) = ring[s0 + 2];
+            let r3: (usize, u64) = ring[s0 + 3];
+            let next: usize = i + COUNTING_BATCH_PREFETCH;
+            let hashes: [(u64, u64); 4] = unsafe {
+                let o0: usize = *off_ptr.add(next) as usize;
+                let o1: usize = *off_ptr.add(next + 1) as usize;
+                let o2: usize = *off_ptr.add(next + 2) as usize;
+                let o3: usize = *off_ptr.add(next + 3) as usize;
+                let o4: usize = *off_ptr.add(next + 4) as usize;
+                hash_pair_4(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (nh1, nh2): (u64, u64) = hashes[lane];
+                let nidx: usize = (((nh1 as u128).wrapping_mul(hc_u128)) >> 64) as usize;
+                ring[s0 + lane] = (nidx, nh2);
+                unsafe {
+                    Self::prefetch_read(base_ptr.add(nidx << 3));
+                }
+                lane += 1;
+            }
+            unsafe {
+                dst.add(i).write(self.contains_half_at(r0.0, r0.1));
+                dst.add(i + 1).write(self.contains_half_at(r1.0, r1.1));
+                dst.add(i + 2).write(self.contains_half_at(r2.0, r2.1));
+                dst.add(i + 3).write(self.contains_half_at(r3.0, r3.1));
+            }
+            i += 4;
+        }
+        while i < main_end {
+            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            let next: usize = i + COUNTING_BATCH_PREFETCH;
+            let item: &[u8] = unsafe {
+                let s: usize = *off_ptr.add(next) as usize;
+                let e: usize = *off_ptr.add(next + 1) as usize;
+                slice::from_raw_parts(data_ptr.add(s), e - s)
+            };
+            let (nh1, nh2): (u64, u64) = hash_pair(item);
+            let nidx: usize = (((nh1 as u128).wrapping_mul(hc_u128)) >> 64) as usize;
+            ring[slot] = (nidx, nh2);
+            unsafe {
+                Self::prefetch_read(base_ptr.add(nidx << 3));
+                dst.add(i).write(self.contains_half_at(idx, h2));
+            }
+            i += 1;
+        }
+        while i < len {
+            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            unsafe {
+                dst.add(i).write(self.contains_half_at(idx, h2));
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Tests membership for a contiguous flat-buffer batch of elements described by prefix-sum `offsets`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Contiguous backing byte buffer containing all elements.
+    /// - `&[u32]` - Monotonic byte offsets into `data` (`offsets.len() == count + 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<bool>` - Per-item membership indicators.
+    pub fn contains_flat_batch(&self, data: &[u8], offsets: &[u32]) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(offsets.len().saturating_sub(1));
+        self.contains_flat_batch_into(data, offsets, &mut out);
+        out
+    }
+
     /// Tests membership for a batch of elements in input order with 8-ahead software cache-line prefetching.
     ///
     /// # Arguments

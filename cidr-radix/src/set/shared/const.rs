@@ -178,6 +178,12 @@ pub(crate) const TBM_DIR_L32_TAG: u64 = TBM_DIR_EXT_FLAG | TBM_DIR_LEAF_FLAG;
 /// Flag on a `TBM_DIR_L32_TAG` entry selecting a flat 65536-entry `/32` table (`1`) vs a compressed single-`/24` jump (`0`).
 pub(crate) const TBM_DIR_L32_FLAT_FLAG: u64 = 1u64 << 60;
 
+/// Flag on a 64-bit IPv6 `TBM_DIR_LEAF_TAG` entry indicating a single full-128-bit route stored in [`TbmLeaf`].
+pub(crate) const TBM_V6_LEAF_FULL128_FLAG: u64 = 1u64 << 60;
+
+/// Maximum `dir_v4_hot` extended-slot count (`25%` of 65536) for selecting the L1D-resident hot-tag IPv4 batch path.
+pub(crate) const TBM_V4_HOT_BATCH_MAX_EXT: u32 = 16_384;
+
 /// Bit shift of the expected `byte2` (`/24` selector) inside a compressed single-`/24` `TBM_DIR_L32_TAG` entry.
 pub(crate) const TBM_DIR_L32_BYTE2_SHIFT: u32 = 52;
 

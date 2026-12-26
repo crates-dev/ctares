@@ -3351,6 +3351,595 @@ impl BlockedBloomFilter {
         self.contains_batch_into(&refs, out);
     }
 
+    /// Computes four ARMv8 `aes` hash pairs from four contiguous runtime-stride keys (`17 <= stride <= 32`).
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to the first of four contiguous keys.
+    /// - `usize` - Runtime byte stride per key (`17 <= stride <= 32`).
+    /// - `uint8x16_t` - Length-salted first-half AES round key.
+    /// - `uint8x16_t` - Second-half AES round key.
+    ///
+    /// # Returns
+    ///
+    /// - `[uint64x2_t; 4]` - Four `(h1, h2)` hash pairs packed in 128-bit NEON vectors.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(always)]
+    unsafe fn hash_stride_4_neon(
+        kp0: *const u8,
+        stride: usize,
+        spec_rk: uint8x16_t,
+        key1: uint8x16_t,
+    ) -> [uint64x2_t; 4] {
+        let tail_off: usize = stride - 16;
+        // SAFETY: Caller guarantees `4 * stride` readable bytes starting at `kp0` and `17 <= stride <= 32`.
+        unsafe {
+            let kp1: *const u8 = kp0.add(stride);
+            let kp2: *const u8 = kp0.add(stride * 2);
+            let kp3: *const u8 = kp0.add(stride * 3);
+            let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0), spec_rk));
+            let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0.add(tail_off)), key1));
+            let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1), spec_rk));
+            let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1.add(tail_off)), key1));
+            let r0: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0)));
+            let r1: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1)));
+            let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2), spec_rk));
+            let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2.add(tail_off)), key1));
+            let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3), spec_rk));
+            let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3.add(tail_off)), key1));
+            let r2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2)));
+            let r3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3)));
+            [r0, r1, r2, r3]
+        }
+    }
+
+    /// Evaluates a contiguous runtime-stride `17..=32`-byte membership batch with interleaved 4-probe + 4-hash ARMv8 `aes` + NEON and 64-bit stores.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Base pointer to the Bloom block words.
+    /// - `usize` - Total 256-bit half-block count (`bit_len >> 8`).
+    /// - `u32` - Configured hash count (`1..=8`).
+    /// - `*const u8` - Pointer to the first byte of the contiguous uniform-stride key buffer.
+    /// - `usize` - Runtime byte stride per key (`17..=32`).
+    /// - `usize` - Number of keys (`>= 16`).
+    /// - `*mut bool` - Destination buffer with capacity `>= len`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn contains_batch_stride_neon_aes_l2<const K_MODE: u8>(
+        base_ptr: *const u32,
+        units: usize,
+        k: u32,
+        items_base: *const u8,
+        stride: usize,
+        len: usize,
+        dst: *mut bool,
+    ) {
+        let base_u8: *const u8 = base_ptr.cast::<u8>();
+        let units_u128: u128 = units as u128;
+        let stride4: usize = stride * 4;
+        let stride8: usize = stride * 8;
+        unsafe {
+            let zero64: uint64x2_t = vdupq_n_u64(0);
+            let consts: [uint8x16_t; 6] = Self::half_probe_consts_neon::<K_MODE>(k);
+            let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
+            let spec_rk: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(stride as u64, zero64, 0)));
+            let init_lo: [uint64x2_t; 4] =
+                Self::hash_stride_4_neon(items_base, stride, spec_rk, key1);
+            let mut h2_01: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init_lo[0], init_lo[1]));
+            let mut h2_23: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init_lo[2], init_lo[3]));
+            let mut p0: *const u8 = base_u8.add(
+                ((((vgetq_lane_u64(init_lo[0], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 5,
+            );
+            let mut p1: *const u8 = base_u8.add(
+                ((((vgetq_lane_u64(init_lo[1], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 5,
+            );
+            let mut p2: *const u8 = base_u8.add(
+                ((((vgetq_lane_u64(init_lo[2], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 5,
+            );
+            let mut p3: *const u8 = base_u8.add(
+                ((((vgetq_lane_u64(init_lo[3], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 5,
+            );
+            let init_hi: [uint64x2_t; 4] =
+                Self::hash_stride_4_neon(items_base.add(stride4), stride, spec_rk, key1);
+            let mut h2_45: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init_hi[0], init_hi[1]));
+            let mut h2_67: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init_hi[2], init_hi[3]));
+            let mut p4: *const u8 = base_u8.add(
+                ((((vgetq_lane_u64(init_hi[0], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 5,
+            );
+            let mut p5: *const u8 = base_u8.add(
+                ((((vgetq_lane_u64(init_hi[1], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 5,
+            );
+            let mut p6: *const u8 = base_u8.add(
+                ((((vgetq_lane_u64(init_hi[2], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 5,
+            );
+            let mut p7: *const u8 = base_u8.add(
+                ((((vgetq_lane_u64(init_hi[3], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 5,
+            );
+            let mut i: usize = 0;
+            let mut cur_kp: *const u8 = items_base.add(stride8);
+            let mut cur_dst: *mut u64 = dst.cast::<u64>();
+            while i + 16 <= len {
+                let miss_01: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
+                let miss_23: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
+                let nxt_lo: [uint64x2_t; 4] =
+                    Self::hash_stride_4_neon(cur_kp, stride, spec_rk, key1);
+                h2_01 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_lo[0], nxt_lo[1]));
+                h2_23 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_lo[2], nxt_lo[3]));
+                p0 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_lo[0], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                p1 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_lo[1], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                p2 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_lo[2], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                p3 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_lo[3], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                let miss_45: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(p4, p5, h2_45, &consts);
+                let miss_67: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(p6, p7, h2_67, &consts);
+                cur_dst.write_unaligned(Self::pack_8_hits_neon(miss_01, miss_23, miss_45, miss_67));
+                let nxt_hi: [uint64x2_t; 4] =
+                    Self::hash_stride_4_neon(cur_kp.add(stride4), stride, spec_rk, key1);
+                cur_kp = cur_kp.add(stride8);
+                cur_dst = cur_dst.add(1);
+                h2_45 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_hi[0], nxt_hi[1]));
+                h2_67 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_hi[2], nxt_hi[3]));
+                p4 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_hi[0], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                p5 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_hi[1], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                p6 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_hi[2], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                p7 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_hi[3], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                i += 8;
+            }
+            let miss_01: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
+            let miss_23: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
+            let miss_45: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p4, p5, h2_45, &consts);
+            let miss_67: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p6, p7, h2_67, &consts);
+            cur_dst.write_unaligned(Self::pack_8_hits_neon(miss_01, miss_23, miss_45, miss_67));
+            i += 8;
+            while i < len {
+                let item: &[u8] = slice::from_raw_parts(items_base.add(i * stride), stride);
+                let (h1, h2): (u64, u64) = hash_pair(item);
+                let ptr: *const u8 =
+                    base_u8.add(((((h1 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                let h2_v: uint8x16_t = vreinterpretq_u8_u64(vdupq_n_u64(h2));
+                let miss: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(ptr, ptr, h2_v, &consts);
+                dst.add(i).write(vgetq_lane_u64(miss, 0) == 0);
+                i += 1;
+            }
+        }
+    }
+
+    /// Inserts a contiguous flat-buffer batch of elements described by prefix-sum `offsets` (`offsets.len() == count + 1`).
+    ///
+    /// Eliminates scattered `&[&[u8]]` pointer chasing by slicing directly from `data` with 4-way hashing and write prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Contiguous backing byte buffer containing all elements.
+    /// - `&[u32]` - Monotonic byte offsets into `data` (`item i = &data[offsets[i]..offsets[i + 1]]`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Count of items that mutated the filter.
+    pub fn insert_flat_batch(&mut self, data: &[u8], offsets: &[u32]) -> usize {
+        let (len, _): (usize, Option<(usize, usize)>) = validate_flat_offsets(data.len(), offsets);
+        if len == 0 {
+            return 0;
+        }
+        let data_ptr: *const u8 = data.as_ptr();
+        let off_ptr: *const u32 = offsets.as_ptr();
+        if len < BLOOM_BATCH_PREFETCH {
+            let mut added: usize = 0;
+            let mut i: usize = 0;
+            while i < len {
+                let item: &[u8] = unsafe {
+                    let s: usize = *off_ptr.add(i) as usize;
+                    let e: usize = *off_ptr.add(i + 1) as usize;
+                    slice::from_raw_parts(data_ptr.add(s), e - s)
+                };
+                added += usize::from(self.insert(item));
+                i += 1;
+            }
+            return added;
+        }
+        let is_half: bool = self.hash_count() <= 8;
+        let units: usize = if is_half {
+            self.bit_len() >> 8
+        } else {
+            self.bit_len() >> 9
+        };
+        let shift: usize = if is_half { 3 } else { 4 };
+        let units_u128: u128 = units as u128;
+        let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < BLOOM_BATCH_PREFETCH {
+            let hashes: [(u64, u64); 4] = unsafe {
+                let o0: usize = *off_ptr.add(init) as usize;
+                let o1: usize = *off_ptr.add(init + 1) as usize;
+                let o2: usize = *off_ptr.add(init + 2) as usize;
+                let o3: usize = *off_ptr.add(init + 3) as usize;
+                let o4: usize = *off_ptr.add(init + 4) as usize;
+                hash_pair_4(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                )
+            };
+            let Self { blocks, .. } = self;
+            let pf_base: *const u32 = blocks.as_ptr().cast::<u32>();
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (h1, h2): (u64, u64) = hashes[lane];
+                let idx: usize = (((h1 as u128).wrapping_mul(units_u128)) >> 64) as usize;
+                ring[init + lane] = (idx, h2);
+                unsafe {
+                    Self::prefetch_write(pf_base.add(idx << shift));
+                }
+                lane += 1;
+            }
+            init += 4;
+        }
+        let mut added: usize = 0;
+        let main_end: usize = len - BLOOM_BATCH_PREFETCH;
+        let mut i: usize = 0;
+        while i + 4 <= main_end {
+            let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let r0: (usize, u64) = ring[s0];
+            let r1: (usize, u64) = ring[s0 + 1];
+            let r2: (usize, u64) = ring[s0 + 2];
+            let r3: (usize, u64) = ring[s0 + 3];
+            let next: usize = i + BLOOM_BATCH_PREFETCH;
+            let hashes: [(u64, u64); 4] = unsafe {
+                let o0: usize = *off_ptr.add(next) as usize;
+                let o1: usize = *off_ptr.add(next + 1) as usize;
+                let o2: usize = *off_ptr.add(next + 2) as usize;
+                let o3: usize = *off_ptr.add(next + 3) as usize;
+                let o4: usize = *off_ptr.add(next + 4) as usize;
+                hash_pair_4(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (nh1, nh2): (u64, u64) = hashes[lane];
+                let nidx: usize = (((nh1 as u128).wrapping_mul(units_u128)) >> 64) as usize;
+                ring[s0 + lane] = (nidx, nh2);
+                let Self { blocks, .. } = self;
+                unsafe {
+                    Self::prefetch_write(blocks.as_ptr().cast::<u32>().add(nidx << shift));
+                }
+                lane += 1;
+            }
+            for (idx, h2) in [r0, r1, r2, r3] {
+                if is_half {
+                    added += usize::from(self.insert_half_at(idx, h2));
+                } else {
+                    added += usize::from(self.insert_wide_at(idx, h2));
+                }
+            }
+            i += 4;
+        }
+        while i < main_end {
+            let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            let next: usize = i + BLOOM_BATCH_PREFETCH;
+            let item: &[u8] = unsafe {
+                let s: usize = *off_ptr.add(next) as usize;
+                let e: usize = *off_ptr.add(next + 1) as usize;
+                slice::from_raw_parts(data_ptr.add(s), e - s)
+            };
+            let (nh1, nh2): (u64, u64) = hash_pair(item);
+            let nidx: usize = (((nh1 as u128).wrapping_mul(units_u128)) >> 64) as usize;
+            ring[slot] = (nidx, nh2);
+            let Self { blocks, .. } = self;
+            unsafe {
+                Self::prefetch_write(blocks.as_ptr().cast::<u32>().add(nidx << shift));
+            }
+            if is_half {
+                added += usize::from(self.insert_half_at(idx, h2));
+            } else {
+                added += usize::from(self.insert_wide_at(idx, h2));
+            }
+            i += 1;
+        }
+        while i < len {
+            let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            if is_half {
+                added += usize::from(self.insert_half_at(idx, h2));
+            } else {
+                added += usize::from(self.insert_wide_at(idx, h2));
+            }
+            i += 1;
+        }
+        added
+    }
+
+    /// Tests membership for a contiguous flat-buffer batch into reusable `out` without scattered `&[u8]` pointer chasing.
+    ///
+    /// Automatically dispatches uniform `17..=32`-byte batches fitting in L2 onto the zero-offset-load register-pipelined NEON AES kernel.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Contiguous backing byte buffer containing all elements.
+    /// - `&[u32]` - Monotonic byte offsets into `data` (`offsets.len() == count + 1`).
+    /// - `&mut Vec<bool>` - Reusable output buffer cleared and populated in input order.
+    pub fn contains_flat_batch_into(&self, data: &[u8], offsets: &[u32], out: &mut Vec<bool>) {
+        out.clear();
+        let (len, uniform_info): (usize, Option<(usize, usize)>) =
+            validate_flat_offsets(data.len(), offsets);
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
+        let data_ptr: *const u8 = data.as_ptr();
+        let off_ptr: *const u32 = offsets.as_ptr();
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_feature = "aes", target_os = "macos"))]
+        if let Some((first_start, stride)) = uniform_info {
+            let k: u32 = self.hash_count();
+            let units: usize = self.bit_len() >> 8;
+            if k <= 8 && len >= 16 && (17..=32).contains(&stride) && units <= 16_384 {
+                let Self { blocks, .. } = self;
+                let base_ptr: *const u32 = blocks.as_ptr().cast::<u32>();
+                unsafe {
+                    if k == 8 {
+                        Self::contains_batch_stride_neon_aes_l2::<8>(
+                            base_ptr,
+                            units,
+                            k,
+                            data_ptr.add(first_start),
+                            stride,
+                            len,
+                            dst,
+                        );
+                    } else if k == 7 {
+                        Self::contains_batch_stride_neon_aes_l2::<7>(
+                            base_ptr,
+                            units,
+                            k,
+                            data_ptr.add(first_start),
+                            stride,
+                            len,
+                            dst,
+                        );
+                    } else {
+                        Self::contains_batch_stride_neon_aes_l2::<0>(
+                            base_ptr,
+                            units,
+                            k,
+                            data_ptr.add(first_start),
+                            stride,
+                            len,
+                            dst,
+                        );
+                    }
+                    out.set_len(len);
+                }
+                return;
+            }
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_feature = "aes", target_os = "macos")
+        )))]
+        let _: Option<(usize, usize)> = uniform_info;
+        if len < BLOOM_BATCH_PREFETCH {
+            let mut i: usize = 0;
+            while i < len {
+                let item: &[u8] = unsafe {
+                    let s: usize = *off_ptr.add(i) as usize;
+                    let e: usize = *off_ptr.add(i + 1) as usize;
+                    slice::from_raw_parts(data_ptr.add(s), e - s)
+                };
+                unsafe {
+                    dst.add(i).write(self.contains(item));
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let is_half: bool = self.hash_count() <= 8;
+        let units: usize = if is_half {
+            self.bit_len() >> 8
+        } else {
+            self.bit_len() >> 9
+        };
+        let shift: usize = if is_half { 3 } else { 4 };
+        let units_u128: u128 = units as u128;
+        let Self { blocks, .. } = self;
+        let base_ptr: *const u32 = blocks.as_ptr().cast::<u32>();
+        let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < BLOOM_BATCH_PREFETCH {
+            let hashes: [(u64, u64); 4] = unsafe {
+                let o0: usize = *off_ptr.add(init) as usize;
+                let o1: usize = *off_ptr.add(init + 1) as usize;
+                let o2: usize = *off_ptr.add(init + 2) as usize;
+                let o3: usize = *off_ptr.add(init + 3) as usize;
+                let o4: usize = *off_ptr.add(init + 4) as usize;
+                hash_pair_4(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (h1, h2): (u64, u64) = hashes[lane];
+                let idx: usize = (((h1 as u128).wrapping_mul(units_u128)) >> 64) as usize;
+                ring[init + lane] = (idx, h2);
+                unsafe {
+                    Self::prefetch_read(base_ptr.add(idx << shift));
+                }
+                lane += 1;
+            }
+            init += 4;
+        }
+        let main_end: usize = len - BLOOM_BATCH_PREFETCH;
+        let mut i: usize = 0;
+        while i + 4 <= main_end {
+            let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let r0: (usize, u64) = ring[s0];
+            let r1: (usize, u64) = ring[s0 + 1];
+            let r2: (usize, u64) = ring[s0 + 2];
+            let r3: (usize, u64) = ring[s0 + 3];
+            let next: usize = i + BLOOM_BATCH_PREFETCH;
+            let hashes: [(u64, u64); 4] = unsafe {
+                let o0: usize = *off_ptr.add(next) as usize;
+                let o1: usize = *off_ptr.add(next + 1) as usize;
+                let o2: usize = *off_ptr.add(next + 2) as usize;
+                let o3: usize = *off_ptr.add(next + 3) as usize;
+                let o4: usize = *off_ptr.add(next + 4) as usize;
+                hash_pair_4(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (nh1, nh2): (u64, u64) = hashes[lane];
+                let nidx: usize = (((nh1 as u128).wrapping_mul(units_u128)) >> 64) as usize;
+                ring[s0 + lane] = (nidx, nh2);
+                unsafe {
+                    Self::prefetch_read(base_ptr.add(nidx << shift));
+                }
+                lane += 1;
+            }
+            for (k_off, (idx, h2)) in [r0, r1, r2, r3].into_iter().enumerate() {
+                let hit: bool = if is_half {
+                    self.contains_half_at(idx, h2)
+                } else {
+                    self.contains_wide_at(idx, h2)
+                };
+                unsafe {
+                    dst.add(i + k_off).write(hit);
+                }
+            }
+            i += 4;
+        }
+        while i < main_end {
+            let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            let next: usize = i + BLOOM_BATCH_PREFETCH;
+            let item: &[u8] = unsafe {
+                let s: usize = *off_ptr.add(next) as usize;
+                let e: usize = *off_ptr.add(next + 1) as usize;
+                slice::from_raw_parts(data_ptr.add(s), e - s)
+            };
+            let (nh1, nh2): (u64, u64) = hash_pair(item);
+            let nidx: usize = (((nh1 as u128).wrapping_mul(units_u128)) >> 64) as usize;
+            ring[slot] = (nidx, nh2);
+            unsafe {
+                Self::prefetch_read(base_ptr.add(nidx << shift));
+                let hit: bool = if is_half {
+                    self.contains_half_at(idx, h2)
+                } else {
+                    self.contains_wide_at(idx, h2)
+                };
+                dst.add(i).write(hit);
+            }
+            i += 1;
+        }
+        while i < len {
+            let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            unsafe {
+                let hit: bool = if is_half {
+                    self.contains_half_at(idx, h2)
+                } else {
+                    self.contains_wide_at(idx, h2)
+                };
+                dst.add(i).write(hit);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Tests membership for a contiguous flat-buffer batch of elements described by prefix-sum `offsets`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Contiguous backing byte buffer containing all elements.
+    /// - `&[u32]` - Monotonic byte offsets into `data` (`offsets.len() == count + 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<bool>` - Per-item membership indicators.
+    pub fn contains_flat_batch(&self, data: &[u8], offsets: &[u32]) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(offsets.len().saturating_sub(1));
+        self.contains_flat_batch_into(data, offsets, &mut out);
+        out
+    }
+
     /// Tests membership for a batch of elements in input order with 8-ahead software cache-line prefetching.
     ///
     /// # Arguments

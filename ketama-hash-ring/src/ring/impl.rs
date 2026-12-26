@@ -1990,6 +1990,162 @@ impl<N> ConsistentHashRing<N> {
         self.get_batch(keys)
     }
 
+    /// Resolves primary physical nodes for a contiguous flat-buffer batch of keys into reusable `out` without scattered `&[u8]` pointer chasing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Consistent hash ring instance.
+    /// - `&[u8]` - Contiguous backing byte buffer containing all keys.
+    /// - `&[u32]` - Monotonic byte offsets into `data` (`offsets.len() == count + 1`).
+    /// - `&mut Vec<Option<&'a N>>` - Reusable output buffer cleared and populated in key order.
+    #[inline]
+    pub fn get_nodes_flat_batch_into<'a>(
+        &'a self,
+        data: &[u8],
+        offsets: &[u32],
+        out: &mut Vec<Option<&'a N>>,
+    ) {
+        out.clear();
+        let (len, uniform_info): (usize, Option<(usize, usize)>) =
+            validate_flat_offsets(data.len(), offsets);
+        if len == 0 {
+            return;
+        }
+        if self.is_empty() {
+            out.resize(len, None);
+            return;
+        }
+        out.reserve(len);
+        let Self {
+            radix_offsets,
+            radix_shift,
+            ..
+        } = self;
+        let rad_ptr: *const u32 = radix_offsets.as_ptr();
+        let rshift: u32 = *radix_shift;
+        let data_ptr: *const u8 = data.as_ptr();
+        let off_ptr: *const u32 = offsets.as_ptr();
+        let mut chunk_h: [u64; 1024] = [0u64; 1024];
+        let mut base: usize = 0;
+        while base < len {
+            let take: usize = (len - base).min(1024);
+            let mut k: usize = 0;
+            if let Some((first_start, stride)) = uniform_info
+                && (17..=32).contains(&stride)
+            {
+                let off16: usize = stride - 16;
+                let off8: usize = stride - 8;
+                let len_seed: u64 = WYHASH_S0 ^ (stride as u64);
+                let stride2: usize = stride * 2;
+                let stride3: usize = stride * 3;
+                let stride4: usize = stride * 4;
+                let mut cur_p: *const u8 = unsafe { data_ptr.add(first_start + base * stride) };
+                while k + 4 <= take {
+                    unsafe {
+                        let p0: *const u8 = cur_p;
+                        let p1: *const u8 = cur_p.add(stride);
+                        let p2: *const u8 = cur_p.add(stride2);
+                        let p3: *const u8 = cur_p.add(stride3);
+                        cur_p = cur_p.add(stride4);
+                        let a0: u64 = wymix(
+                            read_u64_le(p0) ^ WYHASH_S1,
+                            read_u64_le(p0.add(8)) ^ WYHASH_S0,
+                        );
+                        let a1: u64 = wymix(
+                            read_u64_le(p1) ^ WYHASH_S1,
+                            read_u64_le(p1.add(8)) ^ WYHASH_S0,
+                        );
+                        let a2: u64 = wymix(
+                            read_u64_le(p2) ^ WYHASH_S1,
+                            read_u64_le(p2.add(8)) ^ WYHASH_S0,
+                        );
+                        let a3: u64 = wymix(
+                            read_u64_le(p3) ^ WYHASH_S1,
+                            read_u64_le(p3.add(8)) ^ WYHASH_S0,
+                        );
+                        let b0: u64 = wymix(
+                            read_u64_le(p0.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p0.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b1: u64 = wymix(
+                            read_u64_le(p1.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p1.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b2: u64 = wymix(
+                            read_u64_le(p2.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p2.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b3: u64 = wymix(
+                            read_u64_le(p3.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p3.add(off8)) ^ WYHASH_S2,
+                        );
+                        *chunk_h.get_unchecked_mut(k) = wymix(len_seed, a0 ^ b0);
+                        *chunk_h.get_unchecked_mut(k + 1) = wymix(len_seed, a1 ^ b1);
+                        *chunk_h.get_unchecked_mut(k + 2) = wymix(len_seed, a2 ^ b2);
+                        *chunk_h.get_unchecked_mut(k + 3) = wymix(len_seed, a3 ^ b3);
+                    }
+                    k += 4;
+                }
+            }
+            while k + 4 <= take {
+                let hs: [u64; 4] = unsafe {
+                    let o0: usize = *off_ptr.add(base + k) as usize;
+                    let o1: usize = *off_ptr.add(base + k + 1) as usize;
+                    let o2: usize = *off_ptr.add(base + k + 2) as usize;
+                    let o3: usize = *off_ptr.add(base + k + 3) as usize;
+                    let o4: usize = *off_ptr.add(base + k + 4) as usize;
+                    KetamaHasher::hash_bytes_4([
+                        slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                        slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                        slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                        slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                    ])
+                };
+                chunk_h[k] = hs[0];
+                chunk_h[k + 1] = hs[1];
+                chunk_h[k + 2] = hs[2];
+                chunk_h[k + 3] = hs[3];
+                k += 4;
+            }
+            while k < take {
+                let key_slice: &[u8] = unsafe {
+                    let s: usize = *off_ptr.add(base + k) as usize;
+                    let e: usize = *off_ptr.add(base + k + 1) as usize;
+                    slice::from_raw_parts(data_ptr.add(s), e - s)
+                };
+                chunk_h[k] = KetamaHasher::hash_bytes(key_slice);
+                k += 1;
+            }
+            let pf_end: usize = take.min(RING_BATCH_STAGE_PREFETCH);
+            let mut pk: usize = 0;
+            while pk < pf_end {
+                unsafe {
+                    Self::prefetch_l1(rad_ptr.add((*chunk_h.get_unchecked(pk) >> rshift) as usize));
+                }
+                pk += 1;
+            }
+            self.append_by_hash_batch(&chunk_h[..take], out);
+            base += take;
+        }
+    }
+
+    /// Resolves primary physical nodes for a contiguous flat-buffer batch of keys without scattered `&[u8]` pointer chasing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Contiguous backing byte buffer containing all keys.
+    /// - `&[u32]` - Monotonic byte offsets into `data` (`offsets.len() == count + 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Option<&N>>` - Resolved node references aligned with the encoded keys.
+    #[inline]
+    pub fn get_nodes_flat_batch(&self, data: &[u8], offsets: &[u32]) -> Vec<Option<&N>> {
+        let mut out: Vec<Option<&N>> = Vec::with_capacity(offsets.len().saturating_sub(1));
+        self.get_nodes_flat_batch_into(data, offsets, &mut out);
+        out
+    }
+
     /// Resolves up to `count` distinct physical nodes clockwise around the ring for `key`.
     ///
     /// # Arguments
