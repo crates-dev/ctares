@@ -51,8 +51,18 @@ pub(crate) const WORKER_INIT_PAUSE: u32 = 96;
 /// Maximum spin pause iterations per backoff round before stealing or parking.
 pub(crate) const WORKER_MAX_PAUSE: u32 = 256;
 
-/// Right shift determining consecutive task batch size routed to each worker slot (`1 << 9 = 512`).
-pub(crate) const DISPATCH_BATCH_SHIFT: u32 = 9;
+/// Right shift determining consecutive task batch size routed to each worker slot (`1 << 0 = 1` round-robin).
+pub(crate) const DISPATCH_BATCH_SHIFT: u32 = 0;
+
+/// Number of initial tasks a single producer keeps on its home ring before expanding round-robin,
+/// preventing multi-producer barrier warmup from claiming peer home rings.
+pub(crate) const SP_HOME_WARMUP_TASKS: usize = 4_096;
+
+/// Unclaimed sentinel for [`SingleProducerLane::owner_tid`].
+pub(crate) const SP_LANE_UNCLAIMED: usize = 0;
+
+/// Permanently disabled sentinel for [`SingleProducerLane::owner_tid`] once multiple producers contend.
+pub(crate) const SP_LANE_DISABLED: usize = 2;
 
 /// Linux `SYS_membarrier` syscall number on x86_64.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

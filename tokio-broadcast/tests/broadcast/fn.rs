@@ -285,6 +285,8 @@ fn test_broadcast_send_batch_and_try_recv_batch_into() {
     assert_eq!(wrap_out[39], 87);
     let tiny_tx: Broadcast<u64> = Broadcast::new(8);
     let mut tiny_rx: BroadcastReceiver<u64> = tiny_tx.subscribe();
+    assert_eq!(tiny_tx.send(0).unwrap(), 1);
+    assert_eq!(tiny_rx.try_recv(), Ok(0));
     assert_eq!(tiny_tx.send_batch(0..32u64), 32);
     wrap_out.clear();
     assert_eq!(
@@ -293,4 +295,29 @@ fn test_broadcast_send_batch_and_try_recv_batch_into() {
     );
     assert_eq!(tiny_rx.try_recv_batch_into(&mut wrap_out, 8), Ok(8));
     assert_eq!(wrap_out, vec![24, 25, 26, 27, 28, 29, 30, 31]);
+    let owner_tx: Broadcast<u64> = Broadcast::new(16);
+    let mut owner_rx: BroadcastReceiver<u64> = owner_tx.subscribe();
+    assert_eq!(owner_tx.send(1).unwrap(), 1);
+    assert_eq!(owner_rx.try_recv(), Ok(1));
+    let recv_handle: JoinHandle<u64> = thread::spawn(move || {
+        let first: u64 = owner_rx.blocking_recv().unwrap();
+        let second: u64 = owner_rx.blocking_recv().unwrap();
+        let third: u64 = owner_rx.blocking_recv().unwrap();
+        first + second + third
+    });
+    thread::sleep(Duration::from_millis(10));
+    assert_eq!(owner_tx.send(2).unwrap(), 1);
+    thread::sleep(Duration::from_millis(10));
+    assert_eq!(owner_tx.send_batch([3u64, 4u64]), 2);
+    assert_eq!(recv_handle.join().unwrap(), 9);
+    let biased_drop_tx: Broadcast<String> = Broadcast::new(16);
+    let mut biased_drop_rx: BroadcastReceiver<String> = biased_drop_tx.subscribe();
+    assert_eq!(biased_drop_tx.send(String::from("init")).unwrap(), 1);
+    assert_eq!(biased_drop_rx.try_recv().unwrap(), "init");
+    assert_eq!(
+        biased_drop_tx.send_batch([String::from("a"), String::from("b")]),
+        2
+    );
+    assert_eq!(biased_drop_rx.try_recv().unwrap(), "a");
+    assert_eq!(biased_drop_rx.try_recv().unwrap(), "b");
 }

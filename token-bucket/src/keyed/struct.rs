@@ -25,7 +25,7 @@ pub struct InlineKey {
     pub(crate) repr: InlineKeyRepr,
 }
 
-/// Read-only key metadata stored separately from mutable `KeyEntry` atomics to eliminate false sharing.
+/// Read-only key metadata stored inside a shard slot.
 #[derive(Debug)]
 pub(crate) struct ShardKey<K> {
     /// Precomputed 64-bit hash of `key` avoiding redundant re-hashing on probe or rehash.
@@ -34,23 +34,35 @@ pub(crate) struct ShardKey<K> {
     pub(crate) key: K,
 }
 
-/// Zero-dependency SoA open-addressing shard map isolating read-only keys from mutable atomic entries.
+/// Co-located key metadata and mutable atomic entry sharing one cache line on uncontended shards.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct ShardSlot<K> {
+    /// Precomputed hash and owned key value.
+    pub(crate) key: ShardKey<K>,
+    /// Per-key atomic rate-limit state and access timestamp.
+    pub(crate) entry: KeyEntry,
+}
+
+/// Zero-dependency open-addressing shard map with 2 inline slots and co-located overflow entries.
 #[repr(C)]
 pub(crate) struct ShardMap<K> {
-    /// Active power-of-two slot capacity (`0` when empty), packed at the front of the hot cache line.
+    /// Active power-of-two overflow slot capacity (`0` when all entries fit in `inline_slots`).
     pub(crate) cap: u32,
-    /// Number of live keys stored in the table.
+    /// Total number of live keys stored across `inline_slots` and overflow slots.
     pub(crate) len: u32,
-    /// Number of tombstone markers currently present in control metadata.
+    /// Number of tombstone markers currently present in overflow control metadata.
     pub(crate) tombstones: u32,
     /// Rolling clock-sweep cursor for O(1) bounded eviction on large shards.
     pub(crate) evict_cursor: u32,
+    /// Number of occupied inline slots (`0`, `1`, or `2`; cleared to `0` on padded promotion).
+    pub(crate) inline_len: u8,
     /// Inline 1-byte control metadata used directly whenever `cap <= SHARD_INLINE_CTRL_CAP`.
     pub(crate) inline_ctrl: [u8; SHARD_INLINE_CTRL_CAP],
-    /// Parallel read-only `(hash, key)` slot storage initialized iff `ctrl[idx] >= SLOT_OCCUPIED_BIT`.
-    pub(crate) keys: Box<[MaybeUninit<ShardKey<K>>]>,
-    /// Compact 16-byte per-key atomic state storage for cold and uncontended shards.
-    pub(crate) entries: Box<[KeyEntry]>,
+    /// Two inline `(key, entry)` slots avoiding heap indirection on 1–2 key shards.
+    pub(crate) inline_slots: [MaybeUninit<ShardSlot<K>>; SHARD_INLINE_SLOTS],
+    /// Co-located overflow `(key, entry)` storage initialized iff `ctrl[idx] >= SLOT_OCCUPIED_BIT`.
+    pub(crate) slots: Box<[MaybeUninit<ShardSlot<K>>]>,
     /// Cache-line-isolated 128-byte atomic state storage allocated on demand for contended shards.
     pub(crate) padded: Box<[PaddedKeyEntry]>,
     /// Heap-backed 1-byte per-slot control metadata used only when `cap > SHARD_INLINE_CTRL_CAP`.
@@ -117,6 +129,14 @@ pub(crate) struct ShardRwLock<T> {
     pub(crate) writer_flag: AtomicU32,
     /// Protected shard map storage.
     pub(crate) data: UnsafeCell<T>,
+}
+
+/// Panic-safe RAII branchless owned-slot read guard releasing a verified thread-private `ReaderSlot`.
+pub(crate) struct OwnedShardReadGuard<'a> {
+    /// Target owned thread-private atomic reader counter.
+    pub(crate) counter: &'a AtomicU32,
+    /// Previous nesting depth restored on drop.
+    pub(crate) prev: u32,
 }
 
 /// Panic-safe RAII shared read guard releasing its `ReaderSlot` (or `OverflowReaders`) on drop.

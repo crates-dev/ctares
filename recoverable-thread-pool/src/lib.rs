@@ -9,6 +9,11 @@ mod worker;
 
 pub use {thread_pool::*, worker::*};
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use std::arch::asm;
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use std::arch::asm;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::compiler_fence;
 #[cfg(target_os = "linux")]
@@ -40,7 +45,10 @@ use {
 
 #[cfg(test)]
 use std::{
-    sync::mpsc::{Sender, channel},
+    sync::{
+        Barrier, BarrierWaitResult,
+        mpsc::{Sender, channel},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
