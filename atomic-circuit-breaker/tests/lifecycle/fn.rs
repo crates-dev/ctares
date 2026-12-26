@@ -288,3 +288,68 @@ fn test_call_async_and_generation_and_multithread_stripes() {
     assert!(short_cb.allow());
     assert!(!short_cb.allow());
 }
+
+#[test]
+fn test_batch_apis_and_coarse_deadline_boundaries() {
+    let cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(Some(10_000))
+        .with_minimum_calls(1_000_000)
+        .with_window_ns(16_000)
+        .with_cooldown_ns(500)
+        .with_half_open_max_probes(3)
+        .with_half_open_success_threshold(2);
+    let cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    assert_eq!(cb.allow_batch(0), 0);
+    assert_eq!(cb.allow_batch(16), 16);
+    cb.record_success_batch_at_ns(0, 100);
+    cb.record_failure_batch_at_ns(0, 100);
+    cb.record_success_batch_at_ns(5, 100);
+    cb.record_success_batch_at_ns(7, 100);
+    assert_eq!(cb.snapshot_at_ns(100).get_window_successes(), 12);
+    cb.record_success_batch_at_ns(3, 32_100);
+    assert_eq!(cb.snapshot_at_ns(32_100).get_window_successes(), 3);
+    cb.record_failure_batch_at_ns(u64::from(u16::MAX), 32_100);
+    cb.record_failure_batch_at_ns(10, 32_100);
+    assert_eq!(
+        cb.snapshot_at_ns(32_100).get_consecutive_failures(),
+        u16::MAX
+    );
+    cb.record_success_batch_at_ns(1, 32_100);
+    assert_eq!(cb.snapshot_at_ns(32_100).get_consecutive_failures(), 0);
+    cb.force_open_at_ns(1_000);
+    assert_eq!(cb.allow_batch_at_ns(4, 1_100), 0);
+    assert_eq!(cb.allow_batch_at_ns(2, 1_500), 2);
+    assert_eq!(cb.allow_batch_at_ns(4, 1_500), 1);
+    assert_eq!(cb.allow_batch_at_ns(4, 1_500), 0);
+    cb.record_success_batch_at_ns(2, 1_500);
+    assert_eq!(cb.state(), CircuitState::Closed);
+    cb.force_open_at_ns(2_000);
+    assert_eq!(cb.allow_batch_at_ns(1, 2_500), 1);
+    cb.record_failure_batch_at_ns(1, 2_500);
+    assert_eq!(cb.state(), CircuitState::Open);
+    cb.record_success_batch_at_ns(1, 2_600);
+    cb.record_failure_batch_at_ns(1, 2_600);
+    assert_eq!(cb.state(), CircuitState::Open);
+    let large_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(2))
+        .with_failure_rate_bps(None)
+        .with_cooldown_ns(10_000);
+    let large_cb: CircuitBreaker = CircuitBreaker::new(large_cfg).unwrap();
+    large_cb.force_open_at_ns(0);
+    assert_eq!(large_cb.allow_batch_at_ns(4, 1_000), 0);
+    assert!(!large_cb.allow_at_ns(1_000));
+    assert!(!large_cb.allow_at_ns(9_500));
+    assert!(large_cb.allow_at_ns(10_000));
+    large_cb.reset();
+    large_cb.force_open_at_ns(u64::MAX - 500);
+    assert!(!large_cb.allow_at_ns(u64::MAX - 100));
+    assert!(!large_cb.allow());
+    let trip_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(3))
+        .with_failure_rate_bps(None)
+        .with_cooldown_ns(10_000);
+    let trip_cb: CircuitBreaker = CircuitBreaker::new(trip_cfg).unwrap();
+    trip_cb.record_failure_batch_at_ns(3, 100);
+    assert_eq!(trip_cb.state(), CircuitState::Open);
+}

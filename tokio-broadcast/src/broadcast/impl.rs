@@ -129,6 +129,36 @@ impl<T: BroadcastTrait> Broadcast<T> {
         }
         self.get_sender().send(data)
     }
+
+    /// Broadcasts all items in `items` to active receivers, returning the number delivered.
+    ///
+    /// Performs a single lock-free `receiver_count()` pre-check before iterating to avoid
+    /// redundant atomic loads when no subscribers are connected.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator yielding messages to broadcast.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages successfully sent to at least one active receiver.
+    #[inline]
+    pub fn send_batch<I>(&self, items: I) -> usize
+    where
+        I: IntoIterator<Item = T>,
+    {
+        if self.receiver_count() == 0 {
+            return 0;
+        }
+        let sender: &Sender<T> = self.get_sender();
+        let mut delivered: usize = 0;
+        for item in items {
+            if sender.send(item).is_ok() {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
 }
 
 /// Core receive, resubscribe, and inspection operations for [`BroadcastReceiver`].

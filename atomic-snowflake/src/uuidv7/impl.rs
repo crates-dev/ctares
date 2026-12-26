@@ -461,32 +461,66 @@ impl UuidV7Generator {
     ///
     /// - `Self` - Ready UUIDv7 generator.
     pub fn with_seed(seed: u64) -> Self {
+        let instance_id: u64 = NEXT_GENERATOR_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             seed,
-            owner_tid: AtomicU64::new(0),
-            owner_state: AtomicU64::new(0),
+            instance_id,
             state: PaddedAtomicU64 {
                 inner: AtomicU64::new(0),
             },
         }
     }
 
-    /// Claims single-owner UUIDv7 lane when `owner_tid` is still `0`.
+    /// Formats a packed `(ts_48 << 12) | seq_12` counter slot into a valid RFC 9562 [`UuidV7`].
     ///
     /// # Arguments
     ///
-    /// - `u64` - Calling thread token.
+    /// - `u64` - Generator entropy salt.
+    /// - `u64` - Packed `(ts_48 << 12) | seq_12` value.
     ///
     /// # Returns
     ///
-    /// - `u64` - Claimed or existing owner token.
-    #[cold]
-    #[inline(never)]
-    fn claim_owner(&self, tid: u64) -> u64 {
-        let Self { owner_tid, .. } = self;
+    /// - `UuidV7` - Composed RFC 9562 UUIDv7.
+    #[inline(always)]
+    fn compose_uuid(seed: u64, packed: u64) -> UuidV7 {
+        let final_ts: u64 = (packed >> 12) & ULID_TS_MASK_48;
+        let seq: u64 = packed & UUID_V7_SEQ_MASK;
+        let hi: u64 = ((final_ts << 16) | UUID_V7_VERSION_NIBBLE) | seq;
+        let entropy: u64 = (seed ^ hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let lo: u64 = UUID_VARIANT_RFC4122_HI | (entropy.rotate_left(29) & ((1u64 << 62) - 1));
+        UuidV7::from_u128((u128::from(hi) << 64) | u128::from(lo))
+    }
+
+    /// Atomically reserves `count` consecutive `(ts_48 << 12) | seq_12` slots in one CAS.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Shared packed `(ts_48 << 12) | seq_12` state cell.
+    /// - `u64` - Masked 48-bit Unix millisecond timestamp.
+    /// - `u64` - Non-zero number of IDs to reserve.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - First reserved packed `(ts_48 << 12) | seq_12` slot.
+    #[inline]
+    fn reserve_batch_atomic(atomic: &AtomicU64, ts_48: u64, count: u64) -> u64 {
+        let mut out_first: u64 = 0;
         let _: Result<u64, u64> =
-            owner_tid.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
-        owner_tid.load(Ordering::Relaxed)
+            atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: u64| {
+                let last_ts: u64 = cur >> 12;
+                let last_seq: u64 = cur & UUID_V7_SEQ_MASK;
+                let (next_ts, next_seq): (u64, u64) = if ts_48 > last_ts {
+                    (ts_48, 0)
+                } else if last_seq < UUID_V7_SEQ_MASK {
+                    (last_ts, last_seq + 1)
+                } else {
+                    ((last_ts + 1) & ULID_TS_MASK_48, 0)
+                };
+                let first: u64 = (next_ts << 12) | next_seq;
+                out_first = first;
+                Some(first.wrapping_add(count - 1))
+            });
+        out_first
     }
 
     /// Generates the next strictly monotonic RFC 9562 [`UuidV7`] using wall-clock time.
@@ -497,6 +531,91 @@ impl UuidV7Generator {
     #[inline(always)]
     pub fn next_uuid(&self) -> UuidV7 {
         self.next_uuid_at(current_unix_ms())
+    }
+
+    /// Generates `count` strictly monotonic RFC 9562 [`UuidV7`] values using the current wall clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of UUIDv7 identifiers to generate.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<UuidV7>` - Strictly increasing UUIDv7 identifiers.
+    #[inline]
+    pub fn next_batch(&self, count: usize) -> Vec<UuidV7> {
+        let mut out: Vec<UuidV7> = Vec::with_capacity(count);
+        self.next_batch_at_into(count, current_unix_ms(), &mut out);
+        out
+    }
+
+    /// Generates `count` strictly monotonic RFC 9562 [`UuidV7`] values into reusable `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of UUIDv7 identifiers to generate.
+    /// - `&mut Vec<UuidV7>` - Reusable destination buffer cleared and filled in order.
+    #[inline]
+    pub fn next_batch_into(&self, count: usize, out: &mut Vec<UuidV7>) {
+        self.next_batch_at_into(count, current_unix_ms(), out);
+    }
+
+    /// Generates `count` strictly monotonic RFC 9562 [`UuidV7`] values at `now_unix_ms` into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of UUIDv7 identifiers to generate.
+    /// - `u64` - Unix timestamp in milliseconds.
+    /// - `&mut Vec<UuidV7>` - Reusable destination buffer cleared and filled in order.
+    pub fn next_batch_at_into(&self, count: usize, now_unix_ms: u64, out: &mut Vec<UuidV7>) {
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        let Self {
+            seed,
+            instance_id,
+            state,
+        } = self;
+        let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
+        let gen_id: u64 = *instance_id;
+        let tls_first: Option<u64> =
+            THREAD_UUIDV7_LEASE.with(|cell: &Cell<[(u64, u64, u64); 2]>| {
+                let mut slots: [(u64, u64, u64); 2] = cell.get();
+                if slots[0].0 == gen_id {
+                    let want_end: u64 = slots[0].1.saturating_add(count as u64);
+                    if want_end <= slots[0].2 && ts_48 <= (slots[0].1 >> 12) {
+                        let first: u64 = slots[0].1;
+                        slots[0].1 = want_end;
+                        cell.set(slots);
+                        return Some(first);
+                    }
+                    slots[0].1 = slots[0].2;
+                    cell.set(slots);
+                } else if slots[1].0 == gen_id {
+                    slots[1].1 = slots[1].2;
+                    cell.set(slots);
+                }
+                None
+            });
+        let first: u64 = match tls_first {
+            Some(v) => v,
+            None => Self::reserve_batch_atomic(&state.inner, ts_48, count as u64),
+        };
+        out.reserve(count);
+        let dst: *mut UuidV7 = out.as_mut_ptr();
+        let salt: u64 = *seed;
+        let mut idx: usize = 0;
+        while idx < count {
+            let packed: u64 = first.wrapping_add(idx as u64);
+            unsafe {
+                dst.add(idx).write(Self::compose_uuid(salt, packed));
+            }
+            idx += 1;
+        }
+        unsafe {
+            out.set_len(count);
+        }
     }
 
     /// Generates the next strictly monotonic RFC 9562 [`UuidV7`] at an explicit Unix timestamp.
@@ -511,67 +630,80 @@ impl UuidV7Generator {
     #[inline(always)]
     pub fn next_uuid_at(&self, now_unix_ms: u64) -> UuidV7 {
         let Self {
-            seed,
-            owner_tid,
-            owner_state,
-            state,
+            seed, instance_id, ..
         } = self;
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
-        let tid: u64 = fast_thread_token();
-        let mut owner: u64 = owner_tid.load(Ordering::Relaxed);
-        if owner == 0 {
-            owner = self.claim_owner(tid);
+        let gen_id: u64 = *instance_id;
+        let hit: Option<u64> = THREAD_UUIDV7_LEASE.with(|cell: &Cell<[(u64, u64, u64); 2]>| {
+            let mut slots: [(u64, u64, u64); 2] = cell.get();
+            if slots[0].0 == gen_id && slots[0].1 < slots[0].2 && ts_48 <= (slots[0].1 >> 12) {
+                let cur: u64 = slots[0].1;
+                slots[0].1 = cur + 1;
+                cell.set(slots);
+                return Some(cur);
+            }
+            if slots[1].0 == gen_id && slots[1].1 < slots[1].2 && ts_48 <= (slots[1].1 >> 12) {
+                let cur: u64 = slots[1].1;
+                slots[1].1 = cur + 1;
+                cell.set([slots[1], slots[0]]);
+                return Some(cur);
+            }
+            None
+        });
+        if let Some(packed) = hit {
+            return Self::compose_uuid(*seed, packed);
         }
-        if owner == tid {
-            let observed: u64 = owner_state.load(Ordering::Relaxed);
-            let last_ts: u64 = observed >> 12;
-            let (final_ts, seq): (u64, u64) = if ts_48 > last_ts {
-                owner_state.store(ts_48 << 12, Ordering::Relaxed);
-                (ts_48, 0)
+        self.next_uuid_at_slow(ts_48, gen_id)
+    }
+
+    /// Cold CAS path refilling a per-thread UUIDv7 batch lease from the shared atomic state.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Masked 48-bit Unix millisecond timestamp.
+    /// - `u64` - Unique generator instance identity.
+    ///
+    /// # Returns
+    ///
+    /// - `UuidV7` - Strictly increasing RFC 9562 UUIDv7.
+    #[cold]
+    #[inline(never)]
+    fn next_uuid_at_slow(&self, ts_48: u64, gen_id: u64) -> UuidV7 {
+        let Self { seed, state, .. } = self;
+        let atomic: &AtomicU64 = &state.inner;
+        let mut out_first: u64 = 0;
+        let mut batch_len: u64 = 1;
+        let _: Result<u64, u64> =
+            atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: u64| {
+                let last_ts: u64 = cur >> 12;
+                let last_seq: u64 = cur & UUID_V7_SEQ_MASK;
+                let (next_ts, next_seq): (u64, u64) = if ts_48 > last_ts {
+                    (ts_48, 0)
+                } else if last_seq < UUID_V7_SEQ_MASK {
+                    (last_ts, last_seq + 1)
+                } else {
+                    ((last_ts + 1) & ULID_TS_MASK_48, 0)
+                };
+                let first: u64 = (next_ts << 12) | next_seq;
+                let count: u64 = if next_ts < ULID_TS_MASK_48 - 65_536 {
+                    UUID_V7_LEASE_BATCH
+                } else {
+                    1
+                };
+                out_first = first;
+                batch_len = count;
+                Some(first + count - 1)
+            });
+        THREAD_UUIDV7_LEASE.with(|cell: &Cell<[(u64, u64, u64); 2]>| {
+            let slots: [(u64, u64, u64); 2] = cell.get();
+            let next_slot: (u64, u64, u64) = (gen_id, out_first + 1, out_first + batch_len);
+            let backup: (u64, u64, u64) = if slots[0].0 == gen_id {
+                slots[1]
             } else {
-                let next: u64 = observed.wrapping_add(1);
-                let next_ts: u64 = (next >> 12) & ULID_TS_MASK_48;
-                let next_seq: u64 = next & UUID_V7_SEQ_MASK;
-                owner_state.store((next_ts << 12) | next_seq, Ordering::Relaxed);
-                (next_ts, next_seq)
+                slots[0]
             };
-            let hi: u64 = ((final_ts << 16) | UUID_V7_VERSION_NIBBLE) | seq;
-            let entropy: u64 = (*seed ^ hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let lo: u64 = UUID_VARIANT_RFC4122_HI | (entropy.rotate_left(29) & ((1u64 << 61) - 1));
-            return UuidV7::from_u128((u128::from(hi) << 64) | u128::from(lo));
-        }
-        let shared_atomic: &AtomicU64 = &state.inner;
-        let observed: u64 = shared_atomic.load(Ordering::Relaxed);
-        let init_ts: u64 = observed >> 12;
-        let (final_ts, seq): (u64, u64) = if ts_48 <= init_ts && init_ts < ULID_TS_MASK_48 {
-            let next: u64 = shared_atomic
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(1);
-            ((next >> 12) & ULID_TS_MASK_48, next & UUID_V7_SEQ_MASK)
-        } else {
-            let mut out_ts: u64 = 0;
-            let mut out_seq: u64 = 0;
-            let _: Result<u64, u64> =
-                shared_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: u64| {
-                    let last_ts: u64 = cur >> 12;
-                    let last_seq: u64 = cur & UUID_V7_SEQ_MASK;
-                    let (next_ts, next_seq): (u64, u64) = if ts_48 > last_ts {
-                        (ts_48, 0)
-                    } else if last_seq < UUID_V7_SEQ_MASK {
-                        (last_ts, last_seq + 1)
-                    } else {
-                        ((last_ts + 1) & ULID_TS_MASK_48, 0)
-                    };
-                    out_ts = next_ts;
-                    out_seq = next_seq;
-                    Some((next_ts << 12) | next_seq)
-                });
-            (out_ts, out_seq)
-        };
-        let hi: u64 = ((final_ts << 16) | UUID_V7_VERSION_NIBBLE) | seq;
-        let entropy: u64 = (*seed ^ hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let lo: u64 =
-            UUID_VARIANT_RFC4122_HI | (1u64 << 61) | (entropy.rotate_left(29) & ((1u64 << 61) - 1));
-        UuidV7::from_u128((u128::from(hi) << 64) | u128::from(lo))
+            cell.set([next_slot, backup]);
+        });
+        Self::compose_uuid(*seed, out_first)
     }
 }

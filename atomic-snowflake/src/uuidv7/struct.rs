@@ -7,15 +7,13 @@ pub struct UuidV7 {
     pub(crate) raw: u128,
 }
 
-/// Lock-free monotonic RFC 9562 UUIDv7 generator with zero-RMW owner lane and disjoint shared lane.
+/// Lock-free monotonic RFC 9562 UUIDv7 generator with contention-free per-thread batch leasing.
 #[derive(Debug)]
 pub struct UuidV7Generator {
     /// Immutable per-generator 64-bit entropy salt.
     pub(crate) seed: u64,
-    /// Non-zero thread token owning `owner_state` (`0` = unclaimed).
-    pub(crate) owner_tid: AtomicU64,
-    /// Owner-thread `(last_ms_48 << 12) | seq_12` updated via `Relaxed` load/store.
-    pub(crate) owner_state: AtomicU64,
-    /// Shared non-owner `(last_ms_48 << 12) | seq_12` atomic state (`rand_b` bit 61 = `1`).
+    /// Unique non-zero generator identity keying thread-local contention-free batch leases.
+    pub(crate) instance_id: u64,
+    /// Shared cache-line-isolated `(last_ms_48 << 12) | seq_12` atomic state.
     pub(crate) state: PaddedAtomicU64,
 }

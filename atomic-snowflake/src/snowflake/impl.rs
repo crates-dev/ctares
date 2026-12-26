@@ -454,13 +454,12 @@ impl SnowflakeGenerator {
             return Err(IdError::NodeIdOutOfRange);
         }
         let shifted_node: u64 = ((node_id as u64) & NODE_MASK) << SEQUENCE_BITS;
+        let instance_id: u64 = NEXT_GENERATOR_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             epoch_ms,
             node_id,
             shifted_node,
-            owner_tid: AtomicU64::new(0),
-            owner_cur: AtomicU64::new(0),
-            owner_end: AtomicU64::new(0),
+            instance_id,
             state: PaddedAtomicU64 {
                 inner: AtomicU64::new(0),
             },
@@ -577,28 +576,34 @@ impl SnowflakeGenerator {
         let Self {
             epoch_ms,
             shifted_node,
-            owner_tid,
-            owner_cur,
-            owner_end,
+            instance_id,
             state,
             ..
         } = self;
         let rel_now: u64 = now_unix_ms.saturating_sub(*epoch_ms) & TIMESTAMP_MASK;
-        let tid: u64 = fast_thread_token();
-        let owner: u64 = owner_tid.load(Ordering::Relaxed);
-        let first: u64 = if owner == tid {
-            let cur: u64 = owner_cur.load(Ordering::Relaxed);
-            let end: u64 = owner_end.load(Ordering::Relaxed);
-            let want_end: u64 = cur.saturating_add(count as u64);
-            if want_end <= end && rel_now <= (cur >> SEQUENCE_BITS) {
-                owner_cur.store(want_end, Ordering::Relaxed);
-                cur
-            } else {
-                owner_cur.store(end, Ordering::Relaxed);
-                Self::reserve_batch_atomic(&state.inner, rel_now, count as u64)
-            }
-        } else {
-            Self::reserve_batch_atomic(&state.inner, rel_now, count as u64)
+        let gen_id: u64 = *instance_id;
+        let tls_first: Option<u64> =
+            THREAD_SNOWFLAKE_LEASE.with(|cell: &Cell<[(u64, u64, u64); 2]>| {
+                let mut slots: [(u64, u64, u64); 2] = cell.get();
+                if slots[0].0 == gen_id {
+                    let want_end: u64 = slots[0].1.saturating_add(count as u64);
+                    if want_end <= slots[0].2 && rel_now <= (slots[0].1 >> SEQUENCE_BITS) {
+                        let first: u64 = slots[0].1;
+                        slots[0].1 = want_end;
+                        cell.set(slots);
+                        return Some(first);
+                    }
+                    slots[0].1 = slots[0].2;
+                    cell.set(slots);
+                } else if slots[1].0 == gen_id {
+                    slots[1].1 = slots[1].2;
+                    cell.set(slots);
+                }
+                None
+            });
+        let first: u64 = match tls_first {
+            Some(v) => v,
+            None => Self::reserve_batch_atomic(&state.inner, rel_now, count as u64),
         };
         out.reserve(count);
         let dst: *mut SnowflakeId = out.as_mut_ptr();
@@ -660,59 +665,59 @@ impl SnowflakeGenerator {
         let Self {
             epoch_ms,
             shifted_node,
-            owner_tid,
-            owner_cur,
-            owner_end,
+            instance_id,
             ..
         } = self;
         let rel_now: u64 = now_unix_ms.saturating_sub(*epoch_ms) & TIMESTAMP_MASK;
-        let tid: u64 = fast_thread_token();
-        let owner: u64 = owner_tid.load(Ordering::Relaxed);
-        if owner == tid {
-            let cur: u64 = owner_cur.load(Ordering::Relaxed);
-            let end: u64 = owner_end.load(Ordering::Relaxed);
-            if cur < end && rel_now <= (cur >> SEQUENCE_BITS) {
-                owner_cur.store(cur + 1, Ordering::Relaxed);
-                let next_ts: u64 = (cur >> SEQUENCE_BITS) & TIMESTAMP_MASK;
-                let next_seq: u64 = cur & SEQUENCE_MASK;
-                return SnowflakeId::from_u64(
-                    (next_ts << TIMESTAMP_SHIFT) | *shifted_node | next_seq,
-                );
+        let gen_id: u64 = *instance_id;
+        let hit: Option<u64> = THREAD_SNOWFLAKE_LEASE.with(|cell: &Cell<[(u64, u64, u64); 2]>| {
+            let mut slots: [(u64, u64, u64); 2] = cell.get();
+            if slots[0].0 == gen_id
+                && slots[0].1 < slots[0].2
+                && rel_now <= (slots[0].1 >> SEQUENCE_BITS)
+            {
+                let cur: u64 = slots[0].1;
+                slots[0].1 = cur + 1;
+                cell.set(slots);
+                return Some(cur);
             }
+            if slots[1].0 == gen_id
+                && slots[1].1 < slots[1].2
+                && rel_now <= (slots[1].1 >> SEQUENCE_BITS)
+            {
+                let cur: u64 = slots[1].1;
+                slots[1].1 = cur + 1;
+                cell.set([slots[1], slots[0]]);
+                return Some(cur);
+            }
+            None
+        });
+        if let Some(cur) = hit {
+            let next_ts: u64 = (cur >> SEQUENCE_BITS) & TIMESTAMP_MASK;
+            let next_seq: u64 = cur & SEQUENCE_MASK;
+            return SnowflakeId::from_u64((next_ts << TIMESTAMP_SHIFT) | *shifted_node | next_seq);
         }
-        self.next_id_at_slow(rel_now, tid, owner)
+        self.next_id_at_slow(rel_now, gen_id)
     }
 
-    /// Cold CAS transition path claiming ownership, refilling owner batches, or serving contended threads.
+    /// Cold CAS transition path refilling a per-thread batch lease from the shared atomic state.
     ///
     /// # Arguments
     ///
     /// - `u64` - Masked relative timestamp in milliseconds.
-    /// - `u64` - Calling thread token.
-    /// - `u64` - Observed owner token (`0` if unclaimed).
+    /// - `u64` - Unique generator instance identity.
     ///
     /// # Returns
     ///
     /// - `SnowflakeId` - Strictly increasing Snowflake identifier.
     #[cold]
     #[inline(never)]
-    fn next_id_at_slow(&self, rel_now: u64, tid: u64, owner: u64) -> SnowflakeId {
+    fn next_id_at_slow(&self, rel_now: u64, gen_id: u64) -> SnowflakeId {
         let Self {
             shifted_node,
-            owner_tid,
-            owner_cur,
-            owner_end,
             state,
             ..
         } = self;
-        let actual_owner: u64 = if owner == 0 {
-            let _: Result<u64, u64> =
-                owner_tid.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
-            owner_tid.load(Ordering::Relaxed)
-        } else {
-            owner
-        };
-        let is_owner: bool = actual_owner == tid;
         let atomic: &AtomicU64 = &state.inner;
         let mut out_first: u64 = 0;
         let mut batch_len: u64 = 1;
@@ -728,7 +733,7 @@ impl SnowflakeGenerator {
                     ((last_ts + 1) & TIMESTAMP_MASK, 0)
                 };
                 let first: u64 = (next_ts << SEQUENCE_BITS) | next_seq;
-                let count: u64 = if is_owner && next_ts < TIMESTAMP_MASK - 65_536 {
+                let count: u64 = if next_ts < TIMESTAMP_MASK - 65_536 {
                     SNOWFLAKE_OWNER_BATCH
                 } else {
                     1
@@ -737,10 +742,16 @@ impl SnowflakeGenerator {
                 batch_len = count;
                 Some(first + count - 1)
             });
-        if is_owner {
-            owner_cur.store(out_first + 1, Ordering::Relaxed);
-            owner_end.store(out_first + batch_len, Ordering::Relaxed);
-        }
+        THREAD_SNOWFLAKE_LEASE.with(|cell: &Cell<[(u64, u64, u64); 2]>| {
+            let slots: [(u64, u64, u64); 2] = cell.get();
+            let next_slot: (u64, u64, u64) = (gen_id, out_first + 1, out_first + batch_len);
+            let backup: (u64, u64, u64) = if slots[0].0 == gen_id {
+                slots[1]
+            } else {
+                slots[0]
+            };
+            cell.set([next_slot, backup]);
+        });
         let out_ts: u64 = (out_first >> SEQUENCE_BITS) & TIMESTAMP_MASK;
         let out_seq: u64 = out_first & SEQUENCE_MASK;
         SnowflakeId::from_u64((out_ts << TIMESTAMP_SHIFT) | *shifted_node | out_seq)

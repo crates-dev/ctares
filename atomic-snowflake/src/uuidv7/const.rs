@@ -58,3 +58,6 @@ pub(crate) const UUID_V7_VERSION_NIBBLE: u64 = 0x7000;
 pub(crate) const UUID_V7_SEQ_MASK: u64 = 0x0fff;
 pub(crate) const UUID_VARIANT_RFC4122_HI: u64 = 0x8000_0000_0000_0000;
 pub(crate) const UUID_HYPHEN_BYTE: u8 = b'-';
+
+/// Number of consecutive `(timestamp, sequence)` UUIDv7 slots leased per CAS into each thread's local cache.
+pub(crate) const UUID_V7_LEASE_BATCH: u64 = 64;

@@ -74,6 +74,14 @@ pub(super) struct BroadcastWriteGuard<'a, T: BroadcastTrait> {
     pub(super) shard: &'a BroadcastShard<T>,
 }
 
+/// Panic-safe RAII amortized batch reader guard holding an owned `ReaderSlot` across multiple sends.
+pub(super) struct BroadcastBatchGuard<'a> {
+    /// Owned thread-private atomic reader nesting counter.
+    pub(super) active: &'a AtomicU32,
+    /// Previous nesting depth restored on release.
+    pub(super) prev: u32,
+}
+
 /// Fixed 64-shard concurrent map with cache-line-isolated per-thread reader slots.
 pub(super) struct BroadcastShardedMap<T: BroadcastTrait> {
     /// Atomic total live channel count across all shards for O(1) `len` / `is_empty`.

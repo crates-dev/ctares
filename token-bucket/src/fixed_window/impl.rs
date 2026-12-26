@@ -390,12 +390,28 @@ impl FixedWindowCell {
         let limit: u64 = config.get_limit();
         let window_ns: u64 = config.get_window_ns();
         if cost != 0 && cost <= limit {
-            let current: u64 = atomic.load(Ordering::Relaxed);
             if now_ns < window_ns {
+                if cost == 1 && limit.saturating_add(FAST_ADD_HEADROOM) <= config.get_count_mask() {
+                    let max_used_before: u64 = limit - 1;
+                    let prev: u64 = atomic.fetch_add(1, Ordering::Relaxed);
+                    if prev <= max_used_before {
+                        return RateLimitDecision::new(
+                            true,
+                            max_used_before - prev,
+                            window_ns - now_ns,
+                            0,
+                            limit,
+                        );
+                    }
+                    let _: u64 = atomic.fetch_sub(1, Ordering::Relaxed);
+                    return Self::check_n_atomic_slow(atomic, *config, now_ns, 1);
+                }
+                let current: u64 = atomic.load(Ordering::Relaxed);
                 return Self::check_first_window_from_snapshot(
                     atomic, config, now_ns, cost, current,
                 );
             }
+            let current: u64 = atomic.load(Ordering::Relaxed);
             if let Some(decision) = Self::try_direct_window(atomic, config, now_ns, cost, current) {
                 return decision;
             }

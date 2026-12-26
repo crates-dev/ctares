@@ -51,6 +51,24 @@ pub(crate) const DATETIME_BUF_LEN: usize = 19;
 /// Byte length of formatted RFC 1123 GMT buffers.
 pub(crate) const GMT_BUF_LEN: usize = 29;
 
+/// Byte length of formatted `YYYY-MM-DD HH:MM:SS.sss` buffers.
+pub(crate) const DATETIME_MILLIS_BUF_LEN: usize = 23;
+
+/// Byte length of formatted `YYYY-MM-DD HH:MM:SS.ssssss` buffers.
+pub(crate) const DATETIME_MICROS_BUF_LEN: usize = 26;
+
+/// Exact fixed-point multiplier for `subsec_ns / 1_000_000` over `0..=999_999_999` (`>> 50`).
+pub(crate) const DIV_MILLI_MUL: u64 = 1_125_899_907;
+
+/// Right shift paired with `DIV_MILLI_MUL` for exact millisecond extraction.
+pub(crate) const DIV_MILLI_SHIFT: u32 = 50;
+
+/// Exact fixed-point multiplier for `n / 1_000` over `0..=999_999_999` (`>> 40`).
+pub(crate) const DIV_MICRO_MUL: u64 = 1_099_511_628;
+
+/// Right shift paired with `DIV_MICRO_MUL` for exact microsecond extraction.
+pub(crate) const DIV_MICRO_SHIFT: u32 = 40;
+
 /// Number of seconds in one minute.
 pub(crate) const SECONDS_PER_MINUTE: u64 = 60;
 
@@ -65,9 +83,6 @@ pub(crate) const HOURS_PER_DAY: u64 = 24;
 
 /// Number of nanoseconds per second.
 pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
-
-/// Number of nanoseconds per millisecond.
-pub(crate) const NANOS_PER_MILLI: u64 = 1_000_000;
 
 /// Number of nanoseconds per microsecond.
 pub(crate) const NANOS_PER_MICRO: u64 = 1_000;

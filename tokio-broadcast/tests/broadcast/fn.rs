@@ -40,4 +40,12 @@ fn test_broadcast_blocking_recv_and_concurrent_receiver_count() {
     assert_eq!(rec.blocking_recv(), Ok(99));
     drop(rec);
     assert_eq!(broadcast.receiver_count(), 0);
+    assert_eq!(broadcast.send_batch([1usize, 2usize]), 0);
+    let mut rx_opt: Option<BroadcastReceiver<usize>> = Some(broadcast.subscribe());
+    let sent_count: usize = broadcast.send_batch((0..2usize).inspect(|idx: &usize| {
+        if *idx == 1 {
+            drop(rx_opt.take());
+        }
+    }));
+    assert_eq!(sent_count, 1);
 }

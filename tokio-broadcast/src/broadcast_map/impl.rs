@@ -173,7 +173,7 @@ where
                 matches &= matches - 1;
                 let slot: &BroadcastSlot<T> =
                     unsafe { slots.get_unchecked(idx).as_ref().unwrap_unchecked() };
-                if fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
+                if slot.hash == hash && fast_bytes_eq(slot.key.as_bytes(), key_bytes) {
                     return Some(&slot.value);
                 }
             }
@@ -705,6 +705,20 @@ where
         }
     }
 
+    /// Issues the reader-entry ordering barrier paired with `issue_asymmetric_writer_barrier`.
+    #[inline(always)]
+    pub(super) fn reader_entry_barrier() {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        compiler_fence(Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        compiler_fence(Ordering::SeqCst);
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        fence(Ordering::SeqCst);
+    }
+
     /// Marks an owned reader slot active and checks whether any writer is active or draining.
     ///
     /// # Arguments
@@ -1077,6 +1091,36 @@ where
     }
 }
 
+/// Amortized single-fence reader slot operations for `BroadcastBatchGuard`.
+impl<'a> BroadcastBatchGuard<'a> {
+    /// Enters an owned `ReaderSlot` once with asymmetric Dekker visibility.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a AtomicU32` - Owned thread-private reader nesting counter.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Active panic-safe batch reader guard.
+    #[inline(always)]
+    pub(super) fn enter(active: &'a AtomicU32) -> Self {
+        let prev: u32 = active.load(Ordering::Relaxed);
+        active.store(prev + 1, Ordering::Relaxed);
+        BroadcastShard::<()>::reader_entry_barrier();
+        Self { active, prev }
+    }
+}
+
+/// Panic-safe release for `BroadcastBatchGuard`.
+impl Drop for BroadcastBatchGuard<'_> {
+    /// Restores the reader nesting count when the batch exits or unwinds.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { active, prev } = self;
+        BroadcastShard::<()>::exit_owned_reader(active, *prev);
+    }
+}
+
 /// Core 64-shard lookup and mutation helpers for `BroadcastShardedMap`.
 impl<T> BroadcastShardedMap<T>
 where
@@ -1117,7 +1161,8 @@ where
                 );
             }
             let tid: u64 = (raw & !7) | 1;
-            let slot_idx: usize = (((raw >> 14) ^ (raw >> 20)) as usize) & READER_SLOT_MASK;
+            let slot_idx: usize =
+                (raw.wrapping_mul(READER_SLOT_HASH_MUL) >> READER_SLOT_HASH_SHIFT) as usize;
             (tid, unsafe { reader_slots.get_unchecked(slot_idx) })
         }
         #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
@@ -1479,6 +1524,62 @@ where
         }
     }
 
+    /// Sends a batch of `(key, message)` pairs while amortizing the thread's Dekker reader fence once across the batch.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator yielding `(K, T)` channel key and payload pairs.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered to existing channels with at least one active receiver.
+    #[inline]
+    pub fn try_send_batch<K, I>(&self, items: I) -> usize
+    where
+        K: AsRef<str>,
+        I: IntoIterator<Item = (K, T)>,
+    {
+        let map: &BroadcastMapStorage<T> = self.get();
+        let (tid, slot): (u64, &ReaderSlot) = map.current_thread_reader();
+        let owned: bool = if slot.owner_tid.load(Ordering::Relaxed) == tid {
+            true
+        } else {
+            slot.owner_tid
+                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        };
+        let mut sent: usize = 0;
+        if !owned {
+            for (key, data) in items {
+                if matches!(self.try_send(key, data), Ok(Some(_))) {
+                    sent += 1;
+                }
+            }
+            return sent;
+        }
+        let mut guard: Option<BroadcastBatchGuard<'_>> =
+            Some(BroadcastBatchGuard::enter(&slot.active));
+        for (key, data) in items {
+            let key_ref: &str = key.as_ref();
+            let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+            if shard.writer_flag.load(Ordering::Acquire) == 0 {
+                let storage: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                if let Some(sender) = storage.get_by_hash(hash, key_ref)
+                    && sender.send(data).is_ok()
+                {
+                    sent += 1;
+                }
+                continue;
+            }
+            drop(guard.take());
+            if matches!(self.try_send(key_ref, data), Ok(Some(_))) {
+                sent += 1;
+            }
+            guard = Some(BroadcastBatchGuard::enter(&slot.active));
+        }
+        sent
+    }
+
     /// Sends a message to the broadcast channel associated with the given key.
     ///
     /// # Arguments
@@ -1774,3 +1875,7 @@ where
         false
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/batch_writer_contention/mod.rs"]
+mod tests;

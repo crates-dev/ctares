@@ -185,3 +185,50 @@ fn test_cold_thread_cache_paths() {
     h4.join().unwrap();
     h5.join().unwrap();
 }
+
+#[test]
+fn test_zero_alloc_bytes_format_and_benchmark() {
+    let db: [u8; 10] = SystemClock::date_bytes();
+    assert_eq!(db[4], b'-');
+    assert_eq!(db[7], b'-');
+    let tb: [u8; 19] = SystemClock::time_bytes();
+    assert_eq!(tb[10], b' ');
+    assert_eq!(tb[13], b':');
+    assert_eq!(tb[16], b':');
+    let gb: [u8; 29] = SystemClock::gmt_bytes();
+    assert_eq!(&gb[25..29], b" GMT");
+    let tmb: [u8; 23] = SystemClock::time_millis_bytes();
+    assert_eq!(tmb[19], b'.');
+    let tub: [u8; 26] = SystemClock::time_micros_bytes();
+    assert_eq!(tub[19], b'.');
+    let iters: usize = 500_000;
+    let start_str: Instant = Instant::now();
+    let mut acc: usize = 0;
+    for _ in 0..iters {
+        let s: String = black_box(SystemClock::gmt());
+        acc = acc.wrapping_add(s.as_bytes()[0] as usize);
+    }
+    let gmt_str_ns: f64 = start_str.elapsed().as_nanos() as f64 / iters as f64;
+    let start_bytes: Instant = Instant::now();
+    for _ in 0..iters {
+        let b: [u8; 29] = black_box(SystemClock::gmt_bytes());
+        acc = acc.wrapping_add(b[0] as usize);
+    }
+    let gmt_bytes_ns: f64 = start_bytes.elapsed().as_nanos() as f64 / iters as f64;
+    let start_us_str: Instant = Instant::now();
+    for _ in 0..iters {
+        let s: String = black_box(SystemClock::time_micros());
+        acc = acc.wrapping_add(s.as_bytes()[25] as usize);
+    }
+    let micros_str_ns: f64 = start_us_str.elapsed().as_nanos() as f64 / iters as f64;
+    let start_us_bytes: Instant = Instant::now();
+    for _ in 0..iters {
+        let b: [u8; 26] = black_box(SystemClock::time_micros_bytes());
+        acc = acc.wrapping_add(b[25] as usize);
+    }
+    let micros_bytes_ns: f64 = start_us_bytes.elapsed().as_nanos() as f64 / iters as f64;
+    black_box(acc);
+    println!(
+        "[bench system-time] gmt_string={gmt_str_ns:.2}ns/op gmt_bytes={gmt_bytes_ns:.2}ns/op time_micros_string={micros_str_ns:.2}ns/op time_micros_bytes={micros_bytes_ns:.2}ns/op"
+    );
+}

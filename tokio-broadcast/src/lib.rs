@@ -17,6 +17,10 @@ use std::arch::asm;
 use std::cell::Cell;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::compiler_fence;
+#[cfg(not(target_os = "windows"))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use std::sync::atomic::fence;
 #[cfg(target_os = "linux")]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::sync::{Once, atomic::compiler_fence};
@@ -34,6 +38,12 @@ use std::{
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread::yield_now,
+};
+#[cfg(test)]
+use std::{
+    sync::Barrier,
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 use {
     dashmap::DashMap,

@@ -10,6 +10,10 @@ unsafe impl Send for ChaseLevDeque {}
 
 unsafe impl Sync for ChaseLevDeque {}
 
+unsafe impl Send for PaddedInbox {}
+
+unsafe impl Sync for PaddedInbox {}
+
 unsafe impl Send for WorkerSlot {}
 
 unsafe impl Sync for WorkerSlot {}
@@ -235,6 +239,19 @@ impl ChaseLevDeque {
         false
     }
 
+    /// Returns `true` when the owner's cached view indicates potential local work without touching `top`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `bottom != cached_top`.
+    #[inline(always)]
+    pub(crate) fn may_have_local(&self) -> bool {
+        let Self {
+            bottom, cached_top, ..
+        } = self;
+        bottom.value.load(Ordering::Relaxed) != cached_top.get()
+    }
+
     /// Pops the most recently pushed task from the owner's bottom end in LIFO order.
     ///
     /// # Returns
@@ -245,11 +262,14 @@ impl ChaseLevDeque {
         let Self {
             top,
             bottom,
+            cached_top,
             buffer,
             ..
         } = self;
         let b: isize = bottom.value.load(Ordering::Relaxed);
-        if b <= top.value.load(Ordering::Relaxed) {
+        let t0: isize = top.value.load(Ordering::Relaxed);
+        cached_top.set(t0);
+        if b <= t0 {
             return None;
         }
         let new_b: isize = b - 1;
@@ -257,6 +277,7 @@ impl ChaseLevDeque {
         bottom.value.store(new_b, Ordering::Relaxed);
         fence(Ordering::SeqCst);
         let t: isize = top.value.load(Ordering::Relaxed);
+        cached_top.set(t);
         if t < new_b {
             let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(new_b) };
             return Some(unsafe { raw.assume_init() });
@@ -266,6 +287,7 @@ impl ChaseLevDeque {
             .compare_exchange(new_b, new_b + 1, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok();
         bottom.value.store(b, Ordering::Relaxed);
+        cached_top.set(b);
         if won {
             let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(new_b) };
             Some(unsafe { raw.assume_init() })
@@ -360,24 +382,42 @@ impl ActiveWorkerGuard {
     /// - `Self` - Guard restoring prior state on drop.
     #[inline(always)]
     pub(crate) fn enter(queue_ptr: *const SharedQueue, worker_idx: usize) -> Self {
-        let prev: (usize, usize) = ACTIVE_WORKER.with(|cell: &Cell<(usize, usize)>| {
-            let old: (usize, usize) = cell.get();
-            cell.set((queue_ptr as usize, worker_idx));
-            old
+        let prev: (usize, usize) = THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize)>| {
+            let (old_q, old_idx, cursor): (usize, usize, usize) = cell.get();
+            cell.set((queue_ptr as usize, worker_idx, cursor));
+            (old_q, old_idx)
         });
         Self { prev }
     }
 }
 
-/// Restores the prior `ACTIVE_WORKER` binding when a worker thread exits.
+/// Restores the prior `THREAD_DISPATCH` worker binding when a worker thread exits.
 impl Drop for ActiveWorkerGuard {
     /// Restores the saved thread-local worker identity.
     fn drop(&mut self) {
         let Self { prev } = self;
         let saved: (usize, usize) = *prev;
-        ACTIVE_WORKER.with(|cell: &Cell<(usize, usize)>| {
-            cell.set(saved);
+        THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize)>| {
+            let (_, _, cursor): (usize, usize, usize) = cell.get();
+            cell.set((saved.0, saved.1, cursor));
         });
+    }
+}
+
+/// Constructors for cache-line-isolated [`PaddedInbox`].
+impl PaddedInbox {
+    /// Creates an empty cache-line-isolated inbox buffer with pre-allocated capacity.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized inbox.
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            len: AtomicUsize::new(0),
+            buf: UnsafeCell::new(Vec::with_capacity(INITIAL_INBOX_CAP)),
+        }
     }
 }
 
@@ -481,9 +521,9 @@ impl Drop for InlineTask {
     }
 }
 
-/// Lock-free Chase-Lev deque, O(1)-swapped inbox, and cold idle parking operations for [`WorkerSlot`].
+/// Lock-free Chase-Lev deque, cache-line-isolated O(1)-swapped inbox, and cold idle parking operations for [`WorkerSlot`].
 impl WorkerSlot {
-    /// Creates an empty worker slot with default Chase-Lev deque and pre-allocated inbox capacities.
+    /// Creates an empty worker slot with default Chase-Lev deque and cache-line-isolated inbox.
     ///
     /// # Returns
     ///
@@ -491,9 +531,7 @@ impl WorkerSlot {
     pub(crate) fn new() -> Self {
         Self {
             deque: ChaseLevDeque::new(),
-            inbox_lock: AtomicBool::new(false),
-            inbox_len: AtomicUsize::new(0),
-            inbox: UnsafeCell::new(Vec::with_capacity(INITIAL_INBOX_CAP)),
+            inbox: PaddedInbox::new(),
             park_lock: AtomicBool::new(false),
             parked: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -512,23 +550,19 @@ impl WorkerSlot {
     /// - `bool` - `true` when the inbox transitioned from empty to non-empty (`SeqCst` published).
     #[inline(always)]
     pub(crate) fn push_external(&self, task: InlineTask) -> bool {
-        let Self {
-            inbox_lock,
-            inbox_len,
-            inbox,
-            ..
-        } = self;
-        acquire_flag(inbox_lock);
-        let buf: &mut Vec<InlineTask> = unsafe { &mut *inbox.get() };
-        let was_empty: bool = buf.is_empty();
-        buf.push(task);
-        let new_len: usize = buf.len();
+        let Self { inbox, .. } = self;
+        let PaddedInbox { lock, len, buf } = inbox;
+        acquire_flag(lock);
+        let vec: &mut Vec<InlineTask> = unsafe { &mut *buf.get() };
+        let was_empty: bool = vec.is_empty();
+        vec.push(task);
+        let new_len: usize = vec.len();
         if was_empty {
-            inbox_len.store(new_len, Ordering::SeqCst);
+            len.store(new_len, Ordering::SeqCst);
         } else {
-            inbox_len.store(new_len, Ordering::Relaxed);
+            len.store(new_len, Ordering::Relaxed);
         }
-        release_flag(inbox_lock);
+        release_flag(lock);
         was_empty
     }
 
@@ -540,17 +574,13 @@ impl WorkerSlot {
     /// - `usize` - Starting index of the slice to drain.
     #[inline(always)]
     pub(crate) fn push_external_batch(&self, tasks: &mut Vec<InlineTask>, start: usize) {
-        let Self {
-            inbox_lock,
-            inbox_len,
-            inbox,
-            ..
-        } = self;
-        acquire_flag(inbox_lock);
-        let buf: &mut Vec<InlineTask> = unsafe { &mut *inbox.get() };
-        buf.extend(tasks.drain(start..));
-        inbox_len.store(buf.len(), Ordering::SeqCst);
-        release_flag(inbox_lock);
+        let Self { inbox, .. } = self;
+        let PaddedInbox { lock, len, buf } = inbox;
+        acquire_flag(lock);
+        let vec: &mut Vec<InlineTask> = unsafe { &mut *buf.get() };
+        vec.extend(tasks.drain(start..));
+        len.store(vec.len(), Ordering::SeqCst);
+        release_flag(lock);
     }
 
     /// Swaps the entire external inbox into `dst` in O(1) without per-task atomics.
@@ -564,23 +594,19 @@ impl WorkerSlot {
     /// - `bool` - `true` when `dst` received at least one task.
     #[inline(always)]
     pub(crate) fn drain_inbox_swap(&self, dst: &mut Vec<InlineTask>) -> bool {
-        let Self {
-            inbox_lock,
-            inbox_len,
-            inbox,
-            ..
-        } = self;
-        if inbox_len.load(Ordering::Acquire) == 0 {
+        let Self { inbox, .. } = self;
+        let PaddedInbox { lock, len, buf } = inbox;
+        if len.load(Ordering::Acquire) == 0 {
             return false;
         }
-        acquire_flag(inbox_lock);
-        let buf: &mut Vec<InlineTask> = unsafe { &mut *inbox.get() };
-        let got_work: bool = !buf.is_empty();
+        acquire_flag(lock);
+        let vec: &mut Vec<InlineTask> = unsafe { &mut *buf.get() };
+        let got_work: bool = !vec.is_empty();
         if got_work {
-            mem::swap(dst, buf);
-            inbox_len.store(0, Ordering::Release);
+            mem::swap(dst, vec);
+            len.store(0, Ordering::Release);
         }
-        release_flag(inbox_lock);
+        release_flag(lock);
         got_work
     }
 
@@ -595,29 +621,24 @@ impl WorkerSlot {
     /// - `bool` - `true` when at least one task was stolen.
     #[inline(always)]
     pub(crate) fn steal_peer_batch(&self, dst: &mut Vec<InlineTask>) -> bool {
-        let Self {
-            deque,
-            inbox_lock,
-            inbox_len,
-            inbox,
-            ..
-        } = self;
+        let Self { deque, inbox, .. } = self;
         if let Some(task) = deque.steal_top() {
             dst.push(task);
             return true;
         }
-        if inbox_len.load(Ordering::Acquire) == 0 {
+        let PaddedInbox { lock, len, buf } = inbox;
+        if len.load(Ordering::Acquire) == 0 {
             return false;
         }
-        acquire_flag(inbox_lock);
-        let buf: &mut Vec<InlineTask> = unsafe { &mut *inbox.get() };
-        let got_work: bool = !buf.is_empty();
+        acquire_flag(lock);
+        let vec: &mut Vec<InlineTask> = unsafe { &mut *buf.get() };
+        let got_work: bool = !vec.is_empty();
         if got_work {
-            let split_at: usize = buf.len() >> 1;
-            dst.extend(buf.drain(split_at..));
-            inbox_len.store(buf.len(), Ordering::Release);
+            let split_at: usize = vec.len() >> 1;
+            dst.extend(vec.drain(split_at..));
+            len.store(vec.len(), Ordering::Release);
         }
-        release_flag(inbox_lock);
+        release_flag(lock);
         got_work
     }
 
@@ -628,10 +649,8 @@ impl WorkerSlot {
     /// - `usize` - Approximate pending tasks.
     #[inline(always)]
     pub(crate) fn pending_approx(&self) -> usize {
-        let Self {
-            deque, inbox_len, ..
-        } = self;
-        deque.len_approx() + inbox_len.load(Ordering::Relaxed)
+        let Self { deque, inbox, .. } = self;
+        deque.len_approx() + inbox.len.load(Ordering::Relaxed)
     }
 
     /// Takes any registered park handle under `park_lock` and updates `parked_count`.
@@ -927,40 +946,41 @@ impl SharedQueue {
             parked_count,
         } = self;
         let self_addr: usize = ptr::from_ref(self) as usize;
-        let active: (usize, usize) = ACTIVE_WORKER.with(Cell::get);
-        if active.0 == self_addr {
-            let worker_idx: usize = active.1;
-            let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
-            own.deque.push_bottom(task);
-            if slots.len() > 1 && parked_count.load(Ordering::Relaxed) > 0 {
-                fence(Ordering::SeqCst);
-                self.wake_any_parked(worker_idx);
-            }
-            return;
-        }
         let len: usize = slots.len();
-        let slot_idx: usize = if len == 1 {
-            0
-        } else {
-            let tick: usize = PRODUCER_CURSOR.with(|cell: &Cell<usize>| {
-                let mut cur: usize = cell.get();
+        let (is_worker, slot_idx): (bool, usize) =
+            THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize)>| {
+                let (active_q, worker_idx, mut cur): (usize, usize, usize) = cell.get();
+                if active_q == self_addr {
+                    return (true, worker_idx);
+                }
+                if len == 1 {
+                    return (false, 0);
+                }
                 if cur == 0 {
                     cur =
                         (PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1) << DISPATCH_BATCH_SHIFT;
                 }
-                cell.set(cur.wrapping_add(1));
-                cur
+                cell.set((active_q, worker_idx, cur.wrapping_add(1)));
+                let cursor: usize = cur >> DISPATCH_BATCH_SHIFT;
+                let target: usize = if len.is_power_of_two() {
+                    cursor & (len - 1)
+                } else {
+                    cursor % len
+                };
+                (false, target)
             });
-            let cursor: usize = tick >> DISPATCH_BATCH_SHIFT;
-            if len.is_power_of_two() {
-                cursor & (len - 1)
-            } else {
-                cursor % len
+        if is_worker {
+            let own: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
+            own.deque.push_bottom(task);
+            if len > 1 && parked_count.load(Ordering::Relaxed) > 0 {
+                fence(Ordering::SeqCst);
+                self.wake_any_parked(slot_idx);
             }
-        };
+            return;
+        }
         let slot: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
-        let was_empty: bool = slot.push_external(task);
-        let need_wake: bool = if was_empty {
+        let published_seq_cst: bool = slot.push_external(task);
+        let need_wake: bool = if published_seq_cst {
             parked_count.load(Ordering::SeqCst) > 0
         } else {
             parked_count.load(Ordering::Relaxed) > 0
@@ -1013,7 +1033,7 @@ impl SharedQueue {
         let Self { slots, .. } = self;
         let worker_count: usize = slots.len();
         let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
-        if own.deque.len_approx() == 0 {
+        if !own.deque.may_have_local() {
             return;
         }
         while own
