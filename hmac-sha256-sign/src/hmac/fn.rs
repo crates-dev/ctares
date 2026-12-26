@@ -543,6 +543,29 @@ unsafe fn hmac_sha256_sign_quad_regs_aarch64(
     }
 }
 
+/// Computes a 16-byte XOR-OR difference vector between finalized NEON tag registers and 32 candidate bytes.
+///
+/// # Arguments
+///
+/// - `uint32x4_t` - Finalized `[a, b, c, d]` tag register.
+/// - `uint32x4_t` - Finalized `[e, f, g, h]` tag register.
+/// - `*const u8` - Pointer to 32 readable candidate tag bytes.
+///
+/// # Returns
+///
+/// - `uint8x16_t` - Zero vector iff all 32 bytes match.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn hmac_regs_diff_aarch64(abcd: uint32x4_t, efgh: uint32x4_t, ptr: *const u8) -> uint8x16_t {
+    unsafe {
+        let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(abcd));
+        let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(efgh));
+        let d0: uint8x16_t = veorq_u8(b0, vld1q_u8(ptr));
+        let d1: uint8x16_t = veorq_u8(b1, vld1q_u8(ptr.add(16)));
+        vorrq_u8(d0, d1)
+    }
+}
+
 /// Compares a finalized NEON `(abcd, efgh)` tag directly against a candidate slice in constant time.
 ///
 /// # Arguments
@@ -562,12 +585,11 @@ unsafe fn hmac_regs_eq_tag_aarch64(abcd: uint32x4_t, efgh: uint32x4_t, expected:
     }
     // SAFETY: Length check guarantees 32 readable bytes at `expected.as_ptr()`.
     unsafe {
-        let ptr: *const u8 = expected.as_ptr();
-        let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(abcd));
-        let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(efgh));
-        let d0: uint8x16_t = veorq_u8(b0, vld1q_u8(ptr));
-        let d1: uint8x16_t = veorq_u8(b1, vld1q_u8(ptr.add(16)));
-        black_box(vmaxvq_u8(vorrq_u8(d0, d1))) == 0
+        black_box(vmaxvq_u8(hmac_regs_diff_aarch64(
+            abcd,
+            efgh,
+            expected.as_ptr(),
+        ))) == 0
     }
 }
 
@@ -726,6 +748,8 @@ pub(crate) unsafe fn hmac_sha256_verify_batch_into_aarch64(
             vld1q_u32(outer_state.as_ptr().add(4)),
         );
         let dst: *mut bool = out.as_mut_ptr();
+        let zero_u8: uint8x16_t = vdupq_n_u8(0);
+        let one_u8: uint8x16_t = vdupq_n_u8(1);
         let mut i: usize = 0;
         while i + 4 <= len {
             let it0: (&[u8], &[u8]) = *items.get_unchecked(i);
@@ -738,14 +762,37 @@ pub(crate) unsafe fn hmac_sha256_verify_batch_into_aarch64(
                 [it0.0, it1.0, it2.0, it3.0],
                 k_ptr,
             );
-            dst.add(i)
-                .write(hmac_regs_eq_tag_aarch64(finals[0].0, finals[0].1, it0.1));
-            dst.add(i + 1)
-                .write(hmac_regs_eq_tag_aarch64(finals[1].0, finals[1].1, it1.1));
-            dst.add(i + 2)
-                .write(hmac_regs_eq_tag_aarch64(finals[2].0, finals[2].1, it2.1));
-            dst.add(i + 3)
-                .write(hmac_regs_eq_tag_aarch64(finals[3].0, finals[3].1, it3.1));
+            if (it0.1.len() == SHA256_DIGEST_LEN)
+                & (it1.1.len() == SHA256_DIGEST_LEN)
+                & (it2.1.len() == SHA256_DIGEST_LEN)
+                & (it3.1.len() == SHA256_DIGEST_LEN)
+            {
+                let d0: uint8x16_t =
+                    hmac_regs_diff_aarch64(finals[0].0, finals[0].1, it0.1.as_ptr());
+                let d1: uint8x16_t =
+                    hmac_regs_diff_aarch64(finals[1].0, finals[1].1, it1.1.as_ptr());
+                let d2: uint8x16_t =
+                    hmac_regs_diff_aarch64(finals[2].0, finals[2].1, it2.1.as_ptr());
+                let d3: uint8x16_t =
+                    hmac_regs_diff_aarch64(finals[3].0, finals[3].1, it3.1.as_ptr());
+                let p01: uint8x16_t = vpmaxq_u8(d0, d1);
+                let p23: uint8x16_t = vpmaxq_u8(d2, d3);
+                let q0: uint8x16_t = vpmaxq_u8(p01, p23);
+                let q1: uint8x16_t = vpmaxq_u8(q0, q0);
+                let q2: uint8x16_t = vpmaxq_u8(q1, q1);
+                let eq_bits: uint8x16_t = vandq_u8(vceqq_u8(q2, zero_u8), one_u8);
+                let packed: u32 = black_box(vgetq_lane_u32::<0>(vreinterpretq_u32_u8(eq_bits)));
+                write_unaligned(dst.add(i).cast::<u32>(), packed);
+            } else {
+                dst.add(i)
+                    .write(hmac_regs_eq_tag_aarch64(finals[0].0, finals[0].1, it0.1));
+                dst.add(i + 1)
+                    .write(hmac_regs_eq_tag_aarch64(finals[1].0, finals[1].1, it1.1));
+                dst.add(i + 2)
+                    .write(hmac_regs_eq_tag_aarch64(finals[2].0, finals[2].1, it2.1));
+                dst.add(i + 3)
+                    .write(hmac_regs_eq_tag_aarch64(finals[3].0, finals[3].1, it3.1));
+            }
             i += 4;
         }
         if i + 2 <= len {

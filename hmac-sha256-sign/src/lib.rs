@@ -57,13 +57,14 @@ use std::arch::x86_64::{_mm_set_epi8, _mm_shuffle_epi8, _mm_storeu_si128};
 use std::{
     arch::aarch64::{
         uint8x8_t, uint8x8x3_t, uint8x8x4_t, uint8x16_t, uint8x16x2_t, uint8x16x3_t, uint8x16x4_t,
-        uint32x4_t, vaddq_u8, vaddq_u32, vand_u8, vandq_u8, vbslq_u8, vcltq_u8, vdup_n_u8,
-        vdupq_n_u8, vdupq_n_u32, veor_u8, veorq_u8, veorq_u32, vld1q_u8, vld1q_u32, vld2q_u8,
-        vld3_u8, vld3q_u8, vld4_u8, vld4q_u8, vmaxv_u8, vmaxvq_u8, vminvq_u8, vorr_u8, vorrq_u8,
-        vqtbl1_u8, vqtbl1q_u8, vqtbl4_u8, vqtbl4q_u8, vreinterpretq_u8_u32, vreinterpretq_u32_u8,
-        vrev32q_u8, vsetq_lane_u32, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32,
-        vsha256su1q_u32, vshr_n_u8, vshrq_n_u8, vsli_n_u8, vsliq_n_u8, vst1q_u8, vst1q_u32,
-        vst2q_u8, vst3_u8, vst3q_u8, vst4_u8, vst4q_u8, vsub_u8, vsubq_u8,
+        uint32x4_t, vaddq_u8, vaddq_u32, vand_u8, vandq_u8, vbslq_u8, vceqq_u8, vcltq_u8,
+        vdup_n_u8, vdupq_n_u8, vdupq_n_u32, veor_u8, veorq_u8, veorq_u32, vgetq_lane_u32, vld1q_u8,
+        vld1q_u32, vld2q_u8, vld3_u8, vld3q_u8, vld4_u8, vld4q_u8, vmaxv_u8, vmaxvq_u8, vminvq_u8,
+        vorr_u8, vorrq_u8, vpmaxq_u8, vqtbl1_u8, vqtbl1q_u8, vqtbl4_u8, vqtbl4q_u8,
+        vreinterpretq_u8_u32, vreinterpretq_u32_u8, vrev32q_u8, vsetq_lane_u32, vsha256h2q_u32,
+        vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshr_n_u8, vshrq_n_u8, vsli_n_u8,
+        vsliq_n_u8, vst1q_u8, vst1q_u32, vst2q_u8, vst3_u8, vst3q_u8, vst4_u8, vst4q_u8, vsub_u8,
+        vsubq_u8,
     },
     ptr::{copy_nonoverlapping, read_unaligned, write_unaligned},
 };

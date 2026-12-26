@@ -18,4 +18,15 @@ thread_local! {
             date_buf: [0u8; 10],
         })
     };
+
+    /// Per-thread page-aligned ring buffer batching buffered log records before flushing to disk.
+    pub(crate) static THREAD_LOG_RING: UnsafeCell<ThreadLogRingBuffer> = const {
+        UnsafeCell::new(ThreadLogRingBuffer {
+            buf: [0u8; TLS_LOG_RING_CAPACITY],
+            len: 0,
+            base_path: String::new(),
+            dir: String::new(),
+            limit_file_size: DEFAULT_LOG_FILE_SIZE,
+        })
+    };
 }

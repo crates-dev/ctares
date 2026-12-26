@@ -401,6 +401,200 @@ impl ChineseIdCard {
         ))
     }
 
+    /// Cold fallback for 8-way NEON batch parsing when any of the eight IDs contains a non-digit byte.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut Option<ChineseIdInfo>` - Destination pointer with room for 8 `Option<ChineseIdInfo>` values.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    unsafe fn parse_8_neon_slow(ptrs: [*const u8; 8], dst: *mut Option<ChineseIdInfo>) {
+        unsafe {
+            let v_zero: uint8x16_t = vdupq_n_u8(ASCII_ZERO);
+            let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
+            let mut k: usize = 0;
+            while k < 8 {
+                dst.add(k)
+                    .write(Self::parse_18_neon_hoisted(ptrs[k], v_zero, weights));
+                k += 1;
+            }
+        }
+    }
+
+    /// Parses eight 18-byte Chinese ID candidates simultaneously in a fused 8-wide NEON pipeline.
+    ///
+    /// Amortizes `vmaxvq_u8` across 8 IDs, packs all 8 checksums into one full `uint16x8_t`,
+    /// transposes all 8 2-digit pair vectors via `vqtbl4q_u8`, validates all 8 calendar dates and
+    /// leap years in full 8-lane `uint8x8_t` / `uint16x8_t` vectors, and writes 64 bytes of packed
+    /// `Option<ChineseIdInfo>` (`NonZeroU64`) slots directly to `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut Option<ChineseIdInfo>` - Destination pointer with room for 8 `Option<ChineseIdInfo>` values.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl, pair_w, dim_tbl)` vectors.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn parse_8_neon_hoisted(
+        ptrs: [*const u8; 8],
+        dst: *mut Option<ChineseIdInfo>,
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+    ) {
+        let (v_zero, weights, check_tbl, pair_w, dim_tbl): (
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+        ) = consts;
+        unsafe {
+            let d0: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[0]), v_zero);
+            let d1: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[1]), v_zero);
+            let m01: uint8x16_t = vmaxq_u8(d0, d1);
+            let p01: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d0, weights)),
+                vpaddlq_u8(vmulq_u8(d1, weights)),
+            );
+            let u01: uint8x16_t = vuzp1q_u8(
+                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d0, pair_w))),
+                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d1, pair_w))),
+            );
+            let d2: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[2]), v_zero);
+            let d3: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[3]), v_zero);
+            let m03: uint8x16_t = vmaxq_u8(m01, vmaxq_u8(d2, d3));
+            let p23: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d2, weights)),
+                vpaddlq_u8(vmulq_u8(d3, weights)),
+            );
+            let u23: uint8x16_t = vuzp1q_u8(
+                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d2, pair_w))),
+                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d3, pair_w))),
+            );
+            let q03: uint16x8_t = vpaddq_u16(p01, p23);
+            let d4: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[4]), v_zero);
+            let d5: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[5]), v_zero);
+            let m45: uint8x16_t = vmaxq_u8(d4, d5);
+            let p45: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d4, weights)),
+                vpaddlq_u8(vmulq_u8(d5, weights)),
+            );
+            let u45: uint8x16_t = vuzp1q_u8(
+                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d4, pair_w))),
+                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d5, pair_w))),
+            );
+            let d6: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[6]), v_zero);
+            let d7: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[7]), v_zero);
+            let m_body: uint8x16_t = vmaxq_u8(m03, vmaxq_u8(m45, vmaxq_u8(d6, d7)));
+            let p67: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d6, weights)),
+                vpaddlq_u8(vmulq_u8(d7, weights)),
+            );
+            let u67: uint8x16_t = vuzp1q_u8(
+                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d6, pair_w))),
+                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d7, pair_w))),
+            );
+            let t0123: u64 = u64::from(read_unaligned(ptrs[0].add(16).cast::<u16>()))
+                | (u64::from(read_unaligned(ptrs[1].add(16).cast::<u16>())) << 16)
+                | (u64::from(read_unaligned(ptrs[2].add(16).cast::<u16>())) << 32)
+                | (u64::from(read_unaligned(ptrs[3].add(16).cast::<u16>())) << 48);
+            let t4567: u64 = u64::from(read_unaligned(ptrs[4].add(16).cast::<u16>()))
+                | (u64::from(read_unaligned(ptrs[5].add(16).cast::<u16>())) << 16)
+                | (u64::from(read_unaligned(ptrs[6].add(16).cast::<u16>())) << 32)
+                | (u64::from(read_unaligned(ptrs[7].add(16).cast::<u16>())) << 48);
+            let tl_lo: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(t0123));
+            let tl_hi: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(t4567));
+            let d16_u8: uint8x8_t = vsub_u8(vuzp1_u8(tl_lo, tl_hi), vget_low_u8(v_zero));
+            let actual: uint8x8_t = vuzp2_u8(tl_lo, tl_hi);
+            let max_all: u8 = vmaxvq_u8(vmaxq_u8(m_body, vcombine_u8(d16_u8, d16_u8)));
+            if max_all > 9 {
+                Self::parse_8_neon_slow(ptrs, dst);
+                return;
+            }
+            let sums16: uint16x8_t = vpaddq_u16(q03, vpaddq_u16(p45, p67));
+            let sums: uint16x8_t = vaddq_u16(sums16, vshlq_n_u16::<1>(vmovl_u8(d16_u8)));
+            let q: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(sums), 2979));
+            let rem: uint16x8_t = vmlsq_n_u16(sums, q, 11);
+            let expected: uint8x8_t = vqtbl1_u8(check_tbl, vmovn_u16(rem));
+            let chk_eq: uint8x8_t = vceq_u8(expected, actual);
+            let a0: uint8x16_t = vzip1q_u8(u01, u23);
+            let a1: uint8x16_t = vzip2q_u8(u01, u23);
+            let a2: uint8x16_t = vzip1q_u8(u45, u67);
+            let a3: uint8x16_t = vzip2q_u8(u45, u67);
+            let b0: uint32x4_t = vreinterpretq_u32_u8(vzip1q_u8(a0, a1));
+            let b1: uint32x4_t = vreinterpretq_u32_u8(vzip2q_u8(a0, a1));
+            let b2: uint32x4_t = vreinterpretq_u32_u8(vzip1q_u8(a2, a3));
+            let b3: uint32x4_t = vreinterpretq_u32_u8(vzip2q_u8(a2, a3));
+            let r01_23: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(b0, b2));
+            let r45_y01: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(b0, b2));
+            let y23_mon: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(b1, b3));
+            let day_seq: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(b1, b3));
+            let r45_u8: uint8x8_t = vget_low_u8(r45_y01);
+            let y01: uint8x8_t = vget_high_u8(r45_y01);
+            let y23: uint8x8_t = vget_low_u8(y23_mon);
+            let months: uint8x8_t = vget_high_u8(y23_mon);
+            let days: uint8x8_t = vget_low_u8(day_seq);
+            let years: uint16x8_t = vmlaq_n_u16(vmovl_u8(y23), vmovl_u8(y01), 100);
+            let year_ok: uint16x8_t = vcleq_u16(
+                vsubq_u16(years, vdupq_n_u16(MIN_BIRTH_YEAR)),
+                vdupq_n_u16(MAX_BIRTH_YEAR - MIN_BIRTH_YEAR),
+            );
+            let base_max: uint8x8_t = vqtbl1_u8(dim_tbl, vsub_u8(months, vdup_n_u8(1)));
+            let is_div4: uint8x8_t = vceq_u8(vand_u8(y23, vdup_n_u8(3)), vdup_n_u8(0));
+            let is_feb: uint8x8_t = vceq_u8(months, vdup_n_u8(2));
+            let is_nonleap_century: uint8x8_t =
+                vand_u8(vceq_u8(y23, vdup_n_u8(0)), vtst_u8(y01, vdup_n_u8(1)));
+            let leap_u8: uint8x8_t = vbic_u8(vand_u8(is_div4, is_feb), is_nonleap_century);
+            let max_days: uint8x8_t = vsub_u8(base_max, leap_u8);
+            let day_ok: uint8x8_t = vand_u8(vcgt_u8(days, vdup_n_u8(0)), vcle_u8(days, max_days));
+            let all_ok: uint8x8_t = vand_u8(vand_u8(chk_eq, day_ok), vmovn_u16(year_ok));
+            let r0123: uint16x8_t = vmlaq_n_u16(
+                vmovl_u8(vget_high_u8(r01_23)),
+                vmovl_u8(vget_low_u8(r01_23)),
+                100,
+            );
+            let r45_16: uint16x8_t = vmovl_u8(r45_u8);
+            let reg_lo: uint32x4_t =
+                vmlal_n_u16(vmovl_u16(vget_low_u16(r45_16)), vget_low_u16(r0123), 100);
+            let reg_hi: uint32x4_t =
+                vmlal_n_u16(vmovl_u16(vget_high_u16(r45_16)), vget_high_u16(r0123), 100);
+            #[cfg(target_endian = "little")]
+            {
+                const _: () = assert!(
+                    size_of::<Option<ChineseIdInfo>>() == size_of::<u64>()
+                        && align_of::<Option<ChineseIdInfo>>() == align_of::<u64>()
+                );
+                let day_gender: uint8x8_t = vorr_u8(days, vshl_n_u8::<7>(d16_u8));
+                let md_u16: uint16x8_t = vreinterpretq_u16_u8(vcombine_u8(
+                    vzip1_u8(months, day_gender),
+                    vzip2_u8(months, day_gender),
+                ));
+                let hi_lo: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(years, md_u16));
+                let hi_hi: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(years, md_u16));
+                let out01: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(reg_lo, hi_lo));
+                let out23: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(reg_lo, hi_lo));
+                let out45: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(reg_hi, hi_hi));
+                let out67: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(reg_hi, hi_hi));
+                let ok16: uint8x16_t = vcombine_u8(all_ok, all_ok);
+                let m2: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(ok16, ok16));
+                let m4_lo: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(m2, m2));
+                let m4_hi: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(m2, m2));
+                let mask01: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(m4_lo, m4_lo));
+                let mask23: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(m4_lo, m4_lo));
+                let mask45: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(m4_hi, m4_hi));
+                let mask67: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(m4_hi, m4_hi));
+                let dst_u8: *mut u8 = dst.cast::<u8>();
+                vst1q_u8(dst_u8, vandq_u8(out01, mask01));
+                vst1q_u8(dst_u8.add(16), vandq_u8(out23, mask23));
+                vst1q_u8(dst_u8.add(32), vandq_u8(out45, mask45));
+                vst1q_u8(dst_u8.add(48), vandq_u8(out67, mask67));
+            }
+        }
+    }
+
     /// Cold fallback for 4-way NEON batch parsing when any of the four IDs contains a non-digit byte.
     ///
     /// # Arguments
@@ -726,6 +920,311 @@ impl ChineseIdCard {
             let actual: __m128i = _mm_set_epi64x(0, chk_u64 as i64);
             let eq: __m128i = _mm_and_si128(_mm_cmpeq_epi8(expected, actual), _mm_set1_epi8(1));
             write_unaligned(dst.cast::<u64>(), _mm_cvtsi128_si64(eq) as u64);
+        }
+    }
+
+    /// Parses eight 18-byte Chinese ID candidates simultaneously using x86_64 AVX2, writing packed
+    /// `Option<ChineseIdInfo>` (`NonZeroU64`) slots directly to `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut Option<ChineseIdInfo>` - Destination pointer with room for 8 `Option<ChineseIdInfo>` values.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn parse_8_avx2(ptrs: [*const u8; 8], dst: *mut Option<ChineseIdInfo>) {
+        const _: () = assert!(
+            size_of::<Option<ChineseIdInfo>>() == size_of::<u64>()
+                && align_of::<Option<ChineseIdInfo>>() == align_of::<u64>()
+        );
+        unsafe {
+            let zero256: __m256i = _mm256_setzero_si256();
+            let v_zero256: __m256i = _mm256_set1_epi8(ASCII_ZERO as i8);
+            let v_nine256: __m256i = _mm256_set1_epi8(9);
+            let w128: __m128i = _mm_loadu_si128(WEIGHTS.as_ptr().cast::<__m128i>());
+            let w256: __m256i = _mm256_set_m128i(w128, w128);
+            let d01: __m256i = _mm256_sub_epi8(
+                _mm256_set_m128i(
+                    _mm_loadu_si128(ptrs[1].cast::<__m128i>()),
+                    _mm_loadu_si128(ptrs[0].cast::<__m128i>()),
+                ),
+                v_zero256,
+            );
+            let d23: __m256i = _mm256_sub_epi8(
+                _mm256_set_m128i(
+                    _mm_loadu_si128(ptrs[3].cast::<__m128i>()),
+                    _mm_loadu_si128(ptrs[2].cast::<__m128i>()),
+                ),
+                v_zero256,
+            );
+            let d45: __m256i = _mm256_sub_epi8(
+                _mm256_set_m128i(
+                    _mm_loadu_si128(ptrs[5].cast::<__m128i>()),
+                    _mm_loadu_si128(ptrs[4].cast::<__m128i>()),
+                ),
+                v_zero256,
+            );
+            let d67: __m256i = _mm256_sub_epi8(
+                _mm256_set_m128i(
+                    _mm_loadu_si128(ptrs[7].cast::<__m128i>()),
+                    _mm_loadu_si128(ptrs[6].cast::<__m128i>()),
+                ),
+                v_zero256,
+            );
+            let bad01: __m256i = _mm256_or_si256(
+                _mm256_cmpgt_epi8(zero256, d01),
+                _mm256_cmpgt_epi8(d01, v_nine256),
+            );
+            let bad23: __m256i = _mm256_or_si256(
+                _mm256_cmpgt_epi8(zero256, d23),
+                _mm256_cmpgt_epi8(d23, v_nine256),
+            );
+            let bad45: __m256i = _mm256_or_si256(
+                _mm256_cmpgt_epi8(zero256, d45),
+                _mm256_cmpgt_epi8(d45, v_nine256),
+            );
+            let bad67: __m256i = _mm256_or_si256(
+                _mm256_cmpgt_epi8(zero256, d67),
+                _mm256_cmpgt_epi8(d67, v_nine256),
+            );
+            let invalid_mask: i32 = _mm256_movemask_epi8(_mm256_or_si256(
+                _mm256_or_si256(bad01, bad23),
+                _mm256_or_si256(bad45, bad67),
+            ));
+            let t0: u8 = (*ptrs[0].add(16)).wrapping_sub(ASCII_ZERO);
+            let t1: u8 = (*ptrs[1].add(16)).wrapping_sub(ASCII_ZERO);
+            let t2: u8 = (*ptrs[2].add(16)).wrapping_sub(ASCII_ZERO);
+            let t3: u8 = (*ptrs[3].add(16)).wrapping_sub(ASCII_ZERO);
+            let t4: u8 = (*ptrs[4].add(16)).wrapping_sub(ASCII_ZERO);
+            let t5: u8 = (*ptrs[5].add(16)).wrapping_sub(ASCII_ZERO);
+            let t6: u8 = (*ptrs[6].add(16)).wrapping_sub(ASCII_ZERO);
+            let t7: u8 = (*ptrs[7].add(16)).wrapping_sub(ASCII_ZERO);
+            let max_t: u8 = t0.max(t1).max(t2.max(t3)).max(t4.max(t5).max(t6.max(t7)));
+            if invalid_mask != 0 || max_t > 9 {
+                let consts: (__m128i, __m128i, __m128i, __m128i) = (
+                    _mm_setzero_si128(),
+                    _mm_set1_epi8(ASCII_ZERO as i8),
+                    _mm_set1_epi8(9),
+                    w128,
+                );
+                let mut k: usize = 0;
+                while k < 8 {
+                    let p: *const u8 = ptrs[k];
+                    dst.add(k)
+                        .write(if Self::validate_18_x86_hoisted(p, consts) {
+                            let d16: u8 = (*p.add(16)).wrapping_sub(ASCII_ZERO);
+                            Self::parse_validated_18_swar(p, d16)
+                        } else {
+                            None
+                        });
+                    k += 1;
+                }
+                return;
+            }
+            let m01: __m256i = _mm256_maddubs_epi16(d01, w256);
+            let m23: __m256i = _mm256_maddubs_epi16(d23, w256);
+            let m45: __m256i = _mm256_maddubs_epi16(d45, w256);
+            let m67: __m256i = _mm256_maddubs_epi16(d67, w256);
+            let h0: __m256i = _mm256_hadd_epi16(m01, m23);
+            let h1: __m256i = _mm256_hadd_epi16(m45, m67);
+            let h2: __m256i = _mm256_hadd_epi16(h0, h1);
+            let h3: __m256i = _mm256_hadd_epi16(h2, h2);
+            let s0_7: __m128i = _mm_unpacklo_epi16(
+                _mm256_castsi256_si128(h3),
+                _mm256_extracti128_si256::<1>(h3),
+            );
+            let d16_v: __m128i = _mm_set_epi16(
+                i16::from(t7),
+                i16::from(t6),
+                i16::from(t5),
+                i16::from(t4),
+                i16::from(t3),
+                i16::from(t2),
+                i16::from(t1),
+                i16::from(t0),
+            );
+            let sums: __m128i = _mm_add_epi16(s0_7, _mm_slli_epi16::<1>(d16_v));
+            let q: __m128i = _mm_mulhi_epi16(sums, _mm_set1_epi16(5958));
+            let rem: __m128i = _mm_sub_epi16(sums, _mm_mullo_epi16(q, _mm_set1_epi16(11)));
+            let zero128: __m128i = _mm_setzero_si128();
+            let rem_u8: __m128i = _mm_packus_epi16(rem, zero128);
+            let chk_tbl: __m128i = _mm_loadu_si128(CHECK_CODES_16.as_ptr().cast::<__m128i>());
+            let expected: __m128i = _mm_shuffle_epi8(chk_tbl, rem_u8);
+            let chk_u64: u64 = u64::from_le_bytes([
+                *ptrs[0].add(ID_BODY_LEN),
+                *ptrs[1].add(ID_BODY_LEN),
+                *ptrs[2].add(ID_BODY_LEN),
+                *ptrs[3].add(ID_BODY_LEN),
+                *ptrs[4].add(ID_BODY_LEN),
+                *ptrs[5].add(ID_BODY_LEN),
+                *ptrs[6].add(ID_BODY_LEN),
+                *ptrs[7].add(ID_BODY_LEN),
+            ]);
+            let chk_eq: __m128i = _mm_cmpeq_epi8(expected, _mm_set_epi64x(0, chk_u64 as i64));
+            let pw128: __m128i = _mm_loadu_si128(PAIR_WEIGHTS_16.as_ptr().cast::<__m128i>());
+            let pw256: __m256i = _mm256_set_m128i(pw128, pw128);
+            let p0123: __m256i = _mm256_packus_epi16(
+                _mm256_maddubs_epi16(d01, pw256),
+                _mm256_maddubs_epi16(d23, pw256),
+            );
+            let p4567: __m256i = _mm256_packus_epi16(
+                _mm256_maddubs_epi16(d45, pw256),
+                _mm256_maddubs_epi16(d67, pw256),
+            );
+            let id02: __m128i = _mm256_castsi256_si128(p0123);
+            let id13: __m128i = _mm256_extracti128_si256::<1>(p0123);
+            let id46: __m128i = _mm256_castsi256_si128(p4567);
+            let id57: __m128i = _mm256_extracti128_si256::<1>(p4567);
+            let mut pairs: [[u8; 8]; 8] = [[0u8; 8]; 8];
+            let p_ptr: *mut u8 = pairs.as_mut_ptr().cast::<u8>();
+            let row01: __m128i = _mm_unpacklo_epi64(id02, id13);
+            let row23: __m128i = _mm_unpackhi_epi64(id02, id13);
+            let row45: __m128i = _mm_unpacklo_epi64(id46, id57);
+            let row67: __m128i = _mm_unpackhi_epi64(id46, id57);
+            _mm_storeu_si128(p_ptr.cast::<__m128i>(), row01);
+            _mm_storeu_si128(p_ptr.add(16).cast::<__m128i>(), row23);
+            _mm_storeu_si128(p_ptr.add(32).cast::<__m128i>(), row45);
+            _mm_storeu_si128(p_ptr.add(48).cast::<__m128i>(), row67);
+            let chk_bits: u64 = _mm_cvtsi128_si64(chk_eq) as u64;
+            let y01_v: __m128i = _mm_set_epi16(
+                i16::from(pairs[7][3]),
+                i16::from(pairs[6][3]),
+                i16::from(pairs[5][3]),
+                i16::from(pairs[4][3]),
+                i16::from(pairs[3][3]),
+                i16::from(pairs[2][3]),
+                i16::from(pairs[1][3]),
+                i16::from(pairs[0][3]),
+            );
+            let y23_v: __m128i = _mm_set_epi16(
+                i16::from(pairs[7][4]),
+                i16::from(pairs[6][4]),
+                i16::from(pairs[5][4]),
+                i16::from(pairs[4][4]),
+                i16::from(pairs[3][4]),
+                i16::from(pairs[2][4]),
+                i16::from(pairs[1][4]),
+                i16::from(pairs[0][4]),
+            );
+            let years: __m128i = _mm_add_epi16(_mm_mullo_epi16(y01_v, _mm_set1_epi16(100)), y23_v);
+            let yr_ok: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi16(years, _mm_set1_epi16((MIN_BIRTH_YEAR - 1) as i16)),
+                _mm_cmpgt_epi16(_mm_set1_epi16((MAX_BIRTH_YEAR + 1) as i16), years),
+            );
+            let mon_u64: u64 = u64::from_le_bytes([
+                pairs[0][5],
+                pairs[1][5],
+                pairs[2][5],
+                pairs[3][5],
+                pairs[4][5],
+                pairs[5][5],
+                pairs[6][5],
+                pairs[7][5],
+            ]);
+            let day_u64: u64 = u64::from_le_bytes([
+                pairs[0][6],
+                pairs[1][6],
+                pairs[2][6],
+                pairs[3][6],
+                pairs[4][6],
+                pairs[5][6],
+                pairs[6][6],
+                pairs[7][6],
+            ]);
+            let y23_u64: u64 = u64::from_le_bytes([
+                pairs[0][4],
+                pairs[1][4],
+                pairs[2][4],
+                pairs[3][4],
+                pairs[4][4],
+                pairs[5][4],
+                pairs[6][4],
+                pairs[7][4],
+            ]);
+            let y01_u64: u64 = u64::from_le_bytes([
+                pairs[0][3],
+                pairs[1][3],
+                pairs[2][3],
+                pairs[3][3],
+                pairs[4][3],
+                pairs[5][3],
+                pairs[6][3],
+                pairs[7][3],
+            ]);
+            let months: __m128i = _mm_set_epi64x(0, mon_u64 as i64);
+            let days: __m128i = _mm_set_epi64x(0, day_u64 as i64);
+            let y23_b: __m128i = _mm_set_epi64x(0, y23_u64 as i64);
+            let y01_b: __m128i = _mm_set_epi64x(0, y01_u64 as i64);
+            let mon_m1: __m128i = _mm_sub_epi8(months, _mm_set1_epi8(1));
+            let mon_valid_idx: __m128i =
+                _mm_or_si128(mon_m1, _mm_cmpgt_epi8(mon_m1, _mm_set1_epi8(11)));
+            let dim_tbl: __m128i = _mm_loadu_si128(DAYS_IN_MONTH_16.as_ptr().cast::<__m128i>());
+            let base_max: __m128i = _mm_shuffle_epi8(dim_tbl, mon_valid_idx);
+            let is_div4: __m128i = _mm_cmpeq_epi8(_mm_and_si128(y23_b, _mm_set1_epi8(3)), zero128);
+            let is_feb: __m128i = _mm_cmpeq_epi8(months, _mm_set1_epi8(2));
+            let is_nonleap_century: __m128i = _mm_and_si128(
+                _mm_cmpeq_epi8(y23_b, zero128),
+                _mm_cmpeq_epi8(_mm_and_si128(y01_b, _mm_set1_epi8(1)), _mm_set1_epi8(1)),
+            );
+            let leap_u8: __m128i =
+                _mm_andnot_si128(is_nonleap_century, _mm_and_si128(is_div4, is_feb));
+            let max_days: __m128i = _mm_sub_epi8(base_max, leap_u8);
+            let day_ok: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(days, zero128),
+                _mm_cmpgt_epi8(max_days, _mm_sub_epi8(days, _mm_set1_epi8(1))),
+            );
+            let yr_ok_b: __m128i = _mm_packus_epi16(yr_ok, zero128);
+            let all_ok: __m128i = _mm_and_si128(_mm_and_si128(chk_eq, day_ok), yr_ok_b);
+            let ok_bits: u64 = (_mm_cvtsi128_si64(all_ok) as u64) & chk_bits;
+            let d16_u8: __m128i = _mm_packus_epi16(d16_v, zero128);
+            let gender_bit: __m128i =
+                _mm_and_si128(_mm_slli_epi16::<7>(d16_u8), _mm_set1_epi8(0x80u8 as i8));
+            let day_gender: __m128i = _mm_or_si128(days, gender_bit);
+            let md_u16: __m128i = _mm_unpacklo_epi8(months, day_gender);
+            let hi_lo: __m128i = _mm_unpacklo_epi16(years, md_u16);
+            let hi_hi: __m128i = _mm_unpackhi_epi16(years, md_u16);
+            let r0: u32 = (u32::from(pairs[0][0]) * 100 + u32::from(pairs[0][1])) * 100
+                + u32::from(pairs[0][2]);
+            let r1: u32 = (u32::from(pairs[1][0]) * 100 + u32::from(pairs[1][1])) * 100
+                + u32::from(pairs[1][2]);
+            let r2: u32 = (u32::from(pairs[2][0]) * 100 + u32::from(pairs[2][1])) * 100
+                + u32::from(pairs[2][2]);
+            let r3: u32 = (u32::from(pairs[3][0]) * 100 + u32::from(pairs[3][1])) * 100
+                + u32::from(pairs[3][2]);
+            let r4: u32 = (u32::from(pairs[4][0]) * 100 + u32::from(pairs[4][1])) * 100
+                + u32::from(pairs[4][2]);
+            let r5: u32 = (u32::from(pairs[5][0]) * 100 + u32::from(pairs[5][1])) * 100
+                + u32::from(pairs[5][2]);
+            let r6: u32 = (u32::from(pairs[6][0]) * 100 + u32::from(pairs[6][1])) * 100
+                + u32::from(pairs[6][2]);
+            let r7: u32 = (u32::from(pairs[7][0]) * 100 + u32::from(pairs[7][1])) * 100
+                + u32::from(pairs[7][2]);
+            let reg_lo: __m128i = _mm_set_epi64x(
+                ((u64::from(r3) << 32) | u64::from(r2)) as i64,
+                ((u64::from(r1) << 32) | u64::from(r0)) as i64,
+            );
+            let reg_hi: __m128i = _mm_set_epi64x(
+                ((u64::from(r7) << 32) | u64::from(r6)) as i64,
+                ((u64::from(r5) << 32) | u64::from(r4)) as i64,
+            );
+            let out01: __m128i = _mm_unpacklo_epi32(reg_lo, hi_lo);
+            let out23: __m128i = _mm_unpackhi_epi32(reg_lo, hi_lo);
+            let out45: __m128i = _mm_unpacklo_epi32(reg_hi, hi_hi);
+            let out67: __m128i = _mm_unpackhi_epi32(reg_hi, hi_hi);
+            let ok_v: __m128i = _mm_set_epi64x(0, ok_bits as i64);
+            let m2: __m128i = _mm_unpacklo_epi8(ok_v, ok_v);
+            let m4_lo: __m128i = _mm_unpacklo_epi16(m2, m2);
+            let m4_hi: __m128i = _mm_unpackhi_epi16(m2, m2);
+            let mask01: __m128i = _mm_unpacklo_epi32(m4_lo, m4_lo);
+            let mask23: __m128i = _mm_unpackhi_epi32(m4_lo, m4_lo);
+            let mask45: __m128i = _mm_unpacklo_epi32(m4_hi, m4_hi);
+            let mask67: __m128i = _mm_unpackhi_epi32(m4_hi, m4_hi);
+            let dst_v: *mut __m128i = dst.cast::<__m128i>();
+            _mm_storeu_si128(dst_v, _mm_and_si128(out01, mask01));
+            _mm_storeu_si128(dst_v.add(1), _mm_and_si128(out23, mask23));
+            _mm_storeu_si128(dst_v.add(2), _mm_and_si128(out45, mask45));
+            _mm_storeu_si128(dst_v.add(3), _mm_and_si128(out67, mask67));
         }
     }
 
@@ -1331,8 +1830,59 @@ impl ChineseIdCard {
             let v_zero: uint8x16_t = vdupq_n_u8(ASCII_ZERO);
             let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
             let check_tbl: uint8x16_t = vld1q_u8(CHECK_CODES_16.as_ptr());
+            let pair_w: uint8x16_t = vld1q_u8(PAIR_WEIGHTS_16.as_ptr());
+            let dim_tbl: uint8x16_t = vld1q_u8(DAYS_IN_MONTH_16.as_ptr());
+            let consts8: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+                (v_zero, weights, check_tbl, pair_w, dim_tbl);
             let consts4: (uint8x16_t, uint8x16_t, uint8x16_t) = (v_zero, weights, check_tbl);
-            while i + 4 <= len {
+            while i + 8 <= len {
+                let b0: &[u8] = ids.get_unchecked(i).as_bytes();
+                let b1: &[u8] = ids.get_unchecked(i + 1).as_bytes();
+                let b2: &[u8] = ids.get_unchecked(i + 2).as_bytes();
+                let b3: &[u8] = ids.get_unchecked(i + 3).as_bytes();
+                let b4: &[u8] = ids.get_unchecked(i + 4).as_bytes();
+                let b5: &[u8] = ids.get_unchecked(i + 5).as_bytes();
+                let b6: &[u8] = ids.get_unchecked(i + 6).as_bytes();
+                let b7: &[u8] = ids.get_unchecked(i + 7).as_bytes();
+                if (b0.len() == ID_CARD_LEN)
+                    & (b1.len() == ID_CARD_LEN)
+                    & (b2.len() == ID_CARD_LEN)
+                    & (b3.len() == ID_CARD_LEN)
+                    & (b4.len() == ID_CARD_LEN)
+                    & (b5.len() == ID_CARD_LEN)
+                    & (b6.len() == ID_CARD_LEN)
+                    & (b7.len() == ID_CARD_LEN)
+                {
+                    Self::parse_8_neon_hoisted(
+                        [
+                            b0.as_ptr(),
+                            b1.as_ptr(),
+                            b2.as_ptr(),
+                            b3.as_ptr(),
+                            b4.as_ptr(),
+                            b5.as_ptr(),
+                            b6.as_ptr(),
+                            b7.as_ptr(),
+                        ],
+                        dst.add(i),
+                        consts8,
+                    );
+                } else {
+                    let grp: [&[u8]; 8] = [b0, b1, b2, b3, b4, b5, b6, b7];
+                    let mut k: usize = 0;
+                    while k < 8 {
+                        let bk: &[u8] = grp[k];
+                        dst.add(i + k).write(if bk.len() == ID_CARD_LEN {
+                            Self::parse_18_neon_hoisted(bk.as_ptr(), v_zero, weights)
+                        } else {
+                            None
+                        });
+                        k += 1;
+                    }
+                }
+                i += 8;
+            }
+            if i + 4 <= len {
                 let b0: &[u8] = ids.get_unchecked(i).as_bytes();
                 let b1: &[u8] = ids.get_unchecked(i + 1).as_bytes();
                 let b2: &[u8] = ids.get_unchecked(i + 2).as_bytes();
@@ -1348,26 +1898,17 @@ impl ChineseIdCard {
                         consts4,
                     );
                 } else {
-                    dst.add(i).write(if b0.len() == ID_CARD_LEN {
-                        Self::parse_18_neon_hoisted(b0.as_ptr(), v_zero, weights)
-                    } else {
-                        None
-                    });
-                    dst.add(i + 1).write(if b1.len() == ID_CARD_LEN {
-                        Self::parse_18_neon_hoisted(b1.as_ptr(), v_zero, weights)
-                    } else {
-                        None
-                    });
-                    dst.add(i + 2).write(if b2.len() == ID_CARD_LEN {
-                        Self::parse_18_neon_hoisted(b2.as_ptr(), v_zero, weights)
-                    } else {
-                        None
-                    });
-                    dst.add(i + 3).write(if b3.len() == ID_CARD_LEN {
-                        Self::parse_18_neon_hoisted(b3.as_ptr(), v_zero, weights)
-                    } else {
-                        None
-                    });
+                    let grp: [&[u8]; 4] = [b0, b1, b2, b3];
+                    let mut k: usize = 0;
+                    while k < 4 {
+                        let bk: &[u8] = grp[k];
+                        dst.add(i + k).write(if bk.len() == ID_CARD_LEN {
+                            Self::parse_18_neon_hoisted(bk.as_ptr(), v_zero, weights)
+                        } else {
+                            None
+                        });
+                        k += 1;
+                    }
                 }
                 i += 4;
             }
@@ -1384,6 +1925,79 @@ impl ChineseIdCard {
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
+            #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+            if len >= 8 {
+                let use_avx2: bool = {
+                    #[cfg(target_feature = "avx2")]
+                    {
+                        true
+                    }
+                    #[cfg(not(target_feature = "avx2"))]
+                    {
+                        Self::has_x86_avx2()
+                    }
+                };
+                if use_avx2 {
+                    while i + 8 <= len {
+                        let b0: &[u8] = ids.get_unchecked(i).as_bytes();
+                        let b1: &[u8] = ids.get_unchecked(i + 1).as_bytes();
+                        let b2: &[u8] = ids.get_unchecked(i + 2).as_bytes();
+                        let b3: &[u8] = ids.get_unchecked(i + 3).as_bytes();
+                        let b4: &[u8] = ids.get_unchecked(i + 4).as_bytes();
+                        let b5: &[u8] = ids.get_unchecked(i + 5).as_bytes();
+                        let b6: &[u8] = ids.get_unchecked(i + 6).as_bytes();
+                        let b7: &[u8] = ids.get_unchecked(i + 7).as_bytes();
+                        if (b0.len() == ID_CARD_LEN)
+                            & (b1.len() == ID_CARD_LEN)
+                            & (b2.len() == ID_CARD_LEN)
+                            & (b3.len() == ID_CARD_LEN)
+                            & (b4.len() == ID_CARD_LEN)
+                            & (b5.len() == ID_CARD_LEN)
+                            & (b6.len() == ID_CARD_LEN)
+                            & (b7.len() == ID_CARD_LEN)
+                        {
+                            Self::parse_8_avx2(
+                                [
+                                    b0.as_ptr(),
+                                    b1.as_ptr(),
+                                    b2.as_ptr(),
+                                    b3.as_ptr(),
+                                    b4.as_ptr(),
+                                    b5.as_ptr(),
+                                    b6.as_ptr(),
+                                    b7.as_ptr(),
+                                ],
+                                dst.add(i),
+                            );
+                        } else {
+                            let consts_fb: (__m128i, __m128i, __m128i, __m128i) = (
+                                _mm_setzero_si128(),
+                                _mm_set1_epi8(ASCII_ZERO as i8),
+                                _mm_set1_epi8(9),
+                                _mm_loadu_si128(WEIGHTS.as_ptr().cast::<__m128i>()),
+                            );
+                            let grp: [&[u8]; 8] = [b0, b1, b2, b3, b4, b5, b6, b7];
+                            let mut k: usize = 0;
+                            while k < 8 {
+                                let bk: &[u8] = grp[k];
+                                dst.add(i + k).write(
+                                    if bk.len() == ID_CARD_LEN
+                                        && Self::validate_18_x86_hoisted(bk.as_ptr(), consts_fb)
+                                    {
+                                        let d16: u8 =
+                                            (*bk.as_ptr().add(16)).wrapping_sub(ASCII_ZERO);
+                                        Self::parse_validated_18_swar(bk.as_ptr(), d16)
+                                    } else {
+                                        None
+                                    },
+                                );
+                                k += 1;
+                            }
+                        }
+                        i += 8;
+                    }
+                }
+            }
             let consts: (__m128i, __m128i, __m128i, __m128i) = (
                 _mm_setzero_si128(),
                 _mm_set1_epi8(ASCII_ZERO as i8),
@@ -1431,6 +2045,10 @@ impl ChineseIdCard {
     /// - `&mut Vec<Option<ChineseIdInfo>>` - Reusable destination vector cleared and populated in order.
     #[inline]
     pub fn parse_fixed_batch_into(ids: &[[u8; 18]], out: &mut Vec<Option<ChineseIdInfo>>) {
+        const _: () = assert!(
+            size_of::<Option<ChineseIdInfo>>() == size_of::<u64>()
+                && align_of::<Option<ChineseIdInfo>>() == align_of::<u64>()
+        );
         out.clear();
         let len: usize = ids.len();
         if len == 0 {
@@ -1444,8 +2062,29 @@ impl ChineseIdCard {
             let v_zero: uint8x16_t = vdupq_n_u8(ASCII_ZERO);
             let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
             let check_tbl: uint8x16_t = vld1q_u8(CHECK_CODES_16.as_ptr());
+            let pair_w: uint8x16_t = vld1q_u8(PAIR_WEIGHTS_16.as_ptr());
+            let dim_tbl: uint8x16_t = vld1q_u8(DAYS_IN_MONTH_16.as_ptr());
+            let consts8: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+                (v_zero, weights, check_tbl, pair_w, dim_tbl);
             let consts4: (uint8x16_t, uint8x16_t, uint8x16_t) = (v_zero, weights, check_tbl);
-            while i + 4 <= len {
+            while i + 8 <= len {
+                Self::parse_8_neon_hoisted(
+                    [
+                        ids.get_unchecked(i).as_ptr(),
+                        ids.get_unchecked(i + 1).as_ptr(),
+                        ids.get_unchecked(i + 2).as_ptr(),
+                        ids.get_unchecked(i + 3).as_ptr(),
+                        ids.get_unchecked(i + 4).as_ptr(),
+                        ids.get_unchecked(i + 5).as_ptr(),
+                        ids.get_unchecked(i + 6).as_ptr(),
+                        ids.get_unchecked(i + 7).as_ptr(),
+                    ],
+                    dst.add(i),
+                    consts8,
+                );
+                i += 8;
+            }
+            if i + 4 <= len {
                 Self::parse_4_neon_hoisted(
                     [
                         ids.get_unchecked(i).as_ptr(),
@@ -1470,6 +2109,37 @@ impl ChineseIdCard {
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
+            #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+            if len >= 8 {
+                let use_avx2: bool = {
+                    #[cfg(target_feature = "avx2")]
+                    {
+                        true
+                    }
+                    #[cfg(not(target_feature = "avx2"))]
+                    {
+                        Self::has_x86_avx2()
+                    }
+                };
+                if use_avx2 {
+                    while i + 8 <= len {
+                        Self::parse_8_avx2(
+                            [
+                                ids.get_unchecked(i).as_ptr(),
+                                ids.get_unchecked(i + 1).as_ptr(),
+                                ids.get_unchecked(i + 2).as_ptr(),
+                                ids.get_unchecked(i + 3).as_ptr(),
+                                ids.get_unchecked(i + 4).as_ptr(),
+                                ids.get_unchecked(i + 5).as_ptr(),
+                                ids.get_unchecked(i + 6).as_ptr(),
+                                ids.get_unchecked(i + 7).as_ptr(),
+                            ],
+                            dst.add(i),
+                        );
+                        i += 8;
+                    }
+                }
+            }
             let consts: (__m128i, __m128i, __m128i, __m128i) = (
                 _mm_setzero_si128(),
                 _mm_set1_epi8(ASCII_ZERO as i8),

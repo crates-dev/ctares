@@ -752,3 +752,85 @@ fn test_utf8_chunker_count_boundary_and_splits() {
     assert_eq!(char_chunks.concat(), ascii_long);
     assert_eq!(char_chunks[0].len(), 37);
 }
+
+#[test]
+fn test_gear_chunker_cdc_and_multi_block_fingerprints() {
+    let default_chunker: GearChunker = GearChunker::default();
+    assert_eq!(default_chunker.get_min_size(), DEFAULT_GEAR_MIN_SIZE);
+    assert_eq!(default_chunker.get_avg_size(), DEFAULT_GEAR_AVG_SIZE);
+    assert_eq!(default_chunker.get_max_size(), DEFAULT_GEAR_MAX_SIZE);
+    let small: GearChunker = GearChunker::new(8, 32, 128);
+    assert_eq!(small.next_chunk_len(&[]), 0);
+    assert_eq!(small.next_chunk_len(b"tiny"), 4);
+    let mut bounds: Vec<usize> = Vec::new();
+    small.chunk_boundaries_into(&[], &mut bounds);
+    assert!(bounds.is_empty());
+    let mut slices: Vec<&[u8]> = Vec::new();
+    small.split_into(&[], &mut slices);
+    assert!(slices.is_empty());
+    let mut data: Vec<u8> = Vec::with_capacity(65_536);
+    let mut seed: u64 = 0x1234_5678_9abc_def0;
+    let mut idx: usize = 0;
+    while idx < 65_536 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        data.push((seed >> 56) as u8);
+        idx += 1;
+    }
+    small.chunk_boundaries_into(&data, &mut bounds);
+    small.chunk_boundaries_into(&data, &mut bounds);
+    assert!(!bounds.is_empty());
+    assert_eq!(*bounds.last().unwrap(), data.len());
+    small.split_into(&data, &mut slices);
+    small.split_into(&data, &mut slices);
+    assert_eq!(slices.len(), bounds.len());
+    let mut reconstructed: Vec<u8> = Vec::with_capacity(data.len());
+    let mut prev: usize = 0;
+    for (chunk_idx, (&end, &slice)) in bounds.iter().zip(slices.iter()).enumerate() {
+        let len: usize = end - prev;
+        assert_eq!(slice.len(), len);
+        if chunk_idx + 1 < bounds.len() {
+            assert!(len >= small.get_min_size());
+            assert!(len <= small.get_max_size());
+        } else {
+            assert!(len > 0 && len <= small.get_max_size());
+        }
+        reconstructed.extend_from_slice(slice);
+        prev = end;
+    }
+    assert_eq!(reconstructed, data);
+    let strict_hit: GearChunker = GearChunker::new(4, 16, 64);
+    let mut b2: Vec<usize> = Vec::new();
+    strict_hit.chunk_boundaries_into(&data[..8192], &mut b2);
+    assert_eq!(*b2.last().unwrap(), 8192);
+    let max_hit: GearChunker = GearChunker::new(16, 32, 32);
+    assert_eq!(max_hit.next_chunk_len(&data[..64]), 32);
+    let tail_cut: GearChunker = GearChunker::new(1, 4, 7);
+    let mut b_tail: Vec<usize> = Vec::new();
+    tail_cut.chunk_boundaries_into(&data[..512], &mut b_tail);
+    assert_eq!(*b_tail.last().unwrap(), 512);
+    let mut fps: Vec<u64> = Vec::new();
+    GearChunker::fingerprint_blocks_into(&[], &mut fps);
+    assert!(fps.is_empty());
+    let blocks: Vec<&[u8]> = vec![
+        &data[0..1],
+        &data[1..4],
+        &data[4..19],
+        &data[19..147],
+        &data[147..403],
+        &data[403..410],
+        &data[410..425],
+        &data[425..937],
+        &data[937..950],
+    ];
+    GearChunker::fingerprint_blocks_into(&blocks, &mut fps);
+    GearChunker::fingerprint_blocks_into(&blocks, &mut fps);
+    assert_eq!(fps.len(), blocks.len());
+    for (&block, &fp) in blocks.iter().zip(fps.iter()) {
+        assert_eq!(fp, GearChunker::fingerprint(block));
+    }
+    let short_blocks: Vec<&[u8]> = vec![&data[0..3], &data[3..8]];
+    GearChunker::fingerprint_blocks_into(&short_blocks, &mut fps);
+    assert_eq!(fps.len(), 2);
+    assert_eq!(fps[0], GearChunker::fingerprint(short_blocks[0]));
+    assert_eq!(fps[1], GearChunker::fingerprint(short_blocks[1]));
+}

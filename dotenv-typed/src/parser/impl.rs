@@ -533,4 +533,25 @@ impl DotenvParser {
     pub fn parse_view<'a>(content: &'a str) -> Result<EnvView<'a>, EnvError> {
         EnvView::parse(content)
     }
+
+    /// Scans raw `.env` bytes directly into caller-owned borrowed `(key, value)` byte slices using SIMD.
+    ///
+    /// Avoids intermediate `EnvEntry`, `OnceLock`, and hash-index allocations by writing borrowed
+    /// `&'a [u8]` pairs directly into `out`'s reusable storage.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a [u8]` - Raw `.env` byte buffer to borrow and scan.
+    /// - `&mut Vec<(&'a [u8], &'a [u8])>` - Reusable output vector cleared before populating.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), EnvError>` - `Ok(())` on success or syntax error.
+    #[inline]
+    pub fn parse_bytes_into<'a>(
+        input: &'a [u8],
+        out: &mut Vec<(&'a [u8], &'a [u8])>,
+    ) -> Result<(), EnvError> {
+        parse_bytes_into_slice(input, out)
+    }
 }

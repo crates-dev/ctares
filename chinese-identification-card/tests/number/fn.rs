@@ -406,4 +406,57 @@ fn test_parse_batch_and_fixed_batch_comprehensive() {
             assert_eq!(out[idx], ChineseIdCard::parse(cand));
         }
     }
+    let slow_8: [&str; 8] = [
+        "110101202311012176",
+        "11010519491231002X",
+        "11010a202311012176",
+        &leap_2024,
+        &nonleap_1900,
+        &bad_mon_0,
+        "1101012023110121a6",
+        &leap_2000,
+    ];
+    let short_in_8: [&str; 8] = [
+        "110101202311012176",
+        "11010519491231002X",
+        "short",
+        &leap_2024,
+        &nonleap_2100,
+        &bad_day_0,
+        &bad_yr_hi,
+        "110101202311012176",
+    ];
+    let twelve_valid: [&str; 12] = [
+        "110101202311012176",
+        "11010519491231002X",
+        &leap_2024,
+        &leap_2000,
+        &nonleap_2023,
+        &nonleap_1900,
+        &nonleap_2100,
+        &bad_mon_13,
+        "110101202311012176",
+        "11010519491231002X",
+        &leap_2024,
+        &bad_yr_low,
+    ];
+    for grp in [&slow_8[..], &short_in_8[..], &twelve_valid[..]] {
+        ChineseIdCard::parse_batch_into(grp, &mut out);
+        assert_eq!(out.len(), grp.len());
+        for (idx, &cand) in grp.iter().enumerate() {
+            assert_eq!(out[idx], ChineseIdCard::parse(cand));
+        }
+    }
+    let mut fixed_13: Vec<[u8; 18]> = Vec::with_capacity(13);
+    for &cand in &twelve_valid {
+        let mut arr: [u8; 18] = [0u8; 18];
+        arr.copy_from_slice(cand.as_bytes());
+        fixed_13.push(arr);
+    }
+    fixed_13.push(*b"110101202311012176");
+    ChineseIdCard::parse_fixed_batch_into(&fixed_13, &mut out);
+    assert_eq!(out.len(), fixed_13.len());
+    for (idx, arr) in fixed_13.iter().enumerate() {
+        assert_eq!(out[idx], ChineseIdCard::parse(from_utf8(arr).unwrap()));
+    }
 }

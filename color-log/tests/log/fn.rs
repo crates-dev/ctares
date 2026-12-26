@@ -568,3 +568,127 @@ fn test_file_logger_write_vectored_and_rotation() {
     assert_eq!(file_count, 2);
     let _: io::Result<()> = remove_dir_all(&root);
 }
+
+#[test]
+fn test_common_log_lines_fixed_width_and_buffered_ring() {
+    let mut out_fixed: String = String::new();
+    let mut out_ref: String = String::new();
+    FileLogger::common_log_lines_fixed_width_into(&[], &mut out_fixed);
+    assert!(out_fixed.is_empty());
+    let lines_owned: Vec<String> = (0..101usize)
+        .map(|idx: usize| format!("GET /api/v1/items/{idx:04} status=200 ok=yes!"))
+        .collect();
+    let line_refs: Vec<&str> = lines_owned.iter().map(String::as_str).collect();
+    assert_eq!(line_refs[0].len(), 41);
+    FileLogger::common_log_lines_fixed_width_into(&line_refs, &mut out_fixed);
+    FileLogger::common_log_lines_into(&line_refs, &mut out_ref);
+    assert_eq!(out_fixed.len(), out_ref.len());
+    assert_eq!(out_fixed.lines().count(), 101);
+    FileLogger::common_log_lines_fixed_width_into(&line_refs, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 101);
+    let mixed_head: [&str; 5] = [
+        line_refs[0],
+        line_refs[1],
+        line_refs[2],
+        "short",
+        line_refs[4],
+    ];
+    FileLogger::common_log_lines_fixed_width_into(&mixed_head, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 5);
+    let cr_in_quad: [&str; 4] = [
+        line_refs[0],
+        line_refs[1],
+        line_refs[2],
+        "GET /api/v1/items/0003 status=200 ok=yes\r",
+    ];
+    FileLogger::common_log_lines_fixed_width_into(&cr_in_quad, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 4);
+    let cr_quad_0: [&str; 4] = [
+        "GET /api/v1/items/0000 status=200 ok=yes\r",
+        line_refs[1],
+        line_refs[2],
+        line_refs[3],
+    ];
+    FileLogger::common_log_lines_fixed_width_into(&cr_quad_0, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 4);
+    let cr_quad_1: [&str; 4] = [
+        line_refs[0],
+        "GET /api/v1/items/0001 status=200 ok=yes\r",
+        line_refs[2],
+        line_refs[3],
+    ];
+    FileLogger::common_log_lines_fixed_width_into(&cr_quad_1, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 4);
+    let cr_quad_2: [&str; 4] = [
+        line_refs[0],
+        line_refs[1],
+        "GET /api/v1/items/0002 status=200 ok=yes\r",
+        line_refs[3],
+    ];
+    FileLogger::common_log_lines_fixed_width_into(&cr_quad_2, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 4);
+    let mixed_tail: [&str; 5] = [
+        line_refs[0],
+        line_refs[1],
+        line_refs[2],
+        line_refs[3],
+        "tail",
+    ];
+    FileLogger::common_log_lines_fixed_width_into(&mixed_tail, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 5);
+    let cr_tail: [&str; 5] = [
+        line_refs[0],
+        line_refs[1],
+        line_refs[2],
+        line_refs[3],
+        "GET /api/v1/items/0004 status=200 ok=yes\r",
+    ];
+    FileLogger::common_log_lines_fixed_width_into(&cr_tail, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 5);
+    let short_lines: [&str; 2] = ["short_a", "short_b"];
+    FileLogger::common_log_lines_fixed_width_into(&short_lines, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 2);
+    let disabled: FileLogger = FileLogger::new("./logs", DISABLE_LOG_FILE_SIZE);
+    let _: &FileLogger = disabled.write_buffered(disabled.get_info_dir(), b"skip\n");
+    let _: &FileLogger = disabled.flush_buffered();
+    let root: PathBuf = temp_dir().join(format!("color_log_ring_test_{}", process::id()));
+    let _: io::Result<()> = remove_dir_all(&root);
+    let root_str: String = root.to_string_lossy().into_owned();
+    let logger: FileLogger = FileLogger::new(&root_str, 1_024_000);
+    let _: &FileLogger = logger.write_buffered(logger.get_info_dir(), b"");
+    let _: &FileLogger = logger.flush_buffered();
+    let mut i: usize = 0;
+    while i < 64 {
+        let _: &FileLogger =
+            logger.write_buffered(logger.get_info_dir(), b"buffered_record_line\n");
+        i += 1;
+    }
+    let _: &FileLogger = logger.write_buffered(logger.get_warn_dir(), b"switched_dir\n");
+    let overflow_chunk: Vec<u8> = vec![b'A'; 5000];
+    let _: &FileLogger = logger.write_buffered(logger.get_warn_dir(), &overflow_chunk);
+    let _: &FileLogger = logger.write_buffered(logger.get_warn_dir(), &overflow_chunk);
+    let oversized_chunk: Vec<u8> = vec![b'B'; 9000];
+    let _: &FileLogger = logger.write_buffered(logger.get_warn_dir(), &oversized_chunk);
+    let _: &FileLogger = logger.write_buffered(logger.get_warn_dir(), &oversized_chunk);
+    let _: &FileLogger = logger.write_buffered(logger.get_warn_dir(), b"pending_before_flush\n");
+    let _: &FileLogger = logger.flush_buffered();
+    let _: &FileLogger = logger.flush_buffered();
+    let root_clone: String = root_str.clone();
+    let handle: JoinHandle<()> = thread::spawn(move || {
+        let thread_logger: FileLogger = FileLogger::new(&root_clone, 1_024_000);
+        let _: &FileLogger =
+            thread_logger.write_buffered(thread_logger.get_debug_dir(), b"drop_flush_record\n");
+    });
+    handle.join().unwrap();
+    let debug_dir: PathBuf = root.join("debug");
+    let date_dir: PathBuf = read_dir(&debug_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let log_file: PathBuf = read_dir(&date_dir).unwrap().next().unwrap().unwrap().path();
+    let content: String = read_to_string(log_file).unwrap();
+    assert!(content.contains("drop_flush_record\n"));
+    let _: io::Result<()> = remove_dir_all(&root);
+}

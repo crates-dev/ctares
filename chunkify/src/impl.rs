@@ -1120,8 +1120,476 @@ impl Utf8Chunker {
     /// - `Vec<&'a str>` - Non-empty UTF-8 chunk slices whose concatenation equals `input`.
     #[inline]
     pub fn split_by_chars<'a>(input: &'a str, max_chars: usize) -> Vec<&'a str> {
-        let mut out: Vec<&'a str> = Vec::new();
-        Self::split_by_chars_into(input, max_chars, &mut out);
-        out
+        let mut chunks: Vec<&'a str> = Vec::new();
+        Self::split_by_chars_into(input, max_chars, &mut chunks);
+        chunks
+    }
+}
+
+/// Default configuration for [`GearChunker`] (2 KiB min / 8 KiB avg / 32 KiB max).
+impl Default for GearChunker {
+    /// Creates a [`GearChunker`] with default 2 KiB / 8 KiB / 32 KiB FastCDC parameters.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configured content-defined chunker.
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_GEAR_MIN_SIZE,
+            DEFAULT_GEAR_AVG_SIZE,
+            DEFAULT_GEAR_MAX_SIZE,
+        )
+    }
+}
+
+/// FastCDC normalized content-defined chunking and SIMD multi-block fingerprinting methods for [`GearChunker`].
+impl GearChunker {
+    /// Detects AVX2 availability at runtime in release `x86_64` builds.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the CPU supports AVX2 instructions.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_feature = "avx2"))]
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    fn has_x86_avx2() -> bool {
+        is_x86_feature_detected!("avx2")
+    }
+
+    /// Creates a [`GearChunker`] with normalized FastCDC `(min_size, avg_size, max_size)` bounds.
+    ///
+    /// Clamps `min_size >= 1`, `avg_size >= min_size`, and `max_size >= avg_size`, and derives
+    /// strict (`mask_s`) and relaxed (`mask_l`) upper-bit masks from `avg_size`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Minimum chunk size in bytes.
+    /// - `usize` - Target average chunk size in bytes.
+    /// - `usize` - Maximum chunk size in bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Configured [`GearChunker`] instance.
+    #[inline]
+    pub fn new(min_size: usize, avg_size: usize, max_size: usize) -> Self {
+        let min_clamped: usize = min_size.max(1);
+        let avg_clamped: usize = avg_size.max(min_clamped);
+        let max_clamped: usize = max_size.max(avg_clamped);
+        let bits: u32 = avg_clamped
+            .next_power_of_two()
+            .trailing_zeros()
+            .clamp(2, 30);
+        let s_bits: u32 = (bits + 1).min(31);
+        let l_bits: u32 = (bits - 1).max(1);
+        let mask_s: u64 = u64::MAX.wrapping_shl(64 - s_bits);
+        let mask_l: u64 = u64::MAX.wrapping_shl(64 - l_bits);
+        Self {
+            min_size: min_clamped,
+            avg_size: avg_clamped,
+            max_size: max_clamped,
+            mask_s,
+            mask_l,
+        }
+    }
+
+    /// Scans `ptr[start..limit]` with 2x-unrolled algebraic pair-sum Gear-hash for the first `(fp & mask) == 0`.
+    ///
+    /// Uses `(fp << 2) + (GEAR_TABLE_SHIFT1[b0] + GEAR_TABLE[b1])` to break the serial `fp` dependency
+    /// chain in half while remaining bit-for-bit identical to scalar Gear hashing.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer to readable chunk data.
+    /// - `usize` - Starting byte offset.
+    /// - `usize` - Exclusive upper scan offset.
+    /// - `u64` - Cut-point bitmask.
+    /// - `&mut u64` - Rolling 64-bit Gear fingerprint updated in place.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Exclusive end offset (`pos + 1`) of the first cut-point, or `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn scan_window_unrolled(
+        ptr: *const u8,
+        start: usize,
+        limit: usize,
+        mask: u64,
+        fp_ref: &mut u64,
+    ) -> Option<usize> {
+        let mut fp: u64 = *fp_ref;
+        let mut pos: usize = start;
+        let t0: *const u64 = GEAR_TABLE.as_ptr();
+        let t1: *const u64 = GEAR_TABLE_SHIFT1.as_ptr();
+        unsafe {
+            while pos + 4 <= limit {
+                let b0: usize = usize::from(*ptr.add(pos));
+                let b1: usize = usize::from(*ptr.add(pos + 1));
+                let g0: u64 = *t0.add(b0);
+                let pair01: u64 = (*t1.add(b0)).wrapping_add(*t0.add(b1));
+                let fp1: u64 = (fp << 1).wrapping_add(g0);
+                let fp2: u64 = (fp << 2).wrapping_add(pair01);
+                if ((fp1 & mask) == 0) | ((fp2 & mask) == 0) {
+                    if (fp1 & mask) == 0 {
+                        *fp_ref = fp1;
+                        return Some(pos + 1);
+                    }
+                    *fp_ref = fp2;
+                    return Some(pos + 2);
+                }
+                let b2: usize = usize::from(*ptr.add(pos + 2));
+                let b3: usize = usize::from(*ptr.add(pos + 3));
+                let g2: u64 = *t0.add(b2);
+                let pair23: u64 = (*t1.add(b2)).wrapping_add(*t0.add(b3));
+                let fp3: u64 = (fp2 << 1).wrapping_add(g2);
+                let fp4: u64 = (fp2 << 2).wrapping_add(pair23);
+                if ((fp3 & mask) == 0) | ((fp4 & mask) == 0) {
+                    if (fp3 & mask) == 0 {
+                        *fp_ref = fp3;
+                        return Some(pos + 3);
+                    }
+                    *fp_ref = fp4;
+                    return Some(pos + 4);
+                }
+                fp = fp4;
+                pos += 4;
+            }
+            while pos < limit {
+                let b: usize = usize::from(*ptr.add(pos));
+                fp = (fp << 1).wrapping_add(*t0.add(b));
+                if (fp & mask) == 0 {
+                    *fp_ref = fp;
+                    return Some(pos + 1);
+                }
+                pos += 1;
+            }
+        }
+        *fp_ref = fp;
+        None
+    }
+
+    /// Computes the byte length of the next content-defined chunk starting at `data[0]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Remaining input byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Length of the next chunk (`0` only when `data` is empty).
+    #[inline]
+    pub fn next_chunk_len(&self, data: &[u8]) -> usize {
+        let len: usize = data.len();
+        let min_size: usize = self.get_min_size();
+        if len <= min_size {
+            return len;
+        }
+        let end_limit: usize = len.min(self.get_max_size());
+        let normal_limit: usize = end_limit.min(self.get_avg_size());
+        let ptr: *const u8 = data.as_ptr();
+        let mut fp: u64 = 0;
+        if let Some(cut) = unsafe {
+            Self::scan_window_unrolled(ptr, min_size, normal_limit, self.get_mask_s(), &mut fp)
+        } {
+            return cut;
+        }
+        if let Some(cut) = unsafe {
+            Self::scan_window_unrolled(ptr, normal_limit, end_limit, self.get_mask_l(), &mut fp)
+        } {
+            return cut;
+        }
+        end_limit
+    }
+
+    /// Writes all ascending content-defined chunk end offsets of `data` into reusable `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice to partition.
+    /// - `&mut Vec<usize>` - Reusable destination vector cleared before writing.
+    #[inline]
+    pub fn chunk_boundaries_into(&self, data: &[u8], out: &mut Vec<usize>) {
+        out.clear();
+        let len: usize = data.len();
+        if len == 0 {
+            return;
+        }
+        let est: usize = len / self.get_avg_size().max(1) + 2;
+        if out.capacity() < est {
+            out.reserve(est);
+        }
+        let mut pos: usize = 0;
+        while pos < len {
+            let chunk_len: usize = self.next_chunk_len(&data[pos..]);
+            pos += chunk_len;
+            out.push(pos);
+        }
+    }
+
+    /// Splits `data` into content-defined borrowed byte slices directly into reusable `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a [u8]` - Input byte slice to split.
+    /// - `&mut Vec<&'a [u8]>` - Reusable destination vector cleared before writing.
+    #[inline]
+    pub fn split_into<'a>(&self, data: &'a [u8], out: &mut Vec<&'a [u8]>) {
+        out.clear();
+        let len: usize = data.len();
+        if len == 0 {
+            return;
+        }
+        let est: usize = len / self.get_avg_size().max(1) + 2;
+        if out.capacity() < est {
+            out.reserve(est);
+        }
+        let mut pos: usize = 0;
+        while pos < len {
+            let chunk_len: usize = self.next_chunk_len(&data[pos..]);
+            let next: usize = pos + chunk_len;
+            out.push(&data[pos..next]);
+            pos = next;
+        }
+    }
+
+    /// Continues a 64-bit Gear-hash fingerprint over `data` using 2x-unrolled algebraic pair sums.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Initial rolling Gear fingerprint.
+    /// - `&[u8]` - Input byte slice to absorb.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Updated 64-bit Gear fingerprint.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn fingerprint_from(mut fp: u64, data: &[u8]) -> u64 {
+        let len: usize = data.len();
+        let ptr: *const u8 = data.as_ptr();
+        let t0: *const u64 = GEAR_TABLE.as_ptr();
+        let t1: *const u64 = GEAR_TABLE_SHIFT1.as_ptr();
+        let mut pos: usize = 0;
+        unsafe {
+            while pos + 4 <= len {
+                let b0: usize = usize::from(*ptr.add(pos));
+                let b1: usize = usize::from(*ptr.add(pos + 1));
+                let b2: usize = usize::from(*ptr.add(pos + 2));
+                let b3: usize = usize::from(*ptr.add(pos + 3));
+                let pair01: u64 = (*t1.add(b0)).wrapping_add(*t0.add(b1));
+                let pair23: u64 = (*t1.add(b2)).wrapping_add(*t0.add(b3));
+                fp = (fp << 2).wrapping_add(pair01);
+                fp = (fp << 2).wrapping_add(pair23);
+                pos += 4;
+            }
+            while pos < len {
+                let b: usize = usize::from(*ptr.add(pos));
+                fp = (fp << 1).wrapping_add(*t0.add(b));
+                pos += 1;
+            }
+        }
+        fp
+    }
+
+    /// Computes the 64-bit Gear-hash fingerprint of `data`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - 64-bit Gear fingerprint.
+    #[inline]
+    pub fn fingerprint(data: &[u8]) -> u64 {
+        Self::fingerprint_from(0, data)
+    }
+
+    /// Computes Gear-hash fingerprints for four blocks simultaneously via 2x-unrolled NEON `uint64x2_t`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&[u8]; 4]` - Four independent input byte slices.
+    ///
+    /// # Returns
+    ///
+    /// - `[u64; 4]` - Exact 64-bit Gear fingerprints for all four blocks.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn fingerprint_quad_neon(blocks: [&[u8]; 4]) -> [u64; 4] {
+        let common: usize = blocks[0]
+            .len()
+            .min(blocks[1].len())
+            .min(blocks[2].len())
+            .min(blocks[3].len());
+        let p0: *const u8 = blocks[0].as_ptr();
+        let p1: *const u8 = blocks[1].as_ptr();
+        let p2: *const u8 = blocks[2].as_ptr();
+        let p3: *const u8 = blocks[3].as_ptr();
+        let t0: *const u64 = GEAR_TABLE.as_ptr();
+        let t1: *const u64 = GEAR_TABLE_SHIFT1.as_ptr();
+        unsafe {
+            let mut v01: uint64x2_t = vdupq_n_u64(0);
+            let mut v23: uint64x2_t = vdupq_n_u64(0);
+            let mut pos: usize = 0;
+            while pos + 2 <= common {
+                let s0: u64 = (*t1.add(usize::from(*p0.add(pos))))
+                    .wrapping_add(*t0.add(usize::from(*p0.add(pos + 1))));
+                let s1: u64 = (*t1.add(usize::from(*p1.add(pos))))
+                    .wrapping_add(*t0.add(usize::from(*p1.add(pos + 1))));
+                let s2: u64 = (*t1.add(usize::from(*p2.add(pos))))
+                    .wrapping_add(*t0.add(usize::from(*p2.add(pos + 1))));
+                let s3: u64 = (*t1.add(usize::from(*p3.add(pos))))
+                    .wrapping_add(*t0.add(usize::from(*p3.add(pos + 1))));
+                let add01: [u64; 2] = [s0, s1];
+                let add23: [u64; 2] = [s2, s3];
+                v01 = vaddq_u64(vshlq_n_u64::<2>(v01), vld1q_u64(add01.as_ptr()));
+                v23 = vaddq_u64(vshlq_n_u64::<2>(v23), vld1q_u64(add23.as_ptr()));
+                pos += 2;
+            }
+            let f0: u64 = Self::fingerprint_from(vgetq_lane_u64::<0>(v01), &blocks[0][pos..]);
+            let f1: u64 = Self::fingerprint_from(vgetq_lane_u64::<1>(v01), &blocks[1][pos..]);
+            let f2: u64 = Self::fingerprint_from(vgetq_lane_u64::<0>(v23), &blocks[2][pos..]);
+            let f3: u64 = Self::fingerprint_from(vgetq_lane_u64::<1>(v23), &blocks[3][pos..]);
+            [f0, f1, f2, f3]
+        }
+    }
+
+    /// Computes Gear-hash fingerprints for four blocks simultaneously via 4-lane AVX2 `__m256i`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&[u8]; 4]` - Four independent input byte slices.
+    ///
+    /// # Returns
+    ///
+    /// - `[u64; 4]` - Exact 64-bit Gear fingerprints for all four blocks.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn fingerprint_quad_avx2(blocks: [&[u8]; 4]) -> [u64; 4] {
+        let common: usize = blocks[0]
+            .len()
+            .min(blocks[1].len())
+            .min(blocks[2].len())
+            .min(blocks[3].len());
+        let p0: *const u8 = blocks[0].as_ptr();
+        let p1: *const u8 = blocks[1].as_ptr();
+        let p2: *const u8 = blocks[2].as_ptr();
+        let p3: *const u8 = blocks[3].as_ptr();
+        let t0: *const u64 = GEAR_TABLE.as_ptr();
+        let t1: *const u64 = GEAR_TABLE_SHIFT1.as_ptr();
+        let mut acc: __m256i = _mm256_setzero_si256();
+        let mut pos: usize = 0;
+        unsafe {
+            while pos + 2 <= common {
+                let s0: u64 = (*t1.add(usize::from(*p0.add(pos))))
+                    .wrapping_add(*t0.add(usize::from(*p0.add(pos + 1))));
+                let s1: u64 = (*t1.add(usize::from(*p1.add(pos))))
+                    .wrapping_add(*t0.add(usize::from(*p1.add(pos + 1))));
+                let s2: u64 = (*t1.add(usize::from(*p2.add(pos))))
+                    .wrapping_add(*t0.add(usize::from(*p2.add(pos + 1))));
+                let s3: u64 = (*t1.add(usize::from(*p3.add(pos))))
+                    .wrapping_add(*t0.add(usize::from(*p3.add(pos + 1))));
+                let sums: __m256i = _mm256_set_epi64x(s3 as i64, s2 as i64, s1 as i64, s0 as i64);
+                acc = _mm256_add_epi64(_mm256_slli_epi64::<2>(acc), sums);
+                pos += 2;
+            }
+            let mut lanes: [u64; 4] = [0u64; 4];
+            _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc);
+            [
+                Self::fingerprint_from(lanes[0], &blocks[0][pos..]),
+                Self::fingerprint_from(lanes[1], &blocks[1][pos..]),
+                Self::fingerprint_from(lanes[2], &blocks[2][pos..]),
+                Self::fingerprint_from(lanes[3], &blocks[3][pos..]),
+            ]
+        }
+    }
+
+    /// Computes 64-bit Gear-hash fingerprints for a batch of blocks into reusable `out` using SIMD.
+    ///
+    /// Processes four blocks in parallel with 2x-unrolled NEON `uint64x2_t` (on `aarch64`) or
+    /// 4-lane AVX2 `__m256i` (on `x86_64`), matching [`GearChunker::fingerprint`] bit for bit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&[u8]]` - Batch of byte blocks to fingerprint.
+    /// - `&mut Vec<u64>` - Reusable destination vector cleared before writing.
+    #[inline]
+    pub fn fingerprint_blocks_into(blocks: &[&[u8]], out: &mut Vec<u64>) {
+        out.clear();
+        let len: usize = blocks.len();
+        if len == 0 {
+            return;
+        }
+        if out.capacity() < len {
+            out.reserve(len);
+        }
+        let dst: *mut u64 = out.as_mut_ptr();
+        let mut i: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        while i + 4 <= len {
+            let quad: [u64; 4] = unsafe {
+                Self::fingerprint_quad_neon([
+                    *blocks.get_unchecked(i),
+                    *blocks.get_unchecked(i + 1),
+                    *blocks.get_unchecked(i + 2),
+                    *blocks.get_unchecked(i + 3),
+                ])
+            };
+            unsafe {
+                dst.add(i).write(quad[0]);
+                dst.add(i + 1).write(quad[1]);
+                dst.add(i + 2).write(quad[2]);
+                dst.add(i + 3).write(quad[3]);
+            }
+            i += 4;
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+        if len >= 4 {
+            let use_avx2: bool = {
+                #[cfg(target_feature = "avx2")]
+                {
+                    true
+                }
+                #[cfg(not(target_feature = "avx2"))]
+                {
+                    Self::has_x86_avx2()
+                }
+            };
+            if use_avx2 {
+                while i + 4 <= len {
+                    let quad: [u64; 4] = unsafe {
+                        Self::fingerprint_quad_avx2([
+                            *blocks.get_unchecked(i),
+                            *blocks.get_unchecked(i + 1),
+                            *blocks.get_unchecked(i + 2),
+                            *blocks.get_unchecked(i + 3),
+                        ])
+                    };
+                    unsafe {
+                        dst.add(i).write(quad[0]);
+                        dst.add(i + 1).write(quad[1]);
+                        dst.add(i + 2).write(quad[2]);
+                        dst.add(i + 3).write(quad[3]);
+                    }
+                    i += 4;
+                }
+            }
+        }
+        while i < len {
+            let fp: u64 = Self::fingerprint(unsafe { blocks.get_unchecked(i) });
+            unsafe {
+                dst.add(i).write(fp);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
     }
 }

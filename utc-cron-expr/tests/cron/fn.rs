@@ -794,3 +794,52 @@ fn test_cron_prev_n_before_stateful_cursor_exact_parity() {
         UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600 + 45 * 60
     );
 }
+
+#[test]
+fn test_cron_next_n_into_simd_uniform_and_multi_hm_weekdays() {
+    let base: i64 = UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 12 * 3600 + 5 * 60;
+    let uniform: CronSchedule = CronSchedule::parse("*/5 * * * *").unwrap();
+    let mut out: Vec<i64> = Vec::new();
+    for &n in &[0usize, 1, 5, 9, 17, 64, 1024] {
+        uniform.next_n_into(base, n, &mut out);
+        assert_eq!(out.len(), n);
+        let mut cur: i64 = base;
+        for &ts in &out {
+            assert_eq!(ts, uniform.next_after(cur).unwrap());
+            cur = ts;
+        }
+    }
+    let biz: CronSchedule = CronSchedule::parse("0,15,30,45 9-17 * * 1-5").unwrap();
+    let anchors: [i64; 3] = [
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 12 * 3600 + 5 * 60,
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 17 * 3600 + 40 * 60,
+        UtcDateTime::days_from_civil(2026, 6, 19) * 86_400 + 20 * 3600,
+    ];
+    for &anchor in &anchors {
+        for &n in &[16usize, 17, 37, 100, 1024] {
+            biz.next_n_into(anchor, n, &mut out);
+            assert_eq!(out.len(), n);
+            let mut cur: i64 = anchor;
+            for &ts in &out {
+                assert_eq!(ts, biz.next_after(cur).unwrap());
+                cur = ts;
+            }
+        }
+    }
+    let odd_per_day: CronSchedule = CronSchedule::parse("0,20,40 9,13,17 * * 1,3,5").unwrap();
+    odd_per_day.next_n_into(base, 40, &mut out);
+    assert_eq!(out.len(), 40);
+    let mut cur: i64 = base;
+    for &ts in &out {
+        assert_eq!(ts, odd_per_day.next_after(cur).unwrap());
+        cur = ts;
+    }
+    let dense_day: CronSchedule = CronSchedule::parse("*/2 * * * 1-5").unwrap();
+    dense_day.next_n_into(base, 32, &mut out);
+    assert_eq!(out.len(), 32);
+    let mut dcur: i64 = base;
+    for &ts in &out {
+        assert_eq!(ts, dense_day.next_after(dcur).unwrap());
+        dcur = ts;
+    }
+}

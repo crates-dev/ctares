@@ -629,3 +629,251 @@ fn test_verify_webhook_raw_benchmark_and_varying_timestamps() {
         "[bench stripe-pay-server] verify_raw_fixed_ts={fixed_ns:.2}ns/op verify_raw_varying_ts={varying_ns:.2}ns/op"
     );
 }
+
+#[test]
+fn test_verify_batch_into_covers_multi_buffer_lengths_and_fallbacks() {
+    let base_ts: i64 = 1_700_000_000;
+    let mut out: Vec<Result<i64, WebhookError>> = vec![Err(WebhookError::EmptySecret)];
+    WebhookEvent::verify_batch_into(&[], SECRET, base_ts, DEFAULT_TOLERANCE_SECONDS, &mut out);
+    assert!(out.is_empty());
+    WebhookEvent::verify_batch_into(
+        &[("t=1,v1=abc", PAYLOAD)],
+        "",
+        base_ts,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert_eq!(out, vec![Err(WebhookError::EmptySecret)]);
+    let short_payloads: [String; 8] = [
+        String::from("short_0"),
+        String::from("short_1_payload"),
+        String::from("short_2_xx"),
+        String::from("short_3_yyyy"),
+        String::from("short_4_z"),
+        String::from("short_5_abc"),
+        String::from("short_6_defg"),
+        String::from("short_7_hijkl"),
+    ];
+    let medium_payloads: [String; 8] = [
+        "m".repeat(80),
+        "n".repeat(84),
+        "o".repeat(90),
+        "p".repeat(96),
+        "q".repeat(72),
+        "r".repeat(76),
+        "s".repeat(88),
+        "t".repeat(92),
+    ];
+    let mixed_payloads: [String; 8] = [
+        "a".repeat(20),
+        "b".repeat(52),
+        "c".repeat(53),
+        "d".repeat(120),
+        "e".repeat(180),
+        "f".repeat(10),
+        "g".repeat(115),
+        "h".repeat(140),
+    ];
+    for group in [&short_payloads, &medium_payloads, &mixed_payloads] {
+        let mut headers: Vec<String> = Vec::with_capacity(8);
+        let mut idx: usize = 0;
+        while idx < 8 {
+            let ts: i64 = base_ts + (idx as i64);
+            let mut sig: String = WebhookEvent::new(group[idx].clone(), ts, String::new())
+                .compute_signature(SECRET)
+                .unwrap();
+            if idx == 3 || idx == 6 {
+                sig.replace_range(0..1, if sig.starts_with('a') { "b" } else { "a" });
+            }
+            headers.push(format!("t={ts},v1={sig}"));
+            idx += 1;
+        }
+        let items: Vec<(&str, &str)> = headers
+            .iter()
+            .zip(group.iter())
+            .map(|(h, p): (&String, &String)| (h.as_str(), p.as_str()))
+            .collect();
+        WebhookEvent::verify_batch_into(
+            &items,
+            SECRET,
+            base_ts + 10,
+            DEFAULT_TOLERANCE_SECONDS,
+            &mut out,
+        );
+        assert_eq!(out.len(), 8);
+        let mut j: usize = 0;
+        while j < 8 {
+            let expected: Result<i64, WebhookError> = WebhookEvent::verify_webhook_raw(
+                items[j].0,
+                items[j].1,
+                SECRET,
+                base_ts + 10,
+                DEFAULT_TOLERANCE_SECONDS,
+            );
+            assert_eq!(out[j], expected);
+            j += 1;
+        }
+    }
+    let long_eq_payloads: [String; 8] = [
+        "L".repeat(130),
+        "M".repeat(135),
+        "N".repeat(140),
+        "O".repeat(145),
+        "P".repeat(131),
+        "Q".repeat(136),
+        "R".repeat(141),
+        "S".repeat(146),
+    ];
+    let long_headers: Vec<String> = long_eq_payloads
+        .iter()
+        .enumerate()
+        .map(|(idx, p): (usize, &String)| {
+            let ts: i64 = base_ts + idx as i64;
+            let sig: String = WebhookEvent::new(p.clone(), ts, String::new())
+                .compute_signature(SECRET)
+                .unwrap();
+            format!("t={ts},v1={sig}")
+        })
+        .collect();
+    let long_items: Vec<(&str, &str)> = long_headers
+        .iter()
+        .zip(long_eq_payloads.iter())
+        .map(|(h, p): (&String, &String)| (h.as_str(), p.as_str()))
+        .collect();
+    WebhookEvent::verify_batch_into(
+        &long_items,
+        SECRET,
+        base_ts + 10,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    for (idx, res) in out.iter().enumerate() {
+        assert_eq!(*res, Ok(base_ts + idx as i64));
+    }
+    let valid_sig: String = WebhookEvent::new(String::from(PAYLOAD), base_ts, String::new())
+        .compute_signature(SECRET)
+        .unwrap();
+    let canonical_ok: String = format!("t={base_ts},v1={valid_sig}");
+    let non_canonical_ok: String = format!("v0=legacy,t={base_ts},v1={valid_sig}");
+    let stale_hdr: String = format!("t={},v1={valid_sig}", base_ts - 1000);
+    let mut bad_sig: String = valid_sig.clone();
+    bad_sig.replace_range(0..1, if bad_sig.starts_with('0') { "1" } else { "0" });
+    let non_canonical_bad: String = format!("v0=legacy,t={base_ts},v1={bad_sig}");
+    let mixed_fallback: [(&str, &str); 10] = [
+        (&canonical_ok, PAYLOAD),
+        (&non_canonical_ok, PAYLOAD),
+        (&stale_hdr, PAYLOAD),
+        ("t=1700000000,v1=short", PAYLOAD),
+        ("no_sig_header", PAYLOAD),
+        (&non_canonical_bad, PAYLOAD),
+        (&canonical_ok, "wrong_payload"),
+        ("v0=x,t=100,v1=deadbeef", PAYLOAD),
+        (&canonical_ok, PAYLOAD),
+        (&non_canonical_ok, PAYLOAD),
+    ];
+    WebhookEvent::verify_batch_into(
+        &mixed_fallback,
+        SECRET,
+        base_ts + 10,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert_eq!(out.len(), mixed_fallback.len());
+    for (idx, &(h, p)) in mixed_fallback.iter().enumerate() {
+        assert_eq!(
+            out[idx],
+            WebhookEvent::verify_webhook_raw(h, p, SECRET, base_ts + 10, DEFAULT_TOLERANCE_SECONDS)
+        );
+    }
+    let pad_mix_payloads: [String; 12] = [
+        "A".repeat(10),
+        "B".repeat(48),
+        "C".repeat(150),
+        "D".repeat(115),
+        "E".repeat(48),
+        "F".repeat(48),
+        "G".repeat(48),
+        "H".repeat(48),
+        "I".repeat(60),
+        "J".repeat(120),
+        "K".repeat(190),
+        "L".repeat(200),
+    ];
+    let pad_mix_headers: Vec<String> = pad_mix_payloads
+        .iter()
+        .enumerate()
+        .map(|(idx, p): (usize, &String)| {
+            let ts: i64 = base_ts + idx as i64;
+            let sig: String = WebhookEvent::new(p.clone(), ts, String::new())
+                .compute_signature(SECRET)
+                .unwrap();
+            format!("t={ts},v1={sig}")
+        })
+        .collect();
+    let pad_mix_items: Vec<(&str, &str)> = pad_mix_headers
+        .iter()
+        .zip(pad_mix_payloads.iter())
+        .map(|(h, p): (&String, &String)| (h.as_str(), p.as_str()))
+        .collect();
+    WebhookEvent::verify_batch_into(
+        &pad_mix_items,
+        SECRET,
+        base_ts + 10,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    for (idx, res) in out.iter().enumerate() {
+        assert_eq!(*res, Ok(base_ts + idx as i64));
+    }
+    let bad_80_alt: String = format!("v1={valid_sig},t={base_ts}");
+    let bad_80_comma: String = format!("t={base_ts},v1=abc,v0={}", "0".repeat(57));
+    let bad_80_ts_swar: String = format!("t=1700000x00,v1={valid_sig}");
+    let bad_80_ts_d8: String = format!("t=17000000x0,v1={valid_sig}");
+    let bad_80_ts_d9: String = format!("t=170000000x,v1={valid_sig}");
+    let canonical_bad_quad: [(&str, &str); 4] = [
+        (&canonical_ok, "forged_0"),
+        (&canonical_ok, "forged_1"),
+        (&canonical_ok, "forged_2"),
+        (&canonical_ok, "forged_3"),
+    ];
+    WebhookEvent::verify_batch_into(
+        &canonical_bad_quad,
+        SECRET,
+        base_ts + 10,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert!(
+        out.iter()
+            .all(|r: &Result<i64, WebhookError>| *r == Err(WebhookError::SignatureMismatch))
+    );
+    let canon_parse_edges: [(&str, &str); 5] = [
+        (&bad_80_alt, PAYLOAD),
+        (&bad_80_comma, PAYLOAD),
+        (&bad_80_ts_swar, PAYLOAD),
+        (&bad_80_ts_d8, PAYLOAD),
+        (&bad_80_ts_d9, PAYLOAD),
+    ];
+    WebhookEvent::verify_batch_into(
+        &canon_parse_edges,
+        SECRET,
+        base_ts + 10,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert_eq!(out.len(), 5);
+    let canon_stale_quad: [(&str, &str); 4] = [
+        (&canonical_ok, PAYLOAD),
+        (&canonical_ok, PAYLOAD),
+        (&canonical_ok, PAYLOAD),
+        (&stale_hdr, PAYLOAD),
+    ];
+    WebhookEvent::verify_batch_into(
+        &canon_stale_quad,
+        SECRET,
+        base_ts + 10,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert_eq!(out[3], Err(WebhookError::TimestampOutOfTolerance));
+}
