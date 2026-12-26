@@ -769,16 +769,7 @@ impl<'a> ColorOutputList<'a> {
     /// - `&[ColorOutput<'_>]` - Slice of output configurations to execute.
     pub fn output_list(output_list: &[ColorOutput<'_>]) {
         with_output_scratch(|buf: &mut String| {
-            for item in output_list {
-                write_styled_segment(
-                    buf,
-                    item.text,
-                    &item.color,
-                    &item.bg_color,
-                    item.bold,
-                    item.endl,
-                );
-            }
+            write_styled_list(buf, output_list);
         });
     }
 
@@ -790,22 +781,8 @@ impl<'a> ColorOutputList<'a> {
     #[inline]
     pub fn to_ansi_string(&self) -> String {
         let Self(items) = self;
-        let mut cap: usize = 0;
-        for item in items {
-            let ColorOutput { text, .. } = item;
-            cap += text.len() + 24;
-        }
-        let mut out: String = String::with_capacity(cap);
-        for item in items {
-            let ColorOutput {
-                text,
-                color,
-                bg_color,
-                bold,
-                endl,
-            } = item;
-            write_styled_segment(&mut out, text, color, bg_color, *bold, *endl);
-        }
+        let mut out: String = String::new();
+        write_styled_list(&mut out, items);
         out
     }
 
@@ -818,22 +795,7 @@ impl<'a> ColorOutputList<'a> {
     pub fn write_ansi_into(&self, out: &mut String) {
         out.clear();
         let Self(items) = self;
-        let mut cap: usize = 0;
-        for item in items {
-            let ColorOutput { text, .. } = item;
-            cap += text.len() + 24;
-        }
-        out.reserve(cap);
-        for item in items {
-            let ColorOutput {
-                text,
-                color,
-                bg_color,
-                bold,
-                endl,
-            } = item;
-            write_styled_segment(out, text, color, bg_color, *bold, *endl);
-        }
+        write_styled_list(out, items);
     }
 }
 

@@ -138,14 +138,22 @@ impl Context {
         false
     }
 
-    /// Rebinds a reused `Context` to a new accepted stream and request payload without reallocating.
+    /// Rebinds a reused `Context` to a new accepted stream and request payload without locking when uniquely owned.
     ///
     /// # Arguments
     ///
     /// - `ArcRwLockStream` - The accepted connection stream.
     /// - `&[u8]` - Incoming request payload bytes.
     #[inline(always)]
-    pub(crate) fn rebind_connection(&self, stream: ArcRwLockStream, request_bytes: &[u8]) {
+    pub(crate) fn rebind_connection(&mut self, stream: ArcRwLockStream, request_bytes: &[u8]) {
+        let Self(arc_lock) = self;
+        if let Some(rw_lock) = Arc::get_mut(arc_lock) {
+            let inner: &mut ContextData = rw_lock.get_mut().unwrap_or_else(PoisonError::into_inner);
+            inner.stream = Some(stream);
+            inner.request.clear();
+            inner.request.extend_from_slice(request_bytes);
+            return;
+        }
         let mut inner: sync::RwLockWriteGuard<'_, ContextData> = self.write_sync();
         inner.stream = Some(stream);
         inner.request.clear();
@@ -575,6 +583,9 @@ impl Context {
 
     /// Attempts to send multiple disjoint byte slices through the stream via vectored I/O.
     ///
+    /// Avoids cloning `ArcRwLockStream` when a stack-allocated `<= 16`-slice batch completes
+    /// immediately via non-blocking `try_write_vectored`.
+    ///
     /// # Arguments
     ///
     /// - `&[&[u8]]` - Ordered payload slices to send.
@@ -584,6 +595,44 @@ impl Context {
     /// - `Result<(), ResponseError>` - `Ok(())` on success, or an error on failure.
     #[inline(always)]
     pub async fn try_send_vectored(&self, bufs: &[&[u8]]) -> Result<(), ResponseError> {
+        if bufs.len() <= VECTORED_STACK_CAP {
+            let mut stack: [MaybeUninit<IoSlice<'_>>; VECTORED_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; VECTORED_STACK_CAP];
+            let mut count: usize = 0;
+            for &buf in bufs {
+                if !buf.is_empty() {
+                    stack[count].write(IoSlice::new(buf));
+                    count += 1;
+                }
+            }
+            let (stream, start_idx): (ArcRwLockStream, usize) = {
+                let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
+                if ctx.aborted || ctx.closed {
+                    return Err(ResponseError::Terminated);
+                }
+                let Some(s) = ctx.stream.as_ref() else {
+                    return Err(ResponseError::NotFoundStream);
+                };
+                if count == 0 {
+                    return Ok(());
+                }
+                let slices: &mut [IoSlice<'_>] = unsafe {
+                    slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<IoSlice<'_>>(), count)
+                };
+                let mut idx: usize = 0;
+                if let Some(written) = s.try_write_vectored_immediate(slices) {
+                    ArcRwLockStream::advance_io_slices(slices, &mut idx, written);
+                    if idx >= count {
+                        return Ok(());
+                    }
+                }
+                (s.clone(), idx)
+            };
+            let slices: &mut [IoSlice<'_>] = unsafe {
+                slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<IoSlice<'_>>(), count)
+            };
+            return stream.send_io_slices_from(slices, start_idx).await;
+        }
         let stream: ArcRwLockStream = {
             let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             if ctx.aborted || ctx.closed {

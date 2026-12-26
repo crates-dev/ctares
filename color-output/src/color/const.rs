@@ -19,6 +19,17 @@ pub(crate) const SGR_BYTE: u8 = b'm';
 /// Reset all graphic rendition attributes.
 pub(crate) const SGR_RESET: &str = "\x1b[0m";
 
+/// Native-endian `u32` representation of `"\x1b[0m"` for single-instruction SGR reset stores.
+pub(crate) const SGR_RESET_U32: u32 = u32::from_ne_bytes(*b"\x1b[0m");
+
+/// Per-lane bit weights packing four 16-byte NEON masks into one `u64` via `vpaddq_u8`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_BIT_WEIGHTS: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+/// Upper bound in bytes of ANSI framing overhead per styled segment including unaligned store slack.
+pub(crate) const MAX_STYLED_OVERHEAD: usize = 48;
+
 /// Precomputed bold default-color SGR prefix used by timestamped log macros.
 pub(crate) const DEFAULT_BOLD_PREFIX: &str = "\x1b[1;;38;2;255;255;255m";
 
@@ -55,8 +66,14 @@ pub(crate) const MAX_HEX_COLOR: u32 = 0xFFFFFF;
 /// Prefix for 24-bit RGB foreground SGR sequences.
 pub(crate) const RGB_FG_PREFIX: &str = "38;2;";
 
+/// First 4 bytes of `RGB_FG_PREFIX` packed as native-endian `u32` for direct stores.
+pub(crate) const RGB_FG_PREFIX_U32: u32 = u32::from_ne_bytes(*b"38;2");
+
 /// Prefix for 24-bit RGB background SGR sequences.
 pub(crate) const RGB_BG_PREFIX: &str = "48;2;";
+
+/// First 4 bytes of `RGB_BG_PREFIX` packed as native-endian `u32` for direct stores.
+pub(crate) const RGB_BG_PREFIX_U32: u32 = u32::from_ne_bytes(*b"48;2");
 
 /// Precomputed two-digit ASCII decimal pairs from `00` to `99`.
 pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\

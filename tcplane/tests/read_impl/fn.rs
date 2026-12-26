@@ -61,18 +61,44 @@ fn test_try_send_vectored_stack_and_heap_paths() {
         let client: TcpStream = TcpStream::connect(addr).await.unwrap();
         let (mut server, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
         let stream: ArcRwLockStream = ArcRwLockStream::from_stream(client);
+        stream.try_send_vectored(&[b"", b""]).await.unwrap();
         let empty_many: [&[u8]; 18] = [b""; 18];
         stream.try_send_vectored(&empty_many).await.unwrap();
         let stack_slices: [&[u8]; 4] = [b"ab", b"", b"cd", b"ef"];
         stream.try_send_vectored(&stack_slices).await.unwrap();
+        let hold_s: ArcRwLockStream = stream.clone();
+        let holder: JoinHandle<()> = tokio::spawn(async move {
+            let _r: RwLockReadGuard<'_, TcpStream> = hold_s.read().await;
+            sleep(Duration::from_millis(15)).await;
+        });
+        sleep(Duration::from_millis(4)).await;
         let heap_slices: [&[u8]; 18] = [
             b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"a", b"b", b"c", b"d",
             b"e", b"f", b"", b"g",
         ];
         stream.try_send_vectored(&heap_slices).await.unwrap();
+        holder.await.unwrap();
+        let big_x: Vec<u8> = vec![b'x'; 1024 * 1024];
+        let big_y: Vec<u8> = vec![b'y'; 1024 * 1024];
+        let reader: JoinHandle<Vec<u8>> = tokio::spawn(async move {
+            sleep(Duration::from_millis(10)).await;
+            let mut buf: Vec<u8> = Vec::new();
+            let _: usize = server.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+        stream
+            .try_send_vectored(&[big_x.as_slice(), big_y.as_slice()])
+            .await
+            .unwrap();
         stream.try_shutdown().await.unwrap();
-        let mut received: Vec<u8> = Vec::new();
-        let _: usize = server.read_to_end(&mut received).await.unwrap();
-        assert_eq!(received, b"abcdef0123456789abcdefg");
+        let received: Vec<u8> = reader.await.unwrap();
+        assert_eq!(received.len(), 23 + big_x.len() + big_y.len());
+        assert!(received.starts_with(b"abcdef0123456789abcdefg"));
+        let mut ctx_unique: Context = Context::new();
+        ctx_unique.rebind_connection(stream.clone(), b"unique-req");
+        assert_eq!(ctx_unique.get_request().await, b"unique-req");
+        let _shared_ref: Context = ctx_unique.clone();
+        ctx_unique.rebind_connection(stream, b"shared-req");
+        assert_eq!(ctx_unique.get_request().await, b"shared-req");
     });
 }

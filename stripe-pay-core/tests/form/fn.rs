@@ -240,4 +240,77 @@ fn form_percent_encode_simd_all_bytes_and_chunk_boundaries() {
     let enc_mixed: String = FormField::percent_encode(&long_mixed);
     assert!(enc_mixed.contains("%26"));
     assert!(enc_mixed.contains("xyz+0123456789-_"));
+    let over_stack_plain: String = "a".repeat(200);
+    assert_eq!(
+        FormField::percent_encode(&over_stack_plain),
+        over_stack_plain
+    );
+    let over_stack_spaces: String = "a ".repeat(100);
+    assert_eq!(
+        FormField::percent_encode(&over_stack_spaces),
+        "a+".repeat(100)
+    );
+    let over_stack_reserved: String = "a=".repeat(100);
+    assert_eq!(
+        FormField::percent_encode(&over_stack_reserved),
+        "a%3D".repeat(100)
+    );
+    let tier_cases: [&str; 6] = [
+        "&a&ab&abc&abcd&&",
+        "&abcd&abcde&abc&",
+        "&abcdefgh&abcdef",
+        "a&bcdefghijklmno",
+        "ab&cdefgh&ijklmn",
+        "abcdefghijklmno&",
+    ];
+    for case in tier_cases {
+        let got: String = FormField::percent_encode(case);
+        assert_eq!(got, case.replace('&', "%26"));
+    }
+    let long_charge: String = "ch_".to_owned() + &"x=".repeat(100);
+    let long_refund_full: String =
+        FormParams::encode_create_refund(&long_charge, None, RefundReason::Duplicate);
+    assert!(long_refund_full.starts_with("charge=ch_x%3D"));
+    assert!(long_refund_full.ends_with("&reason=duplicate"));
+    let long_refund_partial: String = FormParams::encode_create_refund(
+        &long_charge,
+        Some(Money::from_minor(750, Currency::Usd)),
+        RefundReason::Fraudulent,
+    );
+    assert!(long_refund_partial.starts_with("amount=750&charge=ch_x%3D"));
+    let long_pi: String = "pi_".to_owned() + &"p=".repeat(100);
+    let long_pm: String = "pm_".to_owned() + &"m=".repeat(100);
+    let long_url: String = "https://example.com/cb?a=".to_owned() + &"u=".repeat(100);
+    let long_confirm_no_url: String =
+        FormParams::encode_confirm_payment_intent(&long_pi, &long_pm, None);
+    assert!(long_confirm_no_url.starts_with("confirm=true&payment_intent=pi_p%3D"));
+    let long_confirm_url: String =
+        FormParams::encode_confirm_payment_intent(&long_pi, &long_pm, Some(&long_url));
+    assert!(long_confirm_url.contains("&return_url=https%3A%2F%2Fexample.com%2Fcb%3Fa%3D"));
+}
+
+#[test]
+fn form_params_encode_into_reuses_buffer_for_empty_sorted_unsorted_and_large() {
+    let mut buf: String = String::from("stale_data");
+    FormParams::new().encode_into(&mut buf);
+    assert!(buf.is_empty());
+    let sorted: FormParams = FormParams::new()
+        .with(String::from("a"), String::from("1 2"))
+        .with(String::from("b"), String::from("x=y"));
+    sorted.encode_into(&mut buf);
+    assert_eq!(buf, "a=1+2&b=x%3Dy");
+    let unsorted: FormParams = FormParams::new()
+        .with(String::from("z"), String::from("9"))
+        .with(String::from("a"), String::from("1"))
+        .with(String::from("m"), String::from("5&6"));
+    unsorted.encode_into(&mut buf);
+    assert_eq!(buf, "a=1&m=5%266&z=9");
+    let mut many: FormParams = FormParams::new();
+    let mut i: usize = 0;
+    while i < 18 {
+        many.set(format!("k{i:02}"), format!("v{i}="));
+        i += 1;
+    }
+    many.encode_into(&mut buf);
+    assert_eq!(buf, many.encode());
 }

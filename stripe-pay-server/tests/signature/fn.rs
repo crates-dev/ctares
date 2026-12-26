@@ -404,6 +404,113 @@ fn signature_header_parser_covers_all_delimiter_and_integer_paths() {
 }
 
 #[test]
+fn verify_webhook_raw_accepts_genuine_and_rejects_invalid_without_alloc() {
+    let digest: String = WebhookEvent::new(String::from(PAYLOAD), 1614556800, String::new())
+        .compute_signature(SECRET)
+        .unwrap();
+    let header: String = format!("t=1614556800,v1={digest}");
+    assert_eq!(header.len(), 80);
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &header,
+            PAYLOAD,
+            SECRET,
+            1614556810,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Ok(1614556800)
+    );
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &header,
+            PAYLOAD,
+            "",
+            1614556810,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Err(WebhookError::EmptySecret)
+    );
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &header,
+            PAYLOAD,
+            SECRET,
+            1614556800 + DEFAULT_TOLERANCE_SECONDS + 5,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Err(WebhookError::TimestampOutOfTolerance)
+    );
+    let bad_ts_80_a: String = format!("t=1614556x00,v1={digest}");
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &bad_ts_80_a,
+            PAYLOAD,
+            SECRET,
+            1614556800,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Err(WebhookError::MissingSignature)
+    );
+    let bad_ts_80_b: String = format!("t=161455680x,v1={digest}");
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &bad_ts_80_b,
+            PAYLOAD,
+            SECRET,
+            1614556800,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Err(WebhookError::MissingSignature)
+    );
+    let bad_ts_80_c: String = format!("t=16145568x0,v1={digest}");
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &bad_ts_80_c,
+            PAYLOAD,
+            SECRET,
+            1614556800,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Err(WebhookError::MissingSignature)
+    );
+    let comma_in_80: String = format!("t=1614556800,v1=abc,v0={}", "0".repeat(57));
+    assert_eq!(comma_in_80.len(), 80);
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &comma_in_80,
+            PAYLOAD,
+            SECRET,
+            1614556800,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Err(WebhookError::SignatureMismatch)
+    );
+    let non_canonical_header: String = format!("t=1614556800,v1={digest},v0=ignored");
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &non_canonical_header,
+            PAYLOAD,
+            SECRET,
+            1614556800,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Ok(1614556800)
+    );
+    let alt_80_header: String = format!("v1={digest},t=1614556800");
+    assert_eq!(alt_80_header.len(), 80);
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &alt_80_header,
+            PAYLOAD,
+            SECRET,
+            1614556800,
+            DEFAULT_TOLERANCE_SECONDS,
+        ),
+        Ok(1614556800)
+    );
+}
+
+#[test]
 fn secret_from_env_handles_missing_empty_and_present_values() {
     unsafe {
         remove_var("STRIPE_WEBHOOK_SECRET");

@@ -374,28 +374,28 @@ impl Context {
         self
     }
 
-    /// Sends raw response bytes to the client without generic monomorphization duplication.
+    /// Sends raw response slice bytes directly to the client with zero heap allocation.
     ///
     /// # Arguments
     ///
-    /// - `Vec<u8>` - Owned response payload bytes.
+    /// - `&[u8]` - Borrowed response payload bytes.
     ///
     /// # Returns
     ///
     /// - `Result<(), ResponseError>` - Result of the send operation.
-    async fn send_bytes(&self, payload: Vec<u8>) -> Result<(), ResponseError> {
+    pub async fn send_slice(&self, payload: &[u8]) -> Result<(), ResponseError> {
         let (socket_arc, addr): (Arc<UdpSocket>, SocketAddr) = {
             let ctx: sync::RwLockReadGuard<'_, ContextData> = self.read_sync();
             let (Some(sock_ref), Some(addr)) = (ctx.socket.as_ref(), ctx.client_addr) else {
                 return Err(ResponseError::SocketNotAvailable);
             };
-            if sock_ref.as_socket().try_send_to(&payload, addr).is_ok() {
+            if sock_ref.as_socket().try_send_to(payload, addr).is_ok() {
                 return Ok(());
             }
             (sock_ref.clone_arc(), addr)
         };
         socket_arc
-            .send_to(&payload, addr)
+            .send_to(payload, addr)
             .await
             .map_err(|error: io::Error| ResponseError::SendError(error.to_string()))?;
         Ok(())
@@ -415,6 +415,7 @@ impl Context {
     where
         T: Into<Vec<u8>>,
     {
-        self.send_bytes(data.into()).await
+        let payload: Vec<u8> = data.into();
+        self.send_slice(&payload).await
     }
 }

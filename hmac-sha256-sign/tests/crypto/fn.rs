@@ -592,4 +592,84 @@ fn test_zero_alloc_hex_base64_token_into_and_aligned_quad_batches() {
     assert_eq!(tok_buf, codec.sign(b"payload-data", 1_900_000_000));
     codec.sign_into(b"payload-2", 1_900_000_123, &mut tok_buf);
     assert_eq!(tok_buf, codec.sign(b"payload-2", 1_900_000_123));
+    let m8: [[u8; 8]; 4] = [[1; 8], [2; 8], [3; 8], [4; 8]];
+    let m16: [[u8; 16]; 4] = [[11; 16], [12; 16], [13; 16], [14; 16]];
+    let m32: [[u8; 32]; 4] = [[21; 32], [22; 32], [23; 32], [24; 32]];
+    let q8: [[u8; SHA256_DIGEST_LEN]; 4] = key.sign_batch_4([&m8[0], &m8[1], &m8[2], &m8[3]]);
+    let q16: [[u8; SHA256_DIGEST_LEN]; 4] = key.sign_batch_4([&m16[0], &m16[1], &m16[2], &m16[3]]);
+    let q32: [[u8; SHA256_DIGEST_LEN]; 4] = key.sign_batch_4([&m32[0], &m32[1], &m32[2], &m32[3]]);
+    for lane in 0..4usize {
+        assert_eq!(q8[lane], key.sign(&m8[lane]));
+        assert_eq!(q16[lane], key.sign(&m16[lane]));
+        assert_eq!(q32[lane], key.sign(&m32[lane]));
+    }
+    let totp_secret: &[u8] = b"totp-batched-skew-secret-key!";
+    let base_ts: u64 = 1_700_000_100;
+    let period: u64 = 30;
+    for skew in 0..=4u64 {
+        let low_ts: u64 = base_ts - skew * period;
+        let mid_ts: u64 = base_ts;
+        let high_ts: u64 = base_ts + skew * period;
+        let c_low: u32 = TotpSha256::totp_sha256(totp_secret, low_ts, period, 6);
+        let c_mid: u32 = TotpSha256::totp_sha256(totp_secret, mid_ts, period, 6);
+        let c_high: u32 = TotpSha256::totp_sha256(totp_secret, high_ts, period, 6);
+        assert!(TotpSha256::verify_totp_sha256(
+            totp_secret,
+            c_low,
+            base_ts,
+            period,
+            6,
+            skew
+        ));
+        assert!(TotpSha256::verify_totp_sha256(
+            totp_secret,
+            c_mid,
+            base_ts,
+            period,
+            6,
+            skew
+        ));
+        assert!(TotpSha256::verify_totp_sha256(
+            totp_secret,
+            c_high,
+            base_ts,
+            period,
+            6,
+            skew
+        ));
+        assert!(!TotpSha256::verify_totp_sha256(
+            totp_secret,
+            999_999_999,
+            base_ts,
+            period,
+            6,
+            skew
+        ));
+    }
+    let max_code: u32 = TotpSha256::totp_sha256(totp_secret, u64::MAX, 1, 6);
+    assert!(TotpSha256::verify_totp_sha256(
+        totp_secret,
+        max_code,
+        u64::MAX,
+        1,
+        6,
+        1
+    ));
+    assert!(!TotpSha256::verify_totp_sha256(
+        totp_secret,
+        999_999_999,
+        u64::MAX,
+        1,
+        6,
+        1
+    ));
+    let exact4_code: u32 = TotpSha256::totp_sha256(totp_secret, 30, 30, 6);
+    assert!(TotpSha256::verify_totp_sha256(
+        totp_secret,
+        exact4_code,
+        30,
+        30,
+        6,
+        2
+    ));
 }

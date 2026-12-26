@@ -136,4 +136,71 @@ fn test_strip_ansi_simd_and_into() {
     let mut prealloc: String = String::with_capacity(64);
     ColorPrinter::strip_ansi_into("\x1b[31mhi\x1b[0m", &mut prealloc);
     assert_eq!(prealloc, "hi");
+    let plain_70: String = "p".repeat(70);
+    assert_eq!(ColorPrinter::strip_ansi(&plain_70), plain_70);
+    let block64_plain_then_esc: String = format!("{}\x1b[31mred\x1b[0m", "q".repeat(64));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&block64_plain_then_esc),
+        format!("{}red", "q".repeat(64))
+    );
+    let block64_cross_csi: String = format!("{}\x1b[38;5;208morange\x1b[0m", "r".repeat(60));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&block64_cross_csi),
+        format!("{}orange", "r".repeat(60))
+    );
+    let block64_nested_esc: String = format!(
+        "{}\x1b[1;\x1b[32mgreen\x1b[0m{}",
+        "a".repeat(10),
+        "b".repeat(50)
+    );
+    assert_eq!(
+        ColorPrinter::strip_ansi(&block64_nested_esc),
+        format!("{}32mgreen{}", "a".repeat(10), "b".repeat(50))
+    );
+    let block64_lone_esc: String = format!("{}\x1bX{}", "a".repeat(10), "b".repeat(60));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&block64_lone_esc),
+        format!("{}\x1bX{}", "a".repeat(10), "b".repeat(60))
+    );
+    let block64_copy_tiers: String = format!(
+        "\x1b[1ma\x1b[0m{}\x1b[1m{}\x1b[0m{}\x1b[1m{}\x1b[0m{}\x1b[1m{}\x1b[0m{}",
+        "1234",
+        "12345678",
+        "a".repeat(16),
+        "b".repeat(32),
+        "c".repeat(40),
+        "d".repeat(20),
+        "e".repeat(10)
+    );
+    assert_eq!(
+        ColorPrinter::strip_ansi(&block64_copy_tiers),
+        format!(
+            "a123412345678{}{}{}{}{}",
+            "a".repeat(16),
+            "b".repeat(32),
+            "c".repeat(40),
+            "d".repeat(20),
+            "e".repeat(10)
+        )
+    );
+    let post_esc_plain64: String = format!("\x1b[31mred\x1b[0m{}", "q".repeat(140));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&post_esc_plain64),
+        format!("red{}", "q".repeat(140))
+    );
+    let post_esc_lone_in_64: String = format!("\x1b[1ma\x1bX{}", "b".repeat(70));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&post_esc_lone_in_64),
+        format!("a\x1bX{}", "b".repeat(70))
+    );
+    let post_esc_eof_esc: String = format!("\x1b[1m{}\x1b", "a".repeat(59));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&post_esc_eof_esc),
+        format!("{}\x1b", "a".repeat(59))
+    );
+    let post_esc_unterminated_csi: String = format!("\x1b[1m{}\x1b[31", "a".repeat(56));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&post_esc_unterminated_csi),
+        "a".repeat(56)
+    );
 }

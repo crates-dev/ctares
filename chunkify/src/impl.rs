@@ -665,9 +665,46 @@ impl<'a> ChunkStrategy<'a> {
                 .saturating_sub(start_idx)
                 .saturating_sub(state.uploaded_count);
             let mut missing: Vec<usize> = Vec::with_capacity(expected_missing);
-            for idx in start_idx..total_chunks {
-                if !state.is_uploaded(idx) {
-                    missing.push(idx);
+            if start_idx < 64 {
+                let inline_end: usize = total_chunks.min(64);
+                let count_bits: usize = inline_end - start_idx;
+                let range_mask: u64 = if count_bits == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << count_bits) - 1) << start_idx
+                };
+                let mut rem_mask: u64 = (!state.inline_mask) & range_mask;
+                while rem_mask != 0 {
+                    missing.push(rem_mask.trailing_zeros() as usize);
+                    rem_mask &= rem_mask - 1;
+                }
+            }
+            if total_chunks > 64 {
+                let ov_start: usize = start_idx.max(64) - 64;
+                let ov_end: usize = total_chunks - 64;
+                let first_byte: usize = ov_start >> 3;
+                let last_byte: usize = (ov_end - 1) >> 3;
+                let mut byte_idx: usize = first_byte;
+                while byte_idx <= last_byte {
+                    let lo_bit: usize = if byte_idx == first_byte {
+                        ov_start & 7
+                    } else {
+                        0
+                    };
+                    let hi_bit: usize = if byte_idx == last_byte {
+                        ((ov_end - 1) & 7) + 1
+                    } else {
+                        8
+                    };
+                    let bit_count: usize = hi_bit - lo_bit;
+                    let valid_mask: u8 = (((1u16 << bit_count) - 1) << lo_bit) as u8;
+                    let mut rem: u8 = (!state.overflow[byte_idx]) & valid_mask;
+                    let base: usize = 64 + (byte_idx << 3);
+                    while rem != 0 {
+                        missing.push(base + (rem.trailing_zeros() as usize));
+                        rem &= rem - 1;
+                    }
+                    byte_idx += 1;
                 }
             }
             return missing;
@@ -807,5 +844,284 @@ impl<'a> HandleStrategy<'a> for ChunkStrategy<'a> {
             return Err(ChunkStrategyError::Merge);
         };
         self.merge_chunks_with_state(state)
+    }
+}
+
+/// SIMD-accelerated UTF-8 character counting, boundary alignment, and chunk splitting methods.
+impl Utf8Chunker {
+    /// Counts Unicode scalar values (`char`s) in `input` using 16-byte NEON/SSE2 continuation-byte filtering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Valid UTF-8 string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Exact count of Unicode scalar values in `input`.
+    #[inline]
+    pub fn count_chars(input: &str) -> usize {
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        let mut idx: usize = 0;
+        let mut count: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if len >= 16 {
+            let ptr: *const i8 = bytes.as_ptr().cast::<i8>();
+            // SAFETY: NEON is baseline on aarch64 and every load stays within `bytes`.
+            unsafe {
+                let v_thresh: int8x16_t = vdupq_n_s8(UTF8_CONT_THRESHOLD);
+                let v_zero: uint8x16_t = vdupq_n_u8(0);
+                while idx + 64 <= len {
+                    let batch_end: usize = (idx + UTF8_NEON_ACC_BATCH).min(len - 63);
+                    let mut a0: uint8x16_t = v_zero;
+                    let mut a1: uint8x16_t = v_zero;
+                    let mut a2: uint8x16_t = v_zero;
+                    let mut a3: uint8x16_t = v_zero;
+                    while idx < batch_end {
+                        a0 = vsubq_u8(a0, vcgtq_s8(vld1q_s8(ptr.add(idx)), v_thresh));
+                        a1 = vsubq_u8(a1, vcgtq_s8(vld1q_s8(ptr.add(idx + 16)), v_thresh));
+                        a2 = vsubq_u8(a2, vcgtq_s8(vld1q_s8(ptr.add(idx + 32)), v_thresh));
+                        a3 = vsubq_u8(a3, vcgtq_s8(vld1q_s8(ptr.add(idx + 48)), v_thresh));
+                        idx += 64;
+                    }
+                    count += usize::from(vaddlvq_u8(a0))
+                        + usize::from(vaddlvq_u8(a1))
+                        + usize::from(vaddlvq_u8(a2))
+                        + usize::from(vaddlvq_u8(a3));
+                }
+                let mut acc: uint8x16_t = v_zero;
+                while idx + 16 <= len {
+                    acc = vsubq_u8(acc, vcgtq_s8(vld1q_s8(ptr.add(idx)), v_thresh));
+                    idx += 16;
+                }
+                count += usize::from(vaddlvq_u8(acc));
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is baseline on x86_64 and every load stays within `bytes`.
+            unsafe {
+                let v_thresh: __m128i = _mm_set1_epi8(UTF8_CONT_THRESHOLD);
+                while idx + 16 <= len {
+                    let v: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let mask: i32 = _mm_movemask_epi8(_mm_cmpgt_epi8(v, v_thresh));
+                    count += (mask as u32).count_ones() as usize;
+                    idx += 16;
+                }
+            }
+        }
+        while idx < len {
+            count += usize::from((bytes[idx] as i8) >= UTF8_LEAD_MIN_I8);
+            idx += 1;
+        }
+        count
+    }
+
+    /// Returns the largest valid UTF-8 character boundary byte index `<= index`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Valid UTF-8 string slice.
+    /// - `usize` - Candidate byte offset.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Largest valid UTF-8 boundary offset `<= index.min(input.len())`.
+    #[inline(always)]
+    pub fn floor_char_boundary(input: &str, index: usize) -> usize {
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        if index >= len {
+            return len;
+        }
+        let mut pos: usize = index;
+        while (bytes[pos] as i8) < UTF8_LEAD_MIN_I8 {
+            pos -= 1;
+        }
+        pos
+    }
+
+    /// Advances `count` Unicode scalar values from UTF-8 boundary `start` using 16-byte SIMD scanning.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Valid UTF-8 bytes.
+    /// - `usize` - Starting UTF-8 character boundary offset (`< bytes.len()`).
+    /// - `usize` - Positive number of characters to advance.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Ending UTF-8 character boundary offset (`<= bytes.len()`).
+    #[inline]
+    fn advance_chars(bytes: &[u8], start: usize, count: usize) -> usize {
+        let len: usize = bytes.len();
+        if count >= len - start {
+            return len;
+        }
+        let mut target: usize = count + 1;
+        let mut pos: usize = start;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if pos + 16 <= len {
+            let ptr: *const i8 = bytes.as_ptr().cast::<i8>();
+            // SAFETY: NEON is baseline on aarch64 and every load stays within `bytes`.
+            unsafe {
+                let v_thresh: int8x16_t = vdupq_n_s8(UTF8_CONT_THRESHOLD);
+                let v_one: uint8x16_t = vdupq_n_u8(1);
+                let v_weights: uint8x16_t = vld1q_u8(NEON_LANE_BIT_WEIGHTS.as_ptr());
+                while pos + 16 <= len {
+                    let v: int8x16_t = vld1q_s8(ptr.add(pos));
+                    let lead: uint8x16_t = vcgtq_s8(v, v_thresh);
+                    let chunk_chars: usize = usize::from(vaddlvq_u8(vandq_u8(lead, v_one)));
+                    if chunk_chars < target {
+                        target -= chunk_chars;
+                        pos += 16;
+                        continue;
+                    }
+                    if chunk_chars == 16 {
+                        return pos + target - 1;
+                    }
+                    let weighted: uint8x16_t = vandq_u8(lead, v_weights);
+                    let lo: u32 = u32::from(vaddv_u8(vget_low_u8(weighted)));
+                    let hi: u32 = u32::from(vaddv_u8(vget_high_u8(weighted)));
+                    let mut mask: u32 = lo | (hi << 8);
+                    let mut skip: usize = target - 1;
+                    while skip > 0 {
+                        mask &= mask - 1;
+                        skip -= 1;
+                    }
+                    return pos + (mask.trailing_zeros() as usize);
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if pos + 16 <= len {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is baseline on x86_64 and every load stays within `bytes`.
+            unsafe {
+                let v_thresh: __m128i = _mm_set1_epi8(UTF8_CONT_THRESHOLD);
+                while pos + 16 <= len {
+                    let v: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                    let mut mask: u32 = _mm_movemask_epi8(_mm_cmpgt_epi8(v, v_thresh)) as u32;
+                    let chunk_chars: usize = mask.count_ones() as usize;
+                    if chunk_chars < target {
+                        target -= chunk_chars;
+                        pos += 16;
+                        continue;
+                    }
+                    if chunk_chars == 16 {
+                        return pos + target - 1;
+                    }
+                    let mut skip: usize = target - 1;
+                    while skip > 0 {
+                        mask &= mask - 1;
+                        skip -= 1;
+                    }
+                    return pos + (mask.trailing_zeros() as usize);
+                }
+            }
+        }
+        while pos < len {
+            if (bytes[pos] as i8) >= UTF8_LEAD_MIN_I8 {
+                target -= 1;
+                if target == 0 {
+                    return pos;
+                }
+            }
+            pos += 1;
+        }
+        len
+    }
+
+    /// Splits `input` into UTF-8 safe slices each at most `max_bytes` bytes (or one multi-byte char if wider), writing into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Valid UTF-8 input slice.
+    /// - `usize` - Target maximum byte size per chunk.
+    /// - `&mut Vec<&'a str>` - Reusable destination vector cleared before writing.
+    #[inline]
+    pub fn split_by_bytes_into<'a>(input: &'a str, max_bytes: usize, out: &mut Vec<&'a str>) {
+        out.clear();
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 || max_bytes == 0 {
+            return;
+        }
+        out.reserve(len.div_ceil(max_bytes));
+        let mut pos: usize = 0;
+        while pos < len {
+            let limit: usize = pos.saturating_add(max_bytes);
+            if limit >= len {
+                out.push(&input[pos..len]);
+                break;
+            }
+            let mut end: usize = Self::floor_char_boundary(input, limit);
+            if end == pos {
+                end = pos + 1;
+                while end < len && (bytes[end] as i8) < UTF8_LEAD_MIN_I8 {
+                    end += 1;
+                }
+            }
+            out.push(&input[pos..end]);
+            pos = end;
+        }
+    }
+
+    /// Splits `input` into UTF-8 safe slices each at most `max_bytes` bytes (or one multi-byte char if wider).
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Valid UTF-8 input slice.
+    /// - `usize` - Target maximum byte size per chunk.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<&'a str>` - Non-empty UTF-8 chunk slices whose concatenation equals `input`.
+    #[inline]
+    pub fn split_by_bytes<'a>(input: &'a str, max_bytes: usize) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
+        Self::split_by_bytes_into(input, max_bytes, &mut out);
+        out
+    }
+
+    /// Splits `input` into UTF-8 slices of at most `max_chars` Unicode scalar values into reusable `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Valid UTF-8 input slice.
+    /// - `usize` - Maximum number of characters per chunk.
+    /// - `&mut Vec<&'a str>` - Reusable destination vector cleared before writing.
+    #[inline]
+    pub fn split_by_chars_into<'a>(input: &'a str, max_chars: usize, out: &mut Vec<&'a str>) {
+        out.clear();
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 || max_chars == 0 {
+            return;
+        }
+        let mut pos: usize = 0;
+        while pos < len {
+            let end: usize = Self::advance_chars(bytes, pos, max_chars);
+            out.push(&input[pos..end]);
+            pos = end;
+        }
+    }
+
+    /// Splits `input` into UTF-8 slices of at most `max_chars` Unicode scalar values.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Valid UTF-8 input slice.
+    /// - `usize` - Maximum number of characters per chunk.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<&'a str>` - Non-empty UTF-8 chunk slices whose concatenation equals `input`.
+    #[inline]
+    pub fn split_by_chars<'a>(input: &'a str, max_chars: usize) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
+        Self::split_by_chars_into(input, max_chars, &mut out);
+        out
     }
 }

@@ -67,11 +67,39 @@ impl TotpSha256 {
         let start: u64 = center.saturating_sub(capped_skew);
         let end: u64 = center.saturating_add(capped_skew);
         let mut matched: u32 = 0;
-        for step in start..=end {
-            let expected: u32 = hotp_sha256_with_key(&key, step, modulo);
-            if expected == code {
-                matched |= 1;
+        let mut step: u64 = start;
+        while end - step >= 3 {
+            let b0: [u8; 8] = step.to_be_bytes();
+            let b1: [u8; 8] = (step + 1).to_be_bytes();
+            let b2: [u8; 8] = (step + 2).to_be_bytes();
+            let b3: [u8; 8] = (step + 3).to_be_bytes();
+            let tags: [[u8; SHA256_DIGEST_LEN]; 4] = key.sign_batch_4([&b0, &b1, &b2, &b3]);
+            for tag in &tags {
+                if hotp_truncate(tag, modulo) == code {
+                    matched |= 1;
+                }
             }
+            if step + 3 == end {
+                return black_box(matched) != 0;
+            }
+            step += 4;
+        }
+        if end - step >= 1 {
+            let b0: [u8; 8] = step.to_be_bytes();
+            let b1: [u8; 8] = (step + 1).to_be_bytes();
+            let tags: [[u8; SHA256_DIGEST_LEN]; 2] = key.sign_batch_2([&b0, &b1]);
+            for tag in &tags {
+                if hotp_truncate(tag, modulo) == code {
+                    matched |= 1;
+                }
+            }
+            if step + 1 == end {
+                return black_box(matched) != 0;
+            }
+            step += 2;
+        }
+        if hotp_sha256_with_key(&key, step, modulo) == code {
+            matched |= 1;
         }
         black_box(matched) != 0
     }

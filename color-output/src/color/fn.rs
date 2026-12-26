@@ -46,27 +46,31 @@ unsafe fn write_color_type_ptr(
         ColorType::Use(color) => {
             let bytes: &[u8] = color.as_str(display_type).as_bytes();
             let len: usize = bytes.len();
-            unsafe {
-                copy_nonoverlapping(bytes.as_ptr(), dst.add(pos), len);
+            if len == 2 {
+                unsafe {
+                    *dst.add(pos) = *bytes.get_unchecked(0);
+                    *dst.add(pos + 1) = *bytes.get_unchecked(1);
+                }
+                pos += 2;
             }
-            pos += len;
         }
         ColorType::Rgb(r, g, b) => {
-            let prefix: &[u8] = match display_type {
-                DisplayType::Text => RGB_FG_PREFIX.as_bytes(),
-                DisplayType::Background => RGB_BG_PREFIX.as_bytes(),
+            let prefix_u32: u32 = match display_type {
+                DisplayType::Text => RGB_FG_PREFIX_U32,
+                DisplayType::Background => RGB_BG_PREFIX_U32,
             };
             let rl: usize = U8_DEC_LEN[*r as usize] as usize;
             let gl: usize = U8_DEC_LEN[*g as usize] as usize;
             let bl: usize = U8_DEC_LEN[*b as usize] as usize;
             unsafe {
-                copy_nonoverlapping(prefix.as_ptr(), dst.add(pos), 5);
+                write_unaligned(dst.add(pos).cast::<u32>(), prefix_u32);
+                *dst.add(pos + 4) = SEMICOLON_BYTE;
                 pos += 5;
-                copy_nonoverlapping(U8_DEC_SEMI_BYTES[*r as usize].as_ptr(), dst.add(pos), 4);
+                write_unaligned(dst.add(pos).cast::<u32>(), U8_DEC_SEMI_U32[*r as usize]);
                 pos += rl + 1;
-                copy_nonoverlapping(U8_DEC_SEMI_BYTES[*g as usize].as_ptr(), dst.add(pos), 4);
+                write_unaligned(dst.add(pos).cast::<u32>(), U8_DEC_SEMI_U32[*g as usize]);
                 pos += gl + 1;
-                copy_nonoverlapping(U8_DEC_SEMI_BYTES[*b as usize].as_ptr(), dst.add(pos), 4);
+                write_unaligned(dst.add(pos).cast::<u32>(), U8_DEC_SEMI_U32[*b as usize]);
                 pos += bl;
             }
         }
@@ -78,13 +82,13 @@ unsafe fn write_color_type_ptr(
             let green: u8 = ((code >> 8) & 0xFF) as u8;
             let blue: u8 = (code & 0xFF) as u8;
             let color_index: usize = rgb_to_256_color_index(red, green, blue) as usize;
-            let table: &[[u8; 8]; 256] = match display_type {
-                DisplayType::Text => &COLOR256_FG_BYTES,
-                DisplayType::Background => &COLOR256_BG_BYTES,
+            let word: u64 = match display_type {
+                DisplayType::Text => COLOR256_FG_U64[color_index],
+                DisplayType::Background => COLOR256_BG_U64[color_index],
             };
             let len: usize = COLOR256_STR_LEN[color_index] as usize;
             unsafe {
-                copy_nonoverlapping(table[color_index].as_ptr(), dst.add(pos), 8);
+                write_unaligned(dst.add(pos).cast::<u64>(), word);
             }
             pos += len;
         }
@@ -147,7 +151,47 @@ pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
     let _: io::Result<()> = lock.flush();
 }
 
-/// Writes a styled text segment directly into `buf` without intermediate allocations.
+/// Writes one complete styled segment directly into `dst` without intermediate stack copies.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination pointer with at least `text.len() + MAX_STYLED_OVERHEAD` writable bytes.
+/// - `&str` - Raw text payload.
+/// - `&ColorType` - Text color specification.
+/// - `&ColorType` - Background color specification.
+/// - `bool` - Whether bold styling is applied.
+/// - `bool` - Whether to append a trailing newline.
+///
+/// # Returns
+///
+/// - `usize` - Exact number of UTF-8 bytes written at `dst`.
+#[inline(always)]
+unsafe fn write_styled_segment_ptr(
+    dst: *mut u8,
+    text: &str,
+    color: &ColorType,
+    bg_color: &ColorType,
+    bold: bool,
+    endl: bool,
+) -> usize {
+    let text_bytes: &[u8] = text.as_bytes();
+    let text_len: usize = text_bytes.len();
+    // SAFETY: Caller guarantees at least `text_len + MAX_STYLED_OVERHEAD` writable bytes at `dst`.
+    unsafe {
+        let mut pos: usize = build_styled_prefix_ptr(dst, color, bg_color, bold);
+        copy_nonoverlapping(text_bytes.as_ptr(), dst.add(pos), text_len);
+        pos += text_len;
+        write_unaligned(dst.add(pos).cast::<u32>(), SGR_RESET_U32);
+        pos += 4;
+        if endl {
+            *dst.add(pos) = LINE_FEED_BYTE;
+            pos += 1;
+        }
+        pos
+    }
+}
+
+/// Writes a styled text segment directly into `buf`'s spare capacity without intermediate allocations.
 ///
 /// # Arguments
 ///
@@ -166,30 +210,64 @@ pub(crate) fn write_styled_segment(
     bold: bool,
     endl: bool,
 ) {
-    let text_bytes: &[u8] = text.as_bytes();
-    let text_len: usize = text_bytes.len();
-    let reset: &[u8] = SGR_RESET.as_bytes();
-    let extra_nl: usize = usize::from(endl);
-    let mut prefix: MaybeUninit<[u8; 48]> = MaybeUninit::uninit();
-    let prefix_ptr: *mut u8 = prefix.as_mut_ptr().cast::<u8>();
-    let prefix_len: usize = unsafe { build_styled_prefix_ptr(prefix_ptr, color, bg_color, bold) };
-    let total_add: usize = prefix_len + text_len + reset.len() + extra_nl;
+    let need: usize = text.len() + MAX_STYLED_OVERHEAD;
     unsafe {
         let vec: &mut Vec<u8> = buf.as_mut_vec();
-        vec.reserve(total_add);
         let old_len: usize = vec.len();
-        let dst: *mut u8 = vec.as_mut_ptr().add(old_len);
-        copy_nonoverlapping(prefix_ptr, dst, prefix_len);
-        copy_nonoverlapping(text_bytes.as_ptr(), dst.add(prefix_len), text_len);
-        copy_nonoverlapping(reset.as_ptr(), dst.add(prefix_len + text_len), reset.len());
-        if endl {
-            *dst.add(prefix_len + text_len + reset.len()) = LINE_FEED_BYTE;
-        }
-        vec.set_len(old_len + total_add);
+        vec.reserve(need);
+        let written: usize = write_styled_segment_ptr(
+            vec.as_mut_ptr().add(old_len),
+            text,
+            color,
+            bg_color,
+            bold,
+            endl,
+        );
+        vec.set_len(old_len + written);
     }
 }
 
-/// Builds an exact-sized owned `String` for a single styled text segment.
+/// Appends an entire slice of [`ColorOutput`] segments into `buf` in a single spare-capacity pass.
+///
+/// # Arguments
+///
+/// - `&mut String` - Destination output buffer.
+/// - `&[ColorOutput<'_>]` - Ordered styled segments to append.
+#[inline(always)]
+pub(crate) fn write_styled_list(buf: &mut String, items: &[ColorOutput<'_>]) {
+    let mut need: usize = 0;
+    for item in items {
+        let ColorOutput { text, .. } = item;
+        need += text.len() + MAX_STYLED_OVERHEAD;
+    }
+    unsafe {
+        let vec: &mut Vec<u8> = buf.as_mut_vec();
+        let old_len: usize = vec.len();
+        vec.reserve(need);
+        let base_ptr: *mut u8 = vec.as_mut_ptr().add(old_len);
+        let mut written: usize = 0;
+        for item in items {
+            let ColorOutput {
+                text,
+                color,
+                bg_color,
+                bold,
+                endl,
+            } = item;
+            written += write_styled_segment_ptr(
+                base_ptr.add(written),
+                text,
+                color,
+                bg_color,
+                *bold,
+                *endl,
+            );
+        }
+        vec.set_len(old_len + written);
+    }
+}
+
+/// Builds an owned `String` for a single styled text segment via direct spare-capacity writes.
 ///
 /// # Arguments
 ///
@@ -201,7 +279,7 @@ pub(crate) fn write_styled_segment(
 ///
 /// # Returns
 ///
-/// - `String` - Formatted ANSI string allocated once at exact length.
+/// - `String` - Formatted ANSI string allocated once.
 #[inline(always)]
 pub(crate) fn write_styled_segment_owned(
     text: &str,
@@ -210,24 +288,11 @@ pub(crate) fn write_styled_segment_owned(
     bold: bool,
     endl: bool,
 ) -> String {
-    let text_bytes: &[u8] = text.as_bytes();
-    let text_len: usize = text_bytes.len();
-    let reset: &[u8] = SGR_RESET.as_bytes();
-    let extra_nl: usize = usize::from(endl);
-    let mut prefix: MaybeUninit<[u8; 48]> = MaybeUninit::uninit();
-    let prefix_ptr: *mut u8 = prefix.as_mut_ptr().cast::<u8>();
-    let prefix_len: usize = unsafe { build_styled_prefix_ptr(prefix_ptr, color, bg_color, bold) };
-    let total_len: usize = prefix_len + text_len + reset.len() + extra_nl;
-    let mut out: Vec<u8> = Vec::with_capacity(total_len);
-    let dst: *mut u8 = out.as_mut_ptr();
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() + MAX_STYLED_OVERHEAD);
     unsafe {
-        copy_nonoverlapping(prefix_ptr, dst, prefix_len);
-        copy_nonoverlapping(text_bytes.as_ptr(), dst.add(prefix_len), text_len);
-        copy_nonoverlapping(reset.as_ptr(), dst.add(prefix_len + text_len), reset.len());
-        if endl {
-            *dst.add(prefix_len + text_len + reset.len()) = LINE_FEED_BYTE;
-        }
-        out.set_len(total_len);
+        let written: usize =
+            write_styled_segment_ptr(out.as_mut_ptr(), text, color, bg_color, bold, endl);
+        out.set_len(written);
         String::from_utf8_unchecked(out)
     }
 }
