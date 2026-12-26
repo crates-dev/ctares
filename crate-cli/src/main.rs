@@ -3,7 +3,7 @@ use crate_cli::*;
 use std::process::exit;
 
 /// Run the requested subcommand and exit non-zero on failure.
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     Logger::init(log::LevelFilter::Info);
     let args: Args = Args::parse_args();

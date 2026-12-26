@@ -140,6 +140,23 @@ fn find_byte_simd(bytes: &[u8], start: usize, needle: u8, swar_needle: u64) -> u
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     unsafe {
         let vneedle: uint8x16_t = vdupq_n_u8(needle);
+        while p + 32 <= len {
+            let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(p)), vneedle);
+            let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(p + 16)), vneedle);
+            if vmaxvq_u8(vorrq_u8(e0, e1)) != 0 {
+                let m0: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(e0),
+                )));
+                if m0 != 0 {
+                    return p + ((m0.trailing_zeros() as usize) >> 2);
+                }
+                let m1: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(e1),
+                )));
+                return p + 16 + ((m1.trailing_zeros() as usize) >> 2);
+            }
+            p += 32;
+        }
         while p + 16 <= len {
             let chunk: uint8x16_t = vld1q_u8(ptr.add(p));
             let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
@@ -155,6 +172,23 @@ fn find_byte_simd(bytes: &[u8], start: usize, needle: u8, swar_needle: u64) -> u
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+        while p + 32 <= len {
+            let m0: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(p).cast::<__m128i>()),
+                vneedle,
+            ));
+            if m0 != 0 {
+                return p + (m0.trailing_zeros() as usize);
+            }
+            let m1: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(p + 16).cast::<__m128i>()),
+                vneedle,
+            ));
+            if m1 != 0 {
+                return p + 16 + (m1.trailing_zeros() as usize);
+            }
+            p += 32;
+        }
         while p + 16 <= len {
             let chunk: __m128i = _mm_loadu_si128(ptr.add(p).cast::<__m128i>());
             let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
@@ -216,6 +250,31 @@ fn find_dq_special_simd(bytes: &[u8], start: usize) -> usize {
         let vq: uint8x16_t = vdupq_n_u8(BYTE_DQUOTE);
         let vb: uint8x16_t = vdupq_n_u8(BYTE_BSLASH);
         let vd: uint8x16_t = vdupq_n_u8(BYTE_DOLLAR);
+        while scan + 32 <= len {
+            let c0: uint8x16_t = vld1q_u8(ptr.add(scan));
+            let c1: uint8x16_t = vld1q_u8(ptr.add(scan + 16));
+            let h0: uint8x16_t = vorrq_u8(
+                vorrq_u8(vceqq_u8(c0, vq), vceqq_u8(c0, vb)),
+                vceqq_u8(c0, vd),
+            );
+            let h1: uint8x16_t = vorrq_u8(
+                vorrq_u8(vceqq_u8(c1, vq), vceqq_u8(c1, vb)),
+                vceqq_u8(c1, vd),
+            );
+            if vmaxvq_u8(vorrq_u8(h0, h1)) != 0 {
+                let m0: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(h0),
+                )));
+                if m0 != 0 {
+                    return scan + ((m0.trailing_zeros() as usize) >> 2);
+                }
+                let m1: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(h1),
+                )));
+                return scan + 16 + ((m1.trailing_zeros() as usize) >> 2);
+            }
+            scan += 32;
+        }
         while scan + 16 <= len {
             let chunk: uint8x16_t = vld1q_u8(ptr.add(scan));
             let hit: uint8x16_t = vorrq_u8(

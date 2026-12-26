@@ -17,9 +17,24 @@ use std::arch::aarch64::{
     vst4q_u8, vsubq_u8,
 };
 #[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(debug_assertions))]
+use std::arch::is_x86_feature_detected;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
     _mm_xor_si128,
+};
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+use std::arch::x86_64::{
+    __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
+    _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+    _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32, _mm256_set1_epi8, _mm256_set1_epi32,
+    _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8,
+    _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
+    _mm256_xor_si256,
 };
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 use std::arch::x86_64::{

@@ -1261,6 +1261,88 @@ pub(crate) fn resolve_direct_rustfmt(
     }
 }
 
+/// Recursively collects `.rs` files and byte sizes without deduplication overhead when no custom targets exist.
+///
+/// # Arguments
+///
+/// - `&Path` - Directory to walk recursively.
+/// - `&mut Vec<(u64, PathBuf)>` - Output list of `(byte_size, path)` entries.
+///
+/// # Returns
+///
+/// - `Result<(), io::Error>` - Success or filesystem error.
+fn collect_rust_files_sized_in_dir_direct(
+    dir: &Path,
+    out: &mut Vec<(u64, PathBuf)>,
+) -> Result<(), io::Error> {
+    for entry_res in fs::read_dir(dir)? {
+        let entry: DirEntry = entry_res?;
+        let file_type: FileType = entry.file_type()?;
+        let name_os: OsString = entry.file_name();
+        let name: &str = name_os.to_str().unwrap_or_default();
+        if file_type.is_dir() {
+            if !FMT_SKIP_DIRS.contains(&name) {
+                collect_rust_files_sized_in_dir_direct(&entry.path(), out)?;
+            }
+        } else if name.ends_with(FMT_RUST_SUFFIX) {
+            out.push((entry.metadata()?.len(), entry.path()));
+        }
+    }
+    Ok(())
+}
+
+/// Fast single-pass scanner extracting `[package]` edition for simple manifests without custom targets or build overrides.
+///
+/// Returns `None` whenever custom target tables (`[lib]`, `[[bin]]`, etc.), `build =`, inline tables,
+/// or multiline strings appear so the caller falls back to full `toml::from_str`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw package `Cargo.toml` contents.
+/// - `Option<&str>` - Workspace `[workspace.package].edition`, if defined.
+///
+/// # Returns
+///
+/// - `Option<String>` - Resolved edition string on fast-path hit, else `None`.
+fn fast_scan_package_edition(content: &str, ws_edition: Option<&str>) -> Option<String> {
+    let mut in_package: bool = false;
+    let mut edition: Option<String> = None;
+    for raw_line in content.lines() {
+        let line: &str = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            if line == "[package]" {
+                in_package = true;
+            } else if line.starts_with("[[") || line == "[lib]" {
+                return None;
+            } else {
+                in_package = false;
+            }
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(TOML_EDITION) {
+            let trimmed_rest: &str = rest.trim_start();
+            if let Some(rhs) = trimmed_rest.strip_prefix('=') {
+                let val: &str = rhs.trim();
+                let unquoted: &str = val.strip_prefix('"')?.strip_suffix('"')?;
+                edition = Some(unquoted.to_string());
+            } else if trimmed_rest == ".workspace = true" {
+                edition = Some(ws_edition.unwrap_or(RUSTFMT_DEFAULT_EDITION).to_string());
+            } else {
+                return None;
+            }
+        } else if line.starts_with(TOML_BUILD) {
+            return None;
+        }
+    }
+    edition
+}
+
 /// Collects all Rust source files and resolved edition for a single package directory.
 ///
 /// # Arguments
@@ -1277,6 +1359,20 @@ fn collect_package_rust_targets(
 ) -> Option<(String, Vec<(u64, PathBuf)>)> {
     let pkg_manifest: PathBuf = pkg_dir.join(CARGO_TOML);
     let pkg_content: String = fs::read_to_string(&pkg_manifest).ok()?;
+    if let Some(edition) = fast_scan_package_edition(&pkg_content, ws_edition) {
+        let mut bucket: Vec<(u64, PathBuf)> = Vec::new();
+        let default_build: PathBuf = pkg_dir.join(CARGO_BUILD_RS);
+        if let Ok(meta) = fs::metadata(&default_build) {
+            bucket.push((meta.len(), default_build));
+        }
+        for sub_dir in CARGO_TARGET_DIRS {
+            let dir_path: PathBuf = pkg_dir.join(sub_dir);
+            if dir_path.is_dir() {
+                collect_rust_files_sized_in_dir_direct(&dir_path, &mut bucket).ok()?;
+            }
+        }
+        return Some((edition, bucket));
+    }
     let pkg_doc: Value = from_str::<Value>(&pkg_content).ok()?;
     let edition: String = resolve_package_edition(&pkg_doc, ws_edition);
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -1457,44 +1553,66 @@ fn run_rustfmt_shards(
                 }
                 idx += 1;
             }
-            loads[best_idx] = loads[best_idx].saturating_add(size.max(1));
+            loads[best_idx] =
+                loads[best_idx].saturating_add(size.saturating_add(RUSTFMT_FILE_WEIGHT_BIAS));
             shards[best_idx].push(path);
         }
+        let mut shard_order: Vec<usize> = (0..worker_count).collect();
+        shard_order
+            .sort_by(|a: &usize, b: &usize| loads[*b].cmp(&loads[*a]).then_with(|| a.cmp(b)));
         let ed_ref: &str = edition.as_str();
-        let results: Vec<Result<Output, io::Error>> = scope(|s: &Scope<'_, '_>| {
-            let mut handles: Vec<ScopedJoinHandle<'_, Result<Output, io::Error>>> =
-                Vec::with_capacity(worker_count);
-            for shard in &shards {
-                let shard_ref: &[PathBuf] = shard.as_slice();
-                handles.push(s.spawn(move || {
-                    let mut cmd: process::Command = process::Command::new(rustfmt_bin);
-                    cmd.arg(RUSTFMT_FLAG_EDITION)
-                        .arg(ed_ref)
-                        .arg(RUSTFMT_FLAG_CONFIG)
-                        .arg(RUSTFMT_CONFIG_SKIP_CHILDREN);
-                    if check {
-                        cmd.arg(CLI_FLAG_CHECK);
+        let failed_shards: Vec<usize> =
+            scope(|s: &Scope<'_, '_>| -> Result<Vec<usize>, io::Error> {
+                let mut handles: Vec<ScopedJoinHandle<'_, Result<Option<usize>, io::Error>>> =
+                    Vec::with_capacity(worker_count);
+                for shard_idx in shard_order {
+                    let shard: &[PathBuf] = &shards[shard_idx];
+                    handles.push(s.spawn(move || -> Result<Option<usize>, io::Error> {
+                        let mut cmd: process::Command = process::Command::new(rustfmt_bin);
+                        cmd.arg(RUSTFMT_FLAG_EDITION)
+                            .arg(ed_ref)
+                            .arg(RUSTFMT_FLAG_CONFIG)
+                            .arg(RUSTFMT_CONFIG_SKIP_CHILDREN);
+                        if check {
+                            cmd.arg(CLI_FLAG_CHECK);
+                        }
+                        let status: ExitStatus = cmd
+                            .args(shard)
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()?;
+                        if status.success() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(shard_idx))
+                        }
+                    }));
+                }
+                let mut failed: Vec<usize> = Vec::new();
+                for handle in handles {
+                    if let Some(shard_idx) = handle.join().unwrap_or(Ok(None))? {
+                        failed.push(shard_idx);
                     }
-                    cmd.args(shard_ref)
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped());
-                    cmd.output()
-                }));
+                }
+                Ok(failed)
+            })?;
+        if !failed_shards.is_empty() {
+            for shard_idx in failed_shards {
+                let mut diag: process::Command = process::Command::new(rustfmt_bin);
+                diag.arg(RUSTFMT_FLAG_EDITION)
+                    .arg(ed_ref)
+                    .arg(RUSTFMT_FLAG_CONFIG)
+                    .arg(RUSTFMT_CONFIG_SKIP_CHILDREN);
+                if check {
+                    diag.arg(CLI_FLAG_CHECK);
+                }
+                let output: Output = diag
+                    .args(&shards[shard_idx])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()?;
+                log_command_output(&output);
             }
-            handles
-                .into_iter()
-                .flat_map(ScopedJoinHandle::join)
-                .collect()
-        });
-        let mut any_failed: bool = false;
-        for out_res in results {
-            let output: Output = out_res?;
-            log_command_output(&output);
-            if !output.status.success() {
-                any_failed = true;
-            }
-        }
-        if any_failed {
             return Err(io::Error::other(ERROR_FMT_FAILED));
         }
     }

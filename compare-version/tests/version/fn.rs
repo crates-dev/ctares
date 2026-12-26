@@ -341,4 +341,35 @@ fn test_version_packed_fast_path_boundaries_and_ranges() {
     assert!(CompareVersion::matches_version_range("1.2.3-rc", "~1.2.3").unwrap());
     assert!(!CompareVersion::matches_version_range("2.0.0-alpha", "^1.2.0").unwrap());
     assert!(!CompareVersion::matches_version_range("1.3.0-alpha", "~1.2.3").unwrap());
+    assert_eq!(
+        CompareVersion::compare_version("1000.0.1", "999.9.9").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.2.1000", "1.2.999").unwrap(),
+        VersionLevel::Greater
+    );
+    assert!(CompareVersion::compare_version(".1.2.3", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version(".12.34", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("12..34", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("12.34.", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("1..2.3", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("1.2.3.", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("12345678", "0.0.12345678").is_ok());
+    assert!(CompareVersion::compare_version("1234567890", "0.0.1234567890").is_ok());
+    assert!(CompareVersion::compare_version("123456789.", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("123456789.1", "1.0.0").is_ok());
+    assert!(CompareVersion::compare_version("123456.1234567.1", "1.0.0").is_ok());
+    assert!(CompareVersion::compare_version("123456.123456.", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("123456.a.1", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("123456.1a.1", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("123456.12.1a", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("123456..1", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("a12345678", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("123456.12", "1.0.0").is_ok());
+    assert!(CompareVersion::compare_version("123456.12.", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("1.2.3456789", "1.0.0").is_ok());
+    assert!(CompareVersion::compare_version("1234567.8.9", "1.0.0").is_ok());
+    assert!(CompareVersion::compare_version("12345a.8.9", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("123456.123456.7890", "1.0.0").is_ok());
 }

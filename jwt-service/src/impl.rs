@@ -2485,6 +2485,119 @@ impl JwtService {
         self.validate_token_with_extra_claims_str(token.as_ref())
     }
 
+    /// Cold fallback for [`JwtService::validate_token_extra_borrowed`] when payloads exceed stack limits or contain nested/escaped JSON.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The JWT token slice to validate.
+    /// - `F` - Visitor closure receiving the borrowed claims view.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<R, JwtValidationError>` - Visitor return value on success, or a validation error.
+    #[cold]
+    #[inline(never)]
+    fn validate_token_extra_borrowed_slow<R, F>(
+        &self,
+        token_str: &str,
+        visitor: F,
+    ) -> Result<R, JwtValidationError>
+    where
+        F: FnOnce(&ExtraClaimsRef<'_>) -> R,
+    {
+        let owned: ExtraJwtClaims = self.validate_token_with_extra_claims_str(token_str)?;
+        let extra_map: &HashMap<String, Value> = owned.get_extra();
+        let mut entries: Vec<(&str, ExtraClaimValueRef<'_>)> = Vec::with_capacity(extra_map.len());
+        for (k, v) in extra_map {
+            entries.push((k.as_str(), value_to_extra_ref(v)));
+        }
+        let claims_ref: ExtraClaimsRef<'_> = ExtraClaimsRef {
+            sub: owned.get_sub().as_str(),
+            iss: owned.get_iss().as_str(),
+            exp: owned.get_exp(),
+            iat: owned.get_iat(),
+            entries: entries.as_slice(),
+        };
+        Ok(visitor(&claims_ref))
+    }
+
+    /// Validates a JWT token with extra claims and invokes `visitor` on a zero-allocation borrowed [`ExtraClaimsRef`].
+    ///
+    /// Standard HS256 tokens with flat unescaped extra claims (`<= 16` fields, `<= 255B` decoded JSON)
+    /// are verified, decoded, parsed, and passed to `visitor` completely on the stack with zero heap
+    /// allocations. Larger or nested tokens transparently fall back to full JSON deserialization.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - The JWT token to validate.
+    /// - `F` - Closure receiving the validated borrowed [`ExtraClaimsRef`].
+    ///
+    /// # Returns
+    ///
+    /// - `Result<R, JwtValidationError>` - Closure return value on success, or a validation error.
+    #[inline]
+    pub fn validate_token_extra_borrowed<T, R, F>(
+        &self,
+        token: T,
+        visitor: F,
+    ) -> Result<R, JwtValidationError>
+    where
+        T: AsRef<str>,
+        F: FnOnce(&ExtraClaimsRef<'_>) -> R,
+    {
+        let token_str: &str = token.as_ref();
+        let key: &DecodingKey = self.get_decoding_key();
+        let validation: &Validation = self.get_validation();
+        let verified: Result<Option<(&[u8], u64)>, JwtValidationError> =
+            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                // SAFETY: Borrow ends before calling user `visitor` to prevent re-entrant aliasing.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                match scratch.verify_hs256_token_ex(token_str.as_bytes(), key, validation, true) {
+                    Ok(Some(b64)) => Ok(Some((b64, scratch.cached_unix_sec()))),
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            });
+        if let Some((payload_b64, now)) = verified?
+            && payload_b64.len() <= STACK_PAYLOAD_B64_MAX
+        {
+            let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+            // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
+            if let Some(decoded_len) =
+                unsafe { b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>()) }
+            {
+                // SAFETY: `b64url_decode_raw` initialized `decoded_len` bytes at `stack_buf`.
+                let payload_slice: &[u8] =
+                    unsafe { slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len) };
+                let mut staged: [MaybeUninit<(&str, ExtraClaimValueRef<'_>)>; EXTRA_STACK_SLOTS] =
+                    [const { MaybeUninit::uninit() }; EXTRA_STACK_SLOTS];
+                if let Some((sub, iss, exp, iat, saw_aud, staged_len)) =
+                    scan_extra_claims_borrowed(payload_slice, &mut staged)
+                    && !(validation.validate_aud && saw_aud)
+                {
+                    JwtTlsScratch::validate_standard_claims(validation, now, exp, None, sub, iss)?;
+                    // SAFETY: `scan_extra_claims_borrowed` initialized `staged[..staged_len]`.
+                    let entries: &[(&str, ExtraClaimValueRef<'_>)] = unsafe {
+                        slice::from_raw_parts(
+                            staged.as_ptr().cast::<(&str, ExtraClaimValueRef<'_>)>(),
+                            staged_len,
+                        )
+                    };
+                    let claims_ref: ExtraClaimsRef<'_> = ExtraClaimsRef {
+                        sub,
+                        iss,
+                        exp,
+                        iat,
+                        entries,
+                    };
+                    return Ok(visitor(&claims_ref));
+                }
+            }
+        }
+        self.validate_token_extra_borrowed_slow(token_str, visitor)
+    }
+
     /// Validates decoded extra claims bytes and extracts `target_key` without intermediate allocation.
     ///
     /// # Arguments
@@ -2724,5 +2837,163 @@ impl ExtraJwtClaims {
         K: AsRef<str>,
     {
         self.get_mut_extra().remove(key.as_ref())
+    }
+}
+
+/// Accessor helpers for [`ExtraClaimValueRef`].
+impl<'a> ExtraClaimValueRef<'a> {
+    /// Returns the borrowed string slice if this value is [`ExtraClaimValueRef::Str`].
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'a str>` - Borrowed string slice or `None`.
+    #[inline(always)]
+    pub fn as_str(self) -> Option<&'a str> {
+        match self {
+            ExtraClaimValueRef::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Returns the `u64` integer if this value is [`ExtraClaimValueRef::U64`].
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Unsigned integer value or `None`.
+    #[inline(always)]
+    pub fn as_u64(self) -> Option<u64> {
+        match self {
+            ExtraClaimValueRef::U64(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Returns the `i64` integer if this value is [`ExtraClaimValueRef::I64`].
+    ///
+    /// # Returns
+    ///
+    /// - `Option<i64>` - Signed integer value or `None`.
+    #[inline(always)]
+    pub fn as_i64(self) -> Option<i64> {
+        match self {
+            ExtraClaimValueRef::I64(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Returns the `f64` value if this value is [`ExtraClaimValueRef::F64`].
+    ///
+    /// # Returns
+    ///
+    /// - `Option<f64>` - Floating-point value or `None`.
+    #[inline(always)]
+    pub fn as_f64(self) -> Option<f64> {
+        match self {
+            ExtraClaimValueRef::F64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Returns the boolean value if this value is [`ExtraClaimValueRef::Bool`].
+    ///
+    /// # Returns
+    ///
+    /// - `Option<bool>` - Boolean value or `None`.
+    #[inline(always)]
+    pub fn as_bool(self) -> Option<bool> {
+        match self {
+            ExtraClaimValueRef::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this value is [`ExtraClaimValueRef::Null`].
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether this claim is JSON `null`.
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        matches!(self, ExtraClaimValueRef::Null)
+    }
+
+    /// Returns the borrowed nested [`Value`] if this value is [`ExtraClaimValueRef::Json`].
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'a Value>` - Borrowed `serde_json::Value` or `None`.
+    #[inline(always)]
+    pub fn as_json(self) -> Option<&'a Value> {
+        match self {
+            ExtraClaimValueRef::Json(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// Lookup helpers for [`ExtraClaimsRef`].
+impl<'a> ExtraClaimsRef<'a> {
+    /// Looks up an extra claim by key, returning the last occurrence to match JSON object semantics.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Claim key to search for.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<ExtraClaimValueRef<'a>>` - Matching borrowed claim value or `None`.
+    #[inline(always)]
+    pub fn get<K>(&self, key: K) -> Option<ExtraClaimValueRef<'a>>
+    where
+        K: AsRef<str>,
+    {
+        let target: &str = key.as_ref();
+        let entries: &[(&'a str, ExtraClaimValueRef<'a>)] = self.get_entries();
+        let mut idx: usize = entries.len();
+        while idx > 0 {
+            idx -= 1;
+            let (k, v): (&'a str, ExtraClaimValueRef<'a>) = entries[idx];
+            if k == target {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Returns whether an extra claim with `key` is present.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Claim key to test.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `key` exists in extra claims.
+    #[inline(always)]
+    pub fn contains_key<K>(&self, key: K) -> bool
+    where
+        K: AsRef<str>,
+    {
+        self.get(key).is_some()
+    }
+
+    /// Returns the number of extra claim entries.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of extra claim entries.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.get_entries().len()
+    }
+
+    /// Returns `true` when no extra claims are present.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether extra claims are empty.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.get_entries().is_empty()
     }
 }

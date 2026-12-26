@@ -1,17 +1,17 @@
-mod r#const;
-mod r#enum;
-mod r#fn;
-mod r#impl;
-mod r#static;
-mod r#struct;
-mod r#trait;
+mod matrix;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-mod r#type;
+mod neon;
+mod policy;
+#[cfg(not(target_arch = "wasm32"))]
+mod pool;
+mod shared;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
-pub use {r#enum::*, r#struct::*, r#trait::*};
+pub use {matrix::*, policy::*};
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) use r#type::*;
-pub(crate) use {r#const::*, r#fn::*, r#static::*};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use pool::*;
+pub(crate) use shared::*;
 
 use super::*;

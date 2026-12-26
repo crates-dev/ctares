@@ -1543,8 +1543,231 @@ fn test_jwt_simd_pipeline_edge_cases_and_throughput() {
         extra_cnt = extra_cnt.wrapping_add(black_box(ec.get_extra().len()));
     }
     let extra_ns: f64 = start_extra.elapsed().as_nanos() as f64 / iterations as f64;
-    assert!(gen_len > 0 && val_exp > 0 && sub_len > 0 && extra_cnt > 0);
+    let start_extra_borrowed: Instant = Instant::now();
+    let mut extra_borrowed_cnt: usize = 0;
+    for _ in 0..iterations {
+        let cnt: usize = svc
+            .validate_token_extra_borrowed(
+                black_box(raw_extra_tok),
+                |claims: &ExtraClaimsRef<'_>| {
+                    let mut acc: usize = claims.len();
+                    if let Some(v) = claims.get("uid").and_then(ExtraClaimValueRef::as_u64) {
+                        acc = acc.wrapping_add(v as usize);
+                    }
+                    acc
+                },
+            )
+            .unwrap();
+        extra_borrowed_cnt = extra_borrowed_cnt.wrapping_add(black_box(cnt));
+    }
+    let extra_borrowed_ns: f64 =
+        start_extra_borrowed.elapsed().as_nanos() as f64 / iterations as f64;
+    assert!(gen_len > 0 && val_exp > 0 && sub_len > 0 && extra_cnt > 0 && extra_borrowed_cnt > 0);
     println!(
-        "[bench jwt-service] gen={gen_ns:.2}ns/op val={val_ns:.2}ns/op sub={sub_ns:.2}ns/op extra={extra_ns:.2}ns/op"
+        "[bench jwt-service] gen={gen_ns:.2}ns/op val={val_ns:.2}ns/op sub={sub_ns:.2}ns/op extra={extra_ns:.2}ns/op extra_borrowed={extra_borrowed_ns:.2}ns/op"
+    );
+}
+
+#[test]
+fn test_validate_token_extra_borrowed_full_matrix() {
+    let svc: JwtService = create_test_jwt_service();
+    let mut no_aud_svc: JwtService = create_test_jwt_service();
+    let mut no_aud_val: Validation = Validation::new(Algorithm::HS256);
+    no_aud_val.validate_aud = false;
+    no_aud_val.set_issuer(&["test_issuer"]);
+    no_aud_svc.set_validation(no_aud_val);
+    let now: usize = now_secs();
+    let future_exp: usize = now + 3600;
+    let empty_tok: JwtToken = svc
+        .generate_token_with_extra_claims("u_empty", HashMap::new())
+        .unwrap();
+    let empty_ok: bool = svc
+        .validate_token_extra_borrowed(empty_tok.get_token(), |c: &ExtraClaimsRef<'_>| {
+            c.get_sub() == "u_empty"
+                && c.get_iss() == "test_issuer"
+                && c.get_exp() >= future_exp.saturating_sub(5)
+                && c.get_iat() <= now + 5
+                && c.is_empty()
+                && c.is_empty()
+                && !c.contains_key("missing")
+        })
+        .unwrap();
+    assert!(empty_ok);
+    let mut flat_extra: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = flat_extra.insert("role".to_string(), json!("admin"));
+    let _: Option<Value> = flat_extra.insert("uid".to_string(), json!(42));
+    let _: Option<Value> = flat_extra.insert("active".to_string(), json!(true));
+    let _: Option<Value> = flat_extra.insert("muted".to_string(), json!(false));
+    let _: Option<Value> = flat_extra.insert("opt".to_string(), json!(null));
+    let flat_tok: JwtToken = svc
+        .generate_token_with_extra_claims("u_flat", flat_extra)
+        .unwrap();
+    svc.validate_token_extra_borrowed(flat_tok.get_token(), |c: &ExtraClaimsRef<'_>| {
+        assert!(
+            svc.validate_token_with_extra_claims(empty_tok.get_token())
+                .is_ok()
+        );
+        let role: ExtraClaimValueRef<'_> = c.get("role").unwrap();
+        let uid: ExtraClaimValueRef<'_> = c.get("uid").unwrap();
+        let active: ExtraClaimValueRef<'_> = c.get("active").unwrap();
+        let muted: ExtraClaimValueRef<'_> = c.get("muted").unwrap();
+        let opt: ExtraClaimValueRef<'_> = c.get("opt").unwrap();
+        assert_eq!(c.len(), 5);
+        assert!(!c.is_empty());
+        assert!(c.contains_key("role"));
+        assert_eq!(role.as_str(), Some("admin"));
+        assert_eq!(role.as_u64(), None);
+        assert_eq!(role.as_i64(), None);
+        assert_eq!(role.as_f64(), None);
+        assert_eq!(role.as_bool(), None);
+        assert!(!role.is_null());
+        assert_eq!(role.as_json(), None);
+        assert_eq!(uid.as_u64(), Some(42));
+        assert_eq!(uid.as_str(), None);
+        assert_eq!(active.as_bool(), Some(true));
+        assert_eq!(muted.as_bool(), Some(false));
+        assert!(opt.is_null());
+    })
+    .unwrap();
+    let unordered_payload: String =
+        format!(r#"{{"k":"v","iss":"test_issuer","sub":"u_ord","iat":{now},"exp":{future_exp}}}"#);
+    let unordered_tok: String = sign_raw_hs256_payload(&unordered_payload, b"test_secret_key");
+    let ord_val: Option<String> = svc
+        .validate_token_extra_borrowed(&unordered_tok, |c: &ExtraClaimsRef<'_>| {
+            c.get("k")
+                .and_then(ExtraClaimValueRef::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap();
+    assert_eq!(ord_val.as_deref(), Some("v"));
+    let aud_payload: String = format!(
+        r#"{{"sub":"u_aud","iss":"test_issuer","exp":{future_exp},"iat":{now},"aud":"svc"}}"#
+    );
+    let aud_tok: String = sign_raw_hs256_payload(&aud_payload, b"test_secret_key");
+    assert!(
+        svc.validate_token_extra_borrowed(&aud_tok, |c: &ExtraClaimsRef<'_>| c.len())
+            .is_err()
+    );
+    assert_eq!(
+        no_aud_svc
+            .validate_token_extra_borrowed(&aud_tok, |c: &ExtraClaimsRef<'_>| {
+                c.get("aud")
+                    .and_then(ExtraClaimValueRef::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap()
+            .as_deref(),
+        Some("svc")
+    );
+    let mut slow_extra: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = slow_extra.insert("neg".to_string(), json!(-7));
+    let _: Option<Value> = slow_extra.insert("flt".to_string(), json!(3.5));
+    let _: Option<Value> = slow_extra.insert("obj".to_string(), json!({"x": 1}));
+    let _: Option<Value> = slow_extra.insert("arr".to_string(), json!([1, 2]));
+    let _: Option<Value> = slow_extra.insert("s".to_string(), json!("hi"));
+    let _: Option<Value> = slow_extra.insert("u".to_string(), json!(9));
+    let _: Option<Value> = slow_extra.insert("b".to_string(), json!(true));
+    let _: Option<Value> = slow_extra.insert("n".to_string(), json!(null));
+    let slow_tok: JwtToken = svc
+        .generate_token_with_extra_claims("u_slow", slow_extra)
+        .unwrap();
+    let slow_ok: bool = svc
+        .validate_token_extra_borrowed(slow_tok.get_token(), |c: &ExtraClaimsRef<'_>| {
+            c.get("neg").and_then(ExtraClaimValueRef::as_i64) == Some(-7)
+                && c.get("flt").and_then(ExtraClaimValueRef::as_f64) == Some(3.5)
+                && c.get("obj").and_then(ExtraClaimValueRef::as_json) == Some(&json!({"x": 1}))
+                && c.get("arr").and_then(ExtraClaimValueRef::as_json) == Some(&json!([1, 2]))
+                && c.get("s").and_then(ExtraClaimValueRef::as_str) == Some("hi")
+                && c.get("u").and_then(ExtraClaimValueRef::as_u64) == Some(9)
+                && c.get("b").and_then(ExtraClaimValueRef::as_bool) == Some(true)
+                && c.get("n").is_some_and(ExtraClaimValueRef::is_null)
+        })
+        .unwrap();
+    assert!(slow_ok);
+    let mut overflow_extra: HashMap<String, Value> = HashMap::new();
+    for idx in 0..18usize {
+        let _: Option<Value> = overflow_extra.insert(format!("k{idx:02}"), json!(idx));
+    }
+    let overflow_tok: JwtToken = svc
+        .generate_token_with_extra_claims("u_over", overflow_extra)
+        .unwrap();
+    assert_eq!(
+        svc.validate_token_extra_borrowed(overflow_tok.get_token(), |c: &ExtraClaimsRef<'_>| {
+            c.len()
+        })
+        .unwrap(),
+        18
+    );
+    let mut seventeen_small: String =
+        format!(r#"{{"sub":"u","iss":"test_issuer","exp":{future_exp},"iat":{now}"#);
+    for idx in 0..17usize {
+        seventeen_small.push_str(&format!(r#","a{idx}":{idx}"#));
+    }
+    seventeen_small.push('}');
+    let seventeen_tok: String = sign_raw_hs256_payload(&seventeen_small, b"test_secret_key");
+    assert_eq!(
+        svc.validate_token_extra_borrowed(&seventeen_tok, |c: &ExtraClaimsRef<'_>| c.len())
+            .unwrap(),
+        17
+    );
+    let expired_payload: String =
+        r#"{"sub":"u","iss":"test_issuer","exp":1,"iat":1,"k":"v"}"#.to_string();
+    let expired_tok: String = sign_raw_hs256_payload(&expired_payload, b"test_secret_key");
+    assert_eq!(
+        svc.validate_token_extra_borrowed(&expired_tok, |c: &ExtraClaimsRef<'_>| c.len())
+            .unwrap_err(),
+        JwtValidationError::Expired
+    );
+    let wrong_sig_tok: String = sign_raw_hs256_payload(&unordered_payload, b"wrong_key");
+    assert_eq!(
+        svc.validate_token_extra_borrowed(&wrong_sig_tok, |c: &ExtraClaimsRef<'_>| c.len())
+            .unwrap_err(),
+        JwtValidationError::InvalidSignature
+    );
+    assert!(
+        svc.validate_token_extra_borrowed("not.a.jwt", |c: &ExtraClaimsRef<'_>| c.len())
+            .is_err()
+    );
+    for bad_payload in [
+        "a",
+        "[]",
+        "{}",
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"x":1,"iat":1}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":"bad","iat":1}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":"v";}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1 }"#,
+        r#"{ "sub":"u","iss":"test_issuer","exp":4102444800,"iat":1}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"sub":"u2"}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"iss":"i2"}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"exp":4102444800}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"iat":2}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800}"#,
+        r#"{"sub":"u","iss":"test_issuer","iat":1}"#,
+        r#"{"sub" :"u","iss":"test_issuer","exp":4102444800,"iat":1}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":1} "#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1},"x":2}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":1},"x":2}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":1 }"#,
+        r#"{"sub":1,"iss":"test_issuer","exp":4102444800,"iat":1}"#,
+        r#"{"sub":"u","iss":1,"exp":4102444800,"iat":1}"#,
+        r#"{"sub":"u\n","iss":"test_issuer","exp":4102444800,"iat":1}"#,
+        r#"{"sub":"u","iss":"test\nissuer","exp":4102444800,"iat":1}"#,
+        r#"{"sub":"u","iss":"test_issuer","exp":4102444800,"iat":1,"k":"01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"}"#,
+    ] {
+        let tok_raw: String = sign_raw_hs256_payload(bad_payload, b"test_secret_key");
+        let expected_ok: bool = svc.validate_token_with_extra_claims(&tok_raw).is_ok();
+        let got_ok: bool = svc
+            .validate_token_extra_borrowed(&tok_raw, |c: &ExtraClaimsRef<'_>| c.len())
+            .is_ok();
+        assert_eq!(got_ok, expected_ok);
+    }
+    let bad_b64_input: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.!!!";
+    let bad_b64_key: EncodingKey = EncodingKey::from_secret(b"test_secret_key").unwrap();
+    let bad_b64_sig: String =
+        sign(bad_b64_input.as_bytes(), &bad_b64_key, Algorithm::HS256).unwrap();
+    let bad_b64_tok: String = format!("{bad_b64_input}.{bad_b64_sig}");
+    assert!(
+        svc.validate_token_extra_borrowed(&bad_b64_tok, |c: &ExtraClaimsRef<'_>| c.len())
+            .is_err()
     );
 }

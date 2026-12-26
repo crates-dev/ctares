@@ -21,8 +21,8 @@ use {r#const::*, r#fn::*, r#static::*, r#type::*};
 use std::arch::aarch64::{
     int8x16_t, int16x8_t, uint8x16_t, uint8x16x3_t, uint8x16x4_t, uint16x8_t, uint32x4_t, vaddq_u8,
     vaddq_u32, vandq_u8, vandq_u32, vceqq_u8, vcltq_s8, vcltq_u8, vdupq_n_s8, vdupq_n_u8,
-    vdupq_n_u32, veorq_u8, vextq_u8, vget_lane_u64, vld1q_s16, vld1q_u8, vld1q_u32, vld3q_u8,
-    vld4q_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8, vqtbl4q_u8, vreinterpret_u64_u8,
+    vdupq_n_u32, veorq_u8, veorq_u32, vextq_u8, vget_lane_u64, vld1q_s16, vld1q_u8, vld1q_u32,
+    vld3q_u8, vld4q_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8, vqtbl4q_u8, vreinterpret_u64_u8,
     vreinterpretq_s8_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u16_u8,
     vreinterpretq_u16_u32, vreinterpretq_u32_u8, vrev32q_u8, vsetq_lane_u32, vsha256h2q_u32,
     vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshlq_u16, vshrn_n_u16, vshrq_n_u8,

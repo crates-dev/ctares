@@ -346,7 +346,7 @@ fn cached_utc_day() -> u64 {
     }
 }
 
-/// Checks whether `bytes` contains an ASCII newline (`\n`), accelerated with NEON on `aarch64`.
+/// Checks whether `bytes` contains an ASCII newline (`\n`), accelerated with 32B unrolled NEON/SSE2 SIMD.
 ///
 /// # Arguments
 ///
@@ -367,11 +367,47 @@ fn contains_newline_fast(bytes: &[u8]) -> bool {
                 let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
                 let mut acc: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(len - 16)), nl);
                 let mut off: usize = 0;
+                while off + 32 < len {
+                    let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(off)), nl);
+                    let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(off + 16)), nl);
+                    acc = vorrq_u8(acc, vorrq_u8(e0, e1));
+                    off += 32;
+                }
                 while off + 16 < len {
                     acc = vorrq_u8(acc, vceqq_u8(vld1q_u8(ptr.add(off)), nl));
                     off += 16;
                 }
                 return vmaxvq_u8(acc) != 0;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let len: usize = bytes.len();
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: `len >= 16` guarantees all 16-byte loads within `0..len` are in bounds.
+            unsafe {
+                let nl: __m128i = _mm_set1_epi8(BR_BYTE as i8);
+                let mut acc: __m128i =
+                    _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>()), nl);
+                let mut off: usize = 0;
+                while off + 32 < len {
+                    let e0: __m128i =
+                        _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off).cast::<__m128i>()), nl);
+                    let e1: __m128i =
+                        _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off + 16).cast::<__m128i>()), nl);
+                    acc = _mm_or_si128(acc, _mm_or_si128(e0, e1));
+                    off += 32;
+                }
+                while off + 16 < len {
+                    acc = _mm_or_si128(
+                        acc,
+                        _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off).cast::<__m128i>()), nl),
+                    );
+                    off += 16;
+                }
+                return _mm_movemask_epi8(acc) != 0;
             }
         }
     }

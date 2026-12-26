@@ -272,3 +272,6 @@ pub(crate) const RUST_TOOLCHAIN_FILE: &str = "rust-toolchain";
 
 /// TOML directory-level rustup toolchain pin filename.
 pub(crate) const RUST_TOOLCHAIN_TOML_FILE: &str = "rust-toolchain.toml";
+
+/// Per-file LPT scheduling weight bias in bytes modeling `rustfmt` per-file open and parse overhead.
+pub(crate) const RUSTFMT_FILE_WEIGHT_BIAS: u64 = 4_096;

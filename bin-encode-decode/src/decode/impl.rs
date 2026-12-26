@@ -2,6 +2,179 @@ use super::*;
 
 /// Inherent implementation of [`Decode`].
 impl Decode {
+    /// Returns whether runtime CPU detection confirms x86_64 AVX2 support.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when AVX2 is available.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_feature = "avx2"))]
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    fn has_x86_avx2() -> bool {
+        is_x86_feature_detected!("avx2")
+    }
+
+    /// Evaluates a 128-byte ASCII decode lookup table across 32 ASCII bytes (`< 128`) using AVX2 `vpshufb`.
+    ///
+    /// # Arguments
+    ///
+    /// - `__m256i` - 32 input ASCII bytes (bit 7 guaranteed clear).
+    /// - `&[__m256i; 8]` - Eight broadcast 16-byte slices of `simd_decode_lut[0..128]`.
+    ///
+    /// # Returns
+    ///
+    /// - `__m256i` - Looked-up decode values (`idx | 0x80` for valid charset bytes, `0` otherwise).
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn lut_lookup_128_avx2(x: __m256i, lut: &[__m256i; 8]) -> __m256i {
+        let v15: __m256i = _mm256_set1_epi8(15);
+        let v16: __m256i = _mm256_set1_epi8(16);
+        let r0: __m256i =
+            _mm256_shuffle_epi8(lut[0], _mm256_or_si256(x, _mm256_cmpgt_epi8(x, v15)));
+        let x1: __m256i = _mm256_sub_epi8(x, v16);
+        let r1: __m256i =
+            _mm256_shuffle_epi8(lut[1], _mm256_or_si256(x1, _mm256_cmpgt_epi8(x1, v15)));
+        let x2: __m256i = _mm256_sub_epi8(x1, v16);
+        let r2: __m256i =
+            _mm256_shuffle_epi8(lut[2], _mm256_or_si256(x2, _mm256_cmpgt_epi8(x2, v15)));
+        let x3: __m256i = _mm256_sub_epi8(x2, v16);
+        let r3: __m256i =
+            _mm256_shuffle_epi8(lut[3], _mm256_or_si256(x3, _mm256_cmpgt_epi8(x3, v15)));
+        let x4: __m256i = _mm256_sub_epi8(x3, v16);
+        let r4: __m256i =
+            _mm256_shuffle_epi8(lut[4], _mm256_or_si256(x4, _mm256_cmpgt_epi8(x4, v15)));
+        let x5: __m256i = _mm256_sub_epi8(x4, v16);
+        let r5: __m256i =
+            _mm256_shuffle_epi8(lut[5], _mm256_or_si256(x5, _mm256_cmpgt_epi8(x5, v15)));
+        let x6: __m256i = _mm256_sub_epi8(x5, v16);
+        let r6: __m256i =
+            _mm256_shuffle_epi8(lut[6], _mm256_or_si256(x6, _mm256_cmpgt_epi8(x6, v15)));
+        let x7: __m256i = _mm256_sub_epi8(x6, v16);
+        let r7: __m256i = _mm256_shuffle_epi8(lut[7], x7);
+        let lo: __m256i = _mm256_or_si256(_mm256_or_si256(r0, r1), _mm256_or_si256(r2, r3));
+        let hi: __m256i = _mm256_or_si256(_mm256_or_si256(r4, r5), _mm256_or_si256(r6, r7));
+        _mm256_or_si256(lo, hi)
+    }
+
+    /// Vectorized 128-bytes-in -> 32-bytes-out decoder using x86_64 AVX2 `vpshufb`.
+    ///
+    /// Stops cleanly before any non-canonical prefix, invalid symbol, NUL byte, or non-ASCII byte so
+    /// the scalar loop finishes the remaining bytes identically.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - 128-byte `simd_decode_lut` pointer.
+    /// - `u8` - First charset character `c0`.
+    /// - `*const u8` - Input encoded byte pointer.
+    /// - `usize` - Total input byte length (`>= 128`).
+    /// - `*mut u8` - Output decoded byte pointer with capacity `>= len >> 2`.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize, u8)` - `(consumed_input_bytes, written_output_bytes, ascii_or_flag)`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn decode_avx2(
+        simd_ptr: *const u8,
+        c0: u8,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) -> (usize, usize, u8) {
+        unsafe {
+            let lut: [__m256i; 8] = [
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(simd_ptr.cast::<__m128i>())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(simd_ptr.add(16).cast::<__m128i>())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(simd_ptr.add(32).cast::<__m128i>())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(simd_ptr.add(48).cast::<__m128i>())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(simd_ptr.add(64).cast::<__m128i>())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(simd_ptr.add(80).cast::<__m128i>())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(simd_ptr.add(96).cast::<__m128i>())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(simd_ptr.add(112).cast::<__m128i>())),
+            ];
+            let c0_pair_u32: __m256i = _mm256_set1_epi32(u32::from_ne_bytes([c0, c0, 0, 0]) as i32);
+            let c0_mask_u32: __m256i =
+                _mm256_set1_epi32(u32::from_ne_bytes([0xFF, 0xFF, 0, 0]) as i32);
+            let shuf_lo: __m256i = _mm256_setr_epi8(
+                2, 6, 10, 14, 3, 7, 11, 15, -1, -1, -1, -1, -1, -1, -1, -1, 2, 6, 10, 14, 3, 7, 11,
+                15, -1, -1, -1, -1, -1, -1, -1, -1,
+            );
+            let shuf_hi: __m256i = _mm256_setr_epi8(
+                -1, -1, -1, -1, -1, -1, -1, -1, 2, 6, 10, 14, 3, 7, 11, 15, -1, -1, -1, -1, -1, -1,
+                -1, -1, 2, 6, 10, 14, 3, 7, 11, 15,
+            );
+            let perm_ord: __m256i = _mm256_setr_epi32(0, 4, 2, 6, 1, 5, 3, 7);
+            let v80: __m256i = _mm256_set1_epi8(0x80u8 as i8);
+            let vfc: __m256i = _mm256_set1_epi8(0xFCu8 as i8);
+            let vc0: __m256i = _mm256_set1_epi8(0xC0u8 as i8);
+            let mask63: __m256i = _mm256_set1_epi8(SIX_BIT_MASK as i8);
+            let zero: __m256i = _mm256_setzero_si256();
+            let mut ascii_vec: __m256i = zero;
+            let mut pos: usize = 0;
+            let mut out_len: usize = 0;
+            while pos + 128 <= len {
+                let v0: __m256i = _mm256_loadu_si256(in_ptr.add(pos).cast::<__m256i>());
+                let v1: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 32).cast::<__m256i>());
+                let v2: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 64).cast::<__m256i>());
+                let v3: __m256i = _mm256_loadu_si256(in_ptr.add(pos + 96).cast::<__m256i>());
+                let d0: __m256i = _mm256_xor_si256(v0, c0_pair_u32);
+                let d1: __m256i = _mm256_xor_si256(v1, c0_pair_u32);
+                let d2: __m256i = _mm256_xor_si256(v2, c0_pair_u32);
+                let d3: __m256i = _mm256_xor_si256(v3, c0_pair_u32);
+                let p_diff: __m256i = _mm256_and_si256(
+                    _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3)),
+                    c0_mask_u32,
+                );
+                let p01: __m256i = _mm256_permutevar8x32_epi32(
+                    _mm256_or_si256(
+                        _mm256_shuffle_epi8(v0, shuf_lo),
+                        _mm256_shuffle_epi8(v1, shuf_hi),
+                    ),
+                    perm_ord,
+                );
+                let p23: __m256i = _mm256_permutevar8x32_epi32(
+                    _mm256_or_si256(
+                        _mm256_shuffle_epi8(v2, shuf_lo),
+                        _mm256_shuffle_epi8(v3, shuf_hi),
+                    ),
+                    perm_ord,
+                );
+                let c2: __m256i = _mm256_permute2x128_si256::<0x20>(p01, p23);
+                let c3: __m256i = _mm256_permute2x128_si256::<0x31>(p01, p23);
+                let non_ascii: __m256i = _mm256_and_si256(_mm256_or_si256(c2, c3), v80);
+                let r2: __m256i = Self::lut_lookup_128_avx2(c2, &lut);
+                let r3: __m256i = Self::lut_lookup_128_avx2(c3, &lut);
+                let dec: __m256i = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_slli_epi16(r2, 6), vc0),
+                    _mm256_and_si256(r3, mask63),
+                );
+                let r2_err: __m256i = _mm256_and_si256(_mm256_xor_si256(r2, v80), vfc);
+                let r3_err: __m256i = _mm256_andnot_si256(r3, v80);
+                let zero_err: __m256i = _mm256_cmpeq_epi8(dec, zero);
+                let err: __m256i = _mm256_or_si256(
+                    _mm256_or_si256(p_diff, non_ascii),
+                    _mm256_or_si256(_mm256_or_si256(r2_err, r3_err), zero_err),
+                );
+                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(err, zero)) != -1i32 {
+                    break;
+                }
+                ascii_vec = _mm256_or_si256(ascii_vec, dec);
+                _mm256_storeu_si256(out_ptr.add(out_len).cast::<__m256i>(), dec);
+                out_len += 32;
+                pos += 128;
+            }
+            let ascii_flag: u8 = if _mm256_movemask_epi8(ascii_vec) != 0 {
+                0x80
+            } else {
+                0
+            };
+            (pos, out_len, ascii_flag)
+        }
+    }
+
     /// Emits up to 3 decoded non-zero bytes from four charset symbol indices.
     ///
     /// # Arguments
@@ -155,6 +328,99 @@ impl Decode {
                             let vzero: uint8x16_t = vdupq_n_u8(0);
                             let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
                             let mut ascii_vec: uint8x16_t = vzero;
+                            while pos + 256 <= len {
+                                let c0_chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(pos));
+                                let c1_chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(pos + 64));
+                                let c2_chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(pos + 128));
+                                let c3_chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(pos + 192));
+                                let p_diff0: uint8x16_t = vorrq_u8(
+                                    veorq_u8(c0_chunk.0, c0_vec),
+                                    veorq_u8(c0_chunk.1, c0_vec),
+                                );
+                                let p_diff1: uint8x16_t = vorrq_u8(
+                                    veorq_u8(c1_chunk.0, c0_vec),
+                                    veorq_u8(c1_chunk.1, c0_vec),
+                                );
+                                let p_diff2: uint8x16_t = vorrq_u8(
+                                    veorq_u8(c2_chunk.0, c0_vec),
+                                    veorq_u8(c2_chunk.1, c0_vec),
+                                );
+                                let p_diff3: uint8x16_t = vorrq_u8(
+                                    veorq_u8(c3_chunk.0, c0_vec),
+                                    veorq_u8(c3_chunk.1, c0_vec),
+                                );
+                                let a2: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, c0_chunk.2),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(c0_chunk.2, v64)),
+                                );
+                                let a3: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, c0_chunk.3),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(c0_chunk.3, v64)),
+                                );
+                                let b2: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, c1_chunk.2),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(c1_chunk.2, v64)),
+                                );
+                                let b3: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, c1_chunk.3),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(c1_chunk.3, v64)),
+                                );
+                                let d2: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, c2_chunk.2),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(c2_chunk.2, v64)),
+                                );
+                                let d3: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, c2_chunk.3),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(c2_chunk.3, v64)),
+                                );
+                                let e2: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, c3_chunk.2),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(c3_chunk.2, v64)),
+                                );
+                                let e3: uint8x16_t = vorrq_u8(
+                                    vqtbl4q_u8(lut_lo, c3_chunk.3),
+                                    vqtbl4q_u8(lut_hi, vsubq_u8(c3_chunk.3, v64)),
+                                );
+                                let dec0: uint8x16_t =
+                                    vorrq_u8(vshlq_n_u8(a2, 6), vandq_u8(a3, mask63));
+                                let dec1: uint8x16_t =
+                                    vorrq_u8(vshlq_n_u8(b2, 6), vandq_u8(b3, mask63));
+                                let dec2: uint8x16_t =
+                                    vorrq_u8(vshlq_n_u8(d2, 6), vandq_u8(d3, mask63));
+                                let dec3: uint8x16_t =
+                                    vorrq_u8(vshlq_n_u8(e2, 6), vandq_u8(e3, mask63));
+                                let err0: uint8x16_t = vorrq_u8(
+                                    vorrq_u8(p_diff0, vandq_u8(veorq_u8(a2, v80), vfc)),
+                                    vorrq_u8(vbicq_u8(v80, a3), vceqq_u8(dec0, vzero)),
+                                );
+                                let err1: uint8x16_t = vorrq_u8(
+                                    vorrq_u8(p_diff1, vandq_u8(veorq_u8(b2, v80), vfc)),
+                                    vorrq_u8(vbicq_u8(v80, b3), vceqq_u8(dec1, vzero)),
+                                );
+                                let err2: uint8x16_t = vorrq_u8(
+                                    vorrq_u8(p_diff2, vandq_u8(veorq_u8(d2, v80), vfc)),
+                                    vorrq_u8(vbicq_u8(v80, d3), vceqq_u8(dec2, vzero)),
+                                );
+                                let err3: uint8x16_t = vorrq_u8(
+                                    vorrq_u8(p_diff3, vandq_u8(veorq_u8(e2, v80), vfc)),
+                                    vorrq_u8(vbicq_u8(v80, e3), vceqq_u8(dec3, vzero)),
+                                );
+                                if vmaxvq_u8(vorrq_u8(vorrq_u8(err0, err1), vorrq_u8(err2, err3)))
+                                    != 0
+                                {
+                                    break;
+                                }
+                                ascii_vec = vorrq_u8(
+                                    ascii_vec,
+                                    vorrq_u8(vorrq_u8(dec0, dec1), vorrq_u8(dec2, dec3)),
+                                );
+                                vst1q_u8(out_ptr.add(out_len), dec0);
+                                vst1q_u8(out_ptr.add(out_len + 16), dec1);
+                                vst1q_u8(out_ptr.add(out_len + 32), dec2);
+                                vst1q_u8(out_ptr.add(out_len + 48), dec3);
+                                out_len += 64;
+                                pos += 256;
+                            }
                             while pos + 128 <= len {
                                 let c0_chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(pos));
                                 let c1_chunk: uint8x16x4_t = vld4q_u8(in_ptr.add(pos + 64));
@@ -258,6 +524,34 @@ impl Decode {
                                 }
                             }
                             ascii_or |= vmaxvq_u8(ascii_vec);
+                        }
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+                    if len >= 128 {
+                        let use_avx2: bool = {
+                            #[cfg(target_feature = "avx2")]
+                            {
+                                true
+                            }
+                            #[cfg(not(target_feature = "avx2"))]
+                            {
+                                Self::has_x86_avx2()
+                            }
+                        };
+                        if use_avx2 {
+                            let (c_pos, c_out, c_ascii): (usize, usize, u8) = unsafe {
+                                Self::decode_avx2(
+                                    cache.simd_decode_lut.as_ptr(),
+                                    c0,
+                                    in_ptr,
+                                    len,
+                                    out_ptr,
+                                )
+                            };
+                            pos = c_pos;
+                            out_len = c_out;
+                            ascii_or |= c_ascii;
                         }
                     }
                     #[cfg(not(target_arch = "aarch64"))]

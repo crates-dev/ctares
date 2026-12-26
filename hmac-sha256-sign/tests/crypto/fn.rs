@@ -377,4 +377,47 @@ fn test_base64url_all_lengths_simd_and_invalid_lanes() {
         corrupt[bad_pos] = b'+';
         assert_eq!(Base64Url::decode_bytes(&corrupt), None);
     }
+    let hmac_key: HmacSha256Key = HmacSha256Key::new(b"parts-secret-key-0123456789abcde");
+    assert_eq!(
+        hmac_key.sign_parts(&[b"single-slice-payload"]),
+        hmac_key.sign(b"single-slice-payload")
+    );
+    assert_eq!(
+        hmac_key.sign_parts(&[b"part-a-", b"part-b-", b"part-c"]),
+        hmac_key.sign(b"part-a-part-b-part-c")
+    );
+    let big_a: [u8; 200] = [b'A'; 200];
+    let big_b: [u8; 200] = [b'B'; 200];
+    let mut big_combined: Vec<u8> = Vec::with_capacity(400);
+    big_combined.extend_from_slice(&big_a);
+    big_combined.extend_from_slice(&big_b);
+    assert_eq!(
+        hmac_key.sign_parts(&[&big_a, &big_b]),
+        hmac_key.sign(&big_combined)
+    );
+}
+
+#[test]
+fn test_hmac_sign_batch_2_parity_all_boundaries() {
+    let key: HmacSha256Key = HmacSha256Key::new(b"batch2-secret-key-for-dual-sha256-testing!!");
+    let lengths: [usize; 14] = [0, 1, 7, 32, 55, 56, 63, 64, 65, 119, 120, 128, 160, 200];
+    let payloads: Vec<Vec<u8>> = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, &len): (usize, &usize)| {
+            (0..len)
+                .map(|j: usize| ((i * 29 + j * 17 + 5) & 0xFF) as u8)
+                .collect::<Vec<u8>>()
+        })
+        .collect();
+    for (ia, a) in payloads.iter().enumerate() {
+        for (ib, b) in payloads.iter().enumerate() {
+            if ia == ib || ia % 3 == 0 || ib % 3 == 0 {
+                let got: [[u8; SHA256_DIGEST_LEN]; 2] =
+                    key.sign_batch_2([a.as_slice(), b.as_slice()]);
+                assert_eq!(got[0], key.sign(a));
+                assert_eq!(got[1], key.sign(b));
+            }
+        }
+    }
 }
