@@ -17,14 +17,6 @@ pub(crate) const RADIX_XLARGE_MIN_VNODES: usize = 131_072;
 pub(crate) const EYTZINGER_MIN_BUCKET: usize = 24;
 pub(crate) const PACKED_PAD_WORDS: usize = 16;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const LANE_ONES_U32_4: [[u32; 4]; 5] = [
-    [0, 0, 0, 0],
-    [1, 0, 0, 0],
-    [1, 1, 0, 0],
-    [1, 1, 1, 0],
-    [1, 1, 1, 1],
-];
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const LANE_ONES_U16_8: [[u16; 8]; 9] = {
     let mut table: [[u16; 8]; 9] = [[0u16; 8]; 9];
     let mut m: usize = 0;

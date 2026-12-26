@@ -2887,4 +2887,109 @@ fn test_generate_tokens_batch_into_parity_and_edges() {
     exact_svc.validate_tokens_batch_into(&quad_len_toks, &mut val_out);
     assert_eq!(val_out.len(), 16);
     assert!(val_out.iter().all(Result::is_ok));
+    let short_cfg: JwtConfig = JwtConfig::new("a", 3600, "b");
+    let mut short_svc: JwtService = JwtService::from(short_cfg);
+    let mut short_val: Validation = Validation::new(Algorithm::HS256);
+    short_val.validate_exp = false;
+    short_val.validate_aud = false;
+    short_val.set_issuer(&["b"]);
+    short_svc.set_validation(short_val);
+    let tiny_input: &str =
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1IiwiaXNzIjoiYiIsImV4cCI6MSwiaWF0IjoxfQ";
+    let tiny_sig: String = sign(
+        tiny_input.as_bytes(),
+        &EncodingKey::from_secret(b"a").unwrap(),
+        Algorithm::HS256,
+    )
+    .unwrap();
+    let tiny_tok: String = format!("{tiny_input}.{tiny_sig}");
+    let long_a: String = "same_prefix_for_w01_block_padding_alpha_0000000000".to_owned();
+    let long_b: String = "same_prefix_for_w01_block_padding_bravo_0000000000".to_owned();
+    let mut mixed_w01_toks: Vec<String> = vec![tiny_tok.clone(); 4];
+    for (idx, extra_pad) in ["x", "x", "x", &"z".repeat(70)].iter().enumerate() {
+        let mut bm: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = bm.insert("tag".to_string(), json!(extra_pad));
+        let _: Option<Value> = bm.insert("n".to_string(), json!(idx));
+        mixed_w01_toks.push(
+            short_svc
+                .generate_token_with_extra_claims(format!("{long_a}_{idx}"), bm)
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    let mut rem56_pad: String = String::new();
+    for pad_len in 0..64usize {
+        let cand_pad: String = "y".repeat(pad_len);
+        let mut bm: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = bm.insert("tag".to_string(), json!(&cand_pad));
+        let _: Option<Value> = bm.insert("n".to_string(), json!(0usize));
+        let cand_tok: String = short_svc
+            .generate_token_with_extra_claims(format!("{long_b}_0"), bm)
+            .unwrap()
+            .get_token()
+            .to_owned();
+        let d2: usize = cand_tok.rsplit_once('.').unwrap().0.len();
+        if d2 >= 128 && (d2 % 64) >= 56 {
+            rem56_pad = cand_pad;
+            break;
+        }
+    }
+    for idx in 0..4usize {
+        let mut bm: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = bm.insert("tag".to_string(), json!(&rem56_pad));
+        let _: Option<Value> = bm.insert("n".to_string(), json!(idx));
+        mixed_w01_toks.push(
+            short_svc
+                .generate_token_with_extra_claims(format!("{long_b}_{idx}"), bm)
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    for idx in 0..4usize {
+        let mut bm: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = bm.insert("n".to_string(), json!(idx));
+        let sub_val: String = format!(
+            "same_prefix_only_64_bytes_{}_{}",
+            if idx == 3 {
+                "diff_w01_segment_9999"
+            } else {
+                "same_w01_segment_0000"
+            },
+            idx
+        );
+        mixed_w01_toks.push(
+            short_svc
+                .generate_token_with_extra_claims(sub_val, bm)
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    mixed_w01_toks.push(tiny_tok.clone());
+    mixed_w01_toks.push(tiny_tok.clone());
+    mixed_w01_toks.push(tiny_tok.clone());
+    mixed_w01_toks.push(tiny_tok);
+    let mut mixed_out: Vec<Result<usize, JwtValidationError>> = Vec::new();
+    short_svc.validate_tokens_extra_borrowed_batch_into(
+        &mixed_w01_toks,
+        &mut mixed_out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(mixed_out.len(), 20);
+    assert!(mixed_out.iter().all(Result::is_ok));
+    let esc_tok: String = short_svc
+        .generate_token_with_extra_claims("esc\"sub\\01234567890123456789", HashMap::new())
+        .unwrap()
+        .get_token()
+        .to_owned();
+    let esc_batch: [String; 2] = [esc_tok.clone(), esc_tok];
+    short_svc.validate_tokens_extra_borrowed_batch_into(
+        &esc_batch,
+        &mut mixed_out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(mixed_out.len(), 2);
+    assert!(mixed_out.iter().all(Result::is_ok));
 }

@@ -339,8 +339,7 @@ impl BitPlaneMatrix {
     ///
     /// - `(uint64x2_t, uint64x2_t)` - `(a ^ b ^ c, majority(a, b, c))`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[cfg(any(target_feature = "sha3", target_os = "macos"))]
-    #[cfg_attr(target_os = "macos", target_feature(enable = "sha3"))]
+    #[cfg(target_feature = "sha3")]
     #[inline]
     unsafe fn neon_csa3_eor3(
         a: uint64x2_t,
@@ -558,24 +557,16 @@ impl BitPlaneMatrix {
     ///
     /// - `(uint64x2_t, uint64x2_t)` - `(a ^ b ^ c, majority(a, b, c))`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[cfg_attr(target_os = "macos", target_feature(enable = "sha3"))]
-    #[inline]
+    #[inline(always)]
     unsafe fn neon_csa3_sat4(
         a: uint64x2_t,
         b: uint64x2_t,
         c: uint64x2_t,
     ) -> (uint64x2_t, uint64x2_t) {
-        // SAFETY: ARMv8.2 `sha3` (`eor3`) is baseline on Apple Silicon macOS and enabled via `target_feature` elsewhere.
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
         unsafe {
-            #[cfg(any(target_feature = "sha3", target_os = "macos"))]
-            {
-                Self::neon_csa3_eor3(a, b, c)
-            }
-            #[cfg(not(any(target_feature = "sha3", target_os = "macos")))]
-            {
-                let ab: uint64x2_t = veorq_u64(a, b);
-                (veorq_u64(ab, c), vbslq_u64(ab, c, a))
-            }
+            let ab: uint64x2_t = veorq_u64(a, b);
+            (veorq_u64(ab, c), vbslq_u64(ab, c, a))
         }
     }
 
@@ -1756,17 +1747,17 @@ impl BitPlaneMatrix {
                                     *members.get_unchecked(mi);
                                 let (sa1, sb1, se1_o, se1_l, ua1_o, ua1_l, ub1_o, ub1_l): JaccardPairDesc =
                                     *members.get_unchecked(mi + 1);
-                                let p0: [uint64x2_t; 4] = if se0_l == 0 {
-                                    sg
-                                } else {
-                                    let mut t: [uint64x2_t; 4] = sg;
-                                    Self::neon_accum_sat4_128(
-                                        blk_base,
-                                        group_bits.get_unchecked(se0_o..se0_o + se0_l),
-                                        &mut t,
-                                    );
-                                    t
-                                };
+                                let (p0, p1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                                    if se0_l == 0 && se1_l == 0 {
+                                        (sg, sg)
+                                    } else {
+                                        Self::neon_accum_sat4_2q_128(
+                                            blk_base,
+                                            sg,
+                                            group_bits.get_unchecked(se0_o..se0_o + se0_l),
+                                            group_bits.get_unchecked(se1_o..se1_o + se1_l),
+                                        )
+                                    };
                                 let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
                                     Self::neon_accum_sat4_2q_128(
                                         blk_base,
@@ -1776,17 +1767,6 @@ impl BitPlaneMatrix {
                                     );
                                 let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
                                 let ge_b0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b0);
-                                let p1: [uint64x2_t; 4] = if se1_l == 0 {
-                                    sg
-                                } else {
-                                    let mut t: [uint64x2_t; 4] = sg;
-                                    Self::neon_accum_sat4_128(
-                                        blk_base,
-                                        group_bits.get_unchecked(se1_o..se1_o + se1_l),
-                                        &mut t,
-                                    );
-                                    t
-                                };
                                 let (a1, b1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
                                     Self::neon_accum_sat4_2q_128(
                                         blk_base,
@@ -1883,11 +1863,13 @@ impl BitPlaneMatrix {
                             *fast_pairs.get_unchecked(pi);
                         let (sa1, sb1, s1_o, s1_l, ua1_o, ua1_l, ub1_o, ub1_l): JaccardPairDesc =
                             *fast_pairs.get_unchecked(pi + 1);
-                        let sh0: [uint64x2_t; 4] = Self::neon_init_sat4_128(
-                            blk_base,
-                            pair_offs_u16.get_unchecked(s0_o..s0_o + s0_l),
-                            zero,
-                        );
+                        let (sh0, sh1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                            Self::neon_init_sat4_2q_128(
+                                blk_base,
+                                pair_offs_u16.get_unchecked(s0_o..s0_o + s0_l),
+                                pair_offs_u16.get_unchecked(s1_o..s1_o + s1_l),
+                                zero,
+                            );
                         let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
                             Self::neon_accum_sat4_2q_128(
                                 blk_base,
@@ -1897,11 +1879,6 @@ impl BitPlaneMatrix {
                             );
                         let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
                         let ge_b0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b0);
-                        let sh1: [uint64x2_t; 4] = Self::neon_init_sat4_128(
-                            blk_base,
-                            pair_offs_u16.get_unchecked(s1_o..s1_o + s1_l),
-                            zero,
-                        );
                         let (a1, b1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
                             Self::neon_accum_sat4_2q_128(
                                 blk_base,

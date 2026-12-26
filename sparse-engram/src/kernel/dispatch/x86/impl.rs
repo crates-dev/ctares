@@ -3703,9 +3703,9 @@ impl BitPlaneMatrix {
                     let mut block_idx: usize = 0;
                     while block_idx < avx2_chunks {
                         if uniform_fast_thr != 0 {
-                            let sub_cnt: usize = (avx2_chunks - block_idx).min(8);
-                            let mut sub_tiles: [(*const u8, usize); 8] =
-                                [(packed_ptr.cast::<u8>(), 0); 8];
+                            let sub_cnt: usize = (avx2_chunks - block_idx).min(4);
+                            let mut sub_tiles: [(*const u8, usize); 4] =
+                                [(packed_ptr.cast::<u8>(), 0); 4];
                             for (sub, slot) in sub_tiles.iter_mut().take(sub_cnt).enumerate() {
                                 let t: usize = block_idx + sub;
                                 *slot = (

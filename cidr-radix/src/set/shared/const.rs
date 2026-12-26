@@ -211,8 +211,11 @@ pub(crate) const TBM_DIR_TAG_MASK: u64 = TBM_DIR_NODE_TAG | TBM_DIR_LEAF_FLAG;
 /// Maximum additional prefix bits (`32`) compressed into a single 64-byte [`TbmLeaf`] side-table entry.
 pub(crate) const TBM_LEAF_MAX_EXTRA_BITS: u8 = 32;
 
-/// Maximum number of deeper routes stored inside one 64-byte [`TbmLeaf`] side-table entry.
+/// Maximum number of deeper routes stored inside one 64-byte [`TbmLeaf`] or 32-byte [`TbmLeafV4`] side-table entry.
 pub(crate) const TBM_LEAF_MAX_ROUTES: usize = 4;
+
+/// Bit shift of the 21-bit fallback route handle packed inside a 64-bit IPv4 `TBM_DIR_LEAF_TAG` root entry.
+pub(crate) const TBM_V4_LEAF_FB_SHIFT: u32 = 32;
 
 /// 32-bit payload mask extracting a sub-table index or Tree-Bitmap node index from a tagged 64-bit direct entry.
 pub(crate) const TBM_DIR_PAYLOAD_MASK: u64 = 0xFFFF_FFFF;

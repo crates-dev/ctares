@@ -161,9 +161,85 @@ impl<N> MaglevHash<N> {
         let len: usize = keys.len();
         let m_u128: u128 = table_size as u128;
         let tbl_ptr: *const T = table.as_ptr();
+        let val_ptr: *const N = values.as_ptr();
         let dst: *mut Option<&'a N> = out.as_mut_ptr();
         if size_of_val(table) <= MAGLEV_DIRECT_MAX_BYTES {
             let mut i: usize = 0;
+            let spec_len: usize = unsafe { keys.get_unchecked(0) }.as_ref().len();
+            if len >= 4 && spec_len.wrapping_sub(17) < 16 {
+                let off16: usize = spec_len - 16;
+                let off8: usize = spec_len - 8;
+                let len_seed: u64 = WYHASH_S0 ^ (spec_len as u64);
+                while i + 4 <= len {
+                    let k0: &[u8] = unsafe { keys.get_unchecked(i) }.as_ref();
+                    let k1: &[u8] = unsafe { keys.get_unchecked(i + 1) }.as_ref();
+                    let k2: &[u8] = unsafe { keys.get_unchecked(i + 2) }.as_ref();
+                    let k3: &[u8] = unsafe { keys.get_unchecked(i + 3) }.as_ref();
+                    if ((k0.len() ^ spec_len)
+                        | (k1.len() ^ spec_len)
+                        | (k2.len() ^ spec_len)
+                        | (k3.len() ^ spec_len))
+                        != 0
+                    {
+                        break;
+                    }
+                    let p0: *const u8 = k0.as_ptr();
+                    let p1: *const u8 = k1.as_ptr();
+                    let p2: *const u8 = k2.as_ptr();
+                    let p3: *const u8 = k3.as_ptr();
+                    unsafe {
+                        let a0: u64 = wymix(
+                            read_u64_le(p0) ^ WYHASH_S1,
+                            read_u64_le(p0.add(8)) ^ WYHASH_S0,
+                        );
+                        let a1: u64 = wymix(
+                            read_u64_le(p1) ^ WYHASH_S1,
+                            read_u64_le(p1.add(8)) ^ WYHASH_S0,
+                        );
+                        let a2: u64 = wymix(
+                            read_u64_le(p2) ^ WYHASH_S1,
+                            read_u64_le(p2.add(8)) ^ WYHASH_S0,
+                        );
+                        let a3: u64 = wymix(
+                            read_u64_le(p3) ^ WYHASH_S1,
+                            read_u64_le(p3.add(8)) ^ WYHASH_S0,
+                        );
+                        let b0: u64 = wymix(
+                            read_u64_le(p0.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p0.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b1: u64 = wymix(
+                            read_u64_le(p1.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p1.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b2: u64 = wymix(
+                            read_u64_le(p2.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p2.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b3: u64 = wymix(
+                            read_u64_le(p3.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p3.add(off8)) ^ WYHASH_S2,
+                        );
+                        let s0: usize = (((wymix(len_seed, a0 ^ b0) as u128).wrapping_mul(m_u128))
+                            >> 64) as usize;
+                        let s1: usize = (((wymix(len_seed, a1 ^ b1) as u128).wrapping_mul(m_u128))
+                            >> 64) as usize;
+                        let s2: usize = (((wymix(len_seed, a2 ^ b2) as u128).wrapping_mul(m_u128))
+                            >> 64) as usize;
+                        let s3: usize = (((wymix(len_seed, a3 ^ b3) as u128).wrapping_mul(m_u128))
+                            >> 64) as usize;
+                        let n0: usize = decode(*tbl_ptr.add(s0));
+                        let n1: usize = decode(*tbl_ptr.add(s1));
+                        let n2: usize = decode(*tbl_ptr.add(s2));
+                        let n3: usize = decode(*tbl_ptr.add(s3));
+                        dst.add(i).write(Some(&*val_ptr.add(n0)));
+                        dst.add(i + 1).write(Some(&*val_ptr.add(n1)));
+                        dst.add(i + 2).write(Some(&*val_ptr.add(n2)));
+                        dst.add(i + 3).write(Some(&*val_ptr.add(n3)));
+                    }
+                    i += 4;
+                }
+            }
             while i + 8 <= len {
                 let [h0, h1, h2, h3]: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
                     [
