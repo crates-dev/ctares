@@ -144,7 +144,11 @@ impl FastDivU64 {
     #[cold]
     #[inline(never)]
     fn div_non_simple(&self, n: u64) -> u64 {
-        let t1: u64 = (((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64;
+        let mul: u64 = self.get_mul();
+        if mul == 0 {
+            return n >> self.get_sh2();
+        }
+        let t1: u64 = (((mul as u128).wrapping_mul(n as u128)) >> 64) as u64;
         (((n.wrapping_sub(t1)) >> self.get_sh1()).wrapping_add(t1)) >> self.get_sh2()
     }
 }
@@ -646,15 +650,18 @@ impl SlidingWindow {
                 idx += 1;
             }
         }
-        let mut active_mask: u32 = self.get_active_stripes().load(Ordering::Acquire);
-        while active_mask != 0 {
-            let stripe_idx: usize = active_mask.trailing_zeros() as usize;
-            active_mask &= active_mask - 1;
-            total += Self::sum_array_at_epoch(
-                unsafe { self.get_successes().get_unchecked(stripe_idx).get_value() },
-                generation,
-                cur_epoch,
-            );
+        let mut active_mask: u32 = self.get_active_stripes().load(Ordering::Relaxed);
+        if active_mask != 0 {
+            fence(Ordering::Acquire);
+            while active_mask != 0 {
+                let stripe_idx: usize = active_mask.trailing_zeros() as usize;
+                active_mask &= active_mask - 1;
+                total += Self::sum_array_at_epoch(
+                    unsafe { self.get_successes().get_unchecked(stripe_idx).get_value() },
+                    generation,
+                    cur_epoch,
+                );
+            }
         }
         total
     }

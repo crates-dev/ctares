@@ -128,7 +128,7 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let _: u64 = cached_unix_sec(cache);
-            unsafe { alloc_ascii_string(cache.datetime_buf.as_ptr(), DATETIME_BUF_LEN) }
+            unsafe { alloc_ascii_string(cache.datetime_dot_buf.as_ptr(), DATETIME_BUF_LEN) }
         })
     }
 
@@ -142,7 +142,15 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let _: u64 = cached_unix_sec(cache);
-            cache.datetime_buf
+            let mut out: MaybeUninit<[u8; DATETIME_BUF_LEN]> = MaybeUninit::uninit();
+            unsafe {
+                copy_nonoverlapping(
+                    cache.datetime_dot_buf.as_ptr(),
+                    out.as_mut_ptr().cast::<u8>(),
+                    DATETIME_BUF_LEN,
+                );
+                out.assume_init()
+            }
         })
     }
 
@@ -369,14 +377,13 @@ impl SystemClock {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
             let millisecond: u64 = (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT;
-            let mut out: [u8; DATETIME_MILLIS_BUF_LEN] = [0u8; DATETIME_MILLIS_BUF_LEN];
-            let dst: *mut u8 = out.as_mut_ptr();
+            let mut out: MaybeUninit<[u8; DATETIME_MILLIS_BUF_LEN]> = MaybeUninit::uninit();
+            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
             unsafe {
-                copy_nonoverlapping(cache.datetime_buf.as_ptr(), dst, DATETIME_BUF_LEN);
-                *dst.add(19) = TIME_DOT;
-                write_three_digits_ptr(dst.add(20), millisecond);
+                copy_nonoverlapping(cache.datetime_dot_buf.as_ptr(), dst, DATETIME_DOT_BUF_LEN);
+                write_three_digits_ptr(dst.add(DATETIME_DOT_BUF_LEN), millisecond);
+                out.assume_init()
             }
-            out
         })
     }
 
@@ -387,8 +394,19 @@ impl SystemClock {
     /// - `String` - The formatted time as `YYYY-MM-DD HH:MM:SS.sss`
     #[inline]
     pub fn time_millis() -> String {
-        let out: [u8; DATETIME_MILLIS_BUF_LEN] = Self::time_millis_bytes();
-        unsafe { alloc_ascii_string(out.as_ptr(), DATETIME_MILLIS_BUF_LEN) }
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+            let millisecond: u64 = (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT;
+            let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_MILLIS_BUF_LEN);
+            let dst: *mut u8 = vec.as_mut_ptr();
+            unsafe {
+                copy_nonoverlapping(cache.datetime_dot_buf.as_ptr(), dst, DATETIME_DOT_BUF_LEN);
+                write_three_digits_ptr(dst.add(DATETIME_DOT_BUF_LEN), millisecond);
+                vec.set_len(DATETIME_MILLIS_BUF_LEN);
+                String::from_utf8_unchecked(vec)
+            }
+        })
     }
 
     /// Gets the current time with microseconds as a zero-allocation 26-byte ASCII array (`YYYY-MM-DD HH:MM:SS.ssssss`).
@@ -402,17 +420,13 @@ impl SystemClock {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
             let microseconds: u64 = (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
-            let millis_part: u64 = (microseconds * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
-            let micros_rem: u64 = microseconds - millis_part * NANOS_PER_MICRO;
-            let mut out: [u8; DATETIME_MICROS_BUF_LEN] = [0u8; DATETIME_MICROS_BUF_LEN];
-            let dst: *mut u8 = out.as_mut_ptr();
+            let mut out: MaybeUninit<[u8; DATETIME_MICROS_BUF_LEN]> = MaybeUninit::uninit();
+            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
             unsafe {
-                copy_nonoverlapping(cache.datetime_buf.as_ptr(), dst, DATETIME_BUF_LEN);
-                *dst.add(19) = TIME_DOT;
-                write_three_digits_ptr(dst.add(20), millis_part);
-                write_three_digits_ptr(dst.add(23), micros_rem);
+                copy_nonoverlapping(cache.datetime_dot_buf.as_ptr(), dst, DATETIME_DOT_BUF_LEN);
+                write_six_digits_ptr(dst.add(DATETIME_DOT_BUF_LEN), microseconds);
+                out.assume_init()
             }
-            out
         })
     }
 
@@ -423,8 +437,19 @@ impl SystemClock {
     /// - `String` - The formatted time as `YYYY-MM-DD HH:MM:SS.ssssss`
     #[inline]
     pub fn time_micros() -> String {
-        let out: [u8; DATETIME_MICROS_BUF_LEN] = Self::time_micros_bytes();
-        unsafe { alloc_ascii_string(out.as_ptr(), DATETIME_MICROS_BUF_LEN) }
+        TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
+            let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
+            let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+            let microseconds: u64 = (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
+            let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_MICROS_BUF_LEN);
+            let dst: *mut u8 = vec.as_mut_ptr();
+            unsafe {
+                copy_nonoverlapping(cache.datetime_dot_buf.as_ptr(), dst, DATETIME_DOT_BUF_LEN);
+                write_six_digits_ptr(dst.add(DATETIME_DOT_BUF_LEN), microseconds);
+                vec.set_len(DATETIME_MICROS_BUF_LEN);
+                String::from_utf8_unchecked(vec)
+            }
+        })
     }
 
     /// Gets the current timestamp in seconds since Unix epoch.

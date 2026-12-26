@@ -45,6 +45,36 @@ pub(crate) struct ActiveWorkerGuard {
     pub(crate) prev: (usize, usize),
 }
 
+/// Producer-side cache line for the wait-free single-owner SPSC fast ring.
+#[repr(align(128))]
+pub(crate) struct FastRingProducer {
+    /// Non-zero producer thread token owning exclusive write access to `tail` and `cached_head`.
+    pub(crate) owner_tid: AtomicUsize,
+    /// Monotonic producer write cursor updated with `SeqCst` for Dekker wakeup visibility.
+    pub(crate) tail: AtomicUsize,
+    /// Owner-private cached snapshot of consumer `head` avoiding cross-core reads until wrap.
+    pub(crate) cached_head: Cell<usize>,
+}
+
+/// Consumer-side cache line for the batch-draining, stealable fast ring.
+#[repr(align(128))]
+pub(crate) struct FastRingConsumer {
+    /// Consumer/stealer spin-flag serializing batch drains without ever blocking the producer.
+    pub(crate) consume_lock: AtomicBool,
+    /// Monotonic consumer read cursor published with `Release` after tasks are moved out.
+    pub(crate) head: AtomicUsize,
+}
+
+/// Wait-free-producer bounded ring buffer with O(1) batch drain and peer stealing.
+pub(crate) struct FastRing {
+    /// Producer-exclusive cache line.
+    pub(crate) producer: FastRingProducer,
+    /// Consumer/stealer cache line.
+    pub(crate) consumer: FastRingConsumer,
+    /// Fixed power-of-two circular task storage.
+    pub(crate) slots: Box<[UnsafeCell<MaybeUninit<InlineTask>>]>,
+}
+
 /// Cache-line-isolated external inbox state separating producer pushes from deque and park lines.
 #[repr(align(128))]
 pub(crate) struct PaddedInbox {
@@ -56,12 +86,14 @@ pub(crate) struct PaddedInbox {
     pub(crate) buf: UnsafeCell<Vec<InlineTask>>,
 }
 
-/// Cache-line-isolated per-worker slot combining a lock-free Chase-Lev deque, O(1)-swapped inbox, and cold park state.
+/// Cache-line-isolated per-worker slot combining a lock-free Chase-Lev deque, wait-free SPSC fast ring, O(1)-swapped inbox, and cold park state.
 #[repr(align(128))]
 pub(crate) struct WorkerSlot {
     /// Owner-local lock-free Chase-Lev work-stealing deque.
     pub(crate) deque: ChaseLevDeque,
-    /// Cache-line-isolated O(1)-swapped external inbox buffer.
+    /// Wait-free-producer bounded fast ring eliminating producer RMWs and lock contention.
+    pub(crate) ring: FastRing,
+    /// Cache-line-isolated O(1)-swapped external inbox fallback buffer.
     pub(crate) inbox: PaddedInbox,
     /// Cold spin-flag synchronizing `parker` registration, wakeup, and close transitions.
     pub(crate) park_lock: AtomicBool,

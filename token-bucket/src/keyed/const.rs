@@ -117,7 +117,7 @@ pub(crate) const LEASE_BATCH_SIZE: u64 = 64;
 pub(crate) const LEASE_MAX_DRIFT_NS: u64 = 1_000_000;
 
 /// Minimum batch length required to enable 4-ahead cross-shard software prefetching.
-pub(crate) const BATCH_PREFETCH_MIN_LEN: usize = 2_048;
+pub(crate) const BATCH_PREFETCH_MIN_LEN: usize = 32;
 
 /// Lookahead distance for prefetching upcoming shards on large batches.
 pub(crate) const BATCH_SHARD_PREFETCH: usize = 4;

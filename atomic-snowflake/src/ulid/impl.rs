@@ -120,73 +120,44 @@ impl Ulid {
         unsafe { transmute::<[u16; 13], [u8; ULID_STR_LEN]>(pairs) }
     }
 
-    /// Encodes the ULID into a 26-byte ASCII buffer using register-only ARM64 NEON 32-byte table lookups.
+    /// Encodes the ULID into a 26-byte ASCII buffer using 10-bit Crockford pair lookups packed into 64-bit stores.
     ///
     /// # Returns
     ///
     /// - `[u8; ULID_STR_LEN]` - Canonical uppercase 26-byte Crockford Base32 array.
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     fn encode_stack_fast(self) -> [u8; ULID_STR_LEN] {
         let raw: u128 = self.as_u128();
         let hi: u64 = (raw >> 64) as u64;
         let lo: u64 = raw as u64;
-        let w0: u64 = ((hi >> 61) & 0x1f)
-            | (((hi >> 56) & 0x1f) << 8)
-            | (((hi >> 51) & 0x1f) << 16)
-            | (((hi >> 46) & 0x1f) << 24)
-            | (((hi >> 41) & 0x1f) << 32)
-            | (((hi >> 36) & 0x1f) << 40)
-            | (((hi >> 31) & 0x1f) << 48)
-            | (((hi >> 26) & 0x1f) << 56);
-        let cross: u64 = ((hi & 1) << 4) | (lo >> 60);
-        let w1: u64 = ((hi >> 21) & 0x1f)
-            | (((hi >> 16) & 0x1f) << 8)
-            | (((hi >> 11) & 0x1f) << 16)
-            | (((hi >> 6) & 0x1f) << 24)
-            | (((hi >> 1) & 0x1f) << 32)
-            | (cross << 40)
-            | (((lo >> 55) & 0x1f) << 48)
-            | (((lo >> 50) & 0x1f) << 56);
-        let w2: u64 = ((lo >> 45) & 0x1f)
-            | (((lo >> 40) & 0x1f) << 8)
-            | (((lo >> 35) & 0x1f) << 16)
-            | (((lo >> 30) & 0x1f) << 24)
-            | (((lo >> 25) & 0x1f) << 32)
-            | (((lo >> 20) & 0x1f) << 40)
-            | (((lo >> 15) & 0x1f) << 48)
-            | (((lo >> 10) & 0x1f) << 56);
-        let w3: u64 = ((lo >> 5) & 0x1f) | ((lo & 0x1f) << 8);
+        let tbl: *const u16 = CROCKFORD_PAIRS_U16.as_ptr();
         let mut buf: MaybeUninit<[u8; ULID_STR_LEN]> = MaybeUninit::uninit();
         unsafe {
-            let lut: uint8x16x2_t = vld1q_u8_x2(CROCKFORD_ENCODE.as_ptr());
-            let v0: uint8x16_t =
-                vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(w0), vcreate_u64(w1)));
-            let v1: uint8x16_t =
-                vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(w2), vcreate_u64(w3)));
-            let ch0: uint8x16_t = vqtbl2q_u8(lut, v0);
-            let ch1: uint8x16_t = vqtbl2q_u8(lut, v1);
+            let p0: u64 = u64::from(*tbl.add((hi >> 56) as usize));
+            let p1: u64 = u64::from(*tbl.add(((hi >> 46) & 0x3ff) as usize));
+            let p2: u64 = u64::from(*tbl.add(((hi >> 36) & 0x3ff) as usize));
+            let p3: u64 = u64::from(*tbl.add(((hi >> 26) & 0x3ff) as usize));
+            let p4: u64 = u64::from(*tbl.add(((hi >> 16) & 0x3ff) as usize));
+            let p5: u64 = u64::from(*tbl.add(((hi >> 6) & 0x3ff) as usize));
+            let p6: u64 = u64::from(*tbl.add((((hi & 0x3f) << 4) | (lo >> 60)) as usize));
+            let p7: u64 = u64::from(*tbl.add(((lo >> 50) & 0x3ff) as usize));
+            let p8: u64 = u64::from(*tbl.add(((lo >> 40) & 0x3ff) as usize));
+            let p9: u64 = u64::from(*tbl.add(((lo >> 30) & 0x3ff) as usize));
+            let p10: u64 = u64::from(*tbl.add(((lo >> 20) & 0x3ff) as usize));
+            let p11: u64 = u64::from(*tbl.add(((lo >> 10) & 0x3ff) as usize));
+            let p12: u16 = *tbl.add((lo & 0x3ff) as usize);
             let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
-            vst1q_u8(dst, ch0);
+            dst.cast::<u64>()
+                .write_unaligned(p0 | (p1 << 16) | (p2 << 32) | (p3 << 48));
+            dst.add(8)
+                .cast::<u64>()
+                .write_unaligned(p4 | (p5 << 16) | (p6 << 32) | (p7 << 48));
             dst.add(16)
                 .cast::<u64>()
-                .write_unaligned(vgetq_lane_u64::<0>(vreinterpretq_u64_u8(ch1)));
-            dst.add(24)
-                .cast::<u16>()
-                .write_unaligned(vgetq_lane_u16::<4>(vreinterpretq_u16_u8(ch1)));
+                .write_unaligned(p8 | (p9 << 16) | (p10 << 32) | (p11 << 48));
+            dst.add(24).cast::<u16>().write_unaligned(p12);
             buf.assume_init()
         }
-    }
-
-    /// Encodes the ULID into a 26-byte ASCII buffer using pair table lookups on non-NEON targets.
-    ///
-    /// # Returns
-    ///
-    /// - `[u8; ULID_STR_LEN]` - Canonical uppercase 26-byte Crockford Base32 array.
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-    #[inline(always)]
-    fn encode_stack_fast(self) -> [u8; ULID_STR_LEN] {
-        self.encode_stack()
     }
 
     /// Parses a 26-character Crockford Base32 ULID string (case-insensitive, `I`/`L`/`O` tolerant).
@@ -426,38 +397,50 @@ impl UlidGenerator {
     ///
     /// - `Self` - Ready ULID generator.
     pub fn with_seed(seed: u64) -> Self {
+        let instance_id: u64 = NEXT_GENERATOR_ID.fetch_add(1, Ordering::Relaxed);
         Self {
-            owner_tid: AtomicU64::new(0),
-            owner_hi: AtomicU64::new(0),
-            owner_lo: AtomicU64::new(0),
-            owner_seed: AtomicU64::new(seed),
-            hi_state: PaddedAtomicU64 {
+            seed,
+            instance_id,
+            state: PaddedAtomicU64 {
                 inner: AtomicU64::new(0),
             },
-            lo_state: PaddedAtomicU64 {
-                inner: AtomicU64::new(0),
-            },
-            seed: AtomicU64::new(seed ^ 0x517c_c1b7_2722_0a95),
-            shared_lock: AtomicBool::new(false),
         }
     }
 
-    /// Claims single-owner ULID lane when `owner_tid` is still `0`.
+    /// Atomically reserves a strictly increasing `(ts_48 << 16) | hi_seq_16` lane and its starting low 64-bit payload.
     ///
     /// # Arguments
     ///
-    /// - `u64` - Calling thread token.
+    /// - `&AtomicU64` - Shared packed `(ts_48 << 16) | hi_seq_16` atomic cell.
+    /// - `u64` - Immutable generator entropy salt.
+    /// - `u64` - Masked 48-bit Unix millisecond timestamp.
     ///
     /// # Returns
     ///
-    /// - `u64` - Claimed or existing owner token.
-    #[cold]
-    #[inline(never)]
-    fn claim_owner(&self, tid: u64) -> u64 {
-        let Self { owner_tid, .. } = self;
+    /// - `(u64, u64)` - Reserved `(packed_hi, base_lo)` pair guaranteeing overflow-free monotonic increments.
+    #[inline]
+    fn reserve_hi_atomic(atomic: &AtomicU64, seed: u64, ts_48: u64) -> (u64, u64) {
+        let mut out_hi: u64 = 0;
         let _: Result<u64, u64> =
-            owner_tid.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
-        owner_tid.load(Ordering::Relaxed)
+            atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: u64| {
+                let last_ts: u64 = cur >> 16;
+                let last_hi16: u64 = cur & ULID_HI_SEQ_MASK;
+                let (next_ts, next_hi16): (u64, u64) = if ts_48 > last_ts {
+                    (
+                        ts_48,
+                        wymix64(seed ^ ts_48, ULID_MIX_SALT) & ULID_HI_INIT_MASK,
+                    )
+                } else if last_hi16 < ULID_HI_SEQ_MASK {
+                    (last_ts, last_hi16 + 1)
+                } else {
+                    ((last_ts + 1) & ULID_TS_MASK_48, 0)
+                };
+                let packed: u64 = (next_ts << 16) | next_hi16;
+                out_hi = packed;
+                Some(packed)
+            });
+        let base_lo: u64 = wymix64(seed ^ out_hi, ULID_MIX_SALT) & ULID_LO_BASE_MASK;
+        (out_hi, base_lo)
     }
 
     /// Generates the next strictly monotonic [`Ulid`] using the current system clock.
@@ -468,6 +451,93 @@ impl UlidGenerator {
     #[inline(always)]
     pub fn next_ulid(&self) -> Ulid {
         self.next_ulid_at(current_unix_ms())
+    }
+
+    /// Generates `count` strictly monotonic [`Ulid`] values using the current system clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of ULID identifiers to generate.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Ulid>` - Strictly increasing ULID identifiers.
+    #[inline]
+    pub fn next_batch(&self, count: usize) -> Vec<Ulid> {
+        let mut out: Vec<Ulid> = Vec::with_capacity(count);
+        self.next_batch_at_into(count, current_unix_ms(), &mut out);
+        out
+    }
+
+    /// Generates `count` strictly monotonic [`Ulid`] values into reusable `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of ULID identifiers to generate.
+    /// - `&mut Vec<Ulid>` - Reusable destination buffer cleared and filled in order.
+    #[inline]
+    pub fn next_batch_into(&self, count: usize, out: &mut Vec<Ulid>) {
+        self.next_batch_at_into(count, current_unix_ms(), out);
+    }
+
+    /// Generates `count` strictly monotonic [`Ulid`] values at `now_unix_ms` into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of ULID identifiers to generate.
+    /// - `u64` - Unix timestamp in milliseconds.
+    /// - `&mut Vec<Ulid>` - Reusable destination buffer cleared and filled in order.
+    pub fn next_batch_at_into(&self, count: usize, now_unix_ms: u64, out: &mut Vec<Ulid>) {
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        let Self {
+            seed,
+            instance_id,
+            state,
+        } = self;
+        let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
+        let gen_id: u64 = *instance_id;
+        let tls_hit: Option<(u64, u64)> =
+            THREAD_ULID_LEASE.with(|cell: &Cell<[(u64, u64, u64, u32); 2]>| {
+                let mut slots: [(u64, u64, u64, u32); 2] = cell.get();
+                if slots[0].0 == gen_id {
+                    if count <= (slots[0].3 as usize) && ts_48 <= (slots[0].1 >> 16) {
+                        let hi: u64 = slots[0].1;
+                        let first_lo: u64 = slots[0].2;
+                        slots[0].2 = first_lo + (count as u64);
+                        slots[0].3 -= count as u32;
+                        cell.set(slots);
+                        return Some((hi, first_lo));
+                    }
+                    slots[0].3 = 0;
+                    cell.set(slots);
+                } else if slots[1].0 == gen_id {
+                    slots[1].3 = 0;
+                    cell.set(slots);
+                }
+                None
+            });
+        let (packed_hi, base_lo): (u64, u64) = match tls_hit {
+            Some(pair) => pair,
+            None => Self::reserve_hi_atomic(&state.inner, *seed, ts_48),
+        };
+        out.reserve(count);
+        let dst: *mut Ulid = out.as_mut_ptr();
+        let hi_shifted: u128 = u128::from(packed_hi) << 64;
+        let mut idx: usize = 0;
+        while idx < count {
+            let lo: u64 = base_lo + (idx as u64);
+            unsafe {
+                dst.add(idx)
+                    .write(Ulid::from_u128(hi_shifted | u128::from(lo)));
+            }
+            idx += 1;
+        }
+        unsafe {
+            out.set_len(count);
+        }
     }
 
     /// Generates the next strictly monotonic [`Ulid`] at an explicit Unix millisecond timestamp.
@@ -481,119 +551,62 @@ impl UlidGenerator {
     /// - `Ulid` - A unique, monotonically increasing ULID.
     #[inline(always)]
     pub fn next_ulid_at(&self, now_unix_ms: u64) -> Ulid {
-        let Self {
-            owner_tid,
-            owner_hi,
-            owner_lo,
-            owner_seed,
-            ..
-        } = self;
+        let Self { instance_id, .. } = self;
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
-        let tid: u64 = fast_thread_token();
-        let owner: u64 = owner_tid.load(Ordering::Relaxed);
-        if owner == tid {
-            let observed_hi: u64 = owner_hi.load(Ordering::Relaxed);
-            let last_ts: u64 = observed_hi >> 16;
-            if ts_48 <= last_ts {
-                let next_lo: u64 = owner_lo.load(Ordering::Relaxed).wrapping_add(1);
-                owner_lo.store(next_lo, Ordering::Relaxed);
-                if next_lo != 0 {
-                    return Ulid::from_u128((u128::from(observed_hi) << 64) | u128::from(next_lo));
+        let gen_id: u64 = *instance_id;
+        let hit: Option<(u64, u64)> =
+            THREAD_ULID_LEASE.with(|cell: &Cell<[(u64, u64, u64, u32); 2]>| {
+                let mut slots: [(u64, u64, u64, u32); 2] = cell.get();
+                if slots[0].0 == gen_id && slots[0].3 > 0 && ts_48 <= (slots[0].1 >> 16) {
+                    let hi: u64 = slots[0].1;
+                    let lo: u64 = slots[0].2;
+                    slots[0].2 = lo + 1;
+                    slots[0].3 -= 1;
+                    cell.set(slots);
+                    return Some((hi, lo));
                 }
-                let next_hi_val: u64 = (observed_hi | 0x8000).wrapping_add(1);
-                let next_ts: u64 = (next_hi_val >> 16) & ULID_TS_MASK_48;
-                let next_r_hi: u64 = next_hi_val & 0x7fff;
-                let packed: u64 = (next_ts << 16) | next_r_hi;
-                owner_hi.store(packed, Ordering::Relaxed);
-                return Ulid::from_u128((u128::from(packed) << 64) | u128::from(next_lo));
-            }
-            let s1: u64 = owner_seed
-                .load(Ordering::Relaxed)
-                .wrapping_add(0x9e37_79b9_7f4a_7c15);
-            owner_seed.store(s1, Ordering::Relaxed);
-            let r_lo: u64 = wymix64(s1 ^ ts_48, 0xbf58_476d_1ce4_e5b9);
-            let r_hi: u64 = (r_lo >> 49) & 0x7fff;
-            let new_hi: u64 = (ts_48 << 16) | r_hi;
-            owner_hi.store(new_hi, Ordering::Relaxed);
-            owner_lo.store(r_lo, Ordering::Relaxed);
-            return Ulid::from_u128((u128::from(new_hi) << 64) | u128::from(r_lo));
+                if slots[1].0 == gen_id && slots[1].3 > 0 && ts_48 <= (slots[1].1 >> 16) {
+                    let hi: u64 = slots[1].1;
+                    let lo: u64 = slots[1].2;
+                    slots[1].2 = lo + 1;
+                    slots[1].3 -= 1;
+                    cell.set([slots[1], slots[0]]);
+                    return Some((hi, lo));
+                }
+                None
+            });
+        if let Some((hi, lo)) = hit {
+            return Ulid::from_u128((u128::from(hi) << 64) | u128::from(lo));
         }
-        self.next_ulid_at_slow(ts_48, tid, owner)
+        self.next_ulid_at_slow(ts_48, gen_id)
     }
 
-    /// Cold path claiming initial ownership or advancing the multi-threaded atomic ULID state.
+    /// Cold CAS path refilling a per-thread ULID batch lease from the shared atomic state.
     ///
     /// # Arguments
     ///
     /// - `u64` - Masked 48-bit Unix millisecond timestamp.
-    /// - `u64` - Calling thread token.
-    /// - `u64` - Observed owner token (`0` if unclaimed).
+    /// - `u64` - Unique generator instance identity.
     ///
     /// # Returns
     ///
     /// - `Ulid` - A unique, monotonically increasing ULID.
     #[cold]
     #[inline(never)]
-    fn next_ulid_at_slow(&self, ts_48: u64, tid: u64, owner: u64) -> Ulid {
-        let Self {
-            owner_hi,
-            owner_lo,
-            owner_seed,
-            hi_state,
-            lo_state,
-            seed,
-            shared_lock,
-            ..
-        } = self;
-        let actual_owner: u64 = if owner == 0 {
-            self.claim_owner(tid)
-        } else {
-            owner
-        };
-        if actual_owner == tid {
-            let s1: u64 = owner_seed
-                .load(Ordering::Relaxed)
-                .wrapping_add(0x9e37_79b9_7f4a_7c15);
-            owner_seed.store(s1, Ordering::Relaxed);
-            let r_lo: u64 = wymix64(s1 ^ ts_48, 0xbf58_476d_1ce4_e5b9);
-            let r_hi: u64 = (r_lo >> 49) & 0x7fff;
-            let new_hi: u64 = (ts_48 << 16) | r_hi;
-            owner_hi.store(new_hi, Ordering::Relaxed);
-            owner_lo.store(r_lo, Ordering::Relaxed);
-            return Ulid::from_u128((u128::from(new_hi) << 64) | u128::from(r_lo));
-        }
-        let hi_atomic: &AtomicU64 = &hi_state.inner;
-        let lo_atomic: &AtomicU64 = &lo_state.inner;
-        while shared_lock.swap(true, Ordering::Acquire) {
-            while shared_lock.load(Ordering::Relaxed) {
-                spin_loop();
-            }
-        }
-        let observed_hi: u64 = hi_atomic.load(Ordering::Relaxed);
-        let last_ts: u64 = observed_hi >> 16;
-        let out_raw: u128 = if ts_48 <= last_ts {
-            let next_lo: u64 = lo_atomic.load(Ordering::Relaxed).wrapping_add(1);
-            lo_atomic.store(next_lo, Ordering::Relaxed);
-            if next_lo != 0 {
-                (u128::from(observed_hi) << 64) | u128::from(next_lo)
+    fn next_ulid_at_slow(&self, ts_48: u64, gen_id: u64) -> Ulid {
+        let Self { seed, state, .. } = self;
+        let (packed_hi, base_lo): (u64, u64) = Self::reserve_hi_atomic(&state.inner, *seed, ts_48);
+        THREAD_ULID_LEASE.with(|cell: &Cell<[(u64, u64, u64, u32); 2]>| {
+            let slots: [(u64, u64, u64, u32); 2] = cell.get();
+            let next_slot: (u64, u64, u64, u32) =
+                (gen_id, packed_hi, base_lo + 1, ULID_LEASE_BATCH - 1);
+            let backup: (u64, u64, u64, u32) = if slots[0].0 == gen_id {
+                slots[1]
             } else {
-                let next_hi_val: u64 = observed_hi.wrapping_add(1);
-                let next_ts: u64 = (next_hi_val >> 16) & ULID_TS_MASK_48;
-                let next_r_hi: u64 = 0x8000 | (next_hi_val & 0x7fff);
-                let packed: u64 = (next_ts << 16) | next_r_hi;
-                hi_atomic.store(packed, Ordering::Relaxed);
-                (u128::from(packed) << 64) | u128::from(next_lo)
-            }
-        } else {
-            let s1: u64 = seed.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-            let r_lo: u64 = wymix64(s1 ^ ts_48, 0xbf58_476d_1ce4_e5b9);
-            let r_hi: u64 = 0x8000 | ((r_lo >> 49) & 0x7fff);
-            let packed: u64 = (ts_48 << 16) | r_hi;
-            hi_atomic.store(packed, Ordering::Relaxed);
-            lo_atomic.store(r_lo, Ordering::Relaxed);
-            (u128::from(packed) << 64) | u128::from(r_lo)
-        };
-        shared_lock.store(false, Ordering::Release);
-        Ulid::from_u128(out_raw)
+                slots[0]
+            };
+            cell.set([next_slot, backup]);
+        });
+        Ulid::from_u128((u128::from(packed_hi) << 64) | u128::from(base_lo))
     }
 }

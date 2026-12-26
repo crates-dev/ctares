@@ -3,19 +3,23 @@ use super::*;
 /// Cached process-wide locale parsed once from the `LANG` environment variable.
 pub(crate) static CACHED_LANG: OnceLock<Lang> = OnceLock::new();
 
+/// Lazily calibrated x86_64 TSC frequency in Hz shared across threads (`0` until calibrated).
+#[cfg(target_arch = "x86_64")]
+pub(crate) static X86_TSC_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     /// Per-thread formatted timestamp cache avoiding repeated civil calendar and digit formatting.
     pub(crate) static TIME_FORMAT_CACHE: UnsafeCell<TimeFormatCache> = const {
         UnsafeCell::new(TimeFormatCache {
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             anchor_ticks: 0,
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             resync_ticks: 0,
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             ticks_to_ns_mul: 0,
             #[cfg(not(target_arch = "aarch64"))]
             clock_origin: None,
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             resync_ns: 0,
             anchor_sec: 0,
             anchor_subsec_ns: 0,
@@ -26,7 +30,7 @@ thread_local! {
             second: 0,
             ymd: (0, 0, 0),
             date_buf: [0u8; DATE_BUF_LEN],
-            datetime_buf: [0u8; DATETIME_BUF_LEN],
+            datetime_dot_buf: [0u8; DATETIME_DOT_BUF_LEN],
             gmt_buf: [0u8; GMT_BUF_LEN],
         })
     };

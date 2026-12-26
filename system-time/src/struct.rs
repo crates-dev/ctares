@@ -6,20 +6,20 @@ pub struct SystemClock;
 
 /// Per-thread cache of formatted date, datetime, GMT buffers, and 1ms-calibrated clock anchor.
 pub(crate) struct TimeFormatCache {
-    /// Hardware tick counter captured at last wall-clock calibration (`aarch64`).
-    #[cfg(target_arch = "aarch64")]
+    /// Hardware tick counter captured at last wall-clock calibration (`aarch64`/`x86_64`).
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) anchor_ticks: u64,
     /// Hardware tick budget (`<= 1ms` and within `anchor_sec`) before re-anchoring.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) resync_ticks: u64,
     /// Q32.32 fixed-point multiplier converting hardware tick deltas into nanoseconds.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) ticks_to_ns_mul: u64,
-    /// Monotonic instant anchor for non-`aarch64` targets.
+    /// Monotonic instant anchor for calibration on non-`aarch64` targets.
     #[cfg(not(target_arch = "aarch64"))]
     pub(crate) clock_origin: Option<Instant>,
-    /// Nanosecond budget (`<= 1ms` and within `anchor_sec`) before re-anchoring.
-    #[cfg(not(target_arch = "aarch64"))]
+    /// Nanosecond budget (`<= 1ms` and within `anchor_sec`) before re-anchoring on fallback targets.
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(crate) resync_ns: u64,
     /// Whole Unix seconds at calibration anchor.
     pub(crate) anchor_sec: u64,
@@ -39,8 +39,8 @@ pub(crate) struct TimeFormatCache {
     pub(crate) ymd: (u64, u64, u64),
     /// Cached `YYYY-MM-DD` ASCII buffer for `anchor_sec`.
     pub(crate) date_buf: [u8; DATE_BUF_LEN],
-    /// Cached `YYYY-MM-DD HH:MM:SS` ASCII buffer for `anchor_sec`.
-    pub(crate) datetime_buf: [u8; DATETIME_BUF_LEN],
+    /// Cached `YYYY-MM-DD HH:MM:SS.` ASCII prefix buffer for `anchor_sec`.
+    pub(crate) datetime_dot_buf: [u8; DATETIME_DOT_BUF_LEN],
     /// Cached RFC 1123 GMT ASCII buffer for `anchor_sec`.
     pub(crate) gmt_buf: [u8; GMT_BUF_LEN],
 }

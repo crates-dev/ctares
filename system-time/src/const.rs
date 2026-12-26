@@ -21,6 +21,17 @@ pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
 80818283848586878889\
 90919293949596979899";
 
+/// Precomputed two-digit ASCII decimal pairs (`00`..=`99`) packed as native-endian `u16`.
+pub(crate) const DIGIT_PAIRS_U16: [u16; 100] = {
+    let mut pairs: [u16; 100] = [0u16; 100];
+    let mut i: usize = 0;
+    while i < 100 {
+        pairs[i] = u16::from_ne_bytes([DIGIT_PAIRS[i * 2], DIGIT_PAIRS[i * 2 + 1]]);
+        i += 1;
+    }
+    pairs
+};
+
 /// ASCII digit zero byte.
 pub(crate) const ASCII_ZERO: u8 = b'0';
 
@@ -48,6 +59,9 @@ pub(crate) const DATE_BUF_LEN: usize = 10;
 /// Byte length of formatted `YYYY-MM-DD HH:MM:SS` buffers.
 pub(crate) const DATETIME_BUF_LEN: usize = 19;
 
+/// Byte length of pre-dotted `YYYY-MM-DD HH:MM:SS.` prefix buffers.
+pub(crate) const DATETIME_DOT_BUF_LEN: usize = 20;
+
 /// Byte length of formatted RFC 1123 GMT buffers.
 pub(crate) const GMT_BUF_LEN: usize = 29;
 
@@ -69,6 +83,18 @@ pub(crate) const DIV_MICRO_MUL: u64 = 1_099_511_628;
 /// Right shift paired with `DIV_MICRO_MUL` for exact microsecond extraction.
 pub(crate) const DIV_MICRO_SHIFT: u32 = 40;
 
+/// Exact fixed-point multiplier for `us / 10_000` over `0..=999_999` (`>> 40`).
+pub(crate) const DIV_10000_MUL: u64 = 109_951_163;
+
+/// Right shift paired with `DIV_10000_MUL`.
+pub(crate) const DIV_10000_SHIFT: u32 = 40;
+
+/// Exact fixed-point multiplier for `n / 100` over `0..=9_999` (`>> 19`).
+pub(crate) const DIV_100_MUL: u64 = 5_243;
+
+/// Right shift paired with `DIV_100_MUL`.
+pub(crate) const DIV_100_SHIFT: u32 = 19;
+
 /// Number of seconds in one minute.
 pub(crate) const SECONDS_PER_MINUTE: u64 = 60;
 
@@ -84,12 +110,13 @@ pub(crate) const HOURS_PER_DAY: u64 = 24;
 /// Number of nanoseconds per second.
 pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
 
-/// Number of nanoseconds per microsecond.
-pub(crate) const NANOS_PER_MICRO: u64 = 1_000;
-
 /// Monotonic calibration window (`1ms`) before re-anchoring against `SystemTime::now()`.
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) const CLOCK_RESYNC_NS: u64 = 1_000_000;
+
+/// Minimum elapsed wall-clock nanoseconds (`100us`) required to calibrate x86_64 TSC frequency.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const X86_TSC_CALIB_MIN_NS: u64 = 100_000;
 
 /// Maximum year formatted into fixed-width 4-digit buffers.
 pub(crate) const MAX_FOUR_DIGIT_YEAR: u64 = 9_999;

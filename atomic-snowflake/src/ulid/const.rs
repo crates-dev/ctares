@@ -52,3 +52,8 @@ pub(crate) const CROCKFORD_NEON_LUT: [u8; 64] = {
     table
 };
 pub(crate) const ULID_TS_MASK_48: u64 = (1u64 << 48) - 1;
+pub(crate) const ULID_HI_SEQ_MASK: u64 = 0xffff;
+pub(crate) const ULID_HI_INIT_MASK: u64 = 0x7fff;
+pub(crate) const ULID_LO_BASE_MASK: u64 = (1u64 << 63) - 1;
+pub(crate) const ULID_LEASE_BATCH: u32 = 4_096;
+pub(crate) const ULID_MIX_SALT: u64 = 0xbf58_476d_1ce4_e5b9;

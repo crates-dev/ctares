@@ -282,3 +282,176 @@ fn test_inline_task_drop_runs_destructors_for_inline_and_boxed_tasks() {
     drop(boxed_guarded);
     assert_eq!(dropped.load(Ordering::SeqCst), 4);
 }
+
+#[test]
+fn test_fast_ring_push_drain_wrap_steal_overflow_and_drop() {
+    let ring: FastRing = FastRing::new();
+    let mut batch: Vec<InlineTask> = Vec::new();
+    assert!(ring.is_available_for(1));
+    assert!(!ring.drain_into(&mut batch, false));
+    assert!(!ring.drain_into(&mut batch, true));
+    assert_eq!(ring.len_approx(), 0);
+    let ran: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    for _ in 0..FAST_RING_CAP {
+        let r: Arc<AtomicUsize> = Arc::clone(&ran);
+        assert!(
+            ring.try_push(
+                1,
+                InlineTask::new_raw(move || {
+                    r.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .is_ok()
+        );
+    }
+    assert!(ring.is_available_for(1));
+    assert!(!ring.is_available_for(2));
+    assert_eq!(ring.len_approx(), FAST_RING_CAP);
+    assert!(ring.try_push(2, InlineTask::new_raw(|| {})).is_err());
+    assert!(ring.try_push(1, InlineTask::new_raw(|| {})).is_err());
+    assert!(ring.drain_into(&mut batch, true));
+    assert_eq!(batch.len(), FAST_RING_DRAIN_MAX);
+    for task in batch.drain(..) {
+        task.run();
+    }
+    while ring.drain_into(&mut batch, false) {
+        for task in batch.drain(..) {
+            task.run();
+        }
+    }
+    assert_eq!(ran.load(Ordering::Acquire), FAST_RING_CAP);
+    for _ in 0..32usize {
+        let r: Arc<AtomicUsize> = Arc::clone(&ran);
+        assert!(
+            ring.try_push(
+                1,
+                InlineTask::new_raw(move || {
+                    r.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .is_ok()
+        );
+    }
+    assert!(ring.drain_into(&mut batch, false));
+    assert_eq!(batch.len(), 32);
+    for task in batch.drain(..) {
+        task.run();
+    }
+    assert_eq!(ran.load(Ordering::Acquire), FAST_RING_CAP + 32);
+    let wrap_ring: FastRing = FastRing::new();
+    for _ in 0..(FAST_RING_CAP - 4) {
+        assert!(wrap_ring.try_push(7, InlineTask::new_raw(|| {})).is_ok());
+    }
+    while wrap_ring.drain_into(&mut batch, false) {
+        batch.clear();
+    }
+    for _ in 0..16usize {
+        assert!(wrap_ring.try_push(7, InlineTask::new_raw(|| {})).is_ok());
+    }
+    assert!(wrap_ring.drain_into(&mut batch, false));
+    assert_eq!(batch.len(), 16);
+    batch.clear();
+    let drop_cnt: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let drop_ring: FastRing = FastRing::new();
+    for _ in 0..4usize {
+        let c: Arc<AtomicUsize> = Arc::clone(&drop_cnt);
+        assert!(
+            drop_ring
+                .try_push(
+                    3,
+                    InlineTask::new_raw(move || {
+                        let _: Arc<AtomicUsize> = c;
+                    }),
+                )
+                .is_ok()
+        );
+    }
+    drop(drop_ring);
+    assert_eq!(Arc::strong_count(&drop_cnt), 1);
+    let race_ring: Arc<FastRing> = Arc::new(FastRing::new());
+    for _ in 0..64usize {
+        assert!(race_ring.try_push(1, InlineTask::new_raw(|| {})).is_ok());
+    }
+    let rr_a: Arc<FastRing> = Arc::clone(&race_ring);
+    let rr_b: Arc<FastRing> = Arc::clone(&race_ring);
+    let h_a: JoinHandle<usize> = thread::spawn(move || {
+        let mut local: Vec<InlineTask> = Vec::new();
+        let mut n: usize = 0;
+        for _ in 0..64usize {
+            if rr_a.drain_into(&mut local, true) {
+                n += local.len();
+                local.clear();
+            }
+        }
+        n
+    });
+    let h_b: JoinHandle<usize> = thread::spawn(move || {
+        let mut local: Vec<InlineTask> = Vec::new();
+        let mut n: usize = 0;
+        for _ in 0..64usize {
+            if rr_b.drain_into(&mut local, false) {
+                n += local.len();
+                local.clear();
+            }
+        }
+        n
+    });
+    let mut rem: Vec<InlineTask> = Vec::new();
+    let mut got: usize = h_a.join().unwrap() + h_b.join().unwrap();
+    while race_ring.drain_into(&mut rem, false) {
+        got += rem.len();
+        rem.clear();
+    }
+    assert_eq!(got, 64);
+    let over_pool: Arc<ThreadPool> = Arc::new(ThreadPool::new(2));
+    let over_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut over_handles: Vec<JoinHandle<()>> = Vec::with_capacity(6);
+    for _ in 0..6usize {
+        let p: Arc<ThreadPool> = Arc::clone(&over_pool);
+        let d: Arc<AtomicUsize> = Arc::clone(&over_done);
+        over_handles.push(thread::spawn(move || {
+            for _ in 0..400usize {
+                let d_c: Arc<AtomicUsize> = Arc::clone(&d);
+                assert!(
+                    p.execute(move || {
+                        d_c.fetch_add(1, Ordering::Relaxed);
+                    })
+                    .is_ok()
+                );
+            }
+        }));
+    }
+    for h in over_handles {
+        h.join().unwrap();
+    }
+    let deadline: Instant = Instant::now() + Duration::from_secs(5);
+    while over_done.load(Ordering::Acquire) < 2_400 {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let slot_steal: WorkerSlot = WorkerSlot::new();
+    assert!(
+        slot_steal
+            .ring
+            .try_push(9, InlineTask::new_raw(|| {}))
+            .is_ok()
+    );
+    assert!(slot_steal.steal_peer_batch(&mut rem));
+    assert_eq!(rem.len(), 1);
+    rem.clear();
+    let det_ring: Arc<FastRing> = Arc::new(FastRing::new());
+    assert!(det_ring.try_push(11, InlineTask::new_raw(|| {})).is_ok());
+    acquire_flag(&det_ring.consumer.consume_lock);
+    let det_ref: Arc<FastRing> = Arc::clone(&det_ring);
+    let waiter: JoinHandle<bool> = thread::spawn(move || {
+        let mut local: Vec<InlineTask> = Vec::new();
+        det_ref.drain_into(&mut local, false)
+    });
+    thread::sleep(Duration::from_millis(5));
+    let raw_slot: &UnsafeCell<MaybeUninit<InlineTask>> = &det_ring.slots[0];
+    let consumed: InlineTask = unsafe { ptr::read(raw_slot.get()).assume_init() };
+    drop(consumed);
+    det_ring.consumer.head.store(1, Ordering::Release);
+    release_flag(&det_ring.consumer.consume_lock);
+    assert!(!waiter.join().unwrap());
+}

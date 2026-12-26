@@ -63,6 +63,74 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
     (sec, subsec_ns)
 }
 
+/// Reads the x86_64 timestamp counter in a single userspace instruction.
+///
+/// # Returns
+///
+/// - `u64` - Monotonic hardware TSC ticks.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn read_hw_counter() -> u64 {
+    unsafe { _rdtsc() }
+}
+
+/// Re-anchors the per-thread x86_64 TSC calibration against `SystemTime::now()` and `Instant::now()`.
+///
+/// # Arguments
+///
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+/// - `u64` - Observed TSC ticks.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Tuple of `(total_seconds, subsec_nanos)`.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
+    let now_inst: Instant = Instant::now();
+    let mut freq: u64 = X86_TSC_FREQ_HZ.load(Ordering::Relaxed);
+    if freq == 0
+        && let Some(prev_inst) = cache.clock_origin
+    {
+        let inst_ns: u64 = now_inst.duration_since(prev_inst).as_nanos() as u64;
+        let tick_delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
+        if inst_ns >= X86_TSC_CALIB_MIN_NS && tick_delta >= 1_000 {
+            let measured: u64 = (((tick_delta as u128) * (NANOS_PER_SEC as u128))
+                / (inst_ns as u128))
+                .max(1_000) as u64;
+            X86_TSC_FREQ_HZ.store(measured, Ordering::Relaxed);
+            freq = measured;
+        }
+    }
+    let base_ns: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let sec: u64 = base_ns / NANOS_PER_SEC;
+    let subsec_ns: u64 = base_ns - sec * NANOS_PER_SEC;
+    if freq != 0 {
+        let max_resync: u64 =
+            (((CLOCK_RESYNC_NS as u128) * (freq as u128)) / (NANOS_PER_SEC as u128)).max(1) as u64;
+        let rem_ns_to_sec: u64 = NANOS_PER_SEC - subsec_ns;
+        let ticks_to_sec: u64 =
+            (((rem_ns_to_sec as u128) * (freq as u128)) / (NANOS_PER_SEC as u128)) as u64;
+        cache.anchor_ticks = ticks;
+        cache.resync_ticks = max_resync.min(ticks_to_sec);
+        cache.ticks_to_ns_mul = (((NANOS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
+    } else if cache.clock_origin.is_none() {
+        cache.clock_origin = Some(now_inst);
+        cache.anchor_ticks = ticks;
+        cache.resync_ticks = 0;
+    }
+    cache.anchor_sec = sec;
+    cache.anchor_subsec_ns = subsec_ns;
+    if cache.formatted_sec != sec {
+        populate_formatted_buffers(cache, sec);
+    }
+    (sec, subsec_ns)
+}
+
 /// Returns `(total_seconds, subsec_nanos)` using a 1ms-calibrated monotonic clock.
 ///
 /// # Arguments
@@ -74,18 +142,17 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
 /// - `(u64, u64)` - Whole Unix seconds and sub-second nanoseconds (`0..999_999_999`).
 #[inline]
 pub(crate) fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let ticks: u64 = read_hw_counter();
         let delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
         if delta < cache.resync_ticks {
-            let elapsed_ns: u64 =
-                (((delta as u128) * (cache.ticks_to_ns_mul as u128)) >> 32) as u64;
+            let elapsed_ns: u64 = delta.wrapping_mul(cache.ticks_to_ns_mul) >> 32;
             return (cache.anchor_sec, cache.anchor_subsec_ns + elapsed_ns);
         }
         reanchor_hw_clock(cache, ticks)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let now_inst: Instant = Instant::now();
         if let Some(origin) = cache.clock_origin {
@@ -122,7 +189,7 @@ pub(crate) fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64
 /// - `u64` - Whole Unix seconds since `UNIX_EPOCH`.
 #[inline]
 pub(crate) fn cached_unix_sec(cache: &mut TimeFormatCache) -> u64 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let ticks: u64 = read_hw_counter();
         if ticks.wrapping_sub(cache.anchor_ticks) < cache.resync_ticks {
@@ -130,7 +197,7 @@ pub(crate) fn cached_unix_sec(cache: &mut TimeFormatCache) -> u64 {
         }
         reanchor_hw_clock(cache, ticks).0
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         cached_sec_and_subsec_ns(cache).0
     }
@@ -159,11 +226,35 @@ fn write_two_digits(buf: &mut [u8], pos: usize, value: u64) {
 #[inline]
 pub(crate) unsafe fn write_three_digits_ptr(dst: *mut u8, value: u64) {
     let hundreds: u64 = (value * 41) >> 12;
-    let rem: usize = ((value - hundreds * 100) as usize) * 2;
+    let rem: usize = (value - hundreds * 100) as usize;
     unsafe {
         *dst = ASCII_ZERO + (hundreds as u8);
-        *dst.add(1) = DIGIT_PAIRS[rem];
-        *dst.add(2) = DIGIT_PAIRS[rem + 1];
+        dst.add(1)
+            .cast::<u16>()
+            .write_unaligned(*DIGIT_PAIRS_U16.as_ptr().add(rem));
+    }
+}
+
+/// Writes a six-digit decimal integer (`000000`..=`999999`) to raw pointer `dst` in two stores.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination pointer with at least 6 writable bytes.
+/// - `u64` - The value in `0..=999_999` to format.
+#[inline]
+pub(crate) unsafe fn write_six_digits_ptr(dst: *mut u8, value: u64) {
+    let d01: u64 = (value * DIV_10000_MUL) >> DIV_10000_SHIFT;
+    let rem4: u64 = value - d01 * 10_000;
+    let d23: u64 = (rem4 * DIV_100_MUL) >> DIV_100_SHIFT;
+    let d45: u64 = rem4 - d23 * 100;
+    let pairs: *const u16 = DIGIT_PAIRS_U16.as_ptr();
+    unsafe {
+        let p01: u32 = u32::from(*pairs.add(d01 as usize));
+        let p23: u32 = u32::from(*pairs.add(d23 as usize));
+        dst.cast::<u32>().write_unaligned(p01 | (p23 << 16));
+        dst.add(4)
+            .cast::<u16>()
+            .write_unaligned(*pairs.add(d45 as usize));
     }
 }
 
@@ -260,7 +351,7 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
     cache.minute = minute;
     cache.second = second;
     write_datetime_prefix(
-        &mut cache.datetime_buf,
+        &mut cache.datetime_dot_buf,
         clamped_year,
         month,
         day,
@@ -268,9 +359,10 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
         minute,
         second,
     );
+    cache.datetime_dot_buf[DATETIME_BUF_LEN] = TIME_DOT;
     cache
         .date_buf
-        .copy_from_slice(&cache.datetime_buf[..DATE_BUF_LEN]);
+        .copy_from_slice(&cache.datetime_dot_buf[..DATE_BUF_LEN]);
     let weekday: usize = ((days_since_epoch + 4) % 7) as usize;
     let day_name: &[u8; 3] = &DAYS[weekday];
     let month_name: &[u8; 3] = &MONTHS[month as usize - 1];
