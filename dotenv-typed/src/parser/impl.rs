@@ -2,6 +2,49 @@ use super::*;
 
 /// [`DotenvSink`] adapter writing parsed entries directly into an owned [`EnvConfig`] arena.
 impl DotenvSink for EnvConfig {
+    /// Returns whether `self` already has an active lookup index.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the lookup index is already initialized.
+    #[inline(always)]
+    fn is_indexed(&self) -> bool {
+        let Self { index, .. } = self;
+        index.get().is_some()
+    }
+
+    /// Appends a raw parsed entry directly into `self.entries` without hashing or probing.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Key start offset in `self.arena`.
+    /// - `usize` - Key end offset in `self.arena`.
+    /// - `usize` - Value start offset in `self.arena`.
+    /// - `usize` - Value end offset in `self.arena`.
+    #[inline(always)]
+    fn push_raw_entry(
+        &mut self,
+        key_start: usize,
+        key_end: usize,
+        val_start: usize,
+        val_end: usize,
+    ) {
+        let Self { entries, .. } = self;
+        entries.push(EnvEntry {
+            key_start: key_start as u32,
+            key_end: key_end as u32,
+            val_start: val_start as u32,
+            val_end: val_end as u32,
+        });
+    }
+
+    /// Marks that lazy parsing saw a potential duplicate key requiring deduplication on query.
+    #[inline(always)]
+    fn mark_possible_dups(&mut self) {
+        let Self { possible_dups, .. } = self;
+        *possible_dups = true;
+    }
+
     /// Returns the current end offset of `self.arena`.
     ///
     /// # Returns
@@ -36,6 +79,7 @@ impl DotenvSink for EnvConfig {
     /// - `bool` - `true` if a matching value was appended.
     #[inline(always)]
     fn append_var(&mut self, var_name: &str, non_empty_only: bool) -> bool {
+        self.ensure_indexed_mut();
         if let Some((vs, ve)) = self.lookup_value_range(var_name)
             && (!non_empty_only || vs < ve)
         {
@@ -64,6 +108,49 @@ impl DotenvSink for EnvConfig {
 
 /// [`DotenvSink`] adapter populating a zero-copy [`EnvView`] without copying raw input bytes.
 impl<'a> DotenvSink for EnvView<'a> {
+    /// Returns whether `self` already has an active lookup index.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the lookup index is already initialized.
+    #[inline(always)]
+    fn is_indexed(&self) -> bool {
+        let Self { index, .. } = self;
+        index.get().is_some()
+    }
+
+    /// Appends a raw parsed entry directly into `self.entries` without hashing or probing.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Key start offset inside `self.source`.
+    /// - `usize` - Key end offset inside `self.source`.
+    /// - `usize` - Value start virtual offset.
+    /// - `usize` - Value end virtual offset.
+    #[inline(always)]
+    fn push_raw_entry(
+        &mut self,
+        key_start: usize,
+        key_end: usize,
+        val_start: usize,
+        val_end: usize,
+    ) {
+        let Self { entries, .. } = self;
+        entries.push(EnvEntry {
+            key_start: key_start as u32,
+            key_end: key_end as u32,
+            val_start: val_start as u32,
+            val_end: val_end as u32,
+        });
+    }
+
+    /// Marks that lazy parsing saw a potential duplicate key requiring deduplication on query.
+    #[inline(always)]
+    fn mark_possible_dups(&mut self) {
+        let Self { possible_dups, .. } = self;
+        *possible_dups = true;
+    }
+
     /// Returns the virtual offset `source.len() + expanded.len()` for the next expanded value.
     ///
     /// # Returns
@@ -100,6 +187,7 @@ impl<'a> DotenvSink for EnvView<'a> {
     /// - `bool` - `true` if a matching value was appended.
     #[inline(always)]
     fn append_var(&mut self, var_name: &str, non_empty_only: bool) -> bool {
+        self.ensure_indexed_mut();
         if let Some((vs, ve)) = self.lookup_value_range(var_name)
             && (!non_empty_only || vs < ve)
         {
@@ -140,7 +228,8 @@ impl<'a> EnvView<'a> {
     /// Parses `.env` text directly into a zero-copy [`EnvView`] borrowing `content`.
     ///
     /// Avoids copying raw input bytes into a heap arena; heap string storage is allocated
-    /// only when values contain escape sequences or `$VAR` interpolations.
+    /// only when values contain escape sequences or `$VAR` interpolations, and the hash index
+    /// is built lazily on first lookup or `$VAR` reference.
     ///
     /// # Arguments
     ///
@@ -151,21 +240,64 @@ impl<'a> EnvView<'a> {
     /// - `Result<Self, EnvError>` - Zero-copy view or syntax error.
     #[inline]
     pub fn parse(content: &'a str) -> Result<Self, EnvError> {
-        let est_entries: usize = (content.len() / 36).clamp(8, 256);
-        let buckets: BucketTable = if est_entries <= INLINE_TAG_CAP {
-            BucketTable::InlineTags([0u8; INLINE_TAG_CAP])
+        let est_entries: usize = if content.is_empty() {
+            0
         } else {
-            let table_cap: usize = (est_entries * 2).next_power_of_two();
-            BucketTable::Heap(vec![0u32; table_cap])
+            (content.len() / 36).clamp(8, 256)
         };
         let mut view: Self = Self {
             source: content,
             expanded: String::new(),
-            entries: EntryStore::with_capacity(est_entries),
-            buckets,
+            entries: Vec::with_capacity(est_entries),
+            index: OnceLock::new(),
+            possible_dups: false,
         };
         parse_dotenv_into_sink(content, 0, &mut view)?;
         Ok(view)
+    }
+
+    /// Returns the lazily materialized lookup index for `self`.
+    ///
+    /// # Returns
+    ///
+    /// - `&LazyIndex` - Active lookup index and optional deduplicated entry list.
+    #[inline(always)]
+    fn get_or_init_index(&self) -> &LazyIndex {
+        let Self {
+            source,
+            entries,
+            index,
+            possible_dups,
+            ..
+        } = self;
+        index.get_or_init(|| {
+            Box::new(build_lazy_index(
+                source.as_bytes(),
+                entries.as_slice(),
+                *possible_dups,
+            ))
+        })
+    }
+
+    /// Materializes `self.index` and collapses any duplicate entries into `self.entries` in place.
+    #[inline(always)]
+    fn ensure_indexed_mut(&mut self) {
+        let Self {
+            source,
+            entries,
+            index,
+            possible_dups,
+            ..
+        } = self;
+        if index.get_mut().is_none() {
+            let mut built: LazyIndex =
+                build_lazy_index(source.as_bytes(), entries.as_slice(), true);
+            if let Some(dedup) = built.dedup_entries.take() {
+                *entries = dedup;
+            }
+            *possible_dups = false;
+            let _: Result<(), Box<LazyIndex>> = index.set(Box::new(built));
+        }
     }
 
     /// Resolves the virtual value byte range `(val_start, val_end)` for `key`.
@@ -180,15 +312,20 @@ impl<'a> EnvView<'a> {
     #[inline(always)]
     pub(crate) fn lookup_value_range(&self, key: &str) -> Option<(usize, usize)> {
         let Self {
-            source,
-            entries,
-            buckets,
-            ..
+            source, entries, ..
         } = self;
-        lookup_buckets_exact(source.as_bytes(), entries, buckets, key.as_bytes())
+        if entries.as_slice().is_empty() {
+            return None;
+        }
+        let idx: &LazyIndex = self.get_or_init_index();
+        let slice: &[EnvEntry] = match &idx.dedup_entries {
+            Some(dedup) => dedup.as_slice(),
+            None => entries.as_slice(),
+        };
+        lookup_buckets_exact(source.as_bytes(), slice, &idx.buckets, key.as_bytes())
     }
 
-    /// Inserts or updates a parsed entry in `self`.
+    /// Inserts or updates a parsed entry in `self` once eagerly indexed.
     ///
     /// # Arguments
     ///
@@ -207,13 +344,14 @@ impl<'a> EnvView<'a> {
         let Self {
             source,
             entries,
-            buckets,
+            index,
             ..
         } = self;
+        let lazy: &mut LazyIndex = unsafe { index.get_mut().unwrap_unchecked() };
         upsert_buckets_exact(
             source.as_bytes(),
             entries,
-            buckets,
+            &mut lazy.buckets,
             key_start,
             key_end,
             val_start,
@@ -266,8 +404,19 @@ impl<'a> EnvView<'a> {
     /// - `usize` - Entry count.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        let Self { entries, .. } = self;
-        entries.len()
+        let Self {
+            entries,
+            possible_dups,
+            ..
+        } = self;
+        if !*possible_dups {
+            return entries.len();
+        }
+        let idx: &LazyIndex = self.get_or_init_index();
+        match &idx.dedup_entries {
+            Some(dedup) => dedup.len(),
+            None => entries.len(),
+        }
     }
 
     /// Returns whether zero entries were parsed.
@@ -277,7 +426,8 @@ impl<'a> EnvView<'a> {
     /// - `bool` - `true` when empty.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        let Self { entries, .. } = self;
+        entries.len() == 0
     }
 
     /// Returns borrowed slices of all parsed keys in insertion order.
@@ -288,9 +438,20 @@ impl<'a> EnvView<'a> {
     #[inline]
     pub fn keys(&self) -> Vec<&'a str> {
         let Self {
-            source, entries, ..
+            source,
+            entries,
+            possible_dups,
+            ..
         } = self;
-        let slice: &[EnvEntry] = entries.as_slice();
+        let slice: &[EnvEntry] = if *possible_dups {
+            let idx: &LazyIndex = self.get_or_init_index();
+            match &idx.dedup_entries {
+                Some(dedup) => dedup.as_slice(),
+                None => entries.as_slice(),
+            }
+        } else {
+            entries.as_slice()
+        };
         let mut out: Vec<&'a str> = Vec::with_capacity(slice.len());
         for entry in slice {
             out.push(unsafe {

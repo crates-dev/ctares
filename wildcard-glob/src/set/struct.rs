@@ -47,7 +47,20 @@ pub(crate) struct ExtraBlockSummary {
     pub(crate) empty: u64,
 }
 
-/// High-throughput multi-pattern glob set with O(1) exact-literal, 4-byte + SIMD slash, and 16-bucket Teddy prefiltering.
+/// Open-addressed hash slot mapping a first-segment directory prefix (e.g. `b"svc_042/"`) to a branch chain.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirPrefixSlot {
+    /// Start byte offset inside `GlobSet::dir_keys` (`u32::MAX` when empty).
+    pub(crate) key_start: u32,
+    /// Byte length of the key inside `GlobSet::dir_keys`.
+    pub(crate) key_len: u32,
+    /// Head index into `GlobSet::dir_branches` (`u32::MAX` when empty).
+    pub(crate) head: u32,
+    /// Tail index into `GlobSet::dir_branches` for O(1) ascending-`pat_idx` append.
+    pub(crate) tail: u32,
+}
+
+/// High-throughput multi-pattern glob set with O(1) exact-literal, directory-prefix, 4-byte + SIMD slash, and 16-bucket Teddy prefiltering.
 #[derive(Clone, Debug)]
 pub struct GlobSet {
     /// Fast exact-literal lookup table mapping wildcard-free patterns to their earliest insertion index.
@@ -56,6 +69,20 @@ pub struct GlobSet {
     pub(crate) min_exact_len: usize,
     /// Maximum byte length among exact literals (`0` when empty).
     pub(crate) max_exact_len: usize,
+    /// Contiguous byte arena storing unique first-segment directory-prefix keys.
+    pub(crate) dir_keys: Vec<u8>,
+    /// Open-addressed power-of-two table mapping first-segment directory prefixes to `dir_branches` chains.
+    pub(crate) dir_table: Vec<DirPrefixSlot>,
+    /// 256-bit prefilter of leading bytes present among keys in `dir_table`.
+    pub(crate) dir_first_bits: [u64; 4],
+    /// Number of distinct directory-prefix keys stored in `dir_table`.
+    pub(crate) dir_key_count: usize,
+    /// Minimum byte length among keys in `dir_table` (`usize::MAX` when empty).
+    pub(crate) dir_min_key_len: usize,
+    /// Maximum byte length among keys in `dir_table` (`0` when empty).
+    pub(crate) dir_max_key_len: usize,
+    /// Case-sensitive directory-prefix wildcard branches `(branch, path_aware, pattern_index, next_in_chain)`.
+    pub(crate) dir_branches: Vec<(CompiledBranch, bool, usize, u32)>,
     /// Number of non-exact patterns inserted into this set.
     pub(crate) wildcard_count: usize,
     /// Total number of `add_pattern` calls made to assign stable pattern indices.

@@ -96,6 +96,107 @@ impl<'a> Charset<'a> {
         (seen[0].count_ones() + seen[1].count_ones()) as usize == CHARSET_LEN
     }
 
+    /// Populates all encode, scalar decode, and SIMD affine decode tables inside `cache`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut AsciiCharsetCache` - Target thread-local cache slot to populate.
+    /// - `&[u8]` - Validated 64-byte ASCII charset.
+    /// - `[u8; DECODE_LUT_LEN]` - Precomputed 256-entry scalar decode lookup table.
+    pub(crate) fn populate_ascii_cache(
+        cache: &mut AsciiCharsetCache,
+        table: &[u8],
+        lut: [u8; DECODE_LUT_LEN],
+    ) {
+        let c0: u8 = table[0];
+        let mut b: usize = 0;
+        while b < DECODE_LUT_LEN {
+            let b2: u8 = table[b >> 6];
+            let b3: u8 = table[b & (SIX_BIT_MASK as usize)];
+            cache.encode_lut[b] = u32::from_ne_bytes([c0, c0, b2, b3]);
+            b += 1;
+        }
+        cache.charset.copy_from_slice(table);
+        cache.decode_lut = lut;
+        cache.simd_decode_lut = [0u8; 128];
+        cache.valid_lo = [0u8; 16];
+        let mut s_idx: usize = 0;
+        while s_idx < CHARSET_LEN {
+            let ch: u8 = table[s_idx];
+            cache.simd_decode_lut[ch as usize] = (s_idx as u8) | 0x80;
+            cache.valid_lo[(ch & 0x0F) as usize] |= 1u8 << (ch >> 4);
+            s_idx += 1;
+        }
+        let c2_contiguous: bool = table[1] == c0.wrapping_add(1)
+            && table[2] == c0.wrapping_add(2)
+            && table[3] == c0.wrapping_add(3);
+        cache.delta_hi = [0u8; 16];
+        cache.exc0_ch = INVALID_DECODE_VAL;
+        cache.exc0_idx = 0;
+        cache.exc1_ch = INVALID_DECODE_VAL;
+        cache.exc1_idx = 0;
+        let mut exc_count: usize = 0;
+        if c2_contiguous {
+            let mut hi: usize = 0;
+            while hi < 8 {
+                let mut bucket_ch: [u8; 16] = [0u8; 16];
+                let mut bucket_idx: [u8; 16] = [0u8; 16];
+                let mut bucket_delta: [u8; 16] = [0u8; 16];
+                let mut count: usize = 0;
+                let mut idx: usize = 0;
+                while idx < CHARSET_LEN {
+                    let ch: u8 = table[idx];
+                    if (ch >> 4) as usize == hi {
+                        bucket_ch[count] = ch;
+                        bucket_idx[count] = idx as u8;
+                        bucket_delta[count] = (idx as u8).wrapping_sub(ch);
+                        count += 1;
+                    }
+                    idx += 1;
+                }
+                if count > 0 {
+                    let mut best_delta: u8 = bucket_delta[0];
+                    let mut best_freq: usize = 0;
+                    let mut i: usize = 0;
+                    while i < count {
+                        let cand: u8 = bucket_delta[i];
+                        let mut freq: usize = 0;
+                        let mut j: usize = 0;
+                        while j < count {
+                            if bucket_delta[j] == cand {
+                                freq += 1;
+                            }
+                            j += 1;
+                        }
+                        if freq > best_freq {
+                            best_freq = freq;
+                            best_delta = cand;
+                        }
+                        i += 1;
+                    }
+                    cache.delta_hi[hi] = best_delta;
+                    let mut k: usize = 0;
+                    while k < count {
+                        if bucket_delta[k] != best_delta {
+                            if exc_count == 0 {
+                                cache.exc0_ch = bucket_ch[k];
+                                cache.exc0_idx = bucket_idx[k];
+                            } else if exc_count == 1 {
+                                cache.exc1_ch = bucket_ch[k];
+                                cache.exc1_idx = bucket_idx[k];
+                            }
+                            exc_count += 1;
+                        }
+                        k += 1;
+                    }
+                }
+                hi += 1;
+            }
+        }
+        cache.fast_decode_ok = c2_contiguous && exc_count <= 2;
+        cache.valid = true;
+    }
+
     /// Validates an exact-length 64-byte ASCII charset and builds a compact 256-entry decode LUT.
     ///
     /// # Arguments

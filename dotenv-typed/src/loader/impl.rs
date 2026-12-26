@@ -1,125 +1,5 @@
 use super::*;
 
-/// Default empty inline entry store for [`EntryStore`].
-impl Default for EntryStore {
-    /// Creates an empty zero-allocation inline entry buffer.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Empty inline entry store.
-    #[inline(always)]
-    fn default() -> Self {
-        Self::Inline {
-            items: [EnvEntry::default(); INLINE_ENTRY_CAP],
-            len: 0,
-        }
-    }
-}
-
-/// Inline/heap entry access and promotion methods for [`EntryStore`].
-impl EntryStore {
-    /// Creates an [`EntryStore`] pre-sized for `cap` expected entries.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - Estimated number of entries.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Inline store when `cap <= 12`, or preallocated heap vector without zeroing inline storage.
-    #[inline(always)]
-    pub(crate) fn with_capacity(cap: usize) -> Self {
-        if cap <= INLINE_ENTRY_CAP {
-            Self::default()
-        } else {
-            Self::Heap(Vec::with_capacity(cap))
-        }
-    }
-
-    /// Returns the number of stored entries.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Active entry count.
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Inline { len, .. } => *len,
-            Self::Heap(heap) => heap.len(),
-        }
-    }
-
-    /// Returns a contiguous slice view over all stored entries.
-    ///
-    /// # Returns
-    ///
-    /// - `&[EnvEntry]` - Active entry slice.
-    #[inline(always)]
-    pub(crate) fn as_slice(&self) -> &[EnvEntry] {
-        match self {
-            Self::Inline { items, len } => unsafe { items.get_unchecked(..*len) },
-            Self::Heap(heap) => heap.as_slice(),
-        }
-    }
-
-    /// Returns a mutable entry reference at index `idx` without bounds checking.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - Valid entry index (`< self.len()`).
-    ///
-    /// # Returns
-    ///
-    /// - `&mut EnvEntry` - Mutable reference to the entry.
-    #[inline(always)]
-    pub(crate) unsafe fn get_unchecked_mut(&mut self, idx: usize) -> &mut EnvEntry {
-        match self {
-            Self::Inline { items, .. } => unsafe { items.get_unchecked_mut(idx) },
-            Self::Heap(heap) => unsafe { heap.get_unchecked_mut(idx) },
-        }
-    }
-
-    /// Appends `entry`, promoting from inline storage to heap on the 17th entry.
-    ///
-    /// # Arguments
-    ///
-    /// - `EnvEntry` - Entry to append.
-    #[inline(always)]
-    pub(crate) fn push(&mut self, entry: EnvEntry) {
-        match self {
-            Self::Inline { items, len } => {
-                if *len < INLINE_ENTRY_CAP {
-                    unsafe {
-                        *items.get_unchecked_mut(*len) = entry;
-                    }
-                    *len += 1;
-                    return;
-                }
-                let mut heap: Vec<EnvEntry> = Vec::with_capacity(INLINE_ENTRY_CAP * 2);
-                heap.extend_from_slice(items);
-                heap.push(entry);
-                *self = Self::Heap(heap);
-            }
-            Self::Heap(heap) => {
-                heap.push(entry);
-            }
-        }
-    }
-}
-
-/// Default empty inline tag table for [`BucketTable`].
-impl Default for BucketTable {
-    /// Creates a zeroed 32-byte inline SIMD tag array without heap allocation.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Empty inline tag table.
-    #[inline(always)]
-    fn default() -> Self {
-        Self::InlineTags([0u8; INLINE_TAG_CAP])
-    }
-}
-
 /// Default empty inline prefix for [`KeyPrefix`].
 impl Default for KeyPrefix {
     /// Creates an empty inline prefix without heap allocation.
@@ -199,30 +79,52 @@ impl EnvConfig {
         cfg
     }
 
-    /// Creates an empty [`EnvConfig`] with preallocated arena and entry capacities.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - Initial byte capacity for the string arena.
-    /// - `usize` - Estimated number of distinct key-value entries.
+    /// Returns the lazily materialized lookup index for `self`.
     ///
     /// # Returns
     ///
-    /// - `Self` - Preallocated empty configuration.
+    /// - `&LazyIndex` - Active lookup index and optional deduplicated entry list.
     #[inline(always)]
-    pub(crate) fn with_capacity_hint(arena_cap: usize, entry_cap: usize) -> Self {
-        let buckets: BucketTable = if entry_cap <= INLINE_TAG_CAP {
-            BucketTable::InlineTags([0u8; INLINE_TAG_CAP])
-        } else {
-            let table_cap: usize = (entry_cap * 2).next_power_of_two();
-            BucketTable::Heap(vec![0u32; table_cap])
-        };
-        Self {
-            arena: String::with_capacity(arena_cap),
-            entries: EntryStore::with_capacity(entry_cap),
-            buckets,
-            prefix: KeyPrefix::default(),
+    fn get_or_init_index(&self) -> &LazyIndex {
+        let Self {
+            arena,
+            entries,
+            index,
+            possible_dups,
+            ..
+        } = self;
+        index.get_or_init(|| {
+            Box::new(build_lazy_index(
+                arena.as_bytes(),
+                entries.as_slice(),
+                *possible_dups,
+            ))
+        })
+    }
+
+    /// Materializes `self.index` and collapses any duplicate entries into `self.entries` in place.
+    #[inline(always)]
+    pub(crate) fn ensure_indexed_mut(&mut self) {
+        let Self {
+            arena,
+            entries,
+            index,
+            possible_dups,
+            ..
+        } = self;
+        if let Some(lazy) = index.get_mut() {
+            if let Some(dedup) = lazy.dedup_entries.take() {
+                *entries = dedup;
+            }
+            *possible_dups = false;
+            return;
         }
+        let mut built: LazyIndex = build_lazy_index(arena.as_bytes(), entries.as_slice(), true);
+        if let Some(dedup) = built.dedup_entries.take() {
+            *entries = dedup;
+        }
+        *possible_dups = false;
+        let _: Result<(), Box<LazyIndex>> = index.set(Box::new(built));
     }
 
     /// Matches `needle` against 16 contiguous tag bytes, returning a 4-bit-per-lane bitmask.
@@ -403,13 +305,17 @@ impl EnvConfig {
     /// - `Option<(usize, usize)>` - Value byte slice range inside `arena` if present.
     #[inline(always)]
     pub(crate) fn lookup_value_range(&self, key: &str) -> Option<(usize, usize)> {
-        let Self {
-            arena,
-            entries,
-            buckets,
-            ..
-        } = self;
-        lookup_buckets_exact(arena.as_bytes(), entries, buckets, key.as_bytes())
+        let Self { arena, entries, .. } = self;
+        if entries.as_slice().is_empty() {
+            return None;
+        }
+        let idx: &LazyIndex = self.get_or_init_index();
+        lookup_buckets_exact(
+            arena.as_bytes(),
+            entries.as_slice(),
+            &idx.buckets,
+            key.as_bytes(),
+        )
     }
 
     /// Inserts or updates an entry whose key and value are already stored in `arena`.
@@ -428,16 +334,18 @@ impl EnvConfig {
         val_start: usize,
         val_end: usize,
     ) {
+        self.ensure_indexed_mut();
         let Self {
             arena,
             entries,
-            buckets,
+            index,
             ..
         } = self;
+        let lazy: &mut LazyIndex = unsafe { index.get_mut().unwrap_unchecked() };
         upsert_buckets_exact(
             arena.as_bytes(),
             entries,
-            buckets,
+            &mut lazy.buckets,
             key_start,
             key_end,
             val_start,
@@ -475,10 +383,19 @@ impl EnvConfig {
     /// - `Result<Self, EnvError>` - Populated config or syntax error.
     #[inline]
     pub fn from_dotenv_str(content: &str) -> Result<Self, EnvError> {
-        let est_entries: usize = (content.len() / 36).clamp(8, 256);
-        let arena_cap: usize = content.len() + 32;
-        let mut cfg: Self = Self::with_capacity_hint(arena_cap, est_entries);
-        parse_dotenv_into(content, &mut cfg)?;
+        let est_entries: usize = if content.is_empty() {
+            0
+        } else {
+            (content.len() / 36).clamp(8, 256)
+        };
+        let mut cfg: Self = Self {
+            arena: content.to_owned(),
+            entries: Vec::with_capacity(est_entries),
+            index: OnceLock::new(),
+            possible_dups: false,
+            prefix: KeyPrefix::default(),
+        };
+        parse_dotenv_into_sink(content, 0, &mut cfg)?;
         Ok(cfg)
     }
 
@@ -515,6 +432,9 @@ impl EnvConfig {
     pub fn merge_dotenv_file(&mut self, path: &Path) -> Result<&mut Self, EnvError> {
         let content: String =
             fs::read_to_string(path).map_err(|e: io::Error| EnvError::Io(e.to_string()))?;
+        if !self.is_empty() {
+            self.ensure_indexed_mut();
+        }
         parse_dotenv_into(&content, self)?;
         Ok(self)
     }
@@ -556,6 +476,7 @@ impl EnvConfig {
     ///
     /// # Arguments
     ///
+    /// - `&[EnvEntry]` - Active deduplicated entry slice.
     /// - `&[u32]` - Power-of-two heap bucket table.
     /// - `&[u8]` - Full key bytes (including any active prefix).
     ///
@@ -563,9 +484,8 @@ impl EnvConfig {
     ///
     /// - `Option<&str>` - Borrowed value slice from `arena` if present.
     #[inline(always)]
-    fn probe_heap_table(&self, table: &[u32], full_key: &[u8]) -> Option<&str> {
-        let Self { arena, entries, .. } = self;
-        let slice: &[EnvEntry] = entries.as_slice();
+    fn probe_heap_table(&self, slice: &[EnvEntry], table: &[u32], full_key: &[u8]) -> Option<&str> {
+        let Self { arena, .. } = self;
         let arena_bytes: &[u8] = arena.as_bytes();
         let hash: u64 = hash_key_bytes(full_key);
         let mask: usize = table.len() - 1;
@@ -602,19 +522,23 @@ impl EnvConfig {
         let Self {
             arena,
             entries,
-            buckets,
             prefix,
+            ..
         } = self;
-        let slice: &[EnvEntry] = entries.as_slice();
-        if slice.is_empty() {
+        if entries.as_slice().is_empty() {
             return None;
         }
+        let idx: &LazyIndex = self.get_or_init_index();
+        let slice: &[EnvEntry] = match &idx.dedup_entries {
+            Some(dedup) => dedup.as_slice(),
+            None => entries.as_slice(),
+        };
         let prefix_bytes: &[u8] = prefix.as_bytes();
         let key_bytes: &[u8] = key.as_bytes();
-        match buckets {
+        match &idx.buckets {
             BucketTable::InlineTags(tags) => {
                 let arena_bytes: &[u8] = arena.as_bytes();
-                let idx: usize = if prefix_bytes.is_empty() {
+                let entry_idx: usize = if prefix_bytes.is_empty() {
                     let tag: u8 = tag_single(key_bytes);
                     Self::find_in_tags_single(tags, slice, arena_bytes, key_bytes, tag)?
                 } else {
@@ -628,14 +552,14 @@ impl EnvConfig {
                         tag,
                     )?
                 };
-                let entry: &EnvEntry = unsafe { slice.get_unchecked(idx) };
+                let entry: &EnvEntry = unsafe { slice.get_unchecked(entry_idx) };
                 Some(unsafe {
                     arena.get_unchecked(entry.val_start as usize..entry.val_end as usize)
                 })
             }
             BucketTable::Heap(table) => {
                 if prefix_bytes.is_empty() {
-                    return self.probe_heap_table(table, key_bytes);
+                    return self.probe_heap_table(slice, table, key_bytes);
                 }
                 let full_len: usize = prefix_bytes.len() + key_bytes.len();
                 if full_len <= STACK_KEY_BUF_CAP {
@@ -652,13 +576,14 @@ impl EnvConfig {
                             key_bytes.len(),
                         );
                     }
-                    return self
-                        .probe_heap_table(table, unsafe { stack_buf.get_unchecked(..full_len) });
+                    return self.probe_heap_table(slice, table, unsafe {
+                        stack_buf.get_unchecked(..full_len)
+                    });
                 }
                 let mut heap_key: Vec<u8> = Vec::with_capacity(full_len);
                 heap_key.extend_from_slice(prefix_bytes);
                 heap_key.extend_from_slice(key_bytes);
-                self.probe_heap_table(table, &heap_key)
+                self.probe_heap_table(slice, table, &heap_key)
             }
         }
     }
@@ -932,8 +857,19 @@ impl EnvConfig {
     /// - `usize` - Entry count.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        let Self { entries, .. } = self;
-        entries.len()
+        let Self {
+            entries,
+            possible_dups,
+            ..
+        } = self;
+        if !*possible_dups {
+            return entries.len();
+        }
+        let idx: &LazyIndex = self.get_or_init_index();
+        match &idx.dedup_entries {
+            Some(dedup) => dedup.len(),
+            None => entries.len(),
+        }
     }
 
     /// Returns whether zero entries are stored.
@@ -943,7 +879,8 @@ impl EnvConfig {
     /// - `bool` - `true` when empty.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        let Self { entries, .. } = self;
+        entries.len() == 0
     }
 
     /// Returns borrowed slices of all stored keys in insertion order.
@@ -953,8 +890,21 @@ impl EnvConfig {
     /// - `Vec<&str>` - Stored key names.
     #[inline]
     pub fn keys(&self) -> Vec<&str> {
-        let Self { arena, entries, .. } = self;
-        let slice: &[EnvEntry] = entries.as_slice();
+        let Self {
+            arena,
+            entries,
+            possible_dups,
+            ..
+        } = self;
+        let slice: &[EnvEntry] = if *possible_dups {
+            let idx: &LazyIndex = self.get_or_init_index();
+            match &idx.dedup_entries {
+                Some(dedup) => dedup.as_slice(),
+                None => entries.as_slice(),
+            }
+        } else {
+            entries.as_slice()
+        };
         let mut out: Vec<&str> = Vec::with_capacity(slice.len());
         for entry in slice {
             out.push(unsafe {

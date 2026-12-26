@@ -12,9 +12,9 @@ pub use {error::*, loader::*, parser::*, secret::*};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vcleq_u8, vdupq_n_u8, vget_lane_u64, vgetq_lane_u64, vld1q_u8,
-    vmaxvq_u8, vmvnq_u8, vorrq_u8, vpaddq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
-    vreinterpretq_u64_u8, vshrn_n_u16, vsubq_u8,
+    uint8x16_t, uint64x2_t, vandq_u8, vceqq_u8, vdupq_n_u8, vget_lane_u64, vgetq_lane_u64,
+    vld1q_u8, vmaxvq_u8, vminvq_u8, vmvnq_u8, vorrq_u8, vpaddq_u8, vqtbl1q_u8, vreinterpret_u64_u8,
+    vreinterpretq_u16_u8, vreinterpretq_u64_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -29,5 +29,6 @@ use std::{
     path::Path,
     ptr::copy_nonoverlapping,
     str::{self, FromStr},
+    sync::OnceLock,
     time::Duration,
 };

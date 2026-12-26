@@ -430,7 +430,7 @@ fn find_byte_or_slash(bytes: &[u8], needle: u8) -> Option<(usize, bool)> {
 ///
 /// - `Option<usize>` - First index of `b'/'`, or `None`.
 #[inline(always)]
-fn find_slash(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn find_slash(bytes: &[u8]) -> Option<usize> {
     find_byte(bytes, PATH_SEP_BYTE)
 }
 
@@ -1034,6 +1034,44 @@ fn literal_suffix_2(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
         if len >= 2 { Some(bytes[len - 2]) } else { None },
         bytes.last().copied(),
     )
+}
+
+/// Extracts the mandatory first-segment directory prefix (`"seg/"` or `"/seg/"`) of a branch if present.
+///
+/// Returns `Some(&prefix[..slash + 1])` where `slash >= 1` is the first `'/'` in `&prefix[1..]`,
+/// guaranteeing that any matching candidate must have its first `'/'` after byte 0 at the exact same offset.
+///
+/// # Arguments
+///
+/// - `&CompiledBranch` - Compiled case-sensitive wildcard branch.
+///
+/// # Returns
+///
+/// - `Option<&[u8]>` - Mandatory leading directory prefix slice ending in `'/'`, or `None`.
+#[inline]
+pub(crate) fn branch_first_dir_prefix(branch: &CompiledBranch) -> Option<&[u8]> {
+    let prefix: &str = match branch {
+        CompiledBranch::Prefix(p)
+        | CompiledBranch::StarPrefix(p)
+        | CompiledBranch::PrefixStarSuffix { prefix: p, .. }
+        | CompiledBranch::PrefixDoubleStarSuffix { prefix: p, .. }
+        | CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix: p, .. }
+        | CompiledBranch::PrefixStarSlashMidStarSuffix { prefix: p, .. }
+        | CompiledBranch::WildAnchors { prefix: p, .. }
+        | CompiledBranch::Tokens { prefix: p, .. } => p.as_str(),
+        CompiledBranch::Exact(_)
+        | CompiledBranch::Suffix(_)
+        | CompiledBranch::StarSuffix(_)
+        | CompiledBranch::Contains(_)
+        | CompiledBranch::DoubleStarSlashStarSuffix(_)
+        | CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { .. } => return None,
+    };
+    let bytes: &[u8] = prefix.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let rel: usize = find_slash(&bytes[1..])?;
+    Some(&bytes[..rel + 2])
 }
 
 /// Extracts 4-position literal anchor constraints `(first, second, penult, last, allows_len1, requires_slash)` for a compiled branch.

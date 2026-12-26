@@ -1,19 +1,5 @@
 use super::*;
 
-/// Compact entry list stored inline for up to 12 entries and spilled to heap above.
-#[derive(Clone, Debug)]
-pub(crate) enum EntryStore {
-    /// Fixed-size inline entry buffer active up to 12 entries without heap allocation.
-    Inline {
-        /// Inline entry slots (`0..len` valid).
-        items: [EnvEntry; INLINE_ENTRY_CAP],
-        /// Active inline entry count (`0..=12`).
-        len: usize,
-    },
-    /// Dynamically grown heap vector active above 12 entries (avoids zero-initializing inline buffer).
-    Heap(Vec<EnvEntry>),
-}
-
 /// Compact lookup index using 16-way SIMD/SWAR tag scan up to 32 entries and open-addressing heap table above.
 #[derive(Clone, Debug)]
 pub(crate) enum BucketTable {

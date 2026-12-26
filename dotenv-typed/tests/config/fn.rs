@@ -619,3 +619,181 @@ fn test_dotenv_env_view_and_64b_scanner_boundaries() {
     let v_sp64: EnvView<'_> = EnvView::parse(&cross_space_after_eq64).unwrap();
     assert_eq!(v_sp64.get(&"S".repeat(66)), Some("val"));
 }
+
+#[test]
+fn test_dotenv_lazy_index_duplicates_and_mutations() {
+    let empty_cfg: EnvConfig = EnvConfig::from_dotenv_str("").unwrap();
+    assert!(empty_cfg.is_empty());
+    assert_eq!(empty_cfg.len(), 0);
+    assert_eq!(empty_cfg.get("X"), None);
+    let dup_small_doc: &str = "K1=a\nK2=b\nK1=c\nSHORT4=d\nLONG_KEY_8B=e\n";
+    let mut dup_cfg: EnvConfig = EnvConfig::from_dotenv_str(dup_small_doc).unwrap();
+    assert_eq!(dup_cfg.len(), 4);
+    assert_eq!(dup_cfg.keys(), vec!["K1", "K2", "SHORT4", "LONG_KEY_8B"]);
+    assert_eq!(dup_cfg.get("K1"), Some("c"));
+    dup_cfg.set("K2", "updated");
+    assert_eq!(dup_cfg.get("K2"), Some("updated"));
+    assert_eq!(dup_cfg.len(), 4);
+    let dup_view: EnvView<'_> = EnvView::parse(dup_small_doc).unwrap();
+    assert_eq!(dup_view.len(), 4);
+    assert_eq!(dup_view.keys(), vec!["K1", "K2", "SHORT4", "LONG_KEY_8B"]);
+    assert_eq!(dup_view.get("K1"), Some("c"));
+    let mut dup_big_doc: String = String::new();
+    let mut i: usize = 0;
+    while i < 40 {
+        dup_big_doc.push_str(&format!("ITEM_KEY_{i:02}=val_{i}\n"));
+        i += 1;
+    }
+    dup_big_doc.push_str("ITEM_KEY_05=override_05\n");
+    let big_cfg: EnvConfig = EnvConfig::from_dotenv_str(&dup_big_doc).unwrap();
+    assert_eq!(big_cfg.len(), 40);
+    assert_eq!(big_cfg.get("ITEM_KEY_05"), Some("override_05"));
+    assert_eq!(big_cfg.keys().len(), 40);
+    let big_view: EnvView<'_> = EnvView::parse(&dup_big_doc).unwrap();
+    assert_eq!(big_view.len(), 40);
+    assert_eq!(big_view.get("ITEM_KEY_05"), Some("override_05"));
+    assert_eq!(big_view.keys().len(), 40);
+    let mut unique_big_doc: String = String::new();
+    let mut u: usize = 0;
+    while u < 45 {
+        unique_big_doc.push_str(&format!("UNIQ_KEY_{u:02}=uval_{u}\n"));
+        u += 1;
+    }
+    let uniq_cfg: EnvConfig = EnvConfig::from_dotenv_str(&unique_big_doc).unwrap();
+    assert_eq!(uniq_cfg.len(), 45);
+    assert_eq!(uniq_cfg.keys().len(), 45);
+    assert_eq!(uniq_cfg.get("UNIQ_KEY_44"), Some("uval_44"));
+    let uniq_view: EnvView<'_> = EnvView::parse(&unique_big_doc).unwrap();
+    assert_eq!(uniq_view.len(), 45);
+    assert_eq!(uniq_view.keys().len(), 45);
+    assert_eq!(uniq_view.get("UNIQ_KEY_44"), Some("uval_44"));
+    let temp_merge: PathBuf = temp_dir().join(format!("dotenv_merge_lazy_{}.env", process::id()));
+    write(&temp_merge, "MERGED_K=ok\n").unwrap();
+    let mut existing: EnvConfig = EnvConfig::from_dotenv_str("BASE_K=1\n").unwrap();
+    existing.merge_dotenv_file(&temp_merge).unwrap();
+    let _: io::Result<()> = remove_file(&temp_merge);
+    assert_eq!(existing.get("BASE_K"), Some("1"));
+    assert_eq!(existing.get("MERGED_K"), Some("ok"));
+    let mut clean_edges: String = String::new();
+    clean_edges.push_str(&"A=1\n".repeat(16));
+    clean_edges.push_str(&format!("{}=\n", "K".repeat(63)));
+    clean_edges.push_str(&format!("{}=v\n", "L".repeat(66)));
+    clean_edges.push_str("\n\n");
+    clean_edges.push_str(&"B=2\n".repeat(16));
+    let clean_view: EnvView<'_> = EnvView::parse(&clean_edges).unwrap();
+    assert_eq!(clean_view.get(&"K".repeat(63)), Some(""));
+    assert_eq!(clean_view.get(&"L".repeat(66)), Some("v"));
+    let clean_err_doc: String = format!("{}\n1BAD=x\n{}", "A=1\n".repeat(16), "B=2\n".repeat(16));
+    assert!(EnvView::parse(&clean_err_doc).is_err());
+    let clean_no_eq_doc: String = format!("{}\nNOEQ\n{}", "A=1\n".repeat(16), "B=2\n".repeat(16));
+    assert!(EnvView::parse(&clean_no_eq_doc).is_err());
+    let clean_eq_start: String = format!("{}=val\n{}", "A=1\n".repeat(16), "B=2\n".repeat(16));
+    assert!(EnvView::parse(&clean_eq_start).is_err());
+    let mut many_bloom: String = String::new();
+    let mut bi: usize = 0;
+    while bi < 260 {
+        many_bloom.push_str(&format!("COLL_TEST_{bi:03}=v{bi}\n"));
+        bi += 1;
+    }
+    let bloom_fp_cfg: EnvConfig = EnvConfig::from_dotenv_str(&many_bloom).unwrap();
+    assert_eq!(bloom_fp_cfg.len(), 260);
+    assert_eq!(bloom_fp_cfg.keys().len(), 260);
+    assert_eq!(bloom_fp_cfg.get("COLL_TEST_259"), Some("v259"));
+    let bloom_fp_view: EnvView<'_> = EnvView::parse(&many_bloom).unwrap();
+    assert_eq!(bloom_fp_view.len(), 260);
+    assert_eq!(bloom_fp_view.keys().len(), 260);
+    assert_eq!(bloom_fp_view.get("COLL_TEST_259"), Some("v259"));
+    let pre_dup_interp: &str = "X=old\nX=new\nY=$X\n";
+    let interp_cfg: EnvConfig = EnvConfig::from_dotenv_str(pre_dup_interp).unwrap();
+    assert_eq!(interp_cfg.get("Y"), Some("new"));
+    let interp_view: EnvView<'_> = EnvView::parse(pre_dup_interp).unwrap();
+    assert_eq!(interp_view.get("Y"), Some("new"));
+    let empty_cfg: EnvConfig = EnvConfig::new();
+    assert_eq!(empty_cfg.get("MISSING"), None);
+    let first_interp: EnvView<'_> = EnvView::parse("A=$MISS\n").unwrap();
+    assert_eq!(first_interp.get("A"), Some(""));
+    let mut dirty_carry: String = String::new();
+    dirty_carry.push_str("# comment pad\n");
+    dirty_carry.push_str(&format!("{}=v\r\n", "K".repeat(48)));
+    dirty_carry.push_str(&format!("{}=\n", "M".repeat(62)));
+    dirty_carry.push_str(&format!("{}= spaced\n", "N".repeat(62)));
+    dirty_carry.push_str(&format!("{}=val#c\n", "P".repeat(70)));
+    dirty_carry.push_str(&format!("{}={}\n", "Q".repeat(65), "v".repeat(70)));
+    dirty_carry.push_str(&format!("{}={}\n", "R".repeat(130), "w".repeat(10)));
+    dirty_carry.push_str(&format!("{}={}\n", "S".repeat(63), "z".repeat(70)));
+    dirty_carry.push_str(&format!("{}=val_ok\n", "T".repeat(126)));
+    dirty_carry.push_str(&format!("{}={}\n", "U".repeat(55), "x".repeat(80)));
+    dirty_carry.push_str("  SP_KEY=val\n");
+    dirty_carry.push_str(&format!("{}=  val_sp\n", "W".repeat(63)));
+    let pad_to_63: String = format!("{}{}={}\n", "#c\n", "A".repeat(60), "V");
+    let dc_view: EnvView<'_> = EnvView::parse(&dirty_carry).unwrap();
+    assert_eq!(dc_view.get(&"M".repeat(62)), Some(""));
+    assert_eq!(dc_view.get(&"N".repeat(62)), Some("spaced"));
+    assert_eq!(dc_view.get(&"P".repeat(70)), Some("val#c"));
+    assert_eq!(dc_view.get(&"R".repeat(130)), Some("wwwwwwwwww"));
+    assert_eq!(dc_view.get(&"W".repeat(63)), Some("val_sp"));
+    let p63_view: EnvView<'_> = EnvView::parse(&pad_to_63).unwrap();
+    assert_eq!(p63_view.get(&"A".repeat(60)), Some("V"));
+    let clean_sp_val: String = format!(
+        "{}{}= ok\n{}",
+        "A=1\n".repeat(15),
+        "C".repeat(20),
+        "B=2\n".repeat(16)
+    );
+    let csv: EnvView<'_> = EnvView::parse(&clean_sp_val).unwrap();
+    assert_eq!(csv.get(&"C".repeat(20)), Some("ok"));
+    let clean_eq_at_63: String = format!("#x\n{}=\n{}", "D".repeat(60), "E=1\n".repeat(16));
+    let ce63: EnvView<'_> = EnvView::parse(&clean_eq_at_63).unwrap();
+    assert_eq!(ce63.get(&"D".repeat(60)), Some(""));
+    let dirty_val_at_64: String = format!("#x\n{}={}\n{}", "F".repeat(61), "", "G=1\n".repeat(16));
+    let dv64: EnvView<'_> = EnvView::parse(&dirty_val_at_64).unwrap();
+    assert_eq!(dv64.get(&"F".repeat(61)), Some(""));
+    let dirty_key_cross: String = format!(
+        "#x\n{}={}\n#y\n{}",
+        "H".repeat(62),
+        "ok",
+        "I=1\n".repeat(16)
+    );
+    let dkc: EnvView<'_> = EnvView::parse(&dirty_key_cross).unwrap();
+    assert_eq!(dkc.get(&"H".repeat(62)), Some("ok"));
+    let dirty_eq_exact_127: String = format!("#x\n{}=\n#z\n", "J".repeat(124));
+    let de127: EnvView<'_> = EnvView::parse(&dirty_eq_exact_127).unwrap();
+    assert_eq!(de127.get(&"J".repeat(124)), Some(""));
+    let dirty_b1_empty_val: String =
+        format!("#c\n{}=\n# dirty\n{}", "A".repeat(60), "B=1\n".repeat(16));
+    let db1e: EnvView<'_> = EnvView::parse(&dirty_b1_empty_val).unwrap();
+    assert_eq!(db1e.get(&"A".repeat(60)), Some(""));
+    let dirty_b1_sp_val: String = format!(
+        "#c\n{}= spaced\n# dirty\n{}",
+        "A".repeat(60),
+        "B=1\n".repeat(16)
+    );
+    let db1s: EnvView<'_> = EnvView::parse(&dirty_b1_sp_val).unwrap();
+    assert_eq!(db1s.get(&"A".repeat(60)), Some("spaced"));
+    let dirty_b1_eq_eol: String =
+        format!("#c\n{}KK=\n# dirty\n{}", "K".repeat(61), "B=1\n".repeat(16));
+    let db1eol: EnvView<'_> = EnvView::parse(&dirty_b1_eq_eol).unwrap();
+    assert_eq!(db1eol.get(&format!("{}KK", "K".repeat(61))), Some(""));
+    let dirty_b1_val_carry: String = format!(
+        "#c\nK={}{} #  end\n{}",
+        "v".repeat(59),
+        "v".repeat(60),
+        "B=1\n".repeat(16)
+    );
+    let db1vc: EnvView<'_> = EnvView::parse(&dirty_b1_val_carry).unwrap();
+    assert_eq!(
+        db1vc.get("K"),
+        Some(format!("{}{}", "v".repeat(59), "v".repeat(60)).as_str())
+    );
+    let dirty_b1_no_eq: String = format!("#c\n{}{} =val\n", "K".repeat(61), "K".repeat(63));
+    let db1ne: EnvView<'_> = EnvView::parse(&dirty_b1_no_eq).unwrap();
+    assert_eq!(db1ne.get(&"K".repeat(124)), Some("val"));
+    let dirty_b1_eq63: String = format!("#c\n{}-{}={}v\n", "K".repeat(61), "K".repeat(62), "");
+    assert!(EnvView::parse(&dirty_b1_eq63).is_err());
+    let clean_b1_lead_sp: String = format!("#c\n  {}=v\n{}", "A".repeat(58), "B=1\n".repeat(16));
+    let cb1s: EnvView<'_> = EnvView::parse(&clean_b1_lead_sp).unwrap();
+    assert_eq!(cb1s.get(&"A".repeat(58)), Some("v"));
+    let clean_b1_val_sp: String = format!("#c\n{}=  v\n{}", "A".repeat(58), "B=1\n".repeat(16));
+    let cb1v: EnvView<'_> = EnvView::parse(&clean_b1_val_sp).unwrap();
+    assert_eq!(cb1v.get(&"A".repeat(58)), Some("v"));
+}
