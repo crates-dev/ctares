@@ -22,11 +22,13 @@ pub(crate) use hash::{
     ACTIVE_NIBBLE_8, ACTIVE_ONE_8, HALF_BIT_TABLE_16, HALF_BYTE_BASE_16, HALF_DUP_0_8_16,
     HALF_LANE_0_7_16, HALF_LANE_P1_SH3_16, LANE_INDICES,
 };
-#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
-pub(crate) use hash::{AES_KEY0, AES_KEY1, has_x86_aes_avx2, hash_pair_4_x86_aes};
 #[cfg(target_arch = "aarch64")]
 #[cfg(any(target_feature = "aes", target_os = "macos"))]
-pub(crate) use hash::{AES_KEY0, AES_KEY1, hash_pair_4_aarch64_aes, hash_pair_4_regs_aarch64_aes};
+pub(crate) use hash::{
+    AES_KEY0, AES_KEY1, FNV_OFFSET, MIX_M2, hash_pair_4_aarch64_aes, hash_pair_4_regs_aarch64_aes,
+};
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+pub(crate) use hash::{AES_KEY0, AES_KEY1, has_x86_aes_avx2, hash_pair_4_x86_aes};
 pub(crate) use hash::{BLOOM_SALT, hash_pair, hash_pair_4};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

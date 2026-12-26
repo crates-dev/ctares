@@ -717,5 +717,34 @@ fn blocked_bloom_4way_batch_sizes_and_aliasing_parity() {
         let mut out_tail: Vec<bool> = Vec::new();
         bf_k.contains_batch_fixed_len(&keys_k[..13], &mut out_tail);
         assert_eq!(out_tail, vec![true; 13]);
+        let keys_8: Vec<[u8; 8]> = (0..53u64).map(u64::to_le_bytes).collect();
+        let mut refs_8_mix: Vec<&[u8]> = keys_8.iter().map(|b: &[u8; 8]| b.as_slice()).collect();
+        refs_8_mix[10] = b"short";
+        refs_8_mix[14] = b"longer-12-bb";
+        let mut bf_8: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, k_hashes);
+        assert_eq!(bf_8.insert_batch(&refs_8_mix[..40]), 40);
+        let mut out_8: Vec<bool> = Vec::new();
+        bf_8.contains_batch_into(&refs_8_mix, &mut out_8);
+        for (idx, &item) in refs_8_mix.iter().enumerate() {
+            assert_eq!(out_8[idx], bf_8.contains(item));
+        }
+        let keys_12: Vec<[u8; 12]> = (0..53u64)
+            .map(|i: u64| {
+                let mut buf: [u8; 12] = [0u8; 12];
+                buf[..4].copy_from_slice(b"k12-");
+                buf[4..12].copy_from_slice(&i.to_le_bytes());
+                buf
+            })
+            .collect();
+        let mut refs_12_mix: Vec<&[u8]> = keys_12.iter().map(|b: &[u8; 12]| b.as_slice()).collect();
+        refs_12_mix[9] = b"tiny";
+        refs_12_mix[13] = b"12345678";
+        let mut bf_12: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, k_hashes);
+        assert_eq!(bf_12.insert_batch(&refs_12_mix[..40]), 40);
+        let mut out_12: Vec<bool> = Vec::new();
+        bf_12.contains_batch_into(&refs_12_mix, &mut out_12);
+        for (idx, &item) in refs_12_mix.iter().enumerate() {
+            assert_eq!(out_12[idx], bf_12.contains(item));
+        }
     }
 }

@@ -3748,6 +3748,51 @@ pub(crate) fn hmac_sha256_verify_b64_batch_4_prefixed(
     }
 }
 
+/// Checks whether two 128-byte slices are byte-for-byte equal using inline NEON SIMD on `aarch64`.
+///
+/// # Arguments
+///
+/// - `*const u8` - First 128-byte readable pointer.
+/// - `*const u8` - Second 128-byte readable pointer.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff all 128 bytes match.
+#[inline(always)]
+pub(crate) unsafe fn eq_128_bytes(a: *const u8, b: *const u8) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: Caller guarantees 128 readable bytes at `a` and `b`.
+        unsafe {
+            let d0: uint8x16_t = veorq_u8(vld1q_u8(a), vld1q_u8(b));
+            let d1: uint8x16_t = veorq_u8(vld1q_u8(a.add(16)), vld1q_u8(b.add(16)));
+            let d2: uint8x16_t = veorq_u8(vld1q_u8(a.add(32)), vld1q_u8(b.add(32)));
+            let d3: uint8x16_t = veorq_u8(vld1q_u8(a.add(48)), vld1q_u8(b.add(48)));
+            let d4: uint8x16_t = veorq_u8(vld1q_u8(a.add(64)), vld1q_u8(b.add(64)));
+            let d5: uint8x16_t = veorq_u8(vld1q_u8(a.add(80)), vld1q_u8(b.add(80)));
+            let d6: uint8x16_t = veorq_u8(vld1q_u8(a.add(96)), vld1q_u8(b.add(96)));
+            let d7: uint8x16_t = veorq_u8(vld1q_u8(a.add(112)), vld1q_u8(b.add(112)));
+            let lo: uint8x16_t = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+            let hi: uint8x16_t = vorrq_u8(vorrq_u8(d4, d5), vorrq_u8(d6, d7));
+            vmaxvq_u8(vorrq_u8(lo, hi)) == 0
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        // SAFETY: Caller guarantees 128 readable bytes at `a` and `b`.
+        unsafe {
+            let mut diff: u64 = 0;
+            let mut off: usize = 0;
+            while off < 128 {
+                diff |= read_unaligned(a.add(off).cast::<u64>())
+                    ^ read_unaligned(b.add(off).cast::<u64>());
+                off += 8;
+            }
+            diff == 0
+        }
+    }
+}
+
 /// Checks whether two 64-byte slices are byte-for-byte equal using inline SIMD on `aarch64`.
 ///
 /// # Arguments
@@ -4096,6 +4141,99 @@ unsafe fn b64url_encode_scalar_chunks(input: &[u8], mut dst: *mut u8) -> (&[u8],
     (rem_tail, dst)
 }
 
+/// Loads AArch64 NEON Base64URL short-tail encode register tables once for reuse across a batch.
+///
+/// # Returns
+///
+/// - `NeonB64EncodeLuts` - Preloaded `(shuf, mask_even, mask_odd, shift_even, shift_odd, tbl)` tuple.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) unsafe fn load_b64url_encode_luts_aarch64() -> NeonB64EncodeLuts {
+    // SAFETY: Constant NEON tables hold 16/64 readable bytes and NEON is baseline on aarch64.
+    unsafe {
+        let tbl_ptr: *const u8 = B64URL_ENCODE_TABLE.as_ptr();
+        (
+            vld1q_u8(B64URL_SIG_SHUF.as_ptr()),
+            vdupq_n_u32(0x0FC0_FC00),
+            vdupq_n_u32(0x003F_03F0),
+            vld1q_s16(B64URL_SIG_SHIFT_EVEN.as_ptr()),
+            vld1q_s16(B64URL_SIG_SHIFT_ODD.as_ptr()),
+            uint8x16x4_t(
+                vld1q_u8(tbl_ptr),
+                vld1q_u8(tbl_ptr.add(16)),
+                vld1q_u8(tbl_ptr.add(32)),
+                vld1q_u8(tbl_ptr.add(48)),
+            ),
+        )
+    }
+}
+
+/// Encodes four zero-padded short Base64URL payloads (`1..=36` raw bytes each) using preloaded NEON LUT registers.
+///
+/// # Arguments
+///
+/// - `[*const u8; 4]` - Four pointers to zero-padded raw buffers with at least 4 zero bytes after each lane's `raw_lens[lane]`.
+/// - `[usize; 4]` - Exact raw byte lengths (`1..=36`) for each lane.
+/// - `[*mut u8; 4]` - Four destination pointers each holding at least 48 writable bytes.
+/// - `NeonB64EncodeLuts` - Preloaded NEON encode tables from [`load_b64url_encode_luts_aarch64`].
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) unsafe fn b64url_encode_quad_short_aarch64(
+    raw_ptrs: [*const u8; 4],
+    raw_lens: [usize; 4],
+    dsts: [*mut u8; 4],
+    luts: NeonB64EncodeLuts,
+) {
+    let (shuf, mask_even, mask_odd, shift_even, shift_odd, tbl): NeonB64EncodeLuts = luts;
+    // SAFETY: Each `raw_ptrs[lane]` has 40 readable bytes with trailing zeros past `raw_lens[lane] <= 36`, and caller guarantees headroom at `dsts[lane]`.
+    unsafe {
+        let max_len: usize = raw_lens[0]
+            .max(raw_lens[1])
+            .max(raw_lens[2])
+            .max(raw_lens[3]);
+        let mut lane: usize = 0;
+        while lane < 4 {
+            let src: *const u8 = raw_ptrs[lane];
+            let dst: *mut u8 = dsts[lane];
+            let e0: uint8x16_t = b64url_encode_12_aarch64(
+                vld1q_u8(src),
+                shuf,
+                mask_even,
+                mask_odd,
+                shift_even,
+                shift_odd,
+                tbl,
+            );
+            vst1q_u8(dst, e0);
+            if max_len > 12 {
+                let e1: uint8x16_t = b64url_encode_12_aarch64(
+                    vld1q_u8(src.add(12)),
+                    shuf,
+                    mask_even,
+                    mask_odd,
+                    shift_even,
+                    shift_odd,
+                    tbl,
+                );
+                vst1q_u8(dst.add(16), e1);
+                if raw_lens[lane] > 24 {
+                    let e2: uint8x16_t = b64url_encode_12_aarch64(
+                        vld1q_u8(src.add(24)),
+                        shuf,
+                        mask_even,
+                        mask_odd,
+                        shift_even,
+                        shift_odd,
+                        tbl,
+                    );
+                    vst1q_u8(dst.add(32), e2);
+                }
+            }
+            lane += 1;
+        }
+    }
+}
+
 /// Encodes `input` as unpadded Base64URL directly at `dst` using NEON when available.
 ///
 /// # Arguments
@@ -4347,18 +4485,51 @@ unsafe fn b64url_decode_64_plain_aarch64(
     }
 }
 
-/// Decodes unpadded Base64URL `input` directly at `dst`, fusing plain-ASCII validation (`0x20..=0x7F` and `!= '\\'`).
+/// Loads Base64URL decode and plain-ASCII validation register tables once for reuse across a batch.
+///
+/// # Returns
+///
+/// - `NeonB64DecodeLuts` - Preloaded register tables on AArch64, or `0` on other targets.
+#[inline(always)]
+pub(crate) unsafe fn load_b64url_decode_plain_luts() -> NeonB64DecodeLuts {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    // SAFETY: Constant lookup tables hold 16 readable bytes and NEON is baseline on aarch64.
+    unsafe {
+        (
+            (
+                vld1q_u8(B64URL_SIMD_HI_VALID.as_ptr()),
+                vld1q_u8(B64URL_SIMD_LO_VALID.as_ptr()),
+                vld1q_u8(B64URL_SIMD_SHIFT.as_ptr()),
+            ),
+            (
+                vdupq_n_u8(JSON_BACKSLASH),
+                vdupq_n_s8(JSON_CONTROL_LIMIT as i8),
+            ),
+        )
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        0
+    }
+}
+
+/// Decodes unpadded Base64URL `input` directly at `dst` using preloaded decode tables, fusing plain-ASCII validation (`0x20..=0x7F` and `!= '\\'`).
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Unpadded Base64URL ASCII bytes.
 /// - `*mut u8` - Destination pointer with capacity for decoded bytes.
+/// - `NeonB64DecodeLuts` - Preloaded decode tables from [`load_b64url_decode_plain_luts`].
 ///
 /// # Returns
 ///
 /// - `Option<(usize, bool)>` - `(decoded_len, plain_ascii)` on valid Base64URL, else `None`.
 #[inline(always)]
-pub(crate) unsafe fn b64url_decode_raw_plain(input: &[u8], dst: *mut u8) -> Option<(usize, bool)> {
+pub(crate) unsafe fn b64url_decode_raw_plain_with_luts(
+    input: &[u8],
+    dst: *mut u8,
+    preloaded: NeonB64DecodeLuts,
+) -> Option<(usize, bool)> {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         let len: usize = input.len();
@@ -4373,17 +4544,9 @@ pub(crate) unsafe fn b64url_decode_raw_plain(input: &[u8], dst: *mut u8) -> Opti
         let rest: &[u8] = if len >= 64 {
             let aligned: usize = len & !3;
             let src_base: *const u8 = input.as_ptr();
+            let (luts, ascii_consts): NeonB64DecodeLuts = preloaded;
             // SAFETY: Caller guarantees `dst` holds `decoded_len` writable bytes and NEON is baseline on aarch64.
             unsafe {
-                let luts: (uint8x16_t, uint8x16_t, uint8x16_t) = (
-                    vld1q_u8(B64URL_SIMD_HI_VALID.as_ptr()),
-                    vld1q_u8(B64URL_SIMD_LO_VALID.as_ptr()),
-                    vld1q_u8(B64URL_SIMD_SHIFT.as_ptr()),
-                );
-                let ascii_consts: (uint8x16_t, int8x16_t) = (
-                    vdupq_n_u8(JSON_BACKSLASH),
-                    vdupq_n_s8(JSON_CONTROL_LIMIT as i8),
-                );
                 let mut err: uint8x16_t = vdupq_n_u8(0);
                 let mut pbad: uint8x16_t = vdupq_n_u8(0);
                 let mut src_off: usize = 0;
@@ -4479,6 +4642,33 @@ pub(crate) unsafe fn b64url_decode_raw_plain(input: &[u8], dst: *mut u8) -> Opti
             return None;
         }
         Some((decoded_len, plain_bad == 0))
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let _: u8 = preloaded;
+        unsafe { b64url_decode_raw_plain(input, dst) }
+    }
+}
+
+/// Decodes unpadded Base64URL `input` directly at `dst`, fusing plain-ASCII validation (`0x20..=0x7F` and `!= '\\'`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Unpadded Base64URL ASCII bytes.
+/// - `*mut u8` - Destination pointer with capacity for decoded bytes.
+///
+/// # Returns
+///
+/// - `Option<(usize, bool)>` - `(decoded_len, plain_ascii)` on valid Base64URL, else `None`.
+#[inline(always)]
+pub(crate) unsafe fn b64url_decode_raw_plain(input: &[u8], dst: *mut u8) -> Option<(usize, bool)> {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: Caller guarantees `dst` holds decoded capacity and NEON is baseline on aarch64.
+        unsafe {
+            let preloaded: NeonB64DecodeLuts = load_b64url_decode_plain_luts();
+            b64url_decode_raw_plain_with_luts(input, dst, preloaded)
+        }
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {

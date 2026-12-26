@@ -181,23 +181,23 @@ impl BlockedBloomFilter {
         unsafe {
             let byte_idx: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(h2_01), consts[0]);
             let raw_bits: uint8x16_t = vqtbl1q_u8(consts[1], vandq_u8(h2_01, consts[2]));
-            let blk0: uint8x16x2_t = vld1q_u8_x2(p0);
-            let blk1: uint8x16x2_t = vld1q_u8_x2(p1);
-            let f0: uint8x8_t = vqtbl2_u8(blk0, vget_low_u8(byte_idx));
-            let f1: uint8x8_t = vqtbl2_u8(blk1, vget_high_u8(byte_idx));
-            let miss_raw: uint8x16_t = vbicq_u8(raw_bits, vcombine_u8(f0, f1));
-            if K_MODE == 8 {
-                vreinterpretq_u64_u8(miss_raw)
+            let active_bits: uint8x16_t = if K_MODE == 8 {
+                raw_bits
             } else if K_MODE == 7 {
                 let rot_sh3: uint8x16_t = vandq_u8(vqtbl1q_u8(h2_01, consts[3]), consts[5]);
                 let inactive: uint8x16_t = vceqq_u8(rot_sh3, consts[4]);
-                vreinterpretq_u64_u8(vbicq_u8(miss_raw, inactive))
+                vbicq_u8(raw_bits, inactive)
             } else {
                 let b0_dup: uint8x16_t = vqtbl1q_u8(h2_01, consts[3]);
                 let dist: uint8x16_t =
                     vandq_u8(vsubq_u8(consts[4], vshrq_n_u8::<3>(b0_dup)), consts[2]);
-                vreinterpretq_u64_u8(vandq_u8(miss_raw, vcltq_u8(dist, consts[5])))
-            }
+                vandq_u8(raw_bits, vcltq_u8(dist, consts[5]))
+            };
+            let blk0: uint8x16x2_t = vld1q_u8_x2(p0);
+            let blk1: uint8x16x2_t = vld1q_u8_x2(p1);
+            let f0: uint8x8_t = vqtbl2_u8(blk0, vget_low_u8(byte_idx));
+            let f1: uint8x8_t = vqtbl2_u8(blk1, vget_high_u8(byte_idx));
+            vreinterpretq_u64_u8(vbicq_u8(active_bits, vcombine_u8(f0, f1)))
         }
     }
 
@@ -1341,56 +1341,56 @@ impl BlockedBloomFilter {
             let spec_rk: uint8x16_t =
                 vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(spec_len as u64, zero64, 0)));
             let spec_off: usize = spec_len - 16;
-            let [mut cur0, mut cur1, mut cur2, mut cur3]: [uint64x2_t; 4] =
-                Self::hash_pair_4_regs_cold(
-                    items.get_unchecked(0),
-                    items.get_unchecked(1),
-                    items.get_unchecked(2),
-                    items.get_unchecked(3),
-                );
+            let [init0, init1, init2, init3]: [uint64x2_t; 4] = Self::hash_pair_4_regs_cold(
+                items.get_unchecked(0),
+                items.get_unchecked(1),
+                items.get_unchecked(2),
+                items.get_unchecked(3),
+            );
+            let mut h2_01: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init0, init1));
+            let mut h2_23: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init2, init3));
             let mut p0: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(cur0, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init0, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                     << 5,
             );
             let mut p1: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(cur1, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init1, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                     << 5,
             );
             let mut p2: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(cur2, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init2, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                     << 5,
             );
             let mut p3: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(cur3, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init3, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                     << 5,
             );
-            let [mut mid0, mut mid1, mut mid2, mut mid3]: [uint64x2_t; 4] =
-                Self::hash_pair_4_regs_cold(
-                    items.get_unchecked(4),
-                    items.get_unchecked(5),
-                    items.get_unchecked(6),
-                    items.get_unchecked(7),
-                );
+            let [init4, init5, init6, init7]: [uint64x2_t; 4] = Self::hash_pair_4_regs_cold(
+                items.get_unchecked(4),
+                items.get_unchecked(5),
+                items.get_unchecked(6),
+                items.get_unchecked(7),
+            );
+            let mut h2_45: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init4, init5));
+            let mut h2_67: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init6, init7));
             let mut mp0: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(mid0, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init4, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                     << 5,
             );
             let mut mp1: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(mid1, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init5, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                     << 5,
             );
             let mut mp2: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(mid2, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init6, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                     << 5,
             );
             let mut mp3: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(mid3, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init7, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                     << 5,
             );
             let mut i: usize = 0;
             while i + 16 <= len {
-                let h2_01: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(cur0, cur1));
-                let h2_23: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(cur2, cur3));
                 let miss_01: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
                 let miss_23: uint64x2_t =
@@ -1400,7 +1400,7 @@ impl BlockedBloomFilter {
                 let k1: &[u8] = items.get_unchecked(n0 + 1);
                 let k2: &[u8] = items.get_unchecked(n0 + 2);
                 let k3: &[u8] = items.get_unchecked(n0 + 3);
-                [cur0, cur1, cur2, cur3] = if ((k0.len() ^ spec_len)
+                let [cur0, cur1, cur2, cur3]: [uint64x2_t; 4] = if ((k0.len() ^ spec_len)
                     | (k1.len() ^ spec_len)
                     | (k2.len() ^ spec_len)
                     | (k3.len() ^ spec_len))
@@ -1427,6 +1427,8 @@ impl BlockedBloomFilter {
                 } else {
                     Self::hash_pair_4_regs_cold(k0, k1, k2, k3)
                 };
+                h2_01 = vreinterpretq_u8_u64(vuzp2q_u64(cur0, cur1));
+                h2_23 = vreinterpretq_u8_u64(vuzp2q_u64(cur2, cur3));
                 p0 = base_u8.add(
                     ((((vgetq_lane_u64(cur0, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                         << 5,
@@ -1443,12 +1445,10 @@ impl BlockedBloomFilter {
                     ((((vgetq_lane_u64(cur3, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                         << 5,
                 );
-                let mh2_01: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(mid0, mid1));
-                let mh2_23: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(mid2, mid3));
                 let mmiss_01: uint64x2_t =
-                    Self::probe_half_pair_neon::<K_MODE>(mp0, mp1, mh2_01, &consts);
+                    Self::probe_half_pair_neon::<K_MODE>(mp0, mp1, h2_45, &consts);
                 let mmiss_23: uint64x2_t =
-                    Self::probe_half_pair_neon::<K_MODE>(mp2, mp3, mh2_23, &consts);
+                    Self::probe_half_pair_neon::<K_MODE>(mp2, mp3, h2_67, &consts);
                 dst.add(i)
                     .cast::<u64>()
                     .write_unaligned(Self::pack_8_hits_neon(
@@ -1459,7 +1459,7 @@ impl BlockedBloomFilter {
                 let k5: &[u8] = items.get_unchecked(n1 + 1);
                 let k6: &[u8] = items.get_unchecked(n1 + 2);
                 let k7: &[u8] = items.get_unchecked(n1 + 3);
-                [mid0, mid1, mid2, mid3] = if ((k4.len() ^ spec_len)
+                let [mid0, mid1, mid2, mid3]: [uint64x2_t; 4] = if ((k4.len() ^ spec_len)
                     | (k5.len() ^ spec_len)
                     | (k6.len() ^ spec_len)
                     | (k7.len() ^ spec_len))
@@ -1486,6 +1486,8 @@ impl BlockedBloomFilter {
                 } else {
                     Self::hash_pair_4_regs_cold(k4, k5, k6, k7)
                 };
+                h2_45 = vreinterpretq_u8_u64(vuzp2q_u64(mid0, mid1));
+                h2_67 = vreinterpretq_u8_u64(vuzp2q_u64(mid2, mid3));
                 mp0 = base_u8.add(
                     ((((vgetq_lane_u64(mid0, 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
                         << 5,
@@ -1504,10 +1506,6 @@ impl BlockedBloomFilter {
                 );
                 i += 8;
             }
-            let h2_01: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(cur0, cur1));
-            let h2_23: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(cur2, cur3));
-            let h2_45: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(mid0, mid1));
-            let h2_67: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(mid2, mid3));
             let miss_01: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
             let miss_23: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
             let miss_45: uint64x2_t =
@@ -1533,36 +1531,275 @@ impl BlockedBloomFilter {
         }
     }
 
-    /// Computes eight ARMv8 `aes` hash pairs from eight contiguous fixed-length `N`-byte keys (`17 <= N <= 32`) saturating dual crypto pipes.
+    /// Evaluates an L2-resident 8-way interleaved register-only NEON membership batch for `8..=16`-byte keys using `K_MODE`-specialized probing.
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Pointer to the first of eight contiguous `N`-byte keys.
+    /// - `*const u32` - Base pointer to the Bloom block words.
+    /// - `usize` - Total 256-bit half-block count (`bit_len >> 8`).
+    /// - `u32` - Configured hash count (`1..=8`).
+    /// - `&[&[u8]]` - Slice of element byte slices (`len >= 16`, `items[0].len() in 8..=16`).
+    /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn contains_batch_half_neon_short_l2<const K_MODE: u8, const EXACT_8: bool>(
+        base_ptr: *const u32,
+        units: usize,
+        k: u32,
+        items: &[&[u8]],
+        dst: *mut bool,
+    ) {
+        let len: usize = items.len();
+        let base_u8: *const u8 = base_ptr.cast::<u8>();
+        let units_u128: u128 = units as u128;
+        unsafe {
+            let vone_u8: uint8x16_t = vdupq_n_u8(1);
+            let consts: [uint8x16_t; 6] = Self::half_probe_consts_neon::<K_MODE>(k);
+            let spec_len: usize = if EXACT_8 {
+                8
+            } else {
+                items.get_unchecked(0).len()
+            };
+            let spec_off: usize = if EXACT_8 { 0 } else { spec_len - 8 };
+            let spec_seed: u64 = FNV_OFFSET ^ (spec_len as u64);
+            let [(h1_0, h2_0), (h1_1, h2_1), (h1_2, h2_2), (h1_3, h2_3)]: [(u64, u64); 4] =
+                hash_pair_4(
+                    items.get_unchecked(0),
+                    items.get_unchecked(1),
+                    items.get_unchecked(2),
+                    items.get_unchecked(3),
+                );
+            let mut h2_01: uint8x16_t =
+                vreinterpretq_u8_u64(vsetq_lane_u64(h2_1, vdupq_n_u64(h2_0), 1));
+            let mut h2_23: uint8x16_t =
+                vreinterpretq_u8_u64(vsetq_lane_u64(h2_3, vdupq_n_u64(h2_2), 1));
+            let mut p0: *const u8 =
+                base_u8.add(((((h1_0 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+            let mut p1: *const u8 =
+                base_u8.add(((((h1_1 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+            let mut p2: *const u8 =
+                base_u8.add(((((h1_2 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+            let mut p3: *const u8 =
+                base_u8.add(((((h1_3 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+            let [(h1_4, h2_4), (h1_5, h2_5), (h1_6, h2_6), (h1_7, h2_7)]: [(u64, u64); 4] =
+                hash_pair_4(
+                    items.get_unchecked(4),
+                    items.get_unchecked(5),
+                    items.get_unchecked(6),
+                    items.get_unchecked(7),
+                );
+            let mut h2_45: uint8x16_t =
+                vreinterpretq_u8_u64(vsetq_lane_u64(h2_5, vdupq_n_u64(h2_4), 1));
+            let mut h2_67: uint8x16_t =
+                vreinterpretq_u8_u64(vsetq_lane_u64(h2_7, vdupq_n_u64(h2_6), 1));
+            let mut mp0: *const u8 =
+                base_u8.add(((((h1_4 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+            let mut mp1: *const u8 =
+                base_u8.add(((((h1_5 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+            let mut mp2: *const u8 =
+                base_u8.add(((((h1_6 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+            let mut mp3: *const u8 =
+                base_u8.add(((((h1_7 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+            let mut i: usize = 0;
+            while i + 16 <= len {
+                let miss_01: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
+                let miss_23: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
+                let n0: usize = i + 8;
+                let k0: &[u8] = items.get_unchecked(n0);
+                let k1: &[u8] = items.get_unchecked(n0 + 1);
+                let k2: &[u8] = items.get_unchecked(n0 + 2);
+                let k3: &[u8] = items.get_unchecked(n0 + 3);
+                let [
+                    (nh1_0, nh2_0),
+                    (nh1_1, nh2_1),
+                    (nh1_2, nh2_2),
+                    (nh1_3, nh2_3),
+                ]: [(u64, u64); 4] = if ((k0.len() ^ spec_len)
+                    | (k1.len() ^ spec_len)
+                    | (k2.len() ^ spec_len)
+                    | (k3.len() ^ spec_len))
+                    == 0
+                {
+                    let kp0: *const u8 = k0.as_ptr();
+                    let kp1: *const u8 = k1.as_ptr();
+                    let kp2: *const u8 = k2.as_ptr();
+                    let kp3: *const u8 = k3.as_ptr();
+                    let w0a: u64 = u64::from_le(kp0.cast::<u64>().read_unaligned());
+                    let w1a: u64 = u64::from_le(kp1.cast::<u64>().read_unaligned());
+                    let w2a: u64 = u64::from_le(kp2.cast::<u64>().read_unaligned());
+                    let w3a: u64 = u64::from_le(kp3.cast::<u64>().read_unaligned());
+                    let (w0b, w1b, w2b, w3b): (u64, u64, u64, u64) = if EXACT_8 {
+                        (w0a, w1a, w2a, w3a)
+                    } else {
+                        (
+                            u64::from_le(kp0.add(spec_off).cast::<u64>().read_unaligned()),
+                            u64::from_le(kp1.add(spec_off).cast::<u64>().read_unaligned()),
+                            u64::from_le(kp2.add(spec_off).cast::<u64>().read_unaligned()),
+                            u64::from_le(kp3.add(spec_off).cast::<u64>().read_unaligned()),
+                        )
+                    };
+                    let r0: u128 = ((w0a ^ MIX_M2) as u128).wrapping_mul((w0b ^ spec_seed) as u128);
+                    let r1: u128 = ((w1a ^ MIX_M2) as u128).wrapping_mul((w1b ^ spec_seed) as u128);
+                    let r2: u128 = ((w2a ^ MIX_M2) as u128).wrapping_mul((w2b ^ spec_seed) as u128);
+                    let r3: u128 = ((w3a ^ MIX_M2) as u128).wrapping_mul((w3b ^ spec_seed) as u128);
+                    let lo0: u64 = r0 as u64;
+                    let hi0: u64 = (r0 >> 64) as u64;
+                    let lo1: u64 = r1 as u64;
+                    let hi1: u64 = (r1 >> 64) as u64;
+                    let lo2: u64 = r2 as u64;
+                    let hi2: u64 = (r2 >> 64) as u64;
+                    let lo3: u64 = r3 as u64;
+                    let hi3: u64 = (r3 >> 64) as u64;
+                    [
+                        (lo0 ^ hi0, hi0 ^ lo0.rotate_left(32)),
+                        (lo1 ^ hi1, hi1 ^ lo1.rotate_left(32)),
+                        (lo2 ^ hi2, hi2 ^ lo2.rotate_left(32)),
+                        (lo3 ^ hi3, hi3 ^ lo3.rotate_left(32)),
+                    ]
+                } else {
+                    hash_pair_4(k0, k1, k2, k3)
+                };
+                h2_01 = vreinterpretq_u8_u64(vsetq_lane_u64(nh2_1, vdupq_n_u64(nh2_0), 1));
+                h2_23 = vreinterpretq_u8_u64(vsetq_lane_u64(nh2_3, vdupq_n_u64(nh2_2), 1));
+                p0 =
+                    base_u8.add(((((nh1_0 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                p1 =
+                    base_u8.add(((((nh1_1 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                p2 =
+                    base_u8.add(((((nh1_2 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                p3 =
+                    base_u8.add(((((nh1_3 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                let mmiss_01: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(mp0, mp1, h2_45, &consts);
+                let mmiss_23: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(mp2, mp3, h2_67, &consts);
+                dst.add(i)
+                    .cast::<u64>()
+                    .write_unaligned(Self::pack_8_hits_neon(
+                        miss_01, miss_23, mmiss_01, mmiss_23, vone_u8,
+                    ));
+                let n1: usize = i + 12;
+                let k4: &[u8] = items.get_unchecked(n1);
+                let k5: &[u8] = items.get_unchecked(n1 + 1);
+                let k6: &[u8] = items.get_unchecked(n1 + 2);
+                let k7: &[u8] = items.get_unchecked(n1 + 3);
+                let [
+                    (mh1_0, mh2_0),
+                    (mh1_1, mh2_1),
+                    (mh1_2, mh2_2),
+                    (mh1_3, mh2_3),
+                ]: [(u64, u64); 4] = if ((k4.len() ^ spec_len)
+                    | (k5.len() ^ spec_len)
+                    | (k6.len() ^ spec_len)
+                    | (k7.len() ^ spec_len))
+                    == 0
+                {
+                    let kp0: *const u8 = k4.as_ptr();
+                    let kp1: *const u8 = k5.as_ptr();
+                    let kp2: *const u8 = k6.as_ptr();
+                    let kp3: *const u8 = k7.as_ptr();
+                    let w0a: u64 = u64::from_le(kp0.cast::<u64>().read_unaligned());
+                    let w1a: u64 = u64::from_le(kp1.cast::<u64>().read_unaligned());
+                    let w2a: u64 = u64::from_le(kp2.cast::<u64>().read_unaligned());
+                    let w3a: u64 = u64::from_le(kp3.cast::<u64>().read_unaligned());
+                    let (w0b, w1b, w2b, w3b): (u64, u64, u64, u64) = if EXACT_8 {
+                        (w0a, w1a, w2a, w3a)
+                    } else {
+                        (
+                            u64::from_le(kp0.add(spec_off).cast::<u64>().read_unaligned()),
+                            u64::from_le(kp1.add(spec_off).cast::<u64>().read_unaligned()),
+                            u64::from_le(kp2.add(spec_off).cast::<u64>().read_unaligned()),
+                            u64::from_le(kp3.add(spec_off).cast::<u64>().read_unaligned()),
+                        )
+                    };
+                    let r0: u128 = ((w0a ^ MIX_M2) as u128).wrapping_mul((w0b ^ spec_seed) as u128);
+                    let r1: u128 = ((w1a ^ MIX_M2) as u128).wrapping_mul((w1b ^ spec_seed) as u128);
+                    let r2: u128 = ((w2a ^ MIX_M2) as u128).wrapping_mul((w2b ^ spec_seed) as u128);
+                    let r3: u128 = ((w3a ^ MIX_M2) as u128).wrapping_mul((w3b ^ spec_seed) as u128);
+                    let lo0: u64 = r0 as u64;
+                    let hi0: u64 = (r0 >> 64) as u64;
+                    let lo1: u64 = r1 as u64;
+                    let hi1: u64 = (r1 >> 64) as u64;
+                    let lo2: u64 = r2 as u64;
+                    let hi2: u64 = (r2 >> 64) as u64;
+                    let lo3: u64 = r3 as u64;
+                    let hi3: u64 = (r3 >> 64) as u64;
+                    [
+                        (lo0 ^ hi0, hi0 ^ lo0.rotate_left(32)),
+                        (lo1 ^ hi1, hi1 ^ lo1.rotate_left(32)),
+                        (lo2 ^ hi2, hi2 ^ lo2.rotate_left(32)),
+                        (lo3 ^ hi3, hi3 ^ lo3.rotate_left(32)),
+                    ]
+                } else {
+                    hash_pair_4(k4, k5, k6, k7)
+                };
+                h2_45 = vreinterpretq_u8_u64(vsetq_lane_u64(mh2_1, vdupq_n_u64(mh2_0), 1));
+                h2_67 = vreinterpretq_u8_u64(vsetq_lane_u64(mh2_3, vdupq_n_u64(mh2_2), 1));
+                mp0 =
+                    base_u8.add(((((mh1_0 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                mp1 =
+                    base_u8.add(((((mh1_1 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                mp2 =
+                    base_u8.add(((((mh1_2 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                mp3 =
+                    base_u8.add(((((mh1_3 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                i += 8;
+            }
+            let miss_01: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
+            let miss_23: uint64x2_t = Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
+            let miss_45: uint64x2_t =
+                Self::probe_half_pair_neon::<K_MODE>(mp0, mp1, h2_45, &consts);
+            let miss_67: uint64x2_t =
+                Self::probe_half_pair_neon::<K_MODE>(mp2, mp3, h2_67, &consts);
+            dst.add(i)
+                .cast::<u64>()
+                .write_unaligned(Self::pack_8_hits_neon(
+                    miss_01, miss_23, miss_45, miss_67, vone_u8,
+                ));
+            i += 8;
+            while i < len {
+                let (h1, h2): (u64, u64) = hash_pair(items.get_unchecked(i));
+                let ptr: *const u8 =
+                    base_u8.add(((((h1 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 5);
+                let h2_v: uint8x16_t = vreinterpretq_u8_u64(vdupq_n_u64(h2));
+                let miss: uint64x2_t =
+                    Self::probe_half_pair_neon::<K_MODE>(ptr, ptr, h2_v, &consts);
+                dst.add(i).write(vgetq_lane_u64(miss, 0) == 0);
+                i += 1;
+            }
+        }
+    }
+
+    /// Computes four ARMv8 `aes` hash pairs from four contiguous fixed-length `N`-byte keys (`17 <= N <= 32`) with low NEON register pressure.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to the first of four contiguous `N`-byte keys.
     /// - `uint8x16_t` - Length-salted first-half AES round key.
     /// - `uint8x16_t` - Second-half AES round key.
     ///
     /// # Returns
     ///
-    /// - `[uint64x2_t; 8]` - Eight `(h1, h2)` hash pairs packed in 128-bit NEON vectors.
+    /// - `[uint64x2_t; 4]` - Four `(h1, h2)` hash pairs packed in 128-bit NEON vectors.
     #[cfg(target_arch = "aarch64")]
     #[cfg(any(target_feature = "aes", target_os = "macos"))]
     #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
     #[inline(always)]
-    unsafe fn hash_fixed_8_neon<const N: usize>(
+    unsafe fn hash_fixed_4_neon<const N: usize>(
         kp0: *const u8,
         spec_rk: uint8x16_t,
         key1: uint8x16_t,
-    ) -> [uint64x2_t; 8] {
+    ) -> [uint64x2_t; 4] {
         let tail_off: usize = N - 16;
-        // SAFETY: Caller guarantees `8 * N` readable bytes starting at `kp0` and `17 <= N <= 32`.
+        // SAFETY: Caller guarantees `4 * N` readable bytes starting at `kp0` and `17 <= N <= 32`.
         unsafe {
             let kp1: *const u8 = kp0.add(N);
             let kp2: *const u8 = kp0.add(2 * N);
             let kp3: *const u8 = kp0.add(3 * N);
-            let kp4: *const u8 = kp0.add(4 * N);
-            let kp5: *const u8 = kp0.add(5 * N);
-            let kp6: *const u8 = kp0.add(6 * N);
-            let kp7: *const u8 = kp0.add(7 * N);
             let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0), spec_rk));
             let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp0.add(tail_off)), key1));
             let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp1), spec_rk));
@@ -1571,32 +1808,16 @@ impl BlockedBloomFilter {
             let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp2.add(tail_off)), key1));
             let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3), spec_rk));
             let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp3.add(tail_off)), key1));
-            let h0: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0)));
-            let h1: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1)));
-            let h2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2)));
-            let h3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3)));
-            let a4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp4), spec_rk));
-            let b4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp4.add(tail_off)), key1));
-            let a5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp5), spec_rk));
-            let b5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp5.add(tail_off)), key1));
-            let a6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp6), spec_rk));
-            let b6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp6.add(tail_off)), key1));
-            let a7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp7), spec_rk));
-            let b7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(kp7.add(tail_off)), key1));
             [
-                h0,
-                h1,
-                h2,
-                h3,
-                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a4, b4))),
-                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a5, b5))),
-                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a6, b6))),
-                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a7, b7))),
+                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))),
+                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))),
+                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))),
+                vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))),
             ]
         }
     }
 
-    /// Evaluates a contiguous fixed-length `17..=32`-byte membership batch with 8-way double-pumped ARMv8 `aes` + NEON and single 64-bit stores.
+    /// Evaluates a contiguous fixed-length `17..=32`-byte membership batch with interleaved 4-probe + 4-hash ARMv8 `aes` + NEON and single 64-bit stores.
     ///
     /// # Arguments
     ///
@@ -1628,51 +1849,83 @@ impl BlockedBloomFilter {
             let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
             let spec_rk: uint8x16_t =
                 vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(N as u64, zero64, 0)));
-            let init8: [uint64x2_t; 8] = Self::hash_fixed_8_neon::<N>(items_base, spec_rk, key1);
-            let mut h2_01: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init8[0], init8[1]));
-            let mut h2_23: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init8[2], init8[3]));
-            let mut h2_45: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init8[4], init8[5]));
-            let mut h2_67: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init8[6], init8[7]));
+            let init_lo: [uint64x2_t; 4] = Self::hash_fixed_4_neon::<N>(items_base, spec_rk, key1);
+            let mut h2_01: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init_lo[0], init_lo[1]));
+            let mut h2_23: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init_lo[2], init_lo[3]));
             let mut p0: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(init8[0], 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init_lo[0], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
                     << 5,
             );
             let mut p1: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(init8[1], 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init_lo[1], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
                     << 5,
             );
             let mut p2: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(init8[2], 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init_lo[2], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
                     << 5,
             );
             let mut p3: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(init8[3], 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init_lo[3], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
                     << 5,
             );
+            let init_hi: [uint64x2_t; 4] =
+                Self::hash_fixed_4_neon::<N>(items_base.add(4 * N), spec_rk, key1);
+            let mut h2_45: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init_hi[0], init_hi[1]));
+            let mut h2_67: uint8x16_t = vreinterpretq_u8_u64(vuzp2q_u64(init_hi[2], init_hi[3]));
             let mut p4: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(init8[4], 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init_hi[0], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
                     << 5,
             );
             let mut p5: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(init8[5], 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init_hi[1], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
                     << 5,
             );
             let mut p6: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(init8[6], 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init_hi[2], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
                     << 5,
             );
             let mut p7: *const u8 = base_u8.add(
-                ((((vgetq_lane_u64(init8[7], 0) as u128).wrapping_mul(units_u128)) >> 64) as usize)
+                ((((vgetq_lane_u64(init_hi[3], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
                     << 5,
             );
             let mut i: usize = 0;
             while i + 16 <= len {
-                let nxt: [uint64x2_t; 8] =
-                    Self::hash_fixed_8_neon::<N>(items_base.add((i + 8) * N), spec_rk, key1);
                 let miss_01: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p0, p1, h2_01, &consts);
                 let miss_23: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p2, p3, h2_23, &consts);
+                let nxt_lo: [uint64x2_t; 4] =
+                    Self::hash_fixed_4_neon::<N>(items_base.add((i + 8) * N), spec_rk, key1);
+                h2_01 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_lo[0], nxt_lo[1]));
+                h2_23 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_lo[2], nxt_lo[3]));
+                p0 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_lo[0], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                p1 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_lo[1], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                p2 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_lo[2], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
+                p3 = base_u8.add(
+                    ((((vgetq_lane_u64(nxt_lo[3], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                        as usize)
+                        << 5,
+                );
                 let miss_45: uint64x2_t =
                     Self::probe_half_pair_neon::<K_MODE>(p4, p5, h2_45, &consts);
                 let miss_67: uint64x2_t =
@@ -1682,47 +1935,27 @@ impl BlockedBloomFilter {
                     .write_unaligned(Self::pack_8_hits_neon(
                         miss_01, miss_23, miss_45, miss_67, vone_u8,
                     ));
-                h2_01 = vreinterpretq_u8_u64(vuzp2q_u64(nxt[0], nxt[1]));
-                h2_23 = vreinterpretq_u8_u64(vuzp2q_u64(nxt[2], nxt[3]));
-                h2_45 = vreinterpretq_u8_u64(vuzp2q_u64(nxt[4], nxt[5]));
-                h2_67 = vreinterpretq_u8_u64(vuzp2q_u64(nxt[6], nxt[7]));
-                p0 = base_u8.add(
-                    ((((vgetq_lane_u64(nxt[0], 0) as u128).wrapping_mul(units_u128)) >> 64)
-                        as usize)
-                        << 5,
-                );
-                p1 = base_u8.add(
-                    ((((vgetq_lane_u64(nxt[1], 0) as u128).wrapping_mul(units_u128)) >> 64)
-                        as usize)
-                        << 5,
-                );
-                p2 = base_u8.add(
-                    ((((vgetq_lane_u64(nxt[2], 0) as u128).wrapping_mul(units_u128)) >> 64)
-                        as usize)
-                        << 5,
-                );
-                p3 = base_u8.add(
-                    ((((vgetq_lane_u64(nxt[3], 0) as u128).wrapping_mul(units_u128)) >> 64)
-                        as usize)
-                        << 5,
-                );
+                let nxt_hi: [uint64x2_t; 4] =
+                    Self::hash_fixed_4_neon::<N>(items_base.add((i + 12) * N), spec_rk, key1);
+                h2_45 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_hi[0], nxt_hi[1]));
+                h2_67 = vreinterpretq_u8_u64(vuzp2q_u64(nxt_hi[2], nxt_hi[3]));
                 p4 = base_u8.add(
-                    ((((vgetq_lane_u64(nxt[4], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    ((((vgetq_lane_u64(nxt_hi[0], 0) as u128).wrapping_mul(units_u128)) >> 64)
                         as usize)
                         << 5,
                 );
                 p5 = base_u8.add(
-                    ((((vgetq_lane_u64(nxt[5], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    ((((vgetq_lane_u64(nxt_hi[1], 0) as u128).wrapping_mul(units_u128)) >> 64)
                         as usize)
                         << 5,
                 );
                 p6 = base_u8.add(
-                    ((((vgetq_lane_u64(nxt[6], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    ((((vgetq_lane_u64(nxt_hi[2], 0) as u128).wrapping_mul(units_u128)) >> 64)
                         as usize)
                         << 5,
                 );
                 p7 = base_u8.add(
-                    ((((vgetq_lane_u64(nxt[7], 0) as u128).wrapping_mul(units_u128)) >> 64)
+                    ((((vgetq_lane_u64(nxt_hi[3], 0) as u128).wrapping_mul(units_u128)) >> 64)
                         as usize)
                         << 5,
                 );
@@ -1773,15 +2006,50 @@ impl BlockedBloomFilter {
     ) {
         let len: usize = items.len();
         unsafe {
-            if units <= 16_384 && items.get_unchecked(0).len().wrapping_sub(17) < 16 {
-                if k == 8 {
-                    Self::contains_batch_half_neon_aes_l2::<8>(base_ptr, units, k, items, dst);
-                } else if k == 7 {
-                    Self::contains_batch_half_neon_aes_l2::<7>(base_ptr, units, k, items, dst);
-                } else {
-                    Self::contains_batch_half_neon_aes_l2::<0>(base_ptr, units, k, items, dst);
+            if units <= 16_384 {
+                let first_len: usize = items.get_unchecked(0).len();
+                if first_len.wrapping_sub(17) < 16 {
+                    if k == 8 {
+                        Self::contains_batch_half_neon_aes_l2::<8>(base_ptr, units, k, items, dst);
+                    } else if k == 7 {
+                        Self::contains_batch_half_neon_aes_l2::<7>(base_ptr, units, k, items, dst);
+                    } else {
+                        Self::contains_batch_half_neon_aes_l2::<0>(base_ptr, units, k, items, dst);
+                    }
+                    return;
                 }
-                return;
+                if first_len == 8 {
+                    if k == 8 {
+                        Self::contains_batch_half_neon_short_l2::<8, true>(
+                            base_ptr, units, k, items, dst,
+                        );
+                    } else if k == 7 {
+                        Self::contains_batch_half_neon_short_l2::<7, true>(
+                            base_ptr, units, k, items, dst,
+                        );
+                    } else {
+                        Self::contains_batch_half_neon_short_l2::<0, true>(
+                            base_ptr, units, k, items, dst,
+                        );
+                    }
+                    return;
+                }
+                if first_len.wrapping_sub(9) < 8 {
+                    if k == 8 {
+                        Self::contains_batch_half_neon_short_l2::<8, false>(
+                            base_ptr, units, k, items, dst,
+                        );
+                    } else if k == 7 {
+                        Self::contains_batch_half_neon_short_l2::<7, false>(
+                            base_ptr, units, k, items, dst,
+                        );
+                    } else {
+                        Self::contains_batch_half_neon_short_l2::<0, false>(
+                            base_ptr, units, k, items, dst,
+                        );
+                    }
+                    return;
+                }
             }
             let vone_u8: uint8x16_t = vdupq_n_u8(1);
             let consts: [uint8x16_t; 6] = Self::half_probe_consts_neon::<0>(k);
@@ -2448,25 +2716,46 @@ impl BlockedBloomFilter {
         let tail_off: usize = N - 16;
         // SAFETY: Caller guarantees `4 * N` readable bytes starting at `kp0` and `17 <= N <= 32`.
         unsafe {
+            let zero: __m128i = _mm_setzero_si128();
             let kp1: *const u8 = kp0.add(N);
             let kp2: *const u8 = kp0.add(2 * N);
             let kp3: *const u8 = kp0.add(3 * N);
-            let a0: __m128i = _mm_aesenc_si128(_mm_loadu_si128(kp0.cast::<__m128i>()), spec_rk);
-            let b0: __m128i =
-                _mm_aesenc_si128(_mm_loadu_si128(kp0.add(tail_off).cast::<__m128i>()), key1);
-            let a1: __m128i = _mm_aesenc_si128(_mm_loadu_si128(kp1.cast::<__m128i>()), spec_rk);
-            let b1: __m128i =
-                _mm_aesenc_si128(_mm_loadu_si128(kp1.add(tail_off).cast::<__m128i>()), key1);
-            let a2: __m128i = _mm_aesenc_si128(_mm_loadu_si128(kp2.cast::<__m128i>()), spec_rk);
-            let b2: __m128i =
-                _mm_aesenc_si128(_mm_loadu_si128(kp2.add(tail_off).cast::<__m128i>()), key1);
-            let a3: __m128i = _mm_aesenc_si128(_mm_loadu_si128(kp3.cast::<__m128i>()), spec_rk);
-            let b3: __m128i =
-                _mm_aesenc_si128(_mm_loadu_si128(kp3.add(tail_off).cast::<__m128i>()), key1);
-            let d0: __m128i = _mm_aesenc_si128(a0, b0);
-            let d1: __m128i = _mm_aesenc_si128(a1, b1);
-            let d2: __m128i = _mm_aesenc_si128(a2, b2);
-            let d3: __m128i = _mm_aesenc_si128(a3, b3);
+            let a0: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp0.cast::<__m128i>()), spec_rk),
+                zero,
+            );
+            let b0: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp0.add(tail_off).cast::<__m128i>()), key1),
+                zero,
+            );
+            let a1: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp1.cast::<__m128i>()), spec_rk),
+                zero,
+            );
+            let b1: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp1.add(tail_off).cast::<__m128i>()), key1),
+                zero,
+            );
+            let a2: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp2.cast::<__m128i>()), spec_rk),
+                zero,
+            );
+            let b2: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp2.add(tail_off).cast::<__m128i>()), key1),
+                zero,
+            );
+            let a3: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp3.cast::<__m128i>()), spec_rk),
+                zero,
+            );
+            let b3: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp3.add(tail_off).cast::<__m128i>()), key1),
+                zero,
+            );
+            let d0: __m128i = _mm_aesenc_si128(_mm_xor_si128(a0, b0), zero);
+            let d1: __m128i = _mm_aesenc_si128(_mm_xor_si128(a1, b1), zero);
+            let d2: __m128i = _mm_aesenc_si128(_mm_xor_si128(a2, b2), zero);
+            let d3: __m128i = _mm_aesenc_si128(_mm_xor_si128(a3, b3), zero);
             [
                 (
                     _mm_cvtsi128_si64(d0) as u64,

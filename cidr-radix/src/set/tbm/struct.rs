@@ -48,10 +48,14 @@ pub(crate) struct TbmTrie<V> {
     pub(crate) dir_l2: Vec<u64>,
     /// Recycled L2/L3 sub-table slot indices.
     pub(crate) free_l2: Vec<u32>,
-    /// 64-bit 65536-entry flat IPv6 `/32` direct tables (512 KiB each) skipping L2 `/24` indirection for dense `/16` roots.
-    pub(crate) dir_l32: Vec<u64>,
+    /// 32-bit 65536-entry flat IPv6 `/32` direct tables (256 KiB each) storing direct route handles (`>= 0`), `TbmLeaf` indices (`11`), or `dir_l32_ext` indices (`10`).
+    pub(crate) dir_l32: Vec<u32>,
     /// Recycled flat IPv6 `/32` direct table slot indices.
     pub(crate) free_l32: Vec<u32>,
+    /// Overflow 64-bit entries referenced by tagged 32-bit `dir_l32` slots (`inline single-route`, `dir_l48`, or `TbmNode`).
+    pub(crate) dir_l32_ext: Vec<u64>,
+    /// Recycled slot indices into `dir_l32_ext`.
+    pub(crate) free_l32_ext: Vec<u32>,
     /// 64-bit 256-entry IPv6 L4 `/48` direct sub-tables (2 KiB each) bypassing `TbmLeaf` indirection for dense `/48../64` prefixes.
     pub(crate) dir_l48: Vec<u64>,
     /// Recycled IPv6 L4 `/48` direct sub-table slot indices.

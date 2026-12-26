@@ -10,4 +10,4 @@ pub(crate) const MAGLEV_SEED_SKIP: u64 = 0x9e37_79b9_7f4a_7c15;
 pub(crate) const MAGLEV_BATCH_PREFETCH: usize = 16;
 
 /// Maximum Maglev table byte size resolved directly in registers without a prefetch ring.
-pub(crate) const MAGLEV_DIRECT_MAX_BYTES: usize = 131_072;
+pub(crate) const MAGLEV_DIRECT_MAX_BYTES: usize = 262_144;

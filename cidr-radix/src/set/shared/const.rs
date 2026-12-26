@@ -184,8 +184,23 @@ pub(crate) const TBM_DIR_L32_FB_SHIFT: u32 = 31;
 /// 31-bit mask extracting the target 256-entry L3 table slot from a compressed single-`/24` `TBM_DIR_L32_TAG` entry.
 pub(crate) const TBM_DIR_L32_L3_MASK: u64 = 0x7FFF_FFFF;
 
-/// Number of entries in each flat IPv6 `/32` direct table (`2^16 = 65536` entries = 512 KiB).
+/// Number of entries in each flat IPv6 `/32` direct table (`2^16 = 65536` 32-bit entries = 256 KiB).
 pub(crate) const TBM_V6_L32_ENTRIES: usize = 65_536;
+
+/// Sign-bit tag on a 32-bit flat IPv6 `/32` table entry indicating a non-direct target (`dir_l32_ext` or [`TbmLeaf`]).
+pub(crate) const TBM_L32_EXT_TAG: u32 = 1u32 << 31;
+
+/// Secondary tag bit on a 32-bit flat IPv6 `/32` table entry selecting a compact [`TbmLeaf`] (`11`) over `dir_l32_ext` (`10`).
+pub(crate) const TBM_L32_LEAF_FLAG: u32 = 1u32 << 30;
+
+/// Combined 2-bit tag for a 32-bit flat IPv6 `/32` entry pointing to a compact [`TbmLeaf`] (`bits 31..30 == 11`).
+pub(crate) const TBM_L32_LEAF_TAG: u32 = TBM_L32_EXT_TAG | TBM_L32_LEAF_FLAG;
+
+/// 30-bit payload mask extracting a `dir_l32_ext` or [`TbmLeaf`] index from a tagged 32-bit flat IPv6 `/32` entry.
+pub(crate) const TBM_L32_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
+
+/// Sentinel 32-bit entry referenced by non-flat IPv6 batch slots to eliminate per-lane null pointer checks.
+pub(crate) const TBM_L32_FALLBACK_SENTINEL: u32 = u32::MAX;
 
 /// Minimum L3 child tables under an IPv6 `/16` L2 table required to promote directly to a flat `/32` table.
 pub(crate) const TBM_V6_L32_PROMOTE_L3_COUNT: usize = 16;

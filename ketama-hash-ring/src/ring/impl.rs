@@ -367,6 +367,17 @@ impl<N> ConsistentHashRing<N> {
         {
             let m: usize = hi - lo;
             let vt: uint64x2_t = unsafe { vdupq_n_u64(target) };
+            if PADDED_16 && m <= 4 {
+                let p: *const u64 = unsafe { hashes_ptr.add(lo) };
+                let c0: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p), vt) };
+                let c1: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p.add(2)), vt) };
+                let w01: uint32x4_t =
+                    unsafe { vuzp1q_u32(vreinterpretq_u32_u64(c0), vreinterpretq_u32_u64(c1)) };
+                let ones: uint32x4_t =
+                    unsafe { vld1q_u32(LANE_ONES_U32_4.get_unchecked(m).as_ptr()) };
+                let lt_count: usize = unsafe { vaddvq_u32(vandq_u32(w01, ones)) } as usize;
+                return lo + lt_count;
+            }
             if PADDED_16 && m <= 8 {
                 let p: *const u64 = unsafe { hashes_ptr.add(lo) };
                 let c0: uint64x2_t = unsafe { vcltq_u64(vld1q_u64(p), vt) };
@@ -1351,87 +1362,94 @@ impl<N> ConsistentHashRing<N> {
             let main_end: usize = len.saturating_sub(stage);
             let rad_end: usize = len.saturating_sub(stage * 2);
             let mut i: usize = 0;
-            while i + 4 <= rad_end {
+            while i + 8 <= rad_end {
                 let s0: usize = i & (RING_BATCH_STAGE_PREFETCH - 1);
-                let (lo0, hi0): (u32, u32) = bounds[s0];
-                let (lo1, hi1): (u32, u32) = bounds[s0 + 1];
-                let (lo2, hi2): (u32, u32) = bounds[s0 + 2];
-                let (lo3, hi3): (u32, u32) = bounds[s0 + 3];
                 let r_next: usize = i + stage * 2;
-                unsafe {
-                    Self::prefetch_l1(
-                        rad_ptr.add((*hashes.get_unchecked(r_next) >> rshift) as usize),
-                    );
-                    Self::prefetch_l1(
-                        rad_ptr.add((*hashes.get_unchecked(r_next + 1) >> rshift) as usize),
-                    );
-                    Self::prefetch_l1(
-                        rad_ptr.add((*hashes.get_unchecked(r_next + 2) >> rshift) as usize),
-                    );
-                    Self::prefetch_l1(
-                        rad_ptr.add((*hashes.get_unchecked(r_next + 3) >> rshift) as usize),
-                    );
-                }
                 let next: usize = i + stage;
-                let bn0: usize = (unsafe { *hashes.get_unchecked(next) } >> rshift) as usize;
-                let bn1: usize = (unsafe { *hashes.get_unchecked(next + 1) } >> rshift) as usize;
-                let bn2: usize = (unsafe { *hashes.get_unchecked(next + 2) } >> rshift) as usize;
-                let bn3: usize = (unsafe { *hashes.get_unchecked(next + 3) } >> rshift) as usize;
-                let pr0: u64 =
-                    u64::from_le(unsafe { rad_ptr.add(bn0).cast::<u64>().read_unaligned() });
-                let pr1: u64 =
-                    u64::from_le(unsafe { rad_ptr.add(bn1).cast::<u64>().read_unaligned() });
-                let pr2: u64 =
-                    u64::from_le(unsafe { rad_ptr.add(bn2).cast::<u64>().read_unaligned() });
-                let pr3: u64 =
-                    u64::from_le(unsafe { rad_ptr.add(bn3).cast::<u64>().read_unaligned() });
-                let (nlo0, nhi0): (u32, u32) = (pr0 as u32, (pr0 >> 32) as u32);
-                let (nlo1, nhi1): (u32, u32) = (pr1 as u32, (pr1 >> 32) as u32);
-                let (nlo2, nhi2): (u32, u32) = (pr2 as u32, (pr2 >> 32) as u32);
-                let (nlo3, nhi3): (u32, u32) = (pr3 as u32, (pr3 >> 32) as u32);
-                bounds[s0] = (nlo0, nhi0);
-                bounds[s0 + 1] = (nlo1, nhi1);
-                bounds[s0 + 2] = (nlo2, nhi2);
-                bounds[s0 + 3] = (nlo3, nhi3);
-                unsafe {
-                    Self::prefetch_l1(packed_ptr.add(nlo0 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nlo1 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nlo2 as usize));
-                    Self::prefetch_l1(packed_ptr.add(nlo3 as usize));
-                    let p0: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo0 as usize,
-                        hi0 as usize,
-                        (*hashes.get_unchecked(i)) << RADIX_BITS,
-                    );
-                    let p1: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo1 as usize,
-                        hi1 as usize,
-                        (*hashes.get_unchecked(i + 1)) << RADIX_BITS,
-                    );
-                    let p2: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo2 as usize,
-                        hi2 as usize,
-                        (*hashes.get_unchecked(i + 2)) << RADIX_BITS,
-                    );
-                    let p3: usize = Self::linear_lower_bound_branchless::<true>(
-                        packed_ptr,
-                        lo3 as usize,
-                        hi3 as usize,
-                        (*hashes.get_unchecked(i + 3)) << RADIX_BITS,
-                    );
-                    let idx0: usize = (*packed_ptr.add(p0) & PACKED_NODE_MASK) as usize;
-                    let idx1: usize = (*packed_ptr.add(p1) & PACKED_NODE_MASK) as usize;
-                    let idx2: usize = (*packed_ptr.add(p2) & PACKED_NODE_MASK) as usize;
-                    let idx3: usize = (*packed_ptr.add(p3) & PACKED_NODE_MASK) as usize;
-                    dst.add(i).write(Some(&*val_ptr.add(idx0)));
-                    dst.add(i + 1).write(Some(&*val_ptr.add(idx1)));
-                    dst.add(i + 2).write(Some(&*val_ptr.add(idx2)));
-                    dst.add(i + 3).write(Some(&*val_ptr.add(idx3)));
+                for half in 0..2usize {
+                    let h_off: usize = half * 4;
+                    let hs: usize = s0 + h_off;
+                    let (lo0, hi0): (u32, u32) = bounds[hs];
+                    let (lo1, hi1): (u32, u32) = bounds[hs + 1];
+                    let (lo2, hi2): (u32, u32) = bounds[hs + 2];
+                    let (lo3, hi3): (u32, u32) = bounds[hs + 3];
+                    let rn: usize = r_next + h_off;
+                    unsafe {
+                        Self::prefetch_l1(
+                            rad_ptr.add((*hashes.get_unchecked(rn) >> rshift) as usize),
+                        );
+                        Self::prefetch_l1(
+                            rad_ptr.add((*hashes.get_unchecked(rn + 1) >> rshift) as usize),
+                        );
+                        Self::prefetch_l1(
+                            rad_ptr.add((*hashes.get_unchecked(rn + 2) >> rshift) as usize),
+                        );
+                        Self::prefetch_l1(
+                            rad_ptr.add((*hashes.get_unchecked(rn + 3) >> rshift) as usize),
+                        );
+                    }
+                    let nx: usize = next + h_off;
+                    let bn0: usize = (unsafe { *hashes.get_unchecked(nx) } >> rshift) as usize;
+                    let bn1: usize = (unsafe { *hashes.get_unchecked(nx + 1) } >> rshift) as usize;
+                    let bn2: usize = (unsafe { *hashes.get_unchecked(nx + 2) } >> rshift) as usize;
+                    let bn3: usize = (unsafe { *hashes.get_unchecked(nx + 3) } >> rshift) as usize;
+                    let pr0: u64 =
+                        u64::from_le(unsafe { rad_ptr.add(bn0).cast::<u64>().read_unaligned() });
+                    let pr1: u64 =
+                        u64::from_le(unsafe { rad_ptr.add(bn1).cast::<u64>().read_unaligned() });
+                    let pr2: u64 =
+                        u64::from_le(unsafe { rad_ptr.add(bn2).cast::<u64>().read_unaligned() });
+                    let pr3: u64 =
+                        u64::from_le(unsafe { rad_ptr.add(bn3).cast::<u64>().read_unaligned() });
+                    let (nlo0, nhi0): (u32, u32) = (pr0 as u32, (pr0 >> 32) as u32);
+                    let (nlo1, nhi1): (u32, u32) = (pr1 as u32, (pr1 >> 32) as u32);
+                    let (nlo2, nhi2): (u32, u32) = (pr2 as u32, (pr2 >> 32) as u32);
+                    let (nlo3, nhi3): (u32, u32) = (pr3 as u32, (pr3 >> 32) as u32);
+                    bounds[hs] = (nlo0, nhi0);
+                    bounds[hs + 1] = (nlo1, nhi1);
+                    bounds[hs + 2] = (nlo2, nhi2);
+                    bounds[hs + 3] = (nlo3, nhi3);
+                    let bi: usize = i + h_off;
+                    unsafe {
+                        Self::prefetch_l1(packed_ptr.add(nlo0 as usize));
+                        Self::prefetch_l1(packed_ptr.add(nlo1 as usize));
+                        Self::prefetch_l1(packed_ptr.add(nlo2 as usize));
+                        Self::prefetch_l1(packed_ptr.add(nlo3 as usize));
+                        let p0: usize = Self::linear_lower_bound_branchless::<true>(
+                            packed_ptr,
+                            lo0 as usize,
+                            hi0 as usize,
+                            (*hashes.get_unchecked(bi)) << RADIX_BITS,
+                        );
+                        let p1: usize = Self::linear_lower_bound_branchless::<true>(
+                            packed_ptr,
+                            lo1 as usize,
+                            hi1 as usize,
+                            (*hashes.get_unchecked(bi + 1)) << RADIX_BITS,
+                        );
+                        let p2: usize = Self::linear_lower_bound_branchless::<true>(
+                            packed_ptr,
+                            lo2 as usize,
+                            hi2 as usize,
+                            (*hashes.get_unchecked(bi + 2)) << RADIX_BITS,
+                        );
+                        let p3: usize = Self::linear_lower_bound_branchless::<true>(
+                            packed_ptr,
+                            lo3 as usize,
+                            hi3 as usize,
+                            (*hashes.get_unchecked(bi + 3)) << RADIX_BITS,
+                        );
+                        let idx0: usize = (*packed_ptr.add(p0) & PACKED_NODE_MASK) as usize;
+                        let idx1: usize = (*packed_ptr.add(p1) & PACKED_NODE_MASK) as usize;
+                        let idx2: usize = (*packed_ptr.add(p2) & PACKED_NODE_MASK) as usize;
+                        let idx3: usize = (*packed_ptr.add(p3) & PACKED_NODE_MASK) as usize;
+                        dst.add(bi).write(Some(&*val_ptr.add(idx0)));
+                        dst.add(bi + 1).write(Some(&*val_ptr.add(idx1)));
+                        dst.add(bi + 2).write(Some(&*val_ptr.add(idx2)));
+                        dst.add(bi + 3).write(Some(&*val_ptr.add(idx3)));
+                    }
                 }
-                i += 4;
+                i += 8;
             }
             while i < main_end {
                 let slot: usize = i & (RING_BATCH_STAGE_PREFETCH - 1);

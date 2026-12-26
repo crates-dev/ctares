@@ -18,9 +18,8 @@ use std::arch::x86_64::{
 };
 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
 use std::arch::x86_64::{
-    __m256i, _mm_blendv_epi8, _mm_castps_si128, _mm_or_si128, _mm_setzero_si128, _mm_shuffle_ps,
+    _mm_blendv_epi8, _mm_castps_si128, _mm_or_si128, _mm_setzero_si128, _mm_shuffle_ps,
     _mm_slli_epi32, _mm_srli_epi32, _mm_srlv_epi32, _mm_storeu_si128, _mm_xor_si128,
-    _mm256_loadu_si256, _mm256_srli_epi32, _mm256_storeu_si256,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::{
@@ -36,6 +35,5 @@ use std::{
     error::Error,
     fmt, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    ptr::null,
     str::{self, FromStr},
 };

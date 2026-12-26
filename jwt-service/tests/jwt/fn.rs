@@ -2824,4 +2824,67 @@ fn test_generate_tokens_batch_into_parity_and_edges() {
         |c: &ExtraClaimsRef<'_>| c.len(),
     );
     assert_eq!(extra_out.len(), branch_toks.len());
+    let long_prefix_a: String =
+        "shared_128_prefix_alpha_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789".to_string();
+    let long_prefix_b: String =
+        "shared_128_prefix_bravo_9876543210_zyxwvutsrqponmlkjihgfedcba_9876543210".to_string();
+    let mut tok_128: Vec<String> = Vec::with_capacity(16);
+    for k in 0..8usize {
+        let mut bm: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = bm.insert("uid".to_string(), json!(100 + k));
+        tok_128.push(
+            exact_svc
+                .generate_token_with_extra_claims(format!("{long_prefix_a}_{k}"), bm)
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    for k in 0..8usize {
+        let mut bm: HashMap<String, Value> = HashMap::new();
+        let _: Option<Value> = bm.insert("uid".to_string(), json!(200 + k));
+        tok_128.push(
+            exact_svc
+                .generate_token_with_extra_claims(format!("{long_prefix_b}_{k}"), bm)
+                .unwrap()
+                .get_token()
+                .to_owned(),
+        );
+    }
+    exact_svc.validate_tokens_extra_borrowed_batch_into(
+        &tok_128,
+        &mut extra_out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(extra_out.len(), 16);
+    assert!(extra_out.iter().all(Result::is_ok));
+    let quad_len_subs: [&str; 16] = [
+        "s0",
+        "s1",
+        "s2",
+        "s3",
+        "medium_sub_0001",
+        "medium_sub_0002",
+        "medium_sub_0003",
+        "medium_sub_0004",
+        "longer_subject_28_bytes_0001",
+        "longer_subject_28_bytes_0002",
+        "longer_subject_28_bytes_0003",
+        "longer_subject_28_bytes_0004",
+        "very_long_subject_exceeding_36_raw_bytes_fallback_0001",
+        "very_long_subject_exceeding_36_raw_bytes_fallback_0002",
+        "very_long_subject_exceeding_36_raw_bytes_fallback_0003",
+        "very_long_subject_exceeding_36_raw_bytes_fallback_0004",
+    ];
+    exact_svc
+        .generate_token_strings_batch_into(&quad_len_subs, &mut exact_buf, &mut exact_ranges)
+        .unwrap();
+    assert_eq!(exact_ranges.len(), 16);
+    let mut quad_len_toks: Vec<String> = Vec::with_capacity(16);
+    for r in &exact_ranges {
+        quad_len_toks.push(from_utf8(&exact_buf[r.clone()]).unwrap().to_owned());
+    }
+    exact_svc.validate_tokens_batch_into(&quad_len_toks, &mut val_out);
+    assert_eq!(val_out.len(), 16);
+    assert!(val_out.iter().all(Result::is_ok));
 }
