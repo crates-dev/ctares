@@ -111,6 +111,8 @@ pub(crate) struct WorkerSlot {
 pub(crate) struct SharedQueue {
     /// Per-worker sharded work-stealing slots.
     pub(crate) slots: Box<[WorkerSlot]>,
+    /// Sticky flag switching external producers to home-ring affinity once multiple producers contend.
+    pub(crate) multi_producer: AtomicBool,
     /// Cache-line-isolated count of parked workers avoiding false sharing with `slots`.
     pub(crate) parked_count: CachePadded<AtomicUsize>,
 }

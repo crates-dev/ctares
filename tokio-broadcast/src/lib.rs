@@ -11,15 +11,6 @@ mod broadcast_map;
 
 pub use {broadcast::*, broadcast_map::*};
 
-use broadcast_map::ensure_membarrier_registered;
-#[cfg(any(
-    target_os = "windows",
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
-use broadcast_map::issue_asymmetric_writer_barrier;
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
 #[cfg(target_arch = "x86_64")]

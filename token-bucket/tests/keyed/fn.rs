@@ -1153,4 +1153,17 @@ fn test_keyed_batch_hoisted_policies_and_heap_ctrl_shard() {
     assert_eq!(heap_lim.evict_older_than_ns(1_010), 10);
     assert!(heap_lim.check_at_ns(&CollidingKey(99), 2_000).is_allowed());
     assert_eq!(heap_lim.len(), 4);
+    let fw_batch_lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(2, 1_000).unwrap()),
+        64,
+    )
+    .unwrap();
+    assert!(fw_batch_lim.check_at_ns("k1", 100).is_allowed());
+    let mut fw_out: Vec<RateLimitDecision> = Vec::new();
+    fw_batch_lim.check_batch_at_ns_into(&["k1", "k1"], 100, &mut fw_out);
+    assert_eq!(fw_out.len(), 2);
+    assert!(fw_out[0].is_allowed());
+    assert!(!fw_out[1].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&["k1"], 1_200, &mut fw_out);
+    assert!(fw_out[0].is_allowed());
 }

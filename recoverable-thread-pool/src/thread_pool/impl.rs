@@ -478,8 +478,10 @@ impl FastRing {
     #[inline(never)]
     fn claim_owner(&self, tid: usize) -> bool {
         let Self { owner_tid, .. } = self;
-        let _: Result<usize, usize> =
-            owner_tid.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
+        if owner_tid.load(Ordering::Relaxed) == 0 {
+            let _: Result<usize, usize> =
+                owner_tid.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
+        }
         owner_tid.load(Ordering::Relaxed) == tid
     }
 
@@ -1165,6 +1167,7 @@ impl SharedQueue {
         }
         Self {
             slots: slots.into_boxed_slice(),
+            multi_producer: AtomicBool::new(false),
             parked_count: CachePadded::new(AtomicUsize::new(0)),
         }
     }
@@ -1191,6 +1194,7 @@ impl SharedQueue {
         let Self {
             slots,
             parked_count,
+            ..
         } = self;
         let len: usize = slots.len();
         for offset in 1..len {
@@ -1213,6 +1217,7 @@ impl SharedQueue {
         let Self {
             slots,
             parked_count,
+            ..
         } = self;
         let slot: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
         if !slot.wake_if_parked(&parked_count.value) {
@@ -1302,11 +1307,13 @@ impl SharedQueue {
     pub(crate) fn enqueue(&self, task: InlineTask) {
         let Self {
             slots,
+            multi_producer,
             parked_count,
         } = self;
         let parked_atomic: &AtomicUsize = &parked_count.value;
         let self_addr: usize = ptr::from_ref(self) as usize;
         let len: usize = slots.len();
+        let is_mp: bool = multi_producer.load(Ordering::Relaxed);
         let (is_worker, tid, slot_idx, home_idx): (bool, usize, usize, usize) = THREAD_DISPATCH
             .with(|cell: &Cell<(usize, usize, usize, usize)>| {
                 let (active_q, worker_idx, mut tid, mut cur): (usize, usize, usize, usize) =
@@ -1317,9 +1324,9 @@ impl SharedQueue {
                 if tid == 0 {
                     tid = PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1;
                     cur = (tid - 1) << DISPATCH_BATCH_SHIFT;
+                    cell.set((active_q, worker_idx, tid, cur));
                 }
                 if len == 1 {
-                    cell.set((active_q, worker_idx, tid, cur));
                     return (false, tid, 0, 0);
                 }
                 let home: usize = if len.is_power_of_two() {
@@ -1327,6 +1334,9 @@ impl SharedQueue {
                 } else {
                     (tid - 1) % len
                 };
+                if is_mp {
+                    return (false, tid, home, home);
+                }
                 cell.set((active_q, worker_idx, tid, cur.wrapping_add(1)));
                 let cursor: usize = cur >> DISPATCH_BATCH_SHIFT;
                 let target: usize = if len.is_power_of_two() {
@@ -1352,6 +1362,14 @@ impl SharedQueue {
         {
             Ok(()) => Ok(()),
             Err(returned) if chosen_idx != home_idx => {
+                if unsafe { slots.get_unchecked(chosen_idx) }
+                    .ring
+                    .owner_tid
+                    .load(Ordering::Relaxed)
+                    != tid
+                {
+                    multi_producer.store(true, Ordering::Relaxed);
+                }
                 chosen_idx = home_idx;
                 unsafe { slots.get_unchecked(chosen_idx) }
                     .ring
@@ -1389,6 +1407,7 @@ impl SharedQueue {
         let Self {
             slots,
             parked_count,
+            ..
         } = self;
         let len: usize = slots.len();
         let mut idx: usize = 0;
@@ -1411,13 +1430,15 @@ impl SharedQueue {
     ///
     /// # Arguments
     ///
-    /// - `usize` - Calling worker index in `0..slots.len()`.
+    /// - `&WorkerSlot` - Pre-fetched owning worker slot.
+    /// - `usize` - Total worker count bounding concurrent stealers.
     /// - `&mut Vec<InlineTask>` - Reusable local child batch buffer.
     #[inline(always)]
-    pub(crate) fn run_local_deque(&self, worker_idx: usize, child_batch: &mut Vec<InlineTask>) {
-        let Self { slots, .. } = self;
-        let worker_count: usize = slots.len();
-        let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
+    pub(crate) fn run_local_deque_slot(
+        own: &WorkerSlot,
+        worker_count: usize,
+        child_batch: &mut Vec<InlineTask>,
+    ) {
         if !own.deque.may_have_local() {
             return;
         }
@@ -1504,6 +1525,7 @@ impl SharedQueue {
         let Self {
             slots,
             parked_count,
+            ..
         } = self;
         let own: &WorkerSlot = unsafe { slots.get_unchecked(worker_idx) };
         let parked_atomic: &AtomicUsize = &parked_count.value;
@@ -1565,6 +1587,7 @@ impl SharedQueue {
         let Self {
             slots,
             parked_count,
+            ..
         } = self;
         for slot in slots.iter() {
             slot.close(&parked_count.value);

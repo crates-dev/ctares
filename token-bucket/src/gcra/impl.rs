@@ -399,6 +399,8 @@ impl GcraCell {
             {
                 let remaining: u64 = if is_idle {
                     burst - 1
+                } else if increment == 1 {
+                    burst_offset - new_used
                 } else {
                     config.div_interval(burst_offset - new_used)
                 };

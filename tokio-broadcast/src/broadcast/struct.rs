@@ -5,14 +5,12 @@ use super::*;
 pub(crate) struct BroadcastInner<T: BroadcastTrait> {
     /// Current number of live [`BroadcastReceiver`] instances subscribed to the channel.
     pub(crate) rx_count: AtomicUsize,
-    /// Inline exclusive spinlock protecting ring writes, cloning reads, and subscriptions.
+    /// Inline exclusive spinlock protecting ring writes, cloning reads, subscriptions, and waiter arming.
     pub(crate) lock: AtomicBool,
     /// Closure flag set once all [`Broadcast`] sender handles have been dropped.
     pub(crate) closed: AtomicBool,
-    /// Packed waiter counts (low 32 bits: async waiters, high 32 bits: blocking waiters).
-    pub(crate) waiters: AtomicU64,
-    /// Monotonic total number of published messages in this ring.
-    pub(crate) tail: AtomicU64,
+    /// Packed `(tail << 1) | waiter_bit` fusing sequence publication and wakeup state.
+    pub(crate) tail_waiter: AtomicU64,
     /// Power-of-two ring buffer slot capacity.
     pub(crate) cap: usize,
     /// Bitmask `cap - 1` for branchless ring indexing.
@@ -21,6 +19,8 @@ pub(crate) struct BroadcastInner<T: BroadcastTrait> {
     pub(crate) slots: Box<[UnsafeCell<MaybeUninit<T>>]>,
     /// Number of live [`Broadcast`] sender handles keeping the channel open.
     pub(crate) tx_count: AtomicUsize,
+    /// Packed waiter counts (low 32 bits: async waiters, high 32 bits: blocking waiters).
+    pub(crate) waiters: AtomicU64,
     /// Async wakeup coordinator for pending [`BroadcastReceiver::recv`] futures.
     pub(crate) notify: Notify,
     /// Inline spinlock protecting `parked_threads`.
@@ -33,6 +33,14 @@ pub(crate) struct BroadcastInner<T: BroadcastTrait> {
 pub(crate) struct RingLockGuard<'a> {
     /// Target spinlock flag cleared on drop.
     pub(crate) lock: &'a AtomicBool,
+}
+
+/// Panic-safe fixed-capacity stack buffer staging values outside the ring lock.
+pub(crate) struct StackChunk<T> {
+    /// Uninitialized stack storage for up to `SEND_BATCH_CHUNK` values.
+    pub(crate) buf: [MaybeUninit<T>; SEND_BATCH_CHUNK],
+    /// Number of initialized elements currently held at the start of `buf`.
+    pub(crate) len: usize,
 }
 
 /// Panic-safe RAII guard decrementing `BroadcastInner::waiters` on completion or cancellation.

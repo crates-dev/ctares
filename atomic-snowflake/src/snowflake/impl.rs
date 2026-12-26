@@ -415,6 +415,31 @@ impl SnowflakeId {
         }
         Ok(Self::from_u64(acc))
     }
+    /// Parses a slice of decimal Snowflake strings into `out` with a single allocation using SWAR parsing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of string-like decimal inputs.
+    /// - `&mut Vec<SnowflakeId>` - Reusable output buffer cleared and populated in input order.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), IdError>` - `Ok(())` when all items parse cleanly, or the first parse error.
+    #[inline]
+    pub fn parse_batch_into<S>(inputs: &[S], out: &mut Vec<SnowflakeId>) -> Result<(), IdError>
+    where
+        S: AsRef<str>,
+    {
+        out.clear();
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        out.reserve(inputs.len());
+        for item in inputs {
+            out.push(Self::parse(item.as_ref())?);
+        }
+        Ok(())
+    }
 }
 
 /// Converts [`SnowflakeId`] into `u64`.

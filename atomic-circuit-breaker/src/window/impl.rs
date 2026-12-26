@@ -616,6 +616,23 @@ impl SlidingWindow {
         let epoch: u64 = self.epoch_of(now_ns);
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+        let tid: u64 = Self::current_thread_token();
+        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
+        if owner == tid && self.get_has_owner_successes().load(Ordering::Relaxed) {
+            let atomic: &AtomicU64 = unsafe {
+                self.get_owner_successes()
+                    .get_unchecked(slot)
+                    .get_unchecked(0)
+            };
+            let prev: u64 = atomic.load(Ordering::Relaxed);
+            let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
+            let cur_count: u64 = prev ^ cur_shifted_tag;
+            if cur_count <= BUCKET_COUNT_MASK {
+                let next_count: u64 = cur_count.saturating_add(count).min(BUCKET_COUNT_MASK);
+                atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+                return;
+            }
+        }
         let group: usize = Self::current_thread_group();
         let lane: usize = group << SUCCESS_STRIPE_SHIFT;
         let stripe_bit: u32 = 1u32 << lane;
@@ -648,6 +665,19 @@ impl SlidingWindow {
     pub(crate) fn record_failure_batch_at_epoch(&self, generation: u32, epoch: u64, count: u64) {
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+        let tid: u64 = Self::current_thread_token();
+        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
+        if owner == tid && self.get_has_owner_failures().load(Ordering::Relaxed) {
+            let atomic: &AtomicU64 = unsafe { self.get_owner_failures().get_unchecked(slot) };
+            let prev: u64 = atomic.load(Ordering::Relaxed);
+            let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
+            let cur_count: u64 = prev ^ cur_shifted_tag;
+            if cur_count <= BUCKET_COUNT_MASK {
+                let next_count: u64 = cur_count.saturating_add(count).min(BUCKET_COUNT_MASK);
+                atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+                return;
+            }
+        }
         Self::add_counter(
             unsafe { self.get_failures().get_unchecked(slot) },
             generation,

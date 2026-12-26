@@ -176,3 +176,82 @@ fn test_broadcast_multi_sender_multi_receiver_stress() {
     }
     assert_eq!(sent_total, 20_000);
 }
+
+#[test]
+fn test_broadcast_send_batch_and_try_recv_batch_into() {
+    let tx: Broadcast<u64> = Broadcast::new(64);
+    let mut rx: BroadcastReceiver<u64> = tx.subscribe();
+    let mut out: Vec<u64> = Vec::new();
+    assert_eq!(rx.try_recv_batch_into(&mut out, 0), Ok(0));
+    assert_eq!(
+        rx.try_recv_batch_into(&mut out, 8),
+        Err(TryRecvError::Empty)
+    );
+    let exact_chunk: usize = tx.send_batch(0..32u64);
+    assert_eq!(exact_chunk, 32);
+    assert_eq!(rx.try_recv_batch_into(&mut out, 32), Ok(32));
+    assert_eq!(out, (0..32u64).collect::<Vec<u64>>());
+    out.clear();
+    let wake_tx: Broadcast<u64> = tx.clone();
+    let batch_waker: JoinHandle<()> = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(wake_tx.send_batch([901u64, 902u64]), 2);
+    });
+    assert_eq!(rx.blocking_recv(), Ok(901));
+    assert_eq!(rx.blocking_recv(), Ok(902));
+    batch_waker.join().unwrap();
+    let delivered: usize = tx.send_batch(0..40u64);
+    assert_eq!(delivered, 40);
+    assert_eq!(rx.try_recv_batch_into(&mut out, 16), Ok(16));
+    assert_eq!(out, (0..16u64).collect::<Vec<u64>>());
+    out.clear();
+    assert_eq!(rx.try_recv_batch_into(&mut out, 64), Ok(24));
+    assert_eq!(out, (16..40u64).collect::<Vec<u64>>());
+    assert_eq!(
+        rx.try_recv_batch_into(&mut out, 4),
+        Err(TryRecvError::Empty)
+    );
+    assert_eq!(tx.send_batch(100..200u64), 100);
+    assert_eq!(
+        rx.try_recv_batch_into(&mut out, 10),
+        Err(TryRecvError::Lagged(36))
+    );
+    out.clear();
+    assert_eq!(rx.try_recv_batch_into(&mut out, 64), Ok(64));
+    assert_eq!(out[0], 136);
+    assert_eq!(out[63], 199);
+    drop(tx);
+    assert_eq!(
+        rx.try_recv_batch_into(&mut out, 4),
+        Err(TryRecvError::Closed)
+    );
+    let drop_count: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    #[derive(Clone, Debug)]
+    struct BatchDrop {
+        drops: Arc<AtomicUsize>,
+        val: usize,
+    }
+    impl Drop for BatchDrop {
+        fn drop(&mut self) {
+            let _: usize = self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    {
+        let dtx: Broadcast<BatchDrop> = Broadcast::new(16);
+        let mut drx: BroadcastReceiver<BatchDrop> = dtx.subscribe();
+        let sent: usize = dtx.send_batch((0..50usize).map(|val: usize| BatchDrop {
+            drops: Arc::clone(&drop_count),
+            val,
+        }));
+        assert_eq!(sent, 50);
+        let mut dout: Vec<BatchDrop> = Vec::new();
+        assert_eq!(
+            drx.try_recv_batch_into(&mut dout, 16),
+            Err(TryRecvError::Lagged(34))
+        );
+        assert_eq!(drx.try_recv_batch_into(&mut dout, 16), Ok(16));
+        assert_eq!(dout[0].val, 34);
+        assert_eq!(dout[15].val, 49);
+    }
+    assert_eq!(drop_count.load(Ordering::Relaxed), 66);
+}

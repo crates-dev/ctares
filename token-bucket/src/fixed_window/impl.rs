@@ -368,6 +368,41 @@ impl FixedWindowCell {
         Self::try_direct_window(atomic, config, now_ns, 1, current)
     }
 
+    /// Executes a hoisted-window unit-cost fixed-window check for batched evaluation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `&FixedWindowConfig` - Fixed-window configuration.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Precomputed shifted window tag (`cur_win_low << count_bits`).
+    /// - `u64` - Precomputed nanoseconds remaining in the current window.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub(crate) fn check_one_batch_atomic(
+        atomic: &AtomicU64,
+        config: &FixedWindowConfig,
+        now_ns: u64,
+        win_prefix: u64,
+        base_rem_ns: u64,
+    ) -> RateLimitDecision {
+        let limit: u64 = config.get_limit();
+        let max_used_before: u64 = limit - 1;
+        let current: u64 = atomic.load(Ordering::Relaxed);
+        let delta: u64 = current ^ win_prefix;
+        if delta <= max_used_before
+            && atomic
+                .compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return RateLimitDecision::new(true, max_used_before - delta, base_rem_ns, 0, limit);
+        }
+        Self::check_n_atomic_slow(atomic, *config, now_ns, 1)
+    }
+
     /// Lock-free fixed-window check and consumption against a raw atomic word.
     ///
     /// # Arguments

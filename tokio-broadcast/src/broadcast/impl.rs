@@ -18,6 +18,57 @@ impl Drop for RingLockGuard<'_> {
     }
 }
 
+/// Stack staging helpers for [`StackChunk`].
+impl<T> StackChunk<T> {
+    /// Creates an empty stack staging chunk with zero heap allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty stack chunk.
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [const { MaybeUninit::uninit() }; SEND_BATCH_CHUNK],
+            len: 0,
+        }
+    }
+
+    /// Appends `value` to the chunk without bounds checking (caller guarantees `len < SEND_BATCH_CHUNK`).
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - Value to stage in the next slot.
+    #[inline(always)]
+    pub(crate) unsafe fn push_unchecked(&mut self, value: T) {
+        let Self { buf, len } = self;
+        let idx: usize = *len;
+        unsafe {
+            buf.get_unchecked_mut(idx).write(value);
+        }
+        *len = idx + 1;
+    }
+}
+
+/// Drops any remaining staged values inside [`StackChunk`] when it leaves scope.
+impl<T> Drop for StackChunk<T> {
+    /// Drops `0..len` initialized slots when `T` requires drop.
+    #[inline(always)]
+    fn drop(&mut self) {
+        if !mem::needs_drop::<T>() {
+            return;
+        }
+        let Self { buf, len } = self;
+        let count: usize = *len;
+        let mut idx: usize = 0;
+        while idx < count {
+            unsafe {
+                buf.get_unchecked_mut(idx).assume_init_drop();
+            }
+            idx += 1;
+        }
+    }
+}
+
 /// Construction and cancellation-safe release for [`WaiterGuard`].
 impl<'a> WaiterGuard<'a> {
     /// Increments `waiters` by `inc` with `SeqCst` ordering and returns a release guard.
@@ -59,7 +110,6 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
     ///
     /// - `Self` - Initialized shared ring state.
     pub(crate) fn new(capacity: usize) -> Self {
-        ensure_membarrier_registered();
         let cap: usize = capacity.next_power_of_two();
         let mut slots: Vec<UnsafeCell<MaybeUninit<T>>> = Vec::with_capacity(cap);
         let mut idx: usize = 0;
@@ -71,12 +121,12 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
             rx_count: AtomicUsize::new(0),
             lock: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            waiters: AtomicU64::new(0),
-            tail: AtomicU64::new(0),
+            tail_waiter: AtomicU64::new(0),
             cap,
             mask: cap - 1,
             slots: slots.into_boxed_slice(),
             tx_count: AtomicUsize::new(1),
+            waiters: AtomicU64::new(0),
             notify: Notify::new(),
             park_lock: AtomicBool::new(false),
             parked_threads: UnsafeCell::new(Vec::new()),
@@ -116,7 +166,7 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
         RingLockGuard { lock: flag }
     }
 
-    /// Acquires the channel ring lock.
+    /// Acquires the channel ring spinlock.
     ///
     /// # Returns
     ///
@@ -125,66 +175,6 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
     pub(crate) fn lock(&self) -> RingLockGuard<'_> {
         let Self { lock, .. } = self;
         Self::lock_flag(lock)
-    }
-
-    /// Publishes the updated `tail` with platform-appropriate Dekker visibility.
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Next monotonic tail sequence number.
-    #[inline(always)]
-    pub(crate) fn publish_tail(&self, next_tail: u64) {
-        let Self { tail, .. } = self;
-        #[cfg(target_os = "linux")]
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        tail.store(next_tail, Ordering::Release);
-        #[cfg(target_os = "windows")]
-        tail.store(next_tail, Ordering::Release);
-        #[cfg(not(target_os = "windows"))]
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        tail.store(next_tail, Ordering::SeqCst);
-    }
-
-    /// Checks whether any async or blocking receivers are registered as waiting.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when at least one receiver waiter must be notified.
-    #[inline(always)]
-    pub(crate) fn has_waiters(&self) -> bool {
-        let Self { waiters, .. } = self;
-        #[cfg(target_os = "linux")]
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            compiler_fence(Ordering::SeqCst);
-            waiters.load(Ordering::Relaxed) != 0
-        }
-        #[cfg(target_os = "windows")]
-        {
-            compiler_fence(Ordering::SeqCst);
-            waiters.load(Ordering::Relaxed) != 0
-        }
-        #[cfg(not(target_os = "windows"))]
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        {
-            waiters.load(Ordering::SeqCst) != 0
-        }
-    }
-
-    /// Issues the cold waiter-side Dekker barrier paired with [`Self::publish_tail`].
-    #[inline(always)]
-    pub(crate) fn issue_waiter_barrier() {
-        #[cfg(target_os = "linux")]
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        issue_asymmetric_writer_barrier();
-        #[cfg(target_os = "windows")]
-        issue_asymmetric_writer_barrier();
-        #[cfg(not(target_os = "windows"))]
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        fence(Ordering::SeqCst);
     }
 
     /// Registers `thread` in the blocking waiter list.
@@ -251,8 +241,17 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
     #[cold]
     #[inline(never)]
     pub(crate) fn close(&self) {
-        let Self { closed, .. } = self;
-        closed.store(true, Ordering::SeqCst);
+        {
+            let _guard: RingLockGuard<'_> = self.lock();
+            let Self {
+                closed,
+                tail_waiter,
+                ..
+            } = self;
+            closed.store(true, Ordering::Release);
+            let tw: u64 = tail_waiter.load(Ordering::Relaxed);
+            tail_waiter.store(tw & !WAITER_BIT, Ordering::Release);
+        }
         self.wake_waiters();
     }
 }
@@ -265,9 +264,13 @@ impl<T: BroadcastTrait> Drop for BroadcastInner<T> {
             return;
         }
         let Self {
-            tail, cap, slots, ..
+            tail_waiter,
+            cap,
+            slots,
+            ..
         } = self;
-        let count: usize = (tail.load(Ordering::Relaxed) as usize).min(*cap);
+        let tail: u64 = tail_waiter.load(Ordering::Relaxed) >> TAIL_SHIFT;
+        let count: usize = (tail as usize).min(*cap);
         let mut idx: usize = 0;
         while idx < count {
             unsafe {
@@ -390,7 +393,7 @@ impl<T: BroadcastTrait> Broadcast<T> {
         let next: u64 = {
             let _guard: RingLockGuard<'_> = inner.lock();
             let _: usize = inner.rx_count.fetch_add(1, Ordering::AcqRel);
-            inner.tail.load(Ordering::Relaxed)
+            inner.tail_waiter.load(Ordering::Relaxed) >> TAIL_SHIFT
         };
         BroadcastReceiver {
             inner: Arc::clone(inner),
@@ -414,12 +417,13 @@ impl<T: BroadcastTrait> Broadcast<T> {
         if rx == 0 {
             return Err(SendError(data));
         }
-        let old: Option<T> = {
+        let (tw, prev): (u64, Option<T>) = {
             let _guard: RingLockGuard<'_> = inner.lock();
-            let pos: u64 = inner.tail.load(Ordering::Relaxed);
+            let tw: u64 = inner.tail_waiter.load(Ordering::Relaxed);
+            let pos: u64 = tw >> TAIL_SHIFT;
             let slot_ptr: *mut MaybeUninit<T> =
                 unsafe { inner.slots.get_unchecked((pos as usize) & inner.mask).get() };
-            let prev: Option<T> = if mem::needs_drop::<T>() && pos >= inner.cap as u64 {
+            let old: Option<T> = if mem::needs_drop::<T>() && pos >= inner.cap as u64 {
                 Some(unsafe { ptr::read(slot_ptr).assume_init() })
             } else {
                 None
@@ -427,20 +431,66 @@ impl<T: BroadcastTrait> Broadcast<T> {
             unsafe {
                 (*slot_ptr).write(data);
             }
-            inner.publish_tail(pos + 1);
-            prev
+            inner
+                .tail_waiter
+                .store((pos + 1) << TAIL_SHIFT, Ordering::Release);
+            (tw, old)
         };
-        if inner.has_waiters() {
+        if (tw & WAITER_BIT) != 0 {
             inner.wake_waiters();
         }
-        drop(old);
+        drop(prev);
         Ok(rx)
     }
 
-    /// Broadcasts all items in `items` to active receivers, returning the number delivered.
+    /// Publishes a staged chunk of `1..=SEND_BATCH_CHUNK` messages under a single ring lock.
     ///
-    /// Performs a single lock-free `receiver_count()` pre-check before iterating to avoid
-    /// redundant atomic loads when no subscribers are connected.
+    /// # Arguments
+    ///
+    /// - `&BroadcastInner<T>` - Shared ring state.
+    /// - `&mut StackChunk<T>` - Non-empty staged message chunk drained into the ring.
+    #[inline(always)]
+    fn commit_send_chunk(inner: &BroadcastInner<T>, chunk: &mut StackChunk<T>) {
+        let count: usize = chunk.len;
+        chunk.len = 0;
+        let mut displaced: StackChunk<T> = StackChunk::new();
+        let tw: u64 = {
+            let _guard: RingLockGuard<'_> = inner.lock();
+            let tw: u64 = inner.tail_waiter.load(Ordering::Relaxed);
+            let mut pos: u64 = tw >> TAIL_SHIFT;
+            let mask: usize = inner.mask;
+            let cap_u64: u64 = inner.cap as u64;
+            let mut idx: usize = 0;
+            while idx < count {
+                let item: T = unsafe { chunk.buf.get_unchecked(idx).assume_init_read() };
+                let slot_ptr: *mut MaybeUninit<T> =
+                    unsafe { inner.slots.get_unchecked((pos as usize) & mask).get() };
+                if mem::needs_drop::<T>() && pos >= cap_u64 {
+                    unsafe {
+                        displaced.push_unchecked(ptr::read(slot_ptr).assume_init());
+                    }
+                }
+                unsafe {
+                    (*slot_ptr).write(item);
+                }
+                pos += 1;
+                idx += 1;
+            }
+            inner
+                .tail_waiter
+                .store(pos << TAIL_SHIFT, Ordering::Release);
+            tw
+        };
+        if (tw & WAITER_BIT) != 0 {
+            inner.wake_waiters();
+        }
+        drop(displaced);
+    }
+
+    /// Broadcasts all items in `items` to active receivers, amortizing ring locking across chunks.
+    ///
+    /// Stages items in a zero-allocation stack chunk outside the lock to preserve full panic and
+    /// reentrancy safety, then commits up to 32 items per atomic lock acquisition.
     ///
     /// # Arguments
     ///
@@ -454,14 +504,26 @@ impl<T: BroadcastTrait> Broadcast<T> {
     where
         I: IntoIterator<Item = T>,
     {
-        if self.get_inner().rx_count.load(Ordering::Relaxed) == 0 {
+        let inner: &BroadcastInner<T> = self.get_inner();
+        if inner.rx_count.load(Ordering::Relaxed) == 0 {
             return 0;
         }
         let mut delivered: usize = 0;
+        let mut chunk: StackChunk<T> = StackChunk::new();
         for item in items {
-            if self.send(item).is_ok() {
-                delivered += 1;
+            if inner.rx_count.load(Ordering::Relaxed) == 0 {
+                break;
             }
+            unsafe {
+                chunk.push_unchecked(item);
+            }
+            delivered += 1;
+            if chunk.len == SEND_BATCH_CHUNK {
+                Self::commit_send_chunk(inner, &mut chunk);
+            }
+        }
+        if chunk.len > 0 {
+            Self::commit_send_chunk(inner, &mut chunk);
         }
         delivered
     }
@@ -513,6 +575,37 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
         }
     }
 
+    /// Attempts to receive under `lock`, atomically arming `WAITER_BIT` if still empty.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<T, RecvError>>` - Resolved receive outcome, or `None` once armed to wait.
+    #[inline(always)]
+    fn try_recv_or_arm_waiter(&mut self) -> Option<Result<T, RecvError>> {
+        let Self { inner, next } = self;
+        let _guard: RingLockGuard<'_> = inner.lock();
+        let tw: u64 = inner.tail_waiter.load(Ordering::Relaxed);
+        let tail: u64 = tw >> TAIL_SHIFT;
+        if *next == tail {
+            if inner.closed.load(Ordering::Acquire) {
+                return Some(Err(RecvError::Closed));
+            }
+            inner.tail_waiter.store(tw | WAITER_BIT, Ordering::Release);
+            return None;
+        }
+        let earliest: u64 = tail.saturating_sub(inner.cap as u64);
+        if *next < earliest {
+            let skipped: u64 = earliest - *next;
+            *next = earliest;
+            return Some(Err(RecvError::Lagged(skipped)));
+        }
+        let pos: u64 = *next;
+        *next = pos + 1;
+        let slot_ptr: *const MaybeUninit<T> =
+            unsafe { inner.slots.get_unchecked((pos as usize) & inner.mask).get() };
+        Some(Ok(unsafe { (*slot_ptr).assume_init_ref().clone() }))
+    }
+
     /// Cold asynchronous wait loop entered only when no message is immediately available.
     ///
     /// # Returns
@@ -525,8 +618,7 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
             let mut notified: Pin<&mut Notified<'_>> = pin!(inner.notify.notified());
             notified.as_mut().enable();
             let _waiter: WaiterGuard<'_> = WaiterGuard::enter(&inner.waiters, ASYNC_WAITER_INC);
-            BroadcastInner::<T>::issue_waiter_barrier();
-            if let Some(res) = self.try_recv_for_wait() {
+            if let Some(res) = self.try_recv_or_arm_waiter() {
                 return res;
             }
             notified.await;
@@ -547,8 +639,7 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
             let inner: Arc<BroadcastInner<T>> = Arc::clone(self.get_inner());
             inner.register_parked_thread(me.clone());
             let _waiter: WaiterGuard<'_> = WaiterGuard::enter(&inner.waiters, SYNC_WAITER_INC);
-            BroadcastInner::<T>::issue_waiter_barrier();
-            if let Some(res) = self.try_recv_for_wait() {
+            if let Some(res) = self.try_recv_or_arm_waiter() {
                 inner.unregister_parked_thread(my_id);
                 return res;
             }
@@ -577,14 +668,14 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
     #[inline(always)]
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         let Self { inner, next } = self;
-        if *next == inner.tail.load(Ordering::Acquire) {
+        if *next == (inner.tail_waiter.load(Ordering::Acquire) >> TAIL_SHIFT) {
             if inner.closed.load(Ordering::Acquire) {
                 return Err(TryRecvError::Closed);
             }
             return Err(TryRecvError::Empty);
         }
         let _guard: RingLockGuard<'_> = inner.lock();
-        let tail: u64 = inner.tail.load(Ordering::Relaxed);
+        let tail: u64 = inner.tail_waiter.load(Ordering::Relaxed) >> TAIL_SHIFT;
         let earliest: u64 = tail.saturating_sub(inner.cap as u64);
         if *next < earliest {
             let skipped: u64 = earliest - *next;
@@ -596,6 +687,58 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
         let slot_ptr: *const MaybeUninit<T> =
             unsafe { inner.slots.get_unchecked((pos as usize) & inner.mask).get() };
         Ok(unsafe { (*slot_ptr).assume_init_ref().clone() })
+    }
+
+    /// Attempts to drain up to `max` pending messages into `out` under a single ring lock acquisition.
+    ///
+    /// Uses a wait-free atomic check when empty to avoid locking or writing when no messages are ready.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<T>` - Destination buffer appended with cloned messages.
+    /// - `usize` - Maximum number of messages to receive in this batch.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<usize, TryRecvError>` - Number of messages appended, or empty/lagged/closed error.
+    #[inline]
+    pub fn try_recv_batch_into(
+        &mut self,
+        out: &mut Vec<T>,
+        max: usize,
+    ) -> Result<usize, TryRecvError> {
+        if max == 0 {
+            return Ok(0);
+        }
+        let Self { inner, next } = self;
+        if *next == (inner.tail_waiter.load(Ordering::Acquire) >> TAIL_SHIFT) {
+            if inner.closed.load(Ordering::Acquire) {
+                return Err(TryRecvError::Closed);
+            }
+            return Err(TryRecvError::Empty);
+        }
+        let _guard: RingLockGuard<'_> = inner.lock();
+        let tail: u64 = inner.tail_waiter.load(Ordering::Relaxed) >> TAIL_SHIFT;
+        let earliest: u64 = tail.saturating_sub(inner.cap as u64);
+        if *next < earliest {
+            let skipped: u64 = earliest - *next;
+            *next = earliest;
+            return Err(TryRecvError::Lagged(skipped));
+        }
+        let take: usize = ((tail - *next) as usize).min(max);
+        out.reserve(take);
+        let mask: usize = inner.mask;
+        let mut count: usize = 0;
+        while count < take {
+            let pos: u64 = *next;
+            let slot_ptr: *const MaybeUninit<T> =
+                unsafe { inner.slots.get_unchecked((pos as usize) & mask).get() };
+            let item: T = unsafe { (*slot_ptr).assume_init_ref().clone() };
+            out.push(item);
+            *next = pos + 1;
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// Receives the next value for this receiver, blocking the current thread until available.
@@ -622,7 +765,7 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
         let next: u64 = {
             let _guard: RingLockGuard<'_> = inner.lock();
             let _: usize = inner.rx_count.fetch_add(1, Ordering::AcqRel);
-            inner.tail.load(Ordering::Relaxed)
+            inner.tail_waiter.load(Ordering::Relaxed) >> TAIL_SHIFT
         };
         Self {
             inner: Arc::clone(inner),
@@ -638,7 +781,7 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
     #[inline(always)]
     pub fn len(&self) -> usize {
         let Self { inner, next } = self;
-        inner.tail.load(Ordering::Acquire).saturating_sub(*next) as usize
+        (inner.tail_waiter.load(Ordering::Acquire) >> TAIL_SHIFT).saturating_sub(*next) as usize
     }
 
     /// Returns `true` when there are no unread messages queued for this receiver.

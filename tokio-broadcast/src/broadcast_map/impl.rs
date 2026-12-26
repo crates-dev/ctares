@@ -64,23 +64,41 @@ impl<T> BroadcastShardTable<T>
 where
     T: BroadcastTrait,
 {
-    /// Allocates an empty open-addressing table with power-of-two capacity `cap`.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - Power-of-two slot capacity (`>= SHARD_TABLE_MIN_CAP`).
+    /// Allocates an empty open-addressing table with initial inline capacity `SHARD_TABLE_MIN_CAP`.
     ///
     /// # Returns
     ///
-    /// - `Self` - Empty table with pre-allocated `ctrl` and `slots`.
-    fn with_capacity(cap: usize) -> Self {
-        let mut slots: Vec<Option<BroadcastSlot<T>>> = Vec::with_capacity(cap);
-        slots.resize_with(cap, || None);
+    /// - `Self` - Empty table with inline control metadata and pre-allocated `slots`.
+    fn with_min_capacity() -> Self {
+        let mut slots: Vec<Option<BroadcastSlot<T>>> = Vec::with_capacity(SHARD_TABLE_MIN_CAP);
+        slots.resize_with(SHARD_TABLE_MIN_CAP, || None);
         Self {
-            ctrl: vec![SLOT_EMPTY; cap],
+            cap: SHARD_TABLE_MIN_CAP,
+            inline_ctrl: [SLOT_EMPTY; SHARD_INLINE_CTRL_CAP],
+            ctrl: Vec::new(),
             slots,
             len: 0,
             tombstones: 0,
+        }
+    }
+
+    /// Returns a shared slice over the active control metadata bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Active control slice of length `cap`.
+    #[inline(always)]
+    fn ctrl_slice(&self) -> &[u8] {
+        let Self {
+            cap,
+            inline_ctrl,
+            ctrl,
+            ..
+        } = self;
+        if *cap <= SHARD_INLINE_CTRL_CAP {
+            unsafe { inline_ctrl.get_unchecked(..*cap) }
+        } else {
+            ctrl
         }
     }
 
@@ -140,9 +158,17 @@ where
     ///
     /// - `Self` - Populated open-addressing table holding both entries.
     pub(super) fn from_two(first: BroadcastSlot<T>, second: BroadcastSlot<T>) -> Self {
-        let mut table: Self = Self::with_capacity(SHARD_TABLE_MIN_CAP);
-        Self::place_unique(&mut table.ctrl, &mut table.slots, first);
-        Self::place_unique(&mut table.ctrl, &mut table.slots, second);
+        let mut table: Self = Self::with_min_capacity();
+        Self::place_unique(
+            &mut table.inline_ctrl[..SHARD_TABLE_MIN_CAP],
+            &mut table.slots,
+            first,
+        );
+        Self::place_unique(
+            &mut table.inline_ctrl[..SHARD_TABLE_MIN_CAP],
+            &mut table.slots,
+            second,
+        );
         table.len = 2;
         table
     }
@@ -159,7 +185,8 @@ where
     /// - `Option<&Broadcast<T>>` - Matching channel reference if present.
     #[inline]
     pub(super) fn get_by_hash(&self, hash: u64, key: &str) -> Option<&Broadcast<T>> {
-        let Self { ctrl, slots, .. } = self;
+        let ctrl: &[u8] = self.ctrl_slice();
+        let Self { slots, .. } = self;
         let mask: usize = ctrl.len() - 1;
         let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
@@ -191,18 +218,32 @@ where
     /// - `usize` - Power-of-two capacity (`>= SHARD_TABLE_MIN_CAP`).
     fn rehash(&mut self, new_cap: usize) {
         let Self {
+            cap,
+            inline_ctrl,
             ctrl,
             slots,
             tombstones,
             ..
         } = self;
-        let mut new_ctrl: Vec<u8> = vec![SLOT_EMPTY; new_cap];
+        let mut new_inline: [u8; SHARD_INLINE_CTRL_CAP] = [SLOT_EMPTY; SHARD_INLINE_CTRL_CAP];
+        let mut new_ctrl: Vec<u8> = if new_cap <= SHARD_INLINE_CTRL_CAP {
+            Vec::new()
+        } else {
+            vec![SLOT_EMPTY; new_cap]
+        };
         let mut new_slots: Vec<Option<BroadcastSlot<T>>> = Vec::with_capacity(new_cap);
         new_slots.resize_with(new_cap, || None);
         let old_slots: Vec<Option<BroadcastSlot<T>>> = mem::replace(slots, new_slots);
+        let dst_ctrl: &mut [u8] = if new_cap <= SHARD_INLINE_CTRL_CAP {
+            &mut new_inline[..new_cap]
+        } else {
+            &mut new_ctrl
+        };
         for slot in old_slots.into_iter().flatten() {
-            Self::place_unique(&mut new_ctrl, slots, slot);
+            Self::place_unique(dst_ctrl, slots, slot);
         }
+        *cap = new_cap;
+        *inline_ctrl = new_inline;
         *ctrl = new_ctrl;
         *tombstones = 0;
     }
@@ -215,12 +256,12 @@ where
     fn ensure_capacity(&mut self) -> usize {
         let (cap, live, tombs): (usize, usize, usize) = {
             let Self {
-                ctrl,
+                cap,
                 len,
                 tombstones,
                 ..
             } = self;
-            (ctrl.len(), *len, *tombstones)
+            (*cap, *len, *tombstones)
         };
         if (live + tombs + 1) * 8 >= cap * 7 {
             let next_cap: usize = if (live + 1) * 2 <= cap { cap } else { cap * 2 };
@@ -249,11 +290,18 @@ where
     ) -> Option<Broadcast<T>> {
         let cap: usize = self.ensure_capacity();
         let Self {
-            ctrl,
+            inline_ctrl,
+            ctrl: heap_ctrl,
             slots,
             len,
             tombstones,
+            ..
         } = self;
+        let ctrl: &mut [u8] = if cap <= SHARD_INLINE_CTRL_CAP {
+            &mut inline_ctrl[..cap]
+        } else {
+            heap_ctrl
+        };
         let mask: usize = cap - 1;
         let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
@@ -312,12 +360,20 @@ where
     /// - `Option<Broadcast<T>>` - Removed channel if present.
     pub(super) fn remove_by_hash(&mut self, hash: u64, key: &str) -> Option<Broadcast<T>> {
         let Self {
-            ctrl,
+            cap,
+            inline_ctrl,
+            ctrl: heap_ctrl,
             slots,
             len,
             tombstones,
         } = self;
-        let mask: usize = ctrl.len() - 1;
+        let cap_val: usize = *cap;
+        let ctrl: &mut [u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            &mut inline_ctrl[..cap_val]
+        } else {
+            heap_ctrl
+        };
+        let mask: usize = cap_val - 1;
         let group_mask: usize = mask & !SWAR_GROUP_MASK;
         let h2: u8 = Self::h2_tag(hash);
         let key_bytes: &[u8] = key.as_bytes();
@@ -357,15 +413,22 @@ where
     /// - `usize` - Number of channels pruned from this table.
     pub(super) fn prune_empty(&mut self) -> usize {
         let Self {
-            ctrl,
+            cap,
+            inline_ctrl,
+            ctrl: heap_ctrl,
             slots,
             len,
             tombstones,
         } = self;
-        let cap: usize = ctrl.len();
+        let cap_val: usize = *cap;
+        let ctrl: &mut [u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            &mut inline_ctrl[..cap_val]
+        } else {
+            heap_ctrl
+        };
         let mut removed: usize = 0;
         let mut group: usize = 0;
-        while group < cap {
+        while group < cap_val {
             let word: u64 = unsafe { read_u64_le_at(ctrl.as_ptr(), group) };
             let group_has_empty: bool = swar_match_zero(word) != 0;
             let mut lane: usize = 0;
