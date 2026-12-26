@@ -57,6 +57,28 @@ impl WorkspaceFormatter {
         root: &Path,
         check: bool,
     ) -> Result<UnifiedFmtReport, io::Error> {
+        let max_workers: usize = available_parallelism()
+            .map(|n: NonZeroUsize| n.get())
+            .unwrap_or(1);
+        Self::format_workspace_text_files_with_cap(root, check, max_workers)
+    }
+
+    /// Discovers and formats supported non-Rust text files under `root` bounded to at most `max_workers` threads.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Root workspace directory or individual file path.
+    /// - `bool` - When `true`, verifies formatting without modifying disk.
+    /// - `usize` - Maximum worker threads (`1` avoids oversubscribing concurrent `rustfmt` children).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<UnifiedFmtReport, io::Error>` - Structured report of scanned and formatted files.
+    pub(crate) fn format_workspace_text_files_with_cap(
+        root: &Path,
+        check: bool,
+        max_workers: usize,
+    ) -> Result<UnifiedFmtReport, io::Error> {
         let ignore_rules: Vec<PrettierIgnoreRule> = if root.is_dir() {
             load_prettier_ignore(root)
         } else {
@@ -66,18 +88,21 @@ impl WorkspaceFormatter {
             .iter()
             .any(|rule: &PrettierIgnoreRule| rule.get_negated());
         let mut files: Vec<(PathBuf, FileFormatKind)> = Vec::new();
-        collect_text_files(root, root, &ignore_rules, has_negated_rules, &mut files)?;
+        collect_text_files(
+            root,
+            root,
+            &ignore_rules,
+            has_negated_rules,
+            max_workers,
+            &mut files,
+        )?;
         files.sort_by(|a: &(PathBuf, FileFormatKind), b: &(PathBuf, FileFormatKind)| a.0.cmp(&b.0));
         let total_files: usize = files.len();
-        let worker_count: usize = if total_files < FMT_PARALLEL_THRESHOLD {
+        let worker_count: usize = if max_workers <= 1 || total_files < FMT_PARALLEL_THRESHOLD {
             1
         } else {
             let scaled: usize = (total_files / FMT_FILES_PER_WORKER).max(1);
-            available_parallelism()
-                .map(|n: NonZeroUsize| n.get())
-                .unwrap_or(1)
-                .min(scaled)
-                .min(total_files)
+            max_workers.min(scaled).min(total_files)
         };
         let mut changed_files: Vec<String> = Vec::new();
         if worker_count <= 1 {
@@ -207,17 +232,14 @@ impl WorkspaceFormatter {
             return Ok(report);
         }
         if check && manifest_path.exists() {
-            let (text_res, rust_res): (
-                Result<UnifiedFmtReport, io::Error>,
-                Option<Result<(), io::Error>>,
-            ) = scope(|s: &Scope<'_, '_>| {
-                let rust_handle: ScopedJoinHandle<'_, Option<Result<(), io::Error>>> =
-                    s.spawn(|| run_parallel_rustfmt(&manifest_path, true));
-                let text_out: Result<UnifiedFmtReport, io::Error> =
-                    WorkspaceFormatter::format_workspace_text_files(&workspace_root, true);
-                let rust_out: Option<Result<(), io::Error>> = rust_handle.join().unwrap_or(None);
-                (text_out, rust_out)
-            });
+            let rust_pending: Option<Result<RustfmtPendingRun, io::Error>> =
+                spawn_parallel_rustfmt(&manifest_path, true);
+            let text_res: Result<UnifiedFmtReport, io::Error> =
+                WorkspaceFormatter::format_workspace_text_files_with_cap(&workspace_root, true, 1);
+            let rust_res: Option<Result<(), io::Error>> =
+                rust_pending.map(|spawned: Result<RustfmtPendingRun, io::Error>| {
+                    spawned.and_then(wait_parallel_rustfmt)
+                });
             let report: UnifiedFmtReport = text_res?;
             match rust_res {
                 Some(res) => res?,
@@ -253,17 +275,14 @@ impl WorkspaceFormatter {
             .filter(|p: &&Path| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         if args.check {
-            let (text_res, rust_res): (
-                Result<UnifiedFmtReport, io::Error>,
-                Option<Result<(), io::Error>>,
-            ) = scope(|s: &Scope<'_, '_>| {
-                let rust_handle: ScopedJoinHandle<'_, Option<Result<(), io::Error>>> =
-                    s.spawn(|| run_parallel_rustfmt(manifest, true));
-                let text_out: Result<UnifiedFmtReport, io::Error> =
-                    WorkspaceFormatter::format_workspace_text_files(workspace_root, true);
-                let rust_out: Option<Result<(), io::Error>> = rust_handle.join().unwrap_or(None);
-                (text_out, rust_out)
-            });
+            let rust_pending: Option<Result<RustfmtPendingRun, io::Error>> =
+                spawn_parallel_rustfmt(manifest, true);
+            let text_res: Result<UnifiedFmtReport, io::Error> =
+                WorkspaceFormatter::format_workspace_text_files_with_cap(workspace_root, true, 1);
+            let rust_res: Option<Result<(), io::Error>> =
+                rust_pending.map(|spawned: Result<RustfmtPendingRun, io::Error>| {
+                    spawned.and_then(wait_parallel_rustfmt)
+                });
             let _: UnifiedFmtReport = text_res?;
             match rust_res {
                 Some(res) => res?,

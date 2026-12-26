@@ -952,14 +952,27 @@ impl BlockedBloomFilter {
         let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
         let mut init: usize = 0;
         while init < BLOOM_BATCH_PREFETCH {
-            let (h1, h2): (u64, u64) = hash_pair(unsafe { items.get_unchecked(init) });
-            let idx: usize = (((h1 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-            ring[init] = (idx, h2);
+            let hashes: [(u64, u64); 4] = unsafe {
+                hash_pair_4(
+                    items.get_unchecked(init),
+                    items.get_unchecked(init + 1),
+                    items.get_unchecked(init + 2),
+                    items.get_unchecked(init + 3),
+                )
+            };
             let Self { blocks, .. } = self;
-            unsafe {
-                Self::prefetch_write(blocks.as_ptr().cast::<u32>().add(idx << shift));
+            let pf_base: *const u32 = blocks.as_ptr().cast::<u32>();
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (h1, h2): (u64, u64) = hashes[lane];
+                let idx: usize = (((h1 as u128).wrapping_mul(units as u128)) >> 64) as usize;
+                ring[init + lane] = (idx, h2);
+                unsafe {
+                    Self::prefetch_write(pf_base.add(idx << shift));
+                }
+                lane += 1;
             }
-            init += 1;
+            init += 4;
         }
         let mut added: usize = 0;
         let main_end: usize = len - BLOOM_BATCH_PREFETCH;
@@ -977,18 +990,22 @@ impl BlockedBloomFilter {
                     let k_table: &[[u32; 8]; 8] = ACTIVE_ONE_8.get_unchecked((k - 1) as usize);
                     while i + 4 <= main_end {
                         let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                        let s1: usize = (i + 1) & (BLOOM_BATCH_PREFETCH - 1);
-                        let s2: usize = (i + 2) & (BLOOM_BATCH_PREFETCH - 1);
-                        let s3: usize = (i + 3) & (BLOOM_BATCH_PREFETCH - 1);
                         let (idx0, h2_0): (usize, u64) = ring[s0];
-                        let (idx1, h2_1): (usize, u64) = ring[s1];
-                        let (idx2, h2_2): (usize, u64) = ring[s2];
-                        let (idx3, h2_3): (usize, u64) = ring[s3];
+                        let (idx1, h2_1): (usize, u64) = ring[s0 + 1];
+                        let (idx2, h2_2): (usize, u64) = ring[s0 + 2];
+                        let (idx3, h2_3): (usize, u64) = ring[s0 + 3];
                         let next: usize = i + BLOOM_BATCH_PREFETCH;
-                        let (nh1_0, nh2_0): (u64, u64) = hash_pair(items.get_unchecked(next));
-                        let (nh1_1, nh2_1): (u64, u64) = hash_pair(items.get_unchecked(next + 1));
-                        let (nh1_2, nh2_2): (u64, u64) = hash_pair(items.get_unchecked(next + 2));
-                        let (nh1_3, nh2_3): (u64, u64) = hash_pair(items.get_unchecked(next + 3));
+                        let [
+                            (nh1_0, nh2_0),
+                            (nh1_1, nh2_1),
+                            (nh1_2, nh2_2),
+                            (nh1_3, nh2_3),
+                        ]: [(u64, u64); 4] = hash_pair_4(
+                            items.get_unchecked(next),
+                            items.get_unchecked(next + 1),
+                            items.get_unchecked(next + 2),
+                            items.get_unchecked(next + 3),
+                        );
                         let nidx0: usize =
                             (((nh1_0 as u128).wrapping_mul(units as u128)) >> 64) as usize;
                         let nidx1: usize =
@@ -998,9 +1015,9 @@ impl BlockedBloomFilter {
                         let nidx3: usize =
                             (((nh1_3 as u128).wrapping_mul(units as u128)) >> 64) as usize;
                         ring[s0] = (nidx0, nh2_0);
-                        ring[s1] = (nidx1, nh2_1);
-                        ring[s2] = (nidx2, nh2_2);
-                        ring[s3] = (nidx3, nh2_3);
+                        ring[s0 + 1] = (nidx1, nh2_1);
+                        ring[s0 + 2] = (nidx2, nh2_2);
+                        ring[s0 + 3] = (nidx3, nh2_3);
                         Self::prefetch_write(base_ptr.add(nidx0 << 3));
                         Self::prefetch_write(base_ptr.add(nidx1 << 3));
                         Self::prefetch_write(base_ptr.add(nidx2 << 3));
@@ -1163,16 +1180,30 @@ impl BlockedBloomFilter {
         let shift: usize = if is_half { 3 } else { 4 };
         let Self { blocks, .. } = self;
         let base_ptr: *const u32 = blocks.as_ptr().cast::<u32>();
-        let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
+        let mut ring: [(*const u32, u64); BLOOM_BATCH_PREFETCH] =
+            [(base_ptr, 0); BLOOM_BATCH_PREFETCH];
         let mut init: usize = 0;
         while init < BLOOM_BATCH_PREFETCH {
-            let (h1, h2): (u64, u64) = hash_pair(unsafe { items.get_unchecked(init) });
-            let idx: usize = (((h1 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-            ring[init] = (idx, h2);
-            unsafe {
-                Self::prefetch_read(base_ptr.add(idx << shift));
+            let hashes: [(u64, u64); 4] = unsafe {
+                hash_pair_4(
+                    items.get_unchecked(init),
+                    items.get_unchecked(init + 1),
+                    items.get_unchecked(init + 2),
+                    items.get_unchecked(init + 3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (h1, h2): (u64, u64) = hashes[lane];
+                let idx: usize = (((h1 as u128).wrapping_mul(units as u128)) >> 64) as usize;
+                let ptr: *const u32 = unsafe { base_ptr.add(idx << shift) };
+                ring[init + lane] = (ptr, h2);
+                unsafe {
+                    Self::prefetch_read(ptr);
+                }
+                lane += 1;
             }
-            init += 1;
+            init += 4;
         }
         let main_end: usize = len - BLOOM_BATCH_PREFETCH;
         let mut i: usize = 0;
@@ -1184,41 +1215,22 @@ impl BlockedBloomFilter {
                     let salt_ptr: *const u32 = BLOOM_SALT.as_ptr();
                     let salt0: uint32x4_t = vld1q_u32(salt_ptr);
                     let salt1: uint32x4_t = vld1q_u32(salt_ptr.add(4));
+                    let vone: uint32x4_t = vdupq_n_u32(1);
                     let k_table: &[[u32; 8]; 8] = ACTIVE_ONE_8.get_unchecked((k - 1) as usize);
                     while i + 4 <= main_end {
                         let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                        let s1: usize = (i + 1) & (BLOOM_BATCH_PREFETCH - 1);
-                        let s2: usize = (i + 2) & (BLOOM_BATCH_PREFETCH - 1);
-                        let s3: usize = (i + 3) & (BLOOM_BATCH_PREFETCH - 1);
-                        let (idx0, h2_0): (usize, u64) = ring[s0];
-                        let (idx1, h2_1): (usize, u64) = ring[s1];
-                        let (idx2, h2_2): (usize, u64) = ring[s2];
-                        let (idx3, h2_3): (usize, u64) = ring[s3];
-                        let next: usize = i + BLOOM_BATCH_PREFETCH;
-                        let (nh1_0, nh2_0): (u64, u64) = hash_pair(items.get_unchecked(next));
-                        let (nh1_1, nh2_1): (u64, u64) = hash_pair(items.get_unchecked(next + 1));
-                        let (nh1_2, nh2_2): (u64, u64) = hash_pair(items.get_unchecked(next + 2));
-                        let (nh1_3, nh2_3): (u64, u64) = hash_pair(items.get_unchecked(next + 3));
-                        let nidx0: usize =
-                            (((nh1_0 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-                        let nidx1: usize =
-                            (((nh1_1 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-                        let nidx2: usize =
-                            (((nh1_2 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-                        let nidx3: usize =
-                            (((nh1_3 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-                        ring[s0] = (nidx0, nh2_0);
-                        ring[s1] = (nidx1, nh2_1);
-                        ring[s2] = (nidx2, nh2_2);
-                        ring[s3] = (nidx3, nh2_3);
-                        Self::prefetch_read(base_ptr.add(nidx0 << 3));
-                        Self::prefetch_read(base_ptr.add(nidx1 << 3));
-                        Self::prefetch_read(base_ptr.add(nidx2 << 3));
-                        Self::prefetch_read(base_ptr.add(nidx3 << 3));
-                        let p0: *const u32 = base_ptr.add(idx0 << 3);
-                        let p1: *const u32 = base_ptr.add(idx1 << 3);
-                        let p2: *const u32 = base_ptr.add(idx2 << 3);
-                        let p3: *const u32 = base_ptr.add(idx3 << 3);
+                        let (p0, h2_0): (*const u32, u64) = ring[s0];
+                        let (p1, h2_1): (*const u32, u64) = ring[s0 + 1];
+                        let (p2, h2_2): (*const u32, u64) = ring[s0 + 2];
+                        let (p3, h2_3): (*const u32, u64) = ring[s0 + 3];
+                        let b0_a: uint32x4_t = vld1q_u32(p0);
+                        let b0_b: uint32x4_t = vld1q_u32(p0.add(4));
+                        let b1_a: uint32x4_t = vld1q_u32(p1);
+                        let b1_b: uint32x4_t = vld1q_u32(p1.add(4));
+                        let b2_a: uint32x4_t = vld1q_u32(p2);
+                        let b2_b: uint32x4_t = vld1q_u32(p2.add(4));
+                        let b3_a: uint32x4_t = vld1q_u32(p3);
+                        let b3_b: uint32x4_t = vld1q_u32(p3.add(4));
                         let vh0: uint32x4_t = vdupq_n_u32(h2_0 as u32);
                         let vh1: uint32x4_t = vdupq_n_u32(h2_1 as u32);
                         let vh2: uint32x4_t = vdupq_n_u32(h2_2 as u32);
@@ -1236,76 +1248,107 @@ impl BlockedBloomFilter {
                                 vld1q_u32(o0),
                                 vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh0, salt0))),
                             ),
-                            vld1q_u32(p0),
+                            b0_a,
                         );
                         let m0_b: uint32x4_t = vbicq_u32(
                             vshlq_u32(
                                 vld1q_u32(o0.add(4)),
                                 vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh0, salt1))),
                             ),
-                            vld1q_u32(p0.add(4)),
+                            b0_b,
                         );
                         let m1_a: uint32x4_t = vbicq_u32(
                             vshlq_u32(
                                 vld1q_u32(o1),
                                 vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh1, salt0))),
                             ),
-                            vld1q_u32(p1),
+                            b1_a,
                         );
                         let m1_b: uint32x4_t = vbicq_u32(
                             vshlq_u32(
                                 vld1q_u32(o1.add(4)),
                                 vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh1, salt1))),
                             ),
-                            vld1q_u32(p1.add(4)),
+                            b1_b,
                         );
                         let m2_a: uint32x4_t = vbicq_u32(
                             vshlq_u32(
                                 vld1q_u32(o2),
                                 vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh2, salt0))),
                             ),
-                            vld1q_u32(p2),
+                            b2_a,
                         );
                         let m2_b: uint32x4_t = vbicq_u32(
                             vshlq_u32(
                                 vld1q_u32(o2.add(4)),
                                 vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh2, salt1))),
                             ),
-                            vld1q_u32(p2.add(4)),
+                            b2_b,
                         );
                         let m3_a: uint32x4_t = vbicq_u32(
                             vshlq_u32(
                                 vld1q_u32(o3),
                                 vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh3, salt0))),
                             ),
-                            vld1q_u32(p3),
+                            b3_a,
                         );
                         let m3_b: uint32x4_t = vbicq_u32(
                             vshlq_u32(
                                 vld1q_u32(o3.add(4)),
                                 vreinterpretq_s32_u32(vshrq_n_u32::<27>(vmulq_u32(vh3, salt1))),
                             ),
-                            vld1q_u32(p3.add(4)),
+                            b3_b,
                         );
-                        dst.add(i).write(vmaxvq_u32(vorrq_u32(m0_a, m0_b)) == 0);
-                        dst.add(i + 1).write(vmaxvq_u32(vorrq_u32(m1_a, m1_b)) == 0);
-                        dst.add(i + 2).write(vmaxvq_u32(vorrq_u32(m2_a, m2_b)) == 0);
-                        dst.add(i + 3).write(vmaxvq_u32(vorrq_u32(m3_a, m3_b)) == 0);
+                        let v0: uint32x4_t = vorrq_u32(m0_a, m0_b);
+                        let v1: uint32x4_t = vorrq_u32(m1_a, m1_b);
+                        let v2: uint32x4_t = vorrq_u32(m2_a, m2_b);
+                        let v3: uint32x4_t = vorrq_u32(m3_a, m3_b);
+                        let p0123: uint32x4_t = vpmaxq_u32(vpmaxq_u32(v0, v1), vpmaxq_u32(v2, v3));
+                        let hits: uint32x4_t = vandq_u32(vceqzq_u32(p0123), vone);
+                        let n16: uint16x4_t = vmovn_u32(hits);
+                        let n8: uint8x8_t = vmovn_u16(vcombine_u16(n16, n16));
+                        let packed: u32 = vget_lane_u32(vreinterpret_u32_u8(n8), 0);
+                        dst.add(i).cast::<u32>().write_unaligned(packed);
+                        let next: usize = i + BLOOM_BATCH_PREFETCH;
+                        let [
+                            (nh1_0, nh2_0),
+                            (nh1_1, nh2_1),
+                            (nh1_2, nh2_2),
+                            (nh1_3, nh2_3),
+                        ]: [(u64, u64); 4] = hash_pair_4(
+                            items.get_unchecked(next),
+                            items.get_unchecked(next + 1),
+                            items.get_unchecked(next + 2),
+                            items.get_unchecked(next + 3),
+                        );
+                        let np0: *const u32 = base_ptr.add(
+                            ((((nh1_0 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        );
+                        let np1: *const u32 = base_ptr.add(
+                            ((((nh1_1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        );
+                        let np2: *const u32 = base_ptr.add(
+                            ((((nh1_2 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        );
+                        let np3: *const u32 = base_ptr.add(
+                            ((((nh1_3 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        );
+                        ring[s0] = (np0, nh2_0);
+                        ring[s0 + 1] = (np1, nh2_1);
+                        ring[s0 + 2] = (np2, nh2_2);
+                        ring[s0 + 3] = (np3, nh2_3);
+                        Self::prefetch_read(np0);
+                        Self::prefetch_read(np1);
+                        Self::prefetch_read(np2);
+                        Self::prefetch_read(np3);
                         i += 4;
                     }
                     while i < main_end {
-                        let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                        let (idx, h2): (usize, u64) = ring[slot];
-                        let (nh1, nh2): (u64, u64) =
-                            hash_pair(items.get_unchecked(i + BLOOM_BATCH_PREFETCH));
-                        let nidx: usize =
-                            (((nh1 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-                        ring[slot] = (nidx, nh2);
-                        Self::prefetch_read(base_ptr.add(nidx << 3));
+                        let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                        let (ptr, h2): (*const u32, u64) = ring[s];
                         let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
                         let one_ptr: *const u32 =
                             k_table.get_unchecked(((h2 >> 32) as usize) & 7).as_ptr();
-                        let ptr: *const u32 = base_ptr.add(idx << 3);
                         let m0: uint32x4_t = vbicq_u32(
                             vshlq_u32(
                                 vld1q_u32(one_ptr),
@@ -1321,15 +1364,21 @@ impl BlockedBloomFilter {
                             vld1q_u32(ptr.add(4)),
                         );
                         dst.add(i).write(vmaxvq_u32(vorrq_u32(m0, m1)) == 0);
+                        let (nh1, nh2): (u64, u64) =
+                            hash_pair(items.get_unchecked(i + BLOOM_BATCH_PREFETCH));
+                        let np: *const u32 = base_ptr.add(
+                            ((((nh1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        );
+                        ring[s] = (np, nh2);
+                        Self::prefetch_read(np);
                         i += 1;
                     }
                     while i < len {
-                        let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                        let (idx, h2): (usize, u64) = ring[slot];
+                        let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                        let (ptr, h2): (*const u32, u64) = ring[s];
                         let vh: uint32x4_t = vdupq_n_u32(h2 as u32);
                         let one_ptr: *const u32 =
                             k_table.get_unchecked(((h2 >> 32) as usize) & 7).as_ptr();
-                        let ptr: *const u32 = base_ptr.add(idx << 3);
                         let m0: uint32x4_t = vbicq_u32(
                             vshlq_u32(
                                 vld1q_u32(one_ptr),
@@ -1351,25 +1400,93 @@ impl BlockedBloomFilter {
             }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
             {
-                while i < main_end {
-                    let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                    let (idx, h2): (usize, u64) = ring[slot];
-                    let (nh1, nh2): (u64, u64) =
-                        hash_pair(unsafe { items.get_unchecked(i + BLOOM_BATCH_PREFETCH) });
-                    let nidx: usize = (((nh1 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-                    ring[slot] = (nidx, nh2);
+                while i + 4 <= main_end {
+                    let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                    let (p0, h2_0): (*const u32, u64) = ring[s0];
+                    let (p1, h2_1): (*const u32, u64) = ring[s0 + 1];
+                    let (p2, h2_2): (*const u32, u64) = ring[s0 + 2];
+                    let (p3, h2_3): (*const u32, u64) = ring[s0 + 3];
+                    let idx0: usize = (unsafe { p0.offset_from(base_ptr) } as usize) >> 3;
+                    let idx1: usize = (unsafe { p1.offset_from(base_ptr) } as usize) >> 3;
+                    let idx2: usize = (unsafe { p2.offset_from(base_ptr) } as usize) >> 3;
+                    let idx3: usize = (unsafe { p3.offset_from(base_ptr) } as usize) >> 3;
                     unsafe {
-                        Self::prefetch_read(base_ptr.add(nidx << 3));
+                        dst.add(i).write(self.contains_half_at(idx0, h2_0));
+                        dst.add(i + 1).write(self.contains_half_at(idx1, h2_1));
+                        dst.add(i + 2).write(self.contains_half_at(idx2, h2_2));
+                        dst.add(i + 3).write(self.contains_half_at(idx3, h2_3));
                     }
+                    let next: usize = i + BLOOM_BATCH_PREFETCH;
+                    let [
+                        (nh1_0, nh2_0),
+                        (nh1_1, nh2_1),
+                        (nh1_2, nh2_2),
+                        (nh1_3, nh2_3),
+                    ]: [(u64, u64); 4] = unsafe {
+                        hash_pair_4(
+                            items.get_unchecked(next),
+                            items.get_unchecked(next + 1),
+                            items.get_unchecked(next + 2),
+                            items.get_unchecked(next + 3),
+                        )
+                    };
+                    let np0: *const u32 = unsafe {
+                        base_ptr.add(
+                            ((((nh1_0 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        )
+                    };
+                    let np1: *const u32 = unsafe {
+                        base_ptr.add(
+                            ((((nh1_1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        )
+                    };
+                    let np2: *const u32 = unsafe {
+                        base_ptr.add(
+                            ((((nh1_2 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        )
+                    };
+                    let np3: *const u32 = unsafe {
+                        base_ptr.add(
+                            ((((nh1_3 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        )
+                    };
+                    ring[s0] = (np0, nh2_0);
+                    ring[s0 + 1] = (np1, nh2_1);
+                    ring[s0 + 2] = (np2, nh2_2);
+                    ring[s0 + 3] = (np3, nh2_3);
+                    unsafe {
+                        Self::prefetch_read(np0);
+                        Self::prefetch_read(np1);
+                        Self::prefetch_read(np2);
+                        Self::prefetch_read(np3);
+                    }
+                    i += 4;
+                }
+                while i < main_end {
+                    let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                    let (ptr, h2): (*const u32, u64) = ring[s];
+                    let idx: usize = (unsafe { ptr.offset_from(base_ptr) } as usize) >> 3;
                     let hit: bool = self.contains_half_at(idx, h2);
                     unsafe {
                         dst.add(i).write(hit);
                     }
+                    let (nh1, nh2): (u64, u64) =
+                        hash_pair(unsafe { items.get_unchecked(i + BLOOM_BATCH_PREFETCH) });
+                    let np: *const u32 = unsafe {
+                        base_ptr.add(
+                            ((((nh1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 3,
+                        )
+                    };
+                    ring[s] = (np, nh2);
+                    unsafe {
+                        Self::prefetch_read(np);
+                    }
                     i += 1;
                 }
                 while i < len {
-                    let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                    let (idx, h2): (usize, u64) = ring[slot];
+                    let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                    let (ptr, h2): (*const u32, u64) = ring[s];
+                    let idx: usize = (unsafe { ptr.offset_from(base_ptr) } as usize) >> 3;
                     let hit: bool = self.contains_half_at(idx, h2);
                     unsafe {
                         dst.add(i).write(hit);
@@ -1379,24 +1496,29 @@ impl BlockedBloomFilter {
             }
         } else {
             while i < main_end {
-                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (idx, h2): (usize, u64) = ring[slot];
-                let (nh1, nh2): (u64, u64) =
-                    hash_pair(unsafe { items.get_unchecked(i + BLOOM_BATCH_PREFETCH) });
-                let nidx: usize = (((nh1 as u128).wrapping_mul(units as u128)) >> 64) as usize;
-                ring[slot] = (nidx, nh2);
-                unsafe {
-                    Self::prefetch_read(base_ptr.add(nidx << 4));
-                }
+                let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (ptr, h2): (*const u32, u64) = ring[s];
+                let idx: usize = (unsafe { ptr.offset_from(base_ptr) } as usize) >> 4;
                 let hit: bool = self.contains_wide_at(idx, h2);
                 unsafe {
                     dst.add(i).write(hit);
                 }
+                let (nh1, nh2): (u64, u64) =
+                    hash_pair(unsafe { items.get_unchecked(i + BLOOM_BATCH_PREFETCH) });
+                let np: *const u32 = unsafe {
+                    base_ptr
+                        .add(((((nh1 as u128).wrapping_mul(units as u128)) >> 64) as usize) << 4)
+                };
+                ring[s] = (np, nh2);
+                unsafe {
+                    Self::prefetch_read(np);
+                }
                 i += 1;
             }
             while i < len {
-                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (idx, h2): (usize, u64) = ring[slot];
+                let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (ptr, h2): (*const u32, u64) = ring[s];
+                let idx: usize = (unsafe { ptr.offset_from(base_ptr) } as usize) >> 4;
                 let hit: bool = self.contains_wide_at(idx, h2);
                 unsafe {
                     dst.add(i).write(hit);

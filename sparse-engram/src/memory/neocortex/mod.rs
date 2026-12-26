@@ -1,10 +1,10 @@
-mod r#const;
-mod r#impl;
-mod r#struct;
-mod r#type;
+mod core;
+mod inference;
+mod merge;
+mod shared;
 
-pub use r#struct::Neocortex;
+pub use shared::Neocortex;
 
-pub(crate) use {r#const::*, r#type::*};
+pub(crate) use shared::*;
 
 use super::*;

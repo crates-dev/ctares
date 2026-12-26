@@ -1808,6 +1808,336 @@ impl JwtService {
         self.validate_token_str(token.as_ref())
     }
 
+    /// Extracts the hoisted single-issuer byte slice when `validation.iss` contains at most one entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Validation` - Active validation settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Option<&[u8]>>` - `Some(None)` if no issuer check, `Some(Some(bytes))` for single issuer, `None` for multi-issuer or empty set.
+    #[inline(always)]
+    fn extract_single_iss(validation: &Validation) -> Option<Option<&[u8]>> {
+        match validation.iss.as_ref() {
+            None => Some(None),
+            Some(set) if set.len() == 1 => set.iter().next().map(|s: &String| Some(s.as_bytes())),
+            Some(_) => None,
+        }
+    }
+
+    /// Validates standard claims against hoisted issuer metadata without rescanning `HashSet` tables per token.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Validation` - Active validation settings.
+    /// - `u64` - Cached Unix timestamp in seconds.
+    /// - `usize` - Token expiration timestamp.
+    /// - `Option<usize>` - Optional not-before timestamp.
+    /// - `&str` - Token subject claim.
+    /// - `&str` - Token issuer claim.
+    /// - `Option<Option<&[u8]>>` - Pre-extracted single issuer rule from [`Self::extract_single_iss`].
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), JwtValidationError>` - `Ok(())` when all checks pass.
+    #[inline(always)]
+    fn validate_standard_claims_hoisted(
+        validation: &Validation,
+        now: u64,
+        exp: usize,
+        nbf: Option<usize>,
+        sub: &str,
+        iss: &str,
+        hoisted_iss: Option<Option<&[u8]>>,
+    ) -> Result<(), JwtValidationError> {
+        if validation.validate_exp && now.saturating_sub(validation.leeway) >= exp as u64 {
+            return Err(JwtValidationError::Expired);
+        }
+        if let Some(nbf_val) = nbf
+            && validation.validate_nbf
+            && now.saturating_add(validation.leeway) < nbf_val as u64
+        {
+            return Err(JwtValidationError::NotYetValid);
+        }
+        if let Some(correct_sub) = validation.sub.as_deref()
+            && sub != correct_sub
+        {
+            return Err(JwtValidationError::InvalidSubject);
+        }
+        match hoisted_iss {
+            Some(None) => Ok(()),
+            Some(Some(expected)) => {
+                if expected.len() == iss.len() && bytes_eq_inline(expected, iss.as_bytes()) {
+                    Ok(())
+                } else {
+                    Err(JwtValidationError::InvalidIssuer)
+                }
+            }
+            None => JwtTlsScratch::validate_standard_claims(validation, now, exp, nbf, sub, iss),
+        }
+    }
+
+    /// Validates one pre-verified Base64URL payload slice into owned [`JwtExtraJwtClaims`] on the stack fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Verified Base64URL payload bytes.
+    /// - `&Validation` - Active validation settings.
+    /// - `u64` - Cached Unix timestamp in seconds.
+    /// - `Option<Option<&[u8]>>` - Hoisted issuer rule.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<JwtExtraJwtClaims, JwtValidationError>>` - Fast-path result or `None` to fall back.
+    #[inline(always)]
+    fn decode_standard_claims_stack(
+        payload_b64: &[u8],
+        validation: &Validation,
+        now: u64,
+        hoisted_iss: Option<Option<&[u8]>>,
+    ) -> Option<Result<JwtExtraJwtClaims, JwtValidationError>> {
+        if payload_b64.len() > STACK_PAYLOAD_B64_MAX {
+            return None;
+        }
+        let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+            [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+        let stack_ptr: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
+        let decoded_len: usize = unsafe { b64url_decode_raw(payload_b64, stack_ptr)? };
+        // SAFETY: `b64url_decode_raw` initialized `decoded_len` bytes at `stack_ptr`.
+        let payload_slice: &[u8] = unsafe { slice::from_raw_parts(stack_ptr, decoded_len) };
+        let (sub, iss, exp, iat, nbf): (&str, &str, usize, usize, usize) =
+            parse_standard_claims_fast(payload_slice)?;
+        match Self::validate_standard_claims_hoisted(
+            validation,
+            now,
+            exp,
+            Some(nbf),
+            sub,
+            iss,
+            hoisted_iss,
+        ) {
+            Ok(()) => Some(Ok(JwtExtraJwtClaims {
+                sub: clone_short_str(sub),
+                iss: clone_short_str(iss),
+                exp,
+                iat,
+                nbf,
+            })),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    /// Validates a pair of JWT token slices in parallel using dual-stream ARMv8 SHA-2 when eligible.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&str; 2]` - Pair of JWT token strings.
+    ///
+    /// # Returns
+    ///
+    /// - `[Result<JwtExtraJwtClaims, JwtValidationError>; 2]` - Per-token validation outcomes.
+    #[inline]
+    fn validate_tokens_pair_str(
+        &self,
+        tokens: [&str; 2],
+    ) -> [Result<JwtExtraJwtClaims, JwtValidationError>; 2] {
+        let key: &DecodingKey = self.get_decoding_key();
+        let validation: &Validation = self.get_validation();
+        let b0: &[u8] = tokens[0].as_bytes();
+        let b1: &[u8] = tokens[1].as_bytes();
+        if let DecodingKeyKind::SecretOrDer(secret) = key.kind()
+            && key.family() == AlgorithmFamily::Hmac
+            && JwtTlsScratch::validation_supports_hs256_fast_ex(validation, false)
+            && let (Some((d1_0, d2_0, sig0)), Some((d1_1, d2_1, sig1))) = (
+                JwtTlsScratch::split_hs256_parts(b0),
+                JwtTlsScratch::split_hs256_parts(b1),
+            )
+        {
+            let hoisted_iss: Option<Option<&[u8]>> = Self::extract_single_iss(validation);
+            let (ok_pair, now): ([bool; 2], u64) =
+                JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                    // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed here.
+                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                    let (inner, outer): (&[u32; 8], &[u32; 8]) =
+                        scratch.get_or_init_hmac_states(secret.as_slice());
+                    let verified: [bool; 2] = hmac_sha256_verify_b64_batch_2(
+                        inner,
+                        outer,
+                        [&b0[..d2_0], &b1[..d2_1]],
+                        [sig0, sig1],
+                    );
+                    (verified, scratch.cached_unix_sec())
+                });
+            let r0: Result<JwtExtraJwtClaims, JwtValidationError> = if ok_pair[0]
+                && let Some(res) = Self::decode_standard_claims_stack(
+                    &b0[d1_0 + 1..d2_0],
+                    validation,
+                    now,
+                    hoisted_iss,
+                ) {
+                res
+            } else {
+                self.validate_token_str(tokens[0])
+            };
+            let r1: Result<JwtExtraJwtClaims, JwtValidationError> = if ok_pair[1]
+                && let Some(res) = Self::decode_standard_claims_stack(
+                    &b1[d1_1 + 1..d2_1],
+                    validation,
+                    now,
+                    hoisted_iss,
+                ) {
+                res
+            } else {
+                self.validate_token_str(tokens[1])
+            };
+            return [r0, r1];
+        }
+        [
+            self.validate_token_str(tokens[0]),
+            self.validate_token_str(tokens[1]),
+        ]
+    }
+
+    /// Validates two JWT tokens in parallel using dual-stream SHA-256 verification when eligible.
+    ///
+    /// # Arguments
+    ///
+    /// - `[T; 2]` - Pair of JWT tokens to validate.
+    ///
+    /// # Returns
+    ///
+    /// - `[Result<JwtExtraJwtClaims, JwtValidationError>; 2]` - Corresponding validation results.
+    #[inline]
+    pub fn validate_tokens_batch_2<T>(
+        &self,
+        tokens: [T; 2],
+    ) -> [Result<JwtExtraJwtClaims, JwtValidationError>; 2]
+    where
+        T: AsRef<str>,
+    {
+        self.validate_tokens_pair_str([tokens[0].as_ref(), tokens[1].as_ref()])
+    }
+
+    /// Validates a slice of JWT tokens in pairs into a reusable `out` buffer using hoisted key midstates and dual-stream SHA-256.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Slice of JWT tokens to validate.
+    /// - `&mut Vec<Result<JwtExtraJwtClaims, JwtValidationError>>` - Reusable output buffer cleared and filled in input order.
+    pub fn validate_tokens_batch_into<T>(
+        &self,
+        tokens: &[T],
+        out: &mut Vec<Result<JwtExtraJwtClaims, JwtValidationError>>,
+    ) where
+        T: AsRef<str>,
+    {
+        out.clear();
+        let len: usize = tokens.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let key: &DecodingKey = self.get_decoding_key();
+        let validation: &Validation = self.get_validation();
+        let fast_eligible: Option<&[u8]> = if let DecodingKeyKind::SecretOrDer(secret) = key.kind()
+            && key.family() == AlgorithmFamily::Hmac
+            && JwtTlsScratch::validation_supports_hs256_fast_ex(validation, false)
+        {
+            Some(secret.as_slice())
+        } else {
+            None
+        };
+        if let Some(secret_bytes) = fast_eligible {
+            let hoisted_iss: Option<Option<&[u8]>> = Self::extract_single_iss(validation);
+            let (inner_copy, outer_copy, now): ([u32; 8], [u32; 8], u64) =
+                JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                    // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed here.
+                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                    let (inner, outer): (&[u32; 8], &[u32; 8]) =
+                        scratch.get_or_init_hmac_states(secret_bytes);
+                    (*inner, *outer, scratch.cached_unix_sec())
+                });
+            let mut idx: usize = 0;
+            while idx + 2 <= len {
+                let s0: &str = tokens[idx].as_ref();
+                let s1: &str = tokens[idx + 1].as_ref();
+                let b0: &[u8] = s0.as_bytes();
+                let b1: &[u8] = s1.as_bytes();
+                if let (Some((d1_0, d2_0, sig0)), Some((d1_1, d2_1, sig1))) = (
+                    JwtTlsScratch::split_hs256_parts(b0),
+                    JwtTlsScratch::split_hs256_parts(b1),
+                ) {
+                    let ok_pair: [bool; 2] = hmac_sha256_verify_b64_batch_2(
+                        &inner_copy,
+                        &outer_copy,
+                        [&b0[..d2_0], &b1[..d2_1]],
+                        [sig0, sig1],
+                    );
+                    let r0: Result<JwtExtraJwtClaims, JwtValidationError> = if ok_pair[0]
+                        && let Some(res) = Self::decode_standard_claims_stack(
+                            &b0[d1_0 + 1..d2_0],
+                            validation,
+                            now,
+                            hoisted_iss,
+                        ) {
+                        res
+                    } else {
+                        self.validate_token_str(s0)
+                    };
+                    let r1: Result<JwtExtraJwtClaims, JwtValidationError> = if ok_pair[1]
+                        && let Some(res) = Self::decode_standard_claims_stack(
+                            &b1[d1_1 + 1..d2_1],
+                            validation,
+                            now,
+                            hoisted_iss,
+                        ) {
+                        res
+                    } else {
+                        self.validate_token_str(s1)
+                    };
+                    out.push(r0);
+                    out.push(r1);
+                } else {
+                    out.push(self.validate_token_str(s0));
+                    out.push(self.validate_token_str(s1));
+                }
+                idx += 2;
+            }
+            if idx < len {
+                out.push(self.validate_token_str(tokens[idx].as_ref()));
+            }
+            return;
+        }
+        for token in tokens {
+            out.push(self.validate_token_str(token.as_ref()));
+        }
+    }
+
+    /// Validates a slice of JWT tokens in pairs using hoisted key midstates and dual-stream SHA-256 verification.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Slice of JWT tokens to validate.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Result<JwtExtraJwtClaims, JwtValidationError>>` - Per-token validation results in input order.
+    #[inline]
+    pub fn validate_tokens_batch<T>(
+        &self,
+        tokens: &[T],
+    ) -> Vec<Result<JwtExtraJwtClaims, JwtValidationError>>
+    where
+        T: AsRef<str>,
+    {
+        let mut results: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> =
+            Vec::with_capacity(tokens.len());
+        self.validate_tokens_batch_into(tokens, &mut results);
+        results
+    }
+
     /// Validates a JWT token against the service's primary key and falls back to `fallback_keys` on signature mismatch.
     ///
     /// # Arguments
@@ -2596,6 +2926,171 @@ impl JwtService {
             }
         }
         self.validate_token_extra_borrowed_slow(token_str, visitor)
+    }
+
+    /// Validates a batch of JWT tokens in pairs into reusable `out` using dual-stream SHA-256 and zero-allocation borrowed claims.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Slice of JWT tokens to validate.
+    /// - `&mut Vec<Result<R, JwtValidationError>>` - Reusable output buffer cleared and populated in input order.
+    /// - `F` - Visitor invoked once per valid token with a borrowed [`ExtraClaimsRef`].
+    pub fn validate_tokens_extra_borrowed_batch_into<T, R, F>(
+        &self,
+        tokens: &[T],
+        out: &mut Vec<Result<R, JwtValidationError>>,
+        mut visitor: F,
+    ) where
+        T: AsRef<str>,
+        F: FnMut(&ExtraClaimsRef<'_>) -> R,
+    {
+        out.clear();
+        let len: usize = tokens.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let key: &DecodingKey = self.get_decoding_key();
+        let validation: &Validation = self.get_validation();
+        let fast_eligible: Option<&[u8]> = if let DecodingKeyKind::SecretOrDer(secret) = key.kind()
+            && key.family() == AlgorithmFamily::Hmac
+            && JwtTlsScratch::validation_supports_hs256_fast_ex(validation, true)
+        {
+            Some(secret.as_slice())
+        } else {
+            None
+        };
+        if let Some(secret_bytes) = fast_eligible {
+            let hoisted_iss: Option<Option<&[u8]>> = Self::extract_single_iss(validation);
+            let (inner_copy, outer_copy, now): ([u32; 8], [u32; 8], u64) =
+                JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                    // SAFETY: Borrow ends before invoking user `visitor` to prevent re-entrant aliasing.
+                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                    let (inner, outer): (&[u32; 8], &[u32; 8]) =
+                        scratch.get_or_init_hmac_states(secret_bytes);
+                    (*inner, *outer, scratch.cached_unix_sec())
+                });
+            let mut idx: usize = 0;
+            while idx + 2 <= len {
+                let s0: &str = tokens[idx].as_ref();
+                let s1: &str = tokens[idx + 1].as_ref();
+                let b0: &[u8] = s0.as_bytes();
+                let b1: &[u8] = s1.as_bytes();
+                if let (Some((d1_0, d2_0, sig0)), Some((d1_1, d2_1, sig1))) = (
+                    JwtTlsScratch::split_hs256_parts(b0),
+                    JwtTlsScratch::split_hs256_parts(b1),
+                ) {
+                    let ok_pair: [bool; 2] = hmac_sha256_verify_b64_batch_2(
+                        &inner_copy,
+                        &outer_copy,
+                        [&b0[..d2_0], &b1[..d2_1]],
+                        [sig0, sig1],
+                    );
+                    let payloads: [(&str, &[u8], bool); 2] = [
+                        (s0, &b0[d1_0 + 1..d2_0], ok_pair[0]),
+                        (s1, &b1[d1_1 + 1..d2_1], ok_pair[1]),
+                    ];
+                    for (tok_s, payload_b64, sig_ok) in payloads {
+                        let mut handled: Option<Result<R, JwtValidationError>> = None;
+                        if sig_ok && payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
+                            let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+                            // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
+                            if let Some(decoded_len) = unsafe {
+                                b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>())
+                            } {
+                                // SAFETY: `b64url_decode_raw` initialized `decoded_len` bytes at `stack_buf`.
+                                let payload_slice: &[u8] = unsafe {
+                                    slice::from_raw_parts(
+                                        stack_buf.as_ptr().cast::<u8>(),
+                                        decoded_len,
+                                    )
+                                };
+                                let mut staged: [MaybeUninit<(&str, ExtraClaimValueRef<'_>)>;
+                                    EXTRA_STACK_SLOTS] =
+                                    [const { MaybeUninit::uninit() }; EXTRA_STACK_SLOTS];
+                                if let Some((sub, iss, exp, iat, saw_aud, staged_len)) =
+                                    scan_extra_claims_borrowed(payload_slice, &mut staged)
+                                    && !(validation.validate_aud && saw_aud)
+                                {
+                                    handled = match Self::validate_standard_claims_hoisted(
+                                        validation,
+                                        now,
+                                        exp,
+                                        None,
+                                        sub,
+                                        iss,
+                                        hoisted_iss,
+                                    ) {
+                                        Ok(()) => {
+                                            // SAFETY: `scan_extra_claims_borrowed` initialized `staged[..staged_len]`.
+                                            let entries: &[(&str, ExtraClaimValueRef<'_>)] = unsafe {
+                                                slice::from_raw_parts(
+                                                    staged
+                                                        .as_ptr()
+                                                        .cast::<(&str, ExtraClaimValueRef<'_>)>(),
+                                                    staged_len,
+                                                )
+                                            };
+                                            let claims_ref: ExtraClaimsRef<'_> = ExtraClaimsRef {
+                                                sub,
+                                                iss,
+                                                exp,
+                                                iat,
+                                                entries,
+                                            };
+                                            Some(Ok(visitor(&claims_ref)))
+                                        }
+                                        Err(err) => Some(Err(err)),
+                                    };
+                                }
+                            }
+                        }
+                        if let Some(outcome) = handled {
+                            out.push(outcome);
+                        } else {
+                            out.push(self.validate_token_extra_borrowed(tok_s, &mut visitor));
+                        }
+                    }
+                } else {
+                    out.push(self.validate_token_extra_borrowed(s0, &mut visitor));
+                    out.push(self.validate_token_extra_borrowed(s1, &mut visitor));
+                }
+                idx += 2;
+            }
+            if idx < len {
+                out.push(self.validate_token_extra_borrowed(tokens[idx].as_ref(), &mut visitor));
+            }
+            return;
+        }
+        for token in tokens {
+            out.push(self.validate_token_extra_borrowed(token.as_ref(), &mut visitor));
+        }
+    }
+
+    /// Validates a batch of JWT tokens in pairs using dual-stream SHA-256 and passes zero-allocation borrowed claims to `visitor`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Slice of JWT tokens to validate.
+    /// - `F` - Visitor invoked once per valid token with a borrowed [`ExtraClaimsRef`].
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Result<R, JwtValidationError>>` - Per-token visitor results or validation errors in input order.
+    #[inline]
+    pub fn validate_tokens_extra_borrowed_batch<T, R, F>(
+        &self,
+        tokens: &[T],
+        visitor: F,
+    ) -> Vec<Result<R, JwtValidationError>>
+    where
+        T: AsRef<str>,
+        F: FnMut(&ExtraClaimsRef<'_>) -> R,
+    {
+        let mut results: Vec<Result<R, JwtValidationError>> = Vec::with_capacity(tokens.len());
+        self.validate_tokens_extra_borrowed_batch_into(tokens, &mut results, visitor);
+        results
     }
 
     /// Validates decoded extra claims bytes and extracts `target_key` without intermediate allocation.

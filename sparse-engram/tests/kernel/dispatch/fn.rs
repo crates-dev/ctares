@@ -1434,3 +1434,116 @@ fn bit_plane_matrix_uniform_fast_thr_all_arms_and_super8_parity() {
         assert_eq!(got_wide[idx], wide_mat.query_overlaps_swar(q, 5, Some(4)));
     }
 }
+
+#[test]
+fn bit_plane_matrix_packed32_trailing_block_sat4_and_singles_parity() {
+    let mut rng: SeededRng = SeededRng::new(0xBEEF_4242);
+    let mut idx: InvertedBitIndex = InvertedBitIndex::with_width(132);
+    for id in 0..9_344_u32 {
+        let base_sdr: Sdr = Sdr::random_block_code(128, 8, &mut rng).unwrap();
+        let mut bits: Vec<u16> = base_sdr.get_bits().to_vec();
+        if id < 32 {
+            bits.push(128);
+            bits.push(129);
+        }
+        let sdr: Sdr = Sdr::from_bits(132, bits).unwrap();
+        idx.insert(id, &sdr);
+    }
+    let mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&idx).unwrap();
+    let mut queries: Vec<Sdr> = Vec::with_capacity(42);
+    for p in 0..14_usize {
+        let base: u16 = ((p % 4) * 20) as u16;
+        let mut qa: Vec<u16> = (0..10_u16).map(|k: u16| base + k).collect();
+        let mut qb: Vec<u16> = qa.clone();
+        for j in 0..8_u16 {
+            qa.push(80 + (j + p as u16) % 24);
+            qb.push(104 + (j + p as u16) % 24);
+        }
+        qa.sort_unstable();
+        qa.dedup();
+        qb.sort_unstable();
+        qb.dedup();
+        queries.push(Sdr::from_bits(132, qa).unwrap());
+        queries.push(Sdr::from_bits(132, qb).unwrap());
+    }
+    for s in 0..8_u16 {
+        queries.push(Sdr::from_bits(132, vec![80 + s * 4, 81 + s * 4]).unwrap());
+    }
+    queries.push(Sdr::from_bits(132, (0..40_u16).collect()).unwrap());
+    queries.push(Sdr::from_bits(132, (2..42_u16).collect()).unwrap());
+    queries.push(Sdr::from_bits(132, vec![128, 129]).unwrap());
+    queries.push(Sdr::from_bits(132, vec![130, 131]).unwrap());
+    let q_refs: Vec<&Sdr> = queries.iter().collect();
+    for thr in [1_usize, 2, 5, 8, 9] {
+        let got: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&q_refs, thr, None);
+        for (qi, q) in queries.iter().enumerate() {
+            assert_eq!(got[qi], mat.query_overlaps_swar(q, thr as u32, None));
+        }
+    }
+    let topk_got: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&q_refs, 1, Some(2));
+    for (qi, q) in queries.iter().enumerate() {
+        assert_eq!(topk_got[qi], mat.query_overlaps_swar(q, 1, Some(2)));
+    }
+    let mut wide_idx: InvertedBitIndex = InvertedBitIndex::with_width(2_112);
+    for id in 0..8_192_u32 {
+        let b0: u16 = if id < 32 { 0 } else { (id % 64) as u16 };
+        let b1: u16 = if id < 32 {
+            64
+        } else {
+            64 + ((id / 64) % 64) as u16
+        };
+        let sdr: Sdr = Sdr::from_bits(2_112, vec![b0, b1]).unwrap();
+        wide_idx.insert(id, &sdr);
+    }
+    let wide_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&wide_idx).unwrap();
+    let mut wide_qs: Vec<Sdr> = (0..18_u16)
+        .map(|k: u16| Sdr::from_bits(2_112, vec![k, 64 + k, 128 + k]).unwrap())
+        .collect();
+    wide_qs.push(Sdr::from_bits(2_112, vec![0, 64]).unwrap());
+    let wide_q_refs: Vec<&Sdr> = wide_qs.iter().collect();
+    let wide_res: Vec<Vec<BitOverlap>> =
+        wide_mat.query_overlaps_batch_swar(&wide_q_refs, 1, Some(2));
+    for (qi, q) in wide_qs.iter().enumerate() {
+        assert_eq!(wide_res[qi], wide_mat.query_overlaps_swar(q, 1, Some(2)));
+    }
+    let mut budget_idx: InvertedBitIndex = InvertedBitIndex::with_width(640);
+    for id in 0..8_192_u32 {
+        let b0: u16 = (id % 64) as u16;
+        let b1: u16 = 64 + ((id / 64) % 64) as u16;
+        budget_idx.insert(id, &Sdr::from_bits(640, vec![b0, b1]).unwrap());
+    }
+    let budget_qs: Vec<Sdr> = (0..64_u16)
+        .map(|k: u16| Sdr::from_bits(640, vec![k % 64, 64 + (k % 64)]).unwrap())
+        .collect();
+    let budget_q_refs: Vec<&Sdr> = budget_qs.iter().collect();
+    let single_pol: DispatchPolicy = DispatchPolicy::with_mode(ComputeMode::CpuSingle);
+    let (budget_res, _): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        budget_idx.query_top_k_batch_with_backend(&budget_q_refs, 2, 4, &single_pol, None);
+    assert_eq!(budget_res.len(), 64);
+    let cloned: BitPlaneMatrix = mat.clone();
+    assert_eq!(mat, cloned);
+}
+
+#[test]
+fn worker_pool_unparks_parked_workers_deterministically() {
+    let mut rng: SeededRng = SeededRng::new(0x7777_8888);
+    let mut idx: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    for id in 0..2_000_u32 {
+        let sdr: Sdr = Sdr::random_block_code(64, 4, &mut rng).unwrap();
+        idx.insert(id, &sdr);
+    }
+    let queries: Vec<Sdr> = (0..64_usize)
+        .map(|_: usize| Sdr::random_block_code(64, 4, &mut rng).unwrap())
+        .collect();
+    let q_refs: Vec<&Sdr> = queries.iter().collect();
+    let mut policy: DispatchPolicy = DispatchPolicy::with_mode(ComputeMode::Cpu);
+    let _: &mut DispatchPolicy = policy.set_batch_cpu_mt_work(1);
+    let (r1, be1): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        idx.query_top_k_batch_with_backend(&q_refs, 3, 5, &policy, None);
+    assert_eq!(be1, ComputeBackend::CpuMulti);
+    sleep(Duration::from_millis(80));
+    let (r2, be2): (Vec<Vec<BitOverlap>>, ComputeBackend) =
+        idx.query_top_k_batch_with_backend(&q_refs, 3, 5, &policy, None);
+    assert_eq!(be2, ComputeBackend::CpuMulti);
+    assert_eq!(r1, r2);
+}

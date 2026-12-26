@@ -130,10 +130,13 @@ pub(crate) const SWAR_PRUNE_MIN_REM: usize = 4;
 pub(crate) const SWAR_JACCARD_PAIR_MIN_SHARED: usize = 2;
 
 /// Minimum words-per-plane row stride (`256 * 4 = 1024B`) before GotoBLAS 2D tile packing activates to eliminate cache-set aliasing and DTLB thrashing.
-#[cfg(target_endian = "little")]
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
 pub(crate) const SWAR_PACK_MIN_WPP: usize = 256;
+
+/// Maximum bit-plane width eligible for persistent `32B`-per-plane L1D tile pre-packing (`2048 * 32B = 64 KiB` per tile).
+pub(crate) const SWAR_PACK_MAX_WIDTH: usize = 2_048;
+
+/// Number of `u32` words stored per plane inside each `32B`-per-plane pre-packed tile (`256` docs).
+pub(crate) const SWAR_PACK_TILE_WORDS: usize = 8;
 
 /// Minimum eligible query count required to amortize GotoBLAS 2D tile packing per doc-tile.
 #[cfg(target_endian = "little")]

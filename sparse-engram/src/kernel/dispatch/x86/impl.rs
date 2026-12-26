@@ -2028,6 +2028,174 @@ impl BitPlaneMatrix {
             }
             #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
             if avx2_chunks > done_chunks / 4 {
+                let Self { packed32, .. }: &Self = self;
+                if done_chunks == 0 && !packed32.is_empty() {
+                    let planes: usize = usize::from(self.get_width());
+                    let (q_flat, q_direct_ranges): (Vec<u16>, Vec<(usize, usize)>) =
+                        Self::build_direct_query_slices(queries, q_indices);
+                    let (d_pair_bits, d_pairs): JaccardPairPlan =
+                        Self::build_packed_jaccard_pairs(planes, &q_flat, &q_direct_ranges);
+                    let d_pair_offs32: Vec<u32> = d_pair_bits
+                        .iter()
+                        .map(|&bit: &u16| u32::from(bit) << 5)
+                        .collect();
+                    let tile_stride: usize = planes * SWAR_PACK_TILE_WORDS;
+                    let packed_ptr: *const u32 = packed32.as_ptr();
+                    for block_idx in 0..avx2_chunks {
+                        // SAFETY: `avx2_chunks == wpp / 8` and `(block_idx + 1) * tile_stride <= packed32.len()`.
+                        let buf_ptr: *const u32 =
+                            unsafe { packed_ptr.add(block_idx * tile_stride) };
+                        let base_doc: usize = block_idx * 256;
+                        for &(slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len) in
+                            &d_pairs
+                        {
+                            let q_idx_a: usize = q_indices[slot_a];
+                            let cur_thr_a: u32 = eff_thrs[slot_a];
+                            let len_a: usize = s_len + ua_len;
+                            let active_a: bool = cur_thr_a <= (len_a as u32);
+                            if slot_b != usize::MAX {
+                                let q_idx_b: usize = q_indices[slot_b];
+                                let cur_thr_b: u32 = eff_thrs[slot_b];
+                                let len_b: usize = s_len + ub_len;
+                                let active_b: bool = cur_thr_b <= (len_b as u32);
+                                if active_a
+                                    && active_b
+                                    && s_len <= 31
+                                    && q_prune_cache[slot_a].1 == 0
+                                    && q_prune_cache[slot_b].1 == 0
+                                {
+                                    let prev_a: usize = out[q_idx_a].len();
+                                    let prev_b: usize = out[q_idx_b].len();
+                                    unsafe {
+                                        let out_ptr: *mut Vec<BitOverlap> = out.as_mut_ptr();
+                                        let max_ptr: *mut u32 = max_ovs.as_mut_ptr();
+                                        Self::eval_swar_2q_block5_packed32_avx2(
+                                            buf_ptr.cast::<u8>(),
+                                            (base_doc, cap),
+                                            (
+                                                &d_pair_offs32[s_off..s_off + s_len],
+                                                &d_pair_offs32[ua_off..ua_off + ua_len],
+                                                &d_pair_offs32[ub_off..ub_off + ub_len],
+                                            ),
+                                            (
+                                                (cur_thr_a, &q_masks_cache[slot_a]),
+                                                (cur_thr_b, &q_masks_cache[slot_b]),
+                                            ),
+                                            (&mut *out_ptr.add(q_idx_a), &mut *max_ptr.add(slot_a)),
+                                            (&mut *out_ptr.add(q_idx_b), &mut *max_ptr.add(slot_b)),
+                                        );
+                                    }
+                                    if let Some(k) = top_k {
+                                        if out[q_idx_a].len() > prev_a {
+                                            let new_thr: u32 = Self::raise_top_k_threshold(
+                                                &out[q_idx_a],
+                                                k,
+                                                cur_thr_a,
+                                                max_ovs[slot_a],
+                                            );
+                                            if new_thr != cur_thr_a {
+                                                eff_thrs[slot_a] = new_thr;
+                                                q_masks_cache[slot_a] =
+                                                    Self::make_fast_masks(new_thr);
+                                                q_prune_cache[slot_a] =
+                                                    Self::compute_prune_plan(len_a, new_thr);
+                                            }
+                                        }
+                                        if out[q_idx_b].len() > prev_b {
+                                            let new_thr: u32 = Self::raise_top_k_threshold(
+                                                &out[q_idx_b],
+                                                k,
+                                                cur_thr_b,
+                                                max_ovs[slot_b],
+                                            );
+                                            if new_thr != cur_thr_b {
+                                                eff_thrs[slot_b] = new_thr;
+                                                q_masks_cache[slot_b] =
+                                                    Self::make_fast_masks(new_thr);
+                                                q_prune_cache[slot_b] =
+                                                    Self::compute_prune_plan(len_b, new_thr);
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                for (slot_idx, q_idx) in [(slot_a, q_idx_a), (slot_b, q_idx_b)] {
+                                    let (r_start, r_end): (usize, usize) =
+                                        q_direct_ranges[slot_idx];
+                                    let q_bits: &[u16] = &q_flat[r_start..r_end];
+                                    let cur_thr: u32 = eff_thrs[slot_idx];
+                                    if cur_thr > (q_bits.len() as u32) {
+                                        continue;
+                                    }
+                                    let prev_len: usize = out[q_idx].len();
+                                    unsafe {
+                                        Self::eval_swar_fast_avx2_raw(
+                                            (buf_ptr, 8, block_idx),
+                                            (block_idx, block_idx + 1, cap),
+                                            q_bits,
+                                            &q_masks_cache[slot_idx],
+                                            q_prune_cache[slot_idx],
+                                            &mut out[q_idx],
+                                            &mut max_ovs[slot_idx],
+                                        );
+                                    }
+                                    if let Some(k) = top_k
+                                        && out[q_idx].len() > prev_len
+                                    {
+                                        let new_thr: u32 = Self::raise_top_k_threshold(
+                                            &out[q_idx],
+                                            k,
+                                            cur_thr,
+                                            max_ovs[slot_idx],
+                                        );
+                                        if new_thr != cur_thr {
+                                            eff_thrs[slot_idx] = new_thr;
+                                            q_masks_cache[slot_idx] =
+                                                Self::make_fast_masks(new_thr);
+                                            q_prune_cache[slot_idx] =
+                                                Self::compute_prune_plan(q_bits.len(), new_thr);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if !active_a {
+                                continue;
+                            }
+                            let (r_start, r_end): (usize, usize) = q_direct_ranges[slot_a];
+                            let q_bits: &[u16] = &q_flat[r_start..r_end];
+                            let prev_len: usize = out[q_idx_a].len();
+                            unsafe {
+                                Self::eval_swar_fast_avx2_raw(
+                                    (buf_ptr, 8, block_idx),
+                                    (block_idx, block_idx + 1, cap),
+                                    q_bits,
+                                    &q_masks_cache[slot_a],
+                                    q_prune_cache[slot_a],
+                                    &mut out[q_idx_a],
+                                    &mut max_ovs[slot_a],
+                                );
+                            }
+                            if let Some(k) = top_k
+                                && out[q_idx_a].len() > prev_len
+                            {
+                                let new_thr: u32 = Self::raise_top_k_threshold(
+                                    &out[q_idx_a],
+                                    k,
+                                    cur_thr_a,
+                                    max_ovs[slot_a],
+                                );
+                                if new_thr != cur_thr_a {
+                                    eff_thrs[slot_a] = new_thr;
+                                    q_masks_cache[slot_a] = Self::make_fast_masks(new_thr);
+                                    q_prune_cache[slot_a] =
+                                        Self::compute_prune_plan(q_bits.len(), new_thr);
+                                }
+                            }
+                        }
+                    }
+                    return avx2_chunks * 4;
+                }
                 let pair_offs32: Vec<u32> = pair_bits
                     .iter()
                     .map(|&bit: &u16| u32::from(bit) << 5)

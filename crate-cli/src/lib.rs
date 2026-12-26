@@ -42,7 +42,7 @@ pub(crate) use std::{
     mem::{MaybeUninit, swap},
     num::NonZeroUsize,
     path::{Component, Path, PathBuf},
-    process::{self, ExitStatus, Output, Stdio},
+    process::{self, Child, ExitStatus, Output, Stdio},
     str::{Split, SplitWhitespace, from_utf8},
     sync::{
         LazyLock,

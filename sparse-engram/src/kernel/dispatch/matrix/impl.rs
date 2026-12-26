@@ -60,6 +60,7 @@ impl BitPlaneMatrix {
                 words_per_plane: 0,
                 revision,
                 words: Vec::new(),
+                packed32: Vec::new(),
             });
         };
         let item_capacity_u64: u64 = u64::from(highest_id) + 1;
@@ -82,13 +83,80 @@ impl BitPlaneMatrix {
                     1_u32 << (slot & BIT_PLANE_WORD_MASK);
             }
         }
+        let packed32: Vec<u32> = Self::build_packed32_tiles(
+            usize::from(width),
+            words_per_plane,
+            total_bytes_u64,
+            max_bytes,
+            &words,
+        );
         Ok(Self {
             width,
             item_capacity,
             words_per_plane,
             revision,
             words,
+            packed32,
         })
+    }
+
+    /// Builds a persistent tile-major `[tiles_256][width][8 u32]` L1D layout once per snapshot when within memory budget.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of bit-plane rows (`width`).
+    /// - `usize` - Words per bit-plane row (`words_per_plane`).
+    /// - `u64` - Byte size of the row-major `words` array.
+    /// - `usize` - Maximum allowed byte budget.
+    /// - `&[u32]` - Populated row-major `[width][words_per_plane]` bit-plane words.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<u32>` - Tile-major packed buffer, or empty when below packing thresholds or budget.
+    fn build_packed32_tiles(
+        planes: usize,
+        wpp: usize,
+        total_bytes_u64: u64,
+        max_bytes: usize,
+        words: &[u32],
+    ) -> Vec<u32> {
+        if wpp < SWAR_PACK_MIN_WPP
+            || planes > SWAR_PACK_MAX_WIDTH
+            || total_bytes_u64.saturating_mul(2) > max_bytes as u64
+        {
+            return Vec::new();
+        }
+        let tiles_256: usize = wpp / SWAR_PACK_TILE_WORDS;
+        let tile_stride: usize = planes * SWAR_PACK_TILE_WORDS;
+        let mut packed: Vec<u32> = vec![0; tiles_256 * tile_stride];
+        let mut t: usize = 0;
+        while t + 8 <= tiles_256 {
+            let w_off: usize = t * SWAR_PACK_TILE_WORDS;
+            let base0: usize = t * tile_stride;
+            for plane in 0..planes {
+                let row: &[u32] = &words[plane * wpp + w_off..plane * wpp + w_off + 64];
+                let p_off: usize = plane * SWAR_PACK_TILE_WORDS;
+                for sub in 0..8usize {
+                    let dst_start: usize = base0 + sub * tile_stride + p_off;
+                    let src_start: usize = sub * SWAR_PACK_TILE_WORDS;
+                    packed[dst_start..dst_start + SWAR_PACK_TILE_WORDS]
+                        .copy_from_slice(&row[src_start..src_start + SWAR_PACK_TILE_WORDS]);
+                }
+            }
+            t += 8;
+        }
+        while t < tiles_256 {
+            let w_off: usize = t * SWAR_PACK_TILE_WORDS;
+            let base: usize = t * tile_stride;
+            for plane in 0..planes {
+                let src_start: usize = plane * wpp + w_off;
+                let dst_start: usize = base + plane * SWAR_PACK_TILE_WORDS;
+                packed[dst_start..dst_start + SWAR_PACK_TILE_WORDS]
+                    .copy_from_slice(&words[src_start..src_start + SWAR_PACK_TILE_WORDS]);
+            }
+            t += 1;
+        }
+        packed
     }
 
     /// Evaluates exact overlaps against `query` using a portable zero-`unsafe` 64-bit SWAR vertical adder.
@@ -490,6 +558,33 @@ impl BitPlaneMatrix {
             q_ranges.push((start, q_remapped.len()));
         }
         (active_planes, q_remapped, q_ranges)
+    }
+
+    /// Flattens original query bit indices directly without plane remapping when using pre-packed `packed32` tiles.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Sdr]` - Full batch of query sparse representations.
+    /// - `&[usize]` - Eligible fast query indices.
+    ///
+    /// # Returns
+    ///
+    /// - `(Vec<u16>, Vec<(usize, usize)>)` - `(flat_query_bits, per_query_ranges)`.
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
+    pub(crate) fn build_direct_query_slices(
+        queries: &[&Sdr],
+        q_indices: &[usize],
+    ) -> (Vec<u16>, Vec<(usize, usize)>) {
+        let mut flat: Vec<u16> = Vec::with_capacity(q_indices.len() * 32);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(q_indices.len());
+        for &q_idx in q_indices {
+            let start: usize = flat.len();
+            flat.extend_from_slice(queries[q_idx].get_bits().as_slice());
+            ranges.push((start, flat.len()));
+        }
+        (flat, ranges)
     }
 
     /// Greedily pairs remapped queries by maximum shared bit-plane overlap and chains consecutive pairs into 4-query locality clusters using an O(Q * k) flat CSR inverted index.

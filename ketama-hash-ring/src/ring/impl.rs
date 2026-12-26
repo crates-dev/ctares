@@ -901,6 +901,21 @@ impl<N> ConsistentHashRing<N> {
         for chunk in keys.chunks(RING_BATCH_CHUNK) {
             let n: usize = chunk.len();
             let mut idx: usize = 0;
+            while idx + 4 <= n {
+                let [h0, h1, h2, h3]: [u64; 4] = KetamaHasher::hash_bytes_4(unsafe {
+                    [
+                        chunk.get_unchecked(idx).as_ref(),
+                        chunk.get_unchecked(idx + 1).as_ref(),
+                        chunk.get_unchecked(idx + 2).as_ref(),
+                        chunk.get_unchecked(idx + 3).as_ref(),
+                    ]
+                });
+                hash_buf[idx] = h0;
+                hash_buf[idx + 1] = h1;
+                hash_buf[idx + 2] = h2;
+                hash_buf[idx + 3] = h3;
+                idx += 4;
+            }
             while idx < n {
                 hash_buf[idx] =
                     KetamaHasher::hash_bytes(unsafe { chunk.get_unchecked(idx) }.as_ref());

@@ -1,10 +1,10 @@
-mod r#const;
-mod r#impl;
-mod r#struct;
-mod r#type;
+mod map;
+mod range;
+mod shared;
+mod tbm;
 
-pub use r#struct::*;
+pub use {map::*, range::*};
 
-pub(crate) use {r#const::*, r#type::*};
+pub(crate) use {shared::*, tbm::*};
 
 use super::*;

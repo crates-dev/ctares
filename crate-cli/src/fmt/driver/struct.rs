@@ -41,6 +41,16 @@ pub(crate) struct PrettierIgnoreRule {
     pub(crate) anchored: bool,
 }
 
+/// Spawned parallel `rustfmt` shard processes awaiting completion.
+pub(crate) struct RustfmtPendingRun {
+    /// Resolved `rustfmt` executable path used for diagnostic re-runs.
+    pub(crate) rustfmt_bin: PathBuf,
+    /// Whether `--check` mode was requested.
+    pub(crate) check: bool,
+    /// Per-edition `(edition, shards, spawned_children)` batches.
+    pub(crate) editions: Vec<RustfmtEditionBatch>,
+}
+
 /// Namespace for unified workspace text and Rust formatting.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceFormatter;

@@ -17,4 +17,7 @@ pub struct BitPlaneMatrix {
     pub(crate) revision: u64,
     /// Flat row-major packed words (`width * words_per_plane`).
     pub(crate) words: Vec<u32>,
+    /// Pre-packed tile-major `[tiles_256][width][8 u32]` L1D layout (`32B/plane`, empty when below packing thresholds).
+    #[get(skip)]
+    pub(crate) packed32: Vec<u32>,
 }
