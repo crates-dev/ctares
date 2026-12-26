@@ -12,13 +12,19 @@ async fn make_cov_temp_dir(tag: &str) -> PathBuf {
 
 #[cfg(unix)]
 fn write_exec_script(path: &Path, content: &str) {
-    let tmp: PathBuf = path.with_extension("sh.tmp");
-    let mut file: File = File::create(&tmp).unwrap();
-    file.write_all(content.as_bytes()).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    set_permissions(&tmp, Permissions::from_mode(0o755)).unwrap();
-    rename(&tmp, path).unwrap();
+    let mut child: Child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("cat > \"$1\" && chmod 755 \"$1\"")
+        .arg("sh")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(content.as_bytes()).unwrap();
+    }
+    let status: ExitStatus = child.wait().unwrap();
+    assert!(status.success());
 }
 
 fn sample_export_json(src_file: &str, test_file: &str, excluded_file: &str) -> String {

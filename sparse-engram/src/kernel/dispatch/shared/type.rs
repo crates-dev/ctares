@@ -53,6 +53,62 @@ pub(crate) type X86GroupCtx<'a> = (
     &'a [JaccardGroupDesc],
     &'a [JaccardSubGroupDesc],
     &'a [JaccardPairDesc],
+    &'a [(usize, usize)],
+    &'a [[u32; 32]],
+    &'a [[usize; 4]],
+);
+
+/// Borrowed packed pair context `(pair_offs, pair32_bits, pair32_slots, rem_pairs)` for NEON packed32 uniform evaluation.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) type NeonPairCtx<'a> = (
+    &'a [u16],
+    &'a [[u16; 64]],
+    &'a [(usize, usize)],
+    &'a [JaccardPairDesc],
+);
+
+/// Borrowed packed pair context `(pair_offs, pair32_bits, pair32_slots, rem_pairs)` for x86_64 AVX2 and AVX-512F uniform evaluation.
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+pub(crate) type X86PairCtx<'a> = (
+    &'a [u32],
+    &'a [[u32; 64]],
+    &'a [(usize, usize)],
+    &'a [JaccardPairDesc],
+);
+
+/// Borrowed packed singles context for x86_64 AVX2 uniform evaluation.
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+pub(crate) type X86Avx2SinglesCtx<'a> = (
+    &'a [[u32; 64]],
+    &'a [(usize, usize)],
+    &'a [(usize, usize, usize)],
+    &'a [u32],
+    &'a [(usize, usize)],
+);
+
+/// Packed x86_64 SoA plan combining uniform-8 subgroup quads, packed 32-bit pairs, remaining pairs, and packed 32-bit singles.
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+pub(crate) type X86PackedSoaPlan = (
+    Vec<(usize, usize)>,
+    Vec<[u32; 32]>,
+    Vec<[usize; 4]>,
+    Vec<[u32; 64]>,
+    Vec<(usize, usize)>,
+    Vec<JaccardPairDesc>,
+    Vec<[u32; 64]>,
+    Vec<(usize, usize)>,
+    Vec<(usize, usize, usize)>,
+);
+
+/// Borrowed packed singles context for x86_64 AVX-512F uniform evaluation.
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+pub(crate) type X86Avx512SinglesCtx<'a> = (
+    &'a [[u32; 64]],
+    &'a [(usize, usize)],
+    &'a [(usize, usize, usize)],
+    &'a [u32],
+    &'a [u16],
+    &'a [(usize, usize)],
 );
 
 /// Effective overlap threshold paired with precomputed SWAR fast comparison masks.

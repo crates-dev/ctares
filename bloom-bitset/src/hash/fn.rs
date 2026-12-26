@@ -1130,6 +1130,52 @@ fn hash_pair_4_slow(k0: &[u8], k1: &[u8], k2: &[u8], k3: &[u8]) -> [(u64, u64); 
     [hash_pair(k0), hash_pair(k1), hash_pair(k2), hash_pair(k3)]
 }
 
+/// Validates monotonic CSR flat-buffer `offsets` against `data_len` and detects uniform-length slices.
+///
+/// # Arguments
+///
+/// - `usize` - Byte length of the backing contiguous `data` buffer.
+/// - `&[u32]` - Prefix-sum byte offsets (`len == count + 1`).
+///
+/// # Returns
+///
+/// - `(usize, Option<(usize, usize)>)` - `(item_count, Some((first_start, uniform_len)))` when all items share one length, else `(item_count, None)`.
+#[inline]
+pub(crate) fn validate_flat_offsets(
+    data_len: usize,
+    offsets: &[u32],
+) -> (usize, Option<(usize, usize)>) {
+    if offsets.len() < 2 {
+        return (0, None);
+    }
+    let count: usize = offsets.len() - 1;
+    let first_start: usize = offsets[0] as usize;
+    let expected_u32: u32 = offsets[1].wrapping_sub(offsets[0]);
+    let mut monotonic: bool = true;
+    let mut uniform: bool = true;
+    let mut prev: u32 = offsets[0];
+    let mut idx: usize = 1;
+    while idx <= count {
+        // SAFETY: `idx <= count == offsets.len() - 1 < offsets.len()`.
+        let cur: u32 = unsafe { *offsets.get_unchecked(idx) };
+        monotonic &= cur >= prev;
+        uniform &= cur.wrapping_sub(prev) == expected_u32;
+        prev = cur;
+        idx += 1;
+    }
+    assert!(monotonic, "flat batch offsets must be non-decreasing");
+    assert!(
+        (prev as usize) <= data_len,
+        "flat batch offset exceeds backing data length"
+    );
+    let uniform_info: Option<(usize, usize)> = if uniform {
+        Some((first_start, expected_u32 as usize))
+    } else {
+        None
+    };
+    (count, uniform_info)
+}
+
 /// Returns whether the host x86_64 CPU supports AES-NI + SSE4.1 at runtime in non-debug builds.
 ///
 /// # Returns

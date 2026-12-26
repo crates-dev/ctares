@@ -29,7 +29,7 @@ pub(crate) use hash::{
 };
 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
 pub(crate) use hash::{AES_KEY0, AES_KEY1, has_x86_aes_avx2, hash_pair_4_x86_aes};
-pub(crate) use hash::{BLOOM_SALT, hash_pair, hash_pair_4};
+pub(crate) use hash::{BLOOM_SALT, hash_pair, hash_pair_4, validate_flat_offsets};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
@@ -85,4 +85,5 @@ use std::{
     collections::hash_map::DefaultHasher,
     f64::consts::LN_2,
     hash::{Hash, Hasher},
+    slice,
 };

@@ -2018,3 +2018,112 @@ fn test_neon_packed_singles32_and_sg_quad_prefetch_coverage() {
     );
     assert!(!singles_got[0].is_empty());
 }
+
+#[test]
+fn bit_plane_matrix_round41_packed_pair32_2pair_lockstep_and_odd_tail() {
+    let mut index: InvertedBitIndex = InvertedBitIndex::with_width(512);
+    let mut pair_qs: Vec<Sdr> = Vec::new();
+    let specs: [(u16, u16); 3] = [(8, 0), (5, 128), (3, 256)];
+    for (s_len, base_bit) in specs {
+        let shared: Vec<u16> = (base_bit..base_bit + s_len).collect();
+        let u_len: u16 = 32 - s_len;
+        let mut qa: Vec<u16> = shared.clone();
+        qa.extend((base_bit + s_len)..(base_bit + s_len + u_len));
+        let mut qb: Vec<u16> = shared;
+        qb.extend((base_bit + s_len + u_len)..(base_bit + s_len + 2 * u_len));
+        qa.sort_unstable();
+        qb.sort_unstable();
+        pair_qs.push(Sdr::from_bits(512, qa).unwrap());
+        pair_qs.push(Sdr::from_bits(512, qb).unwrap());
+    }
+    let bg: Sdr = Sdr::from_bits(512, vec![508, 509, 510, 511]).unwrap();
+    for doc_id in 0..8_400_u32 {
+        if (doc_id as usize) < pair_qs.len() {
+            index.insert(doc_id, &pair_qs[doc_id as usize]);
+        } else {
+            index.insert(doc_id, &bg);
+        }
+    }
+    let mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&index).unwrap();
+    let even_refs: Vec<&Sdr> = pair_qs[..4].iter().collect();
+    let even_got: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&even_refs, 6, None);
+    for (idx, q) in pair_qs[..4].iter().enumerate() {
+        assert_eq!(even_got[idx], mat.query_overlaps_swar(q, 6, None));
+        assert!(!even_got[idx].is_empty());
+    }
+    let odd_refs: Vec<&Sdr> = pair_qs.iter().collect();
+    let odd_got: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&odd_refs, 6, None);
+    for (idx, q) in pair_qs.iter().enumerate() {
+        assert_eq!(odd_got[idx], mat.query_overlaps_swar(q, 6, None));
+        assert!(!odd_got[idx].is_empty());
+    }
+    let mut small_idx: InvertedBitIndex = InvertedBitIndex::with_width(256);
+    let mut many_pairs: Vec<Sdr> = Vec::new();
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for p in 0..85usize {
+        let s_len: usize = if p == 0 { 8 } else { 6 };
+        let u_len: usize = 32 - s_len;
+        let mut used: [bool; 256] = [false; 256];
+        let mut shared: Vec<u16> = Vec::with_capacity(s_len);
+        let mut ua: Vec<u16> = Vec::with_capacity(u_len);
+        let mut ub: Vec<u16> = Vec::with_capacity(u_len);
+        while shared.len() < s_len {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let b: usize = ((state >> 32) as usize) & 255;
+            if !used[b] {
+                used[b] = true;
+                shared.push(b as u16);
+            }
+        }
+        while ua.len() < u_len {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let b: usize = ((state >> 32) as usize) & 255;
+            if !used[b] {
+                used[b] = true;
+                ua.push(b as u16);
+            }
+        }
+        while ub.len() < u_len {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let b: usize = ((state >> 32) as usize) & 255;
+            if !used[b] {
+                used[b] = true;
+                ub.push(b as u16);
+            }
+        }
+        let mut qa: Vec<u16> = shared.clone();
+        qa.extend_from_slice(&ua);
+        qa.sort_unstable();
+        let mut qb: Vec<u16> = shared;
+        qb.extend_from_slice(&ub);
+        qb.sort_unstable();
+        many_pairs.push(Sdr::from_bits(256, qa).unwrap());
+        many_pairs.push(Sdr::from_bits(256, qb).unwrap());
+    }
+    let small_bg: Sdr = Sdr::from_bits(256, vec![252, 253, 254, 255]).unwrap();
+    for doc_id in 0..8_400_u32 {
+        if (doc_id as usize) < many_pairs.len() {
+            small_idx.insert(doc_id, &many_pairs[doc_id as usize]);
+        } else {
+            small_idx.insert(doc_id, &small_bg);
+        }
+    }
+    let small_mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&small_idx).unwrap();
+    let many_refs: Vec<&Sdr> = many_pairs.iter().collect();
+    let many_got: Vec<Vec<BitOverlap>> = small_mat.query_overlaps_batch_swar(&many_refs, 6, None);
+    assert_eq!(many_got.len(), many_pairs.len());
+    for trim in 1..=6usize {
+        let sub_refs: &[&Sdr] = &many_refs[..many_refs.len() - trim];
+        let sub_got: Vec<Vec<BitOverlap>> = small_mat.query_overlaps_batch_swar(sub_refs, 6, None);
+        assert_eq!(sub_got.len(), sub_refs.len());
+    }
+    for (idx, q) in many_pairs.iter().take(6).enumerate() {
+        assert_eq!(many_got[idx], small_mat.query_overlaps_swar(q, 6, None));
+    }
+}

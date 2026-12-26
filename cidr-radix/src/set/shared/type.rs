@@ -24,6 +24,9 @@ pub(crate) type V6CompiledIndex = (V6FastIndex, V6RadixIndex);
 /// Compact side-leaf route set `([(extra_len, net32, mask32, val_plus_one); 4], count)`.
 pub(crate) type CompactRoutes = ([(u8, u32, u32, u32); TBM_LEAF_MAX_ROUTES], usize);
 
+/// Single deep IPv6 route `(net_hi, net_lo, mask_hi, mask_lo, val_plus_one)` for full-128 side-leaf packing.
+pub(crate) type Full128Route = (u64, u64, u64, u64, u32);
+
 /// Read-only Tree-Bitmap arena base pointers `(nodes_ptr, pool_ptr, leaves_ptr)`.
 pub(crate) type TbmArena = (*const TbmNode, *const u32, *const TbmLeaf);
 

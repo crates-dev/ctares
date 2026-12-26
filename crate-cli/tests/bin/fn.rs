@@ -12,8 +12,19 @@ async fn make_bin_temp_dir(tag: &str) -> PathBuf {
 
 #[cfg(unix)]
 async fn write_exec_script(path: &Path, body: &str) {
-    write(path, body).await.unwrap();
-    set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+    let mut child: Child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("cat > \"$1\" && chmod 755 \"$1\"")
+        .arg("sh")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(body.as_bytes()).unwrap();
+    }
+    let status: ExitStatus = child.wait().unwrap();
+    assert!(status.success());
 }
 
 #[cfg(unix)]
