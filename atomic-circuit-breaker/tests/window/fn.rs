@@ -122,4 +122,24 @@ fn test_window_power_of_two_stale_cycle_and_stale_generation() {
     ok_first_cb.record_success_at_ns(16);
     ok_first_cb.record_failure_batch_at_ns(3, 16);
     assert_eq!(ok_first_cb.snapshot_at_ns(16).get_window_failures(), 3);
+    let rate_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(Some(5_000))
+        .with_minimum_calls(10)
+        .with_window_ns(16_000)
+        .with_cooldown_ns(1_000);
+    let owner_rate_cb: CircuitBreaker = CircuitBreaker::new(rate_cfg).unwrap();
+    owner_rate_cb.record_success_at_ns(1);
+    owner_rate_cb.record_failure_at_ns(2);
+    owner_rate_cb.record_failure_at_ns(3);
+    assert_eq!(owner_rate_cb.state(), CircuitState::Closed);
+    let shared_rate_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(rate_cfg).unwrap());
+    shared_rate_cb.record_failure_at_ns(1);
+    let sr_peer: Arc<CircuitBreaker> = Arc::clone(&shared_rate_cb);
+    let srh: JoinHandle<()> = thread::spawn(move || {
+        sr_peer.record_success_at_ns(2);
+    });
+    srh.join().unwrap();
+    shared_rate_cb.record_failure_at_ns(3);
+    assert_eq!(shared_rate_cb.state(), CircuitState::Closed);
 }

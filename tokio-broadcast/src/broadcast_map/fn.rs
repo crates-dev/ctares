@@ -201,6 +201,9 @@ pub(crate) fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     if len != b.len() {
         return false;
     }
+    if ptr::eq(a.as_ptr(), b.as_ptr()) {
+        return true;
+    }
     if len <= 16 {
         let a_ptr: *const u8 = a.as_ptr();
         let b_ptr: *const u8 = b.as_ptr();

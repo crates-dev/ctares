@@ -747,12 +747,15 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
             return Ok(0);
         }
         let Self { inner, next } = self;
-        if *next == (inner.tail_waiter.load(Ordering::Acquire) >> TAIL_SHIFT) {
+        let tail_peek: u64 = inner.tail_waiter.load(Ordering::Acquire) >> TAIL_SHIFT;
+        if *next == tail_peek {
             if inner.closed.load(Ordering::Acquire) {
                 return Err(TryRecvError::Closed);
             }
             return Err(TryRecvError::Empty);
         }
+        let avail_est: usize = (tail_peek.saturating_sub(*next) as usize).min(max);
+        out.reserve(avail_est);
         let _guard: RingLockGuard<'_> = inner.lock();
         let tail: u64 = inner.tail_waiter.load(Ordering::Relaxed) >> TAIL_SHIFT;
         let earliest: u64 = tail.saturating_sub(inner.cap as u64);
@@ -762,7 +765,6 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
             return Err(TryRecvError::Lagged(skipped));
         }
         let take: usize = ((tail - *next) as usize).min(max);
-        out.reserve(take);
         let cap: usize = inner.cap;
         let start_idx: usize = (*next as usize) & inner.mask;
         let first_len: usize = take.min(cap - start_idx);

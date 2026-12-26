@@ -881,18 +881,94 @@ fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
         Ulid::parse_batch_into(&["0000000000000000000000000!"], &mut parsed_ulids).unwrap_err(),
         IdError::InvalidUlidCharacter
     );
+    assert_eq!(
+        Ulid::parse_batch_into(&["short", ulid_strs[0].as_str()], &mut parsed_ulids).unwrap_err(),
+        IdError::InvalidUlidLength
+    );
+    assert_eq!(
+        Ulid::parse_batch_into(&[ulid_strs[0].as_str(), "short"], &mut parsed_ulids).unwrap_err(),
+        IdError::InvalidUlidLength
+    );
+    assert_eq!(
+        Ulid::parse_batch_into(
+            &[ulid_strs[0].as_str(), "80000000000000000000000000"],
+            &mut parsed_ulids
+        )
+        .unwrap_err(),
+        IdError::UlidOverflow
+    );
+    assert_eq!(
+        Ulid::parse_batch_into(
+            &["!0000000000000000000000000", ulid_strs[0].as_str()],
+            &mut parsed_ulids
+        )
+        .unwrap_err(),
+        IdError::InvalidUlidCharacter
+    );
+    assert!(Ulid::parse_batch_into(&ulid_strs[..2], &mut parsed_ulids).is_ok());
+    assert_eq!(parsed_ulids, ulid_ids[..2]);
     let uuid_strs: Vec<String> = uuid_ids.iter().map(|u: &UuidV7| u.to_string()).collect();
     let mut parsed_uuids: Vec<UuidV7> = Vec::new();
     assert!(UuidV7::parse_batch_into(&Vec::<String>::new(), &mut parsed_uuids).is_ok());
     assert!(parsed_uuids.is_empty());
     assert!(UuidV7::parse_batch_into(&uuid_strs, &mut parsed_uuids).is_ok());
     assert_eq!(parsed_uuids, uuid_ids);
+    let compact_uuid_str0: String =
+        String::from_utf8(uuid_ids[0].encode_compact_stack().to_vec()).unwrap();
     let compact_uuid_str: String =
         String::from_utf8(uuid_ids[1].encode_compact_stack().to_vec()).unwrap();
     assert!(UuidV7::parse_batch_into(&[compact_uuid_str.as_str()], &mut parsed_uuids).is_ok());
     assert_eq!(parsed_uuids, vec![uuid_ids[1]]);
+    assert!(
+        UuidV7::parse_batch_into(
+            &[compact_uuid_str0.as_str(), compact_uuid_str.as_str()],
+            &mut parsed_uuids
+        )
+        .is_ok()
+    );
+    assert_eq!(parsed_uuids, uuid_ids[..2]);
+    assert!(
+        UuidV7::parse_batch_into(
+            &[uuid_strs[0].as_str(), compact_uuid_str.as_str()],
+            &mut parsed_uuids
+        )
+        .is_ok()
+    );
+    assert_eq!(parsed_uuids, uuid_ids[..2]);
     assert_eq!(
         UuidV7::parse_batch_into(&["not-a-uuid"], &mut parsed_uuids).unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    assert_eq!(
+        UuidV7::parse_batch_into(&["not-a-uuid", uuid_strs[0].as_str()], &mut parsed_uuids)
+            .unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    assert_eq!(
+        UuidV7::parse_batch_into(&[uuid_strs[0].as_str(), "not-a-uuid"], &mut parsed_uuids)
+            .unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    assert_eq!(
+        UuidV7::parse_batch_into(
+            &[
+                uuid_strs[0].as_str(),
+                "018f1234x5678-7abc-8def-0123456789ab"
+            ],
+            &mut parsed_uuids
+        )
+        .unwrap_err(),
+        IdError::InvalidUuidFormat
+    );
+    assert_eq!(
+        UuidV7::parse_batch_into(
+            &[
+                uuid_strs[0].as_str(),
+                "018f1234-5678-7abc-8def-0123456789ag"
+            ],
+            &mut parsed_uuids
+        )
+        .unwrap_err(),
         IdError::InvalidUuidFormat
     );
     assert_eq!(

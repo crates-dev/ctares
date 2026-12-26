@@ -48,8 +48,10 @@ pub(crate) struct ActiveWorkerGuard {
 /// Producer-side cache line for the wait-free single-owner SPSC fast ring.
 #[repr(align(128))]
 pub(crate) struct FastRingProducer {
-    /// Monotonic producer write cursor updated with `SeqCst` (or `Release` under OS membarrier) for wakeup visibility.
+    /// Monotonic producer write cursor (`Release` + OS membarrier on Linux/Windows; `fetch_add(Release)` with `TAIL_PARKED_BIT` elsewhere).
     pub(crate) tail: AtomicUsize,
+    /// Owner-private mirror of the monotonic tail index eliminating extra atomic loads on push.
+    pub(crate) local_tail: Cell<usize>,
     /// Owner-private cached snapshot of consumer `head` avoiding cross-core reads until wrap.
     pub(crate) cached_head: Cell<usize>,
 }

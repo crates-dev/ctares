@@ -701,6 +701,26 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
     drop(long_rx);
     drop(rxs);
     assert_eq!(map.try_send_batch([(key_refs[0], 3u64)]), 0);
+    let compact_map: BroadcastMap<u64> = BroadcastMap::new();
+    let mut compact_rxs: Vec<BroadcastReceiver<u64>> = Vec::new();
+    let mut created_keys: Vec<String> = Vec::with_capacity(832);
+    for idx in 0..832usize {
+        let k: String = format!("cmp-a-{idx:04}");
+        compact_rxs.push(compact_map.subscribe_or_insert(&k, 4));
+        created_keys.push(k);
+    }
+    for k in &created_keys {
+        let _: Option<Broadcast<u64>> = compact_map.unsubscribe(k);
+    }
+    for idx in 0..256usize {
+        let k: String = format!("cmp-b-{idx:04}");
+        compact_rxs.push(compact_map.subscribe_or_insert(&k, 4));
+    }
+    assert_eq!(
+        compact_map.send_batch([("cmp-b-0000", 7u64), ("cmp-b-0000", 8u64)]),
+        2
+    );
+    drop(compact_rxs);
     println!(
         "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op try_send_burst={burst_ns:.2}ns/op"
     );

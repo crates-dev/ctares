@@ -105,6 +105,9 @@ pub(crate) const CROCKFORD_NEON_LUT: [u8; 64] = {
     table[(b'L' - b'0') as usize] = 0x81;
     table
 };
+/// Lane-0 NEON bias folding ULID leading-digit overflow (`> 7`) into the single `< 0x80` validity check.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const ULID_LANE0_BIAS: [u8; 16] = [0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 pub(crate) const ULID_TS_MASK_48: u64 = (1u64 << 48) - 1;
 pub(crate) const ULID_HI_SEQ_MASK: u64 = 0xffff;
 pub(crate) const ULID_HI_INIT_MASK: u64 = 0x7fff;

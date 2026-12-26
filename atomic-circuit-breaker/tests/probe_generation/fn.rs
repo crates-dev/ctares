@@ -16,12 +16,12 @@ fn stale_success_cannot_complete_a_replacement_probe() {
     assert!(current.is_probe());
     assert_ne!(first.get_generation(), current.get_generation());
     let before: CircuitSnapshot = breaker.snapshot_at_ns(220);
-    breaker.record_success_slow(Some(first.get_generation()), observed, 221);
+    breaker.record_success_slow(Some(first.get_generation()), observed);
     assert_eq!(breaker.snapshot_at_ns(221), before);
     assert_eq!(breaker.state(), CircuitState::HalfOpen);
     breaker.record_success_for_at_ns(current, 222);
     assert_eq!(breaker.state(), CircuitState::Closed);
     let closed: CircuitSnapshot = breaker.snapshot_at_ns(222);
-    breaker.record_success_slow(None, observed, 223);
+    breaker.record_success_slow(None, observed);
     assert_eq!(breaker.snapshot_at_ns(223), closed);
 }

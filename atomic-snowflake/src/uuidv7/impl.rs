@@ -667,60 +667,99 @@ impl UuidV7 {
         {
             let dst: *mut UuidV7 = out.as_mut_ptr();
             unsafe {
-                let v_zero: uint8x16_t = vdupq_n_u8(b'0');
-                let v_lower: uint8x16_t = vdupq_n_u8(0x20);
-                let v_a: uint8x16_t = vdupq_n_u8(b'a');
-                let v_10: uint8x16_t = vdupq_n_u8(10);
-                let v_6: uint8x16_t = vdupq_n_u8(6);
+                let va: uint8x16_t = vdupq_n_u8(b'a');
+                let v30: uint8x16_t = vdupq_n_u8(b'0');
+                let v50: uint8x16_t = vdupq_n_u8(b'0' + 0x20);
+                let hex_lut: uint8x16x2_t = vld1q_u8_x2(HEX_NEON_LUT.as_ptr());
                 let hi_shuf: uint8x16_t = vld1q_u8(UUID_HI_SHUF.as_ptr());
                 let lo_shuf: uint8x16_t = vld1q_u8(UUID_LO_SHUF.as_ptr());
                 let mut idx: usize = 0;
-                while idx < len {
-                    let bytes: &[u8] = inputs.get_unchecked(idx).as_ref().as_bytes();
-                    let (hi_ch, lo_ch): (uint8x16_t, uint8x16_t) =
-                        if let Ok(b) = <&[u8; 36]>::try_from(bytes) {
-                            if ((b[8] ^ UUID_HYPHEN_BYTE)
-                                | (b[13] ^ UUID_HYPHEN_BYTE)
-                                | (b[18] ^ UUID_HYPHEN_BYTE)
-                                | (b[23] ^ UUID_HYPHEN_BYTE))
-                                != 0
-                            {
+                while idx + 1 < len {
+                    let a_str: &str = inputs.get_unchecked(idx).as_ref();
+                    let b_str: &str = inputs.get_unchecked(idx + 1).as_ref();
+                    let a_bytes: &[u8] = a_str.as_bytes();
+                    let b_bytes: &[u8] = b_str.as_bytes();
+                    let (hi_a, lo_a, hi_b, lo_b): (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+                        if let (Ok(ba), Ok(bb)) = (
+                            <&[u8; 36]>::try_from(a_bytes),
+                            <&[u8; 36]>::try_from(b_bytes),
+                        ) {
+                            let bad_hyphens: u8 = (ba[8] ^ UUID_HYPHEN_BYTE)
+                                | (ba[13] ^ UUID_HYPHEN_BYTE)
+                                | (ba[18] ^ UUID_HYPHEN_BYTE)
+                                | (ba[23] ^ UUID_HYPHEN_BYTE)
+                                | (bb[8] ^ UUID_HYPHEN_BYTE)
+                                | (bb[13] ^ UUID_HYPHEN_BYTE)
+                                | (bb[18] ^ UUID_HYPHEN_BYTE)
+                                | (bb[23] ^ UUID_HYPHEN_BYTE);
+                            if bad_hyphens != 0 {
                                 return Err(IdError::InvalidUuidFormat);
                             }
-                            let ptr: *const u8 = b.as_ptr();
-                            let tbl: uint8x16x3_t = uint8x16x3_t(
-                                vld1q_u8(ptr),
-                                vld1q_u8(ptr.add(16)),
-                                vld1q_u8(ptr.add(20)),
+                            let pa: *const u8 = ba.as_ptr();
+                            let pb: *const u8 = bb.as_ptr();
+                            let tbl_a: uint8x16x3_t = uint8x16x3_t(
+                                vld1q_u8(pa),
+                                vld1q_u8(pa.add(16)),
+                                vld1q_u8(pa.add(20)),
                             );
-                            (vqtbl3q_u8(tbl, hi_shuf), vqtbl3q_u8(tbl, lo_shuf))
-                        } else if let Ok(b) = <&[u8; 32]>::try_from(bytes) {
-                            let pairs: uint8x16x2_t = vld2q_u8(b.as_ptr());
-                            (pairs.0, pairs.1)
+                            let tbl_b: uint8x16x3_t = uint8x16x3_t(
+                                vld1q_u8(pb),
+                                vld1q_u8(pb.add(16)),
+                                vld1q_u8(pb.add(20)),
+                            );
+                            (
+                                vqtbl3q_u8(tbl_a, hi_shuf),
+                                vqtbl3q_u8(tbl_a, lo_shuf),
+                                vqtbl3q_u8(tbl_b, hi_shuf),
+                                vqtbl3q_u8(tbl_b, lo_shuf),
+                            )
+                        } else if let (Ok(ba), Ok(bb)) = (
+                            <&[u8; 32]>::try_from(a_bytes),
+                            <&[u8; 32]>::try_from(b_bytes),
+                        ) {
+                            let pa: uint8x16x2_t = vld2q_u8(ba.as_ptr());
+                            let pb: uint8x16x2_t = vld2q_u8(bb.as_ptr());
+                            (pa.0, pa.1, pb.0, pb.1)
                         } else {
-                            return Err(IdError::InvalidUuidFormat);
+                            let first: UuidV7 = Self::parse(a_str)?;
+                            dst.add(idx).write(first);
+                            let second: UuidV7 = Self::parse(b_str)?;
+                            dst.add(idx + 1).write(second);
+                            idx += 2;
+                            continue;
                         };
-                    let hi_num: uint8x16_t = vsubq_u8(hi_ch, v_zero);
-                    let hi_is_num: uint8x16_t = vcltq_u8(hi_num, v_10);
-                    let hi_hex: uint8x16_t = vsubq_u8(vorrq_u8(hi_ch, v_lower), v_a);
-                    let hi_is_hex: uint8x16_t = vcltq_u8(hi_hex, v_6);
-                    let hi_nib: uint8x16_t = vbslq_u8(hi_is_num, hi_num, vaddq_u8(hi_hex, v_10));
-                    let lo_num: uint8x16_t = vsubq_u8(lo_ch, v_zero);
-                    let lo_is_num: uint8x16_t = vcltq_u8(lo_num, v_10);
-                    let lo_hex: uint8x16_t = vsubq_u8(vorrq_u8(lo_ch, v_lower), v_a);
-                    let lo_is_hex: uint8x16_t = vcltq_u8(lo_hex, v_6);
-                    let lo_nib: uint8x16_t = vbslq_u8(lo_is_num, lo_num, vaddq_u8(lo_hex, v_10));
-                    let valid: uint8x16_t = vandq_u8(
-                        vorrq_u8(hi_is_num, hi_is_hex),
-                        vorrq_u8(lo_is_num, lo_is_hex),
+                    let d_hi_a: uint8x16_t = vqtbl2q_u8(
+                        hex_lut,
+                        vsubq_u8(hi_a, vbslq_u8(vcgeq_u8(hi_a, va), v50, v30)),
                     );
-                    if vminvq_u8(valid) == 0 {
+                    let d_lo_a: uint8x16_t = vqtbl2q_u8(
+                        hex_lut,
+                        vsubq_u8(lo_a, vbslq_u8(vcgeq_u8(lo_a, va), v50, v30)),
+                    );
+                    let d_hi_b: uint8x16_t = vqtbl2q_u8(
+                        hex_lut,
+                        vsubq_u8(hi_b, vbslq_u8(vcgeq_u8(hi_b, va), v50, v30)),
+                    );
+                    let d_lo_b: uint8x16_t = vqtbl2q_u8(
+                        hex_lut,
+                        vsubq_u8(lo_b, vbslq_u8(vcgeq_u8(lo_b, va), v50, v30)),
+                    );
+                    if vminvq_u8(vandq_u8(vandq_u8(d_hi_a, d_lo_a), vandq_u8(d_hi_b, d_lo_b)))
+                        < 0x80
+                    {
                         return Err(IdError::InvalidUuidFormat);
                     }
-                    let mut raw_bytes: [u8; 16] = [0u8; 16];
-                    vst1q_u8(raw_bytes.as_mut_ptr(), vsliq_n_u8::<4>(lo_nib, hi_nib));
-                    dst.add(idx).write(Self::from_bytes(raw_bytes));
-                    idx += 1;
+                    let rev_a: uint8x16_t = vrev64q_u8(vsliq_n_u8::<4>(d_lo_a, d_hi_a));
+                    let rev_b: uint8x16_t = vrev64q_u8(vsliq_n_u8::<4>(d_lo_b, d_hi_b));
+                    let raw_a: u128 = transmute::<uint8x16_t, u128>(vextq_u8::<8>(rev_a, rev_a));
+                    let raw_b: u128 = transmute::<uint8x16_t, u128>(vextq_u8::<8>(rev_b, rev_b));
+                    dst.add(idx).write(Self::from_u128(raw_a));
+                    dst.add(idx + 1).write(Self::from_u128(raw_b));
+                    idx += 2;
+                }
+                if idx < len {
+                    let tail: UuidV7 = Self::parse(inputs.get_unchecked(idx).as_ref())?;
+                    dst.add(idx).write(tail);
                 }
                 out.set_len(len);
             }
@@ -752,33 +791,25 @@ impl UuidV7 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     unsafe fn decode_hex_vecs_neon(hi_ch: uint8x16_t, lo_ch: uint8x16_t) -> Result<Self, IdError> {
-        // SAFETY: Pure NEON register arithmetic and 16-byte stack store on little-endian aarch64.
         unsafe {
-            let v_zero: uint8x16_t = vdupq_n_u8(b'0');
-            let v_lower: uint8x16_t = vdupq_n_u8(0x20);
-            let v_a: uint8x16_t = vdupq_n_u8(b'a');
-            let v_10: uint8x16_t = vdupq_n_u8(10);
-            let v_6: uint8x16_t = vdupq_n_u8(6);
-            let hi_num: uint8x16_t = vsubq_u8(hi_ch, v_zero);
-            let hi_is_num: uint8x16_t = vcltq_u8(hi_num, v_10);
-            let hi_hex: uint8x16_t = vsubq_u8(vorrq_u8(hi_ch, v_lower), v_a);
-            let hi_is_hex: uint8x16_t = vcltq_u8(hi_hex, v_6);
-            let hi_nib: uint8x16_t = vbslq_u8(hi_is_num, hi_num, vaddq_u8(hi_hex, v_10));
-            let lo_num: uint8x16_t = vsubq_u8(lo_ch, v_zero);
-            let lo_is_num: uint8x16_t = vcltq_u8(lo_num, v_10);
-            let lo_hex: uint8x16_t = vsubq_u8(vorrq_u8(lo_ch, v_lower), v_a);
-            let lo_is_hex: uint8x16_t = vcltq_u8(lo_hex, v_6);
-            let lo_nib: uint8x16_t = vbslq_u8(lo_is_num, lo_num, vaddq_u8(lo_hex, v_10));
-            let valid: uint8x16_t = vandq_u8(
-                vorrq_u8(hi_is_num, hi_is_hex),
-                vorrq_u8(lo_is_num, lo_is_hex),
+            let va: uint8x16_t = vdupq_n_u8(b'a');
+            let v30: uint8x16_t = vdupq_n_u8(b'0');
+            let v50: uint8x16_t = vdupq_n_u8(b'0' + 0x20);
+            let hex_lut: uint8x16x2_t = vld1q_u8_x2(HEX_NEON_LUT.as_ptr());
+            let d_hi: uint8x16_t = vqtbl2q_u8(
+                hex_lut,
+                vsubq_u8(hi_ch, vbslq_u8(vcgeq_u8(hi_ch, va), v50, v30)),
             );
-            if vminvq_u8(valid) == 0 {
+            let d_lo: uint8x16_t = vqtbl2q_u8(
+                hex_lut,
+                vsubq_u8(lo_ch, vbslq_u8(vcgeq_u8(lo_ch, va), v50, v30)),
+            );
+            if vminvq_u8(vandq_u8(d_hi, d_lo)) < 0x80 {
                 return Err(IdError::InvalidUuidFormat);
             }
-            let mut out: [u8; 16] = [0u8; 16];
-            vst1q_u8(out.as_mut_ptr(), vsliq_n_u8::<4>(lo_nib, hi_nib));
-            Ok(Self::from_bytes(out))
+            let rev: uint8x16_t = vrev64q_u8(vsliq_n_u8::<4>(d_lo, d_hi));
+            let raw: u128 = transmute::<uint8x16_t, u128>(vextq_u8::<8>(rev, rev));
+            Ok(Self::from_u128(raw))
         }
     }
 

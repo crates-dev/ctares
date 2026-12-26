@@ -76,3 +76,36 @@ fn test_try_send_batch_handles_active_writer_flag_and_overflow_fallback() {
     drop(paused_guard);
     assert_eq!(active_counter.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn test_shard_table_tombstone_compaction_reuses_capacity() {
+    let first: BroadcastSlot<u64> = BroadcastSlot {
+        hash: 0,
+        key: SmallKey::from_slice("cmp-0"),
+        value: Broadcast::new(4),
+    };
+    let second: BroadcastSlot<u64> = BroadcastSlot {
+        hash: 0,
+        key: SmallKey::from_slice("cmp-1"),
+        value: Broadcast::new(4),
+    };
+    let mut table: BroadcastShardTable<u64> = BroadcastShardTable::from_two(first, second);
+    for idx in 2..27u32 {
+        let key: String = format!("cmp-{idx}");
+        let _: Option<Broadcast<u64>> = table.insert_with_hash(0, &key, Broadcast::new(4));
+    }
+    for idx in 0..16u32 {
+        let key: String = format!("cmp-{idx}");
+        assert!(table.remove_by_hash(0, &key).is_some());
+    }
+    assert!(
+        table
+            .insert_with_hash(0, "cmp-27", Broadcast::new(4))
+            .is_none()
+    );
+    assert_eq!(table.len, 12);
+    assert_eq!(table.cap, 32);
+    assert!(table.get_by_hash(0, "cmp-27").is_some());
+    assert!(table.get_by_hash(0, "cmp-16").is_some());
+    assert!(table.get_by_hash(0, "cmp-0").is_none());
+}

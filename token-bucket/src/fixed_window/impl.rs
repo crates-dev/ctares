@@ -284,6 +284,103 @@ impl FixedWindowCell {
         Self::check_n_atomic(self.get_packed(), config, now_ns, cost)
     }
 
+    /// Evaluates a batch of unit-cost requests at `timestamps_ns` into reusable `out`, coalescing same-window monotonic batches into one atomic CAS.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The fixed-window cell.
+    /// - `&FixedWindowConfig` - Fixed-window configuration.
+    /// - `&[u64]` - Ordered slice of monotonic nanosecond timestamps.
+    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in timestamp order.
+    #[inline]
+    pub fn check_batch_at_ns_into(
+        &self,
+        config: &FixedWindowConfig,
+        timestamps_ns: &[u64],
+        out: &mut Vec<RateLimitDecision>,
+    ) {
+        out.clear();
+        let len: usize = timestamps_ns.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        if len >= 2 {
+            let limit: u64 = config.get_limit();
+            let window_ns: u64 = config.get_window_ns();
+            let count_bits: u32 = config.get_count_bits();
+            let window_mask: u64 = config.get_window_mask();
+            let first_ts: u64 = timestamps_ns[0];
+            let first_win_full: u64 = config.div_window(first_ts);
+            let win_start_ns: u64 = first_win_full.wrapping_mul(window_ns);
+            let last_ts: u64 = timestamps_ns[len - 1];
+            if last_ts >= first_ts && last_ts.wrapping_sub(win_start_ns) < window_ns {
+                let cur_win_low: u64 = first_win_full & window_mask;
+                let atomic: &AtomicU64 = self.get_packed();
+                let current: u64 = atomic.load(Ordering::Relaxed);
+                let (ahead_diff, used0): (u64, u64) =
+                    Self::resolve_window_at(config, current, cur_win_low);
+                if ahead_diff == 0 {
+                    let mut sim_used: u64 = used0;
+                    let mut prev_ts: u64 = first_ts;
+                    let mut monotonic: bool = true;
+                    let dst: *mut RateLimitDecision = out.as_mut_ptr();
+                    let mut i: usize = 0;
+                    while i < len {
+                        let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                        if ts < prev_ts || ts > last_ts {
+                            monotonic = false;
+                            break;
+                        }
+                        prev_ts = ts;
+                        let rem_ns: u64 = window_ns - (ts - win_start_ns);
+                        if sim_used < limit {
+                            sim_used += 1;
+                            unsafe {
+                                dst.add(i).write(RateLimitDecision::new(
+                                    true,
+                                    limit - sim_used,
+                                    rem_ns,
+                                    0,
+                                    limit,
+                                ));
+                            }
+                        } else {
+                            unsafe {
+                                dst.add(i)
+                                    .write(RateLimitDecision::new(false, 0, rem_ns, rem_ns, limit));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let next_packed: u64 = (cur_win_low << count_bits) | sim_used;
+                    if monotonic
+                        && (sim_used == used0
+                            || atomic
+                                .compare_exchange(
+                                    current,
+                                    next_packed,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok())
+                    {
+                        unsafe {
+                            out.set_len(len);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        let mut i: usize = 0;
+        while i < len {
+            let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+            out.push(self.check_n_at_ns(config, ts, 1));
+            i += 1;
+        }
+    }
+
     /// Checks whether a raw packed atomic fixed-window word is idle at `now_ns`.
     ///
     /// # Arguments
@@ -889,6 +986,19 @@ impl FixedWindowLimiter {
     pub fn check_n_at_ns(&self, now_ns: u64, cost: u64) -> RateLimitDecision {
         self.get_cell()
             .check_n_at_ns(self.get_config(), now_ns, cost)
+    }
+
+    /// Evaluates a batch of unit-cost requests at `timestamps_ns` into reusable `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The limiter instance.
+    /// - `&[u64]` - Ordered slice of monotonic nanosecond timestamps.
+    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in timestamp order.
+    #[inline]
+    pub fn check_batch_at_ns_into(&self, timestamps_ns: &[u64], out: &mut Vec<RateLimitDecision>) {
+        self.get_cell()
+            .check_batch_at_ns_into(self.get_config(), timestamps_ns, out);
     }
 
     /// Inspects current availability without consuming quota.

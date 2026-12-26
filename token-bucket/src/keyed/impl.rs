@@ -324,6 +324,82 @@ impl InlineKey {
         }
     }
 
+    /// Compares this key against raw UTF-8 `other` bytes using 16B NEON/SSE2 and overlapping word loads without `memcmp`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 key bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when both byte sequences are identical.
+    #[inline(always)]
+    pub(crate) fn eq_bytes(&self, other: &[u8]) -> bool {
+        let Self { repr } = self;
+        match repr {
+            InlineKeyRepr::Inline { len, bytes } => {
+                let n: usize = usize::from(*len);
+                if n != other.len() {
+                    return false;
+                }
+                let a: *const u8 = bytes.as_ptr();
+                let b: *const u8 = other.as_ptr();
+                if n >= 16 {
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    unsafe {
+                        let head_eq: bool = vminvq_u8(vceqq_u8(vld1q_u8(a), vld1q_u8(b))) != 0;
+                        let tail_a: u64 = a.add(n - 8).cast::<u64>().read_unaligned();
+                        let tail_b: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
+                        return head_eq & (tail_a == tail_b);
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        let head_eq: bool = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                            _mm_loadu_si128(a.cast::<__m128i>()),
+                            _mm_loadu_si128(b.cast::<__m128i>()),
+                        )) == 0xffff;
+                        let tail_a: u64 = a.add(n - 8).cast::<u64>().read_unaligned();
+                        let tail_b: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
+                        return head_eq & (tail_a == tail_b);
+                    }
+                    #[cfg(not(any(
+                        all(target_arch = "aarch64", target_endian = "little"),
+                        target_arch = "x86_64"
+                    )))]
+                    unsafe {
+                        let a0: u64 = a.cast::<u64>().read_unaligned();
+                        let b0: u64 = b.cast::<u64>().read_unaligned();
+                        let a1: u64 = a.add(8).cast::<u64>().read_unaligned();
+                        let b1: u64 = b.add(8).cast::<u64>().read_unaligned();
+                        let a2: u64 = a.add(n - 8).cast::<u64>().read_unaligned();
+                        let b2: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
+                        return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0;
+                    }
+                }
+                if n >= 8 {
+                    unsafe {
+                        let a0: u64 = a.cast::<u64>().read_unaligned();
+                        let b0: u64 = b.cast::<u64>().read_unaligned();
+                        let a1: u64 = a.add(n - 8).cast::<u64>().read_unaligned();
+                        let b1: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
+                        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+                    }
+                }
+                if n >= 4 {
+                    unsafe {
+                        let a0: u32 = a.cast::<u32>().read_unaligned();
+                        let b0: u32 = b.cast::<u32>().read_unaligned();
+                        let a1: u32 = a.add(n - 4).cast::<u32>().read_unaligned();
+                        let b1: u32 = b.add(n - 4).cast::<u32>().read_unaligned();
+                        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+                    }
+                }
+                unsafe { bytes.get_unchecked(..n) == other }
+            }
+            InlineKeyRepr::Heap(boxed) => boxed.as_bytes() == other,
+        }
+    }
+
     /// Returns the stored key as raw UTF-8 bytes.
     ///
     /// # Returns
@@ -389,7 +465,7 @@ impl PartialEq for InlineKey {
     /// - `bool` - `true` when both keys hold identical UTF-8 bytes.
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
+        self.eq_bytes(other.as_bytes())
     }
 }
 
@@ -1114,21 +1190,22 @@ impl<K> ShardMap<K> {
         }
     }
 
-    /// Looks up `key` using its precomputed 64-bit `hash` with 16-byte SIMD/SWAR control group probing.
+    /// Looks up `key` using its precomputed 64-bit `hash` with 16-byte SIMD/SWAR control probing and a custom equality predicate.
     ///
     /// # Arguments
     ///
     /// - `u64` - Precomputed 64-bit hash of `key`.
     /// - `&Q` - Borrowed key reference.
+    /// - `E` - Equality predicate comparing a stored `&K` against `&Q`.
     ///
     /// # Returns
     ///
     /// - `Option<&KeyEntry>` - Matching entry reference if present.
     #[inline(always)]
-    pub(crate) fn get_by_hash<Q>(&self, hash: u64, key: &Q) -> Option<&KeyEntry>
+    pub(crate) fn get_by_hash_with<Q, E>(&self, hash: u64, key: &Q, eq_key: E) -> Option<&KeyEntry>
     where
-        K: Borrow<Q>,
-        Q: Eq + ?Sized,
+        Q: ?Sized,
+        E: Fn(&K, &Q) -> bool,
     {
         let cap: usize = self.get_cap();
         if cap == 0 {
@@ -1154,7 +1231,7 @@ impl<K> ShardMap<K> {
                 let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 matches &= matches - 1;
                 let slot: &ShardKey<K> = unsafe { keys.get_unchecked(idx).assume_init_ref() };
-                if slot.get_hash() == hash && slot.get_key().borrow() == key {
+                if slot.get_hash() == hash && eq_key(slot.get_key(), key) {
                     return Some(self.entry_at(idx));
                 }
             }
@@ -1163,6 +1240,25 @@ impl<K> ShardMap<K> {
             }
             group = (group + CTRL_GROUP_WIDTH) & mask;
         }
+    }
+
+    /// Looks up `key` using its precomputed 64-bit `hash` with 16-byte SIMD/SWAR control group probing.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&Q` - Borrowed key reference.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&KeyEntry>` - Matching entry reference if present.
+    #[inline(always)]
+    pub(crate) fn get_by_hash<Q>(&self, hash: u64, key: &Q) -> Option<&KeyEntry>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        self.get_by_hash_with(hash, key, |stored: &K, query: &Q| stored.borrow() == query)
     }
 
     /// Rebuilds the SoA open-addressing table at power-of-two capacity `new_cap`.
@@ -3157,10 +3253,12 @@ where
         K: Borrow<Q>,
         Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     {
-        self.check_n_at_ns_with(key, now_ns, cost, Q::to_owned)
+        self.check_n_at_ns_with(key, now_ns, cost, Q::to_owned, |stored: &K, query: &Q| {
+            stored.borrow() == query
+        })
     }
 
-    /// Internal generic check-and-consume path accepting an explicit owned-key constructor for zero-alloc SSO keys.
+    /// Internal generic check-and-consume path accepting an explicit owned-key constructor and equality predicate.
     ///
     /// # Arguments
     ///
@@ -3168,22 +3266,25 @@ where
     /// - `u64` - Monotonic timestamp in nanoseconds.
     /// - `u64` - Number of quota units to consume.
     /// - `M` - Constructor invoked only on cold insert or lease binding.
+    /// - `E` - Fast key-equality predicate comparing a stored `&K` against `&Q`.
     ///
     /// # Returns
     ///
     /// - `RateLimitDecision` - Admission decision and nanosecond timings.
     #[inline(always)]
-    fn check_n_at_ns_with<Q, M>(
+    fn check_n_at_ns_with<Q, M, E>(
         &self,
         key: &Q,
         now_ns: u64,
         cost: u64,
         make_owned: M,
+        eq_key: E,
     ) -> RateLimitDecision
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
         M: Copy + Fn(&Q) -> K,
+        E: Copy + Fn(&K, &Q) -> bool,
     {
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
@@ -3237,7 +3338,7 @@ where
             } else {
                 shard.read_map(reader_slot, self.get_overflow_readers(), tid)
             };
-            if let Some(entry) = guard.get_by_hash(hash, key) {
+            if let Some(entry) = guard.get_by_hash_with(hash, key, eq_key) {
                 if cost == 1 {
                     if guard.get_owned_prev() != GUARD_SHARED_OVERFLOW {
                         let lease_cache: &mut LeaseCache<K> =
@@ -3642,41 +3743,44 @@ where
     /// - `(u64, bool)` - Monotonic timestamp in nanoseconds and whether to resume the reader epoch after fallback.
     /// - `&mut BatchReaderGuard<'_>` - Active reader epoch guard.
     /// - `&F` - Policy-specialized single-unit atomic check closure.
-    /// - `M` - Owned-key constructor for cold fallback inserts.
+    /// - `(M, E)` - Tuple of owned-key constructor and fast key-equality predicate.
     ///
     /// # Returns
     ///
     /// - `RateLimitDecision` - Decision for `key`.
     #[inline(always)]
-    fn eval_batch_key<Q, F, M>(
+    fn eval_batch_key<Q, F, M, E>(
         &self,
         hash_shard: (u64, usize),
         key: &Q,
         timing: (u64, bool),
         batch_guard: &mut BatchReaderGuard<'_>,
         check_fast: &F,
-        make_owned: M,
+        key_ops: (M, E),
     ) -> RateLimitDecision
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
         F: Fn(&AtomicU64) -> RateLimitDecision,
         M: Copy + Fn(&Q) -> K,
+        E: Copy + Fn(&K, &Q) -> bool,
     {
         let (hash, shard_idx): (u64, usize) = hash_shard;
         let (now_ns, resume_after): (u64, bool) = timing;
+        let (make_owned, eq_key): (M, E) = key_ops;
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
         let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
         if lock.get_writer_flag().load(Ordering::Acquire) == 0 {
             let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
-            if let Some(entry) = map_ref.get_by_hash(hash, key) {
+            if let Some(entry) = map_ref.get_by_hash_with(hash, key, eq_key) {
                 let decision: RateLimitDecision = check_fast(entry.get_state());
                 entry.touch(now_ns);
                 return decision;
             }
         }
         batch_guard.pause();
-        let fallback: RateLimitDecision = self.check_n_at_ns_with(key, now_ns, 1, make_owned);
+        let fallback: RateLimitDecision =
+            self.check_n_at_ns_with(key, now_ns, 1, make_owned, eq_key);
         if resume_after {
             batch_guard.resume();
         }
@@ -3707,21 +3811,22 @@ where
     /// - `&mut BatchReaderGuard<'_>` - Active amortized Dekker reader guard.
     /// - `&mut Vec<RateLimitDecision>` - Destination buffer with capacity `>= keys.len()`.
     /// - `F` - Policy-specialized single-key atomic check closure.
-    /// - `M` - Owned-key constructor for cold fallback inserts.
+    /// - `(M, E)` - Tuple of owned-key constructor and fast key-equality predicate.
     #[inline(always)]
-    fn check_batch_loop_with<Q, F, M>(
+    fn check_batch_loop_with<Q, F, M, E>(
         &self,
         keys: &[&Q],
         now_ns: u64,
         batch_guard: &mut BatchReaderGuard<'_>,
         out: &mut Vec<RateLimitDecision>,
         check_fast: F,
-        make_owned: M,
+        key_ops: (M, E),
     ) where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
         F: Fn(&AtomicU64) -> RateLimitDecision,
         M: Copy + Fn(&Q) -> K,
+        E: Copy + Fn(&K, &Q) -> bool,
     {
         let shards: &[KeyedShard<K>] = self.get_shards();
         let len: usize = keys.len();
@@ -3770,7 +3875,7 @@ where
                     (now_ns, i + 1 < len),
                     batch_guard,
                     &check_fast,
-                    make_owned,
+                    key_ops,
                 );
                 unsafe {
                     dst.add(i).write(decision);
@@ -3788,7 +3893,7 @@ where
                     (now_ns, i + 1 < len),
                     batch_guard,
                     &check_fast,
-                    make_owned,
+                    key_ops,
                 );
                 unsafe {
                     dst.add(i).write(decision);
@@ -3820,10 +3925,16 @@ where
         K: Borrow<Q>,
         Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     {
-        self.check_batch_at_ns_into_with(keys, now_ns, out, Q::to_owned);
+        self.check_batch_at_ns_into_with(
+            keys,
+            now_ns,
+            out,
+            Q::to_owned,
+            |stored: &K, query: &Q| stored.borrow() == query,
+        );
     }
 
-    /// Internal batch evaluation accepting an explicit owned-key constructor for zero-alloc SSO keys.
+    /// Internal batch evaluation accepting an explicit owned-key constructor and key-equality predicate.
     ///
     /// # Arguments
     ///
@@ -3831,16 +3942,19 @@ where
     /// - `u64` - Monotonic timestamp in nanoseconds.
     /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in key order.
     /// - `M` - Owned-key constructor for cold fallback inserts.
-    fn check_batch_at_ns_into_with<Q, M>(
+    /// - `E` - Fast key-equality predicate comparing a stored `&K` against `&Q`.
+    fn check_batch_at_ns_into_with<Q, M, E>(
         &self,
         keys: &[&Q],
         now_ns: u64,
         out: &mut Vec<RateLimitDecision>,
         make_owned: M,
+        eq_key: E,
     ) where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
         M: Copy + Fn(&Q) -> K,
+        E: Copy + Fn(&K, &Q) -> bool,
     {
         out.clear();
         let len: usize = keys.len();
@@ -3860,7 +3974,7 @@ where
         };
         if !owned {
             for &key in keys {
-                out.push(self.check_n_at_ns_with(key, now_ns, 1, make_owned));
+                out.push(self.check_n_at_ns_with(key, now_ns, 1, make_owned, eq_key));
             }
             return;
         }
@@ -3890,7 +4004,7 @@ where
                                 idle_tat,
                             )
                         },
-                        make_owned,
+                        (make_owned, eq_key),
                     );
                 } else {
                     self.check_batch_loop_with(
@@ -3899,7 +4013,7 @@ where
                         &mut batch_guard,
                         out,
                         |atomic: &AtomicU64| GcraCell::check_n_atomic(atomic, cfg, now_ns, 1),
-                        make_owned,
+                        (make_owned, eq_key),
                     );
                 }
             }
@@ -3923,7 +4037,7 @@ where
                             base_rem_ns,
                         )
                     },
-                    make_owned,
+                    (make_owned, eq_key),
                 );
             }
             RateLimitPolicy::TokenBucket(cfg) => {
@@ -3950,7 +4064,7 @@ where
                                 base_rem_ns,
                             )
                         },
-                        make_owned,
+                        (make_owned, eq_key),
                     );
                 } else {
                     self.check_batch_loop_with(
@@ -3961,7 +4075,7 @@ where
                         |atomic: &AtomicU64| {
                             TokenBucketCell::check_n_atomic(atomic, cfg, now_ns, 1)
                         },
-                        make_owned,
+                        (make_owned, eq_key),
                     );
                 }
             }
@@ -4085,7 +4199,13 @@ impl KeyedRateLimiter<InlineKey> {
     /// - `RateLimitDecision` - Admission decision and nanosecond timings.
     #[inline(always)]
     pub fn check_str_n_at_ns(&self, key: &str, now_ns: u64, cost: u64) -> RateLimitDecision {
-        self.check_n_at_ns_with(key, now_ns, cost, InlineKey::from_str_slice)
+        self.check_n_at_ns_with(
+            key,
+            now_ns,
+            cost,
+            InlineKey::from_str_slice,
+            |stored: &InlineKey, query: &str| stored.eq_bytes(query.as_bytes()),
+        )
     }
 
     /// Checks and consumes 1 unit for each `&str` key in `keys` at `now_ns` into reusable `out`.
@@ -4102,6 +4222,12 @@ impl KeyedRateLimiter<InlineKey> {
         now_ns: u64,
         out: &mut Vec<RateLimitDecision>,
     ) {
-        self.check_batch_at_ns_into_with(keys, now_ns, out, InlineKey::from_str_slice);
+        self.check_batch_at_ns_into_with(
+            keys,
+            now_ns,
+            out,
+            InlineKey::from_str_slice,
+            |stored: &InlineKey, query: &str| stored.eq_bytes(query.as_bytes()),
+        );
     }
 }

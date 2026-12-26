@@ -1824,20 +1824,21 @@ where
                                 continue;
                             }
                             let mut chunk: StackChunk<T> = StackChunk::new();
+                            let mut pending_next: Option<(K, T)> = None;
                             if sender.has_receivers() {
                                 unsafe {
                                     chunk.push_unchecked(cur_data);
                                     chunk.push_unchecked(next_data);
                                 }
                                 sent += 2;
-                            }
-                            let mut pending_next: Option<(K, T)> = None;
-                            for (run_key, run_data) in iter.by_ref() {
-                                if !fast_bytes_eq(key_ref.as_bytes(), run_key.as_ref().as_bytes()) {
-                                    pending_next = Some((run_key, run_data));
-                                    break;
-                                }
-                                if sender.has_receivers() {
+                                for (run_key, run_data) in iter.by_ref() {
+                                    if !fast_bytes_eq(
+                                        key_ref.as_bytes(),
+                                        run_key.as_ref().as_bytes(),
+                                    ) {
+                                        pending_next = Some((run_key, run_data));
+                                        break;
+                                    }
                                     unsafe {
                                         chunk.push_unchecked(run_data);
                                     }
@@ -1846,9 +1847,19 @@ where
                                         sender.commit_staged_chunk(&mut chunk);
                                     }
                                 }
-                            }
-                            if chunk.len > 0 {
-                                sender.commit_staged_chunk(&mut chunk);
+                                if chunk.len > 0 {
+                                    sender.commit_staged_chunk(&mut chunk);
+                                }
+                            } else {
+                                for (run_key, run_data) in iter.by_ref() {
+                                    if !fast_bytes_eq(
+                                        key_ref.as_bytes(),
+                                        run_key.as_ref().as_bytes(),
+                                    ) {
+                                        pending_next = Some((run_key, run_data));
+                                        break;
+                                    }
+                                }
                             }
                             match pending_next {
                                 Some((nk, nd)) => {
@@ -2015,6 +2026,24 @@ where
         K: AsRef<str>,
     {
         self.try_send(key, data).unwrap()
+    }
+
+    /// Sends a batch of `(key, message)` pairs with consecutive identical-key run coalescing across channels.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator yielding `(K, T)` channel key and message pairs.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of messages delivered to existing channels with active receivers.
+    #[inline]
+    pub fn send_batch<K, I>(&self, items: I) -> usize
+    where
+        K: AsRef<str>,
+        I: IntoIterator<Item = (K, T)>,
+    {
+        self.try_send_batch(items)
     }
 
     /// Unsubscribes and removes the broadcast channel associated with the given key from the map.

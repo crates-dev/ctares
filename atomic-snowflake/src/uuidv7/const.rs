@@ -52,6 +52,23 @@ pub(crate) const UUID_ENC_HYPHEN0: [u8; 16] = [
     0,
 ];
 
+/// Two-register NEON `vqtbl2q_u8` lookup table mapping normalized ASCII hex (`0..=22`) to `0x80 | nibble` (`0` invalid).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HEX_NEON_LUT: [u8; 32] = {
+    let mut table: [u8; 32] = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 10 {
+        table[i] = (i as u8) | 0x80;
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 6 {
+        table[(b'A' - b'0') as usize + j] = (10 + j as u8) | 0x80;
+        j += 1;
+    }
+    table
+};
+
 /// Two-register NEON `vqtbl2q_u8` shuffle mask emitting bytes `16..32` of a hyphenated UUID (`0xff` zeros hyphen lanes).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const UUID_ENC_SHUF1: [u8; 16] = [

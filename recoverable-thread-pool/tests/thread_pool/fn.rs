@@ -403,6 +403,19 @@ fn test_worker_count_pending_batch_and_small_burst_parallelism() {
     let other_pool: Arc<ThreadPool> = Arc::clone(&overflow_pool);
     let od2: Arc<AtomicUsize> = Arc::clone(&overflow_done);
     let other_handle: JoinHandle<()> = spawn(move || {
+        assert_eq!(other_pool.execute_batch(Vec::<fn()>::new()), 0);
+        let od_flt: Arc<AtomicUsize> = Arc::clone(&od2);
+        assert_eq!(
+            other_pool.execute_batch((0..6usize).filter(|i: &usize| i.is_multiple_of(2)).map(
+                move |_: usize| {
+                    let c: Arc<AtomicUsize> = Arc::clone(&od_flt);
+                    move || {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            )),
+            3
+        );
         assert_eq!(
             other_pool.execute_batch((0..16usize).map(move |_: usize| {
                 let c: Arc<AtomicUsize> = Arc::clone(&od2);
@@ -415,7 +428,7 @@ fn test_worker_count_pending_batch_and_small_burst_parallelism() {
     });
     let _: BarrierWaitResult = gate_release.wait();
     assert!(other_handle.join().is_ok());
-    while overflow_done.load(Ordering::Acquire) < 8_520 {
+    while overflow_done.load(Ordering::Acquire) < 8_523 {
         yield_now();
     }
     let od3: Arc<AtomicUsize> = Arc::clone(&overflow_done);
@@ -428,9 +441,86 @@ fn test_worker_count_pending_batch_and_small_burst_parallelism() {
         })),
         200
     );
-    while overflow_done.load(Ordering::Acquire) < 8_720 {
+    while overflow_done.load(Ordering::Acquire) < 8_723 {
         yield_now();
     }
+    sleep(Duration::from_millis(20));
+    let od4: Arc<AtomicUsize> = Arc::clone(&overflow_done);
+    assert_eq!(
+        overflow_pool.execute_batch((0..2usize).map(move |_: usize| {
+            let c: Arc<AtomicUsize> = Arc::clone(&od4);
+            move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
+        2
+    );
+    while overflow_done.load(Ordering::Acquire) < 8_725 {
+        yield_now();
+    }
+    sleep(Duration::from_millis(20));
+    let parked_other_pool: Arc<ThreadPool> = Arc::clone(&overflow_pool);
+    let od5: Arc<AtomicUsize> = Arc::clone(&overflow_done);
+    let parked_other_handle: JoinHandle<()> = spawn(move || {
+        assert_eq!(
+            parked_other_pool.execute_batch((0..2usize).map(move |_: usize| {
+                let c: Arc<AtomicUsize> = Arc::clone(&od5);
+                move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            2
+        );
+    });
+    assert!(parked_other_handle.join().is_ok());
+    while overflow_done.load(Ordering::Acquire) < 8_727 {
+        yield_now();
+    }
+    let od6: Arc<AtomicUsize> = Arc::clone(&overflow_done);
+    assert_eq!(
+        overflow_pool.execute_batch((0..6usize).filter(|i: &usize| i.is_multiple_of(2)).map(
+            move |_: usize| {
+                let c: Arc<AtomicUsize> = Arc::clone(&od6);
+                move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        )),
+        3
+    );
+    while overflow_done.load(Ordering::Acquire) < 8_730 {
+        yield_now();
+    }
+    let fallback_pool: Arc<ThreadPool> = Arc::new(ThreadPool::new(2));
+    let fallback_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let claim_pool: Arc<ThreadPool> = Arc::clone(&fallback_pool);
+    let claim_done: Arc<AtomicUsize> = Arc::clone(&fallback_done);
+    let claim_handle: JoinHandle<()> = spawn(move || {
+        assert_eq!(
+            claim_pool.execute_batch((0..4usize).map(move |_: usize| {
+                let c: Arc<AtomicUsize> = Arc::clone(&claim_done);
+                move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            4
+        );
+    });
+    assert!(claim_handle.join().is_ok());
+    for _ in 0..520usize {
+        let c: Arc<AtomicUsize> = Arc::clone(&fallback_done);
+        assert!(
+            fallback_pool
+                .execute(move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                })
+                .is_ok()
+        );
+    }
+    while fallback_done.load(Ordering::Acquire) < 524 {
+        yield_now();
+    }
+    drop(fallback_pool);
     drop(overflow_pool);
     drop(wake_pool);
     drop(pool);

@@ -859,20 +859,10 @@ fn test_keyed_extended_lease_table_and_padded_shard_promotion() {
     for k in 6..40u32 {
         let _: RateLimitDecision = pad_lim.check_at_ns(&CollidingKey(k), 6_000_000 + (k as u64));
     }
-    let batch_keys: [CollidingKey; 4] = [
-        CollidingKey(36),
-        CollidingKey(37),
-        CollidingKey(38),
-        CollidingKey(39),
-    ];
-    let batch_refs: [&CollidingKey; 4] = [
-        &batch_keys[0],
-        &batch_keys[1],
-        &batch_keys[2],
-        &batch_keys[3],
-    ];
+    let batch_keys: Vec<CollidingKey> = (20..40u32).map(CollidingKey).collect();
+    let batch_refs: Vec<&CollidingKey> = batch_keys.iter().collect();
     let batch_decs: Vec<RateLimitDecision> = pad_lim.check_batch_at_ns(&batch_refs, 8_000_000);
-    assert_eq!(batch_decs.len(), 4);
+    assert_eq!(batch_decs.len(), 20);
     assert!(pad_lim.evict_older_than_ns(6_500_000) > 0);
     assert!(pad_lim.evict_idle_at_ns(100_000_000) > 0);
     for k in 100..150u32 {
@@ -1294,6 +1284,109 @@ fn test_inline_key_sso_and_two_stage_prefetch_paths() {
         }));
     }
     for h in race_handles {
+        h.join().unwrap();
+    }
+    let compact_lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 100).unwrap()),
+        2_048,
+    )
+    .unwrap();
+    for k in 0..27u32 {
+        assert!(compact_lim.check_at_ns(&CollidingKey(k), 10).is_allowed());
+    }
+    for k in 0..16u32 {
+        assert!(compact_lim.remove(&CollidingKey(k)));
+    }
+    assert!(compact_lim.check_at_ns(&CollidingKey(27), 20).is_allowed());
+    assert_eq!(compact_lim.len(), 12);
+    let eq_lim: KeyedRateLimiter<InlineKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 100).unwrap()),
+        256,
+    )
+    .unwrap();
+    let samples: [&str; 6] = [
+        "",
+        "ab",
+        "abcd",
+        "1234567890",
+        "0123456789abcdef12",
+        "this-key-exceeds-twenty-two-bytes-heap",
+    ];
+    for s in samples {
+        assert!(eq_lim.check_str_at_ns(s, 10).is_allowed());
+        assert!(eq_lim.check_str_at_ns(s, 11).is_allowed());
+        assert_eq!(InlineKey::from_str_slice(s), InlineKey::from_str_slice(s));
+    }
+    assert_ne!(
+        InlineKey::from_str_slice("ab"),
+        InlineKey::from_str_slice("abc")
+    );
+    assert_ne!(
+        InlineKey::from_str_slice("abcd"),
+        InlineKey::from_str_slice("abce")
+    );
+    assert_ne!(
+        InlineKey::from_str_slice("1234567890"),
+        InlineKey::from_str_slice("1234567891")
+    );
+    assert_ne!(
+        InlineKey::from_str_slice("0123456789abcdef12"),
+        InlineKey::from_str_slice("0123456789abcdef13")
+    );
+    assert_ne!(
+        InlineKey::from_str_slice("this-key-exceeds-twenty-two-bytes-heap"),
+        InlineKey::from_str_slice("this-key-exceeds-twenty-two-bytes-diff")
+    );
+    let fw_batch_lim: FixedWindowLimiter =
+        FixedWindowLimiter::new(FixedWindowConfig::from_nanos(3, 1_000).unwrap());
+    let mut fw_out: Vec<RateLimitDecision> = Vec::new();
+    fw_batch_lim.check_batch_at_ns_into(&[], &mut fw_out);
+    assert!(fw_out.is_empty());
+    fw_batch_lim.check_batch_at_ns_into(&[100], &mut fw_out);
+    assert_eq!(fw_out.len(), 1);
+    assert!(fw_out[0].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[200, 300, 400], &mut fw_out);
+    assert_eq!(fw_out.len(), 3);
+    assert!(fw_out[0].is_allowed());
+    assert!(fw_out[1].is_allowed());
+    assert!(!fw_out[2].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[500, 600], &mut fw_out);
+    assert!(!fw_out[0].is_allowed());
+    assert!(!fw_out[1].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[1_500, 1_400, 1_600], &mut fw_out);
+    assert_eq!(fw_out.len(), 3);
+    assert!(fw_out[0].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[2_500, 3_500], &mut fw_out);
+    assert_eq!(fw_out.len(), 2);
+    assert!(fw_out[0].is_allowed());
+    assert!(fw_out[1].is_allowed());
+    fw_batch_lim.check_batch_at_ns_into(&[100, 200], &mut fw_out);
+    assert_eq!(fw_out.len(), 2);
+    fw_batch_lim.check_batch_at_ns_into(&[300, 100], &mut fw_out);
+    assert_eq!(fw_out.len(), 2);
+    fw_batch_lim.check_batch_at_ns_into(&[4_100, 4_500, 4_200], &mut fw_out);
+    assert_eq!(fw_out.len(), 3);
+    let fw_race: Arc<FixedWindowLimiter> = Arc::new(FixedWindowLimiter::new(
+        FixedWindowConfig::from_nanos(100_000, 1_000_000).unwrap(),
+    ));
+    let fw_bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut fw_hs: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let l: Arc<FixedWindowLimiter> = Arc::clone(&fw_race);
+        let b: Arc<Barrier> = Arc::clone(&fw_bar);
+        fw_hs.push(thread::spawn(move || {
+            let ts: [u64; 16] = [
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+            ];
+            let mut local_out: Vec<RateLimitDecision> = Vec::with_capacity(16);
+            b.wait();
+            for _ in 0..1_000usize {
+                l.check_batch_at_ns_into(&ts, &mut local_out);
+                assert_eq!(local_out.len(), 16);
+            }
+        }));
+    }
+    for h in fw_hs {
         h.join().unwrap();
     }
 }

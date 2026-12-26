@@ -618,11 +618,9 @@ impl CircuitBreaker {
         let tag: u64 = current >> STATE_SHIFT;
         if tag == STATE_CLOSED {
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            self.get_window()
-                .record_success_batch(generation, now_ns, count);
-            if ((current >> HI_AUX_SHIFT) & AUX_MASK) != 0 {
-                self.clear_closed_consecutive_slow(current, generation);
-            }
+            let window: &SlidingWindow = self.get_window();
+            window.record_success_batch(generation, now_ns, count);
+            window.clear_closed_consecutive(generation);
             return;
         }
         if tag == STATE_HALF_OPEN {
@@ -651,7 +649,7 @@ impl CircuitBreaker {
                 .record_failure_batch_at_epoch(generation, epoch, count);
             let add_consec: u16 = count.min(u64::from(u16::MAX)) as u16;
             let new_consec: u16 = self.add_closed_consecutive(generation, add_consec);
-            if self.should_trip_closed_at_epoch(generation, new_consec, epoch) {
+            if self.should_trip_closed_at_epoch(generation, new_consec, epoch, None) {
                 self.try_trip_to_open(generation, now_ns);
             }
             return;
@@ -661,38 +659,33 @@ impl CircuitBreaker {
         }
     }
 
-    /// Atomically adds `delta` to the consecutive failure streak while staying in `Closed(target_gen)`.
+    /// Implements the `add_closed_consecutive` operation on [`CircuitBreaker`].
     ///
     /// # Arguments
     ///
-    /// - `&Self` - The circuit breaker.
-    /// - `u32` - Active closed generation.
-    /// - `u16` - Consecutive failure increment.
+    /// - `u32` - A 32-bit unsigned integer (`u32`).
+    /// - `u16` - A `u16` parameter.
     ///
     /// # Returns
     ///
-    /// - `u16` - Updated saturating consecutive failure count (`0` if state transitioned away).
+    /// - `u16` - A `u16` value.
     #[inline(always)]
     fn add_closed_consecutive(&self, target_gen: u32, delta: u16) -> u16 {
-        let expected_prefix: u64 = target_gen as u64;
-        let state_atomic: &AtomicU64 = self.get_state_word();
-        match state_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
-            let consec: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
-            let same_closed: bool = (current >> GEN_SHIFT) == expected_prefix;
-            let next: u16 = consec.saturating_add(delta);
-            (same_closed & (next != consec)).then_some(Self::pack_state(
-                STATE_CLOSED,
-                target_gen,
-                next,
-                0,
-            ))
-        }) {
-            Ok(prev) => (((prev >> HI_AUX_SHIFT) & AUX_MASK) as u16).saturating_add(delta),
-            Err(current) => {
-                let is_same_closed: bool = (current >> GEN_SHIFT) == expected_prefix;
-                u16::from(is_same_closed) * u16::MAX
-            }
-        }
+        self.get_window().add_shared_consecutive(target_gen, delta)
+    }
+
+    /// Reads the current saturating consecutive failure streak for closed generation `generation`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Active closed generation.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Current consecutive failure count in `0..=u16::MAX`.
+    #[inline(always)]
+    fn load_closed_consecutive(&self, generation: u32) -> u16 {
+        self.get_window().load_closed_consecutive(generation)
     }
 
     /// Captures a point-in-time diagnostic snapshot using the embedded monotonic clock.
@@ -737,7 +730,7 @@ impl CircuitBreaker {
                 generation,
                 window_successes,
                 window_failures,
-                consecutive_failures: hi_aux,
+                consecutive_failures: self.load_closed_consecutive(generation),
                 half_open_dispatched: 0,
                 half_open_succeeded: 0,
                 retry_after_ns: 0,
@@ -861,53 +854,28 @@ impl CircuitBreaker {
                 return;
             }
         }
-        if (current & !(GEN_MASK << GEN_SHIFT)) == 0 {
-            self.get_window()
-                .record_success((current >> GEN_SHIFT) as u32, now_ns);
+        if (current >> STATE_SHIFT) == STATE_CLOSED {
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            let window: &SlidingWindow = self.get_window();
+            window.record_success(generation, now_ns);
+            window.clear_closed_consecutive(generation);
             return;
         }
-        self.record_success_slow(expected_gen, current, now_ns);
+        self.record_success_slow(expected_gen, current);
     }
 
-    /// Cold path handling `Closed` streak clearing and `HalfOpen` probe completion.
+    /// Cold path handling `HalfOpen` probe completion on success.
     ///
     /// # Arguments
     ///
     /// - `Option<u32>` - Optional generation guard from a `CircuitDecision`.
     /// - `u64` - Observed packed state word.
-    /// - `u64` - Monotonic timestamp in nanoseconds.
     #[cold]
     #[inline(never)]
-    fn record_success_slow(&self, expected_gen: Option<u32>, current: u64, now_ns: u64) {
-        let tag: u64 = current >> STATE_SHIFT;
-        if tag == STATE_CLOSED {
-            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            self.get_window().record_success(generation, now_ns);
-            self.clear_closed_consecutive_slow(current, generation);
-            return;
-        }
-        if tag == STATE_HALF_OPEN {
+    fn record_success_slow(&self, expected_gen: Option<u32>, current: u64) {
+        if (current >> STATE_SHIFT) == STATE_HALF_OPEN {
             self.record_success_half_open(expected_gen);
         }
-    }
-
-    /// Cold path clearing a non-zero consecutive failure streak after a closed success.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The circuit breaker.
-    /// - `u64` - Observed packed state word with non-zero streak.
-    /// - `u32` - Active closed generation.
-    #[cold]
-    #[inline(never)]
-    fn clear_closed_consecutive_slow(&self, current: u64, generation: u32) {
-        let cleared: u64 = Self::pack_state(STATE_CLOSED, generation, 0, 0);
-        let _: Result<u64, u64> = self.get_state_word().compare_exchange(
-            current,
-            cleared,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
     }
 
     /// Cold path advancing `HalfOpen` probe successes by `delta` in a single atomic CAS.
@@ -976,80 +944,17 @@ impl CircuitBreaker {
             return;
         }
         if tag == STATE_CLOSED {
-            let epoch: u64 = self.get_window().epoch_of(now_ns);
-            self.get_window().record_failure_at_epoch(generation, epoch);
-            let new_consec: u16 = self.increment_closed_consecutive(generation, current);
-            if self.should_trip_closed_at_epoch(generation, new_consec, epoch) {
+            let window: &SlidingWindow = self.get_window();
+            let epoch: u64 = window.epoch_of(now_ns);
+            let (new_consec, fast_failures): (u16, Option<u64>) =
+                window.record_failure_at_epoch(generation, epoch);
+            if self.should_trip_closed_at_epoch(generation, new_consec, epoch, fast_failures) {
                 self.try_trip_to_open(generation, now_ns);
             }
             return;
         }
         if tag == STATE_HALF_OPEN {
             self.try_trip_to_open(generation, now_ns);
-        }
-    }
-
-    /// Atomically increments the consecutive failure streak while staying in `Closed(generation)`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Self` - The circuit breaker.
-    /// - `u32` - Active closed generation.
-    /// - `u64` - Most recently observed packed state word.
-    ///
-    /// # Returns
-    ///
-    /// - `u16` - Updated consecutive failure count (`0` if state transitioned away).
-    #[inline(always)]
-    pub(crate) fn increment_closed_consecutive(&self, target_gen: u32, initial_word: u64) -> u16 {
-        let state_atomic: &AtomicU64 = self.get_state_word();
-        let initial_consec: u16 = ((initial_word >> HI_AUX_SHIFT) & AUX_MASK) as u16;
-        if initial_consec == u16::MAX {
-            return u16::MAX;
-        }
-        if state_atomic
-            .compare_exchange_weak(
-                initial_word,
-                initial_word + (1u64 << HI_AUX_SHIFT),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            return initial_consec + 1;
-        }
-        self.increment_closed_consecutive_slow(target_gen)
-    }
-
-    /// Cold CAS loop incrementing the consecutive failure streak under contention or saturation.
-    ///
-    /// # Arguments
-    ///
-    /// - `u32` - Active closed generation.
-    ///
-    /// # Returns
-    ///
-    /// - `u16` - Updated consecutive failure count (`0` if state transitioned away).
-    #[cold]
-    #[inline(never)]
-    fn increment_closed_consecutive_slow(&self, target_gen: u32) -> u16 {
-        let expected_prefix: u64 = target_gen as u64;
-        let state_atomic: &AtomicU64 = self.get_state_word();
-        match state_atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
-            let consec: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
-            let can_inc: bool = ((current >> GEN_SHIFT) == expected_prefix) & (consec < u16::MAX);
-            can_inc.then_some(Self::pack_state(
-                STATE_CLOSED,
-                target_gen,
-                consec.wrapping_add(1),
-                0,
-            ))
-        }) {
-            Ok(prev) => (((prev >> HI_AUX_SHIFT) & AUX_MASK) as u16) + 1,
-            Err(current) => {
-                let is_same_closed: bool = (current >> GEN_SHIFT) == expected_prefix;
-                u16::from(is_same_closed) * u16::MAX
-            }
         }
     }
 
@@ -1061,6 +966,7 @@ impl CircuitBreaker {
     /// - `u32` - Active closed generation.
     /// - `u16` - Updated consecutive failure count.
     /// - `u64` - Precomputed current bucket epoch.
+    /// - `Option<u64>` - Exact single-slot window failure count when already known, or `None`.
     ///
     /// # Returns
     ///
@@ -1071,6 +977,7 @@ impl CircuitBreaker {
         generation: u32,
         consecutive: u16,
         cur_epoch: u64,
+        fast_failures: Option<u64>,
     ) -> bool {
         let cfg: &CircuitBreakerConfig = self.get_config();
         if let Some(consec_limit) = cfg.get_consecutive_failure_threshold()
@@ -1081,29 +988,32 @@ impl CircuitBreaker {
         let fail_limit_opt: Option<u64> = cfg.get_failure_threshold();
         let bps_opt: Option<u32> = cfg.get_failure_rate_bps();
         let min_calls: u64 = cfg.get_minimum_calls();
+        let window: &SlidingWindow = self.get_window();
         let bps: u32 = match bps_opt {
             Some(val) => val,
             None => {
                 let Some(fail_limit) = fail_limit_opt else {
                     return false;
                 };
-                let failures: u64 = self
-                    .get_window()
-                    .sum_failures_at_epoch(generation, cur_epoch);
+                let failures: u64 = match fast_failures {
+                    Some(v) => v,
+                    None => window.sum_failures_at_epoch(generation, cur_epoch),
+                };
                 if failures < fail_limit {
                     return false;
                 }
                 if failures >= min_calls {
                     return true;
                 }
-                let successes: u64 = self
-                    .get_window()
-                    .sum_successes_at_epoch(generation, cur_epoch);
+                let successes: u64 = window.sum_successes_at_epoch(generation, cur_epoch);
                 return successes.saturating_add(failures) >= min_calls;
             }
         };
-        let (successes, failures): (u64, u64) =
-            self.get_window().sum_at_epoch(generation, cur_epoch);
+        let (successes, failures): (u64, u64) = match fast_failures {
+            Some(f) if !window.has_any_successes() => (0, f),
+            Some(f) => (window.sum_successes_at_epoch(generation, cur_epoch), f),
+            None => window.sum_at_epoch(generation, cur_epoch),
+        };
         let total: u64 = successes.saturating_add(failures);
         if total < min_calls {
             return false;
