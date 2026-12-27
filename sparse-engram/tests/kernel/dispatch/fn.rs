@@ -2256,3 +2256,53 @@ fn test_round48_neon_singles32_unrolled_hit_and_miss_coverage() {
         assert_eq!(got[i], mat.query_overlaps_swar(q, 8, None));
     }
 }
+
+#[test]
+fn test_round53_neon_init15_tail_lengths_coverage() {
+    let mut idx: InvertedBitIndex = InvertedBitIndex::with_width(512);
+    let doc0: Sdr = Sdr::from_bits(512, (0..32_u16).collect()).unwrap();
+    let bg: Sdr = Sdr::from_bits(512, vec![508, 509, 510, 511]).unwrap();
+    for doc_id in 0..8_400_u32 {
+        if doc_id < 4 {
+            idx.insert(doc_id, &doc0);
+        } else {
+            idx.insert(doc_id, &bg);
+        }
+    }
+    let mat: BitPlaneMatrix = BitPlaneMatrix::from_index(&idx).unwrap();
+    let specs: [(u16, u16, u16); 6] = [
+        (0, 19, 19),
+        (80, 21, 21),
+        (160, 23, 23),
+        (240, 23, 19),
+        (320, 16, 16),
+        (400, 19, 17),
+    ];
+    let mut qs: Vec<Sdr> = Vec::new();
+    for (base, la, lb) in specs {
+        let mut a: Vec<u16> = (base..base + la).collect();
+        let mut b: Vec<u16> = (base..base + lb).collect();
+        for q in 0..4_u16 {
+            let mut qa: Vec<u16> = a.clone();
+            qa.push(base + 30 + q);
+            qa.sort_unstable();
+            qs.push(Sdr::from_bits(512, qa).unwrap());
+        }
+        for q in 0..4_u16 {
+            let mut qb: Vec<u16> = b.clone();
+            qb.push(base + 40 + q);
+            qb.sort_unstable();
+            qs.push(Sdr::from_bits(512, qb).unwrap());
+        }
+        a.clear();
+        b.clear();
+    }
+    qs.push(Sdr::from_bits(512, (450..469_u16).collect()).unwrap());
+    qs.push(Sdr::from_bits(512, (470..487_u16).collect()).unwrap());
+    let q_refs: Vec<&Sdr> = qs.iter().collect();
+    let got: Vec<Vec<BitOverlap>> = mat.query_overlaps_batch_swar(&q_refs, 6, None);
+    assert_eq!(got.len(), qs.len());
+    for (i, q) in qs.iter().enumerate() {
+        assert_eq!(got[i], mat.query_overlaps_swar(q, 6, None));
+    }
+}

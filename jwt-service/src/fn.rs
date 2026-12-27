@@ -102,12 +102,36 @@ pub(crate) unsafe fn copy_short_bytes(src: *const u8, dst: *mut u8, len: usize) 
 /// - `[*mut u8; 4]` - Four non-overlapping destination pointers.
 /// - `usize` - Prefix byte length (`>= 32`).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn copy_prefix_bytes_4_aarch64(src: *const u8, dsts: [*mut u8; 4], len: usize) {
     // SAFETY: Caller guarantees `len >= 32`, `src` readable for `len`, and each `dsts[k]` writable for `len` without overlap.
     unsafe {
         let mut off: usize = 0;
-        while off + 32 <= len {
+        while off + 64 <= len {
+            let v0: uint8x16_t = vld1q_u8(src.add(off));
+            let v1: uint8x16_t = vld1q_u8(src.add(off + 16));
+            let v2: uint8x16_t = vld1q_u8(src.add(off + 32));
+            let v3: uint8x16_t = vld1q_u8(src.add(off + 48));
+            vst1q_u8(dsts[0].add(off), v0);
+            vst1q_u8(dsts[0].add(off + 16), v1);
+            vst1q_u8(dsts[0].add(off + 32), v2);
+            vst1q_u8(dsts[0].add(off + 48), v3);
+            vst1q_u8(dsts[1].add(off), v0);
+            vst1q_u8(dsts[1].add(off + 16), v1);
+            vst1q_u8(dsts[1].add(off + 32), v2);
+            vst1q_u8(dsts[1].add(off + 48), v3);
+            vst1q_u8(dsts[2].add(off), v0);
+            vst1q_u8(dsts[2].add(off + 16), v1);
+            vst1q_u8(dsts[2].add(off + 32), v2);
+            vst1q_u8(dsts[2].add(off + 48), v3);
+            vst1q_u8(dsts[3].add(off), v0);
+            vst1q_u8(dsts[3].add(off + 16), v1);
+            vst1q_u8(dsts[3].add(off + 32), v2);
+            vst1q_u8(dsts[3].add(off + 48), v3);
+            off += 64;
+        }
+        if off + 32 <= len {
             let v0: uint8x16_t = vld1q_u8(src.add(off));
             let v1: uint8x16_t = vld1q_u8(src.add(off + 16));
             vst1q_u8(dsts[0].add(off), v0);
@@ -118,7 +142,6 @@ pub(crate) unsafe fn copy_prefix_bytes_4_aarch64(src: *const u8, dsts: [*mut u8;
             vst1q_u8(dsts[2].add(off + 16), v1);
             vst1q_u8(dsts[3].add(off), v0);
             vst1q_u8(dsts[3].add(off + 16), v1);
-            off += 32;
         }
         let t0: uint8x16_t = vld1q_u8(src.add(len - 32));
         let t1: uint8x16_t = vld1q_u8(src.add(len - 16));
@@ -3182,6 +3205,158 @@ pub(crate) unsafe fn sha256_block_quad_outer_aarch64(
     }
 }
 
+/// Compresses four distinct SHA-256 states against a single shared 64-byte message block on ARMv8 SHA-2.
+///
+/// Computes the 64-round message schedule once instead of four times, cutting schedule instructions by 4x and
+/// halving NEON register pressure whenever all four lanes share an identical block.
+///
+/// # Arguments
+///
+/// - `&mut [(uint32x4_t, uint32x4_t); 4]` - Four distinct active SHA-256 `(abcd, efgh)` states updated in place.
+/// - `[uint32x4_t; 4]` - Shared 16-word message block `[w0, w1, w2, w3]`.
+/// - `*const u32` - Pointer to `SHA256_K`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
+unsafe fn sha256_block_quad_shared_msg_aarch64(
+    states: &mut [(uint32x4_t, uint32x4_t); 4],
+    words: [uint32x4_t; 4],
+    k_ptr: *const u32,
+) {
+    let [mut w0, mut w1, mut w2, mut w3]: [uint32x4_t; 4] = words;
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and `k_ptr` points to 64 `u32` constants.
+    unsafe {
+        let mut a_abcd: uint32x4_t = states[0].0;
+        let mut a_efgh: uint32x4_t = states[0].1;
+        let mut b_abcd: uint32x4_t = states[1].0;
+        let mut b_efgh: uint32x4_t = states[1].1;
+        let mut c_abcd: uint32x4_t = states[2].0;
+        let mut c_efgh: uint32x4_t = states[2].1;
+        let mut d_abcd: uint32x4_t = states[3].0;
+        let mut d_efgh: uint32x4_t = states[3].1;
+        let mut round_group: usize = 0;
+        while round_group < 48 {
+            let wk0: uint32x4_t = vaddq_u32(w0, vld1q_u32(k_ptr.add(round_group)));
+            let ta0: uint32x4_t = a_abcd;
+            let tb0: uint32x4_t = b_abcd;
+            let tc0: uint32x4_t = c_abcd;
+            let td0: uint32x4_t = d_abcd;
+            a_abcd = vsha256hq_u32(a_abcd, a_efgh, wk0);
+            b_abcd = vsha256hq_u32(b_abcd, b_efgh, wk0);
+            c_abcd = vsha256hq_u32(c_abcd, c_efgh, wk0);
+            d_abcd = vsha256hq_u32(d_abcd, d_efgh, wk0);
+            a_efgh = vsha256h2q_u32(a_efgh, ta0, wk0);
+            b_efgh = vsha256h2q_u32(b_efgh, tb0, wk0);
+            c_efgh = vsha256h2q_u32(c_efgh, tc0, wk0);
+            d_efgh = vsha256h2q_u32(d_efgh, td0, wk0);
+            w0 = vsha256su1q_u32(vsha256su0q_u32(w0, w1), w2, w3);
+            let wk1: uint32x4_t = vaddq_u32(w1, vld1q_u32(k_ptr.add(round_group + 4)));
+            let ta1: uint32x4_t = a_abcd;
+            let tb1: uint32x4_t = b_abcd;
+            let tc1: uint32x4_t = c_abcd;
+            let td1: uint32x4_t = d_abcd;
+            a_abcd = vsha256hq_u32(a_abcd, a_efgh, wk1);
+            b_abcd = vsha256hq_u32(b_abcd, b_efgh, wk1);
+            c_abcd = vsha256hq_u32(c_abcd, c_efgh, wk1);
+            d_abcd = vsha256hq_u32(d_abcd, d_efgh, wk1);
+            a_efgh = vsha256h2q_u32(a_efgh, ta1, wk1);
+            b_efgh = vsha256h2q_u32(b_efgh, tb1, wk1);
+            c_efgh = vsha256h2q_u32(c_efgh, tc1, wk1);
+            d_efgh = vsha256h2q_u32(d_efgh, td1, wk1);
+            w1 = vsha256su1q_u32(vsha256su0q_u32(w1, w2), w3, w0);
+            let wk2: uint32x4_t = vaddq_u32(w2, vld1q_u32(k_ptr.add(round_group + 8)));
+            let ta2: uint32x4_t = a_abcd;
+            let tb2: uint32x4_t = b_abcd;
+            let tc2: uint32x4_t = c_abcd;
+            let td2: uint32x4_t = d_abcd;
+            a_abcd = vsha256hq_u32(a_abcd, a_efgh, wk2);
+            b_abcd = vsha256hq_u32(b_abcd, b_efgh, wk2);
+            c_abcd = vsha256hq_u32(c_abcd, c_efgh, wk2);
+            d_abcd = vsha256hq_u32(d_abcd, d_efgh, wk2);
+            a_efgh = vsha256h2q_u32(a_efgh, ta2, wk2);
+            b_efgh = vsha256h2q_u32(b_efgh, tb2, wk2);
+            c_efgh = vsha256h2q_u32(c_efgh, tc2, wk2);
+            d_efgh = vsha256h2q_u32(d_efgh, td2, wk2);
+            w2 = vsha256su1q_u32(vsha256su0q_u32(w2, w3), w0, w1);
+            let wk3: uint32x4_t = vaddq_u32(w3, vld1q_u32(k_ptr.add(round_group + 12)));
+            let ta3: uint32x4_t = a_abcd;
+            let tb3: uint32x4_t = b_abcd;
+            let tc3: uint32x4_t = c_abcd;
+            let td3: uint32x4_t = d_abcd;
+            a_abcd = vsha256hq_u32(a_abcd, a_efgh, wk3);
+            b_abcd = vsha256hq_u32(b_abcd, b_efgh, wk3);
+            c_abcd = vsha256hq_u32(c_abcd, c_efgh, wk3);
+            d_abcd = vsha256hq_u32(d_abcd, d_efgh, wk3);
+            a_efgh = vsha256h2q_u32(a_efgh, ta3, wk3);
+            b_efgh = vsha256h2q_u32(b_efgh, tb3, wk3);
+            c_efgh = vsha256h2q_u32(c_efgh, tc3, wk3);
+            d_efgh = vsha256h2q_u32(d_efgh, td3, wk3);
+            w3 = vsha256su1q_u32(vsha256su0q_u32(w3, w0), w1, w2);
+            round_group += 16;
+        }
+        let wk12: uint32x4_t = vaddq_u32(w0, vld1q_u32(k_ptr.add(48)));
+        let ta12: uint32x4_t = a_abcd;
+        let tb12: uint32x4_t = b_abcd;
+        let tc12: uint32x4_t = c_abcd;
+        let td12: uint32x4_t = d_abcd;
+        a_abcd = vsha256hq_u32(a_abcd, a_efgh, wk12);
+        b_abcd = vsha256hq_u32(b_abcd, b_efgh, wk12);
+        c_abcd = vsha256hq_u32(c_abcd, c_efgh, wk12);
+        d_abcd = vsha256hq_u32(d_abcd, d_efgh, wk12);
+        a_efgh = vsha256h2q_u32(a_efgh, ta12, wk12);
+        b_efgh = vsha256h2q_u32(b_efgh, tb12, wk12);
+        c_efgh = vsha256h2q_u32(c_efgh, tc12, wk12);
+        d_efgh = vsha256h2q_u32(d_efgh, td12, wk12);
+        let wk13: uint32x4_t = vaddq_u32(w1, vld1q_u32(k_ptr.add(52)));
+        let ta13: uint32x4_t = a_abcd;
+        let tb13: uint32x4_t = b_abcd;
+        let tc13: uint32x4_t = c_abcd;
+        let td13: uint32x4_t = d_abcd;
+        a_abcd = vsha256hq_u32(a_abcd, a_efgh, wk13);
+        b_abcd = vsha256hq_u32(b_abcd, b_efgh, wk13);
+        c_abcd = vsha256hq_u32(c_abcd, c_efgh, wk13);
+        d_abcd = vsha256hq_u32(d_abcd, d_efgh, wk13);
+        a_efgh = vsha256h2q_u32(a_efgh, ta13, wk13);
+        b_efgh = vsha256h2q_u32(b_efgh, tb13, wk13);
+        c_efgh = vsha256h2q_u32(c_efgh, tc13, wk13);
+        d_efgh = vsha256h2q_u32(d_efgh, td13, wk13);
+        let wk14: uint32x4_t = vaddq_u32(w2, vld1q_u32(k_ptr.add(56)));
+        let ta14: uint32x4_t = a_abcd;
+        let tb14: uint32x4_t = b_abcd;
+        let tc14: uint32x4_t = c_abcd;
+        let td14: uint32x4_t = d_abcd;
+        a_abcd = vsha256hq_u32(a_abcd, a_efgh, wk14);
+        b_abcd = vsha256hq_u32(b_abcd, b_efgh, wk14);
+        c_abcd = vsha256hq_u32(c_abcd, c_efgh, wk14);
+        d_abcd = vsha256hq_u32(d_abcd, d_efgh, wk14);
+        a_efgh = vsha256h2q_u32(a_efgh, ta14, wk14);
+        b_efgh = vsha256h2q_u32(b_efgh, tb14, wk14);
+        c_efgh = vsha256h2q_u32(c_efgh, tc14, wk14);
+        d_efgh = vsha256h2q_u32(d_efgh, td14, wk14);
+        let wk15: uint32x4_t = vaddq_u32(w3, vld1q_u32(k_ptr.add(60)));
+        let ta15: uint32x4_t = a_abcd;
+        let tb15: uint32x4_t = b_abcd;
+        let tc15: uint32x4_t = c_abcd;
+        let td15: uint32x4_t = d_abcd;
+        a_abcd = vsha256hq_u32(a_abcd, a_efgh, wk15);
+        b_abcd = vsha256hq_u32(b_abcd, b_efgh, wk15);
+        c_abcd = vsha256hq_u32(c_abcd, c_efgh, wk15);
+        d_abcd = vsha256hq_u32(d_abcd, d_efgh, wk15);
+        a_efgh = vsha256h2q_u32(a_efgh, ta15, wk15);
+        b_efgh = vsha256h2q_u32(b_efgh, tb15, wk15);
+        c_efgh = vsha256h2q_u32(c_efgh, tc15, wk15);
+        d_efgh = vsha256h2q_u32(d_efgh, td15, wk15);
+        states[0].0 = vaddq_u32(a_abcd, states[0].0);
+        states[0].1 = vaddq_u32(a_efgh, states[0].1);
+        states[1].0 = vaddq_u32(b_abcd, states[1].0);
+        states[1].1 = vaddq_u32(b_efgh, states[1].1);
+        states[2].0 = vaddq_u32(c_abcd, states[2].0);
+        states[2].1 = vaddq_u32(c_efgh, states[2].1);
+        states[3].0 = vaddq_u32(d_abcd, states[3].0);
+        states[3].1 = vaddq_u32(d_efgh, states[3].1);
+    }
+}
+
 /// Compresses four independent 64-byte SHA-256 blocks with distinct states in 4-way interleaved ARMv8 SHA-2 pipelines.
 ///
 /// # Arguments
@@ -3818,16 +3993,28 @@ unsafe fn hmac_sha256_verify_b64_batch_4_prefixed_aarch64(
                 );
                 let mut idx: usize = 1;
                 while idx < common {
-                    sha256_block_quad_distinct_regs_aarch64(
-                        &mut s,
-                        [
-                            sha256_load_words_aarch64(c0[idx].as_ptr()),
-                            sha256_load_words_aarch64(c1[idx].as_ptr()),
-                            sha256_load_words_aarch64(c2[idx].as_ptr()),
-                            sha256_load_words_aarch64(c3[idx].as_ptr()),
-                        ],
-                        k_ptr,
-                    );
+                    let p0: *const u8 = c0[idx].as_ptr();
+                    let p1: *const u8 = c1[idx].as_ptr();
+                    let p2: *const u8 = c2[idx].as_ptr();
+                    let p3: *const u8 = c3[idx].as_ptr();
+                    if eq_64_bytes(p0, p1) & eq_64_bytes(p0, p2) & eq_64_bytes(p0, p3) {
+                        sha256_block_quad_shared_msg_aarch64(
+                            &mut s,
+                            sha256_load_words_aarch64(p0),
+                            k_ptr,
+                        );
+                    } else {
+                        sha256_block_quad_distinct_regs_aarch64(
+                            &mut s,
+                            [
+                                sha256_load_words_aarch64(p0),
+                                sha256_load_words_aarch64(p1),
+                                sha256_load_words_aarch64(p2),
+                                sha256_load_words_aarch64(p3),
+                            ],
+                            k_ptr,
+                        );
+                    }
                     idx += 1;
                 }
                 s
@@ -3911,16 +4098,24 @@ unsafe fn sha256_absorb_quad_prefixed_w01_aarch64(
         );
         let mut idx: usize = 1;
         while idx < common {
-            sha256_block_quad_distinct_regs_aarch64(
-                &mut st,
-                [
-                    sha256_load_words_aarch64(c0[idx].as_ptr()),
-                    sha256_load_words_aarch64(c1[idx].as_ptr()),
-                    sha256_load_words_aarch64(c2[idx].as_ptr()),
-                    sha256_load_words_aarch64(c3[idx].as_ptr()),
-                ],
-                k_ptr,
-            );
+            let p0: *const u8 = c0[idx].as_ptr();
+            let p1: *const u8 = c1[idx].as_ptr();
+            let p2: *const u8 = c2[idx].as_ptr();
+            let p3: *const u8 = c3[idx].as_ptr();
+            if eq_64_bytes(p0, p1) & eq_64_bytes(p0, p2) & eq_64_bytes(p0, p3) {
+                sha256_block_quad_shared_msg_aarch64(&mut st, sha256_load_words_aarch64(p0), k_ptr);
+            } else {
+                sha256_block_quad_distinct_regs_aarch64(
+                    &mut st,
+                    [
+                        sha256_load_words_aarch64(p0),
+                        sha256_load_words_aarch64(p1),
+                        sha256_load_words_aarch64(p2),
+                        sha256_load_words_aarch64(p3),
+                    ],
+                    k_ptr,
+                );
+            }
             idx += 1;
         }
         let max_chunks: usize = c0.len().max(c1.len()).max(c2.len().max(c3.len()));
@@ -3991,16 +4186,24 @@ pub(crate) unsafe fn sha256_absorb_quad_prefixed_w012_regs_aarch64(
         );
         let mut idx: usize = 1;
         while idx < common {
-            sha256_block_quad_distinct_regs_aarch64(
-                &mut st,
-                [
-                    sha256_load_words_aarch64(c0[idx].as_ptr()),
-                    sha256_load_words_aarch64(c1[idx].as_ptr()),
-                    sha256_load_words_aarch64(c2[idx].as_ptr()),
-                    sha256_load_words_aarch64(c3[idx].as_ptr()),
-                ],
-                k_ptr,
-            );
+            let p0: *const u8 = c0[idx].as_ptr();
+            let p1: *const u8 = c1[idx].as_ptr();
+            let p2: *const u8 = c2[idx].as_ptr();
+            let p3: *const u8 = c3[idx].as_ptr();
+            if eq_64_bytes(p0, p1) & eq_64_bytes(p0, p2) & eq_64_bytes(p0, p3) {
+                sha256_block_quad_shared_msg_aarch64(&mut st, sha256_load_words_aarch64(p0), k_ptr);
+            } else {
+                sha256_block_quad_distinct_regs_aarch64(
+                    &mut st,
+                    [
+                        sha256_load_words_aarch64(p0),
+                        sha256_load_words_aarch64(p1),
+                        sha256_load_words_aarch64(p2),
+                        sha256_load_words_aarch64(p3),
+                    ],
+                    k_ptr,
+                );
+            }
             idx += 1;
         }
         let max_chunks: usize = c0.len().max(c1.len()).max(c2.len().max(c3.len()));
@@ -4015,6 +4218,77 @@ pub(crate) unsafe fn sha256_absorb_quad_prefixed_w012_regs_aarch64(
         );
         st
     }
+}
+
+/// Verifies four 43-byte Base64URL HS256 signatures sharing an extra 48-byte prefix (`w0`, `w1`, `w2`) in block 1 via ARMv8 SHA-2.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate after `ipad` and `prefix_bytes`.
+/// - `Sha256W012Pre` - Precomputed round-12 state for the shared 48-byte block-1 prefix.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `usize` - Number of shared prefix bytes already absorbed into `inner_state` (multiple of 64).
+/// - `[&[u8]; 4]` - Four remaining signing input tails after `prefix_bytes` (each `>= 64` bytes sharing `0..48`).
+/// - `[&[u8; HS256_SIGNATURE_B64_LEN]; 4]` - Four candidate 43-byte Base64URL signatures.
+///
+/// # Returns
+///
+/// - `[bool; 4]` - Per-token constant-time signature verification flags.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[inline(never)]
+pub(crate) unsafe fn hmac_sha256_verify_b64_batch_4_prefixed_w012_aarch64(
+    inner_state: &[u32; 8],
+    pre: Sha256W012Pre,
+    outer_state: &[u32; 8],
+    prefix_bytes: usize,
+    messages: [&[u8]; 4],
+    sigs: [&[u8; HS256_SIGNATURE_B64_LEN]; 4],
+) -> [bool; 4] {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support; all four tails are `>= 64` bytes sharing `0..48`.
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
+        let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
+        let st: [(uint32x4_t, uint32x4_t); 4] = sha256_absorb_quad_prefixed_w012_regs_aarch64(
+            (in_abcd, in_efgh),
+            pre,
+            prefix_bytes,
+            messages,
+            k_ptr,
+        );
+        let out_abcd: uint32x4_t = vld1q_u32(outer_state.as_ptr());
+        let out_efgh: uint32x4_t = vld1q_u32(outer_state.as_ptr().add(4));
+        let finals: [(uint32x4_t, uint32x4_t); 4] =
+            sha256_block_quad_outer_aarch64((out_abcd, out_efgh), st, k_ptr);
+        b64url_verify_sig_quad_regs_aarch64(finals, sigs)
+    }
+}
+
+/// Cold out-of-line wrapper for `sha256_block_quad_shared_w0_aarch64` keeping hot uniform `w01` loops compact in I-cache and register pressure.
+///
+/// # Arguments
+///
+/// - `(uint32x4_t, uint32x4_t)` - Inner SHA-256 midstate `(abcd, efgh)`.
+/// - `Sha256W0Pre` - Precomputed round-4 state for shared word `w0`.
+/// - `[[uint32x4_t; 3]; 4]` - Four distinct `(w1, w2, w3)` message word triples.
+/// - `*const u32` - Pointer to `SHA256_K`.
+///
+/// # Returns
+///
+/// - `[(uint32x4_t, uint32x4_t); 4]` - Four inner SHA-256 digests.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[cold]
+#[inline(never)]
+unsafe fn sha256_block_quad_shared_w0_cold_aarch64(
+    init: (uint32x4_t, uint32x4_t),
+    pre: Sha256W0Pre,
+    w123: [[uint32x4_t; 3]; 4],
+    k_ptr: *const u32,
+) -> [(uint32x4_t, uint32x4_t); 4] {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and `k_ptr` points to 64 `u32` constants.
+    unsafe { sha256_block_quad_shared_w0_aarch64(init, pre, w123, k_ptr) }
 }
 
 /// Verifies four 43-byte Base64URL HS256 signatures sharing an extra 32-byte prefix (`w0`, `w1`) in block 1 via ARMv8 SHA-2.
@@ -4674,16 +4948,28 @@ unsafe fn hmac_sha256_sign_b64_batch_4_prefixed_aarch64(
                 );
                 let mut idx: usize = 1;
                 while idx < common {
-                    sha256_block_quad_distinct_regs_aarch64(
-                        &mut s,
-                        [
-                            sha256_load_words_aarch64(c0[idx].as_ptr()),
-                            sha256_load_words_aarch64(c1[idx].as_ptr()),
-                            sha256_load_words_aarch64(c2[idx].as_ptr()),
-                            sha256_load_words_aarch64(c3[idx].as_ptr()),
-                        ],
-                        k_ptr,
-                    );
+                    let p0: *const u8 = c0[idx].as_ptr();
+                    let p1: *const u8 = c1[idx].as_ptr();
+                    let p2: *const u8 = c2[idx].as_ptr();
+                    let p3: *const u8 = c3[idx].as_ptr();
+                    if eq_64_bytes(p0, p1) & eq_64_bytes(p0, p2) & eq_64_bytes(p0, p3) {
+                        sha256_block_quad_shared_msg_aarch64(
+                            &mut s,
+                            sha256_load_words_aarch64(p0),
+                            k_ptr,
+                        );
+                    } else {
+                        sha256_block_quad_distinct_regs_aarch64(
+                            &mut s,
+                            [
+                                sha256_load_words_aarch64(p0),
+                                sha256_load_words_aarch64(p1),
+                                sha256_load_words_aarch64(p2),
+                                sha256_load_words_aarch64(p3),
+                            ],
+                            k_ptr,
+                        );
+                    }
                     idx += 1;
                 }
                 s
@@ -5250,43 +5536,41 @@ where
             vst1q_u8(p3.add(b64_prefix_len + 16), e1_3);
             *p3.add(signed_l) = JWT_DOT_BYTE;
             let st: [(uint32x4_t, uint32x4_t); 4] = if shared_a0 {
+                let w2_0: uint32x4_t = vreinterpretq_u32_u8(vorrq_u8(
+                    vqtbl2q_u8(uint8x16x2_t(e0_0, e1_0), shuf_w2),
+                    pad_w2,
+                ));
+                let w2_1: uint32x4_t = vreinterpretq_u32_u8(vorrq_u8(
+                    vqtbl2q_u8(uint8x16x2_t(e0_1, e1_1), shuf_w2),
+                    pad_w2,
+                ));
+                let w2_2: uint32x4_t = vreinterpretq_u32_u8(vorrq_u8(
+                    vqtbl2q_u8(uint8x16x2_t(e0_2, e1_2), shuf_w2),
+                    pad_w2,
+                ));
+                let w2_3: uint32x4_t = vreinterpretq_u32_u8(vorrq_u8(
+                    vqtbl2q_u8(uint8x16x2_t(e0_3, e1_3), shuf_w2),
+                    pad_w2,
+                ));
+                let [w3_0, w3_1, w3_2, w3_3]: [uint32x4_t; 4] = if rem3_b == 0 {
+                    let w3_c: uint32x4_t = vreinterpretq_u32_u8(pad_w3_len);
+                    [w3_c, w3_c, w3_c, w3_c]
+                } else {
+                    [
+                        vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_0, shuf_w3), pad_w3_len)),
+                        vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_1, shuf_w3), pad_w3_len)),
+                        vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_2, shuf_w3), pad_w3_len)),
+                        vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_3, shuf_w3), pad_w3_len)),
+                    ]
+                };
                 sha256_block_quad_shared_w01_aarch64(
                     in_state,
                     cached_w01_pre,
-                    [
-                        [
-                            vreinterpretq_u32_u8(vorrq_u8(
-                                vqtbl2q_u8(uint8x16x2_t(e0_0, e1_0), shuf_w2),
-                                pad_w2,
-                            )),
-                            vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_0, shuf_w3), pad_w3_len)),
-                        ],
-                        [
-                            vreinterpretq_u32_u8(vorrq_u8(
-                                vqtbl2q_u8(uint8x16x2_t(e0_1, e1_1), shuf_w2),
-                                pad_w2,
-                            )),
-                            vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_1, shuf_w3), pad_w3_len)),
-                        ],
-                        [
-                            vreinterpretq_u32_u8(vorrq_u8(
-                                vqtbl2q_u8(uint8x16x2_t(e0_2, e1_2), shuf_w2),
-                                pad_w2,
-                            )),
-                            vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_2, shuf_w3), pad_w3_len)),
-                        ],
-                        [
-                            vreinterpretq_u32_u8(vorrq_u8(
-                                vqtbl2q_u8(uint8x16x2_t(e0_3, e1_3), shuf_w2),
-                                pad_w2,
-                            )),
-                            vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_3, shuf_w3), pad_w3_len)),
-                        ],
-                    ],
+                    [[w2_0, w3_0], [w2_1, w3_1], [w2_2, w3_2], [w2_3, w3_3]],
                     k_ptr,
                 )
             } else {
-                sha256_block_quad_shared_w0_aarch64(
+                sha256_block_quad_shared_w0_cold_aarch64(
                     in_state,
                     w0_pre,
                     [
@@ -5706,6 +5990,36 @@ where
     }
 }
 
+/// Ensures `out` contains at least `i + 4` initialized `JwtToken` slots with pre-reserved capacity `total_l`.
+///
+/// # Arguments
+///
+/// - `&mut Vec<JwtToken>` - Destination token buffer.
+/// - `usize` - Current quad base index.
+/// - `usize` - Required token byte capacity per slot.
+/// - `u64` - Token expiration duration in seconds.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cold]
+#[inline(never)]
+fn ensure_jwt_token_quad_slots(
+    out: &mut Vec<JwtToken>,
+    i: usize,
+    total_l: usize,
+    expiration_seconds: u64,
+) {
+    out.truncate(i);
+    out.reserve(4);
+    let mut k: usize = 0;
+    while k < 4 {
+        out.push(JwtToken {
+            token: String::with_capacity(total_l),
+            token_type: clone_short_str(BEARER),
+            expires_in: expiration_seconds,
+        });
+        k += 1;
+    }
+}
+
 /// Fused ARMv8 NEON + SHA-2 `JwtToken` batch encoder for uniform-length subjects (`16..=22` bytes, `raw_l <= 24`) whose Base64URL tail fits in a single `w0`-shared SHA-256 block (`prefix_rem in 16..32`, `tail_len < 56`).
 ///
 /// # Arguments
@@ -6018,29 +6332,16 @@ where
                 tbl,
             );
             let pref_src: *const u8 = b64_prefix.as_ptr();
-            let reuse_quad: bool = i + 4 <= out.len();
-            let mut fresh_vecs: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            let [p0, p1, p2, p3]: [*mut u8; 4] = if reuse_quad {
-                let s_ptr: *mut JwtToken = out.as_mut_ptr().add(i);
-                [
-                    (*s_ptr).prepare_reuse_ptr(total_l, expiration_seconds),
-                    (*s_ptr.add(1)).prepare_reuse_ptr(total_l, expiration_seconds),
-                    (*s_ptr.add(2)).prepare_reuse_ptr(total_l, expiration_seconds),
-                    (*s_ptr.add(3)).prepare_reuse_ptr(total_l, expiration_seconds),
-                ]
-            } else {
-                out.truncate(i);
-                fresh_vecs[0] = Vec::with_capacity(total_l);
-                fresh_vecs[1] = Vec::with_capacity(total_l);
-                fresh_vecs[2] = Vec::with_capacity(total_l);
-                fresh_vecs[3] = Vec::with_capacity(total_l);
-                [
-                    fresh_vecs[0].as_mut_ptr(),
-                    fresh_vecs[1].as_mut_ptr(),
-                    fresh_vecs[2].as_mut_ptr(),
-                    fresh_vecs[3].as_mut_ptr(),
-                ]
-            };
+            if i + 4 > out.len() {
+                ensure_jwt_token_quad_slots(out, i, total_l, expiration_seconds);
+            }
+            let s_ptr: *mut JwtToken = out.as_mut_ptr().add(i);
+            let [p0, p1, p2, p3]: [*mut u8; 4] = [
+                (*s_ptr).prepare_reuse_ptr(total_l, expiration_seconds),
+                (*s_ptr.add(1)).prepare_reuse_ptr(total_l, expiration_seconds),
+                (*s_ptr.add(2)).prepare_reuse_ptr(total_l, expiration_seconds),
+                (*s_ptr.add(3)).prepare_reuse_ptr(total_l, expiration_seconds),
+            ];
             copy_prefix_bytes_4_aarch64(pref_src, [p0, p1, p2, p3], b64_prefix_len);
             vst1q_u8(p0.add(b64_prefix_len), e0_0);
             vst1q_u8(p0.add(b64_prefix_len + 16), e1_0);
@@ -6055,43 +6356,41 @@ where
             vst1q_u8(p3.add(b64_prefix_len + 16), e1_3);
             *p3.add(signed_l) = JWT_DOT_BYTE;
             let st: [(uint32x4_t, uint32x4_t); 4] = if shared_a0 {
+                let w2_0: uint32x4_t = vreinterpretq_u32_u8(vorrq_u8(
+                    vqtbl2q_u8(uint8x16x2_t(e0_0, e1_0), shuf_w2),
+                    pad_w2,
+                ));
+                let w2_1: uint32x4_t = vreinterpretq_u32_u8(vorrq_u8(
+                    vqtbl2q_u8(uint8x16x2_t(e0_1, e1_1), shuf_w2),
+                    pad_w2,
+                ));
+                let w2_2: uint32x4_t = vreinterpretq_u32_u8(vorrq_u8(
+                    vqtbl2q_u8(uint8x16x2_t(e0_2, e1_2), shuf_w2),
+                    pad_w2,
+                ));
+                let w2_3: uint32x4_t = vreinterpretq_u32_u8(vorrq_u8(
+                    vqtbl2q_u8(uint8x16x2_t(e0_3, e1_3), shuf_w2),
+                    pad_w2,
+                ));
+                let [w3_0, w3_1, w3_2, w3_3]: [uint32x4_t; 4] = if rem3_b == 0 {
+                    let w3_c: uint32x4_t = vreinterpretq_u32_u8(pad_w3_len);
+                    [w3_c, w3_c, w3_c, w3_c]
+                } else {
+                    [
+                        vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_0, shuf_w3), pad_w3_len)),
+                        vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_1, shuf_w3), pad_w3_len)),
+                        vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_2, shuf_w3), pad_w3_len)),
+                        vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_3, shuf_w3), pad_w3_len)),
+                    ]
+                };
                 sha256_block_quad_shared_w01_aarch64(
                     in_state,
                     cached_w01_pre,
-                    [
-                        [
-                            vreinterpretq_u32_u8(vorrq_u8(
-                                vqtbl2q_u8(uint8x16x2_t(e0_0, e1_0), shuf_w2),
-                                pad_w2,
-                            )),
-                            vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_0, shuf_w3), pad_w3_len)),
-                        ],
-                        [
-                            vreinterpretq_u32_u8(vorrq_u8(
-                                vqtbl2q_u8(uint8x16x2_t(e0_1, e1_1), shuf_w2),
-                                pad_w2,
-                            )),
-                            vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_1, shuf_w3), pad_w3_len)),
-                        ],
-                        [
-                            vreinterpretq_u32_u8(vorrq_u8(
-                                vqtbl2q_u8(uint8x16x2_t(e0_2, e1_2), shuf_w2),
-                                pad_w2,
-                            )),
-                            vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_2, shuf_w3), pad_w3_len)),
-                        ],
-                        [
-                            vreinterpretq_u32_u8(vorrq_u8(
-                                vqtbl2q_u8(uint8x16x2_t(e0_3, e1_3), shuf_w2),
-                                pad_w2,
-                            )),
-                            vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(e1_3, shuf_w3), pad_w3_len)),
-                        ],
-                    ],
+                    [[w2_0, w3_0], [w2_1, w3_1], [w2_2, w3_2], [w2_3, w3_3]],
                     k_ptr,
                 )
             } else {
-                sha256_block_quad_shared_w0_aarch64(
+                sha256_block_quad_shared_w0_cold_aarch64(
                     in_state,
                     w0_pre,
                     [
@@ -6155,39 +6454,10 @@ where
                 ],
                 luts,
             );
-            if reuse_quad {
-                let s_ptr: *mut JwtToken = out.as_mut_ptr().add(i);
-                (*s_ptr).finish_reuse_len(total_l);
-                (*s_ptr.add(1)).finish_reuse_len(total_l);
-                (*s_ptr.add(2)).finish_reuse_len(total_l);
-                (*s_ptr.add(3)).finish_reuse_len(total_l);
-            } else {
-                let [mut v0, mut v1, mut v2, mut v3]: [Vec<u8>; 4] = fresh_vecs;
-                v0.set_len(total_l);
-                v1.set_len(total_l);
-                v2.set_len(total_l);
-                v3.set_len(total_l);
-                out.push(JwtToken {
-                    token: String::from_utf8_unchecked(v0),
-                    token_type: clone_short_str(BEARER),
-                    expires_in: expiration_seconds,
-                });
-                out.push(JwtToken {
-                    token: String::from_utf8_unchecked(v1),
-                    token_type: clone_short_str(BEARER),
-                    expires_in: expiration_seconds,
-                });
-                out.push(JwtToken {
-                    token: String::from_utf8_unchecked(v2),
-                    token_type: clone_short_str(BEARER),
-                    expires_in: expiration_seconds,
-                });
-                out.push(JwtToken {
-                    token: String::from_utf8_unchecked(v3),
-                    token_type: clone_short_str(BEARER),
-                    expires_in: expiration_seconds,
-                });
-            }
+            (*s_ptr).finish_reuse_len(total_l);
+            (*s_ptr.add(1)).finish_reuse_len(total_l);
+            (*s_ptr.add(2)).finish_reuse_len(total_l);
+            (*s_ptr.add(3)).finish_reuse_len(total_l);
             i += 4;
         }
         i
@@ -8584,6 +8854,26 @@ pub(crate) unsafe fn eq_128_bytes(a: *const u8, b: *const u8) -> bool {
     }
 }
 
+/// Checks whether two 16-byte slices are byte-for-byte equal using inline SIMD on `aarch64`.
+///
+/// # Arguments
+///
+/// - `*const u8` - First 16-byte readable pointer.
+/// - `*const u8` - Second 16-byte readable pointer.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff all 16 bytes match.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
+#[cfg(any(target_feature = "sha2", target_os = "macos"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn eq_16_bytes(a: *const u8, b: *const u8) -> bool {
+    // SAFETY: Caller guarantees 16 readable bytes at `a` and `b`.
+    unsafe { vmaxvq_u8(veorq_u8(vld1q_u8(a), vld1q_u8(b))) == 0 }
+}
+
 /// Checks whether two 32-byte slices are byte-for-byte equal using inline SIMD on `aarch64`.
 ///
 /// # Arguments
@@ -9200,66 +9490,60 @@ pub(crate) unsafe fn b64url_encode_raw(input: &[u8], mut dst: *mut u8) {
     }
 }
 
-/// Decodes 16 Base64URL ASCII bytes into 6-bit indices and an error mask using single-register NEON `vqtbl1q_u8`.
+/// Decodes 16 Base64URL ASCII bytes via 2-table `vqtbl4q_u8`/`vqtbl1q_u8` lookup returning `0x80 | val6` for valid lanes and `0x00` for invalid lanes.
 ///
 /// # Arguments
 ///
 /// - `uint8x16_t` - Input 16 Base64URL ASCII bytes.
-/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(hi_lut, lo_lut, shift_lut)` tables.
+/// - `(uint8x16x4_t, uint8x16_t)` - Preloaded `(B64URL_NEON_DEC_LO64, B64URL_NEON_DEC_HI16)` lookup tables.
 ///
 /// # Returns
 ///
-/// - `(uint8x16_t, uint8x16_t)` - `(decoded_6bit, bad_lane_mask)` where invalid lanes are `0xFF`.
+/// - `uint8x16_t` - Per-lane `0x80 | val6` on valid bytes, or `0x00` on invalid bytes.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline(always)]
-unsafe fn b64url_decode_16_aarch64(
-    v: uint8x16_t,
-    luts: (uint8x16_t, uint8x16_t, uint8x16_t),
-) -> (uint8x16_t, uint8x16_t) {
-    let (hi_lut, lo_lut, shift_lut): (uint8x16_t, uint8x16_t, uint8x16_t) = luts;
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn b64url_decode_16_aarch64(v: uint8x16_t, luts: (uint8x16x4_t, uint8x16_t)) -> uint8x16_t {
+    let (lo64, hi16): (uint8x16x4_t, uint8x16_t) = luts;
     // SAFETY: Pure NEON register arithmetic; baseline on little-endian aarch64.
     unsafe {
-        let hi_nib: uint8x16_t = vshrq_n_u8(v, 4);
-        let lo_nib: uint8x16_t = vandq_u8(v, vdupq_n_u8(0x0F));
-        let ok: uint8x16_t = vandq_u8(vqtbl1q_u8(lo_lut, lo_nib), vqtbl1q_u8(hi_lut, hi_nib));
-        let bad_mask: uint8x16_t = vceqq_u8(ok, vdupq_n_u8(0));
-        let base_shift: uint8x16_t = vqtbl1q_u8(shift_lut, hi_nib);
-        let under_adj: uint8x16_t = vandq_u8(vceqq_u8(v, vdupq_n_u8(0x5F)), vdupq_n_u8(33));
-        let val: uint8x16_t = vaddq_u8(vaddq_u8(v, base_shift), under_adj);
-        (val, bad_mask)
+        let lo: uint8x16_t = vqtbl4q_u8(lo64, vsubq_u8(v, vdupq_n_u8(0x2D)));
+        let hi: uint8x16_t = vqtbl1q_u8(hi16, vsubq_u8(v, vdupq_n_u8(0x6D)));
+        vorrq_u8(lo, hi)
     }
 }
 
-/// Decodes 64 Base64URL ASCII bytes at `src` into 48 decoded bytes at `dst`, returning an accumulated error mask.
+/// Decodes 64 Base64URL ASCII bytes at `src` into 48 decoded bytes at `dst`, returning an accumulated validity mask (bit 7 set on all lanes iff valid).
 ///
 /// # Arguments
 ///
 /// - `*const u8` - Pointer to 64 readable Base64URL ASCII bytes.
 /// - `*mut u8` - Pointer to 48 writable output bytes.
-/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(hi_lut, lo_lut, shift_lut)` tables.
+/// - `(uint8x16x4_t, uint8x16_t)` - Preloaded `(lo64, hi16)` lookup tables.
 ///
 /// # Returns
 ///
-/// - `uint8x16_t` - Accumulated per-lane error mask (`0xFF` on any invalid byte, `0x00` otherwise).
+/// - `uint8x16_t` - Per-lane AND of decoded `0x80 | val6` bytes (all lanes `>= 0x80` iff valid).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 unsafe fn b64url_decode_64_aarch64(
     src: *const u8,
     dst: *mut u8,
-    luts: (uint8x16_t, uint8x16_t, uint8x16_t),
+    luts: (uint8x16x4_t, uint8x16_t),
 ) -> uint8x16_t {
     // SAFETY: Caller guarantees 64 readable bytes at `src` and 48 writable bytes at `dst`.
     unsafe {
         let raw: uint8x16x4_t = vld4q_u8(src);
-        let (d0, e0): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.0, luts);
-        let (d1, e1): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.1, luts);
-        let (d2, e2): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.2, luts);
-        let (d3, e3): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.3, luts);
+        let d0: uint8x16_t = b64url_decode_16_aarch64(raw.0, luts);
+        let d1: uint8x16_t = b64url_decode_16_aarch64(raw.1, luts);
+        let d2: uint8x16_t = b64url_decode_16_aarch64(raw.2, luts);
+        let d3: uint8x16_t = b64url_decode_16_aarch64(raw.3, luts);
         let b0: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d1, 4), d0, 2);
         let b1: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d2, 2), d1, 4);
         let b2: uint8x16_t = vsliq_n_u8(d3, d2, 6);
         vst3q_u8(dst, uint8x16x3_t(b0, b1, b2));
-        vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3))
+        vandq_u8(vandq_u8(d0, d1), vandq_u8(d2, d3))
     }
 }
 
@@ -9269,28 +9553,29 @@ unsafe fn b64url_decode_64_aarch64(
 ///
 /// - `*const u8` - Pointer to 64 readable Base64URL ASCII bytes.
 /// - `*mut u8` - Pointer to 48 writable output bytes.
-/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(hi_lut, lo_lut, shift_lut)` decode tables.
+/// - `(uint8x16x4_t, uint8x16_t)` - Preloaded `(lo64, hi16)` decode tables.
 /// - `(uint8x16_t, int8x16_t)` - Preloaded `(vbackslash, vctrl_s8)` validation constants.
 ///
 /// # Returns
 ///
-/// - `(uint8x16_t, uint8x16_t)` - `(b64_err_mask, plain_bad_mask)`.
+/// - `(uint8x16_t, uint8x16_t)` - `(b64_ok_mask, plain_bad_mask)`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 unsafe fn b64url_decode_64_plain_aarch64(
     src: *const u8,
     dst: *mut u8,
-    luts: (uint8x16_t, uint8x16_t, uint8x16_t),
+    luts: (uint8x16x4_t, uint8x16_t),
     ascii_consts: (uint8x16_t, int8x16_t),
 ) -> (uint8x16_t, uint8x16_t) {
     let (vbs, vctrl): (uint8x16_t, int8x16_t) = ascii_consts;
     // SAFETY: Caller guarantees 64 readable bytes at `src` and 48 writable bytes at `dst`.
     unsafe {
         let raw: uint8x16x4_t = vld4q_u8(src);
-        let (d0, e0): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.0, luts);
-        let (d1, e1): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.1, luts);
-        let (d2, e2): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.2, luts);
-        let (d3, e3): (uint8x16_t, uint8x16_t) = b64url_decode_16_aarch64(raw.3, luts);
+        let d0: uint8x16_t = b64url_decode_16_aarch64(raw.0, luts);
+        let d1: uint8x16_t = b64url_decode_16_aarch64(raw.1, luts);
+        let d2: uint8x16_t = b64url_decode_16_aarch64(raw.2, luts);
+        let d3: uint8x16_t = b64url_decode_16_aarch64(raw.3, luts);
         let b0: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d1, 4), d0, 2);
         let b1: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d2, 2), d1, 4);
         let b2: uint8x16_t = vsliq_n_u8(d3, d2, 6);
@@ -9307,7 +9592,7 @@ unsafe fn b64url_decode_64_plain_aarch64(
             vcltq_s8(vreinterpretq_s8_u8(b2), vctrl),
         );
         (
-            vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3)),
+            vandq_u8(vandq_u8(d0, d1), vandq_u8(d2, d3)),
             vorrq_u8(bs, ct),
         )
     }
@@ -9318,16 +9603,22 @@ unsafe fn b64url_decode_64_plain_aarch64(
 /// # Returns
 ///
 /// - `NeonB64DecodeLuts` - Preloaded register tables on AArch64, or `0` on other targets.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn load_b64url_decode_plain_luts() -> NeonB64DecodeLuts {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    // SAFETY: Constant lookup tables hold 16 readable bytes and NEON is baseline on aarch64.
+    // SAFETY: Constant lookup tables hold 64/16 readable bytes and NEON is baseline on aarch64.
     unsafe {
+        let p64: *const u8 = B64URL_NEON_DEC_LO64.as_ptr();
         (
             (
-                vld1q_u8(B64URL_SIMD_HI_VALID.as_ptr()),
-                vld1q_u8(B64URL_SIMD_LO_VALID.as_ptr()),
-                vld1q_u8(B64URL_SIMD_SHIFT.as_ptr()),
+                uint8x16x4_t(
+                    vld1q_u8(p64),
+                    vld1q_u8(p64.add(16)),
+                    vld1q_u8(p64.add(32)),
+                    vld1q_u8(p64.add(48)),
+                ),
+                vld1q_u8(B64URL_NEON_DEC_HI16.as_ptr()),
             ),
             (
                 vdupq_n_u8(JSON_BACKSLASH),
@@ -9349,16 +9640,19 @@ pub(crate) unsafe fn load_b64url_decode_plain_luts() -> NeonB64DecodeLuts {
 /// - `*mut u8` - Destination pointer with capacity for decoded bytes.
 /// - `NeonB64DecodeLuts` - Preloaded decode tables from [`load_b64url_decode_plain_luts`].
 /// - `Option<&[u8; 48]>` - Optional pre-decoded plain-ASCII bytes matching `input[..64]`.
+/// - `bool` - When `true` and `cached_dec48.is_some()`, skips copying `dec48` because `dst[..48]` already holds it.
 ///
 /// # Returns
 ///
 /// - `Option<(usize, bool)>` - `(decoded_len, plain_ascii)` on valid Base64URL, else `None`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn b64url_decode_raw_plain_prefix_with_luts(
     input: &[u8],
     dst: *mut u8,
     preloaded: NeonB64DecodeLuts,
     cached_dec48: Option<&[u8; 48]>,
+    skip_prefix_copy: bool,
 ) -> Option<(usize, bool)> {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
@@ -9378,24 +9672,26 @@ pub(crate) unsafe fn b64url_decode_raw_plain_prefix_with_luts(
             let mut src_off: usize = 0;
             // SAFETY: Caller guarantees `dst` holds `decoded_len` writable bytes and NEON is baseline on aarch64.
             unsafe {
-                let mut err: uint8x16_t = vdupq_n_u8(0);
+                let mut ok_acc: uint8x16_t = vdupq_n_u8(0x80);
                 let mut pbad: uint8x16_t = vdupq_n_u8(0);
                 if let Some(dec48) = cached_dec48 {
-                    let p: *const u8 = dec48.as_ptr();
-                    vst1q_u8(dst, vld1q_u8(p));
-                    vst1q_u8(dst.add(16), vld1q_u8(p.add(16)));
-                    vst1q_u8(dst.add(32), vld1q_u8(p.add(32)));
+                    if !skip_prefix_copy {
+                        let p: *const u8 = dec48.as_ptr();
+                        vst1q_u8(dst, vld1q_u8(p));
+                        vst1q_u8(dst.add(16), vld1q_u8(p.add(16)));
+                        vst1q_u8(dst.add(32), vld1q_u8(p.add(32)));
+                    }
                     src_off = 64;
                     out_pos = 48;
                 }
                 while src_off + 64 <= aligned {
-                    let (e, pb): (uint8x16_t, uint8x16_t) = b64url_decode_64_plain_aarch64(
+                    let (ok, pb): (uint8x16_t, uint8x16_t) = b64url_decode_64_plain_aarch64(
                         src_base.add(src_off),
                         dst.add(out_pos),
                         luts,
                         ascii_consts,
                     );
-                    err = vorrq_u8(err, e);
+                    ok_acc = vandq_u8(ok_acc, ok);
                     pbad = vorrq_u8(pbad, pb);
                     src_off += 64;
                     out_pos += 48;
@@ -9403,18 +9699,20 @@ pub(crate) unsafe fn b64url_decode_raw_plain_prefix_with_luts(
                 if aligned - src_off >= 20 {
                     let tail_src: usize = aligned - 64;
                     let tail_dst: usize = (tail_src >> 2) * 3;
-                    let (e, pb): (uint8x16_t, uint8x16_t) = b64url_decode_64_plain_aarch64(
+                    let (ok, pb): (uint8x16_t, uint8x16_t) = b64url_decode_64_plain_aarch64(
                         src_base.add(tail_src),
                         dst.add(tail_dst),
                         luts,
                         ascii_consts,
                     );
-                    err = vorrq_u8(err, e);
+                    ok_acc = vandq_u8(ok_acc, ok);
                     pbad = vorrq_u8(pbad, pb);
                     src_off = aligned;
                     out_pos = (aligned >> 2) * 3;
                 }
-                bad |= vmaxvq_u8(err);
+                if vminvq_u8(ok_acc) < 0x80 {
+                    bad |= 0x80;
+                }
                 plain_bad |= vmaxvq_u8(pbad);
             }
             &input[src_off..]
@@ -9484,9 +9782,90 @@ pub(crate) unsafe fn b64url_decode_raw_plain_prefix_with_luts(
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
-        let _: (u8, Option<&[u8; 48]>) = (preloaded, cached_dec48);
+        let _: (u8, Option<&[u8; 48]>, bool) = (preloaded, cached_dec48, skip_prefix_copy);
         unsafe { b64url_decode_raw_plain(input, dst) }
     }
+}
+
+/// Decodes 32-byte AVX2 Base64URL chunks directly into `dst` while fusing plain-ASCII validation (`0x20..=0x7F` and `!= '\\'`).
+///
+/// # Arguments
+///
+/// - `*const u8` - Base pointer to Base64URL ASCII bytes.
+/// - `usize` - 4-byte-aligned input length (`len & !3`).
+/// - `*mut u8` - Destination pointer with capacity for decoded bytes.
+///
+/// # Returns
+///
+/// - `(usize, u8, u8)` - `(consumed_input_bytes, error_mask_or_zero, plain_bad_or_zero)`.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+#[target_feature(enable = "avx2")]
+unsafe fn b64url_decode_avx2_plain_chunks(
+    src_base: *const u8,
+    aligned: usize,
+    mut dst: *mut u8,
+) -> (usize, u8, u8) {
+    let mut src_off: usize = 0;
+    let hi_lut: __m256i = _mm256_broadcastsi128_si256(unsafe {
+        _mm_loadu_si128(B64URL_SIMD_HI_VALID.as_ptr().cast())
+    });
+    let lo_lut: __m256i = _mm256_broadcastsi128_si256(unsafe {
+        _mm_loadu_si128(B64URL_SIMD_LO_VALID.as_ptr().cast())
+    });
+    let shift_lut: __m256i =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(B64URL_SIMD_SHIFT.as_ptr().cast()) });
+    let pack_shuf: __m256i = _mm256_broadcastsi128_si256(unsafe {
+        _mm_loadu_si128(B64URL_SSSE3_PACK_SHUF.as_ptr().cast())
+    });
+    let lane_mask: __m256i = _mm256_broadcastsi128_si256(unsafe {
+        _mm_loadu_si128(B64URL_AVX2_PLAIN_LANE_MASK.as_ptr().cast())
+    });
+    let v0f: __m256i = _mm256_set1_epi8(0x0F);
+    let v5f: __m256i = _mm256_set1_epi8(0x5F);
+    let v33: __m256i = _mm256_set1_epi8(33);
+    let zero: __m256i = _mm256_set1_epi8(0);
+    let vbs: __m256i = _mm256_set1_epi8(JSON_BACKSLASH as i8);
+    let vctrl: __m256i = _mm256_set1_epi8(JSON_CONTROL_LIMIT as i8);
+    let mul12: __m256i = _mm256_set1_epi32(0x0140_0140);
+    let mul24: __m256i = _mm256_set1_epi32(0x0001_1000);
+    let mut err: __m256i = zero;
+    let mut pbad: __m256i = zero;
+    while src_off + 40 <= aligned {
+        let v: __m256i = unsafe { _mm256_loadu_si256(src_base.add(src_off).cast()) };
+        let hi_nib: __m256i = _mm256_and_si256(_mm256_srli_epi16(v, 4), v0f);
+        let lo_nib: __m256i = _mm256_and_si256(v, v0f);
+        let ok: __m256i = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_lut, lo_nib),
+            _mm256_shuffle_epi8(hi_lut, hi_nib),
+        );
+        err = _mm256_or_si256(err, _mm256_cmpeq_epi8(ok, zero));
+        let shift: __m256i = _mm256_shuffle_epi8(shift_lut, hi_nib);
+        let under: __m256i = _mm256_and_si256(_mm256_cmpeq_epi8(v, v5f), v33);
+        let d: __m256i = _mm256_add_epi8(_mm256_add_epi8(v, shift), under);
+        let merged12: __m256i = _mm256_maddubs_epi16(d, mul12);
+        let merged24: __m256i = _mm256_madd_epi16(merged12, mul24);
+        let packed: __m256i = _mm256_shuffle_epi8(merged24, pack_shuf);
+        let is_bs: __m256i = _mm256_cmpeq_epi8(packed, vbs);
+        let is_ctrl: __m256i = _mm256_cmpgt_epi8(vctrl, packed);
+        pbad = _mm256_or_si256(
+            pbad,
+            _mm256_and_si256(_mm256_or_si256(is_bs, is_ctrl), lane_mask),
+        );
+        unsafe {
+            _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(packed));
+            _mm_storeu_si128(dst.add(12).cast(), _mm256_extracti128_si256::<1>(packed));
+            dst = dst.add(24);
+        }
+        src_off += 32;
+    }
+    let bad_flag: u8 = if _mm256_movemask_epi8(err) != 0 {
+        0x80
+    } else {
+        0
+    };
+    let plain_flag: u8 = u8::from(_mm256_movemask_epi8(pbad) != 0);
+    (src_off, bad_flag, plain_flag)
 }
 
 /// Decodes unpadded Base64URL `input` directly at `dst`, fusing plain-ASCII validation (`0x20..=0x7F` and `!= '\\'`).
@@ -9506,11 +9885,99 @@ pub(crate) unsafe fn b64url_decode_raw_plain(input: &[u8], dst: *mut u8) -> Opti
         // SAFETY: Caller guarantees `dst` holds decoded capacity and NEON is baseline on aarch64.
         unsafe {
             let preloaded: NeonB64DecodeLuts = load_b64url_decode_plain_luts();
-            b64url_decode_raw_plain_prefix_with_luts(input, dst, preloaded, None)
+            b64url_decode_raw_plain_prefix_with_luts(input, dst, preloaded, None, false)
         }
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+        {
+            let len: usize = input.len();
+            let rem: usize = len & 3;
+            let avx2_ok: bool = {
+                #[cfg(target_feature = "avx2")]
+                {
+                    true
+                }
+                #[cfg(not(target_feature = "avx2"))]
+                {
+                    has_x86_avx2()
+                }
+            };
+            if rem != 1 && len >= 40 && avx2_ok {
+                let aligned: usize = len & !3;
+                let decoded_len: usize = (len >> 2) * 3 + if rem == 0 { 0 } else { rem - 1 };
+                let (consumed, mut bad, mut plain_bad): (usize, u8, u8) =
+                    unsafe { b64url_decode_avx2_plain_chunks(input.as_ptr(), aligned, dst) };
+                let mut out_pos: usize = (consumed >> 2) * 3;
+                let (chunks, tail): (&[[u8; 4]], &[u8]) = input[consumed..].as_chunks::<4>();
+                for chunk in chunks {
+                    let v0: u8 = B64URL_DECODE_TABLE[chunk[0] as usize];
+                    let v1: u8 = B64URL_DECODE_TABLE[chunk[1] as usize];
+                    let v2: u8 = B64URL_DECODE_TABLE[chunk[2] as usize];
+                    let v3: u8 = B64URL_DECODE_TABLE[chunk[3] as usize];
+                    bad |= (v0 | v1) | (v2 | v3);
+                    let b0: u8 = (v0 << 2) | (v1 >> 4);
+                    let b1: u8 = (v1 << 4) | (v2 >> 2);
+                    let b2: u8 = (v2 << 6) | v3;
+                    unsafe {
+                        *dst.add(out_pos) = b0;
+                        *dst.add(out_pos + 1) = b1;
+                        *dst.add(out_pos + 2) = b2;
+                    }
+                    plain_bad |=
+                        (u8::from(b0 == JSON_BACKSLASH || (b0 as i8) < (JSON_CONTROL_LIMIT as i8))
+                            | u8::from(
+                                b1 == JSON_BACKSLASH || (b1 as i8) < (JSON_CONTROL_LIMIT as i8),
+                            ))
+                            | u8::from(
+                                b2 == JSON_BACKSLASH || (b2 as i8) < (JSON_CONTROL_LIMIT as i8),
+                            );
+                    out_pos += 3;
+                }
+                if rem == 2 {
+                    let v0: u8 = B64URL_DECODE_TABLE[tail[0] as usize];
+                    let v1: u8 = B64URL_DECODE_TABLE[tail[1] as usize];
+                    bad |= v0 | v1;
+                    if (bad & 0x80) != 0 || (v1 & 0x0F) != 0 {
+                        return None;
+                    }
+                    let b0: u8 = (v0 << 2) | (v1 >> 4);
+                    unsafe {
+                        *dst.add(out_pos) = b0;
+                    }
+                    plain_bad |=
+                        u8::from(b0 == JSON_BACKSLASH || (b0 as i8) < (JSON_CONTROL_LIMIT as i8));
+                    return Some((decoded_len, plain_bad == 0));
+                }
+                if rem == 3 {
+                    let v0: u8 = B64URL_DECODE_TABLE[tail[0] as usize];
+                    let v1: u8 = B64URL_DECODE_TABLE[tail[1] as usize];
+                    let v2: u8 = B64URL_DECODE_TABLE[tail[2] as usize];
+                    bad |= (v0 | v1) | v2;
+                    if (bad & 0x80) != 0 || (v2 & 0x03) != 0 {
+                        return None;
+                    }
+                    let b0: u8 = (v0 << 2) | (v1 >> 4);
+                    let b1: u8 = (v1 << 4) | (v2 >> 2);
+                    unsafe {
+                        *dst.add(out_pos) = b0;
+                        *dst.add(out_pos + 1) = b1;
+                    }
+                    plain_bad |=
+                        u8::from(b0 == JSON_BACKSLASH || (b0 as i8) < (JSON_CONTROL_LIMIT as i8))
+                            | u8::from(
+                                b1 == JSON_BACKSLASH || (b1 as i8) < (JSON_CONTROL_LIMIT as i8),
+                            );
+                    return Some((decoded_len, plain_bad == 0));
+                }
+                if (bad & 0x80) != 0 {
+                    return None;
+                }
+                return Some((decoded_len, plain_bad == 0));
+            }
+        }
         let decoded_len: usize = unsafe { b64url_decode_raw(input, dst) }?;
         let slice: &[u8] = unsafe { slice::from_raw_parts(dst, decoded_len) };
         let mut plain_ascii: bool = true;
@@ -9635,31 +10102,38 @@ pub(crate) unsafe fn b64url_decode_raw(input: &[u8], mut dst: *mut u8) -> Option
             let src_base: *const u8 = input.as_ptr();
             // SAFETY: Caller guarantees `dst` can hold `decoded_len` bytes and NEON is baseline on aarch64.
             unsafe {
-                let luts: (uint8x16_t, uint8x16_t, uint8x16_t) = (
-                    vld1q_u8(B64URL_SIMD_HI_VALID.as_ptr()),
-                    vld1q_u8(B64URL_SIMD_LO_VALID.as_ptr()),
-                    vld1q_u8(B64URL_SIMD_SHIFT.as_ptr()),
+                let p64: *const u8 = B64URL_NEON_DEC_LO64.as_ptr();
+                let luts: (uint8x16x4_t, uint8x16_t) = (
+                    uint8x16x4_t(
+                        vld1q_u8(p64),
+                        vld1q_u8(p64.add(16)),
+                        vld1q_u8(p64.add(32)),
+                        vld1q_u8(p64.add(48)),
+                    ),
+                    vld1q_u8(B64URL_NEON_DEC_HI16.as_ptr()),
                 );
-                let mut err: uint8x16_t = vdupq_n_u8(0);
+                let mut ok_acc: uint8x16_t = vdupq_n_u8(0x80);
                 let mut src_off: usize = 0;
                 while src_off + 64 <= aligned {
-                    let e: uint8x16_t = b64url_decode_64_aarch64(src_base.add(src_off), dst, luts);
-                    err = vorrq_u8(err, e);
+                    let ok: uint8x16_t = b64url_decode_64_aarch64(src_base.add(src_off), dst, luts);
+                    ok_acc = vandq_u8(ok_acc, ok);
                     src_off += 64;
                     dst = dst.add(48);
                 }
                 if src_off < aligned {
                     let tail_src: usize = aligned - 64;
                     let tail_dst: usize = (tail_src >> 2) * 3;
-                    let e: uint8x16_t = b64url_decode_64_aarch64(
+                    let ok: uint8x16_t = b64url_decode_64_aarch64(
                         src_base.add(tail_src),
                         dst_base.add(tail_dst),
                         luts,
                     );
-                    err = vorrq_u8(err, e);
+                    ok_acc = vandq_u8(ok_acc, ok);
                     dst = dst_base.add((aligned >> 2) * 3);
                 }
-                bad |= vmaxvq_u8(err);
+                if vminvq_u8(ok_acc) < 0x80 {
+                    bad |= 0x80;
+                }
             }
             &input[aligned..]
         } else {
@@ -10933,10 +11407,10 @@ fn try_scan_exp_first_prefix<'a>(
     ))
 }
 
-/// Scans a plain-ASCII extra-claims JSON payload against a learned [`ExtraBatchSchemaCache`] standard-prefix and extra-claim template.
+/// Scans a plain-ASCII extra-claims JSON payload against a learned [`ExtraBatchSchemaCache`] standard-prefix template.
 ///
-/// Matches the shared `{"sub":"...` prefix, `","iss":"...","exp":...,"iat":...` middle, and optional learned trailing
-/// extra-claim layout via inline SIMD/word comparisons, falling back seamlessly to general extra-claim scanning on any divergence.
+/// Matches the shared `{"sub":"...` prefix and `","iss":"...","exp":...,"iat":...` middle via inline SIMD/word
+/// comparisons and scans trailing extra claims using SWAR quote search and branchless unaligned literal checks.
 ///
 /// # Arguments
 ///
@@ -11024,13 +11498,23 @@ pub(crate) fn scan_extra_claims_with_schema<'a>(
             let (acc, end_idx): (u64, usize) = scan_json_u64_short(bytes, idx)?;
             idx = end_idx;
             ExtraClaimValueRef::U64(acc)
-        } else if bytes[idx..].starts_with(JSON_TRUE_BYTES) {
+        } else if vb == b't'
+            && idx + 4 < len
+            && unsafe { u32::from_le(read_unaligned(ptr.add(idx).cast::<u32>())) } == JSON_TRUE_U32
+        {
             idx += 4;
             ExtraClaimValueRef::Bool(true)
-        } else if bytes[idx..].starts_with(JSON_FALSE_BYTES) {
+        } else if vb == b'f'
+            && idx + 5 < len
+            && unsafe { u32::from_le(read_unaligned(ptr.add(idx).cast::<u32>())) } == JSON_FALS_U32
+            && bytes[idx + 4] == b'e'
+        {
             idx += 5;
             ExtraClaimValueRef::Bool(false)
-        } else if bytes[idx..].starts_with(JSON_NULL_BYTES) {
+        } else if vb == b'n'
+            && idx + 4 < len
+            && unsafe { u32::from_le(read_unaligned(ptr.add(idx).cast::<u32>())) } == JSON_NULL_U32
+        {
             idx += 4;
             ExtraClaimValueRef::Null
         } else {
@@ -11057,7 +11541,7 @@ pub(crate) fn scan_extra_claims_with_schema<'a>(
     ))
 }
 
-/// Learns a reusable [`ExtraBatchSchemaCache`] standard-prefix and extra-claim template from the first plain-ASCII token scanned in a batch.
+/// Learns a reusable [`ExtraBatchSchemaCache`] standard-prefix template from the first plain-ASCII token scanned in a batch.
 ///
 /// # Arguments
 ///

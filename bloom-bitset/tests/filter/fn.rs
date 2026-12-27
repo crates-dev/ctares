@@ -953,3 +953,24 @@ fn flat_batch_large_non_monotonic_overflow_span_panics() {
     offs.resize(20, 0);
     let _: Vec<bool> = bf.contains_flat_batch(b"0123456789abcdef", &offs);
 }
+
+#[test]
+fn test_round53_flat_batch_k8_stride28_and_stride32_coverage() {
+    let mut bf8: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 8);
+    let mut flat28: Vec<u8> = Vec::with_capacity(24 * 28);
+    let mut offs28: Vec<u32> = vec![0];
+    for i in 0..24_u32 {
+        flat28.extend_from_slice(format!("bf8-k28-payload-item-{i:07}").as_bytes());
+        offs28.push(flat28.len() as u32);
+    }
+    assert_eq!(bf8.insert_flat_batch(&flat28, &offs28), 24);
+    assert_eq!(bf8.contains_flat_batch(&flat28, &offs28), vec![true; 24]);
+    let mut flat32: Vec<u8> = Vec::with_capacity(24 * 32);
+    let mut offs32: Vec<u32> = vec![0];
+    for i in 0..24_u32 {
+        flat32.extend_from_slice(format!("bf8-k32-payload-long-item-{i:06}").as_bytes());
+        offs32.push(flat32.len() as u32);
+    }
+    assert_eq!(bf8.insert_flat_batch(&flat32, &offs32), 24);
+    assert_eq!(bf8.contains_flat_batch(&flat32, &offs32), vec![true; 24]);
+}

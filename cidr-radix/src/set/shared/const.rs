@@ -211,6 +211,15 @@ pub(crate) const TBM_L32_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
 /// Sentinel 32-bit entry referenced by non-flat IPv6 batch slots to eliminate per-lane null pointer checks.
 pub(crate) const TBM_L32_FALLBACK_SENTINEL: u32 = u32::MAX;
 
+/// Right shift extracting the 18-bit IPv4 expanded directory index (`dir_v4_18`) from a host-order `u32`.
+pub(crate) const TBM_V4_DIR18_SHIFT: u32 = 14;
+
+/// Number of entries in the expanded 18-bit IPv4 batch directory (`2^18 = 262144` entries = 2 MiB).
+pub(crate) const TBM_V4_DIR18_ENTRIES: usize = 1usize << 18;
+
+/// Minimum `leaves_v4` side-leaf count required to lazily materialize the expanded `dir_v4_18` table.
+pub(crate) const TBM_V4_DIR18_MIN_LEAVES: usize = 512;
+
 /// Minimum L3 child tables under an IPv6 `/16` L2 table required to promote directly to a flat `/32` table.
 pub(crate) const TBM_V6_L32_PROMOTE_L3_COUNT: usize = 16;
 

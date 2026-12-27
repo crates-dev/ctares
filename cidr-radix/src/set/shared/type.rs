@@ -29,12 +29,3 @@ pub(crate) type Full128Route = (u64, u64, u64, u64, u32);
 
 /// Read-only Tree-Bitmap arena base pointers `(nodes_ptr, pool_ptr, leaves_ptr)`.
 pub(crate) type TbmArena = (*const TbmNode, *const u32, *const TbmLeaf);
-
-/// Bundled read-only context for tagged IPv6 quad resolution `(arena, safe_ext_ptr, ext_ptr, leaves_ptr, values)`.
-pub(crate) type V6BatchCtx<'a, V> = (
-    TbmArena,
-    *const u64,
-    *const u64,
-    *const TbmLeaf,
-    &'a [Option<V>],
-);

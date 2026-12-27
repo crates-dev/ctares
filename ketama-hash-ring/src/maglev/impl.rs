@@ -84,24 +84,25 @@ impl<N> MaglevHash<N> {
             values,
             lookup,
         } = self;
+        let m_u64: u64 = *table_size as u64;
         let idx: usize = match lookup {
             MaglevTable::Empty => return None,
             MaglevTable::U8(table) => {
-                let slot: usize = (((KetamaHasher::hash_bytes(key) as u128)
-                    .wrapping_mul(*table_size as u128))
-                    >> 64) as usize;
+                let slot: usize = (((KetamaHasher::hash_bytes(key) as u32 as u64)
+                    .wrapping_mul(m_u64))
+                    >> 32) as usize;
                 unsafe { usize::from(*table.get_unchecked(slot)) }
             }
             MaglevTable::U16(table) => {
-                let slot: usize = (((KetamaHasher::hash_bytes(key) as u128)
-                    .wrapping_mul(*table_size as u128))
-                    >> 64) as usize;
+                let slot: usize = (((KetamaHasher::hash_bytes(key) as u32 as u64)
+                    .wrapping_mul(m_u64))
+                    >> 32) as usize;
                 unsafe { usize::from(*table.get_unchecked(slot)) }
             }
             MaglevTable::U32(table) => {
-                let slot: usize = (((KetamaHasher::hash_bytes(key) as u128)
-                    .wrapping_mul(*table_size as u128))
-                    >> 64) as usize;
+                let slot: usize = (((KetamaHasher::hash_bytes(key) as u32 as u64)
+                    .wrapping_mul(m_u64))
+                    >> 32) as usize;
                 unsafe { *table.get_unchecked(slot) as usize }
             }
         };
@@ -169,13 +170,65 @@ impl<N> MaglevHash<N> {
         }
     }
 
-    /// Runs the hot 8-way double-pumped ARMv8 `aes` Maglev direct-table loop over uniform `17..=32`-byte slices.
+    /// Computes four Maglev table slots packed into two `(s0|s1<<32, s2|s3<<32)` pairs via ARMv8 `aes` and NEON `vmull_u32`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 4]` - Four key pointers each having `tail_off + 16` readable bytes.
+    /// - `usize` - Tail load byte offset (`spec_len - 16`).
+    /// - `uint8x16_t` - Length-salted first AES round key.
+    /// - `uint8x16_t` - Second AES round key.
+    /// - `uint32x4_t` - Duplicated 32-bit Maglev table size `M`.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Two packed slot pairs `((s0 | (s1 << 32)), (s2 | (s3 << 32)))`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn hash_4_slots_aes_aarch64(
+        ptrs: [*const u8; 4],
+        tail_off: usize,
+        rk0: uint8x16_t,
+        key1: uint8x16_t,
+        m_v4: uint32x4_t,
+    ) -> (u64, u64) {
+        unsafe {
+            let [p0, p1, p2, p3]: [*const u8; 4] = ptrs;
+            let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0), rk0));
+            let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0.add(tail_off)), key1));
+            let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1), rk0));
+            let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1.add(tail_off)), key1));
+            let r0: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0)));
+            let r1: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1)));
+            let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2), rk0));
+            let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2.add(tail_off)), key1));
+            let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3), rk0));
+            let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3.add(tail_off)), key1));
+            let r2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2)));
+            let r3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3)));
+            let t01: uint32x4_t = vreinterpretq_u32_u64(vuzp1q_u64(r0, r1));
+            let t23: uint32x4_t = vreinterpretq_u32_u64(vuzp1q_u64(r2, r3));
+            let h32: uint32x4_t = vuzp1q_u32(t01, t23);
+            let p01: uint64x2_t = vmull_u32(vget_low_u32(h32), vget_low_u32(m_v4));
+            let p23: uint64x2_t = vmull_high_u32(h32, m_v4);
+            let slots: uint64x2_t = vreinterpretq_u64_u32(vuzp2q_u32(
+                vreinterpretq_u32_u64(p01),
+                vreinterpretq_u32_u64(p23),
+            ));
+            (vgetq_lane_u64(slots, 0), vgetq_lane_u64(slots, 1))
+        }
+    }
+
+    /// Runs the hot 16-way software-pipelined ARMv8 `aes` + NEON `vmull_u32` Maglev direct-table loop over uniform `17..=32`-byte slices.
     ///
     /// # Arguments
     ///
     /// - `&[K]` - Input keys (`len >= 16`).
     /// - `usize` - Expected key byte length (`17..=32`).
-    /// - `u128` - Prime lookup table size `M` widened to `u128`.
+    /// - `u32` - Prime lookup table size `M`.
     /// - `*const T` - Base pointer to the compact Maglev lookup table.
     /// - `*const N` - Base pointer to the backend node slice.
     /// - `*mut Option<&N>` - Destination buffer pointer.
@@ -191,7 +244,7 @@ impl<N> MaglevHash<N> {
     unsafe fn run_batch_table_uniform_aes_aarch64<K, T, F>(
         keys: &[K],
         spec_len: usize,
-        m_u128: u128,
+        m_u32: u32,
         tbl_ptr: *const T,
         val_ptr: *const N,
         dst: *mut Option<&N>,
@@ -231,46 +284,21 @@ impl<N> MaglevHash<N> {
                 key0,
                 vsetq_lane_u64(0, vdupq_n_u64(spec_len as u64), 1),
             ));
-            let ip0: *const u8 = ik0.as_ptr();
-            let ip1: *const u8 = ik1.as_ptr();
-            let ip2: *const u8 = ik2.as_ptr();
-            let ip3: *const u8 = ik3.as_ptr();
-            let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(ip0), rk0));
-            let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(ip0.add(tail_off)), key1));
-            let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(ip1), rk0));
-            let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(ip1.add(tail_off)), key1));
-            let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(ip2), rk0));
-            let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(ip2.add(tail_off)), key1));
-            let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(ip3), rk0));
-            let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(ip3.add(tail_off)), key1));
-            let h0: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))), 0);
-            let h1: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))), 0);
-            let h2: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))), 0);
-            let h3: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))), 0);
-            let mut ps0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let iq0: *const u8 = ik4.as_ptr();
-            let iq1: *const u8 = ik5.as_ptr();
-            let iq2: *const u8 = ik6.as_ptr();
-            let iq3: *const u8 = ik7.as_ptr();
-            let a4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(iq0), rk0));
-            let b4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(iq0.add(tail_off)), key1));
-            let a5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(iq1), rk0));
-            let b5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(iq1.add(tail_off)), key1));
-            let a6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(iq2), rk0));
-            let b6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(iq2.add(tail_off)), key1));
-            let a7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(iq3), rk0));
-            let b7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(iq3.add(tail_off)), key1));
-            let h4: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a4, b4))), 0);
-            let h5: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a5, b5))), 0);
-            let h6: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a6, b6))), 0);
-            let h7: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a7, b7))), 0);
-            let mut ps4: usize = (((h4 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps5: usize = (((h5 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps6: usize = (((h6 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps7: usize = (((h7 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let m_v2: uint32x4_t = vdupq_n_u32(m_u32);
+            let (mut q0_lo, mut q0_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                [ik0.as_ptr(), ik1.as_ptr(), ik2.as_ptr(), ik3.as_ptr()],
+                tail_off,
+                rk0,
+                key1,
+                m_v2,
+            );
+            let (mut q1_lo, mut q1_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                [ik4.as_ptr(), ik5.as_ptr(), ik6.as_ptr(), ik7.as_ptr()],
+                tail_off,
+                rk0,
+                key1,
+                m_v2,
+            );
             let mut i: usize = 0;
             while i + 16 <= len {
                 let k0: &[u8] = keys.get_unchecked(i + 8).as_ref();
@@ -293,80 +321,50 @@ impl<N> MaglevHash<N> {
                 {
                     break;
                 }
-                let n0: usize = decode(*tbl_ptr.add(ps0));
-                let n1: usize = decode(*tbl_ptr.add(ps1));
-                let n2: usize = decode(*tbl_ptr.add(ps2));
-                let n3: usize = decode(*tbl_ptr.add(ps3));
-                let p0: *const u8 = k0.as_ptr();
-                let p1: *const u8 = k1.as_ptr();
-                let p2: *const u8 = k2.as_ptr();
-                let p3: *const u8 = k3.as_ptr();
-                let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0), rk0));
-                let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0.add(tail_off)), key1));
-                let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1), rk0));
-                let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1.add(tail_off)), key1));
-                let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2), rk0));
-                let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2.add(tail_off)), key1));
-                let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3), rk0));
-                let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3.add(tail_off)), key1));
+                let n0: usize = decode(*tbl_ptr.add((q0_lo & 0xFFFF_FFFF) as usize));
+                let n1: usize = decode(*tbl_ptr.add((q0_lo >> 32) as usize));
+                let n2: usize = decode(*tbl_ptr.add((q0_hi & 0xFFFF_FFFF) as usize));
+                let n3: usize = decode(*tbl_ptr.add((q0_hi >> 32) as usize));
+                let (nq0_lo, nq0_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                    [k0.as_ptr(), k1.as_ptr(), k2.as_ptr(), k3.as_ptr()],
+                    tail_off,
+                    rk0,
+                    key1,
+                    m_v2,
+                );
                 dst.add(i).write(Some(&*val_ptr.add(n0)));
                 dst.add(i + 1).write(Some(&*val_ptr.add(n1)));
                 dst.add(i + 2).write(Some(&*val_ptr.add(n2)));
                 dst.add(i + 3).write(Some(&*val_ptr.add(n3)));
-                let nh0: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))), 0);
-                let nh1: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))), 0);
-                let nh2: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))), 0);
-                let nh3: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))), 0);
-                let n4: usize = decode(*tbl_ptr.add(ps4));
-                let n5: usize = decode(*tbl_ptr.add(ps5));
-                let n6: usize = decode(*tbl_ptr.add(ps6));
-                let n7: usize = decode(*tbl_ptr.add(ps7));
-                ps0 = (((nh0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps1 = (((nh1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps2 = (((nh2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps3 = (((nh3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let q0: *const u8 = k4.as_ptr();
-                let q1: *const u8 = k5.as_ptr();
-                let q2: *const u8 = k6.as_ptr();
-                let q3: *const u8 = k7.as_ptr();
-                let a4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q0), rk0));
-                let b4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q0.add(tail_off)), key1));
-                let a5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q1), rk0));
-                let b5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q1.add(tail_off)), key1));
-                let a6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q2), rk0));
-                let b6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q2.add(tail_off)), key1));
-                let a7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q3), rk0));
-                let b7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q3.add(tail_off)), key1));
+                q0_lo = nq0_lo;
+                q0_hi = nq0_hi;
+                let n4: usize = decode(*tbl_ptr.add((q1_lo & 0xFFFF_FFFF) as usize));
+                let n5: usize = decode(*tbl_ptr.add((q1_lo >> 32) as usize));
+                let n6: usize = decode(*tbl_ptr.add((q1_hi & 0xFFFF_FFFF) as usize));
+                let n7: usize = decode(*tbl_ptr.add((q1_hi >> 32) as usize));
+                let (nq1_lo, nq1_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                    [k4.as_ptr(), k5.as_ptr(), k6.as_ptr(), k7.as_ptr()],
+                    tail_off,
+                    rk0,
+                    key1,
+                    m_v2,
+                );
                 dst.add(i + 4).write(Some(&*val_ptr.add(n4)));
                 dst.add(i + 5).write(Some(&*val_ptr.add(n5)));
                 dst.add(i + 6).write(Some(&*val_ptr.add(n6)));
                 dst.add(i + 7).write(Some(&*val_ptr.add(n7)));
-                let nh4: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a4, b4))), 0);
-                let nh5: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a5, b5))), 0);
-                let nh6: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a6, b6))), 0);
-                let nh7: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a7, b7))), 0);
-                ps4 = (((nh4 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps5 = (((nh5 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps6 = (((nh6 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps7 = (((nh7 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                q1_lo = nq1_lo;
+                q1_hi = nq1_hi;
                 i += 8;
             }
-            let n0: usize = decode(*tbl_ptr.add(ps0));
-            let n1: usize = decode(*tbl_ptr.add(ps1));
-            let n2: usize = decode(*tbl_ptr.add(ps2));
-            let n3: usize = decode(*tbl_ptr.add(ps3));
-            let n4: usize = decode(*tbl_ptr.add(ps4));
-            let n5: usize = decode(*tbl_ptr.add(ps5));
-            let n6: usize = decode(*tbl_ptr.add(ps6));
-            let n7: usize = decode(*tbl_ptr.add(ps7));
+            let n0: usize = decode(*tbl_ptr.add((q0_lo & 0xFFFF_FFFF) as usize));
+            let n1: usize = decode(*tbl_ptr.add((q0_lo >> 32) as usize));
+            let n2: usize = decode(*tbl_ptr.add((q0_hi & 0xFFFF_FFFF) as usize));
+            let n3: usize = decode(*tbl_ptr.add((q0_hi >> 32) as usize));
+            let n4: usize = decode(*tbl_ptr.add((q1_lo & 0xFFFF_FFFF) as usize));
+            let n5: usize = decode(*tbl_ptr.add((q1_lo >> 32) as usize));
+            let n6: usize = decode(*tbl_ptr.add((q1_hi & 0xFFFF_FFFF) as usize));
+            let n7: usize = decode(*tbl_ptr.add((q1_hi >> 32) as usize));
             dst.add(i).write(Some(&*val_ptr.add(n0)));
             dst.add(i + 1).write(Some(&*val_ptr.add(n1)));
             dst.add(i + 2).write(Some(&*val_ptr.add(n2)));
@@ -379,13 +377,13 @@ impl<N> MaglevHash<N> {
         }
     }
 
-    /// Runs the hot 8-way double-pumped ARMv8 `aes` Maglev direct-table loop over a uniform-stride `17..=32`-byte flat buffer.
+    /// Runs the hot 16-way software-pipelined ARMv8 `aes` + NEON `vmull_u32` Maglev direct-table loop over a uniform-stride `17..=32`-byte flat buffer.
     ///
     /// # Arguments
     ///
     /// - `*const u8` - Pointer to the first key byte in the contiguous flat buffer.
     /// - `[usize; 2]` - Uniform key byte stride (`17..=32`) and total key count (`>= 16`).
-    /// - `u128` - Prime lookup table size `M` widened to `u128`.
+    /// - `u32` - Prime lookup table size `M`.
     /// - `*const T` - Base pointer to the compact Maglev lookup table.
     /// - `*const N` - Base pointer to the backend node slice.
     /// - `*mut Option<&N>` - Destination buffer pointer.
@@ -401,7 +399,7 @@ impl<N> MaglevHash<N> {
     unsafe fn run_flat_batch_table_uniform_aes_aarch64<T, F>(
         base_kp: *const u8,
         stride_len: [usize; 2],
-        m_u128: u128,
+        m_u32: u32,
         tbl_ptr: *const T,
         val_ptr: *const N,
         dst: *mut Option<&N>,
@@ -424,132 +422,233 @@ impl<N> MaglevHash<N> {
                 key0,
                 vsetq_lane_u64(0, vdupq_n_u64(stride as u64), 1),
             ));
+            let m_v2: uint32x4_t = vdupq_n_u32(m_u32);
             let p0: *const u8 = base_kp;
-            let p1: *const u8 = base_kp.add(stride);
-            let p2: *const u8 = base_kp.add(stride2);
-            let p3: *const u8 = base_kp.add(stride3);
-            let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0), rk0));
-            let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0.add(tail_off)), key1));
-            let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1), rk0));
-            let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1.add(tail_off)), key1));
-            let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2), rk0));
-            let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2.add(tail_off)), key1));
-            let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3), rk0));
-            let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3.add(tail_off)), key1));
-            let h0: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))), 0);
-            let h1: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))), 0);
-            let h2: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))), 0);
-            let h3: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))), 0);
-            let mut ps0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
             let q0: *const u8 = base_kp.add(stride4);
-            let q1: *const u8 = q0.add(stride);
-            let q2: *const u8 = q0.add(stride2);
-            let q3: *const u8 = q0.add(stride3);
-            let a4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q0), rk0));
-            let b4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q0.add(tail_off)), key1));
-            let a5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q1), rk0));
-            let b5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q1.add(tail_off)), key1));
-            let a6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q2), rk0));
-            let b6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q2.add(tail_off)), key1));
-            let a7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q3), rk0));
-            let b7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q3.add(tail_off)), key1));
-            let h4: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a4, b4))), 0);
-            let h5: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a5, b5))), 0);
-            let h6: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a6, b6))), 0);
-            let h7: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a7, b7))), 0);
-            let mut ps4: usize = (((h4 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps5: usize = (((h5 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps6: usize = (((h6 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut ps7: usize = (((h7 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let mut cur_p: *const u8 = base_kp.add(stride4 * 2);
+            let (mut s0_lo, mut s0_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                [p0, p0.add(stride), p0.add(stride2), p0.add(stride3)],
+                tail_off,
+                rk0,
+                key1,
+                m_v2,
+            );
+            let (mut s1_lo, mut s1_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                [q0, q0.add(stride), q0.add(stride2), q0.add(stride3)],
+                tail_off,
+                rk0,
+                key1,
+                m_v2,
+            );
+            let mut cur_p: *const u8 = q0.add(stride4);
             let mut i: usize = 0;
+            if len >= 32 {
+                let r0: *const u8 = cur_p;
+                let t0: *const u8 = cur_p.add(stride4);
+                let (mut s2_lo, mut s2_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                    [r0, r0.add(stride), r0.add(stride2), r0.add(stride3)],
+                    tail_off,
+                    rk0,
+                    key1,
+                    m_v2,
+                );
+                let (mut s3_lo, mut s3_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                    [t0, t0.add(stride), t0.add(stride2), t0.add(stride3)],
+                    tail_off,
+                    rk0,
+                    key1,
+                    m_v2,
+                );
+                cur_p = t0.add(stride4);
+                while i + 32 <= len {
+                    let b0: *const u8 = cur_p;
+                    let b1: *const u8 = b0.add(stride4);
+                    let b2: *const u8 = b1.add(stride4);
+                    let b3: *const u8 = b2.add(stride4);
+                    cur_p = b3.add(stride4);
+                    let n0: usize = decode(*tbl_ptr.add((s0_lo & 0xFFFF_FFFF) as usize));
+                    let n1: usize = decode(*tbl_ptr.add((s0_lo >> 32) as usize));
+                    let n2: usize = decode(*tbl_ptr.add((s0_hi & 0xFFFF_FFFF) as usize));
+                    let n3: usize = decode(*tbl_ptr.add((s0_hi >> 32) as usize));
+                    let (ns0_lo, ns0_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                        [b0, b0.add(stride), b0.add(stride2), b0.add(stride3)],
+                        tail_off,
+                        rk0,
+                        key1,
+                        m_v2,
+                    );
+                    dst.add(i).write(Some(&*val_ptr.add(n0)));
+                    dst.add(i + 1).write(Some(&*val_ptr.add(n1)));
+                    dst.add(i + 2).write(Some(&*val_ptr.add(n2)));
+                    dst.add(i + 3).write(Some(&*val_ptr.add(n3)));
+                    s0_lo = ns0_lo;
+                    s0_hi = ns0_hi;
+                    let n4: usize = decode(*tbl_ptr.add((s1_lo & 0xFFFF_FFFF) as usize));
+                    let n5: usize = decode(*tbl_ptr.add((s1_lo >> 32) as usize));
+                    let n6: usize = decode(*tbl_ptr.add((s1_hi & 0xFFFF_FFFF) as usize));
+                    let n7: usize = decode(*tbl_ptr.add((s1_hi >> 32) as usize));
+                    let (ns1_lo, ns1_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                        [b1, b1.add(stride), b1.add(stride2), b1.add(stride3)],
+                        tail_off,
+                        rk0,
+                        key1,
+                        m_v2,
+                    );
+                    dst.add(i + 4).write(Some(&*val_ptr.add(n4)));
+                    dst.add(i + 5).write(Some(&*val_ptr.add(n5)));
+                    dst.add(i + 6).write(Some(&*val_ptr.add(n6)));
+                    dst.add(i + 7).write(Some(&*val_ptr.add(n7)));
+                    s1_lo = ns1_lo;
+                    s1_hi = ns1_hi;
+                    let n8: usize = decode(*tbl_ptr.add((s2_lo & 0xFFFF_FFFF) as usize));
+                    let n9: usize = decode(*tbl_ptr.add((s2_lo >> 32) as usize));
+                    let n10: usize = decode(*tbl_ptr.add((s2_hi & 0xFFFF_FFFF) as usize));
+                    let n11: usize = decode(*tbl_ptr.add((s2_hi >> 32) as usize));
+                    let (ns2_lo, ns2_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                        [b2, b2.add(stride), b2.add(stride2), b2.add(stride3)],
+                        tail_off,
+                        rk0,
+                        key1,
+                        m_v2,
+                    );
+                    dst.add(i + 8).write(Some(&*val_ptr.add(n8)));
+                    dst.add(i + 9).write(Some(&*val_ptr.add(n9)));
+                    dst.add(i + 10).write(Some(&*val_ptr.add(n10)));
+                    dst.add(i + 11).write(Some(&*val_ptr.add(n11)));
+                    s2_lo = ns2_lo;
+                    s2_hi = ns2_hi;
+                    let n12: usize = decode(*tbl_ptr.add((s3_lo & 0xFFFF_FFFF) as usize));
+                    let n13: usize = decode(*tbl_ptr.add((s3_lo >> 32) as usize));
+                    let n14: usize = decode(*tbl_ptr.add((s3_hi & 0xFFFF_FFFF) as usize));
+                    let n15: usize = decode(*tbl_ptr.add((s3_hi >> 32) as usize));
+                    let (ns3_lo, ns3_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                        [b3, b3.add(stride), b3.add(stride2), b3.add(stride3)],
+                        tail_off,
+                        rk0,
+                        key1,
+                        m_v2,
+                    );
+                    dst.add(i + 12).write(Some(&*val_ptr.add(n12)));
+                    dst.add(i + 13).write(Some(&*val_ptr.add(n13)));
+                    dst.add(i + 14).write(Some(&*val_ptr.add(n14)));
+                    dst.add(i + 15).write(Some(&*val_ptr.add(n15)));
+                    s3_lo = ns3_lo;
+                    s3_hi = ns3_hi;
+                    i += 16;
+                }
+                dst.add(i).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s0_lo & 0xFFFF_FFFF) as usize))),
+                ));
+                dst.add(i + 1).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s0_lo >> 32) as usize))),
+                ));
+                dst.add(i + 2).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s0_hi & 0xFFFF_FFFF) as usize))),
+                ));
+                dst.add(i + 3).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s0_hi >> 32) as usize))),
+                ));
+                dst.add(i + 4).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s1_lo & 0xFFFF_FFFF) as usize))),
+                ));
+                dst.add(i + 5).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s1_lo >> 32) as usize))),
+                ));
+                dst.add(i + 6).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s1_hi & 0xFFFF_FFFF) as usize))),
+                ));
+                dst.add(i + 7).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s1_hi >> 32) as usize))),
+                ));
+                dst.add(i + 8).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s2_lo & 0xFFFF_FFFF) as usize))),
+                ));
+                dst.add(i + 9).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s2_lo >> 32) as usize))),
+                ));
+                dst.add(i + 10).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s2_hi & 0xFFFF_FFFF) as usize))),
+                ));
+                dst.add(i + 11).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s2_hi >> 32) as usize))),
+                ));
+                dst.add(i + 12).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s3_lo & 0xFFFF_FFFF) as usize))),
+                ));
+                dst.add(i + 13).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s3_lo >> 32) as usize))),
+                ));
+                dst.add(i + 14).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s3_hi & 0xFFFF_FFFF) as usize))),
+                ));
+                dst.add(i + 15).write(Some(
+                    &*val_ptr.add(decode(*tbl_ptr.add((s3_hi >> 32) as usize))),
+                ));
+                return i + 16;
+            }
             while i + 16 <= len {
-                let p0: *const u8 = cur_p;
-                let p1: *const u8 = cur_p.add(stride);
-                let p2: *const u8 = cur_p.add(stride2);
-                let p3: *const u8 = cur_p.add(stride3);
-                let q0: *const u8 = cur_p.add(stride4);
-                cur_p = q0.add(stride4);
-                let n0: usize = decode(*tbl_ptr.add(ps0));
-                let n1: usize = decode(*tbl_ptr.add(ps1));
-                let n2: usize = decode(*tbl_ptr.add(ps2));
-                let n3: usize = decode(*tbl_ptr.add(ps3));
-                let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0), rk0));
-                let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0.add(tail_off)), key1));
-                let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1), rk0));
-                let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1.add(tail_off)), key1));
-                let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2), rk0));
-                let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2.add(tail_off)), key1));
-                let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3), rk0));
-                let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3.add(tail_off)), key1));
+                let b0: *const u8 = cur_p;
+                let b1: *const u8 = b0.add(stride4);
+                cur_p = b1.add(stride4);
+                let n0: usize = decode(*tbl_ptr.add((s0_lo & 0xFFFF_FFFF) as usize));
+                let n1: usize = decode(*tbl_ptr.add((s0_lo >> 32) as usize));
+                let n2: usize = decode(*tbl_ptr.add((s0_hi & 0xFFFF_FFFF) as usize));
+                let n3: usize = decode(*tbl_ptr.add((s0_hi >> 32) as usize));
+                let (ns0_lo, ns0_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                    [b0, b0.add(stride), b0.add(stride2), b0.add(stride3)],
+                    tail_off,
+                    rk0,
+                    key1,
+                    m_v2,
+                );
                 dst.add(i).write(Some(&*val_ptr.add(n0)));
                 dst.add(i + 1).write(Some(&*val_ptr.add(n1)));
                 dst.add(i + 2).write(Some(&*val_ptr.add(n2)));
                 dst.add(i + 3).write(Some(&*val_ptr.add(n3)));
-                let nh0: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))), 0);
-                let nh1: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))), 0);
-                let nh2: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))), 0);
-                let nh3: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))), 0);
-                let n4: usize = decode(*tbl_ptr.add(ps4));
-                let n5: usize = decode(*tbl_ptr.add(ps5));
-                let n6: usize = decode(*tbl_ptr.add(ps6));
-                let n7: usize = decode(*tbl_ptr.add(ps7));
-                ps0 = (((nh0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps1 = (((nh1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps2 = (((nh2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps3 = (((nh3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let q1: *const u8 = q0.add(stride);
-                let q2: *const u8 = q0.add(stride2);
-                let q3: *const u8 = q0.add(stride3);
-                let a4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q0), rk0));
-                let b4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q0.add(tail_off)), key1));
-                let a5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q1), rk0));
-                let b5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q1.add(tail_off)), key1));
-                let a6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q2), rk0));
-                let b6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q2.add(tail_off)), key1));
-                let a7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q3), rk0));
-                let b7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q3.add(tail_off)), key1));
+                s0_lo = ns0_lo;
+                s0_hi = ns0_hi;
+                let n4: usize = decode(*tbl_ptr.add((s1_lo & 0xFFFF_FFFF) as usize));
+                let n5: usize = decode(*tbl_ptr.add((s1_lo >> 32) as usize));
+                let n6: usize = decode(*tbl_ptr.add((s1_hi & 0xFFFF_FFFF) as usize));
+                let n7: usize = decode(*tbl_ptr.add((s1_hi >> 32) as usize));
+                let (ns1_lo, ns1_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                    [b1, b1.add(stride), b1.add(stride2), b1.add(stride3)],
+                    tail_off,
+                    rk0,
+                    key1,
+                    m_v2,
+                );
                 dst.add(i + 4).write(Some(&*val_ptr.add(n4)));
                 dst.add(i + 5).write(Some(&*val_ptr.add(n5)));
                 dst.add(i + 6).write(Some(&*val_ptr.add(n6)));
                 dst.add(i + 7).write(Some(&*val_ptr.add(n7)));
-                let nh4: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a4, b4))), 0);
-                let nh5: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a5, b5))), 0);
-                let nh6: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a6, b6))), 0);
-                let nh7: u64 =
-                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a7, b7))), 0);
-                ps4 = (((nh4 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps5 = (((nh5 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps6 = (((nh6 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                ps7 = (((nh7 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                s1_lo = ns1_lo;
+                s1_hi = ns1_hi;
                 i += 8;
             }
-            let n0: usize = decode(*tbl_ptr.add(ps0));
-            let n1: usize = decode(*tbl_ptr.add(ps1));
-            let n2: usize = decode(*tbl_ptr.add(ps2));
-            let n3: usize = decode(*tbl_ptr.add(ps3));
-            let n4: usize = decode(*tbl_ptr.add(ps4));
-            let n5: usize = decode(*tbl_ptr.add(ps5));
-            let n6: usize = decode(*tbl_ptr.add(ps6));
-            let n7: usize = decode(*tbl_ptr.add(ps7));
-            dst.add(i).write(Some(&*val_ptr.add(n0)));
-            dst.add(i + 1).write(Some(&*val_ptr.add(n1)));
-            dst.add(i + 2).write(Some(&*val_ptr.add(n2)));
-            dst.add(i + 3).write(Some(&*val_ptr.add(n3)));
-            dst.add(i + 4).write(Some(&*val_ptr.add(n4)));
-            dst.add(i + 5).write(Some(&*val_ptr.add(n5)));
-            dst.add(i + 6).write(Some(&*val_ptr.add(n6)));
-            dst.add(i + 7).write(Some(&*val_ptr.add(n7)));
+            dst.add(i).write(Some(
+                &*val_ptr.add(decode(*tbl_ptr.add((s0_lo & 0xFFFF_FFFF) as usize))),
+            ));
+            dst.add(i + 1).write(Some(
+                &*val_ptr.add(decode(*tbl_ptr.add((s0_lo >> 32) as usize))),
+            ));
+            dst.add(i + 2).write(Some(
+                &*val_ptr.add(decode(*tbl_ptr.add((s0_hi & 0xFFFF_FFFF) as usize))),
+            ));
+            dst.add(i + 3).write(Some(
+                &*val_ptr.add(decode(*tbl_ptr.add((s0_hi >> 32) as usize))),
+            ));
+            dst.add(i + 4).write(Some(
+                &*val_ptr.add(decode(*tbl_ptr.add((s1_lo & 0xFFFF_FFFF) as usize))),
+            ));
+            dst.add(i + 5).write(Some(
+                &*val_ptr.add(decode(*tbl_ptr.add((s1_lo >> 32) as usize))),
+            ));
+            dst.add(i + 6).write(Some(
+                &*val_ptr.add(decode(*tbl_ptr.add((s1_hi & 0xFFFF_FFFF) as usize))),
+            ));
+            dst.add(i + 7).write(Some(
+                &*val_ptr.add(decode(*tbl_ptr.add((s1_hi >> 32) as usize))),
+            ));
             i + 8
         }
     }
@@ -578,7 +677,7 @@ impl<N> MaglevHash<N> {
         F: Fn(T) -> usize,
     {
         let len: usize = keys.len();
-        let m_u128: u128 = table_size as u128;
+        let m_u64: u64 = table_size as u64;
         let tbl_ptr: *const T = table.as_ptr();
         let val_ptr: *const N = values.as_ptr();
         let dst: *mut Option<&'a N> = out.as_mut_ptr();
@@ -591,7 +690,13 @@ impl<N> MaglevHash<N> {
                 {
                     i = unsafe {
                         Self::run_batch_table_uniform_aes_aarch64(
-                            keys, spec_len, m_u128, tbl_ptr, val_ptr, dst, &decode,
+                            keys,
+                            spec_len,
+                            table_size as u32,
+                            tbl_ptr,
+                            val_ptr,
+                            dst,
+                            &decode,
                         )
                     };
                 }
@@ -614,10 +719,14 @@ impl<N> MaglevHash<N> {
                                 spec_len,
                             )
                         };
-                        let mut ps0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                        let mut ps1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                        let mut ps2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                        let mut ps3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                        let mut ps0: usize =
+                            (((h0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                        let mut ps1: usize =
+                            (((h1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                        let mut ps2: usize =
+                            (((h2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                        let mut ps3: usize =
+                            (((h3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                         while i + 8 <= len {
                             let k0: &[u8] = unsafe { keys.get_unchecked(i + 4) }.as_ref();
                             let k1: &[u8] = unsafe { keys.get_unchecked(i + 5) }.as_ref();
@@ -644,10 +753,10 @@ impl<N> MaglevHash<N> {
                                     [k0.as_ptr(), k1.as_ptr(), k2.as_ptr(), k3.as_ptr()],
                                     spec_len,
                                 );
-                                ps0 = (((nh0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                                ps1 = (((nh1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                                ps2 = (((nh2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                                ps3 = (((nh3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                                ps0 = (((nh0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                                ps1 = (((nh1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                                ps2 = (((nh2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                                ps3 = (((nh3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                             }
                             i += 4;
                         }
@@ -682,14 +791,14 @@ impl<N> MaglevHash<N> {
                         keys.get_unchecked(i + 7).as_ref(),
                     ]
                 });
-                let s0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s4: usize = (((h4 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s5: usize = (((h5 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s6: usize = (((h6 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s7: usize = (((h7 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s0: usize = (((h0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s1: usize = (((h1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s2: usize = (((h2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s3: usize = (((h3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s4: usize = (((h4 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s5: usize = (((h5 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s6: usize = (((h6 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s7: usize = (((h7 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                 unsafe {
                     let n0: usize = decode(*tbl_ptr.add(s0));
                     let n1: usize = decode(*tbl_ptr.add(s1));
@@ -719,10 +828,10 @@ impl<N> MaglevHash<N> {
                         keys.get_unchecked(i + 3).as_ref(),
                     ]
                 });
-                let s0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s0: usize = (((h0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s1: usize = (((h1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s2: usize = (((h2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s3: usize = (((h3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                 unsafe {
                     let n0: usize = decode(*tbl_ptr.add(s0));
                     let n1: usize = decode(*tbl_ptr.add(s1));
@@ -737,7 +846,7 @@ impl<N> MaglevHash<N> {
             }
             while i < len {
                 let h: u64 = KetamaHasher::hash_bytes(unsafe { keys.get_unchecked(i) }.as_ref());
-                let slot: usize = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let slot: usize = (((h as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                 let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
                 unsafe {
                     dst.add(i).write(Some(values.get_unchecked(node_idx)));
@@ -753,7 +862,7 @@ impl<N> MaglevHash<N> {
             let mut i: usize = 0;
             while i < len {
                 let h: u64 = KetamaHasher::hash_bytes(unsafe { keys.get_unchecked(i) }.as_ref());
-                let slot: usize = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let slot: usize = (((h as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                 let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
                 unsafe {
                     dst.add(i).write(Some(values.get_unchecked(node_idx)));
@@ -776,10 +885,10 @@ impl<N> MaglevHash<N> {
                     keys.get_unchecked(init + 3).as_ref(),
                 ]
             });
-            let s0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let s1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let s2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let s3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let s0: usize = (((h0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let s1: usize = (((h1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let s2: usize = (((h2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let s3: usize = (((h3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
             ring[init] = s0;
             ring[init + 1] = s1;
             ring[init + 2] = s2;
@@ -809,10 +918,10 @@ impl<N> MaglevHash<N> {
                     keys.get_unchecked(next + 3).as_ref(),
                 ]
             });
-            let ns0: usize = (((nh0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let ns1: usize = (((nh1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let ns2: usize = (((nh2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let ns3: usize = (((nh3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let ns0: usize = (((nh0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let ns1: usize = (((nh1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let ns2: usize = (((nh2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let ns3: usize = (((nh3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
             ring[r] = ns0;
             ring[r + 1] = ns1;
             ring[r + 2] = ns2;
@@ -839,7 +948,7 @@ impl<N> MaglevHash<N> {
             let nh: u64 = KetamaHasher::hash_bytes(
                 unsafe { keys.get_unchecked(i + MAGLEV_BATCH_PREFETCH) }.as_ref(),
             );
-            let ns: usize = (((nh as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let ns: usize = (((nh as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
             ring[r] = ns;
             unsafe {
                 Self::prefetch_slot(tbl_ptr.add(ns));
@@ -931,7 +1040,7 @@ impl<N> MaglevHash<N> {
     {
         let (data, offsets, uniform_info): (&[u8], &[u32], Option<(usize, usize)>) = input;
         let len: usize = offsets.len() - 1;
-        let m_u128: u128 = table_size as u128;
+        let m_u64: u64 = table_size as u64;
         let tbl_ptr: *const T = table.as_ptr();
         let val_ptr: *const N = values.as_ptr();
         let dst: *mut Option<&'a N> = out.as_mut_ptr();
@@ -951,7 +1060,7 @@ impl<N> MaglevHash<N> {
                         Self::run_flat_batch_table_uniform_aes_aarch64(
                             base_kp,
                             [stride, len],
-                            m_u128,
+                            table_size as u32,
                             tbl_ptr,
                             val_ptr,
                             dst,
@@ -976,10 +1085,10 @@ impl<N> MaglevHash<N> {
                             stride,
                         )
                     };
-                    let mut ps0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                    let mut ps1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                    let mut ps2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                    let mut ps3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                    let mut ps0: usize = (((h0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                    let mut ps1: usize = (((h1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                    let mut ps2: usize = (((h2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                    let mut ps3: usize = (((h3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                     let mut cur_p: *const u8 = unsafe { base_kp.add(stride4) };
                     while i + 8 <= len {
                         unsafe {
@@ -1001,10 +1110,10 @@ impl<N> MaglevHash<N> {
                                 stride,
                             );
                             cur_p = cur_p.add(stride4);
-                            ps0 = (((nh0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                            ps1 = (((nh1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                            ps2 = (((nh2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                            ps3 = (((nh3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                            ps0 = (((nh0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                            ps1 = (((nh1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                            ps2 = (((nh2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                            ps3 = (((nh3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                         }
                         i += 4;
                     }
@@ -1035,10 +1144,10 @@ impl<N> MaglevHash<N> {
                         slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
                     ])
                 };
-                let s0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-                let s3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let s0: usize = (((h0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s1: usize = (((h1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s2: usize = (((h2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s3: usize = (((h3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                 unsafe {
                     dst.add(i)
                         .write(Some(values.get_unchecked(decode(*tbl_ptr.add(s0)))));
@@ -1058,7 +1167,7 @@ impl<N> MaglevHash<N> {
                     slice::from_raw_parts(data_ptr.add(s), e - s)
                 };
                 let h: u64 = KetamaHasher::hash_bytes(key_slice);
-                let slot: usize = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let slot: usize = (((h as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                 let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
                 unsafe {
                     dst.add(i).write(Some(values.get_unchecked(node_idx)));
@@ -1079,7 +1188,7 @@ impl<N> MaglevHash<N> {
                     slice::from_raw_parts(data_ptr.add(s), e - s)
                 };
                 let h: u64 = KetamaHasher::hash_bytes(key_slice);
-                let slot: usize = (((h as u128).wrapping_mul(m_u128)) >> 64) as usize;
+                let slot: usize = (((h as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
                 let node_idx: usize = decode(unsafe { *tbl_ptr.add(slot) });
                 unsafe {
                     dst.add(i).write(Some(values.get_unchecked(node_idx)));
@@ -1107,10 +1216,10 @@ impl<N> MaglevHash<N> {
                     slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
                 ])
             };
-            let s0: usize = (((h0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let s1: usize = (((h1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let s2: usize = (((h2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let s3: usize = (((h3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let s0: usize = (((h0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let s1: usize = (((h1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let s2: usize = (((h2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let s3: usize = (((h3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
             ring[init] = s0;
             ring[init + 1] = s1;
             ring[init + 2] = s2;
@@ -1145,10 +1254,10 @@ impl<N> MaglevHash<N> {
                     slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
                 ])
             };
-            let ns0: usize = (((nh0 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let ns1: usize = (((nh1 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let ns2: usize = (((nh2 as u128).wrapping_mul(m_u128)) >> 64) as usize;
-            let ns3: usize = (((nh3 as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let ns0: usize = (((nh0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let ns1: usize = (((nh1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let ns2: usize = (((nh2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let ns3: usize = (((nh3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
             ring[r] = ns0;
             ring[r + 1] = ns1;
             ring[r + 2] = ns2;
@@ -1179,7 +1288,7 @@ impl<N> MaglevHash<N> {
                 slice::from_raw_parts(data_ptr.add(s), e - s)
             };
             let nh: u64 = KetamaHasher::hash_bytes(key_slice);
-            let ns: usize = (((nh as u128).wrapping_mul(m_u128)) >> 64) as usize;
+            let ns: usize = (((nh as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
             ring[r] = ns;
             unsafe {
                 Self::prefetch_slot(tbl_ptr.add(ns));
