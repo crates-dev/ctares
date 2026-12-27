@@ -613,45 +613,7 @@ fn activate_lazy_bloom(
     }
 }
 
-/// Out-of-line Bloom-filter uniqueness helper for non-monotonic `.env` inputs.
-///
-/// Kept non-`#[cold]` to preserve fast calling conventions on unsorted `.env` files while keeping
-/// the monotonic hot path inside `parse_dotenv_into_sink` minimal and register-clean.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Source `.env` byte buffer.
-/// - `usize` - Base virtual offset of `bytes` inside `entries`.
-/// - `&[EnvEntry]` - Previously emitted entries.
-/// - `&[u8]` - Newly observed key byte slice.
-/// - `&mut MaybeUninit<[u64; BLOOM_WORDS]>` - Stack Bloom filter storage.
-/// - `u8` - Current dedup state (`0` = monotonic, `1` = Bloom active, `2` = possible duplicate).
-///
-/// # Returns
-///
-/// - `u8` - Updated dedup state.
-#[inline(never)]
-fn cert_key_unique_bloom(
-    bytes: &[u8],
-    base: usize,
-    entries: &[EnvEntry],
-    cur_key: &[u8],
-    bloom_slot: &mut MaybeUninit<[u64; BLOOM_WORDS]>,
-    state: u8,
-) -> u8 {
-    if state == 0 {
-        return activate_lazy_bloom(bytes, base, entries, bloom_slot, cur_key);
-    }
-    if state == 1 {
-        let bloom: &mut [u64; BLOOM_WORDS] = unsafe { bloom_slot.assume_init_mut() };
-        if bloom_check_and_set(bloom, cur_key) {
-            return 2;
-        }
-    }
-    state
-}
-
-/// Certifies uniqueness of `cur_key` via 1-branch monotonic fingerprint tracking with non-cold Bloom fallback.
+/// Certifies uniqueness of `cur_key` via 1-branch monotonic fingerprint tracking with inline Bloom fallback.
 ///
 /// # Arguments
 ///
@@ -681,9 +643,16 @@ fn cert_key_unique(
         if fp > prev_fp {
             return (fp, 0);
         }
+        let next_state: u8 = activate_lazy_bloom(bytes, base, entries, bloom_slot, cur_key);
+        return (u64::MAX, next_state);
     }
-    let next_state: u8 = cert_key_unique_bloom(bytes, base, entries, cur_key, bloom_slot, state);
-    (u64::MAX, next_state)
+    if state == 1 {
+        let bloom: &mut [u64; BLOOM_WORDS] = unsafe { bloom_slot.assume_init_mut() };
+        if bloom_check_and_set(bloom, cur_key) {
+            return (u64::MAX, 2);
+        }
+    }
+    (u64::MAX, state)
 }
 
 /// Materializes a [`LazyIndex`] from raw parsed entries, deduplicating only when `possible_dups` is `true`.
@@ -2444,15 +2413,60 @@ where
                 if cur_start == line_end || first_b == BYTE_HASH {
                     continue;
                 }
-                let entries: &mut Vec<EnvEntry> = sink.entries_mut();
-                unsafe {
-                    entries.set_len(out_len);
-                }
                 let clean_end: usize = if unsafe { *ptr.add(line_end - 1) } == BYTE_CR {
                     line_end - 1
                 } else {
                     line_end
                 };
+                if !key_dirty && eq_pos > cur_start && first_b > BYTE_ASCII_NINE {
+                    let val_start: usize = eq_pos + 1;
+                    if clean_end >= val_start + 2 {
+                        let lead: u8 = unsafe { *ptr.add(val_start) };
+                        let tail: u8 = unsafe { *ptr.add(clean_end - 1) };
+                        let simple_quoted: bool = if lead == BYTE_DQUOTE && tail == BYTE_DQUOTE {
+                            find_dq_special_simd(
+                                unsafe { bytes.get_unchecked(..clean_end - 1) },
+                                val_start + 1,
+                            ) == clean_end - 1
+                        } else if lead == BYTE_SQUOTE && tail == BYTE_SQUOTE {
+                            find_byte_simd(
+                                unsafe { bytes.get_unchecked(..clean_end - 1) },
+                                val_start + 1,
+                                BYTE_SQUOTE,
+                                SWAR_SQUOTE,
+                            ) == clean_end - 1
+                        } else {
+                            false
+                        };
+                        if simple_quoted {
+                            let cur_key: &[u8] = unsafe { bytes.get_unchecked(cur_start..eq_pos) };
+                            let (next_fp, next_state): (u64, u8) = cert_key_unique(
+                                bytes,
+                                base,
+                                unsafe { from_raw_parts(out_ptr, out_len) },
+                                cur_key,
+                                &mut bloom_slot,
+                                (prev_fp, dedup_state),
+                            );
+                            prev_fp = next_fp;
+                            dedup_state = next_state;
+                            unsafe {
+                                out_ptr.add(out_len).write(EnvEntry {
+                                    key_start: (base + cur_start) as u32,
+                                    key_end: (base + eq_pos) as u32,
+                                    val_start: (base + val_start + 1) as u32,
+                                    val_end: (base + clean_end - 1) as u32,
+                                });
+                            }
+                            out_len += 1;
+                            continue;
+                        }
+                    }
+                }
+                let entries: &mut Vec<EnvEntry> = sink.entries_mut();
+                unsafe {
+                    entries.set_len(out_len);
+                }
                 let (next_fp, next_state): (u64, u8) = parse_line_bounds(
                     (content, bytes, base),
                     (cur_start, clean_end, line_no),

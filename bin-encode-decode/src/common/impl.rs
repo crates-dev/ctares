@@ -356,7 +356,69 @@ impl<'a> Charset<'a> {
             p += 1;
         }
         cache.max_bytes_per_in = c0_pair_len + 8;
-        cache.uniform_char_len = if uniform { first_len } else { 0 };
+        let ulen: u8 = if uniform { first_len } else { 0 };
+        cache.uniform_char_len = ulen;
+        cache.uniform_single_prefix = false;
+        if ulen != 0 {
+            let w: usize = ulen as usize;
+            let pl: usize = w * 3;
+            let mut b: usize = 0;
+            while b < DECODE_LUT_LEN {
+                let p_idx: usize = b >> 6;
+                let s_idx: usize = b & (SIX_BIT_MASK as usize);
+                cache.uniform_enc_lut[b][..pl].copy_from_slice(&cache.prefixes[p_idx][..pl]);
+                cache.uniform_enc_lut[b][pl..pl + w].copy_from_slice(&cache.utf8_bufs[s_idx][..w]);
+                b += 1;
+            }
+            let pre_len: usize = w - 1;
+            let p_ref: [u8; 4] = cache.utf8_bufs[0];
+            let mut single_pre: bool = true;
+            let mut s: usize = 1;
+            while s < CHARSET_LEN {
+                if cache.utf8_bufs[s][..pre_len] != p_ref[..pre_len] {
+                    single_pre = false;
+                    break;
+                }
+                s += 1;
+            }
+            cache.uniform_single_prefix = single_pre;
+            if single_pre {
+                cache.single_prefix_tail_lut = [INVALID_DECODE_VAL; CHARSET_LEN];
+                let mut sym: usize = 0;
+                while sym < CHARSET_LEN {
+                    let tail_b: usize = (cache.utf8_bufs[sym][pre_len] & SIX_BIT_MASK) as usize;
+                    cache.single_prefix_tail_lut[tail_b] = sym as u8;
+                    sym += 1;
+                }
+            } else {
+                cache.raw_decode_table = [(0u32, UNICODE_EMPTY_SLOT); UNICODE_HASH_SLOTS];
+                let mut sym: usize = 0;
+                while sym < CHARSET_LEN {
+                    let ub: [u8; 4] = cache.utf8_bufs[sym];
+                    let raw_key: u32 = if w == 2 {
+                        u32::from(u16::from_le_bytes([ub[0], ub[1]]))
+                    } else if w == 3 {
+                        u32::from_le_bytes([ub[0], ub[1], ub[2], 0])
+                    } else {
+                        u32::from_le_bytes(ub)
+                    };
+                    if sym < 4 {
+                        cache.c2_raw_patterns[sym] = raw_key;
+                    }
+                    let mut slot: usize = (raw_key.wrapping_mul(UNICODE_HASH_MULT) >> 25) as usize
+                        & UNICODE_HASH_MASK;
+                    loop {
+                        let entry: &mut (u32, u32) = &mut cache.raw_decode_table[slot];
+                        if entry.1 == UNICODE_EMPTY_SLOT {
+                            *entry = (raw_key, sym as u32);
+                            break;
+                        }
+                        slot = (slot + 1) & UNICODE_HASH_MASK;
+                    }
+                    sym += 1;
+                }
+            }
+        }
         cache.decode_table = decode_table;
         cache.raw.clear();
         cache.raw.extend_from_slice(raw_bytes);

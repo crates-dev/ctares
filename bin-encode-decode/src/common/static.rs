@@ -33,6 +33,11 @@ thread_local! {
             utf8_lens: [0u8; CHARSET_LEN],
             max_bytes_per_in: 0,
             uniform_char_len: 0,
+            uniform_single_prefix: false,
+            single_prefix_tail_lut: [INVALID_DECODE_VAL; CHARSET_LEN],
+            c2_raw_patterns: [0u32; 4],
+            uniform_enc_lut: [[0u8; 16]; DECODE_LUT_LEN],
+            raw_decode_table: [(0u32, UNICODE_EMPTY_SLOT); UNICODE_HASH_SLOTS],
             decode_table: [(0u32, UNICODE_EMPTY_SLOT); UNICODE_HASH_SLOTS],
         })
     };

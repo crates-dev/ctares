@@ -767,6 +767,41 @@ impl HmacSha256Key {
         Sha256::constant_time_eq(&computed, expected_tag)
     }
 
+    /// Verifies `expected_tag` against `message` across any key in `keys` using shared-schedule SIMD when available.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Self]` - Candidate precomputed signing keys.
+    /// - `&[u8]` - Message bytes.
+    /// - `&[u8; SHA256_DIGEST_LEN]` - Expected 32-byte authentication tag.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff any key in `keys` authenticates `(message, expected_tag)`.
+    #[inline]
+    pub(crate) fn verify_any_keys(
+        keys: &[Self],
+        message: &[u8],
+        expected_tag: &[u8; SHA256_DIGEST_LEN],
+    ) -> bool {
+        if keys.is_empty() {
+            return false;
+        }
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+            unsafe { hmac_sha256_verify_any_keys_aarch64(keys, message, expected_tag) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            keys.iter()
+                .any(|candidate: &Self| candidate.verify(message, expected_tag))
+        }
+    }
+
     /// Computes a one-shot RFC 2104 / RFC 4231 HMAC-SHA256 tag.
     ///
     /// # Arguments

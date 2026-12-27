@@ -462,10 +462,103 @@ impl PaymentIntent {
         }
     }
 
+    /// Computes the 64-bit cumulative prefix XOR of `q_mask` directly in integer registers.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Bitmask of unescaped quote positions within a 64-byte block.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Prefix-XOR string-interior mask prior to combining with `prev_in_str`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_endian = "little")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn json_prefix_xor(q_mask: u64) -> u64 {
+        let mut p: u64 = q_mask;
+        p ^= p << 1;
+        p ^= p << 2;
+        p ^= p << 4;
+        p ^= p << 8;
+        p ^= p << 16;
+        p ^= p << 32;
+        p
+    }
+
+    /// Computes the bitmask of non-backslash bytes escaped by odd-length backslash runs across a 64-byte block.
+    ///
+    /// Handles arbitrary consecutive `\\` runs and carries trailing odd backslashes across 64-byte
+    /// boundaries via `prev_escaped` in branchless O(1) bit-parallel arithmetic.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Bitmask of `\` positions within the current 64-byte block.
+    /// - `&mut u64` - Carry-in escape flag (`0` or `1`) updated in place for the next block.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Bitmask with bit `k` set for every non-backslash position escaped by a preceding `\`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_endian = "little")]
+    #[cold]
+    #[inline(never)]
+    fn json_escaped_mask_64(bs_mask: u64, prev_escaped: &mut u64) -> u64 {
+        let follows_escape: u64 = *prev_escaped;
+        if bs_mask == 0 {
+            *prev_escaped = 0;
+            return follows_escape;
+        }
+        const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
+        const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+        let bs: u64 = bs_mask & !follows_escape;
+        let starts: u64 = bs & !(bs << 1);
+        let even_starts: u64 = starts & EVEN_BITS;
+        let odd_starts: u64 = starts & ODD_BITS;
+        let even_ends: u64 = bs.wrapping_add(even_starts) & !bs;
+        let (odd_sum, carry_out): (u64, bool) = bs.overflowing_add(odd_starts);
+        let odd_ends: u64 = odd_sum & !bs;
+        *prev_escaped = u64::from(carry_out);
+        ((even_ends & ODD_BITS) | (odd_ends & EVEN_BITS)) | follows_escape
+    }
+
+    /// Scans from `pos` inside an already-open JSON string to the byte immediately past its closing quote.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Full raw UTF-8 JSON object bytes.
+    /// - `usize` - Current offset inside the open string.
+    /// - `bool` - Whether the byte at `pos` is already escaped by a trailing `\` in the prior block.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Byte offset immediately past the closing `"`, or `None` if unterminated.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_endian = "little")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn finish_open_json_string(bytes: &[u8], pos: usize, start_escaped: bool) -> Option<usize> {
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut i: usize = pos + usize::from(start_escaped);
+        while i < len {
+            let b: u8 = unsafe { *ptr.add(i) };
+            if b == b'"' {
+                return Some(i + 1);
+            }
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Skips a nested JSON object or array starting at `pos` via 64-byte SIMD prefix-XOR string masking.
     ///
-    /// Computes string interiors across all 64 bytes simultaneously via prefix-XOR on unescaped blocks,
-    /// bypassing every embedded string literal in O(1) and iterating only over braces outside strings.
+    /// Computes string interiors across all 64 bytes simultaneously via prefix-XOR and branchless
+    /// escape masking, bypassing every embedded string literal (escaped or unescaped) in O(1).
     ///
     /// # Arguments
     ///
@@ -491,68 +584,36 @@ impl PaymentIntent {
         #[cfg(target_endian = "little")]
         {
             let mut prev_in_str: u64 = 0;
+            let mut prev_escaped: u64 = 0;
             while i + 64 <= len {
                 let (q_mask, bs_mask, br_mask): (u64, u64, u64) =
                     unsafe { Self::json_compound_masks_64(ptr.add(i)) };
-                if bs_mask == 0 {
-                    let mut p: u64 = q_mask;
-                    p ^= p << 1;
-                    p ^= p << 2;
-                    p ^= p << 4;
-                    p ^= p << 8;
-                    p ^= p << 16;
-                    p ^= p << 32;
-                    let in_str: u64 = p ^ prev_in_str;
-                    prev_in_str = ((in_str as i64) >> 63) as u64;
-                    let mut active: u64 = br_mask & !in_str;
-                    while active != 0 {
-                        let rel: usize = active.trailing_zeros() as usize;
-                        active &= active - 1;
-                        let hit: usize = i + rel;
-                        if (unsafe { *ptr.add(hit) } & 0x04) == 0 {
-                            depth += 1;
-                        } else {
-                            depth -= 1;
-                            if depth == 0 {
-                                *win = (i, i + 64, q_mask);
-                                return Some(hit + 1);
-                            }
+                let unesc_q: u64 = if (bs_mask | prev_escaped) == 0 {
+                    q_mask
+                } else {
+                    q_mask & !Self::json_escaped_mask_64(bs_mask, &mut prev_escaped)
+                };
+                let in_str: u64 = Self::json_prefix_xor(unesc_q) ^ prev_in_str;
+                prev_in_str = ((in_str as i64) >> 63) as u64;
+                let mut active: u64 = br_mask & !in_str;
+                while active != 0 {
+                    let rel: usize = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let hit: usize = i + rel;
+                    if (unsafe { *ptr.add(hit) } & 0x04) == 0 {
+                        depth += 1;
+                    } else {
+                        depth -= 1;
+                        if depth == 0 {
+                            *win = (i, i + 64, q_mask | bs_mask);
+                            return Some(hit + 1);
                         }
                     }
-                    i += 64;
-                    continue;
                 }
-                let block_end: usize = i + 64;
-                if prev_in_str != 0 {
-                    let (next, _): (usize, bool) = Self::scan_json_string(bytes, i - 1)?;
-                    prev_in_str = 0;
-                    i = next;
-                    continue;
-                }
-                while i < block_end {
-                    match unsafe { *ptr.add(i) } {
-                        b'"' => {
-                            let (next, _): (usize, bool) = Self::scan_json_string(bytes, i)?;
-                            i = next;
-                        }
-                        b'{' | b'[' => {
-                            depth += 1;
-                            i += 1;
-                        }
-                        b'}' | b']' => {
-                            depth -= 1;
-                            i += 1;
-                            if depth == 0 {
-                                return Some(i);
-                            }
-                        }
-                        _ => i += 1,
-                    }
-                }
+                i += 64;
             }
             if prev_in_str != 0 {
-                let (next, _): (usize, bool) = Self::scan_json_string(bytes, i - 1)?;
-                i = next;
+                i = Self::finish_open_json_string(bytes, i, prev_escaped != 0)?;
             }
         }
         while i < len && depth > 0 {
@@ -615,7 +676,7 @@ impl PaymentIntent {
         }
     }
 
-    /// Computes 64-byte `(quote_mask, has_bslash, brace_mask, key0_mask)` masks in one SIMD pass.
+    /// Computes 64-byte `(quote_mask, bslash_mask, brace_mask, key0_mask)` masks in one SIMD pass.
     ///
     /// # Arguments
     ///
@@ -624,12 +685,12 @@ impl PaymentIntent {
     ///
     /// # Returns
     ///
-    /// - `(u64, bool, u64, u64)` - `(quote_mask, has_bslash, brace_mask, key0_mask)`.
+    /// - `(u64, u64, u64, u64)` - `(quote_mask, bslash_mask, brace_mask, key0_mask)`.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[cfg(target_endian = "little")]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    unsafe fn json_key_search_masks_64(ptr: *const u8, key0: u8) -> (u64, bool, u64, u64) {
+    unsafe fn json_key_search_masks_64(ptr: *const u8, key0: u8) -> (u64, u64, u64, u64) {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         unsafe {
             let v0: uint8x16_t = vld1q_u8(ptr);
@@ -650,10 +711,16 @@ impl PaymentIntent {
                 vceqq_u8(v3, vq),
                 bm,
             );
-            let any_bs: u8 = vmaxvq_u8(vorrq_u8(
-                vorrq_u8(vceqq_u8(v0, vb), vceqq_u8(v1, vb)),
-                vorrq_u8(vceqq_u8(v2, vb), vceqq_u8(v3, vb)),
-            ));
+            let b0: uint8x16_t = vceqq_u8(v0, vb);
+            let b1: uint8x16_t = vceqq_u8(v1, vb);
+            let b2: uint8x16_t = vceqq_u8(v2, vb);
+            let b3: uint8x16_t = vceqq_u8(v3, vb);
+            let any_bs: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(b0, b1), vorrq_u8(b2, b3)));
+            let bs_mask: u64 = if any_bs == 0 {
+                0
+            } else {
+                Self::json_neon_movemask_64(b0, b1, b2, b3, bm)
+            };
             let o0: uint8x16_t = vorrq_u8(v0, v20);
             let o1: uint8x16_t = vorrq_u8(v1, v20);
             let o2: uint8x16_t = vorrq_u8(v2, v20);
@@ -672,7 +739,7 @@ impl PaymentIntent {
                 vceqq_u8(v3, vk),
                 bm,
             );
-            (q_mask, any_bs != 0, br_mask, k0_mask)
+            (q_mask, bs_mask, br_mask, k0_mask)
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -690,10 +757,10 @@ impl PaymentIntent {
             q_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v1, vq)) as u32 as u64) << 16;
             q_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v2, vq)) as u32 as u64) << 32;
             q_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v3, vq)) as u32 as u64) << 48;
-            let any_bs: i32 = _mm_movemask_epi8(_mm_or_si128(
-                _mm_or_si128(_mm_cmpeq_epi8(v0, vb), _mm_cmpeq_epi8(v1, vb)),
-                _mm_or_si128(_mm_cmpeq_epi8(v2, vb), _mm_cmpeq_epi8(v3, vb)),
-            ));
+            let mut bs_mask: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v0, vb)) as u32 as u64;
+            bs_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v1, vb)) as u32 as u64) << 16;
+            bs_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v2, vb)) as u32 as u64) << 32;
+            bs_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v3, vb)) as u32 as u64) << 48;
             let o0: __m128i = _mm_or_si128(v0, v20);
             let o1: __m128i = _mm_or_si128(v1, v20);
             let o2: __m128i = _mm_or_si128(v2, v20);
@@ -721,7 +788,7 @@ impl PaymentIntent {
             k0_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v1, vk)) as u32 as u64) << 16;
             k0_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v2, vk)) as u32 as u64) << 32;
             k0_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v3, vk)) as u32 as u64) << 48;
-            (q_mask, any_bs != 0, br_mask, k0_mask)
+            (q_mask, bs_mask, br_mask, k0_mask)
         }
     }
 
@@ -820,77 +887,56 @@ impl PaymentIntent {
             let key0: u8 = unsafe { *target_key.get_unchecked(0) };
             let mut depth: usize = 1;
             let mut prev_in_str: u64 = 0;
+            let mut prev_escaped: u64 = 0;
             let mut i: usize = pos;
             while i + 64 <= len {
-                let (q_mask, has_bslash, br_mask, k0_mask): (u64, bool, u64, u64) =
+                let (q_mask, bs_mask, br_mask, k0_mask): (u64, u64, u64, u64) =
                     unsafe { Self::json_key_search_masks_64(ptr.add(i), key0) };
-                if !has_bslash {
-                    let mut p: u64 = q_mask;
-                    p ^= p << 1;
-                    p ^= p << 2;
-                    p ^= p << 4;
-                    p ^= p << 8;
-                    p ^= p << 16;
-                    p ^= p << 32;
-                    let in_str: u64 = p ^ prev_in_str;
-                    prev_in_str = ((in_str as i64) >> 63) as u64;
-                    let open_q: u64 = q_mask & in_str;
-                    let cand_mask: u64 = (open_q & (k0_mask >> 1)) | (open_q & (1u64 << 63));
-                    let mut events: u64 = (br_mask & !in_str) | cand_mask;
-                    while events != 0 {
-                        let rel: usize = events.trailing_zeros() as usize;
-                        events &= events - 1;
-                        let hit: usize = i + rel;
-                        if (cand_mask & (1u64 << rel)) != 0 {
-                            if depth == 1 {
-                                let key_start: usize = hit + 1;
-                                let key_end: usize = key_start + klen;
-                                if key_end < len
-                                    && unsafe { *ptr.add(key_end) } == b'"'
-                                    && Self::key_bytes_eq(
-                                        unsafe { bytes.get_unchecked(key_start..key_end) },
-                                        target_key,
-                                    )
-                                {
-                                    let after: usize = Self::skip_json_ws(bytes, key_end + 1);
-                                    if after < len && unsafe { *ptr.add(after) } == b':' {
-                                        *win = (i, i + 64, q_mask);
-                                        return Some(Self::skip_json_ws(bytes, after + 1));
-                                    }
+                let unesc_q: u64 = if (bs_mask | prev_escaped) == 0 {
+                    q_mask
+                } else {
+                    q_mask & !Self::json_escaped_mask_64(bs_mask, &mut prev_escaped)
+                };
+                let in_str: u64 = Self::json_prefix_xor(unesc_q) ^ prev_in_str;
+                prev_in_str = ((in_str as i64) >> 63) as u64;
+                let open_q: u64 = unesc_q & in_str;
+                let cand_mask: u64 = (open_q & (k0_mask >> 1)) | (open_q & (1u64 << 63));
+                let mut events: u64 = (br_mask & !in_str) | cand_mask;
+                while events != 0 {
+                    let rel: usize = events.trailing_zeros() as usize;
+                    events &= events - 1;
+                    let hit: usize = i + rel;
+                    if (cand_mask & (1u64 << rel)) != 0 {
+                        if depth == 1 {
+                            let key_start: usize = hit + 1;
+                            let key_end: usize = key_start + klen;
+                            if key_end < len
+                                && unsafe { *ptr.add(key_end) } == b'"'
+                                && Self::key_bytes_eq(
+                                    unsafe { bytes.get_unchecked(key_start..key_end) },
+                                    target_key,
+                                )
+                            {
+                                let after: usize = Self::skip_json_ws(bytes, key_end + 1);
+                                if after < len && unsafe { *ptr.add(after) } == b':' {
+                                    *win = (i, i + 64, q_mask | bs_mask);
+                                    return Some(Self::skip_json_ws(bytes, after + 1));
                                 }
                             }
-                        } else if (unsafe { *ptr.add(hit) } & 0x04) == 0 {
-                            depth += 1;
-                        } else {
-                            depth -= 1;
-                            if depth == 0 {
-                                return None;
-                            }
+                        }
+                    } else if (unsafe { *ptr.add(hit) } & 0x04) == 0 {
+                        depth += 1;
+                    } else {
+                        depth -= 1;
+                        if depth == 0 {
+                            return None;
                         }
                     }
-                    i += 64;
-                    continue;
                 }
-                let block_end: usize = i + 64;
-                if prev_in_str != 0 {
-                    let (next, _): (usize, bool) = Self::scan_json_string(bytes, i - 1)?;
-                    prev_in_str = 0;
-                    i = next;
-                    continue;
-                }
-                let (found, next_i): (Option<usize>, usize) =
-                    Self::scan_json_field_range(bytes, target_key, (i, block_end), &mut depth);
-                if found.is_some() {
-                    return found;
-                }
-                if depth == 0 {
-                    return None;
-                }
-                i = next_i;
+                i += 64;
             }
             if prev_in_str != 0 {
-                let (next, _): (usize, bool) = Self::scan_json_string(bytes, i - 1)?;
-                i = next;
+                i = Self::finish_open_json_string(bytes, i, prev_escaped != 0)?;
             }
             let (found, _): (Option<usize>, usize) =
                 Self::scan_json_field_range(bytes, target_key, (i, len), &mut depth);
@@ -1263,7 +1309,7 @@ impl PaymentIntent {
     ///
     /// # Returns
     ///
-    /// - `(u64, bool, u64, u64)` - `(quote_mask, has_bslash, brace_mask, keys_mask)`.
+    /// - `(u64, u64, u64, u64)` - `(quote_mask, bslash_mask, brace_mask, keys_mask)`.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[cfg(target_endian = "little")]
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -1271,7 +1317,7 @@ impl PaymentIntent {
     unsafe fn json_multi_key_masks_64(
         ptr: *const u8,
         k_bytes: (u8, u8, u8),
-    ) -> (u64, bool, u64, u64) {
+    ) -> (u64, u64, u64, u64) {
         let (kb0, kb1, kb2): (u8, u8, u8) = k_bytes;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         unsafe {
@@ -1295,10 +1341,16 @@ impl PaymentIntent {
                 vceqq_u8(v3, vq),
                 bm,
             );
-            let any_bs: u8 = vmaxvq_u8(vorrq_u8(
-                vorrq_u8(vceqq_u8(v0, vb), vceqq_u8(v1, vb)),
-                vorrq_u8(vceqq_u8(v2, vb), vceqq_u8(v3, vb)),
-            ));
+            let b0: uint8x16_t = vceqq_u8(v0, vb);
+            let b1: uint8x16_t = vceqq_u8(v1, vb);
+            let b2: uint8x16_t = vceqq_u8(v2, vb);
+            let b3: uint8x16_t = vceqq_u8(v3, vb);
+            let any_bs: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(b0, b1), vorrq_u8(b2, b3)));
+            let bs_mask: u64 = if any_bs == 0 {
+                0
+            } else {
+                Self::json_neon_movemask_64(b0, b1, b2, b3, bm)
+            };
             let o0: uint8x16_t = vorrq_u8(v0, v20);
             let o1: uint8x16_t = vorrq_u8(v1, v20);
             let o2: uint8x16_t = vorrq_u8(v2, v20);
@@ -1327,7 +1379,7 @@ impl PaymentIntent {
                 vceqq_u8(v3, vk2),
             );
             let k_mask: u64 = Self::json_neon_movemask_64(km0, km1, km2, km3, bm);
-            (q_mask, any_bs != 0, br_mask, k_mask)
+            (q_mask, bs_mask, br_mask, k_mask)
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -1347,10 +1399,10 @@ impl PaymentIntent {
             q_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v1, vq)) as u32 as u64) << 16;
             q_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v2, vq)) as u32 as u64) << 32;
             q_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v3, vq)) as u32 as u64) << 48;
-            let any_bs: i32 = _mm_movemask_epi8(_mm_or_si128(
-                _mm_or_si128(_mm_cmpeq_epi8(v0, vb), _mm_cmpeq_epi8(v1, vb)),
-                _mm_or_si128(_mm_cmpeq_epi8(v2, vb), _mm_cmpeq_epi8(v3, vb)),
-            ));
+            let mut bs_mask: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v0, vb)) as u32 as u64;
+            bs_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v1, vb)) as u32 as u64) << 16;
+            bs_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v2, vb)) as u32 as u64) << 32;
+            bs_mask |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v3, vb)) as u32 as u64) << 48;
             let o0: __m128i = _mm_or_si128(v0, v20);
             let o1: __m128i = _mm_or_si128(v1, v20);
             let o2: __m128i = _mm_or_si128(v2, v20);
@@ -1393,7 +1445,7 @@ impl PaymentIntent {
                 _mm_cmpeq_epi8(v3, vk2),
             )) as u32 as u64)
                 << 48;
-            (q_mask, any_bs != 0, br_mask, k_mask)
+            (q_mask, bs_mask, br_mask, k_mask)
         }
     }
 
@@ -1578,126 +1630,102 @@ impl PaymentIntent {
         );
         let mut depth: usize = 1;
         let mut prev_in_str: u64 = 0;
+        let mut prev_escaped: u64 = 0;
         let mut i: usize = pos;
         let mut win: (usize, usize, u64) = (0, 0, 0);
         while i + 64 <= len {
-            let (q_mask, has_bslash, br_mask, k_mask): (u64, bool, u64, u64) =
+            let (q_mask, bs_mask, br_mask, k_mask): (u64, u64, u64, u64) =
                 unsafe { Self::json_multi_key_masks_64(ptr.add(i), k_bytes) };
-            if !has_bslash {
-                let mut p: u64 = q_mask;
-                p ^= p << 1;
-                p ^= p << 2;
-                p ^= p << 4;
-                p ^= p << 8;
-                p ^= p << 16;
-                p ^= p << 32;
-                let in_str: u64 = p ^ prev_in_str;
-                prev_in_str = ((in_str as i64) >> 63) as u64;
-                let open_q: u64 = q_mask & in_str;
-                let cand_mask: u64 = (open_q & (k_mask >> 1)) | (open_q & (1u64 << 63));
-                let mut events: u64 = (br_mask & !in_str) | cand_mask;
-                while events != 0 {
-                    let rel: usize = events.trailing_zeros() as usize;
-                    events &= events - 1;
-                    let hit: usize = i + rel;
-                    if (cand_mask & (1u64 << rel)) != 0 {
-                        if depth == 1 {
-                            let key_start: usize = hit + 1;
-                            let mut slot: usize = 3;
-                            let mut key_end: usize = 0;
-                            if !seen[0] {
-                                let ke: usize = key_start + keys[0].len();
-                                if ke < len
-                                    && unsafe { *ptr.add(ke) } == b'"'
-                                    && Self::key_bytes_eq(
-                                        unsafe { bytes.get_unchecked(key_start..ke) },
-                                        keys[0],
-                                    )
-                                {
-                                    slot = 0;
-                                    key_end = ke;
-                                }
-                            }
-                            if slot == 3 && !seen[1] {
-                                let ke: usize = key_start + keys[1].len();
-                                if ke < len
-                                    && unsafe { *ptr.add(ke) } == b'"'
-                                    && Self::key_bytes_eq(
-                                        unsafe { bytes.get_unchecked(key_start..ke) },
-                                        keys[1],
-                                    )
-                                {
-                                    slot = 1;
-                                    key_end = ke;
-                                }
-                            }
-                            if slot == 3 && !seen[2] {
-                                let ke: usize = key_start + keys[2].len();
-                                if ke < len
-                                    && unsafe { *ptr.add(ke) } == b'"'
-                                    && Self::key_bytes_eq(
-                                        unsafe { bytes.get_unchecked(key_start..ke) },
-                                        keys[2],
-                                    )
-                                {
-                                    slot = 2;
-                                    key_end = ke;
-                                }
-                            }
-                            if slot < 3 {
-                                let after: usize = Self::skip_json_ws(bytes, key_end + 1);
-                                if after < len && unsafe { *ptr.add(after) } == b':' {
-                                    win = (i, i + 64, q_mask);
-                                    let val_start: usize = Self::skip_json_ws(bytes, after + 1);
-                                    let Some(val) =
-                                        Self::read_json_scalar_at(json, bytes, val_start, &mut win)
-                                    else {
-                                        return vals;
-                                    };
-                                    vals[slot] = val;
-                                    seen[slot] = true;
-                                    rem -= 1;
-                                    if rem == 0 {
-                                        return vals;
-                                    }
-                                }
+            let unesc_q: u64 = if (bs_mask | prev_escaped) == 0 {
+                q_mask
+            } else {
+                q_mask & !Self::json_escaped_mask_64(bs_mask, &mut prev_escaped)
+            };
+            let in_str: u64 = Self::json_prefix_xor(unesc_q) ^ prev_in_str;
+            prev_in_str = ((in_str as i64) >> 63) as u64;
+            let open_q: u64 = unesc_q & in_str;
+            let cand_mask: u64 = (open_q & (k_mask >> 1)) | (open_q & (1u64 << 63));
+            let mut events: u64 = (br_mask & !in_str) | cand_mask;
+            while events != 0 {
+                let rel: usize = events.trailing_zeros() as usize;
+                events &= events - 1;
+                let hit: usize = i + rel;
+                if (cand_mask & (1u64 << rel)) != 0 {
+                    if depth == 1 {
+                        let key_start: usize = hit + 1;
+                        let mut slot: usize = 3;
+                        let mut key_end: usize = 0;
+                        if !seen[0] {
+                            let ke: usize = key_start + keys[0].len();
+                            if ke < len
+                                && unsafe { *ptr.add(ke) } == b'"'
+                                && Self::key_bytes_eq(
+                                    unsafe { bytes.get_unchecked(key_start..ke) },
+                                    keys[0],
+                                )
+                            {
+                                slot = 0;
+                                key_end = ke;
                             }
                         }
-                    } else if (unsafe { *ptr.add(hit) } & 0x04) == 0 {
-                        depth += 1;
-                    } else {
-                        depth -= 1;
-                        if depth == 0 {
-                            return vals;
+                        if slot == 3 && !seen[1] {
+                            let ke: usize = key_start + keys[1].len();
+                            if ke < len
+                                && unsafe { *ptr.add(ke) } == b'"'
+                                && Self::key_bytes_eq(
+                                    unsafe { bytes.get_unchecked(key_start..ke) },
+                                    keys[1],
+                                )
+                            {
+                                slot = 1;
+                                key_end = ke;
+                            }
+                        }
+                        if slot == 3 && !seen[2] {
+                            let ke: usize = key_start + keys[2].len();
+                            if ke < len
+                                && unsafe { *ptr.add(ke) } == b'"'
+                                && Self::key_bytes_eq(
+                                    unsafe { bytes.get_unchecked(key_start..ke) },
+                                    keys[2],
+                                )
+                            {
+                                slot = 2;
+                                key_end = ke;
+                            }
+                        }
+                        if slot < 3 {
+                            let after: usize = Self::skip_json_ws(bytes, key_end + 1);
+                            if after < len && unsafe { *ptr.add(after) } == b':' {
+                                win = (i, i + 64, q_mask | bs_mask);
+                                let val_start: usize = Self::skip_json_ws(bytes, after + 1);
+                                let Some(val) =
+                                    Self::read_json_scalar_at(json, bytes, val_start, &mut win)
+                                else {
+                                    return vals;
+                                };
+                                vals[slot] = val;
+                                seen[slot] = true;
+                                rem -= 1;
+                                if rem == 0 {
+                                    return vals;
+                                }
+                            }
                         }
                     }
+                } else if (unsafe { *ptr.add(hit) } & 0x04) == 0 {
+                    depth += 1;
+                } else {
+                    depth -= 1;
+                    if depth == 0 {
+                        return vals;
+                    }
                 }
-                i += 64;
-                continue;
             }
-            let block_end: usize = i + 64;
-            if prev_in_str != 0 {
-                let Some((next, _)) = Self::scan_json_string(bytes, i - 1) else {
-                    return vals;
-                };
-                prev_in_str = 0;
-                i = next;
-                continue;
-            }
-            i = Self::scan_json_multi_range(
-                json,
-                bytes,
-                keys,
-                (i, block_end),
-                (&mut depth, &mut vals, &mut seen, &mut rem),
-                &mut win,
-            );
-            if depth == 0 {
-                return vals;
-            }
+            i += 64;
         }
         if prev_in_str != 0 {
-            let Some((next, _)) = Self::scan_json_string(bytes, i - 1) else {
+            let Some(next) = Self::finish_open_json_string(bytes, i, prev_escaped != 0) else {
                 return vals;
             };
             i = next;

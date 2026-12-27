@@ -1437,3 +1437,15 @@ fn test_dotenv_indexed_simd_parse_or_ints_and_list64_r63() {
         Some("v".repeat(31).as_str())
     );
 }
+
+#[test]
+fn test_dotenv_sink_squote_non_closing_tail_r67() {
+    let doc: String = format!(
+        "A='val' # comment\nB=\"double_ok\"\nC='single_ok'\nD={}\n",
+        "x".repeat(48)
+    );
+    let cfg: EnvConfig = EnvConfig::from_dotenv_str(&doc).unwrap();
+    assert_eq!(cfg.get("A"), Some("val"));
+    assert_eq!(cfg.get("B"), Some("double_ok"));
+    assert_eq!(cfg.get("C"), Some("single_ok"));
+}

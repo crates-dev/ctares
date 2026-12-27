@@ -274,6 +274,83 @@ impl GlobPattern {
         self.is_match_raw(candidate)
     }
 
+    /// Evaluates a single-branch case-insensitive batch using hoisted per-byte case-folding masks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Candidate strings to test.
+    /// - `(&[u8], &[u8], u8)` - Hoisted `(prefix, suffix, slash_mode)` descriptor.
+    /// - `usize` - Minimum candidate byte length.
+    /// - `*mut bool` - Destination buffer with capacity `>= candidates.len()`.
+    #[inline(never)]
+    fn match_batch_ci_masked<S>(
+        candidates: &[S],
+        spec: (&[u8], &[u8], u8),
+        min_l: usize,
+        dst: *mut bool,
+    ) where
+        S: AsRef<str>,
+    {
+        let (pre, suf, slash_mode): (&[u8], &[u8], u8) = spec;
+        let len: usize = candidates.len();
+        let p_len: usize = pre.len();
+        let s_len: usize = suf.len();
+        let pre_mask: [u8; 32] = build_ci_mask_32(pre);
+        let suf_mask: [u8; 32] = build_ci_mask_32(suf);
+        let p0: u8 = if p_len > 0 { pre[0] } else { 0 };
+        let pm0: u8 = pre_mask[0];
+        let sl: u8 = if s_len > 0 { suf[s_len - 1] } else { 0 };
+        let sml: u8 = if s_len > 0 { suf_mask[s_len - 1] } else { 0 };
+        let mut i: usize = 0;
+        while i < len {
+            let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
+            let bytes: &[u8] = s.as_bytes();
+            let blen: usize = bytes.len();
+            let hit: bool = if slash_mode == 3 {
+                blen == p_len
+                    && (p_len == 0
+                        || (((unsafe { *bytes.get_unchecked(0) } | pm0) == p0)
+                            && (p_len == 1 || bytes_eq_ci_masked(bytes, pre, &pre_mask))))
+            } else if blen >= min_l {
+                let anchor_ok: bool = (p_len == 0
+                    || (unsafe { *bytes.get_unchecked(0) } | pm0) == p0)
+                    && (s_len == 0 || (unsafe { *bytes.get_unchecked(blen - 1) } | sml) == sl);
+                let pre_ok: bool = anchor_ok
+                    && (p_len <= 1
+                        || bytes_eq_ci_masked(
+                            unsafe { bytes.get_unchecked(..p_len) },
+                            pre,
+                            &pre_mask,
+                        ));
+                let suf_ok: bool = pre_ok
+                    && (s_len <= 1
+                        || bytes_eq_ci_masked(
+                            unsafe { bytes.get_unchecked(blen - s_len..) },
+                            suf,
+                            &suf_mask,
+                        ));
+                if !suf_ok {
+                    false
+                } else if slash_mode == 0 {
+                    true
+                } else {
+                    let mid: &[u8] = unsafe { bytes.get_unchecked(p_len..blen - s_len) };
+                    if slash_mode == 1 {
+                        !contains_slash(mid)
+                    } else {
+                        contains_slash(mid)
+                    }
+                }
+            } else {
+                false
+            };
+            unsafe {
+                *dst.add(i) = hit;
+            }
+            i += 1;
+        }
+    }
+
     /// Evaluates a slice of candidate strings against this compiled pattern into reusable `out`.
     ///
     /// Hoists pattern metadata, anchor bitmasks, and single-branch dispatch outside the loop
@@ -313,6 +390,15 @@ impl GlobPattern {
         let l_lo: u64 = *last_ascii_lo;
         let l_hi: u64 = *last_ascii_hi;
         if *case_insensitive {
+            if branches.len() == 1
+                && let Some(spec) = extract_ci_fast_spec(unsafe { branches.get_unchecked(0) })
+            {
+                Self::match_batch_ci_masked(candidates, spec, min_l, dst);
+                unsafe {
+                    out.set_len(len);
+                }
+                return;
+            }
             let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
             let stack_ptr: *mut u8 = stack.as_mut_ptr().cast::<u8>();
             let single_branch: Option<&CompiledBranch> = if branches.len() == 1 {

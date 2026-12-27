@@ -920,3 +920,70 @@ fn test_hkdf_zero_salt_midstate_and_fused_derive_r66() {
         }
     }
 }
+
+#[test]
+fn test_verify_any_keys_2way_and_tail_r67() {
+    let s0: &[u8] = b"key-zero-secret-0";
+    let s1: &[u8] = b"key-one-secret-01";
+    let s2: &[u8] = b"key-two-secret-02";
+    let s3: &[u8] = b"key-three-secret-3";
+    let s_bad: &[u8] = b"key-unknown-secret";
+    let c0: SignedTokenCodec = SignedTokenCodec::new(s0);
+    let c1: SignedTokenCodec = SignedTokenCodec::new(s1);
+    let c2: SignedTokenCodec = SignedTokenCodec::new(s2);
+    let c3: SignedTokenCodec = SignedTokenCodec::new(s3);
+    let c_bad: SignedTokenCodec = SignedTokenCodec::new(s_bad);
+    let keys0: [HmacSha256Key; 0] = [];
+    let keys1: [HmacSha256Key; 1] = [HmacSha256Key::new(s0)];
+    let keys2: [HmacSha256Key; 2] = [HmacSha256Key::new(s0), HmacSha256Key::new(s1)];
+    let keys3: [HmacSha256Key; 3] = [
+        HmacSha256Key::new(s0),
+        HmacSha256Key::new(s1),
+        HmacSha256Key::new(s2),
+    ];
+    let keys4: [HmacSha256Key; 4] = [
+        HmacSha256Key::new(s0),
+        HmacSha256Key::new(s1),
+        HmacSha256Key::new(s2),
+        HmacSha256Key::new(s3),
+    ];
+    let p_short: Vec<u8> = b"shortmsg".to_vec();
+    let p_tail2: Vec<u8> = vec![b'a'; 38];
+    let p_multi: Vec<u8> = vec![b'b'; 85];
+    for payload in [&p_short, &p_tail2, &p_multi] {
+        let t0: String = c0.sign(payload, 2_000);
+        let t1: String = c1.sign(payload, 2_000);
+        let t2: String = c2.sign(payload, 2_000);
+        let t3: String = c3.sign(payload, 2_000);
+        let t_bad: String = c_bad.sign(payload, 2_000);
+        assert_eq!(SignedTokenCodec::verify_any(&keys0, &t0, 1_500), None);
+        assert_eq!(
+            SignedTokenCodec::verify_any(&keys1, &t0, 1_500),
+            Some(payload.clone())
+        );
+        assert_eq!(SignedTokenCodec::verify_any(&keys1, &t_bad, 1_500), None);
+        assert_eq!(
+            SignedTokenCodec::verify_any(&keys2, &t0, 1_500),
+            Some(payload.clone())
+        );
+        assert_eq!(
+            SignedTokenCodec::verify_any(&keys2, &t1, 1_500),
+            Some(payload.clone())
+        );
+        assert_eq!(SignedTokenCodec::verify_any(&keys2, &t_bad, 1_500), None);
+        assert_eq!(
+            SignedTokenCodec::verify_any(&keys3, &t0, 1_500),
+            Some(payload.clone())
+        );
+        assert_eq!(
+            SignedTokenCodec::verify_any(&keys3, &t2, 1_500),
+            Some(payload.clone())
+        );
+        assert_eq!(SignedTokenCodec::verify_any(&keys3, &t_bad, 1_500), None);
+        assert_eq!(
+            SignedTokenCodec::verify_any(&keys4, &t3, 1_500),
+            Some(payload.clone())
+        );
+        assert_eq!(SignedTokenCodec::verify_any(&keys4, &t_bad, 1_500), None);
+    }
+}

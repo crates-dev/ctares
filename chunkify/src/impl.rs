@@ -1298,6 +1298,91 @@ impl Utf8Chunker {
         }
     }
 
+    /// Selects the 0-based bit position of the `k`-th set bit in `mask` using pure GPR SWAR popcount + 2 KiB byte LUT.
+    ///
+    /// Executes entirely in integer general-purpose registers with zero branches and zero NEON domain crossings.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Non-zero 64-bit bitmask containing at least `k + 1` set bits.
+    /// - `usize` - Zero-based rank of the target set bit (`0..mask.count_ones()`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Bit index in `0..64` of the `k`-th set bit.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn select_nth_set_bit(mask: u64, k: usize) -> usize {
+        let mut s: u64 = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
+        s = (s & 0x3333_3333_3333_3333) + ((s >> 2) & 0x3333_3333_3333_3333);
+        s = (s + (s >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+        let prefix: u64 = s.wrapping_mul(0x0101_0101_0101_0101);
+        let k_broad: u64 = (k as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let lt: u64 =
+            (k_broad | 0x8080_8080_8080_8080).wrapping_sub(prefix) & 0x8080_8080_8080_8080;
+        let byte_shift: usize = ((!lt & 0x8080_8080_8080_8080).trailing_zeros() as usize) & !7;
+        let prev_cnt: usize = (((prefix << 8) >> byte_shift) & 0xFF) as usize;
+        let target_byte: usize = ((mask >> byte_shift) & 0xFF) as usize;
+        let in_byte: usize = unsafe {
+            usize::from(
+                *SELECT_BYTE_BIT_LUT
+                    .get_unchecked(target_byte)
+                    .get_unchecked(k - prev_cnt),
+            )
+        };
+        byte_shift + in_byte
+    }
+
+    /// Counts UTF-8 leading bytes in a 64-byte SIMD block without constructing a bitmask.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 64 readable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of UTF-8 lead bytes in `ptr[0..64]`.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    unsafe fn count_utf8_leads_64(ptr: *const u8) -> usize {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let p: *const i8 = ptr.cast::<i8>();
+            let v_thresh: int8x16_t = vdupq_n_s8(UTF8_CONT_THRESHOLD);
+            let mut acc: uint8x16_t = vsubq_u8(vdupq_n_u8(0), vcgtq_s8(vld1q_s8(p), v_thresh));
+            acc = vsubq_u8(acc, vcgtq_s8(vld1q_s8(p.add(16)), v_thresh));
+            acc = vsubq_u8(acc, vcgtq_s8(vld1q_s8(p.add(32)), v_thresh));
+            acc = vsubq_u8(acc, vcgtq_s8(vld1q_s8(p.add(48)), v_thresh));
+            usize::from(vaddlvq_u8(acc))
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let v_thresh: __m128i = _mm_set1_epi8(UTF8_CONT_THRESHOLD);
+            let v_zero: __m128i = _mm_setzero_si128();
+            let mut acc: __m128i = _mm_sub_epi8(
+                v_zero,
+                _mm_cmpgt_epi8(_mm_loadu_si128(ptr.cast::<__m128i>()), v_thresh),
+            );
+            acc = _mm_sub_epi8(
+                acc,
+                _mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(16).cast::<__m128i>()), v_thresh),
+            );
+            acc = _mm_sub_epi8(
+                acc,
+                _mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(32).cast::<__m128i>()), v_thresh),
+            );
+            acc = _mm_sub_epi8(
+                acc,
+                _mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(48).cast::<__m128i>()), v_thresh),
+            );
+            let sad: __m128i = _mm_sad_epu8(acc, v_zero);
+            (_mm_cvtsi128_si64(sad) as usize)
+                + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(sad)) as usize)
+        }
+    }
+
     /// Streams UTF-8 character-count chunks from `pos` onward via 64-byte SIMD lead-byte bitmasks directly into `dst`.
     ///
     /// # Arguments
@@ -1331,6 +1416,23 @@ impl Utf8Chunker {
         let mut first_block: bool = true;
         unsafe {
             while blk + 64 <= len {
+                if rem_chars > 64 {
+                    if !first_block && rem_chars > 256 && blk + 256 <= len {
+                        let c256: usize = Self::count_utf8_leads_64(ptr.add(blk))
+                            + Self::count_utf8_leads_64(ptr.add(blk + 64))
+                            + Self::count_utf8_leads_64(ptr.add(blk + 128))
+                            + Self::count_utf8_leads_64(ptr.add(blk + 192));
+                        rem_chars -= c256;
+                        blk += 256;
+                        continue;
+                    }
+                    let c64: usize =
+                        Self::count_utf8_leads_64(ptr.add(blk)) - usize::from(first_block);
+                    first_block = false;
+                    rem_chars -= c64;
+                    blk += 64;
+                    continue;
+                }
                 let raw_mask: u64 = Self::utf8_lead_mask_64(ptr.add(blk));
                 if raw_mask == u64::MAX {
                     let start_in_blk: usize = usize::from(first_block);
@@ -1354,25 +1456,19 @@ impl Utf8Chunker {
                 } else {
                     raw_mask
                 };
-                while mask != 0 {
-                    let avail: usize = mask.count_ones() as usize;
-                    if avail < rem_chars {
-                        rem_chars -= avail;
-                        break;
-                    }
-                    let mut skip: usize = rem_chars - 1;
-                    while skip > 0 {
-                        mask &= mask - 1;
-                        skip -= 1;
-                    }
-                    let end: usize = blk + (mask.trailing_zeros() as usize);
+                let mut avail: usize = mask.count_ones() as usize;
+                while avail >= rem_chars {
+                    let bit_pos: usize = Self::select_nth_set_bit(mask, rem_chars - 1);
+                    let end: usize = blk + bit_pos;
                     dst.add(written)
                         .write(input.get_unchecked(chunk_start..end));
                     written += 1;
                     chunk_start = end;
-                    mask &= mask - 1;
+                    mask &= (!1u64).wrapping_shl(bit_pos as u32);
+                    avail -= rem_chars;
                     rem_chars = max_chars;
                 }
+                rem_chars -= avail;
                 blk += 64;
             }
             let mut pos: usize = blk;

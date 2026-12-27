@@ -980,3 +980,16 @@ fn test_utf8_split_by_chars_stream64_and_bytes_growth_r66() {
     Utf8Chunker::split_by_bytes_into(&growth_utf8_only, 5, &mut fresh_out2);
     assert_eq!(fresh_out2.concat(), growth_utf8_only);
 }
+
+#[test]
+fn test_split_chars_stream_256_boundary_r67() {
+    let mut out: Vec<&str> = Vec::new();
+    let mid_utf8: String = "中".repeat(100);
+    Utf8Chunker::split_by_chars_into(&mid_utf8, 300, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0], mid_utf8.as_str());
+    let long_utf8: String = "中".repeat(220);
+    Utf8Chunker::split_by_chars_into(&long_utf8, 300, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0], long_utf8.as_str());
+}

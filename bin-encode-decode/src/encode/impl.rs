@@ -912,93 +912,96 @@ impl Encode {
                 let in_ptr: *const u8 = input.as_ptr();
                 let ulen: usize = cache.uniform_char_len as usize;
                 if ulen != 0 {
-                    let pl: usize = ulen * 3;
-                    let stride: usize = ulen * 4;
-                    let mut i: usize = 0;
-                    while i + 4 <= in_len {
-                        unsafe {
-                            let b0: u8 = *in_ptr.add(i);
-                            let b1: u8 = *in_ptr.add(i + 1);
-                            let b2: u8 = *in_ptr.add(i + 2);
-                            let b3: u8 = *in_ptr.add(i + 3);
-                            let d0: *mut u8 = dst.add(out_len);
-                            let d1: *mut u8 = d0.add(stride);
-                            let d2: *mut u8 = d1.add(stride);
-                            let d3: *mut u8 = d2.add(stride);
-                            copy_nonoverlapping(
-                                cache.prefixes.get_unchecked((b0 >> 6) as usize).as_ptr(),
-                                d0,
-                                16,
-                            );
-                            copy_nonoverlapping(
-                                cache
-                                    .utf8_bufs
-                                    .get_unchecked((b0 & SIX_BIT_MASK) as usize)
-                                    .as_ptr(),
-                                d0.add(pl),
-                                4,
-                            );
-                            copy_nonoverlapping(
-                                cache.prefixes.get_unchecked((b1 >> 6) as usize).as_ptr(),
-                                d1,
-                                16,
-                            );
-                            copy_nonoverlapping(
-                                cache
-                                    .utf8_bufs
-                                    .get_unchecked((b1 & SIX_BIT_MASK) as usize)
-                                    .as_ptr(),
-                                d1.add(pl),
-                                4,
-                            );
-                            copy_nonoverlapping(
-                                cache.prefixes.get_unchecked((b2 >> 6) as usize).as_ptr(),
-                                d2,
-                                16,
-                            );
-                            copy_nonoverlapping(
-                                cache
-                                    .utf8_bufs
-                                    .get_unchecked((b2 & SIX_BIT_MASK) as usize)
-                                    .as_ptr(),
-                                d2.add(pl),
-                                4,
-                            );
-                            copy_nonoverlapping(
-                                cache.prefixes.get_unchecked((b3 >> 6) as usize).as_ptr(),
-                                d3,
-                                16,
-                            );
-                            copy_nonoverlapping(
-                                cache
-                                    .utf8_bufs
-                                    .get_unchecked((b3 & SIX_BIT_MASK) as usize)
-                                    .as_ptr(),
-                                d3.add(pl),
-                                4,
-                            );
+                    let enc_lut: &[[u8; 16]; DECODE_LUT_LEN] = &cache.uniform_enc_lut;
+                    if ulen == 2 {
+                        let mut i: usize = 0;
+                        while i + 4 <= in_len {
+                            unsafe {
+                                let d: *mut u64 = dst.add(out_len).cast::<u64>();
+                                let w0: u64 = enc_lut
+                                    .get_unchecked(*in_ptr.add(i) as usize)
+                                    .as_ptr()
+                                    .cast::<u64>()
+                                    .read_unaligned();
+                                let w1: u64 = enc_lut
+                                    .get_unchecked(*in_ptr.add(i + 1) as usize)
+                                    .as_ptr()
+                                    .cast::<u64>()
+                                    .read_unaligned();
+                                let w2: u64 = enc_lut
+                                    .get_unchecked(*in_ptr.add(i + 2) as usize)
+                                    .as_ptr()
+                                    .cast::<u64>()
+                                    .read_unaligned();
+                                let w3: u64 = enc_lut
+                                    .get_unchecked(*in_ptr.add(i + 3) as usize)
+                                    .as_ptr()
+                                    .cast::<u64>()
+                                    .read_unaligned();
+                                d.write_unaligned(w0);
+                                d.add(1).write_unaligned(w1);
+                                d.add(2).write_unaligned(w2);
+                                d.add(3).write_unaligned(w3);
+                            }
+                            out_len += 32;
+                            i += 4;
                         }
-                        out_len += stride * 4;
-                        i += 4;
-                    }
-                    while i < in_len {
-                        let byte: u8 = unsafe { *in_ptr.add(i) };
-                        let i2: usize = (byte >> 6) as usize;
-                        let i3: usize = (byte & SIX_BIT_MASK) as usize;
-                        unsafe {
-                            copy_nonoverlapping(
-                                cache.prefixes.get_unchecked(i2).as_ptr(),
-                                dst.add(out_len),
-                                16,
-                            );
-                            copy_nonoverlapping(
-                                cache.utf8_bufs.get_unchecked(i3).as_ptr(),
-                                dst.add(out_len + pl),
-                                4,
-                            );
+                        while i < in_len {
+                            unsafe {
+                                let w: u64 = enc_lut
+                                    .get_unchecked(*in_ptr.add(i) as usize)
+                                    .as_ptr()
+                                    .cast::<u64>()
+                                    .read_unaligned();
+                                dst.add(out_len).cast::<u64>().write_unaligned(w);
+                            }
+                            out_len += 8;
+                            i += 1;
                         }
-                        out_len += stride;
-                        i += 1;
+                    } else {
+                        let stride: usize = ulen * 4;
+                        let mut i: usize = 0;
+                        while i + 4 <= in_len {
+                            unsafe {
+                                let d0: *mut u8 = dst.add(out_len);
+                                let d1: *mut u8 = d0.add(stride);
+                                let d2: *mut u8 = d1.add(stride);
+                                let d3: *mut u8 = d2.add(stride);
+                                copy_nonoverlapping(
+                                    enc_lut.get_unchecked(*in_ptr.add(i) as usize).as_ptr(),
+                                    d0,
+                                    16,
+                                );
+                                copy_nonoverlapping(
+                                    enc_lut.get_unchecked(*in_ptr.add(i + 1) as usize).as_ptr(),
+                                    d1,
+                                    16,
+                                );
+                                copy_nonoverlapping(
+                                    enc_lut.get_unchecked(*in_ptr.add(i + 2) as usize).as_ptr(),
+                                    d2,
+                                    16,
+                                );
+                                copy_nonoverlapping(
+                                    enc_lut.get_unchecked(*in_ptr.add(i + 3) as usize).as_ptr(),
+                                    d3,
+                                    16,
+                                );
+                            }
+                            out_len += stride * 4;
+                            i += 4;
+                        }
+                        while i < in_len {
+                            unsafe {
+                                copy_nonoverlapping(
+                                    enc_lut.get_unchecked(*in_ptr.add(i) as usize).as_ptr(),
+                                    dst.add(out_len),
+                                    16,
+                                );
+                            }
+                            out_len += stride;
+                            i += 1;
+                        }
                     }
                 } else {
                     for &byte in input {

@@ -1939,3 +1939,48 @@ fn test_glob_ci_swar_long_paths_and_stack_compile_r66() {
     assert!(set.is_match(&long_needle));
     assert!(!set.is_match(&format!("DOCS/{pad}plain.txt")));
 }
+
+#[test]
+fn test_match_batch_ci_masked_exact_and_long_suffix_r67() {
+    let mut out: Vec<bool> = Vec::new();
+    let empty_pat: GlobPattern = GlobPattern::compile_case_insensitive("").unwrap();
+    empty_pat.match_batch_into(&["", "a"], &mut out);
+    assert_eq!(out, vec![true, false]);
+
+    let one_pat: GlobPattern = GlobPattern::compile_case_insensitive("A").unwrap();
+    one_pat.match_batch_into(&["a", "A", "b", "aa", ""], &mut out);
+    assert_eq!(out, vec![true, true, false, false, false]);
+
+    let two_pat: GlobPattern = GlobPattern::compile_case_insensitive("Ab").unwrap();
+    two_pat.match_batch_into(&["ab", "AB", "ac", "a"], &mut out);
+    assert_eq!(out, vec![true, true, false, false]);
+
+    let four_pat: GlobPattern = GlobPattern::compile_case_insensitive("AbCd").unwrap();
+    four_pat.match_batch_into(&["abcd", "ABCD", "abce", "abc"], &mut out);
+    assert_eq!(out, vec![true, true, false, false]);
+
+    let eight_pat: GlobPattern = GlobPattern::compile_case_insensitive("AbCdEfGh").unwrap();
+    eight_pat.match_batch_into(&["abcdefgh", "ABCDEFGH", "abcdefgx"], &mut out);
+    assert_eq!(out, vec![true, true, false]);
+
+    let long_exact: GlobPattern =
+        GlobPattern::compile_case_insensitive("0123456789AbCdEfGh").unwrap();
+    long_exact.match_batch_into(
+        &[
+            "0123456789abcdefgh",
+            "0123456789ABCDEFGH",
+            "0123456789abcdefgx",
+        ],
+        &mut out,
+    );
+    assert_eq!(out, vec![true, true, false]);
+
+    let long_suf: GlobPattern =
+        GlobPattern::compile_case_insensitive("src/*.abcdefghijklmnopqrstuvwxyz0123456789")
+            .unwrap();
+    long_suf.match_batch_into(
+        &["SRC/a.ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "SRC/a.other"],
+        &mut out,
+    );
+    assert_eq!(out, vec![true, false]);
+}
