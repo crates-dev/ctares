@@ -2991,3 +2991,100 @@ fn test_round78_json_and_markdown_fast_path_coverage() {
         assert_eq!(formatted, idempotent);
     }
 }
+
+#[tokio::test]
+async fn test_round83_cow_fast_paths_and_yaml_seq_coverage() {
+    let root: PathBuf = temp_dir().join(format!("crate_cli_r83_cov_{}", process::id()));
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+    create_dir_all(&root).await.unwrap();
+    write(root.join("canon.md"), "# Title\n\nParagraph.\n")
+        .await
+        .unwrap();
+    write(root.join("fallback.md"), "> Blockquote line\n")
+        .await
+        .unwrap();
+    write(
+        root.join("canon.yaml"),
+        "items:\n  - name: alpha\n  - beta\n",
+    )
+    .await
+    .unwrap();
+    write(root.join("fallback.yaml"), "note: |\n  block text\n")
+        .await
+        .unwrap();
+    write(root.join(".prettierrc"), "semi: true\n")
+        .await
+        .unwrap();
+    write(root.join("canon.json"), "{\n  \"a\": 1\n}\n")
+        .await
+        .unwrap();
+    write(root.join("fallback.json"), "{\"a\":\"hello\\nworld\"}\n")
+        .await
+        .unwrap();
+    write(root.join("package.json"), "{\n  \"name\": \"demo\"\n}\n")
+        .await
+        .unwrap();
+    let sub: PathBuf = root.join("sub");
+    create_dir_all(&sub).await.unwrap();
+    write(
+        sub.join("package.json"),
+        "{\"name\":\"demo\\napp\",\"version\":\"1.0.0\"}\n",
+    )
+    .await
+    .unwrap();
+    write(root.join("canon.toml"), "a = 1\n").await.unwrap();
+    write(root.join("fallback.toml"), "a = '''multi\nline'''\n")
+        .await
+        .unwrap();
+    write(root.join("script.js"), "const x = 1;\n")
+        .await
+        .unwrap();
+    WorkspaceFormatter::format_workspace_text_files(&root, false).unwrap();
+    WorkspaceFormatter::format_workspace_text_files(&root, true).unwrap();
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+    let mut deep_yaml: String = String::new();
+    for lvl in 0..16_usize {
+        for _ in 0..lvl {
+            deep_yaml.push_str("  ");
+        }
+        deep_yaml.push_str(&format!("k{lvl}:\n"));
+    }
+    for _ in 0..16_usize {
+        deep_yaml.push_str("  ");
+    }
+    deep_yaml.push_str("- leaf\n");
+    let yaml_samples: Vec<&str> = vec![
+        &deep_yaml,
+        "items:\n  -  extra_space\n",
+        "items:\n  - name: \"quoted\"\n",
+        "items:\n  - alpha\n  - 42\n",
+        "items:\n  - alpha",
+        "items:\n  - a: \"x\"\n  - alpha",
+        "a: \"x\"\nitems:\n  - alpha",
+        "items:\n  - \"quoted\"\n  - [1, 2]\n",
+        "\na: 1\n",
+        "a: 1\n\n",
+        "a: 1\n\n\n",
+    ];
+    for sample in yaml_samples {
+        let formatted: String = YamlFormatter::format_yaml(sample);
+        assert_eq!(YamlFormatter::format_yaml(&formatted), formatted);
+    }
+    let toml_samples: [&str; 6] = [
+        "# comment without lf",
+        "a=1\n# later comment without lf",
+        "a = 1\n# clean then no lf",
+        "\na = 1\n",
+        "a = 1\n\n",
+        "a = 1\n\n\n",
+    ];
+    for sample in toml_samples {
+        let formatted: String = TomlFormatter::format_toml(sample);
+        assert_eq!(TomlFormatter::format_toml(&formatted), formatted);
+    }
+    let md_samples: [&str; 3] = ["\n# Title\n", "# Title\n\n", "# Title\n\n\n"];
+    for sample in md_samples {
+        let formatted: String = MarkdownFormatter::format_markdown(sample);
+        assert_eq!(MarkdownFormatter::format_markdown(&formatted), formatted);
+    }
+}

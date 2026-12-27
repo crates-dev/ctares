@@ -2959,3 +2959,40 @@ fn test_round78_coalesce_v4_radix_overlap_coverage() {
     assert!(set.contains_v4(Ipv4Addr::new(0, 4, 1, 1)));
     assert!(set.v4_range_count() > 0);
 }
+
+#[test]
+fn test_round83_coalesce_v6_radix_identical_and_overlap_coverage() {
+    let mut same_start: Vec<IpCidr> = Vec::with_capacity(600);
+    for i in 0..600_u32 {
+        let pfx: u8 = if i == 100 {
+            32
+        } else if i % 2 == 0 {
+            64
+        } else {
+            128
+        };
+        same_start.push(IpCidr::V6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), pfx).unwrap(),
+        ));
+    }
+    let same_set: IpCidrSet = IpCidrSet::from_cidrs(&same_start);
+    assert_eq!(same_set.v6_range_count(), 1);
+    assert!(same_set.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0xffff, 0, 0, 0, 0, 1)));
+    let mut spread: Vec<IpCidr> = Vec::with_capacity(620);
+    spread.push(IpCidr::V6(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 48).unwrap(),
+    ));
+    for i in 0..600_u16 {
+        let seg2: u16 = i / 16;
+        let seg3: u16 = (i % 16) * 2;
+        spread.push(IpCidr::V6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, seg2, seg3, 0, 0, 0, 0), 64).unwrap(),
+        ));
+    }
+    spread.push(IpCidr::V6(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 3, 0, 0, 0, 0), 64).unwrap(),
+    ));
+    let spread_set: IpCidrSet = IpCidrSet::from_cidrs(&spread);
+    assert!(spread_set.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0, 3, 0, 0, 0, 1)));
+    assert!(spread_set.v6_range_count() > 0);
+}

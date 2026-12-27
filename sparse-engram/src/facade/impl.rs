@@ -743,33 +743,38 @@ impl TextSparseRouter {
             } else {
                 raw_id.trim().to_string()
             };
-            if router.get_id_to_slot().contains_key(&owned_id) {
-                return Err(EngramError::CorruptData(
-                    FACADE_ERR_DUP_ROUTER_ID.to_string(),
-                ));
-            }
-            let bits: Vec<u16> = reader.read_delta_u16(usize::from(width), u32::from(width))?;
-            let sdr: Sdr = Sdr::from_sorted_unchecked(width, bits);
-            let tag_count: usize = reader.read_usize_varint(FACADE_MAX_ENTRY_COUNT)?;
-            let mut tags: BTreeSet<String> = BTreeSet::new();
-            for _ in 0..tag_count {
-                let tag: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
-                let trimmed_tag_len: usize = tag.trim().len();
-                if trimmed_tag_len > 0 {
-                    let owned_tag: String = if trimmed_tag_len == tag.len() {
-                        tag
-                    } else {
-                        tag.trim().to_string()
-                    };
-                    let _: bool = tags.insert(owned_tag);
-                }
-            }
             let slot: u32 = router.get_slots().len() as u32;
-            router.get_mut_index().insert(slot, &sdr);
-            let _: Option<u32> = router.get_mut_id_to_slot().insert(owned_id.clone(), slot);
-            router.get_mut_slots().push(Some((owned_id, sdr)));
-            if !tags.is_empty() {
-                router.attach_slot_tags(slot, tags);
+            match router.get_mut_id_to_slot().entry(owned_id.clone()) {
+                Entry::Occupied(_) => {
+                    return Err(EngramError::CorruptData(
+                        FACADE_ERR_DUP_ROUTER_ID.to_string(),
+                    ));
+                }
+                Entry::Vacant(vacant) => {
+                    let bits: Vec<u16> =
+                        reader.read_delta_u16(usize::from(width), u32::from(width))?;
+                    let sdr: Sdr = Sdr::from_sorted_unchecked(width, bits);
+                    let tag_count: usize = reader.read_usize_varint(FACADE_MAX_ENTRY_COUNT)?;
+                    let mut tags: BTreeSet<String> = BTreeSet::new();
+                    for _ in 0..tag_count {
+                        let tag: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
+                        let trimmed_tag_len: usize = tag.trim().len();
+                        if trimmed_tag_len > 0 {
+                            let owned_tag: String = if trimmed_tag_len == tag.len() {
+                                tag
+                            } else {
+                                tag.trim().to_string()
+                            };
+                            let _: bool = tags.insert(owned_tag);
+                        }
+                    }
+                    let _: &mut u32 = vacant.insert(slot);
+                    router.get_mut_index().insert(slot, &sdr);
+                    router.get_mut_slots().push(Some((owned_id, sdr)));
+                    if !tags.is_empty() {
+                        router.attach_slot_tags(slot, tags);
+                    }
+                }
             }
         }
         reader.finish()?;
@@ -1791,38 +1796,46 @@ impl GroundedMemory {
 
     /// Rebuilds missing `text_metadata` entries from live brain episodes and facts without discarding caller tags.
     fn rebuild_metadata_from_brain(&mut self) {
-        let mut entries_to_ensure: Vec<(String, u64, String)> = Vec::new();
+        let mut entries_to_ensure: Vec<(String, u64, &'static str)> = Vec::new();
+        let mut fact_buf: String = String::new();
         {
+            let existing: &BTreeMap<String, (u64, String)> = self.get_text_metadata();
             let lexicon: &Lexicon = self.get_brain().get_lexicon();
             for episode in self.get_brain().get_hippocampus().get_episodes().values() {
                 let ep_id: u64 = u64::from(episode.get_id());
                 match episode.get_payload() {
                     EpisodePayload::Text(lex_id) => {
                         let _: Option<()> = lexicon.resolve(lex_id).map(|text: &str| {
-                            entries_to_ensure.push((
-                                text.to_string(),
-                                ep_id,
-                                FACADE_TAG_EPISODE.to_string(),
-                            ));
+                            if !existing.contains_key(text) {
+                                entries_to_ensure.push((
+                                    text.to_string(),
+                                    ep_id,
+                                    FACADE_TAG_EPISODE,
+                                ));
+                            }
                         });
                     }
                     EpisodePayload::Symbol(lex_id) => {
                         let _: Option<()> = lexicon.resolve(lex_id).map(|symbol: &str| {
-                            entries_to_ensure.push((
-                                symbol.to_string(),
-                                ep_id,
-                                FACADE_TAG_SYMBOL.to_string(),
-                            ));
+                            if !existing.contains_key(symbol) {
+                                entries_to_ensure.push((
+                                    symbol.to_string(),
+                                    ep_id,
+                                    FACADE_TAG_SYMBOL,
+                                ));
+                            }
                         });
                     }
                     EpisodePayload::Labelled { label, class_id } => {
                         let resolved_id: u32 = label.unwrap_or(class_id);
                         let _: Option<()> = lexicon.resolve(resolved_id).map(|text: &str| {
-                            entries_to_ensure.push((
-                                text.to_string(),
-                                ep_id,
-                                FACADE_TAG_LABELLED.to_string(),
-                            ));
+                            if !existing.contains_key(text) {
+                                entries_to_ensure.push((
+                                    text.to_string(),
+                                    ep_id,
+                                    FACADE_TAG_LABELLED,
+                                ));
+                            }
                         });
                     }
                     _ => {}
@@ -1834,17 +1847,25 @@ impl GroundedMemory {
                     .zip(lexicon.resolve(fact.get_relation()))
                     .zip(lexicon.resolve(fact.get_object()))
                     .map(|((subject, relation), object): ((&str, &str), &str)| {
-                        entries_to_ensure.push((
-                            format!("{subject} {relation} {object}"),
-                            0,
-                            FACADE_TAG_FACT.to_string(),
-                        ));
+                        fact_buf.clear();
+                        fact_buf.push_str(subject);
+                        fact_buf.push(' ');
+                        fact_buf.push_str(relation);
+                        fact_buf.push(' ');
+                        fact_buf.push_str(object);
+                        if !existing.contains_key(fact_buf.as_str()) {
+                            entries_to_ensure.push((fact_buf.clone(), 0, FACADE_TAG_FACT));
+                        }
                     });
             }
         }
-        let metadata: &mut BTreeMap<String, (u64, String)> = self.get_mut_text_metadata();
-        for (text, ep_id, tag) in entries_to_ensure {
-            let _: &mut (u64, String) = metadata.entry(text).or_insert((ep_id, tag));
+        if !entries_to_ensure.is_empty() {
+            let metadata: &mut BTreeMap<String, (u64, String)> = self.get_mut_text_metadata();
+            for (text, ep_id, tag) in entries_to_ensure {
+                let _: &mut (u64, String) = metadata
+                    .entry(text)
+                    .or_insert_with(|| (ep_id, tag.to_string()));
+            }
         }
     }
 }

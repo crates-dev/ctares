@@ -6,7 +6,7 @@ pub const HLL_DEFAULT_PRECISION: u8 = 14;
 pub const HLL_MAX_PRECISION: u8 = 16;
 
 /// Software prefetch lookahead distance for batched HyperLogLog insertions (`power of two`).
-pub(crate) const HLL_BATCH_PREFETCH: usize = 8;
+pub(crate) const HLL_BATCH_PREFETCH: usize = 16;
 
 /// Precomputed `2^(-reg)` lookup table for portable HyperLogLog harmonic mean accumulation (`0..=64`).
 #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]

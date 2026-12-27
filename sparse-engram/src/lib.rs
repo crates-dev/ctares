@@ -68,7 +68,7 @@ use std::{
     borrow::Cow,
     cell::{RefCell, RefMut},
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque, hash_map::Entry},
     error::Error,
     ffi::OsStr,
     fmt::{self, Display, Formatter},

@@ -90,6 +90,26 @@ pub(crate) const YAML_FORBIDDEN_LUT: [u8; 256] = {
     lut
 };
 
+/// High-nibble class mask table for single-register ARM64 NEON `vqtbl1q_u8` YAML forbidden-byte scanning.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const YAML_FORBIDDEN_HI_LUT: [u8; 16] = [
+    0x01, 0x02, 0x04, 0x08, 0x00, 0x10, 0x00, 0x20, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+];
+
+/// Low-nibble class mask table paired with [`YAML_FORBIDDEN_HI_LUT`] so `(lo_lut[b & 0xF] & hi_lut[b >> 4]) != 0` matches [`YAML_FORBIDDEN_LUT`] across all 256 byte values.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const YAML_FORBIDDEN_LO_LUT: [u8; 16] = {
+    let mut lut: [u8; 16] = [0x40; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        if YAML_FORBIDDEN_LUT[b] != 0 {
+            lut[b & 0x0F] |= YAML_FORBIDDEN_HI_LUT[b >> 4];
+        }
+        b += 1;
+    }
+    lut
+};
+
 /// 256-byte lookup table marking valid body bytes for unquoted fast-path YAML mapping keys (`A-Za-z0-9_-`).
 pub(crate) const YAML_KEY_LUT: [u8; 256] = {
     let mut lut: [u8; 256] = [0u8; 256];

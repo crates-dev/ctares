@@ -528,7 +528,7 @@ impl JwtTlsScratch {
             ts_tail_ready: false,
             ts_tail_buf: [0u8; JSON_TS_TAIL_BUF_LEN],
             ts_tail_len: 0,
-            batch_prefix_ready: false,
+            batch_prefix_kind: 0,
             batch_iss_buf: [0u8; INLINE_HMAC_KEY_CAP],
             batch_iss_len: 0,
             batch_exp: 0,
@@ -675,7 +675,7 @@ impl JwtTlsScratch {
             #[cfg(target_endian = "little")]
             #[cfg(any(target_feature = "sha2", target_os = "macos"))]
             hdr_w01_pre,
-            batch_prefix_ready,
+            batch_prefix_kind,
             verify_prefix_blocks,
             ..
         } = self;
@@ -705,7 +705,7 @@ impl JwtTlsScratch {
             );
         }
         *hmac_ready = true;
-        *batch_prefix_ready = false;
+        *batch_prefix_kind = 0;
         *verify_prefix_blocks = 0;
     }
 
@@ -1073,12 +1073,12 @@ impl JwtTlsScratch {
         let iss_bytes: &[u8] = iss.as_bytes();
         let cached_iss_ok: bool = {
             let Self {
-                batch_prefix_ready,
+                batch_prefix_kind,
                 batch_iss_buf,
                 batch_iss_len,
                 ..
             } = self;
-            *batch_prefix_ready
+            *batch_prefix_kind == 1
                 && *batch_iss_len == iss_bytes.len()
                 && bytes_eq_inline(&batch_iss_buf[..iss_bytes.len()], iss_bytes)
         };
@@ -1190,7 +1190,7 @@ impl JwtTlsScratch {
         let iss_len: usize = iss_bytes.len();
         if iss_len <= INLINE_HMAC_KEY_CAP {
             let Self {
-                batch_prefix_ready,
+                batch_prefix_kind,
                 batch_iss_buf,
                 batch_iss_len,
                 batch_exp,
@@ -1202,7 +1202,7 @@ impl JwtTlsScratch {
                 batch_max_sub_len,
                 ..
             } = self;
-            if *batch_prefix_ready
+            if *batch_prefix_kind == 1
                 && *batch_iss_len == iss_len
                 && ((*batch_exp ^ exp) | (*batch_now ^ now)) == 0
                 && bytes_eq_inline(&batch_iss_buf[..iss_len], iss_bytes)
@@ -1271,7 +1271,7 @@ impl JwtTlsScratch {
         let aligned_b64_len: usize = (aligned_raw_len / 3) * 4;
         let b64_prefix_len: usize = HS256_HEADER_PREFIX.len() + aligned_b64_len;
         let Self {
-            batch_prefix_ready,
+            batch_prefix_kind,
             batch_iss_buf,
             batch_iss_len,
             batch_exp,
@@ -1311,9 +1311,9 @@ impl JwtTlsScratch {
             *batch_iss_len = iss_len;
             *batch_exp = exp;
             *batch_now = now;
-            *batch_prefix_ready = true;
+            *batch_prefix_kind = 1;
         } else {
-            *batch_prefix_ready = false;
+            *batch_prefix_kind = 0;
         }
         (
             prefix_inner_state,
@@ -2591,43 +2591,164 @@ impl JwtTlsScratch {
         out.push(JSON_QUOTE);
     }
 
-    /// Encodes `BorrowedExtraClaims` directly into `json_buf` without `serde(flatten)` reflection overhead and signs with HS256.
+    /// Prepares or reuses the Base64URL header+payload prefix and pre-absorbed inner SHA-256 midstate for extra-claims HS256 tokens (`{"iss":"...","exp":...,"iat":...,"sub":"`).
     ///
     /// # Arguments
     ///
-    /// - `&BorrowedExtraClaims<'_>` - Borrowed standard + extra map claims.
+    /// - `&[u8]` - Unescaped issuer byte slice (`len <= INLINE_HMAC_KEY_CAP`).
+    /// - `usize` - Expiration Unix timestamp.
+    /// - `usize` - Issued-at Unix timestamp.
     /// - `&EncodingKey` - HMAC encoding key.
     ///
     /// # Returns
     ///
-    /// - `String` - Encoded JWT string.
-    pub(crate) fn encode_extra_claims_hs256(
+    /// - `([u32; 8], [u32; 8], usize, usize, usize)` - `(prefix_inner_state, outer_state, prefix_byte_off, b64_prefix_len, rem_raw_len)`.
+    #[inline]
+    fn prepare_extra_prefix_template(
         &mut self,
-        claims: &BorrowedExtraClaims<'_>,
+        iss_bytes: &[u8],
+        exp: usize,
+        iat: usize,
         key: &EncodingKey,
-    ) -> String {
-        let buf: &mut Vec<u8> = self.get_mut_json_buf();
-        buf.clear();
-        let iss_bytes: &[u8] = claims.iss.as_bytes();
-        let sub_bytes: &[u8] = claims.sub.as_bytes();
-        buf.extend_from_slice(JSON_ISS_FIRST_PREFIX);
-        if Self::needs_json_escape(iss_bytes) {
-            Self::push_json_escaped(buf, iss_bytes);
-        } else {
-            buf.extend_from_slice(iss_bytes);
+    ) -> ([u32; 8], [u32; 8], usize, usize, usize) {
+        let (inner_state, outer_state): ([u32; 8], [u32; 8]) = {
+            let (inner, outer): (&[u32; 8], &[u32; 8]) =
+                self.get_or_init_hmac_states(key.as_bytes());
+            (*inner, *outer)
+        };
+        let iss_len: usize = iss_bytes.len();
+        {
+            let Self {
+                batch_prefix_kind,
+                batch_iss_buf,
+                batch_iss_len,
+                batch_exp,
+                batch_now,
+                batch_b64_prefix_len,
+                batch_rem_raw_len,
+                batch_prefix_byte_off,
+                batch_prefix_inner_state,
+                ..
+            } = self;
+            if *batch_prefix_kind == 2
+                && *batch_iss_len == iss_len
+                && ((*batch_exp ^ exp) | (*batch_now ^ iat)) == 0
+                && bytes_eq_inline(&batch_iss_buf[..iss_len], iss_bytes)
+            {
+                return (
+                    *batch_prefix_inner_state,
+                    outer_state,
+                    *batch_prefix_byte_off,
+                    *batch_b64_prefix_len,
+                    *batch_rem_raw_len,
+                );
+            }
         }
-        buf.extend_from_slice(JSON_EXP_PREFIX);
-        Self::push_usize_ascii(buf, claims.exp);
-        buf.extend_from_slice(JSON_IAT_PREFIX);
-        Self::push_usize_ascii(buf, claims.iat);
-        buf.extend_from_slice(JSON_SUB_LAST_PREFIX);
+        let mut raw_prefix: [u8; STACK_JSON_BUF_LEN] = [0u8; STACK_JSON_BUF_LEN];
+        let mut off: usize = 0;
+        unsafe {
+            let dst: *mut u8 = raw_prefix.as_mut_ptr();
+            copy_nonoverlapping(
+                JSON_ISS_FIRST_PREFIX.as_ptr(),
+                dst,
+                JSON_ISS_FIRST_PREFIX.len(),
+            );
+            off += JSON_ISS_FIRST_PREFIX.len();
+            copy_short_bytes(iss_bytes.as_ptr(), dst.add(off), iss_len);
+            off += iss_len;
+            copy_nonoverlapping(
+                JSON_EXP_PREFIX.as_ptr(),
+                dst.add(off),
+                JSON_EXP_PREFIX.len(),
+            );
+            off += JSON_EXP_PREFIX.len();
+            off += Self::write_usize_ascii_buf(&mut raw_prefix[off..], exp);
+            copy_nonoverlapping(
+                JSON_IAT_PREFIX.as_ptr(),
+                dst.add(off),
+                JSON_IAT_PREFIX.len(),
+            );
+            off += JSON_IAT_PREFIX.len();
+            off += Self::write_usize_ascii_buf(&mut raw_prefix[off..], iat);
+            copy_nonoverlapping(
+                JSON_SUB_LAST_PREFIX.as_ptr(),
+                dst.add(off),
+                JSON_SUB_LAST_PREFIX.len(),
+            );
+            off += JSON_SUB_LAST_PREFIX.len();
+        }
+        let aligned_raw_len: usize = (off / 3) * 3;
+        let rem_raw_len: usize = off - aligned_raw_len;
+        let mut rem_raw_local: [u8; 2] = [0u8; 2];
+        let mut r: usize = 0;
+        while r < rem_raw_len {
+            rem_raw_local[r] = raw_prefix[aligned_raw_len + r];
+            r += 1;
+        }
+        let aligned_b64_len: usize = (aligned_raw_len / 3) * 4;
+        let b64_prefix_len: usize = HS256_HEADER_PREFIX.len() + aligned_b64_len;
+        let Self {
+            batch_prefix_kind,
+            batch_iss_buf,
+            batch_iss_len,
+            batch_exp,
+            batch_now,
+            batch_b64_prefix,
+            batch_b64_prefix_len,
+            batch_rem_raw,
+            batch_rem_raw_len,
+            batch_prefix_byte_off,
+            batch_prefix_inner_state,
+            ..
+        } = self;
+        unsafe {
+            copy_nonoverlapping(
+                HS256_HEADER_PREFIX.as_ptr(),
+                batch_b64_prefix.as_mut_ptr(),
+                HS256_HEADER_PREFIX.len(),
+            );
+            b64url_encode_raw(
+                &raw_prefix[..aligned_raw_len],
+                batch_b64_prefix.as_mut_ptr().add(HS256_HEADER_PREFIX.len()),
+            );
+        }
+        let (prefix_inner_state, prefix_byte_off): ([u32; 8], usize) =
+            sha256_absorb_prefix_blocks(&inner_state, &batch_b64_prefix[..b64_prefix_len]);
+        *batch_b64_prefix_len = b64_prefix_len;
+        *batch_rem_raw = rem_raw_local;
+        *batch_rem_raw_len = rem_raw_len;
+        *batch_prefix_byte_off = prefix_byte_off;
+        *batch_prefix_inner_state = prefix_inner_state;
+        batch_iss_buf[..iss_len].copy_from_slice(iss_bytes);
+        *batch_iss_len = iss_len;
+        *batch_exp = exp;
+        *batch_now = iat;
+        *batch_prefix_kind = 2;
+        (
+            prefix_inner_state,
+            outer_state,
+            prefix_byte_off,
+            b64_prefix_len,
+            rem_raw_len,
+        )
+    }
+
+    /// Serializes extra-claims `sub` + map entries + closing `}` into `buf`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination JSON byte buffer.
+    /// - `&[u8]` - Subject string bytes.
+    /// - `&HashMap<String, Value>` - Extra claim map entries.
+    #[inline(always)]
+    fn push_extra_claims_tail(buf: &mut Vec<u8>, sub_bytes: &[u8], extra: &HashMap<String, Value>) {
         if Self::needs_json_escape(sub_bytes) {
             Self::push_json_escaped(buf, sub_bytes);
         } else {
             buf.extend_from_slice(sub_bytes);
         }
         buf.push(JSON_QUOTE);
-        for (extra_key, extra_val) in claims.extra {
+        for (extra_key, extra_val) in extra {
             buf.push(JSON_COMMA);
             Self::push_json_quoted(buf, extra_key.as_bytes());
             buf.push(JSON_COLON);
@@ -2659,6 +2780,113 @@ impl JwtTlsScratch {
             }
         }
         buf.push(JSON_CLOSE_BRACE);
+    }
+
+    /// Encodes `BorrowedExtraClaims` directly into `json_buf` reusing cached prefix SHA-256 midstates without `serde(flatten)` reflection overhead and signs with HS256.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BorrowedExtraClaims<'_>` - Borrowed standard + extra map claims.
+    /// - `&EncodingKey` - HMAC encoding key.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Encoded JWT string.
+    pub(crate) fn encode_extra_claims_hs256(
+        &mut self,
+        claims: &BorrowedExtraClaims<'_>,
+        key: &EncodingKey,
+    ) -> String {
+        let iss_bytes: &[u8] = claims.iss.as_bytes();
+        let sub_bytes: &[u8] = claims.sub.as_bytes();
+        let cached_iss_ok: bool = {
+            let Self {
+                batch_prefix_kind,
+                batch_iss_buf,
+                batch_iss_len,
+                ..
+            } = self;
+            *batch_prefix_kind == 2
+                && *batch_iss_len == iss_bytes.len()
+                && bytes_eq_inline(&batch_iss_buf[..iss_bytes.len()], iss_bytes)
+        };
+        if iss_bytes.len() <= INLINE_HMAC_KEY_CAP
+            && (cached_iss_ok || !Self::needs_json_escape(iss_bytes))
+        {
+            let (prefix_inner_state, outer_state, prefix_byte_off, b64_prefix_len, rem_raw_len): (
+                [u32; 8],
+                [u32; 8],
+                usize,
+                usize,
+                usize,
+            ) = self.prepare_extra_prefix_template(iss_bytes, claims.exp, claims.iat, key);
+            let rem_raw: [u8; 2] = {
+                let Self { batch_rem_raw, .. } = self;
+                *batch_rem_raw
+            };
+            let buf: &mut Vec<u8> = self.get_mut_json_buf();
+            buf.clear();
+            buf.extend_from_slice(&rem_raw[..rem_raw_len]);
+            Self::push_extra_claims_tail(buf, sub_bytes, claims.extra);
+            let tail_raw_len: usize = buf.len();
+            let tail_b64_len: usize = Self::b64url_encoded_len(tail_raw_len);
+            let signed_len: usize = b64_prefix_len + tail_b64_len;
+            let total_len: usize = signed_len + 1 + HS256_SIGNATURE_B64_LEN;
+            let mut out: Vec<u8> = Vec::with_capacity(total_len);
+            let dst: *mut u8 = out.as_mut_ptr();
+            let Self {
+                batch_b64_prefix,
+                json_buf,
+                ..
+            } = self;
+            // SAFETY: `b64_prefix_len >= 37` and `out` has exact capacity `total_len`.
+            unsafe {
+                copy_prefix_bytes_inline(batch_b64_prefix.as_ptr(), dst, b64_prefix_len);
+                b64url_encode_raw(json_buf, dst.add(b64_prefix_len));
+                out.set_len(signed_len);
+                *dst.add(signed_len) = JWT_DOT_BYTE;
+                #[cfg(target_arch = "aarch64")]
+                #[cfg(target_endian = "little")]
+                #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                hmac_sha256_b64_into_prefixed_aarch64(
+                    &prefix_inner_state,
+                    &outer_state,
+                    &out,
+                    prefix_byte_off,
+                    dst.add(signed_len + 1),
+                );
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+                hmac_sha256_b64_into_prefixed_portable(
+                    &prefix_inner_state,
+                    &outer_state,
+                    &out,
+                    prefix_byte_off,
+                    dst.add(signed_len + 1),
+                );
+                out.set_len(total_len);
+            }
+            if self.get_json_buf().capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
+                let trim_buf: &mut Vec<u8> = self.get_mut_json_buf();
+                trim_buf.clear();
+                trim_buf.shrink_to(INITIAL_SCRATCH_CAPACITY);
+            }
+            return unsafe { String::from_utf8_unchecked(out) };
+        }
+        let buf: &mut Vec<u8> = self.get_mut_json_buf();
+        buf.clear();
+        buf.extend_from_slice(JSON_ISS_FIRST_PREFIX);
+        if Self::needs_json_escape(iss_bytes) {
+            Self::push_json_escaped(buf, iss_bytes);
+        } else {
+            buf.extend_from_slice(iss_bytes);
+        }
+        buf.extend_from_slice(JSON_EXP_PREFIX);
+        Self::push_usize_ascii(buf, claims.exp);
+        buf.extend_from_slice(JSON_IAT_PREFIX);
+        Self::push_usize_ascii(buf, claims.iat);
+        buf.extend_from_slice(JSON_SUB_LAST_PREFIX);
+        Self::push_extra_claims_tail(buf, sub_bytes, claims.extra);
         self.finalize_hs256_token(key)
     }
 

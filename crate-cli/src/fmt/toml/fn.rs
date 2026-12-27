@@ -333,44 +333,35 @@ pub(crate) fn has_toml_slow_byte_simd(bytes: &[u8]) -> bool {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     unsafe {
         if len >= 16 {
-            let lut_ptr: *const u8 = TOML_SLOW_LUT.as_ptr();
-            let lut_lo: uint8x16x4_t = uint8x16x4_t(
-                vld1q_u8(lut_ptr),
-                vld1q_u8(lut_ptr.add(16)),
-                vld1q_u8(lut_ptr.add(32)),
-                vld1q_u8(lut_ptr.add(48)),
-            );
-            let lut_hi: uint8x16x4_t = uint8x16x4_t(
-                vld1q_u8(lut_ptr.add(64)),
-                vld1q_u8(lut_ptr.add(80)),
-                vld1q_u8(lut_ptr.add(96)),
-                vld1q_u8(lut_ptr.add(112)),
-            );
-            let v64: uint8x16_t = vdupq_n_u8(64);
+            let vspace: uint8x16_t = vdupq_n_u8(TOML_BYTE_SPACE);
+            let vlf: uint8x16_t = vdupq_n_u8(TOML_BYTE_LF);
+            let vdel: uint8x16_t = vdupq_n_u8(TOML_BYTE_DEL);
+            let vsquote: uint8x16_t = vdupq_n_u8(TOML_BYTE_SQUOTE);
+            let vbslash: uint8x16_t = vdupq_n_u8(TOML_BYTE_BACKSLASH);
             while i + 32 <= len {
                 let v0: uint8x16_t = vld1q_u8(ptr.add(i));
                 let v1: uint8x16_t = vld1q_u8(ptr.add(i + 16));
-                let hi0: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v0));
-                let hi1: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v1));
-                let f0: uint8x16_t = vorrq_u8(
-                    vqtbl4q_u8(lut_lo, v0),
-                    vqtbl4q_u8(lut_hi, vsubq_u8(v0, v64)),
-                );
-                let f1: uint8x16_t = vorrq_u8(
-                    vqtbl4q_u8(lut_lo, v1),
-                    vqtbl4q_u8(lut_hi, vsubq_u8(v1, v64)),
-                );
-                if vmaxvq_u8(vorrq_u8(vorrq_u8(hi0, hi1), vorrq_u8(f0, f1))) != 0 {
+                let ctrl0: uint8x16_t = vbicq_u8(vcltq_u8(v0, vspace), vceqq_u8(v0, vlf));
+                let ctrl1: uint8x16_t = vbicq_u8(vcltq_u8(v1, vspace), vceqq_u8(v1, vlf));
+                let hi0: uint8x16_t = vcgeq_u8(v0, vdel);
+                let hi1: uint8x16_t = vcgeq_u8(v1, vdel);
+                let esc0: uint8x16_t = vorrq_u8(vceqq_u8(v0, vsquote), vceqq_u8(v0, vbslash));
+                let esc1: uint8x16_t = vorrq_u8(vceqq_u8(v1, vsquote), vceqq_u8(v1, vbslash));
+                let bad0: uint8x16_t = vorrq_u8(vorrq_u8(ctrl0, hi0), esc0);
+                let bad1: uint8x16_t = vorrq_u8(vorrq_u8(ctrl1, hi1), esc1);
+                if vmaxvq_u8(vorrq_u8(bad0, bad1)) != 0 {
                     return true;
                 }
                 i += 32;
             }
             while i + 16 <= len {
                 let v: uint8x16_t = vld1q_u8(ptr.add(i));
-                let hi_bit: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v));
-                let f_lo: uint8x16_t = vqtbl4q_u8(lut_lo, v);
-                let f_hi: uint8x16_t = vqtbl4q_u8(lut_hi, vsubq_u8(v, v64));
-                if vmaxvq_u8(vorrq_u8(hi_bit, vorrq_u8(f_lo, f_hi))) != 0 {
+                let ctrl: uint8x16_t = vbicq_u8(vcltq_u8(v, vspace), vceqq_u8(v, vlf));
+                let bad: uint8x16_t = vorrq_u8(
+                    vorrq_u8(ctrl, vcgeq_u8(v, vdel)),
+                    vorrq_u8(vceqq_u8(v, vsquote), vceqq_u8(v, vbslash)),
+                );
+                if vmaxvq_u8(bad) != 0 {
                     return true;
                 }
                 i += 16;
@@ -634,21 +625,21 @@ fn is_canonical_toml_kv_line(line: &[u8], key_end: usize) -> bool {
     validate_toml_canonical_value(line, &mut pos, true) && pos == len
 }
 
-/// Attempts zero-CST Taplo 0.7.0 formatting for clean ASCII TOML (including full-line `#` comments) with single-line values fitting within 80 columns.
+/// Attempts zero-CST Taplo 0.7.0 formatting for clean ASCII TOML, returning `Cow::Borrowed` with zero allocation when already canonical.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw TOML source text.
+/// - `&'a str` - Raw TOML source text.
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Formatted TOML on fast-path hit, or `None` to fall back to `tidy::toml::format`.
-pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
+/// - `Option<Cow<'a, str>>` - Borrowed or newly formatted TOML on fast-path hit, or `None` to fall back to `tidy::toml::format`.
+pub(crate) fn try_format_toml_fast_cow<'a>(input: &'a str) -> Option<Cow<'a, str>> {
     let bytes: &[u8] = input.as_bytes();
     if bytes.is_empty() || has_toml_slow_byte_simd(bytes) {
         return None;
     }
-    let mut out: String = String::with_capacity(bytes.len() + 32);
+    let mut out: String = String::new();
     let mut pending_blanks: usize = 0;
     let mut clean_run_start: usize = 0;
     let mut clean_run_end: usize = 0;
@@ -677,6 +668,9 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
             {
                 clean_run_end = next_start;
             } else {
+                if out.is_empty() {
+                    out.reserve(total_len + 32);
+                }
                 if clean_run_end > clean_run_start {
                     out.push_str(&input[clean_run_start..clean_run_end]);
                 }
@@ -703,6 +697,9 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
                 line_start = next_start;
                 continue;
             }
+            if out.is_empty() {
+                out.reserve(total_len + 32);
+            }
             if clean_run_end > clean_run_start {
                 out.push_str(&input[clean_run_start..clean_run_end]);
             }
@@ -723,6 +720,9 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
                 clean_run_end = next_start;
                 line_start = next_start;
                 continue;
+            }
+            if out.is_empty() {
+                out.reserve(total_len + 32);
             }
             if clean_run_end > clean_run_start {
                 out.push_str(&input[clean_run_start..clean_run_end]);
@@ -759,6 +759,9 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
             line_start = next_start;
             continue;
         }
+        if out.is_empty() {
+            out.reserve(total_len + 32);
+        }
         if clean_run_end > clean_run_start {
             out.push_str(&input[clean_run_start..clean_run_end]);
         }
@@ -785,12 +788,29 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
         clean_run_end = next_start;
         line_start = next_start;
     }
+    let trim_trailing_blanks: usize = pending_blanks.min(VSCODE_TOML_ALLOWED_BLANK_LINES);
+    if out.is_empty() && trim_trailing_blanks == 0 {
+        return Some(Cow::Borrowed(input));
+    }
     if clean_run_end > clean_run_start {
         out.push_str(&input[clean_run_start..clean_run_end]);
     }
-    let trim_trailing_blanks: usize = pending_blanks.min(VSCODE_TOML_ALLOWED_BLANK_LINES);
     if trim_trailing_blanks > 0 {
         out.truncate(out.len() - trim_trailing_blanks);
     }
-    Some(out)
+    Some(Cow::Owned(out))
+}
+
+/// Attempts zero-CST Taplo 0.7.0 formatting for clean ASCII TOML (including full-line `#` comments) with single-line values fitting within 80 columns.
+///
+/// # Arguments
+///
+/// - `&str` - Raw TOML source text.
+///
+/// # Returns
+///
+/// - `Option<String>` - Formatted TOML on fast-path hit, or `None` to fall back to `tidy::toml::format`.
+#[inline]
+pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
+    try_format_toml_fast_cow(input).map(Cow::into_owned)
 }

@@ -1,6 +1,9 @@
 /// Minimum raw IPv4 range count activating 8-bit MSD radix bucket sort in [`IpCidrSet::coalesce_v4`].
 pub(crate) const V4_COALESCE_RADIX_THRESHOLD: usize = 512;
 
+/// Minimum raw IPv6 range count activating adaptive 8-bit MSD radix bucket sort in [`IpCidrSet::coalesce_v6`].
+pub(crate) const V6_COALESCE_RADIX_THRESHOLD: usize = 512;
+
 /// Number of first-octet radix buckets (`0..=255`).
 pub(crate) const RADIX_BUCKET_COUNT: usize = 256;
 

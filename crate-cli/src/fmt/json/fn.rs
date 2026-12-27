@@ -864,17 +864,20 @@ fn is_canonical_json_fast(bytes: &[u8], always_expand: bool) -> bool {
         )
 }
 
-/// Attempts zero-CST Prettier 3.7.4 formatting for clean standard ASCII JSON (`json` or `json-stringify` dialect).
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean standard ASCII JSON, returning `Cow::Borrowed` with zero allocation when already canonical.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw JSON source text.
+/// - `&'a str` - Raw JSON source text.
 /// - `bool` - When `true`, always expands non-empty containers (`json-stringify` dialect).
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Formatted JSON output on fast-path hit, or `None` to fall back to `tidy::json::format`.
-pub(crate) fn try_format_json_fast(input: &str, always_expand: bool) -> Option<String> {
+/// - `Option<Cow<'a, str>>` - Borrowed or newly formatted JSON output on fast-path hit, or `None` to fall back to `tidy::json::format`.
+pub(crate) fn try_format_json_fast_cow<'a>(
+    input: &'a str,
+    always_expand: bool,
+) -> Option<Cow<'a, str>> {
     let bytes: &[u8] = input.as_bytes();
     if bytes.is_empty() || bytes.len() > JSON_FAST_MAX_BYTES {
         return None;
@@ -883,7 +886,7 @@ pub(crate) fn try_format_json_fast(input: &str, always_expand: bool) -> Option<S
         && bytes[bytes.len() - 1] == JSON_BYTE_LF
         && is_canonical_json_fast(bytes, always_expand)
     {
-        return Some(input.to_owned());
+        return Some(Cow::Borrowed(input));
     }
     let mut pos: usize = 0;
     let _: bool = skip_fast_json_ws(bytes, &mut pos)?;
@@ -908,6 +911,21 @@ pub(crate) fn try_format_json_fast(input: &str, always_expand: bool) -> Option<S
             &mut out,
         );
         out.push(TEXT_LF);
-        Some(out)
+        Some(Cow::Owned(out))
     })
+}
+
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean standard ASCII JSON (`json` or `json-stringify` dialect).
+///
+/// # Arguments
+///
+/// - `&str` - Raw JSON source text.
+/// - `bool` - When `true`, always expands non-empty containers (`json-stringify` dialect).
+///
+/// # Returns
+///
+/// - `Option<String>` - Formatted JSON output on fast-path hit, or `None` to fall back to `tidy::json::format`.
+#[inline]
+pub(crate) fn try_format_json_fast(input: &str, always_expand: bool) -> Option<String> {
+    try_format_json_fast_cow(input, always_expand).map(Cow::into_owned)
 }

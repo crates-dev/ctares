@@ -1,5 +1,5 @@
 [workspace.package]
-version = "17.99.0"
+version = "17.100.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"

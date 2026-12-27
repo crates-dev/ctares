@@ -4357,3 +4357,108 @@ fn test_round78_encode_extra_claims_all_value_kinds_coverage() {
         Some(&json!({"nested": true}))
     );
 }
+
+#[test]
+fn test_round83_extra_claims_prefix_cache_and_fallback_coverage() {
+    let mut extra: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = extra.insert("role".to_string(), json!("admin"));
+    let svc_a: JwtService = JwtService::from(JwtConfig::new(
+        "r83_secret_key".to_string(),
+        3600,
+        "iss_alpha".to_string(),
+    ));
+    let _: JwtToken = svc_a.generate_token("std_user").unwrap();
+    let tok1: JwtToken = svc_a
+        .generate_token_with_extra_claims("u1", extra.clone())
+        .unwrap();
+    let tok2: JwtToken = svc_a
+        .generate_token_with_extra_claims("u2", extra.clone())
+        .unwrap();
+    assert_eq!(
+        svc_a
+            .validate_token_with_extra_claims(tok1.get_token())
+            .unwrap()
+            .get_sub(),
+        "u1"
+    );
+    assert_eq!(
+        svc_a
+            .validate_token_with_extra_claims(tok2.get_token())
+            .unwrap()
+            .get_sub(),
+        "u2"
+    );
+    let svc_b: JwtService = JwtService::from(JwtConfig::new(
+        "r83_secret_key".to_string(),
+        3600,
+        "iss_bravo".to_string(),
+    ));
+    let tok_b: JwtToken = svc_b
+        .generate_token_with_extra_claims("u3", extra.clone())
+        .unwrap();
+    assert_eq!(
+        svc_b
+            .validate_token_with_extra_claims(tok_b.get_token())
+            .unwrap()
+            .get_iss(),
+        "iss_bravo"
+    );
+    let svc_long_len: JwtService = JwtService::from(JwtConfig::new(
+        "r83_secret_key".to_string(),
+        3600,
+        "iss_different_len".to_string(),
+    ));
+    let tok_l1: JwtToken = svc_long_len
+        .generate_token_with_extra_claims("u4", extra.clone())
+        .unwrap();
+    assert_eq!(
+        svc_long_len
+            .validate_token_with_extra_claims(tok_l1.get_token())
+            .unwrap()
+            .get_iss(),
+        "iss_different_len"
+    );
+    let svc_exp2: JwtService = JwtService::from(JwtConfig::new(
+        "r83_secret_key".to_string(),
+        7200,
+        "iss_different_len".to_string(),
+    ));
+    let tok_e2: JwtToken = svc_exp2
+        .generate_token_with_extra_claims("u5", extra.clone())
+        .unwrap();
+    assert_eq!(
+        svc_exp2
+            .validate_token_with_extra_claims(tok_e2.get_token())
+            .unwrap()
+            .get_sub(),
+        "u5"
+    );
+    let mut big_extra: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = big_extra.insert("blob".to_string(), json!("x".repeat(5000)));
+    let tok_big: JwtToken = svc_a
+        .generate_token_with_extra_claims("u_big", big_extra)
+        .unwrap();
+    assert_eq!(
+        svc_a
+            .validate_token_with_extra_claims(tok_big.get_token())
+            .unwrap()
+            .get_sub(),
+        "u_big"
+    );
+    let long_iss: String = "i".repeat(70);
+    let svc_huge_iss: JwtService = JwtService::from(JwtConfig::new(
+        "r83_secret_key".to_string(),
+        3600,
+        long_iss.clone(),
+    ));
+    let tok_huge_iss: JwtToken = svc_huge_iss
+        .generate_token_with_extra_claims("u6", extra)
+        .unwrap();
+    assert_eq!(
+        svc_huge_iss
+            .validate_token_with_extra_claims(tok_huge_iss.get_token())
+            .unwrap()
+            .get_iss(),
+        &long_iss
+    );
+}

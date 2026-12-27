@@ -563,6 +563,27 @@ impl BlockedBloomFilter {
                 let mut acc: uint64x2_t = vdupq_n_u64(0);
                 let mut ptr: *const u8 = blocks.as_ptr().cast::<u8>();
                 let mut rem: usize = blocks.len();
+                while rem >= 16 {
+                    let mut a0: uint8x16_t = vdupq_n_u8(0);
+                    let mut a1: uint8x16_t = vdupq_n_u8(0);
+                    let mut a2: uint8x16_t = vdupq_n_u8(0);
+                    let mut a3: uint8x16_t = vdupq_n_u8(0);
+                    let mut step: usize = 0;
+                    while step < 16 {
+                        a0 = vaddq_u8(a0, vcntq_u8(vld1q_u8(ptr)));
+                        a1 = vaddq_u8(a1, vcntq_u8(vld1q_u8(ptr.add(16))));
+                        a2 = vaddq_u8(a2, vcntq_u8(vld1q_u8(ptr.add(32))));
+                        a3 = vaddq_u8(a3, vcntq_u8(vld1q_u8(ptr.add(48))));
+                        ptr = ptr.add(64);
+                        step += 1;
+                    }
+                    let s16: uint16x8_t = vaddq_u16(
+                        vaddq_u16(vpaddlq_u8(a0), vpaddlq_u8(a1)),
+                        vaddq_u16(vpaddlq_u8(a2), vpaddlq_u8(a3)),
+                    );
+                    acc = vpadalq_u32(acc, vpaddlq_u16(s16));
+                    rem -= 16;
+                }
                 while rem >= 4 {
                     let s0: uint8x16_t = vaddq_u8(
                         vaddq_u8(vcntq_u8(vld1q_u8(ptr)), vcntq_u8(vld1q_u8(ptr.add(16)))),

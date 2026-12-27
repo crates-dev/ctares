@@ -156,21 +156,37 @@ impl<N> ConsistentHashRing<N> {
             *radix_shift = shift;
             radix_offsets.clear();
             radix_offsets.resize(buckets + 1, 0);
-            let mut cursor: usize = 0;
-            let mut bucket: usize = 0;
-            let mut large: bool = false;
-            while bucket < buckets {
-                let lo: usize = cursor;
-                radix_offsets[bucket] = lo as u32;
-                while cursor < n && ((ring_hashes[cursor] >> shift) as usize) == bucket {
-                    cursor += 1;
+            let off_ptr: *mut u32 = radix_offsets.as_mut_ptr();
+            let rh_ptr: *const u64 = ring_hashes.as_ptr();
+            let mut k: usize = 0;
+            while k + 4 <= n {
+                unsafe {
+                    *off_ptr.add(((*rh_ptr.add(k) >> shift) as usize) + 1) += 1;
+                    *off_ptr.add(((*rh_ptr.add(k + 1) >> shift) as usize) + 1) += 1;
+                    *off_ptr.add(((*rh_ptr.add(k + 2) >> shift) as usize) + 1) += 1;
+                    *off_ptr.add(((*rh_ptr.add(k + 3) >> shift) as usize) + 1) += 1;
                 }
-                if cursor - lo > EYTZINGER_MIN_BUCKET {
-                    large = true;
+                k += 4;
+            }
+            while k < n {
+                unsafe {
+                    *off_ptr.add(((*rh_ptr.add(k) >> shift) as usize) + 1) += 1;
+                }
+                k += 1;
+            }
+            let mut acc: u32 = 0;
+            let mut max_cnt: u32 = 0;
+            let mut bucket: usize = 0;
+            while bucket < buckets {
+                unsafe {
+                    let cnt: u32 = *off_ptr.add(bucket + 1);
+                    max_cnt = max_cnt.max(cnt);
+                    acc += cnt;
+                    *off_ptr.add(bucket + 1) = acc;
                 }
                 bucket += 1;
             }
-            radix_offsets[buckets] = n as u32;
+            let large: bool = (max_cnt as usize) > EYTZINGER_MIN_BUCKET;
             let can_pack: bool = values.len() <= PACKED_NODE_LIMIT;
             if can_pack {
                 let key20_shift: u32 = shift - PACKED32_KEY_BITS;
@@ -178,45 +194,100 @@ impl<N> ConsistentHashRing<N> {
                 ring_packed.reserve(n + PACKED_PAD_WORDS);
                 ring_packed32.clear();
                 ring_packed32.reserve(n + PACKED_PAD_WORDS);
+                let rn_ptr: *const u32 = ring_nodes.as_ptr();
+                let p64_ptr: *mut u64 = ring_packed.as_mut_ptr();
+                let p32_ptr: *mut u32 = ring_packed32.as_mut_ptr();
                 let mut i: usize = 0;
+                while i + 4 <= n {
+                    unsafe {
+                        let h0: u64 = *rh_ptr.add(i);
+                        let h1: u64 = *rh_ptr.add(i + 1);
+                        let h2: u64 = *rh_ptr.add(i + 2);
+                        let h3: u64 = *rh_ptr.add(i + 3);
+                        let n0: u32 = *rn_ptr.add(i);
+                        let n1: u32 = *rn_ptr.add(i + 1);
+                        let n2: u32 = *rn_ptr.add(i + 2);
+                        let n3: u32 = *rn_ptr.add(i + 3);
+                        p64_ptr.add(i).write((h0 << RADIX_BITS) | u64::from(n0));
+                        p64_ptr.add(i + 1).write((h1 << RADIX_BITS) | u64::from(n1));
+                        p64_ptr.add(i + 2).write((h2 << RADIX_BITS) | u64::from(n2));
+                        p64_ptr.add(i + 3).write((h3 << RADIX_BITS) | u64::from(n3));
+                        p32_ptr
+                            .add(i)
+                            .write((((h0 >> key20_shift) as u32) << RADIX_BITS) | n0);
+                        p32_ptr
+                            .add(i + 1)
+                            .write((((h1 >> key20_shift) as u32) << RADIX_BITS) | n1);
+                        p32_ptr
+                            .add(i + 2)
+                            .write((((h2 >> key20_shift) as u32) << RADIX_BITS) | n2);
+                        p32_ptr
+                            .add(i + 3)
+                            .write((((h3 >> key20_shift) as u32) << RADIX_BITS) | n3);
+                    }
+                    i += 4;
+                }
                 while i < n {
-                    let h: u64 = unsafe { *ring_hashes.get_unchecked(i) };
-                    let node: u32 = unsafe { *ring_nodes.get_unchecked(i) };
-                    ring_packed.push((h << RADIX_BITS) | u64::from(node));
-                    ring_packed32.push((((h >> key20_shift) as u32) << RADIX_BITS) | node);
+                    unsafe {
+                        let h: u64 = *rh_ptr.add(i);
+                        let node: u32 = *rn_ptr.add(i);
+                        p64_ptr.add(i).write((h << RADIX_BITS) | u64::from(node));
+                        p32_ptr
+                            .add(i)
+                            .write((((h >> key20_shift) as u32) << RADIX_BITS) | node);
+                    }
                     i += 1;
                 }
-                ring_packed.push(ring_packed[0]);
-                ring_packed.resize(n + PACKED_PAD_WORDS, 0);
-                ring_packed32.push(ring_packed32[0]);
-                ring_packed32.resize(n + PACKED_PAD_WORDS, 0);
+                unsafe {
+                    p64_ptr.add(n).write(*p64_ptr);
+                    p32_ptr.add(n).write(*p32_ptr);
+                    let mut pad: usize = 1;
+                    while pad < PACKED_PAD_WORDS {
+                        p64_ptr.add(n + pad).write(0);
+                        p32_ptr.add(n + pad).write(0);
+                        pad += 1;
+                    }
+                    ring_packed.set_len(n + PACKED_PAD_WORDS);
+                    ring_packed32.set_len(n + PACKED_PAD_WORDS);
+                }
                 let key6_shift: u32 = shift - INLINE32_KEY_BITS;
                 if !large {
                     radix_inline.clear();
-                    radix_inline.resize(buckets, 0);
+                    radix_inline.reserve(buckets);
+                    let inl_ptr: *mut u32 = radix_inline.as_mut_ptr();
+                    let last_idx: usize = n - 1;
                     let mut bi: usize = 0;
                     while bi < buckets {
-                        let lo: usize = unsafe { *radix_offsets.get_unchecked(bi) as usize };
-                        let hi: usize = unsafe { *radix_offsets.get_unchecked(bi + 1) as usize };
-                        let entry: u32 = if hi == lo {
-                            let nxt: u32 =
-                                unsafe { *ring_packed32.get_unchecked(lo) } & PACKED32_NODE_MASK;
-                            (INLINE32_EMPTY_KEY << INLINE32_KEY_SHIFT) | (nxt << RADIX_BITS) | nxt
-                        } else if hi - lo == 1 {
-                            let h0: u64 = unsafe { *ring_hashes.get_unchecked(lo) };
-                            let key6: u32 = ((h0 >> key6_shift) as u32) & INLINE32_KEY_MASK;
-                            let n_le: u32 = unsafe { *ring_nodes.get_unchecked(lo) };
-                            let n_gt: u32 =
-                                unsafe { *ring_packed32.get_unchecked(hi) } & PACKED32_NODE_MASK;
-                            (key6 << INLINE32_KEY_SHIFT) | (n_gt << RADIX_BITS) | n_le
+                        let lo: usize = unsafe { *off_ptr.add(bi) as usize };
+                        let hi: usize = unsafe { *off_ptr.add(bi + 1) as usize };
+                        let m: u32 = (hi - lo) as u32;
+                        let lo_c: usize = lo.min(last_idx);
+                        let nxt0: u32 = unsafe { *p32_ptr.add(lo) } & PACKED32_NODE_MASK;
+                        let empty_entry: u32 = (INLINE32_EMPTY_KEY << INLINE32_KEY_SHIFT)
+                            | (nxt0 << RADIX_BITS)
+                            | nxt0;
+                        let h0: u64 = unsafe { *rh_ptr.add(lo_c) };
+                        let key6: u32 = ((h0 >> key6_shift) as u32) & INLINE32_KEY_MASK;
+                        let n_le: u32 = unsafe { *rn_ptr.add(lo_c) };
+                        let n_gt: u32 = unsafe { *p32_ptr.add(lo + 1) } & PACKED32_NODE_MASK;
+                        let one_entry: u32 =
+                            (key6 << INLINE32_KEY_SHIFT) | (n_gt << RADIX_BITS) | n_le;
+                        let ovf_entry: u32 =
+                            INLINE32_OVERFLOW_TAG | (m << INLINE32_CNT_SHIFT) | (lo as u32);
+                        let entry: u32 = if m == 0 {
+                            empty_entry
+                        } else if m == 1 {
+                            one_entry
                         } else {
-                            let m: u32 = (hi - lo) as u32;
-                            INLINE32_OVERFLOW_TAG | (m << INLINE32_CNT_SHIFT) | (lo as u32)
+                            ovf_entry
                         };
                         unsafe {
-                            *radix_inline.get_unchecked_mut(bi) = entry;
+                            inl_ptr.add(bi).write(entry);
                         }
                         bi += 1;
+                    }
+                    unsafe {
+                        radix_inline.set_len(buckets);
                     }
                 } else {
                     radix_inline.clear();

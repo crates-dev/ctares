@@ -1045,3 +1045,75 @@ fn test_round76_hll_and_counting_batch_tail_coverage() {
         assert!(cbf_batch.contains(item));
     }
 }
+
+#[test]
+fn test_round83_hll_uniform_batch_and_counting_neon_coverage() {
+    let mut keys_20: Vec<String> = (0..40_usize)
+        .map(|i: usize| format!("key-len-20-item-{:04}", i % 8))
+        .collect();
+    let refs_20: Vec<&[u8]> = keys_20.iter().map(String::as_bytes).collect();
+    let mut hll_20: HyperLogLog = HyperLogLog::new(10);
+    let mut hll_20_ref: HyperLogLog = HyperLogLog::new(10);
+    hll_20.insert_batch(&refs_20);
+    for &k in &refs_20 {
+        hll_20_ref.insert(k);
+    }
+    assert_eq!(hll_20, hll_20_ref);
+    keys_20[21] = "short".to_string();
+    let refs_20_mix: Vec<&[u8]> = keys_20.iter().map(String::as_bytes).collect();
+    let mut hll_20_mix: HyperLogLog = HyperLogLog::new(10);
+    let mut hll_20_mix_ref: HyperLogLog = HyperLogLog::new(10);
+    hll_20_mix.insert_batch(&refs_20_mix);
+    for &k in &refs_20_mix {
+        hll_20_mix_ref.insert(k);
+    }
+    assert_eq!(hll_20_mix, hll_20_mix_ref);
+    let mut keys_12: Vec<String> = (0..40_usize)
+        .map(|i: usize| format!("k12-item{:04}", i % 8))
+        .collect();
+    let refs_12: Vec<&[u8]> = keys_12.iter().map(String::as_bytes).collect();
+    let mut hll_12: HyperLogLog = HyperLogLog::new(10);
+    let mut hll_12_ref: HyperLogLog = HyperLogLog::new(10);
+    hll_12.insert_batch(&refs_12);
+    for &k in &refs_12 {
+        hll_12_ref.insert(k);
+    }
+    assert_eq!(hll_12, hll_12_ref);
+    keys_12[21] = "s".to_string();
+    let refs_12_mix: Vec<&[u8]> = keys_12.iter().map(String::as_bytes).collect();
+    let mut hll_12_mix: HyperLogLog = HyperLogLog::new(10);
+    let mut hll_12_mix_ref: HyperLogLog = HyperLogLog::new(10);
+    hll_12_mix.insert_batch(&refs_12_mix);
+    for &k in &refs_12_mix {
+        hll_12_mix_ref.insert(k);
+    }
+    assert_eq!(hll_12_mix, hll_12_mix_ref);
+    let short_keys: Vec<String> = (0..40_usize).map(|i: usize| format!("k{i:02}")).collect();
+    let short_refs: Vec<&[u8]> = short_keys.iter().map(String::as_bytes).collect();
+    let mut hll_short: HyperLogLog = HyperLogLog::new(10);
+    let mut hll_short_ref: HyperLogLog = HyperLogLog::new(10);
+    hll_short.insert_batch(&short_refs);
+    for &k in &short_refs {
+        hll_short_ref.insert(k);
+    }
+    assert_eq!(hll_short, hll_short_ref);
+    let mut cbf: CountingBloomFilter = CountingBloomFilter::with_slots(512, 6);
+    assert!(!cbf.remove(b"absent-key"));
+    for _ in 0..16_usize {
+        cbf.insert(b"sat-key");
+    }
+    assert_eq!(cbf.estimate_count(b"sat-key"), 15);
+    assert!(cbf.remove(b"sat-key"));
+    assert_eq!(cbf.estimate_count(b"sat-key"), 15);
+    cbf.insert(b"normal-key");
+    cbf.insert(b"normal-key");
+    assert_eq!(cbf.estimate_count(b"normal-key"), 2);
+    assert!(cbf.remove(b"normal-key"));
+    assert_eq!(cbf.estimate_count(b"normal-key"), 1);
+    let mut bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(24, 4);
+    for i in 0..200_usize {
+        let key: String = format!("bf-key-{i}");
+        let _: bool = bf.insert(key.as_bytes());
+    }
+    assert!(bf.count_ones() > 0);
+}

@@ -249,8 +249,8 @@ pub(crate) struct JwtTlsScratch {
     pub(crate) ts_tail_buf: [u8; JSON_TS_TAIL_BUF_LEN],
     /// Valid byte length inside `ts_tail_buf`.
     pub(crate) ts_tail_len: usize,
-    /// Whether the cached batch prefix template and inner midstate are valid.
-    pub(crate) batch_prefix_ready: bool,
+    /// Cached batch prefix template mode (`0` = empty, `1` = standard claims, `2` = extra claims).
+    pub(crate) batch_prefix_kind: u8,
     /// Inline issuer bytes associated with the cached batch prefix template.
     pub(crate) batch_iss_buf: [u8; INLINE_HMAC_KEY_CAP],
     /// Byte length of the cached batch issuer.

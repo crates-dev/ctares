@@ -428,20 +428,19 @@ impl Ipv6Cidr {
         }
     }
 
-    /// Classifies 16 IPv6 ASCII bytes into hex nibbles (`0..=15`) at `dst` and returns their 16-bit colon bitmask via SIMD.
+    /// Classifies 16 IPv6 ASCII bytes into 16 big-endian 4-bit nibbles packed in one `u64` and returns `(colon_mask, nibs_be_u64)` via SIMD.
     ///
     /// # Arguments
     ///
     /// - `*const u8` - Pointer to 16 readable ASCII input bytes.
-    /// - `*mut u8` - Destination pointer with 16 writable bytes for decoded hex nibbles.
     ///
     /// # Returns
     ///
-    /// - `Option<u16>` - 16-bit colon position bitmask if all 16 bytes are valid hex digits or `:`, else `None`.
+    /// - `Option<(u16, u64)>` - 16-bit colon bitmask and 16 packed 4-bit nibbles (byte 0 in top 4 bits) if all bytes are valid hex or `:`, else `None`.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    unsafe fn classify_v6_chunk_16(src: *const u8, dst: *mut u8) -> Option<u16> {
+    unsafe fn classify_v6_chunk_16(src: *const u8) -> Option<(u16, u64)> {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             let v: uint8x16_t = vld1q_u8(src);
@@ -456,12 +455,17 @@ impl Ipv6Cidr {
             }
             let raw_nibs: uint8x16_t = vbslq_u8(is_dig, d, vaddq_u8(lo, vdupq_n_u8(10)));
             let nibs: uint8x16_t = vandq_u8(raw_nibs, vmvnq_u8(is_col));
-            vst1q_u8(dst, nibs);
+            let lo_half: uint8x8_t = vget_low_u8(nibs);
+            let hi_half: uint8x8_t = vget_high_u8(nibs);
+            let even: uint8x8_t = vuzp1_u8(lo_half, hi_half);
+            let odd: uint8x8_t = vuzp2_u8(lo_half, hi_half);
+            let packed: uint8x8_t = vorr_u8(vshl_n_u8::<4>(even), odd);
+            let nibs_be: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(packed)).swap_bytes();
             let bits: uint8x16_t = vandq_u8(is_col, vld1q_u8(IPV6_NEON_BITMASK.as_ptr()));
             let p1: uint8x16_t = vpaddq_u8(bits, bits);
             let p2: uint8x16_t = vpaddq_u8(p1, p1);
             let p3: uint8x16_t = vpaddq_u8(p2, p2);
-            Some(vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0))
+            Some((vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0), nibs_be))
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -487,12 +491,16 @@ impl Ipv6Cidr {
                 _mm_andnot_si128(is_dig, hex_nibs),
             );
             let nibs: __m128i = _mm_andnot_si128(is_col, raw_nibs);
-            _mm_storeu_si128(dst.cast::<__m128i>(), nibs);
-            Some(_mm_movemask_epi8(is_col) as u16)
+            let even_hi: __m128i = _mm_slli_epi16(_mm_and_si128(nibs, _mm_set1_epi16(0x00FF)), 4);
+            let odd_lo: __m128i = _mm_srli_epi16(nibs, 8);
+            let paired: __m128i = _mm_or_si128(even_hi, odd_lo);
+            let packed: __m128i = _mm_packus_epi16(paired, paired);
+            let nibs_be: u64 = (_mm_cvtsi128_si64(packed) as u64).swap_bytes();
+            Some((_mm_movemask_epi8(is_col) as u16, nibs_be))
         }
     }
 
-    /// Parses a `17..=39`-byte pure hex/colon IPv6 address (no leading/trailing `:`) via 16-byte SIMD classification and colon-bitmask packing.
+    /// Parses a `17..=39`-byte pure hex/colon IPv6 address (no leading/trailing `:`) via 4-bit nibble-packed SIMD classification with zero stack memory.
     ///
     /// # Arguments
     ///
@@ -507,26 +515,84 @@ impl Ipv6Cidr {
     fn parse_addr_simd_17_39(addr: &[u8]) -> Option<u128> {
         let len: usize = addr.len();
         let ptr: *const u8 = addr.as_ptr();
-        let mut nibs: [u8; 44] = [0u8; 44];
-        let dst: *mut u8 = nibs.as_mut_ptr();
-        let m0: u16 = unsafe { Self::classify_v6_chunk_16(ptr, dst)? };
+        let (m0, q0): (u16, u64) = unsafe { Self::classify_v6_chunk_16(ptr)? };
         let tail_off: usize = len - 16;
-        let colon_mask: u64 = if len <= 32 {
-            let m1: u16 =
-                unsafe { Self::classify_v6_chunk_16(ptr.add(tail_off), dst.add(tail_off))? };
-            u64::from(m0) | (u64::from(m1) << tail_off)
-        } else {
-            let m1: u16 = unsafe { Self::classify_v6_chunk_16(ptr.add(16), dst.add(16))? };
-            let m2: u16 =
-                unsafe { Self::classify_v6_chunk_16(ptr.add(tail_off), dst.add(tail_off))? };
-            let mut mask: u64 = u64::from(m0);
-            mask |= u64::from(m1) << 16;
-            mask |= u64::from(m2) << tail_off;
-            mask
-        };
+        if len <= 32 {
+            let (m1, q1_raw): (u16, u64) =
+                unsafe { Self::classify_v6_chunk_16(ptr.add(tail_off))? };
+            let colon_mask: u64 = u64::from(m0) | (u64::from(m1) << tail_off);
+            if (colon_mask & 1) != 0 || (colon_mask & (1u64 << (len - 1))) != 0 || colon_mask == 0 {
+                return None;
+            }
+            let q1: u64 = q1_raw << ((32 - len) * 4);
+            let be_nibs: u128 = (u128::from(q0) << 64) | u128::from(q1);
+            let mut pre: u128 = 0;
+            let mut post: u128 = 0;
+            let mut pre_count: u32 = 0;
+            let mut post_count: u32 = 0;
+            let mut has_compress: bool = false;
+            let mut start: usize = 0;
+            let mut rem: u64 = colon_mask | (1u64 << len);
+            while rem != 0 {
+                let cpos: usize = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let gl: usize = cpos - start;
+                if gl == 0 {
+                    if has_compress {
+                        return None;
+                    }
+                    has_compress = true;
+                } else {
+                    if gl > 4 {
+                        return None;
+                    }
+                    let val: u128 = (be_nibs << (start * 4)) >> (128 - gl * 4);
+                    if has_compress {
+                        post = (post << 16) | val;
+                        post_count += 1;
+                    } else {
+                        pre = (pre << 16) | val;
+                        pre_count += 1;
+                    }
+                }
+                start = cpos + 1;
+            }
+            if has_compress {
+                if pre_count + post_count >= IPV6_GROUP_COUNT as u32 {
+                    return None;
+                }
+                return Some((pre << ((IPV6_GROUP_COUNT as u32 - pre_count) * 16)) | post);
+            }
+            return if pre_count == IPV6_GROUP_COUNT as u32 {
+                Some(pre)
+            } else {
+                None
+            };
+        }
+        let (m1, q1): (u16, u64) = unsafe { Self::classify_v6_chunk_16(ptr.add(16))? };
+        let (m2, q2_raw): (u16, u64) = unsafe { Self::classify_v6_chunk_16(ptr.add(tail_off))? };
+        let mut colon_mask: u64 = u64::from(m0);
+        colon_mask |= u64::from(m1) << 16;
+        colon_mask |= u64::from(m2) << tail_off;
+        let q2: u64 = q2_raw << ((48 - len) * 4);
+        if len == 39 && colon_mask == IPV6_FULL_39_COLON_MASK {
+            let g3: u64 = ((q0 & 0xF) << 12) | (q1 >> 52);
+            let g6: u64 = ((q1 & 0xFF) << 8) | (q2 >> 56);
+            let hi64: u64 = ((q0 >> 48) << 48)
+                | (((q0 >> 28) & 0xFFFF) << 32)
+                | (((q0 >> 8) & 0xFFFF) << 16)
+                | g3;
+            let lo64: u64 = (((q1 >> 32) & 0xFFFF) << 48)
+                | (((q1 >> 12) & 0xFFFF) << 32)
+                | (g6 << 16)
+                | ((q2 >> 36) & 0xFFFF);
+            return Some((u128::from(hi64) << 64) | u128::from(lo64));
+        }
         if (colon_mask & 1) != 0 || (colon_mask & (1u64 << (len - 1))) != 0 || colon_mask == 0 {
             return None;
         }
+        let lo_nibs: u128 = (u128::from(q0) << 64) | u128::from(q1);
+        let hi_nibs: u128 = (u128::from(q1) << 64) | u128::from(q2);
         let mut pre: u128 = 0;
         let mut post: u128 = 0;
         let mut pre_count: u32 = 0;
@@ -547,11 +613,11 @@ impl Ipv6Cidr {
                 if gl > 4 {
                     return None;
                 }
-                let raw4: u32 = unsafe { dst.add(start).cast::<u32>().read_unaligned().to_le() };
-                let be: u32 = raw4.swap_bytes();
-                let p1: u32 = (be | (be >> 4)) & 0x00FF_00FF;
-                let p2: u32 = (p1 | (p1 >> 8)) & 0x0000_FFFF;
-                let val: u128 = u128::from(p2 >> ((4 - gl) * 4));
+                let val: u128 = if start <= 28 {
+                    (lo_nibs << (start * 4)) >> (128 - gl * 4)
+                } else {
+                    (hi_nibs << ((start - 16) * 4)) >> (128 - gl * 4)
+                };
                 if has_compress {
                     post = (post << 16) | val;
                     post_count += 1;
@@ -596,9 +662,9 @@ impl Ipv6Cidr {
         if len == 0 {
             return Err(IpCidrError::EmptyInput);
         }
-        if require_slash && (11..=43).contains(&len) {
-            let fast_split: Option<(usize, u8)> = if unsafe { *bytes.get_unchecked(len - 3) }
-                == IPV6_ASCII_SLASH
+        if (8..=43).contains(&len) {
+            let fast_split: Option<(usize, u8)> = if len >= 11
+                && unsafe { *bytes.get_unchecked(len - 3) } == IPV6_ASCII_SLASH
             {
                 let d0: u8 = unsafe { *bytes.get_unchecked(len - 2) }.wrapping_sub(IPV6_ASCII_ZERO);
                 let d1: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(IPV6_ASCII_ZERO);
@@ -607,7 +673,7 @@ impl Ipv6Cidr {
                 } else {
                     None
                 }
-            } else if unsafe { *bytes.get_unchecked(len - 4) } == IPV6_ASCII_SLASH {
+            } else if len >= 12 && unsafe { *bytes.get_unchecked(len - 4) } == IPV6_ASCII_SLASH {
                 let d0: u8 = unsafe { *bytes.get_unchecked(len - 3) }.wrapping_sub(IPV6_ASCII_ZERO);
                 let d1: u8 = unsafe { *bytes.get_unchecked(len - 2) }.wrapping_sub(IPV6_ASCII_ZERO);
                 let d2: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(IPV6_ASCII_ZERO);
@@ -621,13 +687,15 @@ impl Ipv6Cidr {
                 } else {
                     None
                 }
-            } else if unsafe { *bytes.get_unchecked(len - 2) } == IPV6_ASCII_SLASH {
+            } else if len >= 10 && unsafe { *bytes.get_unchecked(len - 2) } == IPV6_ASCII_SLASH {
                 let d0: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(IPV6_ASCII_ZERO);
                 if d0 <= IPV6_MAX_DECIMAL_DIGIT {
                     Some((len - 2, d0))
                 } else {
                     None
                 }
+            } else if !require_slash && len <= 39 {
+                Some((len, IPV6_MAX_PREFIX_LEN))
             } else {
                 None
             };
@@ -899,6 +967,95 @@ impl fmt::Display for Ipv6Cidr {
     /// - `fmt::Result` - Result of the formatting operation.
     #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", Ipv6Addr::from(self.network), self.prefix_len)
+        if (self.network >> 48) == 0 {
+            return write!(f, "{}/{}", Ipv6Addr::from(self.network), self.prefix_len);
+        }
+        let segs: [u16; 8] = [
+            (self.network >> 112) as u16,
+            (self.network >> 96) as u16,
+            (self.network >> 80) as u16,
+            (self.network >> 64) as u16,
+            (self.network >> 48) as u16,
+            (self.network >> 32) as u16,
+            (self.network >> 16) as u16,
+            self.network as u16,
+        ];
+        let mut best_start: usize = 0;
+        let mut best_len: usize = 0;
+        let mut cur_start: usize = 0;
+        let mut cur_len: usize = 0;
+        let mut idx: usize = 0;
+        while idx < 8 {
+            if segs[idx] == 0 {
+                if cur_len == 0 {
+                    cur_start = idx;
+                }
+                cur_len += 1;
+                if cur_len > best_len {
+                    best_start = cur_start;
+                    best_len = cur_len;
+                }
+            } else {
+                cur_len = 0;
+            }
+            idx += 1;
+        }
+        let mut buf: [u8; IPV6_DISPLAY_BUF_LEN] = [0u8; IPV6_DISPLAY_BUF_LEN];
+        let mut pos: usize = 0;
+        let compress: bool = best_len >= 2;
+        let mut i: usize = 0;
+        while i < 8 {
+            if compress && i == best_start {
+                buf[pos] = IPV6_ASCII_COLON;
+                buf[pos + 1] = IPV6_ASCII_COLON;
+                pos += 2;
+                i += best_len;
+                continue;
+            }
+            if i > 0 && !(compress && i == best_start + best_len) {
+                buf[pos] = IPV6_ASCII_COLON;
+                pos += 1;
+            }
+            let seg: u16 = segs[i];
+            if seg >= 0x1000 {
+                buf[pos] = IPV6_HEX_LOWER[(seg >> 12) as usize];
+                buf[pos + 1] = IPV6_HEX_LOWER[((seg >> 8) & 0xF) as usize];
+                buf[pos + 2] = IPV6_HEX_LOWER[((seg >> 4) & 0xF) as usize];
+                buf[pos + 3] = IPV6_HEX_LOWER[(seg & 0xF) as usize];
+                pos += 4;
+            } else if seg >= 0x100 {
+                buf[pos] = IPV6_HEX_LOWER[(seg >> 8) as usize];
+                buf[pos + 1] = IPV6_HEX_LOWER[((seg >> 4) & 0xF) as usize];
+                buf[pos + 2] = IPV6_HEX_LOWER[(seg & 0xF) as usize];
+                pos += 3;
+            } else if seg >= 0x10 {
+                buf[pos] = IPV6_HEX_LOWER[(seg >> 4) as usize];
+                buf[pos + 1] = IPV6_HEX_LOWER[(seg & 0xF) as usize];
+                pos += 2;
+            } else {
+                buf[pos] = IPV6_HEX_LOWER[seg as usize];
+                pos += 1;
+            }
+            i += 1;
+        }
+        buf[pos] = IPV6_ASCII_SLASH;
+        pos += 1;
+        let pfx: u8 = self.prefix_len;
+        if pfx >= 100 {
+            let rem: u8 = pfx - 100;
+            buf[pos] = b'1';
+            buf[pos + 1] = IPV6_ASCII_ZERO + rem / 10;
+            buf[pos + 2] = IPV6_ASCII_ZERO + rem % 10;
+            pos += 3;
+        } else if pfx >= 10 {
+            buf[pos] = IPV6_ASCII_ZERO + pfx / 10;
+            buf[pos + 1] = IPV6_ASCII_ZERO + pfx % 10;
+            pos += 2;
+        } else {
+            buf[pos] = IPV6_ASCII_ZERO + pfx;
+            pos += 1;
+        }
+        let text: &str = unsafe { str::from_utf8_unchecked(&buf[..pos]) };
+        f.write_str(text)
     }
 }
