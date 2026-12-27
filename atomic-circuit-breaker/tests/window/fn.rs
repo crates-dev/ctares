@@ -266,3 +266,38 @@ fn test_window_power_of_two_stale_cycle_and_stale_generation() {
     ep0_shared_first.record_failure_batch_at_ns(3, 0);
     assert_eq!(ep0_shared_first.snapshot_at_ns(0).get_window_failures(), 6);
 }
+
+#[test]
+fn test_wave28_shared_stripe_even_prev_start_coverage() {
+    let cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(None)
+        .with_failure_threshold(Some(1_000_000))
+        .with_minimum_calls(1_000_000)
+        .with_window_ns(256)
+        .with_cooldown_ns(10);
+    let cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(cfg).unwrap());
+    cb.record_success_at_ns(0);
+    let peer: Arc<CircuitBreaker> = Arc::clone(&cb);
+    thread::spawn(move || {
+        for ep in 0..=18u64 {
+            peer.record_success_at_ns(ep * 16);
+            peer.record_failure_at_ns(ep * 16);
+        }
+    })
+    .join()
+    .unwrap();
+    let snap18: CircuitSnapshot = cb.snapshot_at_ns(18 * 16);
+    assert_eq!(snap18.get_window_successes(), 16);
+    assert_eq!(snap18.get_window_failures(), 16);
+    let peer2: Arc<CircuitBreaker> = Arc::clone(&cb);
+    thread::spawn(move || {
+        peer2.record_success_at_ns(19 * 16);
+        peer2.record_failure_at_ns(19 * 16);
+    })
+    .join()
+    .unwrap();
+    let snap19: CircuitSnapshot = cb.snapshot_at_ns(19 * 16);
+    assert_eq!(snap19.get_window_successes(), 16);
+    assert_eq!(snap19.get_window_failures(), 16);
+}

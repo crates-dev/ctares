@@ -125,13 +125,15 @@ pub(crate) struct SingleProducerLane {
     /// Producer-exclusive monotonic task dispatch cursor isolated from `owner_tid` to avoid false sharing.
     pub(crate) cursor: UnsafeCell<usize>,
     /// Producer-exclusive home worker slot index matching `THREAD_DISPATCH` on claim.
-    pub(crate) home: UnsafeCell<usize>,
+    pub(crate) home: AtomicUsize,
 }
 
 /// Sharded pool queue distributing tasks across per-worker cache-line-aligned Chase-Lev slots.
 pub(crate) struct SharedQueue {
     /// Per-worker sharded work-stealing slots.
     pub(crate) slots: Box<[WorkerSlot]>,
+    /// Precomputed power-of-two slot bitmask (`slots.len() - 1`), or `usize::MAX` for non-power-of-two pools.
+    pub(crate) slot_mask: usize,
     /// External single-producer fast lane avoiding TLS reads on hardware-register platforms.
     pub(crate) sp_lane: SingleProducerLane,
     /// Sticky flag switching external producers to home-ring affinity once multiple producers contend.

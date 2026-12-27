@@ -49,7 +49,7 @@ impl SingleProducerLane {
         Self {
             owner_tid: CachePadded::new(AtomicUsize::new(SP_LANE_UNCLAIMED)),
             cursor: UnsafeCell::new(1),
-            home: UnsafeCell::new(0),
+            home: AtomicUsize::new(0),
         }
     }
 
@@ -719,6 +719,74 @@ impl FastRing {
         }
     }
 
+    /// Reserves the next writable slot in this ring for producer `tid` without touching task payloads.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Non-zero producer thread token.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(*mut InlineTask, usize)>` - Writable slot pointer and monotonic tail index, or `None` on contention/full.
+    #[inline(always)]
+    fn reserve_slot(&self, tid: usize) -> Option<(*mut InlineTask, usize)> {
+        let Self {
+            owner_tid,
+            producer,
+            consumer,
+            slots,
+        } = self;
+        let owner: usize = owner_tid.load(Ordering::Relaxed);
+        if owner != tid && !self.claim_owner(tid) {
+            return None;
+        }
+        let tail: usize = producer.local_tail.get();
+        let mut head: usize = producer.cached_head.get();
+        if Self::ring_distance(tail, head) >= FAST_RING_CAP {
+            head = consumer.head.load(Ordering::Acquire);
+            producer.cached_head.set(head);
+            if Self::ring_distance(tail, head) >= FAST_RING_CAP {
+                return None;
+            }
+        }
+        let slot_ptr: *mut InlineTask = unsafe {
+            slots
+                .get_unchecked(tail & FAST_RING_MASK)
+                .get()
+                .cast::<InlineTask>()
+        };
+        Some((slot_ptr, tail))
+    }
+
+    /// Attempts a wait-free push of `payload` by producer `tid` using `write_slot` directly into the ring slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Non-zero producer thread token.
+    /// - `P` - Task payload written directly into the reserved ring slot.
+    /// - `W` - Zero-sized writer initializing the reserved `*mut InlineTask` slot.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, P>` - `Ok(owner_parked)` when published, or `Err(payload)` on fallback.
+    #[inline(always)]
+    pub(crate) fn try_push_with<P, W>(
+        &self,
+        tid: usize,
+        payload: P,
+        write_slot: W,
+    ) -> Result<bool, P>
+    where
+        W: FnOnce(*mut InlineTask, P),
+    {
+        let Some((slot_ptr, tail)) = self.reserve_slot(tid) else {
+            return Err(payload);
+        };
+        write_slot(slot_ptr, payload);
+        let Self { producer, .. } = self;
+        Ok(Self::publish_tail_delta(producer, tail, 1))
+    }
+
     /// Attempts a wait-free push by producer `tid`, returning `Ok(owner_parked)` or `Err(task)` on fallback.
     ///
     /// # Arguments
@@ -731,31 +799,7 @@ impl FastRing {
     /// - `Result<bool, InlineTask>` - `Ok(owner_parked)` when published, or `Err(task)` on fallback.
     #[inline(always)]
     pub(crate) fn try_push(&self, tid: usize, task: InlineTask) -> Result<bool, InlineTask> {
-        let Self {
-            owner_tid,
-            producer,
-            consumer,
-            slots,
-        } = self;
-        let owner: usize = owner_tid.load(Ordering::Relaxed);
-        if owner != tid && !self.claim_owner(tid) {
-            return Err(task);
-        }
-        let tail: usize = producer.local_tail.get();
-        let mut head: usize = producer.cached_head.get();
-        if Self::ring_distance(tail, head) >= FAST_RING_CAP {
-            head = consumer.head.load(Ordering::Acquire);
-            producer.cached_head.set(head);
-            if Self::ring_distance(tail, head) >= FAST_RING_CAP {
-                return Err(task);
-            }
-        }
-        let slot: &UnsafeCell<MaybeUninit<InlineTask>> =
-            unsafe { slots.get_unchecked(tail & FAST_RING_MASK) };
-        unsafe {
-            (*slot.get()).write(task);
-        }
-        Ok(Self::publish_tail_delta(producer, tail, 1))
+        self.try_push_with(tid, task, SharedQueue::write_inline_slot)
     }
 
     /// Drains either up to `FAST_RING_DRAIN_MAX` tasks (owner) or half of available tasks (stealer) into `dst`.
@@ -986,6 +1030,46 @@ impl InlineTask {
         Self {
             storage,
             thunk: invoke_chunk_raw::<F>,
+        }
+    }
+
+    /// Writes an unguarded closure directly into uninitialized destination `dst`, avoiding a 32-byte intermediate copy.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut Self` - Uninitialized destination `InlineTask` slot pointer.
+    /// - `F` - User closure implementing `RecoverableFunction`.
+    #[inline(always)]
+    pub(crate) unsafe fn write_raw_into<F>(dst: *mut Self, job: F)
+    where
+        F: RecoverableFunction,
+    {
+        if size_of::<F>() <= INLINE_TASK_BYTES && align_of::<F>() <= INLINE_TASK_ALIGN {
+            unsafe {
+                ptr::addr_of_mut!((*dst).storage).cast::<F>().write(job);
+                ptr::addr_of_mut!((*dst).thunk).write(invoke_inline_task::<F>);
+            }
+            return;
+        }
+        let raw: *mut F = Box::into_raw(Box::new(job));
+        unsafe {
+            ptr::addr_of_mut!((*dst).storage)
+                .cast::<*mut F>()
+                .write(raw);
+            ptr::addr_of_mut!((*dst).thunk).write(invoke_boxed_task::<F>);
+        }
+    }
+
+    /// Consumes and executes the task stored at `slot_ptr` directly in place without copying 32 bytes to the stack.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut Self` - Pointer to an initialized `InlineTask` slot consumed by this call.
+    #[inline(always)]
+    pub(crate) unsafe fn run_in_place(slot_ptr: *mut Self) {
+        unsafe {
+            let thunk: unsafe fn(*mut u8, bool) = (*slot_ptr).thunk;
+            thunk((*slot_ptr).storage.as_mut_ptr().cast::<u8>(), true);
         }
     }
 
@@ -1395,8 +1479,14 @@ impl SharedQueue {
             slots.push(WorkerSlot::new());
             idx += 1;
         }
+        let slot_mask: usize = if worker_count.is_power_of_two() {
+            worker_count - 1
+        } else {
+            usize::MAX
+        };
         Self {
             slots: slots.into_boxed_slice(),
+            slot_mask,
             sp_lane: SingleProducerLane::new(),
             multi_producer: AtomicBool::new(false),
             parked_count: CachePadded::new(AtomicUsize::new(0)),
@@ -1529,133 +1619,137 @@ impl SharedQueue {
         false
     }
 
-    /// Enqueues `task` wait-free onto the calling worker's Chase-Lev deque or lock-free into a sharded Vyukov inbox.
+    /// Computes `cursor % len` using a single bitmask when `slot_mask != usize::MAX`.
     ///
     /// # Arguments
     ///
-    /// - `InlineTask` - Task to enqueue.
+    /// - `usize` - Monotonic slot cursor.
+    /// - `usize` - Total worker slot count (`>= 1`).
+    /// - `usize` - Precomputed `len - 1` bitmask or `usize::MAX` for non-power-of-two counts.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Bounded slot index in `0..len`.
     #[inline(always)]
-    pub(crate) fn enqueue(&self, task: InlineTask) {
+    fn wrap_slot(cursor: usize, len: usize, slot_mask: usize) -> usize {
+        if slot_mask != usize::MAX {
+            cursor & slot_mask
+        } else {
+            cursor % len
+        }
+    }
+
+    /// Resolves external or worker dispatch routing for the calling thread.
+    ///
+    /// # Returns
+    ///
+    /// - `(bool, usize, usize, usize)` - Tuple `(is_worker, ring_tid, slot_idx, home_idx)`.
+    #[inline(always)]
+    fn select_dispatch_slot(&self) -> (bool, usize, usize, usize) {
         let Self {
             slots,
+            slot_mask,
             sp_lane,
             multi_producer,
-            parked_count,
             ..
         } = self;
-        let parked_atomic: &AtomicUsize = &parked_count.value;
         let len: usize = slots.len();
+        let mask: usize = *slot_mask;
         let fast_tid: usize = SingleProducerLane::current_tid();
         let sp_owner: usize = sp_lane.owner_tid.value.load(Ordering::Relaxed);
-        let (ring_tid, slot_idx, home_idx): (usize, usize, usize) = if sp_owner == fast_tid {
+        if sp_owner == fast_tid {
             let cur: usize = unsafe { *sp_lane.cursor.get() };
             unsafe {
                 *sp_lane.cursor.get() = cur.wrapping_add(1);
             }
-            let home: usize = if cur == 1 {
-                let h: usize = THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize, usize)>| {
-                    let (_, _, tid, _): (usize, usize, usize, usize) = cell.get();
-                    if len.is_power_of_two() {
-                        (tid - 1) & (len - 1)
-                    } else {
-                        (tid - 1) % len
-                    }
-                });
-                unsafe {
-                    *sp_lane.home.get() = h;
-                }
-                h
-            } else {
-                unsafe { *sp_lane.home.get() }
-            };
+            let home: usize = sp_lane.home.load(Ordering::Relaxed);
             let target: usize = if cur < SP_HOME_WARMUP_TASKS {
                 home
             } else {
-                let cursor: usize = (cur >> DISPATCH_BATCH_SHIFT) + home;
-                if len.is_power_of_two() {
-                    cursor & (len - 1)
-                } else {
-                    cursor % len
-                }
+                Self::wrap_slot((cur >> DISPATCH_BATCH_SHIFT) + home, len, mask)
             };
-            (fast_tid, target, home)
-        } else {
-            let self_addr: usize = ptr::from_ref(self) as usize;
-            let is_mp: bool =
-                sp_owner == SP_LANE_DISABLED || multi_producer.load(Ordering::Relaxed);
-            let (is_worker, _tid, mut slot_idx, home_idx): (bool, usize, usize, usize) =
-                THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize, usize)>| {
-                    let (active_q, worker_idx, mut tid, mut cur): (usize, usize, usize, usize) =
-                        cell.get();
-                    if active_q == self_addr {
-                        return (true, 0, worker_idx, worker_idx);
-                    }
-                    if tid == 0 {
-                        tid = PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1;
-                        cur = (tid - 1) << DISPATCH_BATCH_SHIFT;
-                        cell.set((active_q, worker_idx, tid, cur));
-                    }
-                    if len == 1 {
-                        return (false, tid, 0, 0);
-                    }
-                    let home: usize = if len.is_power_of_two() {
-                        (tid - 1) & (len - 1)
-                    } else {
-                        (tid - 1) % len
-                    };
-                    if is_mp {
-                        return (false, tid, home, home);
-                    }
-                    cell.set((active_q, worker_idx, tid, cur.wrapping_add(1)));
-                    let cursor: usize = cur >> DISPATCH_BATCH_SHIFT;
-                    let target: usize = if len.is_power_of_two() {
-                        cursor & (len - 1)
-                    } else {
-                        cursor % len
-                    };
-                    (false, tid, target, home)
-                });
-            if is_worker {
-                let own: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
-                own.deque.push_bottom(task);
-                if len > 1 && parked_atomic.load(Ordering::Relaxed) > 0 {
-                    fence(Ordering::SeqCst);
-                    self.wake_any_parked(slot_idx);
+            return (false, fast_tid, target, home);
+        }
+        let self_addr: usize = ptr::from_ref(self) as usize;
+        let is_mp: bool = sp_owner == SP_LANE_DISABLED || multi_producer.load(Ordering::Relaxed);
+        let (is_worker, mut slot_idx, home_idx): (bool, usize, usize) =
+            THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize, usize)>| {
+                let (active_q, worker_idx, mut tid, mut cur): (usize, usize, usize, usize) =
+                    cell.get();
+                if active_q == self_addr {
+                    return (true, worker_idx, worker_idx);
                 }
-                return;
-            }
-            if !is_mp {
-                if sp_owner == SP_LANE_UNCLAIMED {
-                    let _: Result<usize, usize> = sp_lane.owner_tid.value.compare_exchange(
-                        SP_LANE_UNCLAIMED,
-                        fast_tid,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                } else {
-                    sp_lane
-                        .owner_tid
-                        .value
-                        .store(SP_LANE_DISABLED, Ordering::Relaxed);
-                    multi_producer.store(true, Ordering::Relaxed);
-                    slot_idx = home_idx;
+                if tid == 0 {
+                    tid = PRODUCER_SEED.fetch_add(1, Ordering::Relaxed) + 1;
+                    cur = (tid - 1) << DISPATCH_BATCH_SHIFT;
+                    cell.set((active_q, worker_idx, tid, cur));
                 }
+                if len == 1 {
+                    return (false, 0, 0);
+                }
+                let home: usize = Self::wrap_slot(tid - 1, len, mask);
+                if is_mp {
+                    return (false, home, home);
+                }
+                cell.set((active_q, worker_idx, tid, cur.wrapping_add(1)));
+                let target: usize = Self::wrap_slot(cur >> DISPATCH_BATCH_SHIFT, len, mask);
+                (false, target, home)
+            });
+        if is_worker {
+            return (true, 0, slot_idx, home_idx);
+        }
+        if !is_mp {
+            if sp_owner == SP_LANE_UNCLAIMED {
+                sp_lane.home.store(home_idx, Ordering::Relaxed);
+                let _: Result<usize, usize> = sp_lane.owner_tid.value.compare_exchange(
+                    SP_LANE_UNCLAIMED,
+                    fast_tid,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            } else {
+                sp_lane
+                    .owner_tid
+                    .value
+                    .store(SP_LANE_DISABLED, Ordering::Relaxed);
+                multi_producer.store(true, Ordering::Relaxed);
+                slot_idx = home_idx;
             }
-            (fast_tid, slot_idx, home_idx)
-        };
+        }
+        (false, fast_tid, slot_idx, home_idx)
+    }
+
+    /// Handles external ring fallback (home-ring retry or O(1)-swapped inbox) and worker wakeup.
+    ///
+    /// # Arguments
+    ///
+    /// - `InlineTask` - Task returned by primary ring push failure.
+    /// - `usize` - Calling producer thread token.
+    /// - `usize` - Primary target slot index that rejected the push.
+    /// - `usize` - Producer home slot index.
+    #[cold]
+    #[inline(never)]
+    fn enqueue_external_fallback(
+        &self,
+        task: InlineTask,
+        ring_tid: usize,
+        slot_idx: usize,
+        home_idx: usize,
+    ) {
+        let Self {
+            slots,
+            parked_count,
+            ..
+        } = self;
+        let parked_atomic: &AtomicUsize = &parked_count.value;
         let mut chosen_idx: usize = slot_idx;
-        let push_res: Result<bool, InlineTask> = match unsafe { slots.get_unchecked(chosen_idx) }
-            .ring
-            .try_push(ring_tid, task)
-        {
-            Ok(owner_parked) => Ok(owner_parked),
-            Err(returned) if chosen_idx != home_idx => {
-                chosen_idx = home_idx;
-                unsafe { slots.get_unchecked(chosen_idx) }
-                    .ring
-                    .try_push(ring_tid, returned)
-            }
-            Err(returned) => Err(returned),
+        let push_res: Result<bool, InlineTask> = if chosen_idx != home_idx {
+            chosen_idx = home_idx;
+            unsafe { slots.get_unchecked(chosen_idx) }
+                .ring
+                .try_push(ring_tid, task)
+        } else {
+            Err(task)
         };
         let slot: &WorkerSlot = unsafe { slots.get_unchecked(chosen_idx) };
         let need_wake: bool = match push_res {
@@ -1671,6 +1765,117 @@ impl SharedQueue {
         if need_wake {
             self.wake_for_slot(chosen_idx);
         }
+    }
+
+    /// Writes a pre-packed `InlineTask` directly into a reserved fast-ring slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut InlineTask` - Uninitialized destination ring slot pointer.
+    /// - `InlineTask` - Pre-packed task payload.
+    #[inline(always)]
+    fn write_inline_slot(dst: *mut InlineTask, task: InlineTask) {
+        unsafe {
+            dst.write(task);
+        }
+    }
+
+    /// Writes a raw closure directly into a reserved fast-ring slot without a 32-byte intermediate copy.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut InlineTask` - Uninitialized destination ring slot pointer.
+    /// - `F` - Closure implementing `RecoverableFunction`.
+    #[inline(always)]
+    fn write_raw_slot<F>(dst: *mut InlineTask, job: F)
+    where
+        F: RecoverableFunction,
+    {
+        unsafe {
+            InlineTask::write_raw_into(dst, job);
+        }
+    }
+
+    /// Identity adapter converting an already-packed `InlineTask` into `InlineTask`.
+    ///
+    /// # Arguments
+    ///
+    /// - `InlineTask` - Pre-packed task payload.
+    ///
+    /// # Returns
+    ///
+    /// - `InlineTask` - Unchanged task value.
+    #[inline(always)]
+    fn identity_inline_task(task: InlineTask) -> InlineTask {
+        task
+    }
+
+    /// Enqueues `payload` wait-free onto the calling worker's Chase-Lev deque or directly into a target fast ring.
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Task payload (`F` or `InlineTask`).
+    /// - `W` - Zero-sized writer initializing a reserved fast-ring slot in place.
+    /// - `B` - Zero-sized converter materializing `InlineTask` on worker-deque or overflow fallback paths.
+    #[inline(always)]
+    fn enqueue_with<P, W, B>(&self, payload: P, write_slot: W, into_task: B)
+    where
+        W: FnOnce(*mut InlineTask, P),
+        B: FnOnce(P) -> InlineTask,
+    {
+        let Self {
+            slots,
+            parked_count,
+            ..
+        } = self;
+        let parked_atomic: &AtomicUsize = &parked_count.value;
+        let (is_worker, ring_tid, slot_idx, home_idx): (bool, usize, usize, usize) =
+            self.select_dispatch_slot();
+        if is_worker {
+            let own: &WorkerSlot = unsafe { slots.get_unchecked(slot_idx) };
+            own.deque.push_bottom(into_task(payload));
+            if slots.len() > 1 && parked_atomic.load(Ordering::Relaxed) > 0 {
+                fence(Ordering::SeqCst);
+                self.wake_any_parked(slot_idx);
+            }
+            return;
+        }
+        match unsafe { slots.get_unchecked(slot_idx) }
+            .ring
+            .try_push_with(ring_tid, payload, write_slot)
+        {
+            Ok(owner_parked) => {
+                if Self::has_parked_after_ring_push(parked_atomic, owner_parked) {
+                    self.wake_for_slot(slot_idx);
+                }
+            }
+            Err(returned) => {
+                self.enqueue_external_fallback(into_task(returned), ring_tid, slot_idx, home_idx);
+            }
+        }
+    }
+
+    /// Enqueues a raw unguarded closure directly into the target worker's Chase-Lev deque or fast ring without intermediate copies.
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Closure implementing `RecoverableFunction`.
+    #[inline(always)]
+    pub(crate) fn enqueue_raw<F>(&self, job: F)
+    where
+        F: RecoverableFunction,
+    {
+        self.enqueue_with(job, Self::write_raw_slot::<F>, InlineTask::new_raw::<F>);
+    }
+
+    /// Enqueues `task` wait-free onto the calling worker's Chase-Lev deque or lock-free into a sharded Vyukov inbox.
+    ///
+    /// # Arguments
+    ///
+    /// - `InlineTask` - Task to enqueue.
+    #[inline(always)]
+    pub(crate) fn enqueue(&self, task: InlineTask) {
+        self.enqueue_with(task, Self::write_inline_slot, Self::identity_inline_task);
     }
 
     /// Pushes one packed task into `slots[slot_idx]` (fast ring first, inbox fallback) and wakes if needed.
@@ -2032,21 +2237,20 @@ impl SharedQueue {
         count
     }
 
-    /// Executes strided indices `start, start + 4, ... < count` with register-hoisted 4-way unrolling
-    /// and exact panic recovery.
+    /// Executes strided indices `START, START + 4, ... < count` with compile-time stripe offset,
+    /// register-hoisted 4-way unrolling, and exact panic recovery.
     ///
     /// # Arguments
     ///
-    /// - `usize` - Starting worker stripe index (`0..4`).
     /// - `usize` - Exclusive upper bound.
     /// - `F` - Cloneable static indexed callback.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    fn run_strided_range_4<F>(start: usize, count: usize, f: F)
+    fn run_strided_range_4<F, const START: usize>(count: usize, f: F)
     where
         F: Fn(usize),
     {
-        let mut i: usize = start;
+        let mut i: usize = START;
         loop {
             let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
                 let start_cur: usize = i;
@@ -2151,19 +2355,37 @@ impl SharedQueue {
         let tid: usize = SingleProducerLane::current_tid();
         let active: usize = len.min(count);
         if active == 4 {
-            let mut idx: usize = 0;
-            while idx < 4 {
-                let start: usize = idx;
-                let f: F = job.clone();
-                self.push_batch_task(
-                    tid,
-                    idx,
-                    InlineTask::new_guarded(move || {
-                        Self::run_strided_range_4(start, count, f);
-                    }),
-                );
-                idx += 1;
-            }
+            let f0: F = job.clone();
+            let f1: F = job.clone();
+            let f2: F = job.clone();
+            self.push_batch_task(
+                tid,
+                0,
+                InlineTask::new_guarded(move || {
+                    Self::run_strided_range_4::<F, 0>(count, f0);
+                }),
+            );
+            self.push_batch_task(
+                tid,
+                1,
+                InlineTask::new_guarded(move || {
+                    Self::run_strided_range_4::<F, 1>(count, f1);
+                }),
+            );
+            self.push_batch_task(
+                tid,
+                2,
+                InlineTask::new_guarded(move || {
+                    Self::run_strided_range_4::<F, 2>(count, f2);
+                }),
+            );
+            self.push_batch_task(
+                tid,
+                3,
+                InlineTask::new_guarded(move || {
+                    Self::run_strided_range_4::<F, 3>(count, job);
+                }),
+            );
             return count;
         }
         let mut idx: usize = 0;
@@ -2216,34 +2438,52 @@ impl SharedQueue {
         if len == 4 {
             return self.enqueue_many_4w(tid, count, make_job);
         }
-        let chunk_size: usize = count.div_ceil(len).min(BATCH_STREAM_CHUNK);
+        let chunk_size: usize = count.div_ceil(len).min(PRODUCER_BATCH_DEFAULT_CHUNK);
         let wave_cap: usize = chunk_size * len;
         let mut cursor: usize = 0;
         while cursor < count {
             let wave: usize = (count - cursor).min(wave_cap);
+            let base_rows: usize = wave / len;
+            let rem_lanes: usize = wave - base_rows * len;
             let mut buckets: Vec<Vec<F>> = Vec::with_capacity(len);
+            let mut ptrs: Vec<*mut F> = Vec::with_capacity(len);
             let mut b: usize = 0;
             while b < len {
-                buckets.push(Vec::with_capacity(chunk_size));
+                let cap_b: usize = base_rows + usize::from(b < rem_lanes);
+                let mut vec_b: Vec<F> = Vec::with_capacity(cap_b);
+                ptrs.push(vec_b.as_mut_ptr());
+                buckets.push(vec_b);
                 b += 1;
             }
-            let mut slot_idx: usize = 0;
+            let ptrs_base: *const *mut F = ptrs.as_ptr();
+            let mut row: usize = 0;
             let mut i: usize = 0;
-            while i < wave {
+            while row < base_rows {
+                let mut lane: usize = 0;
+                while lane < len {
+                    unsafe {
+                        (*ptrs_base.add(lane)).add(row).write(make_job(cursor + i));
+                    }
+                    i += 1;
+                    lane += 1;
+                }
+                row += 1;
+            }
+            let mut tail_lane: usize = 0;
+            while tail_lane < rem_lanes {
                 unsafe {
-                    let bucket: &mut Vec<F> = buckets.get_unchecked_mut(slot_idx);
-                    let b_len: usize = bucket.len();
-                    bucket.as_mut_ptr().add(b_len).write(make_job(cursor + i));
-                    bucket.set_len(b_len + 1);
+                    (*ptrs_base.add(tail_lane))
+                        .add(base_rows)
+                        .write(make_job(cursor + i));
                 }
                 i += 1;
-                slot_idx += 1;
-                if slot_idx == len {
-                    slot_idx = 0;
-                }
+                tail_lane += 1;
             }
             for (idx, mut bucket) in buckets.into_iter().enumerate() {
-                let b_len: usize = bucket.len();
+                let b_len: usize = base_rows + usize::from(idx < rem_lanes);
+                unsafe {
+                    bucket.set_len(b_len);
+                }
                 if b_len == 1 {
                     let single: F = unsafe {
                         let item: F = ptr::read(bucket.as_ptr());
@@ -2296,24 +2536,29 @@ impl SharedQueue {
                     let mut cur: usize = start_rem;
                     while cur >= 4 {
                         guard.cur = cur - 1;
-                        let c0: InlineTask = unsafe { ptr::read(batch_ptr.add(cur - 1)) };
-                        c0.run();
+                        unsafe {
+                            InlineTask::run_in_place(batch_ptr.add(cur - 1));
+                        }
                         guard.cur = cur - 2;
-                        let c1: InlineTask = unsafe { ptr::read(batch_ptr.add(cur - 2)) };
-                        c1.run();
+                        unsafe {
+                            InlineTask::run_in_place(batch_ptr.add(cur - 2));
+                        }
                         guard.cur = cur - 3;
-                        let c2: InlineTask = unsafe { ptr::read(batch_ptr.add(cur - 3)) };
-                        c2.run();
+                        unsafe {
+                            InlineTask::run_in_place(batch_ptr.add(cur - 3));
+                        }
                         guard.cur = cur - 4;
-                        let c3: InlineTask = unsafe { ptr::read(batch_ptr.add(cur - 4)) };
-                        c3.run();
+                        unsafe {
+                            InlineTask::run_in_place(batch_ptr.add(cur - 4));
+                        }
                         cur -= 4;
                     }
                     while cur > 0 {
                         cur -= 1;
                         guard.cur = cur;
-                        let child: InlineTask = unsafe { ptr::read(batch_ptr.add(cur)) };
-                        child.run();
+                        unsafe {
+                            InlineTask::run_in_place(batch_ptr.add(cur));
+                        }
                     }
                     if batch_len == 1 {
                         while let Some(tail_child) = own.deque.pop_bottom() {
@@ -2502,14 +2747,14 @@ where
         }
     }
 
-    /// Out-of-line 4-worker full-wave chunk flush keeping `push()` minimal and register-friendly.
+    /// Out-of-line 4-worker full-wave chunk flush keeping `push()` minimal and deferring buffer reallocation until needed.
     ///
     /// # Arguments
     ///
     /// - `&SharedQueue` - Target shared pool queue.
     /// - `usize` - Non-zero calling producer thread token.
-    /// - `&mut [*mut F; 4]` - Inline raw write pointers refreshed with fresh staging buffers.
-    /// - `&mut [Vec<F>; 4]` - Inline owned staging vectors flushed and replaced.
+    /// - `&mut [*mut F; 4]` - Inline raw write pointers cleared until lazily re-armed.
+    /// - `&mut [Vec<F>; 4]` - Inline owned staging vectors flushed into worker rings.
     /// - `usize` - Number of closures written per worker chunk.
     #[cold]
     #[inline(never)]
@@ -2523,6 +2768,7 @@ where
         let mut idx: usize = 0;
         while idx < 4 {
             let mut full: Vec<F> = mem::take(&mut fast_vecs[idx]);
+            fast_ptrs[idx] = ptr::null_mut();
             unsafe {
                 full.set_len(count);
             }
@@ -2537,12 +2783,6 @@ where
                 queue.push_batch_task(tid, idx, InlineTask::new_chunk(full));
             }
             idx += 1;
-        }
-        let mut r_idx: usize = 0;
-        while r_idx < 4 {
-            fast_vecs[r_idx] = Vec::with_capacity(count);
-            fast_ptrs[r_idx] = fast_vecs[r_idx].as_mut_ptr();
-            r_idx += 1;
         }
     }
 
@@ -2668,6 +2908,7 @@ where
             let next_cur: usize = cur + 1;
             if next_cur == limit4 {
                 *fast_cursor = 0;
+                *fast_limit4 = 0;
                 *submitted += limit4;
                 Self::flush_fast_4w_full(queue, *tid, fast_ptrs, fast_vecs, limit4 >> 2);
             } else {
@@ -2713,6 +2954,7 @@ where
             let next_cur: usize = cur + 4;
             if next_cur == limit4 {
                 *fast_cursor = 0;
+                *fast_limit4 = 0;
                 *submitted += limit4;
                 Self::flush_fast_4w_full(queue, *tid, fast_ptrs, fast_vecs, limit4 >> 2);
             } else {
@@ -2812,12 +3054,21 @@ where
             let _: bool = self.push(make_job(idx));
             idx += 1;
         }
+        if count - idx >= 4
+            && ({
+                let Self { fast_limit4, .. } = self;
+                *fast_limit4 == 0
+            })
+        {
+            self.rearm_fast_4w();
+        }
         let Self {
             queue,
             tid,
             fast_ptrs,
             fast_vecs,
             fast_cursor,
+            fast_limit4,
             submitted,
             ..
         } = self;
@@ -2846,6 +3097,16 @@ where
                 cur = 0;
                 *submitted += limit4;
                 Self::flush_fast_4w_full(queue, *tid, fast_ptrs, fast_vecs, chunk);
+                if count - idx >= 4 {
+                    let mut r_idx: usize = 0;
+                    while r_idx < 4 {
+                        fast_vecs[r_idx] = Vec::with_capacity(chunk);
+                        fast_ptrs[r_idx] = fast_vecs[r_idx].as_mut_ptr();
+                        r_idx += 1;
+                    }
+                } else {
+                    *fast_limit4 = 0;
+                }
             }
         }
         *fast_cursor = cur;
@@ -3027,7 +3288,7 @@ impl ThreadPool {
         if queue.is_zero_workers() {
             return Err(SendError(Box::new(job)));
         }
-        queue.enqueue(InlineTask::new_raw(job));
+        queue.enqueue_raw(job);
         Ok(())
     }
 

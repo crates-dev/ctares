@@ -978,3 +978,20 @@ fn test_wave27_raw_delay_general_4x_and_decorrelated_batch_coverage() {
         .collect();
     assert_eq!(batch_out, single_out);
 }
+
+#[test]
+fn test_wave28_const_multiplier_delay_batch_parity() {
+    for mode in [JitterMode::Full, JitterMode::None, JitterMode::Equal] {
+        let policy: RetryPolicy = RetryPolicy::new(16, 250, 30_000)
+            .with_multiplier_tenths(10)
+            .with_jitter(mode);
+        let mut sched_batch: RetrySchedule = policy.start_with_seed(99);
+        let mut sched_single: RetrySchedule = policy.start_with_seed(99);
+        let mut batch_out: Vec<Duration> = Vec::new();
+        sched_batch.delay_batch_into(16, &mut batch_out);
+        let single_out: Vec<Duration> = (0..16usize)
+            .map(|_: usize| sched_single.next_delay().unwrap())
+            .collect();
+        assert_eq!(batch_out, single_out);
+    }
+}

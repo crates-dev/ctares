@@ -12,6 +12,7 @@ pub(crate) struct AlignedBuf<const N: usize> {
 }
 
 /// Per-thread cache of formatted date, datetime, GMT buffers, and 1ms-calibrated clock anchor.
+#[repr(C)]
 pub(crate) struct TimeFormatCache {
     /// Exclusive hardware tick deadline before re-anchoring (`aarch64`/`x86_64`).
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -25,24 +26,33 @@ pub(crate) struct TimeFormatCache {
     /// Exclusive hardware tick deadline for the cached RFC 3339 microsecond buffer (`aarch64`/`x86_64`).
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) rfc3339_us_deadline_ticks: u64,
+    /// Q32.32 fixed-point multiplier converting hardware tick deltas into nanoseconds.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) ticks_to_ns_mul: u64,
+    /// Folded Q32.32 nanosecond tick bias (`-(anchor_ticks * ticks_to_ns_mul) mod 2^64`) on `aarch64`.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) ns_bias_q32: u64,
+    /// Q32.32 fixed-point multiplier converting hardware tick deltas directly into milliseconds.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) ticks_to_ms_mul: u64,
+    /// Folded Q32.32 millisecond tick bias (`anchor_subsec_ms_q32 - anchor_ticks * ticks_to_ms_mul`) on `aarch64`.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) ms_bias_q32: u64,
+    /// Q32.32 fixed-point multiplier converting hardware tick deltas directly into microseconds.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) ticks_to_us_mul: u64,
+    /// Folded Q32.32 microsecond tick bias (`anchor_subsec_us_q32 - anchor_ticks * ticks_to_us_mul`) on `aarch64`.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) us_bias_q32: u64,
     /// Hardware tick counter captured at last wall-clock calibration (`aarch64`/`x86_64`).
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) anchor_ticks: u64,
     /// Hardware tick budget (`<= 1ms` and within `anchor_sec`) before re-anchoring.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) resync_ticks: u64,
-    /// Q32.32 fixed-point multiplier converting hardware tick deltas into nanoseconds.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    pub(crate) ticks_to_ns_mul: u64,
-    /// Q32.32 fixed-point multiplier converting hardware tick deltas directly into milliseconds.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    pub(crate) ticks_to_ms_mul: u64,
     /// Q32.32 fixed-point sub-second millisecond anchor avoiding chained division on millisecond calls.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) anchor_subsec_ms_q32: u64,
-    /// Q32.32 fixed-point multiplier converting hardware tick deltas directly into microseconds.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    pub(crate) ticks_to_us_mul: u64,
     /// Q32.32 fixed-point sub-second microsecond anchor avoiding chained division on microsecond calls.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) anchor_subsec_us_q32: u64,
@@ -68,10 +78,8 @@ pub(crate) struct TimeFormatCache {
     pub(crate) minute: u64,
     /// Cached second (`0..=59`) for `formatted_sec`.
     pub(crate) second: u64,
-    /// Cached `YYYY-MM-DD HH:MM:SS.` ASCII prefix buffer for `anchor_sec`.
+    /// Cached `YYYY-MM-DD HH:MM:SS.` ASCII prefix buffer for `anchor_sec` (first 10 bytes serve as `YYYY-MM-DD`).
     pub(crate) datetime_dot_buf: AlignedBuf<DATETIME_DOT_BUF_LEN>,
-    /// Cached `YYYY-MM-DD` ASCII buffer for `anchor_sec`.
-    pub(crate) date_buf: AlignedBuf<DATE_BUF_LEN>,
     /// Cached RFC 1123 GMT ASCII buffer for `anchor_sec`.
     pub(crate) gmt_buf: AlignedBuf<GMT_BUF_LEN>,
     /// Cached RFC 3339 UTC `YYYY-MM-DDTHH:MM:SSZ` ASCII buffer for `anchor_sec`.

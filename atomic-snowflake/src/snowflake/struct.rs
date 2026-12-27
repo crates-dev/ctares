@@ -1,6 +1,7 @@
 use super::*;
 
 /// A 64-bit time-ordered Snowflake identifier (`[0 | 41-bit ts | 10-bit node | 12-bit seq]`).
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SnowflakeId {
     /// Raw 64-bit encoded Snowflake value.

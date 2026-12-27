@@ -1686,76 +1686,125 @@ impl SlidingWindow {
             let ptr: *const u64 = counters.as_ptr().cast::<u64>();
             unsafe {
                 let vtag_cur: uint64x2_t = vdupq_n_u64(tag_cur << BUCKET_COUNT_BITS);
-                let vtag_prev: uint64x2_t = vdupq_n_u64(tag_prev << BUCKET_COUNT_BITS);
                 let vlim_cur: uint64x2_t = vdupq_n_u64(BUCKET_COUNT_MASK + 1);
-                let vlim_prev: uint64x2_t = vdupq_n_u64(if cur_epoch < SLIDING_WINDOW_LAST_SLOT {
-                    0
-                } else {
-                    BUCKET_COUNT_MASK + 1
-                });
-                let vtag_split: uint64x2_t =
-                    vcombine_u64(vget_low_u64(vtag_cur), vget_low_u64(vtag_prev));
-                let vlim_split: uint64x2_t =
-                    vcombine_u64(vget_low_u64(vlim_cur), vget_low_u64(vlim_prev));
                 let mut acc0: uint64x2_t = vdupq_n_u64(0);
                 let mut acc1: uint64x2_t = vdupq_n_u64(0);
+                let cur_full_pairs: usize = (cur_slot + 1) >> 1;
                 let mut pair: usize = 0;
-                while pair < 8 {
-                    let base: usize = pair * 2;
-                    let (vt, vl): (uint64x2_t, uint64x2_t) = if base < cur_slot {
-                        (vtag_cur, vlim_cur)
-                    } else if base > cur_slot {
-                        (vtag_prev, vlim_prev)
-                    } else {
-                        (vtag_split, vlim_split)
-                    };
-                    let d: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(base)), vt);
-                    let c: uint64x2_t = vandq_u64(d, vcgtq_u64(vl, d));
-                    if (pair & 1) == 0 {
-                        acc0 = vaddq_u64(acc0, c);
-                    } else {
-                        acc1 = vaddq_u64(acc1, c);
+                while pair + 1 < cur_full_pairs {
+                    let d0: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(pair * 2)), vtag_cur);
+                    let d1: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(pair * 2 + 2)), vtag_cur);
+                    acc0 = vaddq_u64(acc0, vandq_u64(d0, vcgtq_u64(vlim_cur, d0)));
+                    acc1 = vaddq_u64(acc1, vandq_u64(d1, vcgtq_u64(vlim_cur, d1)));
+                    pair += 2;
+                }
+                if pair < cur_full_pairs {
+                    let d: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(pair * 2)), vtag_cur);
+                    acc0 = vaddq_u64(acc0, vandq_u64(d, vcgtq_u64(vlim_cur, d)));
+                }
+                let has_prev: bool = cur_epoch >= SLIDING_WINDOW_LAST_SLOT;
+                let vtag_prev: uint64x2_t = vdupq_n_u64(tag_prev << BUCKET_COUNT_BITS);
+                let mut prev_start: usize = cur_full_pairs;
+                if (cur_slot & 1) == 0 {
+                    let vlim_hi: uint64x2_t =
+                        vdupq_n_u64(if has_prev { BUCKET_COUNT_MASK + 1 } else { 0 });
+                    let vtag_split: uint64x2_t =
+                        vcombine_u64(vget_low_u64(vtag_cur), vget_low_u64(vtag_prev));
+                    let vlim_split: uint64x2_t =
+                        vcombine_u64(vget_low_u64(vlim_cur), vget_low_u64(vlim_hi));
+                    let d: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(cur_slot)), vtag_split);
+                    acc1 = vaddq_u64(acc1, vandq_u64(d, vcgtq_u64(vlim_split, d)));
+                    prev_start += 1;
+                }
+                if has_prev {
+                    let mut p: usize = prev_start;
+                    while p + 1 < 8 {
+                        let d0: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(p * 2)), vtag_prev);
+                        let d1: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(p * 2 + 2)), vtag_prev);
+                        acc0 = vaddq_u64(acc0, vandq_u64(d0, vcgtq_u64(vlim_cur, d0)));
+                        acc1 = vaddq_u64(acc1, vandq_u64(d1, vcgtq_u64(vlim_cur, d1)));
+                        p += 2;
                     }
-                    pair += 1;
+                    if p < 8 {
+                        let d: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(p * 2)), vtag_prev);
+                        acc0 = vaddq_u64(acc0, vandq_u64(d, vcgtq_u64(vlim_cur, d)));
+                    }
                 }
                 vaddvq_u64(vaddq_u64(acc0, acc1))
             }
         }
         #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
         {
-            let eff_prev: u64 = if cur_epoch < SLIDING_WINDOW_LAST_SLOT {
-                u64::MAX
-            } else {
-                tag_prev
-            };
+            let has_prev: bool = cur_epoch >= SLIDING_WINDOW_LAST_SLOT;
+            let eff_prev: u64 = if has_prev { tag_prev } else { u64::MAX };
             let ptr: *const __m128i = counters.as_ptr().cast::<__m128i>();
             unsafe {
                 let vtag_cur: __m128i = _mm_set1_epi64x(tag_cur as i64);
                 let vtag_prev: __m128i = _mm_set1_epi64x(eff_prev as i64);
-                let vtag_split: __m128i = _mm_set_epi64x(eff_prev as i64, tag_cur as i64);
                 let vmask: __m128i = _mm_set1_epi64x(BUCKET_COUNT_MASK as i64);
                 let mut acc0: __m128i = _mm_set1_epi64x(0);
                 let mut acc1: __m128i = _mm_set1_epi64x(0);
+                let cur_full_pairs: usize = (cur_slot + 1) >> 1;
                 let mut pair: usize = 0;
-                while pair < 8 {
-                    let base: usize = pair * 2;
-                    let vt: __m128i = if base < cur_slot {
-                        vtag_cur
-                    } else if base > cur_slot {
-                        vtag_prev
-                    } else {
-                        vtag_split
-                    };
+                while pair + 1 < cur_full_pairs {
+                    let w0: __m128i = _mm_loadu_si128(ptr.add(pair));
+                    let w1: __m128i = _mm_loadu_si128(ptr.add(pair + 1));
+                    let m0: __m128i = Self::eq_u64x2_sse2(
+                        _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w0),
+                        vtag_cur,
+                    );
+                    let m1: __m128i = Self::eq_u64x2_sse2(
+                        _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w1),
+                        vtag_cur,
+                    );
+                    acc0 = _mm_add_epi64(acc0, _mm_and_si128(_mm_and_si128(w0, vmask), m0));
+                    acc1 = _mm_add_epi64(acc1, _mm_and_si128(_mm_and_si128(w1, vmask), m1));
+                    pair += 2;
+                }
+                if pair < cur_full_pairs {
                     let w: __m128i = _mm_loadu_si128(ptr.add(pair));
-                    let m: __m128i =
-                        Self::eq_u64x2_sse2(_mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w), vt);
-                    let c: __m128i = _mm_and_si128(_mm_and_si128(w, vmask), m);
-                    if (pair & 1) == 0 {
-                        acc0 = _mm_add_epi64(acc0, c);
-                    } else {
-                        acc1 = _mm_add_epi64(acc1, c);
+                    let m: __m128i = Self::eq_u64x2_sse2(
+                        _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w),
+                        vtag_cur,
+                    );
+                    acc0 = _mm_add_epi64(acc0, _mm_and_si128(_mm_and_si128(w, vmask), m));
+                }
+                let mut prev_start: usize = cur_full_pairs;
+                if (cur_slot & 1) == 0 {
+                    let vtag_split: __m128i = _mm_set_epi64x(eff_prev as i64, tag_cur as i64);
+                    let w: __m128i = _mm_loadu_si128(ptr.add(cur_full_pairs));
+                    let m: __m128i = Self::eq_u64x2_sse2(
+                        _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w),
+                        vtag_split,
+                    );
+                    acc1 = _mm_add_epi64(acc1, _mm_and_si128(_mm_and_si128(w, vmask), m));
+                    prev_start += 1;
+                }
+                if has_prev {
+                    let mut p: usize = prev_start;
+                    while p + 1 < 8 {
+                        let w0: __m128i = _mm_loadu_si128(ptr.add(p));
+                        let w1: __m128i = _mm_loadu_si128(ptr.add(p + 1));
+                        let m0: __m128i = Self::eq_u64x2_sse2(
+                            _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w0),
+                            vtag_prev,
+                        );
+                        let m1: __m128i = Self::eq_u64x2_sse2(
+                            _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w1),
+                            vtag_prev,
+                        );
+                        acc0 = _mm_add_epi64(acc0, _mm_and_si128(_mm_and_si128(w0, vmask), m0));
+                        acc1 = _mm_add_epi64(acc1, _mm_and_si128(_mm_and_si128(w1, vmask), m1));
+                        p += 2;
                     }
-                    pair += 1;
+                    if p < 8 {
+                        let w: __m128i = _mm_loadu_si128(ptr.add(p));
+                        let m: __m128i = Self::eq_u64x2_sse2(
+                            _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w),
+                            vtag_prev,
+                        );
+                        acc0 = _mm_add_epi64(acc0, _mm_and_si128(_mm_and_si128(w, vmask), m));
+                    }
                 }
                 let sum: __m128i = _mm_add_epi64(acc0, acc1);
                 let lo: u64 = _mm_cvtsi128_si64(sum) as u64;
@@ -1818,28 +1867,44 @@ impl SlidingWindow {
     ) -> u64 {
         let (cur_slot, limit): (usize, usize) = bounds;
         let (tag_cur, tag_prev): (u64, u64) = tags;
+        let cur_end: usize = cur_slot + 1;
         let mut total: u64 = 0;
+        let mut idx: usize = 0;
         if !multi_lane {
-            let mut idx: usize = 0;
-            while idx < limit {
-                let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
-                let w0: u64 = unsafe {
+            let shifted_cur: u64 = tag_cur << BUCKET_COUNT_BITS;
+            while idx < cur_end {
+                let d: u64 = unsafe {
                     owner_buckets
                         .get_unchecked(idx)
                         .get_unchecked(0)
                         .load(Ordering::Relaxed)
-                };
-                total += (w0 & BUCKET_COUNT_MASK)
-                    & u64::from((w0 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
+                } ^ shifted_cur;
+                total += d & u64::from(d <= BUCKET_COUNT_MASK).wrapping_neg();
                 idx += 1;
+            }
+            if idx < limit {
+                let shifted_prev: u64 = tag_prev << BUCKET_COUNT_BITS;
+                while idx < limit {
+                    let d: u64 = unsafe {
+                        owner_buckets
+                            .get_unchecked(idx)
+                            .get_unchecked(0)
+                            .load(Ordering::Relaxed)
+                    } ^ shifted_prev;
+                    total += d & u64::from(d <= BUCKET_COUNT_MASK).wrapping_neg();
+                    idx += 1;
+                }
             }
             return total;
         }
-        let mut idx: usize = 0;
-        while idx < limit {
-            let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
+        while idx < cur_end {
             let lanes: &[AtomicU64; OWNER_ILP_LANES] = unsafe { owner_buckets.get_unchecked(idx) };
-            total += Self::sum_owner_lanes(lanes, expected_tag);
+            total += Self::sum_owner_lanes(lanes, tag_cur);
+            idx += 1;
+        }
+        while idx < limit {
+            let lanes: &[AtomicU64; OWNER_ILP_LANES] = unsafe { owner_buckets.get_unchecked(idx) };
+            total += Self::sum_owner_lanes(lanes, tag_prev);
             idx += 1;
         }
         total

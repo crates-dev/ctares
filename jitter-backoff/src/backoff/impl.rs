@@ -784,7 +784,7 @@ impl RetrySchedule {
                             &mut st,
                         )
                     };
-                } else {
+                } else if mult != 10 {
                     while idx < limit && attempt < 31 && base_ms < cap {
                         let cur_base: u64 = base_ms;
                         base_ms = advance_delay_ms(cur_base, mult, cap);
@@ -1000,14 +1000,16 @@ impl RetrySchedule {
                         fill_none_ramp_15x_simd(dst, limit, cap, &mut attempt, &mut base_ms)
                     };
                 }
-                while idx < limit && attempt < 31 && base_ms < cap {
-                    let cur_base: u64 = base_ms;
-                    base_ms = advance_delay_ms(cur_base, mult, cap);
-                    attempt += 1;
-                    unsafe {
-                        dst.add(idx).write(Duration::from_millis(cur_base));
+                if mult != 10 {
+                    while idx < limit && attempt < 31 && base_ms < cap {
+                        let cur_base: u64 = base_ms;
+                        base_ms = advance_delay_ms(cur_base, mult, cap);
+                        attempt += 1;
+                        unsafe {
+                            dst.add(idx).write(Duration::from_millis(cur_base));
+                        }
+                        idx += 1;
                     }
-                    idx += 1;
                 }
                 if idx < limit {
                     let rem_n: usize = limit - idx;
@@ -1132,17 +1134,19 @@ impl RetrySchedule {
                         )
                     };
                 }
-                while idx < limit && attempt < 31 && base_ms < cap {
-                    let cur_base: u64 = base_ms;
-                    base_ms = advance_delay_ms(cur_base, mult, cap);
-                    attempt += 1;
-                    st = st.wrapping_add(JITTER_MIX_INC);
-                    let half: u64 = cur_base >> 1;
-                    let ms: u64 = half + rand_inclusive(splitmix_rand(st), cur_base - half);
-                    unsafe {
-                        dst.add(idx).write(Duration::from_millis(ms));
+                if mult != 10 {
+                    while idx < limit && attempt < 31 && base_ms < cap {
+                        let cur_base: u64 = base_ms;
+                        base_ms = advance_delay_ms(cur_base, mult, cap);
+                        attempt += 1;
+                        st = st.wrapping_add(JITTER_MIX_INC);
+                        let half: u64 = cur_base >> 1;
+                        let ms: u64 = half + rand_inclusive(splitmix_rand(st), cur_base - half);
+                        unsafe {
+                            dst.add(idx).write(Duration::from_millis(ms));
+                        }
+                        idx += 1;
                     }
-                    idx += 1;
                 }
                 if idx < limit {
                     let plateau: u64 = base_ms;

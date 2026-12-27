@@ -303,7 +303,7 @@ where
         *len as usize
     }
 
-    /// Drops all occupied entries and resets this table to its zero-allocation empty state.
+    /// Drops all occupied entries using 16-byte SIMD control scans and resets this table to its zero-allocation empty state.
     pub(super) fn clear(&mut self) {
         let Self {
             cap,
@@ -314,19 +314,26 @@ where
             ctrl,
         } = self;
         let cap_val: usize = *cap as usize;
-        let ctrl_slice: &[u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
-            &inline_ctrl[..cap_val]
-        } else {
-            ctrl
-        };
-        let mut idx: usize = 0;
-        while idx < cap_val {
-            if ctrl_slice[idx] >= SLOT_OCCUPIED_BIT {
-                unsafe {
-                    slots.get_unchecked_mut(idx).assume_init_drop();
+        if *len > 0 {
+            let ctrl_slice: &[u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
+                &inline_ctrl[..cap_val]
+            } else {
+                ctrl
+            };
+            let mut group: usize = 0;
+            while group < cap_val {
+                let group_vec: CtrlGroup =
+                    unsafe { Self::load_ctrl_group(ctrl_slice.as_ptr(), group) };
+                let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                while occ != 0 {
+                    let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                    unsafe {
+                        slots.get_unchecked_mut(idx).assume_init_drop();
+                    }
+                    occ &= occ - 1;
                 }
+                group += CTRL_GROUP_WIDTH;
             }
-            idx += 1;
         }
         *cap = 0;
         *len = 0;
@@ -868,14 +875,19 @@ where
             } else {
                 ctrl
             };
-            let mut idx: usize = 0;
-            while idx < old_cap {
-                if old_ctrl[idx] >= SLOT_OCCUPIED_BIT {
+            let mut group: usize = 0;
+            while group < old_cap {
+                let group_vec: CtrlGroup =
+                    unsafe { Self::load_ctrl_group(old_ctrl.as_ptr(), group) };
+                let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                while occ != 0 {
+                    let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                     let slot: BroadcastSlot<T> =
                         unsafe { old_slots.get_unchecked(idx).assume_init_read() };
                     Self::place_unique(dst_ctrl, slots, slot);
+                    occ &= occ - 1;
                 }
-                idx += 1;
+                group += CTRL_GROUP_WIDTH;
             }
         }
         *cap = new_cap as u32;
@@ -2558,6 +2570,9 @@ where
         let key_ref: &str = key.as_ref();
         let map: &BroadcastMapStorage<T> = self.get();
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        if shard.count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
         guard
             .get_by_hash(hash, key_ref)
@@ -2581,6 +2596,9 @@ where
         let key_ref: &str = key.as_ref();
         let map: &BroadcastMapStorage<T> = self.get();
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        if shard.count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
         guard
             .get_by_hash(hash, key_ref)
@@ -4128,6 +4146,9 @@ where
         let key_ref: &str = key.as_ref();
         let map: &BroadcastMapStorage<T> = self.get();
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        if shard.count.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
         guard.get_by_hash(hash, key_ref).is_some()
     }
@@ -4149,6 +4170,9 @@ where
         let key_ref: &str = key.as_ref();
         let map: &BroadcastMapStorage<T> = self.get();
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        if shard.count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
         guard.get_by_hash(hash, key_ref).cloned()
     }
