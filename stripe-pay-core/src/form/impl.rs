@@ -29,18 +29,29 @@ impl FormField {
     #[inline]
     pub fn percent_encode(raw: &str) -> String {
         let bytes: &[u8] = raw.as_bytes();
-        if bytes.len() <= STACK_PERCENT_ENCODE_LIMIT {
+        let len: usize = bytes.len();
+        if len == 0 {
+            return String::new();
+        }
+        if len <= STACK_PERCENT_ENCODE_LIMIT {
+            let mut direct: Vec<u8> = Vec::with_capacity(len);
+            if unsafe { Self::copy_form_1to1_raw(bytes, direct.as_mut_ptr()) } {
+                unsafe {
+                    direct.set_len(len);
+                    return String::from_utf8_unchecked(direct);
+                }
+            }
             let mut stack: [MaybeUninit<u8>; STACK_PERCENT_ENCODE_BUF] =
                 [MaybeUninit::uninit(); STACK_PERCENT_ENCODE_BUF];
             let stack_ptr: *mut u8 = stack.as_mut_ptr().cast::<u8>();
             // SAFETY: `bytes.len() <= 170` produces at most 510 bytes (`<= STACK_PERCENT_ENCODE_BUF`).
             let written: usize = unsafe { Self::percent_encode_raw(bytes, stack_ptr) };
-            let mut out: Vec<u8> = Vec::with_capacity(written);
-            // SAFETY: `out` has capacity `written` and `stack_ptr[..written]` is pure ASCII.
+            direct.reserve_exact(written);
+            // SAFETY: `direct` has capacity `>= written` and `stack_ptr[..written]` is pure ASCII.
             unsafe {
-                copy_nonoverlapping(stack_ptr, out.as_mut_ptr(), written);
-                out.set_len(written);
-                return String::from_utf8_unchecked(out);
+                copy_nonoverlapping(stack_ptr, direct.as_mut_ptr(), written);
+                direct.set_len(written);
+                return String::from_utf8_unchecked(direct);
             }
         }
         Self::percent_encode_long(raw)
@@ -698,6 +709,89 @@ impl FormField {
             idx += 1;
         }
         (extra, has_space)
+    }
+
+    /// Copies `bytes` directly to `dst` mapping `' ' -> '+'` using hoisted NEON classification tables.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw input bytes.
+    /// - `*mut u8` - Destination pointer with at least `bytes.len()` writable bytes.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(hi_tbl, lo_tbl, mask0f, vspace, vplus)` vectors.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff every byte encoded 1-to-1 into `dst[..bytes.len()]`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) unsafe fn copy_form_1to1_raw_neon_hoisted(
+        bytes: &[u8],
+        dst: *mut u8,
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+    ) -> bool {
+        let len: usize = bytes.len();
+        let src: *const u8 = bytes.as_ptr();
+        if len >= 16 {
+            let (hi_tbl, lo_tbl, mask0f, vspace, vplus): (
+                uint8x16_t,
+                uint8x16_t,
+                uint8x16_t,
+                uint8x16_t,
+                uint8x16_t,
+            ) = consts;
+            unsafe {
+                let mut all_ok: uint8x16_t = vdupq_n_u8(0xFF);
+                let mut idx: usize = 0;
+                while idx + 16 <= len {
+                    let v: uint8x16_t = vld1q_u8(src.add(idx));
+                    let ok: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
+                    );
+                    let mapped: uint8x16_t = vbslq_u8(vceqq_u8(v, vspace), vplus, v);
+                    vst1q_u8(dst.add(idx), mapped);
+                    all_ok = vandq_u8(all_ok, ok);
+                    idx += 16;
+                }
+                if idx < len {
+                    let tail: usize = len - 16;
+                    let v: uint8x16_t = vld1q_u8(src.add(tail));
+                    let ok: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
+                    );
+                    let mapped: uint8x16_t = vbslq_u8(vceqq_u8(v, vspace), vplus, v);
+                    vst1q_u8(dst.add(tail), mapped);
+                    all_ok = vandq_u8(all_ok, ok);
+                }
+                return vminvq_u8(all_ok) != 0;
+            }
+        }
+        let mut idx: usize = 0;
+        let mut ok_mask: u8 = 1;
+        unsafe {
+            while idx + 4 <= len {
+                let m0: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx) as usize);
+                let m1: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx + 1) as usize);
+                let m2: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx + 2) as usize);
+                let m3: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx + 3) as usize);
+                ok_mask &= u8::from((m0 != 0) & (m1 != 0) & (m2 != 0) & (m3 != 0));
+                write_unaligned(
+                    dst.add(idx).cast::<u32>(),
+                    u32::from_ne_bytes([m0, m1, m2, m3]),
+                );
+                idx += 4;
+            }
+            while idx < len {
+                let m: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx) as usize);
+                ok_mask &= u8::from(m != 0);
+                *dst.add(idx) = m;
+                idx += 1;
+            }
+        }
+        ok_mask != 0
     }
 
     /// Copies `bytes` directly to `dst` mapping `' ' -> '+'` while verifying no byte requires `%XX` escaping.
@@ -1662,10 +1756,10 @@ impl FormParams {
             idx += 1;
         }
         let sep_bytes: usize = count * 2 - 1;
-        if count <= STACK_SORT_LIMIT && raw_kv_len * 3 + sep_bytes <= STACK_FORM_ENCODE_BUF {
-            let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
-                [MaybeUninit::uninit(); STACK_FORM_ENCODE_BUF];
-            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        if count <= STACK_SORT_LIMIT {
+            let exact_total: usize = raw_kv_len + sep_bytes;
+            let mut out: Vec<u8> = Vec::with_capacity(exact_total);
+            let base: *mut u8 = out.as_mut_ptr();
             let mut pos: usize = 0;
             let mut already_sorted: bool = true;
             let mut check_i: usize = 1;
@@ -1676,9 +1770,9 @@ impl FormParams {
                 }
                 check_i += 1;
             }
-            // SAFETY: Maximum encoded length `raw_kv_len * 3 + sep_bytes <= STACK_FORM_ENCODE_BUF`.
-            unsafe {
-                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            let all_clean: bool = unsafe {
+                #[cfg(target_arch = "aarch64")]
+                #[cfg(target_endian = "little")]
                 let neon_consts: (
                     uint8x16_t,
                     uint8x16_t,
@@ -1692,6 +1786,7 @@ impl FormParams {
                     vdupq_n_u8(SPACE),
                     vdupq_n_u8(PLUS_BYTE),
                 );
+                let mut clean: bool = true;
                 if already_sorted {
                     let mut out_idx: usize = 0;
                     while out_idx < count {
@@ -1699,26 +1794,32 @@ impl FormParams {
                             *base.add(pos) = FORM_PAIR_BYTE;
                             pos += 1;
                         }
-                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                        {
-                            let f: &FormField = &fields[out_idx];
-                            let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
-                                f.get_key().as_bytes(),
-                                base.add(pos),
-                                neon_consts,
-                            );
-                            *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
-                            let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
-                                f.get_value().as_bytes(),
-                                base.add(pos + k_len + 1),
-                                neon_consts,
-                            );
-                            pos += k_len + 1 + v_len;
-                        }
+                        let f: &FormField = fields.get_unchecked(out_idx);
+                        let kb: &[u8] = f.get_key().as_bytes();
+                        let vb: &[u8] = f.get_value().as_bytes();
+                        #[cfg(target_arch = "aarch64")]
+                        #[cfg(target_endian = "little")]
+                        let k_ok: bool = FormField::copy_form_1to1_raw_neon_hoisted(
+                            kb,
+                            base.add(pos),
+                            neon_consts,
+                        );
                         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-                        {
-                            pos += Self::write_encoded_field_raw(&fields[out_idx], base.add(pos));
-                        }
+                        let k_ok: bool = FormField::copy_form_1to1_raw(kb, base.add(pos));
+                        pos += kb.len();
+                        *base.add(pos) = FORM_KEY_VALUE_BYTE;
+                        pos += 1;
+                        #[cfg(target_arch = "aarch64")]
+                        #[cfg(target_endian = "little")]
+                        let v_ok: bool = FormField::copy_form_1to1_raw_neon_hoisted(
+                            vb,
+                            base.add(pos),
+                            neon_consts,
+                        );
+                        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                        let v_ok: bool = FormField::copy_form_1to1_raw(vb, base.add(pos));
+                        pos += vb.len();
+                        clean &= k_ok & v_ok;
                         out_idx += 1;
                     }
                 } else {
@@ -1730,37 +1831,46 @@ impl FormParams {
                             *base.add(pos) = FORM_PAIR_BYTE;
                             pos += 1;
                         }
-                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                        {
-                            let f: &FormField = &fields[order[out_idx] as usize];
-                            let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
-                                f.get_key().as_bytes(),
-                                base.add(pos),
-                                neon_consts,
-                            );
-                            *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
-                            let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
-                                f.get_value().as_bytes(),
-                                base.add(pos + k_len + 1),
-                                neon_consts,
-                            );
-                            pos += k_len + 1 + v_len;
-                        }
+                        let f: &FormField = fields.get_unchecked(order[out_idx] as usize);
+                        let kb: &[u8] = f.get_key().as_bytes();
+                        let vb: &[u8] = f.get_value().as_bytes();
+                        #[cfg(target_arch = "aarch64")]
+                        #[cfg(target_endian = "little")]
+                        let k_ok: bool = FormField::copy_form_1to1_raw_neon_hoisted(
+                            kb,
+                            base.add(pos),
+                            neon_consts,
+                        );
                         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-                        {
-                            pos += Self::write_encoded_field_raw(
-                                &fields[order[out_idx] as usize],
-                                base.add(pos),
-                            );
-                        }
+                        let k_ok: bool = FormField::copy_form_1to1_raw(kb, base.add(pos));
+                        pos += kb.len();
+                        *base.add(pos) = FORM_KEY_VALUE_BYTE;
+                        pos += 1;
+                        #[cfg(target_arch = "aarch64")]
+                        #[cfg(target_endian = "little")]
+                        let v_ok: bool = FormField::copy_form_1to1_raw_neon_hoisted(
+                            vb,
+                            base.add(pos),
+                            neon_consts,
+                        );
+                        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                        let v_ok: bool = FormField::copy_form_1to1_raw(vb, base.add(pos));
+                        pos += vb.len();
+                        clean &= k_ok & v_ok;
                         out_idx += 1;
                     }
                 }
-                let mut out: Vec<u8> = Vec::with_capacity(pos);
-                copy_nonoverlapping(base, out.as_mut_ptr(), pos);
-                out.set_len(pos);
-                return String::from_utf8_unchecked(out);
+                clean
+            };
+            if all_clean {
+                unsafe {
+                    out.set_len(exact_total);
+                    return String::from_utf8_unchecked(out);
+                }
             }
+            let mut out_str: String = unsafe { String::from_utf8_unchecked(out) };
+            self.encode_into(&mut out_str);
+            return out_str;
         }
         Self::encode_slow(fields, raw_kv_len + sep_bytes)
     }
@@ -2271,8 +2381,32 @@ impl FormParams {
     /// - `String` - the encoded request body.
     #[inline]
     pub fn encode_create_customer(email: Option<&str>, description: Option<&str>) -> String {
-        if email.is_none() && description.is_none() {
-            return String::new();
+        match (email, description) {
+            (None, None) => return String::new(),
+            (None, Some(text)) => {
+                let text_bytes: &[u8] = text.as_bytes();
+                let exact_total: usize = FORM_DESCRIPTION_EQ.len() + text_bytes.len();
+                let mut out: Vec<u8> = Vec::with_capacity(exact_total);
+                let base: *mut u8 = out.as_mut_ptr();
+                let clean: bool = unsafe {
+                    copy_nonoverlapping(
+                        FORM_DESCRIPTION_EQ.as_ptr(),
+                        base,
+                        FORM_DESCRIPTION_EQ.len(),
+                    );
+                    FormField::copy_form_1to1_raw(text_bytes, base.add(FORM_DESCRIPTION_EQ.len()))
+                };
+                if clean {
+                    unsafe {
+                        out.set_len(exact_total);
+                        return String::from_utf8_unchecked(out);
+                    }
+                }
+                let mut out_str: String = unsafe { String::from_utf8_unchecked(out) };
+                Self::encode_create_customer_into(None, Some(text), &mut out_str);
+                return out_str;
+            }
+            (Some(_), _) => {}
         }
         let desc_max: usize = match description {
             Some(text) => FORM_DESCRIPTION_EQ.len() + text.len() * 3,

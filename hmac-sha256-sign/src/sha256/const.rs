@@ -14,8 +14,28 @@ pub(crate) const SHA256_INIT_STATE: [u32; 8] = [
     0x5be0_cd19,
 ];
 /// Lowercase hexadecimal ASCII alphabet for NEON `vqtbl1q_u8` lookups.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
 pub(crate) const HEX_LOWER_ALPHABET: &[u8; 16] = b"0123456789abcdef";
+
+/// 64-byte NEON `vqtbx4q_u8` hex decode table indexed by `byte.wrapping_sub(b'0')` (`0x80` = invalid).
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
+pub(crate) const HEX_DECODE_NEON_64: [u8; 64] = {
+    let mut tbl: [u8; 64] = [0x80; 64];
+    let mut i: u8 = 0;
+    while i < 10 {
+        tbl[i as usize] = i;
+        i += 1;
+    }
+    let mut j: u8 = 0;
+    while j < 6 {
+        tbl[(b'A' - b'0' + j) as usize] = 10 + j;
+        tbl[(b'a' - b'0' + j) as usize] = 10 + j;
+        j += 1;
+    }
+    tbl
+};
 
 /// NEON `vqtbl1q_u8` shuffle tables mapping the last `k` bytes of a 16-byte tail load into big-endian `u32x4` words.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

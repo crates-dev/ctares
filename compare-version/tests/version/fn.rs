@@ -686,3 +686,36 @@ fn test_compare_packed_mixed_and_prerelease_sort_r69() {
         );
     }
 }
+
+#[test]
+fn test_matches_comparator_and_satisfies_all_packed_u64_r96() {
+    assert!(CompareVersion::matches_comparator("1.2.3", "^1.0.0").unwrap());
+    assert!(!CompareVersion::matches_comparator("1.2.3", "^1.3.0").unwrap());
+    assert!(!CompareVersion::matches_comparator("2.0.0", "^1.0.0").unwrap());
+    assert!(CompareVersion::matches_comparator("1.2.3", "~1.2.0").unwrap());
+    assert!(!CompareVersion::matches_comparator("1.2.3", "~1.2.4").unwrap());
+    assert!(!CompareVersion::matches_comparator("1.3.0", "~1.2.0").unwrap());
+    assert!(CompareVersion::matches_comparator("1.2.3", "=1.2.3").unwrap());
+    assert!(!CompareVersion::matches_comparator("1.2.3", "=1.2.4").unwrap());
+    assert!(CompareVersion::matches_comparator("1.2.3", ">=1.2.3").unwrap());
+    assert!(CompareVersion::matches_comparator("1.2.3", ">1.2.2").unwrap());
+    assert!(CompareVersion::matches_comparator("1.2.3", "<=1.2.3").unwrap());
+    assert!(CompareVersion::matches_comparator("1.2.3", "<1.2.4").unwrap());
+    assert!(CompareVersion::matches_comparator("1.2.3", ">=1.2.0-alpha.1").unwrap());
+    assert!(CompareVersion::matches_comparator("1.2.3", "").is_err());
+    assert!(CompareVersion::matches_comparator("1.2.3", "!1.0.0").is_err());
+    assert!(CompareVersion::matches_comparator("1.2.3", ">").is_err());
+    assert!(CompareVersion::matches_comparator("1.2.3", "<").is_err());
+    let all_ops: [&str; 7] = [
+        "^1.0.0", "~1.2.0", "=1.2.3", ">=1.2.0", ">1.0.0", "<=1.2.3", "<2.0.0",
+    ];
+    assert!(CompareVersion::satisfies_all("1.2.3", &all_ops).unwrap());
+    assert!(!CompareVersion::satisfies_all("1.2.3", &["^1.3.0"]).unwrap());
+    assert!(!CompareVersion::satisfies_all("1.2.3", &["^2.0.0"]).unwrap());
+    assert!(!CompareVersion::satisfies_all("1.2.3", &["~1.2.4"]).unwrap());
+    assert!(!CompareVersion::satisfies_all("1.2.3", &["~1.3.0"]).unwrap());
+    assert!(CompareVersion::satisfies_all("1.2.3", &[">=1.2", ">=1.2.0-alpha.1"]).unwrap());
+    assert!(!CompareVersion::satisfies_all("1.2.3", &[">=2.0.0-alpha.1"]).unwrap());
+    assert!(CompareVersion::satisfies_all("1.2.3", &["!1.0.0"]).is_err());
+    assert!(CompareVersion::satisfies_all("1.2.3", &["=1.bad.0"]).is_err());
+}

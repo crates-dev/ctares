@@ -44,7 +44,7 @@ use std::{
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
-    ptr::copy_nonoverlapping,
+    ptr::{copy_nonoverlapping, write_unaligned},
     slice,
     sync::{
         self, Arc, OnceLock, PoisonError,

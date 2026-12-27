@@ -419,38 +419,48 @@ impl Context {
     /// - `usize` - Number of ASCII digit bytes written (`1..=5`).
     #[inline(always)]
     pub(crate) unsafe fn write_u16_ascii(value: u16, dst: *mut u8) -> usize {
-        let pairs: *const u8 = DIGIT_PAIRS.as_ptr();
         unsafe {
             if value >= 10_000 {
                 let d0: u16 = value / 10_000;
                 let rem4: u16 = value - d0 * 10_000;
-                let hi: usize = ((rem4 / 100) as usize) * 2;
-                let lo: usize = ((rem4 % 100) as usize) * 2;
+                let hi: u16 = rem4 / 100;
+                let lo: u16 = rem4 - hi * 100;
                 *dst = b'0' + (d0 as u8);
-                *dst.add(1) = *pairs.add(hi);
-                *dst.add(2) = *pairs.add(hi + 1);
-                *dst.add(3) = *pairs.add(lo);
-                *dst.add(4) = *pairs.add(lo + 1);
+                write_unaligned(
+                    dst.add(1).cast::<u16>(),
+                    *DIGIT_PAIRS_U16.get_unchecked(hi as usize),
+                );
+                write_unaligned(
+                    dst.add(3).cast::<u16>(),
+                    *DIGIT_PAIRS_U16.get_unchecked(lo as usize),
+                );
                 5
             } else if value >= 1_000 {
-                let hi: usize = ((value / 100) as usize) * 2;
-                let lo: usize = ((value % 100) as usize) * 2;
-                *dst = *pairs.add(hi);
-                *dst.add(1) = *pairs.add(hi + 1);
-                *dst.add(2) = *pairs.add(lo);
-                *dst.add(3) = *pairs.add(lo + 1);
+                let hi: u16 = value / 100;
+                let lo: u16 = value - hi * 100;
+                write_unaligned(
+                    dst.cast::<u16>(),
+                    *DIGIT_PAIRS_U16.get_unchecked(hi as usize),
+                );
+                write_unaligned(
+                    dst.add(2).cast::<u16>(),
+                    *DIGIT_PAIRS_U16.get_unchecked(lo as usize),
+                );
                 4
             } else if value >= 100 {
                 let h: u16 = value / 100;
-                let lo: usize = ((value - h * 100) as usize) * 2;
+                let lo: u16 = value - h * 100;
                 *dst = b'0' + (h as u8);
-                *dst.add(1) = *pairs.add(lo);
-                *dst.add(2) = *pairs.add(lo + 1);
+                write_unaligned(
+                    dst.add(1).cast::<u16>(),
+                    *DIGIT_PAIRS_U16.get_unchecked(lo as usize),
+                );
                 3
             } else if value >= 10 {
-                let idx: usize = (value as usize) * 2;
-                *dst = *pairs.add(idx);
-                *dst.add(1) = *pairs.add(idx + 1);
+                write_unaligned(
+                    dst.cast::<u16>(),
+                    *DIGIT_PAIRS_U16.get_unchecked(value as usize),
+                );
                 2
             } else {
                 *dst = b'0' + (value as u8);
@@ -459,40 +469,26 @@ impl Context {
         }
     }
 
-    /// Formats a `u8` in base-10 ASCII directly into `dst` via a two-digit lookup table.
+    /// Formats a `u8` in base-10 ASCII followed by `'.'` via a branchless 256-entry packed LUT.
     ///
     /// # Arguments
     ///
     /// - `u8` - Unsigned 8-bit octet (`0..=255`).
-    /// - `*mut u8` - Destination pointer with at least 3 writable bytes.
+    /// - `*mut u8` - Destination pointer with at least 4 writable bytes.
     ///
     /// # Returns
     ///
-    /// - `usize` - Number of ASCII digit bytes written (`1..=3`).
+    /// - `usize` - Number of bytes written including the trailing `'.'` (`2..=4`).
     #[inline(always)]
-    unsafe fn write_u8_ascii(value: u8, dst: *mut u8) -> usize {
-        let pairs: *const u8 = DIGIT_PAIRS.as_ptr();
+    unsafe fn write_u8_dot_ascii(value: u8, dst: *mut u8) -> usize {
+        let packed: u64 = unsafe { *U8_DOT_PACKED.get_unchecked(value as usize) };
         unsafe {
-            if value >= 100 {
-                let h: u8 = value / 100;
-                let rem: usize = ((value - h * 100) as usize) * 2;
-                *dst = b'0' + h;
-                *dst.add(1) = *pairs.add(rem);
-                *dst.add(2) = *pairs.add(rem + 1);
-                3
-            } else if value >= 10 {
-                let idx: usize = (value as usize) * 2;
-                *dst = *pairs.add(idx);
-                *dst.add(1) = *pairs.add(idx + 1);
-                2
-            } else {
-                *dst = b'0' + value;
-                1
-            }
+            write_unaligned(dst.cast::<u32>(), packed as u32);
         }
+        (packed >> 32) as usize
     }
 
-    /// Formats a 16-bit IPv6 hextet in lowercase hexadecimal without leading zeros directly into `dst`.
+    /// Formats a 16-bit IPv6 hextet in lowercase hexadecimal without leading zeros via a branchless LUT.
     ///
     /// # Arguments
     ///
@@ -504,28 +500,14 @@ impl Context {
     /// - `usize` - Number of lowercase ASCII hex digits written (`1..=4`).
     #[inline(always)]
     unsafe fn write_u16_hex(value: u16, dst: *mut u8) -> usize {
-        let hex: *const u8 = HEX_LOWER.as_ptr();
+        let hi: u16 = unsafe { *HEX_PAIR_LE.get_unchecked((value >> 8) as usize) };
+        let lo: u16 = unsafe { *HEX_PAIR_LE.get_unchecked((value & 0xFF) as usize) };
+        let skip: u32 = (value | 1).leading_zeros() >> 2;
+        let word_le: u32 = (u32::from(hi) | (u32::from(lo) << 16)) >> (skip * 8);
         unsafe {
-            if value >= 0x1000 {
-                *dst = *hex.add(((value >> 12) & 0xF) as usize);
-                *dst.add(1) = *hex.add(((value >> 8) & 0xF) as usize);
-                *dst.add(2) = *hex.add(((value >> 4) & 0xF) as usize);
-                *dst.add(3) = *hex.add((value & 0xF) as usize);
-                4
-            } else if value >= 0x0100 {
-                *dst = *hex.add(((value >> 8) & 0xF) as usize);
-                *dst.add(1) = *hex.add(((value >> 4) & 0xF) as usize);
-                *dst.add(2) = *hex.add((value & 0xF) as usize);
-                3
-            } else if value >= 0x0010 {
-                *dst = *hex.add(((value >> 4) & 0xF) as usize);
-                *dst.add(1) = *hex.add((value & 0xF) as usize);
-                2
-            } else {
-                *dst = *hex.add((value & 0xF) as usize);
-                1
-            }
+            write_unaligned(dst.cast::<u32>(), word_le.to_le());
         }
+        (4 - skip) as usize
     }
 
     /// Formats an RFC 5952 IPv6 socket address (`[ip]:port`) into an exact-sized `String` without `fmt::Display`.
@@ -551,40 +533,19 @@ impl Context {
                 let prefix: &[u8; 7] = b"::ffff:";
                 copy_nonoverlapping(prefix.as_ptr(), base.add(pos), 7);
                 pos += 7;
-                pos += Self::write_u8_ascii((segs[6] >> 8) as u8, base.add(pos));
-                *base.add(pos) = b'.';
-                pos += 1;
-                pos += Self::write_u8_ascii((segs[6] & 0xFF) as u8, base.add(pos));
-                *base.add(pos) = b'.';
-                pos += 1;
-                pos += Self::write_u8_ascii((segs[7] >> 8) as u8, base.add(pos));
-                *base.add(pos) = b'.';
-                pos += 1;
-                pos += Self::write_u8_ascii((segs[7] & 0xFF) as u8, base.add(pos));
+                pos += Self::write_u8_dot_ascii((segs[6] >> 8) as u8, base.add(pos));
+                pos += Self::write_u8_dot_ascii((segs[6] & 0xFF) as u8, base.add(pos));
+                pos += Self::write_u8_dot_ascii((segs[7] >> 8) as u8, base.add(pos));
+                pos += Self::write_u8_dot_ascii((segs[7] & 0xFF) as u8, base.add(pos));
+                pos -= 1;
             } else {
-                let mut best_start: usize = 0;
-                let mut best_len: usize = 0;
-                let mut cur_start: usize = 0;
-                let mut cur_len: usize = 0;
-                let mut idx: usize = 0;
-                while idx < 8 {
-                    if segs[idx] == 0 {
-                        if cur_len == 0 {
-                            cur_start = idx;
-                        }
-                        cur_len += 1;
-                        if cur_len > best_len {
-                            best_start = cur_start;
-                            best_len = cur_len;
-                        }
-                    } else {
-                        cur_len = 0;
-                    }
-                    idx += 1;
-                }
-                if best_len < 2 {
-                    best_len = 0;
-                }
+                let z_lo: u8 = (u8::from(segs[0] == 0) | (u8::from(segs[1] == 0) << 1))
+                    | ((u8::from(segs[2] == 0) << 2) | (u8::from(segs[3] == 0) << 3));
+                let z_hi: u8 = ((u8::from(segs[4] == 0) << 4) | (u8::from(segs[5] == 0) << 5))
+                    | ((u8::from(segs[6] == 0) << 6) | (u8::from(segs[7] == 0) << 7));
+                let run: u8 = *IPV6_ZERO_RUN.get_unchecked((z_lo | z_hi) as usize);
+                let best_start: usize = (run >> 4) as usize;
+                let best_len: usize = (run & 0x0F) as usize;
                 let mut i: usize = 0;
                 while i < 8 {
                     if best_len > 0 && i == best_start {
@@ -630,18 +591,11 @@ impl Context {
                 let mut out: Vec<u8> = Vec::with_capacity(21);
                 let dst: *mut u8 = out.as_mut_ptr();
                 unsafe {
-                    let mut pos: usize = Self::write_u8_ascii(octs[0], dst);
-                    *dst.add(pos) = b'.';
-                    pos += 1;
-                    pos += Self::write_u8_ascii(octs[1], dst.add(pos));
-                    *dst.add(pos) = b'.';
-                    pos += 1;
-                    pos += Self::write_u8_ascii(octs[2], dst.add(pos));
-                    *dst.add(pos) = b'.';
-                    pos += 1;
-                    pos += Self::write_u8_ascii(octs[3], dst.add(pos));
-                    *dst.add(pos) = COLON_BYTE;
-                    pos += 1;
+                    let mut pos: usize = Self::write_u8_dot_ascii(octs[0], dst);
+                    pos += Self::write_u8_dot_ascii(octs[1], dst.add(pos));
+                    pos += Self::write_u8_dot_ascii(octs[2], dst.add(pos));
+                    pos += Self::write_u8_dot_ascii(octs[3], dst.add(pos));
+                    *dst.add(pos - 1) = COLON_BYTE;
                     pos += Self::write_u16_ascii(v4.port(), dst.add(pos));
                     out.set_len(pos);
                     String::from_utf8_unchecked(out)

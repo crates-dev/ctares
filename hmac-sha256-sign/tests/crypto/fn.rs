@@ -1176,3 +1176,26 @@ fn test_base64url_decode_bytes_and_into_capacity_r93() {
     assert_eq!(reused, b"abc");
     assert!(!Base64Url::decode_into(b"a", &mut reused));
 }
+
+#[test]
+fn test_constant_time_eq_64b_and_hex_decode_neon_r96() {
+    let a64: [u8; 64] = *b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let mut b64: [u8; 64] = a64;
+    assert!(Sha256::constant_time_eq(&a64, &b64));
+    b64[0] ^= 1;
+    assert!(!Sha256::constant_time_eq(&a64, &b64));
+    b64[0] ^= 1;
+    b64[63] ^= 1;
+    assert!(!Sha256::constant_time_eq(&a64, &b64));
+    let mut out: Vec<u8> = Vec::new();
+    let hex64: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert!(Sha256::hex_decode_into(hex64, &mut out));
+    assert_eq!(out.len(), 32);
+    let hex64_bad: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85g";
+    assert!(!Sha256::hex_decode_into(hex64_bad, &mut out));
+    let hex96: String = format!("{hex64}0123456789ABCDEF0123456789abcdef");
+    assert!(Sha256::hex_decode_into(&hex96, &mut out));
+    assert_eq!(out.len(), 48);
+    let hex96_bad: String = format!("{hex64}0123456789ABCDEF0123456789abcde:");
+    assert!(!Sha256::hex_decode_into(&hex96_bad, &mut out));
+}

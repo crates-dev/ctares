@@ -476,12 +476,15 @@ impl ElementConfig {
 
     /// Writes `(prefix, secret, mid, locale, suffix)` into `out` in a single fused SIMD copy-and-check pass.
     ///
+    /// When `raw_locale` is empty, copies `default_tail` directly in one `copy_nonoverlapping` call
+    /// and skips scanning the known-clean `"en"` default locale.
+    ///
     /// # Arguments
     ///
     /// - `&mut String` - Reusable destination buffer cleared before writing.
     /// - `&str` - Client secret string.
-    /// - `&str` - Effective locale string.
-    /// - `(&[u8], &[u8], &[u8], usize)` - `(prefix, mid, suffix, fixed_len)`.
+    /// - `&str` - Requested locale string (empty selects `default_tail`).
+    /// - `(&[u8], &[u8], &[u8], &[u8], usize)` - `(prefix, mid, suffix, default_tail, fixed_len)`.
     ///
     /// # Returns
     ///
@@ -490,8 +493,8 @@ impl ElementConfig {
     fn write_options_parts_into(
         out: &mut String,
         secret_str: &str,
-        locale_str: &str,
-        parts: (&[u8], &[u8], &[u8], usize),
+        raw_locale: &str,
+        parts: (&[u8], &[u8], &[u8], &[u8], usize),
     ) -> Result<(), ElementError> {
         out.clear();
         let secret: &[u8] = secret_str.as_bytes();
@@ -502,10 +505,42 @@ impl ElementConfig {
         {
             return Err(ElementError::MissingClientSecret);
         }
-        let (prefix, mid, suffix, fixed_len): (&[u8], &[u8], &[u8], usize) = parts;
-        let locale: &[u8] = locale_str.as_bytes();
-        let total: usize = fixed_len + secret.len() + locale.len();
+        let (prefix, mid, suffix, default_tail, fixed_len): (&[u8], &[u8], &[u8], &[u8], usize) =
+            parts;
         let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        if raw_locale.is_empty() {
+            let total: usize = prefix.len() + secret.len() + default_tail.len();
+            if buf.capacity() < total {
+                buf.reserve(total);
+            }
+            let dst: *mut u8 = buf.as_mut_ptr();
+            // SAFETY: `buf` has capacity `>= total` and all slices are valid UTF-8.
+            let secret_clean: bool = unsafe {
+                copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+                let clean: bool = Self::copy_if_json_clean(secret, dst.add(prefix.len()));
+                copy_nonoverlapping(
+                    default_tail.as_ptr(),
+                    dst.add(prefix.len() + secret.len()),
+                    default_tail.len(),
+                );
+                clean
+            };
+            if secret_clean {
+                unsafe {
+                    buf.set_len(total);
+                }
+                return Ok(());
+            }
+            Self::write_options_escaped_slow(
+                buf,
+                secret,
+                DEFAULT_LOCALE.as_bytes(),
+                (prefix, mid, suffix, fixed_len),
+            );
+            return Ok(());
+        }
+        let locale: &[u8] = raw_locale.as_bytes();
+        let total: usize = fixed_len + secret.len() + locale.len();
         if buf.capacity() < total {
             buf.reserve(total);
         }
@@ -530,8 +565,95 @@ impl ElementConfig {
             }
             return Ok(());
         }
-        Self::write_options_escaped_slow(buf, secret, locale, parts);
+        Self::write_options_escaped_slow(buf, secret, locale, (prefix, mid, suffix, fixed_len));
         Ok(())
+    }
+
+    /// Allocates and populates an options `String` directly without redundant clear or capacity checks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Client secret string.
+    /// - `&str` - Requested locale string (empty selects `default_tail`).
+    /// - `(&[u8], &[u8], &[u8], &[u8], usize)` - `(prefix, mid, suffix, default_tail, fixed_len)`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, ElementError>` - Rendered JSON options or `MissingClientSecret`.
+    #[inline(always)]
+    fn build_options_parts(
+        secret_str: &str,
+        raw_locale: &str,
+        parts: (&[u8], &[u8], &[u8], &[u8], usize),
+    ) -> Result<String, ElementError> {
+        let secret: &[u8] = secret_str.as_bytes();
+        if secret.is_empty()
+            || (secret[0].wrapping_sub(ASCII_PRINTABLE_MIN + 1)
+                >= (ASCII_MAX_BYTE - ASCII_PRINTABLE_MIN - 1)
+                && !Self::has_non_whitespace(secret_str))
+        {
+            return Err(ElementError::MissingClientSecret);
+        }
+        let (prefix, mid, suffix, default_tail, fixed_len): (&[u8], &[u8], &[u8], &[u8], usize) =
+            parts;
+        if raw_locale.is_empty() {
+            let total: usize = prefix.len() + secret.len() + default_tail.len();
+            let mut buf: Vec<u8> = Vec::with_capacity(total);
+            let dst: *mut u8 = buf.as_mut_ptr();
+            let secret_clean: bool = unsafe {
+                copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+                let clean: bool = Self::copy_if_json_clean(secret, dst.add(prefix.len()));
+                copy_nonoverlapping(
+                    default_tail.as_ptr(),
+                    dst.add(prefix.len() + secret.len()),
+                    default_tail.len(),
+                );
+                clean
+            };
+            if secret_clean {
+                unsafe {
+                    buf.set_len(total);
+                    return Ok(String::from_utf8_unchecked(buf));
+                }
+            }
+            Self::write_options_escaped_slow(
+                &mut buf,
+                secret,
+                DEFAULT_LOCALE.as_bytes(),
+                (prefix, mid, suffix, fixed_len),
+            );
+            return Ok(unsafe { String::from_utf8_unchecked(buf) });
+        }
+        let locale: &[u8] = raw_locale.as_bytes();
+        let total: usize = fixed_len + secret.len() + locale.len();
+        let mut buf: Vec<u8> = Vec::with_capacity(total);
+        let dst: *mut u8 = buf.as_mut_ptr();
+        let all_clean: bool = unsafe {
+            let mut offset: usize = 0;
+            copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+            offset += prefix.len();
+            let secret_clean: bool = Self::copy_if_json_clean(secret, dst.add(offset));
+            offset += secret.len();
+            copy_nonoverlapping(mid.as_ptr(), dst.add(offset), mid.len());
+            offset += mid.len();
+            let locale_clean: bool = Self::copy_if_json_clean(locale, dst.add(offset));
+            offset += locale.len();
+            copy_nonoverlapping(suffix.as_ptr(), dst.add(offset), suffix.len());
+            secret_clean & locale_clean
+        };
+        if all_clean {
+            unsafe {
+                buf.set_len(total);
+                return Ok(String::from_utf8_unchecked(buf));
+            }
+        }
+        Self::write_options_escaped_slow(
+            &mut buf,
+            secret,
+            locale,
+            (prefix, mid, suffix, fixed_len),
+        );
+        Ok(unsafe { String::from_utf8_unchecked(buf) })
     }
 
     /// Render the options object Stripe.js expects directly into a reusable `String`.
@@ -550,11 +672,12 @@ impl ElementConfig {
         Self::write_options_parts_into(
             out,
             self.get_client_secret(),
-            self.effective_locale(),
+            self.get_locale(),
             (
                 OPTIONS_PREFIX,
                 OPTIONS_MID,
                 OPTIONS_SUFFIX,
+                OPTIONS_DEFAULT_TAIL,
                 OPTIONS_FIXED_LEN,
             ),
         )
@@ -573,25 +696,17 @@ impl ElementConfig {
     ///   `MissingClientSecret` when the configuration is unusable.
     #[inline(always)]
     pub fn build_options(&self) -> Result<String, ElementError> {
-        let secret_str: &str = self.get_client_secret();
-        let locale_str: &str = self.effective_locale();
-        let mut out: String = if !secret_str.is_empty() {
-            String::with_capacity(OPTIONS_FIXED_LEN + secret_str.len() + locale_str.len())
-        } else {
-            String::new()
-        };
-        Self::write_options_parts_into(
-            &mut out,
-            secret_str,
-            locale_str,
+        Self::build_options_parts(
+            self.get_client_secret(),
+            self.get_locale(),
             (
                 OPTIONS_PREFIX,
                 OPTIONS_MID,
                 OPTIONS_SUFFIX,
+                OPTIONS_DEFAULT_TAIL,
                 OPTIONS_FIXED_LEN,
             ),
-        )?;
-        Ok(out)
+        )
     }
 
     /// Render a strict RFC 8259 JSON options object directly into a reusable `String`.
@@ -610,11 +725,12 @@ impl ElementConfig {
         Self::write_options_parts_into(
             out,
             self.get_client_secret(),
-            self.effective_locale(),
+            self.get_locale(),
             (
                 JSON_OPTIONS_PREFIX,
                 JSON_OPTIONS_MID,
                 JSON_OPTIONS_SUFFIX,
+                JSON_OPTIONS_DEFAULT_TAIL,
                 JSON_OPTIONS_FIXED_LEN,
             ),
         )
@@ -627,25 +743,17 @@ impl ElementConfig {
     /// - `Result<String, ElementError>` - Strict JSON payload, or `MissingClientSecret` when unusable.
     #[inline(always)]
     pub fn build_options_json(&self) -> Result<String, ElementError> {
-        let secret_str: &str = self.get_client_secret();
-        let locale_str: &str = self.effective_locale();
-        let mut out: String = if !secret_str.is_empty() {
-            String::with_capacity(JSON_OPTIONS_FIXED_LEN + secret_str.len() + locale_str.len())
-        } else {
-            String::new()
-        };
-        Self::write_options_parts_into(
-            &mut out,
-            secret_str,
-            locale_str,
+        Self::build_options_parts(
+            self.get_client_secret(),
+            self.get_locale(),
             (
                 JSON_OPTIONS_PREFIX,
                 JSON_OPTIONS_MID,
                 JSON_OPTIONS_SUFFIX,
+                JSON_OPTIONS_DEFAULT_TAIL,
                 JSON_OPTIONS_FIXED_LEN,
             ),
-        )?;
-        Ok(out)
+        )
     }
 
     /// Return whether the page has loaded the Stripe.js global.

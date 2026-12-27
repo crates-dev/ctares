@@ -210,6 +210,36 @@ impl GlobPattern {
         *case_insensitive
     }
 
+    /// Out-of-line case-insensitive fallback that ASCII-lowercases `candidate` into a stack or heap buffer.
+    ///
+    /// Keeping the 256-byte stack buffer out of [`GlobPattern::is_match`] avoids stack-frame setup on
+    /// fast prefilter rejections and zero-copy simple branch matches.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate string to ASCII-lowercase and match.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if any compiled branch matches the lowercased candidate.
+    #[cold]
+    #[inline(never)]
+    fn is_match_ci_lower_fallback(&self, candidate: &str) -> bool {
+        let bytes: &[u8] = candidate.as_bytes();
+        let len: usize = bytes.len();
+        if len <= 256 {
+            let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+            let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            unsafe {
+                ascii_lowercase_simd_into(bytes, dst);
+                let lowered: &str = from_utf8_unchecked(from_raw_parts(dst.cast_const(), len));
+                return self.is_match_branches(lowered);
+            }
+        }
+        let lowered: String = candidate.to_ascii_lowercase();
+        self.is_match_branches(&lowered)
+    }
+
     /// Returns whether `candidate` matches this compiled glob pattern.
     ///
     /// # Arguments
@@ -271,23 +301,21 @@ impl GlobPattern {
                     }
                 }
             }
-            if len <= 256 {
-                let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
-                let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
-                unsafe {
-                    ascii_lowercase_simd_into(bytes, dst);
-                    let lowered: &str = from_utf8_unchecked(from_raw_parts(dst.cast_const(), len));
-                    return self.is_match_branches(lowered);
+            let mut all_handled: bool = true;
+            for branch in branches {
+                match try_match_branch_ci(branch, candidate) {
+                    Some(true) => return true,
+                    Some(false) => {}
+                    None => {
+                        all_handled = false;
+                        break;
+                    }
                 }
             }
-            if branches.len() == 1
-                && let Some(matched) =
-                    try_match_branch_ci(unsafe { branches.get_unchecked(0) }, candidate)
-            {
-                return matched;
+            if all_handled {
+                return false;
             }
-            let lowered: String = candidate.to_ascii_lowercase();
-            return self.is_match_branches(&lowered);
+            return self.is_match_ci_lower_fallback(candidate);
         }
         self.is_match_raw(candidate)
     }

@@ -1011,6 +1011,29 @@ impl Utf8Chunker {
         let mut i: usize = 0;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         unsafe {
+            while i + 256 <= len {
+                let p: *const u8 = ptr.add(i);
+                let o0: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vld1q_u8(p), vld1q_u8(p.add(16))),
+                    vorrq_u8(vld1q_u8(p.add(32)), vld1q_u8(p.add(48))),
+                );
+                let o1: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vld1q_u8(p.add(64)), vld1q_u8(p.add(80))),
+                    vorrq_u8(vld1q_u8(p.add(96)), vld1q_u8(p.add(112))),
+                );
+                let o2: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vld1q_u8(p.add(128)), vld1q_u8(p.add(144))),
+                    vorrq_u8(vld1q_u8(p.add(160)), vld1q_u8(p.add(176))),
+                );
+                let o3: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vld1q_u8(p.add(192)), vld1q_u8(p.add(208))),
+                    vorrq_u8(vld1q_u8(p.add(224)), vld1q_u8(p.add(240))),
+                );
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(o0, o1), vorrq_u8(o2, o3))) >= 0x80 {
+                    return false;
+                }
+                i += 256;
+            }
             while i + 64 <= len {
                 let v0: uint8x16_t = vld1q_u8(ptr.add(i));
                 let v1: uint8x16_t = vld1q_u8(ptr.add(i + 16));
@@ -1792,7 +1815,7 @@ impl Utf8Chunker {
         let mut written: usize = 0;
         let mut pos: usize = 0;
         let stride4: usize = max_chars.saturating_mul(4);
-        if max_chars <= 64 && len >= 64 && Self::is_all_ascii_simd(bytes) {
+        if len >= 64 && Self::is_all_ascii_simd(bytes) {
             let step2: usize = max_chars * 2;
             let step3: usize = max_chars * 3;
             while pos + stride4 <= len {
@@ -1821,28 +1844,6 @@ impl Utf8Chunker {
                 out.set_len(written);
             }
             return;
-        }
-        if max_chars > 64 && stride4 <= len {
-            let step2: usize = max_chars * 2;
-            let step3: usize = max_chars * 3;
-            while pos + stride4 <= len {
-                if Self::is_all_ascii_simd(unsafe { bytes.get_unchecked(pos..pos + stride4) }) {
-                    unsafe {
-                        dst.add(written)
-                            .write(input.get_unchecked(pos..pos + max_chars));
-                        dst.add(written + 1)
-                            .write(input.get_unchecked(pos + max_chars..pos + step2));
-                        dst.add(written + 2)
-                            .write(input.get_unchecked(pos + step2..pos + step3));
-                        dst.add(written + 3)
-                            .write(input.get_unchecked(pos + step3..pos + stride4));
-                    }
-                    written += 4;
-                    pos += stride4;
-                    continue;
-                }
-                break;
-            }
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         #[cfg(target_endian = "little")]
