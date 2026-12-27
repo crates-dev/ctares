@@ -112,6 +112,91 @@ fn extract_pair(bytes: &[u8], seed: u64) -> (u64, u64) {
     }
 }
 
+/// Computes four independent WyHash-style 64-bit digests for uniform `8..=16`-byte keys without per-key length branching.
+///
+/// # Arguments
+///
+/// - `[*const u8; 4]` - Four key data pointers each having `len` readable bytes.
+/// - `usize` - Common key byte length (`8..=16`).
+///
+/// # Returns
+///
+/// - `[u64; 4]` - Four 64-bit digests matching [`hash_one`] bit-for-bit.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn hash_one_4_same_len_8_16(ptrs: [*const u8; 4], len: usize) -> [u64; 4] {
+    let seed: u64 = FNV_OFFSET ^ (len as u64);
+    let tail: usize = len - 8;
+    let [p0, p1, p2, p3]: [*const u8; 4] = ptrs;
+    unsafe {
+        let a0: u64 = u64::from_le(p0.cast::<u64>().read_unaligned());
+        let b0: u64 = u64::from_le(p0.add(tail).cast::<u64>().read_unaligned());
+        let a1: u64 = u64::from_le(p1.cast::<u64>().read_unaligned());
+        let b1: u64 = u64::from_le(p1.add(tail).cast::<u64>().read_unaligned());
+        let a2: u64 = u64::from_le(p2.cast::<u64>().read_unaligned());
+        let b2: u64 = u64::from_le(p2.add(tail).cast::<u64>().read_unaligned());
+        let a3: u64 = u64::from_le(p3.cast::<u64>().read_unaligned());
+        let b3: u64 = u64::from_le(p3.add(tail).cast::<u64>().read_unaligned());
+        [
+            wymix(a0 ^ MIX_M2, b0 ^ seed),
+            wymix(a1 ^ MIX_M2, b1 ^ seed),
+            wymix(a2 ^ MIX_M2, b2 ^ seed),
+            wymix(a3 ^ MIX_M2, b3 ^ seed),
+        ]
+    }
+}
+
+/// Computes four independent WyHash-style 64-bit digests for uniform `17..=32`-byte keys without per-key length branching.
+///
+/// # Arguments
+///
+/// - `[*const u8; 4]` - Four key data pointers each having `len` readable bytes.
+/// - `usize` - Common key byte length (`17..=32`).
+///
+/// # Returns
+///
+/// - `[u64; 4]` - Four 64-bit digests matching [`hash_one`] bit-for-bit.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn hash_one_4_same_len_17_32(ptrs: [*const u8; 4], len: usize) -> [u64; 4] {
+    let seed: u64 = FNV_OFFSET ^ (len as u64);
+    let tail16: usize = len - 16;
+    let tail8: usize = len - 8;
+    let [p0, p1, p2, p3]: [*const u8; 4] = ptrs;
+    unsafe {
+        let a0: u64 = u64::from_le(p0.cast::<u64>().read_unaligned()).wrapping_add(
+            u64::from_le(p0.add(tail16).cast::<u64>().read_unaligned()).rotate_left(29),
+        ) ^ MIX_M1;
+        let b0: u64 = u64::from_le(p0.add(8).cast::<u64>().read_unaligned()).wrapping_add(
+            u64::from_le(p0.add(tail8).cast::<u64>().read_unaligned()).rotate_left(35),
+        ) ^ MIX_INC;
+        let a1: u64 = u64::from_le(p1.cast::<u64>().read_unaligned()).wrapping_add(
+            u64::from_le(p1.add(tail16).cast::<u64>().read_unaligned()).rotate_left(29),
+        ) ^ MIX_M1;
+        let b1: u64 = u64::from_le(p1.add(8).cast::<u64>().read_unaligned()).wrapping_add(
+            u64::from_le(p1.add(tail8).cast::<u64>().read_unaligned()).rotate_left(35),
+        ) ^ MIX_INC;
+        let a2: u64 = u64::from_le(p2.cast::<u64>().read_unaligned()).wrapping_add(
+            u64::from_le(p2.add(tail16).cast::<u64>().read_unaligned()).rotate_left(29),
+        ) ^ MIX_M1;
+        let b2: u64 = u64::from_le(p2.add(8).cast::<u64>().read_unaligned()).wrapping_add(
+            u64::from_le(p2.add(tail8).cast::<u64>().read_unaligned()).rotate_left(35),
+        ) ^ MIX_INC;
+        let a3: u64 = u64::from_le(p3.cast::<u64>().read_unaligned()).wrapping_add(
+            u64::from_le(p3.add(tail16).cast::<u64>().read_unaligned()).rotate_left(29),
+        ) ^ MIX_M1;
+        let b3: u64 = u64::from_le(p3.add(8).cast::<u64>().read_unaligned()).wrapping_add(
+            u64::from_le(p3.add(tail8).cast::<u64>().read_unaligned()).rotate_left(35),
+        ) ^ MIX_INC;
+        [
+            wymix(a0 ^ MIX_M2, b0 ^ seed),
+            wymix(a1 ^ MIX_M2, b1 ^ seed),
+            wymix(a2 ^ MIX_M2, b2 ^ seed),
+            wymix(a3 ^ MIX_M2, b3 ^ seed),
+        ]
+    }
+}
+
 /// Computes four independent WyHash-style 64-bit digests in parallel for 4x multiplication ILP.
 ///
 /// # Arguments

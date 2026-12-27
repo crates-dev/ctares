@@ -222,6 +222,9 @@ fn flush_md_clean_run(
     has_clean_sep: bool,
 ) {
     if clean_run_end > clean_run_start {
+        if out.is_empty() {
+            out.reserve(input.len() + 16);
+        }
         out.push_str(&input[clean_run_start..clean_run_end]);
     }
     if need_sep_blank && !has_clean_sep {
@@ -229,22 +232,22 @@ fn flush_md_clean_run(
     }
 }
 
-/// Attempts zero-CST Prettier 3.7.4 formatting for clean top-level ASCII Markdown composed of ATX headings, tight lists, ASCII GFM tables, and fenced code blocks.
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean top-level ASCII Markdown, returning `Cow::Borrowed` with zero allocation when already canonical.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw Markdown source text.
+/// - `&'a str` - Raw Markdown source text.
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Formatted Markdown on fast-path hit, or `None` to fall back to `tidy::markdown`.
-pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
+/// - `Option<Cow<'a, str>>` - Borrowed or newly formatted Markdown on fast-path hit, or `None` to fall back to `tidy::markdown`.
+pub(crate) fn try_format_markdown_fast_cow<'a>(input: &'a str) -> Option<Cow<'a, str>> {
     let bytes: &[u8] = input.as_bytes();
     let total_len: usize = bytes.len();
     if total_len == 0 {
         return None;
     }
-    let mut out: String = String::with_capacity(total_len + 16);
+    let mut out: String = String::new();
     let mut clean_run_start: usize = 0;
     let mut clean_run_end: usize = 0;
     let mut prev_block: FastMdBlockKind = FastMdBlockKind::None;
@@ -694,6 +697,9 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
         }
         return None;
     }
+    if out.is_empty() && clean_run_start == 0 && !has_clean_sep {
+        return Some(Cow::Borrowed(input));
+    }
     if clean_run_end > clean_run_start {
         let flush_end: usize = clean_run_end - usize::from(has_clean_sep);
         out.push_str(&input[clean_run_start..flush_end]);
@@ -701,7 +707,21 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
     if out.is_empty() {
         return None;
     }
-    Some(out)
+    Some(Cow::Owned(out))
+}
+
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean top-level ASCII Markdown composed of ATX headings, tight lists, ASCII GFM tables, and fenced code blocks.
+///
+/// # Arguments
+///
+/// - `&str` - Raw Markdown source text.
+///
+/// # Returns
+///
+/// - `Option<String>` - Formatted Markdown on fast-path hit, or `None` to fall back to `tidy::markdown`.
+#[inline]
+pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
+    try_format_markdown_fast_cow(input).map(Cow::into_owned)
 }
 
 /// Formats Markdown at a specific line width and embedded recursion depth.

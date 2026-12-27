@@ -1363,3 +1363,28 @@ fn codec_public_constants_crc32_and_malformed_varint_and_tag_errors() {
     let big_bytes: Vec<u8> = EngramCodec::encode(&huge_i64_snap).unwrap();
     assert_eq!(EngramCodec::decode(&big_bytes).unwrap(), huge_i64_snap);
 }
+
+#[test]
+fn codec_round83_three_byte_u16_delta_measure_encode_decode_coverage() {
+    let mut snap: BrainSnapshot = BrainSnapshot::default();
+    snap.set_config(BrainConfig::rich());
+    snap.get_mut_cortex()
+        .set_next_segment_id(2)
+        .set_distal_segments(vec![DendriticSegment::new(
+            1,
+            0,
+            SegmentKind::Distal,
+            0,
+            vec![Synapse::new(0, 140), Synapse::new(20_000, 140)],
+        )]);
+    let encoded: Vec<u8> = EngramCodec::encode(&snap).unwrap();
+    let breakdown: CodecBreakdown = EngramCodec::inspect(&encoded).unwrap();
+    assert!(breakdown.get_cortex_bytes() > 0);
+    let decoded: BrainSnapshot = EngramCodec::decode(&encoded).unwrap();
+    assert_eq!(decoded, snap);
+    let brain: EngramBrain = EngramBrain::from_bytes(&encoded).unwrap();
+    let stats: BrainStats = brain.inspect().unwrap();
+    assert!(stats.get_codec().get_cortex_bytes() > 0);
+    let brain_bytes: Vec<u8> = brain.to_bytes().unwrap();
+    assert_eq!(brain_bytes, encoded);
+}

@@ -872,10 +872,10 @@ impl EngramCodec {
             let recall_count: u32 = reader.read_u32_varint()?;
             let replay_count: u32 = reader.read_u32_varint()?;
             let pattern_bits: Vec<u16> = reader.read_delta_u16(max_bits, limit)?;
-            let pattern: Sdr = Sdr::from_bits(width, pattern_bits)?;
+            let pattern: Sdr = Sdr::from_sorted_unchecked(width, pattern_bits);
             let context: Option<Sdr> = if (flags & EP_HAS_CTX) != 0 {
                 let ctx_bits: Vec<u16> = reader.read_delta_u16(max_bits, limit)?;
-                Some(Sdr::from_bits(width, ctx_bits)?)
+                Some(Sdr::from_sorted_unchecked(width, ctx_bits))
             } else {
                 None
             };

@@ -304,3 +304,35 @@ fn test_round71_ipv6_simd_17_39_branch_coverage() {
         );
     }
 }
+
+#[test]
+fn test_round83_ipv6_display_and_simd_parse_or_host_coverage() {
+    assert_eq!(
+        Ipv6Cidr::parse_or_host("000:0000:0000:0000:0000:0000:0000:00000"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv6Cidr::parse_or_host("2001:0db8:0000:0000:0000:0000:0000:00001"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    let cases: [(Ipv6Addr, u8); 10] = [
+        (Ipv6Addr::UNSPECIFIED, 0),
+        (Ipv6Addr::LOCALHOST, 128),
+        (Ipv6Addr::from_str("::ffff:192.0.2.1").unwrap(), 128),
+        (
+            Ipv6Addr::new(0x2001, 0x0db8, 0x00ab, 0x000c, 1, 2, 3, 4),
+            128,
+        ),
+        (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32),
+        (Ipv6Addr::new(0x2001, 0, 0, 1, 0, 2, 0, 3), 128),
+        (Ipv6Addr::new(0, 0, 0, 1, 2, 3, 4, 5), 128),
+        (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 1, 0, 0, 0), 128),
+        (Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 8),
+        (Ipv6Addr::new(0x2001, 0x0db8, 0x1234, 0, 0, 0, 0, 0), 64),
+    ];
+    for (addr, pfx) in cases {
+        let cidr: Ipv6Cidr = Ipv6Cidr::new(addr, pfx).unwrap();
+        let expected: String = format!("{}/{pfx}", cidr.network());
+        assert_eq!(cidr.to_string(), expected);
+    }
+}

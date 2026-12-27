@@ -467,3 +467,15 @@ fn memory_round76_normalize_symbol_cow_and_unicode_negation_coverage() {
         .get_answer()
         .to_owned();
 }
+
+#[test]
+fn memory_round83_rebuild_metadata_existing_symbol_and_labelled_coverage() {
+    let mut mem: GroundedMemory = GroundedMemory::new();
+    let tsv_in: &str = "symbol\tsym_r83\nlabelled\tlbl_r83\tlabelled body r83\n";
+    let imported: usize = mem.import_exchange_str(tsv_in, DataFormat::Tsv);
+    assert_eq!(imported, 2);
+    let bytes: Vec<u8> = mem.to_bytes().unwrap();
+    let restored: GroundedMemory = GroundedMemory::from_bytes(&bytes).unwrap();
+    assert!(!restored.recall_text("sym_r83", 3).is_empty());
+    assert!(!restored.recall_text("labelled body r83", 3).is_empty());
+}

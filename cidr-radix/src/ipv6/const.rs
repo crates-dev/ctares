@@ -58,6 +58,16 @@ pub(crate) const SWAR_NIBBLE_MASK: u64 = 0x0F0F_0F0F_0F0F_0F0F;
 /// SWAR multiplier packing 8 per-byte bit-0 flags into the top byte (`bits 56..64`).
 pub(crate) const SWAR_PACK_BITS_MAGIC: u64 = 0x0102_0408_1020_4080;
 
+/// Colon bitmask for a full 39-byte canonical IPv6 address (`xxxx:xxxx:...:xxxx`, colons at 4, 9, 14, 19, 24, 29, 34).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const IPV6_FULL_39_COLON_MASK: u64 = 0x0000_0004_2108_4210;
+
+/// Lowercase ASCII hexadecimal digits for direct RFC 5952 IPv6 CIDR formatting.
+pub(crate) const IPV6_HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+
+/// Maximum stack buffer length needed for canonical `Ipv6Cidr` formatting (`39` addr + `/` + `3` prefix digits).
+pub(crate) const IPV6_DISPLAY_BUF_LEN: usize = 43;
+
 /// Per-lane bit weight table used by ARM64 NEON to pack 16 byte masks into a `u16` bitmask.
 #[cfg(target_arch = "aarch64")]
 pub(crate) const IPV6_NEON_BITMASK: [u8; 16] =

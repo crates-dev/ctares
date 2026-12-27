@@ -196,6 +196,62 @@ pub(crate) fn format_text_by_kind(kind: FileFormatKind, path: &Path, input: &str
     }
 }
 
+/// Formats text content in memory using a pre-classified `FileFormatKind`, returning `Cow::Borrowed` when a fast path confirms canonical formatting with zero allocation.
+///
+/// # Arguments
+///
+/// - `FileFormatKind` - Pre-classified formatting strategy.
+/// - `&Path` - Source file path hint.
+/// - `&'a str` - Raw UTF-8 file content.
+///
+/// # Returns
+///
+/// - `Cow<'a, str>` - Borrowed unchanged text on canonical fast-path hit, or owned formatted text.
+#[inline]
+pub(crate) fn format_text_by_kind_cow<'a>(
+    kind: FileFormatKind,
+    path: &Path,
+    input: &'a str,
+) -> Cow<'a, str> {
+    match kind {
+        FileFormatKind::Markdown => {
+            if let Some(fast) = try_format_markdown_fast_cow(input) {
+                return fast;
+            }
+            Cow::Owned(format_markdown_inner(input, PRETTIER_PRINT_WIDTH, 0))
+        }
+        FileFormatKind::Yaml => {
+            let needs_rc_path: bool = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name: &str| FMT_NAME_YAML.contains(&name));
+            if !needs_rc_path && let Some(fast) = try_format_yaml_fast_cow(input) {
+                return fast;
+            }
+            Cow::Owned(format_yaml_with_path(input, path))
+        }
+        FileFormatKind::Json => {
+            if let Some(fast) = try_format_json_fast_cow(input, false) {
+                return fast;
+            }
+            Cow::Owned(format_text_by_kind(kind, path, input))
+        }
+        FileFormatKind::JsonStringify => {
+            if let Some(fast) = try_format_json_fast_cow(input, true) {
+                return fast;
+            }
+            Cow::Owned(format_text_by_kind(kind, path, input))
+        }
+        FileFormatKind::Toml => {
+            if let Some(fast) = try_format_toml_fast_cow(input) {
+                return fast;
+            }
+            Cow::Owned(format_text_by_kind(kind, path, input))
+        }
+        _ => Cow::Owned(format_text_by_kind(kind, path, input)),
+    }
+}
+
 /// Formats a single file on disk (or checks it in `--check` mode) reusing `read_buf` across files.
 ///
 /// # Arguments
@@ -221,10 +277,12 @@ pub(crate) fn format_single_text_file(
     {
         return Ok(None);
     }
-    let formatted: String = format_text_by_kind(kind, file_path, read_buf);
-    if formatted != *read_buf {
+    let formatted: Cow<'_, str> = format_text_by_kind_cow(kind, file_path, read_buf);
+    if let Cow::Owned(owned) = formatted
+        && owned != *read_buf
+    {
         if !check {
-            fs::write(file_path, formatted)?;
+            fs::write(file_path, owned)?;
         }
         return Ok(Some(file_path.display().to_string()));
     }

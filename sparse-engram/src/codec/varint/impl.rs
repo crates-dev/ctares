@@ -325,14 +325,58 @@ impl CodecWriter {
     where
         F: Fn(&T) -> u16,
     {
-        self.reserve(VarintCodec::u64_len(items.len() as u64).saturating_add(items.len()));
+        if self.get_count_only() {
+            let mut total: usize = VarintCodec::u64_len(items.len() as u64);
+            let mut base: u16 = 0;
+            for (idx, item) in items.iter().enumerate() {
+                let value: u16 = get_value(item);
+                let delta: u16 = if idx == 0 { value } else { value - base };
+                total += if delta < 0x80 {
+                    1
+                } else if delta < 0x4000 {
+                    2
+                } else {
+                    3
+                };
+                base = value;
+            }
+            *self.get_mut_written() += total;
+            return;
+        }
+        let max_bytes: usize =
+            VarintCodec::u64_len(items.len() as u64).saturating_add(items.len().saturating_mul(3));
+        self.reserve(max_bytes);
         self.write_usize_varint(items.len());
+        let buffer: &mut Vec<u8> = self.get_mut_buffer();
+        let old_len: usize = buffer.len();
+        let mut dst: *mut u8 = unsafe { buffer.as_mut_ptr().add(old_len) };
+        let start_ptr: *mut u8 = dst;
         let mut base: u16 = 0;
         for (idx, item) in items.iter().enumerate() {
             let value: u16 = get_value(item);
             let delta: u16 = if idx == 0 { value } else { value - base };
-            self.write_u16_varint(delta);
             base = value;
+            unsafe {
+                if delta < 0x80 {
+                    dst.write(delta as u8);
+                    dst = dst.add(1);
+                } else if delta < 0x4000 {
+                    dst.write(((delta as u8) & LOW_7_MASK) | CONT_BIT);
+                    dst.add(1).write((delta >> SHIFT_STEP) as u8);
+                    dst = dst.add(2);
+                } else {
+                    dst.write(((delta as u8) & LOW_7_MASK) | CONT_BIT);
+                    dst.add(1)
+                        .write((((delta >> SHIFT_STEP) as u8) & LOW_7_MASK) | CONT_BIT);
+                    dst.add(2).write((delta >> (SHIFT_STEP * 2)) as u8);
+                    dst = dst.add(3);
+                }
+            }
+        }
+        let written: usize = unsafe { dst.offset_from(start_ptr) as usize };
+        // SAFETY: `buffer` had at least `items.len() * 3` spare capacity and `written <= items.len() * 3` bytes were written.
+        unsafe {
+            buffer.set_len(old_len + written);
         }
     }
 }
@@ -474,14 +518,26 @@ impl<'a> CodecReader<'a> {
     /// - `Result<u64, EngramError>` - Decoded integer or EOF/corruption error.
     #[inline]
     pub(crate) fn read_u64_varint(&mut self) -> Result<u64, EngramError> {
-        let first: u8 = self.read_u8()?;
+        let data: &'a [u8] = self.get_data();
+        let len: usize = data.len();
+        let mut pos: usize = self.get_offset();
+        if pos >= len {
+            return Err(EngramError::UnexpectedEof);
+        }
+        let first: u8 = unsafe { *data.get_unchecked(pos) };
+        pos += 1;
         if first < CONT_BIT {
+            self.set_offset(pos);
             return Ok(u64::from(first));
         }
         let mut result: u64 = u64::from(first & LOW_7_MASK);
         let mut shift: u32 = SHIFT_STEP;
         loop {
-            let byte: u8 = self.read_u8()?;
+            if pos >= len {
+                return Err(EngramError::UnexpectedEof);
+            }
+            let byte: u8 = unsafe { *data.get_unchecked(pos) };
+            pos += 1;
             let payload: u8 = byte & LOW_7_MASK;
             let has_more: bool = (byte & CONT_BIT) != 0;
             if shift == MAX_SHIFT_U64 && (has_more || payload > LAST_U64_BYTE) {
@@ -492,6 +548,7 @@ impl<'a> CodecReader<'a> {
             }
             result |= u64::from(payload) << shift;
             if !has_more {
+                self.set_offset(pos);
                 return Ok(result);
             }
             shift += SHIFT_STEP;
@@ -606,13 +663,38 @@ impl<'a> CodecReader<'a> {
         limit: u32,
     ) -> Result<Vec<u16>, EngramError> {
         let count: usize = self.read_usize_varint(max_len)?;
-        if count > self.remaining() {
+        let data: &'a [u8] = self.get_data();
+        let data_len: usize = data.len();
+        let mut pos: usize = self.get_offset();
+        if count > data_len.saturating_sub(pos) {
             return Err(EngramError::UnexpectedEof);
         }
         let mut out: Vec<u16> = Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY));
         let mut current: u16 = 0;
         for idx in 0..count {
-            let delta: u16 = self.read_u16_varint()?;
+            let delta: u16 = if pos + 1 < data_len {
+                let b0: u8 = unsafe { *data.get_unchecked(pos) };
+                if b0 < CONT_BIT {
+                    pos += 1;
+                    u16::from(b0)
+                } else {
+                    let b1: u8 = unsafe { *data.get_unchecked(pos + 1) };
+                    if b1.wrapping_sub(1) < CONT_BIT - 1 {
+                        pos += 2;
+                        u16::from(b0 & LOW_7_MASK) | (u16::from(b1) << SHIFT_STEP)
+                    } else {
+                        self.set_offset(pos);
+                        let val: u16 = self.read_u16_varint()?;
+                        pos = self.get_offset();
+                        val
+                    }
+                }
+            } else {
+                self.set_offset(pos);
+                let val: u16 = self.read_u16_varint()?;
+                pos = self.get_offset();
+                val
+            };
             if idx == 0 {
                 current = delta;
             } else {
@@ -628,6 +710,7 @@ impl<'a> CodecReader<'a> {
             }
             out.push(current);
         }
+        self.set_offset(pos);
         Ok(out)
     }
 }

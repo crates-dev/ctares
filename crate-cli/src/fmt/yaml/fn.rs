@@ -173,44 +173,32 @@ fn has_yaml_forbidden_byte(bytes: &[u8]) -> bool {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     unsafe {
         if len >= 16 {
-            let lut_ptr: *const u8 = YAML_FORBIDDEN_LUT.as_ptr();
-            let lut_lo: uint8x16x4_t = uint8x16x4_t(
-                vld1q_u8(lut_ptr),
-                vld1q_u8(lut_ptr.add(16)),
-                vld1q_u8(lut_ptr.add(32)),
-                vld1q_u8(lut_ptr.add(48)),
-            );
-            let lut_hi: uint8x16x4_t = uint8x16x4_t(
-                vld1q_u8(lut_ptr.add(64)),
-                vld1q_u8(lut_ptr.add(80)),
-                vld1q_u8(lut_ptr.add(96)),
-                vld1q_u8(lut_ptr.add(112)),
-            );
-            let v64: uint8x16_t = vdupq_n_u8(64);
+            let hi_lut: uint8x16_t = vld1q_u8(YAML_FORBIDDEN_HI_LUT.as_ptr());
+            let lo_lut: uint8x16_t = vld1q_u8(YAML_FORBIDDEN_LO_LUT.as_ptr());
+            let v0f: uint8x16_t = vdupq_n_u8(0x0F);
             while p + 32 <= len {
                 let v0: uint8x16_t = vld1q_u8(ptr.add(p));
                 let v1: uint8x16_t = vld1q_u8(ptr.add(p + 16));
-                let hi0: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v0));
-                let hi1: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v1));
-                let f0: uint8x16_t = vorrq_u8(
-                    vqtbl4q_u8(lut_lo, v0),
-                    vqtbl4q_u8(lut_hi, vsubq_u8(v0, v64)),
+                let f0: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(lo_lut, vandq_u8(v0, v0f)),
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v0)),
                 );
-                let f1: uint8x16_t = vorrq_u8(
-                    vqtbl4q_u8(lut_lo, v1),
-                    vqtbl4q_u8(lut_hi, vsubq_u8(v1, v64)),
+                let f1: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(lo_lut, vandq_u8(v1, v0f)),
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v1)),
                 );
-                if vmaxvq_u8(vorrq_u8(vorrq_u8(hi0, hi1), vorrq_u8(f0, f1))) != 0 {
+                if vmaxvq_u8(vorrq_u8(f0, f1)) != 0 {
                     return true;
                 }
                 p += 32;
             }
             while p + 16 <= len {
                 let v: uint8x16_t = vld1q_u8(ptr.add(p));
-                let hi_bit: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v));
-                let f_lo: uint8x16_t = vqtbl4q_u8(lut_lo, v);
-                let f_hi: uint8x16_t = vqtbl4q_u8(lut_hi, vsubq_u8(v, v64));
-                if vmaxvq_u8(vorrq_u8(hi_bit, vorrq_u8(f_lo, f_hi))) != 0 {
+                let f: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(lo_lut, vandq_u8(v, v0f)),
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v)),
+                );
+                if vmaxvq_u8(f) != 0 {
                     return true;
                 }
                 p += 16;
@@ -274,21 +262,21 @@ fn has_yaml_forbidden_byte(bytes: &[u8]) -> bool {
     false
 }
 
-/// Attempts zero-CST Prettier 3.7.4 formatting for clean block ASCII YAML (including aligned full-line `#` comments) without block scalars, anchors, escapes, or lines exceeding 80 columns.
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean block ASCII YAML, returning `Cow::Borrowed` with zero allocation when already canonical.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw YAML source text.
+/// - `&'a str` - Raw YAML source text.
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Formatted YAML on fast-path hit, or `None` to fall back to `tidy::yaml::format`.
-pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
+/// - `Option<Cow<'a, str>>` - Borrowed or newly formatted YAML on fast-path hit, or `None` to fall back to `tidy::yaml::format`.
+pub(crate) fn try_format_yaml_fast_cow<'a>(input: &'a str) -> Option<Cow<'a, str>> {
     let bytes: &[u8] = input.as_bytes();
     if bytes.is_empty() || has_yaml_forbidden_byte(bytes) {
         return None;
     }
-    let mut out: String = String::with_capacity(bytes.len() + 32);
+    let mut out: String = String::new();
     let mut scopes: [(usize, usize, bool); YAML_FAST_MAX_DEPTH] =
         [(0, 0, false); YAML_FAST_MAX_DEPTH];
     let mut scope_len: usize = 1;
@@ -317,6 +305,9 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
             if has_lf && raw_indent == 0 {
                 clean_run_end = next_start;
             } else {
+                if out.is_empty() {
+                    out.reserve(total_len + 32);
+                }
                 if clean_run_end > clean_run_start {
                     out.push_str(&input[clean_run_start..clean_run_end]);
                 }
@@ -343,6 +334,9 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
                 clean_run_end = next_start;
                 line_start = next_start;
                 continue;
+            }
+            if out.is_empty() {
+                out.reserve(total_len + 32);
             }
             if clean_run_end > clean_run_start {
                 out.push_str(&input[clean_run_start..clean_run_end]);
@@ -388,42 +382,79 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
             }
             top.1
         };
-        if !is_seq_item && raw_indent == out_indent {
-            let first_b: u8 = rest_bytes[0];
+        if is_seq_item && scope_len >= YAML_FAST_MAX_DEPTH {
+            return None;
+        }
+        if raw_indent == out_indent && line_bytes.len() <= PRETTIER_PRINT_WIDTH {
+            let entry_bytes: &[u8] = if is_seq_item {
+                &rest_bytes[YAML_SEQ_PREFIX.len()..]
+            } else {
+                rest_bytes
+            };
+            if is_seq_item && entry_bytes[0] == YAML_BYTE_SPACE {
+                return None;
+            }
+            let first_b: u8 = entry_bytes[0];
             if first_b.is_ascii_alphabetic() || first_b == YAML_BYTE_UNDER {
                 let mut kpos: usize = 1;
-                while kpos < rest_bytes.len() && YAML_KEY_LUT[rest_bytes[kpos] as usize] != 0 {
+                while kpos < entry_bytes.len() && YAML_KEY_LUT[entry_bytes[kpos] as usize] != 0 {
                     kpos += 1;
                 }
-                if kpos < rest_bytes.len() && rest_bytes[kpos] == YAML_BYTE_COLON {
-                    if kpos + 1 == rest_bytes.len() {
-                        if !has_lf || line_bytes.len() > PRETTIER_PRINT_WIDTH {
+                if kpos < entry_bytes.len() && entry_bytes[kpos] == YAML_BYTE_COLON {
+                    if kpos + 1 == entry_bytes.len() {
+                        if !has_lf {
                             return None;
                         }
+                        if is_seq_item {
+                            scopes[scope_len] = (
+                                raw_indent + PRETTIER_TAB_WIDTH,
+                                out_indent + PRETTIER_TAB_WIDTH,
+                                false,
+                            );
+                            scope_len += 1;
+                            pending_parent = Some((
+                                raw_indent + PRETTIER_TAB_WIDTH,
+                                out_indent + PRETTIER_TAB_WIDTH,
+                            ));
+                        } else {
+                            pending_parent = Some((raw_indent, out_indent));
+                        }
                         clean_run_end = next_start;
-                        pending_parent = Some((raw_indent, out_indent));
                         line_start = next_start;
                         continue;
                     }
-                    if rest_bytes[kpos + 1] == YAML_BYTE_SPACE
-                        && rest_bytes[kpos + 2] != YAML_BYTE_SPACE
+                    if entry_bytes[kpos + 1] == YAML_BYTE_SPACE
+                        && entry_bytes[kpos + 2] != YAML_BYTE_SPACE
                     {
                         let val_start: usize = kpos + 2;
-                        let val_bytes: &[u8] = &rest_bytes[val_start..];
+                        let val_bytes: &[u8] = &entry_bytes[val_start..];
                         if val_bytes[0] == YAML_BYTE_DQUOTE
                             && val_bytes.len() >= 2
                             && val_bytes[val_bytes.len() - 1] == YAML_BYTE_DQUOTE
                         {
                             let inner: &[u8] = &val_bytes[1..(val_bytes.len() - 1)];
                             if inner.iter().all(|&b: &u8| b != YAML_BYTE_DQUOTE) {
-                                if line_bytes.len() > PRETTIER_PRINT_WIDTH {
-                                    return None;
+                                if is_seq_item {
+                                    scopes[scope_len] = (
+                                        raw_indent + PRETTIER_TAB_WIDTH,
+                                        out_indent + PRETTIER_TAB_WIDTH,
+                                        false,
+                                    );
+                                    scope_len += 1;
+                                }
+                                if out.is_empty() {
+                                    out.reserve(total_len + 32);
                                 }
                                 if clean_run_end > clean_run_start {
                                     out.push_str(&input[clean_run_start..clean_run_end]);
                                 }
                                 let out_line_start: usize = out.len();
-                                let q0: usize = out_line_start + raw_indent + val_start;
+                                let seq_off: usize = if is_seq_item {
+                                    YAML_SEQ_PREFIX.len()
+                                } else {
+                                    0
+                                };
+                                let q0: usize = out_line_start + raw_indent + seq_off + val_start;
                                 let q1: usize = out_line_start + line_bytes.len() - 1;
                                 out.push_str(line);
                                 out.push(TEXT_LF);
@@ -439,14 +470,23 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
                             return None;
                         }
                         if val_bytes[0] != YAML_BYTE_LBRACKET {
-                            if !is_fast_yaml_plain_scalar(val_bytes)
-                                || line_bytes.len() > PRETTIER_PRINT_WIDTH
-                            {
+                            if !is_fast_yaml_plain_scalar(val_bytes) {
                                 return None;
+                            }
+                            if is_seq_item {
+                                scopes[scope_len] = (
+                                    raw_indent + PRETTIER_TAB_WIDTH,
+                                    out_indent + PRETTIER_TAB_WIDTH,
+                                    false,
+                                );
+                                scope_len += 1;
                             }
                             if has_lf {
                                 clean_run_end = next_start;
                             } else {
+                                if out.is_empty() {
+                                    out.reserve(total_len + 32);
+                                }
                                 if clean_run_end > clean_run_start {
                                     out.push_str(&input[clean_run_start..clean_run_end]);
                                 }
@@ -461,6 +501,27 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
                     }
                 }
             }
+            if is_seq_item && is_fast_yaml_plain_scalar(entry_bytes) {
+                if has_lf {
+                    clean_run_end = next_start;
+                } else {
+                    if out.is_empty() {
+                        out.reserve(total_len + 32);
+                    }
+                    if clean_run_end > clean_run_start {
+                        out.push_str(&input[clean_run_start..clean_run_end]);
+                    }
+                    out.push_str(line);
+                    out.push(TEXT_LF);
+                    clean_run_start = next_start;
+                    clean_run_end = next_start;
+                }
+                line_start = next_start;
+                continue;
+            }
+        }
+        if out.is_empty() {
+            out.reserve(total_len + 32);
         }
         if clean_run_end > clean_run_start {
             out.push_str(&input[clean_run_start..clean_run_end]);
@@ -496,9 +557,6 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
         if let Some(cpos) = colon_pos {
             let key: &str = &entry_str[..cpos];
             if is_seq_item {
-                if scope_len >= YAML_FAST_MAX_DEPTH {
-                    return None;
-                }
                 scopes[scope_len] = (
                     raw_indent + PRETTIER_TAB_WIDTH,
                     out_indent + PRETTIER_TAB_WIDTH,
@@ -543,13 +601,30 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
     if pending_parent.is_some() {
         return None;
     }
+    if out.is_empty() && !prev_blank {
+        return Some(Cow::Borrowed(input));
+    }
     if clean_run_end > clean_run_start {
         out.push_str(&input[clean_run_start..clean_run_end]);
     }
     if prev_blank {
         let _: Option<char> = out.pop();
     }
-    Some(out)
+    Some(Cow::Owned(out))
+}
+
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean block ASCII YAML (including aligned full-line `#` comments) without block scalars, anchors, escapes, or lines exceeding 80 columns.
+///
+/// # Arguments
+///
+/// - `&str` - Raw YAML source text.
+///
+/// # Returns
+///
+/// - `Option<String>` - Formatted YAML on fast-path hit, or `None` to fall back to `tidy::yaml::format`.
+#[inline]
+pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
+    try_format_yaml_fast_cow(input).map(Cow::into_owned)
 }
 
 /// Formats YAML content with an explicit file path so `.prettierrc` files are formatted as JSON when valid JSON or YAML otherwise.

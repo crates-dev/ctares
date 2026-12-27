@@ -540,33 +540,76 @@ impl CountingBloomFilter {
             let half_idx: usize =
                 (((h1 as u32 as u64).wrapping_mul(half_count as u64)) >> 32) as usize;
             let ptr: *mut u8 = unsafe { nibbles.as_mut_ptr().add(half_idx << 3).cast::<u8>() };
-            let mut h: u64 = h2;
-            let mut lane: usize = 0;
-            while lane < k as usize {
-                let b: usize = (h as usize) & 7;
-                let shift: u32 = (b & 4) as u32;
-                let cur: u8 = unsafe { *ptr.add((lane << 2) | (b & 3)) };
-                if ((cur >> shift) & MAX_NIBBLE) == 0 {
-                    return false;
-                }
-                h >>= 8;
-                lane += 1;
-            }
-            let mut dh: u64 = h2;
-            let mut dlane: usize = 0;
-            while dlane < k as usize {
-                let b: usize = (dh as usize) & 7;
-                let shift: u32 = (b & 4) as u32;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
                 unsafe {
-                    let bp: *mut u8 = ptr.add((dlane << 2) | (b & 3));
-                    let cur: u8 = *bp;
-                    let dec: u8 = u8::from(((cur >> shift) & MAX_NIBBLE) < MAX_NIBBLE) << shift;
-                    *bp = cur - dec;
+                    let h2_v: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(h2));
+                    let byte_idx: uint8x8_t = vorr_u8(
+                        vand_u8(h2_v, vdup_n_u8(3)),
+                        vld1_u8(CBF_LANE_BASE_16.as_ptr()),
+                    );
+                    let blk: uint8x16x2_t = uint8x16x2_t(vld1q_u8(ptr), vld1q_u8(ptr.add(16)));
+                    let fetched: uint8x8_t = vqtbl2_u8(blk, byte_idx);
+                    let is_hi: uint8x8_t = vtst_u8(h2_v, vdup_n_u8(4));
+                    let nib_mask: uint8x8_t = veor_u8(is_hi, vdup_n_u8(MAX_NIBBLE));
+                    let active: uint8x8_t = vld1_u8(
+                        SUB128_ACTIVE_MASK_16
+                            .get_unchecked((k - 1) as usize)
+                            .as_ptr(),
+                    );
+                    let hit: uint8x8_t = vtst_u8(fetched, nib_mask);
+                    let miss: uint8x8_t = vbic_u8(active, hit);
+                    if vget_lane_u64::<0>(vreinterpret_u64_u8(miss)) != 0 {
+                        return false;
+                    }
+                    let lo_nib: uint8x8_t = vand_u8(fetched, vdup_n_u8(MAX_NIBBLE));
+                    let hi_nib: uint8x8_t = vshr_n_u8::<4>(fetched);
+                    let vals: uint8x8_t = vbsl_u8(is_hi, hi_nib, lo_nib);
+                    let can_dec: uint8x8_t = vmvn_u8(vceq_u8(vals, vdup_n_u8(MAX_NIBBLE)));
+                    let step_vec: uint8x8_t = vbsl_u8(is_hi, vdup_n_u8(0x10), vdup_n_u8(0x01));
+                    let updated: uint8x8_t = vsub_u8(fetched, vand_u8(can_dec, step_vec));
+                    let mut upd_bits: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(updated));
+                    let mut idx_bits: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(byte_idx));
+                    let mut dlane: usize = 0;
+                    while dlane < k as usize {
+                        *ptr.add((idx_bits & 0xFF) as usize) = upd_bits as u8;
+                        upd_bits >>= 8;
+                        idx_bits >>= 8;
+                        dlane += 1;
+                    }
                 }
-                dh >>= 8;
-                dlane += 1;
+                return true;
             }
-            return true;
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let mut h: u64 = h2;
+                let mut lane: usize = 0;
+                while lane < k as usize {
+                    let b: usize = (h as usize) & 7;
+                    let shift: u32 = (b & 4) as u32;
+                    let cur: u8 = unsafe { *ptr.add((lane << 2) | (b & 3)) };
+                    if ((cur >> shift) & MAX_NIBBLE) == 0 {
+                        return false;
+                    }
+                    h >>= 8;
+                    lane += 1;
+                }
+                let mut dh: u64 = h2;
+                let mut dlane: usize = 0;
+                while dlane < k as usize {
+                    let b: usize = (dh as usize) & 7;
+                    let shift: u32 = (b & 4) as u32;
+                    unsafe {
+                        let bp: *mut u8 = ptr.add((dlane << 2) | (b & 3));
+                        let cur: u8 = *bp;
+                        let dec: u8 = u8::from(((cur >> shift) & MAX_NIBBLE) < MAX_NIBBLE) << shift;
+                        *bp = cur - dec;
+                    }
+                    dh >>= 8;
+                    dlane += 1;
+                }
+                return true;
+            }
         }
         self.remove_slow(h1, h2)
     }
@@ -925,18 +968,44 @@ impl CountingBloomFilter {
                 let half_idx: usize =
                     (((h1 as u32 as u64).wrapping_mul(half_count as u64)) >> 32) as usize;
                 let ptr: *const u8 = unsafe { nibbles.as_ptr().add(half_idx << 3).cast::<u8>() };
-                let mut min_val: u8 = MAX_NIBBLE;
-                let mut h: u64 = h2;
-                let mut lane: usize = 0;
-                while lane < k as usize {
-                    let b: usize = (h as usize) & 7;
-                    let shift: u32 = (b & 4) as u32;
-                    let cur: u8 = unsafe { *ptr.add((lane << 2) | (b & 3)) };
-                    min_val = min_val.min((cur >> shift) & MAX_NIBBLE);
-                    h >>= 8;
-                    lane += 1;
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                {
+                    return unsafe {
+                        let h2_v: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(h2));
+                        let byte_idx: uint8x8_t = vorr_u8(
+                            vand_u8(h2_v, vdup_n_u8(3)),
+                            vld1_u8(CBF_LANE_BASE_16.as_ptr()),
+                        );
+                        let blk: uint8x16x2_t = uint8x16x2_t(vld1q_u8(ptr), vld1q_u8(ptr.add(16)));
+                        let fetched: uint8x8_t = vqtbl2_u8(blk, byte_idx);
+                        let is_hi: uint8x8_t = vtst_u8(h2_v, vdup_n_u8(4));
+                        let lo_nib: uint8x8_t = vand_u8(fetched, vdup_n_u8(MAX_NIBBLE));
+                        let hi_nib: uint8x8_t = vshr_n_u8::<4>(fetched);
+                        let vals: uint8x8_t = vbsl_u8(is_hi, hi_nib, lo_nib);
+                        let active: uint8x8_t = vld1_u8(
+                            SUB128_ACTIVE_MASK_16
+                                .get_unchecked((k - 1) as usize)
+                                .as_ptr(),
+                        );
+                        let masked: uint8x8_t = vbsl_u8(active, vals, vdup_n_u8(MAX_NIBBLE));
+                        vminv_u8(masked)
+                    };
                 }
-                return min_val;
+                #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                {
+                    let mut min_val: u8 = MAX_NIBBLE;
+                    let mut h: u64 = h2;
+                    let mut lane: usize = 0;
+                    while lane < k as usize {
+                        let b: usize = (h as usize) & 7;
+                        let shift: u32 = (b & 4) as u32;
+                        let cur: u8 = unsafe { *ptr.add((lane << 2) | (b & 3)) };
+                        min_val = min_val.min((cur >> shift) & MAX_NIBBLE);
+                        h >>= 8;
+                        lane += 1;
+                    }
+                    return min_val;
+                }
             }
             let h_lo: u32 = h2 as u32;
             let block_idx: usize =

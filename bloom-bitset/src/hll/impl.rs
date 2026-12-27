@@ -117,15 +117,32 @@ impl HyperLogLog {
         let sentinel: u64 = 1u64 << (p - 1);
         let base: *mut u8 = registers.as_mut_ptr();
         let mut ring: [(usize, u8); HLL_BATCH_PREFETCH] = [(0, 0); HLL_BATCH_PREFETCH];
+        let spec_len: usize = unsafe { items.get_unchecked(0).len() };
+        let use_uniform_8_16: bool = (8..=16).contains(&spec_len);
+        let use_uniform_17_32: bool = (17..=32).contains(&spec_len);
+        let mut uniform_active: bool = use_uniform_8_16 || use_uniform_17_32;
         let mut init: usize = 0;
         while init < HLL_BATCH_PREFETCH {
-            let hs: [u64; 4] = unsafe {
-                hash_one_4(
-                    items.get_unchecked(init),
-                    items.get_unchecked(init + 1),
-                    items.get_unchecked(init + 2),
-                    items.get_unchecked(init + 3),
-                )
+            let k0: &[u8] = unsafe { items.get_unchecked(init) };
+            let k1: &[u8] = unsafe { items.get_unchecked(init + 1) };
+            let k2: &[u8] = unsafe { items.get_unchecked(init + 2) };
+            let k3: &[u8] = unsafe { items.get_unchecked(init + 3) };
+            let hs: [u64; 4] = if uniform_active
+                && ((k0.len() ^ spec_len)
+                    | (k1.len() ^ spec_len)
+                    | (k2.len() ^ spec_len)
+                    | (k3.len() ^ spec_len))
+                    == 0
+            {
+                let ptrs: [*const u8; 4] = [k0.as_ptr(), k1.as_ptr(), k2.as_ptr(), k3.as_ptr()];
+                if use_uniform_17_32 {
+                    unsafe { hash_one_4_same_len_17_32(ptrs, spec_len) }
+                } else {
+                    unsafe { hash_one_4_same_len_8_16(ptrs, spec_len) }
+                }
+            } else {
+                uniform_active = false;
+                hash_one_4(k0, k1, k2, k3)
             };
             let mut lane: usize = 0;
             while lane < 4 {
@@ -142,6 +159,101 @@ impl HyperLogLog {
         }
         let main_end: usize = len - HLL_BATCH_PREFETCH;
         let mut i: usize = 0;
+        if uniform_active && use_uniform_17_32 {
+            while i + 4 <= main_end {
+                let next: usize = i + HLL_BATCH_PREFETCH;
+                let k0: &[u8] = unsafe { items.get_unchecked(next) };
+                let k1: &[u8] = unsafe { items.get_unchecked(next + 1) };
+                let k2: &[u8] = unsafe { items.get_unchecked(next + 2) };
+                let k3: &[u8] = unsafe { items.get_unchecked(next + 3) };
+                if ((k0.len() ^ spec_len)
+                    | (k1.len() ^ spec_len)
+                    | (k2.len() ^ spec_len)
+                    | (k3.len() ^ spec_len))
+                    != 0
+                {
+                    break;
+                }
+                let s0: usize = i & (HLL_BATCH_PREFETCH - 1);
+                let r0: (usize, u8) = ring[s0];
+                let r1: (usize, u8) = ring[s0 + 1];
+                let r2: (usize, u8) = ring[s0 + 2];
+                let r3: (usize, u8) = ring[s0 + 3];
+                let hs: [u64; 4] = unsafe {
+                    hash_one_4_same_len_17_32(
+                        [k0.as_ptr(), k1.as_ptr(), k2.as_ptr(), k3.as_ptr()],
+                        spec_len,
+                    )
+                };
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let nh: u64 = hs[lane];
+                    let nidx: usize = (nh >> shift) as usize;
+                    let nrank: u8 = (((nh << p) | sentinel).leading_zeros() + 1) as u8;
+                    ring[s0 + lane] = (nidx, nrank);
+                    unsafe {
+                        Self::prefetch_reg_write(base.add(nidx));
+                    }
+                    lane += 1;
+                }
+                for (idx, rank) in [r0, r1, r2, r3] {
+                    unsafe {
+                        let dst: *mut u8 = base.add(idx);
+                        if rank > *dst {
+                            *dst = rank;
+                        }
+                    }
+                }
+                i += 4;
+            }
+        } else if uniform_active {
+            while i + 4 <= main_end {
+                let next: usize = i + HLL_BATCH_PREFETCH;
+                let k0: &[u8] = unsafe { items.get_unchecked(next) };
+                let k1: &[u8] = unsafe { items.get_unchecked(next + 1) };
+                let k2: &[u8] = unsafe { items.get_unchecked(next + 2) };
+                let k3: &[u8] = unsafe { items.get_unchecked(next + 3) };
+                if ((k0.len() ^ spec_len)
+                    | (k1.len() ^ spec_len)
+                    | (k2.len() ^ spec_len)
+                    | (k3.len() ^ spec_len))
+                    != 0
+                {
+                    break;
+                }
+                let s0: usize = i & (HLL_BATCH_PREFETCH - 1);
+                let r0: (usize, u8) = ring[s0];
+                let r1: (usize, u8) = ring[s0 + 1];
+                let r2: (usize, u8) = ring[s0 + 2];
+                let r3: (usize, u8) = ring[s0 + 3];
+                let hs: [u64; 4] = unsafe {
+                    hash_one_4_same_len_8_16(
+                        [k0.as_ptr(), k1.as_ptr(), k2.as_ptr(), k3.as_ptr()],
+                        spec_len,
+                    )
+                };
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let nh: u64 = hs[lane];
+                    let nidx: usize = (nh >> shift) as usize;
+                    let nrank: u8 = (((nh << p) | sentinel).leading_zeros() + 1) as u8;
+                    ring[s0 + lane] = (nidx, nrank);
+                    unsafe {
+                        Self::prefetch_reg_write(base.add(nidx));
+                    }
+                    lane += 1;
+                }
+                for (idx, rank) in [r0, r1, r2, r3] {
+                    unsafe {
+                        let dst: *mut u8 = base.add(idx);
+                        if rank > *dst {
+                            *dst = rank;
+                        }
+                    }
+                }
+                i += 4;
+            }
+        }
         while i + 4 <= main_end {
             let s0: usize = i & (HLL_BATCH_PREFETCH - 1);
             let r0: (usize, u8) = ring[s0];

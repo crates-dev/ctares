@@ -1805,26 +1805,111 @@ impl IpCidrSet {
         if len <= 1 {
             return raw;
         }
-        raw.sort_unstable_by_key(|range: &(u128, u128)| range.0);
-        let mut write: usize = 0;
-        let mut cur_start: u128 = raw[0].0;
-        let mut cur_end: u128 = raw[0].1;
-        let mut read: usize = 1;
-        while read < len {
-            let (start, end): (u128, u128) = raw[read];
-            if start <= cur_end.saturating_add(1) {
-                if end > cur_end {
+        if len < V6_COALESCE_RADIX_THRESHOLD {
+            raw.sort_unstable_by_key(|range: &(u128, u128)| range.0);
+            let mut write: usize = 0;
+            let mut cur_start: u128 = raw[0].0;
+            let mut cur_end: u128 = raw[0].1;
+            let mut read: usize = 1;
+            while read < len {
+                let (start, end): (u128, u128) = raw[read];
+                if start <= cur_end.saturating_add(1) {
+                    if end > cur_end {
+                        cur_end = end;
+                    }
+                } else {
+                    raw[write] = (cur_start, cur_end);
+                    write += 1;
+                    cur_start = start;
                     cur_end = end;
                 }
-            } else {
-                raw[write] = (cur_start, cur_end);
-                write += 1;
-                cur_start = start;
-                cur_end = end;
+                read += 1;
             }
-            read += 1;
+            raw[write] = (cur_start, cur_end);
+            raw.truncate(write + 1);
+            return raw;
         }
-        raw[write] = (cur_start, cur_end);
+        let first_start: u128 = raw[0].0;
+        let mut diff: u128 = 0;
+        for &(start, _) in &raw {
+            diff |= start ^ first_start;
+        }
+        if diff == 0 {
+            let mut max_end: u128 = raw[0].1;
+            for &(_, end) in &raw[1..] {
+                if end > max_end {
+                    max_end = end;
+                }
+            }
+            raw[0] = (first_start, max_end);
+            raw.truncate(1);
+            return raw;
+        }
+        let shift: u32 = (128u32 - diff.leading_zeros()).saturating_sub(8);
+        let mut counts: [u32; RADIX_BUCKET_COUNT] = [0u32; RADIX_BUCKET_COUNT];
+        for &(start, _) in &raw {
+            unsafe {
+                *counts.get_unchecked_mut(((start >> shift) & 0xFF) as usize) += 1;
+            }
+        }
+        let mut offsets: [usize; RADIX_BUCKET_COUNT] = [0usize; RADIX_BUCKET_COUNT];
+        let mut acc: usize = 0;
+        let mut b: usize = 0;
+        while b < RADIX_BUCKET_COUNT {
+            offsets[b] = acc;
+            acc += counts[b] as usize;
+            b += 1;
+        }
+        let mut buckets: Vec<(u128, u128)> = Vec::with_capacity(len);
+        let spare: &mut [MaybeUninit<(u128, u128)>] = buckets.spare_capacity_mut();
+        let mut cursors: [usize; RADIX_BUCKET_COUNT] = offsets;
+        for &range in &raw {
+            let bucket: usize = ((range.0 >> shift) & 0xFF) as usize;
+            unsafe {
+                let pos: usize = *cursors.get_unchecked(bucket);
+                *cursors.get_unchecked_mut(bucket) = pos + 1;
+                spare.get_unchecked_mut(pos).write(range);
+            }
+        }
+        // SAFETY: Every slot in `0..len` was initialized exactly once by the prefix-sum scatter.
+        unsafe {
+            buckets.set_len(len);
+        }
+        let mut write: usize = 0;
+        let mut has_cur: bool = false;
+        let mut cur_start: u128 = 0;
+        let mut cur_end: u128 = 0;
+        let mut bi: usize = 0;
+        while bi < RADIX_BUCKET_COUNT {
+            let start_idx: usize = offsets[bi];
+            let end_idx: usize = cursors[bi];
+            if start_idx < end_idx {
+                let slice: &mut [(u128, u128)] = &mut buckets[start_idx..end_idx];
+                slice.sort_unstable_by_key(|range: &(u128, u128)| range.0);
+                for &(start, end) in slice.iter() {
+                    if !has_cur {
+                        cur_start = start;
+                        cur_end = end;
+                        has_cur = true;
+                    } else if start <= cur_end.saturating_add(1) {
+                        if end > cur_end {
+                            cur_end = end;
+                        }
+                    } else {
+                        unsafe {
+                            *raw.get_unchecked_mut(write) = (cur_start, cur_end);
+                        }
+                        write += 1;
+                        cur_start = start;
+                        cur_end = end;
+                    }
+                }
+            }
+            bi += 1;
+        }
+        unsafe {
+            *raw.get_unchecked_mut(write) = (cur_start, cur_end);
+        }
         raw.truncate(write + 1);
         raw
     }
