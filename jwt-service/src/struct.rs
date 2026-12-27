@@ -142,17 +142,17 @@ pub(crate) struct BorrowedCustomClaims<'a, U> {
     pub(crate) iat: usize,
 }
 
-/// Borrowed serialization payload for extra map JWT claims.
+/// Borrowed serialization payload for extra map JWT claims (`iss`-first for shared SHA-256 prefix reuse).
 #[derive(Serialize)]
 pub(crate) struct BorrowedExtraClaims<'a> {
-    /// Subject claim slice.
-    pub(crate) sub: &'a str,
     /// Issuer claim slice.
     pub(crate) iss: &'a str,
     /// Expiration Unix timestamp.
     pub(crate) exp: usize,
     /// Issued-at Unix timestamp.
     pub(crate) iat: usize,
+    /// Subject claim slice.
+    pub(crate) sub: &'a str,
     /// Flattened extra claims map reference.
     #[serde(flatten)]
     pub(crate) extra: &'a HashMap<String, Value>,
@@ -273,13 +273,15 @@ pub(crate) struct JwtTlsScratch {
     pub(crate) batch_prefix_inner_state: [u32; 8],
     /// Cached maximum unescaped subject byte length supported by the batch fast path.
     pub(crate) batch_max_sub_len: usize,
-    /// Cached `message[32..128]` prefix bytes for single-token HS256 verification midstate reuse.
-    pub(crate) verify_prefix_bytes: [u8; 96],
+    /// Cached `message[32..192]` prefix bytes for single-token HS256 verification midstate reuse.
+    pub(crate) verify_prefix_bytes: [u8; 160],
     /// Cached inner SHA-256 midstate after absorbing `ipad` and block 0 (`message[0..64]`).
     pub(crate) verify_blk0_state: [u32; 8],
     /// Cached inner SHA-256 midstate after absorbing `ipad` and blocks 0..2 (`message[0..128]`).
     pub(crate) verify_blk1_state: [u32; 8],
-    /// Number of valid cached verification prefix blocks (`0`, `1`, or `2`).
+    /// Cached inner SHA-256 midstate after absorbing `ipad` and blocks 0..3 (`message[0..192]`).
+    pub(crate) verify_blk2_state: [u32; 8],
+    /// Number of valid cached verification prefix blocks (`0`, `1`, `2`, or `3`).
     pub(crate) verify_prefix_blocks: u8,
     /// Reusable JSON serialization scratch buffer.
     pub(crate) json_buf: Vec<u8>,
@@ -291,11 +293,13 @@ pub(crate) struct JwtTlsScratch {
 pub(crate) struct ExtraBatchSchemaCache {
     /// Whether a valid standard-prefix template has been learned from the current batch.
     pub(crate) valid: bool,
-    /// Whether the opening `{"sub":"...` runs at least 48 decoded bytes without closing `"`.
+    /// Whether the learned template uses `iss`-first layout (`{"iss":"...","exp":...,"iat":...,"sub":"`) vs legacy `sub`-first.
+    pub(crate) iss_first: bool,
+    /// Whether the opening `{"sub":"...` (or `iss`-first prefix) runs at least 48 decoded bytes.
     pub(crate) sub_ge_48: bool,
     /// Whether standard claims (`exp`, `iss`) already passed validation with no `sub` constraint.
     pub(crate) std_claims_ok: bool,
-    /// Cached `","iss":"...","exp":...,"iat":...` byte sequence following the `sub` closing quote.
+    /// Cached standard-claim byte template (`{"iss":...,"sub":"` or `","iss":"...","exp":...,"iat":...`).
     pub(crate) mid: [u8; EXTRA_SCHEMA_MID_CAP],
     /// Valid byte length inside `mid`.
     pub(crate) mid_len: usize,

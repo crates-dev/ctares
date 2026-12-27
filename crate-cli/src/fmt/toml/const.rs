@@ -7,9 +7,6 @@ pub(crate) const TOML_BYTE_SQUOTE: u8 = b'\'';
 /// ASCII backslash byte indicating a TOML escape sequence (`\`).
 pub(crate) const TOML_BYTE_BACKSLASH: u8 = b'\\';
 
-/// ASCII horizontal tab byte (`\t`).
-pub(crate) const TOML_BYTE_TAB: u8 = b'\t';
-
 /// ASCII space byte (` `).
 pub(crate) const TOML_BYTE_SPACE: u8 = b' ';
 
@@ -98,6 +95,26 @@ pub(crate) const TOML_BARE_KEY_LUT: [u8; 256] = {
             lut[i] = 1;
         }
         i += 1;
+    }
+    lut
+};
+
+/// 256-byte lookup table marking bytes that disqualify the TOML fast formatter (`1` = slow fallback).
+pub(crate) const TOML_SLOW_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0; 256];
+    let mut lo: usize = 0;
+    while lo < TOML_BYTE_SPACE as usize {
+        lut[lo] = 1;
+        lo += 1;
+    }
+    lut[TOML_BYTE_LF as usize] = 0;
+    lut[TOML_BYTE_SQUOTE as usize] = 1;
+    lut[TOML_BYTE_BACKSLASH as usize] = 1;
+    lut[TOML_BYTE_DEL as usize] = 1;
+    let mut hi: usize = 0x80;
+    while hi < 256 {
+        lut[hi] = 1;
+        hi += 1;
     }
     lut
 };

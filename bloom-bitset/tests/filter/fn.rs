@@ -1000,3 +1000,27 @@ fn test_round58_counting_l2_short_9_to_16_and_large_half_count_coverage() {
         assert_eq!(hit, cbf_large.contains(key_refs[idx]));
     }
 }
+
+#[test]
+fn test_round71_blocked_contains_batch_mixed_half_and_wide_coverage() {
+    let owned: Vec<String> = (0..40_usize)
+        .map(|i: usize| match i % 4 {
+            0 => format!("s{i}"),
+            1 => format!("len12-k-{i:04}"),
+            2 => format!("twenty-eight-byte-key-{i:06}"),
+            _ => format!("forty-byte-mixed-bloom-filter-key-{i:06}"),
+        })
+        .collect();
+    let refs: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+    for k_hashes in [7_u32, 12_u32] {
+        let mut bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, k_hashes);
+        let added: usize = bf.insert_batch(&refs[..24]);
+        assert_eq!(added, 24);
+        let mut out: Vec<bool> = Vec::new();
+        bf.contains_batch_into(&refs, &mut out);
+        assert_eq!(out.len(), refs.len());
+        for (idx, &item) in refs.iter().enumerate() {
+            assert_eq!(out[idx], bf.contains(item));
+        }
+    }
+}

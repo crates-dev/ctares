@@ -4086,3 +4086,183 @@ fn test_round64_verify_cache_and_neon_tail_coverage() {
         assert!(no_iss_svc.validate_token(tok).is_ok());
     }
 }
+
+#[test]
+fn test_round71_iss_first_schema_and_b64_prefix_coverage() {
+    let secret: &[u8] = b"test_secret_key";
+    let mut svc: JwtService = create_test_jwt_service();
+    let mut val: Validation = Validation::new(Algorithm::HS256);
+    val.iss = None;
+    svc.set_validation(val);
+    let now: usize = now_secs();
+    let exp: usize = now + 3600;
+    let long_iss_a: &str = "issuer-long-prefix-for-128-byte-b64-cache-000001";
+    let long_iss_b: &str = "issuer-long-prefix-for-128-byte-b64-OTHER-000002";
+    let mut batch_128: Vec<String> = Vec::with_capacity(12);
+    for idx in 0..4usize {
+        batch_128.push(sign_raw_hs256_payload(
+            &format!(
+                r#"{{"iss":"{long_iss_a}","exp":{exp},"iat":{now},"sub":"user_{idx:02}","role":"admin","tier":1}}"#
+            ),
+            secret,
+        ));
+    }
+    for idx in 0..4usize {
+        batch_128.push(sign_raw_hs256_payload(
+            &format!(
+                r#"{{"iss":"{long_iss_b}","exp":{exp},"iat":{now},"sub":"user_{idx:02}","role":"admin","tier":1}}"#
+            ),
+            secret,
+        ));
+    }
+    batch_128.push(sign_raw_hs256_payload(
+        &format!(r#"{{"iss":"a","exp":{exp},"iat":{now},"sub":"s"}}"#),
+        secret,
+    ));
+    batch_128.push(sign_raw_hs256_payload(
+        &format!(
+            r#"{{"iss":"{long_iss_a}","exp":{exp},"iat":{now},"sub":"user_99","role":"admin","tier":1}}"#
+        ),
+        secret,
+    ));
+    let mut out_128: Vec<Result<String, JwtValidationError>> = Vec::new();
+    svc.validate_tokens_extra_borrowed_batch_into(
+        &batch_128,
+        &mut out_128,
+        |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned(),
+    );
+    assert_eq!(out_128.len(), batch_128.len());
+    assert!(out_128.iter().all(Result::is_ok));
+    let mid_iss: &str = "issuer-mid-len-prefix-012345678901234";
+    let mid_iss_diff: &str = "issuer-mid-len-prefix-012345678901234-diff-tail";
+    let batch_schema_mid: Vec<String> = vec![
+        sign_raw_hs256_payload(
+            &format!(
+                r#"{{"iss":"{mid_iss}","exp":{exp},"iat":{now},"sub":"sub_alpha_000001","k":"v"}}"#
+            ),
+            secret,
+        ),
+        sign_raw_hs256_payload(
+            &format!(r#"{{"iss":"x","exp":{exp},"iat":{now},"sub":"y"}}"#),
+            secret,
+        ),
+        sign_raw_hs256_payload(
+            &format!(
+                r#"{{"iss":"{mid_iss_diff}","exp":{exp},"iat":{now},"sub":"sub_beta","k":"v"}}"#
+            ),
+            secret,
+        ),
+        sign_raw_hs256_payload(
+            &format!(
+                r#"{{"iss":"{mid_iss}","exp":{exp},"iat":{now},"sub":"sub_gamma_000002","k":"v"}}"#
+            ),
+            secret,
+        ),
+        sign_raw_hs256_payload(
+            &format!(
+                r#"{{"iss":"completely-different-issuer","exp":{exp},"iat":{now},"sub":"sub_delta","k":"v"}}"#
+            ),
+            secret,
+        ),
+    ];
+    svc.validate_tokens_extra_borrowed_batch_into(
+        &batch_schema_mid,
+        &mut out_128,
+        |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned(),
+    );
+    assert!(out_128.iter().all(Result::is_ok));
+    let batch_short_iss: Vec<String> = vec![
+        sign_raw_hs256_payload(
+            &format!(r#"{{"iss":"s","exp":{exp},"iat":{now},"sub":"short_u0","k":"v"}}"#),
+            secret,
+        ),
+        sign_raw_hs256_payload(
+            &format!(r#"{{"iss":"s","exp":{exp},"iat":{now},"sub":"short_u1","k":"v"}}"#),
+            secret,
+        ),
+        sign_raw_hs256_payload(
+            &format!(r#"{{"iss":"other","exp":{exp},"iat":{now},"sub":"short_u2","k":"v"}}"#),
+            secret,
+        ),
+    ];
+    svc.validate_tokens_extra_borrowed_batch_into(
+        &batch_short_iss,
+        &mut out_128,
+        |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned(),
+    );
+    assert!(out_128.iter().all(Result::is_ok));
+    let huge_iss: String = "a".repeat(88);
+    let learn_early_payloads: [String; 5] = [
+        format!(r#"{{"iss":"a","sub":"u1","exp":{exp},"iat":{now}}}"#),
+        format!(r#"{{"iss":"a","exp":{exp},"sub":"u1","iat":{now}}}"#),
+        format!(r#"{{"iss":"a","exp":{exp},"iat":{now},"role":"x","sub":"u1"}}"#),
+        format!(r#"{{"iss":"{huge_iss}","exp":{exp},"iat":{now},"sub":"u1"}}"#),
+        format!(r#"{{"exp":{exp},"iat":{now},"iss":"a","sub":"u1"}}"#),
+    ];
+    for payload in &learn_early_payloads {
+        let tok: String = sign_raw_hs256_payload(payload, secret);
+        svc.validate_tokens_extra_borrowed_batch_into(
+            &[tok.as_str(), tok.as_str()],
+            &mut out_128,
+            |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned(),
+        );
+        assert!(out_128.iter().all(Result::is_ok));
+    }
+    let parser_fallback_payloads: [String; 9] = [
+        format!(r#"{{"iss":"a\"b","exp":{exp},"iat":{now},"sub":"u1"}}"#),
+        r#"{"iss":"unterminated}"#.to_string(),
+        format!(r#"{{"iss":"a","exp":"bad","iat":{now},"sub":"u1"}}"#),
+        format!(r#"{{"iss":"a","exp":{exp},"sub":"u1","iat":{now}}}"#),
+        format!(r#"{{"iss":"a","exp":{exp},"iat":"bad","sub":"u1"}}"#),
+        format!(r#"{{"iss":"a","exp":{exp},"iat":{now},"role":"x","sub":"u1"}}"#),
+        format!(r#"{{"iss":"a","exp":{exp},"iat":{now},"sub":"a\"b"}}"#),
+        format!(r#"{{"iss":"a","exp":{exp},"iat":{now},"sub":"unterminated}}"#),
+        format!(r#"{{"iss":"a","exp":{exp},"iat":{now},"sub":"u1"}}}}"#),
+    ];
+    for payload in &parser_fallback_payloads {
+        let tok: String = sign_raw_hs256_payload(payload, secret);
+        let _: Result<ExtraJwtClaims, JwtValidationError> =
+            svc.validate_token_with_extra_claims(&tok);
+        let _: Result<String, JwtValidationError> = svc
+            .validate_token_extra_borrowed(&tok, |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned());
+    }
+    let parser_edge_payloads: [String; 6] = [
+        format!(r#"{{"iss":"test_issuer","exp":{exp},"iat":{now},"sub":"u1"}}"#),
+        format!(r#"{{"iss":"test_issuer","exp":{exp},"iat":{now},"sub":"u1" }}"#),
+        format!(r#"{{"iss":"test_issuer","exp":{exp},"iat":{now},"sub":"u1","k":"v"}}"#),
+        format!(r#"{{"sub":"u1","iss":"test_issuer","exp":{exp},"iat":{now}}}"#),
+        format!(r#"{{"sub":"u1","iss":"test_issuer","exp":{exp},"iat":{now} }}"#),
+        format!(r#"{{"sub":"u1","iss":"test_issuer","exp":{exp},"iat":{now},"k":"v"}}"#),
+    ];
+    for payload in &parser_edge_payloads {
+        let tok: String = sign_raw_hs256_payload(payload, secret);
+        let owned_res: ExtraJwtClaims = svc.validate_token_with_extra_claims(&tok).unwrap();
+        assert_eq!(owned_res.get_sub(), "u1");
+        let borrowed_sub: String = svc
+            .validate_token_extra_borrowed(&tok, |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned())
+            .unwrap();
+        assert_eq!(borrowed_sub, "u1");
+    }
+    let mut strict_svc: JwtService = create_test_jwt_service();
+    let mut strict_val: Validation = Validation::new(Algorithm::HS256);
+    strict_val.set_issuer(&["test_issuer"]);
+    strict_svc.set_validation(strict_val);
+    let strict_tok: String = sign_raw_hs256_payload(
+        &format!(r#"{{"iss":"test_issuer","exp":{exp},"iat":{now},"sub":"u1","k":"v"}}"#),
+        secret,
+    );
+    assert!(
+        strict_svc
+            .validate_token_with_extra_claims(&strict_tok)
+            .is_ok()
+    );
+    let wrong_iss_tok: String = sign_raw_hs256_payload(
+        &format!(r#"{{"iss":"wrong_issuer","exp":{exp},"iat":{now},"sub":"u1","k":"v"}}"#),
+        secret,
+    );
+    assert!(
+        strict_svc
+            .validate_token_with_extra_claims(&wrong_iss_tok)
+            .is_err()
+    );
+}

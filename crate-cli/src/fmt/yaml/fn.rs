@@ -1,31 +1,5 @@
 use super::*;
 
-/// Returns `true` when `key` is a clean unquoted ASCII YAML mapping key safe for fast-path formatting.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Candidate key bytes before `:`.
-///
-/// # Returns
-///
-/// - `bool` - Whether `key` is a simple plain YAML key.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn is_fast_yaml_key(key: &[u8]) -> bool {
-    if key.is_empty() {
-        return false;
-    }
-    let first: u8 = key[0];
-    if !first.is_ascii_alphabetic() && first != YAML_BYTE_UNDER {
-        return false;
-    }
-    for &b in key {
-        if !(b.is_ascii_alphanumeric() || b == YAML_BYTE_UNDER || b == YAML_BYTE_DASH) {
-            return false;
-        }
-    }
-    true
-}
-
 /// Returns `true` when `val` is a clean single-line plain ASCII YAML scalar that Prettier preserves verbatim.
 ///
 /// # Arguments
@@ -56,15 +30,7 @@ pub(crate) fn is_fast_yaml_plain_scalar(val: &[u8]) -> bool {
             prev_colon = false;
             continue;
         }
-        if !(YAML_BYTE_SPACE..YAML_BYTE_DEL).contains(&b)
-            || b == YAML_BYTE_DQUOTE
-            || b == YAML_BYTE_HASH
-            || b == YAML_BYTE_LBRACKET
-            || b == YAML_BYTE_RBRACKET
-            || b == YAML_BYTE_COMMA
-            || b == YAML_BYTE_PERCENT
-            || b == YAML_BYTE_BACKTICK
-        {
+        if YAML_PLAIN_BAD_LUT[b as usize] != 0 {
             return false;
         }
         prev_colon = b == YAML_BYTE_COLON;
@@ -90,10 +56,8 @@ pub(crate) fn write_fast_yaml_dquoted(val: &str, out: &mut String) -> bool {
         return false;
     }
     let inner: &[u8] = &bytes[1..(bytes.len() - 1)];
-    for &b in inner {
-        if !(YAML_BYTE_SPACE..YAML_BYTE_DEL).contains(&b) || b == YAML_BYTE_DQUOTE {
-            return false;
-        }
+    if find_byte_simd(inner, 0, YAML_BYTE_DQUOTE) < inner.len() {
+        return false;
     }
     out.push('\'');
     out.push_str(&val[1..(val.len() - 1)]);
@@ -151,9 +115,9 @@ pub(crate) fn write_fast_yaml_value(val: &str, out: &mut String) -> bool {
                         return false;
                     }
                     pos += 1;
-                    if !write_fast_yaml_dquoted(&inner[start..pos], out) {
-                        return false;
-                    }
+                    out.push('\'');
+                    out.push_str(&inner[(start + 1)..(pos - 1)]);
+                    out.push('\'');
                 } else {
                     let start: usize = pos;
                     while pos < inner_len
@@ -223,6 +187,24 @@ fn has_yaml_forbidden_byte(bytes: &[u8]) -> bool {
                 vld1q_u8(lut_ptr.add(112)),
             );
             let v64: uint8x16_t = vdupq_n_u8(64);
+            while p + 32 <= len {
+                let v0: uint8x16_t = vld1q_u8(ptr.add(p));
+                let v1: uint8x16_t = vld1q_u8(ptr.add(p + 16));
+                let hi0: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v0));
+                let hi1: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v1));
+                let f0: uint8x16_t = vorrq_u8(
+                    vqtbl4q_u8(lut_lo, v0),
+                    vqtbl4q_u8(lut_hi, vsubq_u8(v0, v64)),
+                );
+                let f1: uint8x16_t = vorrq_u8(
+                    vqtbl4q_u8(lut_lo, v1),
+                    vqtbl4q_u8(lut_hi, vsubq_u8(v1, v64)),
+                );
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(hi0, hi1), vorrq_u8(f0, f1))) != 0 {
+                    return true;
+                }
+                p += 32;
+            }
             while p + 16 <= len {
                 let v: uint8x16_t = vld1q_u8(ptr.add(p));
                 let hi_bit: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v));
@@ -238,8 +220,9 @@ fn has_yaml_forbidden_byte(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         if len >= 16 {
-            let vcr: __m128i = _mm_set1_epi8(b'\r' as i8);
-            let vtab: __m128i = _mm_set1_epi8(b'\t' as i8);
+            let vspace: __m128i = _mm_set1_epi8(YAML_BYTE_SPACE as i8);
+            let vlf: __m128i = _mm_set1_epi8(YAML_BYTE_LF as i8);
+            let vdel: __m128i = _mm_set1_epi8(YAML_BYTE_DEL as i8);
             let vsquote: __m128i = _mm_set1_epi8(YAML_BYTE_SQUOTE as i8);
             let vbslash: __m128i = _mm_set1_epi8(YAML_BYTE_BACKSLASH as i8);
             let vdollar: __m128i = _mm_set1_epi8(YAML_BYTE_DOLLAR as i8);
@@ -253,8 +236,9 @@ fn has_yaml_forbidden_byte(bytes: &[u8]) -> bool {
             let vqmark: __m128i = _mm_set1_epi8(b'?' as i8);
             while p + 16 <= len {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(p).cast::<__m128i>());
-                let m0: __m128i =
-                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vcr), _mm_cmpeq_epi8(chunk, vtab));
+                let ctrl: __m128i =
+                    _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vlf), _mm_cmpgt_epi8(vspace, chunk));
+                let m0: __m128i = _mm_or_si128(ctrl, _mm_cmpeq_epi8(chunk, vdel));
                 let m1: __m128i = _mm_or_si128(
                     _mm_cmpeq_epi8(chunk, vsquote),
                     _mm_cmpeq_epi8(chunk, vbslash),
@@ -345,11 +329,7 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
         let rest_bytes: &[u8] = &line_bytes[raw_indent..];
         if rest_bytes[0] == YAML_BYTE_HASH {
             let top: (usize, usize, bool) = scopes[scope_len - 1];
-            let printable: bool = rest_bytes
-                .iter()
-                .all(|&b: &u8| (YAML_BYTE_SPACE..YAML_BYTE_DEL).contains(&b));
-            if pending_parent.is_some() || raw_indent != top.0 || raw_indent != top.1 || !printable
-            {
+            if pending_parent.is_some() || raw_indent != top.0 || raw_indent != top.1 {
                 return None;
             }
             push_spaces(&mut out, top.1);
@@ -404,24 +384,23 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
             rest
         };
         let entry_bytes: &[u8] = entry_str.as_bytes();
+        let entry_len: usize = entry_bytes.len();
         let mut colon_pos: Option<usize> = None;
-        for (i, &b) in entry_bytes.iter().enumerate() {
-            if b == YAML_BYTE_COLON {
-                if i + 1 == entry_bytes.len() || entry_bytes[i + 1] == YAML_BYTE_SPACE {
-                    colon_pos = Some(i);
-                    break;
-                }
-                break;
+        let first_b: u8 = entry_bytes[0];
+        if first_b.is_ascii_alphabetic() || first_b == YAML_BYTE_UNDER {
+            let mut kpos: usize = 1;
+            while kpos < entry_len && YAML_KEY_LUT[entry_bytes[kpos] as usize] != 0 {
+                kpos += 1;
             }
-            if b == YAML_BYTE_SPACE || b == YAML_BYTE_DQUOTE || b == YAML_BYTE_LBRACKET {
-                break;
+            if kpos < entry_len
+                && entry_bytes[kpos] == YAML_BYTE_COLON
+                && (kpos + 1 == entry_len || entry_bytes[kpos + 1] == YAML_BYTE_SPACE)
+            {
+                colon_pos = Some(kpos);
             }
         }
         if let Some(cpos) = colon_pos {
             let key: &str = &entry_str[..cpos];
-            if !is_fast_yaml_key(key.as_bytes()) {
-                return None;
-            }
             if is_seq_item {
                 if scope_len >= YAML_FAST_MAX_DEPTH {
                     return None;

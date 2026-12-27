@@ -58,6 +58,11 @@ pub(crate) const SWAR_NIBBLE_MASK: u64 = 0x0F0F_0F0F_0F0F_0F0F;
 /// SWAR multiplier packing 8 per-byte bit-0 flags into the top byte (`bits 56..64`).
 pub(crate) const SWAR_PACK_BITS_MAGIC: u64 = 0x0102_0408_1020_4080;
 
+/// Per-lane bit weight table used by ARM64 NEON to pack 16 byte masks into a `u16` bitmask.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IPV6_NEON_BITMASK: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
 /// 256-entry lookup table mapping ASCII bytes to hex nibble values (`0..=15`) or `0xFF` when invalid.
 pub(crate) const IPV6_HEX_LUT: [u8; 256] = {
     let mut lut: [u8; 256] = [0xFF; 256];

@@ -64,9 +64,12 @@ pub(crate) type Sha256W01PreX86 = (__m128i, __m128i, __m128i, __m128i);
 #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 pub(crate) type NeonB64DecodeLuts = u8;
 
-/// Borrowed Base64URL decode tables, 64-byte prefix cache (`(b64, dec48, valid, stack_has_prefix)`), and schema cache for extra-claims batch validation.
+/// Borrowed Base64URL decode tables, 128-byte prefix cache (`(b64, dec96, cached_blocks, stack_blocks)`), and schema cache for extra-claims batch validation.
 pub(crate) type ExtraBatchB64Ctx<'a> = (
     NeonB64DecodeLuts,
-    &'a mut ([u8; 64], [u8; 48], bool, bool),
+    &'a mut ([u8; 128], [u8; 96], u8, u8),
     &'a mut ExtraBatchSchemaCache,
 );
+
+/// Pre-extracted issuer validation rule hoisted out of per-token verification loops.
+pub(crate) type HoistedIss<'a> = Option<Result<&'a [u8], &'a HashSet<String>>>;

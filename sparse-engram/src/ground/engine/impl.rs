@@ -33,20 +33,30 @@ impl GroundedQuery {
         if trimmed.is_empty() {
             return GroundVerdict::abstained(AbstainReason::EmptyQuery, Vec::new(), Vec::new());
         }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        let wildcards: usize = parts
-            .iter()
-            .filter(|tok: &&&str| **tok == WILDCARD_TOKEN)
-            .count();
-        if parts.len() == TRIPLE_TOKEN_COUNT && wildcards == SINGLE_WILDCARD_COUNT {
+        let mut parts: [&str; 4] = [""; 4];
+        let mut part_count: usize = 0;
+        let mut wildcards: usize = 0;
+        let mut has_star: bool = false;
+        for tok in trimmed.split_whitespace() {
+            if part_count == 4 {
+                break;
+            }
+            parts[part_count] = tok;
+            part_count += 1;
+            if tok == WILDCARD_TOKEN {
+                wildcards += 1;
+            } else if tok == WILDCARD_STAR {
+                has_star = true;
+            }
+        }
+        if part_count == TRIPLE_TOKEN_COUNT && wildcards == SINGLE_WILDCARD_COUNT {
             let subject: Option<&str> = Self::wildcard_slot(parts[0]);
             let relation: Option<&str> = Self::wildcard_slot(parts[1]);
             let object: Option<&str> = Self::wildcard_slot(parts[2]);
             return self.answer_relation(brain, subject, relation, object);
         }
-        let has_star: bool = parts.contains(&WILDCARD_STAR);
         let profile: QueryProfile = Self::build_query_profile(trimmed);
-        if parts.len() == TRIPLE_TOKEN_COUNT && wildcards == 0 && !has_star && !profile.negated {
+        if part_count == TRIPLE_TOKEN_COUNT && wildcards == 0 && !has_star && !profile.negated {
             let s_clean: &str = parts[0].trim_end_matches(CHAR_QUESTION);
             let o_clean: &str = parts[2].trim_end_matches(CHAR_QUESTION);
             if !Self::is_question_or_empty(s_clean)
