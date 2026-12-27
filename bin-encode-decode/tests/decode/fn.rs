@@ -857,3 +857,37 @@ fn test_non64_ascii_fast_encode_decode_and_u8_lut_edges_r80() {
     assert_eq!(dec, "hello_long_cs");
     let _: Result<(), DecodeError> = Decode::execute_into(&cs_300, "A~AAZZAA", &mut dec);
 }
+
+#[test]
+fn test_decode_non64_ascii_neon_64b_and_error_lanes_r81() {
+    let cs80: &str =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOP";
+    let mut enc: String = String::new();
+    let mut dec: String = String::new();
+    let payload_ascii: String = "0123456789abcdef".repeat(8);
+    Encode::execute_into(cs80, &payload_ascii, &mut enc).unwrap();
+    Decode::execute_into(cs80, &enc, &mut dec).unwrap();
+    assert_eq!(dec, payload_ascii);
+    let payload_utf8: String = "Hello_UTF8_é中🚀_0123456789abcdef!".repeat(4);
+    Encode::execute_into(cs80, &payload_utf8, &mut enc).unwrap();
+    Decode::execute_into(cs80, &enc, &mut dec).unwrap();
+    assert_eq!(dec, payload_utf8);
+    let mut with_nul: String = enc.clone();
+    with_nul.replace_range(16..20, "AAAA");
+    Decode::execute_into(cs80, &with_nul, &mut dec).unwrap();
+    assert_eq!(dec.len() + 1, payload_utf8.len());
+    for bad_off in [0usize, 1, 2, 3, 60, 61, 62, 63] {
+        let mut bad: Vec<u8> = enc.as_bytes().to_vec();
+        bad[bad_off] = b'~';
+        let bad_str: String = String::from_utf8(bad).unwrap();
+        let _: Result<(), DecodeError> = Decode::execute_into(cs80, &bad_str, &mut dec);
+    }
+    let cs_high_idx: &str = "AABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+!";
+    let mut enc_hi: String = String::new();
+    let mut dec_hi: String = String::new();
+    Encode::execute_into(cs_high_idx, "0123456789abcdef0123456789abcdef", &mut enc_hi).unwrap();
+    let mut with_hi: Vec<u8> = enc_hi.as_bytes().to_vec();
+    with_hi[3] = b'!';
+    let with_hi_str: String = String::from_utf8(with_hi).unwrap();
+    let _: Result<(), DecodeError> = Decode::execute_into(cs_high_idx, &with_hi_str, &mut dec_hi);
+}

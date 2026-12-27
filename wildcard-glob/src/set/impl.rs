@@ -2552,6 +2552,7 @@ impl GlobSet {
             teddy_fold_lo2,
             teddy_fold_hi2,
             extra_masks,
+            extra_summaries,
             ..
         } = self;
         if branches.is_empty() {
@@ -2918,6 +2919,110 @@ impl GlobSet {
         let hoisted_opt: Option<&HoistedTeddy8<'_>> = Some(&hoisted_storage);
         let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
         let mut heap_lower: String = String::new();
+        let has_dir_or_exact: bool = (!exact.is_empty() || !dir1.is_empty()) || !dir2.is_empty();
+        if !has_dir_or_exact && extra_summaries.len() == 1 {
+            let tables: (&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256]) =
+                (first_masks, second_masks, penult_masks, last_masks);
+            let flags: (u64, u64) = (*len1_mask, *empty_mask);
+            let sum0: &ExtraBlockSummary = unsafe { extra_summaries.get_unchecked(0) };
+            let mut i: usize = 0;
+            while i + 4 <= len {
+                if i + 8 <= len {
+                    unsafe {
+                        Self::prefetch_l1(candidates.get_unchecked(i + 4).as_ref().as_ptr());
+                        Self::prefetch_l1(candidates.get_unchecked(i + 5).as_ref().as_ptr());
+                        Self::prefetch_l1(candidates.get_unchecked(i + 6).as_ref().as_ptr());
+                        Self::prefetch_l1(candidates.get_unchecked(i + 7).as_ref().as_ptr());
+                    }
+                }
+                let s0: &str = unsafe { candidates.get_unchecked(i).as_ref() };
+                let s1: &str = unsafe { candidates.get_unchecked(i + 1).as_ref() };
+                let s2: &str = unsafe { candidates.get_unchecked(i + 2).as_ref() };
+                let s3: &str = unsafe { candidates.get_unchecked(i + 3).as_ref() };
+                let b0: &[u8] = s0.as_bytes();
+                let b1: &[u8] = s1.as_bytes();
+                let b2: &[u8] = s2.as_bytes();
+                let b3: &[u8] = s3.as_bytes();
+                let a0: u64 =
+                    Self::raw_anchor_mask(b0, tables, flags) | Self::active_extra_blocks(b0, sum0);
+                let a1: u64 =
+                    Self::raw_anchor_mask(b1, tables, flags) | Self::active_extra_blocks(b1, sum0);
+                let a2: u64 =
+                    Self::raw_anchor_mask(b2, tables, flags) | Self::active_extra_blocks(b2, sum0);
+                let a3: u64 =
+                    Self::raw_anchor_mask(b3, tables, flags) | Self::active_extra_blocks(b3, sum0);
+                if ((a0 | a1) | (a2 | a3)) == 0 {
+                    unsafe {
+                        dst.add(i).write(false);
+                        dst.add(i + 1).write(false);
+                        dst.add(i + 2).write(false);
+                        dst.add(i + 3).write(false);
+                    }
+                } else {
+                    unsafe {
+                        dst.add(i).write(
+                            a0 != 0
+                                && self.is_match_with_scratch(
+                                    s0,
+                                    &mut stack_buf,
+                                    &mut heap_lower,
+                                    hoisted_opt,
+                                ),
+                        );
+                        dst.add(i + 1).write(
+                            a1 != 0
+                                && self.is_match_with_scratch(
+                                    s1,
+                                    &mut stack_buf,
+                                    &mut heap_lower,
+                                    hoisted_opt,
+                                ),
+                        );
+                        dst.add(i + 2).write(
+                            a2 != 0
+                                && self.is_match_with_scratch(
+                                    s2,
+                                    &mut stack_buf,
+                                    &mut heap_lower,
+                                    hoisted_opt,
+                                ),
+                        );
+                        dst.add(i + 3).write(
+                            a3 != 0
+                                && self.is_match_with_scratch(
+                                    s3,
+                                    &mut stack_buf,
+                                    &mut heap_lower,
+                                    hoisted_opt,
+                                ),
+                        );
+                    }
+                }
+                i += 4;
+            }
+            while i < len {
+                let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
+                let b: &[u8] = s.as_bytes();
+                let active: u64 =
+                    Self::raw_anchor_mask(b, tables, flags) | Self::active_extra_blocks(b, sum0);
+                unsafe {
+                    dst.add(i).write(
+                        active != 0
+                            && self.is_match_with_scratch(
+                                s,
+                                &mut stack_buf,
+                                &mut heap_lower,
+                                hoisted_opt,
+                            ),
+                    );
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
         let mut i: usize = 0;
         while i + 4 <= len {
             if i + 8 <= len {

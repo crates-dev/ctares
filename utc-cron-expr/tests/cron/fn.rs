@@ -1488,3 +1488,32 @@ fn test_cron_name_list_fast_and_general_stepped_ranges_r80() {
     assert!(sun7_step.matches_unix_secs(UtcDateTime::days_from_civil(2026, 1, 4) * 86_400));
     assert!(!sun7_step.matches_unix_secs(UtcDateTime::days_from_civil(2026, 1, 6) * 86_400));
 }
+
+#[test]
+fn test_cron_cal_hourly_contiguous_simd_next_and_prev_r81() {
+    let cal_contig: CronSchedule = CronSchedule::parse("0 */5 * 1-20 1-6 *").unwrap();
+    let cal_sparse: CronSchedule = CronSchedule::parse("0 */5 * 1,5,10,15 1-6 *").unwrap();
+    let start_next: i64 = UtcDateTime::days_from_civil(2026, 1, 1) * 86_400;
+    let start_prev: i64 = UtcDateTime::days_from_civil(2026, 6, 25) * 86_400;
+    let mut batch: Vec<i64> = Vec::new();
+    for sched in [&cal_contig, &cal_sparse] {
+        for &count in &[3usize, 12, 120, 600] {
+            sched.next_n_after_into(start_next, count, &mut batch);
+            assert_eq!(batch.len(), count);
+            let mut cur: i64 = start_next;
+            for &ts in &batch {
+                let exp: i64 = sched.next_after(cur).unwrap();
+                assert_eq!(ts, exp);
+                cur = ts;
+            }
+            sched.prev_n_before_into(start_prev, count, &mut batch);
+            assert_eq!(batch.len(), count);
+            let mut pcur: i64 = start_prev;
+            for &ts in &batch {
+                let exp: i64 = sched.prev_before(pcur).unwrap();
+                assert_eq!(ts, exp);
+                pcur = ts;
+            }
+        }
+    }
+}

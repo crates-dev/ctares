@@ -1532,3 +1532,40 @@ fn test_env_view_to_btree_map_dedup_and_bloom_fp_r80() {
         Some("v999")
     );
 }
+
+#[test]
+fn test_parse_bytes_into_simd_dquote_escapes_and_hash_comments_r81() {
+    let mut pairs: Vec<(&[u8], &[u8])> = Vec::new();
+    let doc: &str = "DQ_LONG=\"abcdefghijklmnopqrstuvwxyz0123456789_plain_value\"\n\
+         DQ_ESC=\"prefix_0123456789_\\\"escaped\\\"_\\\\_tail_0123456789\"\n\
+         DQ_DOLLAR=\"prefix_0123456789_$VAR_after_0123456789\"\n\
+         UNQ_PLAIN=service.internal:8080/api/v1/health/ready/check\n\
+         UNQ_HASH_MID=service.internal:8080/path#frag#2_still_value\n\
+         UNQ_HASH_SP=service.internal:8080/path#frag # trailing comment\n\
+         UNQ_HASH_TAB=service.internal:8080/api/v1/status\t# tab comment\n";
+    DotenvParser::parse_bytes_into(doc.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 7);
+    assert_eq!(
+        pairs[0].1,
+        b"abcdefghijklmnopqrstuvwxyz0123456789_plain_value"
+    );
+    assert_eq!(
+        pairs[1].1,
+        b"prefix_0123456789_\\\"escaped\\\"_\\\\_tail_0123456789"
+    );
+    assert_eq!(pairs[2].1, b"prefix_0123456789_$VAR_after_0123456789");
+    assert_eq!(
+        pairs[3].1,
+        b"service.internal:8080/api/v1/health/ready/check"
+    );
+    assert_eq!(pairs[4].1, b"service.internal:8080/path#frag#2_still_value");
+    assert_eq!(pairs[5].1, b"service.internal:8080/path#frag");
+    assert_eq!(
+        pairs[6].1,
+        b"service.internal:8080/api/v1/status\t# tab comment"
+    );
+    let unclosed_doc: &str = "DQ_UNCLOSED=\"unclosed_0123456789_0123456789_trailing\\";
+    assert!(DotenvParser::parse_bytes_into(unclosed_doc.as_bytes(), &mut pairs).is_err());
+    let unclosed_plain: &str = "DQ_UNCLOSED2=\"unclosed_0123456789_0123456789_plain";
+    assert!(DotenvParser::parse_bytes_into(unclosed_plain.as_bytes(), &mut pairs).is_err());
+}

@@ -579,7 +579,7 @@ pub(crate) fn contains_slash(bytes: &[u8]) -> bool {
 ///
 /// - `Option<usize>` - Starting offset of the first match, or `None`.
 #[inline(always)]
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen: usize = needle.len();
     let hlen: usize = haystack.len();
     let first: u8 = unsafe { *needle.get_unchecked(0) };
@@ -600,7 +600,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 let mut hits: u64 = neon_byte_mask(vandq_u8(c0, c1));
                 while hits != 0 {
                     let off: usize = i + ((hits.trailing_zeros() as usize) >> 2);
-                    if haystack.get_unchecked(off..off + nlen) == needle {
+                    if bytes_eq_fast(haystack.get_unchecked(off..off + nlen), needle) {
                         return Some(off);
                     }
                     hits &= hits - 1;
@@ -614,7 +614,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 let mut hits: u64 = neon_byte_mask(vandq_u8(c0, c1));
                 while hits != 0 {
                     let off: usize = tail_i + ((hits.trailing_zeros() as usize) >> 2);
-                    if haystack.get_unchecked(off..off + nlen) == needle {
+                    if bytes_eq_fast(haystack.get_unchecked(off..off + nlen), needle) {
                         return Some(off);
                     }
                     hits &= hits - 1;
@@ -2339,7 +2339,7 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
 ///
 /// - `bool` - `true` when `body` matches all anchor steps.
 #[inline(always)]
-fn match_wild_anchors(
+pub(crate) fn match_wild_anchors(
     steps: &[(bool, String, Option<usize>)],
     tail_dstar: bool,
     tail_split_idx: usize,

@@ -284,3 +284,34 @@ fn test_strip_ansi_plain_and_rgb_display_r73() {
     assert_eq!(format!("{}", ColorType::Rgb(0, 128, 255)), "38;2;0;128;255");
     assert_eq!(format!("{}", ColorType::Rgb(9, 10, 100)), "38;2;9;10;100");
 }
+
+#[test]
+fn test_find_esc_simd_64b_all_four_lanes_and_single_pass_into_r81() {
+    let plain_128: String = "0123456789abcdef".repeat(8);
+    assert_eq!(ColorPrinter::strip_ansi(&plain_128), plain_128);
+    let mut buf: String = String::new();
+    ColorPrinter::strip_ansi_into(&plain_128, &mut buf);
+    assert_eq!(buf, plain_128);
+    for &lane_off in &[5usize, 20, 36, 52] {
+        let input: String = format!(
+            "{}\x1b[32m{}\x1b[0m{}",
+            "a".repeat(lane_off),
+            "b".repeat(20),
+            "c".repeat(64)
+        );
+        let expected: String = format!(
+            "{}{}{}",
+            "a".repeat(lane_off),
+            "b".repeat(20),
+            "c".repeat(64)
+        );
+        assert_eq!(ColorPrinter::strip_ansi(&input), expected);
+        ColorPrinter::strip_ansi_into(&input, &mut buf);
+        assert_eq!(buf, expected);
+    }
+    let short_plain: &str = "short_plain_text_under_64";
+    ColorPrinter::strip_ansi_into(short_plain, &mut buf);
+    assert_eq!(buf, short_plain);
+    ColorPrinter::strip_ansi_into("\x1b[31mshort\x1b[0m", &mut buf);
+    assert_eq!(buf, "short");
+}

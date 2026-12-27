@@ -2754,17 +2754,21 @@ fn parse_bytes_line<'a>(
     }
     if lead == BYTE_DQUOTE {
         let mut scan: usize = val_pos + 1;
+        let line_slice: &[u8] = unsafe { bytes.get_unchecked(..end) };
         while scan < end {
-            let b: u8 = unsafe { *bytes.get_unchecked(scan) };
-            if b == BYTE_DQUOTE {
-                out.push((key, unsafe { bytes.get_unchecked(val_pos + 1..scan) }));
-                return Ok(());
+            scan = find_dq_special_simd(line_slice, scan);
+            while scan < end {
+                let b: u8 = unsafe { *bytes.get_unchecked(scan) };
+                if b == BYTE_DQUOTE {
+                    out.push((key, unsafe { bytes.get_unchecked(val_pos + 1..scan) }));
+                    return Ok(());
+                }
+                if b == BYTE_BSLASH {
+                    scan += 2;
+                    break;
+                }
+                scan += 1;
             }
-            if b == BYTE_BSLASH {
-                scan += 2;
-                continue;
-            }
-            scan += 1;
         }
         return Err(EnvError::InvalidSyntax {
             line: line_no,
@@ -2772,15 +2776,18 @@ fn parse_bytes_line<'a>(
         });
     }
     let mut val_end: usize = end;
+    let line_slice: &[u8] = unsafe { bytes.get_unchecked(..end) };
     let mut vi: usize = val_pos + 1;
     while vi < end {
-        if unsafe { *bytes.get_unchecked(vi) } == BYTE_HASH
-            && unsafe { *bytes.get_unchecked(vi - 1) } == BYTE_SPACE
-        {
-            val_end = vi - 1;
+        let hash_pos: usize = find_byte_simd(line_slice, vi, BYTE_HASH, SWAR_HASH);
+        if hash_pos == end {
             break;
         }
-        vi += 1;
+        if unsafe { *bytes.get_unchecked(hash_pos - 1) } == BYTE_SPACE {
+            val_end = hash_pos - 1;
+            break;
+        }
+        vi = hash_pos + 1;
     }
     while unsafe { *bytes.get_unchecked(val_end - 1) }.is_ascii_whitespace() {
         val_end -= 1;

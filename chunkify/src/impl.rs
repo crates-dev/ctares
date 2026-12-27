@@ -1298,13 +1298,31 @@ impl Utf8Chunker {
         }
     }
 
-    /// Selects the 0-based bit position of the `k`-th set bit in `mask` using pure GPR SWAR popcount + 2 KiB byte LUT.
+    /// Computes the 8-byte cumulative popcount prefix sum of `mask` in general-purpose registers.
     ///
-    /// Executes entirely in integer general-purpose registers with zero branches and zero NEON domain crossings.
+    /// # Arguments
+    ///
+    /// - `u64` - 64-bit bitmask.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Packed 8-byte inclusive cumulative popcount prefix word.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn swar_popcount_prefix(mask: u64) -> u64 {
+        let mut s: u64 = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
+        s = (s & 0x3333_3333_3333_3333) + ((s >> 2) & 0x3333_3333_3333_3333);
+        s = (s + (s >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+        s.wrapping_mul(0x0101_0101_0101_0101)
+    }
+
+    /// Selects the 0-based bit position of the `k`-th set bit in `mask` using a hoisted SWAR `prefix` word.
     ///
     /// # Arguments
     ///
     /// - `u64` - Non-zero 64-bit bitmask containing at least `k + 1` set bits.
+    /// - `u64` - Precomputed cumulative popcount prefix word from [`Self::swar_popcount_prefix`].
     /// - `usize` - Zero-based rank of the target set bit (`0..mask.count_ones()`).
     ///
     /// # Returns
@@ -1313,11 +1331,7 @@ impl Utf8Chunker {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[cfg(target_endian = "little")]
     #[inline(always)]
-    fn select_nth_set_bit(mask: u64, k: usize) -> usize {
-        let mut s: u64 = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
-        s = (s & 0x3333_3333_3333_3333) + ((s >> 2) & 0x3333_3333_3333_3333);
-        s = (s + (s >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
-        let prefix: u64 = s.wrapping_mul(0x0101_0101_0101_0101);
+    fn select_with_prefix(mask: u64, prefix: u64, k: usize) -> usize {
         let k_broad: u64 = (k as u64).wrapping_mul(0x0101_0101_0101_0101);
         let lt: u64 =
             (k_broad | 0x8080_8080_8080_8080).wrapping_sub(prefix) & 0x8080_8080_8080_8080;
@@ -1498,19 +1512,53 @@ impl Utf8Chunker {
                 } else {
                     raw_mask
                 };
-                let mut avail: usize = mask.count_ones() as usize;
-                while avail >= rem_chars {
-                    let bit_pos: usize = Self::select_nth_set_bit(mask, rem_chars - 1);
-                    let end: usize = blk + bit_pos;
-                    dst.add(written)
-                        .write(input.get_unchecked(chunk_start..end));
-                    written += 1;
-                    chunk_start = end;
-                    mask &= (!1u64).wrapping_shl(bit_pos as u32);
-                    avail -= rem_chars;
-                    rem_chars = max_chars;
+                let avail: usize = mask.count_ones() as usize;
+                if avail >= rem_chars {
+                    if max_chars == 1 {
+                        let mut rem_n: usize = avail;
+                        while rem_n >= 4 {
+                            let e0: usize = blk + (mask.trailing_zeros() as usize);
+                            mask &= mask - 1;
+                            let e1: usize = blk + (mask.trailing_zeros() as usize);
+                            mask &= mask - 1;
+                            let e2: usize = blk + (mask.trailing_zeros() as usize);
+                            mask &= mask - 1;
+                            let e3: usize = blk + (mask.trailing_zeros() as usize);
+                            mask &= mask - 1;
+                            dst.add(written).write(input.get_unchecked(chunk_start..e0));
+                            dst.add(written + 1).write(input.get_unchecked(e0..e1));
+                            dst.add(written + 2).write(input.get_unchecked(e1..e2));
+                            dst.add(written + 3).write(input.get_unchecked(e2..e3));
+                            written += 4;
+                            chunk_start = e3;
+                            rem_n -= 4;
+                        }
+                        while mask != 0 {
+                            let end: usize = blk + (mask.trailing_zeros() as usize);
+                            mask &= mask - 1;
+                            dst.add(written)
+                                .write(input.get_unchecked(chunk_start..end));
+                            written += 1;
+                            chunk_start = end;
+                        }
+                        rem_chars = 1;
+                    } else {
+                        let prefix: u64 = Self::swar_popcount_prefix(mask);
+                        let mut rank: usize = rem_chars - 1;
+                        while rank < avail {
+                            let bit_pos: usize = Self::select_with_prefix(mask, prefix, rank);
+                            let end: usize = blk + bit_pos;
+                            dst.add(written)
+                                .write(input.get_unchecked(chunk_start..end));
+                            written += 1;
+                            chunk_start = end;
+                            rank += max_chars;
+                        }
+                        rem_chars = rank + 1 - avail;
+                    }
+                } else {
+                    rem_chars -= avail;
                 }
-                rem_chars -= avail;
                 blk += 64;
             }
             let mut pos: usize = blk;
@@ -1553,6 +1601,38 @@ impl Utf8Chunker {
         out.reserve(est);
         let mut pos: usize = 0;
         let stride4: usize = max_bytes.saturating_mul(4);
+        if max_bytes <= 8 && len >= 64 && Self::is_all_ascii_simd(bytes) {
+            let dst: *mut &'a str = out.as_mut_ptr();
+            let mut written: usize = 0;
+            let step2: usize = max_bytes * 2;
+            let step3: usize = max_bytes * 3;
+            while pos + stride4 <= len {
+                unsafe {
+                    dst.add(written)
+                        .write(input.get_unchecked(pos..pos + max_bytes));
+                    dst.add(written + 1)
+                        .write(input.get_unchecked(pos + max_bytes..pos + step2));
+                    dst.add(written + 2)
+                        .write(input.get_unchecked(pos + step2..pos + step3));
+                    dst.add(written + 3)
+                        .write(input.get_unchecked(pos + step3..pos + stride4));
+                }
+                written += 4;
+                pos += stride4;
+            }
+            while pos < len {
+                let end: usize = (pos + max_bytes).min(len);
+                unsafe {
+                    dst.add(written).write(input.get_unchecked(pos..end));
+                }
+                written += 1;
+                pos = end;
+            }
+            unsafe {
+                out.set_len(written);
+            }
+            return;
+        }
         if max_bytes >= 4 && stride4 < len {
             let ptr: *const u8 = bytes.as_ptr();
             let step2: usize = max_bytes * 2;

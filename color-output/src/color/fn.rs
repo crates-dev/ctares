@@ -255,6 +255,58 @@ unsafe fn copy_text_fast(src: *const u8, dst: *mut u8, len: usize) {
             }
             return;
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if len <= 512 {
+            let mut off: usize = 0;
+            while off + 64 <= len {
+                let v0: uint8x16_t = vld1q_u8(src.add(off));
+                let v1: uint8x16_t = vld1q_u8(src.add(off + 16));
+                let v2: uint8x16_t = vld1q_u8(src.add(off + 32));
+                let v3: uint8x16_t = vld1q_u8(src.add(off + 48));
+                vst1q_u8(dst.add(off), v0);
+                vst1q_u8(dst.add(off + 16), v1);
+                vst1q_u8(dst.add(off + 32), v2);
+                vst1q_u8(dst.add(off + 48), v3);
+                off += 64;
+            }
+            while off + 16 <= len {
+                vst1q_u8(dst.add(off), vld1q_u8(src.add(off)));
+                off += 16;
+            }
+            if off < len {
+                vst1q_u8(dst.add(len - 16), vld1q_u8(src.add(len - 16)));
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len <= 512 {
+            let mut off: usize = 0;
+            while off + 64 <= len {
+                let v0: __m128i = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+                let v1: __m128i = _mm_loadu_si128(src.add(off + 16).cast::<__m128i>());
+                let v2: __m128i = _mm_loadu_si128(src.add(off + 32).cast::<__m128i>());
+                let v3: __m128i = _mm_loadu_si128(src.add(off + 48).cast::<__m128i>());
+                _mm_storeu_si128(dst.add(off).cast::<__m128i>(), v0);
+                _mm_storeu_si128(dst.add(off + 16).cast::<__m128i>(), v1);
+                _mm_storeu_si128(dst.add(off + 32).cast::<__m128i>(), v2);
+                _mm_storeu_si128(dst.add(off + 48).cast::<__m128i>(), v3);
+                off += 64;
+            }
+            while off + 16 <= len {
+                _mm_storeu_si128(
+                    dst.add(off).cast::<__m128i>(),
+                    _mm_loadu_si128(src.add(off).cast::<__m128i>()),
+                );
+                off += 16;
+            }
+            if off < len {
+                _mm_storeu_si128(
+                    dst.add(len - 16).cast::<__m128i>(),
+                    _mm_loadu_si128(src.add(len - 16).cast::<__m128i>()),
+                );
+            }
+            return;
+        }
         copy_nonoverlapping(src, dst, len);
     }
 }

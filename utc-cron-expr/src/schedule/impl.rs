@@ -1499,7 +1499,46 @@ impl CronSchedule {
         let first_month: u8 = months.trailing_zeros() as u8;
         let mut month_start_days: i64 =
             year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        let per_day: usize = hr_count * per_hour;
         loop {
+            if rem_days != 0 {
+                let lo: u32 = rem_days.trailing_zeros();
+                let shifted: u64 = rem_days >> lo;
+                if (shifted & (shifted + 1)) == 0 {
+                    let total_days: usize = shifted.trailing_ones() as usize;
+                    let run_entries: usize = (total_days * per_day).min(count - written);
+                    if run_entries > per_day {
+                        let run_dst: *mut i64 = unsafe { dst.add(written) };
+                        let first_day_base: i64 = (month_start_days + i64::from(lo - 1)) * 86_400;
+                        let mut seeded: usize = 0;
+                        let mut h_idx: usize = 0;
+                        while h_idx < hr_count {
+                            let hr_base: i64 =
+                                first_day_base + unsafe { *day_hours.get_unchecked(h_idx) };
+                            unsafe {
+                                Self::add_day_offsets_simd(
+                                    hr_base,
+                                    off_ptr,
+                                    per_hour,
+                                    run_dst.add(seeded),
+                                );
+                            }
+                            seeded += per_hour;
+                            h_idx += 1;
+                        }
+                        unsafe {
+                            Self::stream_periodic_general_simd(
+                                run_dst,
+                                per_day,
+                                86_400,
+                                run_entries,
+                            );
+                        }
+                        written += run_entries;
+                        rem_days = 0;
+                    }
+                }
+            }
             while rem_days != 0 && written < count {
                 let next_day: u32 = rem_days.trailing_zeros();
                 rem_days &= rem_days - 1;
@@ -1644,7 +1683,47 @@ impl CronSchedule {
         let last_month: u8 = 63 - months.leading_zeros() as u8;
         let mut month_start_days: i64 =
             year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        let per_day: usize = hr_count * per_hour;
         loop {
+            if rem_days != 0 {
+                let lo: u32 = rem_days.trailing_zeros();
+                let shifted: u64 = rem_days >> lo;
+                if (shifted & (shifted + 1)) == 0 {
+                    let total_bits: u32 = shifted.trailing_ones();
+                    let run_entries: usize = ((total_bits as usize) * per_day).min(count - written);
+                    if run_entries > per_day {
+                        let hi: u32 = lo + total_bits - 1;
+                        let run_dst: *mut i64 = unsafe { dst.add(written) };
+                        let first_day_base: i64 = (month_start_days + i64::from(hi - 1)) * 86_400;
+                        let mut seeded: usize = 0;
+                        let mut h_idx: usize = 0;
+                        while h_idx < hr_count {
+                            let hr_base: i64 =
+                                first_day_base + unsafe { *day_hours.get_unchecked(h_idx) };
+                            unsafe {
+                                Self::add_day_offsets_simd(
+                                    hr_base,
+                                    off_ptr,
+                                    per_hour,
+                                    run_dst.add(seeded),
+                                );
+                            }
+                            seeded += per_hour;
+                            h_idx += 1;
+                        }
+                        unsafe {
+                            Self::stream_periodic_general_simd(
+                                run_dst,
+                                per_day,
+                                -86_400,
+                                run_entries,
+                            );
+                        }
+                        written += run_entries;
+                        rem_days = 0;
+                    }
+                }
+            }
             while rem_days != 0 && written < count {
                 let prev_day: u32 = 63 - rem_days.leading_zeros();
                 rem_days ^= 1u64 << prev_day;

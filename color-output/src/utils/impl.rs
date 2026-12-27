@@ -515,6 +515,11 @@ impl ColorPrinter {
         if len == 0 {
             return;
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if len >= 64 {
+            Self::strip_ansi_from_esc(input, 0, out_str);
+            return;
+        }
         let first_esc: usize = if unsafe { *bytes.get_unchecked(0) } == ESC_BYTE {
             0
         } else {
