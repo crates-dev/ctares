@@ -554,6 +554,19 @@ fn test_delay_batch_into_all_modes_and_benchmark() {
     let mut double_long_s: RetrySchedule = double_long_p.start_with_seed(79);
     double_long_s.delay_batch_into(36, &mut dur_out);
     assert_eq!(dur_out.len(), 36);
+    let double_i32_p: RetryPolicy =
+        RetryPolicy::new(40, 1, 1_000_000_000).with_jitter(JitterMode::Full);
+    let mut double_i32_s: RetrySchedule = double_i32_p.start_with_seed(80);
+    double_i32_s.delay_batch_into(36, &mut dur_out);
+    assert_eq!(dur_out.len(), 36);
+    let mut double_i32_ref: RetrySchedule = double_i32_p.start_with_seed(80);
+    let expected_i32: Vec<Duration> = (0..36usize)
+        .filter_map(|_: usize| double_i32_ref.next())
+        .collect();
+    assert_eq!(dur_out, expected_i32);
+    let mut double_i32_short_s: RetrySchedule = double_i32_p.start_with_seed(81);
+    double_i32_short_s.delay_batch_into(3, &mut dur_out);
+    assert_eq!(dur_out.len(), 3);
     let dec_zero_p: RetryPolicy = RetryPolicy::new(8, 0, 500).with_jitter(JitterMode::Decorrelated);
     dec_zero_p.delay_batch_into(0, 81, 9, &mut out);
     assert_eq!(out.len(), 9);

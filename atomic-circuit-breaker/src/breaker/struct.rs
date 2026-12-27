@@ -11,9 +11,9 @@ pub struct CircuitBreaker {
     pub(crate) fast_no_trip_lane_limit: u64,
     /// Monotonic nanosecond clock anchored at creation.
     pub(crate) clock: CircuitClock,
-    /// Maximum ARM64 hardware tick delta guaranteed to fall inside bucket epoch `0` (`0` when unavailable).
+    /// Absolute ARM64 hardware tick deadline guaranteed to fall inside bucket epoch `0` (`0` when unavailable).
     #[cfg(target_arch = "aarch64")]
-    pub(crate) first_bucket_ticks: u64,
+    pub(crate) first_bucket_deadline_ticks: u64,
     /// Generation-tagged ARM64 coarse tick deadline `((gen << 34) | coarse_ticks)` for multiply-free `Open` rejection.
     #[cfg(target_arch = "aarch64")]
     pub(crate) open_tick_guard: AtomicU64,

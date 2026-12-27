@@ -44,3 +44,19 @@ pub(crate) const SIMD_MIX_MUL_U32: u32 = 0x85eb_ca6b;
     all(target_arch = "x86_64", not(debug_assertions))
 ))]
 pub(crate) const DECORR_FAST_MAX_CAP: u64 = (u32::MAX as u64 - 1) / 3;
+
+/// Exact NEON `vqdmulhq_s32` magic multiplier for `ms / 1000` (`>> 9`, exact for `0..=i32::MAX`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_DIV_1000_MAGIC: i32 = 1_099_511_628;
+
+/// Milliseconds per second constant for NEON `Duration::from_millis` vectorization.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const MILLIS_PER_SEC_U32: u32 = 1_000;
+
+/// Nanoseconds per millisecond constant for NEON `Duration::from_millis` vectorization.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NANOS_PER_MILLI_U32: u32 = 1_000_000;
+
+/// Nanoseconds per second upper bound for branchless `Duration::new` construction.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NANOS_PER_SEC_U32: u32 = 1_000_000_000;

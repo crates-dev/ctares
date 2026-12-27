@@ -271,11 +271,59 @@ impl Ulid {
         }
     }
 
+    /// Encodes the ULID directly into a 26-byte ASCII pointer using ARM64 NEON vector shifts and 2-register `vqtbl2q_u8`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Destination pointer with at least `ULID_STR_LEN` writable bytes.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn encode_into_ptr(self, dst: *mut u8) {
+        let raw: u128 = self.as_u128();
+        unsafe {
+            let v: uint8x16_t = vreinterpretq_u8_u64(vcombine_u64(
+                vcreate_u64(raw as u64),
+                vcreate_u64((raw >> 64) as u64),
+            ));
+            let mask_lo: uint16x8_t = vdupq_n_u16(0x001f);
+            let mask_hi: uint16x8_t = vdupq_n_u16(0x1f00);
+            let lut: uint8x16x2_t = vld1q_u8_x2(CROCKFORD_ENCODE.as_ptr());
+            let p0: uint16x8_t =
+                vreinterpretq_u16_u8(vqtbl1q_u8(v, vld1q_u8(ULID_ENC_SHUF0_LE.as_ptr())));
+            let idx0: uint8x16_t = vreinterpretq_u8_u16(vorrq_u16(
+                vandq_u16(
+                    vshlq_u16(p0, vld1q_s16(ULID_NEON_SHIFT0_EVEN.as_ptr())),
+                    mask_lo,
+                ),
+                vandq_u16(
+                    vshlq_u16(p0, vld1q_s16(ULID_NEON_SHIFT0_ODD_HI.as_ptr())),
+                    mask_hi,
+                ),
+            ));
+            let p1: uint16x8_t =
+                vreinterpretq_u16_u8(vqtbl1q_u8(v, vld1q_u8(ULID_ENC_SHUF1_LE.as_ptr())));
+            let idx1: uint8x16_t = vreinterpretq_u8_u16(vorrq_u16(
+                vandq_u16(
+                    vshlq_u16(p1, vld1q_s16(ULID_NEON_SHIFT1_EVEN.as_ptr())),
+                    mask_lo,
+                ),
+                vandq_u16(
+                    vshlq_u16(p1, vld1q_s16(ULID_NEON_SHIFT1_ODD_HI.as_ptr())),
+                    mask_hi,
+                ),
+            ));
+            vst1q_u8(dst, vqtbl2q_u8(lut, idx0));
+            vst1q_u8(dst.add(10), vqtbl2q_u8(lut, idx1));
+        }
+    }
+
     /// Encodes the ULID directly into a 26-byte ASCII pointer using 10-bit Crockford pair lookups packed into 64-bit stores.
     ///
     /// # Arguments
     ///
     /// - `*mut u8` - Destination pointer with at least `ULID_STR_LEN` writable bytes.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
     #[inline(always)]
     unsafe fn encode_into_ptr(self, dst: *mut u8) {

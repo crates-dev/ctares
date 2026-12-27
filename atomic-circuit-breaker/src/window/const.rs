@@ -99,5 +99,14 @@ pub(crate) const FLAG_ANY_SUCCESS: u32 = FLAG_OWNER_SUCCESSES | FLAG_SHARED_SUCC
 /// Combined mask indicating a success must check and clear an active consecutive failure streak.
 pub(crate) const FLAG_NEEDS_CONSEC_CLEAR: u32 = FLAG_CONSEC_DIRTY | FLAG_SHARED_FAILURES;
 
+/// Combined mask testing single-branch clean owner success fast path without consecutive streak clear.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const FLAG_OWNER_SUCCESS_CLEAN_MASK: u32 =
+    FLAG_OWNER_SUCCESSES | FLAG_NEEDS_CONSEC_CLEAR;
+
+/// Combined mask testing single-branch clean multi-lane owner success fast path without consecutive streak clear.
+pub(crate) const FLAG_OWNER_SUCCESS_MULTI_CLEAN_MASK: u32 =
+    FLAG_OWNER_SUCCESSES_MULTI_LANE | FLAG_NEEDS_CONSEC_CLEAR;
+
 /// Combined mask indicating both owner failures and explicit `owner_consec` tracking are active.
 pub(crate) const FLAG_EXPLICIT_OWNER_CONSEC: u32 = FLAG_OWNER_FAILURES | FLAG_OWNER_CONSEC_ACTIVE;

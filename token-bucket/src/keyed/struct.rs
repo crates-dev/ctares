@@ -92,8 +92,8 @@ pub(crate) struct ShardMap<K> {
 pub(crate) struct LeaseState<K> {
     /// Earliest valid monotonic timestamp in nanoseconds for this lease.
     pub(crate) anchor_ns: u64,
-    /// Exclusive upper monotonic timestamp bound in nanoseconds for this lease.
-    pub(crate) valid_until_ns: u64,
+    /// Valid monotonic timestamp span (`valid_until_ns - anchor_ns`) enabling a single-compare check.
+    pub(crate) valid_span_ns: u64,
     /// Remaining global quota observed immediately after the batched debit.
     pub(crate) base_remaining: u64,
     /// Cached reset timing in nanoseconds captured at lease acquisition.
