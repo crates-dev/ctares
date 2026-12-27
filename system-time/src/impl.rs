@@ -118,7 +118,7 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `String` - The formatted time as `YYYY-MM-DD HH:MM:SS`
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn time() -> String {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -132,7 +132,7 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `[u8; 19]` - Fixed-width ASCII timestamp bytes.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn time_bytes() -> [u8; 19] {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -153,7 +153,7 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `String` - The formatted date as `YYYY-MM-DD`
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn date() -> String {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -190,8 +190,10 @@ impl SystemClock {
         if days_since_epoch <= FAST_2100_MAX_DAYS {
             let d: u32 = (days_since_epoch as u32) + EPOCH_1968_OFFSET;
             let n2: u32 = (d << 2) | 3;
-            let y: u32 = ((EAF_YEAR_OF_CENTURY_MUL * u64::from(n2)) >> 32) as u32;
-            let doy: u32 = d - ((DAYS_PER_4_YEARS_PLUS_1 * y) >> 2);
+            let prod: u64 = EAF_YEAR_OF_CENTURY_MUL * u64::from(n2);
+            let y: u32 = (prod >> 32) as u32;
+            let doy: u32 =
+                ((u64::from(prod as u32) * u64::from(DAYS_PER_4_YEARS_PLUS_1)) >> 34) as u32;
             let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
             let year: u64 = u64::from(FAST_1968_BASE_YEAR + y + u32::from(md >> 12));
             let month: u64 = u64::from((md >> 8) & 0x0F);
@@ -218,9 +220,11 @@ impl SystemClock {
             let n1: u64 = (z << 2) + 3;
             let century: u64 = n1.wrapping_mul(EAF_CENTURY_DIV_MUL) >> EAF_CENTURY_DIV_SHIFT;
             let day_of_century: u32 = ((n1 - century * DAYS_PER_ERA) >> 2) as u32;
-            let n2: u32 = (day_of_century << 2) + 3;
-            let year_of_century: u32 = ((EAF_YEAR_OF_CENTURY_MUL * u64::from(n2)) >> 32) as u32;
-            let doy: u32 = day_of_century - ((DAYS_PER_4_YEARS_PLUS_1 * year_of_century) >> 2);
+            let n2: u32 = (day_of_century << 2) | 3;
+            let prod: u64 = EAF_YEAR_OF_CENTURY_MUL * u64::from(n2);
+            let year_of_century: u32 = (prod >> 32) as u32;
+            let doy: u32 =
+                ((u64::from(prod as u32) * u64::from(DAYS_PER_4_YEARS_PLUS_1)) >> 34) as u32;
             let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
             let month: u64 = u64::from((md >> 8) & 0x0F);
             let day: u64 = u64::from(md & 0xFF);
@@ -249,19 +253,17 @@ impl SystemClock {
         let n1: u32 = 4 * doe + 3;
         let century: u32 = n1 / DAYS_PER_ERA_U32;
         let day_of_century: u32 = (n1 - century * DAYS_PER_ERA_U32) >> 2;
-        let n2: u32 = 4 * day_of_century + 3;
-        let year_of_century: u32 = ((EAF_YEAR_OF_CENTURY_MUL * u64::from(n2)) >> 32) as u32;
-        let doy: u32 = day_of_century - ((DAYS_PER_4_YEARS_PLUS_1 * year_of_century) >> 2);
-        let n3: u32 = EAF_MONTH_MUL * doy + EAF_MONTH_BIAS;
-        let raw_month: u32 = n3 >> 16;
-        let day: u64 =
-            u64::from((((n3 & 0xFFFF).wrapping_mul(EAF_DAY_DIV_MUL)) >> EAF_DAY_DIV_SHIFT) + 1);
-        let is_jan_feb: u32 = u32::from(raw_month >= 13);
-        let month: u64 = u64::from(raw_month - 12 * is_jan_feb);
+        let n2: u32 = (day_of_century << 2) | 3;
+        let prod: u64 = EAF_YEAR_OF_CENTURY_MUL * u64::from(n2);
+        let year_of_century: u32 = (prod >> 32) as u32;
+        let doy: u32 = ((u64::from(prod as u32) * u64::from(DAYS_PER_4_YEARS_PLUS_1)) >> 34) as u32;
+        let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
+        let month: u64 = u64::from((md >> 8) & 0x0F);
+        let day: u64 = u64::from(md & 0xFF);
         let year: u64 = era * YEARS_PER_ERA
             + u64::from(century) * YEARS_PER_CENTURY
             + u64::from(year_of_century)
-            + u64::from(is_jan_feb);
+            + u64::from(md >> 12);
         (year, month, day)
     }
 
@@ -519,7 +521,7 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - Microseconds in current second (`0..=999_999`)
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn micros() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -532,7 +534,7 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `(u64, u64, u64, u64, u64, u64, u64, u64)` - Calendar and sub-second components.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn calculate_time() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -713,7 +715,7 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - UTC microseconds since `UNIX_EPOCH`.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn unix_micros() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -727,7 +729,7 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - UTC nanoseconds since `UNIX_EPOCH`.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn unix_nanos() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };

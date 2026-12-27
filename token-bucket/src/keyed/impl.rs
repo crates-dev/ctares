@@ -37,22 +37,40 @@ impl RateLimitPolicy {
         }
     }
 
-    /// Checks whether a key entry's atomic state is currently idle at `now_ns`.
+    /// Precomputes the policy-specific time unit (`now_ns`, masked window, or masked step) for batch idle scans.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Hoisted time unit passed to [`Self::is_idle_atomic_precomputed`].
+    #[inline(always)]
+    pub(crate) fn precompute_idle_unit(&self, now_ns: u64) -> u64 {
+        match self {
+            Self::Gcra(_) => now_ns,
+            Self::FixedWindow(cfg) => cfg.div_window(now_ns) & cfg.get_window_mask(),
+            Self::TokenBucket(cfg) => cfg.div_step_ns(now_ns) & cfg.get_step_mask(),
+        }
+    }
+
+    /// Checks whether a key entry's atomic state is currently idle using a hoisted time unit.
     ///
     /// # Arguments
     ///
     /// - `&AtomicU64` - Per-key atomic state storage.
-    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Precomputed time unit from [`Self::precompute_idle_unit`].
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when the key has zero active debt or usage.
     #[inline(always)]
-    pub(crate) fn is_idle_atomic(&self, atomic: &AtomicU64, now_ns: u64) -> bool {
+    pub(crate) fn is_idle_atomic_precomputed(&self, atomic: &AtomicU64, unit: u64) -> bool {
         match self {
-            Self::Gcra(_) => GcraCell::is_idle_atomic(atomic, now_ns),
-            Self::FixedWindow(cfg) => FixedWindowCell::is_idle_atomic(atomic, cfg, now_ns),
-            Self::TokenBucket(cfg) => TokenBucketCell::is_idle_atomic(atomic, cfg, now_ns),
+            Self::Gcra(_) => GcraCell::is_idle_atomic(atomic, unit),
+            Self::FixedWindow(cfg) => FixedWindowCell::is_idle_atomic_at(atomic, cfg, unit),
+            Self::TokenBucket(cfg) => TokenBucketCell::is_idle_atomic_at(atomic, cfg, unit),
         }
     }
 
@@ -1798,53 +1816,113 @@ impl<K> ShardMap<K> {
         }
     }
 
-    /// Returns `true` when at least one entry in this shard is idle at `now_ns`.
+    /// Returns `true` when at least one entry in this shard is idle using a hoisted time unit.
     ///
     /// # Arguments
     ///
     /// - `&RateLimitPolicy` - Active rate-limiting policy.
-    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Precomputed time unit from [`RateLimitPolicy::precompute_idle_unit`].
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when one or more inline or table entries are idle.
-    #[inline]
-    pub(crate) fn has_idle(&self, policy: &RateLimitPolicy, now_ns: u64) -> bool {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn has_idle_precomputed(&self, policy: &RateLimitPolicy, unit: u64) -> bool {
         let inline_len: usize = self.get_inline_len();
         let Self { inline_slots, .. } = self;
-        let mut i: usize = 0;
-        while i < inline_len {
-            let slot: &ShardSlot<K> = unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
-            if policy.is_idle_atomic(slot.entry.get_state(), now_ns) {
-                return true;
-            }
-            i += 1;
-        }
         let ctrl: &[u8] = self.get_ctrl();
         let cap: usize = ctrl.len();
-        let mut idx: usize = 0;
-        while idx < cap {
-            if ctrl[idx] >= SLOT_OCCUPIED_BIT
-                && policy.is_idle_atomic(self.entry_at(idx).get_state(), now_ns)
-            {
-                return true;
+        match policy {
+            RateLimitPolicy::Gcra(_) => {
+                let mut i: usize = 0;
+                while i < inline_len {
+                    let slot: &ShardSlot<K> =
+                        unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
+                    if slot.entry.get_state().load(Ordering::Relaxed) <= unit {
+                        return true;
+                    }
+                    i += 1;
+                }
+                let mut idx: usize = 0;
+                while idx < cap {
+                    if unsafe { *ctrl.get_unchecked(idx) } >= SLOT_OCCUPIED_BIT
+                        && self.entry_at(idx).get_state().load(Ordering::Relaxed) <= unit
+                    {
+                        return true;
+                    }
+                    idx += 1;
+                }
+                false
             }
-            idx += 1;
+            RateLimitPolicy::FixedWindow(cfg) => {
+                let mut i: usize = 0;
+                while i < inline_len {
+                    let slot: &ShardSlot<K> =
+                        unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
+                    if FixedWindowCell::is_idle_atomic_at(slot.entry.get_state(), cfg, unit) {
+                        return true;
+                    }
+                    i += 1;
+                }
+                let mut idx: usize = 0;
+                while idx < cap {
+                    if unsafe { *ctrl.get_unchecked(idx) } >= SLOT_OCCUPIED_BIT
+                        && FixedWindowCell::is_idle_atomic_at(
+                            self.entry_at(idx).get_state(),
+                            cfg,
+                            unit,
+                        )
+                    {
+                        return true;
+                    }
+                    idx += 1;
+                }
+                false
+            }
+            RateLimitPolicy::TokenBucket(cfg) => {
+                let mut i: usize = 0;
+                while i < inline_len {
+                    let slot: &ShardSlot<K> =
+                        unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
+                    if TokenBucketCell::is_idle_atomic_at(slot.entry.get_state(), cfg, unit) {
+                        return true;
+                    }
+                    i += 1;
+                }
+                let mut idx: usize = 0;
+                while idx < cap {
+                    if unsafe { *ctrl.get_unchecked(idx) } >= SLOT_OCCUPIED_BIT
+                        && TokenBucketCell::is_idle_atomic_at(
+                            self.entry_at(idx).get_state(),
+                            cfg,
+                            unit,
+                        )
+                    {
+                        return true;
+                    }
+                    idx += 1;
+                }
+                false
+            }
         }
-        false
     }
 
-    /// Evicts all idle entries according to `policy` at `now_ns`, returning the evicted count.
+    /// Evicts all idle entries according to `policy` using a hoisted time unit, returning the evicted count.
     ///
     /// # Arguments
     ///
     /// - `&RateLimitPolicy` - Active rate-limiting policy.
-    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Precomputed time unit from [`RateLimitPolicy::precompute_idle_unit`].
     ///
     /// # Returns
     ///
     /// - `usize` - Number of idle entries removed.
-    pub(crate) fn retain_active(&mut self, policy: &RateLimitPolicy, now_ns: u64) -> usize {
+    pub(crate) fn retain_active_precomputed(
+        &mut self,
+        policy: &RateLimitPolicy,
+        unit: u64,
+    ) -> usize {
         let mut removed: usize = 0;
         let mut i: usize = 0;
         while i < self.get_inline_len() {
@@ -1852,7 +1930,7 @@ impl<K> ShardMap<K> {
                 let Self { inline_slots, .. } = self;
                 let slot: &ShardSlot<K> =
                     unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
-                policy.is_idle_atomic(slot.entry.get_state(), now_ns)
+                policy.is_idle_atomic_precomputed(slot.entry.get_state(), unit)
             };
             if is_idle {
                 self.remove_inline_at(i);
@@ -1866,7 +1944,7 @@ impl<K> ShardMap<K> {
         let mut idx: usize = 0;
         while idx < cap {
             if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT
-                && policy.is_idle_atomic(self.entry_at(idx).get_state(), now_ns)
+                && policy.is_idle_atomic_precomputed(self.entry_at(idx).get_state(), unit)
             {
                 self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
                 unsafe {
@@ -1890,6 +1968,21 @@ impl<K> ShardMap<K> {
             }
         }
         removed + table_removed
+    }
+
+    /// Evicts all idle entries according to `policy` at `now_ns`, returning the evicted count.
+    ///
+    /// # Arguments
+    ///
+    /// - `&RateLimitPolicy` - Active rate-limiting policy.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of idle entries removed.
+    pub(crate) fn retain_active(&mut self, policy: &RateLimitPolicy, now_ns: u64) -> usize {
+        let unit: u64 = policy.precompute_idle_unit(now_ns);
+        self.retain_active_precomputed(policy, unit)
     }
 
     /// Evicts entries whose `last_seen_ns` is strictly earlier than `cutoff_ns`.
@@ -4497,9 +4590,158 @@ where
             return 0;
         }
         let policy: &RateLimitPolicy = self.get_policy_ref();
+        let unit: u64 = policy.precompute_idle_unit(now_ns);
         let reader_slots: &[ReaderSlot<K>] = self.get_reader_slots();
         let overflow: &OverflowReaders = self.get_overflow_readers();
         let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
+        let owned: bool = reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid
+            || reader_slot
+                .get_owner_tid()
+                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        if !owned {
+            return self.evict_idle_overflow(
+                policy,
+                unit,
+                reader_slot,
+                reader_slots,
+                overflow,
+                tid,
+            );
+        }
+        let mut removed: usize = 0;
+        let mut batch_guard: BatchReaderGuard<'_> =
+            BatchReaderGuard::acquire(reader_slot.get_active());
+        for shard in self.get_shards() {
+            if shard.get_count().load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
+            let has_idle: bool = if lock.get_writer_flag().load(Ordering::Relaxed) == 0 {
+                let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
+                map_ref.has_idle_precomputed(policy, unit)
+            } else {
+                Self::shard_has_idle_contended(
+                    shard,
+                    policy,
+                    unit,
+                    reader_slot,
+                    overflow,
+                    tid,
+                    &mut batch_guard,
+                )
+            };
+            if has_idle {
+                removed += self.evict_shard_idle(
+                    shard,
+                    policy,
+                    unit,
+                    reader_slots,
+                    overflow,
+                    &mut batch_guard,
+                );
+            }
+        }
+        removed
+    }
+
+    /// Cold contended read-check path for `evict_idle_at_ns` when a writer flag is active on a shard.
+    ///
+    /// # Arguments
+    ///
+    /// - `&KeyedShard<K>` - Shard with an active writer flag.
+    /// - `&RateLimitPolicy` - Active rate-limiting policy.
+    /// - `u64` - Precomputed time unit from [`RateLimitPolicy::precompute_idle_unit`].
+    /// - `&ReaderSlot<K>` - Current thread's reader slot.
+    /// - `&OverflowReaders` - Shared overflow reader counter.
+    /// - `u64` - Current thread token.
+    /// - `&mut BatchReaderGuard<'_>` - Active batch reader guard to pause across slow read.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the shard contains at least one idle entry.
+    #[cold]
+    #[inline(never)]
+    fn shard_has_idle_contended(
+        shard: &KeyedShard<K>,
+        policy: &RateLimitPolicy,
+        unit: u64,
+        reader_slot: &ReaderSlot<K>,
+        overflow: &OverflowReaders,
+        tid: u64,
+        batch_guard: &mut BatchReaderGuard<'_>,
+    ) -> bool {
+        batch_guard.pause();
+        let found: bool = {
+            let read_guard: ShardReadGuard<'_, ShardMap<K>> =
+                shard.read_map(reader_slot, overflow, tid);
+            read_guard.has_idle_precomputed(policy, unit)
+        };
+        batch_guard.resume();
+        found
+    }
+
+    /// Cold write-eviction path for `evict_idle_at_ns` when a shard has at least one idle entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `&KeyedShard<K>` - Target shard to sweep under write lock.
+    /// - `&RateLimitPolicy` - Active rate-limiting policy.
+    /// - `u64` - Precomputed time unit from [`RateLimitPolicy::precompute_idle_unit`].
+    /// - `&[ReaderSlot<K>]` - All per-thread reader slots.
+    /// - `&OverflowReaders` - Shared overflow reader counter.
+    /// - `&mut BatchReaderGuard<'_>` - Active batch reader guard paused during write lock.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of idle entries evicted from `shard`.
+    #[cold]
+    #[inline(never)]
+    fn evict_shard_idle(
+        &self,
+        shard: &KeyedShard<K>,
+        policy: &RateLimitPolicy,
+        unit: u64,
+        reader_slots: &[ReaderSlot<K>],
+        overflow: &OverflowReaders,
+        batch_guard: &mut BatchReaderGuard<'_>,
+    ) -> usize {
+        batch_guard.pause();
+        let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(reader_slots, overflow);
+        let evicted: usize = guard.retain_active_precomputed(policy, unit);
+        self.bump_shard_epoch(shard);
+        shard.get_count().store(guard.len(), Ordering::Relaxed);
+        self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
+        drop(guard);
+        batch_guard.resume();
+        evicted
+    }
+
+    /// Cold overflow-reader fallback for `evict_idle_at_ns` when the thread does not own its reader slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&RateLimitPolicy` - Active rate-limiting policy.
+    /// - `u64` - Precomputed time unit from [`RateLimitPolicy::precompute_idle_unit`].
+    /// - `&ReaderSlot<K>` - Current thread's hashed reader slot.
+    /// - `&[ReaderSlot<K>]` - All per-thread reader slots.
+    /// - `&OverflowReaders` - Shared overflow reader counter.
+    /// - `u64` - Current thread token.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of evicted keys.
+    #[cold]
+    #[inline(never)]
+    fn evict_idle_overflow(
+        &self,
+        policy: &RateLimitPolicy,
+        unit: u64,
+        reader_slot: &ReaderSlot<K>,
+        reader_slots: &[ReaderSlot<K>],
+        overflow: &OverflowReaders,
+        tid: u64,
+    ) -> usize {
         let mut removed: usize = 0;
         for shard in self.get_shards() {
             if shard.get_count().load(Ordering::Relaxed) == 0 {
@@ -4508,14 +4750,14 @@ where
             let has_idle: bool = {
                 let read_guard: ShardReadGuard<'_, ShardMap<K>> =
                     shard.read_map(reader_slot, overflow, tid);
-                read_guard.has_idle(policy, now_ns)
+                read_guard.has_idle_precomputed(policy, unit)
             };
             if !has_idle {
                 continue;
             }
             let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
                 shard.write_map(reader_slots, overflow);
-            let evicted: usize = guard.retain_active(policy, now_ns);
+            let evicted: usize = guard.retain_active_precomputed(policy, unit);
             self.bump_shard_epoch(shard);
             shard.get_count().store(guard.len(), Ordering::Relaxed);
             self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
@@ -7068,3 +7310,7 @@ where
         limiter.peek_at_ns(key, now_ns)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/evict_contention/mod.rs"]
+mod tests;

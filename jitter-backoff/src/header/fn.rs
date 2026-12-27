@@ -230,6 +230,33 @@ pub(crate) fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
         let pow: u64 = unsafe { *POW10_SWAR.get_unchecked(rem) };
         return Some(acc * pow + tail);
     }
+    if len == 20 {
+        let chunk0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let dig0: u64 = chunk0.wrapping_sub(0x3030_3030_3030_3030);
+        let bad0: u64 = (dig0 | chunk0.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080;
+        let chunk1: u64 = u64::from_le(unsafe { ptr.add(8).cast::<u64>().read_unaligned() });
+        let dig1: u64 = chunk1.wrapping_sub(0x3030_3030_3030_3030);
+        let bad1: u64 = (dig1 | chunk1.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080;
+        let chunk2: u32 = u32::from_le(unsafe { ptr.add(16).cast::<u32>().read_unaligned() });
+        let dig2: u32 = chunk2.wrapping_sub(0x3030_3030);
+        let bad2: u32 = (dig2 | chunk2.wrapping_add(0x4646_4646)) & 0x8080_8080;
+        if ((bad0 | bad1) | u64::from(bad2)) != 0 {
+            return None;
+        }
+        let pairs0: u64 = (dig0.wrapping_mul(2_561) >> 8) & 0x00FF_00FF_00FF_00FF;
+        let quads0: u64 = (pairs0.wrapping_mul(6_553_601) >> 16) & 0x0000_FFFF_0000_FFFF;
+        let oct0: u64 = quads0.wrapping_mul((10_000u64 << 32) | 1) >> 32;
+        let pairs1: u64 = (dig1.wrapping_mul(2_561) >> 8) & 0x00FF_00FF_00FF_00FF;
+        let quads1: u64 = (pairs1.wrapping_mul(6_553_601) >> 16) & 0x0000_FFFF_0000_FFFF;
+        let oct1: u64 = quads1.wrapping_mul((10_000u64 << 32) | 1) >> 32;
+        let pairs2: u32 = (dig2.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+        let tail4: u64 = u64::from((pairs2.wrapping_mul(6_553_601) >> 16) & 0xFFFF);
+        let hi16: u64 = oct0 * 100_000_000 + oct1;
+        if hi16 >= 1_844_674_407_370_955 && (hi16 > 1_844_674_407_370_955 || tail4 > 1_615) {
+            return None;
+        }
+        return Some(hi16.wrapping_mul(10_000).wrapping_add(tail4));
+    }
     parse_u64_ascii_slow(bytes)
 }
 
@@ -370,24 +397,14 @@ fn parse_imf_fixdate_slow(bytes: &[u8]) -> Option<u64> {
     let year: u64 = parse_small_u64_ascii(parts.next()?.as_bytes())?;
     let time_str: &str = parts.next()?;
     let tz: &str = parts.next()?;
-    if parts.next().is_some() || !tz.eq_ignore_ascii_case("GMT") {
+    if parts.next().is_some() || !tz.eq_ignore_ascii_case(HTTP_DATE_TZ_GMT) {
         return None;
     }
-    let month: u32 = match mon_str.as_bytes() {
-        b"Jan" => 1,
-        b"Feb" => 2,
-        b"Mar" => 3,
-        b"Apr" => 4,
-        b"May" => 5,
-        b"Jun" => 6,
-        b"Jul" => 7,
-        b"Aug" => 8,
-        b"Sep" => 9,
-        b"Oct" => 10,
-        b"Nov" => 11,
-        b"Dec" => 12,
-        _ => return None,
-    };
+    let mon_bytes: &[u8] = mon_str.as_bytes();
+    let month_idx: usize = MONTH_NAMES
+        .iter()
+        .position(|name: &&[u8]| *name == mon_bytes)?;
+    let month: u32 = (month_idx as u32) + 1;
     let mut tparts: Split<'_, char> = time_str.split(':');
     let hour: u64 = parse_small_u64_ascii(tparts.next()?.as_bytes())?;
     let minute: u64 = parse_small_u64_ascii(tparts.next()?.as_bytes())?;

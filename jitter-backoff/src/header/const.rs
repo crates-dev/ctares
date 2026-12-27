@@ -28,6 +28,14 @@ pub(crate) const MONTH_TABLE: [u64; 32] = {
     table
 };
 
+/// Canonical HTTP-date timezone token.
+pub(crate) const HTTP_DATE_TZ_GMT: &str = "GMT";
+
+/// Three-letter English month abbreviations in calendar order (`1..=12`).
+pub(crate) const MONTH_NAMES: [&[u8]; 12] = [
+    b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
+];
+
 /// Powers of 10 indexed by overlapping SWAR tail digit count (`0..=8`).
 pub(crate) const POW10_SWAR: [u64; 9] = [
     1,

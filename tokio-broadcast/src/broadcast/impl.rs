@@ -1353,7 +1353,11 @@ impl<T: BroadcastTrait> Broadcast<T> {
             return Err((d0, d1));
         }
         let inner: &BroadcastInner<T> = self.get_inner();
-        let owner: u64 = inner.owner_tid.load(Ordering::Relaxed);
+        let mut owner: u64 = inner.owner_tid.load(Ordering::Relaxed);
+        if owner == OWNER_UNCLAIMED {
+            inner.claim_or_revoke_owner(owner, tid);
+            owner = inner.owner_tid.load(Ordering::Relaxed);
+        }
         if owner != tid {
             return Err((d0, d1));
         }
@@ -1591,29 +1595,36 @@ impl<T: BroadcastTrait> Broadcast<T> {
         if inner.rx_count.load(Ordering::Relaxed) == 0 {
             return 0;
         }
-        if !mem::needs_drop::<T>() && inner.owner_tid.load(Ordering::Relaxed) == tid {
-            let flags: u32 = inner.enter_biased_owner();
-            let guard: BiasedOwnerGuard<'_, T> = BiasedOwnerGuard { inner };
-            if (flags & FAST_BLOCK_MASK) == 0 {
-                let cap: usize = inner.cap;
-                if len <= cap {
-                    Self::write_mapped_slice_direct_biased(inner, items, extract);
-                } else {
-                    let mut off: usize = 0;
-                    while off < len {
-                        let take: usize = cap.min(len - off);
-                        Self::write_mapped_slice_direct_biased(
-                            inner,
-                            unsafe { items.get_unchecked(off..off + take) },
-                            extract,
-                        );
-                        off += take;
+        if !mem::needs_drop::<T>() {
+            let mut owner: u64 = inner.owner_tid.load(Ordering::Relaxed);
+            if owner == OWNER_UNCLAIMED {
+                inner.claim_or_revoke_owner(owner, tid);
+                owner = inner.owner_tid.load(Ordering::Relaxed);
+            }
+            if owner == tid {
+                let flags: u32 = inner.enter_biased_owner();
+                let guard: BiasedOwnerGuard<'_, T> = BiasedOwnerGuard { inner };
+                if (flags & FAST_BLOCK_MASK) == 0 {
+                    let cap: usize = inner.cap;
+                    if len <= cap {
+                        Self::write_mapped_slice_direct_biased(inner, items, extract);
+                    } else {
+                        let mut off: usize = 0;
+                        while off < len {
+                            let take: usize = cap.min(len - off);
+                            Self::write_mapped_slice_direct_biased(
+                                inner,
+                                unsafe { items.get_unchecked(off..off + take) },
+                                extract,
+                            );
+                            off += take;
+                        }
                     }
+                    drop(guard);
+                    return len;
                 }
                 drop(guard);
-                return len;
             }
-            drop(guard);
         }
         let mut chunk: StackChunk<T> = StackChunk::new();
         let mut offset: usize = 0;
@@ -1654,27 +1665,34 @@ impl<T: BroadcastTrait> Broadcast<T> {
         if len == 0 || inner.rx_count.load(Ordering::Relaxed) == 0 {
             return 0;
         }
-        if !mem::needs_drop::<T>() && inner.owner_tid.load(Ordering::Relaxed) == tid {
-            let flags: u32 = inner.enter_biased_owner();
-            let guard: BiasedOwnerGuard<'_, T> = BiasedOwnerGuard { inner };
-            if (flags & FAST_BLOCK_MASK) == 0 {
-                let cap: usize = inner.cap;
-                if len <= cap {
-                    Self::write_slice_direct_biased(inner, items);
-                } else {
-                    let mut off: usize = 0;
-                    while off < len {
-                        let take: usize = cap.min(len - off);
-                        Self::write_slice_direct_biased(inner, unsafe {
-                            items.get_unchecked(off..off + take)
-                        });
-                        off += take;
+        if !mem::needs_drop::<T>() {
+            let mut owner: u64 = inner.owner_tid.load(Ordering::Relaxed);
+            if owner == OWNER_UNCLAIMED {
+                inner.claim_or_revoke_owner(owner, tid);
+                owner = inner.owner_tid.load(Ordering::Relaxed);
+            }
+            if owner == tid {
+                let flags: u32 = inner.enter_biased_owner();
+                let guard: BiasedOwnerGuard<'_, T> = BiasedOwnerGuard { inner };
+                if (flags & FAST_BLOCK_MASK) == 0 {
+                    let cap: usize = inner.cap;
+                    if len <= cap {
+                        Self::write_slice_direct_biased(inner, items);
+                    } else {
+                        let mut off: usize = 0;
+                        while off < len {
+                            let take: usize = cap.min(len - off);
+                            Self::write_slice_direct_biased(inner, unsafe {
+                                items.get_unchecked(off..off + take)
+                            });
+                            off += take;
+                        }
                     }
+                    drop(guard);
+                    return len;
                 }
                 drop(guard);
-                return len;
             }
-            drop(guard);
         }
         let mut chunk: StackChunk<T> = StackChunk::new();
         let mut offset: usize = 0;

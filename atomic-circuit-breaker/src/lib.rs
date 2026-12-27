@@ -16,6 +16,10 @@ pub use {breaker::*, clock::*, config::*, decision::*, error::*, state::*};
 
 pub(crate) use window::*;
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::arch::aarch64::{
+    uint64x2_t, vaddq_u64, vaddvq_u64, vandq_u64, vceqq_u64, vdupq_n_u64, vld1q_u64, vshrq_n_u64,
+};
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
 #[cfg(target_arch = "x86_64")]

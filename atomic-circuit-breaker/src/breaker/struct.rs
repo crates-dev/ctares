@@ -32,3 +32,11 @@ pub(crate) struct ClosedCallGuard<'a> {
     /// Packed `STATE_CLOSED` word observed on call entry.
     pub(crate) closed_word: u64,
 }
+
+/// Compact 16-byte cancellation guard for `CircuitBreaker::call_async` across closed and half-open paths.
+pub(crate) struct AsyncCallGuard<'a> {
+    /// Owning circuit breaker receiving failure notification if the future is dropped before completion.
+    pub(crate) breaker: &'a CircuitBreaker,
+    /// Packed `STATE_CLOSED` word on the closed fast path, or `(STATE_HALF_OPEN << STATE_SHIFT) | (gen << GEN_SHIFT)` for probe permits.
+    pub(crate) permit_word: u64,
+}

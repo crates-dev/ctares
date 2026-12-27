@@ -349,3 +349,19 @@ fn test_compute_date_large_and_cold_unix_micros() {
     });
     handle.join().unwrap();
 }
+
+#[test]
+fn test_wave26_compute_date_neri_schneider_boundaries() {
+    assert_eq!(SystemClock::compute_date(0), (1970, 1, 1));
+    assert_eq!(SystemClock::compute_date(789), (1972, 2, 29));
+    assert_eq!(SystemClock::compute_date(11_016), (2000, 2, 29));
+    assert_eq!(SystemClock::compute_date(19_782), (2024, 2, 29));
+    assert_eq!(SystemClock::compute_date(47_540), (2100, 2, 28));
+    assert_eq!(SystemClock::compute_date(47_541), (2100, 3, 1));
+    assert_eq!(SystemClock::compute_date(157_113), (2400, 2, 29));
+    let d_hi_ext: (u64, u64, u64) = SystemClock::compute_date(1_000_000_000);
+    let d_lo_large: (u64, u64, u64) = SystemClock::compute_date(1_000_000_001);
+    assert_eq!(d_hi_ext.0, d_lo_large.0);
+    assert_eq!(d_hi_ext.1, d_lo_large.1);
+    assert_eq!(d_hi_ext.2 + 1, d_lo_large.2);
+}

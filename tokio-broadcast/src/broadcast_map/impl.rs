@@ -4213,9 +4213,35 @@ where
     ///
     /// - `Vec<String>` - All keys present at the time of inspection.
     pub fn keys(&self) -> Vec<String> {
+        let total: usize = self.len();
+        if total == 0 {
+            return Vec::new();
+        }
         let map: &BroadcastMapStorage<T> = self.get();
-        let mut result: Vec<String> = Vec::with_capacity(self.len());
+        let mut result: Vec<String> = Vec::with_capacity(total);
+        if let Some((_, slot)) = self.try_claim_batch_slot() {
+            let mut batch_guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
+            for shard in map.shards.iter() {
+                if shard.count.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                if shard.writer_flag.load(Ordering::Relaxed) == 0 {
+                    let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                    table.push_keys(&mut result);
+                } else {
+                    batch_guard.pause();
+                    let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
+                    guard.push_keys(&mut result);
+                    drop(guard);
+                    batch_guard.resume();
+                }
+            }
+            return result;
+        }
         for shard in map.shards.iter() {
+            if shard.count.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
             let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
             guard.push_keys(&mut result);
         }
@@ -4252,6 +4278,40 @@ where
         }
         let map: &BroadcastMapStorage<T> = self.get();
         let mut removed: usize = 0;
+        if let Some((_, slot)) = self.try_claim_batch_slot() {
+            let mut batch_guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
+            for shard in map.shards.iter() {
+                let shard_len: usize = shard.count.load(Ordering::Relaxed);
+                if shard_len == 0 {
+                    continue;
+                }
+                let has_empty: bool = if shard.writer_flag.load(Ordering::Relaxed) == 0 {
+                    let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                    table.has_empty_channels()
+                } else {
+                    batch_guard.pause();
+                    let found: bool = {
+                        let read_guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
+                        read_guard.has_empty_channels()
+                    };
+                    batch_guard.resume();
+                    found
+                };
+                if !has_empty {
+                    continue;
+                }
+                batch_guard.pause();
+                let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
+                let evicted: usize = guard.prune_empty();
+                shard.bump_epoch();
+                shard.count.store(guard.len(), Ordering::Relaxed);
+                map.total_len.fetch_sub(evicted, Ordering::Relaxed);
+                removed += evicted;
+                drop(guard);
+                batch_guard.resume();
+            }
+            return removed;
+        }
         for shard in map.shards.iter() {
             let shard_len: usize = shard.count.load(Ordering::Relaxed);
             if shard_len == 0 {

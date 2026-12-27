@@ -1437,3 +1437,58 @@ fn test_wave25_parse_swar_and_compact_uuidv7_batch_coverage() {
     assert!(UuidV7::parse_batch_into(&mixed, &mut parsed).is_ok());
     assert_eq!(parsed.as_slice(), &ids[..4]);
 }
+
+#[test]
+fn test_wave26_base62_lengths_and_uuidv7_hyphen_coverage() {
+    let samples: [u64; 11] = [
+        0,
+        62,
+        3_844,
+        238_328,
+        14_776_336,
+        916_132_832,
+        56_800_235_584,
+        3_521_614_606_208,
+        218_340_105_584_896,
+        13_537_086_546_263_552,
+        u64::MAX,
+    ];
+    for val in samples {
+        let id: SnowflakeId = SnowflakeId::from_u64(val);
+        let s: String = id.to_base62();
+        let (buf, len): ([u8; 11], usize) = id.encode_base62_stack();
+        assert_eq!(&buf[..len], s.as_bytes());
+        assert_eq!(SnowflakeId::from_base62(&s), Ok(id));
+    }
+    for bad in [
+        "",
+        "!",
+        "a!",
+        "ab!",
+        "abc!",
+        "abcd!",
+        "abcde!",
+        "abcdef!",
+        "abcdefg!",
+        "abcdefgh!",
+        "abcdefghi!",
+        "abcdefghij!",
+        "abcdefghijkl",
+    ] {
+        assert_eq!(
+            SnowflakeId::from_base62(bad),
+            Err(IdError::InvalidSnowflakeString)
+        );
+    }
+    let valid: &str = "018f4b7e-1c2d-7a3b-8c9d-0e1f2a3b4c5d";
+    assert!(UuidV7::parse(valid).is_ok());
+    for bad_uuid in [
+        "018f4b7eX1c2d-7a3b-8c9d-0e1f2a3b4c5d",
+        "018f4b7e-1c2dX7a3b-8c9d-0e1f2a3b4c5d",
+        "018f4b7e-1c2d-7a3bX8c9d-0e1f2a3b4c5d",
+        "018f4b7e-1c2d-7a3b-8c9dX0e1f2a3b4c5d",
+        "018f4b7e-1c2d-7a3b-8c9d-0e1f2a3b4c5z",
+    ] {
+        assert_eq!(UuidV7::parse(bad_uuid), Err(IdError::InvalidUuidFormat));
+    }
+}

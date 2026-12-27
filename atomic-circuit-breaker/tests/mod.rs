@@ -7,7 +7,7 @@ mod window;
 use atomic_circuit_breaker::*;
 
 use std::{
-    future::Future,
+    future::{Future, pending},
     hint::black_box,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},

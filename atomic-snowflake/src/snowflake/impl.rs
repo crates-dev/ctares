@@ -98,7 +98,6 @@ impl SnowflakeId {
     #[inline]
     pub fn encode_base62_stack(self) -> ([u8; 11], usize) {
         let value: u64 = self.as_u64();
-        let mut out: [u8; 11] = [0u8; 11];
         if value >= BASE62_RADIX_SIX {
             let hi: u32 = (value / BASE62_RADIX_SIX) as u32;
             let lo: u64 = value - u64::from(hi) * BASE62_RADIX_SIX;
@@ -146,6 +145,7 @@ impl SnowflakeId {
                     return (uninit.assume_init(), 10);
                 }
             }
+            let mut out: [u8; 11] = [0u8; 11];
             let dst: *mut u8 = out.as_mut_ptr();
             let hi_len: usize = if hi >= BASE62_RADIX_SQ as u32 {
                 let h_hi: u32 = hi / (BASE62_RADIX_SQ as u32);
@@ -175,16 +175,43 @@ impl SnowflakeId {
             }
             return (out, hi_len + 6);
         }
+        let mut out: [u8; 11] = [0u8; 11];
+        if value >= BASE62_RADIX_QUAD {
+            let hi2: usize = (value / BASE62_RADIX_QUAD) as usize;
+            let hi4: u64 = value / BASE62_RADIX_SQ;
+            let lo2: usize = (value - hi4 * BASE62_RADIX_SQ) as usize;
+            let mid2: usize = (hi4 - (hi2 as u64) * BASE62_RADIX_SQ) as usize;
+            let dst: *mut u8 = out.as_mut_ptr();
+            if hi2 >= 62 {
+                unsafe {
+                    let pairs: *mut u16 = dst.cast::<u16>();
+                    pairs.write_unaligned(BASE62_PAIRS_U16[hi2]);
+                    pairs.add(1).write_unaligned(BASE62_PAIRS_U16[mid2]);
+                    pairs.add(2).write_unaligned(BASE62_PAIRS_U16[lo2]);
+                }
+                return (out, 6);
+            }
+            unsafe {
+                dst.write(BASE62_ALPHABET[hi2]);
+                dst.add(1)
+                    .cast::<u16>()
+                    .write_unaligned(BASE62_PAIRS_U16[mid2]);
+                dst.add(3)
+                    .cast::<u16>()
+                    .write_unaligned(BASE62_PAIRS_U16[lo2]);
+            }
+            return (out, 5);
+        }
         if value == 0 {
             out[0] = ASCII_ZERO_BYTE;
             return (out, 1);
         }
-        let mut tmp: [u8; 6] = [0u8; 6];
-        let mut pos: usize = 6;
-        let mut rem: u64 = value;
-        while rem >= BASE62_RADIX_SQ {
-            let q: u64 = rem / BASE62_RADIX_SQ;
-            let r: usize = (rem - q * BASE62_RADIX_SQ) as usize;
+        let mut tmp: [u8; 4] = [0u8; 4];
+        let mut pos: usize = 4;
+        let mut rem: u32 = value as u32;
+        if rem >= BASE62_RADIX_SQ as u32 {
+            let q: u32 = rem / (BASE62_RADIX_SQ as u32);
+            let r: usize = (rem - q * (BASE62_RADIX_SQ as u32)) as usize;
             rem = q;
             pos -= 2;
             unsafe {
@@ -206,7 +233,7 @@ impl SnowflakeId {
             pos -= 1;
             tmp[pos] = BASE62_ALPHABET[rem as usize];
         }
-        let len: usize = 6 - pos;
+        let len: usize = 4 - pos;
         out[..len].copy_from_slice(&tmp[pos..]);
         (out, len)
     }
@@ -470,6 +497,97 @@ impl SnowflakeId {
             return Ok(Self::from_u64(
                 (q0 * BASE62_RADIX_QUAD + q1) * BASE62_RADIX_SQ + p2,
             ));
+        }
+        Self::from_base62_short(bytes)
+    }
+
+    /// Out-of-line Base62 decoder for 1..=9-character strings keeping the 10/11-char hot path compact.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw Base62 ASCII byte slice of length other than 10 or 11.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IdError>` - The decoded Snowflake ID or parse error.
+    #[cold]
+    #[inline(never)]
+    fn from_base62_short(bytes: &[u8]) -> Result<Self, IdError> {
+        let len: usize = bytes.len();
+        if len == 9 {
+            let p: *const u8 = bytes.as_ptr();
+            let tbl: *const u8 = BASE62_DECODE.as_ptr();
+            let (d0, d1, d2, d3, d4, d5, d6, d7, d8): (u8, u8, u8, u8, u8, u8, u8, u8, u8) = unsafe {
+                (
+                    *tbl.add(*p as usize),
+                    *tbl.add(*p.add(1) as usize),
+                    *tbl.add(*p.add(2) as usize),
+                    *tbl.add(*p.add(3) as usize),
+                    *tbl.add(*p.add(4) as usize),
+                    *tbl.add(*p.add(5) as usize),
+                    *tbl.add(*p.add(6) as usize),
+                    *tbl.add(*p.add(7) as usize),
+                    *tbl.add(*p.add(8) as usize),
+                )
+            };
+            let bad_a: u8 = (d0 | d1) | (d2 | d3);
+            let bad_b: u8 = (d4 | d5) | (d6 | d7);
+            if (((bad_a | bad_b) | d8) & 0x80) != 0 {
+                return Err(IdError::InvalidSnowflakeString);
+            }
+            let q0: u64 = (u64::from(d0) * 62 + u64::from(d1)) * BASE62_RADIX_SQ
+                + (u64::from(d2) * 62 + u64::from(d3));
+            let q1: u64 = (u64::from(d4) * 62 + u64::from(d5)) * BASE62_RADIX_SQ
+                + (u64::from(d6) * 62 + u64::from(d7));
+            return Ok(Self::from_u64(
+                (q0 * BASE62_RADIX_QUAD + q1) * 62 + u64::from(d8),
+            ));
+        }
+        if len == 8 {
+            let p: *const u8 = bytes.as_ptr();
+            let tbl: *const u8 = BASE62_DECODE.as_ptr();
+            let (d0, d1, d2, d3, d4, d5, d6, d7): (u8, u8, u8, u8, u8, u8, u8, u8) = unsafe {
+                (
+                    *tbl.add(*p as usize),
+                    *tbl.add(*p.add(1) as usize),
+                    *tbl.add(*p.add(2) as usize),
+                    *tbl.add(*p.add(3) as usize),
+                    *tbl.add(*p.add(4) as usize),
+                    *tbl.add(*p.add(5) as usize),
+                    *tbl.add(*p.add(6) as usize),
+                    *tbl.add(*p.add(7) as usize),
+                )
+            };
+            if (((d0 | d1) | (d2 | d3) | (d4 | d5) | (d6 | d7)) & 0x80) != 0 {
+                return Err(IdError::InvalidSnowflakeString);
+            }
+            let q0: u64 = (u64::from(d0) * 62 + u64::from(d1)) * BASE62_RADIX_SQ
+                + (u64::from(d2) * 62 + u64::from(d3));
+            let q1: u64 = (u64::from(d4) * 62 + u64::from(d5)) * BASE62_RADIX_SQ
+                + (u64::from(d6) * 62 + u64::from(d7));
+            return Ok(Self::from_u64(q0 * BASE62_RADIX_QUAD + q1));
+        }
+        if len == 7 {
+            let p: *const u8 = bytes.as_ptr();
+            let tbl: *const u8 = BASE62_DECODE.as_ptr();
+            let (d0, d1, d2, d3, d4, d5, d6): (u8, u8, u8, u8, u8, u8, u8) = unsafe {
+                (
+                    *tbl.add(*p as usize),
+                    *tbl.add(*p.add(1) as usize),
+                    *tbl.add(*p.add(2) as usize),
+                    *tbl.add(*p.add(3) as usize),
+                    *tbl.add(*p.add(4) as usize),
+                    *tbl.add(*p.add(5) as usize),
+                    *tbl.add(*p.add(6) as usize),
+                )
+            };
+            if (((d0 | d1) | (d2 | d3) | (d4 | d5) | d6) & 0x80) != 0 {
+                return Err(IdError::InvalidSnowflakeString);
+            }
+            let q0: u64 = (u64::from(d0) * 62 + u64::from(d1)) * BASE62_RADIX_SQ
+                + (u64::from(d2) * 62 + u64::from(d3));
+            let t1: u64 = (u64::from(d4) * 62 + u64::from(d5)) * 62 + u64::from(d6);
+            return Ok(Self::from_u64(q0 * u64::from(BASE62_RADIX_CUBE) + t1));
         }
         if len == 6 {
             let (d0, d1, d2, d3, d4, d5): (u8, u8, u8, u8, u8, u8) = unsafe {

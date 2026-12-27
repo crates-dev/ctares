@@ -14,6 +14,27 @@ impl Drop for ClosedCallGuard<'_> {
     }
 }
 
+/// Records a failure if a `CircuitBreaker::call_async` future is dropped or unwinds before completion.
+impl Drop for AsyncCallGuard<'_> {
+    /// Delegates cancellation or unwind recording to the matching closed or half-open failure path.
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        let Self {
+            breaker,
+            permit_word,
+        } = self;
+        if (*permit_word >> STATE_SHIFT) == STATE_CLOSED {
+            breaker.record_failure_for_closed(*permit_word);
+        } else {
+            breaker.record_failure_internal(
+                Some(((*permit_word >> GEN_SHIFT) & GEN_MASK) as u32),
+                breaker.get_clock().now_ns(),
+            );
+        }
+    }
+}
+
 /// Lock-free state machine, sliding-window recording, and RAII call execution for `CircuitBreaker`.
 impl CircuitBreaker {
     /// Creates a new `CircuitBreaker` after validating `config`.
@@ -1011,6 +1032,45 @@ impl CircuitBreaker {
         self.record_failure_internal(Some(generation), self.get_clock().now_ns());
     }
 
+    /// Non-closed permit acquisition using an already-loaded `state_word` snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Previously loaded non-closed `state_word`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<u64, CircuitDecision>` - Packed permit word on admission or rejection decision.
+    #[inline(always)]
+    fn acquire_async_permit_non_closed(&self, initial: u64) -> Result<u64, CircuitDecision> {
+        let now_ns: u64 = self.get_clock().now_ns();
+        let decision: CircuitDecision = if (initial >> STATE_SHIFT) == STATE_OPEN {
+            fence(Ordering::Acquire);
+            let generation: u32 = ((initial >> GEN_SHIFT) & GEN_MASK) as u32;
+            let opened_at: u64 = self.load_opened_at_relaxed(generation);
+            let elapsed: u64 = now_ns.saturating_sub(opened_at);
+            let cooldown_ns: u64 = self.get_config().get_cooldown_ns();
+            if elapsed < cooldown_ns {
+                return Err(CircuitDecision::new(
+                    false,
+                    CircuitState::Open,
+                    generation,
+                    cooldown_ns - elapsed,
+                    false,
+                ));
+            }
+            self.try_acquire_slow_at_ns(now_ns)
+        } else {
+            self.try_acquire_slow_at_ns(now_ns)
+        };
+        if decision.is_allowed() {
+            Ok((STATE_HALF_OPEN << STATE_SHIFT)
+                | (u64::from(decision.get_generation()) << GEN_SHIFT))
+        } else {
+            Err(decision)
+        }
+    }
+
     /// Executes an async `operation` protected by the circuit breaker, automatically recording its outcome.
     ///
     /// # Arguments
@@ -1020,27 +1080,53 @@ impl CircuitBreaker {
     /// # Returns
     ///
     /// - `Result<T, CallError<E>>` - Operation result or `CallError::Rejected` / `CallError::Inner`.
+    #[inline(always)]
     pub async fn call_async<T, E, F, Fut>(&self, operation: F) -> Result<T, CallError<E>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        let guard: CircuitGuard<'_> = match self.acquire_guard() {
-            Ok(g) => g,
-            Err(rejected) => {
-                return Err(CallError::Rejected {
-                    state: rejected.get_state(),
-                    retry_after_ns: rejected.get_retry_after_ns(),
-                });
+        let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+        let permit_word: u64 = if (current >> STATE_SHIFT) == STATE_CLOSED {
+            current
+        } else {
+            match self.acquire_async_permit_non_closed(current) {
+                Ok(word) => word,
+                Err(rejected) => {
+                    return Err(CallError::Rejected {
+                        state: rejected.get_state(),
+                        retry_after_ns: rejected.get_retry_after_ns(),
+                    });
+                }
             }
         };
-        match operation().await {
+        let guard: AsyncCallGuard<'_> = AsyncCallGuard {
+            breaker: self,
+            permit_word,
+        };
+        let result: Result<T, E> = operation().await;
+        mem::forget(guard);
+        match result {
             Ok(value) => {
-                guard.mark_success();
+                if (permit_word >> STATE_SHIFT) == STATE_CLOSED {
+                    self.record_success_for_closed(permit_word);
+                } else {
+                    self.record_success_internal(
+                        Some(((permit_word >> GEN_SHIFT) & GEN_MASK) as u32),
+                        self.get_clock().now_ns(),
+                    );
+                }
                 Ok(value)
             }
             Err(err) => {
-                guard.mark_failure();
+                if (permit_word >> STATE_SHIFT) == STATE_CLOSED {
+                    self.record_failure_for_closed(permit_word);
+                } else {
+                    self.record_failure_internal(
+                        Some(((permit_word >> GEN_SHIFT) & GEN_MASK) as u32),
+                        self.get_clock().now_ns(),
+                    );
+                }
                 Err(CallError::Inner(err))
             }
         }
@@ -1481,8 +1567,24 @@ impl CircuitBreaker {
         let generation: u32 = ((word >> GEN_SHIFT) & GEN_MASK) as u32;
         let hi_aux: u16 = ((word >> HI_AUX_SHIFT) & AUX_MASK) as u16;
         if tag == STATE_CLOSED {
+            let window: &SlidingWindow = self.get_window();
+            let cur_epoch: u64 = window.epoch_of(now_ns);
+            if cur_epoch == 0 {
+                let (window_successes, window_failures, consecutive_failures): (u64, u64, u16) =
+                    window.sum_epoch0_with_consec(generation);
+                return CircuitSnapshot {
+                    state: CircuitState::Closed,
+                    generation,
+                    window_successes,
+                    window_failures,
+                    consecutive_failures,
+                    half_open_dispatched: 0,
+                    half_open_succeeded: 0,
+                    retry_after_ns: 0,
+                };
+            }
             let (window_successes, window_failures): (u64, u64) =
-                self.get_window().sum(generation, now_ns);
+                window.sum_at_epoch(generation, cur_epoch);
             return CircuitSnapshot {
                 state: CircuitState::Closed,
                 generation,

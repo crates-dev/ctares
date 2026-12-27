@@ -891,3 +891,60 @@ fn test_wave25_ramp_15x_simd_and_http_date_cache_coverage() {
     assert!(s1.next_delay().is_some());
     assert!(s2.next_delay().is_some());
 }
+
+#[test]
+fn test_wave26_retry_after_20digit_and_15x_raw_delay_coverage() {
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("18446744073709551615", 0),
+        Some(Duration::from_secs(u64::MAX))
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("18446744073709551614", 0),
+        Some(Duration::from_secs(u64::MAX - 1))
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("00000000000000000042", 0),
+        Some(Duration::from_secs(42))
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("18446744073709551616", 0),
+        None
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("18446744073709560000", 0),
+        None
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("1844674407370955161a", 0),
+        None
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("000000000000000000007", 0),
+        Some(Duration::from_secs(7))
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("00000000000000000000a", 0),
+        None
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("999999999999999999999", 0),
+        None
+    );
+    let zero_15x: RetryPolicy = RetryPolicy::new(5, 0, 1_000)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::None);
+    assert_eq!(zero_15x.raw_delay_ms(4), 0);
+    let cap_in_4x: RetryPolicy = RetryPolicy::new(10, 100, 300)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::None);
+    assert_eq!(cap_in_4x.raw_delay_ms(5), 300);
+    let cap_in_rem: RetryPolicy = RetryPolicy::new(10, 100, 600)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::None);
+    assert_eq!(cap_in_rem.raw_delay_ms(5), 600);
+    let uncapped_15x: RetryPolicy = RetryPolicy::new(10, 100, 100_000)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::None);
+    assert_eq!(uncapped_15x.raw_delay_ms(5), 757);
+    assert_eq!(uncapped_15x.raw_delay_ms(2), 225);
+}
