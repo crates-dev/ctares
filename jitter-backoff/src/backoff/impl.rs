@@ -687,6 +687,49 @@ impl RetrySchedule {
                             idx += 4;
                         }
                     }
+                    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+                    if cap <= (i32::MAX as u64) {
+                        let sse2_consts: (__m128i, __m128i, __m128i) = unsafe {
+                            (
+                                _mm_set1_epi32(SSE2_DIV_1000_MAGIC as i32),
+                                _mm_set1_epi32(MILLIS_PER_SEC_U32 as i32),
+                                _mm_set1_epi32(NANOS_PER_MILLI_U32 as i32),
+                            )
+                        };
+                        while idx + 3 < limit && attempt + 4 <= 31 && (base_ms << 2) < cap {
+                            let b0: u64 = base_ms;
+                            let b1: u64 = b0 << 1;
+                            let b2: u64 = b0 << 2;
+                            let b3: u64 = (b0 << 3).min(cap);
+                            base_ms = b3.saturating_add(b3).min(cap);
+                            attempt += 4;
+                            let s0: u64 = st.wrapping_add(JITTER_MIX_INC);
+                            let s1: u64 = s0.wrapping_add(JITTER_MIX_INC);
+                            let s2: u64 = s1.wrapping_add(JITTER_MIX_INC);
+                            let s3: u64 = s2.wrapping_add(JITTER_MIX_INC);
+                            st = s3;
+                            let m0: u64 = (u128::from(splitmix_rand(s0))
+                                .wrapping_mul(u128::from(b0 + 1))
+                                >> 64) as u64;
+                            let m1: u64 = (u128::from(splitmix_rand(s1))
+                                .wrapping_mul(u128::from(b1 + 1))
+                                >> 64) as u64;
+                            let m2: u64 = (u128::from(splitmix_rand(s2))
+                                .wrapping_mul(u128::from(b2 + 1))
+                                >> 64) as u64;
+                            let m3: u64 = (u128::from(splitmix_rand(s3))
+                                .wrapping_mul(u128::from(b3 + 1))
+                                >> 64) as u64;
+                            unsafe {
+                                write_durations_ms_quad_sse2(
+                                    dst.add(idx),
+                                    (m0, m1, m2, m3),
+                                    sse2_consts,
+                                );
+                            }
+                            idx += 4;
+                        }
+                    }
                     while idx < limit && attempt < 31 && base_ms < cap {
                         let cur_base: u64 = base_ms;
                         base_ms = cur_base.saturating_add(cur_base).min(cap);
@@ -785,6 +828,38 @@ impl RetrySchedule {
                                             neon_consts,
                                         );
                                     write_durations_quad_neon(dst.add(idx), sa, na);
+                                }
+                                s0 = s0.wrapping_add(inc4);
+                                s1 = s1.wrapping_add(inc4);
+                                s2 = s2.wrapping_add(inc4);
+                                s3 = s3.wrapping_add(inc4);
+                                idx += 4;
+                            }
+                        }
+                        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+                        if plateau <= (i32::MAX as u64) {
+                            let sse2_consts: (__m128i, __m128i, __m128i) = unsafe {
+                                (
+                                    _mm_set1_epi32(SSE2_DIV_1000_MAGIC as i32),
+                                    _mm_set1_epi32(MILLIS_PER_SEC_U32 as i32),
+                                    _mm_set1_epi32(NANOS_PER_MILLI_U32 as i32),
+                                )
+                            };
+                            while idx + 3 < limit {
+                                let m0: u64 =
+                                    (u128::from(splitmix_rand(s0)).wrapping_mul(span) >> 64) as u64;
+                                let m1: u64 =
+                                    (u128::from(splitmix_rand(s1)).wrapping_mul(span) >> 64) as u64;
+                                let m2: u64 =
+                                    (u128::from(splitmix_rand(s2)).wrapping_mul(span) >> 64) as u64;
+                                let m3: u64 =
+                                    (u128::from(splitmix_rand(s3)).wrapping_mul(span) >> 64) as u64;
+                                unsafe {
+                                    write_durations_ms_quad_sse2(
+                                        dst.add(idx),
+                                        (m0, m1, m2, m3),
+                                        sse2_consts,
+                                    );
                                 }
                                 s0 = s0.wrapping_add(inc4);
                                 s1 = s1.wrapping_add(inc4);

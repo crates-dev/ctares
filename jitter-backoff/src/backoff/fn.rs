@@ -181,10 +181,12 @@ pub(crate) unsafe fn fill_decorrelated_neon_u32(
             while idx + 7 < count {
                 let r_next: uint32x4_t = weyl_mix_neon(wa, mul_v);
                 wa = vaddq_u32(wa, step4);
-                let r0: u64 = u64::from(vgetq_lane_u32::<0>(r_cur));
-                let r1: u64 = u64::from(vgetq_lane_u32::<1>(r_cur));
-                let r2: u64 = u64::from(vgetq_lane_u32::<2>(r_cur));
-                let r3: u64 = u64::from(vgetq_lane_u32::<3>(r_cur));
+                let r_lo: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u32(r_cur));
+                let r_hi: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u32(r_cur));
+                let r0: u64 = r_lo & 0xffff_ffff;
+                let r1: u64 = r_lo >> 32;
+                let r2: u64 = r_hi & 0xffff_ffff;
+                let r3: u64 = r_hi >> 32;
                 let k0: u64 = r0 + (r0 << 1);
                 let k1: u64 = r1 + (r1 << 1);
                 let k2: u64 = r2 + (r2 << 1);
@@ -212,10 +214,12 @@ pub(crate) unsafe fn fill_decorrelated_neon_u32(
                 r_cur = r_next;
                 idx += 4;
             }
-            let r0: u64 = u64::from(vgetq_lane_u32::<0>(r_cur));
-            let r1: u64 = u64::from(vgetq_lane_u32::<1>(r_cur));
-            let r2: u64 = u64::from(vgetq_lane_u32::<2>(r_cur));
-            let r3: u64 = u64::from(vgetq_lane_u32::<3>(r_cur));
+            let r_lo: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u32(r_cur));
+            let r_hi: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u32(r_cur));
+            let r0: u64 = r_lo & 0xffff_ffff;
+            let r1: u64 = r_lo >> 32;
+            let r2: u64 = r_hi & 0xffff_ffff;
+            let r3: u64 = r_hi >> 32;
             let k0: u64 = r0 + (r0 << 1);
             let k1: u64 = r1 + (r1 << 1);
             let k2: u64 = r2 + (r2 << 1);
@@ -244,11 +248,13 @@ pub(crate) unsafe fn fill_decorrelated_neon_u32(
         }
         if idx < count {
             let r: uint32x4_t = weyl_mix_neon(wa, mul_v);
+            let r_lo: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u32(r));
+            let r_hi: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u32(r));
             let lanes: [u32; 4] = [
-                vgetq_lane_u32::<0>(r),
-                vgetq_lane_u32::<1>(r),
-                vgetq_lane_u32::<2>(r),
-                vgetq_lane_u32::<3>(r),
+                r_lo as u32,
+                (r_lo >> 32) as u32,
+                r_hi as u32,
+                (r_hi >> 32) as u32,
             ];
             let mut k: usize = 0;
             while idx < count {
@@ -500,6 +506,51 @@ pub(crate) unsafe fn write_durations_quad_neon(
         dst.add(1).write(Duration::new(secs_lo >> 32, n1));
         dst.add(2).write(Duration::new(secs_hi & 0xffff_ffff, n2));
         dst.add(3).write(Duration::new(secs_hi >> 32, n3));
+    }
+}
+
+/// Computes and writes four `Duration`s from millisecond delays (`<= i32::MAX`) on x86_64 SSE2 via `_mm_mul_epu32`.
+///
+/// # Arguments
+///
+/// - `*mut Duration` - Destination buffer for 4 `Duration` values.
+/// - `(u64, u64, u64, u64)` - Four millisecond delays each in `0..=i32::MAX`.
+/// - `(__m128i, __m128i, __m128i)` - Broadcast `(SSE2_DIV_1000_MAGIC, 1000, 1_000_000)` vectors.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn write_durations_ms_quad_sse2(
+    dst: *mut Duration,
+    ms: (u64, u64, u64, u64),
+    consts: (__m128i, __m128i, __m128i),
+) {
+    let (m0, m1, m2, m3): (u64, u64, u64, u64) = ms;
+    let (magic_v, v1000_v, v1m_v): (__m128i, __m128i, __m128i) = consts;
+    unsafe {
+        let v_ev: __m128i = _mm_set_epi32(0, m2 as i32, 0, m0 as i32);
+        let v_od: __m128i = _mm_set_epi32(0, m3 as i32, 0, m1 as i32);
+        let s_ev: __m128i = _mm_srli_epi64::<38>(_mm_mul_epu32(v_ev, magic_v));
+        let s_od: __m128i = _mm_srli_epi64::<38>(_mm_mul_epu32(v_od, magic_v));
+        let r_ev: __m128i = _mm_sub_epi64(v_ev, _mm_mul_epu32(s_ev, v1000_v));
+        let r_od: __m128i = _mm_sub_epi64(v_od, _mm_mul_epu32(s_od, v1000_v));
+        let n_ev: __m128i = _mm_mul_epu32(r_ev, v1m_v);
+        let n_od: __m128i = _mm_mul_epu32(r_od, v1m_v);
+        let s0: u64 = _mm_cvtsi128_si64(s_ev) as u64;
+        let s2: u64 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(s_ev)) as u64;
+        let s1: u64 = _mm_cvtsi128_si64(s_od) as u64;
+        let s3: u64 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(s_od)) as u64;
+        let n0: u32 = _mm_cvtsi128_si64(n_ev) as u32;
+        let n2: u32 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(n_ev)) as u32;
+        let n1: u32 = _mm_cvtsi128_si64(n_od) as u32;
+        let n3: u32 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(n_od)) as u32;
+        assert_unchecked(n0 < NANOS_PER_SEC_U32);
+        assert_unchecked(n1 < NANOS_PER_SEC_U32);
+        assert_unchecked(n2 < NANOS_PER_SEC_U32);
+        assert_unchecked(n3 < NANOS_PER_SEC_U32);
+        dst.write(Duration::new(s0, n0));
+        dst.add(1).write(Duration::new(s1, n1));
+        dst.add(2).write(Duration::new(s2, n2));
+        dst.add(3).write(Duration::new(s3, n3));
     }
 }
 

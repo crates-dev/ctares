@@ -53,6 +53,9 @@ impl CircuitBreaker {
         });
         let fast_no_trip_limit: u64 = consec_lim.min(fail_lim).min(rate_lim);
         let fast_no_trip_lane_limit: u64 = fast_no_trip_limit / (OWNER_ILP_LANES as u64);
+        let fast_no_trip_lane_threshold: u64 = fast_no_trip_lane_limit
+            .saturating_sub(1)
+            .min(BUCKET_COUNT_SAFE_MAX);
         #[cfg(target_arch = "aarch64")]
         let first_bucket_deadline_ticks: u64 = {
             let scale: u64 = clock.get_scale_q32();
@@ -71,7 +74,7 @@ impl CircuitBreaker {
         Ok(Self {
             config,
             fast_no_trip_limit,
-            fast_no_trip_lane_limit,
+            fast_no_trip_lane_threshold,
             clock,
             #[cfg(target_arch = "aarch64")]
             first_bucket_deadline_ticks,
@@ -107,14 +110,14 @@ impl CircuitBreaker {
         self.fast_no_trip_limit
     }
 
-    /// Returns the precomputed per-lane owner failure bound guaranteeing total failures stay below `fast_no_trip_limit`.
+    /// Returns the precomputed single-comparison per-lane failure threshold.
     ///
     /// # Returns
     ///
-    /// - `u64` - Per-lane failure upper bound (`fast_no_trip_limit / OWNER_ILP_LANES`).
+    /// - `u64` - Clamped `(fast_no_trip_limit / OWNER_ILP_LANES).saturating_sub(1).min(BUCKET_COUNT_SAFE_MAX)`.
     #[inline(always)]
-    pub(crate) fn get_fast_no_trip_lane_limit(&self) -> u64 {
-        self.fast_no_trip_lane_limit
+    pub(crate) fn get_fast_no_trip_lane_threshold(&self) -> u64 {
+        self.fast_no_trip_lane_threshold
     }
 
     /// Returns the absolute ARM64 hardware tick deadline guaranteed to fall in bucket epoch `0`.
@@ -235,10 +238,9 @@ impl CircuitBreaker {
         #[cfg(target_arch = "aarch64")]
         if tag == STATE_OPEN {
             let guard: u64 = self.get_open_tick_guard().load(Ordering::Relaxed);
-            let generation: u64 = (current >> GEN_SHIFT) & GEN_MASK;
             let delta_ticks: u64 =
                 CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
-            if ((guard >> OPEN_TICK_GEN_SHIFT) == generation)
+            if ((current ^ guard) < (1u64 << GEN_SHIFT))
                 & ((delta_ticks >> OPEN_TICK_SHIFT) < (guard & OPEN_TICK_MASK))
             {
                 return false;
@@ -1353,7 +1355,7 @@ impl CircuitBreaker {
                 generation,
                 epoch,
                 now_ns,
-                self.get_fast_no_trip_lane_limit(),
+                self.get_fast_no_trip_lane_threshold(),
             ) else {
                 return;
             };
@@ -1486,7 +1488,9 @@ impl CircuitBreaker {
                     (u128::from(deadline_ns) << CLOCK_Q32_SHIFT) / u128::from(scale);
                 let coarse_ticks: u64 =
                     (deadline_ticks >> OPEN_TICK_SHIFT).min(u128::from(OPEN_TICK_MASK)) as u64;
-                ((u64::from(generation) & GEN_MASK) << OPEN_TICK_GEN_SHIFT) | coarse_ticks
+                let prefix: u64 =
+                    (STATE_OPEN << STATE_SHIFT) | ((u64::from(generation) & GEN_MASK) << GEN_SHIFT);
+                prefix | coarse_ticks
             } else {
                 0
             };

@@ -37,14 +37,10 @@ pub(crate) const COARSE_DEADLINE_MASK: u64 = 0xFFFF_FFFF;
 /// Maximum exact nanosecond deadline representable as a 32-bit coarse deadline (`~4.398s * 1024`).
 pub(crate) const COARSE_DEADLINE_MAX_NS: u64 = COARSE_DEADLINE_MASK << COARSE_DEADLINE_SHIFT;
 
-/// Bit position of the 30-bit generation tag inside ARM64 `open_tick_guard`.
-#[cfg(target_arch = "aarch64")]
-pub(crate) const OPEN_TICK_GEN_SHIFT: u32 = 34;
-
 /// Right-shift coarsening ARM64 open tick deadlines into 16-tick (`~667ns` at 24MHz) units.
 #[cfg(target_arch = "aarch64")]
 pub(crate) const OPEN_TICK_SHIFT: u32 = 4;
 
-/// Bitmask extracting the 34-bit coarse tick deadline inside ARM64 `open_tick_guard`.
+/// Bitmask extracting the 32-bit coarse tick deadline inside ARM64 `open_tick_guard`.
 #[cfg(target_arch = "aarch64")]
-pub(crate) const OPEN_TICK_MASK: u64 = (1u64 << OPEN_TICK_GEN_SHIFT) - 1;
+pub(crate) const OPEN_TICK_MASK: u64 = 0xFFFF_FFFF;

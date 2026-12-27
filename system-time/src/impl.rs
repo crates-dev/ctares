@@ -342,7 +342,7 @@ impl SystemClock {
     pub fn rfc3339_micros_bytes() -> [u8; 27] {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            refresh_time_micros_cache(cache);
+            refresh_rfc3339_micros_cache(cache);
             cache.rfc3339_micros_buf.bytes
         })
     }
@@ -356,7 +356,7 @@ impl SystemClock {
     pub fn write_rfc3339_micros_into(dst: &mut [u8; 27]) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            refresh_time_micros_cache(cache);
+            refresh_rfc3339_micros_cache(cache);
             unsafe {
                 copy_non_overlapping_27(cache.rfc3339_micros_buf.bytes.as_ptr(), dst.as_mut_ptr());
             }
@@ -372,7 +372,7 @@ impl SystemClock {
     pub fn rfc3339_micros() -> String {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            refresh_time_micros_cache(cache);
+            refresh_rfc3339_micros_cache(cache);
             unsafe { alloc_ascii_string_27(cache.rfc3339_micros_buf.bytes.as_ptr()) }
         })
     }

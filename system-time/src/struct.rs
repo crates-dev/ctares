@@ -19,7 +19,7 @@ pub(crate) struct TimeFormatCache {
     /// Exclusive hardware tick deadline for the cached millisecond buffer (`aarch64`/`x86_64`).
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) ms_deadline_ticks: u64,
-    /// Exclusive hardware tick deadline for the cached microsecond buffers (`aarch64`/`x86_64`).
+    /// Exclusive hardware tick deadline for the cached datetime microsecond buffer (`aarch64`/`x86_64`).
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) us_deadline_ticks: u64,
     /// Whole Unix seconds at calibration anchor.
@@ -34,6 +34,9 @@ pub(crate) struct TimeFormatCache {
     pub(crate) datetime_micros_buf: AlignedBuf<DATETIME_MICROS_BUF_LEN>,
     /// Cached RFC 3339 UTC `YYYY-MM-DDTHH:MM:SS.ssssssZ` ASCII buffer for the active microsecond.
     pub(crate) rfc3339_micros_buf: AlignedBuf<RFC3339_MICROS_BUF_LEN>,
+    /// Exclusive hardware tick deadline for the cached RFC 3339 microsecond buffer (`aarch64`/`x86_64`).
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) rfc3339_us_deadline_ticks: u64,
     /// Cached `YYYY-MM-DD HH:MM:SS.` ASCII prefix buffer for `anchor_sec`.
     pub(crate) datetime_dot_buf: AlignedBuf<DATETIME_DOT_BUF_LEN>,
     /// Cached `YYYY-MM-DD` ASCII buffer for `anchor_sec`.
@@ -59,6 +62,12 @@ pub(crate) struct TimeFormatCache {
     /// Q32.32 fixed-point sub-second microsecond anchor avoiding chained division on microsecond calls.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) anchor_subsec_us_q32: u64,
+    /// Q32.32 fixed-point ticks-per-millisecond multiplier avoiding 64-bit hardware division on refresh.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) ms_to_ticks_q32: u64,
+    /// Q32.32 fixed-point ticks-per-microsecond multiplier avoiding 64-bit hardware division on refresh.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) us_to_ticks_q32: u64,
     /// Monotonic instant anchor for calibration on non-`aarch64` targets.
     #[cfg(not(target_arch = "aarch64"))]
     pub(crate) clock_origin: Option<Instant>,
@@ -82,7 +91,10 @@ pub(crate) struct TimeFormatCache {
     /// Sub-second millisecond (`0..=999`) currently formatted in `datetime_millis_buf` on non-HW-counter targets.
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(crate) cached_ms: u64,
-    /// Sub-second microsecond (`0..=999_999`) currently formatted in microsecond buffers on non-HW-counter targets.
+    /// Sub-second microsecond (`0..=999_999`) currently formatted in `datetime_micros_buf` on fallback targets.
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(crate) cached_us: u64,
+    /// Sub-second microsecond (`0..=999_999`) currently formatted in `rfc3339_micros_buf` on fallback targets.
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    pub(crate) cached_rfc_us: u64,
 }

@@ -438,13 +438,11 @@ impl InlineKey {
                 let a: *const u8 = a_bytes.as_ptr();
                 let b: *const u8 = b_bytes.as_ptr();
                 unsafe {
-                    let a0: u64 = a.cast::<u64>().read_unaligned();
-                    let b0: u64 = b.cast::<u64>().read_unaligned();
-                    let a1: u64 = a.add(8).cast::<u64>().read_unaligned();
-                    let b1: u64 = b.add(8).cast::<u64>().read_unaligned();
+                    let a01: u128 = a.cast::<u128>().read_unaligned();
+                    let b01: u128 = b.cast::<u128>().read_unaligned();
                     let a2: u64 = a.add(14).cast::<u64>().read_unaligned();
                     let b2: u64 = b.add(14).cast::<u64>().read_unaligned();
-                    (*a_len == *b_len) & (((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0)
+                    (*a_len == *b_len) & (a01 == b01) & (a2 == b2)
                 }
             }
             (InlineKeyRepr::Heap(a), InlineKeyRepr::Heap(b)) => a == b,
@@ -5765,26 +5763,40 @@ where
         let len: usize = keys.len();
         let dst: *mut RateLimitDecision = out.as_mut_ptr();
         let mut i: usize = 0;
-        while i + 1 < len {
-            let next_pf: usize = i + BATCH_ENTRY_PREFETCH;
-            if next_pf + 1 < len {
+        while i + 3 < len {
+            let tok0: &PrehashedKey<K> = unsafe { keys.get_unchecked(i) };
+            let tok1: &PrehashedKey<K> = unsafe { keys.get_unchecked(i + 1) };
+            let tok2: &PrehashedKey<K> = unsafe { keys.get_unchecked(i + 2) };
+            let tok3: &PrehashedKey<K> = unsafe { keys.get_unchecked(i + 3) };
+            let s0: usize = (tok0.hash as usize) & EXT_LEASE_SET_MASK;
+            let s1: usize = (tok1.hash as usize) & EXT_LEASE_SET_MASK;
+            let s2: usize = (tok2.hash as usize) & EXT_LEASE_SET_MASK;
+            let s3: usize = (tok3.hash as usize) & EXT_LEASE_SET_MASK;
+            let b0: usize = s0 * LEASE_CACHE_WAYS;
+            let b1: usize = s1 * LEASE_CACHE_WAYS;
+            let b2: usize = s2 * LEASE_CACHE_WAYS;
+            let b3: usize = s3 * LEASE_CACHE_WAYS;
+            let next_pf: usize = i + 4;
+            if next_pf + 3 < len {
                 let pf0: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf) };
                 let pf1: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf + 1) };
+                let pf2: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf + 2) };
+                let pf3: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf + 3) };
                 let ps0: usize = (pf0.hash as usize) & EXT_LEASE_SET_MASK;
                 let ps1: usize = (pf1.hash as usize) & EXT_LEASE_SET_MASK;
+                let ps2: usize = (pf2.hash as usize) & EXT_LEASE_SET_MASK;
+                let ps3: usize = (pf3.hash as usize) & EXT_LEASE_SET_MASK;
                 unsafe {
                     ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps0));
                     ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps0 * LEASE_CACHE_WAYS));
                     ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps1));
                     ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps1 * LEASE_CACHE_WAYS));
+                    ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps2));
+                    ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps2 * LEASE_CACHE_WAYS));
+                    ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps3));
+                    ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps3 * LEASE_CACHE_WAYS));
                 }
             }
-            let tok0: &PrehashedKey<K> = unsafe { keys.get_unchecked(i) };
-            let tok1: &PrehashedKey<K> = unsafe { keys.get_unchecked(i + 1) };
-            let s0: usize = (tok0.hash as usize) & EXT_LEASE_SET_MASK;
-            let s1: usize = (tok1.hash as usize) & EXT_LEASE_SET_MASK;
-            let b0: usize = s0 * LEASE_CACHE_WAYS;
-            let b1: usize = s1 * LEASE_CACHE_WAYS;
             let d0: RateLimitDecision = {
                 let tags0: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s0) };
                 let set0: &mut [LeaseState<K>] =
@@ -5835,13 +5847,65 @@ where
                     )
                 }
             };
+            let d2: RateLimitDecision = {
+                let tags2: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s2) };
+                let set2: &mut [LeaseState<K>] =
+                    unsafe { ext_table.get_unchecked_mut(b2..b2 + LEASE_CACHE_WAYS) };
+                if tok2.limiter_seed == expected_seed
+                    && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
+                        tags2,
+                        set2,
+                        (LeaseCache::<K>::ext_tag(tok2.hash), cur_ge, now_ns, limit),
+                        tok2.key(),
+                        eq_key,
+                    )
+                {
+                    d
+                } else {
+                    self.eval_prehashed_lease_miss_with(
+                        reader_slot,
+                        set2,
+                        tags2,
+                        &mut cur_ge,
+                        (tok2, expected_seed, now_ns),
+                        eq_key,
+                    )
+                }
+            };
+            let d3: RateLimitDecision = {
+                let tags3: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s3) };
+                let set3: &mut [LeaseState<K>] =
+                    unsafe { ext_table.get_unchecked_mut(b3..b3 + LEASE_CACHE_WAYS) };
+                if tok3.limiter_seed == expected_seed
+                    && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
+                        tags3,
+                        set3,
+                        (LeaseCache::<K>::ext_tag(tok3.hash), cur_ge, now_ns, limit),
+                        tok3.key(),
+                        eq_key,
+                    )
+                {
+                    d
+                } else {
+                    self.eval_prehashed_lease_miss_with(
+                        reader_slot,
+                        set3,
+                        tags3,
+                        &mut cur_ge,
+                        (tok3, expected_seed, now_ns),
+                        eq_key,
+                    )
+                }
+            };
             unsafe {
                 dst.add(i).write(d0);
                 dst.add(i + 1).write(d1);
+                dst.add(i + 2).write(d2);
+                dst.add(i + 3).write(d3);
             }
-            i += 2;
+            i += 4;
         }
-        if i < len {
+        while i < len {
             let tok: &PrehashedKey<K> = unsafe { keys.get_unchecked(i) };
             let set_idx: usize = (tok.hash as usize) & EXT_LEASE_SET_MASK;
             let set_base: usize = set_idx * LEASE_CACHE_WAYS;
@@ -5871,6 +5935,7 @@ where
             unsafe {
                 dst.add(i).write(dec);
             }
+            i += 1;
         }
         unsafe {
             out.set_len(len);

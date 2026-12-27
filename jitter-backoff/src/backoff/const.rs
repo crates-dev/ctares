@@ -49,14 +49,27 @@ pub(crate) const DECORR_FAST_MAX_CAP: u64 = (u32::MAX as u64 - 1) / 3;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const NEON_DIV_1000_MAGIC: i32 = 1_099_511_628;
 
-/// Milliseconds per second constant for NEON `Duration::from_millis` vectorization.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+/// Exact SSE2 `_mm_mul_epu32` magic multiplier for `ms / 1000` (`>> 38`, exact for all `u32`).
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+pub(crate) const SSE2_DIV_1000_MAGIC: u32 = 274_877_907;
+
+/// Milliseconds per second constant for SIMD `Duration::from_millis` vectorization.
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    target_endian = "little"
+))]
 pub(crate) const MILLIS_PER_SEC_U32: u32 = 1_000;
 
-/// Nanoseconds per millisecond constant for NEON `Duration::from_millis` vectorization.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+/// Nanoseconds per millisecond constant for SIMD `Duration::from_millis` vectorization.
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    target_endian = "little"
+))]
 pub(crate) const NANOS_PER_MILLI_U32: u32 = 1_000_000;
 
 /// Nanoseconds per second upper bound for branchless `Duration::new` construction.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    target_endian = "little"
+))]
 pub(crate) const NANOS_PER_SEC_U32: u32 = 1_000_000_000;

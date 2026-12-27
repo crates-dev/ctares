@@ -18,6 +18,8 @@ thread_local! {
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             us_deadline_ticks: 0,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            rfc3339_us_deadline_ticks: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             anchor_ticks: 0,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             resync_ticks: 0,
@@ -31,6 +33,10 @@ thread_local! {
             ticks_to_us_mul: 0,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             anchor_subsec_us_q32: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            ms_to_ticks_q32: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            us_to_ticks_q32: 0,
             #[cfg(not(target_arch = "aarch64"))]
             clock_origin: None,
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -62,6 +68,8 @@ thread_local! {
             cached_ms: u64::MAX,
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             cached_us: u64::MAX,
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            cached_rfc_us: u64::MAX,
             rfc3339_buf: AlignedBuf {
                 bytes: [0u8; RFC3339_BUF_LEN],
             },
