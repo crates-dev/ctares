@@ -310,4 +310,23 @@ fn test_token_bucket_edge_paths_step_tokens_rewind_and_clock() {
     let mut ms_tb: TokenBucketLimiter =
         TokenBucketLimiter::new(TokenBucketConfig::from_nanos(10, 4, 2).unwrap());
     assert!(ms_tb.check_at_ns_mut(0).is_allowed());
+    let jump_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(3, 1, 100).unwrap();
+    let jump_a: TokenBucketLimiter = TokenBucketLimiter::new(jump_cfg);
+    let jump_b: TokenBucketLimiter = TokenBucketLimiter::new(jump_cfg);
+    let jump_ts: [u64; 8] = [0, 10, 20, 30, 150, 650, u64::MAX, u64::MAX];
+    jump_a.check_batch_at_ns_into(&jump_ts, &mut out_a);
+    let jump_exp: Vec<RateLimitDecision> = jump_ts
+        .iter()
+        .map(|&t: &u64| jump_b.check_at_ns(t))
+        .collect();
+    assert_eq!(out_a, jump_exp);
+    let ovf_cfg: TokenBucketConfig =
+        TokenBucketConfig::from_nanos(2_000_000_000, 1, 10_000_000_000).unwrap();
+    let ovf_a: TokenBucketLimiter = TokenBucketLimiter::with_initial_tokens(ovf_cfg, 1);
+    let ovf_b: TokenBucketLimiter = TokenBucketLimiter::with_initial_tokens(ovf_cfg, 1);
+    let ovf_ts: [u64; 3] = [0, 10, 20];
+    ovf_a.check_batch_at_ns_into(&ovf_ts, &mut out_a);
+    let ovf_exp: Vec<RateLimitDecision> =
+        ovf_ts.iter().map(|&t: &u64| ovf_b.check_at_ns(t)).collect();
+    assert_eq!(out_a, ovf_exp);
 }

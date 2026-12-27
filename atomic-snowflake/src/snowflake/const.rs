@@ -69,11 +69,16 @@ pub(crate) const SWAR_QUAD_MASK: u64 = 0x0000_FFFF_0000_FFFF;
 pub(crate) const POW10_8: u64 = 100_000_000;
 
 /// Radix multiplier `10^16` for parallel extraction and combination of leading 1..=4 Snowflake decimal digits.
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", not(debug_assertions))
-))]
 pub(crate) const POW10_16: u64 = 10_000_000_000_000_000;
+
+/// SWAR constant multiplying 8 packed decimal digits into 4 little-endian `u16` pairs (`256 * 10 + 1`).
+pub(crate) const SWAR_PAIR_MUL: u64 = 2_561;
+
+/// SWAR constant multiplying 4 packed 2-digit `u16` pairs into 2 little-endian `u32` quads (`65536 * 100 + 1`).
+pub(crate) const SWAR_QUAD_MUL: u64 = 6_553_601;
+
+/// SWAR constant combining 2 packed 4-digit `u32` quads into 1 `u64` 8-digit integer (`10_000 * 2^32 + 1`).
+pub(crate) const SWAR_OCT_MUL: u64 = (10_000u64 << 32) | 1;
 
 /// Exact AVX2 `_mm256_mulhi_epu16` magic multiplier for `x / 100` (`>> 6`, valid for `0..=9999`).
 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]

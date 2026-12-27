@@ -632,4 +632,39 @@ fn test_live_epoch0_batch_and_open_tick_guard_fallbacks() {
     short_bucket_cb.record_success_batch(2);
     short_bucket_cb.record_failure_batch(1);
     assert_eq!(short_bucket_cb.state(), CircuitState::Closed);
+    let slow_for_dec: CircuitDecision = short_bucket_cb.try_acquire();
+    short_bucket_cb.record_success_for(slow_for_dec);
+    let live_for_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(5))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(1_000_000)
+            .with_half_open_success_threshold(1),
+    )
+    .unwrap();
+    let ok_dec: CircuitDecision = live_for_cb.try_acquire();
+    live_for_cb.record_success_for(ok_dec);
+    live_for_cb.force_open();
+    let rejected_dec: CircuitDecision = live_for_cb.try_acquire();
+    assert!(!rejected_dec.is_allowed());
+    live_for_cb.record_success_for(rejected_dec);
+    live_for_cb.record_success_for(ok_dec);
+    assert_eq!(live_for_cb.allow_batch(4), 0);
+    assert_eq!(live_for_cb.allow_and_record_success_batch(4), 0);
+    thread::sleep(Duration::from_millis(2));
+    let probe_dec: CircuitDecision = live_for_cb.try_acquire();
+    assert!(probe_dec.is_probe());
+    live_for_cb.record_success_for(probe_dec);
+    assert_eq!(live_for_cb.state(), CircuitState::Closed);
+    let expire_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(1))
+            .with_failure_rate_bps(None)
+            .with_cooldown_ns(1_000_000),
+    )
+    .unwrap();
+    expire_cb.force_open();
+    thread::sleep(Duration::from_millis(2));
+    assert_eq!(expire_cb.allow_and_record_success_batch(1), 1);
 }

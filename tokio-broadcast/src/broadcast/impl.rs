@@ -1407,14 +1407,23 @@ impl<T: BroadcastTrait> Broadcast<T> {
         if len == 0 || inner.rx_count.load(Ordering::Relaxed) == 0 {
             return 0;
         }
-        if !mem::needs_drop::<T>()
-            && len <= inner.cap
-            && inner.owner_tid.load(Ordering::Relaxed) == tid
-        {
+        if !mem::needs_drop::<T>() && inner.owner_tid.load(Ordering::Relaxed) == tid {
             let flags: u32 = inner.enter_biased_owner();
             let guard: BiasedOwnerGuard<'_, T> = BiasedOwnerGuard { inner };
             if (flags & FAST_BLOCK_MASK) == 0 {
-                Self::write_slice_direct_biased(inner, items);
+                let cap: usize = inner.cap;
+                if len <= cap {
+                    Self::write_slice_direct_biased(inner, items);
+                } else {
+                    let mut off: usize = 0;
+                    while off < len {
+                        let take: usize = cap.min(len - off);
+                        Self::write_slice_direct_biased(inner, unsafe {
+                            items.get_unchecked(off..off + take)
+                        });
+                        off += take;
+                    }
+                }
                 drop(guard);
                 return len;
             }

@@ -469,6 +469,89 @@ impl FixedWindowCell {
                         return;
                     }
                 }
+            } else if last_ts >= first_ts {
+                let first_win_low: u64 = first_win_full & window_mask;
+                let atomic: &AtomicU64 = self.get_packed();
+                let current: u64 = atomic.load(Ordering::Relaxed);
+                let (ahead_diff, used0): (u64, u64) =
+                    Self::resolve_window_at(config, current, first_win_low);
+                if ahead_diff == 0 {
+                    let mut cur_win_full: u64 = first_win_full;
+                    let mut cur_win_start: u64 = win_start_ns;
+                    let mut cur_win_end: u64 = win_start_ns.checked_add(window_ns).unwrap_or(0);
+                    let mut sim_used: u64 = used0;
+                    let mut last_committed_win: u64 = current >> count_bits;
+                    let mut last_committed_used: u64 = current & config.get_count_mask();
+                    let mut prev_ts: u64 = first_ts;
+                    let mut monotonic: bool = true;
+                    let dst: *mut RateLimitDecision = out.as_mut_ptr();
+                    let mut i: usize = 0;
+                    while i < len {
+                        let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                        if ts < prev_ts {
+                            monotonic = false;
+                            break;
+                        }
+                        prev_ts = ts;
+                        let rem_ns: u64 = if ts < cur_win_end {
+                            cur_win_end - ts
+                        } else {
+                            let next_end: u64 = cur_win_end.checked_add(window_ns).unwrap_or(0);
+                            if cur_win_end != 0 && ts < next_end {
+                                cur_win_full += 1;
+                                cur_win_start = cur_win_end;
+                                cur_win_end = next_end;
+                                sim_used = 0;
+                                next_end - ts
+                            } else {
+                                let next_win: u64 = config.div_window(ts);
+                                if next_win > cur_win_full {
+                                    cur_win_full = next_win;
+                                    cur_win_start = next_win.wrapping_mul(window_ns);
+                                    cur_win_end = cur_win_start.checked_add(window_ns).unwrap_or(0);
+                                    sim_used = 0;
+                                }
+                                window_ns - (ts - cur_win_start)
+                            }
+                        };
+                        if sim_used < limit {
+                            sim_used += 1;
+                            last_committed_win = cur_win_full & window_mask;
+                            last_committed_used = sim_used;
+                            unsafe {
+                                dst.add(i).write(RateLimitDecision::new(
+                                    true,
+                                    limit - sim_used,
+                                    rem_ns,
+                                    0,
+                                    limit,
+                                ));
+                            }
+                        } else {
+                            unsafe {
+                                dst.add(i)
+                                    .write(RateLimitDecision::new(false, 0, rem_ns, rem_ns, limit));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let next_packed: u64 = (last_committed_win << count_bits) | last_committed_used;
+                    if monotonic
+                        && atomic
+                            .compare_exchange(
+                                current,
+                                next_packed,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        unsafe {
+                            out.set_len(len);
+                        }
+                        return;
+                    }
+                }
             }
         }
         let mut i: usize = 0;

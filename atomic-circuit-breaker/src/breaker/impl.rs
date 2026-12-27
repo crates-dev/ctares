@@ -329,6 +329,28 @@ impl CircuitBreaker {
         if tag == STATE_CLOSED {
             return count;
         }
+        #[cfg(target_arch = "aarch64")]
+        if tag == STATE_OPEN {
+            let guard: u64 = self.get_open_tick_guard().load(Ordering::Relaxed);
+            let delta_ticks: u64 =
+                CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
+            if ((current ^ guard) < (1u64 << GEN_SHIFT))
+                & ((delta_ticks >> OPEN_TICK_SHIFT) < (guard & OPEN_TICK_MASK))
+            {
+                return 0;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if tag == STATE_OPEN {
+            let guard: u64 = self.get_open_tick_guard().load(Ordering::Relaxed);
+            let delta_ticks: u64 =
+                CircuitClock::read_tsc().wrapping_sub(self.get_clock().get_origin_ticks());
+            if ((current ^ guard) < (1u64 << GEN_SHIFT))
+                & ((delta_ticks >> OPEN_TICK_SHIFT) < (guard & OPEN_TICK_MASK))
+            {
+                return 0;
+            }
+        }
         let now_ns: u64 = self.get_clock().now_ns();
         if tag == STATE_OPEN {
             let coarse_deadline_ns: u64 = (current & COARSE_DEADLINE_MASK) << COARSE_DEADLINE_SHIFT;
@@ -394,6 +416,28 @@ impl CircuitBreaker {
             self.get_window()
                 .record_success_batch_epoch0_and_clear_consec(generation, count as u64);
             return count;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if tag == STATE_OPEN {
+            let guard: u64 = self.get_open_tick_guard().load(Ordering::Relaxed);
+            let delta_ticks: u64 =
+                CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
+            if ((current ^ guard) < (1u64 << GEN_SHIFT))
+                & ((delta_ticks >> OPEN_TICK_SHIFT) < (guard & OPEN_TICK_MASK))
+            {
+                return 0;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if tag == STATE_OPEN {
+            let guard: u64 = self.get_open_tick_guard().load(Ordering::Relaxed);
+            let delta_ticks: u64 =
+                CircuitClock::read_tsc().wrapping_sub(self.get_clock().get_origin_ticks());
+            if ((current ^ guard) < (1u64 << GEN_SHIFT))
+                & ((delta_ticks >> OPEN_TICK_SHIFT) < (guard & OPEN_TICK_MASK))
+            {
+                return 0;
+            }
         }
         let now_ns: u64 = self.get_clock().now_ns();
         if tag == STATE_CLOSED {
@@ -918,6 +962,18 @@ impl CircuitBreaker {
         self.record_success_internal(None, now_ns);
     }
 
+    /// Cold fallback for [`CircuitBreaker::record_success_for`] when outside the epoch-0 closed window.
+    ///
+    /// # Arguments
+    ///
+    /// - `CircuitDecision` - The decision obtained before executing the call.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn record_success_for_live_slow(&self, decision: CircuitDecision) {
+        self.record_success_internal(Some(decision.get_generation()), self.get_clock().now_ns());
+    }
+
     /// Records a successful outcome tied to a prior `CircuitDecision`, ignoring stale generations.
     ///
     /// # Arguments
@@ -926,7 +982,27 @@ impl CircuitBreaker {
     /// - `CircuitDecision` - The decision obtained before executing the call.
     #[inline(always)]
     pub fn record_success_for(&self, decision: CircuitDecision) {
-        self.record_success_for_at_ns(decision, self.get_clock().now_ns());
+        if !decision.is_allowed() {
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            if decision.get_generation() != generation {
+                return;
+            }
+            if (current >> STATE_SHIFT) == STATE_CLOSED
+                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+            {
+                self.get_window()
+                    .record_success_epoch0_and_clear_consec(generation);
+                return;
+            }
+            self.record_success_for_live_slow(decision);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        self.record_success_internal(Some(decision.get_generation()), self.get_clock().now_ns());
     }
 
     /// Records a successful outcome for `decision` at `now_ns`, ignoring stale generations.

@@ -1004,6 +1004,24 @@ fn test_thread_pool_throughput_benchmark() {
         assert_eq!(pb4_one.flush(), 5);
     }
     {
+        let d_rearm: Arc<AtomicUsize> = Arc::clone(&pb4_done);
+        let make_rearm = move || {
+            let dc: Arc<AtomicUsize> = Arc::clone(&d_rearm);
+            move || {
+                dc.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let mut pb4_rearm: ProducerBatch<'_, _> = pb4_pool.producer_batch_with_chunk_size(4);
+        assert_eq!(pb4_rearm.flush(), 0);
+        assert!(pb4_rearm.push(make_rearm()));
+        assert_eq!(pb4_rearm.flush(), 1);
+        assert!(pb4_rearm.push(make_rearm()));
+        assert_eq!(pb4_rearm.flush(), 2);
+        assert_eq!(pb4_rearm.push_batch_fn(2, |_: usize| make_rearm()), 2);
+        assert_eq!(pb4_rearm.flush(), 4);
+    }
+    pb4_expected += 4;
+    {
         let mut pb4_slab_panic: ProducerBatch<'_, _> = pb4_pool.producer_batch_with_chunk_size(4);
         for idx in 0..10usize {
             let d: Arc<AtomicUsize> = Arc::clone(&pb4_done);

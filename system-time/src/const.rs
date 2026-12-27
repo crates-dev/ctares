@@ -177,6 +177,15 @@ pub(crate) const EAF_CENTURY_DIV_SHIFT: u32 = 48;
 /// Additive bias converting day-of-year to shifted month index in Neri-Schneider arithmetic.
 pub(crate) const EAF_MONTH_BIAS: u32 = 197_913;
 
+/// Shifted day-of-year threshold (`>= 306`) identifying January and February without waiting for `raw_month`.
+pub(crate) const EAF_JAN_FEB_DOY_THRESHOLD: u32 = 306;
+
+/// Odd modular multiplicative inverse of `25` modulo `2^64` for branchless divisibility checks.
+pub(crate) const LEAP_INV_25: u64 = 0x8F5C_28F5_C28F_5C29;
+
+/// Exact upper bound `u64::MAX / 25` paired with `LEAP_INV_25` for exact divisibility by `25`.
+pub(crate) const LEAP_MAX_DIV_25: u64 = 0x0A3D_70A3_D70A_3D70;
+
 /// Years in one Gregorian calendar era.
 pub(crate) const YEARS_PER_ERA: u64 = 400;
 

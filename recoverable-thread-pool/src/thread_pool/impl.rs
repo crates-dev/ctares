@@ -2541,8 +2541,7 @@ where
     ) {
         let mut idx: usize = 0;
         while idx < 4 {
-            let mut full: Vec<F> = mem::replace(&mut fast_vecs[idx], Vec::with_capacity(count));
-            fast_ptrs[idx] = fast_vecs[idx].as_mut_ptr();
+            let mut full: Vec<F> = mem::take(&mut fast_vecs[idx]);
             unsafe {
                 full.set_len(count);
             }
@@ -2558,15 +2557,41 @@ where
             }
             idx += 1;
         }
+        let mut r_idx: usize = 0;
+        while r_idx < 4 {
+            fast_vecs[r_idx] = Vec::with_capacity(count);
+            fast_ptrs[r_idx] = fast_vecs[r_idx].as_mut_ptr();
+            r_idx += 1;
+        }
     }
 
-    /// Out-of-line general fallback for `push()` on non-4-worker pools or non-slab closures.
+    /// Lazily re-arms the 4-worker inline staging buffers after an explicit `flush()`.
+    #[cold]
+    #[inline(never)]
+    fn rearm_fast_4w(&mut self) {
+        let Self {
+            chunk_size,
+            fast_ptrs,
+            fast_vecs,
+            fast_limit4,
+            ..
+        } = self;
+        let cap: usize = *chunk_size;
+        let mut idx: usize = 0;
+        while idx < 4 {
+            if fast_vecs[idx].capacity() < cap {
+                fast_vecs[idx] = Vec::with_capacity(cap);
+            }
+            fast_ptrs[idx] = fast_vecs[idx].as_mut_ptr();
+            idx += 1;
+        }
+        *fast_limit4 = cap * 4;
+    }
+
+    /// Out-of-line general fallback for `push()` on non-4-worker pools or disarmed 4-worker batches.
     ///
     /// # Arguments
     ///
-    /// - `&SharedQueue` - Target shared pool queue.
-    /// - `(usize, usize, usize)` - Tuple of `(tid, worker_count, chunk_size)`.
-    /// - `(&mut usize, &mut usize, &mut Vec<Vec<F>>)` - Mutable general batch staging state.
     /// - `F` - Synchronous job implementing `RecoverableFunction`.
     ///
     /// # Returns
@@ -2574,17 +2599,27 @@ where
     /// - `bool` - `true` when accepted, or `false` if the owning pool has zero workers.
     #[cold]
     #[inline(never)]
-    fn push_general(
-        queue: &SharedQueue,
-        meta: (usize, usize, usize),
-        state: (&mut usize, &mut usize, &mut Vec<Vec<F>>),
-        job: F,
-    ) -> bool {
-        let (tid, workers, chunk_size): (usize, usize, usize) = meta;
-        let (next_slot, submitted, buckets): (&mut usize, &mut usize, &mut Vec<Vec<F>>) = state;
+    fn push_general(&mut self, job: F) -> bool {
+        let workers: usize = {
+            let Self { worker_count, .. } = self;
+            *worker_count
+        };
         if workers == 0 {
             return false;
         }
+        if workers == 4 {
+            self.rearm_fast_4w();
+            return self.push(job);
+        }
+        let Self {
+            queue,
+            tid,
+            chunk_size,
+            next_slot,
+            submitted,
+            buckets,
+            ..
+        } = self;
         let slot: usize = *next_slot;
         let bucket: &mut Vec<F> = unsafe { buckets.get_unchecked_mut(slot) };
         let b_len: usize = bucket.len();
@@ -2595,8 +2630,8 @@ where
         *submitted += 1;
         let next: usize = slot + 1;
         *next_slot = if next == workers { 0 } else { next };
-        if b_len + 1 == chunk_size {
-            let mut full: Vec<F> = mem::replace(bucket, Vec::with_capacity(chunk_size));
+        if b_len + 1 == *chunk_size {
+            let mut full: Vec<F> = mem::replace(bucket, Vec::with_capacity(*chunk_size));
             let task: InlineTask = if full.len() == 1 {
                 let single: F = unsafe {
                     let item: F = ptr::read(full.as_ptr());
@@ -2607,7 +2642,7 @@ where
             } else {
                 InlineTask::new_chunk(full)
             };
-            queue.push_batch_task(tid, slot, task);
+            queue.push_batch_task(*tid, slot, task);
         }
         true
     }
@@ -2626,15 +2661,12 @@ where
         let Self {
             queue,
             tid,
-            worker_count,
-            chunk_size,
             fast_ptrs,
             fast_vecs,
-            next_slot,
             fast_cursor,
             fast_limit4,
             submitted,
-            buckets,
+            ..
         } = self;
         let limit4: usize = *fast_limit4;
         if limit4 != 0 {
@@ -2654,12 +2686,7 @@ where
             }
             return true;
         }
-        Self::push_general(
-            queue,
-            (*tid, *worker_count, *chunk_size),
-            (next_slot, submitted, buckets),
-            job,
-        )
+        self.push_general(job)
     }
 
     /// Buffers 4 jobs in a single unrolled wave across the 4 worker lanes without scalar dispatch overhead.
@@ -2746,7 +2773,7 @@ where
         if count == 0 {
             return 0;
         }
-        let (limit4, workers): (usize, usize) = {
+        let (mut limit4, workers): (usize, usize) = {
             let Self {
                 fast_limit4,
                 worker_count,
@@ -2754,6 +2781,13 @@ where
             } = self;
             (*fast_limit4, *worker_count)
         };
+        if limit4 == 0 && workers == 4 {
+            self.rearm_fast_4w();
+            limit4 = {
+                let Self { fast_limit4, .. } = self;
+                *fast_limit4
+            };
+        }
         if limit4 == 0 {
             if workers == 0 {
                 return 0;
@@ -2829,7 +2863,6 @@ where
         let Self {
             queue,
             tid,
-            chunk_size,
             fast_ptrs,
             fast_vecs,
             fast_cursor,
@@ -2843,16 +2876,15 @@ where
             if cur > 0 {
                 let row: usize = cur >> 2;
                 let tail: usize = cur & 3;
-                let cap: usize = *chunk_size;
                 *fast_cursor = 0;
+                *fast_limit4 = 0;
                 *submitted += cur;
                 let mut idx: usize = 0;
                 while idx < 4 {
                     let count: usize = row + usize::from(idx < tail);
                     if count > 0 {
-                        let mut active: Vec<F> =
-                            mem::replace(&mut fast_vecs[idx], Vec::with_capacity(cap));
-                        fast_ptrs[idx] = fast_vecs[idx].as_mut_ptr();
+                        let mut active: Vec<F> = mem::take(&mut fast_vecs[idx]);
+                        fast_ptrs[idx] = ptr::null_mut();
                         unsafe {
                             active.set_len(count);
                         }

@@ -695,4 +695,27 @@ fn test_schedule_delay_batch_modes_parity_and_swar_header_parsing() {
     dec_max_batch.delay_batch_into(8, &mut dur_out);
     let expected_dec_max: Vec<Duration> = dec_max_ref.take(8).collect();
     assert_eq!(dur_out, expected_dec_max);
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("7", 0),
+        Some(Duration::from_secs(7))
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("42", 0),
+        Some(Duration::from_secs(42))
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("120", 0),
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(RetryAfterHeader::parse_retry_after_at("1x", 0), None);
+    assert_eq!(RetryAfterHeader::parse_retry_after_at("1x2", 0), None);
+    assert_eq!(RetryAfterHeader::parse_retry_after_at("12x", 0), None);
+    assert_eq!(RetryAfterHeader::parse_retry_after_at("1234x", 0), None);
+    let eq_long_ramp_p: RetryPolicy =
+        RetryPolicy::new(40, 1, 1_000_000_000).with_jitter(JitterMode::Equal);
+    let mut eq_long_ramp_batch: RetrySchedule = eq_long_ramp_p.start_with_seed(34);
+    let eq_long_ramp_ref: RetrySchedule = eq_long_ramp_p.start_with_seed(34);
+    eq_long_ramp_batch.delay_batch_into(36, &mut dur_out);
+    let expected_eq_long_ramp: Vec<Duration> = eq_long_ramp_ref.take(36).collect();
+    assert_eq!(dur_out, expected_eq_long_ramp);
 }
