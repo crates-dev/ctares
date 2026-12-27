@@ -49,12 +49,12 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
         cache.ms_to_ticks_q32 = (((freq as u128) << 32) / (MILLIS_PER_SEC as u128)) as u64;
         cache.us_to_ticks_q32 = (((freq as u128) << 32) / (MICROS_PER_SEC as u128)) as u64;
     }
-    let base_ns: u64 = SystemTime::now()
+    let dur: Duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    let sec: u64 = base_ns / NANOS_PER_SEC;
-    let subsec_ns: u64 = base_ns - sec * NANOS_PER_SEC;
+        .unwrap_or_default();
+    let sec: u64 = dur.as_secs();
+    let subsec_ns: u64 = u64::from(dur.subsec_nanos());
+    let base_ns: u64 = sec * NANOS_PER_SEC + subsec_ns;
     let rem_ns_to_sec: u64 = NANOS_PER_SEC - subsec_ns;
     let capped_ns: u64 = rem_ns_to_sec.min(CLOCK_RESYNC_NS);
     let resync_ticks: u64 =
@@ -123,12 +123,12 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
             freq = measured;
         }
     }
-    let base_ns: u64 = SystemTime::now()
+    let dur: Duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    let sec: u64 = base_ns / NANOS_PER_SEC;
-    let subsec_ns: u64 = base_ns - sec * NANOS_PER_SEC;
+        .unwrap_or_default();
+    let sec: u64 = dur.as_secs();
+    let subsec_ns: u64 = u64::from(dur.subsec_nanos());
+    let base_ns: u64 = sec * NANOS_PER_SEC + subsec_ns;
     if freq != 0 {
         if cache.ticks_to_ns_mul == 0 {
             cache.ticks_to_ns_mul = (((NANOS_PER_SEC as u128) << 32) / (freq as u128)) as u64;

@@ -1831,7 +1831,7 @@ impl UuidV7Generator {
     #[inline]
     pub fn next_batch(&self, count: usize) -> Vec<UuidV7> {
         let mut out: Vec<UuidV7> = Vec::with_capacity(count);
-        self.next_batch_at_into(count, current_unix_ms(), &mut out);
+        self.next_batch_into(count, &mut out);
         out
     }
 
@@ -1843,7 +1843,37 @@ impl UuidV7Generator {
     /// - `&mut Vec<UuidV7>` - Reusable destination buffer cleared and filled in order.
     #[inline]
     pub fn next_batch_into(&self, count: usize, out: &mut Vec<UuidV7>) {
-        self.next_batch_at_into(count, current_unix_ms(), out);
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        let Self {
+            seed, instance_id, ..
+        } = self;
+        let gen_id: u64 = *instance_id;
+        let tls_res: Result<u64, u64> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+            let now_unix_ms: u64 = current_unix_ms_in_cache(cache);
+            if cache.uv_slot0.0 == gen_id {
+                let want_end: u64 = cache.uv_slot0.1.saturating_add(count as u64);
+                if want_end <= cache.uv_slot0.2 && now_unix_ms <= cache.uv_slot0.3 {
+                    let first_hi: u64 = cache.uv_slot0.1;
+                    cache.uv_slot0.1 = want_end;
+                    return Ok(first_hi);
+                }
+            }
+            Err(now_unix_ms)
+        });
+        match tls_res {
+            Ok(base_hi) => {
+                out.reserve(count);
+                unsafe {
+                    Self::write_uuid_run(out.as_mut_ptr(), *seed, base_hi, count);
+                    out.set_len(count);
+                }
+            }
+            Err(now_unix_ms) => self.next_batch_at_into(count, now_unix_ms, out),
+        }
     }
 
     /// Generates `count` strictly monotonic RFC 9562 [`UuidV7`] values at `now_unix_ms` into `out`.

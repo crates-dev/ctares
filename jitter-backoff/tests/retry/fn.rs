@@ -995,3 +995,22 @@ fn test_wave28_const_multiplier_delay_batch_parity() {
         assert_eq!(batch_out, single_out);
     }
 }
+
+#[test]
+fn test_wave31_execute_sync_timeout_and_retry_ok_coverage() {
+    let policy: RetryPolicy = RetryPolicy::new(3, 1, 10)
+        .with_jitter(JitterMode::None)
+        .with_total_timeout_ms(5_000);
+    let immediate: Result<u32, u8> = policy.execute_sync(|| Ok(99u32), |code: &u8| *code == 1);
+    assert_eq!(immediate, Ok(99));
+    let mut attempts: u32 = 0;
+    let res: Result<u32, u8> = policy.execute_sync(
+        || {
+            attempts += 1;
+            if attempts < 2 { Err(1u8) } else { Ok(42u32) }
+        },
+        |code: &u8| *code == 1,
+    );
+    assert_eq!(res, Ok(42));
+    assert_eq!(attempts, 2);
+}

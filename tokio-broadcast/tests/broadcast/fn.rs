@@ -352,3 +352,26 @@ fn test_wave30_biased_subscribe_and_resubscribe_all_paths_coverage() {
     drop(rx_re_fast);
     drop(rx0);
 }
+
+#[test]
+fn test_wave31_biased_try_recv_fast_blocked_and_cross_thread_coverage() {
+    let tx: Broadcast<u64> = Broadcast::new(16);
+    let mut rx_fast: BroadcastReceiver<u64> = tx.subscribe();
+    let mut rx_waiter: BroadcastReceiver<u64> = tx.subscribe();
+    assert_eq!(tx.send(1).unwrap(), 2);
+    assert_eq!(rx_waiter.try_recv(), Ok(1));
+    assert_eq!(rx_fast.try_recv(), Ok(1));
+    assert_eq!(tx.send(2).unwrap(), 2);
+    assert_eq!(rx_waiter.try_recv(), Ok(2));
+    let waker: Waker = Waker::noop().clone();
+    let mut cx: Context<'_> = Context::from_waker(&waker);
+    {
+        let mut fut: Pin<&mut _> = pin!(rx_waiter.recv());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(rx_fast.try_recv(), Ok(2));
+    }
+    assert_eq!(tx.send(3).unwrap(), 2);
+    let handle: JoinHandle<Result<u64, TryRecvError>> = thread::spawn(move || rx_fast.try_recv());
+    assert_eq!(handle.join().unwrap(), Ok(3));
+    drop(rx_waiter);
+}

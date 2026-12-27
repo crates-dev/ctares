@@ -3218,6 +3218,10 @@ impl<T> ShardRwLock<T> {
                 FlushProcessWriteBuffers();
             }
         }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        atomic::fence(Ordering::SeqCst);
     }
 
     /// Issues the reader-entry ordering barrier paired with `issue_asymmetric_writer_barrier`.
@@ -3473,6 +3477,53 @@ impl<T> ShardRwLock<T> {
         }
     }
 
+    /// Acquires `writer_flag` for this shard without draining active reader slots yet.
+    #[inline(always)]
+    pub(crate) fn acquire_write_flag(&self) {
+        let writer_flag: &AtomicU32 = self.get_writer_flag();
+        let mut spins: u32 = 0;
+        while writer_flag
+            .compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            Self::backoff_spin(&mut spins);
+        }
+    }
+
+    /// Drains all per-thread reader slots and overflow readers via asymmetric Dekker ordering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[ReaderSlot<K>]` - All per-thread reader slots belonging to the parent limiter.
+    /// - `&OverflowReaders` - Shared overflow reader counter belonging to the parent limiter.
+    #[inline]
+    pub(crate) fn drain_all_readers<K>(reader_slots: &[ReaderSlot<K>], overflow: &OverflowReaders) {
+        Self::issue_asymmetric_writer_barrier();
+        let len: usize = reader_slots.len();
+        let mut idx: usize = 0;
+        while idx + 3 < len {
+            let s0: &AtomicU32 = unsafe { reader_slots.get_unchecked(idx) }.get_active();
+            let s1: &AtomicU32 = unsafe { reader_slots.get_unchecked(idx + 1) }.get_active();
+            let s2: &AtomicU32 = unsafe { reader_slots.get_unchecked(idx + 2) }.get_active();
+            let s3: &AtomicU32 = unsafe { reader_slots.get_unchecked(idx + 3) }.get_active();
+            let mut drain_spins: u32 = 0;
+            loop {
+                let lo: u32 = s0.load(Ordering::Relaxed) | s1.load(Ordering::Relaxed);
+                let hi: u32 = s2.load(Ordering::Relaxed) | s3.load(Ordering::Relaxed);
+                if (lo | hi) == 0 {
+                    break;
+                }
+                Self::backoff_spin(&mut drain_spins);
+            }
+            idx += 4;
+        }
+        let mut overflow_spins: u32 = 0;
+        while overflow.get_readers().load(Ordering::Relaxed) != 0 {
+            Self::backoff_spin(&mut overflow_spins);
+        }
+        Self::issue_asymmetric_writer_barrier();
+    }
+
     /// Acquires an exclusive write lock and drains all reader slots and overflow readers via Dekker ordering.
     ///
     /// # Arguments
@@ -3489,26 +3540,8 @@ impl<T> ShardRwLock<T> {
         reader_slots: &[ReaderSlot<K>],
         overflow: &OverflowReaders,
     ) -> ShardWriteGuard<'_, T> {
-        let writer_flag: &AtomicU32 = self.get_writer_flag();
-        let mut spins: u32 = 0;
-        while writer_flag
-            .compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed)
-            .is_err()
-        {
-            Self::backoff_spin(&mut spins);
-        }
-        Self::issue_asymmetric_writer_barrier();
-        for slot in reader_slots {
-            let mut drain_spins: u32 = 0;
-            while slot.get_active().load(Ordering::SeqCst) != 0 {
-                Self::backoff_spin(&mut drain_spins);
-            }
-        }
-        let mut overflow_spins: u32 = 0;
-        while overflow.get_readers().load(Ordering::SeqCst) != 0 {
-            Self::backoff_spin(&mut overflow_spins);
-        }
-        Self::issue_asymmetric_writer_barrier();
+        self.acquire_write_flag();
+        Self::drain_all_readers(reader_slots, overflow);
         ShardWriteGuard { lock: self }
     }
 }
@@ -3670,6 +3703,24 @@ impl<T> Drop for ShardWriteGuard<'_, T> {
         self.get_lock()
             .get_writer_flag()
             .store(0, Ordering::Release);
+    }
+}
+
+/// Release on drop for `BatchShardWriteGuard`.
+impl<K> Drop for BatchShardWriteGuard<'_, K> {
+    /// Releases every locked shard's exclusive writer flag with `Release` ordering.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { shards, mask } = self;
+        let mut bits: u64 = *mask;
+        while bits != 0 {
+            let idx: usize = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            unsafe { shards.get_unchecked(idx) }
+                .get_map()
+                .get_writer_flag()
+                .store(0, Ordering::Release);
+        }
     }
 }
 
@@ -4801,6 +4852,7 @@ where
         }
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let unit: u64 = policy.precompute_idle_unit(now_ns);
+        let shards: &[KeyedShard<K>] = self.get_shards();
         let reader_slots: &[ReaderSlot<K>] = self.get_reader_slots();
         let overflow: &OverflowReaders = self.get_overflow_readers();
         let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
@@ -4809,50 +4861,44 @@ where
                 .get_owner_tid()
                 .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok();
-        if !owned {
-            return self.evict_idle_overflow(
-                policy,
-                unit,
-                reader_slot,
-                reader_slots,
-                overflow,
-                tid,
-            );
-        }
-        let mut removed: usize = 0;
-        let mut batch_guard: BatchReaderGuard<'_> =
-            BatchReaderGuard::acquire(reader_slot.get_active());
-        for shard in self.get_shards() {
-            if shard.get_count().load(Ordering::Relaxed) == 0 {
-                continue;
+        let mut dirty_mask: u64 = 0;
+        if owned {
+            let mut batch_guard: BatchReaderGuard<'_> =
+                BatchReaderGuard::acquire(reader_slot.get_active());
+            let mut idx: usize = 0;
+            while idx < KEYED_SHARD_COUNT {
+                let shard: &KeyedShard<K> = unsafe { shards.get_unchecked(idx) };
+                if shard.get_count().load(Ordering::Relaxed) != 0 {
+                    let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
+                    let has_idle: bool = if lock.get_writer_flag().load(Ordering::Relaxed) == 0 {
+                        let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
+                        map_ref.has_idle_precomputed(policy, unit)
+                    } else {
+                        Self::shard_has_idle_contended(
+                            shard,
+                            policy,
+                            unit,
+                            reader_slot,
+                            overflow,
+                            tid,
+                            &mut batch_guard,
+                        )
+                    };
+                    if has_idle {
+                        dirty_mask |= 1u64 << idx;
+                    }
+                }
+                idx += 1;
             }
-            let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
-            let has_idle: bool = if lock.get_writer_flag().load(Ordering::Relaxed) == 0 {
-                let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
-                map_ref.has_idle_precomputed(policy, unit)
-            } else {
-                Self::shard_has_idle_contended(
-                    shard,
-                    policy,
-                    unit,
-                    reader_slot,
-                    overflow,
-                    tid,
-                    &mut batch_guard,
-                )
-            };
-            if has_idle {
-                removed += self.evict_shard_idle(
-                    shard,
-                    policy,
-                    unit,
-                    reader_slots,
-                    overflow,
-                    &mut batch_guard,
-                );
-            }
+            drop(batch_guard);
+        } else {
+            dirty_mask =
+                self.collect_idle_shards_overflow(policy, unit, reader_slot, overflow, tid);
         }
-        removed
+        if dirty_mask == 0 {
+            return 0;
+        }
+        self.evict_dirty_shards(dirty_mask, policy, unit, reader_slots, overflow)
     }
 
     /// Cold contended read-check path for `evict_idle_at_ns` when a writer flag is active on a shard.
@@ -4891,110 +4937,134 @@ where
         found
     }
 
-    /// Cold write-eviction path for `evict_idle_at_ns` when a shard has at least one idle entry.
+    /// Cold batch write-eviction path locking all shards in `dirty_mask` with one amortized reader drain.
     ///
     /// # Arguments
     ///
-    /// - `&KeyedShard<K>` - Target shard to sweep under write lock.
+    /// - `u64` - Non-zero bitmask of shards containing idle entries.
     /// - `&RateLimitPolicy` - Active rate-limiting policy.
     /// - `u64` - Precomputed time unit from [`RateLimitPolicy::precompute_idle_unit`].
     /// - `&[ReaderSlot<K>]` - All per-thread reader slots.
     /// - `&OverflowReaders` - Shared overflow reader counter.
-    /// - `&mut BatchReaderGuard<'_>` - Active batch reader guard paused during write lock.
     ///
     /// # Returns
     ///
-    /// - `usize` - Number of idle entries evicted from `shard`.
+    /// - `usize` - Total number of idle entries evicted across all dirty shards.
     #[cold]
     #[inline(never)]
-    fn evict_shard_idle(
+    fn evict_dirty_shards(
         &self,
-        shard: &KeyedShard<K>,
+        dirty_mask: u64,
         policy: &RateLimitPolicy,
         unit: u64,
         reader_slots: &[ReaderSlot<K>],
         overflow: &OverflowReaders,
-        batch_guard: &mut BatchReaderGuard<'_>,
     ) -> usize {
-        batch_guard.pause();
-        let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(reader_slots, overflow);
-        let evicted: usize = guard.retain_active_precomputed(policy, unit);
-        self.bump_shard_epoch(shard);
-        shard.get_count().store(guard.len(), Ordering::Relaxed);
-        self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
-        drop(guard);
-        batch_guard.resume();
-        evicted
+        let shards: &[KeyedShard<K>] = self.get_shards();
+        let mut write_guard: BatchShardWriteGuard<'_, K> = BatchShardWriteGuard { shards, mask: 0 };
+        let mut lock_bits: u64 = dirty_mask;
+        while lock_bits != 0 {
+            let shard_idx: usize = lock_bits.trailing_zeros() as usize;
+            lock_bits &= lock_bits - 1;
+            unsafe { shards.get_unchecked(shard_idx) }
+                .get_map()
+                .acquire_write_flag();
+            write_guard.mask |= 1u64 << shard_idx;
+        }
+        ShardRwLock::<ShardMap<K>>::drain_all_readers(reader_slots, overflow);
+        let mut removed: usize = 0;
+        let mut sweep_bits: u64 = dirty_mask;
+        while sweep_bits != 0 {
+            let shard_idx: usize = sweep_bits.trailing_zeros() as usize;
+            sweep_bits &= sweep_bits - 1;
+            let shard: &KeyedShard<K> = unsafe { shards.get_unchecked(shard_idx) };
+            let map_mut: &mut ShardMap<K> = unsafe { &mut *shard.get_map().get_data().get() };
+            let evicted: usize = map_mut.retain_active_precomputed(policy, unit);
+            shard.bump_epoch();
+            shard.get_count().store(map_mut.len(), Ordering::Relaxed);
+            removed += evicted;
+        }
+        drop(write_guard);
+        let _: u64 = self.get_global_epoch().fetch_add(1, Ordering::Release);
+        self.get_total_len().fetch_sub(removed, Ordering::Relaxed);
+        removed
     }
 
-    /// Cold overflow-reader fallback for `evict_idle_at_ns` when the thread does not own its reader slot.
+    /// Cold overflow-reader scan collecting a bitmask of shards containing idle entries.
     ///
     /// # Arguments
     ///
     /// - `&RateLimitPolicy` - Active rate-limiting policy.
     /// - `u64` - Precomputed time unit from [`RateLimitPolicy::precompute_idle_unit`].
     /// - `&ReaderSlot<K>` - Current thread's hashed reader slot.
-    /// - `&[ReaderSlot<K>]` - All per-thread reader slots.
     /// - `&OverflowReaders` - Shared overflow reader counter.
     /// - `u64` - Current thread token.
     ///
     /// # Returns
     ///
-    /// - `usize` - Total number of evicted keys.
+    /// - `u64` - Bitmask of shard indices containing idle entries.
     #[cold]
     #[inline(never)]
-    fn evict_idle_overflow(
+    fn collect_idle_shards_overflow(
         &self,
         policy: &RateLimitPolicy,
         unit: u64,
         reader_slot: &ReaderSlot<K>,
-        reader_slots: &[ReaderSlot<K>],
         overflow: &OverflowReaders,
         tid: u64,
-    ) -> usize {
-        let mut removed: usize = 0;
-        for shard in self.get_shards() {
-            if shard.get_count().load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let has_idle: bool = {
+    ) -> u64 {
+        let shards: &[KeyedShard<K>] = self.get_shards();
+        let mut dirty_mask: u64 = 0;
+        let mut idx: usize = 0;
+        while idx < KEYED_SHARD_COUNT {
+            let shard: &KeyedShard<K> = unsafe { shards.get_unchecked(idx) };
+            if shard.get_count().load(Ordering::Relaxed) != 0 {
                 let read_guard: ShardReadGuard<'_, ShardMap<K>> =
                     shard.read_map(reader_slot, overflow, tid);
-                read_guard.has_idle_precomputed(policy, unit)
-            };
-            if !has_idle {
-                continue;
+                if read_guard.has_idle_precomputed(policy, unit) {
+                    dirty_mask |= 1u64 << idx;
+                }
             }
-            let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
-                shard.write_map(reader_slots, overflow);
-            let evicted: usize = guard.retain_active_precomputed(policy, unit);
-            self.bump_shard_epoch(shard);
-            shard.get_count().store(guard.len(), Ordering::Relaxed);
-            self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
-            removed += evicted;
+            idx += 1;
         }
-        removed
+        dirty_mask
     }
 
-    /// Clears all tracked keys across all 64 shards.
+    /// Clears all tracked keys across all 64 shards using one amortized Dekker reader drain.
     pub fn clear(&self) {
         if self.is_empty() {
             return;
         }
+        let shards: &[KeyedShard<K>] = self.get_shards();
         let reader_slots: &[ReaderSlot<K>] = self.get_reader_slots();
         let overflow: &OverflowReaders = self.get_overflow_readers();
-        for shard in self.get_shards() {
-            if shard.get_count().load(Ordering::Relaxed) == 0 {
-                continue;
+        let mut write_guard: BatchShardWriteGuard<'_, K> = BatchShardWriteGuard { shards, mask: 0 };
+        let mut idx: usize = 0;
+        while idx < KEYED_SHARD_COUNT {
+            let shard: &KeyedShard<K> = unsafe { shards.get_unchecked(idx) };
+            if shard.get_count().load(Ordering::Relaxed) != 0 {
+                shard.get_map().acquire_write_flag();
+                write_guard.mask |= 1u64 << idx;
             }
-            let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
-                shard.write_map(reader_slots, overflow);
-            let prev_len: usize = guard.len();
-            guard.clear();
-            self.bump_shard_epoch(shard);
-            shard.get_count().store(0, Ordering::Relaxed);
-            self.get_total_len().fetch_sub(prev_len, Ordering::Relaxed);
+            idx += 1;
         }
+        let mut bits: u64 = write_guard.mask;
+        ShardRwLock::<ShardMap<K>>::drain_all_readers(reader_slots, overflow);
+        let mut cleared: usize = 0;
+        while bits != 0 {
+            let shard_idx: usize = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let shard: &KeyedShard<K> = unsafe { shards.get_unchecked(shard_idx) };
+            let map_mut: &mut ShardMap<K> = unsafe { &mut *shard.get_map().get_data().get() };
+            let prev_len: usize = map_mut.len();
+            map_mut.clear();
+            shard.bump_epoch();
+            shard.get_count().store(0, Ordering::Relaxed);
+            cleared += prev_len;
+        }
+        drop(write_guard);
+        let _: u64 = self.get_global_epoch().fetch_add(1, Ordering::Release);
+        self.get_total_len().fetch_sub(cleared, Ordering::Relaxed);
     }
 
     /// Returns the total number of tracked keys currently stored across all 64 shards.

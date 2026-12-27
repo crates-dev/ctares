@@ -256,6 +256,41 @@ impl CircuitClock {
         })
     }
 
+    /// Cold one-time initializer computing ARM64 Q32 tick-to-ns and ns-to-tick multipliers from `cntfrq_el0`.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Tuple of `(scale_q32, ns_to_ticks_q32)`.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn init_arm64_scales() -> (u64, u64) {
+        let freq: u64 = Self::read_cntfrq().max(1);
+        let scale_q32: u64 = (((u128::from(NANOS_PER_SEC) << CLOCK_Q32_SHIFT)
+            + u128::from(freq >> 1))
+            / u128::from(freq)) as u64;
+        let ns_to_ticks_q32: u64 =
+            (((u128::from(freq) << CLOCK_Q32_SHIFT) / u128::from(NANOS_PER_SEC)).max(1)) as u64;
+        ARM64_NS_TO_TICKS_Q32.store(ns_to_ticks_q32, Ordering::Relaxed);
+        ARM64_SCALE_Q32.store(scale_q32, Ordering::Release);
+        (scale_q32, ns_to_ticks_q32)
+    }
+
+    /// Returns the cached ARM64 Q32 `(scale_q32, ns_to_ticks_q32)` pair without repeating `cntfrq_el0` divisions.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Tuple of `(scale_q32, ns_to_ticks_q32)`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub(crate) fn arm64_scales() -> (u64, u64) {
+        let scale_q32: u64 = ARM64_SCALE_Q32.load(Ordering::Acquire);
+        if scale_q32 != 0 {
+            return (scale_q32, ARM64_NS_TO_TICKS_Q32.load(Ordering::Relaxed));
+        }
+        Self::init_arm64_scales()
+    }
+
     /// Creates a new monotonic clock anchored at the current instant.
     #[inline(always)]
     pub fn new() -> Self {
@@ -263,10 +298,7 @@ impl CircuitClock {
         #[cfg(target_arch = "aarch64")]
         {
             let origin_ticks: u64 = Self::read_cntvct();
-            let freq: u64 = Self::read_cntfrq().max(1);
-            let scale_q32: u64 = (((u128::from(NANOS_PER_SEC) << CLOCK_Q32_SHIFT)
-                + u128::from(freq >> 1))
-                / u128::from(freq)) as u64;
+            let (scale_q32, _): (u64, u64) = Self::arm64_scales();
             Self {
                 origin,
                 origin_ticks,

@@ -95,9 +95,11 @@ impl CircuitBreaker {
         let first_bucket_deadline_ticks: u64 = {
             let scale: u64 = clock.get_scale_q32();
             if scale != 0 {
-                let first_ticks: u64 = ((u128::from(window.get_bucket_ns()) << CLOCK_Q32_SHIFT)
-                    / u128::from(scale))
-                .min(u128::from(u64::MAX)) as u64;
+                let (_, ns_to_ticks_q32): (u64, u64) = CircuitClock::arm64_scales();
+                let first_ticks: u64 = ((u128::from(window.get_bucket_ns())
+                    * u128::from(ns_to_ticks_q32))
+                    >> CLOCK_Q32_SHIFT)
+                    .min(u128::from(u64::MAX)) as u64;
                 clock
                     .get_origin_ticks()
                     .checked_add(first_ticks)
@@ -638,7 +640,7 @@ impl CircuitBreaker {
     /// - `(usize, CircuitDecision)` - Tuple of `(admitted_count, decision)`.
     #[inline(always)]
     pub fn try_acquire_batch_at_ns(&self, count: usize, now_ns: u64) -> (usize, CircuitDecision) {
-        let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+        let current: u64 = self.get_state_word().load(Ordering::Acquire);
         let tag: u64 = current >> STATE_SHIFT;
         if tag == STATE_CLOSED {
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
@@ -647,9 +649,7 @@ impl CircuitBreaker {
                 CircuitDecision::new(count > 0, CircuitState::Closed, generation, 0, false),
             );
         }
-        #[cfg(not(debug_assertions))]
         if tag == STATE_OPEN {
-            fence(Ordering::Acquire);
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
             let opened_at: u64 = self.load_opened_at_relaxed(generation);
             let elapsed: u64 = now_ns.saturating_sub(opened_at);
@@ -777,15 +777,13 @@ impl CircuitBreaker {
     /// - `CircuitDecision` - Admission decision and metadata.
     #[inline(always)]
     pub fn try_acquire_at_ns(&self, now_ns: u64) -> CircuitDecision {
-        let initial: u64 = self.get_state_word().load(Ordering::Relaxed);
+        let initial: u64 = self.get_state_word().load(Ordering::Acquire);
         let tag: u64 = initial >> STATE_SHIFT;
         if tag == STATE_CLOSED {
             let generation: u32 = ((initial >> GEN_SHIFT) & GEN_MASK) as u32;
             return CircuitDecision::new(true, CircuitState::Closed, generation, 0, false);
         }
-        #[cfg(not(debug_assertions))]
         if tag == STATE_OPEN {
-            fence(Ordering::Acquire);
             let generation: u32 = ((initial >> GEN_SHIFT) & GEN_MASK) as u32;
             let opened_at: u64 = self.load_opened_at_relaxed(generation);
             let elapsed: u64 = now_ns.saturating_sub(opened_at);
@@ -1934,9 +1932,10 @@ impl CircuitBreaker {
         {
             let scale: u64 = self.get_clock().get_scale_q32();
             let guard: u64 = if scale != 0 {
+                let (_, ns_to_ticks_q32): (u64, u64) = CircuitClock::arm64_scales();
                 let deadline_ns: u64 = now_ns.saturating_add(self.get_config().get_cooldown_ns());
                 let deadline_ticks: u128 =
-                    (u128::from(deadline_ns) << CLOCK_Q32_SHIFT) / u128::from(scale);
+                    (u128::from(deadline_ns) * u128::from(ns_to_ticks_q32)) >> CLOCK_Q32_SHIFT;
                 let coarse_ticks: u64 =
                     (deadline_ticks >> OPEN_TICK_SHIFT).min(u128::from(OPEN_TICK_MASK)) as u64;
                 let prefix: u64 =

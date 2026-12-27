@@ -1339,3 +1339,67 @@ fn test_wave30_pipelined_4w_batch_exact_tail_coverage() {
     }
     drop(pool4);
 }
+
+#[test]
+fn test_wave31_producer_batch_non4w_push_batch_fn_coverage() {
+    let pool2: ThreadPool = ThreadPool::new(2);
+    let done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected: usize = 0;
+    {
+        let mut pb: ProducerBatch<'_, _> = pool2.producer_batch();
+        let d_ref: Arc<AtomicUsize> = Arc::clone(&done);
+        assert_eq!(
+            pb.push_batch_fn(8, move |_: usize| make_wave28_inc_job(Arc::clone(&d_ref))),
+            8
+        );
+        expected += 8;
+        assert_eq!(pb.flush(), 8);
+    }
+    {
+        let mut pb: ProducerBatch<'_, _> = pool2.producer_batch();
+        let d_ref: Arc<AtomicUsize> = Arc::clone(&done);
+        assert_eq!(
+            pb.push_batch_fn(4_100, move |_: usize| make_wave28_inc_job(Arc::clone(
+                &d_ref
+            ))),
+            4_100
+        );
+        expected += 4_100;
+        assert_eq!(pb.flush(), 4_100);
+    }
+    {
+        let mut pb: ProducerBatch<'_, _> = pool2.producer_batch_with_chunk_size(2);
+        let d_ref: Arc<AtomicUsize> = Arc::clone(&done);
+        assert_eq!(
+            pb.push_batch_fn(3, move |_: usize| make_wave28_inc_job(Arc::clone(&d_ref))),
+            3
+        );
+        expected += 3;
+        assert_eq!(pb.flush(), 3);
+    }
+    {
+        let mut pb: ProducerBatch<'_, _> = pool2.producer_batch_with_chunk_size(2);
+        let d_ref: Arc<AtomicUsize> = Arc::clone(&done);
+        assert_eq!(
+            pb.push_batch_fn(10, move |_: usize| make_wave28_inc_job(Arc::clone(&d_ref))),
+            10
+        );
+        expected += 10;
+        assert_eq!(pb.flush(), 10);
+    }
+    {
+        let mut pb: ProducerBatch<'_, _> = pool2.producer_batch_with_chunk_size(4);
+        assert!(pb.push(make_wave28_inc_job(Arc::clone(&done))));
+        let d_ref: Arc<AtomicUsize> = Arc::clone(&done);
+        assert_eq!(
+            pb.push_batch_fn(4, move |_: usize| make_wave28_inc_job(Arc::clone(&d_ref))),
+            4
+        );
+        expected += 5;
+        assert_eq!(pb.flush(), 5);
+    }
+    while done.load(Ordering::Acquire) < expected {
+        yield_now();
+    }
+    drop(pool2);
+}

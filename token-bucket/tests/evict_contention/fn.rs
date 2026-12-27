@@ -144,3 +144,30 @@ fn test_wave26_evict_idle_contention_overflow_and_all_policies() {
         .get_owner_tid()
         .store(o_prev_owner, Ordering::Relaxed);
 }
+
+#[test]
+fn test_wave31_drain_all_readers_overflow_spin() {
+    let lim: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(10, 1, 1_000).unwrap()),
+            64,
+        )
+        .unwrap(),
+    );
+    lim.get_overflow_readers()
+        .get_readers()
+        .store(1, Ordering::Release);
+    let lim_bg: Arc<KeyedRateLimiter<String>> = Arc::clone(&lim);
+    let releaser: JoinHandle<()> = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(10));
+        lim_bg
+            .get_overflow_readers()
+            .get_readers()
+            .store(0, Ordering::Release);
+    });
+    ShardRwLock::<ShardMap<String>>::drain_all_readers(
+        lim.get_reader_slots(),
+        lim.get_overflow_readers(),
+    );
+    releaser.join().unwrap();
+}

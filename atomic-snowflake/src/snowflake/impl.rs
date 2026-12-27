@@ -1958,7 +1958,9 @@ impl SnowflakeGenerator {
     ///
     /// - `Vec<SnowflakeId>` - Strictly increasing Snowflake IDs.
     pub fn next_batch(&self, count: usize) -> Vec<SnowflakeId> {
-        self.next_batch_at(count, current_unix_ms())
+        let mut out: Vec<SnowflakeId> = Vec::with_capacity(count);
+        self.next_batch_into(count, &mut out);
+        out
     }
 
     /// Atomically reserves `count` consecutive `(timestamp, sequence)` slots in one CAS.
@@ -2004,6 +2006,44 @@ impl SnowflakeGenerator {
         (out_first, out_reserved)
     }
 
+    /// Writes `count` contiguous Snowflake IDs starting at `base` into `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut SnowflakeId` - Destination buffer with capacity for at least `count` elements.
+    /// - `u64` - Starting Snowflake raw ID.
+    /// - `usize` - Number of contiguous IDs to write.
+    #[inline(always)]
+    unsafe fn write_snowflake_run(dst: *mut SnowflakeId, base: u64, count: usize) {
+        let mut k: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let mut v0: uint64x2_t = vcombine_u64(vcreate_u64(base), vcreate_u64(base + 1));
+            let mut v1: uint64x2_t = vcombine_u64(vcreate_u64(base + 2), vcreate_u64(base + 3));
+            let mut v2: uint64x2_t = vcombine_u64(vcreate_u64(base + 4), vcreate_u64(base + 5));
+            let mut v3: uint64x2_t = vcombine_u64(vcreate_u64(base + 6), vcreate_u64(base + 7));
+            let step8: uint64x2_t = vdupq_n_u64(8);
+            let out_u64: *mut u64 = dst.cast::<u64>();
+            while k + 7 < count {
+                vst1q_u64(out_u64.add(k), v0);
+                vst1q_u64(out_u64.add(k + 2), v1);
+                vst1q_u64(out_u64.add(k + 4), v2);
+                vst1q_u64(out_u64.add(k + 6), v3);
+                v0 = vaddq_u64(v0, step8);
+                v1 = vaddq_u64(v1, step8);
+                v2 = vaddq_u64(v2, step8);
+                v3 = vaddq_u64(v3, step8);
+                k += 8;
+            }
+        }
+        while k < count {
+            unsafe {
+                dst.add(k).write(SnowflakeId::from_u64(base + (k as u64)));
+            }
+            k += 1;
+        }
+    }
+
     /// Generates `count` strictly monotonic Snowflake IDs using the current wall clock into reusable `out`.
     ///
     /// # Arguments
@@ -2012,7 +2052,35 @@ impl SnowflakeGenerator {
     /// - `&mut Vec<SnowflakeId>` - Reusable output buffer cleared and filled in order.
     #[inline]
     pub fn next_batch_into(&self, count: usize, out: &mut Vec<SnowflakeId>) {
-        self.next_batch_at_into(count, current_unix_ms(), out);
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        let Self { instance_id, .. } = self;
+        let gen_id: u64 = *instance_id;
+        let tls_res: Result<u64, u64> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+            let now_unix_ms: u64 = current_unix_ms_in_cache(cache);
+            if cache.sf_slot0.0 == gen_id {
+                let want_end: u64 = cache.sf_slot0.1.saturating_add(count as u64);
+                if want_end <= cache.sf_slot0.2 && now_unix_ms <= cache.sf_slot0.3 {
+                    let first_id: u64 = cache.sf_slot0.1;
+                    cache.sf_slot0.1 = want_end;
+                    return Ok(first_id);
+                }
+            }
+            Err(now_unix_ms)
+        });
+        match tls_res {
+            Ok(base) => {
+                out.reserve(count);
+                unsafe {
+                    Self::write_snowflake_run(out.as_mut_ptr(), base, count);
+                    out.set_len(count);
+                }
+            }
+            Err(now_unix_ms) => self.next_batch_at_into(count, now_unix_ms, out),
+        }
     }
 
     /// Generates `count` strictly monotonic Snowflake IDs at an explicit Unix millisecond timestamp into reusable `out`.
@@ -2056,35 +2124,8 @@ impl SnowflakeGenerator {
         });
         if let Some(base) = tls_base_id {
             out.reserve(count);
-            let dst: *mut SnowflakeId = out.as_mut_ptr();
-            let mut k: usize = 0;
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             unsafe {
-                let mut v0: uint64x2_t = vcombine_u64(vcreate_u64(base), vcreate_u64(base + 1));
-                let mut v1: uint64x2_t = vcombine_u64(vcreate_u64(base + 2), vcreate_u64(base + 3));
-                let mut v2: uint64x2_t = vcombine_u64(vcreate_u64(base + 4), vcreate_u64(base + 5));
-                let mut v3: uint64x2_t = vcombine_u64(vcreate_u64(base + 6), vcreate_u64(base + 7));
-                let step8: uint64x2_t = vdupq_n_u64(8);
-                let out_u64: *mut u64 = dst.cast::<u64>();
-                while k + 7 < count {
-                    vst1q_u64(out_u64.add(k), v0);
-                    vst1q_u64(out_u64.add(k + 2), v1);
-                    vst1q_u64(out_u64.add(k + 4), v2);
-                    vst1q_u64(out_u64.add(k + 6), v3);
-                    v0 = vaddq_u64(v0, step8);
-                    v1 = vaddq_u64(v1, step8);
-                    v2 = vaddq_u64(v2, step8);
-                    v3 = vaddq_u64(v3, step8);
-                    k += 8;
-                }
-            }
-            while k < count {
-                unsafe {
-                    dst.add(k).write(SnowflakeId::from_u64(base + (k as u64)));
-                }
-                k += 1;
-            }
-            unsafe {
+                Self::write_snowflake_run(out.as_mut_ptr(), base, count);
                 out.set_len(count);
             }
             return;
@@ -2122,34 +2163,8 @@ impl SnowflakeGenerator {
             let avail: usize = ((SEQUENCE_MASK + 1) - seq) as usize;
             let chunk: usize = (count - written).min(avail);
             let base: u64 = ((ts << TIMESTAMP_SHIFT) | node_bits) | seq;
-            let mut k: usize = 0;
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             unsafe {
-                let mut v0: uint64x2_t = vcombine_u64(vcreate_u64(base), vcreate_u64(base + 1));
-                let mut v1: uint64x2_t = vcombine_u64(vcreate_u64(base + 2), vcreate_u64(base + 3));
-                let mut v2: uint64x2_t = vcombine_u64(vcreate_u64(base + 4), vcreate_u64(base + 5));
-                let mut v3: uint64x2_t = vcombine_u64(vcreate_u64(base + 6), vcreate_u64(base + 7));
-                let step8: uint64x2_t = vdupq_n_u64(8);
-                let out_u64: *mut u64 = dst.add(written).cast::<u64>();
-                while k + 7 < chunk {
-                    vst1q_u64(out_u64.add(k), v0);
-                    vst1q_u64(out_u64.add(k + 2), v1);
-                    vst1q_u64(out_u64.add(k + 4), v2);
-                    vst1q_u64(out_u64.add(k + 6), v3);
-                    v0 = vaddq_u64(v0, step8);
-                    v1 = vaddq_u64(v1, step8);
-                    v2 = vaddq_u64(v2, step8);
-                    v3 = vaddq_u64(v3, step8);
-                    k += 8;
-                }
-            }
-            while k < chunk {
-                // SAFETY: `out.reserve(count)` guarantees `written + k < out.capacity()`.
-                unsafe {
-                    dst.add(written + k)
-                        .write(SnowflakeId::from_u64(base + (k as u64)));
-                }
-                k += 1;
+                Self::write_snowflake_run(dst.add(written), base, chunk);
             }
             written += chunk;
             cur_slot = cur_slot.wrapping_add(chunk as u64);
