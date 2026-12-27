@@ -18,7 +18,10 @@ pub(crate) use hash::has_x86_avx2;
 pub(crate) use hash::{AES_KEY0, AES_KEY1, has_x86_aes_avx2, hash_pair_4_x86_aes};
 #[cfg(target_arch = "aarch64")]
 #[cfg(any(target_feature = "aes", target_os = "macos"))]
-pub(crate) use hash::{AES_KEY0, AES_KEY1, hash_pair_4_aarch64_aes, hash_pair_4_regs_aarch64_aes};
+pub(crate) use hash::{
+    AES_KEY0, AES_KEY1, hash_pair_4_aarch64_aes, hash_pair_4_regs_aarch64_aes,
+    hash_pair_4_stride_8_16_aarch64, hash_pair_4_stride_17_32_aarch64,
+};
 pub(crate) use hash::{
     BLOOM_SALT, hash_one_4_same_len_8_16, hash_one_4_same_len_17_32, hash_pair, hash_pair_4,
     validate_flat_offsets,

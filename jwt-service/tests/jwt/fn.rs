@@ -4964,3 +4964,106 @@ fn test_round92_validate_token_with_keys_cache_and_fallback_edges() {
         "u-after-ec"
     );
 }
+
+#[test]
+fn test_round94_get_from_token_plain_ascii_and_prefix_paths() {
+    let svc: JwtService = create_test_jwt_service();
+    let now: usize = now_secs();
+    let future_exp: usize = now + 3600;
+    let empty_tok: JwtToken = svc
+        .generate_token_with_extra_claims("u-empty-get", HashMap::new())
+        .unwrap();
+    assert_eq!(
+        svc.get_from_token(empty_tok.get_token(), "role").unwrap(),
+        None
+    );
+    let mut extra: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = extra.insert("role".to_string(), json!("architect"));
+    let _: Option<Value> = extra.insert("uid".to_string(), json!(42u64));
+    let _: Option<Value> = extra.insert("ok".to_string(), json!(true));
+    let _: Option<Value> = extra.insert("off".to_string(), json!(false));
+    let _: Option<Value> = extra.insert("nil".to_string(), json!(null));
+    let tok: JwtToken = svc
+        .generate_token_with_extra_claims("u-r94", extra)
+        .unwrap();
+    assert_eq!(
+        svc.get_from_token(tok.get_token(), "role").unwrap(),
+        Some(json!("architect"))
+    );
+    assert_eq!(
+        svc.get_from_token(tok.get_token(), "uid").unwrap(),
+        Some(json!(42u64))
+    );
+    assert_eq!(
+        svc.get_from_token(tok.get_token(), "ok").unwrap(),
+        Some(json!(true))
+    );
+    assert_eq!(
+        svc.get_from_token(tok.get_token(), "off").unwrap(),
+        Some(json!(false))
+    );
+    assert_eq!(
+        svc.get_from_token(tok.get_token(), "nil").unwrap(),
+        Some(json!(null))
+    );
+    assert_eq!(svc.get_from_token(tok.get_token(), "absent").unwrap(), None);
+    let mut non_ascii: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = non_ascii.insert("city".to_string(), json!("Z\u{00fc}rich"));
+    let na_tok: JwtToken = svc
+        .generate_token_with_extra_claims("u-na", non_ascii)
+        .unwrap();
+    assert_eq!(
+        svc.get_from_token(na_tok.get_token(), "city").unwrap(),
+        Some(json!("Z\u{00fc}rich"))
+    );
+    let sub_first_empty: String = sign_raw_hs256_payload(
+        &format!(r#"{{"sub":"u-sf","iss":"test_issuer","exp":{future_exp},"iat":{now}}}"#),
+        b"test_secret_key",
+    );
+    assert_eq!(svc.get_from_token(&sub_first_empty, "k").unwrap(), None);
+    let sub_first_extra: String = sign_raw_hs256_payload(
+        &format!(
+            r#"{{"sub":"u-sf","iss":"test_issuer","exp":{future_exp},"iat":{now},"role":"ops"}}"#
+        ),
+        b"test_secret_key",
+    );
+    assert_eq!(
+        svc.get_from_token(&sub_first_extra, "role").unwrap(),
+        Some(json!("ops"))
+    );
+    let reordered: String = sign_raw_hs256_payload(
+        &format!(
+            r#"{{"exp":{future_exp},"iat":{now},"iss":"test_issuer","sub":"u-re","tag":"v1"}}"#
+        ),
+        b"test_secret_key",
+    );
+    assert_eq!(
+        svc.get_from_token(&reordered, "tag").unwrap(),
+        Some(json!("v1"))
+    );
+    let bad_sep_iss: String = sign_raw_hs256_payload(
+        &format!(r#"{{"iss":"test_issuer","exp":{future_exp},"iat":{now},"sub":"u-x" }}"#),
+        b"test_secret_key",
+    );
+    assert_eq!(svc.get_from_token(&bad_sep_iss, "k").unwrap(), None);
+    let bad_sep_sub: String = sign_raw_hs256_payload(
+        &format!(r#"{{"sub":"u-x","iss":"test_issuer","exp":{future_exp},"iat":{now} }}"#),
+        b"test_secret_key",
+    );
+    assert_eq!(svc.get_from_token(&bad_sep_sub, "k").unwrap(), None);
+    let aud_tok: String = sign_raw_hs256_payload(
+        &format!(
+            r#"{{"iss":"test_issuer","exp":{future_exp},"iat":{now},"sub":"u-a","aud":"svc"}}"#
+        ),
+        b"test_secret_key",
+    );
+    assert!(svc.get_from_token(&aud_tok, "aud").is_err());
+    let expired_tok: String = sign_raw_hs256_payload(
+        r#"{"iss":"test_issuer","exp":1,"iat":1,"sub":"u-exp","k":"v"}"#,
+        b"test_secret_key",
+    );
+    assert_eq!(
+        svc.get_from_token(&expired_tok, "k").unwrap_err(),
+        JwtValidationError::Expired
+    );
+}

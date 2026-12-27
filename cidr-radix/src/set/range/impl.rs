@@ -1204,12 +1204,99 @@ impl IpCidrSet {
                     || (idx + 1 < ranges.len() && ranges[idx + 1].0 <= end)
             }
             IpCidr::V6(v6) => {
+                if self.get_v6_any() {
+                    return true;
+                }
                 let ranges: &[(u128, u128)] = self.get_v6_ranges();
                 if ranges.is_empty() {
                     return false;
                 }
                 let start: u128 = v6.get_network_u128();
                 let end: u128 = v6.get_last_u128();
+                let fast_table: &[u64] = self.get_v6_fast_table();
+                if !fast_table.is_empty() {
+                    let start_hi: u64 = (start >> 64) as u64;
+                    let end_hi: u64 = (end >> 64) as u64;
+                    let prefix_mask: u64 = self.get_v6_fast_prefix_mask();
+                    if (start_hi & prefix_mask) == (end_hi & prefix_mask) {
+                        if (start_hi & prefix_mask) != self.get_v6_fast_prefix_val() {
+                            return false;
+                        }
+                        let shift: u32 = self.get_v6_fast_shift();
+                        if (start_hi >> shift) == (end_hi >> shift) {
+                            let sub_idx: usize =
+                                ((start_hi >> shift) as usize) & self.get_v6_fast_mask();
+                            let entry: u64 = unsafe { *fast_table.get_unchecked(sub_idx) };
+                            if entry == V6_LEAF_EMPTY {
+                                return false;
+                            }
+                            if (entry & BUCKET_SLICE_FLAG) == 0 {
+                                let rem_mask: u64 = self.get_v6_fast_rem_mask();
+                                let s_host: u64 = start_hi & rem_mask;
+                                let e_host: u64 = end_hi & rem_mask;
+                                let lo: u64 = entry & V6_LEAF_LO_MASK;
+                                let span: u64 = (entry >> V6_LEAF_SPAN_SHIFT) & V6_LEAF_SPAN_MASK;
+                                return s_host <= lo + span && e_host >= lo;
+                            }
+                            let lo: usize = (entry & SLICE_LO_MASK) as usize;
+                            let hi: usize = ((entry >> SLICE_HI_SHIFT) & SLICE_LO_MASK) as usize;
+                            let slice: &[(u128, u128)] = unsafe { ranges.get_unchecked(lo..hi) };
+                            let idx: usize = Self::lower_bound_v6(slice, start);
+                            return (slice[idx].0 <= end && slice[idx].1 >= start)
+                                || (idx + 1 < slice.len() && slice[idx + 1].0 <= end);
+                        }
+                    }
+                } else if (start >> IPV6_FIRST_BYTE_SHIFT) == (end >> IPV6_FIRST_BYTE_SHIFT) {
+                    // SAFETY: `!v6_any && !ranges.is_empty() && fast_table.is_empty()` guarantees `build_v6_index` populated `v6_buckets`.
+                    let buckets: &[u64; RADIX_BUCKET_COUNT] =
+                        unsafe { self.get_v6_buckets().unwrap_unchecked() };
+                    let bucket_idx: usize = (start >> IPV6_FIRST_BYTE_SHIFT) as usize;
+                    let mut entry: u64 = unsafe { *buckets.get_unchecked(bucket_idx) };
+                    let mut narrow_ready: bool = true;
+                    if (entry & BUCKET_SUBTABLE_FLAG) != 0 {
+                        let meta_idx: usize = (entry & BUCKET_LO_MASK) as usize;
+                        let (prefix_val, prefix_mask, shift_and_mask, table_offset): (
+                            u128,
+                            u128,
+                            u32,
+                            u32,
+                        ) = unsafe { *self.get_v6_sub_meta().get_unchecked(meta_idx) };
+                        if (start & prefix_mask) == (end & prefix_mask) {
+                            if (start & prefix_mask) != prefix_val {
+                                return false;
+                            }
+                            let sub_shift: u32 = shift_and_mask & IPV6_META_SHIFT_MASK;
+                            if (start >> sub_shift) == (end >> sub_shift) {
+                                let sub_mask: usize =
+                                    (shift_and_mask >> IPV6_META_MASK_POS) as usize;
+                                let sub_idx: usize = ((start >> sub_shift) as usize) & sub_mask;
+                                entry = unsafe {
+                                    *self
+                                        .get_v6_sub_buckets()
+                                        .get_unchecked((table_offset as usize) + sub_idx)
+                                };
+                            } else {
+                                narrow_ready = false;
+                            }
+                        } else {
+                            narrow_ready = false;
+                        }
+                    }
+                    if narrow_ready {
+                        if entry == BUCKET_EMPTY {
+                            return false;
+                        }
+                        if entry == BUCKET_FULL {
+                            return true;
+                        }
+                        let lo: usize = (entry & BUCKET_LO_MASK) as usize;
+                        let hi: usize = (entry >> BUCKET_HI_SHIFT) as usize;
+                        let slice: &[(u128, u128)] = unsafe { ranges.get_unchecked(lo..hi) };
+                        let idx: usize = Self::lower_bound_v6(slice, start);
+                        return (slice[idx].0 <= end && slice[idx].1 >= start)
+                            || (idx + 1 < slice.len() && slice[idx + 1].0 <= end);
+                    }
+                }
                 let idx: usize = Self::lower_bound_v6(ranges, start);
                 (ranges[idx].0 <= end && ranges[idx].1 >= start)
                     || (idx + 1 < ranges.len() && ranges[idx + 1].0 <= end)

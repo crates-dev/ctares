@@ -6639,20 +6639,26 @@ impl JwtService {
     ///
     /// - `Option<Result<Option<Value>, JwtValidationError>>` - Fast-path outcome or `None` to fall back.
     #[inline]
-    fn extract_extra_claim_from_payload(
+    fn extract_extra_claim_from_payload<const PLAIN_ASCII: bool>(
         payload_slice: &[u8],
         target_key: &str,
         validation: &Validation,
         now: u64,
     ) -> Option<Result<Option<Value>, JwtValidationError>> {
         if let Some((sub, iss, exp, saw_aud, found)) =
-            extract_extra_claim_fast(payload_slice, target_key)
+            extract_extra_claim_fast::<PLAIN_ASCII>(payload_slice, target_key)
         {
             if validation.validate_aud && saw_aud {
                 return None;
             }
-            return match JwtTlsScratch::validate_standard_claims(
-                validation, now, exp, None, sub, iss,
+            return match Self::validate_standard_claims_hoisted(
+                validation,
+                now,
+                exp,
+                None,
+                sub,
+                iss,
+                Self::extract_single_iss(validation),
             ) {
                 Ok(()) => Some(Ok(found)),
                 Err(err) => Some(Err(err)),
@@ -6724,18 +6730,27 @@ impl JwtService {
                 if payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
                     let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
                         [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
-                    let decoded_len: usize = unsafe {
-                        b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>())?
+                    let (decoded_len, plain_ascii): (usize, bool) = unsafe {
+                        b64url_decode_raw_plain(payload_b64, stack_buf.as_mut_ptr().cast::<u8>())?
                     };
                     let payload_slice: &[u8] = unsafe {
                         slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len)
                     };
-                    return Self::extract_extra_claim_from_payload(
-                        payload_slice,
-                        target_key,
-                        validation,
-                        now,
-                    );
+                    return if plain_ascii {
+                        Self::extract_extra_claim_from_payload::<true>(
+                            payload_slice,
+                            target_key,
+                            validation,
+                            now,
+                        )
+                    } else {
+                        Self::extract_extra_claim_from_payload::<false>(
+                            payload_slice,
+                            target_key,
+                            validation,
+                            now,
+                        )
+                    };
                 }
                 let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
                 payload_buf.clear();
@@ -6743,7 +6758,7 @@ impl JwtService {
                     return None;
                 }
                 let outcome: Option<Result<Option<Value>, JwtValidationError>> =
-                    Self::extract_extra_claim_from_payload(
+                    Self::extract_extra_claim_from_payload::<false>(
                         scratch.get_payload_buf().as_slice(),
                         target_key,
                         validation,

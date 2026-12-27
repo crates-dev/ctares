@@ -13,7 +13,10 @@ pub(crate) use r#fn::has_x86_avx2;
 pub(crate) use r#fn::{has_x86_aes_avx2, hash_pair_4_x86_aes};
 #[cfg(target_arch = "aarch64")]
 #[cfg(any(target_feature = "aes", target_os = "macos"))]
-pub(crate) use r#fn::{hash_pair_4_aarch64_aes, hash_pair_4_regs_aarch64_aes};
+pub(crate) use r#fn::{
+    hash_pair_4_aarch64_aes, hash_pair_4_regs_aarch64_aes, hash_pair_4_stride_8_16_aarch64,
+    hash_pair_4_stride_17_32_aarch64,
+};
 pub(crate) use {
     r#const::*,
     r#fn::{

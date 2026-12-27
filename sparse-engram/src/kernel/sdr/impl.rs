@@ -43,8 +43,67 @@ impl Sdr {
     ///
     /// - `Result<Self, EngramError>` - Validated SDR or range/ordering error.
     pub fn from_bits(width: u16, bits: Vec<u16>) -> Result<Self, EngramError> {
-        let mut previous: Option<u16> = None;
-        for &bit in &bits {
+        let len: usize = bits.len();
+        let mut idx: usize = 0;
+        let ptr: *const u16 = bits.as_ptr();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if len >= 8 {
+            unsafe {
+                let v_width: uint16x8_t = vdupq_n_u16(width);
+                let v_max: uint16x8_t = vdupq_n_u16(u16::MAX);
+                while idx + 8 <= len {
+                    if idx > 0 && *ptr.add(idx - 1) >= *ptr.add(idx) {
+                        return Err(EngramError::UnsortedOrDuplicateBits);
+                    }
+                    let v: uint16x8_t = vld1q_u16(ptr.add(idx));
+                    let oob: uint16x8_t = vcgeq_u16(v, v_width);
+                    let v_next: uint16x8_t = vextq_u16::<1>(v, v_max);
+                    let bad_ord: uint16x8_t = vcgeq_u16(v, v_next);
+                    if vmaxvq_u16(vorrq_u16(oob, bad_ord)) != 0 {
+                        break;
+                    }
+                    idx += 8;
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len >= 8 {
+            unsafe {
+                let sign: __m128i = _mm_set1_epi16(i16::MIN);
+                let v_width_s: __m128i = _mm_xor_si128(_mm_set1_epi16(width as i16), sign);
+                let v_max_hi: __m128i = _mm_set1_epi16(i16::MAX);
+                while idx + 8 <= len {
+                    if idx > 0 && *ptr.add(idx - 1) >= *ptr.add(idx) {
+                        return Err(EngramError::UnsortedOrDuplicateBits);
+                    }
+                    let raw: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let vs: __m128i = _mm_xor_si128(raw, sign);
+                    let oob: __m128i = _mm_or_si128(
+                        _mm_cmpgt_epi16(vs, v_width_s),
+                        _mm_cmpeq_epi16(vs, v_width_s),
+                    );
+                    let shifted: __m128i = _mm_srli_si128::<2>(vs);
+                    let v_next: __m128i = _mm_or_si128(
+                        shifted,
+                        _mm_xor_si128(_mm_srli_si128::<14>(v_max_hi), _mm_setzero_si128()),
+                    );
+                    let bad_ord: __m128i =
+                        _mm_or_si128(_mm_cmpgt_epi16(vs, v_next), _mm_cmpeq_epi16(vs, v_next));
+                    let mask: i32 = _mm_movemask_epi8(_mm_or_si128(oob, bad_ord));
+                    if (mask & 0x3FFF) != 0 || (_mm_movemask_epi8(oob) & 0xC000) != 0 {
+                        break;
+                    }
+                    idx += 8;
+                }
+            }
+        }
+        let mut previous: Option<u16> = if idx > 0 {
+            Some(unsafe { *ptr.add(idx - 1) })
+        } else {
+            None
+        };
+        while idx < len {
+            let bit: u16 = unsafe { *ptr.add(idx) };
             if bit >= width {
                 return Err(EngramError::BitOutOfRange { bit, width });
             }
@@ -54,6 +113,7 @@ impl Sdr {
                 return Err(EngramError::UnsortedOrDuplicateBits);
             }
             previous = Some(bit);
+            idx += 1;
         }
         Ok(Self { width, bits })
     }
@@ -205,6 +265,24 @@ impl Sdr {
                     j += usize::from(b_max <= a_max) << 3;
                 }
                 count = u32::from(vaddvq_u16(acc));
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if a_len >= 8 && b_len >= 8 {
+            let a_end: usize = a_len - 7;
+            let b_end: usize = b_len - 7;
+            // SAFETY: SSE2 is baseline on x86_64 and `i + 8 <= a_len`, `j + 8 <= b_len`.
+            unsafe {
+                while i < a_end && j < b_end {
+                    let va: __m128i = _mm_loadu_si128(a_ptr.add(i).cast::<__m128i>());
+                    let vb: __m128i = _mm_loadu_si128(b_ptr.add(j).cast::<__m128i>());
+                    let a_max: u16 = *a_ptr.add(i + 7);
+                    let b_max: u16 = *b_ptr.add(j + 7);
+                    let mask: u32 = Self::match_8x8_u16_sse2(va, vb);
+                    count += mask.count_ones();
+                    i += usize::from(a_max <= b_max) << 3;
+                    j += usize::from(b_max <= a_max) << 3;
+                }
             }
         }
         while i < a_len && j < b_len {
@@ -884,6 +962,12 @@ impl Sdr {
         if width == 0 || target == 0 || scores.is_empty() {
             return Self::empty(width);
         }
+        if usize::from(width) <= BUNDLE_STACK_WIDTH
+            && scores.len() >= 16
+            && let Some(sdr) = Self::thin_top_w_stack(width, scores, target)
+        {
+            return sdr;
+        }
         let mut raw: Vec<(u16, u32)> = Vec::with_capacity(scores.len());
         for &(bit, score) in scores {
             if bit < width && score > 0 {
@@ -1041,6 +1125,103 @@ impl Sdr {
         }
     }
 
+    /// Selects up to `target` highest-scoring bits via stack accumulation without initial sorting when sums fit in `u32`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Target SDR width `N <= BUNDLE_STACK_WIDTH`.
+    /// - `&[(u16, u32)]` - Candidate `(bit, score)` pairs.
+    /// - `usize` - Maximum number of active bits to keep.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self>` - Selected SDR on stack-path completion, or `None` if any bit sum overflows `u32`.
+    #[inline]
+    fn thin_top_w_stack(width: u16, scores: &[(u16, u32)], target: usize) -> Option<Self> {
+        let mut acc: [MaybeUninit<u32>; BUNDLE_STACK_WIDTH] =
+            [MaybeUninit::uninit(); BUNDLE_STACK_WIDTH];
+        let w_usize: usize = usize::from(width);
+        let acc_ptr: *mut u32 = acc.as_mut_ptr().cast::<u32>();
+        // SAFETY: `w_usize <= BUNDLE_STACK_WIDTH`, zeroing only `acc[..w_usize]`.
+        unsafe {
+            write_bytes(acc_ptr, 0, w_usize);
+        }
+        for &(bit, score) in scores {
+            if bit < width && score > 0 {
+                // SAFETY: `bit < width <= BUNDLE_STACK_WIDTH`.
+                let slot: &mut u32 = unsafe { &mut *acc_ptr.add(usize::from(bit)) };
+                let sum: u32 = (*slot).checked_add(score)?;
+                *slot = sum;
+            }
+        }
+        let mut ranked: Vec<(u16, u32)> = Vec::with_capacity(scores.len().min(w_usize));
+        let mut idx: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            while idx + 16 <= w_usize {
+                let v0: uint32x4_t = vld1q_u32(acc_ptr.add(idx));
+                let v1: uint32x4_t = vld1q_u32(acc_ptr.add(idx + 4));
+                let v2: uint32x4_t = vld1q_u32(acc_ptr.add(idx + 8));
+                let v3: uint32x4_t = vld1q_u32(acc_ptr.add(idx + 12));
+                if vmaxvq_u32(vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3))) != 0 {
+                    let end: usize = idx + 16;
+                    let mut j: usize = idx;
+                    while j < end {
+                        let s: u32 = *acc_ptr.add(j);
+                        if s != 0 {
+                            ranked.push((j as u16, s));
+                        }
+                        j += 1;
+                    }
+                }
+                idx += 16;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let zero: __m128i = _mm_setzero_si128();
+            while idx + 16 <= w_usize {
+                let v0: __m128i = _mm_loadu_si128(acc_ptr.add(idx).cast::<__m128i>());
+                let v1: __m128i = _mm_loadu_si128(acc_ptr.add(idx + 4).cast::<__m128i>());
+                let v2: __m128i = _mm_loadu_si128(acc_ptr.add(idx + 8).cast::<__m128i>());
+                let v3: __m128i = _mm_loadu_si128(acc_ptr.add(idx + 12).cast::<__m128i>());
+                let any: __m128i = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+                if _mm_movemask_epi8(_mm_cmpeq_epi32(any, zero)) != 0xFFFF {
+                    let end: usize = idx + 16;
+                    let mut j: usize = idx;
+                    while j < end {
+                        let s: u32 = *acc_ptr.add(j);
+                        if s != 0 {
+                            ranked.push((j as u16, s));
+                        }
+                        j += 1;
+                    }
+                }
+                idx += 16;
+            }
+        }
+        while idx < w_usize {
+            let s: u32 = unsafe { *acc_ptr.add(idx) };
+            if s != 0 {
+                ranked.push((idx as u16, s));
+            }
+            idx += 1;
+        }
+        if ranked.is_empty() {
+            return Some(Self::empty(width));
+        }
+        if ranked.len() <= target {
+            let bits: Vec<u16> = ranked.into_iter().map(|(bit, _): (u16, u32)| bit).collect();
+            return Some(Self { width, bits });
+        }
+        ranked
+            .select_nth_unstable_by_key(target, |&(bit, score): &(u16, u32)| (Reverse(score), bit));
+        ranked.truncate(target);
+        let mut bits: Vec<u16> = ranked.into_iter().map(|(bit, _): (u16, u32)| bit).collect();
+        bits.sort_unstable();
+        Some(Self { width, bits })
+    }
+
     /// Bundles weighted SDRs into a stack-allocated `u32` vote buffer without sorting.
     ///
     /// # Arguments
@@ -1053,29 +1234,127 @@ impl Sdr {
     ///
     /// - `Self` - Per-block argmax SDR with ties broken toward the lowest offset.
     fn bundle_blocks_stack(width: u16, block_size: u16, weighted: &[(&Self, u32)]) -> Self {
-        let mut votes: [u32; BUNDLE_STACK_WIDTH] = [0; BUNDLE_STACK_WIDTH];
-        let active: &mut [u32] = &mut votes[..usize::from(width)];
+        let mut votes: [MaybeUninit<u32>; BUNDLE_STACK_WIDTH] =
+            [MaybeUninit::uninit(); BUNDLE_STACK_WIDTH];
+        let votes_ptr: *mut u32 = votes.as_mut_ptr().cast::<u32>();
+        // SAFETY: `usize::from(width) <= BUNDLE_STACK_WIDTH`, zeroing only active range.
+        unsafe {
+            write_bytes(votes_ptr, 0, usize::from(width));
+        }
         for &(sdr, weight) in weighted {
             if weight > 0 && sdr.get_width() == width {
                 for &bit in sdr.get_bits() {
-                    active[usize::from(bit)] += weight;
+                    // SAFETY: Every active bit in `sdr` satisfies `bit < sdr.get_width() == width <= BUNDLE_STACK_WIDTH`.
+                    unsafe {
+                        *votes_ptr.add(usize::from(bit)) += weight;
+                    }
                 }
             }
         }
         let step: usize = usize::from(block_size);
-        let mut bits: Vec<u16> = Vec::with_capacity(usize::from(width / block_size));
-        for (block_idx, chunk) in active.chunks_exact(step).enumerate() {
-            let mut best_off: usize = 0;
+        let num_blocks: usize = usize::from(width / block_size);
+        let mut bits: Vec<u16> = Vec::with_capacity(num_blocks);
+        let mut block_idx: usize = 0;
+        while block_idx < num_blocks {
+            let base_off: usize = block_idx * step;
+            let chunk_ptr: *const u32 = unsafe { votes_ptr.add(base_off) };
             let mut best_score: u32 = 0;
-            for (off, &score) in chunk.iter().enumerate() {
+            let mut best_off: usize = 0;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            if step >= 16 {
+                unsafe {
+                    let mut m0: uint32x4_t = vdupq_n_u32(0);
+                    let mut m1: uint32x4_t = vdupq_n_u32(0);
+                    let mut m2: uint32x4_t = vdupq_n_u32(0);
+                    let mut m3: uint32x4_t = vdupq_n_u32(0);
+                    let mut k: usize = 0;
+                    while k + 16 <= step {
+                        m0 = vmaxq_u32(m0, vld1q_u32(chunk_ptr.add(k)));
+                        m1 = vmaxq_u32(m1, vld1q_u32(chunk_ptr.add(k + 4)));
+                        m2 = vmaxq_u32(m2, vld1q_u32(chunk_ptr.add(k + 8)));
+                        m3 = vmaxq_u32(m3, vld1q_u32(chunk_ptr.add(k + 12)));
+                        k += 16;
+                    }
+                    let mut max_vec: uint32x4_t = vmaxq_u32(vmaxq_u32(m0, m1), vmaxq_u32(m2, m3));
+                    while k + 4 <= step {
+                        max_vec = vmaxq_u32(max_vec, vld1q_u32(chunk_ptr.add(k)));
+                        k += 4;
+                    }
+                    let mut max_val: u32 = vmaxvq_u32(max_vec);
+                    while k < step {
+                        let v: u32 = *chunk_ptr.add(k);
+                        if v > max_val {
+                            max_val = v;
+                        }
+                        k += 1;
+                    }
+                    if max_val > 0 {
+                        let v_max: uint32x4_t = vdupq_n_u32(max_val);
+                        let mut pos: usize = 0;
+                        while pos + 4 <= step {
+                            if vmaxvq_u32(vceqq_u32(vld1q_u32(chunk_ptr.add(pos)), v_max)) != 0 {
+                                break;
+                            }
+                            pos += 4;
+                        }
+                        loop {
+                            if *chunk_ptr.add(pos) == max_val {
+                                best_off = pos;
+                                break;
+                            }
+                            pos += 1;
+                        }
+                        bits.push((base_off + best_off) as u16);
+                    }
+                    block_idx += 1;
+                    continue;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if step >= 16 {
+                unsafe {
+                    let zero: __m128i = _mm_setzero_si128();
+                    let mut any0: __m128i = zero;
+                    let mut any1: __m128i = zero;
+                    let mut k: usize = 0;
+                    while k + 8 <= step {
+                        any0 =
+                            _mm_or_si128(any0, _mm_loadu_si128(chunk_ptr.add(k).cast::<__m128i>()));
+                        any1 = _mm_or_si128(
+                            any1,
+                            _mm_loadu_si128(chunk_ptr.add(k + 4).cast::<__m128i>()),
+                        );
+                        k += 8;
+                    }
+                    let mut has_nonzero: bool =
+                        _mm_movemask_epi8(_mm_cmpeq_epi32(_mm_or_si128(any0, any1), zero))
+                            != 0xFFFF;
+                    while !has_nonzero && k < step {
+                        if *chunk_ptr.add(k) != 0 {
+                            has_nonzero = true;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if !has_nonzero {
+                        block_idx += 1;
+                        continue;
+                    }
+                }
+            }
+            let mut off: usize = 0;
+            while off < step {
+                let score: u32 = unsafe { *chunk_ptr.add(off) };
                 if score > best_score {
                     best_score = score;
                     best_off = off;
                 }
+                off += 1;
             }
             if best_score > 0 {
-                bits.push((block_idx * step + best_off) as u16);
+                bits.push((base_off + best_off) as u16);
             }
+            block_idx += 1;
         }
         Self { width, bits }
     }

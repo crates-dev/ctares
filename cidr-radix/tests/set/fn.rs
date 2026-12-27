@@ -3263,3 +3263,84 @@ fn test_round92_union_galloping_and_coalescing_edge_cases() {
     assert_eq!(gap_a_v6.union(&gap_b_v6).v6_range_count(), 4);
     assert_eq!(gap_b_v6.union(&gap_a_v6).v6_range_count(), 4);
 }
+
+#[test]
+fn test_round94_overlaps_cidr_v6_fast_table_and_buckets_coverage() {
+    let empty: IpCidrSet = IpCidrSet::new();
+    assert!(!empty.overlaps_cidr(IpCidr::parse("2001:db8::/64").unwrap()));
+    let any_v6: IpCidrSet = IpCidrSet::parse_list(["::/0"]).unwrap();
+    assert!(any_v6.overlaps_cidr(IpCidr::parse("2001:db8::/64").unwrap()));
+    let fast_cidrs: Vec<IpCidr> = vec![
+        IpCidr::parse("2001:db8:0:0::/64").unwrap(),
+        IpCidr::parse("2001:db8:0:2::/64").unwrap(),
+        IpCidr::parse("2001:db8:0:4::/64").unwrap(),
+        IpCidr::parse("2001:db8:0:10::/64").unwrap(),
+        IpCidr::parse("2001:db8:0:12::/64").unwrap(),
+        IpCidr::parse("2001:db8:0:100::/64").unwrap(),
+        IpCidr::parse("2001:db8:0:200::/64").unwrap(),
+    ];
+    let fast_set: IpCidrSet = IpCidrSet::from_cidrs(&fast_cidrs);
+    assert!(fast_set.overlaps_cidr(IpCidr::parse("2000::/4").unwrap()));
+    assert!(!fast_set.overlaps_cidr(IpCidr::parse("2001:db9::/64").unwrap()));
+    assert!(fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:0::/56").unwrap()));
+    assert!(!fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:80::/64").unwrap()));
+    assert!(fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:100::/64").unwrap()));
+    assert!(!fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:101::/64").unwrap()));
+    assert!(fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:2::/64").unwrap()));
+    assert!(fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:1::/63").unwrap()));
+    assert!(!fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:3::/64").unwrap()));
+    let mut dense_fast: Vec<IpCidr> = vec![
+        IpCidr::parse("2001:db8:0:10::/64").unwrap(),
+        IpCidr::parse("2001:db8:0:13::/64").unwrap(),
+        IpCidr::parse("2001:db8:0:20::/64").unwrap(),
+    ];
+    for i in 0u16..40 {
+        dense_fast.push(
+            IpCidr::parse(&format!("2001:db8:{:x}:{:x}::/64", i / 8 + 1, (i % 8) * 2)).unwrap(),
+        );
+    }
+    dense_fast.push(IpCidr::parse("2001:db8:8000:0::/64").unwrap());
+    let dense_fast_set: IpCidrSet = IpCidrSet::from_cidrs(&dense_fast);
+    assert!(!dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:1::/64").unwrap()));
+    assert!(!dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:11::/64").unwrap()));
+    assert!(dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:12::/63").unwrap()));
+    assert!(dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:20::/64").unwrap()));
+    assert!(!dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:0:30::/64").unwrap()));
+    assert!(dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:1:2::/64").unwrap()));
+    assert!(dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:1:1::/63").unwrap()));
+    assert!(!dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:1:3::/64").unwrap()));
+    assert!(dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:8000:0::/64").unwrap()));
+    assert!(!dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:8000:1::/64").unwrap()));
+    assert!(!dense_fast_set.overlaps_cidr(IpCidr::parse("2001:db8:7fff:ffff::/64").unwrap()));
+    let mut multi_cidrs: Vec<IpCidr> = vec![
+        IpCidr::parse("2000::/8").unwrap(),
+        IpCidr::parse("2200:0:0:0:0:0:0:10/128").unwrap(),
+        IpCidr::parse("2200:0:0:0:0:0:0:20/128").unwrap(),
+    ];
+    for i in 0u16..80 {
+        multi_cidrs.push(IpCidr::parse(&format!("2400:db8:{:x}::/48", i * 4)).unwrap());
+    }
+    multi_cidrs.push(IpCidr::parse("2400:db8:200::/40").unwrap());
+    let multi_set: IpCidrSet = IpCidrSet::from_cidrs(&multi_cidrs);
+    assert!(!multi_set.overlaps_cidr(IpCidr::parse("0000::/4").unwrap()));
+    assert!(multi_set.overlaps_cidr(IpCidr::parse("::/1").unwrap()));
+    assert!(!multi_set.overlaps_cidr(IpCidr::parse("3000::/32").unwrap()));
+    assert!(multi_set.overlaps_cidr(IpCidr::parse("2000:1234::/32").unwrap()));
+    assert!(!multi_set.overlaps_cidr(IpCidr::parse("2200::1/128").unwrap()));
+    assert!(multi_set.overlaps_cidr(IpCidr::parse("2200::10/128").unwrap()));
+    assert!(multi_set.overlaps_cidr(IpCidr::parse("2200::18/124").unwrap()));
+    assert!(!multi_set.overlaps_cidr(IpCidr::parse("2200::15/128").unwrap()));
+    assert!(multi_set.overlaps_cidr(IpCidr::parse("2400::/16").unwrap()));
+    assert!(!multi_set.overlaps_cidr(IpCidr::parse("2400:0fff::/32").unwrap()));
+    assert!(!multi_set.overlaps_cidr(IpCidr::parse("2400:0fff::/40").unwrap()));
+    assert!(multi_set.overlaps_cidr(IpCidr::parse("2400:db8::/32").unwrap()));
+    assert!(multi_set.overlaps_cidr(IpCidr::parse("2400:db8::/38").unwrap()));
+    assert!(multi_set.overlaps_cidr(IpCidr::parse("2400:db8:4::/48").unwrap()));
+    assert!(!multi_set.overlaps_cidr(IpCidr::parse("2400:db8:5::/48").unwrap()));
+    assert!(multi_set.overlaps_cidr(IpCidr::parse("2400:db8:201::/48").unwrap()));
+    assert!(!multi_set.overlaps_cidr(IpCidr::parse("2400:db8:3f0::/48").unwrap()));
+    let tiny_v6: IpCidrSet = IpCidrSet::parse_list(["2001:db8::/64", "3001:db8::/64"]).unwrap();
+    assert!(!tiny_v6.overlaps_cidr(IpCidr::parse("1000::/64").unwrap()));
+    assert!(tiny_v6.overlaps_cidr(IpCidr::parse("2001:db8::/64").unwrap()));
+    assert!(!tiny_v6.overlaps_cidr(IpCidr::parse("2500::/64").unwrap()));
+}

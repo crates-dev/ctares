@@ -2991,6 +2991,287 @@ impl BlockedBloomFilter {
         self.contains_batch_into(&refs, out);
     }
 
+    /// Inserts two fixed-lane 8-byte sub-window masks built with a single NEON `vqtbl1q_u8` lookup.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Mutable base byte pointer to the backing blocks.
+    /// - `usize` - Byte offset of the first target 8-byte sub-window.
+    /// - `usize` - Byte offset of the second target 8-byte sub-window.
+    /// - `u64` - Secondary 64-bit hash word for the first item.
+    /// - `u64` - Secondary 64-bit hash word for the second item.
+    /// - `&[uint8x16_t; 3]` - Preloaded NEON constants from [`Self::sub64_neon_consts`].
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of items (`0..=2`) that flipped at least one bit from `0` to `1`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn insert_2_sub64_neon(
+        base_u8: *mut u8,
+        idx0: usize,
+        idx1: usize,
+        h2_0: u64,
+        h2_1: u64,
+        consts: &[uint8x16_t; 3],
+    ) -> usize {
+        unsafe {
+            let h2_01: uint64x2_t = vsetq_lane_u64(h2_1, vdupq_n_u64(h2_0), 1);
+            let nib: uint8x16_t = vandq_u8(vreinterpretq_u8_u64(h2_01), consts[1]);
+            let masks_u8: uint8x16_t = vbicq_u8(vqtbl1q_u8(consts[0], nib), consts[2]);
+            let masks: uint64x2_t = vreinterpretq_u64_u8(masks_u8);
+            let m0: u64 = vgetq_lane_u64(masks, 0);
+            let m1: u64 = vgetq_lane_u64(masks, 1);
+            let w0_ptr: *mut u64 = base_u8.add(idx0).cast::<u64>();
+            let p0: u64 = u64::from_le(w0_ptr.read_unaligned());
+            w0_ptr.write_unaligned((p0 | m0).to_le());
+            let c0: usize = usize::from((m0 & !p0) != 0);
+            let w1_ptr: *mut u64 = base_u8.add(idx1).cast::<u64>();
+            let p1: u64 = u64::from_le(w1_ptr.read_unaligned());
+            w1_ptr.write_unaligned((p1 | m1).to_le());
+            c0 + usize::from((m1 & !p1) != 0)
+        }
+    }
+
+    /// Inserts a uniform-stride flat batch (`8..=32` bytes) into byte-offset sub-windows using hoisted ARMv8 `aes` and NEON `vqtbl1q_u8` masks.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Mutable base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`).
+    /// - `u32` - Configured hash count (`1..=8`).
+    /// - `*const u8` - Pointer to the first key (`len * stride` readable bytes).
+    /// - `usize` - Uniform key stride in `8..=32`.
+    /// - `usize` - Number of items (`>= BLOOM_BATCH_PREFETCH`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Count of items that mutated the filter.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn insert_flat_batch_stride_neon_aes(
+        base_u8: *mut u8,
+        units: usize,
+        k: u32,
+        start_ptr: *const u8,
+        stride: usize,
+        len: usize,
+    ) -> usize {
+        let units_u64: u64 = units as u64;
+        let is_long: bool = stride >= 17;
+        let step4: usize = stride * 4;
+        unsafe {
+            let consts: [uint8x16_t; 3] = Self::sub64_neon_consts(k);
+            let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
+            let spec_rk: uint8x16_t = vreinterpretq_u8_u64(veorq_u64(
+                key0,
+                vsetq_lane_u64(stride as u64, vdupq_n_u64(0), 0),
+            ));
+            let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
+            let mut cur_ptr: *const u8 = start_ptr;
+            let mut init: usize = 0;
+            while init < BLOOM_BATCH_PREFETCH {
+                let regs: [uint64x2_t; 4] = if is_long {
+                    hash_pair_4_stride_17_32_aarch64(cur_ptr, stride, spec_rk, key1)
+                } else {
+                    hash_pair_4_stride_8_16_aarch64(cur_ptr, stride, spec_rk, key1)
+                };
+                cur_ptr = cur_ptr.add(step4);
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let h1: u64 = vgetq_lane_u64(regs[lane], 0);
+                    let h2: u64 = vgetq_lane_u64(regs[lane], 1);
+                    let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                    ring[init + lane] = (idx, h2);
+                    Self::prefetch_write(base_u8.add(idx).cast::<u64>());
+                    lane += 1;
+                }
+                init += 4;
+            }
+            let main_end: usize = len - BLOOM_BATCH_PREFETCH;
+            let mut added: usize = 0;
+            let mut i: usize = 0;
+            while i + 4 <= main_end {
+                let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx0, h2_0): (usize, u64) = ring[s0];
+                let (idx1, h2_1): (usize, u64) = ring[s0 + 1];
+                let (idx2, h2_2): (usize, u64) = ring[s0 + 2];
+                let (idx3, h2_3): (usize, u64) = ring[s0 + 3];
+                let regs: [uint64x2_t; 4] = if is_long {
+                    hash_pair_4_stride_17_32_aarch64(cur_ptr, stride, spec_rk, key1)
+                } else {
+                    hash_pair_4_stride_8_16_aarch64(cur_ptr, stride, spec_rk, key1)
+                };
+                cur_ptr = cur_ptr.add(step4);
+                let nh1_0: u64 = vgetq_lane_u64(regs[0], 0);
+                let nh2_0: u64 = vgetq_lane_u64(regs[0], 1);
+                let nh1_1: u64 = vgetq_lane_u64(regs[1], 0);
+                let nh2_1: u64 = vgetq_lane_u64(regs[1], 1);
+                let nh1_2: u64 = vgetq_lane_u64(regs[2], 0);
+                let nh2_2: u64 = vgetq_lane_u64(regs[2], 1);
+                let nh1_3: u64 = vgetq_lane_u64(regs[3], 0);
+                let nh2_3: u64 = vgetq_lane_u64(regs[3], 1);
+                let nidx0: usize = (((nh1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx1: usize = (((nh1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx2: usize = (((nh1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx3: usize = (((nh1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                ring[s0] = (nidx0, nh2_0);
+                ring[s0 + 1] = (nidx1, nh2_1);
+                ring[s0 + 2] = (nidx2, nh2_2);
+                ring[s0 + 3] = (nidx3, nh2_3);
+                Self::prefetch_write(base_u8.add(nidx0).cast::<u64>());
+                Self::prefetch_write(base_u8.add(nidx1).cast::<u64>());
+                Self::prefetch_write(base_u8.add(nidx2).cast::<u64>());
+                Self::prefetch_write(base_u8.add(nidx3).cast::<u64>());
+                added += Self::insert_2_sub64_neon(base_u8, idx0, idx1, h2_0, h2_1, &consts);
+                added += Self::insert_2_sub64_neon(base_u8, idx2, idx3, h2_2, h2_3, &consts);
+                i += 4;
+            }
+            while i < main_end {
+                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                let (nh1, nh2): (u64, u64) = hash_pair(slice::from_raw_parts(cur_ptr, stride));
+                cur_ptr = cur_ptr.add(stride);
+                let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                ring[slot] = (nidx, nh2);
+                Self::prefetch_write(base_u8.add(nidx).cast::<u64>());
+                added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
+                i += 1;
+            }
+            while i < len {
+                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
+                i += 1;
+            }
+            added
+        }
+    }
+
+    /// Inserts a variable-length flat batch into byte-offset sub-windows using 4-way ARMv8 `aes` and NEON `vqtbl1q_u8` masks.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut u8` - Mutable base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`).
+    /// - `u32` - Configured hash count (`1..=8`).
+    /// - `*const u8` - Base pointer of the contiguous key buffer.
+    /// - `*const u32` - Base pointer of validated monotonic offsets (`len + 1` entries).
+    /// - `usize` - Number of items (`>= BLOOM_BATCH_PREFETCH`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Count of items that mutated the filter.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn insert_flat_batch_var_neon_aes(
+        base_u8: *mut u8,
+        units: usize,
+        k: u32,
+        data_ptr: *const u8,
+        off_ptr: *const u32,
+        len: usize,
+    ) -> usize {
+        let units_u64: u64 = units as u64;
+        unsafe {
+            let consts: [uint8x16_t; 3] = Self::sub64_neon_consts(k);
+            let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
+            let mut init: usize = 0;
+            while init < BLOOM_BATCH_PREFETCH {
+                let o0: usize = *off_ptr.add(init) as usize;
+                let o1: usize = *off_ptr.add(init + 1) as usize;
+                let o2: usize = *off_ptr.add(init + 2) as usize;
+                let o3: usize = *off_ptr.add(init + 3) as usize;
+                let o4: usize = *off_ptr.add(init + 4) as usize;
+                let hashes: [(u64, u64); 4] = hash_pair_4_aarch64_aes(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                );
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let (h1, h2): (u64, u64) = hashes[lane];
+                    let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                    ring[init + lane] = (idx, h2);
+                    Self::prefetch_write(base_u8.add(idx).cast::<u64>());
+                    lane += 1;
+                }
+                init += 4;
+            }
+            let main_end: usize = len - BLOOM_BATCH_PREFETCH;
+            let mut added: usize = 0;
+            let mut i: usize = 0;
+            while i + 4 <= main_end {
+                let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx0, h2_0): (usize, u64) = ring[s0];
+                let (idx1, h2_1): (usize, u64) = ring[s0 + 1];
+                let (idx2, h2_2): (usize, u64) = ring[s0 + 2];
+                let (idx3, h2_3): (usize, u64) = ring[s0 + 3];
+                let next: usize = i + BLOOM_BATCH_PREFETCH;
+                let o0: usize = *off_ptr.add(next) as usize;
+                let o1: usize = *off_ptr.add(next + 1) as usize;
+                let o2: usize = *off_ptr.add(next + 2) as usize;
+                let o3: usize = *off_ptr.add(next + 3) as usize;
+                let o4: usize = *off_ptr.add(next + 4) as usize;
+                let [
+                    (nh1_0, nh2_0),
+                    (nh1_1, nh2_1),
+                    (nh1_2, nh2_2),
+                    (nh1_3, nh2_3),
+                ]: [(u64, u64); 4] = hash_pair_4_aarch64_aes(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                );
+                let nidx0: usize = (((nh1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx1: usize = (((nh1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx2: usize = (((nh1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx3: usize = (((nh1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                ring[s0] = (nidx0, nh2_0);
+                ring[s0 + 1] = (nidx1, nh2_1);
+                ring[s0 + 2] = (nidx2, nh2_2);
+                ring[s0 + 3] = (nidx3, nh2_3);
+                Self::prefetch_write(base_u8.add(nidx0).cast::<u64>());
+                Self::prefetch_write(base_u8.add(nidx1).cast::<u64>());
+                Self::prefetch_write(base_u8.add(nidx2).cast::<u64>());
+                Self::prefetch_write(base_u8.add(nidx3).cast::<u64>());
+                added += Self::insert_2_sub64_neon(base_u8, idx0, idx1, h2_0, h2_1, &consts);
+                added += Self::insert_2_sub64_neon(base_u8, idx2, idx3, h2_2, h2_3, &consts);
+                i += 4;
+            }
+            while i < main_end {
+                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                let next: usize = i + BLOOM_BATCH_PREFETCH;
+                let s: usize = *off_ptr.add(next) as usize;
+                let e: usize = *off_ptr.add(next + 1) as usize;
+                let (nh1, nh2): (u64, u64) =
+                    hash_pair(slice::from_raw_parts(data_ptr.add(s), e - s));
+                let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                ring[slot] = (nidx, nh2);
+                Self::prefetch_write(base_u8.add(nidx).cast::<u64>());
+                added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
+                i += 1;
+            }
+            while i < len {
+                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
+                i += 1;
+            }
+            added
+        }
+    }
+
     /// Inserts a contiguous flat-buffer batch of elements described by prefix-sum `offsets` (`offsets.len() == count + 1`).
     ///
     /// # Arguments
@@ -3002,7 +3283,8 @@ impl BlockedBloomFilter {
     ///
     /// - `usize` - Count of items that mutated the filter.
     pub fn insert_flat_batch(&mut self, data: &[u8], offsets: &[u32]) -> usize {
-        let (len, _): (usize, Option<(usize, usize)>) = validate_flat_offsets(data.len(), offsets);
+        let (len, uniform_info): (usize, Option<(usize, usize)>) =
+            validate_flat_offsets(data.len(), offsets);
         if len == 0 {
             return 0;
         }
@@ -3028,6 +3310,31 @@ impl BlockedBloomFilter {
         } else {
             self.bit_len() >> 9
         };
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_feature = "aes", target_os = "macos"))]
+        if is_half {
+            let k: u32 = self.hash_count();
+            let Self { blocks, .. } = self;
+            let base_u8: *mut u8 = blocks.as_mut_ptr().cast::<u8>();
+            if let Some((first_start, stride)) = uniform_info
+                && (8..=32).contains(&stride)
+            {
+                return unsafe {
+                    Self::insert_flat_batch_stride_neon_aes(
+                        base_u8,
+                        units,
+                        k,
+                        data_ptr.add(first_start),
+                        stride,
+                        len,
+                    )
+                };
+            }
+            return unsafe {
+                Self::insert_flat_batch_var_neon_aes(base_u8, units, k, data_ptr, off_ptr, len)
+            };
+        }
+        let _: Option<(usize, usize)> = uniform_info;
         let units_u64: u64 = units as u64;
         let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
         let mut init: usize = 0;

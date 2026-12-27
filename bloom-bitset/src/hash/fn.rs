@@ -897,6 +897,114 @@ pub(crate) unsafe fn hash_pair_4_regs_aarch64_aes(
     }
 }
 
+/// Computes four independent 128-bit hardware AES digests for uniform-stride `8..=16`-byte flat keys on ARMv8 `aes`.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to the first key (`4 * stride` readable bytes).
+/// - `usize` - Uniform key stride in `8..=16`.
+/// - `uint8x16_t` - Pre-XORed round key `AES_KEY0 ^ stride`.
+/// - `uint8x16_t` - Preloaded `AES_KEY1`.
+///
+/// # Returns
+///
+/// - `[uint64x2_t; 4]` - Four register-resident `(h1, h2)` digests matching [`hash_pair`].
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+#[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+#[inline(always)]
+pub(crate) unsafe fn hash_pair_4_stride_8_16_aarch64(
+    p0: *const u8,
+    stride: usize,
+    spec_rk: uint8x16_t,
+    key1: uint8x16_t,
+) -> [uint64x2_t; 4] {
+    unsafe {
+        let p1: *const u8 = p0.add(stride);
+        let p2: *const u8 = p1.add(stride);
+        let p3: *const u8 = p2.add(stride);
+        let (i0, i1, i2, i3): (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) = if stride == 8 {
+            let zero8: uint8x8_t = vdup_n_u8(0);
+            (
+                vcombine_u8(vld1_u8(p0), zero8),
+                vcombine_u8(vld1_u8(p1), zero8),
+                vcombine_u8(vld1_u8(p2), zero8),
+                vcombine_u8(vld1_u8(p3), zero8),
+            )
+        } else {
+            let off: usize = stride - 8;
+            (
+                vcombine_u8(vld1_u8(p0), vld1_u8(p0.add(off))),
+                vcombine_u8(vld1_u8(p1), vld1_u8(p1.add(off))),
+                vcombine_u8(vld1_u8(p2), vld1_u8(p2.add(off))),
+                vcombine_u8(vld1_u8(p3), vld1_u8(p3.add(off))),
+            )
+        };
+        let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(i0, spec_rk));
+        let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(i1, spec_rk));
+        let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(i2, spec_rk));
+        let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(i3, spec_rk));
+        [
+            vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, key1))),
+            vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, key1))),
+            vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, key1))),
+            vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, key1))),
+        ]
+    }
+}
+
+/// Computes four independent 128-bit hardware AES digests for uniform-stride `17..=32`-byte flat keys on ARMv8 `aes`.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to the first key (`4 * stride` readable bytes).
+/// - `usize` - Uniform key stride in `17..=32`.
+/// - `uint8x16_t` - Pre-XORed round key `AES_KEY0 ^ stride`.
+/// - `uint8x16_t` - Preloaded `AES_KEY1`.
+///
+/// # Returns
+///
+/// - `[uint64x2_t; 4]` - Four register-resident `(h1, h2)` digests matching [`hash_pair`].
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+#[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+#[inline(always)]
+pub(crate) unsafe fn hash_pair_4_stride_17_32_aarch64(
+    p0: *const u8,
+    stride: usize,
+    spec_rk: uint8x16_t,
+    key1: uint8x16_t,
+) -> [uint64x2_t; 4] {
+    unsafe {
+        let p1: *const u8 = p0.add(stride);
+        let p2: *const u8 = p1.add(stride);
+        let p3: *const u8 = p2.add(stride);
+        let off: usize = stride - 16;
+        let lo0: uint8x16_t = vld1q_u8(p0);
+        let lo1: uint8x16_t = vld1q_u8(p1);
+        let lo2: uint8x16_t = vld1q_u8(p2);
+        let lo3: uint8x16_t = vld1q_u8(p3);
+        let hi0: uint8x16_t = vld1q_u8(p0.add(off));
+        let hi1: uint8x16_t = vld1q_u8(p1.add(off));
+        let hi2: uint8x16_t = vld1q_u8(p2.add(off));
+        let hi3: uint8x16_t = vld1q_u8(p3.add(off));
+        let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo0, spec_rk));
+        let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi0, key1));
+        let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo1, spec_rk));
+        let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi1, key1));
+        let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo2, spec_rk));
+        let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi2, key1));
+        let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo3, spec_rk));
+        let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi3, key1));
+        [
+            vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))),
+            vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))),
+            vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))),
+            vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))),
+        ]
+    }
+}
+
 /// Computes four independent `(h1, h2)` digest pairs inside an ARMv8 `aes`-enabled caller with full inlining of 4-way AES on `17..=32`-byte keys.
 ///
 /// # Arguments

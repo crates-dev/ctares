@@ -1154,3 +1154,66 @@ fn test_round92_hll_estimate_fixed_point_lut_and_high_registers() {
     let exp_hi: f64 = 0.709 * 64.0 * 64.0 / sum_hi;
     assert!((hll_hi.estimate() - exp_hi).abs() < 1e-3);
 }
+
+#[test]
+fn test_round94_blocked_flat_batch_stride_and_var_neon_aes_coverage() {
+    for &stride in &[5usize, 8, 12, 24, 32, 40] {
+        for &count in &[37usize, 43] {
+            let mut data: Vec<u8> = b"HDR".to_vec();
+            let mut offsets: Vec<u32> = vec![3];
+            let mut items: Vec<Vec<u8>> = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut key: Vec<u8> = Vec::with_capacity(stride);
+                for b in 0..stride {
+                    key.push(b'a' + (((i * 7 + b * 3) % 26) as u8));
+                }
+                data.extend_from_slice(&key);
+                offsets.push(data.len() as u32);
+                items.push(key);
+            }
+            let mut bf_flat: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+            let mut bf_ref: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+            let added_flat: usize = bf_flat.insert_flat_batch(&data, &offsets);
+            let mut added_ref: usize = 0;
+            for item in &items {
+                added_ref += usize::from(bf_ref.insert(item));
+            }
+            assert_eq!(added_flat, added_ref);
+            assert_eq!(bf_flat.to_bytes(), bf_ref.to_bytes());
+            assert_eq!(bf_flat.insert_flat_batch(&data, &offsets), 0);
+            if stride == 24 && count == 37 {
+                let mut bf_wide: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 12);
+                let mut bf_wide_ref: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 12);
+                let added_wide: usize = bf_wide.insert_flat_batch(&data, &offsets);
+                let mut added_wide_ref: usize = 0;
+                for item in &items {
+                    added_wide_ref += usize::from(bf_wide_ref.insert(item));
+                }
+                assert_eq!(added_wide, added_wide_ref);
+                assert_eq!(bf_wide.to_bytes(), bf_wide_ref.to_bytes());
+            }
+        }
+    }
+    let mut var_data: Vec<u8> = Vec::new();
+    let mut var_offs: Vec<u32> = vec![0];
+    let mut var_items: Vec<Vec<u8>> = Vec::new();
+    for i in 0..37usize {
+        let len: usize = 6 + (i % 29);
+        let item: Vec<u8> = (0..len)
+            .map(|b: usize| b'A' + (((i * 5 + b * 11) % 26) as u8))
+            .collect();
+        var_data.extend_from_slice(&item);
+        var_offs.push(var_data.len() as u32);
+        var_items.push(item);
+    }
+    let mut bf_var: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 6);
+    let mut bf_var_ref: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 6);
+    let added_var: usize = bf_var.insert_flat_batch(&var_data, &var_offs);
+    let mut added_var_ref: usize = 0;
+    for item in &var_items {
+        added_var_ref += usize::from(bf_var_ref.insert(item));
+    }
+    assert_eq!(added_var, added_var_ref);
+    assert_eq!(bf_var.to_bytes(), bf_var_ref.to_bytes());
+    assert_eq!(bf_var.insert_flat_batch(&var_data, &var_offs), 0);
+}
