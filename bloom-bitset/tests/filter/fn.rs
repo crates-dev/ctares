@@ -1024,3 +1024,24 @@ fn test_round71_blocked_contains_batch_mixed_half_and_wide_coverage() {
         }
     }
 }
+
+#[test]
+fn test_round76_hll_and_counting_batch_tail_coverage() {
+    let owned: Vec<String> = (0..19_usize)
+        .map(|i: usize| format!("tail-batch-key-{i:04}"))
+        .collect();
+    let refs: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+    let mut hll_batch: HyperLogLog = HyperLogLog::new(10);
+    let mut hll_ref: HyperLogLog = HyperLogLog::new(10);
+    hll_batch.insert_batch(&refs);
+    hll_batch.insert_batch(&refs);
+    for &item in &refs {
+        hll_ref.insert(item);
+    }
+    assert_eq!(hll_batch, hll_ref);
+    let mut cbf_batch: CountingBloomFilter = CountingBloomFilter::with_slots(256, 5);
+    cbf_batch.insert_batch(&refs);
+    for &item in &refs {
+        assert!(cbf_batch.contains(item));
+    }
+}

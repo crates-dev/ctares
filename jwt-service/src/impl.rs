@@ -4435,12 +4435,14 @@ impl JwtService {
     ///
     /// - `Option<Result<ExtraJwtClaims, JwtValidationError>>` - Fast-path outcome or `None` to fall back.
     #[inline]
-    fn parse_extra_claims_from_payload(
+    fn parse_extra_claims_from_payload<const PLAIN_ASCII: bool>(
         payload_slice: &[u8],
         validation: &Validation,
         now: u64,
     ) -> Option<Result<ExtraJwtClaims, JwtValidationError>> {
-        if let Some((sub, iss, exp, iat, saw_aud, extra)) = parse_extra_claims_fast(payload_slice) {
+        if let Some((sub, iss, exp, iat, saw_aud, extra)) =
+            parse_extra_claims_fast::<PLAIN_ASCII>(payload_slice)
+        {
             if validation.validate_aud && saw_aud {
                 return None;
             }
@@ -4509,7 +4511,7 @@ impl JwtService {
             return None;
         }
         let outcome: Option<Result<ExtraJwtClaims, JwtValidationError>> =
-            Self::parse_extra_claims_from_payload(
+            Self::parse_extra_claims_from_payload::<false>(
                 scratch.get_payload_buf().as_slice(),
                 validation,
                 now,
@@ -4551,13 +4553,25 @@ impl JwtService {
                 if payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
                     let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
                         [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
-                    let decoded_len: usize = unsafe {
-                        b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>())?
+                    let (decoded_len, plain_ascii): (usize, bool) = unsafe {
+                        b64url_decode_raw_plain(payload_b64, stack_buf.as_mut_ptr().cast::<u8>())?
                     };
                     let payload_slice: &[u8] = unsafe {
                         slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len)
                     };
-                    return Self::parse_extra_claims_from_payload(payload_slice, validation, now);
+                    return if plain_ascii {
+                        Self::parse_extra_claims_from_payload::<true>(
+                            payload_slice,
+                            validation,
+                            now,
+                        )
+                    } else {
+                        Self::parse_extra_claims_from_payload::<false>(
+                            payload_slice,
+                            validation,
+                            now,
+                        )
+                    };
                 }
                 Self::validate_token_extra_payload_slow(scratch, payload_b64, validation, now)
             });
@@ -5196,6 +5210,16 @@ impl JwtService {
                                     cached_pre64_x86 = None;
                                 }
                             }
+                            if shared_96
+                                && unsafe {
+                                    let m0: bool =
+                                        eq_16_bytes(b0.as_ptr().add(85), b1.as_ptr().add(85))
+                                            & eq_16_bytes(b0.as_ptr().add(85), b2.as_ptr().add(85));
+                                    m0 & eq_16_bytes(b0.as_ptr().add(85), b3.as_ptr().add(85))
+                                }
+                            {
+                                quad_b64_prefix_blocks = 1;
+                            }
                             #[cfg(target_arch = "aarch64")]
                             #[cfg(target_endian = "little")]
                             #[cfg(any(target_feature = "sha2", target_os = "macos"))]
@@ -5214,7 +5238,6 @@ impl JwtService {
                                         )
                                     };
                                     if shared_112 {
-                                        quad_b64_prefix_blocks = 1;
                                         let pre12: Sha256W012Pre = match cached_pre64_w012 {
                                             Some(p)
                                                 if unsafe {

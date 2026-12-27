@@ -112,6 +112,37 @@ fn extract_pair(bytes: &[u8], seed: u64) -> (u64, u64) {
     }
 }
 
+/// Computes four independent WyHash-style 64-bit digests in parallel for 4x multiplication ILP.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First input byte slice.
+/// - `&[u8]` - Second input byte slice.
+/// - `&[u8]` - Third input byte slice.
+/// - `&[u8]` - Fourth input byte slice.
+///
+/// # Returns
+///
+/// - `[u64; 4]` - Four well-mixed 64-bit digests matching [`hash_one`] bit-for-bit.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn hash_one_4(k0: &[u8], k1: &[u8], k2: &[u8], k3: &[u8]) -> [u64; 4] {
+    let s0: u64 = FNV_OFFSET ^ (k0.len() as u64);
+    let s1: u64 = FNV_OFFSET ^ (k1.len() as u64);
+    let s2: u64 = FNV_OFFSET ^ (k2.len() as u64);
+    let s3: u64 = FNV_OFFSET ^ (k3.len() as u64);
+    let (a0, b0): (u64, u64) = extract_pair(k0, s0);
+    let (a1, b1): (u64, u64) = extract_pair(k1, s1);
+    let (a2, b2): (u64, u64) = extract_pair(k2, s2);
+    let (a3, b3): (u64, u64) = extract_pair(k3, s3);
+    [
+        wymix(a0 ^ MIX_M2, b0 ^ s0),
+        wymix(a1 ^ MIX_M2, b1 ^ s1),
+        wymix(a2 ^ MIX_M2, b2 ^ s2),
+        wymix(a3 ^ MIX_M2, b3 ^ s3),
+    ]
+}
+
 /// Computes one fast WyHash-style 64-bit digest of `bytes`.
 ///
 /// # Arguments

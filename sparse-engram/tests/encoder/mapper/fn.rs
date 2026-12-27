@@ -405,3 +405,22 @@ fn encoder_round64_ascii_and_unicode_fast_path_coverage() {
     }
     assert_eq!(enc.encode_text(&many_words).len(), 32);
 }
+
+#[test]
+fn encoder_round76_compact32_voter_and_fallback_coverage() {
+    let enc: SdrEncoder = SdrEncoder::new(SdrConfig::compact(), EncoderConfig::default());
+    assert_eq!(enc.encode_text("the and for").len(), 32);
+    assert_eq!(enc.encode_text("a").len(), 32);
+    assert_eq!(enc.encode_text("a b c").len(), 32);
+    assert_eq!(enc.encode_bytes(b"compact32-byte-payload").len(), 32);
+    assert_eq!(enc.encode_text("   ").len(), 0);
+    let mut many_words: String = String::with_capacity(5_100 * 7);
+    for idx in 0..5_050_usize {
+        many_words.push_str(&format!("w{idx} "));
+    }
+    assert_eq!(enc.encode_text(&many_words).len(), 32);
+    let mut no_ng_cfg: EncoderConfig = EncoderConfig::default();
+    no_ng_cfg.set_use_char_ngrams(false);
+    let enc_no_ng: SdrEncoder = SdrEncoder::new(SdrConfig::compact(), no_ng_cfg);
+    assert_eq!(enc_no_ng.encode_text("alpha beta gamma").len(), 32);
+}

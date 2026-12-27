@@ -1577,46 +1577,7 @@ impl<N> ConsistentHashRing<N> {
         unsafe { self.resolve_overflow_packed32_cold(qh, entry, k20_shift, p32_ptr, val_ptr) }
     }
 
-    /// Cold out-of-line resolver for four `radix_inline` entries when at least one lane overflows or ties.
-    ///
-    /// # Arguments
-    ///
-    /// - `&'a self` - Non-empty consistent hash ring.
-    /// - `[u64; 4]` - Four query hashes.
-    /// - `[u32; 4]` - Four loaded `radix_inline` entries.
-    /// - `(u32, u32)` - `(k6_shift, k20_shift)` bit shifts.
-    /// - `*const u32` - Base pointer to `self.ring_packed32`.
-    /// - `*const N` - Base pointer to `self.values`.
-    /// - `*mut Option<&'a N>` - Destination pointer for four output slots.
-    #[cold]
-    #[inline(never)]
-    unsafe fn resolve_quad_inline_cold<'a>(
-        &'a self,
-        qhs: [u64; 4],
-        es: [u32; 4],
-        shifts: (u32, u32),
-        p32_ptr: *const u32,
-        val_ptr: *const N,
-        dst: *mut Option<&'a N>,
-    ) {
-        let (k6_shift, k20_shift): (u32, u32) = shifts;
-        unsafe {
-            dst.write(Some(self.resolve_inline_entry(
-                qhs[0], es[0], k6_shift, k20_shift, p32_ptr, val_ptr,
-            )));
-            dst.add(1).write(Some(self.resolve_inline_entry(
-                qhs[1], es[1], k6_shift, k20_shift, p32_ptr, val_ptr,
-            )));
-            dst.add(2).write(Some(self.resolve_inline_entry(
-                qhs[2], es[2], k6_shift, k20_shift, p32_ptr, val_ptr,
-            )));
-            dst.add(3).write(Some(self.resolve_inline_entry(
-                qhs[3], es[3], k6_shift, k20_shift, p32_ptr, val_ptr,
-            )));
-        }
-    }
-
-    /// Resolves four `radix_inline` entries directly into `dst` with a single combined fast-path branch.
+    /// Resolves four `radix_inline` entries directly into `dst`, handling inline lanes branchlessly and dispatching only individual overflowing or tying lanes to cold resolvers.
     ///
     /// # Arguments
     ///
@@ -1638,7 +1599,7 @@ impl<N> ConsistentHashRing<N> {
         val_ptr: *const N,
         dst: *mut Option<&'a N>,
     ) {
-        let (k6_shift, _): (u32, u32) = shifts;
+        let (k6_shift, k20_shift): (u32, u32) = shifts;
         let e0: u32 = es[0];
         let e1: u32 = es[1];
         let e2: u32 = es[2];
@@ -1659,7 +1620,30 @@ impl<N> ConsistentHashRing<N> {
         let tie_any: bool = tie_lo | tie_hi;
         unsafe {
             if ov_neg | tie_any {
-                self.resolve_quad_inline_cold(qhs, es, shifts, p32_ptr, val_ptr, dst);
+                let tks: [u32; 4] = [tk0, tk1, tk2, tk3];
+                let ks: [u32; 4] = [k0, k1, k2, k3];
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let e: u32 = es[lane];
+                    let tk: u32 = tks[lane];
+                    let k: u32 = ks[lane];
+                    let node: &N = if (e as i32) >= 0 && tk != k {
+                        let idx: usize = if tk < k {
+                            (e & PACKED32_NODE_MASK) as usize
+                        } else {
+                            ((e >> RADIX_BITS) & PACKED32_NODE_MASK) as usize
+                        };
+                        &*val_ptr.add(idx)
+                    } else if (e as i32) < 0 {
+                        self.resolve_overflow_packed32_cold(
+                            qhs[lane], e, k20_shift, p32_ptr, val_ptr,
+                        )
+                    } else {
+                        self.resolve_tie_exact_cold(qhs[lane])
+                    };
+                    dst.add(lane).write(Some(node));
+                    lane += 1;
+                }
             } else {
                 let n0: usize = if tk0 < k0 {
                     (e0 & PACKED32_NODE_MASK) as usize

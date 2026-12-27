@@ -126,6 +126,33 @@ impl SdrEncoder {
     /// - `bool` - Whether `text` carries explicit negation polarity.
     #[must_use]
     pub(crate) fn text_has_negation(text: &str) -> bool {
+        if text.is_ascii() {
+            let bytes: &[u8] = text.as_bytes();
+            let len: usize = bytes.len();
+            let mut idx: usize = 0;
+            while idx < len {
+                let b: u8 = bytes[idx];
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'\'' {
+                    let start: usize = idx;
+                    idx += 1;
+                    while idx < len {
+                        let nb: u8 = bytes[idx];
+                        if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'\'' {
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let trimmed: &str = text[start..idx].trim_matches(CHAR_APOSTROPHE);
+                    if !trimmed.is_empty() && Self::is_en_negation_raw(trimmed) {
+                        return true;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            return false;
+        }
         let mut word: String = String::new();
         for ch in text.chars() {
             if Self::is_zh_negation_char(ch) {
@@ -174,6 +201,9 @@ impl SdrEncoder {
     /// - `Vec<String>` - Unique compound identifiers in order of appearance.
     #[must_use]
     pub(crate) fn extract_compound_ids(text: &str) -> Vec<String> {
+        if !text.bytes().any(|b: u8| b == b'-' || b == b'.') {
+            return Vec::new();
+        }
         let mut ids: Vec<String> = Vec::new();
         let mut word_run: String = String::new();
         for ch in text.chars() {
@@ -754,10 +784,22 @@ impl SdrEncoder {
     /// # Returns
     ///
     /// - `bool` - Whether `raw` is an English negation token.
-    #[inline(always)]
+    #[inline]
     fn is_en_negation_raw(raw: &str) -> bool {
-        let lower: String = raw.to_lowercase();
-        Self::is_en_negation(&lower)
+        let bytes: &[u8] = raw.as_bytes();
+        let len: usize = bytes.len();
+        if !(EN_NEGATION_MIN_LEN..=EN_NEGATION_MAX_LEN).contains(&len) || !bytes.is_ascii() {
+            return false;
+        }
+        let mut buf: [u8; EN_NEGATION_MAX_LEN] = [0; EN_NEGATION_MAX_LEN];
+        let mut idx: usize = 0;
+        while idx < len {
+            buf[idx] = bytes[idx].to_ascii_lowercase();
+            idx += 1;
+        }
+        // SAFETY: Every byte in `buf[..len]` is valid ASCII.
+        let lower: &str = unsafe { from_utf8_unchecked(&buf[..len]) };
+        Self::is_en_negation(lower)
     }
 
     /// Returns `true` when `ch` can appear inside a grounding/encoding word including contractions and IDs.
@@ -850,7 +892,7 @@ impl SdrEncoder {
     ///
     /// - `&str` - Input UTF-8 text.
     /// - `F` - Callback receiving `(term, is_cjk)` for each emitted term slice.
-    fn for_each_grounding_term<F>(text: &str, mut emit: F)
+    pub(crate) fn for_each_grounding_term<F>(text: &str, mut emit: F)
     where
         F: FnMut(&str, bool),
     {
@@ -1242,6 +1284,9 @@ impl SdrEncoder {
         let is_pow2: bool = block_size.is_power_of_two();
         let mask: u64 = u64::from(block_size - 1);
         let max_features: usize = unigrams.len().max(bigrams.len()).max(ngrams.len());
+        if block_size == VOTE_U16_BLOCK_SIZE_32 && max_features <= VOTE_U16_SAFE_MAX_FEATURES_32 {
+            return Self::vote_text_blocks_u16_32(width, num_blocks, unigrams, bigrams, ngrams);
+        }
         if block_size == VOTE_U16_BLOCK_SIZE && max_features <= VOTE_U16_SAFE_MAX_FEATURES {
             return Self::vote_text_blocks_u16_64(width, num_blocks, unigrams, bigrams, ngrams);
         }
@@ -1309,6 +1354,202 @@ impl SdrEncoder {
             bits.push(block_idx * block_size + Self::take_best_block_offset(votes));
         }
         Sdr::from_sorted_unchecked(width, bits)
+    }
+
+    /// Runs per-block argmax voting in compact 64-byte `[u16; 32]` L1 storage with unchecked non-saturating accumulation and SIMD tree-max argmax.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Total SDR width `N`.
+    /// - `u16` - Number of 32-slot blocks `N / 32`.
+    /// - `&[(u64, u32)]` - Deduplicated `(hash, weight)` unigram features (`len <= VOTE_U16_SAFE_MAX_FEATURES_32`).
+    /// - `&[u64]` - Deduplicated ordered adjacent bigram hashes (`len <= VOTE_U16_SAFE_MAX_FEATURES_32`).
+    /// - `&[u64]` - Deduplicated character n-gram hashes (`len <= VOTE_U16_SAFE_MAX_FEATURES_32`).
+    ///
+    /// # Returns
+    ///
+    /// - `Sdr` - Strictly sorted full sparse block code.
+    fn vote_text_blocks_u16_32(
+        width: u16,
+        num_blocks: u16,
+        unigrams: &[(u64, u32)],
+        bigrams: &[u64],
+        ngrams: &[u64],
+    ) -> Sdr {
+        let mut votes: [u16; 32] = [0; 32];
+        let mut bits: Vec<u16> = Vec::with_capacity(usize::from(num_blocks));
+        for block_idx in 0..num_blocks {
+            let salt: u64 = (u64::from(block_idx) + 1).wrapping_mul(BLOCK_SALT_STEP);
+            let rem: u16 = block_idx % FEATURE_BLOCK_STRIDE;
+            if (rem == 0 || unigrams.is_empty()) && !ngrams.is_empty() {
+                Self::accumulate_unit_votes_u16_32(&mut votes, ngrams, salt);
+            } else if rem == BIGRAM_BLOCK_REM && !bigrams.is_empty() {
+                Self::accumulate_unit_votes_u16_32(&mut votes, bigrams, salt);
+            } else {
+                Self::accumulate_weighted_votes_u16_32(&mut votes, unigrams, salt);
+            }
+            bits.push(
+                block_idx * VOTE_U16_BLOCK_SIZE_32
+                    + Self::take_best_block_offset_u16_32(&mut votes),
+            );
+        }
+        Sdr::from_sorted_unchecked(width, bits)
+    }
+
+    /// Accumulates unit-weight feature hashes into a 32-slot `u16` vote array with 4-way unrolled mixing and zero bounds checks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u16; 32]` - Per-block 32-slot vote counters.
+    /// - `&[u64]` - Deduplicated feature hashes (`len <= VOTE_U16_SAFE_MAX_FEATURES_32`).
+    /// - `u64` - Per-block mixing salt.
+    fn accumulate_unit_votes_u16_32(votes: &mut [u16; 32], hashes: &[u64], salt: u64) {
+        let (quads, rem): (&[[u64; 4]], &[u64]) = hashes.as_chunks::<4>();
+        for quad in quads {
+            let o0: usize = (SeededRng::mix64(quad[0] ^ salt) & 31) as usize;
+            let o1: usize = (SeededRng::mix64(quad[1] ^ salt) & 31) as usize;
+            let o2: usize = (SeededRng::mix64(quad[2] ^ salt) & 31) as usize;
+            let o3: usize = (SeededRng::mix64(quad[3] ^ salt) & 31) as usize;
+            votes[o0] += 1;
+            votes[o1] += 1;
+            votes[o2] += 1;
+            votes[o3] += 1;
+        }
+        for &hash in rem {
+            let offset: usize = (SeededRng::mix64(hash ^ salt) & 31) as usize;
+            votes[offset] += 1;
+        }
+    }
+
+    /// Accumulates weighted feature hashes into a 32-slot `u16` vote array with 4-way unrolled mixing and zero bounds checks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u16; 32]` - Per-block 32-slot vote counters.
+    /// - `&[(u64, u32)]` - Deduplicated `(hash, weight)` entries (`len <= VOTE_U16_SAFE_MAX_FEATURES_32`).
+    /// - `u64` - Per-block mixing salt.
+    fn accumulate_weighted_votes_u16_32(votes: &mut [u16; 32], items: &[(u64, u32)], salt: u64) {
+        let len: usize = items.len();
+        let mut idx: usize = 0;
+        while idx + 4 <= len {
+            let (h0, w0): (u64, u32) = items[idx];
+            let (h1, w1): (u64, u32) = items[idx + 1];
+            let (h2, w2): (u64, u32) = items[idx + 2];
+            let (h3, w3): (u64, u32) = items[idx + 3];
+            let o0: usize = (SeededRng::mix64(h0 ^ salt) & 31) as usize;
+            let o1: usize = (SeededRng::mix64(h1 ^ salt) & 31) as usize;
+            let o2: usize = (SeededRng::mix64(h2 ^ salt) & 31) as usize;
+            let o3: usize = (SeededRng::mix64(h3 ^ salt) & 31) as usize;
+            votes[o0] += w0 as u16;
+            votes[o1] += w1 as u16;
+            votes[o2] += w2 as u16;
+            votes[o3] += w3 as u16;
+            idx += 4;
+        }
+        while idx < len {
+            let (hash, weight): (u64, u32) = items[idx];
+            let offset: usize = (SeededRng::mix64(hash ^ salt) & 31) as usize;
+            votes[offset] += weight as u16;
+            idx += 1;
+        }
+    }
+
+    /// Returns the lowest offset achieving the strictly highest vote in `[u16; 32]` and clears all 32 slots to zero.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u16; 32]` - Per-block 32-slot vote buffer, cleared in place.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Winning intra-block offset (`0..32`).
+    fn take_best_block_offset_u16_32(votes: &mut [u16; 32]) -> u16 {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: Fixed 32-element `[u16; 32]` slice on little-endian aarch64.
+            unsafe {
+                let ptr: *mut u16 = votes.as_mut_ptr();
+                let zero: uint16x8_t = vdupq_n_u16(0);
+                let v0: uint16x8_t = vld1q_u16(ptr);
+                let v1: uint16x8_t = vld1q_u16(ptr.add(8));
+                let v2: uint16x8_t = vld1q_u16(ptr.add(16));
+                let v3: uint16x8_t = vld1q_u16(ptr.add(24));
+                vst1q_u16(ptr, zero);
+                vst1q_u16(ptr.add(8), zero);
+                vst1q_u16(ptr.add(16), zero);
+                vst1q_u16(ptr.add(24), zero);
+                let m01: uint16x8_t = vmaxq_u16(v0, v1);
+                let m23: uint16x8_t = vmaxq_u16(v2, v3);
+                let max_val: u16 = vmaxvq_u16(vmaxq_u16(m01, m23));
+                let vm: uint16x8_t = vdupq_n_u16(max_val);
+                let bw: uint8x16_t = vld1q_u8(VOTE_BIT_WEIGHTS_16.as_ptr());
+                let eq01: uint8x16_t = vandq_u8(
+                    vuzp1q_u8(
+                        vreinterpretq_u8_u16(vceqq_u16(v0, vm)),
+                        vreinterpretq_u8_u16(vceqq_u16(v1, vm)),
+                    ),
+                    bw,
+                );
+                let eq23: uint8x16_t = vandq_u8(
+                    vuzp1q_u8(
+                        vreinterpretq_u8_u16(vceqq_u16(v2, vm)),
+                        vreinterpretq_u8_u16(vceqq_u16(v3, vm)),
+                    ),
+                    bw,
+                );
+                let p03: uint8x16_t = vpaddq_u8(eq01, eq23);
+                let p03: uint8x16_t = vpaddq_u8(p03, p03);
+                let mask32: u32 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(p03, p03)), 0) as u32;
+                mask32.trailing_zeros() as u16
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: SSE2 is baseline on x86_64 and all vote values are bounded below `i16::MAX`.
+            unsafe {
+                let ptr: *mut u16 = votes.as_mut_ptr();
+                let zero: __m128i = _mm_setzero_si128();
+                let v0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+                let v1: __m128i = _mm_loadu_si128(ptr.add(8).cast::<__m128i>());
+                let v2: __m128i = _mm_loadu_si128(ptr.add(16).cast::<__m128i>());
+                let v3: __m128i = _mm_loadu_si128(ptr.add(24).cast::<__m128i>());
+                _mm_storeu_si128(ptr.cast::<__m128i>(), zero);
+                _mm_storeu_si128(ptr.add(8).cast::<__m128i>(), zero);
+                _mm_storeu_si128(ptr.add(16).cast::<__m128i>(), zero);
+                _mm_storeu_si128(ptr.add(24).cast::<__m128i>(), zero);
+                let m01: __m128i = _mm_max_epi16(v0, v1);
+                let m23: __m128i = _mm_max_epi16(v2, v3);
+                let m0: __m128i = _mm_max_epi16(m01, m23);
+                let m1: __m128i = _mm_max_epi16(m0, _mm_shuffle_epi32::<0x4E>(m0));
+                let m2: __m128i = _mm_max_epi16(m1, _mm_shuffle_epi32::<0xB1>(m1));
+                let m3: __m128i = _mm_max_epi16(m2, _mm_shufflelo_epi16::<0xB1>(m2));
+                let max_val: i16 = _mm_extract_epi16::<0>(m3) as i16;
+                let vm: __m128i = _mm_set1_epi16(max_val);
+                let eq01: __m128i =
+                    _mm_packs_epi16(_mm_cmpeq_epi16(v0, vm), _mm_cmpeq_epi16(v1, vm));
+                let eq23: __m128i =
+                    _mm_packs_epi16(_mm_cmpeq_epi16(v2, vm), _mm_cmpeq_epi16(v3, vm));
+                let mask32: u32 =
+                    (_mm_movemask_epi8(eq01) as u32) | ((_mm_movemask_epi8(eq23) as u32) << 16);
+                mask32.trailing_zeros() as u16
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let mut best_offset: u16 = 0;
+            let mut best_score: u16 = 0;
+            for (offset, slot) in votes.iter_mut().enumerate() {
+                let score: u16 = *slot;
+                *slot = 0;
+                if score > best_score {
+                    best_score = score;
+                    best_offset = offset as u16;
+                }
+            }
+            best_offset
+        }
     }
 
     /// Runs per-block argmax voting in compact 128-byte `[u16; 64]` L1 storage with unchecked non-saturating accumulation and NEON tree-max argmax.

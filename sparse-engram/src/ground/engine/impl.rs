@@ -822,20 +822,34 @@ impl GroundedQuery {
         let lexicon: &Lexicon = brain.get_lexicon();
         let mut seen: BTreeSet<u32> = BTreeSet::new();
         let mut citations: Vec<Citation> = Vec::with_capacity(hits.len());
+        let mut note_buf: String = String::new();
+        let mut note_ranges: Vec<(usize, usize)> = Vec::new();
         for (_, text_id, _) in hits {
             if !seen.insert(text_id) {
                 continue;
             }
             let note: &str = lexicon.get_entries()[text_id as usize].get_text().as_str();
-            let note_terms: BTreeSet<String> = SdrEncoder::extract_grounding_terms(note)
-                .into_iter()
-                .collect();
-            let matched: usize = profile.unique_set.intersection(&note_terms).count();
+            note_buf.clear();
+            note_ranges.clear();
+            let mut matched: usize = 0;
+            SdrEncoder::for_each_grounding_term(note, |term: &str, _| {
+                let exists: bool = note_ranges
+                    .iter()
+                    .any(|&(s, e): &(usize, usize)| &note_buf[s..e] == term);
+                if !exists {
+                    let start: usize = note_buf.len();
+                    note_buf.push_str(term);
+                    note_ranges.push((start, note_buf.len()));
+                    if profile.unique_set.contains(term) {
+                        matched += 1;
+                    }
+                }
+            });
             if matched == 0 {
                 continue;
             }
             let coverage: usize = matched.saturating_mul(LEXICAL_COVERAGE_WEIGHT) / q_len;
-            let note_denom: usize = note_terms.len().max(MIN_DENOMINATOR);
+            let note_denom: usize = note_ranges.len().max(MIN_DENOMINATOR);
             let precision: usize = matched.saturating_mul(LEXICAL_PRECISION_WEIGHT) / note_denom;
             let confidence_bps: u16 =
                 coverage.saturating_add(precision).min(LEXICAL_MAX_BPS) as u16;
@@ -956,10 +970,11 @@ impl GroundedQuery {
         let mut matched: Vec<Citation> = Vec::new();
         let mut neg_rejected: Vec<Citation> = Vec::new();
         let mut term_rejected: Vec<Citation> = Vec::new();
+        let mut cand_buf: String = String::new();
+        let mut cand_unique_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut cand_primary_ranges: Vec<(usize, usize)> = Vec::new();
         for citation in citations {
             let evidence: Cow<'_, str> = Self::candidate_evidence_text(&citation);
-            let cand_terms: Vec<String> = SdrEncoder::extract_grounding_terms(&evidence);
-            let cand_unique: BTreeSet<String> = cand_terms.iter().cloned().collect();
             if !profile.compound_ids.is_empty() {
                 let cand_compounds: Vec<String> = SdrEncoder::extract_compound_ids(&evidence);
                 let has_all_compounds: bool = profile
@@ -971,26 +986,53 @@ impl GroundedQuery {
                     continue;
                 }
             }
-            let has_all_numeric: bool = profile
-                .numeric_terms
-                .iter()
-                .all(|tok: &String| cand_unique.contains(tok));
+            let is_episode: bool = citation.get_source() == AnswerSource::Episode;
+            cand_buf.clear();
+            cand_unique_ranges.clear();
+            cand_primary_ranges.clear();
+            let mut overlap: usize = 0;
+            SdrEncoder::for_each_grounding_term(&evidence, |term: &str, is_cjk: bool| {
+                let start: usize = cand_buf.len();
+                cand_buf.push_str(term);
+                let end: usize = cand_buf.len();
+                let range: (usize, usize) = (start, end);
+                if is_episode && !(is_cjk && term.chars().count() > 1) {
+                    cand_primary_ranges.push(range);
+                }
+                let exists: bool = cand_unique_ranges
+                    .iter()
+                    .any(|&(s, e): &(usize, usize)| &cand_buf[s..e] == term);
+                if !exists {
+                    cand_unique_ranges.push(range);
+                    if profile.unique_set.contains(term) {
+                        overlap += 1;
+                    }
+                }
+            });
+            let has_all_numeric: bool = profile.numeric_terms.iter().all(|tok: &String| {
+                cand_unique_ranges
+                    .iter()
+                    .any(|&(s, e): &(usize, usize)| &cand_buf[s..e] == tok.as_str())
+            });
             if !has_all_numeric {
                 term_rejected.push(citation);
                 continue;
             }
-            let overlap: usize = profile.unique_set.intersection(&cand_unique).count();
             let cov_bps: usize = overlap.saturating_mul(LEXICAL_SCALE) / q_len;
             if cov_bps < min_overlap {
                 term_rejected.push(citation);
                 continue;
             }
-            if citation.get_source() == AnswerSource::Episode {
-                let cand_primary: Vec<&str> = Self::primary_order_tokens(&cand_terms);
-                if !Self::preserves_primary_order(&query_primary, &cand_primary, &cand_unique) {
-                    term_rejected.push(citation);
-                    continue;
-                }
+            if is_episode
+                && !Self::preserves_primary_order_ranges(
+                    &query_primary,
+                    &cand_buf,
+                    &cand_primary_ranges,
+                    &cand_unique_ranges,
+                )
+            {
+                term_rejected.push(citation);
+                continue;
             }
             if Self::evidence_has_scoped_negation(&evidence, &profile.unique_set) != profile.negated
             {
@@ -1150,25 +1192,30 @@ impl GroundedQuery {
     /// # Arguments
     ///
     /// - `&[&str]` - Primary query content tokens in source order.
-    /// - `&[&str]` - Primary candidate content tokens in source order.
-    /// - `&BTreeSet<String>` - Deduplicated candidate grounding term set.
+    /// - `&str` - Flat backing buffer holding candidate term slices.
+    /// - `&[(usize, usize)]` - Byte ranges of primary candidate content tokens in source order.
+    /// - `&[(usize, usize)]` - Byte ranges of deduplicated candidate grounding terms.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when all present primary query tokens preserve relative order.
-    fn preserves_primary_order(
+    fn preserves_primary_order_ranges(
         query_primary: &[&str],
-        cand_primary: &[&str],
-        cand_terms: &BTreeSet<String>,
+        cand_buf: &str,
+        cand_primary: &[(usize, usize)],
+        cand_unique: &[(usize, usize)],
     ) -> bool {
         let mut cursor: usize = 0;
         for &tok in query_primary {
-            if !cand_terms.contains(tok) {
+            let present: bool = cand_unique
+                .iter()
+                .any(|&(s, e): &(usize, usize)| &cand_buf[s..e] == tok);
+            if !present {
                 continue;
             }
             let Some(offset) = cand_primary[cursor..]
                 .iter()
-                .position(|cand: &&str| *cand == tok)
+                .position(|&(s, e): &(usize, usize)| &cand_buf[s..e] == tok)
             else {
                 return false;
             };

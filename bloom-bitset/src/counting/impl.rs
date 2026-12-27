@@ -994,33 +994,82 @@ impl CountingBloomFilter {
             return;
         }
         let half_count: usize = blocks << 1;
+        let hc_u64: u64 = half_count as u64;
         let mut ring: [(usize, u64); COUNTING_BATCH_PREFETCH] = [(0, 0); COUNTING_BATCH_PREFETCH];
         let mut init: usize = 0;
         while init < COUNTING_BATCH_PREFETCH {
-            let (h1, h2): (u64, u64) = hash_pair(unsafe { items.get_unchecked(init) });
-            let idx: usize = (((h1 as u32 as u64).wrapping_mul(half_count as u64)) >> 32) as usize;
-            ring[init] = (idx, h2);
+            let hashes: [(u64, u64); 4] = unsafe {
+                hash_pair_4(
+                    items.get_unchecked(init),
+                    items.get_unchecked(init + 1),
+                    items.get_unchecked(init + 2),
+                    items.get_unchecked(init + 3),
+                )
+            };
             let Self { nibbles, .. } = self;
-            unsafe {
-                Self::prefetch_write(nibbles.as_ptr().add(idx << 3));
+            let nib_ptr: *const u32 = nibbles.as_ptr();
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (h1, h2): (u64, u64) = hashes[lane];
+                let idx: usize = (((h1 as u32 as u64).wrapping_mul(hc_u64)) >> 32) as usize;
+                ring[init + lane] = (idx, h2);
+                unsafe {
+                    Self::prefetch_write(nib_ptr.add(idx << 3));
+                }
+                lane += 1;
             }
-            init += 1;
+            init += 4;
         }
+        let main_end: usize = len - COUNTING_BATCH_PREFETCH;
         let mut i: usize = 0;
-        while i < len {
-            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
-            let (idx, h2): (usize, u64) = ring[slot];
+        while i + 4 <= main_end {
+            let s0: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let r0: (usize, u64) = ring[s0];
+            let r1: (usize, u64) = ring[s0 + 1];
+            let r2: (usize, u64) = ring[s0 + 2];
+            let r3: (usize, u64) = ring[s0 + 3];
             let next: usize = i + COUNTING_BATCH_PREFETCH;
-            if next < len {
-                let (nh1, nh2): (u64, u64) = hash_pair(unsafe { items.get_unchecked(next) });
-                let nidx: usize =
-                    (((nh1 as u32 as u64).wrapping_mul(half_count as u64)) >> 32) as usize;
-                ring[slot] = (nidx, nh2);
+            let hashes: [(u64, u64); 4] = unsafe {
+                hash_pair_4(
+                    items.get_unchecked(next),
+                    items.get_unchecked(next + 1),
+                    items.get_unchecked(next + 2),
+                    items.get_unchecked(next + 3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (nh1, nh2): (u64, u64) = hashes[lane];
+                let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(hc_u64)) >> 32) as usize;
+                ring[s0 + lane] = (nidx, nh2);
                 let Self { nibbles, .. } = self;
                 unsafe {
                     Self::prefetch_write(nibbles.as_ptr().add(nidx << 3));
                 }
+                lane += 1;
             }
+            for (idx, h2) in [r0, r1, r2, r3] {
+                self.insert_half_at(idx, h2);
+            }
+            i += 4;
+        }
+        while i < main_end {
+            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
+            let next: usize = i + COUNTING_BATCH_PREFETCH;
+            let (nh1, nh2): (u64, u64) = hash_pair(unsafe { items.get_unchecked(next) });
+            let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(hc_u64)) >> 32) as usize;
+            ring[slot] = (nidx, nh2);
+            let Self { nibbles, .. } = self;
+            unsafe {
+                Self::prefetch_write(nibbles.as_ptr().add(nidx << 3));
+            }
+            self.insert_half_at(idx, h2);
+            i += 1;
+        }
+        while i < len {
+            let slot: usize = i & (COUNTING_BATCH_PREFETCH - 1);
+            let (idx, h2): (usize, u64) = ring[slot];
             self.insert_half_at(idx, h2);
             i += 1;
         }
