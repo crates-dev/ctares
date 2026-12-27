@@ -1270,3 +1270,79 @@ fn test_webhook_dual_scheme_v1_v0_suffix_paths_r63() {
     );
     assert_eq!(out, vec![Ok(base_ts); 4]);
 }
+
+#[test]
+fn test_webhook_scheduler_and_uniform_rem56_r69() {
+    let verifier: WebhookVerifier = WebhookVerifier::new(SECRET).unwrap();
+    let base_ts: i64 = 1_700_000_000;
+    let mut out: Vec<Result<i64, WebhookError>> = Vec::new();
+    let p_rem56: String = "r".repeat(114);
+    let s_rem56: String = verifier.compute_signature(base_ts, &p_rem56);
+    let h_rem56: String = format!("t={base_ts},v1={s_rem56}");
+    let uni_rem56: [(&str, &str); 4] = [
+        (&h_rem56, &p_rem56),
+        (&h_rem56, &p_rem56),
+        (&h_rem56, &p_rem56),
+        (&h_rem56, &p_rem56),
+    ];
+    verifier.verify_batch_into(&uni_rem56, base_ts + 5, DEFAULT_TOLERANCE_SECONDS, &mut out);
+    assert_eq!(out, vec![Ok(base_ts); 4]);
+    let p10: String = "a".repeat(10);
+    let p50: String = "b".repeat(50);
+    let h10: String = format!(
+        "t={base_ts},v1={}",
+        verifier.compute_signature(base_ts, &p10)
+    );
+    let h50: String = format!(
+        "t={base_ts},v1={}",
+        verifier.compute_signature(base_ts, &p50)
+    );
+    let same_blk_mixed_rem: [(&str, &str); 4] =
+        [(&h10, &p10), (&h10, &p10), (&h10, &p10), (&h50, &p50)];
+    verifier.verify_batch_into(
+        &same_blk_mixed_rem,
+        base_ts + 5,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert_eq!(out, vec![Ok(base_ts); 4]);
+    let p20: String = "c".repeat(20);
+    let p53: String = "d".repeat(53);
+    let p500: String = "e".repeat(500);
+    let s20: String = verifier.compute_signature(base_ts, &p20);
+    let s53: String = verifier.compute_signature(base_ts + 1, &p53);
+    let s500: String = verifier.compute_signature(base_ts + 2, &p500);
+    let h20: String = format!("t={base_ts},v1={s20}");
+    let h53: String = format!("t={},v1={s53}", base_ts + 1);
+    let h500: String = format!("t={},v1={s500}", base_ts + 2);
+    let h_non_canon: String = format!("v0=legacy,t={base_ts},v1={s20}");
+    let h_stale: String = format!(
+        "t={},v1={}",
+        base_ts - 1000,
+        verifier.compute_signature(base_ts - 1000, &p20)
+    );
+    let h_comma: String = format!("t={base_ts},v1={},t={}", "0".repeat(51), base_ts - 1000);
+    assert_eq!(h_comma.len(), 80);
+    let hetero_items: [(&str, &str); 8] = [
+        (&h20, &p20),
+        (&h53, &p53),
+        (&h_rem56, &p_rem56),
+        (&h500, &p500),
+        (&h_non_canon, &p20),
+        (&h_stale, &p20),
+        (&h20, "forged-payload"),
+        (&h_comma, &p20),
+    ];
+    verifier.verify_batch_into(
+        &hetero_items,
+        base_ts + 5,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    for (idx, &(hdr, pay)) in hetero_items.iter().enumerate() {
+        assert_eq!(
+            out[idx],
+            verifier.verify_webhook_raw(hdr, pay, base_ts + 5, DEFAULT_TOLERANCE_SECONDS)
+        );
+    }
+}

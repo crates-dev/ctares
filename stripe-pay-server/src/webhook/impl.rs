@@ -747,6 +747,271 @@ impl WebhookEvent {
         Ok(timestamp)
     }
 
+    /// Refills one [`WebhookSha256Slot`] from `items[*next_idx..]`, resolving any non-canonical or stale items inline.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&str, &str)]` - Input `(header, payload)` batch.
+    /// - `(&[u32; 8], &[u32; 8])` - Precomputed `(inner, outer)` scalar midstates for fallback.
+    /// - `(uint32x4_t, uint32x4_t)` - Hoisted NEON inner midstate.
+    /// - `(i64, i64)` - `(now, tolerance)` window parameters.
+    /// - `(*mut Result<i64, WebhookError>, &mut usize)` - Batch destination pointer and running cursor.
+    /// - `&mut WebhookSha256Slot` - Slot populated with the next canonical fresh webhook.
+    /// - `&mut (uint32x4_t, uint32x4_t)` - Slot SHA-256 state reset to `in_st` on refill.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if a new canonical fresh webhook was loaded into `slot`, `false` if exhausted.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos", not(debug_assertions)))]
+    #[inline(always)]
+    unsafe fn refill_webhook_slot_aarch64(
+        items: &[(&str, &str)],
+        scalar_states: (&[u32; 8], &[u32; 8]),
+        in_st: (uint32x4_t, uint32x4_t),
+        window: (i64, i64),
+        out_cursor: (*mut Result<i64, WebhookError>, &mut usize),
+        slot: &mut WebhookSha256Slot,
+        state: &mut (uint32x4_t, uint32x4_t),
+    ) -> bool {
+        let (inner, outer): (&[u32; 8], &[u32; 8]) = scalar_states;
+        let (now, tolerance): (i64, i64) = window;
+        let (dst, next_idx): (*mut Result<i64, WebhookError>, &mut usize) = out_cursor;
+        let len: usize = items.len();
+        while *next_idx < len {
+            let idx: usize = *next_idx;
+            *next_idx = idx + 1;
+            let (h, p): (&str, &str) = unsafe { *items.get_unchecked(idx) };
+            if let Some((ts, tp, sig)) = Self::parse_canonical_80_fast(h)
+                && Self::is_timestamp_within_tolerance(ts, now, tolerance)
+            {
+                let pb: &[u8] = p.as_bytes();
+                *slot = WebhookSha256Slot {
+                    item_idx: idx,
+                    ts,
+                    ts_ptr: tp,
+                    pay_ptr: pb.as_ptr(),
+                    pay_len: pb.len(),
+                    sig,
+                    blk_idx: 0,
+                    full_blocks: (11 + pb.len()) >> 6,
+                    stage: 1,
+                };
+                *state = in_st;
+                return true;
+            }
+            unsafe {
+                dst.add(idx).write(Self::verify_webhook_raw_with_states(
+                    h, p, inner, outer, now, tolerance,
+                ));
+            }
+        }
+        slot.stage = 0;
+        false
+    }
+
+    /// Completes one finished [`WebhookSha256Slot`], writing its verified result to `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&str, &str)]` - Input `(header, payload)` batch.
+    /// - `(&[u32; 8], &[u32; 8])` - Precomputed `(inner, outer)` scalar midstates.
+    /// - `(i64, i64)` - `(now, tolerance)` window parameters.
+    /// - `(uint8x16_t, uint8x16_t)` - Hoisted `(hex_lut, mask_0f)` verification constants.
+    /// - `&WebhookSha256Slot` - Completed slot (`stage == 4`).
+    /// - `(uint32x4_t, uint32x4_t)` - Finalized outer HMAC state `(abcd, efgh)`.
+    /// - `*mut Result<i64, WebhookError>` - Batch destination pointer.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos", not(debug_assertions)))]
+    #[inline(always)]
+    unsafe fn finish_webhook_slot_aarch64(
+        items: &[(&str, &str)],
+        scalar_states: (&[u32; 8], &[u32; 8]),
+        window: (i64, i64),
+        verify_consts: (uint8x16_t, uint8x16_t),
+        slot: &WebhookSha256Slot,
+        final_st: (uint32x4_t, uint32x4_t),
+        dst: *mut Result<i64, WebhookError>,
+    ) {
+        let WebhookSha256Slot {
+            item_idx, ts, sig, ..
+        } = *slot;
+        let (lut, mask_0f): (uint8x16_t, uint8x16_t) = verify_consts;
+        let matched: bool =
+            unsafe { verify_regs_hex_eq_aarch64(final_st.0, final_st.1, &*sig, lut, mask_0f) };
+        let res: Result<i64, WebhookError> = if matched {
+            Ok(ts)
+        } else if unsafe { has_no_comma_64((*sig).as_ptr()) } {
+            Err(WebhookError::SignatureMismatch)
+        } else {
+            let (h, p): (&str, &str) = unsafe { *items.get_unchecked(item_idx) };
+            let (inner, outer): (&[u32; 8], &[u32; 8]) = scalar_states;
+            let (now, tolerance): (i64, i64) = window;
+            Self::verify_webhook_raw_with_states(h, p, inner, outer, now, tolerance)
+        };
+        unsafe {
+            dst.add(item_idx).write(res);
+        }
+    }
+
+    /// Runs a 4-slot work-stealing multi-buffer ARMv8 SHA-2 scheduler over `items[*cursor..]`.
+    ///
+    /// Keeps all four SHA-2 lanes continuously fed across heterogeneous payload lengths and
+    /// `rem >= 56` two-block tails, refilling each finished slot immediately from `items`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&str, &str)]` - Input `(header, payload)` pairs.
+    /// - `(&[u32; 8], &[u32; 8])` - Precomputed `(inner, outer)` scalar midstates.
+    /// - `((uint32x4_t, uint32x4_t), (uint32x4_t, uint32x4_t))` - Hoisted NEON `(in_st, out_st)`.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(hex_lut, mask_0f, m0_idx, m0_dot)`.
+    /// - `*const u32` - Hoisted pointer to `SHA256_K`.
+    /// - `(i64, i64)` - `(now, tolerance)` window parameters.
+    /// - `(*mut Result<i64, WebhookError>, &mut usize)` - Destination pointer and starting cursor.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos", not(debug_assertions)))]
+    #[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+    #[inline]
+    unsafe fn verify_batch_scheduler_aarch64(
+        items: &[(&str, &str)],
+        scalar_states: (&[u32; 8], &[u32; 8]),
+        neon_states: ((uint32x4_t, uint32x4_t), (uint32x4_t, uint32x4_t)),
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+        k_ptr: *const u32,
+        window: (i64, i64),
+        out_cursor: (*mut Result<i64, WebhookError>, &mut usize),
+    ) {
+        let (dst, cursor): (*mut Result<i64, WebhookError>, &mut usize) = out_cursor;
+        let (in_st, out_st): ((uint32x4_t, uint32x4_t), (uint32x4_t, uint32x4_t)) = neon_states;
+        let (lut, mask_0f, m0_idx, m0_dot): (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+            consts;
+        let empty_slot: WebhookSha256Slot = WebhookSha256Slot {
+            item_idx: 0,
+            ts: 0,
+            ts_ptr: null(),
+            pay_ptr: null(),
+            pay_len: 0,
+            sig: null(),
+            blk_idx: 0,
+            full_blocks: 0,
+            stage: 0,
+        };
+        let mut slots: [WebhookSha256Slot; 4] = [empty_slot; 4];
+        let mut states: [(uint32x4_t, uint32x4_t); 4] = [in_st; 4];
+        let mut active: usize = 4;
+        let mut next_idx: usize = *cursor;
+        let mut lane: usize = 0;
+        while lane < 4 {
+            let _: bool = unsafe {
+                Self::refill_webhook_slot_aarch64(
+                    items,
+                    scalar_states,
+                    in_st,
+                    window,
+                    (dst, &mut next_idx),
+                    &mut slots[lane],
+                    &mut states[lane],
+                )
+            };
+            lane += 1;
+        }
+        while active >= 2 {
+            let words: [[uint32x4_t; 4]; 4] = unsafe {
+                [
+                    webhook_slot_next_words_aarch64(
+                        &mut slots[0],
+                        &mut states[0],
+                        out_st,
+                        (m0_idx, m0_dot),
+                    ),
+                    webhook_slot_next_words_aarch64(
+                        &mut slots[1],
+                        &mut states[1],
+                        out_st,
+                        (m0_idx, m0_dot),
+                    ),
+                    webhook_slot_next_words_aarch64(
+                        &mut slots[2],
+                        &mut states[2],
+                        out_st,
+                        (m0_idx, m0_dot),
+                    ),
+                    webhook_slot_next_words_aarch64(
+                        &mut slots[3],
+                        &mut states[3],
+                        out_st,
+                        (m0_idx, m0_dot),
+                    ),
+                ]
+            };
+            unsafe {
+                sha256_step_quad_aarch64(&mut states, words, k_ptr);
+            }
+            let mut l: usize = 0;
+            while l < 4 {
+                if slots[l].stage == 4 {
+                    unsafe {
+                        Self::finish_webhook_slot_aarch64(
+                            items,
+                            scalar_states,
+                            window,
+                            (lut, mask_0f),
+                            &slots[l],
+                            states[l],
+                            dst,
+                        );
+                        if !Self::refill_webhook_slot_aarch64(
+                            items,
+                            scalar_states,
+                            in_st,
+                            window,
+                            (dst, &mut next_idx),
+                            &mut slots[l],
+                            &mut states[l],
+                        ) {
+                            active -= 1;
+                        }
+                    }
+                }
+                l += 1;
+            }
+        }
+        if active == 1 {
+            let mut rem_lane: usize = 0;
+            while slots[rem_lane].stage == 0 {
+                rem_lane += 1;
+            }
+            while slots[rem_lane].stage != 4 {
+                let w: [uint32x4_t; 4] = unsafe {
+                    webhook_slot_next_words_aarch64(
+                        &mut slots[rem_lane],
+                        &mut states[rem_lane],
+                        out_st,
+                        (m0_idx, m0_dot),
+                    )
+                };
+                unsafe {
+                    sha256_step_single_aarch64(&mut states[rem_lane], w, k_ptr);
+                }
+            }
+            unsafe {
+                Self::finish_webhook_slot_aarch64(
+                    items,
+                    scalar_states,
+                    window,
+                    (lut, mask_0f),
+                    &slots[rem_lane],
+                    states[rem_lane],
+                    dst,
+                );
+            }
+        }
+        *cursor = next_idx;
+    }
+
     /// Verifies 4-element canonical chunks on `aarch64` using hoisted 4-way ARMv8 SHA-2 into `dst`.
     ///
     /// # Arguments
@@ -808,6 +1073,33 @@ impl WebhookEvent {
                 & Self::is_timestamp_within_tolerance(ts2, now, tolerance)
                 & Self::is_timestamp_within_tolerance(ts3, now, tolerance))
             {
+                let t0: usize = 11 + p0.len();
+                let t1: usize = 11 + p1.len();
+                let t2: usize = 11 + p2.len();
+                let t3: usize = 11 + p3.len();
+                let b0: usize = t0 >> 6;
+                let same_blk: bool = (b0 == (t1 >> 6)) & (b0 == (t2 >> 6)) & (b0 == (t3 >> 6));
+                let r0: usize = t0 & 63;
+                let r1: usize = t1 & 63;
+                let r2: usize = t2 & 63;
+                let r3: usize = t3 & 63;
+                let min_rem: usize = r0.min(r1).min(r2.min(r3));
+                let max_rem: usize = r0.max(r1).max(r2.max(r3));
+                if !same_blk || (min_rem < 56 && max_rem >= 56) {
+                    unsafe {
+                        Self::verify_batch_scheduler_aarch64(
+                            items,
+                            states,
+                            (in_st, out_st),
+                            consts,
+                            k_ptr,
+                            window,
+                            (dst, &mut i),
+                        );
+                    }
+                    *cursor = i;
+                    return;
+                }
                 let ok: [bool; 4] = unsafe {
                     hmac_sha256_two_parts_verify_4_aarch64_hoisted(
                         in_st,

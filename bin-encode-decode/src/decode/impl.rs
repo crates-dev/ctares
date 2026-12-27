@@ -1922,6 +1922,288 @@ impl Decode {
         }
     }
 
+    /// Decodes 64 dual-prefix UTF-8 tail bytes into 16 output bytes using NEON `vuzp`, `vqtbl4q_u8`, and `vbslq_u8`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[uint8x16_t; 4]` - Four 16-byte vectors of trailing UTF-8 bytes from 64 consecutive characters.
+    /// - `[uint8x16_t; 4]` - Four 16-byte masks (`0xFF` = prefix B, `0x00` = prefix A) for those 64 characters.
+    /// - `uint8x16_t` - Non-zero lanes flagging any character whose prefix matched neither A nor B.
+    /// - `uint8x16_t` - Broadcast expected trailing byte of `charset[0]` (always prefix A).
+    /// - `(uint8x16x4_t, uint8x16x4_t)` - `(tbl_a, tbl_b)` 64-byte NEON tail LUTs.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<uint8x16_t>` - 16 decoded non-zero output bytes, or `None` on any invalid/special symbol.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon_decode_dual_prefix_tails_16(
+        m: [uint8x16_t; 4],
+        is_b: [uint8x16_t; 4],
+        pre_err: uint8x16_t,
+        v_c0_last: uint8x16_t,
+        tbls: (uint8x16x4_t, uint8x16x4_t),
+    ) -> Option<uint8x16_t> {
+        unsafe {
+            let (tbl_a, tbl_b): (uint8x16x4_t, uint8x16x4_t) = tbls;
+            let p0: uint8x16_t = vuzp1q_u8(m[0], m[1]);
+            let q0: uint8x16_t = vuzp2q_u8(m[0], m[1]);
+            let p1: uint8x16_t = vuzp1q_u8(m[2], m[3]);
+            let q1: uint8x16_t = vuzp2q_u8(m[2], m[3]);
+            let t0: uint8x16_t = vuzp1q_u8(p0, p1);
+            let t2: uint8x16_t = vuzp2q_u8(p0, p1);
+            let t1: uint8x16_t = vuzp1q_u8(q0, q1);
+            let t3: uint8x16_t = vuzp2q_u8(q0, q1);
+            let bp0: uint8x16_t = vuzp1q_u8(is_b[0], is_b[1]);
+            let bq0: uint8x16_t = vuzp2q_u8(is_b[0], is_b[1]);
+            let bp1: uint8x16_t = vuzp1q_u8(is_b[2], is_b[3]);
+            let bq1: uint8x16_t = vuzp2q_u8(is_b[2], is_b[3]);
+            let b0: uint8x16_t = vuzp1q_u8(bp0, bp1);
+            let b2: uint8x16_t = vuzp2q_u8(bp0, bp1);
+            let b1: uint8x16_t = vuzp1q_u8(bq0, bq1);
+            let b3: uint8x16_t = vuzp2q_u8(bq0, bq1);
+            let v_c0_mask: uint8x16_t = vdupq_n_u8(0xC0);
+            let v_80: uint8x16_t = vdupq_n_u8(0x80);
+            let v_3f: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+            let c0_err: uint8x16_t = vorrq_u8(
+                vorrq_u8(veorq_u8(t0, v_c0_last), veorq_u8(t1, v_c0_last)),
+                vorrq_u8(b0, b1),
+            );
+            let cont_err: uint8x16_t = vorrq_u8(
+                veorq_u8(vandq_u8(t2, v_c0_mask), v_80),
+                veorq_u8(vandq_u8(t3, v_c0_mask), v_80),
+            );
+            let idx2: uint8x16_t = vandq_u8(t2, v_3f);
+            let idx3: uint8x16_t = vandq_u8(t3, v_3f);
+            let v2: uint8x16_t = vbslq_u8(b2, vqtbl4q_u8(tbl_b, idx2), vqtbl4q_u8(tbl_a, idx2));
+            let v3: uint8x16_t = vbslq_u8(b3, vqtbl4q_u8(tbl_b, idx3), vqtbl4q_u8(tbl_a, idx3));
+            let sym_err: uint8x16_t = vorrq_u8(vshrq_n_u8::<2>(v2), vshrq_n_u8::<6>(v3));
+            let any_err: uint8x16_t =
+                vorrq_u8(vorrq_u8(pre_err, c0_err), vorrq_u8(cont_err, sym_err));
+            let out_v: uint8x16_t = vorrq_u8(vshlq_n_u8::<6>(v2), v3);
+            if vmaxvq_u8(any_err) != 0 || vminvq_u8(out_v) == 0 {
+                return None;
+            }
+            Some(out_v)
+        }
+    }
+
+    /// Vectorized 16-bytes-out NEON decoder for uniform dual-prefix Unicode charsets (`w = 2, 3, 4`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&UnicodeCharsetCache` - Populated dual-prefix uniform Unicode charset cache.
+    /// - `*const u8` - Input UTF-8 byte pointer.
+    /// - `usize` - Total input byte length.
+    /// - `*mut u8` - Output decoded byte pointer.
+    /// - `usize` - Uniform UTF-8 width (`2`, `3`, or `4`).
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize, u8)` - `(consumed_input_bytes, written_output_bytes, ascii_or_flag)`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn decode_unicode_dual_prefix_neon(
+        cache: &UnicodeCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+        w: usize,
+    ) -> (usize, usize, u8) {
+        unsafe {
+            let la: *const u8 = cache.dual_prefix_tail_lut_a.as_ptr();
+            let lb: *const u8 = cache.dual_prefix_tail_lut_b.as_ptr();
+            let tbl_a: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(la),
+                vld1q_u8(la.add(16)),
+                vld1q_u8(la.add(32)),
+                vld1q_u8(la.add(48)),
+            );
+            let tbl_b: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(lb),
+                vld1q_u8(lb.add(16)),
+                vld1q_u8(lb.add(32)),
+                vld1q_u8(lb.add(48)),
+            );
+            let pa: [u8; 4] = cache.utf8_bufs[0];
+            let pb: [u8; 4] = cache.dual_prefix_b;
+            let va0: uint8x16_t = vdupq_n_u8(pa[0]);
+            let va1: uint8x16_t = vdupq_n_u8(pa[1]);
+            let va2: uint8x16_t = vdupq_n_u8(pa[2]);
+            let vb0: uint8x16_t = vdupq_n_u8(pb[0]);
+            let vb1: uint8x16_t = vdupq_n_u8(pb[1]);
+            let vb2: uint8x16_t = vdupq_n_u8(pb[2]);
+            let vc0: uint8x16_t = vdupq_n_u8(pa[w - 1]);
+            let mut ascii_vec: uint8x16_t = vdupq_n_u8(0);
+            let mut pos: usize = 0;
+            let mut out_len: usize = 0;
+            if w == 3 {
+                if pa[0] == pb[0] {
+                    while pos + 192 <= len {
+                        let p: *const u8 = in_ptr.add(pos);
+                        let r0: uint8x16x3_t = vld3q_u8(p);
+                        let r1: uint8x16x3_t = vld3q_u8(p.add(48));
+                        let r2: uint8x16x3_t = vld3q_u8(p.add(96));
+                        let r3: uint8x16x3_t = vld3q_u8(p.add(144));
+                        let e0: uint8x16_t = vorrq_u8(
+                            vorrq_u8(veorq_u8(r0.0, va0), veorq_u8(r1.0, va0)),
+                            vorrq_u8(veorq_u8(r2.0, va0), veorq_u8(r3.0, va0)),
+                        );
+                        let a0: uint8x16_t = vceqq_u8(r0.1, va1);
+                        let b0: uint8x16_t = vceqq_u8(r0.1, vb1);
+                        let a1: uint8x16_t = vceqq_u8(r1.1, va1);
+                        let b1: uint8x16_t = vceqq_u8(r1.1, vb1);
+                        let a2: uint8x16_t = vceqq_u8(r2.1, va1);
+                        let b2: uint8x16_t = vceqq_u8(r2.1, vb1);
+                        let a3: uint8x16_t = vceqq_u8(r3.1, va1);
+                        let b3: uint8x16_t = vceqq_u8(r3.1, vb1);
+                        let ok1: uint8x16_t = vandq_u8(
+                            vandq_u8(vorrq_u8(a0, b0), vorrq_u8(a1, b1)),
+                            vandq_u8(vorrq_u8(a2, b2), vorrq_u8(a3, b3)),
+                        );
+                        let Some(out_v) = Self::neon_decode_dual_prefix_tails_16(
+                            [r0.2, r1.2, r2.2, r3.2],
+                            [b0, b1, b2, b3],
+                            vorrq_u8(e0, vmvnq_u8(ok1)),
+                            vc0,
+                            (tbl_a, tbl_b),
+                        ) else {
+                            break;
+                        };
+                        ascii_vec = vorrq_u8(ascii_vec, out_v);
+                        vst1q_u8(out_ptr.add(out_len), out_v);
+                        out_len += 16;
+                        pos += 192;
+                    }
+                } else {
+                    while pos + 192 <= len {
+                        let p: *const u8 = in_ptr.add(pos);
+                        let r0: uint8x16x3_t = vld3q_u8(p);
+                        let r1: uint8x16x3_t = vld3q_u8(p.add(48));
+                        let r2: uint8x16x3_t = vld3q_u8(p.add(96));
+                        let r3: uint8x16x3_t = vld3q_u8(p.add(144));
+                        let a0: uint8x16_t = vandq_u8(vceqq_u8(r0.0, va0), vceqq_u8(r0.1, va1));
+                        let b0: uint8x16_t = vandq_u8(vceqq_u8(r0.0, vb0), vceqq_u8(r0.1, vb1));
+                        let a1: uint8x16_t = vandq_u8(vceqq_u8(r1.0, va0), vceqq_u8(r1.1, va1));
+                        let b1: uint8x16_t = vandq_u8(vceqq_u8(r1.0, vb0), vceqq_u8(r1.1, vb1));
+                        let a2: uint8x16_t = vandq_u8(vceqq_u8(r2.0, va0), vceqq_u8(r2.1, va1));
+                        let b2: uint8x16_t = vandq_u8(vceqq_u8(r2.0, vb0), vceqq_u8(r2.1, vb1));
+                        let a3: uint8x16_t = vandq_u8(vceqq_u8(r3.0, va0), vceqq_u8(r3.1, va1));
+                        let b3: uint8x16_t = vandq_u8(vceqq_u8(r3.0, vb0), vceqq_u8(r3.1, vb1));
+                        let ok_all: uint8x16_t = vandq_u8(
+                            vandq_u8(vorrq_u8(a0, b0), vorrq_u8(a1, b1)),
+                            vandq_u8(vorrq_u8(a2, b2), vorrq_u8(a3, b3)),
+                        );
+                        let Some(out_v) = Self::neon_decode_dual_prefix_tails_16(
+                            [r0.2, r1.2, r2.2, r3.2],
+                            [b0, b1, b2, b3],
+                            vmvnq_u8(ok_all),
+                            vc0,
+                            (tbl_a, tbl_b),
+                        ) else {
+                            break;
+                        };
+                        ascii_vec = vorrq_u8(ascii_vec, out_v);
+                        vst1q_u8(out_ptr.add(out_len), out_v);
+                        out_len += 16;
+                        pos += 192;
+                    }
+                }
+            } else if w == 2 {
+                while pos + 128 <= len {
+                    let p: *const u8 = in_ptr.add(pos);
+                    let r0: uint8x16x2_t = vld2q_u8(p);
+                    let r1: uint8x16x2_t = vld2q_u8(p.add(32));
+                    let r2: uint8x16x2_t = vld2q_u8(p.add(64));
+                    let r3: uint8x16x2_t = vld2q_u8(p.add(96));
+                    let a0: uint8x16_t = vceqq_u8(r0.0, va0);
+                    let b0: uint8x16_t = vceqq_u8(r0.0, vb0);
+                    let a1: uint8x16_t = vceqq_u8(r1.0, va0);
+                    let b1: uint8x16_t = vceqq_u8(r1.0, vb0);
+                    let a2: uint8x16_t = vceqq_u8(r2.0, va0);
+                    let b2: uint8x16_t = vceqq_u8(r2.0, vb0);
+                    let a3: uint8x16_t = vceqq_u8(r3.0, va0);
+                    let b3: uint8x16_t = vceqq_u8(r3.0, vb0);
+                    let ok_all: uint8x16_t = vandq_u8(
+                        vandq_u8(vorrq_u8(a0, b0), vorrq_u8(a1, b1)),
+                        vandq_u8(vorrq_u8(a2, b2), vorrq_u8(a3, b3)),
+                    );
+                    let Some(out_v) = Self::neon_decode_dual_prefix_tails_16(
+                        [r0.1, r1.1, r2.1, r3.1],
+                        [b0, b1, b2, b3],
+                        vmvnq_u8(ok_all),
+                        vc0,
+                        (tbl_a, tbl_b),
+                    ) else {
+                        break;
+                    };
+                    ascii_vec = vorrq_u8(ascii_vec, out_v);
+                    vst1q_u8(out_ptr.add(out_len), out_v);
+                    out_len += 16;
+                    pos += 128;
+                }
+            } else {
+                while pos + 256 <= len {
+                    let p: *const u8 = in_ptr.add(pos);
+                    let r0: uint8x16x4_t = vld4q_u8(p);
+                    let r1: uint8x16x4_t = vld4q_u8(p.add(64));
+                    let r2: uint8x16x4_t = vld4q_u8(p.add(128));
+                    let r3: uint8x16x4_t = vld4q_u8(p.add(192));
+                    let a0: uint8x16_t = vandq_u8(
+                        vandq_u8(vceqq_u8(r0.0, va0), vceqq_u8(r0.1, va1)),
+                        vceqq_u8(r0.2, va2),
+                    );
+                    let b0: uint8x16_t = vandq_u8(
+                        vandq_u8(vceqq_u8(r0.0, vb0), vceqq_u8(r0.1, vb1)),
+                        vceqq_u8(r0.2, vb2),
+                    );
+                    let a1: uint8x16_t = vandq_u8(
+                        vandq_u8(vceqq_u8(r1.0, va0), vceqq_u8(r1.1, va1)),
+                        vceqq_u8(r1.2, va2),
+                    );
+                    let b1: uint8x16_t = vandq_u8(
+                        vandq_u8(vceqq_u8(r1.0, vb0), vceqq_u8(r1.1, vb1)),
+                        vceqq_u8(r1.2, vb2),
+                    );
+                    let a2: uint8x16_t = vandq_u8(
+                        vandq_u8(vceqq_u8(r2.0, va0), vceqq_u8(r2.1, va1)),
+                        vceqq_u8(r2.2, va2),
+                    );
+                    let b2: uint8x16_t = vandq_u8(
+                        vandq_u8(vceqq_u8(r2.0, vb0), vceqq_u8(r2.1, vb1)),
+                        vceqq_u8(r2.2, vb2),
+                    );
+                    let a3: uint8x16_t = vandq_u8(
+                        vandq_u8(vceqq_u8(r3.0, va0), vceqq_u8(r3.1, va1)),
+                        vceqq_u8(r3.2, va2),
+                    );
+                    let b3: uint8x16_t = vandq_u8(
+                        vandq_u8(vceqq_u8(r3.0, vb0), vceqq_u8(r3.1, vb1)),
+                        vceqq_u8(r3.2, vb2),
+                    );
+                    let ok_all: uint8x16_t = vandq_u8(
+                        vandq_u8(vorrq_u8(a0, b0), vorrq_u8(a1, b1)),
+                        vandq_u8(vorrq_u8(a2, b2), vorrq_u8(a3, b3)),
+                    );
+                    let Some(out_v) = Self::neon_decode_dual_prefix_tails_16(
+                        [r0.3, r1.3, r2.3, r3.3],
+                        [b0, b1, b2, b3],
+                        vmvnq_u8(ok_all),
+                        vc0,
+                        (tbl_a, tbl_b),
+                    ) else {
+                        break;
+                    };
+                    ascii_vec = vorrq_u8(ascii_vec, out_v);
+                    vst1q_u8(out_ptr.add(out_len), out_v);
+                    out_len += 16;
+                    pos += 256;
+                }
+            }
+            (pos, out_len, vmaxvq_u8(ascii_vec))
+        }
+    }
+
     /// Matches a raw packed UTF-8 pattern against the 4 valid `c2` charset symbols without hashing.
     ///
     /// # Arguments
@@ -2343,6 +2625,14 @@ impl Decode {
             }
             return (pos, ascii_or);
         }
+        #[cfg(target_arch = "aarch64")]
+        if cache.uniform_dual_prefix && len >= w * 64 {
+            let (done_pos, done_out, done_ascii): (usize, usize, u8) =
+                unsafe { Self::decode_unicode_dual_prefix_neon(cache, in_ptr, len, out_ptr, w) };
+            pos = done_pos;
+            out_len = done_out;
+            ascii_or |= done_ascii;
+        }
         let raw_table: &[(u32, u32); UNICODE_HASH_SLOTS] = &cache.raw_decode_table;
         let c2_pats: &[u32; 4] = &cache.c2_raw_patterns;
         let c0_pair_ptr: *const u8 = cache.prefixes[0].as_ptr();
@@ -2426,6 +2716,113 @@ impl Decode {
                     pos += 16;
                 }
             }
+        }
+        unsafe {
+            decoded.set_len(out_len);
+        }
+        (pos, ascii_or)
+    }
+
+    /// Decodes a mixed-length Unicode-encoded stream prefix directly into `decoded` without `.chars()` iteration.
+    ///
+    /// Matches the `c0 + c0` pair and `c2` directly against precomputed UTF-8 byte prefixes and resolves
+    /// `c3` via a direct 128-byte ASCII LUT or raw UTF-8 scalar hash probe.
+    ///
+    /// # Arguments
+    ///
+    /// - `&UnicodeCharsetCache` - Populated mixed-length Unicode charset cache (`uniform_char_len == 0`).
+    /// - `&[u8]` - Full UTF-8 encoded input bytes.
+    /// - `&mut Vec<u8>` - Empty output buffer with capacity `>= bytes.len() >> 2`.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, u8)` - `(consumed_input_bytes, ascii_or_flag)`.
+    #[inline]
+    fn decode_unicode_mixed(
+        cache: &UnicodeCharsetCache,
+        bytes: &[u8],
+        decoded: &mut Vec<u8>,
+    ) -> (usize, u8) {
+        let len: usize = bytes.len();
+        let in_ptr: *const u8 = bytes.as_ptr();
+        let out_ptr: *mut u8 = decoded.as_mut_ptr();
+        let c0_pair_len: usize = (cache.utf8_lens[0] as usize) * 2;
+        let c0_pair: &[u8] = &cache.prefixes[0][..c0_pair_len];
+        let c2_lens: [usize; 4] = [
+            cache.utf8_lens[0] as usize,
+            cache.utf8_lens[1] as usize,
+            cache.utf8_lens[2] as usize,
+            cache.utf8_lens[3] as usize,
+        ];
+        let table: &[(u32, u32); UNICODE_HASH_SLOTS] = &cache.decode_table;
+        let ascii_lut: &[u8; 128] = &cache.mixed_ascii_lut;
+        let mut pos: usize = 0;
+        let mut out_len: usize = 0;
+        let mut ascii_or: u8 = 0;
+        while pos + c0_pair_len + 2 <= len {
+            if unsafe { bytes.get_unchecked(pos..pos + c0_pair_len) } != c0_pair {
+                break;
+            }
+            let p2: usize = pos + c0_pair_len;
+            let mut v2: u32 = UNICODE_EMPTY_SLOT;
+            let mut l2: usize = 0;
+            let mut c2_idx: usize = 0;
+            while c2_idx < 4 {
+                let cl: usize = c2_lens[c2_idx];
+                if p2 + cl < len
+                    && unsafe { bytes.get_unchecked(p2..p2 + cl) } == &cache.utf8_bufs[c2_idx][..cl]
+                {
+                    v2 = c2_idx as u32;
+                    l2 = cl;
+                    break;
+                }
+                c2_idx += 1;
+            }
+            if v2 == UNICODE_EMPTY_SLOT {
+                break;
+            }
+            let p3: usize = p2 + l2;
+            let b0: u8 = unsafe { *in_ptr.add(p3) };
+            let (v3, l3): (u32, usize) = if b0 < 0x80 {
+                let av: u8 = unsafe { *ascii_lut.get_unchecked(b0 as usize) };
+                let val: u32 = if av == INVALID_DECODE_VAL {
+                    UNICODE_EMPTY_SLOT
+                } else {
+                    u32::from(av)
+                };
+                (val, 1)
+            } else if b0 < 0xE0 {
+                let b1: u8 = unsafe { *in_ptr.add(p3 + 1) };
+                let key: u32 = (u32::from(b0 & 0x1F) << 6) | u32::from(b1 & 0x3F);
+                (Self::lookup_unicode_scalar(table, key), 2)
+            } else if b0 < 0xF0 {
+                let b1: u8 = unsafe { *in_ptr.add(p3 + 1) };
+                let b2: u8 = unsafe { *in_ptr.add(p3 + 2) };
+                let key: u32 = ((u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6))
+                    | u32::from(b2 & 0x3F);
+                (Self::lookup_unicode_scalar(table, key), 3)
+            } else {
+                let b1: u8 = unsafe { *in_ptr.add(p3 + 1) };
+                let b2: u8 = unsafe { *in_ptr.add(p3 + 2) };
+                let b3: u8 = unsafe { *in_ptr.add(p3 + 3) };
+                let key: u32 = (((u32::from(b0 & 0x07) << 18) | (u32::from(b1 & 0x3F) << 12))
+                    | (u32::from(b2 & 0x3F) << 6))
+                    | u32::from(b3 & 0x3F);
+                (Self::lookup_unicode_scalar(table, key), 4)
+            };
+            if v3 >= CHARSET_LEN as u32 {
+                break;
+            }
+            let b: u8 = ((v2 << 6) | v3) as u8;
+            if b == 0 {
+                break;
+            }
+            ascii_or |= b;
+            unsafe {
+                *out_ptr.add(out_len) = b;
+            }
+            out_len += 1;
+            pos = p3 + l3;
         }
         unsafe {
             decoded.set_len(out_len);
@@ -2518,7 +2915,7 @@ impl Decode {
                 let (mut pos, mut ascii_or): (usize, u8) = if cache.uniform_char_len != 0 {
                     Self::decode_unicode_uniform(cache, bytes, decoded)
                 } else {
-                    (0, 0)
+                    Self::decode_unicode_mixed(cache, bytes, decoded)
                 };
                 if pos < bytes.len() {
                     let mut group: [usize; 4] = [0usize; 4];

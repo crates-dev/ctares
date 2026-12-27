@@ -987,3 +987,69 @@ fn test_verify_any_keys_2way_and_tail_r67() {
         assert_eq!(SignedTokenCodec::verify_any(&keys4, &t_bad, 1_500), None);
     }
 }
+
+#[test]
+fn test_hetero_batch_scheduler_and_sign_parts_r69() {
+    let key: HmacSha256Key = HmacSha256Key::new(b"wave20-scheduler-test-secret");
+    let p_a: [u8; 10] = [b'a'; 10];
+    let p_b: [u8; 10] = [b'b'; 10];
+    let p_c: [u8; 200] = [b'c'; 200];
+    let p_d: [u8; 100] = [b'd'; 100];
+    let mut concat1: Vec<u8> = Vec::new();
+    concat1.extend_from_slice(&p_a);
+    concat1.extend_from_slice(&p_b);
+    concat1.extend_from_slice(&p_c);
+    concat1.extend_from_slice(&p_d);
+    assert_eq!(
+        key.sign_parts(&[&p_a[..], &p_b[..], &p_c[..], &p_d[..]]),
+        key.sign(&concat1)
+    );
+    let q_a: [u8; 128] = [b'x'; 128];
+    let q_b: [u8; 192] = [b'y'; 192];
+    let mut concat2: Vec<u8> = Vec::new();
+    concat2.extend_from_slice(&q_a);
+    concat2.extend_from_slice(&q_b);
+    assert_eq!(key.sign_parts(&[&q_a[..], &q_b[..]]), key.sign(&concat2));
+    let u0: [u8; 60] = [1u8; 60];
+    let u1: [u8; 60] = [2u8; 60];
+    let u2: [u8; 60] = [3u8; 60];
+    let u3: [u8; 60] = [4u8; 60];
+    let uniform_rem56: [&[u8]; 4] = [&u0[..], &u1[..], &u2[..], &u3[..]];
+    let mut tags: Vec<[u8; SHA256_DIGEST_LEN]> = Vec::new();
+    key.sign_batch_into(&uniform_rem56, &mut tags);
+    for (idx, &m) in uniform_rem56.iter().enumerate() {
+        assert_eq!(tags[idx], key.sign(m));
+    }
+    let u_verify: Vec<(&[u8], &[u8])> = uniform_rem56
+        .iter()
+        .zip(tags.iter())
+        .map(|(&m, t): (&&[u8], &[u8; SHA256_DIGEST_LEN])| (m, t.as_slice()))
+        .collect();
+    let mut vok: Vec<bool> = Vec::new();
+    key.verify_batch_into(&u_verify, &mut vok);
+    assert_eq!(vok, vec![true, true, true, true]);
+    let m0: Vec<u8> = Vec::new();
+    let m1: Vec<u8> = vec![b'1'; 5];
+    let m2: Vec<u8> = vec![b'2'; 64];
+    let m3: Vec<u8> = vec![b'3'; 60];
+    let m4: Vec<u8> = vec![b'4'; 120];
+    let m5: Vec<u8> = vec![b'5'; 512];
+    let hetero: [&[u8]; 6] = [&m0, &m1, &m2, &m3, &m4, &m5];
+    key.sign_batch_into(&hetero, &mut tags);
+    for (idx, &m) in hetero.iter().enumerate() {
+        assert_eq!(tags[idx], key.sign(m));
+    }
+    let mut bad_tag: [u8; SHA256_DIGEST_LEN] = tags[1];
+    bad_tag[0] ^= 0xFF;
+    let short_tag: [u8; 4] = [0u8; 4];
+    let h_verify: [(&[u8], &[u8]); 6] = [
+        (hetero[0], &tags[0]),
+        (hetero[1], &bad_tag),
+        (hetero[2], &short_tag),
+        (hetero[3], &tags[3]),
+        (hetero[4], &tags[4]),
+        (hetero[5], &tags[5]),
+    ];
+    key.verify_batch_into(&h_verify, &mut vok);
+    assert_eq!(vok, vec![true, false, false, true, true, true]);
+}
