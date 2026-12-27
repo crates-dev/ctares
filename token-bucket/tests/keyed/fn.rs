@@ -2495,3 +2495,43 @@ fn test_ext_lease_batch_and_prefetch_full_coverage() {
     assert_eq!(pc_out.len(), 6);
     assert!(pc_out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
 }
+
+#[test]
+fn test_key_handle_self_healing_repin_and_eviction() {
+    let lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(1_024, 10_000_000_000).unwrap()),
+        256,
+    )
+    .unwrap();
+    let handle: KeyHandle<CollidingKey> = lim.key_handle(&CollidingKey(1));
+    let peek_absent: RateLimitDecision = handle.peek_at_ns(100);
+    assert!(peek_absent.is_allowed());
+    assert_eq!(peek_absent.get_remaining(), 1_024);
+    let first: RateLimitDecision = handle.check_at_ns(100);
+    assert!(first.is_allowed());
+    let second: RateLimitDecision = handle.check_at_ns(100);
+    assert!(second.is_allowed());
+    assert!(lim.check_at_ns(&CollidingKey(2), 100).is_allowed());
+    let peek_repin: RateLimitDecision = handle.peek_at_ns(100);
+    assert!(peek_repin.is_allowed());
+    let peek_pinned: RateLimitDecision = handle.peek_at_ns(100);
+    assert!(peek_pinned.is_allowed());
+    assert!(lim.check_at_ns(&CollidingKey(3), 100).is_allowed());
+    let after_epoch: RateLimitDecision = handle.check_at_ns(20_000_000_000);
+    assert!(after_epoch.is_allowed());
+    let handles: Vec<KeyHandle<CollidingKey>> = (10..22u32)
+        .map(|k: u32| lim.key_handle(&CollidingKey(k)))
+        .collect();
+    for h in &handles {
+        assert!(h.check_at_ns(20_000_000_000).is_allowed());
+    }
+    let mut allowed_out: Vec<bool> = Vec::with_capacity(12);
+    lim.check_handles_batch_allowed_at_ns_into(&handles, 20_000_000_000, &mut allowed_out);
+    assert_eq!(allowed_out.len(), 12);
+    assert!(allowed_out.iter().all(|v: &bool| *v));
+    lim.clear();
+    let peek_after_clear: RateLimitDecision = handle.peek_at_ns(20_000_000_100);
+    assert!(peek_after_clear.is_allowed());
+    let check_after_clear: RateLimitDecision = handle.check_at_ns(20_000_000_100);
+    assert!(check_after_clear.is_allowed());
+}

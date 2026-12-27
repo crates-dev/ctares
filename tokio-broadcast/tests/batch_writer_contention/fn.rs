@@ -367,3 +367,57 @@ fn test_drain_biased_owner_waits_for_active_owner_exit() {
     inner.exit_biased_owner();
     peer.join().unwrap();
 }
+
+#[test]
+fn test_try_send_slice_edge_cases_burst_chunk_and_overflow_fallback() {
+    let map: BroadcastMap<u64> = BroadcastMap::new();
+    let empty_slice: &[(&str, u64)] = &[];
+    assert_eq!(map.try_send_slice(empty_slice), 0);
+    let _rx_a: BroadcastReceiver<u64> = map.subscribe_or_insert("slice-a", 128);
+    let _rx_b: BroadcastReceiver<u64> = map.subscribe_or_insert("slice-b", 128);
+    let _empty_ch: Option<Broadcast<u64>> = map.insert("slice-empty", 16);
+    assert_eq!(map.try_send_slice(&[("slice-a", 1u64)]), 1);
+    assert_eq!(
+        map.try_send_slice(&[("slice-a", 2u64), ("slice-b", 3u64)]),
+        2
+    );
+    assert_eq!(
+        map.try_send_slice(&[("slice-a", 4u64), ("slice-b", 5u64), ("slice-a", 6u64)]),
+        3
+    );
+    assert_eq!(
+        map.try_send_slice(&[
+            ("slice-a", 1u64),
+            ("slice-b", 2u64),
+            ("slice-empty", 3u64),
+            ("slice-missing", 4u64),
+            ("slice-a", 5u64),
+        ]),
+        3
+    );
+    let burst_70: Vec<(&str, u64)> = (0..70u64).map(|v: u64| ("slice-a", v)).collect();
+    assert_eq!(map.try_send_slice(&burst_70), 70);
+    let burst_64: Vec<(&str, u64)> = (0..64u64).map(|v: u64| ("slice-a", v)).collect();
+    assert_eq!(map.try_send_slice(&burst_64), 64);
+    let burst_empty: Vec<(&str, u64)> = (0..6u64).map(|v: u64| ("slice-empty", v)).collect();
+    assert_eq!(map.try_send_slice(&burst_empty), 0);
+    let burst_missing: Vec<(&str, u64)> = (0..6u64).map(|v: u64| ("slice-missing", v)).collect();
+    assert_eq!(map.try_send_slice(&burst_missing), 0);
+    let m_ov: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
+    let _rx_ov: BroadcastReceiver<u64> = m_ov.subscribe_or_insert("slice-ov", 256);
+    let ov_bar: Arc<Barrier> = Arc::new(Barrier::new(72));
+    let mut handles: Vec<JoinHandle<usize>> = Vec::with_capacity(72);
+    for _ in 0..72usize {
+        let mc: Arc<BroadcastMap<u64>> = Arc::clone(&m_ov);
+        let bc: Arc<Barrier> = Arc::clone(&ov_bar);
+        handles.push(thread::spawn(move || {
+            bc.wait();
+            mc.try_send_slice(&[("slice-ov", 1u64), ("slice-ov-missing", 2u64)])
+        }));
+    }
+    let mut total: usize = 0;
+    for h in handles {
+        total += h.join().unwrap();
+    }
+    assert_eq!(total, 72);
+}

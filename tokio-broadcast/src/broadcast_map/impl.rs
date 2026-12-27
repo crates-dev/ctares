@@ -641,46 +641,6 @@ where
         }
     }
 
-    /// Prefetches the first H2-matching slot and its underlying channel ring, returning a speculative slot hint.
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Precomputed 64-bit hash of the upcoming lookup key.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Speculative slot index (`< cap`) on H2 tag match, or `SLOT_HINT_NONE`.
-    #[inline(always)]
-    pub(super) fn prefetch_slot_and_channel(&self, hash: u64) -> usize {
-        let Self {
-            cap,
-            inline_ctrl,
-            ctrl,
-            slots,
-            ..
-        } = self;
-        let cap_val: usize = *cap as usize;
-        let ctrl_ptr: *const u8 = if cap_val <= SHARD_INLINE_CTRL_CAP {
-            inline_ctrl.as_ptr()
-        } else {
-            ctrl.as_ptr()
-        };
-        let group: usize = (hash as usize) & ((cap_val - 1) & !CTRL_GROUP_MASK);
-        let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
-        let matches: CtrlMask = Self::match_byte_group(group_vec, Self::h2_tag(hash));
-        if matches != 0 {
-            let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
-            unsafe {
-                let slot_ptr: *const MaybeUninit<BroadcastSlot<T>> = slots.as_ptr().add(idx);
-                prefetch_l1(slot_ptr);
-                let slot: &BroadcastSlot<T> = (*slot_ptr).assume_init_ref();
-                prefetch_l1(Arc::as_ptr(slot.value.get_inner()));
-            }
-            return idx;
-        }
-        SLOT_HINT_NONE
-    }
-
     /// Out-of-line SIMD/SWAR fallback invoked only when a Stage-2 speculative slot hint misses.
     ///
     /// # Arguments
@@ -1205,48 +1165,6 @@ where
         }
         *inline_len = 0;
         *overflow = None;
-    }
-
-    /// Prefetches the upcoming channel ring for `hash` and returns a speculative overflow slot hint.
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Precomputed 64-bit hash of the upcoming lookup key.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Speculative overflow slot index, or `SLOT_HINT_NONE`.
-    #[inline(always)]
-    pub(super) fn prefetch_slot_and_channel(&self, hash: u64) -> usize {
-        let Self {
-            inline_len,
-            inline_slots,
-            overflow,
-        } = self;
-        let n: usize = *inline_len as usize;
-        if n >= 1 {
-            let s0: &BroadcastSlot<T> = unsafe { inline_slots.get_unchecked(0).assume_init_ref() };
-            if s0.hash == hash {
-                unsafe {
-                    prefetch_l1(Arc::as_ptr(s0.value.get_inner()));
-                }
-                return SLOT_HINT_NONE;
-            }
-            if n >= 2 {
-                let s1: &BroadcastSlot<T> =
-                    unsafe { inline_slots.get_unchecked(1).assume_init_ref() };
-                if s1.hash == hash {
-                    unsafe {
-                        prefetch_l1(Arc::as_ptr(s1.value.get_inner()));
-                    }
-                    return SLOT_HINT_NONE;
-                }
-            }
-        }
-        if let Some(table) = overflow {
-            return table.prefetch_slot_and_channel(hash);
-        }
-        SLOT_HINT_NONE
     }
 
     /// Out-of-line lookup in the heap overflow table when both inline shard slots miss.
@@ -3337,12 +3255,12 @@ where
                             }
                             sent += 1;
                             if chunk.len == SEND_BATCH_CHUNK {
-                                sender.commit_staged_chunk(&mut chunk);
+                                sender.commit_staged_chunk_with_tid(&mut chunk, tid);
                             }
                             j += 1;
                         }
                         if chunk.len > 0 {
-                            sender.commit_staged_chunk(&mut chunk);
+                            sender.commit_staged_chunk_with_tid(&mut chunk, tid);
                         }
                     }
                     i = run_end;
@@ -3884,28 +3802,9 @@ where
         sent
     }
 
-    /// Speculatively prefetches the target channel for `(shard_ptr, hash)` when no writer is active.
-    ///
-    /// # Arguments
-    ///
-    /// - `*const BroadcastShard<T>` - Shard pointer from Stage-1 prefetch pipe.
-    /// - `u64` - Precomputed 64-bit key hash.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Speculative overflow slot index or `SLOT_HINT_NONE`.
-    #[inline(always)]
-    fn prefetch_entry_hint(shard_ptr: *const BroadcastShard<T>, hash: u64) -> usize {
-        let es: &BroadcastShard<T> = unsafe { &*shard_ptr };
-        if es.writer_flag.load(Ordering::Relaxed) == 0 {
-            let table: &ShardStorage<T> = unsafe { &*es.storage.get() };
-            return table.prefetch_slot_and_channel(hash);
-        }
-        SLOT_HINT_NONE
-    }
-
-    /// Sends a slice of `(key, message)` pairs with amortized reader fencing, 2-stage `(hash, shard, slot_hint)`
-    /// prefetching, and consecutive identical-key run coalescing.
+    /// Sends a slice of `(key, message)` pairs with amortized reader fencing, 4-way overlapped
+    /// biased-owner Dekker commits, 2-way parallel hashing, L1 shard prefetching, and consecutive
+    /// identical-key run coalescing.
     ///
     /// # Arguments
     ///
@@ -3920,66 +3819,33 @@ where
         K: AsRef<str>,
     {
         let len: usize = items.len();
-        let slot_opt: Option<(u64, &ReaderSlot)> = if len >= BATCH_PREFETCH_MIN_LEN {
-            self.try_claim_batch_slot()
-        } else {
-            None
-        };
-        let Some((tid, slot)) = slot_opt else {
+        if len == 0 {
+            return 0;
+        }
+        let Some((tid, slot)) = self.try_claim_batch_slot() else {
             return self
                 .try_send_batch(items.iter().map(|(k, v): &(K, T)| (k.as_ref(), v.clone())));
         };
         let map: &BroadcastMapStorage<T> = self.get();
         let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
-        let mut pipe: [(u64, *const BroadcastShard<T>, usize); BATCH_SHARD_PREFETCH] =
-            [(0u64, ptr::null(), SLOT_HINT_NONE); BATCH_SHARD_PREFETCH];
-        let mut w: usize = 0;
-        while w < BATCH_SHARD_PREFETCH {
-            let k0: &[u8] = unsafe { items.get_unchecked(w) }.0.as_ref().as_bytes();
-            let k1: &[u8] = unsafe { items.get_unchecked(w + 1) }.0.as_ref().as_bytes();
-            let (h0, h1): (u64, u64) = hash_bytes_pair(HASH_SECRET_0, k0, k1);
-            let s0: *const BroadcastShard<T> = unsafe {
-                map.shards
-                    .get_unchecked(((h0 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
-            } as *const BroadcastShard<T>;
-            let s1: *const BroadcastShard<T> = unsafe {
-                map.shards
-                    .get_unchecked(((h1 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
-            } as *const BroadcastShard<T>;
-            pipe[w] = (h0, s0, SLOT_HINT_NONE);
-            pipe[w + 1] = (h1, s1, SLOT_HINT_NONE);
-            unsafe {
-                prefetch_l1(s0);
-                prefetch_l1(s1);
-            }
-            w += 2;
-        }
-        let mut e_warm: usize = 0;
-        while e_warm < BATCH_ENTRY_PREFETCH {
-            let (eh, es_ptr, _): (u64, *const BroadcastShard<T>, usize) = pipe[e_warm];
-            pipe[e_warm].2 = Self::prefetch_entry_hint(es_ptr, eh);
-            e_warm += 1;
-        }
         let mut sent: usize = 0;
         let mut i: usize = 0;
-        while i < len {
-            let p_idx: usize = i & (BATCH_SHARD_PREFETCH - 1);
-            let (hash, shard_ptr, slot_hint): (u64, *const BroadcastShard<T>, usize) = pipe[p_idx];
-            let (key, data): &(K, T) = unsafe { items.get_unchecked(i) };
-            let key_ref: &str = key.as_ref();
-            let shard: &BroadcastShard<T> = unsafe { &*shard_ptr };
-            let next_same_key: bool = i + 1 < len
-                && (pipe[(i + 1) & (BATCH_SHARD_PREFETCH - 1)].0 == hash)
-                    & fast_bytes_eq(
-                        key_ref.as_bytes(),
-                        unsafe { items.get_unchecked(i + 1) }.0.as_ref().as_bytes(),
-                    );
-            if next_same_key && shard.writer_flag.load(Ordering::Relaxed) == 0 {
-                let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+        while i + 3 < len {
+            let (k0, d0): &(K, T) = unsafe { items.get_unchecked(i) };
+            let (k1, d1): &(K, T) = unsafe { items.get_unchecked(i + 1) };
+            let key0: &str = k0.as_ref();
+            let key1: &str = k1.as_ref();
+            let (h0, h1): (u64, u64) =
+                hash_bytes_pair(HASH_SECRET_0, key0.as_bytes(), key1.as_bytes());
+            let s0: &BroadcastShard<T> = unsafe {
+                map.shards
+                    .get_unchecked(((h0 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
+            };
+            if (h0 == h1) & fast_bytes_eq(key0.as_bytes(), key1.as_bytes()) {
                 let mut run_end: usize = i + 2;
                 while run_end < len
                     && fast_bytes_eq(
-                        key_ref.as_bytes(),
+                        key0.as_bytes(),
                         unsafe { items.get_unchecked(run_end) }
                             .0
                             .as_ref()
@@ -3988,73 +3854,107 @@ where
                 {
                     run_end += 1;
                 }
-                if let Some(sender) = table.get_by_hint_or_hash(slot_hint, hash, key_ref)
-                    && sender.has_receivers()
-                {
-                    let mut chunk: StackChunk<T> = StackChunk::new();
-                    let mut j: usize = i;
-                    while j < run_end {
-                        unsafe {
-                            chunk.push_unchecked(items.get_unchecked(j).1.clone());
+                if s0.writer_flag.load(Ordering::Relaxed) == 0 {
+                    let table: &ShardStorage<T> = unsafe { &*s0.storage.get() };
+                    if let Some(sender) = table.get_by_hash(h0, key0)
+                        && sender.has_receivers()
+                    {
+                        let mut chunk: StackChunk<T> = StackChunk::new();
+                        let mut j: usize = i;
+                        while j < run_end {
+                            unsafe {
+                                chunk.push_unchecked(items.get_unchecked(j).1.clone());
+                            }
+                            sent += 1;
+                            if chunk.len == SEND_BATCH_CHUNK {
+                                sender.commit_staged_chunk_with_tid(&mut chunk, tid);
+                            }
+                            j += 1;
                         }
-                        sent += 1;
-                        if chunk.len == SEND_BATCH_CHUNK {
-                            sender.commit_staged_chunk(&mut chunk);
+                        if chunk.len > 0 {
+                            sender.commit_staged_chunk_with_tid(&mut chunk, tid);
                         }
-                        j += 1;
                     }
-                    if chunk.len > 0 {
-                        sender.commit_staged_chunk(&mut chunk);
-                    }
+                    i = run_end;
+                    continue;
+                }
+                let mut j: usize = i;
+                while j < run_end {
+                    sent += self.send_batch_contended(
+                        key0,
+                        unsafe { items.get_unchecked(j) }.1.clone(),
+                        &mut guard,
+                    );
+                    j += 1;
                 }
                 i = run_end;
-                let refill: usize = BATCH_SHARD_PREFETCH.min(len - i);
-                let mut r: usize = 0;
-                while r < refill {
-                    let (rh, rs): (u64, &BroadcastShard<T>) =
-                        map.hash_and_shard(unsafe { items.get_unchecked(i + r) }.0.as_ref());
-                    let rs_ptr: *const BroadcastShard<T> = rs as *const BroadcastShard<T>;
-                    pipe[(i + r) & (BATCH_SHARD_PREFETCH - 1)] = (rh, rs_ptr, SLOT_HINT_NONE);
-                    unsafe {
-                        prefetch_l1(rs_ptr);
-                    }
-                    r += 1;
-                }
-                let e_refill: usize = BATCH_ENTRY_PREFETCH.min(refill);
-                let mut er: usize = 0;
-                while er < e_refill {
-                    let idx_e: usize = (i + er) & (BATCH_SHARD_PREFETCH - 1);
-                    let (eh, es_ptr, _): (u64, *const BroadcastShard<T>, usize) = pipe[idx_e];
-                    pipe[idx_e].2 = Self::prefetch_entry_hint(es_ptr, eh);
-                    er += 1;
-                }
                 continue;
             }
-            let next_pf: usize = i + BATCH_SHARD_PREFETCH;
-            if next_pf < len {
-                let (pf_h, pf_s): (u64, &BroadcastShard<T>) =
-                    map.hash_and_shard(unsafe { items.get_unchecked(next_pf) }.0.as_ref());
-                let pf_ptr: *const BroadcastShard<T> = pf_s as *const BroadcastShard<T>;
-                pipe[p_idx] = (pf_h, pf_ptr, SLOT_HINT_NONE);
-                unsafe {
-                    prefetch_l1(pf_ptr);
-                }
+            let (k2, d2): &(K, T) = unsafe { items.get_unchecked(i + 2) };
+            let (k3, d3): &(K, T) = unsafe { items.get_unchecked(i + 3) };
+            let key2: &str = k2.as_ref();
+            let key3: &str = k3.as_ref();
+            let (h2, h3): (u64, u64) =
+                hash_bytes_pair(HASH_SECRET_0, key2.as_bytes(), key3.as_bytes());
+            let s1: &BroadcastShard<T> = unsafe {
+                map.shards
+                    .get_unchecked(((h1 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
+            };
+            let s2: &BroadcastShard<T> = unsafe {
+                map.shards
+                    .get_unchecked(((h2 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
+            };
+            let s3: &BroadcastShard<T> = unsafe {
+                map.shards
+                    .get_unchecked(((h3 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
+            };
+            unsafe {
+                prefetch_l1(s0 as *const BroadcastShard<T>);
+                prefetch_l1(s1 as *const BroadcastShard<T>);
+                prefetch_l1(s2 as *const BroadcastShard<T>);
+                prefetch_l1(s3 as *const BroadcastShard<T>);
             }
-            let next_entry_pf: usize = i + BATCH_ENTRY_PREFETCH;
-            if next_entry_pf < len {
-                let e_idx: usize = next_entry_pf & (BATCH_SHARD_PREFETCH - 1);
-                let (eh, es_ptr, _): (u64, *const BroadcastShard<T>, usize) = pipe[e_idx];
-                pipe[e_idx].2 = Self::prefetch_entry_hint(es_ptr, eh);
-            }
-            sent += self.eval_batch_send(
-                shard,
-                (hash, slot_hint),
-                key_ref,
-                data.clone(),
+            sent += self.eval_batch_send_quad(
+                [s0, s1, s2, s3],
+                (h0, h1, h2, h3),
+                (key0, key1, key2, key3),
+                (d0.clone(), d1.clone(), d2.clone(), d3.clone()),
                 tid,
                 &mut guard,
             );
-            i += 1;
+            i += 4;
+        }
+        while i + 1 < len {
+            let (k0, d0): &(K, T) = unsafe { items.get_unchecked(i) };
+            let (k1, d1): &(K, T) = unsafe { items.get_unchecked(i + 1) };
+            let key0: &str = k0.as_ref();
+            let key1: &str = k1.as_ref();
+            let (h0, h1): (u64, u64) =
+                hash_bytes_pair(HASH_SECRET_0, key0.as_bytes(), key1.as_bytes());
+            let s0: &BroadcastShard<T> = unsafe {
+                map.shards
+                    .get_unchecked(((h0 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
+            };
+            let s1: &BroadcastShard<T> = unsafe {
+                map.shards
+                    .get_unchecked(((h1 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
+            };
+            sent += self.eval_batch_send_pair(
+                (s0, s1),
+                (h0, h1),
+                (key0, key1),
+                (d0.clone(), d1.clone()),
+                tid,
+                &mut guard,
+            );
+            i += 2;
+        }
+        if i < len {
+            let (k, d): &(K, T) = unsafe { items.get_unchecked(i) };
+            let key_ref: &str = k.as_ref();
+            let (h, s): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+            sent +=
+                self.eval_batch_send(s, (h, SLOT_HINT_NONE), key_ref, d.clone(), tid, &mut guard);
         }
         sent
     }

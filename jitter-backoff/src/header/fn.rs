@@ -39,8 +39,20 @@ pub(crate) fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
     if len <= 19 {
         let mut acc: u64 = 0;
         let mut idx: usize = 0;
+        let ptr: *const u8 = bytes.as_ptr();
+        while idx + 4 <= len {
+            let chunk: u32 = u32::from_le(unsafe { ptr.add(idx).cast::<u32>().read_unaligned() });
+            let dig: u32 = chunk.wrapping_sub(0x3030_3030);
+            if ((dig | chunk.wrapping_add(0x4646_4646)) & 0x8080_8080) != 0 {
+                return None;
+            }
+            let pairs: u32 = (dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+            let quad: u32 = (pairs.wrapping_mul(6_553_601) >> 16) & 0xFFFF;
+            acc = acc * 10_000 + u64::from(quad);
+            idx += 4;
+        }
         while idx < len {
-            let d: u8 = bytes[idx].wrapping_sub(b'0');
+            let d: u8 = unsafe { *ptr.add(idx) }.wrapping_sub(b'0');
             if d > 9 {
                 return None;
             }
@@ -100,7 +112,7 @@ fn parse_small_u64_ascii(bytes: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
-/// Parses a trimmed IMF-fixdate byte slice using a branchless 29-byte fast path with slow fallback.
+/// Parses a trimmed IMF-fixdate byte slice using a SWAR 29-byte fast path with slow fallback.
 ///
 /// # Arguments
 ///
@@ -112,56 +124,43 @@ fn parse_small_u64_ascii(bytes: &[u8]) -> Option<u64> {
 #[inline(always)]
 pub(crate) fn parse_imf_fixdate_bytes(bytes: &[u8]) -> Option<u64> {
     if let Ok(b) = <&[u8; 29]>::try_from(bytes) {
-        let sep_err: u8 = (b[3] ^ b',')
-            | (b[4] ^ b' ')
-            | (b[7] ^ b' ')
-            | (b[16] ^ b' ')
-            | (b[19] ^ b':')
-            | (b[22] ^ b':')
-            | (b[25] ^ b' ')
-            | ((b[26] & !0x20) ^ b'G')
-            | ((b[27] & !0x20) ^ b'M')
-            | ((b[28] & !0x20) ^ b'T');
-        if sep_err == 0 && b[0] != b',' && b[1] != b',' && b[2] != b',' {
-            let key: u32 = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
-            let idx: usize = (b[9].wrapping_add(b[10]) & 31) as usize;
+        let p: *const u8 = b.as_ptr();
+        let w0: u64 = u64::from_le(unsafe { p.cast::<u64>().read_unaligned() });
+        let w1: u64 = u64::from_le(unsafe { p.add(8).cast::<u64>().read_unaligned() });
+        let w2: u64 = u64::from_le(unsafe { p.add(16).cast::<u64>().read_unaligned() });
+        let w3: u64 = u64::from_le(unsafe { p.add(21).cast::<u64>().read_unaligned() });
+        let mut sep_err: u64 = (w0 & 0xFF00_00FF_FF00_0000) ^ 0x2000_0020_2C00_0000;
+        sep_err |= (w2 & 0x00FF_0000_FF00_00FF) ^ 0x003A_0000_3A00_0020;
+        sep_err |= (w3 & 0xDFDF_DFFF_0000_0000) ^ 0x544D_4720_0000_0000;
+        let wd: u32 = (w0 as u32) ^ 0x002C_2C2C;
+        let has_wd_comma: u32 = wd.wrapping_sub(0x0101_0101) & !wd & 0x0080_8080;
+        if sep_err == 0 && has_wd_comma == 0 {
+            let key: u32 = w1 as u32;
+            let idx: usize = ((((w1 >> 8) as u8).wrapping_add((w1 >> 16) as u8)) & 31) as usize;
             let meta: u64 = MONTH_TABLE[idx];
             if (meta as u32) != key {
                 return None;
             }
-            let d0: u8 = b[5].wrapping_sub(b'0');
-            let d1: u8 = b[6].wrapping_sub(b'0');
-            let y0: u8 = b[12].wrapping_sub(b'0');
-            let y1: u8 = b[13].wrapping_sub(b'0');
-            let y2: u8 = b[14].wrapping_sub(b'0');
-            let y3: u8 = b[15].wrapping_sub(b'0');
-            let h0: u8 = b[17].wrapping_sub(b'0');
-            let h1: u8 = b[18].wrapping_sub(b'0');
-            let m0: u8 = b[20].wrapping_sub(b'0');
-            let m1: u8 = b[21].wrapping_sub(b'0');
-            let s0: u8 = b[23].wrapping_sub(b'0');
-            let s1: u8 = b[24].wrapping_sub(b'0');
-            let mut bad: u8 = d0 | d0.wrapping_add(6);
-            bad |= d1 | d1.wrapping_add(6);
-            bad |= y0 | y0.wrapping_add(6);
-            bad |= y1 | y1.wrapping_add(6);
-            bad |= y2 | y2.wrapping_add(6);
-            bad |= y3 | y3.wrapping_add(6);
-            bad |= h0 | h0.wrapping_add(6);
-            bad |= h1 | h1.wrapping_add(6);
-            bad |= m0 | m0.wrapping_add(6);
-            bad |= m1 | m1.wrapping_add(6);
-            bad |= s0 | s0.wrapping_add(6);
-            bad |= s1 | s1.wrapping_add(6);
-            if (bad & 0xF0) != 0 {
+            let y_raw: u32 = (w1 >> 32) as u32;
+            let y_dig: u32 = y_raw.wrapping_sub(0x3030_3030);
+            let bad_y: u32 = (y_dig | y_raw.wrapping_add(0x4646_4646)) & 0x8080_8080;
+            let mut dhms_raw: u64 = (w0 >> 40) & 0xFFFF;
+            dhms_raw |= ((w2 >> 8) & 0xFFFF) << 16;
+            dhms_raw |= ((w2 >> 32) & 0xFFFF) << 32;
+            dhms_raw |= ((w3 >> 16) & 0xFFFF) << 48;
+            let dhms_dig: u64 = dhms_raw.wrapping_sub(0x3030_3030_3030_3030);
+            let bad_dhms: u64 =
+                (dhms_dig | dhms_raw.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080;
+            if (u64::from(bad_y) | bad_dhms) != 0 {
                 return None;
             }
-            let day: u32 = u32::from(d0) * 10 + u32::from(d1);
-            let year: u32 =
-                u32::from(y0) * 1000 + u32::from(y1) * 100 + u32::from(y2) * 10 + u32::from(y3);
-            let hour: u32 = u32::from(h0) * 10 + u32::from(h1);
-            let minute: u32 = u32::from(m0) * 10 + u32::from(m1);
-            let second: u32 = u32::from(s0) * 10 + u32::from(s1);
+            let y_pairs: u32 = (y_dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+            let year: u32 = (y_pairs.wrapping_mul(6_553_601) >> 16) & 0xFFFF;
+            let dhms_vals: u64 = (dhms_dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF_00FF_00FF;
+            let day: u32 = (dhms_vals & 0xFF) as u32;
+            let hour: u32 = ((dhms_vals >> 16) & 0xFF) as u32;
+            let minute: u32 = ((dhms_vals >> 32) & 0xFF) as u32;
+            let second: u32 = ((dhms_vals >> 48) & 0xFF) as u32;
             let mut out_of_range: bool = day.wrapping_sub(1) >= 31;
             out_of_range |= year < 1970;
             out_of_range |= hour > 23;

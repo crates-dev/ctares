@@ -159,6 +159,21 @@ pub(crate) const EAF_YEAR_OF_CENTURY_MUL: u64 = 2_939_745;
 /// Multiplier converting day-of-year to shifted month index in Neri-Schneider arithmetic.
 pub(crate) const EAF_MONTH_MUL: u32 = 2_141;
 
+/// Exact 32-bit fixed-point multiplier for dividing `0..=65535` by `EAF_MONTH_MUL` (`>> 26`).
+pub(crate) const EAF_DAY_DIV_MUL: u32 = 31_345;
+
+/// Right shift paired with `EAF_DAY_DIV_MUL` for exact day-of-month extraction.
+pub(crate) const EAF_DAY_DIV_SHIFT: u32 = 26;
+
+/// Maximum `days_since_epoch` supported by the single-step 64-bit division-free Neri-Schneider fast path.
+pub(crate) const EAF_FAST_MAX_DAYS: u64 = 1_000_000_000;
+
+/// Exact 64-bit fixed-point multiplier for `n1 / 146_097` (`>> 48`) over `days_since_epoch <= EAF_FAST_MAX_DAYS`.
+pub(crate) const EAF_CENTURY_DIV_MUL: u64 = 1_926_630_778;
+
+/// Right shift paired with `EAF_CENTURY_DIV_MUL`.
+pub(crate) const EAF_CENTURY_DIV_SHIFT: u32 = 48;
+
 /// Additive bias converting day-of-year to shifted month index in Neri-Schneider arithmetic.
 pub(crate) const EAF_MONTH_BIAS: u32 = 197_913;
 

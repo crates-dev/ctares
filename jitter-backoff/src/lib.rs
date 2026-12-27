@@ -34,6 +34,7 @@ use std::arch::x86_64::{
 ))]
 use std::hint::assert_unchecked;
 use std::{
+    slice,
     str::{Split, SplitAsciiWhitespace, from_utf8},
     sync::atomic::{AtomicU64, Ordering},
     thread,
