@@ -272,3 +272,47 @@ fn test_single_pass_copy_if_json_clean_all_tiers_r93() {
         assert_eq!(out, owned_opt);
     }
 }
+
+#[test]
+fn test_default_locale_fused_tail_and_into_branches_r96() {
+    let mut out: String = String::new();
+    let empty_cfg: ElementConfig = ElementConfig::new(String::new());
+    assert_eq!(
+        empty_cfg.build_options_into(&mut out),
+        Err(ElementError::MissingClientSecret)
+    );
+    assert_eq!(
+        empty_cfg.build_options(),
+        Err(ElementError::MissingClientSecret)
+    );
+    let ws_cfg: ElementConfig = ElementConfig::new(String::from("   \t\n"));
+    assert_eq!(
+        ws_cfg.build_options_into(&mut out),
+        Err(ElementError::MissingClientSecret)
+    );
+    assert_eq!(
+        ws_cfg.build_options(),
+        Err(ElementError::MissingClientSecret)
+    );
+    let padded_cfg: ElementConfig = ElementConfig::new(String::from("  pi_padded_secret"));
+    let padded_opt: String = padded_cfg.build_options().unwrap();
+    let mut fresh: String = String::new();
+    padded_cfg.build_options_into(&mut fresh).unwrap();
+    assert_eq!(fresh, padded_opt);
+    let dirty_default: ElementConfig = ElementConfig::new(String::from("pi_\"bad\"_secret"));
+    let dirty_opt: String = dirty_default.build_options().unwrap();
+    let dirty_json: String = dirty_default.build_options_json().unwrap();
+    dirty_default.build_options_into(&mut fresh).unwrap();
+    assert_eq!(fresh, dirty_opt);
+    dirty_default.build_options_json_into(&mut fresh).unwrap();
+    assert_eq!(fresh, dirty_json);
+    let mut fresh_clean: String = String::new();
+    let clean_default: ElementConfig =
+        ElementConfig::new(String::from("pi_3Q9x7K2mP4vN8wL_secret_clean"));
+    clean_default.build_options_into(&mut fresh_clean).unwrap();
+    assert_eq!(fresh_clean, clean_default.build_options().unwrap());
+    clean_default
+        .build_options_json_into(&mut fresh_clean)
+        .unwrap();
+    assert_eq!(fresh_clean, clean_default.build_options_json().unwrap());
+}

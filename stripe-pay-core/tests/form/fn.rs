@@ -1614,3 +1614,47 @@ fn test_direct_form_encoders_and_card_brand_packed_r93() {
         assert_eq!(raw.parse::<CardBrand>().unwrap(), expected);
     }
 }
+
+#[test]
+fn test_direct_one_to_one_form_encode_and_customer_desc_r96() {
+    assert_eq!(FormField::percent_encode(""), "");
+    assert_eq!(
+        FormField::percent_encode("clean value 0123456789abcdef_tail"),
+        "clean+value+0123456789abcdef_tail"
+    );
+    assert_eq!(
+        FormField::percent_encode("dirty&val=100%"),
+        "dirty%26val%3D100%25"
+    );
+    assert_eq!(
+        FormParams::encode_create_customer(None, Some("VIP customer order 42")),
+        "description=VIP+customer+order+42"
+    );
+    assert_eq!(
+        FormParams::encode_create_customer(None, Some("VIP & order=42%")),
+        "description=VIP+%26+order%3D42%25"
+    );
+    assert_eq!(FormParams::encode_create_customer(None, None), "");
+    let sorted_clean: String = FormParams::new()
+        .with(
+            String::from("alpha_key_0123456789"),
+            String::from("clean value 0123456789"),
+        )
+        .with(String::from("beta_key"), String::from("ok_val"))
+        .encode();
+    assert_eq!(
+        sorted_clean,
+        "alpha_key_0123456789=clean+value+0123456789&beta_key=ok_val"
+    );
+    let unsorted_dirty: String = FormParams::new()
+        .with(
+            String::from("zebra_key_0123456789"),
+            String::from("val=1&x=2"),
+        )
+        .with(String::from("alpha_key"), String::from("plain"))
+        .encode();
+    assert_eq!(
+        unsorted_dirty,
+        "alpha_key=plain&zebra_key_0123456789=val%3D1%26x%3D2"
+    );
+}

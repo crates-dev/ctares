@@ -25,6 +25,9 @@ pub(crate) const OPTIONS_MID: &[u8] = b"\",locale:\"\"";
 /// Static suffix closing Stripe.js options JSON.
 pub(crate) const OPTIONS_SUFFIX: &[u8] = b"\"\"}";
 
+/// Fused separator, default `"en"` locale, and suffix for Stripe.js options JSON.
+pub(crate) const OPTIONS_DEFAULT_TAIL: &[u8] = b"\",locale:\"\"en\"\"}";
+
 /// Combined byte length of the static prefix, separator, and suffix in Stripe.js options JSON.
 pub(crate) const OPTIONS_FIXED_LEN: usize =
     OPTIONS_PREFIX.len() + OPTIONS_MID.len() + OPTIONS_SUFFIX.len();
@@ -37,6 +40,9 @@ pub(crate) const JSON_OPTIONS_MID: &[u8] = b"\",\"locale\":\"";
 
 /// Static suffix closing strict RFC 8259 options JSON.
 pub(crate) const JSON_OPTIONS_SUFFIX: &[u8] = b"\"}";
+
+/// Fused separator, default `"en"` locale, and suffix for strict RFC 8259 options JSON.
+pub(crate) const JSON_OPTIONS_DEFAULT_TAIL: &[u8] = b"\",\"locale\":\"en\"}";
 
 /// Combined byte length of the static prefix, separator, and suffix in strict RFC 8259 options JSON.
 pub(crate) const JSON_OPTIONS_FIXED_LEN: usize =

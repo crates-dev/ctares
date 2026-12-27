@@ -760,30 +760,27 @@ impl ChineseIdCard {
         }
     }
 
-    /// Fuses 8-way NEON validation with single-instruction `vbslq_u8` masking using 8-bit `vpaddq_u8` reduction.
+    /// Masks 8 18-byte Chinese ID candidates via `vbslq_u8` and computes their weighted sums, max body digit, and packed tail vector.
     ///
     /// # Arguments
     ///
     /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
     /// - `*mut [u8; 18]` - Destination pointer with room for 8 masked 18-byte arrays.
-    /// - `*mut bool` - Destination pointer with room for 8 validity booleans.
-    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl, mask_v, v_star)` vectors.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, mask_v, v_star)` vectors.
+    ///
+    /// # Returns
+    ///
+    /// - `(uint16x8_t, uint8x16_t, uint8x16_t)` - `(body_sums, max_body_digits, packed_tails)`.
     #[cfg(target_arch = "aarch64")]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    unsafe fn mask_8_neon_hoisted(
+    unsafe fn mask_8_neon_stage(
         ptrs: [*const u8; 8],
         masked_dst: *mut [u8; 18],
-        valid_dst: *mut bool,
-        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
-    ) {
-        let (v_zero, weights, check_tbl, mask_v, v_star): (
-            uint8x16_t,
-            uint8x16_t,
-            uint8x16_t,
-            uint8x16_t,
-            uint8x16_t,
-        ) = consts;
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+    ) -> (uint16x8_t, uint8x16_t, uint8x16_t) {
+        let (v_zero, weights, mask_v, v_star): (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+            consts;
         unsafe {
             let r0: uint8x16_t = vld1q_u8(ptrs[0]);
             let r1: uint8x16_t = vld1q_u8(ptrs[1]);
@@ -846,8 +843,113 @@ impl ChineseIdCard {
                 | (u64::from(w5) << 16)
                 | (u64::from(w6) << 32)
                 | (u64::from(w7) << 48);
-            let tl_lo: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(t0123));
-            let tl_hi: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(t4567));
+            let tl: uint8x16_t =
+                vreinterpretq_u8_u64(vsetq_lane_u64::<1>(t4567, vdupq_n_u64(t0123)));
+            (vpaddq_u16(q03, vpaddq_u16(p45, p67)), m_body, tl)
+        }
+    }
+
+    /// Validates and masks sixteen 18-byte Chinese ID candidates simultaneously in NEON using a single
+    /// `vmaxvq_u8` digit gate, single `vqtbl1q_u8` check lookup, and one 16-byte `vst1q_u8` validity store.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 16]` - Sixteen pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut [u8; 18]` - Destination pointer with room for 16 masked 18-byte arrays.
+    /// - `*mut bool` - Destination pointer with room for 16 validity booleans.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl, mask_v, v_star)` vectors.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn mask_16_neon_hoisted(
+        ptrs: [*const u8; 16],
+        masked_dst: *mut [u8; 18],
+        valid_dst: *mut bool,
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+    ) {
+        let (v_zero, weights, check_tbl, mask_v, v_star): (
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+        ) = consts;
+        unsafe {
+            let stage_consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+                (v_zero, weights, mask_v, v_star);
+            let (sums_lo, m_lo, tl_lo): (uint16x8_t, uint8x16_t, uint8x16_t) =
+                Self::mask_8_neon_stage(
+                    [
+                        ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6], ptrs[7],
+                    ],
+                    masked_dst,
+                    stage_consts,
+                );
+            let (sums_hi, m_hi, tl_hi): (uint16x8_t, uint8x16_t, uint8x16_t) =
+                Self::mask_8_neon_stage(
+                    [
+                        ptrs[8], ptrs[9], ptrs[10], ptrs[11], ptrs[12], ptrs[13], ptrs[14],
+                        ptrs[15],
+                    ],
+                    masked_dst.add(8),
+                    stage_consts,
+                );
+            let d16_16: uint8x16_t = vsubq_u8(vuzp1q_u8(tl_lo, tl_hi), v_zero);
+            let actual_16: uint8x16_t = vuzp2q_u8(tl_lo, tl_hi);
+            if vmaxvq_u8(vmaxq_u8(vmaxq_u8(m_lo, m_hi), d16_16)) > 9 {
+                let mut k: usize = 0;
+                while k < 16 {
+                    *valid_dst.add(k) = Self::validate_18_neon_hoisted(ptrs[k], v_zero, weights);
+                    k += 1;
+                }
+                return;
+            }
+            let s_lo: uint16x8_t =
+                vaddq_u16(sums_lo, vshlq_n_u16::<1>(vmovl_u8(vget_low_u8(d16_16))));
+            let s_hi: uint16x8_t =
+                vaddq_u16(sums_hi, vshlq_n_u16::<1>(vmovl_u8(vget_high_u8(d16_16))));
+            let q_lo: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(s_lo), 2979));
+            let q_hi: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(s_hi), 2979));
+            let rem_lo: uint16x8_t = vmlsq_n_u16(s_lo, q_lo, 11);
+            let rem_hi: uint16x8_t = vmlsq_n_u16(s_hi, q_hi, 11);
+            let rem_16: uint8x16_t = vcombine_u8(vmovn_u16(rem_lo), vmovn_u16(rem_hi));
+            let expected: uint8x16_t = vqtbl1q_u8(check_tbl, rem_16);
+            let ok: uint8x16_t = vandq_u8(vceqq_u8(expected, actual_16), vdupq_n_u8(1));
+            vst1q_u8(valid_dst.cast::<u8>(), ok);
+        }
+    }
+
+    /// Fuses 8-way NEON validation with single-instruction `vbslq_u8` masking using 8-bit `vpaddq_u8` reduction.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut [u8; 18]` - Destination pointer with room for 8 masked 18-byte arrays.
+    /// - `*mut bool` - Destination pointer with room for 8 validity booleans.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl, mask_v, v_star)` vectors.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn mask_8_neon_hoisted(
+        ptrs: [*const u8; 8],
+        masked_dst: *mut [u8; 18],
+        valid_dst: *mut bool,
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+    ) {
+        let (v_zero, weights, check_tbl, mask_v, v_star): (
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+        ) = consts;
+        unsafe {
+            let (sums16, m_body, tl): (uint16x8_t, uint8x16_t, uint8x16_t) =
+                Self::mask_8_neon_stage(ptrs, masked_dst, (v_zero, weights, mask_v, v_star));
+            let tl_lo: uint8x8_t = vget_low_u8(tl);
+            let tl_hi: uint8x8_t = vget_high_u8(tl);
             let d16_u8: uint8x8_t = vsub_u8(vuzp1_u8(tl_lo, tl_hi), vget_low_u8(v_zero));
             let actual: uint8x8_t = vuzp2_u8(tl_lo, tl_hi);
             if vmaxvq_u8(vmaxq_u8(m_body, vcombine_u8(d16_u8, d16_u8))) > 9 {
@@ -858,7 +960,6 @@ impl ChineseIdCard {
                 }
                 return;
             }
-            let sums16: uint16x8_t = vpaddq_u16(q03, vpaddq_u16(p45, p67));
             let sums: uint16x8_t = vaddq_u16(sums16, vshlq_n_u16::<1>(vmovl_u8(d16_u8)));
             let q: uint16x8_t =
                 vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(sums), 2979));
@@ -3960,6 +4061,32 @@ impl ChineseIdCard {
             let v_star: uint8x16_t = vdupq_n_u8(MASK_BYTE);
             let consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
                 (v_zero, weights, check_tbl, mask_v, v_star);
+            while i + 16 <= len {
+                Self::mask_16_neon_hoisted(
+                    [
+                        ids.get_unchecked(i).as_ptr(),
+                        ids.get_unchecked(i + 1).as_ptr(),
+                        ids.get_unchecked(i + 2).as_ptr(),
+                        ids.get_unchecked(i + 3).as_ptr(),
+                        ids.get_unchecked(i + 4).as_ptr(),
+                        ids.get_unchecked(i + 5).as_ptr(),
+                        ids.get_unchecked(i + 6).as_ptr(),
+                        ids.get_unchecked(i + 7).as_ptr(),
+                        ids.get_unchecked(i + 8).as_ptr(),
+                        ids.get_unchecked(i + 9).as_ptr(),
+                        ids.get_unchecked(i + 10).as_ptr(),
+                        ids.get_unchecked(i + 11).as_ptr(),
+                        ids.get_unchecked(i + 12).as_ptr(),
+                        ids.get_unchecked(i + 13).as_ptr(),
+                        ids.get_unchecked(i + 14).as_ptr(),
+                        ids.get_unchecked(i + 15).as_ptr(),
+                    ],
+                    m_dst.add(i),
+                    v_dst.add(i),
+                    consts,
+                );
+                i += 16;
+            }
             while i + 8 <= len {
                 Self::mask_8_neon_hoisted(
                     [

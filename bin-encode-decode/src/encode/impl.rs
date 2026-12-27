@@ -1515,6 +1515,33 @@ impl Encode {
                 out.set_len(out_len);
             }
             return;
+        } else if len >= 8 {
+            unsafe {
+                let tbl: uint8x16x4_t = uint8x16x4_t(
+                    vld1q_u8(table_ptr),
+                    vld1q_u8(table_ptr.add(16)),
+                    vld1q_u8(table_ptr.add(32)),
+                    vld1q_u8(table_ptr.add(48)),
+                );
+                let c0_vec: uint8x8_t = vdup_n_u8(c0);
+                let mask63: uint8x8_t = vdup_n_u8(SIX_BIT_MASK);
+                let raw0: uint8x8_t = vld1_u8(in_ptr);
+                let b2_0: uint8x8_t = vqtbl1_u8(tbl.0, vshr_n_u8::<6>(raw0));
+                let b3_0: uint8x8_t = vqtbl4_u8(tbl, vand_u8(raw0, mask63));
+                vst4_u8(out_ptr, uint8x8x4_t(c0_vec, c0_vec, b2_0, b3_0));
+                if len > 8 {
+                    let tail: usize = len - 8;
+                    let raw1: uint8x8_t = vld1_u8(in_ptr.add(tail));
+                    let b2_1: uint8x8_t = vqtbl1_u8(tbl.0, vshr_n_u8::<6>(raw1));
+                    let b3_1: uint8x8_t = vqtbl4_u8(tbl, vand_u8(raw1, mask63));
+                    vst4_u8(
+                        out_ptr.add(tail * 4),
+                        uint8x8x4_t(c0_vec, c0_vec, b2_1, b3_1),
+                    );
+                }
+                out.set_len(out_len);
+            }
+            return;
         }
         #[cfg(target_arch = "x86_64")]
         if len >= 16 && cache.all_contiguous {

@@ -958,6 +958,56 @@ impl CompareVersion {
         Ok(())
     }
 
+    /// Evaluates a single comparator against a packed 64-bit numeric target version when the RHS also packs.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Packed `(major << 42) | (minor << 21) | patch` target version key.
+    /// - `&str` - Comparator expression (`^`, `~`, `>=`, `<=`, `>`, `<`, or `=`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<bool>` - Match result on fast-path hit, or `None` to delegate to full `Version` parsing.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn matches_comparator_packed_u64(t: u64, comparator: &str) -> Option<bool> {
+        let bytes: &[u8] = comparator.as_bytes();
+        if bytes.len() < 6 {
+            return None;
+        }
+        let b0: u8 = unsafe { *bytes.get_unchecked(0) };
+        let (op, skip): (u8, usize) = match b0 {
+            CARET_BYTE => (0, 1),
+            TILDE_BYTE => (1, 1),
+            EQ_BYTE => (2, 1),
+            GT_BYTE => {
+                if unsafe { *bytes.get_unchecked(1) } == EQ_BYTE {
+                    (3, 2)
+                } else {
+                    (4, 1)
+                }
+            }
+            LT_BYTE => {
+                if unsafe { *bytes.get_unchecked(1) } == EQ_BYTE {
+                    (5, 2)
+                } else {
+                    (6, 1)
+                }
+            }
+            _ => return None,
+        };
+        let b: u64 = Version::try_parse_packed_u64(unsafe { comparator.get_unchecked(skip..) })?;
+        match op {
+            0 => Some((t >> PACKED_MAJOR_SHIFT) == (b >> PACKED_MAJOR_SHIFT) && t >= b),
+            1 => Some((t >> PACKED_MINOR_SHIFT) == (b >> PACKED_MINOR_SHIFT) && t >= b),
+            2 => Some(t == b),
+            3 => Some(t >= b),
+            4 => Some(t > b),
+            5 => Some(t <= b),
+            _ => Some(t < b),
+        }
+    }
+
     /// Checks whether a version satisfies a comparator (`^`, `~`, `>=`, `<=`, `>`, `<`, or `=`).
     ///
     /// # Arguments
@@ -974,14 +1024,44 @@ impl CompareVersion {
         if bytes.is_empty() {
             return Err(VersionError::InvalidRangeFormat);
         }
-        let first: u8 = bytes[0];
-        if first != CARET_BYTE
-            && first != TILDE_BYTE
-            && first != EQ_BYTE
-            && first != GT_BYTE
-            && first != LT_BYTE
-        {
-            return Err(VersionError::InvalidRangeFormat);
+        let b0: u8 = unsafe { *bytes.get_unchecked(0) };
+        let (op, skip): (u8, usize) = match b0 {
+            CARET_BYTE => (0, 1),
+            TILDE_BYTE => (1, 1),
+            EQ_BYTE => (2, 1),
+            GT_BYTE => {
+                if bytes.len() >= 2 && unsafe { *bytes.get_unchecked(1) } == EQ_BYTE {
+                    (3, 2)
+                } else {
+                    (4, 1)
+                }
+            }
+            LT_BYTE => {
+                if bytes.len() >= 2 && unsafe { *bytes.get_unchecked(1) } == EQ_BYTE {
+                    (5, 2)
+                } else {
+                    (6, 1)
+                }
+            }
+            _ => return Err(VersionError::InvalidRangeFormat),
+        };
+        if let Some(t) = Version::try_parse_packed_u64(version) {
+            if let Some(b) =
+                Version::try_parse_packed_u64(unsafe { comparator.get_unchecked(skip..) })
+            {
+                let matched: bool = match op {
+                    0 => (t >> PACKED_MAJOR_SHIFT) == (b >> PACKED_MAJOR_SHIFT) && t >= b,
+                    1 => (t >> PACKED_MINOR_SHIFT) == (b >> PACKED_MINOR_SHIFT) && t >= b,
+                    2 => t == b,
+                    3 => t >= b,
+                    4 => t > b,
+                    5 => t <= b,
+                    _ => t < b,
+                };
+                return Ok(matched);
+            }
+            let target: Version<'_> = Version::from_packed_u64(t);
+            return Self::matches_comparator_parsed(&target, comparator);
         }
         let target: Version<'_> = Version::parse_fast(version).map_err(Version::tag_to_error)?;
         Self::matches_comparator_parsed(&target, comparator)
@@ -1000,6 +1080,21 @@ impl CompareVersion {
     #[inline]
     pub fn satisfies_all(version: &str, comparators: &[&str]) -> Result<bool, VersionError> {
         if comparators.is_empty() {
+            return Ok(true);
+        }
+        if let Some(t) = Version::try_parse_packed_u64(version) {
+            for &comparator in comparators {
+                if let Some(matched) = Self::matches_comparator_packed_u64(t, comparator) {
+                    if !matched {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                let target: Version<'_> = Version::from_packed_u64(t);
+                if !Self::matches_comparator_parsed(&target, comparator)? {
+                    return Ok(false);
+                }
+            }
             return Ok(true);
         }
         let target: Version<'_> = Version::parse_fast(version).map_err(Version::tag_to_error)?;
