@@ -372,6 +372,26 @@ impl WebhookEvent {
         self.verify_signature(secret)
     }
 
+    /// Parses 10 contiguous ASCII decimal digits at `ptr` into an `i64`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 10 readable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<i64>` - Parsed 10-digit timestamp, or `None` if any byte is not `'0'..='9'`.
+    #[inline(always)]
+    unsafe fn parse_10_digits_fast(ptr: *const u8) -> Option<i64> {
+        let chunk8: u64 = unsafe { parse_8_digits_swar(ptr) }?;
+        let d8: u8 = unsafe { *ptr.add(8) }.wrapping_sub(ASCII_ZERO);
+        let d9: u8 = unsafe { *ptr.add(9) }.wrapping_sub(ASCII_ZERO);
+        if d8 <= 9 && d9 <= 9 {
+            return Some((chunk8 * 100 + u64::from(d8) * 10 + u64::from(d9)) as i64);
+        }
+        None
+    }
+
     /// Parses `(timestamp, v1_signature_slice)` from a `Stripe-Signature` header with zero allocations.
     ///
     /// # Arguments
@@ -401,6 +421,52 @@ impl WebhookEvent {
                     let ts: u64 = chunk8 * 100 + u64::from(d8) * 10 + u64::from(d9);
                     return Ok((ts as i64, &header[16..80]));
                 }
+            }
+            return Err(WebhookError::MissingSignature);
+        }
+        if len == 80
+            && unsafe {
+                let p: *const u8 = bytes.as_ptr();
+                (read_unaligned(p.cast::<u16>())
+                    == u16::from_ne_bytes([SCHEME_KEY_V_BYTE, SCHEME_KEY_ONE_BYTE]))
+                    & (*p.add(2) == KEY_VALUE_SEPARATOR_BYTE)
+                    & (*p.add(67) == TIMESTAMP_SEPARATOR_BYTE)
+                    & (read_unaligned(p.add(68).cast::<u16>())
+                        == u16::from_ne_bytes([TIMESTAMP_KEY_BYTE, KEY_VALUE_SEPARATOR_BYTE]))
+            }
+            && unsafe { has_no_comma_64(bytes.as_ptr().add(3)) }
+        {
+            if let Some(ts) = unsafe { Self::parse_10_digits_fast(bytes.as_ptr().add(70)) } {
+                return Ok((ts, &header[3..67]));
+            }
+            return Err(WebhookError::MissingSignature);
+        }
+        if len == 148
+            && unsafe {
+                let p: *const u8 = bytes.as_ptr();
+                (read_unaligned(p.cast::<u16>())
+                    == u16::from_ne_bytes([TIMESTAMP_KEY_BYTE, KEY_VALUE_SEPARATOR_BYTE]))
+                    & (read_unaligned(p.add(12).cast::<u32>())
+                        == u32::from_ne_bytes([
+                            TIMESTAMP_SEPARATOR_BYTE,
+                            SCHEME_KEY_V_BYTE,
+                            ASCII_ZERO,
+                            KEY_VALUE_SEPARATOR_BYTE,
+                        ]))
+                    & (read_unaligned(p.add(80).cast::<u32>())
+                        == u32::from_ne_bytes([
+                            TIMESTAMP_SEPARATOR_BYTE,
+                            SCHEME_KEY_V_BYTE,
+                            SCHEME_KEY_ONE_BYTE,
+                            KEY_VALUE_SEPARATOR_BYTE,
+                        ]))
+            }
+            && unsafe {
+                has_no_comma_64(bytes.as_ptr().add(16)) && has_no_comma_64(bytes.as_ptr().add(84))
+            }
+        {
+            if let Some(ts) = unsafe { Self::parse_10_digits_fast(bytes.as_ptr().add(2)) } {
+                return Ok((ts, &header[84..148]));
             }
             return Err(WebhookError::MissingSignature);
         }
@@ -526,14 +592,16 @@ impl WebhookEvent {
     ///
     /// # Returns
     ///
-    /// - `Option<(i64, *const u8, &[u8; DIGEST_HEX_CHARS])>` - `(timestamp, ts_digits_ptr, sig_hex)` when structured canonically.
+    /// - `Option<(i64, *const u8, &[u8; DIGEST_HEX_CHARS], usize)>` - `(timestamp, ts_digits_ptr, sig_hex, sig_offset)` when structured canonically.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    fn parse_canonical_80_fast(header: &str) -> Option<(i64, *const u8, &[u8; DIGEST_HEX_CHARS])> {
+    fn parse_canonical_80_fast(
+        header: &str,
+    ) -> Option<(i64, *const u8, &[u8; DIGEST_HEX_CHARS], usize)> {
         let bytes: &[u8] = header.as_bytes();
         let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
         if len == 80 || (len > 80 && suffix_has_no_t_or_v1(bytes)) {
-            let ptr: *const u8 = bytes.as_ptr();
             let head2: u16 = unsafe { read_unaligned(ptr.cast::<u16>()) };
             let sep4: u32 = unsafe { read_unaligned(ptr.add(12).cast::<u32>()) };
             let expect_head2: u16 =
@@ -545,16 +613,55 @@ impl WebhookEvent {
                 KEY_VALUE_SEPARATOR_BYTE,
             ]);
             if ((head2 == expect_head2) & (sep4 == expect_sep4) & (bytes[2] != ASCII_ZERO))
-                && let Some(chunk8) = unsafe { parse_8_digits_swar(ptr.add(2)) }
+                && let Some(timestamp) = unsafe { Self::parse_10_digits_fast(ptr.add(2)) }
             {
-                let d8: u8 = bytes[10].wrapping_sub(ASCII_ZERO);
-                let d9: u8 = bytes[11].wrapping_sub(ASCII_ZERO);
-                if d8 <= 9 && d9 <= 9 {
-                    let timestamp: i64 = (chunk8 * 100 + u64::from(d8) * 10 + u64::from(d9)) as i64;
+                let sig_bytes: &[u8; DIGEST_HEX_CHARS] =
+                    unsafe { &*ptr.add(16).cast::<[u8; DIGEST_HEX_CHARS]>() };
+                return Some((timestamp, unsafe { ptr.add(2) }, sig_bytes, 16));
+            }
+            if len == 80 {
+                let expect_v1: u16 = u16::from_ne_bytes([SCHEME_KEY_V_BYTE, SCHEME_KEY_ONE_BYTE]);
+                if ((head2 == expect_v1)
+                    & (bytes[2] == KEY_VALUE_SEPARATOR_BYTE)
+                    & (bytes[67] == TIMESTAMP_SEPARATOR_BYTE)
+                    & (unsafe { read_unaligned(ptr.add(68).cast::<u16>()) } == expect_head2)
+                    & (bytes[70] != ASCII_ZERO))
+                    && let Some(timestamp) = unsafe { Self::parse_10_digits_fast(ptr.add(70)) }
+                {
                     let sig_bytes: &[u8; DIGEST_HEX_CHARS] =
-                        unsafe { &*ptr.add(16).cast::<[u8; DIGEST_HEX_CHARS]>() };
-                    return Some((timestamp, unsafe { ptr.add(2) }, sig_bytes));
+                        unsafe { &*ptr.add(3).cast::<[u8; DIGEST_HEX_CHARS]>() };
+                    return Some((timestamp, unsafe { ptr.add(70) }, sig_bytes, 3));
                 }
+            }
+        }
+        if len == 148 {
+            let head2: u16 = unsafe { read_unaligned(ptr.cast::<u16>()) };
+            let sep_v0: u32 = unsafe { read_unaligned(ptr.add(12).cast::<u32>()) };
+            let sep_v1: u32 = unsafe { read_unaligned(ptr.add(80).cast::<u32>()) };
+            let expect_head2: u16 =
+                u16::from_ne_bytes([TIMESTAMP_KEY_BYTE, KEY_VALUE_SEPARATOR_BYTE]);
+            let expect_v0: u32 = u32::from_ne_bytes([
+                TIMESTAMP_SEPARATOR_BYTE,
+                SCHEME_KEY_V_BYTE,
+                ASCII_ZERO,
+                KEY_VALUE_SEPARATOR_BYTE,
+            ]);
+            let expect_v1: u32 = u32::from_ne_bytes([
+                TIMESTAMP_SEPARATOR_BYTE,
+                SCHEME_KEY_V_BYTE,
+                SCHEME_KEY_ONE_BYTE,
+                KEY_VALUE_SEPARATOR_BYTE,
+            ]);
+            if ((head2 == expect_head2)
+                & (sep_v0 == expect_v0)
+                & (sep_v1 == expect_v1)
+                & (bytes[2] != ASCII_ZERO))
+                && unsafe { has_no_comma_64(ptr.add(16)) }
+                && let Some(timestamp) = unsafe { Self::parse_10_digits_fast(ptr.add(2)) }
+            {
+                let sig_bytes: &[u8; DIGEST_HEX_CHARS] =
+                    unsafe { &*ptr.add(84).cast::<[u8; DIGEST_HEX_CHARS]>() };
+                return Some((timestamp, unsafe { ptr.add(2) }, sig_bytes, 84));
             }
         }
         None
@@ -629,7 +736,8 @@ impl WebhookEvent {
         now: i64,
         tolerance: i64,
     ) -> Result<(i64, &'a str), WebhookError> {
-        if let Some((timestamp, ts_ptr, sig_bytes)) = Self::parse_canonical_80_fast(header) {
+        if let Some((timestamp, ts_ptr, sig_bytes, sig_off)) = Self::parse_canonical_80_fast(header)
+        {
             if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
                 if unsafe { has_no_comma_64(sig_bytes.as_ptr()) } {
                     return Err(WebhookError::TimestampOutOfTolerance);
@@ -663,7 +771,7 @@ impl WebhookEvent {
                     )
                 };
                 if matched {
-                    return Ok((timestamp, &header[16..80]));
+                    return Ok((timestamp, &header[sig_off..sig_off + DIGEST_HEX_CHARS]));
                 }
                 if unsafe { has_no_comma_64(sig_bytes.as_ptr()) } {
                     return Err(WebhookError::SignatureMismatch);
@@ -756,7 +864,7 @@ impl WebhookEvent {
             let idx: usize = *next_idx;
             *next_idx = idx + 1;
             let (h, p): (&str, &str) = unsafe { *items.get_unchecked(idx) };
-            if let Some((ts, tp, sig)) = Self::parse_canonical_80_fast(h)
+            if let Some((ts, tp, sig, _)) = Self::parse_canonical_80_fast(h)
                 && Self::is_timestamp_within_tolerance(ts, now, tolerance)
             {
                 let pb: &[u8] = p.as_bytes();
@@ -1032,10 +1140,10 @@ impl WebhookEvent {
             let (h2, p2): (&str, &str) = unsafe { *items.get_unchecked(i + 2) };
             let (h3, p3): (&str, &str) = unsafe { *items.get_unchecked(i + 3) };
             if let (
-                Some((ts0, tp0, s0)),
-                Some((ts1, tp1, s1)),
-                Some((ts2, tp2, s2)),
-                Some((ts3, tp3, s3)),
+                Some((ts0, tp0, s0, _)),
+                Some((ts1, tp1, s1, _)),
+                Some((ts2, tp2, s2, _)),
+                Some((ts3, tp3, s3, _)),
             ) = (
                 Self::parse_canonical_80_fast(h0),
                 Self::parse_canonical_80_fast(h1),

@@ -1121,3 +1121,15 @@ fn test_common_log_lines_fixed_width_1_to_7_bytes_r93() {
     FileLogger::common_log_lines_fixed_width_into(&empty_lines, &mut empty_out);
     assert_eq!(empty_out.lines().count(), 2);
 }
+
+#[test]
+fn test_common_log_str_short_and_long_multiline_r99() {
+    let short_multi: String = FileLogger::common_log("alpha\nbeta\ngamma");
+    assert_eq!(short_multi.lines().count(), 3);
+    assert!(short_multi.contains("alpha\n"));
+    assert!(short_multi.contains("gamma\n"));
+    let long_input: String = format!("{}\nsecond line\nthird line", "x".repeat(80));
+    let long_multi: String = FileLogger::common_log(&long_input);
+    assert_eq!(long_multi.lines().count(), 3);
+    assert!(long_multi.contains("second line\n"));
+}

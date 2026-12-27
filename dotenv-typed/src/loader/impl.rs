@@ -1033,11 +1033,20 @@ impl EnvConfig {
         } else {
             entries.as_slice()
         };
-        let mut out: Vec<&str> = Vec::with_capacity(slice.len());
-        for entry in slice {
-            out.push(unsafe {
-                arena.get_unchecked(entry.key_start as usize..entry.key_end as usize)
-            });
+        let count: usize = slice.len();
+        let mut out: Vec<&str> = Vec::with_capacity(count);
+        let dst: *mut &str = out.as_mut_ptr();
+        let mut i: usize = 0;
+        while i < count {
+            let entry: &EnvEntry = unsafe { slice.get_unchecked(i) };
+            unsafe {
+                dst.add(i)
+                    .write(arena.get_unchecked(entry.key_start as usize..entry.key_end as usize));
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(count);
         }
         out
     }

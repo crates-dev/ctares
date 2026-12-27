@@ -1622,3 +1622,55 @@ fn test_utc_datetime_fast_1970_2099_and_packed_display_r93() {
     let dt_far: UtcDateTime = UtcDateTime::from_unix_secs(253_402_300_800);
     assert_eq!(dt_far.to_string(), "10000-01-01T00:00:00Z");
 }
+
+#[test]
+fn test_stepped_range_fast_and_calendar_small_batch_r99() {
+    let cal: CronSchedule = CronSchedule::parse("0,15,30,45 9-17 1,15 1,4,7,10 *").unwrap();
+    let mut out: Vec<i64> = Vec::new();
+    let morning: i64 = UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 8 * 3600;
+    cal.next_n_after_into(morning, 8, &mut out);
+    assert_eq!(out.len(), 8);
+    let mut cur: i64 = morning;
+    for &ts in &out {
+        cur = cal.next_after(cur).unwrap();
+        assert_eq!(ts, cur);
+    }
+    let evening: i64 = UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 18 * 3600;
+    cal.prev_n_before_into(evening, 8, &mut out);
+    assert_eq!(out.len(), 8);
+    let mut pcur: i64 = evening;
+    for &ts in &out {
+        pcur = cal.prev_before(pcur).unwrap();
+        assert_eq!(ts, pcur);
+    }
+    let late: i64 = UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 17 * 3600 + 10 * 60;
+    cal.next_n_after_into(late, 8, &mut out);
+    assert_eq!(out.len(), 8);
+    let early: i64 = UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 9 * 3600 + 20 * 60;
+    cal.prev_n_before_into(early, 8, &mut out);
+    assert_eq!(out.len(), 8);
+    assert!(CronSchedule::parse("10-50/15 * * * *").is_ok());
+    assert!(CronSchedule::parse("0-59/60 * * * *").is_ok());
+    assert!(CronSchedule::parse("0-59/65 * * * *").is_ok());
+    assert!(CronSchedule::parse("0-5/1 * * * *").is_ok());
+    assert!(CronSchedule::parse("1-5/100 * * * *").is_ok());
+    for bad in [
+        "a-5/2 * * * *",
+        "1x-5/2 * * * *",
+        "12x-5/2 * * * *",
+        "1-5/ * * * *",
+        "1-x/2 * * * *",
+        "1-2x/2 * * * *",
+        "1-23x2 * * * *",
+        "1-23/ * * * *",
+        "1-5/x * * * *",
+        "1-5/1x * * * *",
+        "1-5/x1 * * * *",
+        "1-5/0 * * * *",
+        "* * 0-5/2 * *",
+        "0-65/5 * * * *",
+        "10-5/2 * * * *",
+    ] {
+        assert!(CronSchedule::parse(bad).is_err(), "{bad}");
+    }
+}

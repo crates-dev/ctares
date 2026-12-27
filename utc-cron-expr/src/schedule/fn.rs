@@ -181,6 +181,92 @@ fn parse_name_list_fast(bytes: &[u8], mode: u8) -> Option<u64> {
     }
 }
 
+/// Parses a stepped numeric range `lo-hi/step` (`1..=2` ASCII digits per part) directly into a bitmask.
+///
+/// Returns `None` for non-matching syntax, weekday `7`, out-of-range bounds, or `step == 0`,
+/// delegating to the general field parser for exact error reporting.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Field byte slice of length `5..=8`.
+/// - `u8` - Inclusive minimum allowed value.
+/// - `u8` - Inclusive maximum allowed value.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Parsed bitmask on fast-path hit, or `None` to fall back.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn parse_stepped_range_fast(bytes: &[u8], min: u8, max: u8) -> Option<u64> {
+    let len: usize = bytes.len();
+    let d0: u8 = unsafe { *bytes.get_unchecked(0) }.wrapping_sub(CRON_ZERO_BYTE);
+    let mut pos: usize = 1;
+    let mut lo: u8 = d0;
+    let b1: u8 = unsafe { *bytes.get_unchecked(1) };
+    if b1 != CRON_DASH_BYTE {
+        let d1: u8 = b1.wrapping_sub(CRON_ZERO_BYTE);
+        if d1 > 9 {
+            return None;
+        }
+        lo = d0 * 10 + d1;
+        pos = 2;
+    }
+    pos += 1;
+    if pos + 2 >= len {
+        return None;
+    }
+    let h0: u8 = unsafe { *bytes.get_unchecked(pos) }.wrapping_sub(CRON_ZERO_BYTE);
+    if h0 > 9 {
+        return None;
+    }
+    pos += 1;
+    let mut hi: u8 = h0;
+    let hb: u8 = unsafe { *bytes.get_unchecked(pos) };
+    if hb != CRON_SLASH_BYTE {
+        let h1: u8 = hb.wrapping_sub(CRON_ZERO_BYTE);
+        if h1 > 9 || pos + 2 >= len || unsafe { *bytes.get_unchecked(pos + 1) } != CRON_SLASH_BYTE {
+            return None;
+        }
+        hi = h0 * 10 + h1;
+        pos += 1;
+    }
+    pos += 1;
+    let rem_len: usize = len - pos;
+    let step: u8 = if rem_len == 1 {
+        let s0: u8 = unsafe { *bytes.get_unchecked(pos) }.wrapping_sub(CRON_ZERO_BYTE);
+        if s0 > 9 {
+            return None;
+        }
+        s0
+    } else if rem_len == 2 {
+        let s0: u8 = unsafe { *bytes.get_unchecked(pos) }.wrapping_sub(CRON_ZERO_BYTE);
+        let s1: u8 = unsafe { *bytes.get_unchecked(pos + 1) }.wrapping_sub(CRON_ZERO_BYTE);
+        if s0 > 9 || s1 > 9 {
+            return None;
+        }
+        s0 * 10 + s1
+    } else {
+        return None;
+    };
+    if step == 0 {
+        return None;
+    }
+    if lo < min || hi > max {
+        return None;
+    }
+    if lo > hi {
+        return None;
+    }
+    let span: u32 = u32::from(hi - lo) + 1;
+    let range_mask: u64 = ((1u64 << span) - 1) << lo;
+    let step_mask: u64 = if (step as usize) < 60 {
+        unsafe { *STEP_MASKS_60.get_unchecked(step as usize) }
+    } else {
+        1u64
+    };
+    Some((step_mask << lo) & range_mask)
+}
+
 /// Parses a pure comma-separated list of 1-to-2-digit ASCII numbers (`0,15,30,45`) into a bitmask.
 ///
 /// Returns `None` if any item uses ranges, steps, 3-digit numbers, names, or invalid syntax,
@@ -377,6 +463,14 @@ pub(crate) fn parse_cron_field_bytes(
         && let Some(name_mask) = parse_name_list_fast(bytes, mode)
     {
         return Ok((name_mask, false));
+    }
+    if (5..=8).contains(&len)
+        && b0.wrapping_sub(CRON_ZERO_BYTE) <= 9
+        && (unsafe { *bytes.get_unchecked(1) } == CRON_DASH_BYTE
+            || unsafe { *bytes.get_unchecked(2) } == CRON_DASH_BYTE)
+        && let Some(step_mask) = parse_stepped_range_fast(bytes, min, max)
+    {
+        return Ok((step_mask, false));
     }
     if len >= 3
         && b0.wrapping_sub(CRON_ZERO_BYTE) <= 9

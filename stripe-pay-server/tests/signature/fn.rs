@@ -1346,3 +1346,87 @@ fn test_webhook_scheduler_and_uniform_rem56_r69() {
         );
     }
 }
+
+#[test]
+fn test_reversed_and_dual_v0_v1_headers_r99() {
+    let verifier: WebhookVerifier = WebhookVerifier::new(SECRET).unwrap();
+    let ts: i64 = 1_700_000_000;
+    let sig: String = verifier.compute_signature(ts, PAYLOAD);
+    let v0_hex: String = "a".repeat(64);
+    let rev_ok: String = format!("v1={sig},t={ts}");
+    let dual_ok: String = format!("t={ts},v0={v0_hex},v1={sig}");
+    assert_eq!(rev_ok.len(), 80);
+    assert_eq!(dual_ok.len(), 148);
+    let ev_rev: WebhookEvent = WebhookEvent::parse_signature_header(&rev_ok, PAYLOAD).unwrap();
+    assert_eq!(ev_rev.get_timestamp(), ts);
+    assert_eq!(ev_rev.get_signature(), &sig);
+    let ev_dual: WebhookEvent = WebhookEvent::parse_signature_header(&dual_ok, PAYLOAD).unwrap();
+    assert_eq!(ev_dual.get_timestamp(), ts);
+    assert_eq!(ev_dual.get_signature(), &sig);
+    assert_eq!(
+        verifier.verify_webhook_raw(&rev_ok, PAYLOAD, ts + 10, DEFAULT_TOLERANCE_SECONDS),
+        Ok(ts)
+    );
+    assert_eq!(
+        verifier.verify_webhook_raw(&dual_ok, PAYLOAD, ts + 10, DEFAULT_TOLERANCE_SECONDS),
+        Ok(ts)
+    );
+    let rev_bad_d8: String = format!("v1={sig},t=17000000x0");
+    let rev_bad_d9: String = format!("v1={sig},t=170000000x");
+    let rev_bad_8: String = format!("v1={sig},t=1700x00000");
+    assert_eq!(
+        WebhookEvent::parse_signature_header(&rev_bad_d8, PAYLOAD).unwrap_err(),
+        WebhookError::MissingSignature
+    );
+    assert_eq!(
+        WebhookEvent::parse_signature_header(&rev_bad_d9, PAYLOAD).unwrap_err(),
+        WebhookError::MissingSignature
+    );
+    assert_eq!(
+        WebhookEvent::parse_signature_header(&rev_bad_8, PAYLOAD).unwrap_err(),
+        WebhookError::MissingSignature
+    );
+    assert_eq!(
+        verifier.verify_webhook_raw(&rev_bad_d8, PAYLOAD, ts, DEFAULT_TOLERANCE_SECONDS),
+        Err(WebhookError::MissingSignature)
+    );
+    let dual_bad_ts: String = format!("t=17000000x0,v0={v0_hex},v1={sig}");
+    let dual_bad_v0_comma: String = format!("t={ts},v0=a,{},v1={sig}", "a".repeat(62));
+    let dual_bad_v1_comma: String = format!("t={ts},v0={v0_hex},v1={},t=1", "a".repeat(60));
+    assert_eq!(
+        WebhookEvent::parse_signature_header(&dual_bad_ts, PAYLOAD).unwrap_err(),
+        WebhookError::MissingSignature
+    );
+    assert!(WebhookEvent::parse_signature_header(&dual_bad_v0_comma, PAYLOAD).is_ok());
+    assert!(WebhookEvent::parse_signature_header(&dual_bad_v1_comma, PAYLOAD).is_ok());
+    assert_eq!(
+        verifier.verify_webhook_raw(&dual_bad_ts, PAYLOAD, ts, DEFAULT_TOLERANCE_SECONDS),
+        Err(WebhookError::MissingSignature)
+    );
+    assert_eq!(
+        verifier.verify_webhook_raw(&dual_bad_v0_comma, PAYLOAD, ts, DEFAULT_TOLERANCE_SECONDS),
+        Ok(ts)
+    );
+    let rev_comma_sig: String = format!("v1=a,{},t={ts}", "a".repeat(62));
+    assert_eq!(rev_comma_sig.len(), 80);
+    assert!(WebhookEvent::parse_signature_header(&rev_comma_sig, PAYLOAD).is_ok());
+    let rev_with_v0_tail: String = format!("v1={sig},t={ts},v0=abc");
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &rev_with_v0_tail,
+            PAYLOAD,
+            ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Ok(ts)
+    );
+    let batch_items: [(&str, &str); 4] = [
+        (&rev_ok, PAYLOAD),
+        (&dual_ok, PAYLOAD),
+        (&rev_ok, PAYLOAD),
+        (&dual_ok, PAYLOAD),
+    ];
+    let mut out: Vec<Result<i64, WebhookError>> = Vec::new();
+    verifier.verify_batch_into(&batch_items, ts + 5, DEFAULT_TOLERANCE_SECONDS, &mut out);
+    assert_eq!(out, vec![Ok(ts), Ok(ts), Ok(ts), Ok(ts)]);
+}

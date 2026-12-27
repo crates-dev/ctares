@@ -661,10 +661,14 @@ impl<'a> ChunkStrategy<'a> {
         if let Some(state) = UPLOADING_FILES.get(file_id)
             && state.total_chunks == total_chunks
         {
-            let expected_missing: usize = total_chunks
-                .saturating_sub(start_idx)
-                .saturating_sub(state.uploaded_count);
-            let mut missing: Vec<usize> = Vec::with_capacity(expected_missing);
+            let cap_need: usize = if start_idx == 0 {
+                total_chunks.saturating_sub(state.uploaded_count)
+            } else {
+                total_chunks.saturating_sub(start_idx)
+            };
+            let mut missing: Vec<usize> = Vec::with_capacity(cap_need);
+            let mut written: usize = 0;
+            let dst: *mut usize = missing.as_mut_ptr();
             if start_idx < 64 {
                 let inline_end: usize = total_chunks.min(64);
                 let count_bits: usize = inline_end - start_idx;
@@ -675,7 +679,10 @@ impl<'a> ChunkStrategy<'a> {
                 };
                 let mut rem_mask: u64 = (!state.inline_mask) & range_mask;
                 while rem_mask != 0 {
-                    missing.push(rem_mask.trailing_zeros() as usize);
+                    unsafe {
+                        dst.add(written).write(rem_mask.trailing_zeros() as usize);
+                    }
+                    written += 1;
                     rem_mask &= rem_mask - 1;
                 }
             }
@@ -684,28 +691,66 @@ impl<'a> ChunkStrategy<'a> {
                 let ov_end: usize = total_chunks - 64;
                 let first_byte: usize = ov_start >> 3;
                 let last_byte: usize = (ov_end - 1) >> 3;
+                let ov_ptr: *const u8 = state.overflow.as_ptr();
                 let mut byte_idx: usize = first_byte;
-                while byte_idx <= last_byte {
-                    let lo_bit: usize = if byte_idx == first_byte {
-                        ov_start & 7
-                    } else {
-                        0
-                    };
+                if (ov_start & 7) != 0 {
+                    let lo_bit: usize = ov_start & 7;
                     let hi_bit: usize = if byte_idx == last_byte {
                         ((ov_end - 1) & 7) + 1
                     } else {
                         8
                     };
-                    let bit_count: usize = hi_bit - lo_bit;
-                    let valid_mask: u8 = (((1u16 << bit_count) - 1) << lo_bit) as u8;
+                    let valid_mask: u8 = (((1u16 << (hi_bit - lo_bit)) - 1) << lo_bit) as u8;
                     let mut rem: u8 = (!state.overflow[byte_idx]) & valid_mask;
                     let base: usize = 64 + (byte_idx << 3);
                     while rem != 0 {
-                        missing.push(base + (rem.trailing_zeros() as usize));
+                        unsafe {
+                            dst.add(written)
+                                .write(base + (rem.trailing_zeros() as usize));
+                        }
+                        written += 1;
                         rem &= rem - 1;
                     }
                     byte_idx += 1;
                 }
+                let full_byte_end: usize = ov_end >> 3;
+                while byte_idx + 8 <= full_byte_end {
+                    let word: u64 =
+                        u64::from_le(unsafe { read_unaligned(ov_ptr.add(byte_idx).cast::<u64>()) });
+                    let mut rem: u64 = !word;
+                    let base: usize = 64 + (byte_idx << 3);
+                    while rem != 0 {
+                        unsafe {
+                            dst.add(written)
+                                .write(base + (rem.trailing_zeros() as usize));
+                        }
+                        written += 1;
+                        rem &= rem - 1;
+                    }
+                    byte_idx += 8;
+                }
+                while byte_idx <= last_byte {
+                    let hi_bit: usize = if byte_idx == last_byte {
+                        ((ov_end - 1) & 7) + 1
+                    } else {
+                        8
+                    };
+                    let valid_mask: u8 = ((1u16 << hi_bit) - 1) as u8;
+                    let mut rem: u8 = (!state.overflow[byte_idx]) & valid_mask;
+                    let base: usize = 64 + (byte_idx << 3);
+                    while rem != 0 {
+                        unsafe {
+                            dst.add(written)
+                                .write(base + (rem.trailing_zeros() as usize));
+                        }
+                        written += 1;
+                        rem &= rem - 1;
+                    }
+                    byte_idx += 1;
+                }
+            }
+            unsafe {
+                missing.set_len(written);
             }
             return missing;
         }

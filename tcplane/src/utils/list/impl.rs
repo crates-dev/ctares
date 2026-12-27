@@ -21,6 +21,21 @@ impl ListUtils {
         #[cfg(target_arch = "aarch64")]
         #[cfg(target_endian = "little")]
         unsafe {
+            while end >= 128 {
+                let base: *const u8 = ptr.add(end - 128);
+                let o0: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vld1q_u8(base), vld1q_u8(base.add(16))),
+                    vorrq_u8(vld1q_u8(base.add(32)), vld1q_u8(base.add(48))),
+                );
+                let o1: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vld1q_u8(base.add(64)), vld1q_u8(base.add(80))),
+                    vorrq_u8(vld1q_u8(base.add(96)), vld1q_u8(base.add(112))),
+                );
+                if vmaxvq_u8(vorrq_u8(o0, o1)) != 0 {
+                    break;
+                }
+                end -= 128;
+            }
             while end >= 64 {
                 let base: *const u8 = ptr.add(end - 64);
                 let v0: uint8x16_t = vld1q_u8(base);
@@ -33,8 +48,15 @@ impl ListUtils {
                 end -= 64;
             }
             while end >= 16 {
-                if vmaxvq_u8(vld1q_u8(ptr.add(end - 16))) != 0 {
-                    break;
+                let v: uint8x16_t = vld1q_u8(ptr.add(end - 16));
+                if vmaxvq_u8(v) != 0 {
+                    let nz: uint8x16_t = vmvnq_u8(vceqzq_u8(v));
+                    let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                        vreinterpretq_u16_u8(nz),
+                    )));
+                    end -= (mask.leading_zeros() as usize) >> 2;
+                    data.truncate(end);
+                    return data.clone();
                 }
                 end -= 16;
             }
@@ -42,6 +64,33 @@ impl ListUtils {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             let zero: __m128i = _mm_setzero_si128();
+            while end >= 128 {
+                let base: *const u8 = ptr.add(end - 128);
+                let o0: __m128i = _mm_or_si128(
+                    _mm_or_si128(
+                        _mm_loadu_si128(base.cast::<__m128i>()),
+                        _mm_loadu_si128(base.add(16).cast::<__m128i>()),
+                    ),
+                    _mm_or_si128(
+                        _mm_loadu_si128(base.add(32).cast::<__m128i>()),
+                        _mm_loadu_si128(base.add(48).cast::<__m128i>()),
+                    ),
+                );
+                let o1: __m128i = _mm_or_si128(
+                    _mm_or_si128(
+                        _mm_loadu_si128(base.add(64).cast::<__m128i>()),
+                        _mm_loadu_si128(base.add(80).cast::<__m128i>()),
+                    ),
+                    _mm_or_si128(
+                        _mm_loadu_si128(base.add(96).cast::<__m128i>()),
+                        _mm_loadu_si128(base.add(112).cast::<__m128i>()),
+                    ),
+                );
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(o0, o1), zero)) != 0xFFFF {
+                    break;
+                }
+                end -= 128;
+            }
             while end >= 64 {
                 let base: *const u8 = ptr.add(end - 64);
                 let v0: __m128i = _mm_loadu_si128(base.cast::<__m128i>());
@@ -56,8 +105,11 @@ impl ListUtils {
             }
             while end >= 16 {
                 let v: __m128i = _mm_loadu_si128(ptr.add(end - 16).cast::<__m128i>());
-                if _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) != 0xFFFF {
-                    break;
+                let nz_mask: u32 = (_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) ^ 0xFFFF) as u32;
+                if nz_mask != 0 {
+                    end -= (nz_mask.leading_zeros() - 16) as usize;
+                    data.truncate(end);
+                    return data.clone();
                 }
                 end -= 16;
             }

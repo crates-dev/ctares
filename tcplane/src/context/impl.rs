@@ -523,45 +523,75 @@ impl Context {
     #[inline]
     fn format_socket_addr_v6(ip: Ipv6Addr, port: u16) -> String {
         let segs: [u16; 8] = ip.segments();
+        let zero_head: bool = ((segs[0] | segs[1]) | (segs[2] | segs[3])) == 0 && segs[4] == 0;
+        if zero_head {
+            if (segs[5] | segs[6]) == 0 {
+                if segs[7] == 1 {
+                    let mut out: Vec<u8> = Vec::with_capacity(11);
+                    let dst: *mut u8 = out.as_mut_ptr();
+                    unsafe {
+                        copy_nonoverlapping(IPV6_LOOPBACK_PREFIX.as_ptr(), dst, 6);
+                        let digits: usize = Self::write_u16_ascii(port, dst.add(6));
+                        out.set_len(6 + digits);
+                        return String::from_utf8_unchecked(out);
+                    }
+                }
+                if segs[7] == 0 {
+                    let mut out: Vec<u8> = Vec::with_capacity(10);
+                    let dst: *mut u8 = out.as_mut_ptr();
+                    unsafe {
+                        copy_nonoverlapping(IPV6_UNSPEC_PREFIX.as_ptr(), dst, 5);
+                        let digits: usize = Self::write_u16_ascii(port, dst.add(5));
+                        out.set_len(5 + digits);
+                        return String::from_utf8_unchecked(out);
+                    }
+                }
+            } else if segs[5] == 0xFFFF {
+                let mut out: Vec<u8> = Vec::with_capacity(30);
+                let dst: *mut u8 = out.as_mut_ptr();
+                unsafe {
+                    copy_nonoverlapping(IPV6_V4MAPPED_PREFIX.as_ptr(), dst, 8);
+                    let mut pos: usize = 8;
+                    pos += Self::write_u8_dot_ascii((segs[6] >> 8) as u8, dst.add(pos));
+                    pos += Self::write_u8_dot_ascii((segs[6] & 0xFF) as u8, dst.add(pos));
+                    pos += Self::write_u8_dot_ascii((segs[7] >> 8) as u8, dst.add(pos));
+                    pos += Self::write_u8_dot_ascii((segs[7] & 0xFF) as u8, dst.add(pos));
+                    *dst.add(pos - 1) = b']';
+                    *dst.add(pos) = COLON_BYTE;
+                    pos += 1;
+                    pos += Self::write_u16_ascii(port, dst.add(pos));
+                    out.set_len(pos);
+                    return String::from_utf8_unchecked(out);
+                }
+            }
+        }
         let mut stack: [MaybeUninit<u8>; 48] = [MaybeUninit::uninit(); 48];
         let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
-        let zero_head: bool = ((segs[0] | segs[1]) | (segs[2] | segs[3])) == 0 && segs[4] == 0;
         let mut pos: usize = 1;
         unsafe {
             *base = b'[';
-            if zero_head && segs[5] == 0xFFFF {
-                let prefix: &[u8; 7] = b"::ffff:";
-                copy_nonoverlapping(prefix.as_ptr(), base.add(pos), 7);
-                pos += 7;
-                pos += Self::write_u8_dot_ascii((segs[6] >> 8) as u8, base.add(pos));
-                pos += Self::write_u8_dot_ascii((segs[6] & 0xFF) as u8, base.add(pos));
-                pos += Self::write_u8_dot_ascii((segs[7] >> 8) as u8, base.add(pos));
-                pos += Self::write_u8_dot_ascii((segs[7] & 0xFF) as u8, base.add(pos));
-                pos -= 1;
-            } else {
-                let z_lo: u8 = (u8::from(segs[0] == 0) | (u8::from(segs[1] == 0) << 1))
-                    | ((u8::from(segs[2] == 0) << 2) | (u8::from(segs[3] == 0) << 3));
-                let z_hi: u8 = ((u8::from(segs[4] == 0) << 4) | (u8::from(segs[5] == 0) << 5))
-                    | ((u8::from(segs[6] == 0) << 6) | (u8::from(segs[7] == 0) << 7));
-                let run: u8 = *IPV6_ZERO_RUN.get_unchecked((z_lo | z_hi) as usize);
-                let best_start: usize = (run >> 4) as usize;
-                let best_len: usize = (run & 0x0F) as usize;
-                let mut i: usize = 0;
-                while i < 8 {
-                    if best_len > 0 && i == best_start {
-                        *base.add(pos) = COLON_BYTE;
-                        *base.add(pos + 1) = COLON_BYTE;
-                        pos += 2;
-                        i += best_len;
-                        continue;
-                    }
-                    if i > 0 && !(best_len > 0 && i == best_start + best_len) {
-                        *base.add(pos) = COLON_BYTE;
-                        pos += 1;
-                    }
-                    pos += Self::write_u16_hex(segs[i], base.add(pos));
-                    i += 1;
+            let z_lo: u8 = (u8::from(segs[0] == 0) | (u8::from(segs[1] == 0) << 1))
+                | ((u8::from(segs[2] == 0) << 2) | (u8::from(segs[3] == 0) << 3));
+            let z_hi: u8 = ((u8::from(segs[4] == 0) << 4) | (u8::from(segs[5] == 0) << 5))
+                | ((u8::from(segs[6] == 0) << 6) | (u8::from(segs[7] == 0) << 7));
+            let run: u8 = *IPV6_ZERO_RUN.get_unchecked((z_lo | z_hi) as usize);
+            let best_start: usize = (run >> 4) as usize;
+            let best_len: usize = (run & 0x0F) as usize;
+            let mut i: usize = 0;
+            while i < 8 {
+                if best_len > 0 && i == best_start {
+                    *base.add(pos) = COLON_BYTE;
+                    *base.add(pos + 1) = COLON_BYTE;
+                    pos += 2;
+                    i += best_len;
+                    continue;
                 }
+                if i > 0 && !(best_len > 0 && i == best_start + best_len) {
+                    *base.add(pos) = COLON_BYTE;
+                    pos += 1;
+                }
+                pos += Self::write_u16_hex(segs[i], base.add(pos));
+                i += 1;
             }
             *base.add(pos) = b']';
             *base.add(pos + 1) = COLON_BYTE;

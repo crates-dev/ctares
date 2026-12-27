@@ -911,36 +911,44 @@ impl FormField {
         }
     }
 
-    /// Formats a `usize` in ASCII decimal into a caller-provided stack buffer.
+    /// Formats a `usize` in ASCII decimal into an uninitialized stack buffer.
     ///
     /// # Arguments
     ///
     /// - `usize` - Unsigned integer to format.
-    /// - `&mut [u8; 20]` - Stack scratch buffer.
+    /// - `&mut [MaybeUninit<u8>; 20]` - Uninitialized stack scratch buffer.
     ///
     /// # Returns
     ///
     /// - `&[u8]` - Formatted ASCII slice inside `buf`.
     #[inline]
-    pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
+    pub(crate) fn format_usize_uninit(mut value: usize, buf: &mut [MaybeUninit<u8>; 20]) -> &[u8] {
+        let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+        let pairs: *const u8 = DIGIT_PAIRS.as_ptr();
         let mut pos: usize = 20;
-        while value >= 100 {
-            let rem: usize = (value % 100) * 2;
-            value /= 100;
-            pos -= 2;
-            buf[pos] = DIGIT_PAIRS[rem];
-            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        unsafe {
+            while value >= 100 {
+                let rem: usize = (value % 100) * 2;
+                value /= 100;
+                pos -= 2;
+                write_unaligned(
+                    base.add(pos).cast::<u16>(),
+                    read_unaligned(pairs.add(rem).cast::<u16>()),
+                );
+            }
+            if value >= 10 {
+                let rem: usize = value * 2;
+                pos -= 2;
+                write_unaligned(
+                    base.add(pos).cast::<u16>(),
+                    read_unaligned(pairs.add(rem).cast::<u16>()),
+                );
+            } else {
+                pos -= 1;
+                *base.add(pos) = ASCII_ZERO_BYTE + value as u8;
+            }
+            slice::from_raw_parts(base.add(pos), 20 - pos)
         }
-        if value >= 10 {
-            let rem: usize = value * 2;
-            pos -= 2;
-            buf[pos] = DIGIT_PAIRS[rem];
-            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
-        } else {
-            pos -= 1;
-            buf[pos] = ASCII_ZERO_BYTE + value as u8;
-        }
-        &buf[pos..]
     }
 
     /// Return whether a byte may appear in a form body unescaped.
@@ -1023,14 +1031,75 @@ impl FormField {
     /// - `String` - the full parameter name `expand[0]`.
     #[inline]
     pub fn expand_key(index: usize) -> String {
-        let mut digit_buf: [u8; 20] = [0u8; 20];
-        let digits: &[u8] = Self::format_usize_stack(index, &mut digit_buf);
-        let mut out: Vec<u8> = Vec::with_capacity(EXPAND_PREFIX.len() + digits.len() + 2);
-        out.extend_from_slice(EXPAND_PREFIX.as_bytes());
-        out.push(FORM_OPEN_BRACKET as u8);
-        out.extend_from_slice(digits);
-        out.push(FORM_CLOSE_BRACKET as u8);
-        unsafe { String::from_utf8_unchecked(out) }
+        let pairs: *const u8 = DIGIT_PAIRS.as_ptr();
+        if index < 100 {
+            let two_digits: bool = index >= 10;
+            let total: usize = 9 + usize::from(two_digits);
+            let mut out: Vec<u8> = Vec::with_capacity(total);
+            let dst: *mut u8 = out.as_mut_ptr();
+            // SAFETY: `out` has capacity `total` (9 or 10) and all written bytes are pure ASCII.
+            unsafe {
+                copy_nonoverlapping(EXPAND_PREFIX_OPEN.as_ptr(), dst, 7);
+                if two_digits {
+                    write_unaligned(
+                        dst.add(7).cast::<u16>(),
+                        read_unaligned(pairs.add(index * 2).cast::<u16>()),
+                    );
+                    *dst.add(9) = FORM_CLOSE_BRACKET as u8;
+                } else {
+                    *dst.add(7) = ASCII_ZERO_BYTE + index as u8;
+                    *dst.add(8) = FORM_CLOSE_BRACKET as u8;
+                }
+                out.set_len(total);
+                return String::from_utf8_unchecked(out);
+            }
+        }
+        if index < 10_000 {
+            let four_digits: bool = index >= 1_000;
+            let total: usize = 11 + usize::from(four_digits);
+            let hi: usize = index / 100;
+            let lo: usize = (index % 100) * 2;
+            let mut out: Vec<u8> = Vec::with_capacity(total);
+            let dst: *mut u8 = out.as_mut_ptr();
+            // SAFETY: `out` has capacity `total` (11 or 12) and all written bytes are pure ASCII.
+            unsafe {
+                copy_nonoverlapping(EXPAND_PREFIX_OPEN.as_ptr(), dst, 7);
+                if four_digits {
+                    write_unaligned(
+                        dst.add(7).cast::<u16>(),
+                        read_unaligned(pairs.add(hi * 2).cast::<u16>()),
+                    );
+                    write_unaligned(
+                        dst.add(9).cast::<u16>(),
+                        read_unaligned(pairs.add(lo).cast::<u16>()),
+                    );
+                    *dst.add(11) = FORM_CLOSE_BRACKET as u8;
+                } else {
+                    *dst.add(7) = ASCII_ZERO_BYTE + hi as u8;
+                    write_unaligned(
+                        dst.add(8).cast::<u16>(),
+                        read_unaligned(pairs.add(lo).cast::<u16>()),
+                    );
+                    *dst.add(10) = FORM_CLOSE_BRACKET as u8;
+                }
+                out.set_len(total);
+                return String::from_utf8_unchecked(out);
+            }
+        }
+        let mut digit_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+        let digits: &[u8] = Self::format_usize_uninit(index, &mut digit_buf);
+        let dlen: usize = digits.len();
+        let total: usize = 8 + dlen;
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        let dst: *mut u8 = out.as_mut_ptr();
+        // SAFETY: `out` has capacity `total` and all written bytes are pure ASCII.
+        unsafe {
+            copy_nonoverlapping(EXPAND_PREFIX_OPEN.as_ptr(), dst, 7);
+            copy_nonoverlapping(digits.as_ptr(), dst.add(7), dlen);
+            *dst.add(7 + dlen) = FORM_CLOSE_BRACKET as u8;
+            out.set_len(total);
+            String::from_utf8_unchecked(out)
+        }
     }
 }
 
@@ -1049,15 +1118,30 @@ impl Default for FormParams {
 
 /// Clone implementation preserving inline vs heap representation for [`FormParams`].
 impl Clone for FormParams {
-    /// Clones all stored fields while staying heap-free for `<= 4` parameters.
+    /// Clones all stored fields directly without redundant duplicate-key scans or inline-to-heap spills.
     ///
     /// # Returns
     ///
     /// - `Self` - Cloned parameter builder.
     fn clone(&self) -> Self {
+        if !self.get_heap().is_empty() {
+            return Self {
+                inline_len: 0,
+                inline: [const { MaybeUninit::uninit() }; FORM_INLINE_CAP],
+                heap: self.get_heap().clone(),
+            };
+        }
+        let count: usize = self.get_inline_len() as usize;
         let mut copy: Self = Self::new();
-        for field in self.get_fields() {
-            copy.set(field.get_key().clone(), field.get_value().clone());
+        let mut idx: usize = 0;
+        while idx < count {
+            let field: &FormField = unsafe { self.get_inline()[idx].assume_init_ref() };
+            copy.get_mut_inline()[idx].write(FormField::new(
+                field.get_key().clone(),
+                field.get_value().clone(),
+            ));
+            idx += 1;
+            copy.set_inline_len(idx as u8);
         }
         copy
     }

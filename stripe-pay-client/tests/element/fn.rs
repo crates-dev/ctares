@@ -316,3 +316,17 @@ fn test_default_locale_fused_tail_and_into_branches_r96() {
         .unwrap();
     assert_eq!(fresh_clean, clean_default.build_options_json().unwrap());
 }
+
+#[test]
+fn test_escaped_options_copy_short_le16_r99() {
+    let cfg: ElementConfig = ElementConfig::new(String::from(
+        "\"abcd\"0123456789\"x\\y\"0123456789abcdef\n\"pqrs\"tail",
+    ))
+    .with_locale(String::from("en\"abcd\\012345678\"z"));
+    let mut out: String = String::new();
+    cfg.build_options_json_into(&mut out).unwrap();
+    assert_eq!(out, cfg.build_options_json().unwrap());
+    assert!(out.contains("\\\"abcd\\\""));
+    assert!(out.contains("0123456789"));
+    assert!(out.contains("\\n\\\"pqrs\\\"tail"));
+}

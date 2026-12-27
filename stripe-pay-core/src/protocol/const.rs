@@ -61,8 +61,8 @@ pub(crate) const FORM_KEY_VALUE_BYTE: u8 = b'=';
 /// Prefix of the bracketed key carrying Stripe metadata entries.
 pub(crate) const METADATA_PREFIX: &str = "metadata";
 
-/// Prefix of the bracketed key carrying Stripe `expand` entries.
-pub(crate) const EXPAND_PREFIX: &str = "expand";
+/// Bracketed prefix bytes `"expand["` used for direct `expand[i]` formatting.
+pub(crate) const EXPAND_PREFIX_OPEN: &[u8; 7] = b"expand[";
 
 /// Open bracket used in Stripe's bracketed parameter names.
 pub(crate) const FORM_OPEN_BRACKET: char = '[';

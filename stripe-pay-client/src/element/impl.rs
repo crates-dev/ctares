@@ -314,32 +314,62 @@ impl ElementConfig {
         }
     }
 
-    /// Appends `bytes` into `out` applying RFC 8259 JSON string escaping via SIMD scan-and-copy.
+    /// Copies `1..=15` bytes inline without invoking `memcpy` so SIMD registers stay live.
     ///
     /// # Arguments
     ///
-    /// - `&mut Vec<u8>` - Destination UTF-8 byte buffer.
+    /// - `*const u8` - Source pointer with at least `len` readable bytes.
+    /// - `*mut u8` - Destination pointer with at least `len` writable bytes.
+    /// - `usize` - Byte count in `1..=15`.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    unsafe fn copy_short_le16(src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: Caller guarantees `1 <= len <= 15`, `src` readable, and `dst` writable for `len`.
+        unsafe {
+            if len >= 8 {
+                write_unaligned(dst.cast::<u64>(), read_unaligned(src.cast::<u64>()));
+                write_unaligned(
+                    dst.add(len - 8).cast::<u64>(),
+                    read_unaligned(src.add(len - 8).cast::<u64>()),
+                );
+            } else if len >= 4 {
+                write_unaligned(dst.cast::<u32>(), read_unaligned(src.cast::<u32>()));
+                write_unaligned(
+                    dst.add(len - 4).cast::<u32>(),
+                    read_unaligned(src.add(len - 4).cast::<u32>()),
+                );
+            } else {
+                *dst = *src;
+                *dst.add(len >> 1) = *src.add(len >> 1);
+                *dst.add(len - 1) = *src.add(len - 1);
+            }
+        }
+    }
+
+    /// Writes `bytes` into `dst` with RFC 8259 JSON string escaping using SIMD 16-byte chunk scans.
+    ///
+    /// # Arguments
+    ///
     /// - `&[u8]` - Source UTF-8 bytes to escape.
+    /// - `*mut u8` - Destination pointer with at least `bytes.len() * 6` writable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `*mut u8` - Updated destination pointer immediately past the written bytes.
     #[cold]
     #[inline(never)]
-    fn push_json_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+    unsafe fn write_json_escaped_raw(bytes: &[u8], mut dst: *mut u8) -> *mut u8 {
         let len: usize = bytes.len();
         let src: *const u8 = bytes.as_ptr();
         let mut i: usize = 0;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if len >= 16 {
-            out.reserve(len + 96);
-            let mut written: usize = out.len();
             unsafe {
                 let v_space: uint8x16_t = vdupq_n_u8(ASCII_PRINTABLE_MIN);
                 let v_quote: uint8x16_t = vdupq_n_u8(b'"');
                 let v_bslash: uint8x16_t = vdupq_n_u8(b'\\');
                 while i + 16 <= len {
-                    if out.capacity() - written < 96 {
-                        out.set_len(written);
-                        out.reserve((len - i) + 96);
-                    }
-                    let dst: *mut u8 = out.as_mut_ptr();
                     let v: uint8x16_t = vld1q_u8(src.add(i));
                     let hit: uint8x16_t = vorrq_u8(
                         vcltq_u8(v, v_space),
@@ -349,8 +379,8 @@ impl ElementConfig {
                         vreinterpretq_u16_u8(hit),
                     )));
                     if mask == 0 {
-                        vst1q_u8(dst.add(written), v);
-                        written += 16;
+                        vst1q_u8(dst, v);
+                        dst = dst.add(16);
                         i += 16;
                         continue;
                     }
@@ -360,37 +390,29 @@ impl ElementConfig {
                         mask &= !(0xFu64 << (lane * 4));
                         let clean: usize = lane - cur;
                         if clean > 0 {
-                            copy_nonoverlapping(src.add(i + cur), dst.add(written), clean);
-                            written += clean;
+                            Self::copy_short_le16(src.add(i + cur), dst, clean);
+                            dst = dst.add(clean);
                         }
-                        written +=
-                            Self::write_json_escape_byte(dst.add(written), *src.add(i + lane));
+                        let esc_len: usize = Self::write_json_escape_byte(dst, *src.add(i + lane));
+                        dst = dst.add(esc_len);
                         cur = lane + 1;
                     }
                     if cur < 16 {
                         let rem: usize = 16 - cur;
-                        copy_nonoverlapping(src.add(i + cur), dst.add(written), rem);
-                        written += rem;
+                        Self::copy_short_le16(src.add(i + cur), dst, rem);
+                        dst = dst.add(rem);
                     }
                     i += 16;
                 }
-                out.set_len(written);
             }
         }
         #[cfg(target_arch = "x86_64")]
         if len >= 16 {
-            out.reserve(len + 96);
-            let mut written: usize = out.len();
             unsafe {
                 let v_ctrl_max: __m128i = _mm_set1_epi8((ASCII_PRINTABLE_MIN - 1) as i8);
                 let v_quote: __m128i = _mm_set1_epi8(b'"' as i8);
                 let v_bslash: __m128i = _mm_set1_epi8(b'\\' as i8);
                 while i + 16 <= len {
-                    if out.capacity() - written < 96 {
-                        out.set_len(written);
-                        out.reserve((len - i) + 96);
-                    }
-                    let dst: *mut u8 = out.as_mut_ptr();
                     let v: __m128i = _mm_loadu_si128(src.add(i).cast::<__m128i>());
                     let is_ctrl: __m128i = _mm_cmpeq_epi8(_mm_max_epu8(v, v_ctrl_max), v_ctrl_max);
                     let hit: __m128i = _mm_or_si128(
@@ -399,8 +421,8 @@ impl ElementConfig {
                     );
                     let mut mask: u32 = _mm_movemask_epi8(hit) as u32;
                     if mask == 0 {
-                        _mm_storeu_si128(dst.add(written).cast::<__m128i>(), v);
-                        written += 16;
+                        _mm_storeu_si128(dst.cast::<__m128i>(), v);
+                        dst = dst.add(16);
                         i += 16;
                         continue;
                     }
@@ -410,42 +432,36 @@ impl ElementConfig {
                         mask &= mask - 1;
                         let clean: usize = lane - cur;
                         if clean > 0 {
-                            copy_nonoverlapping(src.add(i + cur), dst.add(written), clean);
-                            written += clean;
+                            Self::copy_short_le16(src.add(i + cur), dst, clean);
+                            dst = dst.add(clean);
                         }
-                        written +=
-                            Self::write_json_escape_byte(dst.add(written), *src.add(i + lane));
+                        let esc_len: usize = Self::write_json_escape_byte(dst, *src.add(i + lane));
+                        dst = dst.add(esc_len);
                         cur = lane + 1;
                     }
                     if cur < 16 {
                         let rem: usize = 16 - cur;
-                        copy_nonoverlapping(src.add(i + cur), dst.add(written), rem);
-                        written += rem;
+                        Self::copy_short_le16(src.add(i + cur), dst, rem);
+                        dst = dst.add(rem);
                     }
                     i += 16;
                 }
-                out.set_len(written);
             }
         }
-        let tail_len: usize = len - i;
-        if tail_len > 0 {
-            out.reserve(tail_len * 6);
-            let mut written: usize = out.len();
-            let dst: *mut u8 = out.as_mut_ptr();
-            unsafe {
-                while i < len {
-                    let b: u8 = *src.add(i);
-                    if b < ASCII_PRINTABLE_MIN || b == b'"' || b == b'\\' {
-                        written += Self::write_json_escape_byte(dst.add(written), b);
-                    } else {
-                        *dst.add(written) = b;
-                        written += 1;
-                    }
-                    i += 1;
+        unsafe {
+            while i < len {
+                let b: u8 = *src.add(i);
+                if b < ASCII_PRINTABLE_MIN || b == b'"' || b == b'\\' {
+                    let esc_len: usize = Self::write_json_escape_byte(dst, b);
+                    dst = dst.add(esc_len);
+                } else {
+                    *dst = b;
+                    dst = dst.add(1);
                 }
-                out.set_len(written);
+                i += 1;
             }
         }
+        dst
     }
 
     /// Cold fallback writing escaped `(prefix, secret, mid, locale, suffix)` into cleared `buf`.
@@ -466,12 +482,20 @@ impl ElementConfig {
     ) {
         let (prefix, mid, suffix, fixed_len): (&[u8], &[u8], &[u8], usize) = parts;
         buf.clear();
-        buf.reserve(fixed_len + secret.len() + locale.len() + 16);
-        buf.extend_from_slice(prefix);
-        Self::push_json_escaped(buf, secret);
-        buf.extend_from_slice(mid);
-        Self::push_json_escaped(buf, locale);
-        buf.extend_from_slice(suffix);
+        let max_len: usize = fixed_len + secret.len() * 6 + locale.len() * 6;
+        if buf.capacity() < max_len {
+            buf.reserve(max_len);
+        }
+        let base: *mut u8 = buf.as_mut_ptr();
+        // SAFETY: `buf` has capacity `>= max_len`, which upper-bounds worst-case 6x JSON escaping.
+        unsafe {
+            copy_nonoverlapping(prefix.as_ptr(), base, prefix.len());
+            let mut cur: *mut u8 = Self::write_json_escaped_raw(secret, base.add(prefix.len()));
+            copy_nonoverlapping(mid.as_ptr(), cur, mid.len());
+            cur = Self::write_json_escaped_raw(locale, cur.add(mid.len()));
+            copy_nonoverlapping(suffix.as_ptr(), cur, suffix.len());
+            buf.set_len(cur.add(suffix.len()).offset_from(base) as usize);
+        }
     }
 
     /// Writes `(prefix, secret, mid, locale, suffix)` into `out` in a single fused SIMD copy-and-check pass.

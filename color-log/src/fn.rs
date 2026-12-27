@@ -1430,15 +1430,43 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
 #[inline(always)]
 pub(crate) fn common_log_str(input: &str) -> String {
     let input_bytes: &[u8] = input.as_bytes();
-    if input_bytes.is_empty() {
+    let total_in: usize = input_bytes.len();
+    if total_in == 0 {
         return String::new();
     }
-    if find_newline_simd(input_bytes, 0) == input_bytes.len() {
+    let first_nl: usize = find_newline_simd(input_bytes, 0);
+    if first_nl == total_in {
         let trimmed: &[u8] = match input_bytes.strip_suffix(CR_SUFFIX) {
             Some(rest) => rest,
             None => input_bytes,
         };
         return format_single_line_fast(trimmed);
+    }
+    if total_in < 64 {
+        let ptr: *const u8 = input_bytes.as_ptr();
+        let mut extra_nls: usize = 0;
+        let mut scan: usize = first_nl + 1;
+        while scan < total_in {
+            extra_nls += usize::from(unsafe { *ptr.add(scan) } == BR_BYTE);
+            scan += 1;
+        }
+        let lines_cap: usize = extra_nls + 2;
+        let exact_cap: usize = total_in + lines_cap * 21;
+        let ts_parts: (u128, u32) = cached_timestamp_parts();
+        let mut out: Vec<u8> = Vec::with_capacity(exact_cap);
+        let base_dst: *mut u8 = out.as_mut_ptr();
+        let mut dst: *mut u8 =
+            unsafe { write_timestamped_line_unchecked(base_dst, ts_parts, (ptr, 0, first_nl)) };
+        let mut pos: usize = first_nl + 1;
+        while pos < total_in {
+            let nl_pos: usize = find_newline_simd(input_bytes, pos);
+            dst = unsafe { write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, nl_pos)) };
+            pos = nl_pos + 1;
+        }
+        unsafe {
+            out.set_len(dst.offset_from(base_dst) as usize);
+            return String::from_utf8_unchecked(out);
+        }
     }
     let mut out: String = String::new();
     common_log_into_str(input, &mut out);

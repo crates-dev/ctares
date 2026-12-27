@@ -3271,7 +3271,7 @@ impl CronSchedule {
         };
         let single_zero_sec: bool = *seconds == 1;
         let simple_weekdays: bool = *months == ALL_MONTHS_MASK && !*day_restricted;
-        if count < 16 && single_zero_sec && simple_weekdays {
+        if count < 16 && single_zero_sec {
             let mut m_rem: u64 = min_rem;
             let mut h_rem: u64 = hr_rem;
             let mut cur_hr_base: i64 = hr_base;
@@ -4177,7 +4177,7 @@ impl CronSchedule {
         let mut hr_rem: u64 = *hours & ((1u64 << hour) - 1);
         let single_zero_sec: bool = *seconds == 1;
         let simple_weekdays: bool = *months == ALL_MONTHS_MASK && !*day_restricted;
-        if count < 16 && single_zero_sec && simple_weekdays {
+        if count < 16 && single_zero_sec {
             let mut m_rem: u64 = min_rem;
             let mut h_rem: u64 = hr_rem;
             let mut cur_hr_base: i64 = hr_base;
