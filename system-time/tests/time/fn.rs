@@ -175,9 +175,14 @@ fn test_cold_thread_cache_paths() {
     });
     let h5: thread::JoinHandle<()> = thread::spawn(|| {
         let c1: (u64, u64, u64, u64, u64, u64, u64, u64) = SystemClock::calculate_time();
+        thread::sleep(Duration::from_millis(2));
         let c2: (u64, u64, u64, u64, u64, u64, u64, u64) = SystemClock::calculate_time();
+        let c3: (u64, u64, u64, u64, u64, u64, u64, u64) = SystemClock::calculate_time();
+        let c4: (u64, u64, u64, u64, u64, u64, u64, u64) = SystemClock::calculate_time();
         assert!(c1.0 >= 2020);
         assert!(c2.0 >= 2020);
+        assert!(c3.0 >= 2020);
+        assert!(c4.0 >= 2020);
     });
     h1.join().unwrap();
     h2.join().unwrap();

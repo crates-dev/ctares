@@ -2476,26 +2476,16 @@ where
         let worker_count: usize = queue.worker_count();
         let eff_chunk: usize = chunk_size.max(1);
         if worker_count == 4 {
-            let mut v0: Vec<F> = Vec::with_capacity(eff_chunk);
-            let mut v1: Vec<F> = Vec::with_capacity(eff_chunk);
-            let mut v2: Vec<F> = Vec::with_capacity(eff_chunk);
-            let mut v3: Vec<F> = Vec::with_capacity(eff_chunk);
-            let fast_ptrs: [*mut F; 4] = [
-                v0.as_mut_ptr(),
-                v1.as_mut_ptr(),
-                v2.as_mut_ptr(),
-                v3.as_mut_ptr(),
-            ];
             return Self {
                 queue,
                 tid: SingleProducerLane::current_tid(),
                 worker_count,
                 chunk_size: eff_chunk,
-                fast_ptrs,
-                fast_vecs: [v0, v1, v2, v3],
+                fast_ptrs: [ptr::null_mut(); 4],
+                fast_vecs: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
                 next_slot: 0,
                 fast_cursor: 0,
-                fast_limit4: eff_chunk * 4,
+                fast_limit4: 0,
                 submitted: 0,
                 buckets: Vec::new(),
             };
@@ -2782,6 +2772,20 @@ where
             (*fast_limit4, *worker_count)
         };
         if limit4 == 0 && workers == 4 {
+            let (chunk_sz, tid_val): (usize, usize) = {
+                let Self {
+                    chunk_size, tid, ..
+                } = self;
+                (*chunk_size, *tid)
+            };
+            if count >= 4 && (count <= chunk_sz * 4 || chunk_sz == PRODUCER_BATCH_DEFAULT_CHUNK) {
+                let Self {
+                    queue, submitted, ..
+                } = self;
+                let pushed: usize = queue.enqueue_many_4w(tid_val, count, make_job);
+                *submitted += pushed;
+                return pushed;
+            }
             self.rearm_fast_4w();
             limit4 = {
                 let Self { fast_limit4, .. } = self;

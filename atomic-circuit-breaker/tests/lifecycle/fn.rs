@@ -667,4 +667,103 @@ fn test_live_epoch0_batch_and_open_tick_guard_fallbacks() {
     expire_cb.force_open();
     thread::sleep(Duration::from_millis(2));
     assert_eq!(expire_cb.allow_and_record_success_batch(1), 1);
+    let fail_for_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(4))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(1_000_000),
+    )
+    .unwrap();
+    let empty_snap: CircuitSnapshot = fail_for_cb.snapshot();
+    assert_eq!(empty_snap.get_window_successes(), 0);
+    assert_eq!(empty_snap.get_window_failures(), 0);
+    assert_eq!(empty_snap.get_consecutive_failures(), 0);
+    fail_for_cb.record_failure_batch(1);
+    let f_dec: CircuitDecision = fail_for_cb.try_acquire();
+    fail_for_cb.record_failure_for(f_dec);
+    let fail_only_snap: CircuitSnapshot = fail_for_cb.snapshot();
+    assert_eq!(fail_only_snap.get_window_failures(), 2);
+    assert_eq!(fail_only_snap.get_consecutive_failures(), 2);
+    fail_for_cb.record_failure_for(f_dec);
+    fail_for_cb.record_failure_for(f_dec);
+    assert_eq!(fail_for_cb.state(), CircuitState::Open);
+    let open_snap: CircuitSnapshot = fail_for_cb.snapshot();
+    assert_eq!(open_snap.get_state(), CircuitState::Open);
+    let rej_f_dec: CircuitDecision = fail_for_cb.try_acquire();
+    assert!(!rej_f_dec.is_allowed());
+    fail_for_cb.record_failure_for(rej_f_dec);
+    fail_for_cb.record_failure_for(f_dec);
+    thread::sleep(Duration::from_millis(2));
+    let ho_f_dec: CircuitDecision = fail_for_cb.try_acquire();
+    assert!(ho_f_dec.is_probe());
+    fail_for_cb.record_failure_for(ho_f_dec);
+    assert_eq!(fail_for_cb.state(), CircuitState::Open);
+    let short_fail_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(10))
+            .with_failure_rate_bps(None)
+            .with_window_ns(1_600_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(2));
+    let short_f_dec: CircuitDecision = short_fail_cb.try_acquire();
+    short_fail_cb.record_failure_for(short_f_dec);
+    let short_snap: CircuitSnapshot = short_fail_cb.snapshot();
+    assert_eq!(short_snap.get_window_failures(), 1);
+    let snap_mix_cb: Arc<CircuitBreaker> = Arc::new(
+        CircuitBreaker::new(
+            CircuitBreakerConfig::new()
+                .with_consecutive_failure_threshold(Some(100))
+                .with_failure_rate_bps(None)
+                .with_window_ns(10_000_000_000)
+                .with_cooldown_ns(10_000_000),
+        )
+        .unwrap(),
+    );
+    snap_mix_cb.record_success_at_ns(0);
+    snap_mix_cb.record_success_at_ns(4);
+    snap_mix_cb.record_failure_at_ns(0);
+    snap_mix_cb.record_failure_at_ns(4);
+    snap_mix_cb.record_failure();
+    let mix_peer: Arc<CircuitBreaker> = Arc::clone(&snap_mix_cb);
+    thread::spawn(move || {
+        mix_peer.record_success();
+        mix_peer.record_failure();
+        let peer_snap: CircuitSnapshot = mix_peer.snapshot();
+        assert_eq!(peer_snap.get_window_successes(), 3);
+        assert_eq!(peer_snap.get_window_failures(), 4);
+    })
+    .join()
+    .unwrap();
+    let host_snap: CircuitSnapshot = snap_mix_cb.snapshot();
+    assert_eq!(host_snap.get_window_successes(), 3);
+    assert_eq!(host_snap.get_window_failures(), 4);
+    let single_lane_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(100))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    single_lane_cb.record_success();
+    let single_s_snap: CircuitSnapshot = single_lane_cb.snapshot();
+    assert_eq!(single_s_snap.get_window_successes(), 1);
+    assert_eq!(single_s_snap.get_window_failures(), 0);
+    let multi_fail_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(100))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    multi_fail_cb.record_failure();
+    multi_fail_cb.record_failure();
+    let multi_f_snap: CircuitSnapshot = multi_fail_cb.snapshot();
+    assert_eq!(multi_f_snap.get_window_successes(), 0);
+    assert_eq!(multi_f_snap.get_window_failures(), 2);
+    assert_eq!(multi_f_snap.get_consecutive_failures(), 2);
 }

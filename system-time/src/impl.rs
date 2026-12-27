@@ -61,30 +61,20 @@ impl Lang {
     /// - `Option<Self>` - The matched `Lang` variant, or `None` if unrecognized.
     #[inline]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != LOCALE_BYTE_LEN || &bytes[5..] != UTF8_LOCALE_SUFFIX {
+        if bytes.len() != LOCALE_BYTE_LEN {
             return None;
         }
-        let prefix: [u8; 5] = [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]];
-        match &prefix {
-            LANG_EN_US_PREFIX => Some(Lang::EnUsUtf8),
-            LANG_ZH_CN_PREFIX => Some(Lang::ZhCnUtf8),
-            LANG_FR_FR_PREFIX => Some(Lang::FrFrUtf8),
-            LANG_DE_DE_PREFIX => Some(Lang::DeDeUtf8),
-            LANG_ES_ES_PREFIX => Some(Lang::EsEsUtf8),
-            LANG_IT_IT_PREFIX => Some(Lang::ItItUtf8),
-            LANG_JA_JP_PREFIX => Some(Lang::JaJpUtf8),
-            LANG_KO_KR_PREFIX => Some(Lang::KoKrUtf8),
-            LANG_PT_PT_PREFIX => Some(Lang::PtPtUtf8),
-            LANG_RU_RU_PREFIX => Some(Lang::RuRuUtf8),
-            LANG_AR_SA_PREFIX => Some(Lang::ArSaUtf8),
-            LANG_HI_IN_PREFIX => Some(Lang::HiInUtf8),
-            LANG_TH_TH_PREFIX => Some(Lang::ThThUtf8),
-            LANG_VI_VN_PREFIX => Some(Lang::ViVnUtf8),
-            LANG_NL_NL_PREFIX => Some(Lang::NlNlUtf8),
-            LANG_SV_SE_PREFIX => Some(Lang::SvSeUtf8),
-            LANG_FI_FI_PREFIX => Some(Lang::FiFiUtf8),
-            _ => None,
+        let ptr: *const u8 = bytes.as_ptr();
+        let head: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let tail: u32 = u32::from_le(unsafe { ptr.add(7).cast::<u32>().read_unaligned() });
+        let slot: usize = ((((head as u32) & 0xFFFF).wrapping_mul(LANG_HASH_MUL) >> LANG_HASH_SHIFT)
+            as usize)
+            & LANG_HASH_MASK;
+        let expected: u64 = LANG_PREFIX_HASH_TABLE[slot];
+        if ((head ^ expected) | u64::from(tail ^ UTF8_LOCALE_TAIL_U32)) != 0 {
+            return None;
         }
+        Some(LANG_VARIANT_HASH_TABLE[slot])
     }
 
     /// Gets the time zone offset from the system environment variable.
@@ -523,9 +513,7 @@ impl SystemClock {
     pub fn calculate_time() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, nanoseconds): (u64, u64) = cached_sec_and_subsec_ns(cache);
-            let milliseconds: u64 = (nanoseconds * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT;
-            let microseconds: u64 = (nanoseconds * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT;
+            let (milliseconds, microseconds): (u64, u64) = cached_subsec_ms_and_us(cache);
             let (year, month, day): (u64, u64, u64) = cache.ymd;
             (
                 year,

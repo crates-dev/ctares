@@ -1312,3 +1312,55 @@ fn test_tls_batch_tail_and_epoch_overflow_coverage() {
         assert!(pair[1] > pair[0]);
     }
 }
+
+#[test]
+fn test_snowflake_base62_all_lengths_and_ten_char_decode() {
+    let samples: [(u64, usize); 14] = [
+        (0, 1),
+        (61, 1),
+        (62, 2),
+        (3_843, 2),
+        (3_844, 3),
+        (238_327, 3),
+        (238_328, 4),
+        (14_776_335, 4),
+        (14_776_336, 5),
+        (56_800_235_583, 6),
+        (56_800_235_584, 7),
+        (56_800_235_584 * 62 + 123, 8),
+        (56_800_235_584 * 3_844 + 456, 9),
+        (56_800_235_584 * 238_328 + 789, 10),
+    ];
+    for (raw, expected_len) in samples {
+        let id: SnowflakeId = SnowflakeId::from_u64(raw);
+        let (buf, len): ([u8; 11], usize) = id.encode_base62_stack();
+        let s: String = id.to_base62();
+        assert_eq!(len, expected_len);
+        assert_eq!(s.as_bytes(), &buf[..len]);
+        assert_eq!(SnowflakeId::from_base62(&s), Ok(id));
+    }
+    for raw in [
+        56_800_235_584u64 * 14_776_336,
+        9_223_372_036_854_775_807u64,
+        u64::MAX,
+    ] {
+        let id: SnowflakeId = SnowflakeId::from_u64(raw);
+        let (buf, len): ([u8; 11], usize) = id.encode_base62_stack();
+        let s: String = id.to_base62();
+        assert_eq!(len, 11);
+        assert_eq!(s.as_bytes(), &buf[..len]);
+        assert_eq!(SnowflakeId::from_base62(&s), Ok(id));
+    }
+    assert_eq!(
+        SnowflakeId::from_base62("123456789!"),
+        Err(IdError::InvalidSnowflakeString)
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("1234567890!"),
+        Err(IdError::InvalidSnowflakeString)
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("zzzzzzzzzzz"),
+        Err(IdError::InvalidSnowflakeString)
+    );
+}

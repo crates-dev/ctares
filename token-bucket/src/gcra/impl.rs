@@ -483,11 +483,10 @@ impl GcraCell {
             }
             return None;
         }
-        let remaining: u64 = config.div_interval(burst_offset.saturating_sub(used_before));
         let retry_ns: u64 = used_before - max_used_before;
         Some(RateLimitDecision::new(
             false,
-            remaining,
+            0,
             used_before,
             retry_ns,
             burst,
@@ -543,8 +542,10 @@ impl GcraCell {
                 };
                 return RateLimitDecision::new(true, remaining, new_used, 0, burst);
             }
+            return Self::check_n_atomic_slow(tat_atomic, *config, now_ns, 1);
         }
-        Self::check_n_atomic_slow(tat_atomic, *config, now_ns, 1)
+        let retry_ns: u64 = used_before - max_used_before;
+        RateLimitDecision::new(false, 0, used_before, retry_ns, burst)
     }
 
     /// Lock-free GCRA check and consumption against a raw atomic TAT storage.
@@ -621,8 +622,16 @@ impl GcraCell {
                 };
                 return RateLimitDecision::new(true, remaining, new_used, 0, burst);
             }
+            return Self::check_n_atomic_slow(tat_atomic, *config, now_ns, cost);
         }
-        Self::check_n_atomic_slow(tat_atomic, *config, now_ns, cost)
+        let avail_ns: u64 = burst_offset.saturating_sub(used_before);
+        let remaining: u64 = if avail_ns < config.get_emission_interval_ns() {
+            0
+        } else {
+            config.div_interval(avail_ns)
+        };
+        let retry_ns: u64 = used_before - max_used_before;
+        RateLimitDecision::new(false, remaining, used_before, retry_ns, burst)
     }
 
     /// Cold general GCRA check handling contention retry, rejection, edge costs, and `u128` horizons.

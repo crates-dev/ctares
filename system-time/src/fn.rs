@@ -172,6 +172,7 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
 /// # Returns
 ///
 /// - `(u64, u64)` - Whole Unix seconds and sub-second nanoseconds (`0..999_999_999`).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
 pub(crate) fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64) {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -340,6 +341,49 @@ pub(crate) fn cached_subsec_us(cache: &mut TimeFormatCache) -> u64 {
     {
         let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
         (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT
+    }
+}
+
+/// Returns `(milliseconds, microseconds)` in parallel Q32.32 FMAs from one hardware tick read.
+///
+/// # Arguments
+///
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Tuple of sub-second `(milliseconds, microseconds)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn cached_subsec_ms_and_us(cache: &mut TimeFormatCache) -> (u64, u64) {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let ticks: u64 = read_hw_counter();
+        let delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
+        if delta < cache.resync_ticks {
+            let ms: u64 = cache
+                .anchor_subsec_ms_q32
+                .wrapping_add(delta.wrapping_mul(cache.ticks_to_ms_mul))
+                >> 32;
+            let us: u64 = cache
+                .anchor_subsec_us_q32
+                .wrapping_add(delta.wrapping_mul(cache.ticks_to_us_mul))
+                >> 32;
+            return (ms, us);
+        }
+        let (_, subsec_ns): (u64, u64) = reanchor_hw_clock(cache, ticks);
+        (
+            (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT,
+            (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT,
+        )
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+        (
+            (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT,
+            (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT,
+        )
     }
 }
 

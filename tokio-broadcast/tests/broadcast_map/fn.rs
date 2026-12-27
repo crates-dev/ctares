@@ -1237,6 +1237,36 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
     assert_eq!(slice_map.try_send_handles(&oct_with_empty), 7);
     let oct_empty_burst: [(&TopicHandle<u64>, u64); 8] = [(&oct_empty_handle, 9u64); 8];
     assert_eq!(slice_map.try_send_handles(&oct_empty_burst), 0);
+    let overcap_rx: BroadcastReceiver<u64> = slice_map.subscribe_or_insert("overcap-burst", 8);
+    let overcap_h: TopicHandle<u64> = slice_map.topic_handle("overcap-burst").unwrap();
+    let overcap_pk: PrehashedKey = slice_map.prehash_key("overcap-burst");
+    let overcap_h_items: Vec<(&TopicHandle<u64>, u64)> =
+        (0..24u64).map(|v: u64| (&overcap_h, v)).collect();
+    assert_eq!(slice_map.try_send_handles(&overcap_h_items), 24);
+    assert_eq!(slice_map.try_send_handles(&overcap_h_items), 24);
+    let overcap_pk_items: Vec<(&PrehashedKey, u64)> =
+        (0..24u64).map(|v: u64| (&overcap_pk, v)).collect();
+    assert_eq!(slice_map.try_send_slice_prehashed(&overcap_pk_items), 24);
+    let overcap_str_items: Vec<(&str, u64)> =
+        (0..24u64).map(|v: u64| ("overcap-burst", v)).collect();
+    assert_eq!(slice_map.try_send_slice(&overcap_str_items), 24);
+    let mut overcap_wait_rx: BroadcastReceiver<u64> = overcap_rx;
+    while !matches!(overcap_wait_rx.try_recv(), Err(TryRecvError::Empty)) {}
+    poll_pending_then(overcap_wait_rx.recv(), || {
+        let short_run: [(&TopicHandle<u64>, u64); 5] = [(&overcap_h, 77u64); 5];
+        assert_eq!(slice_map.try_send_handles(&short_run), 5);
+    });
+    assert_eq!(overcap_wait_rx.try_recv(), Ok(77u64));
+    drop(overcap_wait_rx);
+    let drop_map: BroadcastMap<String> = BroadcastMap::new();
+    let mut drop_rx: BroadcastReceiver<String> = drop_map.subscribe_or_insert("drop-burst", 8);
+    let drop_h: TopicHandle<String> = drop_map.topic_handle("drop-burst").unwrap();
+    let drop_items: Vec<(&TopicHandle<String>, String)> = (0..10u64)
+        .map(|v: u64| (&drop_h, format!("msg-{v}")))
+        .collect();
+    assert_eq!(drop_map.try_send_handles(&drop_items), 10);
+    assert!(matches!(drop_rx.try_recv(), Err(TryRecvError::Lagged(_))));
+    drop(drop_rx);
     drop(oct_rxs);
     println!(
         "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op try_send_burst={burst_ns:.2}ns/op pinned_try_send={pin_ns:.2}ns/op topic_handle_try_send={handle_ns:.2}ns/op topic_handle_try_send_batch={th_batch_ns:.2}ns/op topic_handle_try_send_slice={th_slice_ns:.2}ns/op try_send_handles={handles_ns:.2}ns/op try_send_prehashed={pre_single_ns:.2}ns/op try_send_batch_prehashed={pre_batch_ns:.2}ns/op try_send_slice_prehashed={pre_slice_ns:.2}ns/op"
